@@ -21,6 +21,7 @@
 import type { ChatItem, LiveTextEvent } from './transcript.gen';
 import type { LiveText } from './threadKit/view';
 import { answeringWake, couldBeQuiet } from './wakeQuiet';
+import { stripAckMarker } from './ackMarker';
 import { transcriptUrl } from './transcriptUrl';
 
 export interface TranscriptStreamEvent {
@@ -58,7 +59,9 @@ export function liveTextOf(ev: LiveTextEvent | null, items: readonly object[]): 
   if (!ev || !Array.isArray(ev.blocks) || !ev.blocks.length) return null;
   const landed = new Set<string>();
   for (const it of items) { const u = (it as { uuid?: unknown }).uuid; if (typeof u === 'string') landed.add(u); }
-  const blocks = ev.blocks.filter((b) => !(b.uuid && landed.has(b.uuid)) && b.text.trim()).map((b) => ({ uuid: b.uuid, text: b.text }));
+  // A closing ack marker is never drawn, not even half written while the turn goes on (lib/ackMarker.ts).
+  const blocks = ev.blocks.filter((b) => !(b.uuid && landed.has(b.uuid)))
+    .map((b) => ({ uuid: b.uuid, text: stripAckMarker(b.text, { partial: !ev.done }) })).filter((b) => b.text.trim());
   const text = blocks.map((b) => b.text).join('\n\n');
   if (!text.trim()) return null;
   // Answering a reaction wake: NO_REPLY, a "no reply" phrase or an emoji is hidden once written (the server drops it),
