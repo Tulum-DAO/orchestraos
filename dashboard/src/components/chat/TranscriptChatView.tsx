@@ -56,6 +56,8 @@ import { findReveal } from '../../lib/revealStore';
 import { motionReduced } from '../../lib/motion';
 import { useChatStyle } from '../../lib/agentPrefs';
 import { useBubbleColour } from './useBubbleColour';
+import { clearSeatReady, markSeatReady, useSeatReady } from '../../stores/seatReady';
+import { cachedWindow, rememberWindow } from '../../lib/seatWindow';
 
 const NO_PENDING: PendingSend[] = [];
 /** A poll read that has not answered by now is given up (the next one is tried, further off). */
@@ -103,15 +105,22 @@ function StatePill({ state, feed }: { state: LiveState; feed?: FeedVerdict }) {
   );
 }
 
+const NO_ITEMS: ChatItem[] = [];
+
 export default function TranscriptChatView({ agentId, fixtureItems, state = 'unknown', strandedText, pendingMenu, compact, feed, hideStatusBar, liveText: liveTextProp }: Props) {
   // Fixture mode (the QA harness) draws its items as given, in the same render as its live words, as the stream's
   // items and live words are read together (liveTextOf below).
-  const [streamItems, setItems] = useState<ChatItem[]>([]);
+  // A seat opened before draws its last window at once (lib/seatWindow), refreshed by its own read below; the view is
+  // keyed by seat (components/agent/Feed.tsx), so no frame of the last seat survives a switch.
+  const [streamItems, setItems] = useState<ChatItem[]>(() => (fixtureItems ? [] : cachedWindow(agentId) ?? []));
   const items = fixtureItems ?? streamItems;
   // A headless seat's reply still being written, from this view's own stream (a caller's liveText wins).
   // Kept with the agent it came from, so a page that switches agents never draws the last one's words.
   const [liveEv, setLiveEv] = useState<{ agentId: string; ev: LiveTextEvent } | null>(null);
-  const [loading, setLoading] = useState(!fixtureItems);
+  const [loading, setLoading] = useState(() => !fixtureItems && !cachedWindow(agentId));
+  // The seat's other reads (cards, menus, calls, reactions) wait for its chat's first answer (stores/seatReady).
+  const seatReady = useSeatReady(fixtureItems ? undefined : agentId);
+  useEffect(() => { if (!fixtureItems) rememberWindow(agentId, streamItems); }, [agentId, streamItems, fixtureItems]);
   const [err, setErr] = useState<string | null>(null);
   // Compaction notices the stream sent (lib/compaction.ts), by id, kept with the agent they came from: the stream's
   // snapshots and deltas carry the transcript's lines only, so these are laid into the items on read.
@@ -139,13 +148,13 @@ export default function TranscriptChatView({ agentId, fixtureItems, state = 'unk
   const [calls, setCalls] = useState<{ agentId: string; rows: AgentCallRow[] }>({ agentId, rows: [] });
   const onCallHere = useCallStore((s) => !!s.call && s.call.agentId === agentId);
   useEffect(() => {
-    if (fixtureItems || onCallHere) return;
+    if (fixtureItems || onCallHere || !seatReady) return;
     let alive = true;
     const read = () => { void fetchCallCards(agentId).then((rows) => { if (alive) setCalls({ agentId, rows }); }); };
     read();
     const again = setTimeout(read, 2500);   // the call just ended: the journal's end time lands shortly after
     return () => { alive = false; clearTimeout(again); };
-  }, [agentId, fixtureItems, refreshKey, onCallHere]);
+  }, [agentId, fixtureItems, refreshKey, onCallHere, seatReady]);
 
   // live mode: SSE stream (F1) with the poll as the fallback lane.
   // One immediate poll fetch always runs first so the chat renders instantly
@@ -160,6 +169,8 @@ export default function TranscriptChatView({ agentId, fixtureItems, state = 'unk
     let polling = false;
     let pollTo: ReturnType<typeof setTimeout> | undefined;
     const stop = new AbortController();   // the read in flight ends with this view (an agent switch, unmount)
+    // The seat's one critical read is in flight: its other reads wait (stores/seatReady) until the first answer.
+    const answered = () => { if (!cancelled) markSeatReady(agentId); };
 
     const read = async (): Promise<boolean> => {
       // A read that never settles (a stalled proxy, a laptop waking) gives up after READ_TIMEOUT_MS, so the poll goes on.
@@ -169,12 +180,14 @@ export default function TranscriptChatView({ agentId, fixtureItems, state = 'unk
       stop.signal.addEventListener('abort', onStop);
       try {
         const r = await fetchTranscript(agentId, CHAT_WINDOW, { signal: ctl.signal });
+        answered();
         if (cancelled || streamLive) return true;
         setItems((prev) => mergeWindow(prev, pollItems(prev, r)));
         setErr(r.error || null);
         setLoading(false);
         return true;                      // the route answered (its "no transcript" too): the poll keeps its cadence
       } catch (e) {
+        answered();
         if (!cancelled && !streamLive) { setErr(String(e)); setLoading(false); }
         return false;
       } finally {
@@ -203,6 +216,7 @@ export default function TranscriptChatView({ agentId, fixtureItems, state = 'unk
       },
       onItems: (its) => {
         if (cancelled) return;
+        answered();
         streamLive = true;
         setItems((prev) => mergeWindow(prev, its));
         setErr(null);
@@ -219,6 +233,7 @@ export default function TranscriptChatView({ agentId, fixtureItems, state = 'unk
 
     return () => {
       cancelled = true;
+      clearSeatReady(agentId);           // the next visit starts not ready
       useAgentSteps.getState().drop(agentId);
       disposeStream();
       if (pollTo) clearTimeout(pollTo);
@@ -243,8 +258,20 @@ export default function TranscriptChatView({ agentId, fixtureItems, state = 'unk
   const paged = useOlderPages<ChatItem>({ live: liveItems, keyOf: transcriptKey, firstCursor, load: loadPage, resetKey: agentId,
     enabled: !fixtureItems && !loading });
   const sentinelRef = useRef<HTMLDivElement>(null);
-  useNearTop(scrollRef, sentinelRef, () => { void paged.loadOlder(); }, paged.items.length, !fixtureItems && !loading && paged.hasOlder);
-  const flat = useMemo(() => buildRenderList(paged.items), [paged.items]);
+  // The first frame of a seat is light: the loading line only, so a switch replaces the last seat's chat at once, and
+  // the rows (a cached window can be 150 items) draw on the next frame (never a frame of the old seat).
+  const [firstFrame, setFirstFrame] = useState(!fixtureItems);
+  useEffect(() => {
+    if (!firstFrame) return;
+    const f = requestAnimationFrame(() => setFirstFrame(false));
+    return () => cancelAnimationFrame(f);
+  }, [firstFrame]);
+  // Not while the light first frame's empty column puts the sentinel in range, and not before the seat's first answer
+  // (an older page is a non-critical read; a warm switch read one on every visit before this).
+  useNearTop(scrollRef, sentinelRef, () => { void paged.loadOlder(); }, paged.items.length,
+    !fixtureItems && !loading && !firstFrame && seatReady && paged.hasOlder);
+  const shownItems = firstFrame ? NO_ITEMS : paged.items;
+  const flat = useMemo(() => buildRenderList(shownItems), [shownItems]);
   const streamedLive = useMemo(
     // The live words belong after the newest line, so the live window is all they are checked against (older pages
     // hold nothing still being written).
@@ -281,12 +308,12 @@ export default function TranscriptChatView({ agentId, fixtureItems, state = 'unk
   // card answered anywhere else shows as answered here too, and stays as history.
   const decisionsQ = useQuery({
     queryKey: ['agent-decisions', agentId], queryFn: () => fetchDecisions(agentId),
-    enabled: !fixtureItems, refetchInterval: 10_000, staleTime: 5_000,
+    enabled: !fixtureItems && seatReady, refetchInterval: 10_000, staleTime: 5_000,
   });
   // Recorded multi-part answers: an answered AskUserQuestion in the thread is drawn from these where they exist.
   const batchesQ = useQuery({
     queryKey: ['agent-menu-batches', agentId], queryFn: () => fetchBatchRecords(agentId),
-    enabled: !fixtureItems, refetchInterval: 15_000, staleTime: 5_000,
+    enabled: !fixtureItems && seatReady, refetchInterval: 15_000, staleTime: 5_000,
   });
   // A machine line that answers a card drawn in this chat ([DECISION ANSWERED <id>], an approval, a
   // closed human task) is shown BY that card, its outcome row; it is not drawn a second time as its
@@ -338,7 +365,7 @@ export default function TranscriptChatView({ agentId, fixtureItems, state = 'unk
   const callAgentInSkin = useMemo(() => (callAgent ? { ...callAgent, skin: modern ? 'modern' as const : 'bubbles' as const } : null), [callAgent, modern]);
   // Reactions on this chat's messages (lib/useReactions: read, kept live by the reactions stream, a tap shown at once),
   // laid onto the rows by the server's message ref (lib/threadKit/view agentRows) and drawn by the kit (kit/Reactions).
-  const reactions = useReactions('agent-chat', agentId);
+  const reactions = useReactions('agent-chat', seatReady || fixtureItems ? agentId : null);
   const reactionsCtx = useMemo<ReactionsCtx>(() => ({
     map: reactions.map, me: reactions.me, error: reactions.error, toggle: reactions.toggle, agentId,
     nameOf: (r: Reactor) => (r.kind === 'agent' && r.id === agentId ? agentName : r.id),
@@ -444,7 +471,7 @@ export default function TranscriptChatView({ agentId, fixtureItems, state = 'unk
           className={compact ? undefined : ["mt-auto w-full max-w-[calc(860px+var(--ui-col-extra,0px))] mx-auto px-4 pt-4 ui-feed-gap", modern ? 'kit-modern' : ''].join(' ').trim()}
           style={compact ? undefined : { paddingBottom: 'calc(var(--composer-h, 0px) + 1rem)' }}
         >
-        {loading ? (
+        {loading || firstFrame ? (
           <div className="flex items-center gap-2 px-1 py-2">
             <div className="w-2 h-2 bg-tone-500 rounded-full animate-pulse" />
             <span className="text-xs text-tone-500">Loading conversation…</span>
@@ -453,7 +480,7 @@ export default function TranscriptChatView({ agentId, fixtureItems, state = 'unk
           <span className="text-xs text-tone-600">{err ? `No transcript (${err})` : 'No messages yet'}</span>
         ) : null}
         {/* The thread through the kit's thread view (components/kit/ThreadView.tsx), in the agent chat's own skin. */}
-        {!loading && (entries.length > 0 || pending.length > 0 || liveText) && (
+        {!loading && !firstFrame && (entries.length > 0 || pending.length > 0 || liveText) && (
           <ReactionsContext.Provider value={reactionsCtx}>
             <ThreadView rows={threadRows} skin={modern ? 'modern' : 'bubbles'} times={modern} stick={follow} liveText={liveText}
               renderNode={(node, interrupted) => <GroupedNodeView node={node} interrupted={interrupted} look="lines" />}

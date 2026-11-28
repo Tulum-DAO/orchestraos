@@ -6,6 +6,7 @@ import { Feed } from '../components/agent/Feed';
 import { Composer } from '../components/agent/Composer';
 import { AgentWorkingRow } from '../components/agent/AgentWorkingRow';
 import { useAgentJobs, usePollAgentJobs } from '../stores/agentJobs';
+import { useSeatReady } from '../stores/seatReady';
 import CallBar from '../components/call/CallBar';
 import { stepFrom } from '../lib/liveStep';
 import { useAgentSteps } from '../stores/agentSteps';
@@ -70,7 +71,9 @@ export default function AgentPage() {
   const streamStep = useAgentSteps((s) => (id ? s.byAgent[id] : undefined));
   // Its background jobs, polled while this page is open: the thread's launching tool cards and the slideout's History
   // (Running) read them.
-  usePollAgentJobs(agentId);
+  // The seat's other reads start once its chat has answered (stores/seatReady): a switch's one critical read goes first.
+  const seatReady = useSeatReady(agentId);
+  usePollAgentJobs(agentId, seatReady);
   const runningBg = useAgentJobs(agentId).filter((j) => j.status === 'running');
   // The header shows the agent's full name ("Demo · dev"): outside the sidebar there's no project header around it.
   const seat = id ? { id, generation: seatRow?.generation, name: seatRow?.full_name } : undefined;

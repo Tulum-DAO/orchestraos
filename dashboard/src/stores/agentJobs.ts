@@ -34,8 +34,9 @@ export function useAgentJobs(agentId: string | undefined): AgentJob[] {
 }
 
 /** Poll this agent's jobs while mounted: every 2 s while one runs, else every 8 s; a 404 is "none", asked again in 30 s. */
-export function usePollAgentJobs(agentId: string): void {
+export function usePollAgentJobs(agentId: string, ready = true): void {
   useEffect(() => {
+    if (!ready) return;
     let alive = true;
     let timer: ReturnType<typeof setTimeout> | undefined;
     let last: AgentJob[] = [];
@@ -48,5 +49,5 @@ export function usePollAgentJobs(agentId: string): void {
     };
     void poll();
     return () => { alive = false; if (timer) clearTimeout(timer); };
-  }, [agentId]);
+  }, [agentId, ready]);
 }
