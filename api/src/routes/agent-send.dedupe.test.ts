@@ -35,7 +35,7 @@ function deps(over: Partial<AgentSendDeps> = {}) {
   return { d, sent };
 }
 
-const ID = 'c0ffee00-1111-4222-8333-444455556666';
+const ID = 'test-send-id-0001';
 
 test('a repeat of a delivered send is answered from the first, and the agent gets it once', async () => {
   const { d, sent } = deps();
@@ -146,7 +146,7 @@ test('every replay and every conflict is one log line: agent, principal, key pre
   } finally { console.log = orig; }
   const mine = lines.filter((l) => l.startsWith('[send-dedupe]'));
   assert.equal(mine.length, 2);
-  assert.match(mine[0], /^\[send-dedupe\] agent=gm principal=\S+ key=c0ffee00 result=replayed$/);
+  assert.match(mine[0], /^\[send-dedupe\] agent=gm principal=\S+ key=test-sen result=replayed$/);
   assert.match(mine[1], /result=conflict$/);
   assert.ok(!mine.join('\n').includes(ID), 'only the key prefix is logged');
 });

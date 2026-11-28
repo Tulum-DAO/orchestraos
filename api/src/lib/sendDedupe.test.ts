@@ -41,7 +41,7 @@ test('a running send is never swept, however old', async () => {
 });
 
 test('ids: only 8-64 of [A-Za-z0-9_-]; the hash covers the words and the attachments', () => {
-  assert.equal(sendIdOf('c0ffee00-1111-4222-8333-444455556666'), 'c0ffee00-1111-4222-8333-444455556666');
+  assert.equal(sendIdOf('test-send-id-0001'), 'test-send-id-0001');
   for (const bad of ['short', 'x'.repeat(65), 'has space1', '../../etc', 12345678, null, undefined]) assert.equal(sendIdOf(bad), null);
   assert.notEqual(sendHash('hi', []), sendHash('hi', ['1_a.png']));
   assert.notEqual(sendHash('hi', []), sendHash('hi ', []));
