@@ -179,7 +179,10 @@ def _stamp_surfaced(db_path, ids, canon, batch_id=None, processed_ts=None):
 # so it works for any Claude session; capped per session so a reply that always carries the marker cannot loop forever.
 # ---------------------------------------------------------------------------------------------------------------------
 ACK_MARKER = "\u2937 continuing"
-ACK_CONTINUE_CAP = 12
+# Claude Code ends a turn after CLAUDE_CODE_STOP_HOOK_BLOCK_CAP consecutive Stop-hook blocks (default 8: "A hook blocked
+# the turn from ending N consecutive times"), and every hook's block counts, the digest's included. Stay under it with room for
+# the digest, so this cap (not the CLI's) is what ends a marker loop, and it is logged as capped.
+ACK_CONTINUE_CAP = 6
 
 
 def _last_assistant_text(transcript_path, max_bytes=262144):
