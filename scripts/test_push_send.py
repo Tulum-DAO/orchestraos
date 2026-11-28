@@ -1,0 +1,243 @@
+"""POST /push/send: the gateway's APNs sender for one pending card, against a fake APNs, and approval_notify's use
+of it. Hermetic: a temp data dir, a temp ledger, a throwaway key file; nothing is sent and no live state is read."""
+import asyncio
+import json
+import os
+
+import pytest
+
+import scripts.watch_gateway as G
+import scripts.apns_sender as A
+from scripts.approval_schema import ApprovalStore
+from scripts.questionnaire_schema import QuestionnaireStore
+
+FLEET_BEARER = "fleet-token-value"
+FLEET = {"id": "legacy", "label": "legacy-fleet-token", "scopes": ["*"]}
+PHONE = {"token": "ab" * 32, "platform": "iphone", "bundle_id": "co.bizypro.OrchestraOS", "env": "sandbox", "rev": 1}
+WATCH = {"token": "cd" * 32, "platform": "watch", "bundle_id": "co.bizypro.OrchestraOS.watchkitapp", "env": "sandbox",
+         "rev": 1}
+
+
+class _Req(dict):
+    def __init__(self, payload, principal=FLEET):
+        super().__init__()
+        self["principal"] = principal
+        self.headers = {}
+        self._payload = payload
+
+    async def json(self):
+        return self._payload
+
+
+class FakeApns:
+    def __init__(self, status=200, reason=""):
+        self.posts, self.status, self.reason = [], status, reason
+
+    def __call__(self, host, path, headers, body):
+        self.posts.append({"host": host, "path": path, "headers": dict(headers), "body": json.loads(body)})
+        return self.status, (json.dumps({"reason": self.reason}) if self.reason else "")
+
+
+class FixedToken:
+    def get(self):
+        return "jwt"
+
+    def invalidate(self):
+        pass
+
+
+@pytest.fixture
+def env(tmp_path, monkeypatch):
+    monkeypatch.setenv("ORCHESTRA_DIR", str(tmp_path))
+    monkeypatch.setenv("ORCHESTRA_CONFIG", str(tmp_path / "none.toml"))
+    key = tmp_path / "AuthKey.p8"
+    key.write_text("not read in these tests")
+    key.chmod(0o600)
+    for k, v in {"ORCHESTRA_PUSH_DELIVERY": "direct", "ORCHESTRA_APNS_KEY_PATH": str(key),
+                 "ORCHESTRA_APNS_KEY_ID": "KEY1234567", "ORCHESTRA_APNS_TEAM_ID": "TEAM123456"}.items():
+        monkeypatch.setenv(k, v)
+    monkeypatch.delenv("ORCHESTRA_PUSH_BUNDLE_IDS", raising=False)
+    monkeypatch.setattr(G, "gateway_token", lambda: FLEET_BEARER)
+    ledger = ApprovalStore(db_path=str(tmp_path / "ledger.db")); ledger.migrate()
+    qstore = QuestionnaireStore(db_path=str(tmp_path / "ledger.db")); qstore.migrate()
+    monkeypatch.setattr(G, "ApprovalStore", lambda *a, **k: ledger)
+    monkeypatch.setattr(G, "QuestionnaireStore", lambda *a, **k: qstore)
+    fake = FakeApns()
+    G._apns_reset(provider=FixedToken(), post=fake)
+    yield type("Env", (), {"ledger": ledger, "qstore": qstore, "fake": fake, "dir": tmp_path})
+    G._apns_reset()
+
+
+def _register(*toks):
+    store = G._push_store()
+    for t in toks:
+        assert store.register(G._legacy_push_principal(), dict(t), G._push_owner_state) is None
+
+
+def _card(ledger, q="Merge PR #12?", agent="builder"):
+    return ledger.create(from_agent=agent, question=q, worker_kind="pane", options=["approve", "deny"])
+
+
+def _send(payload, principal=FLEET):
+    r = asyncio.run(G.handle_push_send(_Req(payload, principal)))
+    return r.status, json.loads(r.body)
+
+
+def test_a_pending_card_reaches_the_phone_once_with_its_own_topic(env):
+    _register(PHONE, WATCH)
+    rid = _card(env.ledger)
+    status, body = _send({"card_id": rid})
+    assert status == 200 and body["ok"] and body["sent"] == 1
+    assert len(env.fake.posts) == 1                          # phone only: the worn watch shows the phone's alert
+    post = env.fake.posts[0]
+    assert post["host"] == "api.sandbox.push.apple.com"
+    assert post["headers"]["apns-topic"] == "co.bizypro.OrchestraOS"
+    assert post["body"]["card_id"] == rid and post["body"]["aps"]["alert"]["body"] == "Merge PR #12?"
+    assert PHONE["token"] not in json.dumps(body)
+
+
+def test_a_questionnaire_is_sent_as_one(env):
+    _register(PHONE)
+    qid = env.qstore.create("pm", "Launch plan", [{"prompt": "When?", "kind": "free_text"}])
+    status, body = _send({"qnr_id": qid})
+    assert status == 200 and body["sent"] == 1
+    assert env.fake.posts[0]["body"]["aps"]["category"] == "questionnaire"
+
+
+def test_not_direct_or_not_ready_is_refused_and_sends_nothing(env, monkeypatch):
+    _register(PHONE)
+    rid = _card(env.ledger)
+    monkeypatch.setenv("ORCHESTRA_PUSH_DELIVERY", "none")
+    status, body = _send({"card_id": rid})
+    assert status == 409 and body["reason"] == "delivery_not_direct"
+    monkeypatch.setenv("ORCHESTRA_PUSH_DELIVERY", "direct")
+    monkeypatch.setenv("ORCHESTRA_APNS_TEAM_ID", "")
+    status, body = _send({"card_id": rid})
+    assert status == 409 and body["reason"] == "team_id_missing"
+    assert env.fake.posts == []
+
+
+def test_an_answered_or_unknown_card_is_not_pushed(env):
+    _register(PHONE)
+    rid = _card(env.ledger)
+    env.ledger.record_answer(rid, "approve", None)
+    assert _send({"card_id": rid}) == (409, {"ok": False, "reason": "not_pending"})
+    assert _send({"card_id": "apr_nope"}) == (409, {"ok": False, "reason": "not_pending"})
+    assert _send({})[0] == 400
+    assert env.fake.posts == []
+
+
+def test_no_registered_device_is_sent_zero_not_an_error(env):
+    rid = _card(env.ledger)
+    status, body = _send({"card_id": rid})
+    assert status == 200 and body == {"ok": True, "sent": 0, "failed": 0, "reason": "no_tokens", "results": []}
+
+
+def test_410_drops_the_token_from_the_store(env):
+    _register(PHONE)
+    env.fake.status, env.fake.reason = 410, "Unregistered"
+    status, body = _send({"card_id": _card(env.ledger)})
+    assert body["sent"] == 0 and body["failed"] == 1
+    assert G.push_targets() == []
+
+
+def test_a_burst_becomes_three_alerts_then_one_summary(env):
+    _register(PHONE)
+    got = [_send({"card_id": _card(env.ledger, q=f"card {i}")})[1] for i in range(5)]
+    assert [b.get("coalesced", False) for b in got] == [False, False, False, True, True]
+    assert all(b["sent"] == 1 for b in got)
+    bodies = [p["body"] for p in env.fake.posts]
+    assert len(bodies) == 5
+    assert all("card_id" in b for b in bodies[:3]) and not any("card_id" in b for b in bodies[3:])
+    assert bodies[3]["aps"]["alert"]["body"] == "1 more card is waiting" and "sound" in bodies[3]["aps"]
+    assert bodies[4]["aps"]["alert"]["body"] == "2 more cards are waiting" and "sound" not in bodies[4]["aps"]
+    assert env.fake.posts[4]["headers"]["apns-collapse-id"] == A.SUMMARY_COLLAPSE_ID
+
+
+def test_a_read_only_device_cannot_trigger_a_push():
+    assert G.ROUTE_SCOPES[("POST", "/push/send")] == "message"
+
+
+def test_capabilities_and_registration_read_the_config_file(env, monkeypatch, tmp_path):
+    monkeypatch.delenv("ORCHESTRA_PUSH_DELIVERY", raising=False)
+    cfg = tmp_path / "orchestra.toml"
+    cfg.write_text('[push]\ndelivery = "direct"\n')
+    monkeypatch.setenv("ORCHESTRA_CONFIG", str(cfg))
+    assert G._push_delivery() == "direct"                    # a seat shell's approval.py reads the same file
+    cfg.write_text('[push]\ndelivery = "carrier-pigeon"\n')
+    assert G._push_delivery() == "none"
+
+
+# ---------------- approval_notify: direct first, ntfy untouched otherwise ----------------
+import scripts.approval_notify as N
+
+
+class _Resp:
+    def __init__(self, body):
+        self._b = json.dumps(body).encode()
+
+    def read(self):
+        return self._b
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+
+def _notify_env(monkeypatch, tmp_path, answer):
+    ledger = ApprovalStore(db_path=str(tmp_path / "n.db")); ledger.migrate()
+    calls, ntfy = [], []
+    monkeypatch.setattr(N, "_policy_gate", lambda kind, row, store: N.notify_policy.OK)
+    monkeypatch.setattr(N, "ntfy_token", lambda: "ntfy-tok")
+    monkeypatch.setattr(N, "_http_post", lambda url, headers, data: ntfy.append(json.loads(data)) or 200)
+
+    def urlopen(req, timeout=None):
+        calls.append({"url": req.full_url, "body": json.loads(req.data), "auth": req.headers.get("Authorization")})
+        if isinstance(answer, Exception):
+            raise answer
+        return _Resp(answer)
+    monkeypatch.setattr(N.urllib.request, "urlopen", urlopen)
+    monkeypatch.setattr(N, "_gateway", lambda: ("http://127.0.0.1:9", "gw-bearer"))
+    return ledger, calls, ntfy
+
+
+def test_direct_delivery_stamps_on_a_sent_push_and_skips_ntfy(env, monkeypatch, tmp_path):
+    ledger, calls, ntfy = _notify_env(monkeypatch, tmp_path, {"ok": True, "sent": 1})
+    rid = _card(ledger)
+    N.notify(rid, store=ledger)
+    assert calls == [{"url": "http://127.0.0.1:9/push/send", "body": {"card_id": rid}, "auth": "Bearer gw-bearer"}]
+    assert ntfy == [] and ledger.get(rid)["notified_at"]
+
+
+def test_a_coalesced_card_counts_as_notified(env, monkeypatch, tmp_path):
+    ledger, calls, ntfy = _notify_env(monkeypatch, tmp_path, {"ok": True, "sent": 1, "coalesced": True})
+    rid = _card(ledger)
+    N.notify(rid, store=ledger)
+    assert ntfy == [] and ledger.get(rid)["notified_at"]
+
+
+@pytest.mark.parametrize("answer", [{"ok": True, "sent": 0, "reason": "no_tokens"}, OSError("gateway down"),
+                                    {"ok": False, "reason": "key_unreadable"}])
+def test_nothing_sent_falls_back_to_ntfy_as_today(env, monkeypatch, tmp_path, answer):
+    ledger, calls, ntfy = _notify_env(monkeypatch, tmp_path, answer)
+    rid = _card(ledger)
+    N.notify(rid, store=ledger)
+    assert len(calls) == 1 and len(ntfy) == 1 and ledger.get(rid)["notified_at"]
+
+
+def test_not_direct_never_asks_the_gateway(env, monkeypatch, tmp_path):
+    monkeypatch.setenv("ORCHESTRA_PUSH_DELIVERY", "none")
+    ledger, calls, ntfy = _notify_env(monkeypatch, tmp_path, {"ok": True, "sent": 1})
+    rid = _card(ledger)
+    N.notify(rid, store=ledger)
+    assert calls == [] and len(ntfy) == 1
+
+
+def test_questionnaire_direct_delivery(env, monkeypatch, tmp_path):
+    _l, calls, ntfy = _notify_env(monkeypatch, tmp_path, {"ok": True, "sent": 1})
+    qstore = QuestionnaireStore(db_path=str(tmp_path / "q.db")); qstore.migrate()
+    qid = qstore.create("pm", "Launch plan", [{"prompt": "When?", "kind": "free_text"}])
+    N.notify_questionnaire(qid, store=qstore)
+    assert calls[0]["body"] == {"qnr_id": qid} and ntfy == [] and qstore.get(qid)["notified_at"]
