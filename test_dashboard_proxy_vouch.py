@@ -14,7 +14,7 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parent
-SECRET = "test-proxy-secret-0001"
+SECRET = "test-proxy-secret-0001"  # pragma: allowlist secret (a test fixture value)
 
 RUNNER = r"""
 const { comboProxyVouched } = require(process.argv[1]);
