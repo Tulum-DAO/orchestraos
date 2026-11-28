@@ -9108,9 +9108,6 @@ def _call_end_marker(cid):
 # lines in its thread (call_tool_lines.py).
 from services.arturo import call_tool_lines as _call_tool_lines
 _ARCHIVE_LOCK = _threading.Lock()   # one native call archive at a time (the once check and its write)
-# (thread, call) archives whose lines landed without their card: the thread holds no card for the once check to find,
-# so an overlapping finalize that already chose the card is stopped here instead (the journal is marked after).
-_ARCHIVE_PARTIAL = set()
 
 
 def _archive_client_call(call_id, thread_id, turns, principal=None):
@@ -9128,9 +9125,11 @@ def _archive_client_call(call_id, thread_id, turns, principal=None):
         # Once per (thread, call): the journal's thread_card_written flag does not survive a repeated call-ended
         # POST (the gateway rewrites the journal whole, same call id), so the thread itself is asked. The check and
         # the write hold one lock, so two finalizes of the same call (each on its own thread) cannot both pass it.
+        # Every archived line carries archived_call, so lines that landed without their card are found in the thread
+        # too, after a relay restart as well (an in-memory note of them did not survive one).
         # has_meta raises on a store it cannot read: the except below then writes nothing (never post blind).
         with _ARCHIVE_LOCK:
-            if (thread_id, call_id) in _ARCHIVE_PARTIAL:
+            if _THREADS.has_meta(thread_id, **{_call_threads.ARCHIVED_CALL: call_id}):
                 log.info(f"call {call_id}: thread {thread_id[:24]} already holds its lines: not written again")
                 return True
             if _THREADS.has_meta(thread_id, kind="call_end", call_id=call_id):
@@ -9150,8 +9149,8 @@ def _archive_client_call(call_id, thread_id, turns, principal=None):
                 log.warning(f"call {call_id}: nothing was written to thread {thread_id[:24]}: the card is still owed")
                 return False
             if not card:
-                # Some lines landed but not the card: a retry would write them twice, so this call is done as it is.
-                _ARCHIVE_PARTIAL.add((thread_id, call_id))
+                # Some lines landed but not the card: a retry would write them twice, so this call is done as it is
+                # (the lines' archived_call tells any later archive so).
                 log.warning(f"call {call_id}: {lines} line(s) but no call card reached thread {thread_id[:24]}")
         log.info(f"call {call_id}: lines + call card written to thread {thread_id[:24]}")
         _maybe_gist(thread_id, force=True)       # a call ended: its conversation's summary catches up
