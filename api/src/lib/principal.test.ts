@@ -140,6 +140,36 @@ test('install role in trusted mode follows the proxy role and never defaults to 
   });
 });
 
+test('install role on the combo-proxy path: a verified stamp + combo admin + a listed admin login is admin, nothing less', async () => {
+  const { writeFileSync, chmodSync } = await import('node:fs');
+  const { join } = await import('node:path');
+  const { testTmpDir } = await import('./testTmp.js');
+  const dir = testTmpDir('combo-vouch-'), file = join(dir, 'secret');
+  writeFileSync(file, 'the-secret\n'); chmodSync(file, 0o600);
+  const prev = process.env.ORCHESTRA_PROXY_AUTH_FILE;
+  process.env.ORCHESTRA_PROXY_AUTH_FILE = file;
+  const combo = (h: Record<string, string>, addr = '127.0.0.1') =>
+    ({ headers: { 'x-orchestra-user': 'shaw', 'x-orchestra-role': 'admin', ...h }, socket: { remoteAddress: addr } }) as unknown as Request;
+  try {
+    untrusted(() => {
+      assert.equal(installRole(combo({ 'x-orchestra-proxy-auth': 'the-secret', 'x-orchestra-tailnet-login': 'Sam@X.net' }), USERS), 'admin');
+      assert.equal(installRole(combo({ 'x-orchestra-proxy-auth': 'the-secret', 'x-orchestra-tailnet-login': 'mo@y.net' }), USERS), 'member', 'a listed member');
+      assert.equal(installRole(combo({ 'x-orchestra-proxy-auth': 'the-secret', 'x-orchestra-tailnet-login': 'who@z.net' }), USERS), 'member', 'unlisted');
+      assert.equal(installRole(combo({ 'x-orchestra-proxy-auth': 'the-secret' }), USERS), 'member', 'no login');
+      assert.equal(installRole(combo({ 'x-orchestra-proxy-auth': 'the-secret', 'x-orchestra-tailnet-login': 'sam@x.net', 'x-orchestra-role': 'member' }), USERS), 'member', 'combo says member');
+      // forged: the login header without the secret, with a wrong secret, or from off the box
+      assert.equal(installRole(combo({ 'x-orchestra-tailnet-login': 'sam@x.net' }), USERS), 'member', 'no secret');
+      assert.equal(installRole(combo({ 'x-orchestra-proxy-auth': 'guess', 'x-orchestra-tailnet-login': 'sam@x.net' }), USERS), 'member', 'wrong secret');
+      assert.equal(installRole(combo({ 'x-orchestra-proxy-auth': 'the-secret', 'x-orchestra-tailnet-login': 'sam@x.net' }, '100.64.0.9'), USERS), 'member', 'not loopback');
+    });
+    // a secret file others can read is ignored
+    chmodSync(file, 0o644);
+    untrusted(() => assert.equal(installRole(combo({ 'x-orchestra-proxy-auth': 'the-secret', 'x-orchestra-tailnet-login': 'sam@x.net' }), USERS), 'member', 'world-readable secret'));
+  } finally {
+    if (prev === undefined) delete process.env.ORCHESTRA_PROXY_AUTH_FILE; else process.env.ORCHESTRA_PROXY_AUTH_FILE = prev;
+  }
+});
+
 test('changedBy names the Tailscale login when there is one, else the principal', () => {
   untrusted(() => {
     assert.equal(changedBy(tsReq('Sam@X.net')), 'sam@x.net');
