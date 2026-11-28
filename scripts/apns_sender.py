@@ -26,6 +26,7 @@ import hashlib
 import json
 import os
 import stat
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -119,16 +120,20 @@ class ProviderToken:
     def __init__(self, cfg: PushConfig, clock=time.time):
         self._cfg, self._clock = cfg, clock
         self._jwt, self._iat = None, 0
+        self._lock = threading.Lock()     # two sends at expiry must not both mint (429 TooManyProviderTokenUpdates)
 
     def get(self) -> str:
-        now = int(self._clock())
-        if self._jwt is None or now - self._iat >= TOKEN_TTL_S:
-            self._jwt = _es256_jwt(Path(self._cfg.key_path).read_bytes(), self._cfg.key_id, self._cfg.team_id, now)
-            self._iat = now
-        return self._jwt
+        with self._lock:
+            now = int(self._clock())
+            if self._jwt is None or now - self._iat >= TOKEN_TTL_S:
+                self._jwt = _es256_jwt(Path(self._cfg.key_path).read_bytes(), self._cfg.key_id, self._cfg.team_id,
+                                       now)
+                self._iat = now
+            return self._jwt
 
     def invalidate(self) -> None:
-        self._jwt = None
+        with self._lock:
+            self._jwt = None
 
 
 def fingerprint(token: str) -> str:
@@ -258,6 +263,10 @@ class BurstCap:
             return "alert"
         self.overflow += 1
         return "summary" if self.overflow == 1 else "summary_quiet"
+
+    def summary_failed(self) -> None:
+        """The summary reached no device: the next one is the first (it sounds and counts from here)."""
+        self.overflow = 0
 
 
 class Http2Post:

@@ -10740,41 +10740,43 @@ def _apns_reset(provider=None, post=None):
     """Drop the sender's state; tests hand in a provider token and a transport (the seams stay until reset)."""
     import scripts.apns_sender as A
     with _APNS_LOCK:
-        old = _APNS.get("post")
-        if old is not None and hasattr(old, "close") and not _APNS.get("seams"):
-            old.close()
         seams = provider is not None or post is not None
         _APNS.update(cfg=None, provider=provider, post=post, cap=A.BurstCap(), seams=seams)
 
 
 def _apns_state(cfg):
+    """(provider token, transport, burst cap) for this config, as a snapshot: a config change replaces them for the
+    NEXT send. The old transport is not closed here, since another thread may still be sending on it; it is dropped
+    and closed by the garbage collector."""
     import scripts.apns_sender as A
     with _APNS_LOCK:
         if _APNS["cap"] is None:
             _APNS["cap"] = A.BurstCap()
         if not _APNS["seams"] and _APNS["cfg"] != cfg:
-            if _APNS["post"] is not None:
-                _APNS["post"].close()
             _APNS.update(cfg=cfg, provider=A.ProviderToken(cfg), post=A.Http2Post())
-        return _APNS
+        return _APNS["provider"], _APNS["post"], _APNS["cap"]
 
 
 def _push_send_blocking(card: dict, cfg) -> dict:
     import scripts.apns_sender as A
-    st = _apns_state(cfg)
+    provider, post, cap = _apns_state(cfg)
     targets = A.choose_targets(push_targets())
     if not targets:
         return {"ok": True, "sent": 0, "failed": 0, "reason": "no_tokens", "results": []}
     unregister = _push_store().remove_unregistered
     with _APNS_LOCK:
-        verdict = st["cap"].decide()
-        overflow = st["cap"].overflow
+        verdict = cap.decide()
+        overflow = cap.overflow
     if verdict == "alert":
-        got = A.send_card(card, targets, provider=st["provider"], post=st["post"], unregister=unregister)
+        got = A.send_card(card, targets, provider=provider, post=post, unregister=unregister)
     else:
         got = A.send_payload(A.summary_payload(overflow, quiet=verdict == "summary_quiet"), A.SUMMARY_COLLAPSE_ID,
-                             targets, provider=st["provider"], post=st["post"], unregister=unregister)
-        got["coalesced"] = True
+                             targets, provider=provider, post=post, unregister=unregister)
+        if got["sent"] >= 1:
+            got["coalesced"] = True       # the summary on the device stands for this card
+        else:
+            with _APNS_LOCK:
+                cap.summary_failed()      # nothing arrived: the next summary sounds, and this card falls to ntfy
     got["ok"] = True
     log.info("push/send " + json.dumps({"card": card["id"], "kind": card["kind"], "verdict": verdict,
                                         "sent": got["sent"], "failed": got["failed"], "results": got["results"]}))
@@ -10787,7 +10789,8 @@ async def handle_push_send(request):
     The card's words come from the ledger, never from the body: a caller can only make a waiting card buzz. 409
     `reason` when this install cannot send ("delivery_not_direct", "key_unreadable", "key_mode", "key_id_missing",
     "team_id_missing") or the card is not pending ("not_pending"). `sent: 0` with `reason: "no_tokens"` when no
-    device has registered. Past three alerts a minute, one summary push stands for the rest (`coalesced: true`).
+    device has registered. Past three alerts a minute, one summary push stands for the rest (`coalesced: true`, only
+    when the summary reached a device).
     The caller (approval_notify) stamps the card notified only when something was sent."""
     import asyncio
     import scripts.apns_sender as A

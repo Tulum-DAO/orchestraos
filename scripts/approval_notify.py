@@ -145,7 +145,8 @@ def _gateway():
 def _direct_push(field, rid):
     """With `[push] delivery = "direct"`, ask the gateway's APNs sender (POST /push/send) to push this card. True when
     it sent a push, or the burst summary that stands for it: the card is notified and ntfy is not used. False (not
-    direct, no device registered, the gateway unreachable or refusing) leaves today's ntfy path to run. Claimed in
+    direct, no device registered, nothing reached a device, the gateway unreachable or refusing) leaves today's ntfy
+    path to run. Claimed in
     the outward ledger as notify.apns, like the ntfy push."""
     try:
         import apns_sender
@@ -171,7 +172,9 @@ def _direct_push(field, rid):
         _ledger_finish(claim, "not_run" if stage == "before" else "uncertain", f"{type(e).__name__}: {stage} send")
         print(f"[approval_notify] direct push for {rid} not sent: {type(e).__name__}", file=sys.stderr)
         return False
-    sent = bool(isinstance(got, dict) and got.get("ok") and (got.get("sent", 0) >= 1 or got.get("coalesced")))
+    # Sent means a device got a push: the card's own, or the burst summary standing for it (the gateway marks a
+    # summary `coalesced` only when it reached a device). A summary that failed is not the card's push.
+    sent = bool(isinstance(got, dict) and got.get("ok") and got.get("sent", 0) >= 1)
     reason = "sent" if sent else str((got or {}).get("reason") or (got or {}).get("error") or "not sent")
     _ledger_finish(claim, "done" if sent else "not_run", reason)
     return sent

@@ -131,6 +131,25 @@ def test_provider_token_is_reused_under_50_minutes_and_renewed_after(tmp_path):
 
 
 # ---------------- the payload: a deep link, never an answer credential ----------------
+def test_provider_token_is_minted_once_under_concurrent_sends(tmp_path, monkeypatch):
+    """Two sends at the moment the token expires must not both mint (Apple: 429 TooManyProviderTokenUpdates)."""
+    import threading
+    _k, p = _ec_key(tmp_path)
+    mints = []
+    real = A._es256_jwt
+
+    def slow(*a):
+        mints.append(1)
+        threading.Event().wait(0.05)
+        return real(*a)
+    monkeypatch.setattr(A, "_es256_jwt", slow)
+    t = A.ProviderToken(A.PushConfig("direct", str(p), "KEY1234567", "TEAM123456"))
+    ths = [threading.Thread(target=t.get) for _ in range(4)]
+    [x.start() for x in ths]
+    [x.join() for x in ths]
+    assert len(mints) == 1
+
+
 def test_payload_names_the_card_and_deep_links_to_it():
     body = A.card_payload(CARD)
     assert body["aps"]["alert"] == {"title": "builder", "body": "Merge PR #12?"}

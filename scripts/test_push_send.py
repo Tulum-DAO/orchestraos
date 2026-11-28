@@ -154,6 +154,23 @@ def test_a_burst_becomes_three_alerts_then_one_summary(env):
     assert env.fake.posts[4]["headers"]["apns-collapse-id"] == A.SUMMARY_COLLAPSE_ID
 
 
+def test_a_failed_summary_is_not_coalesced_and_the_next_one_sounds(env):
+    """orchestra-builder BLOCK at a68cd3e5: a burst summary that reached no device must not count as the card's
+    push (it would be stamped notified and ntfy skipped), and the next summary must sound, not update a summary
+    that never arrived."""
+    _register(PHONE)
+    for i in range(3):
+        assert _send({"card_id": _card(env.ledger, q=f"card {i}")})[1]["sent"] == 1
+    env.fake.status = 500
+    status, body = _send({"card_id": _card(env.ledger, q="card 3")})
+    assert body["sent"] == 0 and not body.get("coalesced")
+    env.fake.status = 200
+    status, body = _send({"card_id": _card(env.ledger, q="card 4")})
+    assert body["sent"] == 1 and body["coalesced"]
+    last = env.fake.posts[-1]["body"]["aps"]
+    assert last["alert"]["body"] == "1 more card is waiting" and "sound" in last
+
+
 def test_a_read_only_device_cannot_trigger_a_push():
     assert G.ROUTE_SCOPES[("POST", "/push/send")] == "message"
 
@@ -219,7 +236,8 @@ def test_a_coalesced_card_counts_as_notified(env, monkeypatch, tmp_path):
 
 
 @pytest.mark.parametrize("answer", [{"ok": True, "sent": 0, "reason": "no_tokens"}, OSError("gateway down"),
-                                    {"ok": False, "reason": "key_unreadable"}])
+                                    {"ok": False, "reason": "key_unreadable"},
+                                    {"ok": True, "sent": 0, "failed": 1, "coalesced": True}])
 def test_nothing_sent_falls_back_to_ntfy_as_today(env, monkeypatch, tmp_path, answer):
     ledger, calls, ntfy = _notify_env(monkeypatch, tmp_path, answer)
     rid = _card(ledger)
