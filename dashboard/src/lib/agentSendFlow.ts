@@ -18,7 +18,6 @@ import { STATE_COPY } from './stateCopy';
 import { classify, requiresProbe, rowEvidences } from './sendOutcome';
 import { kindFor, userRows, type PendingKind } from './pendingSends';
 import { fetchTranscript } from './transcript';
-import { CHAT_WINDOW } from './transcriptUrl';
 
 export interface ComposerSendResult {
   ok: boolean;
@@ -43,6 +42,10 @@ async function uploadAttachment(file: File): Promise<SendAttachment> {
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
+/** How many items the "did it land" probe reads: a one-off read, not a render, so wider than the chat's window (on a
+ *  busy seat more than 40 items can follow the send's row within the probe's 1.5 s). */
+export const PROBE_WINDOW = 150;
+
 /**
  * Does the agent's transcript show this send? true / false / null (could not check). Only rows
  * that were not on screen at send time count, so an older identical message is not evidence.
@@ -54,7 +57,7 @@ export async function transcriptShows(
   for (let attempt = 0; attempt < 2; attempt++) {
     if (attempt) await sleep(1500);
     try {
-      const r = await fetchTranscript(agentId, CHAT_WINDOW);
+      const r = await fetchTranscript(agentId, PROBE_WINDOW);
       const rows = userRows(r.items || []).filter((row) => !priorRowIds?.has(row.id));
       if (rows.some((row) => rowEvidences(sent, row.text, pointer))) return true;
     } catch {
