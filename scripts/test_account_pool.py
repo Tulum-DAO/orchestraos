@@ -275,3 +275,38 @@ def test_arm_hooks_without_the_pool_module_is_loud_and_still_reads_the_registry(
     assert str(tmp_path / ".claude-work" / "projects") in roots
     assert "profile_switcher import failed" in capsys.readouterr().err
     assert AH.source_path_by_cid_glob("claude", "cid-123") == str(t)
+
+
+def test_metering_targets_reads_the_login_ledger(tmp_path):
+    """With orchestra_dir, a Claude account is metered where the switch's ledger says its login is now;
+    no ledger = its registry dir; a "dead" row is not metered. Codex rows never read the ledger."""
+    state = {"profiles": [{"id": "default", "config_dir": "~/.claude", "enrolled": True},
+                          {"id": "work", "config_dir": str(tmp_path / ".claude-work"), "enrolled": True},
+                          {"id": "gone", "config_dir": str(tmp_path / ".claude-gone"), "enrolled": True}]}
+    claude = lambda out: [t for t in out if t[0] == "claude"]
+    assert claude(PS.metering_targets(state, orchestra_dir=str(tmp_path))) == [
+        ("claude", "default", "~/.claude"), ("claude", "work", str(tmp_path / ".claude-work")),
+        ("claude", "gone", str(tmp_path / ".claude-gone"))]
+    vault = tmp_path / "state" / "account-vault" / "default"
+    (tmp_path / "state").mkdir()
+    (tmp_path / "state" / "account_locations.json").write_text(json.dumps({"accounts": {
+        "work": {"where": "shared", "path": str(tmp_path / "fleet-home" / ".credentials.json")},
+        "default": {"where": "vault", "path": str(vault / ".credentials.json")},
+        "gone": {"where": "dead"},
+        "../bad": {"where": "shared", "path": "/etc/x"}}}))
+    assert claude(PS.metering_targets(state, orchestra_dir=str(tmp_path))) == [
+        ("claude", "default", str(vault)), ("claude", "work", str(tmp_path / "fleet-home"))]
+
+
+def test_account_holding_names_the_holder_of_a_config_dir(tmp_path):
+    import scripts.usage_meter as UM
+    assert UM.login_ledger(tmp_path) == {}
+    (tmp_path / "state").mkdir()
+    (tmp_path / "state" / "account_locations.json").write_text("not json")
+    assert UM.login_ledger(tmp_path) == {}
+    home = tmp_path / "fleet-home"
+    (tmp_path / "state" / "account_locations.json").write_text(json.dumps({"accounts": {
+        "work": {"where": "shared", "path": str(home / ".credentials.json")},
+        "spare": {"where": "vault", "path": str(home / ".credentials.json")}}}))
+    assert UM.account_holding(str(home), tmp_path) == "work"
+    assert UM.account_holding(str(tmp_path / "elsewhere"), tmp_path) is None

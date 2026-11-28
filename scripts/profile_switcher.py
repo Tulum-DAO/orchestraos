@@ -22,8 +22,10 @@ into the live fleet is congruence-gated and out of scope for this module.
 ACCOUNT POOL (usage meter step 2). The registry is the same state file; an account is a profile
 with "enrolled": true (missing or false = not enrolled). Its id is the account's plain label, the
 one usage_meter.account_label(config_dir) gives, so usage rows, status-line snapshots and the pool
-name one account alike. A cross-account switch is decided ONLY by handover_account(), which is
-called at a lineage handover, and it produces one only when ALL of these hold:
+name one account alike. A PER-SEAT cross-account switch is decided ONLY by handover_account(), which
+is called at a lineage handover. (The fleet-wide login is a separate path: limit_switch, run by
+limit_watch --auto-switch, moves the shared login on its own when the current account hits a limit.)
+handover_account() produces a per-seat switch only when ALL of these hold:
     two or more enrolled accounts            (enrolled=1 -> "single-account": INERT BY CONSTRUCTION)
     the caller is at a handover              (never mid-work)
     the seat is idle                         (never a kill, never a busy pane)
