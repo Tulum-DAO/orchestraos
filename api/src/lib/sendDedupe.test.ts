@@ -46,3 +46,17 @@ test('ids: only 8-64 of [A-Za-z0-9_-]; the hash covers the words and the attachm
   assert.notEqual(sendHash('hi', []), sendHash('hi', ['1_a.png']));
   assert.notEqual(sendHash('hi', []), sendHash('hi ', []));
 });
+
+test('the cap never drops a claim whose send is still running', async () => {
+  const d = createSendDedupe({ max: 2 });
+  const live = await d.claim('p', 'gm', 'key-live0001', 'same');           // running, never finished yet
+  const a = await d.claim('p', 'gm', 'key-done0001', 'h');
+  if (a.kind === 'first') a.finish(OK);
+  const b = await d.claim('p', 'gm', 'key-done0002', 'h');                  // over the cap: an answered one goes
+  if (b.kind === 'first') b.finish(OK);
+  const again = d.claim('p', 'gm', 'key-live0001', 'same');                 // must wait for the live one, not run
+  if (live.kind === 'first') live.finish(OK);
+  const r = await again;
+  assert.equal(r.kind, 'replay');
+  assert.equal(r.kind === 'replay' && r.waited, true);
+});

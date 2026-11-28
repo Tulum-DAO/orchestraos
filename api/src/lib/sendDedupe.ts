@@ -62,9 +62,13 @@ export function createSendDedupe(opts: { ttlMs?: number; max?: number; now?: () 
       if (e.done && !e.answer) continue;   // still running: never drop a claim under a live send
       map.delete(k);
     }
-    while (map.size > max) {
-      const oldest = map.keys().next().value as string;
-      map.delete(oldest);
+    // Over the cap, the oldest ANSWERED entries go. A claim whose send is still running is never dropped: a repeat
+    // would then find no entry and send a second time. Running claims are bounded by the sends in flight.
+    if (map.size > max) {
+      for (const [k, e] of map) {
+        if (map.size <= max) break;
+        if (e.answer) map.delete(k);
+      }
     }
   };
 
