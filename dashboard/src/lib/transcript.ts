@@ -265,8 +265,9 @@ export function shortPath(p: string): string {
 
 const API_BASE = '/api';
 /** The seat's transcript, or with `subagentId` one subagent's own (agent-tree drill-in, read-only). */
-export async function fetchTranscript(agentId: string, limit = 120, opts: { subagentId?: string } = {}): Promise<TranscriptResponse> {
-  const res = await fetch(transcriptUrl(agentId, { limit, subagentId: opts.subagentId }));
+export async function fetchTranscript(agentId: string, limit = 120, opts: { subagentId?: string; signal?: AbortSignal } = {}):
+    Promise<TranscriptResponse> {
+  const res = await fetch(transcriptUrl(agentId, { limit, subagentId: opts.subagentId }), opts.signal ? { signal: opts.signal } : undefined);
   if (!res.ok) throw new Error(`transcript ${agentId}: ${res.status}`);
   return res.json();
 }

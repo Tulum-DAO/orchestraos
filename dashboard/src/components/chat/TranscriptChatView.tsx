@@ -22,7 +22,7 @@ import { buildRenderList, fetchOlderTranscript, fetchTranscript, type ChatItem }
 import { useNearTop, useOlderPages } from '../../lib/threadKit/useOlderPages';
 import { firstCursor, transcriptKey } from '../../lib/threadKit/paging';
 import OlderPagesNote from '../kit/OlderPagesNote';
-import { liveTextOf, subscribeTranscriptStream } from '../../lib/transcriptStream';
+import { liveTextOf, mergeWindow, nextPollDelay, pollItems, POLL_MS, subscribeTranscriptStream } from '../../lib/transcriptStream';
 import type { LiveTextEvent } from '../../lib/transcript.gen';
 import { GroupedNodeView } from './TranscriptCards';
 import { groupToolRuns } from '../../lib/toolGroups';
@@ -57,6 +57,8 @@ import { useChatStyle } from '../../lib/agentPrefs';
 import { useBubbleColour } from './useBubbleColour';
 
 const NO_PENDING: PendingSend[] = [];
+/** A poll read that has not answered by now is given up (the next one is tried, further off). */
+const READ_TIMEOUT_MS = 30_000;
 
 export type { LiveState };
 
@@ -144,29 +146,53 @@ export default function TranscriptChatView({ agentId, fixtureItems, state = 'unk
     return () => { alive = false; clearTimeout(again); };
   }, [agentId, fixtureItems, refreshKey, onCallHere]);
 
-  // live mode: SSE stream (F1) with the interval poll as the fallback lane.
+  // live mode: SSE stream (F1) with the poll as the fallback lane.
   // One immediate poll fetch always runs first so the chat renders instantly
   // even if the stream endpoint is unavailable (deploy skew, proxy, old API) —
   // the working poll path never regresses.
+  // Every answer MERGES into the thread drawn (lib/transcriptStream.ts mergeWindow): a slow, short or empty window
+  // never takes rows off the screen.
   useEffect(() => {
     if (fixtureItems) return;
     let cancelled = false;
     let streamLive = false; // once stream items arrive, poll results never overwrite
-    let pollIv: ReturnType<typeof setInterval> | undefined;
+    let polling = false;
+    let pollTo: ReturnType<typeof setTimeout> | undefined;
+    const stop = new AbortController();   // the read in flight ends with this view (an agent switch, unmount)
 
-    const tick = async () => {
+    const read = async (): Promise<boolean> => {
+      // A read that never settles (a stalled proxy, a laptop waking) gives up after READ_TIMEOUT_MS, so the poll goes on.
+      const ctl = new AbortController();
+      const timer = setTimeout(() => ctl.abort(), READ_TIMEOUT_MS);
+      const onStop = () => ctl.abort();
+      stop.signal.addEventListener('abort', onStop);
       try {
-        const r = await fetchTranscript(agentId, 150);
-        if (cancelled || streamLive) return;
-        setItems(r.items || []);
+        const r = await fetchTranscript(agentId, 150, { signal: ctl.signal });
+        if (cancelled || streamLive) return true;
+        setItems((prev) => mergeWindow(prev, pollItems(prev, r)));
         setErr(r.error || null);
         setLoading(false);
+        return true;                      // the route answered (its "no transcript" too): the poll keeps its cadence
       } catch (e) {
         if (!cancelled && !streamLive) { setErr(String(e)); setLoading(false); }
+        return false;
+      } finally {
+        clearTimeout(timer);
+        stop.signal.removeEventListener('abort', onStop);
       }
     };
+    /** One read (the one in flight, if there is one); true when the route answered (false: it failed or timed out). */
+    let inFlight: Promise<boolean> | null = null;
+    const tick = (): Promise<boolean> => (inFlight ??= read().finally(() => { inFlight = null; }));
+    // The poll lane: one read at a time, the next after the last one answers, further apart while it keeps failing.
+    const poll = (wait: number) => {
+      pollTo = setTimeout(async () => {
+        const ok = await tick();
+        if (!cancelled) poll(nextPollDelay(wait, ok));
+      }, wait);
+    };
 
-    tick(); // instant backfill regardless of stream health
+    void tick(); // instant backfill regardless of stream health
     const disposeStream = subscribeTranscriptStream(agentId, 150, {
       onLiveText: (ev) => { if (!cancelled) setLiveEv(ev.text ? { agentId, ev } : null); },
       // What the agent is doing now, for the line under the chat (stores/agentSteps).
@@ -177,15 +203,16 @@ export default function TranscriptChatView({ agentId, fixtureItems, state = 'unk
       onItems: (its) => {
         if (cancelled) return;
         streamLive = true;
-        setItems(its);
+        setItems((prev) => mergeWindow(prev, its));
         setErr(null);
         setLoading(false);
       },
       onFallback: () => {
-        if (cancelled || pollIv) return;
+        if (cancelled || polling) return;
+        polling = true;
         streamLive = false;
         setLiveEv(null);                          // the poll carries no live words
-        pollIv = setInterval(tick, 3000); // today's poll cadence
+        poll(POLL_MS);
       },
     });
 
@@ -193,7 +220,8 @@ export default function TranscriptChatView({ agentId, fixtureItems, state = 'unk
       cancelled = true;
       useAgentSteps.getState().drop(agentId);
       disposeStream();
-      if (pollIv) clearInterval(pollIv);
+      if (pollTo) clearTimeout(pollTo);
+      stop.abort();
     };
   }, [agentId, fixtureItems, refreshKey]);
 
