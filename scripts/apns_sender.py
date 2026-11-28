@@ -199,7 +199,10 @@ def _post_one(post, provider, tok: dict, body: str, collapse_id: str):
                    "apns-expiration": str(int(time.time()) + 24 * 3600)}
         status, text = post(host, path, headers, body)
         reason = _reason(text)
-        if status == 403 and reason in ("ExpiredProviderToken", "InvalidProviderToken") and attempt == 0:
+        # Only an EXPIRED token is renewed. Apple refuses a new token more often than every 20 minutes
+        # (429 TooManyProviderTokenUpdates), so re-minting on InvalidProviderToken (a wrong key or team) or on
+        # the rate limit itself would only make the next push fail too.
+        if status == 403 and reason == "ExpiredProviderToken" and attempt == 0:
             provider.invalidate()
             continue
         return status, reason

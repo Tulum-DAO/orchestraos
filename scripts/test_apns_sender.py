@@ -206,6 +206,16 @@ def test_expired_provider_token_is_renewed_once_and_retried():
     assert [p["headers"]["authorization"] for p in fake.posts] == ["bearer jwt-0", "bearer jwt-1"]
 
 
+@pytest.mark.parametrize("reason", ["InvalidProviderToken", "TooManyProviderTokenUpdates"])
+def test_a_refused_provider_token_is_not_reminted(reason):
+    """Only an EXPIRED token is renewed: Apple refuses a new token more often than every 20 minutes, so re-minting on
+    any other refusal (a wrong key, the rate limit itself) only makes the next push fail too."""
+    fake = FakeApns({PHONE["token"]: (403 if reason == "InvalidProviderToken" else 429, reason)})
+    provider = FixedToken()
+    res = A.send_card(CARD, [PHONE], provider=provider, post=fake, unregister=lambda t: None)
+    assert res["sent"] == 0 and len(fake.posts) == 1 and provider.dropped == 0
+
+
 def test_a_post_that_raises_fails_that_token_only():
     calls = []
 
