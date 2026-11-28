@@ -81,9 +81,12 @@ test('a scan SLOWER than the TTL is fresh when it finishes: no back-to-back re-s
   process.env.ORCHESTRA_SCRIPTS_DIR = join(root, 'scripts');
   process.env.AGENT_STATUS_TTL_MS = '500';          // the scan (1 s) is SLOWER than the TTL
   const m = await import(`./agent-status.js?ttl=${Date.now()}`);
+  m.statusDeps.readToken = () => '';                // no gateway: this is the scan path, never a live gateway
+  m.statusDeps.fetch = async () => { throw new Error('no gateway in this test'); };
   await m.getDetectorStates(3000);                   // cold call AWAITS scan #1 (~1 s) to completion
   const runs = () => { try { return readFileSync(counter, 'utf-8').length; } catch { return 0; } };
   const before = runs();
+  assert.equal(before, 1, 'the cold call ran the (fake) scan, not a live gateway');
   await m.getDetectorStates();                       // polled straight after it finished
   await sleep(200);
   assert.equal(runs(), before, 'a just-finished scan must not be stale on arrival');
