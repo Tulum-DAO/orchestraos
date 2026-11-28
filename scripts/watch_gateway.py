@@ -10998,7 +10998,7 @@ async def handle_agent_key(request):
     """POST /agent-key {session, key, confirm?: bool}
     Two-phase digit-into-menu: confirm absent/false -> 428 needs_confirm;
     confirm true + menu present -> tmux send-keys the digit (no Enter —
-    Claude Code menus commit on digit)."""
+    Claude Code menus commit on digit). A multi-select (checkbox) menu does not: 423 multi_select."""
     if not _authorized(request):
         return _json({"ok": False, "error": "unauthorized"}, status=401)
     try:
@@ -11292,6 +11292,15 @@ async def handle_agent_key(request):
     if not seen_ok:
         return _json({"ok": False, "reason": seen_reason,
                       "error": _COULD_NOT_HAVE_SEEN[seen_reason]}, status=409)
+    # A multi-select (checkbox) menu does not commit on a digit: the digit only ticks a box, and the
+    # question stays open until Submit. Sending it here and answering 200 told the surface the question
+    # was answered while it stayed on the pane. Nothing is typed; the answer goes through Submit
+    # (key "submit" with answers[], or POST /menu-submit). 423, not 409: the surfaces read 409 as "the menu is
+    # gone" and show their own words, and this menu is still there; a 423 shows the error sentence as written.
+    if menu.get("checkbox"):
+        return _json({"ok": False, "reason": "multi_select",
+                      "error": "This question takes several choices, so one tap cannot answer it. Nothing was "
+                               "sent; tick your choices and press Submit."}, status=423)
     opt = next((o for o in (menu.get("options") or [])
                 if isinstance(o, dict) and o.get("n") == key), None)
     if text:
