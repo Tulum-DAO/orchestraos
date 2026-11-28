@@ -1,15 +1,15 @@
 """Ack-continue, fleet layer.
 
 A seat's first reply to a long request is a short acknowledgement whose last line is exactly ACK_MARKER (FOUNDATION,
-"Acknowledge first"). The Claude Stop hook continues a Claude seat at once. This layer does it for EVERY runtime (Codex,
-Gemini, Grok, and Claude as a backstop) from what the pane shows, so no provider needs a hook:
+"Acknowledge first"). The Claude Stop hook continues a Claude seat at once. This layer does it for the runtimes with
+no such hook (Codex, Gemini, Grok; Claude only with ACK_FLEET_CLAUDE=1, see claude_included) from what the pane shows:
 
   1. On a busy -> idle transition (telemetryd's slow lane), capture the pane. If the LAST reply line above the idle
      composer is the marker, remember the reply (a hash of the rows above the composer) as PENDING.
   2. On the NEXT slow tick, if the seat is still idle and shows the same reply, inject "continue" once through the
      gateway (POST /agent-message, source mail: typed only into an idle pane; the gateway's verified inject refuses a
      menu, a running turn or a composer someone is typing in).
-     A Claude seat whose hook already continued it is busy again by then, so it is skipped: one ack, one continue.
+     With Claude opted in, a seat whose hook already continued it is busy again by then, so it is skipped.
   3. A reply fires at most once (keyed by its hash); at most ACK_CAP consecutive continues per seat, reset by any reply
      without the marker. Each continue (and each cap) writes one line to logs/ack-continue.log, the hook's format.
 
@@ -133,8 +133,10 @@ def _log(session, n, capped, runtime, path=None):
 class AckFleet:
     """Per-seat state machine, fed once per telemetryd slow tick with the seat's new status."""
 
-    def __init__(self, *, capture=capture_pane, inject=gateway_inject, log_path=None, clock=time.time, seats="env"):
+    def __init__(self, *, capture=capture_pane, inject=gateway_inject, log_path=None, clock=time.time, seats="env",
+                 claude="env"):
         self._seats = seat_allowlist() if seats == "env" else seats    # None = every seat
+        self._claude = claude_included() if claude == "env" else bool(claude)
         self._capture = capture
         self._inject = inject
         self._log_path = log_path
@@ -149,6 +151,8 @@ class AckFleet:
         try:
             if self._seats is not None and session not in self._seats:
                 return None
+            if runtime == "claude" and not self._claude:
+                return None                     # the Stop hook continues it (see claude_included)
             prev, self._prev[session] = self._prev.get(session), status
             if status != "idle":
                 self._pending.pop(session, None)
@@ -187,6 +191,13 @@ class AckFleet:
 
 def armed(env=None):
     return (env if env is not None else os.environ).get("ACK_FLEET_ARMED") == "1"
+
+
+def claude_included(env=None):
+    """ACK_FLEET_CLAUDE=1: Claude seats too. Off by default: the Stop hook already continues a Claude seat, and while
+    its hooks run the pane can show the reply, the marker and an idle composer for more than one slow tick, which
+    would read as a second ack and send a second continue on top of the hook's."""
+    return (env if env is not None else os.environ).get("ACK_FLEET_CLAUDE") == "1"
 
 
 def seat_allowlist(env=None):

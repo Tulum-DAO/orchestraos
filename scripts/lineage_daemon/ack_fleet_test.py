@@ -96,8 +96,9 @@ class _Seat:
         return self.inject_ok, {}
 
 
-def _fleet(seat, tmp_path, seats=None):
-    return A.AckFleet(capture=seat.capture, inject=seat.inject, log_path=str(tmp_path / "ack.log"), seats=seats)
+def _fleet(seat, tmp_path, seats=None, claude=False):
+    return A.AckFleet(capture=seat.capture, inject=seat.inject, log_path=str(tmp_path / "ack.log"), seats=seats,
+                      claude=claude)
 
 
 def test_busy_to_idle_ack_continues_once_on_the_confirm_tick(tmp_path):
@@ -117,9 +118,10 @@ def test_busy_to_idle_ack_continues_once_on_the_confirm_tick(tmp_path):
 
 
 def test_a_seat_already_busy_again_is_skipped(tmp_path):
-    """The Claude Stop hook continued it first: by the confirm tick it is working, so the fleet adds nothing."""
+    """Claude opted in (ACK_FLEET_CLAUDE=1): the Stop hook continued it first, so by the confirm tick it is working
+    and the fleet adds nothing."""
     seat = _Seat([CLAUDE_ACK])
-    f = _fleet(seat, tmp_path)
+    f = _fleet(seat, tmp_path, claude=True)
     f.observe("cl", "claude", "streaming")
     assert f.observe("cl", "claude", "idle") == "pending"
     assert f.observe("cl", "claude", "streaming") is None  # the hook continued it: busy again
@@ -240,3 +242,22 @@ def test_gateway_inject_is_ok_only_when_the_seat_took_the_words():
 def test_gateway_inject_never_reaches_a_live_gateway_from_a_test():
     ok, detail = A.gateway_inject("seat-a")       # no stand-in: gateway_deliver refuses under pytest
     assert not ok and detail["status"] == 599
+
+
+def test_a_claude_seat_is_left_to_its_stop_hook_unless_opted_in(tmp_path, monkeypatch):
+    """The Stop hook continues a Claude seat; while its hooks run the pane can show reply + marker + idle composer for
+    more than one slow tick, so the fleet layer would send a second continue. Claude is skipped by default."""
+    ack = "● done.\n\n⤷ continuing\n\n❯ \n"
+    sent = []
+    monkeypatch.delenv("ACK_FLEET_CLAUDE", raising=False)
+    f = A.AckFleet(capture=lambda s: ack, inject=lambda s: (sent.append(s) or True, {}),
+                   log_path=str(tmp_path / "ack.log"), seats=None)
+    for status in ("streaming", "idle", "idle"):
+        f.observe("c1", "claude", status)
+    assert sent == []
+    monkeypatch.setenv("ACK_FLEET_CLAUDE", "1")
+    f = A.AckFleet(capture=lambda s: ack, inject=lambda s: (sent.append(s) or True, {}),
+                   log_path=str(tmp_path / "ack.log"), seats=None)
+    for status in ("streaming", "idle", "idle"):
+        f.observe("c1", "claude", status)
+    assert sent == ["c1"]
