@@ -13,7 +13,7 @@ export const ACK_MARKER = '⤷ continuing';
 export function stripAckMarker(text: string, { partial = false }: { partial?: boolean } = {}): string {
   const lines = text.replace(/\s+$/, '').split(/\r?\n/);
   const last = lines[lines.length - 1];
-  const marker = last.trim().toLowerCase() === ACK_MARKER.toLowerCase() || (partial && ACK_MARKER.startsWith(last));
+  const marker = last === ACK_MARKER || (partial && ACK_MARKER.startsWith(last));
   if (!marker) return text;
   lines.pop();
   if (lines.length && !lines[lines.length - 1].trim()) lines.pop();
