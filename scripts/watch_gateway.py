@@ -4348,19 +4348,29 @@ def _ends_session(text: str) -> bool:
 # CLI behavior, so the dodge triggers conservatively below the observed onset.
 # Over-threshold payloads become: full body -> /tmp pointer file + a ONE-LINE
 # banner (the digest-gate pattern) — mechanism, not sender memory.
+# RE-MEASURED 2026-11-28 (gm msg_8a9f8d1e; Claude Code 2.1.284, fresh composer, send-keys -l, nothing
+# submitted): 780 chars inline and 820 a chip at pane widths 80, 212 and 300; NEWLINES NEVER CHIP on their
+# own (300 chars over 5 lines, 780 over 8 lines: inline). So the old 600-char / 3-line rule sent every short
+# multi-line message to a file, and the seat had to Read it before it could answer. The ceiling sits just
+# under the onset, counted in UTF-16 units (the CLI is Node: an emoji is two). Measured for Claude Code only:
+# every other runtime keeps the conservative 600-char / 3-line rule until its own onset is measured.
+CHIP_DODGE_CLAUDE_MAX_UNITS = 780
 CHIP_DODGE_MAX_CHARS = 600
-CHIP_DODGE_MAX_LINES = 3          # payloads with >2 newlines dodge
+CHIP_DODGE_MAX_LINES = 3          # other runtimes: payloads with >2 newlines dodge
 CHIP_DODGE_TMP_DIR = os.environ.get("CHIP_DODGE_TMP_DIR", "/tmp")
 
 
-def chipsafe_text(text, tmp_dir=None):
+def chipsafe_text(text, tmp_dir=None, runtime=None):
     """Returns (send_text, pointer_path|None). Under-threshold text passes
     through byte-identical; over-threshold text is written whole to a pointer
     file and replaced by a one-line banner telling the recipient where to
     read. Fail-open: if the pointer write fails, the original text is sent
     (chip risk beats silent loss)."""
     t = text or ""
-    if len(t) <= CHIP_DODGE_MAX_CHARS and t.count("\n") < CHIP_DODGE_MAX_LINES:
+    if runtime == "claude":
+        if len(t.encode("utf-16-le")) // 2 <= CHIP_DODGE_CLAUDE_MAX_UNITS:
+            return t, None
+    elif len(t) <= CHIP_DODGE_MAX_CHARS and t.count("\n") < CHIP_DODGE_MAX_LINES:
         return t, None
     import time as _t
     path = os.path.join(tmp_dir or CHIP_DODGE_TMP_DIR,
@@ -4694,7 +4704,7 @@ def _verified_inject_locked(session, text, force=False, idle_only=False, strict_
     # the pane receives a one-line banner + /tmp pointer, never a chippable body.
     # (Slash-guard above ran on the ORIGINAL text; the banner cannot be a slash.)
     text = (text or "").rstrip("\r\n")
-    text, _chip_pointer = chipsafe_text(text)
+    text, _chip_pointer = chipsafe_text(text, runtime=_rt)
 
     marker = text.strip().splitlines()[0][:40] if text.strip() else ""
     # Per-session send mutex (F3): serialize this keystroke burst against a
