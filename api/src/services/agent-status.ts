@@ -8,9 +8,7 @@
  *
  * Why: a full-fleet scan on this host costs tens of seconds (tmux + ps per
  * seat). Public main's 3s cache TTL re-ran that scan almost continuously and
- * stalled GET /api/agents. The frozen tree at scripts/agent-orchestra already
- * fixed this on 2026-10-07 (gm msg_01daf057); this ports that logic forward.
- * Must be re-applied after a public pull.
+ * stalled GET /api/agents.
  *
  * GET /api/agents never waits for a fallback scan: getDetectorStates races the
  * refresh against raceMs (default 250ms) and serves the last snapshot.
