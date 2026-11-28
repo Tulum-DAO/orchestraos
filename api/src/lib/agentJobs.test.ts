@@ -11,9 +11,9 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import express from 'express';
 import type { AddressInfo } from 'node:net';
-import { writeFileSync } from 'node:fs';
+import { writeFileSync, appendFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { parseJobs, endWithCli, lastCliExit, trayJobs, REASON_ERROR, REASON_STOPPED, REASON_RESTARTED, REASON_SUBAGENT_ERROR } from './agentJobs.js';
+import { parseJobs, jobsInFile, endWithCli, lastCliExit, trayJobs, REASON_ERROR, REASON_STOPPED, REASON_RESTARTED, REASON_SUBAGENT_ERROR } from './agentJobs.js';
 import { createAgentJobsRouter } from '../routes/agent-jobs.js';
 
 const at = (m: string) => `2026-11-01T10:${m}Z`;
@@ -224,4 +224,19 @@ test('every job names its launching tool call, and the thread has that call on t
     assert.ok(env.render_items.some((n: any) => n.kind === 'tool' && String(n.key).startsWith(`${j.launch_uuid}:`)),
       `${j.id}: the tool card is keyed by that row`);
   }
+});
+
+test('jobsInFile grows by the new bytes only, and matches a full reread', () => {
+  const dir = testTmpDir('agent-jobs-tail-');
+  const path = join(dir, 'jobs.jsonl');
+  const mid = Math.max(2, Math.floor(LOG.length / 2));
+  writeFileSync(path, LOG.slice(0, mid).join('\n') + '\n');
+  const first = jobsInFile(path, Date.parse(at('01:00')));
+  appendFileSync(path, LOG.slice(mid).join('\n') + '\n');
+  const second = jobsInFile(path, Date.parse(at('01:00')));
+  const fresh = join(dir, 'jobs-full.jsonl');
+  writeFileSync(fresh, LOG.join('\n') + '\n');
+  const full = jobsInFile(fresh, Date.parse(at('01:00')));
+  assert.deepEqual(second.map((j) => [j.id, j.status]), full.map((j) => [j.id, j.status]));
+  assert.ok(second.length >= first.length, 'appended lines keep earlier jobs');
 });

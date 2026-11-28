@@ -32,6 +32,8 @@ import Database, { type Database as DB } from 'better-sqlite3';
 import { createHash } from 'crypto';
 import { chmodSync, closeSync, copyFileSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, statSync, unlinkSync } from 'fs';
 import { basename, extname, join, relative, sep } from 'path';
+import { Worker } from 'node:worker_threads';
+import { fileURLToPath } from 'node:url';
 import { resolveTranscriptPath, resolvePreviousTranscript } from '../routes/chat-transcript.js';
 import { storeRules, storePath, applyRulesToLines } from './conversation-store.js';
 import { parseClaudeLines, itemsFromEvents, ownersOf, kindOf, linksInText, isScratch, ignored, markdownTitle, subtitleFor, resolveIn, type LibraryItem, type Stat, type AgentWindow } from './library-attribution.js';
@@ -655,16 +657,37 @@ export function registryAgents(dataDir: string): { id: string; cwd?: string }[] 
 let running: LibraryIndex | null = null;
 export function libraryIndex(): LibraryIndex | null { return running; }
 
-/** Start the index in the API: backfill once (logged with how long it took), then a pass every 60 s. Never throws. */
+/** One index pass at a time, in a worker thread so the API event loop stays free. */
+let passBusy = false;
+
+function runLibraryPass(dataDir: string, kind: 'backfill' | 'pass', log: (m: string) => void): void {
+  if (passBusy) { log(`[library] ${kind} skipped: already running`); return; }
+  passBusy = true;
+  const workerFile = fileURLToPath(new URL('./library-index-worker.js', import.meta.url));
+  const worker = new Worker(workerFile, { workerData: { dataDir, kind } });
+  const finish = (msg: string) => { if (passBusy) { passBusy = false; log(msg); } };
+  worker.once('message', (m: { ok?: boolean; logs?: number; ms?: number; skipped?: boolean; error?: string }) => {
+    if (m && m.ok) {
+      if (m.skipped) finish(`[library] ${kind} already done`);
+      else finish(`[library] ${kind} ${m.logs ?? 0} logs in ${m.ms} ms`);
+    } else {
+      finish(`[library] ${kind} failed: ${m?.error || 'unknown'}`);
+    }
+  });
+  worker.once('error', (e) => finish(`[library] ${kind} failed: ${e}`));
+  worker.once('exit', (code) => {
+    if (code && passBusy) finish(`[library] ${kind} exit ${code}`);
+    passBusy = false;
+  });
+}
+
+/** Start the index in the API: backfill once off the event loop, then a pass every 60 s. Never throws. */
 export function startLibraryIndex(dataDir: string, log: (m: string) => void = console.log): void {
   try {
     running = new LibraryIndex({ dataDir, agents: () => registryAgents(dataDir), keep: keepLimitsFromEnv() });
   } catch (e) { log(`[library] not started: ${String(e)}`); return; }
   setTimeout(() => {
-    try {
-      const r = running!.backfillIfNeeded();
-      if (r) log(`[library] backfill ${BACKFILL_DAYS} days: ${r.logs} logs in ${r.ms} ms`);
-    } catch (e) { log(`[library] backfill failed: ${String(e)}`); }
-    setInterval(() => { try { running!.pass(1); } catch (e) { log(`[library] pass failed: ${String(e)}`); } }, 60_000).unref();
+    runLibraryPass(dataDir, 'backfill', log);
+    setInterval(() => { runLibraryPass(dataDir, 'pass', log); }, 60_000).unref();
   }, 5_000).unref();
 }

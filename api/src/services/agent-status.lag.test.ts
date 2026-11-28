@@ -16,44 +16,48 @@ import { join } from 'path';
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
-test('an event that lands DURING a scan triggers a re-scan, instead of waiting out the TTL', async () => {
-  const root = testTmpDir('lag-');
-  mkdirSync(join(root, 'scripts'), { recursive: true });
-  const panes = join(root, 'state', 'agent-events', 'panes');
-  mkdirSync(panes, { recursive: true });
-  const stateFile = join(root, 'seat-state');
-  writeFileSync(stateFile, 'working');
-  // Reads the state at START, then is slow: exactly how a long scan misses a mid-scan change.
-  writeFileSync(join(root, 'scripts', 'agent-status.py'),
-    `import json,time\ns=open(${JSON.stringify(stateFile)}).read().strip()\ntime.sleep(1.0)\n` +
-    `print(json.dumps([{"session":"s1","state":s,"activity":""}]))\n`);
-  writeFileSync(join(panes, '1.json'), '{"state":"working"}');
-  process.env.ORCHESTRA_DIR = root;
-  process.env.ORCHESTRA_SCRIPTS_DIR = join(root, 'scripts');   // public resolves the detector this way
-  const m = await import(`./agent-status.js?t=${Date.now()}`);
+// The API no longer scans for status itself: it reads the gateway's /agents (the gateway scans, with the same
+// event-driven bust), holds that for AGENT_STATUS_GW_TTL_MS (2 s, it absorbs browser polls), and runs its own scan only
+// when the gateway is unreachable, at most once per 30 s. So the old "an event mid-scan triggers an API re-scan"
+// contract became: a change at the gateway reaches the API within the gateway TTL, never the 15 s scan TTL; and an
+// outage cannot turn every poll into a full-fleet scan. Every boundary is faked (statusDeps): no live gateway is read.
+test('a status change at the gateway reaches the API within the gateway TTL, not the scan TTL', async () => {
+  const m = await import(`./agent-status.js?gw=${Date.now()}`);
+  let now = 5_000_000;
+  let state = 'working';
+  let scans = 0;
+  m.statusDeps.readToken = () => 'sample-bearer';
+  m.statusDeps.now = () => now;
+  m.statusDeps.runScan = async () => { scans++; return null; };
+  m.statusDeps.fetch = async (url: string) => {
+    assert.ok(url.endsWith('/agents'), url);
+    return { ok: true, json: async () => ({ agents: [{ tmux_session: 's1', id: 's1', state, confidence: 1 }] }) };
+  };
+  m._resetStatusCache();
+  assert.equal((await m.getDetectorStates(3000)).get('s1')?.state, 'working');
+  state = 'idle';                                           // the Stop event, seen by the gateway
+  now += 1_000;                                             // inside the 2 s TTL: the snapshot absorbs the poll
+  assert.equal((await m.getDetectorStates(3000)).get('s1')?.state, 'working');
+  now += 1_001;                                             // past it: the next poll reads the gateway again
+  assert.equal((await m.getDetectorStates(3000)).get('s1')?.state, 'idle');
+  assert.equal(scans, 0, 'with the gateway up, the API never scans');
+});
 
-  // 1. cold scan: working
+test('with the gateway down, the API scans itself, at most once per 30 s', async () => {
+  const m = await import(`./agent-status.js?down=${Date.now()}`);
+  let now = 9_000_000;
+  let scans = 0;
+  m.statusDeps.readToken = () => 'sample-bearer';
+  m.statusDeps.now = () => now;
+  m.statusDeps.fetch = async () => { throw new Error('ECONNREFUSED'); };
+  m.statusDeps.runScan = async () => { scans++; return [{ session: 's1', state: 'idle', activity: '' }]; };
+  m._resetStatusCache();
+  assert.equal((await m.getDetectorStates(3000)).get('s1')?.state, 'idle');
+  for (let i = 0; i < 10; i++) { now += 2_500; await m.getDetectorStates(3000); }   // 25 s of polls
+  assert.equal(scans, 1, 'an outage cannot recreate the scan load');
+  now += 5_001;
   await m.getDetectorStates(3000);
-  assert.equal((await m.getDetectorStates()).get('s1')?.state, 'working');
-
-  // 2. a new event starts a scan; the seat goes idle WHILE that scan runs
-  await sleep(20);
-  writeFileSync(join(panes, '1.json'), '{"state":"working","n":2}');
-  await m.getDetectorStates();            // kicks off scan #2 (it captures "working")
-  await sleep(200);
-  writeFileSync(stateFile, 'idle');
-  writeFileSync(join(panes, '1.json'), '{"state":"idle"}');   // the Stop event, mid-scan
-  // 3. keep polling (as the web does) until idle, with a deadline well inside the 15 s TTL. The
-  //    old code stays "working" until the TTL, so it fails deterministically; the fix gets there
-  //    one scan later. No fixed sleeps: a loaded CI box only makes this slower, not flaky.
-  const deadline = Date.now() + 6000;
-  let st: string | undefined;
-  while (Date.now() < deadline) {
-    st = (await m.getDetectorStates()).get('s1')?.state;
-    if (st === 'idle') break;
-    await sleep(200);
-  }
-  assert.equal(st, 'idle', 'the mid-scan Stop event must not wait out the 15 s TTL');
+  assert.equal(scans, 2);
 });
 
 test('isStale: TTL, a changed event mtime, and a quiet window', async () => {

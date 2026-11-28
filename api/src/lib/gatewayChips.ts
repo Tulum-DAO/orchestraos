@@ -1,9 +1,10 @@
 /**
  * The gateway computes each agent's status chip ONCE (scripts/agent_chip.py, docs/AGENT_CHIP.md);
  * /api/agents attaches it by id so the dashboard draws exactly what iOS, the Watch and the Mac grid
- * draw. Never blocks a poll: it serves the last good answer (for at most CHIP_MAX_AGE_MS) and
- * refreshes in the background; a gateway that is down means rows carry no chip and the rail falls
- * back to its own fields.
+ * draw. Never blocks a poll: it serves the last good answer and refreshes in the background.
+ * A later body that omits or nulls context_left_pct keeps the last known reading for that id.
+ * The status-stream poller also ingests the same /agents body so chips stay fresh without
+ * waiting for GET /api/agents.
  */
 import { readGatewayToken } from './gateway-token.js';
 import { gatewayUrl } from './gateway-url.js';
@@ -26,7 +27,8 @@ export interface ChipDeps {
 }
 
 export const CHIP_TTL_MS = 5000;
-/** Older than this, the last good answer is dropped: a chip that old is not what the seat is doing. */
+/** Kept for callers/tests: we no longer drop the last good map at this age (context would
+ *  disappear). Refresh still runs in the background; a down gateway keeps the last chips. */
 export const CHIP_MAX_AGE_MS = 30000;
 const STATUSES = new Set(['working', 'needs_you', 'idle', 'down']);
 const KINDS = new Set(['agent', 'service', 'external']);
@@ -55,10 +57,33 @@ export function chipsFromAgents(body: any): Map<string, Chip> {
   return out;
 }
 
+function contextLeftOk(v: unknown): v is number {
+  return typeof v === 'number' && Number.isFinite(v) && v >= 0 && v < 100;
+}
+
+/** Keep the previous context_left_pct when the new chip omits or nulls it. */
+export function mergeChips(prev: Map<string, Chip>, next: Map<string, Chip>): Map<string, Chip> {
+  const out = new Map<string, Chip>();
+  for (const [id, c] of next) {
+    const p = prev.get(id);
+    if (!contextLeftOk(c.context_left_pct) && contextLeftOk(p?.context_left_pct)) {
+      out.set(id, { ...c, context_left_pct: p!.context_left_pct });
+    } else {
+      out.set(id, c);
+    }
+  }
+  return out;
+}
+
 export function createChipSource(deps: ChipDeps = defaultChipDeps()) {
   let chips = new Map<string, Chip>();
   let at = -Infinity;
   let inflight: Promise<void> | null = null;
+
+  function ingest(body: any): void {
+    chips = mergeChips(chips, chipsFromAgents(body));
+    at = deps.now();
+  }
 
   async function refresh(): Promise<void> {
     const token = deps.token();
@@ -66,21 +91,21 @@ export function createChipSource(deps: ChipDeps = defaultChipDeps()) {
     try {
       const { status, body } = await deps.fetchJson(`${deps.gatewayUrl()}/agents`,
         { method: 'GET', headers: { Authorization: `Bearer ${token}` } }, 3000);
-      if (status === 200) { chips = chipsFromAgents(body); at = deps.now(); }
+      if (status === 200) ingest(body);
     } catch { /* keep the last good answer */ }
   }
 
-  /** The current chips; kicks a background refresh when older than CHIP_TTL_MS, and returns none
-   * once the last good answer is older than CHIP_MAX_AGE_MS (the gateway has been down that long). */
+  /** The current chips; kicks a background refresh when older than CHIP_TTL_MS.
+   *  Always returns the last good map — never drops it because of age. */
   function current(): Map<string, Chip> {
     const age = deps.now() - at;
     if (age > CHIP_TTL_MS && !inflight) {
       inflight = refresh().finally(() => { inflight = null; });
     }
-    return age > CHIP_MAX_AGE_MS ? new Map() : chips;
+    return chips;
   }
 
-  return { current, refresh };
+  return { current, refresh, ingest };
 }
 
 export const gatewayChips = createChipSource();
