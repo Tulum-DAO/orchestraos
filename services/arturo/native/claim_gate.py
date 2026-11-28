@@ -23,7 +23,8 @@ _ADV = r"(?:already\s+|now\s+|just\s+|also\s+)?"
 _CLASSES = {
     "start": r"(?:started|spawned|created|launched|kicked off|set up|spun up|got (?:it|that|one) (?:going|started|running))",
     "message": r"(?:sent|messaged|told(?!\s+you)|asked(?!\s+you)|pinged|texted|emailed|forwarded|submitted|passed (?:it|that) on)",
-    "save": r"(?:saved|noted|written (?:it |that )?down|wrote (?:it |that )?down|added (?:it|that)|stored)",
+    "save": r"(?:saved|noted|written (?:it |that )?down|wrote (?:it |that )?down|wrote (?:the|your|a) (?:note|reminder)|"
+            r"added (?:it|that)|stored)",
     "stop": r"(?:stopped|paused|restarted|killed|cancell?ed|shut (?:it |that )?down)",
     "fix": r"(?:fixed|updated|deployed|scheduled|queued|done (?:it|that)|did (?:it|that)|took care of (?:it|that)|"
            r"went ahead and \w+)",
@@ -39,14 +40,23 @@ _ACTION_RES += [
 # STATE claims: something is done / running / saved. Backed by ANY successful tool call this turn (a status read is
 # evidence: "the build is finished" after get_agent_output said so). Present / present-perfect only: "it was created
 # yesterday" is history, not a claim (gm msg_04c7d9bd).
-_STATE_SUBJ = r"(?:it|that|this|the (?:task|seat|agent|note|message))"
+_STATE_SUBJ = (r"(?:it|that|this|(?:the|your) (?:task|seat|agent|note|message|reminder|text|email|change|changes|"
+               r"request|update))")
 _STATE_WORD = (r"(?:done|saved|started|sent|running|set up|created|launched|queued|noted|taken care of|handled|"
-               r"on its way|up|live)")
+               r"on its way|up|live|written down|delivered|broadcast|through)")
+# A DELIVERY said in the past ("the message was delivered", "it went through") is a completion only when it ends its
+# clause: "was delivered yesterday" / "went through a restart" are history, and "if/whether it went through" asks. The
+# clause end is punctuation, never the end of the words so far: streamed, "...was delivered" would otherwise be cut off
+# before "yesterday" arrives.
+_DELIVERED = (rf"(?<!\bif )(?<!\bwhether ){_STATE_SUBJ}\s+(?:was|were|got|went)\s+(?:delivered|broadcast|through)"
+              r"(?=\s*[.!,;:]|\s+(?:fine|okay|ok|successfully)\b)")
 _STATE_RES = [
-    re.compile(r"\b(?:it|that|this|the (?:task|seat|agent|note|message))(?:'s| is| has been)\s+(?:now\s+)?"
+    re.compile(rf"\b{_STATE_SUBJ}(?:'s| is| are| has been| have been|'ve been)\s+(?:now\s+|already\s+)?"
+               r"(?:confirmed (?:to be |as )?)?"
                r"(?P<word>done|saved|started|sent|running|set up|created|launched|queued|noted|taken care of|handled|"
-               r"on its way|under ?way|up|live)\b", re.I),
+               r"on its way|under ?way|up|live|written down|delivered|broadcast)\b", re.I),
     re.compile(r"\b(?:all )?(?:done|finished)[.!]|\btaken care of\b|\bconsider it done\b", re.I),
+    re.compile(rf"\b{_DELIVERED}", re.I),
 ]
 # A TEMPORAL clause says when something will be so, not that it is: "I'll let you know when it's done" (codex round 8
 # on #698, parent msg_00c4361e). Only the clause itself is set aside, so "It's done, I'll tell you when the next one
@@ -56,7 +66,8 @@ _STATE_RES = [
 # restart it when it's running fine?"), so it stays a claim (review round 3).
 _TEMPORAL_RE = re.compile(
     rf"\b(?:when(?:ever)?|(?<!for )(?<!at )once|after|until|till|as soon as)\s+"
-    rf"(?:{_STATE_SUBJ}(?:'s|\s+is|\s+has been|\s+gets|\s+will be|'ll be)\s+)?(?:all\s+)?(?:{_STATE_WORD}|finished)\b"
+    rf"(?:{_STATE_SUBJ}(?:'s|\s+is|\s+are|\s+has been|\s+have been|\s+gets|\s+get|\s+goes|\s+go|\s+will be|'ll be)\s+)?"
+    rf"(?:all\s+)?(?:{_STATE_WORD}|finished)\b"
     r"(?!,?\s+(?:already|fine|anyway)\b)",
     re.I)
 # NOT claims, by design: progress/announcement tense ("I'm starting a seat called X to ..." is how the spawn read-back
