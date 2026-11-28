@@ -189,7 +189,10 @@ def test_archive_writes_a_finished_calls_lines_then_its_card(tmp_path):
         ("user", "hi", "voice"), ("assistant", "x · done", "voice"), ("assistant", "Hello.", "voice"),
         ("assistant", "Call ended (vc_client_1). [voice-call: vc_client_1 /x.json]", "voice")]
     assert got[0]["ts"] == 1000.0 and got[3]["meta"] == {"kind": "call_end", "call_id": "vc_client_1"}
-    assert got[1]["meta"] == {"kind": "call_tool", "tool": "x", "ok": True, "tool_call_id": ""}   # a tool run is a line
+    assert got[1]["meta"] == {"kind": "call_tool", "tool": "x", "ok": True, "tool_call_id": "",   # a tool run is a line
+                              "archived_call": "vc_client_1"}
+    # every line it wrote names the call (a later archive asks the thread); the card keeps its own meta
+    assert [t["meta"].get("archived_call") for t in got] == ["vc_client_1", "vc_client_1", "vc_client_1", None]
     assert seen[-1] == ("web_n1", "assistant", CALL_ENDED_LINE)
     assert ct.archived == (3, True)                       # what landed: three lines, then the card
 
