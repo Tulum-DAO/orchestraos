@@ -11276,6 +11276,22 @@ async def handle_agent_key(request):
         return _json({"ok": False, "reason": "answer_in_terminal",
                       "error": _terminal_only_reason(st["pending_menu"])}, status=409)
 
+    # A multi-select (checkbox) menu does not commit on a digit: the digit only ticks a box, and the
+    # question stays open until Submit. Sending it here and answering 200 told the surface the question
+    # was answered while it stayed on the pane. Nothing is typed; the answer goes through Submit
+    # (key "submit" with answers[], or POST /menu-submit). 423, not 409: the surfaces read 409 as "the menu is
+    # gone" and show their own words, and this menu is still there; a 423 shows the error sentence as written.
+    # "Chat about this" is not a box: it sits below the options as an action, and its digit ends the question
+    # as on a single-choice menu, so it still goes through. Checked BEFORE the confirm phase, so a voice
+    # client is not asked "Send 3?" only to be refused.
+    _pm = stamp_input_kinds(dict(st["pending_menu"]))
+    _opt = next((o for o in (_pm.get("options") or [])
+                 if isinstance(o, dict) and o.get("n") == key), None)
+    if _pm.get("checkbox") and not (_opt and _opt.get("input_kind") == "chat"):
+        return _json({"ok": False, "reason": "multi_select",
+                      "error": "This question takes several choices, so one tap cannot answer it. Nothing was "
+                               "sent; tick your choices and press Submit."}, status=423)
+
     # Two-phase: first call (confirm absent/false) -> preview; second call
     # (confirm=true) -> actually send the key.
     if not confirm:
@@ -11292,15 +11308,6 @@ async def handle_agent_key(request):
     if not seen_ok:
         return _json({"ok": False, "reason": seen_reason,
                       "error": _COULD_NOT_HAVE_SEEN[seen_reason]}, status=409)
-    # A multi-select (checkbox) menu does not commit on a digit: the digit only ticks a box, and the
-    # question stays open until Submit. Sending it here and answering 200 told the surface the question
-    # was answered while it stayed on the pane. Nothing is typed; the answer goes through Submit
-    # (key "submit" with answers[], or POST /menu-submit). 423, not 409: the surfaces read 409 as "the menu is
-    # gone" and show their own words, and this menu is still there; a 423 shows the error sentence as written.
-    if menu.get("checkbox"):
-        return _json({"ok": False, "reason": "multi_select",
-                      "error": "This question takes several choices, so one tap cannot answer it. Nothing was "
-                               "sent; tick your choices and press Submit."}, status=423)
     opt = next((o for o in (menu.get("options") or [])
                 if isinstance(o, dict) and o.get("n") == key), None)
     if text:

@@ -18,7 +18,8 @@ UA = "Mozilla/5.0 dashboard"
 
 OPTS = [{"n": "1", "label": "Photos library", "checked": False},
         {"n": "2", "label": "App VM images", "checked": False},
-        {"n": "3", "label": "Type something", "input_kind": "free_text"}]
+        {"n": "3", "label": "Type something", "input_kind": "free_text"},
+        {"n": "4", "label": "Chat about this", "input_kind": "chat"}]
 CHECKBOX = {"kind": "options", "question": "Which folders should move?", "options": OPTS,
             "checkbox": True, "has_submit": True}
 SINGLE = {"kind": "options", "question": "Which folder should move?", "options": OPTS}
@@ -64,8 +65,8 @@ def screen(monkeypatch, tmp_path):
     return state
 
 
-def _tap(payload):
-    resp = asyncio.run(G.handle_agent_key(_Req({"session": SESSION, "confirm": True, **payload})))
+def _tap(payload, confirm=True):
+    resp = asyncio.run(G.handle_agent_key(_Req({"session": SESSION, "confirm": confirm, **payload})))
     return resp.status, json.loads(resp.text)
 
 
@@ -88,3 +89,16 @@ def test_a_digit_on_a_single_choice_menu_still_answers_it(screen):
     status, body = _tap({"key": "2"})
     assert status == 200 and body == {"ok": True, "sent": "2"}
     assert screen["sent"] == [("send-keys", "-t", G._st(SESSION), "2")]
+
+
+def test_the_refusal_comes_before_the_confirm_phase(screen):
+    """A voice client is not asked "Send 2?" and then refused."""
+    status, body = _tap({"key": "2"}, confirm=False)
+    assert status == 423 and body["reason"] == "multi_select"
+
+
+def test_chat_about_this_on_a_checkbox_menu_still_goes_through(screen):
+    """Not a box: an action below the options whose digit ends the question, as on a single-choice menu."""
+    status, body = _tap({"key": "4"})
+    assert status == 200 and body == {"ok": True, "sent": "4"}
+    assert screen["sent"] == [("send-keys", "-t", G._st(SESSION), "4")]
