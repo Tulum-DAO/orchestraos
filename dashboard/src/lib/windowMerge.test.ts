@@ -5,6 +5,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { applyStreamEvent, mergeWindow, nextPollDelay, POLL_MS, POLL_MAX_MS, reduceStream } from './transcriptStream.ts';
+import { CHAT_WINDOW } from './transcriptUrl.ts';
 import { joinHead, joinTail, transcriptKey } from './threadKit/paging.ts';
 
 type It = { kind: string; role: string; text: string; uuid: string };
@@ -145,9 +146,14 @@ test('one read at a time on the poll lane, further apart while the route keeps f
   assert.equal(nextPollDelay(POLL_MAX_MS, true), POLL_MS);
 });
 
-test('the chat merges every answer into what it drew, and polls one read at a time', () => {
+test('the chat asks for the newest window, merges every answer into what it drew, and polls one read at a time', () => {
+  assert.equal(CHAT_WINDOW, 40);
   const v = readFileSync(new URL('../components/chat/TranscriptChatView.tsx', import.meta.url), 'utf8');
-  assert.match(v, /fetchTranscript\(agentId, 150, \{ signal: ctl\.signal \}\)/);
+  assert.match(v, /fetchTranscript\(agentId, CHAT_WINDOW, \{ signal: ctl\.signal \}\)/);
+  assert.match(v, /subscribeTranscriptStream\(agentId, CHAT_WINDOW,/);
+  assert.doesNotMatch(v, /fetchTranscript\(agentId, 150\)|subscribeTranscriptStream\(agentId, 150/);
+  const send = readFileSync(new URL('./agentSendFlow.ts', import.meta.url), 'utf8');
+  assert.match(send, /fetchTranscript\(agentId, CHAT_WINDOW\)/);
   assert.match(v, /setTimeout\(\(\) => ctl\.abort\(\), READ_TIMEOUT_MS\)/, 'a read that never settles is given up');
   assert.match(v, /stop\.abort\(\);/, 'and the one in flight ends with the view');
   assert.match(v, /setItems\(\(prev\) => mergeWindow\(prev, its\)\)/);

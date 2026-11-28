@@ -18,6 +18,7 @@ import { STATE_COPY } from './stateCopy';
 import { classify, requiresProbe, rowEvidences } from './sendOutcome';
 import { kindFor, userRows, type PendingKind } from './pendingSends';
 import { fetchTranscript } from './transcript';
+import { CHAT_WINDOW } from './transcriptUrl';
 
 export interface ComposerSendResult {
   ok: boolean;
@@ -53,7 +54,7 @@ export async function transcriptShows(
   for (let attempt = 0; attempt < 2; attempt++) {
     if (attempt) await sleep(1500);
     try {
-      const r = await fetchTranscript(agentId, 150);
+      const r = await fetchTranscript(agentId, CHAT_WINDOW);
       const rows = userRows(r.items || []).filter((row) => !priorRowIds?.has(row.id));
       if (rows.some((row) => rowEvidences(sent, row.text, pointer))) return true;
     } catch {

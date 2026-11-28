@@ -23,6 +23,7 @@ import { useNearTop, useOlderPages } from '../../lib/threadKit/useOlderPages';
 import { firstCursor, transcriptKey } from '../../lib/threadKit/paging';
 import OlderPagesNote from '../kit/OlderPagesNote';
 import { liveTextOf, mergeWindow, nextPollDelay, pollItems, POLL_MS, subscribeTranscriptStream } from '../../lib/transcriptStream';
+import { CHAT_WINDOW } from '../../lib/transcriptUrl';
 import type { LiveTextEvent } from '../../lib/transcript.gen';
 import { GroupedNodeView } from './TranscriptCards';
 import { groupToolRuns } from '../../lib/toolGroups';
@@ -150,8 +151,8 @@ export default function TranscriptChatView({ agentId, fixtureItems, state = 'unk
   // One immediate poll fetch always runs first so the chat renders instantly
   // even if the stream endpoint is unavailable (deploy skew, proxy, old API) —
   // the working poll path never regresses.
-  // Every answer MERGES into the thread drawn (lib/transcriptStream.ts mergeWindow): a slow, short or empty window
-  // never takes rows off the screen.
+  // The newest window only (CHAT_WINDOW; older pages on scroll), and every answer MERGES into the thread drawn
+  // (lib/transcriptStream.ts mergeWindow): a slow, short or empty window never takes rows off the screen.
   useEffect(() => {
     if (fixtureItems) return;
     let cancelled = false;
@@ -167,7 +168,7 @@ export default function TranscriptChatView({ agentId, fixtureItems, state = 'unk
       const onStop = () => ctl.abort();
       stop.signal.addEventListener('abort', onStop);
       try {
-        const r = await fetchTranscript(agentId, 150, { signal: ctl.signal });
+        const r = await fetchTranscript(agentId, CHAT_WINDOW, { signal: ctl.signal });
         if (cancelled || streamLive) return true;
         setItems((prev) => mergeWindow(prev, pollItems(prev, r)));
         setErr(r.error || null);
@@ -193,7 +194,7 @@ export default function TranscriptChatView({ agentId, fixtureItems, state = 'unk
     };
 
     void tick(); // instant backfill regardless of stream health
-    const disposeStream = subscribeTranscriptStream(agentId, 150, {
+    const disposeStream = subscribeTranscriptStream(agentId, CHAT_WINDOW, {
       onLiveText: (ev) => { if (!cancelled) setLiveEv(ev.text ? { agentId, ev } : null); },
       // What the agent is doing now, for the line under the chat (stores/agentSteps).
       onStep: (st) => { if (!cancelled) useAgentSteps.getState().set(agentId, stepFrom(st)); },
