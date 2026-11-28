@@ -1,0 +1,293 @@
+"""apns_sender.py — direct APNs delivery for cards: the sender docs/tracks/08-push-without-ntfy.md left to build.
+
+One push per card to the tokens the app registered through the gateway's PUT /push/token (push_tokens.py), sent
+with the install's own APNs key (token auth, HTTP/2). The gateway holds the sender (watch_gateway POST /push/send),
+so one process keeps the provider token, the connection and the burst count; approval_notify asks it.
+
+Config by reference, `[push]` in orchestra.toml, each field overridden by its env var:
+  delivery  direct | relay | none           ORCHESTRA_PUSH_DELIVERY   (anything else: none)
+  key_path  the .p8 key file (mode 0600)    ORCHESTRA_APNS_KEY_PATH
+  key_id    the key's 10-character id       ORCHESTRA_APNS_KEY_ID
+  team_id   the Apple team id               ORCHESTRA_APNS_TEAM_ID
+Nothing is assumed: no key path, id or team is defaulted. The key is read when a provider token is minted and never
+logged; results name a token by fingerprint only.
+
+The push deep-links to the card (orchestra://card/<id>); it carries no answer URL or credential (the track's rule:
+the app answers in the app). One alert per person: when a phone or iPad holds a token its alert reaches a worn watch
+through the phone, so a watch token is alerted only when no phone token is live; a Mac is always alerted
+(choose_targets).
+
+`cryptography` (ES256) and `httpx[http2]` are imported only when a push is sent.
+"""
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+import os
+import stat
+import threading
+import time
+from dataclasses import dataclass
+from pathlib import Path
+
+DELIVERIES = ("direct", "relay", "none")
+HOSTS = {"production": "api.push.apple.com", "sandbox": "api.sandbox.push.apple.com"}
+#: Apple: a provider token is good for an hour, and refreshing it more than once every 20 minutes is refused.
+TOKEN_TTL_S = 50 * 60
+#: The alert body is cut to keep the whole payload well under APNs' 4 KB.
+BODY_MAX = 1000
+SUMMARY_COLLAPSE_ID = "orchestra-burst"
+PHONE_PLATFORMS = ("iphone", "ipad")
+
+_ENV = {"delivery": "ORCHESTRA_PUSH_DELIVERY", "key_path": "ORCHESTRA_APNS_KEY_PATH",
+        "key_id": "ORCHESTRA_APNS_KEY_ID", "team_id": "ORCHESTRA_APNS_TEAM_ID"}
+
+
+@dataclass(frozen=True)
+class PushConfig:
+    delivery: str = "none"
+    key_path: str = ""
+    key_id: str = ""
+    team_id: str = ""
+
+    def problem(self) -> str | None:
+        """Why this install cannot send direct pushes, or None when it can."""
+        if self.delivery != "direct":
+            return "delivery_not_direct"
+        if not self.key_id:
+            return "key_id_missing"
+        if not self.team_id:
+            return "team_id_missing"
+        try:
+            st = os.stat(self.key_path) if self.key_path else None
+        except OSError:
+            st = None
+        if st is None or not stat.S_ISREG(st.st_mode) or not os.access(self.key_path, os.R_OK):
+            return "key_unreadable"
+        if st.st_mode & 0o077:
+            return "key_mode"
+        return None
+
+
+def _read_toml() -> dict:
+    root = Path(os.environ.get("ORCHESTRA_ROOT") or Path(__file__).resolve().parent.parent)
+    path = Path(os.environ.get("ORCHESTRA_CONFIG") or root / "orchestra.toml")
+    try:
+        import tomllib
+        with path.open("rb") as f:
+            return tomllib.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def load_config(raw: dict | None = None, env=None) -> PushConfig:
+    """The install's push config: `[push]` in orchestra.toml (or `raw`), each field overridden by its env var."""
+    env = os.environ if env is None else env
+    raw = _read_toml() if raw is None else raw
+    sec = raw.get("push") if isinstance(raw, dict) else None
+    sec = sec if isinstance(sec, dict) else {}
+    got = {}
+    for field, var in _ENV.items():
+        v = env.get(var)
+        if v is None or not str(v).strip():
+            v = sec.get(field, "")
+        got[field] = str(v).strip() if isinstance(v, (str, int)) else ""
+    delivery = got["delivery"].lower()
+    got["delivery"] = delivery if delivery in DELIVERIES else "none"
+    got["key_path"] = os.path.expanduser(got["key_path"]) if got["key_path"] else ""
+    return PushConfig(**got)
+
+
+def _b64u(b: bytes) -> str:
+    return base64.urlsafe_b64encode(b).rstrip(b"=").decode()
+
+
+def _es256_jwt(key_pem: bytes, key_id: str, team_id: str, iat: int) -> str:
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
+    key = serialization.load_pem_private_key(key_pem, password=None)
+    head = _b64u(json.dumps({"alg": "ES256", "kid": key_id}, separators=(",", ":")).encode())
+    claims = _b64u(json.dumps({"iss": team_id, "iat": iat}, separators=(",", ":")).encode())
+    r, s = decode_dss_signature(key.sign(f"{head}.{claims}".encode(), ec.ECDSA(hashes.SHA256())))
+    return f"{head}.{claims}.{_b64u(r.to_bytes(32, 'big') + s.to_bytes(32, 'big'))}"
+
+
+class ProviderToken:
+    """The APNs provider token (an ES256 JWT), minted from the key file and reused for TOKEN_TTL_S."""
+
+    def __init__(self, cfg: PushConfig, clock=time.time):
+        self._cfg, self._clock = cfg, clock
+        self._jwt, self._iat = None, 0
+        self._lock = threading.Lock()     # two sends at expiry must not both mint (429 TooManyProviderTokenUpdates)
+
+    def get(self) -> str:
+        with self._lock:
+            now = int(self._clock())
+            if self._jwt is None or now - self._iat >= TOKEN_TTL_S:
+                self._jwt = _es256_jwt(Path(self._cfg.key_path).read_bytes(), self._cfg.key_id, self._cfg.team_id,
+                                       now)
+                self._iat = now
+            return self._jwt
+
+    def invalidate(self) -> None:
+        with self._lock:
+            self._jwt = None
+
+
+def fingerprint(token: str) -> str:
+    """How a result or a log line names a device token: never the token itself."""
+    return hashlib.sha256(str(token).encode()).hexdigest()[:12]
+
+
+def _cut(text: str) -> str:
+    text = str(text or "").strip()
+    return text if len(text) <= BODY_MAX else text[:BODY_MAX - 1].rstrip() + "…"
+
+
+def card_payload(card: dict) -> dict:
+    """The APNs body for one card: who asks and what, its category, a thread per agent, a deep link to the card."""
+    return {
+        "aps": {"alert": {"title": _cut(card.get("title") or card.get("agent") or "Orchestra"),
+                          "body": _cut(card.get("body"))},
+                "category": card["kind"], "thread-id": card.get("agent") or "orchestra", "sound": "default"},
+        "card_id": card["id"], "kind": card["kind"], "deep_link": f"orchestra://card/{card['id']}",
+    }
+
+
+def summary_payload(n: int, *, quiet: bool) -> dict:
+    """The one push that stands for a burst's extra cards; later ones replace it on the device without a sound."""
+    body = f"{n} more card is waiting" if n == 1 else f"{n} more cards are waiting"
+    aps = {"alert": {"title": "Orchestra", "body": body}, "thread-id": "orchestra"}
+    if not quiet:
+        aps["sound"] = "default"
+    return {"aps": aps, "deep_link": "orchestra://cards"}
+
+
+def card_from_approval(row: dict) -> dict:
+    kind = "human_task" if row.get("kind") == "human_task" else "decision"
+    agent = str(row.get("from_agent") or "")
+    return {"id": row["id"], "kind": kind, "agent": agent, "title": agent, "body": str(row.get("question") or "")}
+
+
+def card_from_questionnaire(row: dict) -> dict:
+    agent = str(row.get("from_agent") or "")
+    n = row.get("question_count")
+    body = f"{row.get('title') or 'Questionnaire'}" + (f" ({n} questions)" if n else "")
+    return {"id": row["id"], "kind": "questionnaire", "agent": agent, "title": agent, "body": body}
+
+
+def choose_targets(tokens: list[dict]) -> list[dict]:
+    """One alert per person: every phone, iPad and Mac; a watch only when no phone or iPad is live (a worn watch shows
+    the phone's alert, never the Mac's)."""
+    phones = [t for t in tokens if t.get("platform") in PHONE_PLATFORMS]
+    macs = [t for t in tokens if t.get("platform") == "mac"]
+    watches = [] if phones else [t for t in tokens if t.get("platform") == "watch"]
+    return phones + macs + watches
+
+
+def _reason(text: str) -> str:
+    try:
+        got = json.loads(text or "{}").get("reason")
+    except (ValueError, AttributeError):
+        got = None
+    return str(got) if got else ""
+
+
+def _post_one(post, provider, tok: dict, body: str, collapse_id: str):
+    host = HOSTS.get(str(tok.get("env") or "").lower(), HOSTS["production"])
+    path = f"/3/device/{tok['token']}"
+    for attempt in (0, 1):
+        headers = {"authorization": f"bearer {provider.get()}", "apns-topic": tok["bundle_id"],
+                   "apns-push-type": "alert", "apns-priority": "10", "apns-collapse-id": collapse_id[:64],
+                   "apns-expiration": str(int(time.time()) + 24 * 3600)}
+        status, text = post(host, path, headers, body)
+        reason = _reason(text)
+        # Only an EXPIRED token is renewed. Apple refuses a new token more often than every 20 minutes
+        # (429 TooManyProviderTokenUpdates), so re-minting on InvalidProviderToken (a wrong key or team) or on
+        # the rate limit itself would only make the next push fail too.
+        if status == 403 and reason == "ExpiredProviderToken" and attempt == 0:
+            provider.invalidate()
+            continue
+        return status, reason
+    return status, reason
+
+
+def send_payload(payload: dict, collapse_id: str, targets: list[dict], *, provider, post, unregister) -> dict:
+    """Send one payload to each target. 410 Unregistered removes the token (APNs is the authority on a gone install);
+    every other refusal keeps it. Never raises for one token; results carry fingerprints, not tokens."""
+    body = json.dumps(payload, separators=(",", ":"))
+    out = {"sent": 0, "failed": 0, "results": []}
+    for tok in targets:
+        row = {"fp": fingerprint(tok.get("token", "")), "platform": tok.get("platform"), "env": tok.get("env")}
+        try:
+            status, reason = _post_one(post, provider, tok, body, collapse_id)
+        except Exception as e:  # noqa: BLE001 — one token's failure never stops the rest
+            status, reason = 0, type(e).__name__
+        row.update(status=status, reason=reason)
+        if status == 200:
+            out["sent"] += 1
+        else:
+            out["failed"] += 1
+            if status == 410:
+                try:
+                    unregister(tok["token"])
+                    row["unregistered"] = True
+                except Exception:  # noqa: BLE001
+                    pass
+        out["results"].append(row)
+    return out
+
+
+def send_card(card: dict, targets: list[dict], *, provider, post, unregister) -> dict:
+    return send_payload(card_payload(card), card["id"], targets, provider=provider, post=post, unregister=unregister)
+
+
+class BurstCap:
+    """At most `limit` card alerts per `window_s`; past it, ONE summary push (with a sound), then quiet updates of it,
+    until the window moves on. `overflow` counts the cards the summary stands for."""
+
+    def __init__(self, limit: int = 3, window_s: float = 60.0):
+        self.limit, self.window_s = limit, window_s
+        self._sent: list[float] = []
+        self.overflow = 0
+
+    def decide(self, now: float | None = None) -> str:
+        now = time.time() if now is None else now
+        self._sent = [t for t in self._sent if now - t < self.window_s]
+        if not self._sent:
+            self.overflow = 0
+        if len(self._sent) < self.limit and not self.overflow:
+            self._sent.append(now)
+            return "alert"
+        self.overflow += 1
+        return "summary" if self.overflow == 1 else "summary_quiet"
+
+    def summary_failed(self) -> None:
+        """The summary reached no device: the next one is the first (it sounds and counts from here)."""
+        self.overflow = 0
+
+
+class Http2Post:
+    """The real transport: one HTTP/2 client per host, kept open between pushes."""
+
+    def __init__(self, timeout: float = 10.0):
+        self._clients: dict = {}
+        self._timeout = timeout
+
+    def __call__(self, host, path, headers, body):
+        import httpx
+        c = self._clients.get(host)
+        if c is None:
+            c = self._clients[host] = httpx.Client(http2=True, base_url=f"https://{host}", timeout=self._timeout)
+        r = c.post(path, headers=headers, content=body.encode() if isinstance(body, str) else body)
+        return r.status_code, r.text
+
+    def close(self):
+        for c in self._clients.values():
+            try:
+                c.close()
+            except Exception:  # noqa: BLE001
+                pass
+        self._clients.clear()
