@@ -6,6 +6,7 @@ const { execFileSync } = require("child_process");
 const crypto = require("crypto");
 const { WebSocketServer } = require("ws");
 const { wsOriginDecision } = require("./dashboard-ws-origin");
+const { comboProxyVouched, safeEqual } = require("./dashboard-proxy-vouch");
 const { listedLoginShell } = require("./dashboard-login-shells");
 const { allowedLogins } = require("./dashboard-tailscale-users");
 let pty = null;
@@ -148,18 +149,8 @@ function tailscaleOperator(req) {
   const login = String(req.headers["tailscale-user-login"] || "").trim().toLowerCase();
   return !!login && allowed.includes(login);
 }
-// The front login proxy (combo-proxy, 2026-11-14) admits tailnet users without a cookie and
-// vouches for them with a shared secret header from a loopback peer. Trust that, timing-safe.
-function comboProxyVouched(req) {
-  const peer = req.socket && req.socket.remoteAddress;
-  if (!["127.0.0.1", "::1", "::ffff:127.0.0.1"].includes(peer)) return false;
-  const got = String(req.headers["x-orchestra-proxy-auth"] || "");
-  if (!got || !req.headers["x-orchestra-user"]) return false;
-  let want = "";
-  try { want = fs.readFileSync(process.env.ORCHESTRA_PROXY_AUTH_FILE || path.join(require("os").homedir(), ".secrets", "orchestra-proxy-auth.secret"), "utf8").trim(); } catch { return false; }
-  if (!want || got.length !== want.length) return false;
-  return crypto.timingSafeEqual(Buffer.from(got), Buffer.from(want));
-}
+// The front login proxy (combo-proxy, 2026-11-14) vouches for a tailnet caller with a shared secret header from a
+// loopback peer: dashboard-proxy-vouch.js (byte-exact, timing-safe, never throws; test_dashboard_proxy_vouch.py).
 function terminalSessionAllowed(req) {
   if (tailscaleOperator(req)) return true;
   if (comboProxyVouched(req)) return true;
@@ -170,7 +161,7 @@ function terminalSessionAllowed(req) {
   if (dot < 1) return false;
   const body = token.slice(0, dot), sig = token.slice(dot + 1);
   const expected = crypto.createHmac("sha256", secret).update(body).digest("base64url");
-  if (sig.length !== expected.length || !crypto.timingSafeEqual(Buffer.from(sig), Buffer.from(expected))) return false;
+  if (!safeEqual(sig, expected)) return false;   // bytes, never a throw: a crafted cookie must not crash the proxy
   try { const p = JSON.parse(Buffer.from(body, "base64url").toString()); return typeof p.exp === "number" && p.exp >= Date.now(); }
   catch { return false; }
 }

@@ -149,7 +149,7 @@ test('install role on the combo-proxy path: a verified stamp + combo admin + a l
   const prev = process.env.ORCHESTRA_PROXY_AUTH_FILE;
   process.env.ORCHESTRA_PROXY_AUTH_FILE = file;
   const combo = (h: Record<string, string>, addr = '127.0.0.1') =>
-    ({ headers: { 'x-orchestra-user': 'shaw', 'x-orchestra-role': 'admin', ...h }, socket: { remoteAddress: addr } }) as unknown as Request;
+    ({ headers: { 'x-orchestra-user': 'owner', 'x-orchestra-role': 'admin', ...h }, socket: { remoteAddress: addr } }) as unknown as Request;
   try {
     untrusted(() => {
       assert.equal(installRole(combo({ 'x-orchestra-proxy-auth': 'the-secret', 'x-orchestra-tailnet-login': 'Sam@X.net' }), USERS), 'admin');
@@ -161,6 +161,13 @@ test('install role on the combo-proxy path: a verified stamp + combo admin + a l
       assert.equal(installRole(combo({ 'x-orchestra-tailnet-login': 'sam@x.net' }), USERS), 'member', 'no secret');
       assert.equal(installRole(combo({ 'x-orchestra-proxy-auth': 'guess', 'x-orchestra-tailnet-login': 'sam@x.net' }), USERS), 'member', 'wrong secret');
       assert.equal(installRole(combo({ 'x-orchestra-proxy-auth': 'the-secret', 'x-orchestra-tailnet-login': 'sam@x.net' }, '100.64.0.9'), USERS), 'member', 'not loopback');
+      // a tailnet user who is not an admin, arriving through Serve, cannot borrow a forged admin stamp: the Serve
+      // login is read first and decides
+      assert.equal(installRole(combo({ 'tailscale-user-login': 'mo@y.net', 'x-orchestra-proxy-auth': 'the-secret', 'x-orchestra-tailnet-login': 'sam@x.net' }), USERS), 'member', 'serve login wins');
+      // the stamp names no user: not vouched
+      assert.equal(installRole(combo({ 'x-orchestra-user': '', 'x-orchestra-proxy-auth': 'the-secret', 'x-orchestra-tailnet-login': 'sam@x.net' }), USERS), 'member', 'no x-orchestra-user');
+      // a forged x-orchestra-user alone, with no secret, is nobody
+      assert.equal(installRole(combo({ 'x-orchestra-user': 'sam', 'x-orchestra-tailnet-login': 'sam@x.net' }), USERS), 'member', 'forged user, no secret');
     });
     // a secret file others can read is ignored
     chmodSync(file, 0o644);
