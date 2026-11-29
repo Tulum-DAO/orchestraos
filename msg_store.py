@@ -98,6 +98,43 @@ def _kick_suppressed() -> bool:
                 or os.environ.get("MSG_STORE_NO_KICK"))
 
 
+_SEND_TIME_PRIORITIES = ("critical", "high", "medium")
+
+
+def deliver_at_send(db_path, msg_id: str, priority: str) -> None:
+    """Send-time delivery: start scripts/send_time_delivery.py for this one message, detached, so an
+    idle seat gets it now instead of at the next router pass (which delivers one message at a time).
+    The sender never waits. The script delivers only through the router's own gates and claim, and
+    leaves anything else pending for the router. Same installed-bus rule as the kick; never for low
+    priority; off with SEND_TIME_DELIVERY=off or <state dir>/send-time-delivery.disabled. A failure
+    here never fails or delays the send."""
+    if _kick_suppressed() or priority not in _SEND_TIME_PRIORITIES:
+        return
+    try:
+        if (os.environ.get("SEND_TIME_DELIVERY") or "").strip().lower() in ("0", "off", "false", "no"):
+            return
+        if (Path(str(db_path)).parent / "send-time-delivery.disabled").exists():
+            return
+        target = _kick_target(db_path)
+        if target is None:
+            return
+        code_root, _router, data = target
+        script = code_root / "scripts" / "send_time_delivery.py"
+        if not script.is_file():
+            return
+        import subprocess
+        env = {k: v for k, v in os.environ.items() if k not in ("ORCH_DIR", "MSG_DB_PATH")}
+        env["ORCHESTRA_DIR"] = str(data)
+        logf = data / "logs" / "router.log"
+        sink = open(logf, "ab") if logf.parent.is_dir() else open(os.devnull, "wb")
+        with sink:
+            subprocess.Popen([sys.executable, str(script), msg_id], cwd=str(code_root), env=env,
+                             stdin=subprocess.DEVNULL, stdout=sink, stderr=sink,
+                             start_new_session=True, close_fds=True)
+    except Exception:      # noqa: BLE001 — send-time delivery must never cost a send
+        pass
+
+
 def kick_router_after_send(db_path) -> None:
     """Best-effort, non-blocking delivery pass right after a durable message commit.
 
@@ -894,6 +931,7 @@ class MessageStore:
                  _now(), json.dumps(sorted(set([from_agent, to_agent])))]
             )
             conn.commit()
+            deliver_at_send(self.db_path, msg_id, priority)
             kick_router_after_send(self.db_path)
             return msg_id
         finally:

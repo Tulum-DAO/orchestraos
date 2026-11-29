@@ -1771,6 +1771,27 @@ def confirm_processing(session: str, timeout: int = 20) -> bool:
     return False
 
 
+CONFIRM_WORKERS = 4
+_CONFIRM_POOL = None
+
+
+def _confirm_pool():
+    global _CONFIRM_POOL
+    if _CONFIRM_POOL is None:
+        from concurrent.futures import ThreadPoolExecutor
+        _CONFIRM_POOL = ThreadPoolExecutor(max_workers=CONFIRM_WORKERS, thread_name_prefix="confirm")
+    return _CONFIRM_POOL
+
+
+def _confirm_delivery(store, session: str, msg_id: str, agent: str) -> None:
+    """Stage 3 for one delivered row, off the delivery loop: acknowledge it when the seat visibly starts."""
+    if confirm_processing(session):
+        store.acknowledge(msg_id)
+        log(f"ACKNOWLEDGED {msg_id} -> {agent} (submitted + processing)")
+    else:
+        log(f"DELIVERED {msg_id} -> {agent} (submitted, no processing signal in 20s)")
+
+
 STALE_BANNER_MINUTES = 5   # §9.6 addendum: inject-time banner past this age
 
 
@@ -3183,6 +3204,7 @@ def main():
         # queued rows must not cost N probes). Cleared every cycle by scope.
         _down_cache = {}
         _down_errors = []          # (session, error) per failed probe THIS cycle
+        _confirms = []             # confirm_processing futures, drained before the pass ends
         for msg in pending:
             agent = msg["to_agent"]
 
@@ -3474,12 +3496,9 @@ def main():
                 store.deliver(msg["id"])
                 cooldowns[session] = now
                 delivered_to.add(session)
-                # Stage 3: confirm the agent actually started processing
-                if confirm_processing(session):
-                    store.acknowledge(msg["id"])
-                    log(f"ACKNOWLEDGED {msg['id']} -> {agent} (submitted + processing)")
-                else:
-                    log(f"DELIVERED {msg['id']} -> {agent} (submitted, no processing signal in 20s)")
+                # Stage 3: confirm the agent actually started processing. On the pool: the poll takes
+                # 3-20 s per seat, and inline it made a burst deliver one seat every ~6 s.
+                _confirms.append(_confirm_pool().submit(_confirm_delivery, store, session, msg["id"], agent))
             elif result == "stuck":
                 # Text sits in the agent's input box; Enter wouldn't take.
                 # Mark delivered (a re-pend would double-paste after the operator's
@@ -3523,6 +3542,13 @@ def main():
                         f"📪 Message {msg['id']} to {agent} DEAD-LETTERED after "
                         f"{st[1]} failed deliveries. Subject: {msg.get('subject')}"
                     )
+
+        # Every confirm started this pass finishes before the pass ends (ACKNOWLEDGED stays a pass's own line).
+        for _f in _confirms:
+            try:
+                _f.result()
+            except Exception as e:  # noqa: BLE001 — a failed confirm leaves the row delivered
+                log(f"confirm error (row stays delivered): {e!r}")
 
         # leg-4 act 2: ONE summary per (sender, target-class) at end of cycle —
         # never one notice per dead-lettered row (gm bind).
