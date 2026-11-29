@@ -22,6 +22,7 @@
 - Native live: pid 577388 at native-165766a (with ORCHESTRA_CONFIG). Watch Shaw's next call (session cron 552db862) -> mail gm its tool-run count.
 
 ## 2. Open Loops (in order)
+- [ ] **#735 card apr_c604ddc6 FILED** (head af76f8b, CI 20/20, native 423). gm msg_e565efce: on approve merge, then native respawn at a quiet minute with NO second GO (card says so); guard: test -f run.sh for target + rollback (native-165766a), pane cmd keeps ORCHESTRA_CONFIG. Message tools: when intake-dev's classification + daily_digest tables land (its card apr_2af34819), re-run contract check, then mail gm the PR number.
 - [ ] **Message tools BUILT** (~/wt/arturo-context-dev/msgs, feat/arturo-message-questions: e3bfa26 module + 4e30bde tools; 14 tests, 2 sabotages red; NOT pushed). Real store check (counts only): items 5812, contract cols OK, journal=delete (WAL not flipped yet), classification + daily_digest tables NOT there yet (module tolerates). Full services/arturo suite running. Then: codex, push, PR, CI, card draft to gm. Live needs: relay restart (text) + native respawn (voice).
 - [ ] **Follow-up (3) = PR #735** (head af76f8b): corpus at final head: tests 3249 lost 1 (intended temporal 'when it is under way') gained 15; real 2348 lost 0 gained 1. Native suite at af76f8b running; CI running. Then card draft to gm.
 - [ ] **Message tools DESIGN (worktree ~/wt/arturo-context-dev/msgs, branch feat/arturo-message-questions off ae02b90, nothing written yet):**
