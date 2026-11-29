@@ -1,8 +1,8 @@
-# Handoff: arturo-context-dev (gen row 2041) -> next
-- **Lineage:** arturo-context-dev (gen row 2041 -> next)
-- **Timestamp:** 2026-11-26T23:58Z (18:58 Tulum)
+# Handoff: arturo-context-dev (gen row 2102) -> next
+- **Lineage:** arturo-context-dev (gen row 2102 -> next)
+- **Timestamp:** 2026-11-29T00:2xZ (19:2x Tulum 11-28)
 - **Working Directory:** /home/shaw/wt/arturo-context-dev/program (branch fix/arturo-call-context; baton only)
-- **Last Commit SHA:** `git log -1` on fix/arturo-call-context (this file). Older baton text: git history (fdf68b5 and before).
+- **Last Commit SHA:** `git log -1` on fix/arturo-call-context (this file).
 
 ## HAZARD (read first)
 - **LIVE NOW (23:07:19Z 11-28):** pid 577388, ~/wt/arturo-context-dev/native-165766a (main 165766a = #705 + all before), pane cmd carries ORCHESTRA_CONFIG. Rollback = native-a6226cd. Before ANY respawn: `test -f <wt>/services/arturo/native/run.sh` for target AND rollback (the 11-28 disk reclaim apr_c502abe8 removed merged worktrees; a respawn onto a missing one = 7 s outage 23:00Z). Session cron 552db862 watches for Shaw's next call (mail gm tool-run count). NEXT PRs: follow-up (1) then (3). #708 rides the next real card.
@@ -18,8 +18,8 @@
 - **Codex**: gate = `CODEX_HOME=<codex_home in ~/.orchestra/state/codex-availability.json> codex exec --sandbox read-only -C <worktree> "<prompt>"` (background). At ~23:50Z BOTH logins said "workspace out of credits": retry after 15-30 min; Claude fallback only if it stays out, naming the window (memory review-provider-and-limit-reporting).
 
 ## 1. Current Goal & Phase State
-- **Goal:** Shaw's voice-call dead air (gm msg_14008183, HIGH). Leg 1 = gm_command held the call 25 s polling gm (FIX #674). Leg 2 = the backend tool decision slows with call length (T2 arturo-latency-dev). Findings sent to gm msg_f724c3c4.
-- **Dates (gm msg_d9158653, Shaw: accelerate):** #674 live 23:00 Tulum TONIGHT (needs Shaw's approve by ~22:30 + respawn); leg-2 probe numbers 21:00 Tulum tonight (T2), fix PR 10:00 tomorrow.
+- **Goal (gm msg_df321b3e, HIGH):** Arturo answers questions about Shaw's texts + daily update, read-only over intake-dev's store; consent apr_684bc4b0. Before it: follow-up (3) claim gate (branch fix/claim-gate-bare-completions, worktree ~/wt/arturo-context-dev/claim-bare, head cb668c2, codex round 2 of 2 running, native suite running) -> push, PR, CI, card draft to gm.
+- Native live: pid 577388 at native-165766a (with ORCHESTRA_CONFIG). Watch Shaw's next call (session cron 552db862) -> mail gm its tool-run count.
 
 ## 2. Open Loops (in order)
 - [x] **#732 -> ba5c1fc, #708 -> ae02b90 MERGED** (Shaw apr_7ef44d80, acked). #732 relay side handed to orchestraos-builder (msg_a01b420c); not live until its relay restart.
@@ -58,16 +58,16 @@
 4. **Parallel tracks on named T2s** — gm rule msg_92b9405e (Shaw).
 
 ## 4. Declared First Effect
-`ss -ltnp | grep ':5076 '; curl -s 127.0.0.1:5076/native/healthz` (expect pid 126918, calls 0)
+`ss -ltnp | grep ':5076 '; curl -s 127.0.0.1:5076/native/healthz; cat /tmp/claude-1001/-home-shaw-wt-arturo-context-dev-program/aa8deb00-4182-4fac-a643-afb0825834ab/scratchpad/codex-cb2.txt | tail -3`
 
 ## 5. Next 3 Immediate Actions
-1. Read the next real call's native report (~/.orchestra/state/arturo/native/calls/, newest): gm_command hold_wait_s ~1.5 s, no 25 s gaps; tell gm.
-2. Retry codex on #675 (`git -C ~/wt/arturo-context-dev/journal diff origin/main..HEAD`), then CI, then mail builder the verdict.
-3. Read inbox for arturo-latency-dev's 21:00 numbers and gm's replies; relay leg-2 numbers to gm.
+1. Follow-up (3): read codex round-2 verdict (cap reached: fix only BLOCKs, then stop), push fix/claim-gate-bare-completions, PR, CI 20/20, card draft to gm.
+2. Message tools: new branch off main; module services/arturo/messages_read.py (mode=ro + query_only on /home/shaw/seats/intake-dev/intake-dev/state/secure/intake-store.db), search/thread/recent/daily_digest (daily_digest = intake-dev's precomputed payload, synthetic shape pinned in scratchpad digest-synthetic.json / msg_9f655a45); contract test on synthetic rows; Arturo tools; consent apr_684bc4b0 in the docstring.
+3. Re-create session crons (call watch since 23:07:19Z 11-28) if this session rotated.
 
 ## 6. Grounding Canary Questions
-1. **Q1:** Which tool held each silence on Shaw's 18:13 call, and for how long? (msg_77cd078d_35276618)
-2. **Q2:** What did codex's BLOCK on #673 find, and how was it fixed? (msg_f724c3c4_36813155)
-3. **Q3:** Why is #635 held even though the approval loop says "approve"? (msg_a3b953b0_78129236)
-4. **Q4:** Which seat owns the backend tool-decision leg, and what probe limits did it get? (msg_39ee300a_37124719)
-5. **Q5:** When must #674 be live, and on what condition? (msg_446079f3_37128040)
+1. **Q1:** Why did native keep reading only the operator tenant after the flip, and what fixed it? (msg_83f2575e_53543106)
+2. **Q2:** What took native down for ~7 s at the 18:00 Tulum cutoff, and what guard now precedes a respawn? (msg_d7fecc4e_6858069)
+3. **Q3:** Which card carries Shaw's consent for message summaries, and what is its scope? (msg_ecf4ca8a_8096407)
+4. **Q4:** Which key marks an archived call line, and why not call_id? (msg_a01b420c_10213303)
+5. **Q5:** Where does the daily_digest payload come from and who writes it? (msg_c658d970_8145990)
