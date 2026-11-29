@@ -70,7 +70,8 @@ _DELIVERED_RE = re.compile(rf"\b{_DELIVERED}", re.I)
 _TEMPORAL_RE = re.compile(
     rf"\b(?:when(?:ever)?|(?<!for )(?<!at )once|after|until|till|as soon as)\s+"
     rf"(?:{_STATE_SUBJ}(?:'s|\s+is|\s+are|\s+was|\s+were|\s+has been|\s+have been|\s+gets|\s+get|\s+got|\s+goes|\s+go|"
-    rf"\s+went|\s+will be|'ll be)\s+)?(?:confirmed (?:to be |as )?)?(?:all\s+)?(?:{_STATE_WORD}|finished)\b"
+    rf"\s+went|'ve been|\s+will be|'ll be)\s+)?(?:now\s+|already\s+)?(?:confirmed (?:to be |as )?)?(?:all\s+)?"
+    rf"(?:{_STATE_WORD}|under ?way|finished)\b"
     r"(?!,?\s+(?:already|fine|anyway)\b)",
     re.I)
 # NOT claims, by design: progress/announcement tense ("I'm starting a seat called X to ..." is how the spawn read-back

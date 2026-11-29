@@ -33,6 +33,10 @@ NOT_CLAIMS = [
     "Tell me when the message got delivered.",
     "Your message was delivered successfully yesterday.",
     "If you think your message was delivered, check the chat.",
+    # codex round 2
+    "I'll tell you when your note is already saved.",
+    "I'll tell you once your changes've been saved.",
+    "I'll tell you when it is under way.",
 ]
 
 
