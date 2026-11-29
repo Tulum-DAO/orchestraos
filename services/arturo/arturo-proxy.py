@@ -2124,6 +2124,61 @@ TOOLS = [
             },
         },
     },
+    # Shaw's received messages (iMessage + WhatsApp), read-only (services/arturo/messages_read.py). Consent: card
+    # apr_684bc4b0 (2026-11-28): names + summaries / 20-word excerpts reach the voice model; nothing is ever sent.
+    {
+        "type": "function",
+        "function": {
+            "name": "messages_search",
+            "description": "Search the texts Shaw RECEIVED (iMessage, WhatsApp): who sent what, newest first, each as a name + one-line gist, never the full text. Use for 'what did Dana text me', 'did anyone message about the invoice', 'any messages from clients today'. Read-only: it never replies or sends.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "sender": {"type": "string", "description": "Part of the sender's name."},
+                    "thread": {"type": "string", "description": "Part of the chat/thread name (a group or a person)."},
+                    "text": {"type": "string", "description": "A word or phrase in the message."},
+                    "hours": {"type": "number", "description": "Only the last N hours (default: any time)."},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "messages_thread",
+            "description": "The last lines of one chat with a person or group, both sides (Shaw's own replies marked 'you'), each as a one-line gist. Use for 'what's going on with Dana', 'read me the Growth JV chat'.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "thread": {"type": "string", "description": "Part of the chat/thread name."},
+                    "n": {"type": "integer", "description": "How many lines (default 10, max 25)."},
+                },
+                "required": ["thread"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "messages_recent",
+            "description": "What Shaw received in the last N hours (default 24), personal chats left out, newest first, each with its category (client, partner, scheduling, ...). Use for 'any new messages', 'what came in today'.",
+            "parameters": {
+                "type": "object",
+                "properties": {"hours": {"type": "number", "description": "How far back, in hours (default 24, max 168)."}},
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "daily_update",
+            "description": "Shaw's prepared daily update from his messages: work items, what is done, what is waiting, by person and category. Use for 'give me my daily update', 'what's on my plate from yesterday'. Ask which day if unclear; default today.",
+            "parameters": {
+                "type": "object",
+                "properties": {"date": {"type": "string", "description": "'today', 'yesterday' or YYYY-MM-DD (default today, Tulum)."}},
+            },
+        },
+    },
     {
         "type": "function",
         "function": {
@@ -2904,6 +2959,31 @@ def _as_turn(turn, fn, *a, **kw):
 
 def _promise_or_refusal(result, promise):
     return _named(_NOT_FROM_HERE) if str(result or "").startswith("NOT RUN") else promise
+
+
+def _messages_tool(name, args):
+    """Shaw's received messages, read-only (messages_read; consent apr_684bc4b0). Never the full text, never a send.
+    Not in _NON_FLEET_ALLOWED: only the fleet and Shaw's owner devices reach it."""
+    from services.arturo import messages_read as _mr
+    try:
+        if name == "messages_search":
+            hours = args.get("hours")
+            since = time.time() - float(hours) * 3600 if hours else None
+            rows = _mr.search(sender=args.get("sender"), thread=args.get("thread"), text=args.get("text"), since=since)
+            return _mr.say_rows(rows, "No received message matches that.")
+        if name == "messages_thread":
+            return _mr.say_rows(_mr.thread(args.get("thread", ""), n=args.get("n", 10)), "No chat by that name.")
+        if name == "messages_recent":
+            return _mr.say_rows(_mr.recent(args.get("hours", 24)), "Nothing new came in then.")
+        day = _mr.resolve_date(args.get("date"))
+        return _mr.say_digest(_mr.daily_digest(day), day)
+    except _mr.StoreUnavailable:
+        return "The message store isn't reachable right now."
+    except ValueError:
+        return "I need a date like today, yesterday or 2026-11-28."
+    except Exception as e:  # noqa: BLE001 — a lookup never breaks the turn
+        log.warning(f"{name} failed: {e!r}")
+        return "I couldn't read the messages just now."
 
 
 def _is_fleet(turn):
@@ -5393,6 +5473,9 @@ def _execute_tool_raw(name, args, user_turns=None):
 
     elif name == "recent_work":
         return _recent_work(args.get("hours", 24))
+
+    elif name in ("messages_search", "messages_thread", "messages_recent", "daily_update"):
+        return _messages_tool(name, args)
 
     elif name == "read_agent_conversation":
         agent_id = args.get("agent_id", "")

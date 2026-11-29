@@ -123,3 +123,32 @@ def test_spoken_answers_are_names_and_gists(tmp_path):
     assert d.startswith(f"Daily update for {DIGEST['date']}: 5 work items, 2 done, 1 waiting.")
     assert "Dana" in d and "waiting" in d
     assert mr.say_digest(None, "2026-11-28") == "No daily update has been prepared for 2026-11-28 yet."
+
+
+# ---- the Arturo tools on top (arturo-proxy) ----------------------------------------------------------------------
+from services.arturo.test_text_turn_brain import P  # noqa: E402,F401 — the shared proxy fixture (ARTURO_STATE in tmp)
+
+
+def test_the_tools_answer_the_fleet_and_shaws_devices_only(P, tmp_path, monkeypatch):
+    monkeypatch.setenv(mr.STORE_ENV, str(_store(tmp_path)))
+    for who in ("fleet", "owner:dev1"):
+        out = P._as_turn({"principal": who}, P.execute_tool, "messages_search", {"sender": "dana"})
+        assert "asks to move Thursday to Friday" in out and "can we move" not in out, (who, out)
+    for who in ("device:x", ""):
+        out = P._as_turn({"principal": who}, P.execute_tool, "messages_search", {"sender": "dana"})
+        assert "Thursday" not in out, (who, out)
+    assert "messages_search" not in P._NON_FLEET_ALLOWED and "daily_update" not in P._NON_FLEET_ALLOWED
+
+
+def test_the_daily_update_tool_reads_intake_devs_digest(P, tmp_path, monkeypatch):
+    monkeypatch.setenv(mr.STORE_ENV, str(_store(tmp_path)))
+    out = P._as_turn({"principal": "fleet"}, P.execute_tool, "daily_update", {"date": DIGEST["date"]})
+    assert out.startswith(f"Daily update for {DIGEST['date']}")
+    out = P._as_turn({"principal": "fleet"}, P.execute_tool, "daily_update", {"date": "not a date"})
+    assert "today, yesterday" in out
+
+
+def test_a_missing_store_is_said_plainly(P, tmp_path, monkeypatch):
+    monkeypatch.setenv(mr.STORE_ENV, str(tmp_path / "gone.db"))
+    out = P._as_turn({"principal": "fleet"}, P.execute_tool, "messages_recent", {})
+    assert out == "The message store isn't reachable right now."
