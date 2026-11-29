@@ -152,3 +152,17 @@ def test_a_missing_store_is_said_plainly(P, tmp_path, monkeypatch):
     monkeypatch.setenv(mr.STORE_ENV, str(tmp_path / "gone.db"))
     out = P._as_turn({"principal": "fleet"}, P.execute_tool, "messages_recent", {})
     assert out == "The message store isn't reachable right now."
+
+
+def test_like_wildcards_in_a_name_are_literal(tmp_path):
+    p = str(_store(tmp_path))
+    assert mr.search(sender="_", path=p) == [] and mr.search(sender="%", path=p) == []
+    assert mr.thread("_", path=p) == []
+
+
+def test_a_messages_result_fences_the_rest_of_a_text_turn(P, tmp_path, monkeypatch):
+    # other people's words came back: actions wait for Shaw's next words, as on a voice call
+    monkeypatch.setenv(mr.STORE_ENV, str(_store(tmp_path)))
+    turn = {"principal": "fleet"}
+    P._as_turn(turn, P.execute_tool, "messages_recent", {})
+    assert turn.get("fenced") is True and P._is_fleet(turn) is False

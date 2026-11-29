@@ -2965,6 +2965,11 @@ def _messages_tool(name, args):
     """Shaw's received messages, read-only (messages_read; consent apr_684bc4b0). Never the full text, never a send.
     Not in _NON_FLEET_ALLOWED: only the fleet and Shaw's owner devices reach it."""
     from services.arturo import messages_read as _mr
+    # Other people's words come back: like a voice turn after any result (native tools.py G1'), this turn is fenced
+    # down to the allowlist for the rest of it, so a received text can never steer an action before Shaw speaks.
+    turn = _TEAM_TURN.get()
+    if isinstance(turn, dict):
+        turn["fenced"] = True
     try:
         if name == "messages_search":
             hours = args.get("hours")

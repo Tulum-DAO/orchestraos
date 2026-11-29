@@ -14,6 +14,7 @@ import json
 import os
 import sqlite3
 import time
+from contextlib import closing
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
@@ -67,7 +68,7 @@ def _row(r, klass=None):
 
 
 def _query(where, args, limit, path=None, work_only=False):
-    with _connect(path) as conn:
+    with closing(_connect(path)) as conn:
         joined = _has_table(conn, "classification")
         sel = ", ".join(f"i.{c}" for c in ITEM_COLS)
         if joined:
@@ -84,14 +85,20 @@ def _query(where, args, limit, path=None, work_only=False):
     return [_row(r, r["klass"]) for r in rows]
 
 
+def _like(val):
+    """A substring pattern with LIKE's own % and _ taken literally (ESCAPE '\\')."""
+    v = str(val).lower().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    return f"%{v}%"
+
+
 def search(sender=None, thread=None, text=None, since=None, until=None, limit=10, path=None):
     """Messages Shaw RECEIVED matching every given filter (case-insensitive substrings; since/until = epoch seconds),
     newest first."""
     where, args = ["(i.from_me IS NULL OR i.from_me = 0)"], []
     for col, val in (("sender", sender), ("thread", thread), ("text", text)):
         if val:
-            where.append(f"lower(coalesce(i.{col}, '')) LIKE ?")
-            args.append(f"%{str(val).lower()}%")
+            where.append(f"lower(coalesce(i.{col}, '')) LIKE ? ESCAPE '\\'")
+            args.append(_like(val))
     if since is not None:
         where.append("i.ts >= ?")
         args.append(int(since))
@@ -105,7 +112,7 @@ def thread(thread_name, n=10, path=None):
     """The last n lines of one thread, both sides (from_me says which were Shaw's), newest first."""
     if not thread_name:
         return []
-    return _query(["lower(coalesce(i.thread, '')) LIKE ?"], [f"%{str(thread_name).lower()}%"], n, path)
+    return _query(["lower(coalesce(i.thread, '')) LIKE ? ESCAPE '\\'"], [_like(thread_name)], n, path)
 
 
 def recent(hours=24, path=None, now=None):
@@ -130,7 +137,7 @@ def resolve_date(date=None, tz="America/Cancun", now=None):
 def daily_digest(date=None, path=None, now=None):
     """intake-dev's precomputed digest for that day (a dict), or None when it has not written one."""
     day = resolve_date(date, now=now)
-    with _connect(path) as conn:
+    with closing(_connect(path)) as conn:
         if not _has_table(conn, "daily_digest"):
             return None
         r = conn.execute("SELECT payload FROM daily_digest WHERE date = ?", (day,)).fetchone()
