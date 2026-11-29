@@ -13,6 +13,7 @@ COMPLETIONS = [
     # the same shapes, other words
     "It went through.", "That went through fine.", "Your message was delivered.", "Your reminder has been written down.",
     "That's already done.", "The text got delivered.", "Your request went through successfully.",
+    "It went through, so you're set.", "Your message was delivered, and gm has it.",
 ]
 
 NOT_CLAIMS = [
@@ -27,6 +28,11 @@ NOT_CLAIMS = [
     "Tell me when the message is delivered.",
     "I'll tell you when your note has been written down.",
     "I'll let you know as soon as your changes go through.",
+    # codex round 1 on this change
+    "Let me know when your note has been confirmed to be saved.",
+    "Tell me when the message got delivered.",
+    "Your message was delivered successfully yesterday.",
+    "If you think your message was delivered, check the chat.",
 ]
 
 

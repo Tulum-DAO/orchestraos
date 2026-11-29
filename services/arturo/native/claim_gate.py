@@ -45,19 +45,22 @@ _STATE_SUBJ = (r"(?:it|that|this|(?:the|your) (?:task|seat|agent|note|message|re
 _STATE_WORD = (r"(?:done|saved|started|sent|running|set up|created|launched|queued|noted|taken care of|handled|"
                r"on its way|up|live|written down|delivered|broadcast|through)")
 # A DELIVERY said in the past ("the message was delivered", "it went through") is a completion only when it ends its
-# clause: "was delivered yesterday" / "went through a restart" are history, and "if/whether it went through" asks. The
-# clause end is punctuation, never the end of the words so far: streamed, "...was delivered" would otherwise be cut off
-# before "yesterday" arrives.
-_DELIVERED = (rf"(?<!\bif )(?<!\bwhether ){_STATE_SUBJ}\s+(?:was|were|got|went)\s+(?:delivered|broadcast|through)"
-              r"(?=\s*[.!,;:]|\s+(?:fine|okay|ok|successfully)\b)")
+# clause: "was delivered yesterday" / "went through a restart" are history. The clause end is punctuation (after at most
+# one fine/ok/successfully), never the end of the words so far: streamed, "...was delivered" or "...delivered
+# successfully" would otherwise be cut off before "yesterday" arrives (codex round 1).
+_DELIVERED = (rf"{_STATE_SUBJ}\s+(?:was|were|got|went)\s+(?:delivered|broadcast|through)"
+              r"(?:\s+(?:fine|okay|ok|successfully))?(?=\s*[.!,;:])")
+# A CONDITIONAL clause asks, it claims nothing: "if (you think) your message was delivered, ..." / "whether it went
+# through". Set aside up to its punctuation, for the delivery recogniser only (main's recognisers are unchanged).
+_CONDITIONAL_RE = re.compile(r"\b(?:if|whether|unless)\b[^.!?;:,]*", re.I)
 _STATE_RES = [
     re.compile(rf"\b{_STATE_SUBJ}(?:'s| is| are| has been| have been|'ve been)\s+(?:now\s+|already\s+)?"
                r"(?:confirmed (?:to be |as )?)?"
                r"(?P<word>done|saved|started|sent|running|set up|created|launched|queued|noted|taken care of|handled|"
                r"on its way|under ?way|up|live|written down|delivered|broadcast)\b", re.I),
     re.compile(r"\b(?:all )?(?:done|finished)[.!]|\btaken care of\b|\bconsider it done\b", re.I),
-    re.compile(rf"\b{_DELIVERED}", re.I),
 ]
+_DELIVERED_RE = re.compile(rf"\b{_DELIVERED}", re.I)
 # A TEMPORAL clause says when something will be so, not that it is: "I'll let you know when it's done" (codex round 8
 # on #698, parent msg_00c4361e). Only the clause itself is set aside, so "It's done, I'll tell you when the next one
 # is" and "When you asked, it's done" stay claims. It is a prefix of the words, so it holds while they stream in.
@@ -66,8 +69,8 @@ _STATE_RES = [
 # restart it when it's running fine?"), so it stays a claim (review round 3).
 _TEMPORAL_RE = re.compile(
     rf"\b(?:when(?:ever)?|(?<!for )(?<!at )once|after|until|till|as soon as)\s+"
-    rf"(?:{_STATE_SUBJ}(?:'s|\s+is|\s+are|\s+has been|\s+have been|\s+gets|\s+get|\s+goes|\s+go|\s+will be|'ll be)\s+)?"
-    rf"(?:all\s+)?(?:{_STATE_WORD}|finished)\b"
+    rf"(?:{_STATE_SUBJ}(?:'s|\s+is|\s+are|\s+was|\s+were|\s+has been|\s+have been|\s+gets|\s+get|\s+got|\s+goes|\s+go|"
+    rf"\s+went|\s+will be|'ll be)\s+)?(?:confirmed (?:to be |as )?)?(?:all\s+)?(?:{_STATE_WORD}|finished)\b"
     r"(?!,?\s+(?:already|fine|anyway)\b)",
     re.I)
 # NOT claims, by design: progress/announcement tense ("I'm starting a seat called X to ..." is how the spawn read-back
@@ -95,7 +98,7 @@ def claim_kinds(text):
     kinds = list(dict.fromkeys(("action", cls) for cls, r in _ACTION_RES if r.search(text)))
     said = _TEMPORAL_RE.sub(" ", text)                       # state only: a temporal clause hides no action claim
     words = [m.group("word") for m in _STATE_RES[0].finditer(said)]
-    other = any(r.search(said) for r in _STATE_RES[1:])
+    other = any(r.search(said) for r in _STATE_RES[1:]) or bool(_DELIVERED_RE.search(_CONDITIONAL_RE.sub(" ", said)))
     if words and not other and all(_PROGRESS.match(w) for w in words):
         kinds.append(("state", "progress"))                 # every state claim in it is progress, nothing completes
     elif words or other:
