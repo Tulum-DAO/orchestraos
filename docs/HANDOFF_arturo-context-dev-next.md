@@ -22,6 +22,7 @@
 - Native live: pid 577388 at native-165766a (with ORCHESTRA_CONFIG). Watch Shaw's next call (session cron 552db862) -> mail gm its tool-run count.
 
 ## 2. Open Loops (in order)
+- [ ] **Message tools BUILT** (~/wt/arturo-context-dev/msgs, feat/arturo-message-questions: e3bfa26 module + 4e30bde tools; 14 tests, 2 sabotages red; NOT pushed). Real store check (counts only): items 5812, contract cols OK, journal=delete (WAL not flipped yet), classification + daily_digest tables NOT there yet (module tolerates). Full services/arturo suite running. Then: codex, push, PR, CI, card draft to gm. Live needs: relay restart (text) + native respawn (voice).
 - [ ] **Follow-up (3) = PR #735** (head af76f8b): corpus at final head: tests 3249 lost 1 (intended temporal 'when it is under way') gained 15; real 2348 lost 0 gained 1. Native suite at af76f8b running; CI running. Then card draft to gm.
 - [ ] **Message tools DESIGN (worktree ~/wt/arturo-context-dev/msgs, branch feat/arturo-message-questions off ae02b90, nothing written yet):**
   - module services/arturo/messages_read.py: open `file:<path>?mode=ro` + `PRAGMA query_only=1`, path /home/shaw/seats/intake-dev/intake-dev/state/secure/intake-store.db (env override for tests); items cols pinned; classification join; daily_digest(date) returns intake-dev's payload (shape in scratchpad digest-synthetic.json = msg_9f655a45); gist = summary else <=20-word excerpt; 'personal' klass out of work views; never write.
