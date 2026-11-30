@@ -2029,3 +2029,24 @@ def test_each_reply_is_timed_from_the_end_of_the_callers_voice_to_the_first_fram
     assert t["voiced_end_s"] < t["transcript_end_s"] < t["model_audio_s"] <= t["sent_s"], t
     assert t["model_audio_s"] - t["voiced_end_s"] >= 0.35, t     # the 0.1 s quiet + 0.3 s wait, measured from voice
     assert t["voice_to_sent_s"] == round(t["sent_s"] - t["voiced_end_s"], 3), t
+
+
+def test_a_reply_is_never_credited_with_an_earlier_or_later_utterances_frame():
+    """codex review of the turn timing: a new utterance must not inherit the last one's queued frame, and an utterance
+    nothing of which was sent (claim gate / barge) keeps sent_s None instead of taking the next frame."""
+    c = srv.NativeCall.__new__(srv.NativeCall)
+    c._accepted, c._turn_lat, c._turn_open, c._turn_frame = time.monotonic(), [], None, None
+    c.session = type("S", (), {"_last_user_t": None})()
+    c.downlink = srv.DownlinkPacer("t")
+    c.out = asyncio.Queue()
+    c._voiced_end = time.monotonic()
+    c._time_reply(time.monotonic())
+    old = b"\x01\x00" * 160
+    c.emit(old)                                         # utterance 1's first frame, still queued
+    c._voiced_end = time.monotonic() + 0.01
+    c._time_reply(time.monotonic() + 0.02)              # utterance 2 starts before it was sent
+    new = b"\x02\x00" * 160
+    c.emit(new)
+    assert c._turn_frame is new
+    c._sent_reply()
+    assert c._turn_lat[0]["sent_s"] is None and c._turn_lat[1]["sent_s"] is not None

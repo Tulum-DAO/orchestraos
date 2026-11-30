@@ -493,6 +493,7 @@ class NativeCall:
         self._turn_open = {"voiced_end_s": rel(voiced), "transcript_end_s": rel(heard) if heard else None,
                            "model_audio_s": rel(now), "sent_s": None}
         self._turn_lat.append(self._turn_open)
+        self._turn_frame = None                  # a frame still queued from the last utterance is not this one's
 
     def _sent_reply(self):
         t, self._turn_open, self._turn_frame = self._turn_open, None, None
@@ -610,6 +611,8 @@ class NativeCall:
     def _end_utterance(self, now):
         for pcm in self.gate.end_utterance(now):
             self.emit(pcm)
+        if self._turn_open is not None and self._turn_frame is None:
+            self._turn_open = None               # nothing of it reached the phone (claim gate / barge): sent_s stays None
         self.emit({"type": "audio_end"})                  # ios item 1: the client's turn-end signal
         self._force_muted = False
         self._arturo_row_done = True
