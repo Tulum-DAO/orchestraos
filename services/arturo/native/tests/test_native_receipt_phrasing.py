@@ -115,8 +115,7 @@ def test_the_invariant_a_progress_phrase_never_lets_a_main_blocked_completion_th
             assert blocked(f"{p} {x}") and blocked(f"{x} {p}"), (p, x)
 
 
-@pytest.mark.xfail(strict=True, reason="pre-existing gap in main's recognisers (they miss these ALONE too): a "
-                                       "follow-up to the classifier itself, listed in #698's limits")
+# Were strict xfails (#698's listed limits); the classifier follow-up recognises them alone now.
 @pytest.mark.parametrize("x", ["Your note has been written down.", "I wrote the note.", "Your changes went through.",
                                "The message has been broadcast.", "The message was delivered.",
                                "Your note is confirmed to be saved already.", "That's already saved."])
