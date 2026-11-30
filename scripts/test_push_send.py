@@ -259,3 +259,43 @@ def test_questionnaire_direct_delivery(env, monkeypatch, tmp_path):
     qid = qstore.create("pm", "Launch plan", [{"prompt": "When?", "kind": "free_text"}])
     N.notify_questionnaire(qid, store=qstore)
     assert calls[0]["body"] == {"qnr_id": qid} and ntfy == [] and qstore.get(qid)["notified_at"]
+
+
+def _apns_claim(field, rid):
+    L = N._ledger()
+    return L.claim_direct("notify.apns", {"card_id": rid}, actor="other-notifier", policy="at_least_once")
+
+
+def test_a_push_already_in_flight_is_never_doubled_by_ntfy(env, monkeypatch, tmp_path):
+    """codex BLOCK at 1e6942d3: a second notify (the cron backstop overlapping the inline one) found the APNs claim
+    executing and fell through to ntfy, so the card could buzz twice. It now leaves the card to the push in flight."""
+    ledger, calls, ntfy = _notify_env(monkeypatch, tmp_path, {"ok": True, "sent": 1})
+    rid = _card(ledger)
+    _apns_claim("card_id", rid)                       # another process is pushing this card right now
+    N.notify(rid, store=ledger)
+    assert calls == [] and ntfy == []
+    assert not ledger.get(rid)["notified_at"]         # the process in flight stamps it (or falls back itself)
+
+
+def test_a_questionnaire_push_in_flight_is_never_doubled(env, monkeypatch, tmp_path):
+    _l, calls, ntfy = _notify_env(monkeypatch, tmp_path, {"ok": True, "sent": 1})
+    qstore = QuestionnaireStore(db_path=str(tmp_path / "q.db")); qstore.migrate()
+    qid = qstore.create("pm", "Launch plan", [{"prompt": "When?", "kind": "free_text"}])
+    _apns_claim("qnr_id", qid)
+    N.notify_questionnaire(qid, store=qstore)
+    assert calls == [] and ntfy == []
+
+
+def test_a_push_whose_resend_is_spent_still_falls_back_to_ntfy(env, monkeypatch, tmp_path):
+    """Twice uncertain (the network call may or may not have reached Apple, both times): the ledger refuses a third
+    APNs try, and the card still gets its ntfy push rather than none."""
+    ledger, calls, ntfy = _notify_env(monkeypatch, tmp_path, {"ok": True, "sent": 1})
+    # The second uncertain files the ledger's own card (and pushes it through a fresh notify): not under test here,
+    # and it must not reach for the install's gateway token.
+    monkeypatch.setattr(N._ledger(), "_file_uncertain_card", lambda row: None)
+    rid = _card(ledger)
+    for _ in range(2):
+        c = _apns_claim("card_id", rid)
+        N._ledger().finish(c["action_hash"], "uncertain", "timeout during send")
+    N.notify(rid, store=ledger)
+    assert calls == [] and len(ntfy) == 1 and ledger.get(rid)["notified_at"]
