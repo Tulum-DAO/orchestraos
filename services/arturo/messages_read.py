@@ -23,6 +23,8 @@ DEFAULT_STORE = os.path.expanduser("~/seats/intake-dev/intake-dev/state/secure/i
 EXCERPT_WORDS = 20
 MAX_ROWS = 25
 PERSONAL = "personal"
+NOT_WORK = (PERSONAL, "automated")   # never read out in the daily update
+DIGEST_SAY_MAX = 10                   # work items named aloud; the rest are counted
 ITEM_COLS = ("id", "source", "thread", "sender", "from_me", "ts", "text", "summary", "due", "meta")
 
 
@@ -176,10 +178,11 @@ def say_digest(payload, day):
     head = (f"Daily update for {payload.get('date', day)}: {c.get('work_items', 0)} work items, "
             f"{c.get('done', 0)} done, {c.get('waiting', 0)} waiting.")
     lines = [head]
-    for it in payload.get("items") or []:
-        if not isinstance(it, dict) or it.get("klass") == PERSONAL:
-            continue
+    work = [it for it in payload.get("items") or [] if isinstance(it, dict) and it.get("klass") not in NOT_WORK]
+    for it in work[:DIGEST_SAY_MAX]:
         due = f" (due {it['due']})" if it.get("due") else ""
         lines.append(f"- {it.get('status', '?')}: {it.get('sender') or it.get('thread') or 'someone'}"
                      f" [{it.get('klass') or '?'}]: {it.get('summary') or ''}{due}")
+    if len(work) > DIGEST_SAY_MAX:
+        lines.append(f"...and {len(work) - DIGEST_SAY_MAX} more work items.")
     return "\n".join(lines)

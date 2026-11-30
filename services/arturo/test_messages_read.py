@@ -125,6 +125,23 @@ def test_spoken_answers_are_names_and_gists(tmp_path):
     assert mr.say_digest(None, "2026-11-28") == "No daily update has been prepared for 2026-11-28 yet."
 
 
+def test_a_busy_day_is_spoken_short_work_only(tmp_path):
+    """A real day carried 188 items (120 personal, some automated): the update names work items only, at most
+    DIGEST_SAY_MAX of them, and says how many more there are (11-30: a 69-line answer is not a voice answer)."""
+    items = ([{"id": f"im:{i}", "sender": f"Client {i}", "klass": "client", "summary": f"ask {i}", "status": "waiting"}
+              for i in range(30)]
+             + [{"id": f"im:p{i}", "sender": f"Friend {i}", "klass": "personal", "summary": "dinner", "status": "waiting"}
+                for i in range(5)]
+             + [{"id": f"im:a{i}", "sender": "Bank", "klass": "automated", "summary": "code 1234", "status": "waiting"}
+                for i in range(5)])
+    payload = {"date": "2026-11-22", "counts": {"work_items": 30, "done": 0, "waiting": 30}, "items": items}
+    said = mr.say_digest(payload, "2026-11-22")
+    lines = said.splitlines()
+    assert len([l for l in lines if l.startswith("- ")]) == mr.DIGEST_SAY_MAX
+    assert lines[-1] == f"...and {30 - mr.DIGEST_SAY_MAX} more work items."
+    assert "Friend" not in said and "Bank" not in said and "code 1234" not in said
+
+
 # ---- the Arturo tools on top (arturo-proxy) ----------------------------------------------------------------------
 from services.arturo.test_text_turn_brain import P  # noqa: E402,F401 — the shared proxy fixture (ARTURO_STATE in tmp)
 
