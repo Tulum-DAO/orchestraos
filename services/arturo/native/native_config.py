@@ -85,14 +85,23 @@ def backend_context(ctx, budget):
     return "\n".join(head + [f"({dropped} older line(s) not shown)"] + keep + lines[-1:])
 
 
-def session_start_frame(tools, voice=None, context="", fallback=False):
+GREETED_START = ("START: the app has already greeted Shaw out loud for you (\"Hey Shaw.\"). Do not greet him again. "
+                 "Wait for him to speak, then answer what he says.")
+
+
+def session_start_frame(tools, voice=None, context="", fallback=False, greeted=False):
     """`context`: the thread above this call (call_context.opening). After the rules, but in LIVE before the closing
     START paragraph: the greet only fires when START is the last thing in the instructions (10-16 probe; the
     2026-11-25 probe with the thread after it never greeted), and only when the thread is fenced as over (fenced()).
+    `greeted`: the app already played "Hey Shaw" at the tap; the closing START rule then says wait, not greet.
     `fallback`: the known-good delegation config, for the one retry after the provider rejects ours: the default backend
     model and only the baseline delegation keys. Any delegation override added later must be dropped here too."""
     p = prompts()
     live, backend = p["live"], p["backend"]
+    if greeted:                                    # gm msg_689c4c9d: the app played the greeting; START stays LAST
+        paras = live.strip().split("\n\n")
+        if paras[-1].startswith("START:"):
+            live = "\n\n".join(paras[:-1] + [GREETED_START])
     if context and context.strip():
         ctx = fenced(context.strip())
         paras = live.strip().split("\n\n")

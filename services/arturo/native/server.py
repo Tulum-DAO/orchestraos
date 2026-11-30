@@ -76,6 +76,8 @@ BACKEND_REJECTED_LINE = ("The connection to your tools was lost in this call. Sa
                          "\"I've lost my connection to my tools; please call back.\"")
 NO_INPUT_S = 6.0           # gm msg_5b124db0: a live call this old with no input tells the client why it is silent
 DOWNLINK_WARN_S = float(os.environ.get("ARTURO_NATIVE_DOWNLINK_WARN_S", "2.0"))
+# gm msg_689c4c9d: the app greets at the tap, so Shaw may answer before the start frame; keep his last few seconds
+PRE_START_MAX_S = float(os.environ.get("ARTURO_NATIVE_PRE_START_MAX_S", "10"))
 # gm's answer to a question a call asked lands in that call's chat thread (services/arturo/gm_answers.py), swept this
 # often; "0" in ARTURO_NATIVE_GM_ANSWERS switches it off. It lives and dies with this service.
 GM_ANSWERS_SWEEP_S = 60.0
@@ -413,6 +415,8 @@ class NativeCall:
         self._out_speech_t = 0.0
         # 10-16 call native-c2e8af2f7a10: OpenAI billed 0.0 s and nothing here could say where the audio stopped.
         self.up_frames = self.up_bytes = self.up_pre_start = 0
+        self._pre_start, self._pre_start_s, self.up_pre_start_kept = collections.deque(), 0.0, 0
+        self.greeted = False             # the app played its own greeting at the tap (start frame "greeted": true)
         self.up_speech_s = 0.0
         self.up_first_s = None
         self.no_input = None             # None | "no_audio" | "provider_not_ready" | "provider_not_hearing"
@@ -650,7 +654,8 @@ class NativeCall:
         tools, opening = self._start_args
         self.backend_fallback = "sent"
         try:
-            self.driver.send(native_config.session_start_frame(tools, context=opening, fallback=True))
+            self.driver.send(native_config.session_start_frame(tools, context=opening, fallback=True,
+                                                               greeted=self.greeted))
         except Exception as e:  # noqa: BLE001 — any failure here is a call without tools: say so, never go silent
             log.warning(f"native {self.binding.conversation_id}: BACKEND-FALLBACK start failed: {e!r}")
             self.backend_fallback = "failed"
@@ -721,6 +726,7 @@ class NativeCall:
                         if d.get("mode") == "offline":
                             self.mode = "offline"
                             self._use(self.server.offline_tools, self.server.offline_tools)
+                        self.greeted = d.get("greeted") is True
                         if d.get("settle") == "wait":
                             self.session.settle = native_config.SETTLE
                         if not await self._start():
@@ -823,7 +829,11 @@ class NativeCall:
         self.opening_info = {**call_context.describe(opening), **_OPENING_UNREAD,
                              **(getattr(opening, "info", None) or {}), "skipped": skipped}
         self._start_args = (self.toolset.declared_tools(self.binding), opening)
-        self.driver.send(native_config.session_start_frame(self._start_args[0], context=opening))
+        self.driver.send(native_config.session_start_frame(self._start_args[0], context=opening, greeted=self.greeted))
+        kept, self._pre_start = list(self._pre_start), collections.deque()
+        self.up_pre_start_kept = len(kept)
+        for pcm in kept:                                           # after session.start, in order: words said over
+            self._uplink(pcm)                                      # the app's greeting reach the model
         if threaded:
             try:
                 self.chat_feed = (self.server.page_feed_factory(self.page_thread, principal=self.binding.principal) if self.page_thread
@@ -1068,7 +1078,11 @@ class NativeCall:
         if self.closed:
             return
         if self.t0 is None:
-            self.up_pre_start += 1                                 # the phone streams before start: dropped, counted
+            self.up_pre_start += 1                                 # the phone streams before start: kept, counted
+            self._pre_start.append(pcm)
+            self._pre_start_s += len(pcm) / 32000.0
+            while self._pre_start and self._pre_start_s > PRE_START_MAX_S + 1e-9:   # the freshest words win
+                self._pre_start_s -= len(self._pre_start.popleft()) / 32000.0
             return
         if self.up_frames == 0:
             self.up_first_s = round(time.monotonic() - self.t0, 2)  # frames buffered during the connect land at ~0
@@ -1174,7 +1188,8 @@ class NativeCall:
 
     def uplink_report(self):
         st = self._transport_stats()
-        return {"pre_start_frames": self.up_pre_start, "frames": self.up_frames, "bytes": self.up_bytes,
+        return {"pre_start_frames": self.up_pre_start, "pre_start_kept": self.up_pre_start_kept,
+                "frames": self.up_frames, "bytes": self.up_bytes,
                 "audio_s": round(self.up_bytes / 32000.0, 2), "speech_s": round(self.up_speech_s, 2),
                 "first_frame_s": self.up_first_s, "provider_started": st.get("started"),
                 "appends_sent": st.get("appends_sent"), "pending_s": st.get("pending_s"),

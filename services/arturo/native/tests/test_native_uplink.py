@@ -3,6 +3,7 @@ reached it, and nothing on the server could say where the audio stopped. These p
 (msg_5b124db0): (2) the provider connect never blocks the event loop, (3) Arturo greets first, (1) the END line and
 the report count the uplink, (4) the client hears about a call with no input."""
 import asyncio
+import base64
 import json
 import os
 import time
@@ -149,12 +150,81 @@ def test_the_report_and_end_line_count_the_uplink_and_the_provider_appends(tmp_p
     with caplog.at_level("INFO", logger="arturo-native"):
         _run(go())
     up = _report(tmp_path)["uplink"]
+    # gm msg_689c4c9d: audio before the start frame (Shaw talking over the app's greeting) is kept, not dropped
     assert up["pre_start_frames"] == 3
-    assert up["frames"] == 6 and up["bytes"] == 6 * 3200
-    assert up["audio_s"] == 0.6 and up["speech_s"] == 0.5
-    assert up["appends_sent"] == 6 and up["pump_alive"] is True
+    assert up["frames"] == 9 and up["bytes"] == 9 * 3200
+    assert up["audio_s"] == 0.9 and up["speech_s"] == 0.8
+    assert up["appends_sent"] == 9 and up["pump_alive"] is True
     end = [r.getMessage() for r in caplog.records if " END " in r.getMessage()]
-    assert end and "uplink_frames=6" in end[0] and "appends_sent=6" in end[0] and "speech_s=0.5" in end[0]
+    assert end and "uplink_frames=9" in end[0] and "appends_sent=9" in end[0] and "speech_s=0.8" in end[0]
+
+
+def test_words_said_before_the_call_starts_reach_the_model_after_the_session_start(tmp_path, monkeypatch):
+    """With the app's instant greeting Shaw may answer it before native has a session: those words were dropped
+    (up_pre_start). They now go to GPT-Live right after the session.start frame, in order, capped at PRE_START_MAX_S."""
+    spoken = [_pcm(0.1, rms=1000 + 500 * i) for i in range(3)]
+
+    async def go():
+        c = await _client(_server(tmp_path, monkeypatch, CountingProvider))
+        try:
+            ws, got, rt = await _open(c)
+            for pcm in spoken:
+                await ws.send_bytes(pcm)
+            await ws.send_str(json.dumps({"type": "start", "greeted": True}))
+            for _ in range(100):
+                if any(m.get("type") == "state" for m in got):
+                    break
+                await asyncio.sleep(0.02)
+            await asyncio.sleep(0.1)
+            await _hang_up(ws, rt)
+        finally:
+            await c.close()
+    _run(go())
+    sent = FakeProvider.instances[0].sent
+    kinds = [f["type"] for f in sent]
+    start = next(i for i, k in enumerate(kinds) if k == "session.start")
+    appends = [f for f in sent[start:] if f["type"] == "session.input_audio.append"]
+    assert [base64.b64decode(f["audio"]) for f in appends[:3]] == spoken
+    assert all(k != "session.input_audio.append" for k in kinds[:start])
+
+
+def test_pre_start_audio_is_capped(tmp_path, monkeypatch):
+    monkeypatch.setattr(srv, "PRE_START_MAX_S", 0.2)
+
+    async def go():
+        c = await _client(_server(tmp_path, monkeypatch, CountingProvider))
+        try:
+            ws, got, rt = await _open(c)
+            for i in range(5):
+                await ws.send_bytes(_pcm(0.1, rms=1000 + 100 * i))
+            await ws.send_str(json.dumps({"type": "start"}))
+            for _ in range(100):
+                if any(m.get("type") == "state" for m in got):
+                    break
+                await asyncio.sleep(0.02)
+            await asyncio.sleep(0.1)
+            await _hang_up(ws, rt)
+        finally:
+            await c.close()
+    _run(go())
+    up = _report(tmp_path)["uplink"]
+    assert up["pre_start_frames"] == 5 and up["pre_start_kept"] == 2     # the LAST 0.2 s: the freshest words
+    appends = [f for f in FakeProvider.instances[0].sent if f["type"] == "session.input_audio.append"]
+    assert [base64.b64decode(f["audio"]) for f in appends] == [_pcm(0.1, rms=1300), _pcm(0.1, rms=1400)]
+
+
+def test_a_call_the_app_already_greeted_is_told_not_to_greet_again():
+    """Option C (gm msg_689c4c9d): the app plays "Hey Shaw" at the tap and says so in the start frame ("greeted").
+    The START rule, still LAST (the 10-16 probe), then tells GPT-Live to wait for Shaw instead of greeting twice."""
+    plain = json.dumps(native_config.session_start_frame([]))
+    greeted = native_config.session_start_frame([], greeted=True)
+    live = greeted["session"]["instructions"]
+    last = live.strip().split("\n\n")[-1]
+    assert last.startswith("START:") and "already greeted" in last and "do not greet" in last.lower()
+    assert "greet Shaw first" not in live
+    assert "greet Shaw first" in plain
+    ctx = native_config.session_start_frame([], context="[2026-11-25T22:20:01Z] chat Shaw: hello", greeted=True)
+    assert "already greeted" in ctx["session"]["instructions"].strip().split("\n\n")[-1]
 
 
 # ---- (4) a call with no input says so ------------------------------------------------------------------------------
