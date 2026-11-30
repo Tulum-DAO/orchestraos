@@ -29,6 +29,12 @@ python3 $ORCHESTRA_ROOT/msg_store.py ack --message-id MSG_ID        # after you 
 When you finish a task, send the result to your parent as a `--type status` message. The
 dashboard's Inbox shows these, which is where the operator reads them.
 
+**Reports up are a digest and a path.** Keep a report to your parent under about 2 KB: what is done,
+the evidence in a few lines, and what comes next. Put the full evidence in a file or a PR and give its
+path. Every message is re-read on each of the receiver's turns, so length costs them on every step. A
+subagent gets a self-contained brief, never a fork of your whole context for a lookup; use Explore for
+searches.
+
 ## Asking the operator
 
 A question or decision you need from the operator goes on a **card**, never buried in a message
