@@ -9940,7 +9940,9 @@ async def handle_arturo_gptlive_ws(request):
     # Setup timing, one log line per call (measurement only): where a call's seconds go between the device's upgrade
     # reaching this handler and both sockets being open. gm 11-30: 2-3 s of a 5-6 s tap-to-greeting was in here.
     _clock = asyncio.get_running_loop().time
+    import time as _time
     _t0 = _clock()
+    _wall = _time.time() - _t0                   # loop clock -> UTC epoch, for joining with native's and the phone's stamps
     ran, principal = _resolved_principal(request)
     _t_principal = _clock()
     if not ran or not principal:                 # defence in depth; the middleware refused first
@@ -9991,7 +9993,8 @@ async def handle_arturo_gptlive_ws(request):
                          f"pre_connect_ms={(_t_connect - _t_principal) * 1000:.0f} "
                          f"native_connect_ms={(_t_native - _t_connect) * 1000:.0f} "
                          f"device_accept_ms={(_t_device - _t_native) * 1000:.0f} "
-                         f"total_ms={(_t_device - _t0) * 1000:.0f}")
+                         f"total_ms={(_t_device - _t0) * 1000:.0f} upgrade_at={_t0 + _wall:.3f} "
+                         f"native_accepted_at={_t_native + _wall:.3f} device_prepared_at={_t_device + _wall:.3f}")
                 _GPTLIVE_LIVE.add((ws, up))
                 await _gptlive_pump(request, ws, up)
             finally:
@@ -11001,6 +11004,26 @@ async def handle_voice_call_ended(request):
         "turns": sanitized,
         "summary": f"Client transcript: {len(sanitized)} turns.",
     }
+    # Voice latency (measurement only): when the server got this post, and the phone's own playback stamps (tap_at,
+    # greeting_played_at, first_audio_at[], posted_at, engine), so tap -> first audio can be split across phone,
+    # gateway and native and the phone's clock offset worked out. Numbers, lists of numbers and a short engine
+    # name only; anything else is dropped, never a 400.
+    import time as _time
+    journal["received_at"] = _time.time()
+    _pb = data.get("playback")
+    if isinstance(_pb, dict):
+        def _num(x):
+            return isinstance(x, (int, float)) and not isinstance(x, bool)
+        kept = {}
+        for k, v in list(_pb.items())[:20]:
+            if not isinstance(k, str) or len(k) > 40:
+                continue
+            if _num(v) or (isinstance(v, list) and len(v) <= 50 and all(_num(x) for x in v)):
+                kept[k] = v
+            elif k == "engine" and isinstance(v, str) and len(v) <= 40:
+                kept[k] = v
+        if kept:
+            journal["playback"] = kept
     if conv_id:
         journal["conv_id"] = conv_id
     if thread_id:

@@ -435,6 +435,10 @@ async def test_each_call_logs_its_setup_timing_by_stage(gw, upstream, tmp_path, 
         assert float(f[k]) >= 0, (k, lines[0])
     assert float(f["native_connect_ms"]) >= 250          # the slow native accept shows in its own stage
     assert float(f["total_ms"]) >= float(f["native_connect_ms"])
+    # UTC epoch stamps to join with native's accepted_at and the phone's playback stamps
+    import time
+    ua, na, dp = (float(f[k]) for k in ("upgrade_at", "native_accepted_at", "device_prepared_at"))
+    assert abs(time.time() - ua) < 30 and ua <= na <= dp and na - ua >= 0.25
 
 
 async def test_each_call_logs_its_relay_lag_per_direction(gw, upstream, tmp_path, caplog):
