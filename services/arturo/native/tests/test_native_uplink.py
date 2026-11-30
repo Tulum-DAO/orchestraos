@@ -650,3 +650,16 @@ def test_the_prompts_cover_shaws_capability_list():
                 "explain whatever is on his screen"):
         assert can in live, can
     assert "read_screen_context" in backend and "get_agent_output" in backend
+
+
+def test_pre_start_buffer_is_bounded_for_empty_and_tiny_frames():
+    """codex BLOCK on the pre-start buffer: empty frames added no duration, so nothing ever evicted them."""
+    c = srv.NativeCall.__new__(srv.NativeCall)
+    c.closed, c.t0, c.up_pre_start = False, None, 0
+    c._pre_start, c._pre_start_s = srv.collections.deque(), 0.0
+    for _ in range(5000):
+        c._uplink(b"")
+    assert len(c._pre_start) == 0 and c.up_pre_start == 5000
+    for _ in range(5000):
+        c._uplink(b"\x01\x00")                          # 1-sample frames: 5000 of them are well under 10 s
+    assert len(c._pre_start) == srv.PRE_START_MAX_FRAMES

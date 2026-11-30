@@ -78,6 +78,7 @@ NO_INPUT_S = 6.0           # gm msg_5b124db0: a live call this old with no input
 DOWNLINK_WARN_S = float(os.environ.get("ARTURO_NATIVE_DOWNLINK_WARN_S", "2.0"))
 # gm msg_689c4c9d: the app greets at the tap, so Shaw may answer before the start frame; keep his last few seconds
 PRE_START_MAX_S = float(os.environ.get("ARTURO_NATIVE_PRE_START_MAX_S", "10"))
+PRE_START_MAX_FRAMES = 1000                                 # tiny frames: a bound by count too
 # gm's answer to a question a call asked lands in that call's chat thread (services/arturo/gm_answers.py), swept this
 # often; "0" in ARTURO_NATIVE_GM_ANSWERS switches it off. It lives and dies with this service.
 GM_ANSWERS_SWEEP_S = 60.0
@@ -1079,9 +1080,12 @@ class NativeCall:
             return
         if self.t0 is None:
             self.up_pre_start += 1                                 # the phone streams before start: kept, counted
+            if not pcm:                                            # an empty frame holds nothing (and no duration:
+                return                                             # it would never be evicted, codex BLOCK)
             self._pre_start.append(pcm)
             self._pre_start_s += len(pcm) / 32000.0
-            while self._pre_start and self._pre_start_s > PRE_START_MAX_S + 1e-9:   # the freshest words win
+            while self._pre_start and (self._pre_start_s > PRE_START_MAX_S + 1e-9
+                                       or len(self._pre_start) > PRE_START_MAX_FRAMES):   # the freshest words win
                 self._pre_start_s -= len(self._pre_start.popleft()) / 32000.0
             return
         if self.up_frames == 0:
