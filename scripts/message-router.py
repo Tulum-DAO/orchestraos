@@ -1751,11 +1751,17 @@ def _inject_unlocked(session: str, text: str, runtime: str = DEFAULT_RUNTIME, jo
     return "stuck"
 
 
-def confirm_processing(session: str, timeout: int = 20) -> bool:
+def capture_text(session: str) -> str:
+    cap = tmux("capture-pane", "-t", session, "-p")
+    return cap.stdout if cap.returncode == 0 else ""
+
+
+def confirm_processing(session: str, timeout: int = 20, base_text: str | None = None) -> bool:
     """Stage 3: agent visibly started working (generation markers or pane
-    movement) within timeout seconds."""
-    base = tmux("capture-pane", "-t", session, "-p")
-    base_text = base.stdout if base.returncode == 0 else ""
+    movement) within timeout seconds. base_text = the pane right after the submit, taken by the caller when the
+    poll may start later (the confirm pool); else it is taken here."""
+    if base_text is None:
+        base_text = capture_text(session)
     deadline = time.time() + timeout
     while time.time() < deadline:
         time.sleep(3)
@@ -1783,9 +1789,9 @@ def _confirm_pool():
     return _CONFIRM_POOL
 
 
-def _confirm_delivery(store, session: str, msg_id: str, agent: str) -> None:
+def _confirm_delivery(store, session: str, msg_id: str, agent: str, base_text: str | None = None) -> None:
     """Stage 3 for one delivered row, off the delivery loop: acknowledge it when the seat visibly starts."""
-    if confirm_processing(session):
+    if confirm_processing(session, base_text=base_text):
         store.acknowledge(msg_id)
         log(f"ACKNOWLEDGED {msg_id} -> {agent} (submitted + processing)")
     else:
@@ -2243,7 +2249,29 @@ def load_cooldowns() -> dict:
 
 
 def save_cooldowns(cd: dict):
-    COOLDOWN_FILE.write_text(json.dumps(cd))
+    """Merge into the file, newest stamp per seat wins, under a lock, by atomic replace. The router saves the dict it
+    loaded at pass start, and send-time delivery (scripts/send_time_delivery.py) stamps seats during the pass: a
+    plain overwrite dropped those stamps, and a read mid-write saw partial JSON and wiped every seat's cooldown."""
+    import fcntl
+    import tempfile
+    lock = COOLDOWN_FILE.with_name(COOLDOWN_FILE.name + ".lock")
+    with open(lock, "a") as lk:
+        fcntl.flock(lk, fcntl.LOCK_EX)
+        merged = load_cooldowns()
+        for seat, ts in (cd or {}).items():
+            if ts > merged.get(seat, 0):
+                merged[seat] = ts
+        fd, tmp = tempfile.mkstemp(prefix=".cooldowns.", dir=str(COOLDOWN_FILE.parent))
+        try:
+            with os.fdopen(fd, "w") as fh:
+                json.dump(merged, fh)
+            os.replace(tmp, COOLDOWN_FILE)
+        except BaseException:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
 
 
 def load_downs() -> dict:
@@ -3498,7 +3526,10 @@ def main():
                 delivered_to.add(session)
                 # Stage 3: confirm the agent actually started processing. On the pool: the poll takes
                 # 3-20 s per seat, and inline it made a burst deliver one seat every ~6 s.
-                _confirms.append(_confirm_pool().submit(_confirm_delivery, store, session, msg["id"], agent))
+                # The before-picture is taken now: with more than CONFIRM_WORKERS queued, a worker may start late,
+                # after a short reply already finished, and would see no change.
+                _confirms.append(_confirm_pool().submit(_confirm_delivery, store, session, msg["id"], agent,
+                                                        capture_text(session)))
             elif result == "stuck":
                 # Text sits in the agent's input box; Enter wouldn't take.
                 # Mark delivered (a re-pend would double-paste after the operator's

@@ -8,8 +8,9 @@ this script, detached, for each critical/high/medium message on the installed bu
 pane lock, and gives up at the first doubt: anything it does not deliver stays pending for the
 router exactly as before.
 
-    - Delivered only to an idle seat: no person typing in it, past its cooldown, agent_is_idle.
-      The breathe window is not applied: a fresh message to an idle seat is the case it exists for.
+    - Delivered only to an idle seat: no person typing in it, past its cooldown and (for medium) its breathe
+      window as the router applies them, agent_is_idle, and nothing older or more urgent pending for the
+      same addressee (the router's order: priority, then age).
     - Left to the router: low priority, held rows, a forwarded address (a rotation), headless,
       service and digest seats, and recipients with a lane charter.
     - Once only: store.claim() is a compare-and-set on the pending row, the same lock the router
@@ -38,7 +39,24 @@ ROUTER_NAMES = (
     "agent_for_session", "is_service_target", "routing_runtime", "headless_seat_for",
     "is_digest_session", "load_charter", "_is_held_row", "client_presence", "attached_presence_hold",
     "agent_is_idle", "injection_text", "inject", "load_cooldowns", "save_cooldowns", "log", "telegram",
+    "session_info", "BREATHE_WINDOW_S", "_breathe_exempt", "load_env_telegram",
 )
+
+_RANK = {"critical": 0, "high": 1, "medium": 2, "low": 3}
+
+
+def queued_behind(store, msg) -> bool:
+    """True when another pending row for the same addressee is more urgent, or as urgent and older: the router
+    delivers those first (priority, then age), and so must this path, or "do X" then "cancel X" lands reversed."""
+    rank = _RANK.get(msg.get("priority"), 3)
+    with store._conn() as conn:
+        rows = conn.execute("SELECT priority, created_at FROM messages WHERE to_agent=? AND status='pending' AND id<>?",
+                            (msg["to_agent"], msg["id"])).fetchall()
+    for pri, created in rows:
+        r = _RANK.get(pri, 3)
+        if r < rank or (r == rank and (created or "") <= (msg.get("created_at") or "")):
+            return True
+    return False
 
 
 def disabled(db_path) -> bool:
@@ -92,10 +110,17 @@ def attempt(msg_id: str, *, store=None, router=None, now: float | None = None) -
     if mr.is_digest_session(session):
         return "skipped:digest"
 
+    if queued_behind(store, msg):
+        return "skipped:queued-behind"
     if now - mr.load_cooldowns().get(session, 0) < mr.COOLDOWN_SECONDS:
         return "held:cooldown"
     if msg.get("priority") != "critical" and mr.attached_presence_hold(mr.client_presence(), session, now):
         return "held:attached-active"
+    # The breathe window, exactly as the router applies it: a seat active in the last BREATHE_WINDOW_S may be talking
+    # to a person from the phone or watch (no tmux client to see); only critical, high and held rows skip it.
+    _attached, idle_secs = mr.session_info().get(session, (0, 1e9))
+    if idle_secs < mr.BREATHE_WINDOW_S and not mr._breathe_exempt(msg):
+        return "held:breathe-window"
     if not mr.agent_is_idle(session, runtime):
         return "held:not-idle"
 
@@ -108,15 +133,14 @@ def attempt(msg_id: str, *, store=None, router=None, now: float | None = None) -
             store.stamp_metadata(msg_id, delivery_path="send-time")
         except Exception:  # noqa: BLE001 — the log line is the record
             pass
-        cd = mr.load_cooldowns()          # re-read: a router pass may have written since
-        cd[session] = now
-        mr.save_cooldowns(cd)
+        mr.save_cooldowns({session: now})  # merged into the file under its lock (newest stamp per seat wins)
         if result == "stuck":
             with store._conn() as conn:
                 conn.execute("UPDATE messages SET error=? WHERE id=?",
                              ("send-time: Enter swallowed — text left in input line, alerted the operator",
                               msg_id))
             mr.log(f"SEND-TIME STUCK {msg_id} -> {agent}: Enter swallowed, text left in input line")
+            mr.load_env_telegram()        # the router loads it once per pass; this process never ran one
             mr.telegram(f"⚠️ Router: message to {agent} is sitting UNSUBMITTED in its input line "
                         f"(Enter swallowed). Press Enter in that session or clear it. "
                         f"Msg: {(msg.get('subject') or msg_id)[:60]}")

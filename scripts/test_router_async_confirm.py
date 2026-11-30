@@ -55,6 +55,7 @@ def MR(monkeypatch, tmp_path):
             cleanup_stuck_injection=lambda *a, **k: None, submit_stuck_bot_nudge=lambda *a, **k: None,
             agent_is_idle=lambda session, runtime="claude": True, is_digest_session=lambda s: False,
             injection_text=lambda msg, store: f"[MSG] {msg['id']}", telegram=lambda t: None,
+            capture_text=lambda session: f"pane of {session} after submit",
             log=lambda msg: m._lines.append(msg)).items():
         monkeypatch.setattr(m, name, fn)
     monkeypatch.setattr(m.pane_reachability, "note_recovered", lambda s: None)
@@ -70,7 +71,7 @@ def test_the_second_seat_is_typed_into_before_the_first_seat_confirms(MR, monkey
     monkeypatch.setattr(MR, "inject", lambda session, text, runtime="claude", **kw:
                         injected.append(session) or "submitted")
 
-    def slow_confirm(session, timeout=20):
+    def slow_confirm(session, timeout=20, base_text=None):
         assert release.wait(10), "confirm was never released"
         return True
     monkeypatch.setattr(MR, "confirm_processing", slow_confirm)
@@ -96,7 +97,7 @@ def test_the_second_seat_is_typed_into_before_the_first_seat_confirms(MR, monkey
 def test_no_processing_signal_still_leaves_the_row_delivered(MR, monkeypatch):
     a = MR._store.send("gm", "s1", "message", subject="one", body="a real body", priority="high")
     monkeypatch.setattr(MR, "inject", lambda session, text, runtime="claude", **kw: "submitted")
-    monkeypatch.setattr(MR, "confirm_processing", lambda session, timeout=20: False)
+    monkeypatch.setattr(MR, "confirm_processing", lambda session, timeout=20, base_text=None: False)
     MR.main()
     assert MR._store.get(a)["status"] == "delivered"
     assert any("no processing signal" in ln for ln in MR._lines)
@@ -106,8 +107,18 @@ def test_a_confirm_that_raises_never_breaks_the_pass(MR, monkeypatch):
     a = MR._store.send("gm", "s1", "message", subject="one", body="a real body", priority="high")
     monkeypatch.setattr(MR, "inject", lambda session, text, runtime="claude", **kw: "submitted")
 
-    def boom(session, timeout=20):
+    def boom(session, timeout=20, base_text=None):
         raise RuntimeError("tmux gone")
     monkeypatch.setattr(MR, "confirm_processing", boom)
     assert MR.main() is True
     assert MR._store.get(a)["status"] == "delivered"
+
+
+def test_the_confirm_compares_against_the_pane_right_after_the_submit(MR, monkeypatch):
+    a = MR._store.send("gm", "s1", "message", subject="one", body="a real body", priority="high")
+    monkeypatch.setattr(MR, "inject", lambda session, text, runtime="claude", **kw: "submitted")
+    seen = []
+    monkeypatch.setattr(MR, "confirm_processing",
+                        lambda session, timeout=20, base_text=None: seen.append(base_text) or True)
+    MR.main()
+    assert seen == ["pane of s1 after submit"]

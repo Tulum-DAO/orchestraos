@@ -67,6 +67,10 @@ class FakeRouter(SimpleNamespace):
             injection_text=lambda msg, store: f"[MSG from {msg['from_agent']}] {msg['subject']}",
             log=lambda m: self.calls.append(("log", m)),
             telegram=lambda t: self.calls.append(("telegram", t)),
+            load_env_telegram=lambda: self.calls.append(("load_env_telegram",)),
+            session_info=lambda: {"bob": (0, 1e9)},
+            BREATHE_WINDOW_S=120,
+            _breathe_exempt=lambda msg: msg.get("priority") in ("critical", "high"),
         )
         defaults.update(kw)
         super().__init__(**defaults)
@@ -235,10 +239,14 @@ def install(tmp_path, monkeypatch):
 
 def test_send_spawns_one_detached_attempt_for_the_installed_bus(install):
     data, calls = install
-    ms.deliver_at_send(str(data / "state" / "tasks.db"), "msg_abc_1", "high")
+    ms.deliver_at_send(str(data / "state" / "tasks.db"), "msg_abc_1", "high", "bob/../x")
     assert len(calls) == 1
     cmd, kw = calls[0]
     assert cmd[-2:] == [str(ROOT / "scripts" / "send_time_delivery.py"), "msg_abc_1"]
+    import shutil
+    if shutil.which("flock"):                     # one attempt per seat at a time; the seat name is a safe filename
+        i = cmd.index("flock")
+        assert cmd[i + 1] == "-n" and cmd[i + 2].endswith("orchestra-send-time-bob_.._x.lock")
     assert kw["env"]["ORCHESTRA_DIR"] == str(data) and "MSG_DB_PATH" not in kw["env"]
     assert kw["start_new_session"] is True and kw["cwd"] == str(ROOT)
 
@@ -257,10 +265,10 @@ def test_send_never_spawns_for_low_a_scratch_store_or_when_switched_off(install,
 
 def test_send_calls_deliver_at_send_before_the_kick(store, monkeypatch):
     order = []
-    monkeypatch.setattr(ms, "deliver_at_send", lambda p, mid, pri: order.append(("send-time", mid, pri)))
+    monkeypatch.setattr(ms, "deliver_at_send", lambda p, mid, pri, to: order.append(("send-time", mid, pri, to)))
     monkeypatch.setattr(ms, "kick_router_after_send", lambda p: order.append(("kick",)))
     mid = _send(store, priority="medium")
-    assert order == [("send-time", mid, "medium"), ("kick",)]
+    assert order == [("send-time", mid, "medium", "bob"), ("kick",)]
 
 
 def test_a_spawn_failure_never_breaks_a_send(store, monkeypatch):
@@ -270,3 +278,54 @@ def test_a_spawn_failure_never_breaks_a_send(store, monkeypatch):
     monkeypatch.setattr(ms, "_kick_target", boom)
     mid = _send(store)
     assert store.get(mid)["status"] == "pending"
+
+
+def test_an_older_message_to_the_same_seat_goes_first(store):
+    """Review BLOCK on #734: the router delivers by priority then age; a later send must not jump the queue."""
+    first = _send(store, priority="medium", subject="do X")
+    second = _send(store, priority="medium", subject="cancel X")
+    r = FakeRouter()
+    assert std.attempt(second, store=store, router=r, now=1000.0) == "skipped:queued-behind"
+    assert std.attempt(first, store=store, router=r, now=1000.0) == "delivered"
+    assert [c[4] for c in _injects(r)] == [first]
+
+
+def test_a_more_urgent_pending_message_goes_first(store):
+    urgent = _send(store, priority="critical", subject="stop")
+    later = _send(store, priority="high", subject="fyi")
+    assert store.claim(urgent) is True and store.defer(urgent) is True   # pending, just not yet delivered
+    r = FakeRouter()
+    assert std.attempt(later, store=store, router=r, now=1000.0) == "skipped:queued-behind"
+
+
+def test_medium_mail_waits_out_the_breathe_window_like_the_router(store):
+    """Review BLOCK on #734: only critical, high and held rows skip the breathe window (docs/DELIVERY.md)."""
+    mid = _send(store, priority="medium")
+    r = FakeRouter(session_info=lambda: {"bob": (0, 30.0)})
+    assert std.attempt(mid, store=store, router=r, now=1000.0) == "held:breathe-window"
+    assert _injects(r) == []
+
+
+def test_high_mail_skips_the_breathe_window_like_the_router(store):
+    mid = _send(store, priority="high")
+    r = FakeRouter(session_info=lambda: {"bob": (0, 30.0)})
+    assert std.attempt(mid, store=store, router=r, now=1000.0) == "delivered"
+
+
+def test_a_stuck_send_loads_the_telegram_env_before_alerting(store):
+    mid = _send(store)
+    r = FakeRouter(inject_result="stuck")
+    assert std.attempt(mid, store=store, router=r, now=1000.0) == "stuck"
+    names = [c[0] for c in r.calls]
+    assert "load_env_telegram" in names and names.index("load_env_telegram") < names.index("telegram")
+
+
+def test_router_cooldown_save_merges_and_keeps_the_newest_stamp(tmp_path, monkeypatch):
+    spec = importlib.util.spec_from_file_location("mr_std_cooldown", HERE / "message-router.py")
+    mr = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mr)
+    monkeypatch.setattr(mr, "COOLDOWN_FILE", tmp_path / "cooldowns.json")
+    mr.save_cooldowns({"a": 100.0, "b": 100.0})     # the router's pass-start dict
+    mr.save_cooldowns({"b": 200.0})                 # send-time stamps b mid-pass
+    mr.save_cooldowns({"a": 150.0, "b": 100.0})     # the router saves its (stale for b) dict at pass end
+    assert json.loads((tmp_path / "cooldowns.json").read_text()) == {"a": 150.0, "b": 200.0}
