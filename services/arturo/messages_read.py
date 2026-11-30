@@ -19,7 +19,7 @@ from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
 STORE_ENV = "ARTURO_MESSAGES_STORE"
-DEFAULT_STORE = "/home/shaw/seats/intake-dev/intake-dev/state/secure/intake-store.db"
+DEFAULT_STORE = os.path.expanduser("~/seats/intake-dev/intake-dev/state/secure/intake-store.db")
 EXCERPT_WORDS = 20
 MAX_ROWS = 25
 PERSONAL = "personal"
