@@ -393,6 +393,10 @@ class NativeCall:
         self.transport = self.driver = None
         self.t0 = None
         self._accepted = time.monotonic()                          # the leg clock's zero: this socket accepted
+        self._accepted_at = _utc()                                 # the same zero in UTC: joins the gateway + phone logs
+        # gm msg_919ff0f4: per reply, the caller's last voiced uplink chunk -> model audio -> first frame sent
+        self._voiced_end = None
+        self._turn_lat, self._turn_open, self._turn_frame = [], None, None
         self.legs = {}                                             # leg -> seconds since accept (first time only)
         self.closed = False
         self.close_reason = None
@@ -479,9 +483,27 @@ class NativeCall:
         return kind == ("action", "start") and running is not None and running(CLAIM_BACKERS["start"])
 
     # ---- plumbing --------------------------------------------------------------------------------------------
+    def _time_reply(self, now):
+        """A model utterance began: time it from the caller's last voiced chunk, if the caller spoke since the last."""
+        voiced = self._voiced_end
+        if voiced is None or (self._turn_lat and voiced - self._accepted <= self._turn_lat[-1]["voiced_end_s"]):
+            return
+        heard = getattr(self.session, "_last_user_t", None)
+        rel = lambda t: round(t - self._accepted, 3)
+        self._turn_open = {"voiced_end_s": rel(voiced), "transcript_end_s": rel(heard) if heard else None,
+                           "model_audio_s": rel(now), "sent_s": None}
+        self._turn_lat.append(self._turn_open)
+
+    def _sent_reply(self):
+        t, self._turn_open, self._turn_frame = self._turn_open, None, None
+        t["sent_s"] = round(time.monotonic() - self._accepted, 3)
+        t["voice_to_sent_s"] = round(t["sent_s"] - t["voiced_end_s"], 3)
+
     def emit(self, msg):
         if isinstance(msg, (bytes, bytearray)):
             self.downlink.enqueue(msg)
+            if self._turn_open is not None and self._turn_frame is None:
+                self._turn_frame = msg                            # this utterance's first frame to the phone
         self.out.put_nowait(msg)
 
     async def _sender(self):
@@ -494,6 +516,8 @@ class NativeCall:
                     await self.downlink.await_turn(msg)
                     await self.sock.send_bytes(msg)
                     self.downlink.frames += 1
+                    if msg is self._turn_frame:
+                        self._sent_reply()
                     n0 = len(self._out_gaps)
                     self._out_t = _gap(self._out_gaps, self._out_t)
                     if len(self._out_gaps) > n0 and self._out_gaps[-1] > 0.15:
@@ -531,6 +555,7 @@ class NativeCall:
             # non-zero sample, however quiet, is an utterance starting.
             if self._utterance_t0 is None and pcm.strip(b"\x00"):
                 self._utterance_t0 = now
+                self._time_reply(now)
             if pcm:
                 from services.arturo import openai_live
                 if openai_live.is_speech(pcm):
@@ -1084,6 +1109,7 @@ class NativeCall:
                 asyncio.ensure_future(self.close("connection lost"))
                 return
             if openai_live.is_speech(chunk, floor=500):
+                self._voiced_end = time.monotonic()
                 self.spend.activity()
                 self.up_speech_s += len(chunk) / 32000.0
                 self._uplink_speech_s += len(chunk) / 32000.0
@@ -1262,6 +1288,7 @@ class NativeCall:
         legs = {k: self.legs.get(k) for k in ("start_frame_s", "provider_connected_s", "start_s", "session_started_s",
                                               "first_transcript_s", "first_audio_s")}
         rep.update(start=getattr(self, "start_kind", None), legs=legs, reason=reason,
+                   accepted_at=self._accepted_at, turn_latency=self._turn_lat,
                    spent_usd=self.spend.usd(billed), claims_blocked=self.gate.blocks,
                    claim_dropped_audio_s=round(self.gate.dropped_s, 2), claim_late=self.gate.late,
                    claim_hold_s=self.gate.hold_s, forced_barges=self.forced_barges,
@@ -1289,7 +1316,8 @@ class NativeCall:
                  f"in_gap_p50/p90/max={_gap_line(rep['cadence']['provider_in'])} "
                  f"out_gap_p50/p90/max={_gap_line(rep['cadence']['phone_out'])} "
                  f"out_gaps>150ms={rep['cadence']['phone_out']['over_150ms']} "
-                 f"opening_tokens={self.opening_tokens} chat_feed_sent={self.feed_sent}")
+                 f"opening_tokens={self.opening_tokens} chat_feed_sent={self.feed_sent} "
+                 f"voice_to_sent_s={[t.get('voice_to_sent_s') for t in self._turn_lat]}")
         self.emit({"type": "stopped", "reason": reason, "report": {
             k: rep[k] for k in ("tool_calls", "duplicate_call_events", "spent_usd", "claims_blocked")}})
 

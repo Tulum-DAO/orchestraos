@@ -1987,3 +1987,45 @@ def test_a_fallback_start_that_raises_takes_the_notice_path(tmp_path, monkeypatc
     call = _run(go())
     assert call.backend_fallback == "failed"
     assert [m.get("code") for m in _drain(call) if isinstance(m, dict) and m.get("type") == "notice"] == ["backend_rejected"]
+
+
+def test_each_reply_is_timed_from_the_end_of_the_callers_voice_to_the_first_frame_sent(tmp_path, monkeypatch):
+    """gm msg_919ff0f4 (Shaw 11-29: "you still have delays"): the report only timed the LAST TRANSCRIPT delta to the
+    model's audio, which starts after GPT-Live's own end-of-turn wait. A turn now carries, on the accept clock:
+    voiced_end_s (the caller's last voiced uplink chunk), transcript_end_s, model_audio_s (first non-zero model audio)
+    and sent_s (that utterance's first frame on the phone socket), plus accepted_at in UTC to join the gateway and
+    the phone."""
+    async def script(ws, p):
+        p.push({"type": "session.started"})
+        await asyncio.sleep(0.1)
+        for _ in range(3):
+            await ws.send_bytes(_pcm(0.1))                         # the caller speaks...
+            await asyncio.sleep(0.05)
+        for _ in range(4):
+            await ws.send_bytes(_pcm(0.1, rms=0))                  # ...then is quiet
+        await asyncio.sleep(0.1)
+        p.push({"type": "session.input_transcript.delta", "delta": "are you there"})
+        await asyncio.sleep(0.3)                                   # GPT-Live's turn decision + first audio
+        p.push({"type": "session.output_transcript.delta", "delta": "Yep, I'm here."})
+        for _ in range(3):
+            p.push(_audio_frame())
+        for _ in range(10):
+            p.push(_audio_frame(rms=0))
+        await asyncio.sleep(0.8)
+
+    async def go():
+        s = _server(tmp_path, monkeypatch)
+        c = await _client(s)
+        try:
+            await _call(c, script)
+        finally:
+            await c.close()
+    _run(go())
+    rep = json.loads(next((tmp_path / "native" / "calls").glob("*.json")).read_text())
+    assert rep["accepted_at"].endswith("Z"), rep.get("accepted_at")
+    turns = rep["turn_latency"]
+    assert len(turns) == 1, turns
+    t = turns[0]
+    assert t["voiced_end_s"] < t["transcript_end_s"] < t["model_audio_s"] <= t["sent_s"], t
+    assert t["model_audio_s"] - t["voiced_end_s"] >= 0.35, t     # the 0.1 s quiet + 0.3 s wait, measured from voice
+    assert t["voice_to_sent_s"] == round(t["sent_s"] - t["voiced_end_s"], 3), t
