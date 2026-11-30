@@ -163,6 +163,15 @@ def _direct_push(field, rid):
     except Exception:  # noqa: BLE001 — an unreadable config is "not direct"
         return False
     claim, state = _ledger_claim_state("notify.apns", rid)
+    if claim is None and state == "executing":
+        # The holder may be dead (a notifier killed mid-send, e.g. by a gateway restart): the ledger's sweep marks a
+        # lost claim uncertain, which allows its one resend. Without this a dead holder's card got no push at all
+        # until some approval.py verb happened to sweep.
+        try:
+            _ledger().sweep()
+        except Exception as e:  # noqa: BLE001 — a sweep fault leaves the claim as it was
+            print(f"[approval_notify] ledger sweep failed: {type(e).__name__}", file=sys.stderr)
+        claim, state = _ledger_claim_state("notify.apns", rid)
     if claim is None:
         # Another notifier holds this card's push right now (executing): it stamps the card, or falls back to ntfy
         # itself if nothing reached a device. Sending ntfy here too would buzz the card twice (codex

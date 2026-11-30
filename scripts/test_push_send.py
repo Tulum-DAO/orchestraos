@@ -299,3 +299,15 @@ def test_a_push_whose_resend_is_spent_still_falls_back_to_ntfy(env, monkeypatch,
         N._ledger().finish(c["action_hash"], "uncertain", "timeout during send")
     N.notify(rid, store=ledger)
     assert calls == [] and len(ntfy) == 1 and ledger.get(rid)["notified_at"]
+
+
+def test_a_dead_notifiers_claim_does_not_leave_the_card_without_a_push(env, monkeypatch, tmp_path):
+    """Review of #737: STOP trusts the holder is alive. A notifier killed mid-send (a gateway restart) left an
+    executing claim and every backstop beat stopped. The claim is swept to uncertain and its one resend goes out."""
+    import socket
+    ledger, calls, ntfy = _notify_env(monkeypatch, tmp_path, {"ok": True, "sent": 1})
+    rid = _card(ledger)
+    N._ledger().claim_direct("notify.apns", {"card_id": rid}, actor="dead-notifier", policy="at_least_once",
+                             pid=4194000, pid_start="1", host=socket.gethostname())
+    N.notify(rid, store=ledger)
+    assert len(calls) == 1 and ntfy == [] and ledger.get(rid)["notified_at"]
