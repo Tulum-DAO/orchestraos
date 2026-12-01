@@ -314,25 +314,25 @@ def test_yes_on_an_offer_a_linked_restatement_added_dispatches_the_open_item(led
     assert pipeline.apply_register_answers(led, world) == []
     (d,) = [e for e in world.sent if e.kind == "dispatch"]
     assert d.payload["obligation"] == row["id"]
+    assert d.payload["agent_work"] == "draft the pricing deck email"               # the work, not the question
     assert acct.get(row["id"], path=world.register_path)["status"] == "handed"
 
 
 def test_an_answer_that_cannot_dispatch_is_reported_and_never_stops_the_others(led, world, monkeypatch):
     from postcall.effects import Effect
     _process(led, world, _two_items(), monkeypatch)
-    pipeline.file_register(led, world, now=NOW)
-    good = next(e for e in world.sent if e.kind == "offer")
     stray = acct.record(person="Ana Ruiz", what="book the venue", direction="promised", source="intake:imessage",
                         source_ref="im:5", offer="want gm to book it?", owning_agent="gm", path=world.register_path)
     led.plan(Effect(f"offer:{stray['id']}", "offer", {"question": "q", "summary": "s", "options": ["Yes", "Not now"],
                                                      "obligation": stray["id"]}), call_id=None)
-    led.run_pending(world)
+    pipeline.file_register(led, world, now=NOW)                                    # stray has the lower rowid
+    good = next(e for e in world.sent if e.kind == "offer" and e.effect_id != f"offer:{stray['id']}")
     stray_eff = next(e for e in world.sent if e.effect_id == f"offer:{stray['id']}")
-    world.answers[world.find(stray_eff)] = ("resumed", 1)                          # filed first, answered first
+    world.answers[world.find(stray_eff)] = ("resumed", 1)                          # applied first, fails
     world.answers[world.find(good)] = ("resumed", 1)
     errors = pipeline.apply_register_answers(led, world)
     assert len(errors) == 1 and stray["id"] in errors[0]
-    assert acct.get(stray["id"], path=world.register_path)["status"] == "open"     # not marked handed
+    assert acct.get(stray["id"], path=world.register_path)["status"] == "offered"  # not marked handed
     assert acct.get(good.payload["obligation"], path=world.register_path)["status"] == "handed"
 
 
@@ -360,3 +360,21 @@ def test_a_permanently_failed_earlier_row_does_not_block_a_restatement(led, worl
     states = [e["state"] for e in led.effects() if e["kind"] == "obligation"]
     assert states.count("confirmed") == 1
     assert len(_rows(world)) == 1                                                  # it attached by name
+
+
+def test_a_restatement_retried_after_its_row_closed_records_nothing(led, world, monkeypatch):
+    owed = [_calls.item(THEIRS, owner="participant", deliverable="signed contract", operation="send",
+                        action_type="document_send", text="Dana sends the signed contract", timeframe="tomorrow")]
+    _process(led, world, owed, monkeypatch)
+    (row,) = _rows(world)
+    real = ledger.Ledger._record_obligation
+    monkeypatch.setattr(ledger.Ledger, "_record_obligation",
+                        lambda self, reg, p: (_ for _ in ()).throw(RuntimeError("register locked")))
+    _process(led, world, owed, monkeypatch, call_id="pocket:c2", when="2026-11-26T19:00:00Z")
+    monkeypatch.setattr(ledger.Ledger, "_record_obligation", real)
+    acct.mark_done(row["id"], path=world.register_path)                            # answered Done meanwhile
+    led._failed_this_run.clear()
+    led.run_pending(world)
+    pipeline.file_register(led, world, now=NOW + 30 * 86400)
+    assert acct.open_obligations(path=world.register_path) == []
+    assert [e for e in world.sent if e.kind == "remind"] == []

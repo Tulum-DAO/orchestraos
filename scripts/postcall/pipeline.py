@@ -321,18 +321,20 @@ def _offer_dispatch(ledger, oid, row, rid):
         c = ledger._commitment(key) or {}
         return c.get("decision") is None or c.get("decision_src") == rid
 
-    for p in payloads:
-        d = p.get("dispatch") or {}
-        if (p.get("offer") and p["offer"] == row.get("offer") and d.get("seat") and d.get("agent_work")
-                and undecided(d.get("key"))):
-            return d["key"], {"action": "assign", "seat": d["seat"], "agent_work": d["agent_work"],
-                              "route": d.get("route")}, d.get("item")
-    for p in payloads:
+    # The work Shaw said yes to: the recorded item whose offer IS the row's offer.
+    work = next(((p["dispatch"]["seat"], p["dispatch"]["agent_work"], p["dispatch"].get("route"))
+                 for p in payloads if p.get("offer") and p["offer"] == row.get("offer")
+                 and (p.get("dispatch") or {}).get("seat") and p["dispatch"].get("agent_work")), None)
+    if work is None:            # another source added the offer: its own words, to its owning agent
+        seat = row.get("owning_agent") or "gm"
+        work = (seat, row.get("offer") or row.get("what"), seat == "gm")
+    # ...decided on the first item of this row that is still undecided (a linked restatement is not).
+    matched = [p for p in payloads if p.get("offer") and p["offer"] == row.get("offer")]
+    for p in matched + [p for p in payloads if p not in matched]:
         d = p.get("dispatch") or {}
         if d.get("key") and undecided(d["key"]):
-            seat = row.get("owning_agent") or "gm"
-            return d["key"], {"action": "assign", "seat": seat, "agent_work": row.get("offer") or row.get("what"),
-                              "route": seat == "gm"}, d.get("item")
+            return d["key"], {"action": "assign", "seat": work[0], "agent_work": work[1],
+                              "route": work[2]}, d.get("item")
     return None, None, None
 
 

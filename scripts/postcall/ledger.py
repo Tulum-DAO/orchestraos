@@ -481,8 +481,10 @@ class Ledger:
                 raise RuntimeError(f"obl:{payload['match_key']} not recorded yet")
             p["match_id"] = earlier["external_id"] if earlier and earlier["state"] == "confirmed" else None
             target = acct.get(p["match_id"], path=register) if p["match_id"] else None
-            if target is None or target["status"] not in acct.MATCHABLE_STATUSES:
-                p["offer"], p["owning_agent"] = None, None   # it closed meanwhile: never a second offer
+            if target is not None and target["status"] not in acct.MATCHABLE_STATUSES:
+                return target["id"]       # it was settled meanwhile: record nothing (no second row or card)
+            if target is None:
+                p["offer"], p["owning_agent"] = None, None
         return acct.record(path=register, **p)["id"]
 
     def _quiet(self):
