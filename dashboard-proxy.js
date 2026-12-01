@@ -6,6 +6,8 @@ const { execFileSync } = require("child_process");
 const crypto = require("crypto");
 const { WebSocketServer } = require("ws");
 const { wsOriginDecision } = require("./dashboard-ws-origin");
+const { comboProxyVouched, safeEqual } = require("./dashboard-proxy-vouch");
+const { attachTerminalKeepalive } = require("./dashboard-terminal-keepalive");
 const { listedLoginShell } = require("./dashboard-login-shells");
 const { allowedLogins } = require("./dashboard-tailscale-users");
 let pty = null;
@@ -40,12 +42,13 @@ const GATEWAY_URL = (process.env.WATCH_GATEWAY_URL ||
    agent answering its own permission card through the dashboard is refused (plan Task 7a). Always overwrites a
    client's copy. */
 function orchestraPeer(req){const s=req.socket||{};return `${s.remoteAddress||""}|${s.remotePort||""}|${s.localPort||""}`;}
-function proxyTo(base,req,res,timeoutMs){const u=base+req.url;const o=new URL(u);const fwdHost=req.headers["x-forwarded-host"]||req.headers.host;const fwdProto=req.headers["x-forwarded-proto"]||(req.socket&&req.socket.encrypted?"https":"http");const opts={hostname:o.hostname,port:o.port,path:o.pathname+(o.search||""),method:req.method,headers:{...req.headers,host:o.host,"x-forwarded-host":fwdHost,"x-forwarded-proto":fwdProto,"x-orchestra-peer":orchestraPeer(req)},timeout:timeoutMs||30000};const p=http.request(opts,(r)=>{const h={...r.headers};delete h["keep-alive"];delete h["connection"];/* hop-by-hop: they describe the API's connection to us, not ours to the browser (RFC 9110 7.6.1) */res.writeHead(r.statusCode,h);r.pipe(res);});p.on("error",(e)=>{res.writeHead(502,{"Content-Type":"application/json"});res.end(JSON.stringify({error:"upstream unreachable",detail:e.message}));});p.on("timeout",()=>{p.destroy();});/* the browser left before the response ended (a live stream never ends on its own): end ours to the API, or it keeps serving, and polling for, a page nobody has open */res.on("close",()=>{if(!res.writableFinished)p.destroy();});req.pipe(p);}
+function proxyTo(base,req,res,timeoutMs){const u=base+req.url;const o=new URL(u);const fwdHost=req.headers["x-forwarded-host"]||req.headers.host;const fwdProto=req.headers["x-forwarded-proto"]||(req.socket&&req.socket.encrypted?"https":"http");const opts={hostname:o.hostname,port:o.port,path:o.pathname+(o.search||""),method:req.method,headers:{...req.headers,host:o.host,"x-forwarded-host":fwdHost,"x-forwarded-proto":fwdProto,"x-orchestra-peer":orchestraPeer(req)},timeout:(timeoutMs==null?30000:timeoutMs)};const p=http.request(opts,(r)=>{const h={...r.headers};delete h["keep-alive"];delete h["connection"];/* hop-by-hop: they describe the API's connection to us, not ours to the browser (RFC 9110 7.6.1) */res.writeHead(r.statusCode,h);r.pipe(res);});p.on("error",(e)=>{res.writeHead(502,{"Content-Type":"application/json"});res.end(JSON.stringify({error:"upstream unreachable",detail:e.message}));});p.on("timeout",()=>{p.destroy();});/* the browser left before the response ended (a live stream never ends on its own): end ours to the API, or it keeps serving, and polling for, a page nobody has open */res.on("close",()=>{if(!res.writableFinished)p.destroy();});req.pipe(p);}
 // PUT /api/agents/:id/model can take a /model and an /effort, each confirmed by the CLI (api/src/lib/agentModelPut.ts
 // MODEL_PUT_TIMEOUT_MS): wait longer than the API does for it, so the picker hears its answer.
 const MODEL_PUT_PROXY_TIMEOUT_MS=60000;
 function isModelPut(req){return req.method==="PUT"&&/^\/api\/agents\/[^/?]+\/model(\?|$)/.test(req.url||"");}
-function proxyToLocal(req,res){proxyTo(VPS_API,req,res,isModelPut(req)?MODEL_PUT_PROXY_TIMEOUT_MS:undefined);}
+function isStatusStream(req){return req.method==="GET"&&(req.url||"").split("?")[0]==="/api/status/stream";}
+function proxyToLocal(req,res){if(isStatusStream(req))return proxyTo(VPS_API,req,res,0);proxyTo(VPS_API,req,res,isModelPut(req)?MODEL_PUT_PROXY_TIMEOUT_MS:undefined);}
 
 const server = http.createServer((req,res)=>{
   // Exact only: do not turn the dashboard into a generic unauthenticated gateway proxy.
@@ -147,8 +150,11 @@ function tailscaleOperator(req) {
   const login = String(req.headers["tailscale-user-login"] || "").trim().toLowerCase();
   return !!login && allowed.includes(login);
 }
+// The front login proxy (combo-proxy, 2026-11-14) vouches for a tailnet caller with a shared secret header from a
+// loopback peer: dashboard-proxy-vouch.js (byte-exact, timing-safe, never throws; test_dashboard_proxy_vouch.py).
 function terminalSessionAllowed(req) {
   if (tailscaleOperator(req)) return true;
+  if (comboProxyVouched(req)) return true;
   const token = cookie(req, "orchestra_session");
   const secret = sessionSecret();
   if (!token || !secret) return false;
@@ -156,7 +162,7 @@ function terminalSessionAllowed(req) {
   if (dot < 1) return false;
   const body = token.slice(0, dot), sig = token.slice(dot + 1);
   const expected = crypto.createHmac("sha256", secret).update(body).digest("base64url");
-  if (sig.length !== expected.length || !crypto.timingSafeEqual(Buffer.from(sig), Buffer.from(expected))) return false;
+  if (!safeEqual(sig, expected)) return false;   // bytes, never a throw: a crafted cookie must not crash the proxy
   try { const p = JSON.parse(Buffer.from(body, "base64url").toString()); return typeof p.exp === "number" && p.exp >= Date.now(); }
   catch { return false; }
 }
@@ -169,6 +175,24 @@ function registeredTerminalSession(session) {
   // A login shell the API started for Connect has no registry row; the API lists it while it lives (dashboard-login-shells.js).
   return listedLoginShell(session, process.env.ORCHESTRA_DIR);
 }
+
+// Dev-terminal keepalive (~20s): dashboard-terminal-keepalive.js, one timer per socket across reincarnations.
+const TERMINAL_PING_MS = Number(process.env.ORCHESTRA_TERMINAL_PING_MS || 20000);
+function writeTerminalInput(ws, term, m) {
+  const s = m.toString();
+  let c = null;
+  if (typeof s === "string" && s.startsWith("{")) {
+    try { c = JSON.parse(s); } catch { c = null; }
+  }
+  if (c && c.type === "ping") {
+    if (ws.readyState === 1) { try { ws.send(JSON.stringify({ type: "pong" })); } catch { /* closing */ } }
+    return;
+  }
+  if (c && c.type === "pong") return;
+  if (c && c.type === "resize" && c.cols && c.rows) { try { term.resize(c.cols, c.rows); } catch { /* gone */ } return; }
+  term.write(s);
+}
+
 // noServer + our own dispatch: with `server`, ws answers EVERY other upgrade path with 400, which killed the
 // /api/voice/live upgrade the listener above had already started forwarding ("voice bridge connection error").
 const wss = new WebSocketServer({ noServer: true, path: "/ws/terminal", verifyClient: (info) => {
@@ -206,7 +230,8 @@ wss.on("connection", (ws, req) => {
   const term = pty.spawn(shell, args, { name:"xterm-256color", cols:initCols, rows:initRows, cwd:process.env.HOME, env:ptyEnv });
   console.log("[ws-terminal] pid=" + term.pid);
   term.onData(d => { if(ws.readyState===1) ws.send(d); });
-  ws.on("message", m => { const s=m.toString(); if(s.startsWith("{")){try{const c=JSON.parse(s);if(c.type==="resize"&&c.cols&&c.rows){term.resize(c.cols,c.rows);return;}}catch{}} term.write(s); });
+  attachTerminalKeepalive(ws, TERMINAL_PING_MS);
+  ws.on("message", m => writeTerminalInput(ws, term, m));
   const cleanup = () => { try{term.kill();}catch{} };
   ws.on("close", cleanup); ws.on("error", cleanup);
   term.onExit(({exitCode}) => {
@@ -234,9 +259,11 @@ wss.on("connection", (ws, req) => {
             });
             ws.send("\r\n\x1b[32m\x1b[1m✓ Reincarnated. Continuing...\x1b[0m\r\n\r\n");
             newTerm.onData(d => { if(ws.readyState===1) ws.send(d); });
-            ws.on("message", m => { const s=m.toString(); if(s.startsWith("{")){try{const c=JSON.parse(s);if(c.type==="resize"&&c.cols&&c.rows){newTerm.resize(c.cols,c.rows);return;}}catch{}} newTerm.write(s); });
+            ws.removeAllListeners("message");
+            ws.on("message", m => writeTerminalInput(ws, newTerm, m));
             const newCleanup = () => { try{newTerm.kill();}catch{} };
             ws.removeAllListeners("close"); ws.removeAllListeners("error");
+            attachTerminalKeepalive(ws, TERMINAL_PING_MS);
             ws.on("close", newCleanup); ws.on("error", newCleanup);
             newTerm.onExit(() => { if(ws.readyState===1){ws.send("\r\n\x1b[33m[Session ended]\x1b[0m\r\n");ws.close();} });
           } catch(e) {
