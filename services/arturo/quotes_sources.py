@@ -1,0 +1,663 @@
+"""Readers for the quotes store (plan step 2). Each reader yields normalised `Turn`s, and `FileDone` marks
+after each source file it finished, and counts every raw row it saw (`raw`) and every row it skipped, by reason
+(`skips`). A raw row is either skipped for one named reason or yielded; nothing goes missing in between.
+
+Sources (all read-only):
+  cli        $QUOTES_CLI_ROOT/*/*.jsonl (default ~/.claude/projects): transcript user turns. Speaker is the
+             operator by elimination: transcript metadata cannot prove a turn was typed, so it is never marked
+             as proven. Machine-made turns are skipped by CLI_SKIP, a data table, one named reason per row.
+  cli-day    $QUOTES_DAY_ROOT/YYYY-MM-DD.jsonl (default $ORCHESTRA_DIR/dream/facts): the dream day files, the only
+             copy of CLI turns whose transcript is gone. surface=cli rows only; one conversation per agent per day,
+             marked session_lost.
+  voice      $ORCHESTRA_DIR/state/arturo/threads.db (turns), state/arturo/unified-conversation.jsonl and
+             state/unified-conversation.jsonl; channels voice and jarvis-voice; both sides of the call.
+  recording  $QUOTES_RECORDINGS_ROOT/<slug>/{meta.json,transcript.json} (default ~/pocket-recordings): every
+             transcript segment. Named labels map to people through exact aliases; generic labels stay NULL.
+
+De-duplication (Dedup) is shared by quotes_sync's write path and its reconcile pass, so both make the same call.
+"""
+import json
+import os
+import re
+import sqlite3
+from collections import Counter, defaultdict
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from services.arturo import quotes_store as qs
+
+# --- the CLI skip list (pm-nod ruling 2a): data, one named reason per row, tested row by row ------------------
+# kind: "project-dir" = the transcript's project directory starts with the pattern; "field" = a row field
+# (handled in CliReader._field_reason); "shape" = what is left of the text after a strip step; "prefix" = the
+# text (system reminders cut, leading whitespace dropped) starts with the pattern; "regex" = re.match on it.
+CLI_SKIP = (
+    ("tmp-project", "project-dir", "-tmp-"),                   # sessions run from a temp/scratchpad dir: harness probes
+    ("sidechain", "field", "isSidechain"),
+    ("meta", "field", "isMeta"),
+    ("sdk-entrypoint", "field", "entrypoint=sdk-*"),
+    ("tool-result", "field", "tool_result"),
+    ("system-reminder-only", "shape", "<system-reminder> blocks only"),
+    ("agent-pointer", "regex", r"/tmp/agent-\S+\s*\Z"),         # a turn that is only a /tmp/agent-* pointer
+    ("msg-from", "prefix", "[MSG from"),
+    ("stop-hook", "prefix", "Stop hook feedback:"),
+    ("task-notification", "prefix", "<task-notification>"),
+    ("approval-resolved", "prefix", "[APPROVAL RESOLVED"),
+    ("queue-digest", "prefix", "[QUEUE-DIGEST]"),
+    ("directive", "prefix", "[DIRECTIVE"),
+    ("long-msg", "prefix", "[LONG-MSG"),
+    ("wal-delta", "prefix", "[WAL DELTA]"),
+    ("promote", "prefix", "[PROMOTE]"),
+    ("usage-limit", "prefix", "Your claude.ai usage limit"),
+    ("command-name", "prefix", "<command-name>"),
+    ("local-command", "prefix", "<local-command-"),
+    ("command-message", "prefix", "<command-message>"),
+    ("compaction-summary", "prefix", "Context: This summary will be shown in a"),
+    ("rotation-retired", "prefix", "[ROTATION] You were RETIRED"),
+    ("request-interrupted", "prefix", "[Request interrupted by user"),
+    ("hydrate-digest", "prefix", "ingest your hydrate digest"),
+    ("fwd-from", "prefix", "[fwd from "),
+    ("cron", "prefix", "[cron] "),
+    ("voice-call-ended", "prefix", "Voice call ended: FYI"),
+    ("check-inbox", "prefix", "Check your inbox: python3"),
+    ("bash-output", "prefix", "<bash-"),
+    ("login-switched", "prefix", "The shared Claude login was switched"),
+    ("seat-init", "regex", r"You are [^\n]{1,80}?\. Read /tmp/agent-init"),
+    ("seat-tag-mail", "regex", r"\[[a-z0-9-]+-g\d+\] "),
+    ("gm-broadcast", "regex", r"gm: (usage limit named|the shared Claude login)"),
+    ("seat-resumed", "regex", r"You are [\w.-]+, resumed \(session"),
+    ("seat-successor", "regex", r"You are the successor for canonical seat"),
+    ("seat-promoted", "regex", r"You are the newly promoted CANONICAL"),
+)
+_TEXT_RULES = tuple((r, k, re.compile(p) if k == "regex" else p) for r, k, p in CLI_SKIP if k in ("prefix", "regex"))
+_TMP_PREFIX = next(p for r, k, p in CLI_SKIP if k == "project-dir")
+
+# Outcomes of the strip steps (not machine markers, so not in CLI_SKIP): attachment-only, pasted-only, empty.
+PASTED_MIN_CHARS = 12          # ruling 2c: under this many characters left after the cut is pasted-only
+DAY_SKIP_ACTORS = ("hook", "headless", "injected", "unknown")  # day-file actors that are not a person typing
+VOICE_CHANNELS = ("voice", "jarvis-voice")
+VOICE_OPERATOR_ROLES = ("user",)                                # threads.db: the caller's side
+ASSISTANT_LABELS = ("assistant", "system")                      # the agent's side, plus $QUOTES_ASSISTANT_LABELS
+
+_REMINDER = re.compile(r"<system-reminder>.*?</system-reminder>", re.S)
+_ATTACH = re.compile(r"\[(?:IMAGE|FILE): [^\]\n]*\]")
+_TELEGRAM = re.compile(r"\A\s*\[telegram\]\s*")
+_PASTE = re.compile(r"<pasted_content\b[^>]*>.*?</pasted_content>|<pasted_content\b[^>]*>.*\Z", re.S)
+_TYPE_USER = re.compile(r'"type"\s*:\s*"user"')
+
+
+def default_cli_root():
+    return Path(os.environ.get("QUOTES_CLI_ROOT") or Path.home() / ".claude" / "projects")
+
+
+def default_day_root():
+    return Path(os.environ.get("QUOTES_DAY_ROOT") or qs.orchestra_dir() / "dream" / "facts")
+
+
+def default_recordings_root():
+    return Path(os.environ.get("QUOTES_RECORDINGS_ROOT") or Path.home() / "pocket-recordings")
+
+
+@dataclass
+class Turn:
+    source: str                    # C1 source: cli | cli-day | voice | recording
+    source_ref: str
+    turn_key: str
+    conv_source: str               # conversations.source: cli | voice | recording
+    ts: str
+    seq: int
+    speaker: object
+    speaker_raw: object
+    speaker_how: str
+    text: str
+    locator: str
+    pasted: int = 0
+    meta: dict = field(default_factory=dict)
+    uuid: object = None            # cli: message uuid; cli-day: the cited transcript uuid, when the row has one
+    title: object = None
+    cwd: object = None
+    session_lost: bool = False
+    map_to: object = None          # recording: the person this named label is an exact alias of
+    conv_meta: dict = field(default_factory=dict)
+
+    @property
+    def quote_id(self):
+        return qs.quote_id(self.source, self.source_ref, self.turn_key)
+
+    @property
+    def conv_id(self):
+        return qs.conv_id_for(self.source, self.source_ref)
+
+    @property
+    def text_hash(self):
+        return qs.norm_hash(self.text)
+
+
+@dataclass
+class FileDone:
+    source: str
+    key: str
+    sig: str
+
+
+def _sig(*paths):
+    parts = []
+    for p in paths:
+        try:
+            st = os.stat(p)
+            parts.append(f"{st.st_size}:{st.st_mtime_ns}")
+        except OSError:
+            parts.append("-")
+    return "|".join(parts)
+
+
+# --- CLI text cleaning --------------------------------------------------------------------------------------
+
+def text_skip_reason(text):
+    """The CLI_SKIP reason whose prefix/regex row matches `text`, or None."""
+    s = (text or "").lstrip()
+    for reason, kind, pat in _TEXT_RULES:
+        if (s.startswith(pat) if kind == "prefix" else pat.match(s)):
+            return reason
+    return None
+
+
+def _cut_pasted(text):
+    """Ruling 2c: cut <pasted_content> spans, a quoted mail paragraph that starts with a [MSG from line, and runs
+    of 3+ '>'-quoted lines. Returns (text, pasted)."""
+    out = _PASTE.sub("", text)
+    pasted = out != text
+    lines = out.split("\n")
+    keep = [True] * len(lines)
+    i = 0
+    while i < len(lines):
+        s = lines[i].lstrip()
+        if s.startswith("[MSG from"):
+            j = i
+            while j < len(lines) and lines[j].strip():
+                keep[j] = False
+                j += 1
+            pasted, i = True, j
+            continue
+        if s.startswith(">"):
+            j = i
+            while j < len(lines) and lines[j].lstrip().startswith(">"):
+                j += 1
+            if j - i >= 3:
+                for k in range(i, j):
+                    keep[k] = False
+                pasted = True
+            i = j
+            continue
+        i += 1
+    return "\n".join(ln for ln, k in zip(lines, keep) if k), pasted
+
+
+def clean_cli_text(raw, had_attachment=False):
+    """(skip_reason or None, text, pasted 0/1, channel or None) for one CLI turn's text.
+
+    System reminders are cut first; the CLI_SKIP text rows are checked; [IMAGE: ...] / [FILE: ...] markers and a
+    leading [telegram] tag are cut (channel='telegram'); the skip rows are checked again; pasted blocks are cut."""
+    raw = raw or ""
+    t = _REMINDER.sub("", raw)
+    if not t.strip():
+        if t != raw:
+            return "system-reminder-only", "", 0, None
+        return ("attachment-only" if had_attachment else "empty"), "", 0, None
+    reason = text_skip_reason(t)
+    if reason:
+        return reason, "", 0, None
+    t2 = _ATTACH.sub("", t)
+    attached = had_attachment or t2 != t
+    channel = None
+    m = _TELEGRAM.match(t2)
+    if m:
+        t2, channel = t2[m.end():], "telegram"
+    if t2 != t:
+        reason = text_skip_reason(t2)
+        if reason:
+            return reason, "", 0, None
+    if not t2.strip():
+        return ("attachment-only" if attached else "empty"), "", 0, None
+    t3, pasted = _cut_pasted(t2)
+    t3 = t3.strip()
+    if pasted and len(t3) < PASTED_MIN_CHARS:
+        return "pasted-only", "", 1, None
+    if not t3:
+        return "empty", "", 0, None
+    return None, t3, int(pasted), channel
+
+
+# --- readers ------------------------------------------------------------------------------------------------
+
+class _Reader:
+    source = ""
+
+    def __init__(self, checkpoint=None):
+        self.raw = 0
+        self.skips = Counter()
+        self.unchanged = 0             # files skipped because their checkpoint matched
+        self.checkpoint = checkpoint or {}
+
+    def _skip(self, reason):
+        self.skips[reason] += 1
+
+
+class CliReader(_Reader):
+    source = "cli"
+
+    def __init__(self, root=None, reg=None, checkpoint=None):
+        super().__init__(checkpoint)
+        self.root = Path(root or default_cli_root())
+        self.reg = reg
+
+    @staticmethod
+    def _first_ts(path):
+        """The file's earliest row timestamp: files are read earliest first, so the first copy of a turn that a
+        resumed or forked session copied under the same uuid is the one that owns it."""
+        best = None
+        try:
+            with open(path, errors="replace") as f:
+                for i, line in enumerate(f):
+                    if i >= 200 and best:
+                        break
+                    if '"timestamp"' not in line:
+                        continue
+                    try:
+                        ts = qs.iso_utc(json.loads(line).get("timestamp"))
+                    except (ValueError, TypeError, AttributeError):
+                        continue
+                    best = ts if best is None or ts < best else best
+        except OSError:
+            pass
+        return best or "9999"
+
+    def __iter__(self):
+        if not self.root.is_dir():
+            return
+        todo = []
+        for p in self.root.glob("*/*.jsonl"):
+            sig = _sig(p)
+            if self.checkpoint.get(str(p)) == sig:
+                self.unchanged += 1
+                continue
+            todo.append((self._first_ts(p), str(p), p, sig))
+        todo.sort()
+        for _, key, p, sig in todo:
+            yield from self._read(p)
+            yield FileDone(self.source, key, sig)
+
+    def _field_reason(self, r, tmp):
+        if tmp:
+            return "tmp-project"
+        if r.get("isSidechain"):
+            return "sidechain"
+        if r.get("isMeta"):
+            return "meta"
+        if str(r.get("entrypoint") or "").startswith("sdk-"):
+            return "sdk-entrypoint"
+        content = (r.get("message") or {}).get("content")
+        if "toolUseResult" in r or (isinstance(content, list) and any(
+                isinstance(it, dict) and it.get("type") == "tool_result" for it in content)):
+            return "tool-result"
+        return None
+
+    def _read(self, path):
+        tmp = path.parent.name.startswith(_TMP_PREFIX)
+        try:
+            f = open(path, errors="replace")
+        except OSError:
+            return
+        with f:
+            for lineno, line in enumerate(f, 1):
+                if '"user"' not in line:
+                    continue
+                try:
+                    r = json.loads(line)
+                except ValueError:
+                    if _TYPE_USER.search(line):
+                        self.raw += 1
+                        self._skip("unparseable")
+                    continue
+                if not isinstance(r, dict) or r.get("type") != "user":
+                    continue
+                self.raw += 1
+                reason = self._field_reason(r, tmp)
+                if reason:
+                    self._skip(reason)
+                    continue
+                content = (r.get("message") or {}).get("content")
+                had_attachment = False
+                if isinstance(content, list):
+                    texts = []
+                    for it in content:
+                        if isinstance(it, dict) and it.get("type") == "text":
+                            texts.append(it.get("text") or "")
+                        elif isinstance(it, dict) and it.get("type") in ("image", "document"):
+                            had_attachment = True
+                    content = "\n".join(texts)
+                elif not isinstance(content, str):
+                    content = ""
+                reason, text, pasted, channel = clean_cli_text(content, had_attachment)
+                if reason:
+                    self._skip(reason)
+                    continue
+                uuid = r.get("uuid")
+                if not uuid:
+                    self._skip("no-uuid")
+                    continue
+                try:
+                    ts = qs.iso_utc(r.get("timestamp"))
+                except (ValueError, TypeError):
+                    self._skip("bad-ts")
+                    continue
+                session = r.get("sessionId") or path.stem
+                src, ref, key = qs.key_cli(session, uuid)
+                meta = {"channel": channel} if channel else {}
+                yield Turn(src, ref, key, "cli", ts, lineno, self.reg.operator if self.reg else "operator",
+                           (r.get("message") or {}).get("role") or "user", "by-elimination", text,
+                           f"{path}#{uuid}", pasted, meta, uuid=uuid, cwd=r.get("cwd"),
+                           conv_meta={"cwd": r.get("cwd"), "project_dir": path.parent.name})
+
+
+class CliDayReader(_Reader):
+    source = "cli-day"
+
+    def __init__(self, root=None, reg=None, checkpoint=None):
+        super().__init__(checkpoint)
+        self.root = Path(root or default_day_root())
+        self.reg = reg
+
+    def __iter__(self):
+        if not self.root.is_dir():
+            return
+        for p in sorted(self.root.glob("????-??-??.jsonl")):
+            sig = _sig(p)
+            if self.checkpoint.get(str(p)) == sig:
+                self.unchanged += 1
+                continue
+            yield from self._read(p)
+            yield FileDone(self.source, str(p), sig)
+
+    def _read(self, path):
+        day = path.stem
+        with open(path, errors="replace") as f:
+            for lineno, line in enumerate(f, 1):
+                if not line.strip():
+                    continue
+                try:
+                    r = json.loads(line)
+                except ValueError:
+                    if '"cli"' in line:
+                        self.raw += 1
+                        self._skip("unparseable")
+                    continue
+                if not isinstance(r, dict) or r.get("surface") != "cli":
+                    continue
+                self.raw += 1
+                actor = r.get("actor")
+                if actor in DAY_SKIP_ACTORS:
+                    self._skip(f"actor-{actor}")
+                    continue
+                reason, text, pasted, channel = clean_cli_text(r.get("text") or "")
+                if reason:
+                    self._skip(reason)
+                    continue
+                try:
+                    ts = qs.iso_utc(r.get("ts"))
+                except (ValueError, TypeError):
+                    self._skip("bad-ts")
+                    continue
+                agent = r.get("agent") or "unknown"
+                src, ref, key = qs.key_cli_day(agent, day, ts, text)
+                cite = r.get("citation") if isinstance(r.get("citation"), dict) else {}
+                meta = {"channel": channel} if channel else {}
+                if cite.get("uuid"):
+                    meta["cited_uuid"] = cite["uuid"]
+                yield Turn(src, ref, key, "cli", ts, lineno, self.reg.operator if self.reg else "operator", actor,
+                           "by-elimination", text, f"{path}:{lineno}", pasted, meta, uuid=cite.get("uuid"),
+                           session_lost=True, conv_meta={"agent": agent, "day": day})
+
+
+def voice_speaker(raw, reg):
+    """(speaker, speaker_how) from a voice row's role/from field."""
+    if raw is None or not str(raw).strip():
+        return None, "unattributed"
+    n = " ".join(str(raw).casefold().split())
+    extra = {a.strip().casefold() for a in os.environ.get("QUOTES_ASSISTANT_LABELS", "").split(",") if a.strip()}
+    if n in VOICE_OPERATOR_ROLES or (reg and reg.operator_label(raw)):
+        return (reg.operator if reg else "operator"), "source-field"
+    if n in ASSISTANT_LABELS or n in extra:
+        return "assistant", "source-field"
+    person = reg.person_for_label(raw) if reg else None
+    return (person, "source-field") if person else (None, "unattributed")
+
+
+class VoiceReader(_Reader):
+    """threads.db first, then the two unified logs: the first copy of a turn seen is the one kept."""
+    source = "voice"
+
+    def __init__(self, orchestra_dir=None, reg=None, checkpoint=None):
+        super().__init__(checkpoint)
+        od = Path(orchestra_dir or qs.orchestra_dir())
+        self.threads_db = od / "state" / "arturo" / "threads.db"
+        self.logs = [("state/arturo/unified-conversation.jsonl", od / "state" / "arturo" / "unified-conversation.jsonl"),
+                     ("state/unified-conversation.jsonl", od / "state" / "unified-conversation.jsonl")]
+        self.reg = reg
+        self.raw_by_store = Counter()
+
+    def __iter__(self):
+        # small stores: always read whole, so cross-store de-dup always sees every copy
+        yield from self._threads()
+        for store, p in self.logs:
+            yield from self._log(store, p)
+
+    def _threads(self):
+        if not self.threads_db.exists():
+            return
+        con = sqlite3.connect(f"file:{self.threads_db}?mode=ro", uri=True, timeout=5.0)
+        try:
+            has_threads = con.execute("SELECT 1 FROM sqlite_master WHERE name='threads'").fetchone()
+            sql = ("SELECT t.thread_id, t.seq, t.role, t.content, t.ts, th.title FROM turns t LEFT JOIN threads th "
+                   "ON th.id = t.thread_id ORDER BY t.thread_id, t.seq") if has_threads else \
+                  "SELECT thread_id, seq, role, content, ts, NULL FROM turns ORDER BY thread_id, seq"
+            rows = con.execute(sql).fetchall()
+        finally:
+            con.close()
+        for tid, seq, role, content, ts, title in rows:
+            self.raw += 1
+            self.raw_by_store["threads.db"] += 1
+            text = (content or "").strip()
+            if not text:
+                self._skip("empty")
+                continue
+            speaker, how = voice_speaker(role, self.reg)
+            src, ref, key = qs.key_voice_thread(tid, seq)
+            yield Turn(src, ref, key, "voice", qs.iso_utc(float(ts)), int(seq), speaker, role, how, text,
+                       f"threads.db:{tid}:{seq}", title=title or None,
+                       conv_meta={"store": "threads.db"})
+
+    def _log(self, store, path):
+        if not path.exists():
+            return
+        with open(path, errors="replace") as f:
+            for lineno, line in enumerate(f, 1):
+                if not line.strip():
+                    continue
+                self.raw += 1
+                self.raw_by_store[store] += 1
+                try:
+                    r = json.loads(line)
+                except ValueError:
+                    self._skip("unparseable")
+                    continue
+                if not isinstance(r, dict):
+                    self._skip("unparseable")
+                    continue
+                channel = r.get("channel")
+                if channel not in VOICE_CHANNELS:
+                    self._skip("channel-not-voice")
+                    continue
+                role = r.get("role") if r.get("role") is not None else r.get("from")
+                text = r.get("content") if "content" in r else r.get("text")
+                text = (text or "").strip() if isinstance(text, str) else ""
+                if not text:
+                    self._skip("empty")
+                    continue
+                try:
+                    ts = qs.iso_utc(r.get("ts") or r.get("timestamp"))
+                except (ValueError, TypeError):
+                    self._skip("bad-ts")
+                    continue
+                src, ref, key = qs.key_voice_log(r.get("conversation_id"), channel, ts, r.get("message_id"), role, text)
+                speaker, how = voice_speaker(role, self.reg)
+                yield Turn(src, ref, key, "voice", ts, lineno, speaker, role, how, text, f"{path}:{lineno}",
+                           meta={"channel": channel}, conv_meta={"store": store, "channel": channel})
+
+
+class RecordingReader(_Reader):
+    source = "recording"
+
+    def __init__(self, root=None, reg=None, checkpoint=None):
+        super().__init__(checkpoint)
+        self.root = Path(root or default_recordings_root())
+        self.reg = reg
+        self.recordings = {"seen": 0, "no_segments": 0, "all_generic": 0, "diarized_flag": 0}
+
+    def __iter__(self):
+        if not self.root.is_dir():
+            return
+        for d in sorted(p for p in self.root.iterdir() if p.is_dir()):
+            mp, tp = d / "meta.json", d / "transcript.json"
+            if not tp.exists():
+                continue
+            sig = _sig(mp, tp)
+            if self.checkpoint.get(str(d)) == sig:
+                self.unchanged += 1
+                continue
+            yield from self._read(d, mp, tp)
+            yield FileDone(self.source, str(d), sig)
+
+    def _read(self, d, mp, tp):
+        try:
+            meta = json.loads(mp.read_text()) if mp.exists() else {}
+            tr = json.loads(tp.read_text())
+        except (OSError, ValueError):
+            self.recordings["seen"] += 1
+            self.recordings["no_segments"] += 1
+            return
+        meta = meta if isinstance(meta, dict) else {}
+        tr = tr if isinstance(tr, dict) else {}
+        self.recordings["seen"] += 1
+        if meta.get("diarized") is True:
+            self.recordings["diarized_flag"] += 1
+        segs = tr.get("transcriptSegments")
+        if not isinstance(segs, list) or not segs:
+            self.recordings["no_segments"] += 1
+            return
+        segs = [s if isinstance(s, dict) else {} for s in segs]
+        if all(qs.is_generic(s.get("speaker")) for s in segs):
+            self.recordings["all_generic"] += 1
+        rid = str(meta.get("recording_id") or tr.get("recordingId") or d.name)
+        title = meta.get("title") or tr.get("recordingTitle") or None
+        base = meta.get("created_at") or tr.get("recordingDate")
+        try:
+            base_s = qs.epoch(qs.iso_utc(base)) if base else None
+        except (ValueError, TypeError):
+            base_s = None
+        conv_meta = {"slug": d.name, "category": meta.get("category"), "diarized": meta.get("diarized")}
+        for idx, s in enumerate(segs):
+            self.raw += 1
+            text = s.get("text") if isinstance(s.get("text"), str) else ""
+            text = text.strip()
+            if not text:
+                self._skip("empty")
+                continue
+            try:
+                start = float(s.get("start") or 0)
+                end = float(s.get("end") or start)
+            except (TypeError, ValueError):
+                start = end = 0.0
+            label = s.get("speaker") if isinstance(s.get("speaker"), str) else None
+            map_to = None
+            if label and not qs.is_generic(label) and self.reg:
+                map_to = self.reg.person_for_label(label)
+            src, ref, key = qs.key_recording(rid, idx, start)
+            ts = qs.iso_utc(base_s + start) if base_s is not None else None
+            yield Turn(src, ref, key, "recording", ts, idx, None, label, "unattributed", text,
+                       f"recording:{rid}:{idx}:{start:g}-{end:g}", meta={"start": start, "end": end},
+                       title=title, map_to=map_to, conv_meta=conv_meta)
+
+
+# --- de-duplication -----------------------------------------------------------------------------------------
+
+DAY_WINDOW_S = 120.0           # a day-file row and a transcript turn with the same text within 2 min are one turn
+VOICE_WINDOW_S = 2.0           # one voice copy per (text, speaker, ts within 2 s)
+
+
+class Dedup:
+    """Decides, for each turn, whether it is a copy of one already kept. `check` returns the merge reason or None
+    (keep it). quotes_sync loads it from the store, so later runs see earlier ones; reconcile starts it empty."""
+
+    def __init__(self):
+        self.seen = set()
+        self.cli_uuid = {}                         # transcript uuid -> quote_id that owns it
+        self.day_uuid = {}                         # uuid a kept day row cites -> its quote_id
+        self.by_hash = defaultdict(list)           # (source, text hash) -> [(epoch s, speaker key, quote_id)]
+
+    @classmethod
+    def from_db(cls, con):
+        d = cls()
+        for qid, source, turn_key, h, ts, speaker, raw, meta in con.execute(
+                "SELECT quote_id, source, turn_key, text_norm_hash, ts, speaker, speaker_raw, meta FROM quotes "
+                "WHERE source IN ('cli', 'cli-day', 'voice')"):
+            if source == "cli":
+                d.cli_uuid[turn_key] = qid
+            elif source == "cli-day":
+                cited = json.loads(meta or "{}").get("cited_uuid")
+                if cited:
+                    d.day_uuid[cited] = qid
+            if ts:
+                d.by_hash[(source, h)].append((qs.epoch(ts), speaker or raw, qid))
+        return d
+
+    def _near(self, source, t, window, same_speaker):
+        if not t.ts:
+            return False
+        e = qs.epoch(t.ts)
+        who = t.speaker or t.speaker_raw
+        for e2, who2, qid in self.by_hash.get((source, t.text_hash), ()):
+            if qid != t.quote_id and abs(e2 - e) <= window and (not same_speaker or who2 == who):
+                return True
+        return False
+
+    def check(self, t):
+        qid = t.quote_id
+        if qid in self.seen:
+            return "same-key"
+        if t.source == "cli":
+            owner = self.cli_uuid.get(t.uuid)
+            if owner and owner != qid:
+                return "uuid"
+            if t.uuid in self.day_uuid:
+                return "day-uuid"
+            if self._near("cli-day", t, DAY_WINDOW_S, False):
+                return "day-text"
+        elif t.source == "cli-day":
+            if t.uuid and t.uuid in self.cli_uuid:
+                return "uuid"
+            if self._near("cli", t, DAY_WINDOW_S, False):
+                return "cli-text"
+        elif t.source == "voice":
+            if self._near("voice", t, VOICE_WINDOW_S, True):
+                return "voice-copy"
+        return None
+
+    def add(self, t):
+        qid = t.quote_id
+        self.seen.add(qid)
+        if t.source == "cli":
+            self.cli_uuid.setdefault(t.uuid, qid)
+        elif t.source == "cli-day" and t.uuid:
+            self.day_uuid.setdefault(t.uuid, qid)
+        if t.source in ("cli", "cli-day", "voice") and t.ts:
+            self.by_hash[(t.source, t.text_hash)].append((qs.epoch(t.ts), t.speaker or t.speaker_raw, qid))
