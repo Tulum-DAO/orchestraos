@@ -159,3 +159,59 @@ def test_an_agent_answer_or_another_option_signs_nothing(cli):
         rid = _request(cli, "Send this reply,Edit,Not now", PAYLOAD).stdout.strip().splitlines()[-1]
         cli.run("answer", "--id", rid, "--answer", "option", "--option-n", n, "--surface", "web", "--answered-by", who)
         assert not (cli.spool / f"{rid}.send.json").exists()
+
+
+# ---------------- the shipper (spool -> device outbox) and the key generator ----------------
+import send_keygen  # noqa: E402
+import send_shipper  # noqa: E402
+
+
+def _spooled(tmp_path, key, now=T0):
+    S.on_answer(_row(), now=now, key=key, spool=str(tmp_path))
+    return "apr_0000000a_00000001.send.json"
+
+
+def test_a_spooled_request_is_shipped_once_tmp_then_rename_and_moved_aside(tmp_path, key):
+    name = _spooled(tmp_path, key)
+    calls = []
+    put = lambda target, outbox, k, n, data: calls.append((target, outbox, n, json.loads(data)["card_id"])) or True
+    got = send_shipper.run_once(str(tmp_path), now=T0 + 10, put=put, config=("u@mac", "/outbox", None))
+    assert got == {"shipped": [name], "expired": [], "waiting": []}
+    assert calls == [("u@mac", "/outbox", name, "apr_0000000a_00000001")]
+    assert (tmp_path / "shipped" / name).exists() and not (tmp_path / name).exists()
+    assert send_shipper.run_once(str(tmp_path), now=T0 + 20, put=put, config=("u@mac", "/outbox", None))["shipped"] == []
+
+
+def test_a_failed_copy_waits_and_an_expired_one_is_set_aside_unsent(tmp_path, key):
+    name = _spooled(tmp_path, key)
+    fail = lambda *a: False
+    assert send_shipper.run_once(str(tmp_path), now=T0 + 10, put=fail, config=("u@mac", "/o", None))["waiting"] == [name]
+    assert send_shipper.run_once(str(tmp_path), now=T0 + 10, put=fail, config=(None, None, None))["waiting"] == [name]
+    sent = []
+    got = send_shipper.run_once(str(tmp_path), now=T0 + 900, put=lambda *a: sent.append(a) or True,
+                                config=("u@mac", "/o", None))
+    assert got["expired"] == [name] and sent == [] and (tmp_path / "expired" / name).exists()
+
+
+def test_the_ssh_put_writes_a_dot_tmp_then_renames(monkeypatch):
+    seen = {}
+
+    def fake_run(cmd, input=None, capture_output=None, timeout=None):
+        seen.update(cmd=cmd, input=input)
+        return type("R", (), {"returncode": 0})()
+    monkeypatch.setattr(send_shipper.subprocess, "run", fake_run)
+    assert send_shipper.ssh_put("u@mac", "/Out Box", "/k", "apr_1.send.json", b"{}")
+    assert seen["cmd"][:2] == ["ssh", "-o"] and "-i" in seen["cmd"] and seen["input"] == b"{}"
+    assert seen["cmd"][-1] == "umask 077 && cat > '/Out Box/.apr_1.send.json.tmp' && mv -f '/Out Box/.apr_1.send.json.tmp' '/Out Box/apr_1.send.json'"
+
+
+def test_keygen_makes_a_0600_seed_and_a_public_key_that_verifies_and_never_overwrites(tmp_path):
+    p = str(tmp_path / "secrets" / "approval-send-test.key")
+    pub = send_keygen.make("test", p)
+    assert oct(os.stat(p).st_mode & 0o777) == "0o600"
+    k = S.load_private_key(p)
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+    pk = Ed25519PublicKey.from_public_bytes(base64.b64decode(open(pub).read().strip()))
+    pk.verify(k.sign(b"x"), b"x")
+    with pytest.raises(FileExistsError):
+        send_keygen.make("test", p)
