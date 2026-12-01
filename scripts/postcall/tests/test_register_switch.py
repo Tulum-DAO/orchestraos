@@ -239,3 +239,63 @@ def test_backfill_processes_one_named_recording_from_before_start(tmp_path, monk
     assert out["processed"] == 1 and out["statuses"] == {"recorded": 1}
     assert sweep.run_once(now=start + 86400, extractor=ex, adapter=effects.Recorder(),
                           backfill="no-such")["status"] == "backfill_missing"
+
+
+# --- fenced review round 1 (codex out of credits) ---------------------------------------------------
+
+def test_without_the_variable_the_per_call_card_stays(monkeypatch):
+    monkeypatch.delenv("POSTCALL_CARDS")
+    assert pipeline.register_mode() is False          # go-live sets POSTCALL_CARDS=register in the cron line
+
+
+def test_a_restatement_of_finished_work_is_never_offered_again(led, world, monkeypatch):
+    offer, apr = _offered(led, world, monkeypatch)
+    world.answers[apr] = ("resumed", 1)
+    pipeline.apply_register_answers(led, world)
+    acct.mark_done(offer.payload["obligation"], path=world.register_path)
+    _process(led, world, _two_items(), monkeypatch, call_id="pocket:c2", when="2026-11-26T19:00:00Z")
+    pipeline.file_register(led, world, now=NOW)
+    assert [e.kind for e in world.sent].count("offer") == 1
+    assert [e.kind for e in world.sent].count("dispatch") == 1
+
+
+def test_yes_dispatches_the_offer_on_the_row_not_an_older_items_work(led, world, monkeypatch):
+    # A plain promise (no agent work) makes the row; a later message adds the offer to it.
+    first = _calls.item(DECK)
+    _process(led, world, [first], monkeypatch)
+    (row,) = _rows(world)
+    assert row["offer"] is None
+    acct.record(person="Dana Reyes", what="Send Dana the pricing deck", direction="promised",
+                source="intake:whatsapp", source_ref="wa:1", offer="want gm to draft the deck email?",
+                owning_agent="gm", match_id=row["id"], path=world.register_path)
+    pipeline.file_register(led, world, now=NOW)
+    offer = next(e for e in world.sent if e.kind == "offer")
+    world.answers[world.find(offer)] = ("resumed", 1)
+    pipeline.apply_register_answers(led, world)
+    (d,) = [e for e in world.sent if e.kind == "dispatch"]
+    assert d.payload["seat"] == "gm" and d.payload["agent_work"] == "want gm to draft the deck email?"
+    assert acct.get(row["id"], path=world.register_path)["status"] == "handed"
+
+
+def test_a_re_transcribed_call_keeps_one_row(led, world, monkeypatch):
+    owed = [_calls.item(THEIRS, owner="participant", deliverable="signed contract", operation="send",
+                        action_type="document_send", text="Dana sends the signed contract", timeframe="tomorrow")]
+    _process(led, world, owed, monkeypatch)
+    moved = [dict(owed[0], quote="I will get you the signed contract tomorrow.", counterpart="Dana")]
+    _process(led, world, moved, monkeypatch, content_hash="h2")
+    assert len(_rows(world)) == 1
+
+
+def test_a_done_on_a_reminder_is_not_undone_by_a_late_mark(led, world, monkeypatch):
+    _process(led, world, _two_items(), monkeypatch)
+    later = NOW + 30 * 86400
+    real = acct.mark_offered
+    monkeypatch.setattr(acct, "mark_offered", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("crash")))
+    with pytest.raises(RuntimeError):
+        pipeline.file_register(led, world, now=later)
+    monkeypatch.setattr(acct, "mark_offered", real)
+    rem = next(e for e in world.sent if e.kind == "remind")
+    world.answers[world.find(rem)] = ("resumed", 1)
+    pipeline.apply_register_answers(led, world)
+    pipeline.file_register(led, world, now=later)
+    assert acct.get(rem.payload["obligation"], path=world.register_path)["status"] == "done"

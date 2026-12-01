@@ -182,10 +182,11 @@ class Ledger:
                       "VALUES(?,?,?, 'recording', ?,?) ON CONFLICT(call_id) DO UPDATE SET "
                       "card_hash=excluded.card_hash", (call_id, content_hash, content_hash, now, now))
 
-    def obligation_effect(self, *, key=None, obligation=None):
-        """The confirmed `obl:` effect for a commitment key or a register row id (oldest first)."""
+    def obligation_effect(self, *, key=None, obligation=None, any_state=False):
+        """The confirmed (or, with any_state, any) `obl:` effect for a commitment key or a register row
+        id (oldest first)."""
         for e in self.effects():
-            if e["kind"] != "obligation" or e["state"] != "confirmed":
+            if e["kind"] != "obligation" or (e["state"] != "confirmed" and not any_state):
                 continue
             if (key and e["effect_id"] == f"obl:{key}") or (obligation and e["external_id"] == obligation):
                 return {**e, "payload": json.loads(e["payload_json"])}
@@ -474,7 +475,10 @@ class Ledger:
         from accountability import ledger as acct
         p = {k: v for k, v in payload.items() if k not in ("dispatch", "match_key")}
         if payload.get("match_key"):
-            earlier = self.obligation_effect(key=payload["match_key"])
+            earlier = self.obligation_effect(key=payload["match_key"], any_state=True)
+            if earlier and earlier["state"] != "confirmed":
+                # The row it restates is not on the register yet: retry next sweep, never a second row.
+                raise RuntimeError(f"obl:{payload['match_key']} not recorded yet")
             p["match_id"] = earlier["external_id"] if earlier else None
         return acct.record(path=register, **p)["id"]
 

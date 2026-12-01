@@ -42,6 +42,20 @@ The register follow-up (owed, exact names, offer rules, owed first reminder) is 
    live_start_ts = switch time; the Osman API-docs call is backfilled (`sweep --backfill <recording dir>`) into the live register
    so its offer is the first live card. A negative first reaction → MODE=shadow, tell gm.
 
+## Review round 1 rulings (fenced Claude reviewer; codex out of credits)
+- `POSTCALL_CARDS` defaults to `call`; go-live puts `POSTCALL_CARDS=register` in the cron line, and
+  rollback is removing it (plus MODE=shadow).
+- A restatement links only to an earlier row that is still open work. A row already done / dropped /
+  delivered, or a commitment from before the switch (no `obl:` intent), gets a new row with NO offer:
+  never a second card for settled work. A restatement whose earlier row is not recorded yet waits.
+- A re-transcribed call restating its own earlier occurrence attaches to that occurrence's row.
+- Yes dispatches the item whose offer IS the row's offer; if another source added the offer, the
+  row's own offer goes to its owning agent. If nothing can be dispatched, the row is NOT marked
+  handed (the sweep reports it).
+- A late `mark_offered` for a reminder never reopens a row that is already closed.
+- Open (later): a due date moved by a later call does not update the register's `by_when` (needs a
+  register setter, intake-dev's); "back by" and decide-by are fixed when the card is planned.
+
 ## Tests (red first, fenced)
 process() of a fixture call → register rows (promised + owed), no questionnaire; one offer per row;
 ⚠ item → row without offer; quiet hours hold; Yes → handed + one dispatch; Not now → declined, never
