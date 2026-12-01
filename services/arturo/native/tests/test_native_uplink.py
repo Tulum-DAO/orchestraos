@@ -580,3 +580,91 @@ def test_the_prompts_cover_shaws_capability_list():
                 "explain whatever is on his screen"):
         assert can in live, can
     assert "read_screen_context" in backend and "get_agent_output" in backend
+
+
+def test_audio_the_model_already_abandoned_is_dropped_when_it_stops_for_the_caller(tmp_path, monkeypatch):
+    """A 2026-11-30 call queued up to 7.8 s of Arturo's audio (GPT-Live sends faster than real time; native paces it).
+    When the caller talks over him and GPT-Live itself stops (BARGE_STOP_S), the rest of that queue is speech the model
+    already abandoned: it is dropped, not played on for seconds. The 10-16 rule stands: while GPT-Live keeps talking
+    nothing is cut (test_arturo_plays_his_whole_interjection_while_shaw_talks)."""
+    from services.arturo.native.tests.test_native import _audio_frame
+    arrivals = []
+
+    async def go():
+        c = await _client(_server(tmp_path, monkeypatch, CountingProvider))
+        try:
+            ws = await c.ws_connect("/native/ws", headers=HDRS)
+
+            async def reader():
+                async for m in ws:
+                    if m.type.name == "BINARY":
+                        arrivals.append((time.monotonic(), "audio"))
+                    else:
+                        arrivals.append((time.monotonic(), json.loads(m.data)))
+            rt = asyncio.ensure_future(reader())
+            await ws.send_str(json.dumps({"type": "start"}))
+            for _ in range(100):
+                if FakeProvider.instances:
+                    break
+                await asyncio.sleep(0.02)
+            p = FakeProvider.instances[0]
+            p.push({"type": "session.started"})
+            p.push({"type": "session.output_transcript.delta", "delta": "Here is a long answer about everything."})
+            for _ in range(50):                                    # 5 s of speech, sent at once: a backlog
+                p.push(_audio_frame())
+            await asyncio.sleep(0.5)
+            t0 = time.monotonic()
+            for _ in range(8):                                     # the caller talks over him; GPT-Live sends no more
+                await ws.send_bytes(_pcm(0.1))
+                await asyncio.sleep(0.1)
+            await asyncio.sleep(2.0)
+            await _hang_up(ws, rt)
+            return t0
+        finally:
+            await c.close()
+    t0 = _run(go())
+    audio = [t for t, m in arrivals if m == "audio"]
+    barge = [m for _, m in arrivals if isinstance(m, dict) and m.get("type") == "barge"]
+    assert barge and barge[0].get("dropped_s", 0) > 1.0, barge
+    assert max(audio) - t0 < 1.5, f"Arturo's abandoned audio played {max(audio) - t0:.2f} s after the caller began"
+    assert len(audio) < 50
+    assert _report(tmp_path)["barge_dropped_audio_s"] > 1.0
+
+
+def test_a_short_backchannel_never_drops_a_finished_answer(tmp_path, monkeypatch):
+    """GPT-Live often finishes sending a whole answer in a second; a quick "mm-hm" over its playback is not a barge."""
+    from services.arturo.native.tests.test_native import _audio_frame
+    got_audio = []
+
+    async def go():
+        c = await _client(_server(tmp_path, monkeypatch, CountingProvider))
+        try:
+            ws = await c.ws_connect("/native/ws", headers=HDRS)
+
+            async def reader():
+                async for m in ws:
+                    if m.type.name == "BINARY":
+                        got_audio.append(1)
+            rt = asyncio.ensure_future(reader())
+            await ws.send_str(json.dumps({"type": "start"}))
+            for _ in range(100):
+                if FakeProvider.instances:
+                    break
+                await asyncio.sleep(0.02)
+            p = FakeProvider.instances[0]
+            p.push({"type": "session.started"})
+            for _ in range(30):                                    # 3 s of answer, sent at once
+                p.push(_audio_frame())
+            await asyncio.sleep(0.4)
+            for _ in range(3):                                     # "mm-hm": 0.3 s of voice, then quiet
+                await ws.send_bytes(_pcm(0.1))
+                await asyncio.sleep(0.1)
+            for _ in range(30):
+                await ws.send_bytes(_pcm(0.1, rms=0))
+                await asyncio.sleep(0.1)
+            await _hang_up(ws, rt)
+        finally:
+            await c.close()
+    _run(go())
+    assert len(got_audio) == 30, f"{len(got_audio)}/30 frames of the answer reached the phone"
+    assert _report(tmp_path)["barge_dropped_audio_s"] == 0.0

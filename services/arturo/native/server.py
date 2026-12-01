@@ -411,6 +411,7 @@ class NativeCall:
         self._cue_speech_s = 0.0
         self._force_muted = False
         self.forced_barges = 0
+        self.barge_dropped_s = 0.0
         self._out_speech_t = 0.0
         # 10-16 call native-c2e8af2f7a10: OpenAI billed 0.0 s and nothing here could say where the audio stopped.
         self.up_frames = self.up_bytes = self.up_pre_start = 0
@@ -1137,14 +1138,45 @@ class NativeCall:
             else:
                 self._uplink_speech_s = 0.0
 
+    def _backlog_s(self):
+        return sum(len(m) for m in list(self.out._queue) if isinstance(m, (bytes, bytearray))) / 32000.0
+
+    def _drop_backlog(self):
+        """Drop the audio frames still waiting to be sent (everything else keeps its place). Returns seconds dropped."""
+        kept, dropped = [], 0
+        while True:
+            try:
+                m = self.out.get_nowait()
+            except asyncio.QueueEmpty:
+                break
+            if isinstance(m, (bytes, bytearray)):
+                dropped += len(m)
+            else:
+                kept.append(m)
+        for m in kept:
+            self.out.put_nowait(m)
+        s = round(dropped / 32000.0, 2)
+        if s:
+            self.downlink.queued_s = max(0.0, self.downlink.queued_s - dropped / 32000.0)
+            self.barge_dropped_s = round(self.barge_dropped_s + s, 2)
+            log.info(f"native {self.binding.conversation_id}: BARGE-DROP {s}s of queued audio GPT-Live had abandoned")
+        return s
+
     def _check_barge(self):
         if self._barge_cue is None:
             return
         now = time.monotonic()
         if now - self._barge_cue >= BARGE_STOP_S and now - self._out_speech_t >= BARGE_STOP_S:
+            # GPT-Live is no longer sending speech. What still waits in the paced queue (a 2026-11-30 call held 7.8 s)
+            # is dropped only when the caller is REALLY talking (>= BARGE_SUSTAIN_S since the cue): a short "mm-hm"
+            # over a finished answer never cuts it. The 10-16 rule (audio while GPT-Live keeps talking) is untouched.
+            sustained = self._cue_speech_s >= BARGE_SUSTAIN_S
+            if not sustained and self._backlog_s() > 0 and now - self._barge_cue < BARGE_GIVEUP_S:
+                return                                        # wait: he may be talking, or it was a backchannel
             if FORCED_BARGE:
                 self.gate.barge()                             # legacy: drop what the gate still holds
-            self.emit({"type": "barge", "cut": FORCED_BARGE})
+            dropped = self._drop_backlog() if sustained else 0
+            self.emit({"type": "barge", "cut": FORCED_BARGE, "dropped_s": dropped})
             self._barge_cue = None
         elif (FORCED_BARGE and now - self._barge_cue >= BARGE_FORCE_S
               and self._cue_speech_s >= BARGE_SUSTAIN_S):
@@ -1298,6 +1330,7 @@ class NativeCall:
                    spent_usd=self.spend.usd(billed), claims_blocked=self.gate.blocks,
                    claim_dropped_audio_s=round(self.gate.dropped_s, 2), claim_late=self.gate.late,
                    claim_hold_s=self.gate.hold_s, forced_barges=self.forced_barges,
+                   barge_dropped_audio_s=self.barge_dropped_s,
                    uplink=self.uplink_report(), downlink=self.downlink.report(), no_input=self.no_input,
                    backend_rejected=self.backend_rejected, backend_fallback=self.backend_fallback,
                    cadence=self.cadence_report(),
