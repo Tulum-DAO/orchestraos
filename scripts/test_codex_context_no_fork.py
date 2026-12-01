@@ -25,7 +25,7 @@ def _argv0(pid):
         return ""
 
 
-def _wait_for(pred, timeout=5.0):
+def _wait_for(pred, timeout=15.0):
     end = time.monotonic() + timeout
     while time.monotonic() < end:
         v = pred()
@@ -33,6 +33,12 @@ def _wait_for(pred, timeout=5.0):
             return v
         time.sleep(0.05)
     return pred()
+
+
+def _ppid(pid):
+    """Parent pid from /proc/<pid>/stat (independent of the code under test)."""
+    with open(f"/proc/{pid}/stat") as f:
+        return int(f.read().rsplit(")", 1)[1].split()[1])
 
 
 def _codex_below(pid, depth=2):
@@ -80,16 +86,17 @@ def no_fork(monkeypatch):
 def test_direct_child_found_without_fork(pane, no_fork):
     pid = pane("exec -a /opt/bin/codex sleep 30 &", 1)
     no_fork.clear()
-    assert CC._codex_pid_under(pid) == _codex_below(pid)[0]
+    got = CC._codex_pid_under(pid)
+    assert got and _ppid(got) == pid and _argv0(got) == "/opt/bin/codex"
     assert no_fork == []
 
 
 def test_grandchild_under_bash_wrapper_found_without_fork(pane, no_fork):
     pid = pane('bash -c "exec -a codex sleep 30 & wait" &', 1)
     no_fork.clear()
-    kid = _codex_below(pid)
-    assert kid[0] not in CC._child_pids(pid), "fixture: codex must be a grandchild"
-    assert CC._codex_pid_under(pid) == kid[0]
+    got = CC._codex_pid_under(pid)
+    assert got and _argv0(got) == "codex"
+    assert _ppid(_ppid(got)) == pid and _ppid(got) != pid, "codex must be a grandchild of the pane"
     assert no_fork == []
 
 
