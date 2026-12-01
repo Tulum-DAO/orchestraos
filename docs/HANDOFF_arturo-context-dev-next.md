@@ -5,6 +5,8 @@
 - **Last Commit SHA:** `git log -1` on fix/arturo-call-context (this file).
 
 ## HAZARD (read first)
+- **NEXT NATIVE CARD (gm msg_c03fc70b):** text must say 'respawn from ~/deploy/orchestraos-live' (checkout of main, ff only at the approved respawn step, tag live-<sha>, rollback = previous tag; run.sh + ORCHESTRA_CONFIG unchanged). Not built yet; orchestraos-builder owns the convention doc; one line to gm when it exists.
+- **#749 MERGED 29c6371 (card apr_a14358f6 acked).** Relay side: orchestraos-builder, next :5071 restart (none scheduled, msg_e85f8487). Native side: worktree native-29c6371 cut, suite running -> quiet respawn (rollback native-db03344) -> gm DONE.
 - **LIVE NOW (03:22:49Z 12-01, Shaw card apr_603905e0):** native pid 4170865 at ~/wt/arturo-context-dev/native-db03344 (main db03344 = #752 + #751). Rollback = cd native-37ed705. gm told msg_7d7c9c0b. NEXT: Shaw's first real call on it -> turn_latency table to gm (target first reply <= 1.5 s, p90 <= 1.5 s over 3 calls).
 - **LIVE NOW (21:21:13Z 11-30, gm GO msg_72dc5c77):** native pid 780646 at ~/wt/arturo-context-dev/native-37ed705 (#735). Rollback = same pane cmd with cd native-165766a (run.sh present). Respawn recipe: take `tmux display -p -t arturo-native:0.0 '#{pane_start_command}'`, change ONLY the cd (keep ORCHESTRA_CONFIG), quiet check (healthz calls 0, no ESTAB :5076), `test -f <wt>/services/arturo/native/run.sh` for target AND rollback, respawn-pane -k, verify new pid owns :5076.
 - **PUBLIC REPO (Shaw 11-30 on card apr_5c755fdd): no Shaw name, location, home path or internal ids (msg_/apr_/gm) in code, tests, commit messages, PR titles/bodies.** Write "the owner"/"the caller". Commit author/sign-off = repo account (DCO), unavoidable.
