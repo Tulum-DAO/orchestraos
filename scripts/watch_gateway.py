@@ -9937,7 +9937,14 @@ async def handle_arturo_gptlive_ws(request):
     import aiohttp
     import asyncio
     from aiohttp import web
+    # Setup timing, one log line per call (measurement only): where a call's seconds go between the device's upgrade
+    # reaching this handler and both sockets being open. gm 11-30: 2-3 s of a 5-6 s tap-to-greeting was in here.
+    _clock = asyncio.get_running_loop().time
+    import time as _time
+    _t0 = _clock()
+    _wall = _time.time() - _t0                   # loop clock -> UTC epoch, for joining with native's and the phone's stamps
     ran, principal = _resolved_principal(request)
+    _t_principal = _clock()
     if not ran or not principal:                 # defence in depth; the middleware refused first
         return _json({"ok": False, "error": "unauthorized"}, status=401)
     if _ws_offers_protocols_without_v1(request):
@@ -9966,6 +9973,7 @@ async def handle_arturo_gptlive_ws(request):
             try:
                 up_headers = _arturo_principal_headers(request, voice=True)
                 up_headers["X-Arturo-Device"] = str(dev)           # built here; a client's own never passes
+                _t_connect = _clock()
                 up = await session.ws_connect(upstream_url, headers=up_headers,
                                               max_msg_size=GPTLIVE_MAX_MSG, autoping=True,
                                               timeout=aiohttp.ClientWSTimeout(ws_close=5))
@@ -9977,8 +9985,16 @@ async def handle_arturo_gptlive_ws(request):
                 return _json({"ok": False, "error": "arturo unreachable"}, status=502)
             ws = web.WebSocketResponse(heartbeat=GPTLIVE_HEARTBEAT_S, max_msg_size=GPTLIVE_MAX_MSG,
                                        protocols=(WS_SUBPROTOCOL,))
+            _t_native = _clock()
             try:
                 await ws.prepare(request)
+                _t_device = _clock()
+                log.info(f"gptlive: setup dev={dev} principal_ms={(_t_principal - _t0) * 1000:.0f} "
+                         f"pre_connect_ms={(_t_connect - _t_principal) * 1000:.0f} "
+                         f"native_connect_ms={(_t_native - _t_connect) * 1000:.0f} "
+                         f"device_accept_ms={(_t_device - _t_native) * 1000:.0f} "
+                         f"total_ms={(_t_device - _t0) * 1000:.0f} upgrade_at={_t0 + _wall:.3f} "
+                         f"native_accepted_at={_t_native + _wall:.3f} device_prepared_at={_t_device + _wall:.3f}")
                 _GPTLIVE_LIVE.add((ws, up))
                 await _gptlive_pump(request, ws, up)
             finally:
@@ -10001,17 +10017,26 @@ async def _gptlive_pump(request, dev_ws, up_ws):
     loop = asyncio.get_running_loop()
     last = [loop.time()]
     ended = {}
+    # Relay timing (measurement only): per direction, frames and the slowest/total forward; plus how late the event
+    # loop woke a 50 ms timer during the call (a blocked loop delays every frame, both ways).
+    stats = {"up": [0, 0.0, 0.0], "down": [0, 0.0, 0.0]}     # frames, max s, sum s
+    lag = [0.0]
 
     async def shovel(src, dst, name):
         reason, code = "", None
+        st = stats["up" if name == "device" else "down"]
         while True:                      # not `async for`: it swallows the CLOSE frame and its reason
             msg = await src.receive()
-            if msg.type == aiohttp.WSMsgType.TEXT:
-                last[0] = loop.time()
-                await dst.send_str(msg.data)
-            elif msg.type == aiohttp.WSMsgType.BINARY:
-                last[0] = loop.time()
-                await dst.send_bytes(msg.data)
+            if msg.type in (aiohttp.WSMsgType.TEXT, aiohttp.WSMsgType.BINARY):
+                last[0] = t = loop.time()
+                if msg.type == aiohttp.WSMsgType.TEXT:
+                    await dst.send_str(msg.data)
+                else:
+                    await dst.send_bytes(msg.data)
+                d = loop.time() - t
+                st[0] += 1
+                st[1] = max(st[1], d)
+                st[2] += d
             elif msg.type == aiohttp.WSMsgType.CLOSE:
                 code, reason = msg.data, msg.extra or ""     # from the frame: close_code lags it
                 break
@@ -10027,15 +10052,26 @@ async def _gptlive_pump(request, dev_ws, up_ws):
                 return
             await asyncio.sleep(left)
 
+    async def loop_lag():
+        while True:
+            t = loop.time()
+            await asyncio.sleep(0.05)
+            lag[0] = max(lag[0], loop.time() - t - 0.05)
+
     tasks = [asyncio.ensure_future(shovel(dev_ws, up_ws, "device")),
              asyncio.ensure_future(shovel(up_ws, dev_ws, "arturo")),
              asyncio.ensure_future(idle())]
+    lag_task = asyncio.ensure_future(loop_lag())
     try:
         await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
     finally:
-        for t in tasks:
+        for t in tasks + [lag_task]:
             t.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
+        await asyncio.gather(*tasks, lag_task, return_exceptions=True)
+        u, dn = stats["up"], stats["down"]     # in finally: a cancelled handler (client gone) still reports
+        log.info(f"gptlive: relay up_frames={u[0]} up_send_max_ms={u[1] * 1000:.1f} up_send_sum_ms={u[2] * 1000:.0f} "
+                 f"down_frames={dn[0]} down_send_max_ms={dn[1] * 1000:.1f} down_send_sum_ms={dn[2] * 1000:.0f} "
+                 f"loop_lag_max_ms={lag[0] * 1000:.0f}")
     who, code, reason = ended.get("by", ("device", None, ""))
     log.info(f"gptlive: session ended by {who} code={code} reason={reason[:60]!r}")
     msg = (reason or "").encode()[:120]
@@ -10968,6 +11004,26 @@ async def handle_voice_call_ended(request):
         "turns": sanitized,
         "summary": f"Client transcript: {len(sanitized)} turns.",
     }
+    # Voice latency (measurement only): when the server got this post, and the phone's own playback stamps (tap_at,
+    # greeting_played_at, first_audio_at[], posted_at, engine), so tap -> first audio can be split across phone,
+    # gateway and native and the phone's clock offset worked out. Numbers, lists of numbers and a short engine
+    # name only; anything else is dropped, never a 400.
+    import time as _time
+    journal["received_at"] = _time.time()
+    _pb = data.get("playback")
+    if isinstance(_pb, dict):
+        def _num(x):
+            return isinstance(x, (int, float)) and not isinstance(x, bool)
+        kept = {}
+        for k, v in list(_pb.items())[:20]:
+            if not isinstance(k, str) or len(k) > 40:
+                continue
+            if _num(v) or (isinstance(v, list) and len(v) <= 50 and all(_num(x) for x in v)):
+                kept[k] = v
+            elif k == "engine" and isinstance(v, str) and len(v) <= 40:
+                kept[k] = v
+        if kept:
+            journal["playback"] = kept
     if conv_id:
         journal["conv_id"] = conv_id
     if thread_id:
