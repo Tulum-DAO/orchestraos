@@ -355,6 +355,18 @@ class Ledger:
             self._decide(key, action, f"{card_id}#{q_n}", json.loads(item_json) if item_json else None)
         return "applied"
 
+    def obsolete(self, effect_id):
+        """A planned effect that must never go out now (its reason went away)."""
+        with self._conn() as c:
+            c.execute("UPDATE effects SET state='obsolete' WHERE effect_id=? AND state='planned'", (effect_id,))
+
+    def _reopen_not_now(self, key, src):
+        """Undo a "not_now" that card `src` itself recorded, so a later answer on that same (re-pushed)
+        card decides afresh. Any other decision, or one from another card, stays."""
+        with self._conn() as c:
+            c.execute("UPDATE commitments SET decision=NULL, decision_src=NULL, decided_at=NULL, state='unreviewed' "
+                      "WHERE key=? AND decision='not_now' AND decision_src=?", (key, src))
+
     def _decide(self, key, action, src, item=None):
         from .effects import Effect
         kind = action["action"]
@@ -457,8 +469,11 @@ class Ledger:
             self._release(eff)
             self._set_effect(eff.effect_id, "confirmed", found)
             return
-        if eff.kind in ("offer", "remind") and getattr(adapter, "throttled", False) and self._quiet():
+        if eff.kind in ("offer", "remind", "repush") and getattr(adapter, "throttled", False) and self._quiet():
             return                  # quiet hours hold an offer or reminder; never a cap
+        if eff.kind == "repush" and adapter.card_has_new_answer(eff.payload["request"]):
+            self.obsolete(eff.effect_id)    # sending it now would clear an answer not yet applied
+            return
         if eff.kind == "card" and getattr(adapter, "throttled", False) and self._card_held(eff):
             return                  # stays planned, no attempt counted; a later sweep sends it
         self._release(eff)          # stamped before the write, so a lost ack still marks the card out
