@@ -169,11 +169,24 @@ def test_each_source_reminds_only_rows_it_found_first(db):
 
 # --- codex round 1 -------------------------------------------------------------------------
 
-def test_a_reminder_is_claimed_once(db):
+def test_a_reminder_is_claimed_by_one_filer_and_recoverable_by_it(db):
     a = _rec(by_when="2026-12-01")
-    assert ledger.claim_reminder(a["id"]) is True
-    assert ledger.claim_reminder(a["id"]) is False          # a second filer loses the claim
-    assert ledger.needing_reminder(now=_ts(2026, 12, 2, 9), tz=TZ) == []
+    now = _ts(2026, 12, 2, 9)
+    assert ledger.claim_reminder(a["id"], by="postcall") is True
+    assert ledger.claim_reminder(a["id"], by="intake") is False     # another filer loses the claim
+    assert ledger.needing_reminder(now=now, tz=TZ, claimer="intake") == []
+    # the claimer crashed before filing: its next run sees the row again and may re-claim it
+    assert [r["id"] for r in ledger.needing_reminder(now=now, tz=TZ, claimer="postcall")] == [a["id"]]
+    assert ledger.claim_reminder(a["id"], by="postcall") is True
+    ledger.mark_reminded(a["id"])
+    assert ledger.needing_reminder(now=now, tz=TZ, claimer="postcall") == []
+    assert ledger.claim_reminder(a["id"], by="postcall") is False   # filed: never a second reminder
+
+
+def test_a_closed_row_cannot_be_claimed(db):
+    a = _rec(by_when="2026-12-01")
+    ledger.mark_done(a["id"])
+    assert ledger.claim_reminder(a["id"], by="postcall") is False
 
 
 def test_a_delivered_row_past_its_deadline_is_reminded(db):

@@ -64,6 +64,7 @@ CREATE TABLE IF NOT EXISTS obligations (
   result_card_id TEXT,
   result_ref    TEXT,
   reminded_at   INTEGER,
+  reminder_claim TEXT,
   created_at    INTEGER NOT NULL,
   updated_at    INTEGER NOT NULL
 );
@@ -120,12 +121,12 @@ def _migrate(con: sqlite3.Connection) -> None:
     """A register made before `owed` / `reminded_at` is rebuilt in place (SQLite cannot widen a
     CHECK), keeping every row and column it already had."""
     sql = con.execute("SELECT sql FROM sqlite_master WHERE name='obligations'").fetchone()[0]
-    if "'owed'" in sql and "reminded_at" in sql:
+    if "'owed'" in sql and "reminder_claim" in sql:
         return
     con.execute("BEGIN IMMEDIATE")
     try:
         sql = con.execute("SELECT sql FROM sqlite_master WHERE name='obligations'").fetchone()[0]
-        if "'owed'" in sql and "reminded_at" in sql:
+        if "'owed'" in sql and "reminder_claim" in sql:
             con.rollback()
             return
         cols = [r[1] for r in con.execute("PRAGMA table_info(obligations)")]
@@ -313,22 +314,27 @@ def mark_dropped(oid: str, path: Optional[str] = None) -> None:
     _set(oid, path, status="dropped")
 
 
-def claim_reminder(oid: str, path: Optional[str] = None) -> bool:
-    """Atomically claim the one overdue reminder for a row. True for exactly one caller; a filer
-    claims BEFORE it files (with its own outbox keyed `remind:<id>` so a crash re-sends, never
-    doubles)."""
+def claim_reminder(oid: str, *, by: str, path: Optional[str] = None) -> bool:
+    """Claim the one overdue reminder for a row, for filer `by`. True when the row is still open,
+    unreminded and unclaimed (or already claimed by `by`: a filer that crashed between claim and
+    filing re-claims it on its next run). Another filer never gets it. File with an idempotent key
+    (`remind:<id>` as the card op_key), then `mark_reminded`."""
+    marks = ",".join("?" * len(REMINDABLE_STATUSES))
     con = connect(path)
     try:
         with con:
-            n = con.execute("UPDATE obligations SET reminded_at=?, updated_at=? WHERE id=?"
-                            " AND reminded_at IS NULL", (int(time.time()), int(time.time()), oid)).rowcount
+            n = con.execute(f"UPDATE obligations SET reminder_claim=?, updated_at=? WHERE id=?"
+                            f" AND reminded_at IS NULL AND status IN ({marks})"
+                            " AND (reminder_claim IS NULL OR reminder_claim=?)",
+                            (by, int(time.time()), oid, *REMINDABLE_STATUSES, by)).rowcount
         return n == 1
     finally:
         con.close()
 
 
 def mark_reminded(oid: str, path: Optional[str] = None) -> None:
-    claim_reminder(oid, path)
+    """The reminder card is filed: never another one for this row."""
+    _set(oid, path, reminded_at=int(time.time()))
 
 
 # --------------------------------------------------------------------------- reads
@@ -414,17 +420,21 @@ def _deadline(by_when: Optional[str], tz: str) -> Optional[float]:
 
 
 def needing_reminder(path: Optional[str] = None, *, now: Optional[float] = None,
-                     tz: Optional[str] = None, source_prefix: Optional[str] = None) -> List[Dict[str, Any]]:
+                     tz: Optional[str] = None, source_prefix: Optional[str] = None,
+                     claimer: Optional[str] = None) -> List[Dict[str, Any]]:
     """Open rows (any direction) past their stated deadline that were never reminded: one reminder
-    per row. With `source_prefix`, only rows FIRST seen by that source (one filer per row)."""
+    per row. With `source_prefix`, only rows FIRST seen by that source (one filer per row). Rows
+    another filer has claimed are left out; with `claimer`, that filer's own unfinished claims
+    come back so it can finish them."""
     tz = tz or os.environ.get("OWNER_TZ") or "America/Cancun"
     now = now if now is not None else time.time()
     con = connect(path)
     try:
         marks = ",".join("?" * len(REMINDABLE_STATUSES))
         sql = (f"SELECT {_PUBLIC_COLS} FROM obligations o WHERE status IN ({marks})"
-               " AND reminded_at IS NULL AND by_when IS NOT NULL")
-        args: tuple = REMINDABLE_STATUSES
+               " AND reminded_at IS NULL AND by_when IS NOT NULL"
+               " AND (reminder_claim IS NULL OR reminder_claim=?)")
+        args: tuple = (*REMINDABLE_STATUSES, claimer or "")
         if source_prefix:
             sql += (" AND (SELECT source FROM evidence e WHERE e.obligation_id=o.id"
                     " ORDER BY e.id LIMIT 1) LIKE ?")

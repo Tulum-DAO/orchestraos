@@ -20,10 +20,11 @@ email. Code: `scripts/accountability/ledger.py` (rows) and `scripts/accountabili
    similarity; a writer that knows they are the same person passes `match_id`.
 7. **One overdue reminder per row.** `needing_reminder(now=, tz=)` returns open rows past an ISO
    `by_when` (a date, `2026-12-01` or `20261201`, runs to the end of that local day; free text like
-   "next week" is never reminded). The filer calls `claim_reminder(id)` (atomic; True for exactly
-   one caller) BEFORE filing `card_shape.reminder_card(...)` from its own outbox keyed
-   `remind:<id>`, so a crash re-sends and two filers never double. `source_prefix=` as in
-   `needing_card`.
+   "next week" is never reminded). Protocol per filer `X`: `needing_reminder(..., claimer=X)` →
+   `claim_reminder(id, by=X)` (one filer only; a row closed meanwhile can't be claimed) → file
+   `card_shape.reminder_card(...)` with op_key `remind:<id>` → `mark_reminded(id)`. A crash
+   between claim and mark brings the row back to X alone on its next run, and the op_key stops a
+   second card. `source_prefix=` as in `needing_card`.
 8. **Filing order:** `needing_card()` returns promised before asked, a deliverable (draft, send,
    write, review, ...) before other work, dated before undated.
 9. **Offer wording helpers:** `card_shape.back_by(due_ts, now=, tz=)` is two hours before the due
@@ -69,7 +70,7 @@ message or transcript text and is for the owner's own card only; no other reader
 ## Schema
 
 `obligations(id, person, person_key, what, direction promised|asked|owed, by_when, owning_agent,
-offer, status, card_id, result_card_id, result_ref, reminded_at, created_at, updated_at)`; a
-register made before `owed`/`reminded_at` is rebuilt in place on first connect, keeping its rows;
+offer, status, card_id, result_card_id, result_ref, reminded_at, reminder_claim, created_at,
+updated_at)`; a register made before `owed`/`reminder_claim` is rebuilt in place on first connect, keeping its rows;
 `evidence(obligation_id, source, source_ref UNIQUE, sender, label, ts, excerpt, added_at)`;
 `attach_log(obligation_id, source, source_ref, method explicit|similarity, score, at)`.
