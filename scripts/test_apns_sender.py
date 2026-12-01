@@ -153,7 +153,7 @@ def test_provider_token_is_minted_once_under_concurrent_sends(tmp_path, monkeypa
 def test_payload_names_the_card_and_deep_links_to_it():
     body = A.card_payload(CARD)
     assert body["aps"]["alert"] == {"title": "builder", "body": "Merge PR #12?"}
-    assert body["aps"]["category"] == "decision"
+    assert body["aps"]["category"] == "card.open"                # no category given: the banner only opens the card
     assert body["aps"]["thread-id"] == "builder"
     assert body["aps"]["sound"] == "default"
     assert body["card_id"] == "apr_0001" and body["kind"] == "decision"
@@ -170,11 +170,13 @@ def test_payload_body_is_cut_to_fit_apns():
 
 def test_card_from_rows():
     row = {"id": "apr_1", "from_agent": "gm", "question": "Ship it?", "kind": "menu"}
-    assert A.card_from_approval(row) == {"id": "apr_1", "kind": "decision", "agent": "gm", "title": "gm", "body": "Ship it?"}
+    assert A.card_from_approval(row) == {"id": "apr_1", "kind": "decision", "agent": "gm", "title": "gm", "body": "Ship it?",
+                                         "category": "card.open", "options": [], "free_text": False}
     assert A.card_from_approval({**row, "kind": "human_task"})["kind"] == "human_task"
     q = {"id": "qnr_1", "from_agent": "pm", "title": "Launch plan", "question_count": 3}
     assert A.card_from_questionnaire(q) == {"id": "qnr_1", "kind": "questionnaire", "agent": "pm", "title": "pm",
-                                            "body": "Launch plan (3 questions)"}
+                                            "body": "Launch plan (3 questions)",
+                                            "category": "card.open"}   # a form opens the app, no buttons
 
 
 # ---------------- targets: every device the person registered ----------------
@@ -278,3 +280,75 @@ def test_summary_payload_replaces_itself_on_the_device():
     assert quiet["aps"]["alert"]["body"] == "4 more cards are waiting"
     assert "sound" in loud["aps"] and "sound" not in quiet["aps"]
     assert A.SUMMARY_COLLAPSE_ID == "orchestra-burst"
+
+
+# ---------------- action categories: which buttons a banner offers ----------------
+def _menu(options, **extra):
+    return json.dumps({"question": "Ship it?", "options": options, **extra})
+
+
+def _opt(n, label, kind="direct"):
+    return {"n": str(n), "label": label, "input_kind": kind}
+
+
+WRITE_IN = _opt(3, "Other / Write-in...", "free_text")
+FILED = {"id": "apr_9", "from_agent": "builder", "question": "Ship it?", "kind": "menu", "origin": None,
+         "options": json.dumps(["Ship", "Hold", "Other / Write-in..."]),
+         "menu": _menu([_opt(1, "Ship"), _opt(2, "Hold"), WRITE_IN])}
+
+
+def test_a_plain_approve_deny_card_gets_approve_and_deny():
+    row = {"id": "apr_1", "kind": None, "options": json.dumps(["approve", "deny"])}
+    assert A.card_category(row) == ("card.approve", [], False)
+    assert A.card_category({**row, "options": json.dumps(["approve", "deny", "hold"])})[0] == "card.open"
+
+
+def test_a_task_for_you_gets_done_and_cant():
+    assert A.card_category({"kind": "human_task", "options": json.dumps(["done", "cant", "snooze"])})[0] == "card.task"
+
+
+def test_a_filed_card_with_two_to_four_options_gets_its_option_buttons_and_own_words():
+    assert A.card_category(FILED) == ("card.options", [{"n": "1", "label": "Ship"}, {"n": "2", "label": "Hold"}], True)
+    no_words = {**FILED, "menu": _menu([_opt(1, "Ship"), _opt(2, "Hold")])}
+    assert A.card_category(no_words) == ("card.options", [{"n": "1", "label": "Ship"}, {"n": "2", "label": "Hold"}], False)
+    four = {**FILED, "menu": _menu([_opt(i, f"o{i}") for i in range(1, 5)] + [_opt(5, "Other", "free_text")])}
+    assert [o["n"] for o in A.card_category(four)[1]] == ["1", "2", "3", "4"]
+
+
+def test_one_option_or_more_than_four_is_open_only():
+    assert A.card_category({**FILED, "menu": _menu([_opt(1, "Ship"), WRITE_IN])})[0] == "card.open"
+    five = {**FILED, "menu": _menu([_opt(i, f"o{i}") for i in range(1, 6)])}
+    assert A.card_category(five)[0] == "card.open"
+
+
+def test_a_card_that_only_takes_words_gets_the_words_button():
+    assert A.card_category({**FILED, "menu": _menu([_opt(1, "Your answer", "free_text")])}) == ("card.words", [], True)
+
+
+def test_screen_mirrors_gates_grants_and_odd_menus_only_open_the_card():
+    assert A.card_category({**FILED, "origin": "menu_bridge"})[0] == "card.open"     # a menu on an agent's screen
+    assert A.card_category({**FILED, "origin": "gate"})[0] == "card.open"            # a held tool call
+    captured = {**FILED, "menu": _menu([_opt(1, "Ship"), _opt(2, "Hold")], checkbox=True)}
+    assert A.card_category(captured)[0] == "card.open"                               # multi-select / captured fields
+    chat = {**FILED, "menu": _menu([_opt(1, "Ship"), _opt(2, "Hold"), _opt(3, "Chat about this", "chat")])}
+    assert A.card_category(chat)[0] == "card.open"
+    for bad in ("not json", json.dumps([1, 2]), json.dumps({"question": "q", "options": [{"n": "", "label": "x"}]})):
+        assert A.card_category({**FILED, "menu": bad})[0] == "card.open"
+    assert A.card_category({"kind": "permission"})[0] == "card.open"
+
+
+def test_the_payload_carries_buttons_only_where_the_category_uses_them():
+    body = A.card_payload(A.card_from_approval(FILED))
+    assert body["aps"]["category"] == "card.options"
+    assert body["options"] == [{"n": "1", "label": "Ship"}, {"n": "2", "label": "Hold"}] and body["free_text"] is True
+    task = A.card_payload(A.card_from_approval({"id": "apr_2", "kind": "human_task", "question": "Plug in"}))
+    assert task["aps"]["category"] == "card.task" and "options" not in task and "free_text" not in task
+    q = A.card_payload(A.card_from_questionnaire({"id": "qnr_1", "from_agent": "pm", "title": "Plan"}))
+    assert q["aps"]["category"] == "card.open" and q["kind"] == "questionnaire"
+
+
+def test_long_labels_still_fit_one_push():
+    long = {**FILED, "menu": _menu([_opt(i, "x" * 5000) for i in range(1, 5)] + [WRITE_IN])}
+    body = A.card_payload({**A.card_from_approval(long), "body": "y" * 10_000})
+    assert len(json.dumps(body).encode()) < 4096
+    assert all(o["label"].endswith("…") for o in body["options"])

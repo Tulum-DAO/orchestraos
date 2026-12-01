@@ -1294,8 +1294,13 @@ def _gateway_answer_tags(body):
     able to forge a DIFFERENT authenticated edge, so it is constrained to
     watch|phone (the app declares which); anything else falls back to 'watch'.
 
+    An answer from a notification's action button (the app sends via="notification" beside its watch|phone surface)
+    is recorded as surface 'notification'; which device it came from stays in answer_device.
+
     Returns (surface, answered_by). Never trust the body for the principal —
     surface is audit-only and NEVER gates an authz decision (§ trust boundary)."""
+    if (body or {}).get("via") == "notification":
+        return "notification", "operator"
     surface = (body or {}).get("surface")
     if surface not in ("watch", "phone"):
         surface = "watch"
@@ -1641,6 +1646,10 @@ async def handle_answer(request):
         if result.get("why"):
             body["why"] = result["why"]
         return _json(body, status=result["status"])
+    if surface == "notification" and not result["applied"] and not result.get("snoozed"):
+        # A notification button answering a card that is no longer waiting: 409 (the apps read it as "already
+        # handled"). Every other client keeps 200 {applied: false}.
+        return _json({"ok": False, "error": "already_answered", "id": result["id"]}, status=409)
     resume_row = result.get("resume_row")
     if resume_row is not None:
         try:
