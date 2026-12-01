@@ -163,6 +163,7 @@ def test_owed_wording_and_reminder_card():
     c = card_shape.reminder_card(row, [], decide_by="today 18:00", tz=TZ)
     assert c["question"] == "Overdue: Osman Khan owes you send the signed contract"
     assert c["summary"].startswith("Decide by: today 18:00 · If no answer:")
+    assert "you'll be reminded again in 3 days" in c["summary"] and "no second reminder" not in c["summary"]
     assert "Osman Khan owes you: send the signed contract (by 2026-12-01)" in c["summary"]
     assert not any("," in o for o in c["options"])
     mine = card_shape.reminder_card(dict(row, direction="promised", what="draft the API docs"), [],
