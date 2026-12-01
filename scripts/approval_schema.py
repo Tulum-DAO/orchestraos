@@ -1189,11 +1189,13 @@ class ApprovalStore:
                 # legacy flat mirror = part-0 (the walk restores the pane to part 0)
                 p0 = parts[0] if isinstance(parts[0], dict) else {}
                 full = menu.get("question") if menu.get("question_visible") else None
-                if p0.get("question") and full and q_norm(p0["question"]) \
-                        and q_norm(p0["question"]) in q_norm(full):
+                walked_q, shown_q = q_norm(p0.get("question")), q_norm(menu.get("question_visible"))
+                if full and walked_q and shown_q and (walked_q in shown_q or shown_q in walked_q):
                     # The bridge filled this card's full question from the agent's log
-                    # (menu_bridge._fill_full_question); the walk read the same slice the pane
-                    # shows. Keep the full text, with the walked slice as what the pane showed.
+                    # (menu_bridge._fill_full_question); the walk read the slice the pane showed
+                    # (checked against that slice, never the full text: a later short question
+                    # whose words sit in the full one's head is another menu). Keep the full text,
+                    # with the walked slice as what the pane showed.
                     menu["question_visible"] = p0["question"]
                     row_parts[0] = dict(p0, question=full, question_visible=p0["question"])
                 elif p0.get("question"):

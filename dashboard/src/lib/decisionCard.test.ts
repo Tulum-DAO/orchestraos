@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  approvalAction, canSendWords, withInputKinds, isBuiltInExtra, linkedMenuCard, riskText, visibleOptions,
+  approvalAction, canSendWords, withInputKinds, isBuiltInExtra, linkedMenuCard, riskText, shownQuestion, visibleOptions,
 } from './decisionCard';
 
 const OPTIONS = [
@@ -48,4 +48,25 @@ test("a live menu's options get the server's kinds from their labels", () => {
   const out = withInputKinds([{ n: '1', label: 'Example' }, { n: '2', label: 'Type something.' }, { n: '3', label: 'Chat about this' },
     { n: '4', label: 'Write-in...' }, { n: '5', label: 'Sample', input_kind: 'free_text' }]);
   assert.deepEqual(out.map((o) => o.input_kind), ['direct', 'free_text', 'chat', 'free_text', 'free_text']);
+});
+
+// A long question the pane showed only a slice of: the server fills the card's question from the agent's log and
+// keeps the slice as question_visible. The live menu carries the slice, so that is what the card is matched on.
+const FULL = 'Move the nightly backup window to 02:00 so it stops colliding with the report build? Approve = one '
+  + 'scheduler entry moves the job, survives a reboot; the report build keeps its slot inside the window.';
+const SLICE = 'survives a reboot; the report build keeps its slot inside the window.';
+const FILLED = { id: 'f', kind: 'menu', agent_id: 'dev-demo', title: FULL, menu: { question: FULL, question_visible: SLICE } };
+
+test("a filled card is the live menu's card: matched on what the pane showed, not the full text", () => {
+  assert.equal(linkedMenuCard([FILLED], 'dev-demo', SLICE)?.id, 'f');
+  assert.equal(linkedMenuCard([FILLED], 'dev-demo', ` ${SLICE.replace(/ /g, '\n')} `)?.id, 'f');   // re-wrapped
+  assert.equal(linkedMenuCard([FILLED], 'dev-demo', FULL), undefined);
+  assert.equal(linkedMenuCard([FILLED], 'dev-demo', 'Move the nightly backup window to 02:00'), undefined);
+});
+
+test('the question a card shows on the pane: question_visible, else question, else the title', () => {
+  assert.equal(shownQuestion(FILLED.menu, FULL), SLICE);
+  assert.equal(shownQuestion({ question: 'Pick one?' }, 'title'), 'Pick one?');
+  assert.equal(shownQuestion(null, 'title'), 'title');
+  assert.equal(shownQuestion(undefined, null), '');
 });

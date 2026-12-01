@@ -369,6 +369,15 @@ def test_a_hydrate_walk_of_another_question_takes_the_walked_text(store, tmp_pat
     assert menu["question"] == "A different question altogether?" and "question_visible" not in menu
 
 
+def test_a_hydrate_walk_of_a_short_question_inside_the_full_text_takes_the_walked_text(store, tmp_path):
+    """The walk is checked against what the pane showed, not the full text: Q2's words sit in Q1's head."""
+    rid, cap = _filled_card(store, tmp_path)
+    assert store.hydrate_menu(SESSION, _walked(Q2)) == 1
+    menu = json.loads(store.get(rid)["menu"])
+    assert menu["question"] == Q2 and "question_visible" not in menu
+    assert menu["parts"][0]["question"] == Q2
+
+
 # ---------------- a card already made is not re-filled every tick ----------------
 def test_an_existing_card_skips_the_log_read(store, tmp_path, monkeypatch):
     cap = _capture(_pane(FULL_Q))

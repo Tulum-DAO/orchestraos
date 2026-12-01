@@ -22,7 +22,7 @@ export interface Decision {
   question: string;
   summary: string | null;
   options: string[];
-  menu: { question?: string; options?: MenuOption[] } | null;
+  menu: { question?: string; question_visible?: string; options?: MenuOption[] } | null;
   risk_level: string | null;
   reversibility: string | null;
   answer: string | null;
