@@ -75,3 +75,21 @@ def test_a_generic_named_label_like_unknown_speaker_does_not_count_as_a_person(b
     t = TWO.replace("**Dana Reyes**", "**Unknown Speaker 1**")
     with pytest.raises(extract.AttributionError):
         _ground(dataclasses.replace(base, transcript=t))
+
+
+def test_elimination_end_to_end_verifies_and_rejects_a_participant_quote_claimed_as_shaw(base, monkeypatch):
+    """Codex on #756: ground -> resolve -> apply_trust. Shaw's own line verifies; Dana's line claimed as
+    a Shaw item is dropped in ground (owner/speaker mismatch)."""
+    from postcall import participants
+    monkeypatch.setenv("POSTCALL_SHAW_NAMES", "Shaw Cole,Shaw")
+    call = dataclasses.replace(base, transcript=TWO)
+    shaw_item = {"owner": "shaw", "kind": "commitment", "quote": "I'll send you the pricing deck by Friday.",
+                 "commitment_text": "Send the pricing deck", "counterpart": "Dana Reyes"}
+    stolen = {"owner": "shaw", "kind": "commitment", "quote": "I will send the API docs tomorrow.",
+              "commitment_text": "Send the API docs", "counterpart": "Dana Reyes"}
+    raw = {"shaw_label": "SPEAKER_00", "shaw_label_evidence": "", "items": [shaw_item, stolen]}
+    items = extract.ground(call, extract.Extraction(ok=True, raw=raw))
+    assert [i.speaker for i in items] == ["SPEAKER_00"]
+    roster = participants.resolve(call, raw, [], shaw_emails={"shaw@example.com"})
+    assert roster.verified_names == {"Dana Reyes"}
+    assert [i.trust for i in participants.apply_trust(items, roster)] == ["verified"]
