@@ -309,12 +309,21 @@ def open_obligations(path: Optional[str] = None) -> List[Dict[str, Any]]:
         con.close()
 
 
-def needing_card(path: Optional[str] = None) -> List[Dict[str, Any]]:
-    """Rows an agent can act on that have never had a card."""
+def needing_card(path: Optional[str] = None, *,
+                 source_prefix: Optional[str] = None) -> List[Dict[str, Any]]:
+    """Rows an agent can act on that have never had a card. With `source_prefix`, only rows
+    FIRST seen by that source: each source's filing loop files its own rows, so two loops
+    never card the same obligation."""
     con = connect(path)
     try:
-        rows = con.execute(f"SELECT {_PUBLIC_COLS} FROM obligations WHERE status='open'"
-                           " AND offer IS NOT NULL AND card_id IS NULL ORDER BY created_at")
+        sql = (f"SELECT {_PUBLIC_COLS} FROM obligations o WHERE status='open'"
+               " AND offer IS NOT NULL AND card_id IS NULL")
+        args: tuple = ()
+        if source_prefix:
+            sql += (" AND (SELECT source FROM evidence e WHERE e.obligation_id=o.id"
+                    " ORDER BY e.id LIMIT 1) LIKE ?")
+            args = (source_prefix + "%",)
+        rows = con.execute(sql + " ORDER BY created_at", args)
         return [dict(r) for r in rows]
     finally:
         con.close()

@@ -31,7 +31,7 @@ r = ledger.record(person="Osman Khan", what="draft the API documentation", direc
                   match_id=None)            # pass a known row id when your extractor saw a match
 # -> {"id": "obl_...", "attached": bool, "new_evidence": bool}
 
-for row in ledger.needing_card():           # open, offer set, never carded
+for row in ledger.needing_card(source_prefix="postcall"):  # open, offer set, never carded, first seen here
     c = card_shape.offer_card(row, ledger.evidence(row["id"]), decide_by=..., tz=...)
     # file c["question"] / c["summary"] / c["options"] via approval.py, then:
     ledger.mark_offered(row["id"], card_id)

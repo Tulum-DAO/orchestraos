@@ -101,6 +101,14 @@ def test_one_card_per_obligation_ever(db):
     assert ledger.open_obligations()[0]["status"] == "declined"
 
 
+def test_each_source_files_only_rows_it_found_first(db):
+    _rec()  # first seen on a call
+    _rec(person="Cody West", source="intake:imessage", source_ref="im:1", what="send the list update")
+    _rec(source="intake:whatsapp", source_ref="wa:79", person="Osman", what="the API docs")  # attaches
+    assert [r["person"] for r in ledger.needing_card(source_prefix="intake:")] == ["Cody West"]
+    assert [r["person"] for r in ledger.needing_card(source_prefix="postcall")] == ["Osman Khan"]
+
+
 def test_no_daily_quota(db):
     for i in range(12):
         _rec(person=f"Person {i}", source_ref=f"call-{i}", what=f"task number {i}")
