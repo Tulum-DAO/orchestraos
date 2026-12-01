@@ -158,6 +158,27 @@ def test_an_answer_on_the_card_before_a_held_repush_goes_out_is_never_wiped(led,
     assert acct.get(oid, path=world.register_path)["status"] == "handed"
 
 
+def test_after_a_dropped_repush_the_next_one_takes_the_next_seq_and_its_answer_is_read(led, tmp_path, monkeypatch):
+    from postcall import ledger as pledger
+    world = RepushWorld(str(tmp_path / "register" / "obligations.db"))
+    offer, apr = _offered(led, world, monkeypatch)
+    oid = offer.payload["obligation"]
+    monkeypatch.setattr(pledger, "_throttle_now", lambda: "2026-12-03T04:00:00+00:00")
+    world.throttled = True
+    pipeline.file_register(led, world, now=LATER)            # s1 held
+    world.answers[apr] = ("resumed", 2)                      # Not now, given overnight: s1 is dropped
+    pipeline.apply_register_answers(led, world)
+    monkeypatch.setattr(pledger, "_throttle_now", lambda: "2026-12-03T15:00:00+00:00")
+    pipeline.file_register(led, world, now=LATER + 600)
+    assert _repushes(world, oid) == []
+    pipeline.file_register(led, world, now=LATER + 4 * DAY)  # still overdue and declined: s2 goes out
+    assert [e.payload["seq"] for e in _repushes(world, oid)] == [2]
+    world.answers[apr] = ("resumed", 1)
+    pipeline.apply_register_answers(led, world)
+    assert len([e for e in world.sent if e.kind == "dispatch"]) == 1
+    assert acct.get(oid, path=world.register_path)["status"] == "handed"
+
+
 def test_a_deferred_push_holds_the_next_until_it_is_delivered_and_counts_from_then(led, tmp_path, monkeypatch):
     world = DeferredWorld(str(tmp_path / "register" / "obligations.db"))
     offer, apr = _offered(led, world, monkeypatch)

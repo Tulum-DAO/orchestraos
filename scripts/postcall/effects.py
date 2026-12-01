@@ -39,7 +39,8 @@ class Recorder:
         return "pending", None
 
     def card_seq(self, rid):
-        return sum(1 for e in self.sent if e.kind == "repush" and e.payload["request"] == rid)
+        return max((e.payload["seq"] for e in self.sent if e.kind == "repush" and e.payload["request"] == rid),
+                   default=0)
 
     def card_has_new_answer(self, rid):
         """An answer showing on the card that this generation's ack has not taken yet."""
@@ -154,7 +155,8 @@ class Shadow:
         return "pending", None
 
     def card_seq(self, rid):
-        return sum(1 for r in self._rows() if r["kind"] == "repush" and r["payload"]["request"] == rid)
+        return max((r["payload"]["seq"] for r in self._rows()
+                    if r["kind"] == "repush" and r["payload"]["request"] == rid), default=0)
 
     def card_has_new_answer(self, rid):
         return False
