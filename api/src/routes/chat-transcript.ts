@@ -3193,10 +3193,12 @@ function withCalls(agentId: string, win: { items: any[]; has_older: boolean; cur
 
 /** The stitched chat's items just older than `before` (a log line's uuid in the current generation), finished as the
  *  poll route's older page is: what the live stream puts above a current log shorter than its window
- *  (services/transcript-tail.ts), so the stream and the poll show one chat across a swap. Empty when there is no
- *  earlier generation, the cursor is not in the chat, or anything fails (the stream then sends the current log alone,
- *  as before). */
-export function stitchedOlder(agentId: string, sid: string | null, current: string, limit: number, before: string): any[] {
+ *  (services/transcript-tail.ts), so the stream and the poll show one chat across a swap. `before` null is the poll's
+ *  first page itself (every generation's newest `limit`): the stream's window when the current log has no line of
+ *  its own yet (just after a promotion). Empty when there is no earlier generation, the cursor is not in the chat, or
+ *  anything fails (the stream then sends the current log alone, as before). */
+export function stitchedOlder(agentId: string, sid: string | null, current: string, limit: number,
+                              before: string | null): any[] {
   try {
     if (limit <= 0) return [];
     const segs = chatSegments(agentId, sid, current);
@@ -3205,7 +3207,8 @@ export function stitchedOlder(agentId: string, sid: string | null, current: stri
     if (!win) return [];
     const cursorMs = win.cursor_ts ? Date.parse(String(win.cursor_ts)) : NaN;
     return withCalls(agentId, win, limit, before,
-      finishWindow(withNotices(agentId, win, limit, before), agentId, true, { cursorMs: Number.isNaN(cursorMs) ? null : cursorMs })).items;
+      finishWindow(withNotices(agentId, win, limit, before), agentId, true,
+        before === null ? null : { cursorMs: Number.isNaN(cursorMs) ? null : cursorMs })).items;
   } catch {
     return [];
   }

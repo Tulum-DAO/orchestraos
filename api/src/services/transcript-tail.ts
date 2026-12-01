@@ -369,7 +369,13 @@ export class TranscriptTailer {
     if (this.keepSidechain || !this.path || windowed.length >= limit) return windowed;
     const first = windowed.find((it) => typeof it?.uuid === 'string' && it.uuid && !/^(cmp-|rot:)/.test(it.uuid)
       && it.kind !== 'compaction' && it.kind !== 'rotation')?.uuid;
-    if (!first) return windowed;
+    // No line of the current log to read above (just promoted: nothing written yet, or only a compaction/rotation
+    // marker): the window is the poll's first page itself, every generation's newest, so both lanes start as one
+    // chat. Nothing there (no earlier generation, or a failure): the current log alone, as before.
+    if (!first) {
+      const whole = stitchedOlder(this.agentId, this.sid, this.path, limit, null);
+      return whole.length ? whole : windowed;
+    }
     const older = stitchedOlder(this.agentId, this.sid, this.path, limit - windowed.length, first);
     if (!older.length) return windowed;
     // The page ends just before the cursor's log line; an item of that line it also holds is the window's copy.

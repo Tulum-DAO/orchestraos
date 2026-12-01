@@ -241,6 +241,34 @@ test('the stream snapshot and the poll window are the same items at every window
   });
 });
 
+test('just promoted, the green has no line of its own yet: the stream is still the poll\'s chat', async () => {
+  // gm's reply across swap 645 class, in its first second: an empty green log (or only its hold phase, which the chat
+  // cuts) left the stream with nothing while the poll showed the blue: the two lanes must start as one chat.
+  const holdOnly = GREEN_LINES.filter((l) => HOLD.some((u) => l.includes(`"uuid":"${u}"`)));
+  try {
+    for (const body of ['', holdOnly.join('\n') + '\n']) {
+      writeFileSync(greenFile, body);
+      await withServer(async (get) => {
+        for (const limit of [1, 3, 8, 150]) {
+          const tailer = new TranscriptTailer({
+            agentId: SEAT, resolve: () => ({ path: greenFile, sid: GREEN }), limit,
+            interrupted: { read: () => [], sig: () => '' }, windowGone: () => false,
+          });
+          const events: any[] = [];
+          const off = tailer.subscribe((ev) => events.push(ev));
+          off();
+          const poll = await get(`?limit=${limit}`);
+          assert.ok(poll.items.length > 0, `limit ${limit}: the poll shows the blue`);
+          assert.deepEqual(events[0].items.map((i: any) => JSON.stringify(i)), poll.items.map((i: any) => JSON.stringify(i)),
+            `${body ? 'hold only' : 'empty'}, limit ${limit}`);
+        }
+      });
+    }
+  } finally {
+    writeFileSync(greenFile, GREEN_LINES.join('\n') + '\n');
+  }
+});
+
 test('the one-log builder (stream, export) cuts where the poll route does', async () => {
   const env = normalizeTranscript(GREEN_LINES, SEAT, GREEN, 500);
   assert.deepEqual(lines(env.items), GREEN_SHOWN);
