@@ -299,3 +299,64 @@ def test_a_done_on_a_reminder_is_not_undone_by_a_late_mark(led, world, monkeypat
     pipeline.apply_register_answers(led, world)
     pipeline.file_register(led, world, now=later)
     assert acct.get(rem.payload["obligation"], path=world.register_path)["status"] == "done"
+
+
+# --- fenced review round 2 ---------------------------------------------------------------------------
+
+def test_yes_on_an_offer_a_linked_restatement_added_dispatches_the_open_item(led, world, monkeypatch):
+    _process(led, world, [_calls.item(DECK)], monkeypatch)                         # no agent work: no offer
+    _process(led, world, _two_items()[:1], monkeypatch, call_id="pocket:c2", when="2026-11-26T19:00:00Z")
+    (row,) = _rows(world)
+    assert row["offer"]                                                            # the restatement added it
+    pipeline.file_register(led, world, now=NOW)
+    offer = next(e for e in world.sent if e.kind == "offer")
+    world.answers[world.find(offer)] = ("resumed", 1)
+    assert pipeline.apply_register_answers(led, world) == []
+    (d,) = [e for e in world.sent if e.kind == "dispatch"]
+    assert d.payload["obligation"] == row["id"]
+    assert acct.get(row["id"], path=world.register_path)["status"] == "handed"
+
+
+def test_an_answer_that_cannot_dispatch_is_reported_and_never_stops_the_others(led, world, monkeypatch):
+    from postcall.effects import Effect
+    _process(led, world, _two_items(), monkeypatch)
+    pipeline.file_register(led, world, now=NOW)
+    good = next(e for e in world.sent if e.kind == "offer")
+    stray = acct.record(person="Ana Ruiz", what="book the venue", direction="promised", source="intake:imessage",
+                        source_ref="im:5", offer="want gm to book it?", owning_agent="gm", path=world.register_path)
+    led.plan(Effect(f"offer:{stray['id']}", "offer", {"question": "q", "summary": "s", "options": ["Yes", "Not now"],
+                                                     "obligation": stray["id"]}), call_id=None)
+    led.run_pending(world)
+    stray_eff = next(e for e in world.sent if e.effect_id == f"offer:{stray['id']}")
+    world.answers[world.find(stray_eff)] = ("resumed", 1)                          # filed first, answered first
+    world.answers[world.find(good)] = ("resumed", 1)
+    errors = pipeline.apply_register_answers(led, world)
+    assert len(errors) == 1 and stray["id"] in errors[0]
+    assert acct.get(stray["id"], path=world.register_path)["status"] == "open"     # not marked handed
+    assert acct.get(good.payload["obligation"], path=world.register_path)["status"] == "handed"
+
+
+def test_a_re_transcribed_call_never_re_reminds_an_owed_row_marked_done(led, world, monkeypatch):
+    owed = [_calls.item(THEIRS, owner="participant", deliverable="signed contract", operation="send",
+                        action_type="document_send", text="Dana sends the signed contract", timeframe="tomorrow")]
+    _process(led, world, owed, monkeypatch)
+    later = NOW + 30 * 86400
+    pipeline.file_register(led, world, now=later)
+    rem = next(e for e in world.sent if e.kind == "remind")
+    world.answers[world.find(rem)] = ("resumed", 1)
+    pipeline.apply_register_answers(led, world)
+    moved = [dict(owed[0], quote="I will get you the signed contract tomorrow.", counterpart="Dana")]
+    _process(led, world, moved, monkeypatch, content_hash="h2")
+    pipeline.file_register(led, world, now=later)
+    assert [e.kind for e in world.sent].count("remind") == 1
+    assert acct.open_obligations(path=world.register_path) == []
+
+
+def test_a_permanently_failed_earlier_row_does_not_block_a_restatement(led, world, monkeypatch):
+    _process(led, world, _two_items()[:1], monkeypatch)
+    with led._conn() as c:
+        c.execute("UPDATE effects SET state='failed' WHERE kind='obligation'")
+    _process(led, world, _two_items()[:1], monkeypatch, call_id="pocket:c2", when="2026-11-26T19:00:00Z")
+    states = [e["state"] for e in led.effects() if e["kind"] == "obligation"]
+    assert states.count("confirmed") == 1
+    assert len(_rows(world)) == 1                                                  # it attached by name

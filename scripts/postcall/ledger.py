@@ -476,10 +476,13 @@ class Ledger:
         p = {k: v for k, v in payload.items() if k not in ("dispatch", "match_key")}
         if payload.get("match_key"):
             earlier = self.obligation_effect(key=payload["match_key"], any_state=True)
-            if earlier and earlier["state"] != "confirmed":
+            if earlier and earlier["state"] in _OPEN:
                 # The row it restates is not on the register yet: retry next sweep, never a second row.
                 raise RuntimeError(f"obl:{payload['match_key']} not recorded yet")
-            p["match_id"] = earlier["external_id"] if earlier else None
+            p["match_id"] = earlier["external_id"] if earlier and earlier["state"] == "confirmed" else None
+            target = acct.get(p["match_id"], path=register) if p["match_id"] else None
+            if target is None or target["status"] not in acct.MATCHABLE_STATUSES:
+                p["offer"], p["owning_agent"] = None, None   # it closed meanwhile: never a second offer
         return acct.record(path=register, **p)["id"]
 
     def _quiet(self):

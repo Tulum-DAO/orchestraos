@@ -171,7 +171,8 @@ def run_once(*, now=None, extractor=None, adapter=None, mode=None, root=None, ba
             out["errors"].append({"call": None, "error": f"answers: {e!r}"})
         if pipeline.register_mode():
             try:
-                pipeline.apply_register_answers(led, adapter)
+                out["errors"] += [{"call": None, "error": f"register answer: {err}"}
+                                  for err in pipeline.apply_register_answers(led, adapter)]
             except Exception as e:
                 out["errors"].append({"call": None, "error": f"register answers: {e!r}"})
 

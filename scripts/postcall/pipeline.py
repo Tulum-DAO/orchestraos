@@ -116,6 +116,8 @@ def _record(call, ledger, effects, items, new_items, card_items, meta, dupes):
             # A re-transcribed call restating its own earlier occurrence: the same row (flagged, so
             # no offer either way).
             match_key, offer_ok = _link_target(ledger, effects, same["key"])
+            if match_key is _SETTLED:
+                continue
         p = _obligation_payload(call, ci, tz, match_key=match_key, offer_ok=offer_ok)
         if p:
             planned.append((Effect(f"obl:{ci.key}", "obligation", p), ci.key))
@@ -127,6 +129,8 @@ def _record(call, ledger, effects, items, new_items, card_items, meta, dupes):
         target = ledger._commitment_by_cmt(row.get("linked_cmt")) if row.get("linked_cmt") else None
         if target and not target.get("closed_at"):
             match_key, offer_ok = _link_target(ledger, effects, target["key"])
+            if match_key is _SETTLED:
+                continue
             p = _obligation_payload(call, ci, tz, match_key=match_key, offer_ok=offer_ok)
             if p:
                 planned.append((Effect(f"obl:{ci.key}", "obligation", p), None))
@@ -140,22 +144,28 @@ def _record(call, ledger, effects, items, new_items, card_items, meta, dupes):
     return Result("recorded", items=items, dupes=dupes)
 
 
+_SETTLED = object()
+
+
 def _link_target(ledger, effects, key):
     """(match_key, offer allowed) for an occurrence that restates commitment `key`.
-    - its `obl:` intent exists: attach to that row (recording waits until it lands), offer allowed
-      while the row is still open work;
-    - the row is finished (done / dropped / delivered): a new row with NO offer, never a second card
-      for work already settled;
-    - no `obl:` intent at all (a commitment from before the switch): a new row with no offer."""
+    - its `obl:` intent is still planned / sent: attach once it lands (recording waits);
+    - its row is open work: attach, offer allowed;
+    - its row is finished (done / dropped / delivered): (_SETTLED, False) = record nothing; a settled
+      obligation never comes back as a new row or a second card (owed rows included);
+    - no `obl:` intent, or it failed for good (a commitment from before the switch, or a register
+      error): a new row with no offer."""
     from accountability import ledger as acct
     eff = ledger.obligation_effect(key=key, any_state=True)
-    if eff is None:
+    if eff is None or eff["state"] not in ("confirmed", "planned", "sent"):
         return None, False
     if eff["state"] != "confirmed":
         return key, True
     row = acct.get(eff["external_id"], path=effects.register_path)
-    if row is None or row["status"] not in acct.MATCHABLE_STATUSES:
+    if row is None:
         return None, False
+    if row["status"] not in acct.MATCHABLE_STATUSES:
+        return _SETTLED, False
     return key, True
 
 
@@ -252,60 +262,74 @@ def file_register(ledger, adapter, *, now=None):
 def apply_register_answers(ledger, adapter):
     """Shaw's answers on offer / reminder cards, each applied once: Yes hands the work to the seat
     (one dispatch carrying the obligation id), Not now declines; a reminder's Done / Drop it closes
-    the row. A write-in changes nothing here (the card stays answered for a person to read)."""
+    the row. A write-in changes nothing here (the card stays answered for a person to read). An
+    answer that cannot be applied is returned as an error and never stops the others."""
     from accountability import ledger as acct
     reg = adapter.register_path
     acked = {json.loads(e["payload_json"])["request"] for e in ledger.effects() if e["kind"] == "rack"}
+    errors = []
     for e in ledger.effects():
         if e["kind"] not in ("offer", "remind") or e["state"] != "confirmed" or e["external_id"] in acked:
             continue
-        _, opt = adapter.request_answer(e["external_id"])
-        if opt is None:
-            continue
-        oid, rid = json.loads(e["payload_json"])["obligation"], e["external_id"]
-        if e["kind"] == "offer":
-            row = acct.get(oid, path=reg) or {}
-            key, action, item = _offer_dispatch(ledger, oid, row)
-            if opt == 1:
-                if key is None:
-                    raise RuntimeError(f"offer {rid}: no recorded item for {oid}")
-                if not (ledger._decide(key, {**action, "obligation": oid}, rid, item)
-                        or (ledger._commitment(key) or {}).get("decision_src") == rid):
-                    raise RuntimeError(f"offer {rid}: {key} already decided elsewhere; nothing dispatched")
-                acct.mark_handed(oid, path=reg)
-            elif opt == 2:
-                if key:
-                    ledger._decide(key, {"action": "not_now"}, rid)
-                acct.mark_declined(oid, path=reg)
-            else:
-                continue
-        else:
-            if opt == 1:
-                acct.mark_done(oid, path=reg)
-            elif opt == 3:
-                acct.mark_dropped(oid, path=reg)
-            elif opt != 2:
-                continue
-        ledger.plan(Effect(f"rack:{rid}", "rack", {"request": rid}), call_id=None)
+        try:
+            _apply_one(ledger, adapter, acct, reg, e)
+        except Exception as err:
+            errors.append(f"{e['effect_id']}: {err}")
     ledger.run_pending(adapter)
+    return errors
 
 
-def _offer_dispatch(ledger, oid, row):
+def _apply_one(ledger, adapter, acct, reg, e):
+    _, opt = adapter.request_answer(e["external_id"])
+    if opt is None:
+        return
+    oid, rid = json.loads(e["payload_json"])["obligation"], e["external_id"]
+    if e["kind"] == "offer":
+        row = acct.get(oid, path=reg) or {}
+        key, action, item = _offer_dispatch(ledger, oid, row, rid)
+        if opt == 1:
+            if key is None:
+                raise RuntimeError(f"offer {rid}: no undecided recorded item for {oid}; nothing dispatched")
+            if not (ledger._decide(key, {**action, "obligation": oid}, rid, item)
+                    or (ledger._commitment(key) or {}).get("decision_src") == rid):
+                raise RuntimeError(f"offer {rid}: {key} already decided elsewhere; nothing dispatched")
+            acct.mark_handed(oid, path=reg)
+        elif opt == 2:
+            if key:
+                ledger._decide(key, {"action": "not_now"}, rid)
+            acct.mark_declined(oid, path=reg)
+        else:
+            return
+    else:
+        if opt == 1:
+            acct.mark_done(oid, path=reg)
+        elif opt == 3:
+            acct.mark_dropped(oid, path=reg)
+        elif opt != 2:
+            return
+    ledger.plan(Effect(f"rack:{rid}", "rack", {"request": rid}), call_id=None)
+
+
+def _offer_dispatch(ledger, oid, row, rid):
     """(commitment key, assign action, item) for the offer Shaw answered: the recorded item whose
     offer IS the row's offer; else the row's own offer (one another source added) to its owning
     agent, on the row's first undecided item from this ledger."""
     effs = [e for e in ledger.effects() if e["kind"] == "obligation" and e["state"] == "confirmed"
             and e["external_id"] == oid]
     payloads = [json.loads(e["payload_json"]) for e in effs]
+    def undecided(key):
+        c = ledger._commitment(key) or {}
+        return c.get("decision") is None or c.get("decision_src") == rid
+
     for p in payloads:
         d = p.get("dispatch") or {}
-        if p.get("offer") and p["offer"] == row.get("offer") and d.get("seat") and d.get("agent_work"):
+        if (p.get("offer") and p["offer"] == row.get("offer") and d.get("seat") and d.get("agent_work")
+                and undecided(d.get("key"))):
             return d["key"], {"action": "assign", "seat": d["seat"], "agent_work": d["agent_work"],
                               "route": d.get("route")}, d.get("item")
     for p in payloads:
         d = p.get("dispatch") or {}
-        c = ledger._commitment(d.get("key")) or {}
-        if d.get("key") and (c.get("decision") is None or c.get("decision") == "assign"):
+        if d.get("key") and undecided(d["key"]):
             seat = row.get("owning_agent") or "gm"
             return d["key"], {"action": "assign", "seat": seat, "agent_work": row.get("offer") or row.get("what"),
                               "route": seat == "gm"}, d.get("item")

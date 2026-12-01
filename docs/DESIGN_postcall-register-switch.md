@@ -49,6 +49,12 @@ The register follow-up (owed, exact names, offer rules, owed first reminder) is 
   delivered, or a commitment from before the switch (no `obl:` intent), gets a new row with NO offer:
   never a second card for settled work. A restatement whose earlier row is not recorded yet waits.
 - A re-transcribed call restating its own earlier occurrence attaches to that occurrence's row.
+- Round 2: a restatement of a SETTLED row (done / dropped / delivered) records nothing at all, so a
+  settled owed row is never reminded again; an earlier `obl:` that failed for good counts as "no
+  intent" (new row, no offer); a row that closed between plan and record drops the offer. Yes picks
+  only an undecided item; each answer is applied on its own and a failure is reported, never blocks
+  the rest. A pre-switch owed commitment restated after the switch gets a new owed row (it may
+  overlap the old chase task).
 - Yes dispatches the item whose offer IS the row's offer; if another source added the offer, the
   row's own offer goes to its owning agent. If nothing can be dispatched, the row is NOT marked
   handed (the sweep reports it).
