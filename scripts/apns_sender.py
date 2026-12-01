@@ -13,9 +13,8 @@ Nothing is assumed: no key path, id or team is defaulted. The key is read when a
 logged; results name a token by fingerprint only.
 
 The push deep-links to the card (orchestra://card/<id>); it carries no answer URL or credential (the track's rule:
-the app answers in the app). One alert per person: when a phone or iPad holds a token its alert reaches a worn watch
-through the phone, so a watch token is alerted only when no phone token is live; a Mac is always alerted
-(choose_targets).
+the app answers in the app). Every registered device is alerted, the watch included, each on its own token and
+topic: a phone's alert reaches a worn watch only while the phone is locked (choose_targets).
 
 `cryptography` (ES256) and `httpx[http2]` are imported only when a push is sent.
 """
@@ -179,11 +178,12 @@ def card_from_questionnaire(row: dict) -> dict:
 
 
 def choose_targets(tokens: list[dict]) -> list[dict]:
-    """One alert per person: every phone, iPad and Mac; a watch only when no phone or iPad is live (a worn watch shows
-    the phone's alert, never the Mac's)."""
+    """Every registered phone, iPad, Mac and watch, phones first. The watch gets its own alert: a phone's alert reaches
+    the wrist only while the phone is locked, so leaving the watch out whenever a phone was live kept it silent all
+    the time the phone was in use."""
     phones = [t for t in tokens if t.get("platform") in PHONE_PLATFORMS]
     macs = [t for t in tokens if t.get("platform") == "mac"]
-    watches = [] if phones else [t for t in tokens if t.get("platform") == "watch"]
+    watches = [t for t in tokens if t.get("platform") == "watch"]
     return phones + macs + watches
 
 
