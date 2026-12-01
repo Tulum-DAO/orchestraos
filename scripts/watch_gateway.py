@@ -11465,6 +11465,10 @@ async def handle_agent_key(request):
     if menu.get("kind") == "permission":
         _mark_instance_answered(session, menu.get("question") or "", menu.get("context") or "")
     _record_menu_answer(request, session, menu, option_n=key)
+    try:                                              # its mirror card clears now, not at the next reconcile (~7 min seen)
+        _ast = ApprovalStore(); _ast.migrate(); _ast.resolve_pending_menus_for_session(session)
+    except Exception as _re:  # noqa: BLE001 — the answer itself landed
+        print(f"[watch_gateway] agent-key: mirror resolve failed ({session}): {_re}", file=sys.stderr)
     return _json({"ok": True, "sent": key})
 
 
