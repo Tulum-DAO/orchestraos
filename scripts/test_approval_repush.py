@@ -589,3 +589,25 @@ def test_a_dismissed_card_is_refused_as_dismissed_not_as_answered_since(store):
 def test_unset_spellings_all_mean_no_answer(store, unset):
     rid = _offer(store)
     assert store.repush(rid, "intake-g6", "still open", ledger_has_card=_no_ledger, if_answered_at=unset)[0]
+
+
+def test_a_card_dismissed_during_the_call_is_changed_under_us_not_answered_since(store, monkeypatch):
+    """delta review LOW4: the race branch also needs a real answer before it says answered-since."""
+    import seat_identity
+    rid = _offer(store)
+    real = seat_identity.may_annotate
+    raced = []
+
+    def racing(reg, caller, author):
+        if not raced:
+            raced.append(1)
+            c = sqlite3.connect(store.db_path)
+            c.execute("UPDATE approval_requests SET status='discarded', answered_at='2026-12-01T22:00:00+00:00' "
+                      "WHERE id=?", [rid])
+            c.commit()
+            c.close()
+        return real(reg, caller, author)
+
+    monkeypatch.setattr(seat_identity, "may_annotate", racing)
+    ok, why, _, _ = store.repush(rid, "intake-g6", "still open", ledger_has_card=_no_ledger, if_answered_at="none")
+    assert not ok and "changed under us" in why, why

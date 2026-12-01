@@ -264,13 +264,14 @@ def repush_card(c, rid, caller, title, reg, seq=None, now_iso=None, ledger_has_c
     the caller may push that seq again (the push is claimed per (card, seq)). None = last + 1, so two callers
     repushing at once without --seq both take the same number: one wins, the other gets the retry result and its
     title is not used (pass --seq when that matters).
-    if_answered_at: compare-and-swap on what the caller read (postcall-dev msg_b63d2dee). 'none' = repush only if
-    the card holds no answer (never answered, or not answered since its last repush, which clears the answer); an
-    ISO stamp = only if its answered_at is still exactly that. An answer that landed (and was resumed) after the
-    caller looked would otherwise be cleared by this repush; with it, the repush is refused with a reason starting
-    "answered-since" and nothing changes ('null' and '' read as 'none'). None = no check. A retry (a seq at or
-    below the card's last) is answered before this check: it changes nothing. Pass --seq with it: without one, an
-    answer that landed and was cleared by another seat's repush in between is not seen.
+    if_answered_at: compare-and-swap on what the caller read (postcall-dev msg_b63d2dee): 'none' (also 'null', '')
+    = the caller saw no answer; an ISO stamp = the caller saw that answer. When the card now holds an answer the
+    caller did not see, the repush is refused with a reason starting "answered-since" and nothing changes. A card
+    holding no answer is never refused on this check (nothing would be cleared): a dismissed card is refused by its
+    status as usual, and a card another seat repushed since is repushed again. A retry (a seq at or below the
+    card's last) is answered before this check and changes nothing. --seq keeps two seats from pushing the same
+    reminder twice; it does not reveal an answer another seat's repush already cleared (that answer reached the
+    author, who had resumed). None = no check.
     Returns (ok, reason, seq, changed)."""
     title = " ".join(str(title or "").split())
     if not title:
@@ -381,12 +382,12 @@ def repush_card(c, rid, caller, title, reg, seq=None, now_iso=None, ledger_has_c
             won = json.loads((now_row and now_row["evidence"]) or "{}").get("repush", {}).get("seq")
         except (ValueError, AttributeError):
             won = None
-        if isinstance(won, int) and won >= seq:
-            return True, None, seq, False
         if (if_answered_at is not None and now_row and now_row["answer"] is not None
                 and (now_row["answered_at"] or None) != (row.get("answered_at") or None)):
             return False, (f"answered-since: {rid} was answered at {now_row['answered_at']} ('{now_row['answer']}') "
                            f"while this repush ran; apply that answer instead"), None, False
+        if isinstance(won, int) and won >= seq:
+            return True, None, seq, False
         return False, f"{rid} changed under us: not repushed", None, False
     return True, None, seq, True
 
