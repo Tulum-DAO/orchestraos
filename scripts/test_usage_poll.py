@@ -134,8 +134,8 @@ def test_codex_windows_from_wham_usage(homes):
 def test_the_newest_reading_wins_api_or_local(homes):
     _run(homes, FakeHttp(ok(CLAUDE_BODY)))                       # api reading at NOW
     rec = UM.claude_record_from_statusline(
-        {"rate_limits": {"five_hour": {"used_percentage": 50, "resets_at": 1},
-                         "seven_day": {"used_percentage": 60, "resets_at": 2}}}, NOW + 120)
+        {"rate_limits": {"five_hour": {"used_percentage": 50, "resets_at": NOW + 3600},
+                         "seven_day": {"used_percentage": 60, "resets_at": NOW + 86400}}}, NOW + 120)
     UM.write_claude_record(rec, homes["data"], "default")         # status line, newer
     rows = UM.usage_rows(homes["data"], providers=["claude"], now=NOW + 130)
     assert {r["source"] for r in rows} == {"claude-statusline"} and rows[0]["used_pct"] == 50.0
@@ -450,13 +450,14 @@ def test_a_kept_high_reading_is_shown_at_its_own_age_and_the_poller_wins(homes):
     """The kept 80% is not re-stamped: once STALE_S old it greys out. The poller's newer lower reading (its own
     file) beats it in the merge, so the drop shows at once when the poller is on."""
     d = homes["data"]
-    UM.write_claude_record(_rec(10.0, 80.0, NOW), d, "default")
-    UM.write_claude_record(_rec(11.0, 20.0, NOW + 600), d, "default")      # 10 min later: within the grace
+    later = (NOW + 3600, NOW + 86400)                                       # resets ahead: not inferred reset
+    UM.write_claude_record(_rec(10.0, 80.0, NOW, later), d, "default")
+    UM.write_claude_record(_rec(11.0, 20.0, NOW + 600, later), d, "default")      # 10 min later: within the grace
     weekly = [r for r in UM.claude_rows(NOW + 601, d) if r["window"] == "weekly"][0]
     assert weekly["used_pct"] == 80.0 and weekly["as_of"] == NOW
     assert [r for r in UM.claude_rows(NOW + UM.STALE_S + 1, d) if r["window"] == "weekly"][0]["stale"] is True
     UM._atomic_json(UM.api_snapshot_path(d, "claude", "default"),
-                    {"windows": {"weekly": {"used_pct": 20.0, "resets_at": 222}}, "as_of": NOW + 300})
+                    {"windows": {"weekly": {"used_pct": 20.0, "resets_at": NOW + 86400}}, "as_of": NOW + 300})
     rows = {r["window"]: r for r in UM.usage_rows(d, providers=["claude"], now=NOW + 601) if r["provider"] == "claude"}
     assert rows["weekly"]["used_pct"] == 20.0 and rows["weekly"]["source"] == "claude-api"
     assert rows["5h"]["used_pct"] == 11.0
