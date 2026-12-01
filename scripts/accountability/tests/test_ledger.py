@@ -130,6 +130,8 @@ def test_lifecycle_handed_delivered_done(db):
     ledger.mark_delivered(r["id"], "apr_result_1", result_ref="docs/api.md")
     assert ledger.by_card("apr_result_1")["id"] == r["id"]
     assert ledger.get(r["id"])["status"] == "delivered"
+    ledger.mark_reply_offered(r["id"])
+    assert ledger.open_obligations()[0]["status"] == "reply_offered"  # still on the list
     ledger.mark_done(r["id"])
     assert ledger.open_obligations() == []
 

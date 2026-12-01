@@ -37,9 +37,9 @@ for row in ledger.needing_card(source_prefix="postcall"):  # open, offer set, ne
     ledger.mark_offered(row["id"], card_id)
 ```
 
-Lifecycle: `open -> offered -> handed -> delivered -> done`; `declined` (Not now: stays on the
+Lifecycle: `open -> offered -> handed -> delivered [-> reply_offered] -> done`; `declined` (Not now: stays on the
 list, never re-carded) and `dropped`. Setters: `mark_offered / mark_declined / mark_handed /
-mark_delivered / mark_done / mark_dropped`. Lookups: `get`, `by_card` (offer or result card),
+mark_delivered / mark_reply_offered / mark_done / mark_dropped`. Lookups: `get`, `by_card` (offer or result card),
 `open_obligations`, `needing_card`, `evidence`, `attach_log`. CLI: `python3 -m accountability.ledger list`.
 
 Before filing, one writer per source should call `needing_card()` only from its own filing loop;
@@ -56,3 +56,11 @@ message or transcript text and is for the owner's own card only; no other reader
 card_id, result_card_id, result_ref, created_at, updated_at)`;
 `evidence(obligation_id, source, source_ref UNIQUE, sender, label, ts, excerpt, added_at)`;
 `attach_log(obligation_id, source, source_ref, method explicit|similarity, score, at)`.
+
+## Return contract (binding fleet-wide, gm 2026-12-01)
+
+An agent handed an obligation replies to intake-dev with subject `obligation <obligation_id>: delivered`
+and a body of: the path/link to the finished work, a 2-line summary, and (if a message spawned it)
+a proposed reply text for the sender. intake-dev files ONE result card: the work and the exact reply,
+options `Send this reply / Edit / Not now` once a send path is armed (one send per tap, never auto),
+`Got it / Edit / Not now` until then (the owner sends the text themselves).

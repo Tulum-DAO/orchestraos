@@ -10,7 +10,7 @@ Cards (gm contract v2; NO quota anywhere):
   * one card per obligation, ever: a second source attaches its evidence to the existing row;
   * quiet hours (22:00-07:30 local) hold a card until morning, they never cap anything.
 
-Lifecycle: open -> offered -> handed -> delivered -> done; declined / dropped are terminal for
+Lifecycle: open -> offered -> handed -> delivered [-> reply_offered] -> done; declined / dropped are terminal for
 cards (a declined row stays on the list). offered = card asks "want <agent> to <work>?";
 handed = the owner said yes and the owning agent has the task; delivered = the result card
 (finished work, plus a reply to the sender when a message spawned it) is with the owner.
@@ -36,7 +36,7 @@ from typing import Any, Dict, List, Optional
 DEFAULT_DB = "~/.orchestra/state/accountability/obligations.db"
 QUIET_START_MIN = 22 * 60
 QUIET_END_MIN = 7 * 60 + 30
-OPEN_STATUSES = ("open", "offered", "declined", "handed", "delivered")
+OPEN_STATUSES = ("open", "offered", "declined", "handed", "delivered", "reply_offered")
 MATCHABLE_STATUSES = ("open", "offered", "declined", "handed")  # a delivered row is finished work
 MATCH_RATIO = 0.72      # difflib ratio on normalised `what`
 MATCH_JACCARD = 0.5     # content-token overlap on `what`
@@ -262,6 +262,11 @@ def mark_handed(oid: str, path: Optional[str] = None) -> None:
 def mark_delivered(oid: str, result_card_id: str, result_ref: str = "",
                    path: Optional[str] = None) -> None:
     _set(oid, path, status="delivered", result_card_id=result_card_id, result_ref=result_ref)
+
+
+def mark_reply_offered(oid: str, path: Optional[str] = None) -> None:
+    """The result card also carries the exact reply to the sender (gm: reply_offered)."""
+    _set(oid, path, status="reply_offered")
 
 
 def mark_done(oid: str, path: Optional[str] = None) -> None:

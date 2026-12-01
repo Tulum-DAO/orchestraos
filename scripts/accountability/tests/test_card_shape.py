@@ -56,3 +56,17 @@ def test_result_card_carries_work_and_reply_offer():
     assert "docs/api.md" in c["summary"]
     assert "Reply to Osman Khan on WhatsApp" in c["summary"]
     assert "Sent you the API docs draft." in c["summary"]
+
+
+def test_result_card_options_follow_the_send_path():
+    manual = card_shape.result_card(ROW, summary="s", reply_text="hi", reply_channel="WhatsApp",
+                                    decide_by="x")
+    assert manual["options"] == ["Got it", "Edit", "Not now"]
+    assert "copy it and send it yourself" in manual["summary"]
+    armed = card_shape.result_card(ROW, summary="s", reply_text="hi", reply_channel="WhatsApp",
+                                   decide_by="x", send_armed=True)
+    assert armed["options"] == ["Send this reply", "Edit", "Not now"]
+    no_reply = card_shape.result_card(ROW, summary="s", decide_by="x")
+    assert no_reply["options"] == ["Looks good", "Needs changes"]
+    for c in (manual, armed, no_reply):
+        assert not any("," in o for o in c["options"])

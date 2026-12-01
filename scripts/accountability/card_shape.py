@@ -13,7 +13,9 @@ from typing import Any, Dict, List, Optional
 
 TEXT_CAP = 500
 OFFER_OPTIONS = ["Yes", "Not now"]  # approval.py splits --options on commas
-RESULT_OPTIONS = ["Looks good", "Needs changes"]
+RESULT_OPTIONS = ["Looks good", "Needs changes"]              # finished work, nothing to send
+REPLY_OPTIONS_ARMED = ["Send this reply", "Edit", "Not now"]   # a send path exists: one send per tap
+REPLY_OPTIONS_MANUAL = ["Got it", "Edit", "Not now"]           # no send path yet: owner sends it
 _CHANNEL = {"whatsapp": "WhatsApp", "imessage": "iMessage", "sms": "SMS", "email": "Email",
             "gmail": "Email", "postcall": "Call", "call": "Call"}
 
@@ -73,14 +75,21 @@ def offer_card(row: Dict[str, Any], evidence: List[Dict[str, Any]], *, decide_by
 
 
 def result_card(row: Dict[str, Any], *, summary: str, link: str = "", reply_text: str = "",
-                reply_channel: str = "", decide_by: str) -> Dict[str, Any]:
-    parts = [f"Decide by: {decide_by} · If no answer: the work waits for you here"
-             f" · Cost of waiting: {row.get('person') or 'they'} waits longer",
+                reply_channel: str = "", decide_by: str, send_armed: bool = False) -> Dict[str, Any]:
+    """ONE card: the finished work and, when a message spawned it, the exact reply text.
+    With a send path armed, "Send this reply" approves that exact text (one send per tap);
+    without one the card says so and the owner sends it themselves."""
+    parts = [f"Decide by: {decide_by} \u00b7 If no answer: the work waits for you here"
+             f" \u00b7 Cost of waiting: {row.get('person') or 'they'} waits longer",
              "", _obligation_line(row), "", f"Finished work: {summary}"]
     if link:
         parts.append(f"Where: {link}")
+    options = list(RESULT_OPTIONS)
     if reply_text:
-        parts += ["", f"Reply to {row.get('person')} on {reply_channel or 'the same channel'}:",
+        how = ("" if send_armed else
+               " (sending from here is not switched on yet: copy it and send it yourself)")
+        parts += ["", f"Reply to {row.get('person')} on {reply_channel or 'the same channel'}{how}:",
                   reply_text]
-    return {"question": f"Done: {row['what']} — review?", "summary": "\n".join(parts),
-            "options": list(RESULT_OPTIONS)}
+        options = list(REPLY_OPTIONS_ARMED if send_armed else REPLY_OPTIONS_MANUAL)
+    return {"question": f"Done: {row['what']} \u2014 review?", "summary": "\n".join(parts),
+            "options": options}
