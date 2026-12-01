@@ -104,10 +104,9 @@ def live_roots():
 
 
 @pytest.fixture(autouse=True)
-def _live_throttle_off_unless_tested(monkeypatch, request):
-    # The live throttle (quiet hours 22:00-07:30 Tulum, 5 calls a day) reads the wall clock, so a live
-    # end-to-end test would pass or fail by time of day. Only test_live_throttle.py exercises it.
-    if request.node.module.__name__.endswith("test_live_throttle"):
-        return
+def _live_throttle_clock_in_daytime(monkeypatch):
+    # The live throttle (quiet hours 22:00-07:30 Tulum, 5 calls a day) reads its own clock. Pin it to
+    # 10:00 Tulum so a live end-to-end test never passes or fails by time of day; the throttle itself
+    # still runs everywhere. test_live_throttle.py re-pins it per test.
     from postcall import ledger
-    monkeypatch.setattr(ledger.Ledger, "_card_held", lambda self, eff: False)
+    monkeypatch.setattr(ledger, "_throttle_now", lambda: "2026-12-02T15:00:00+00:00")

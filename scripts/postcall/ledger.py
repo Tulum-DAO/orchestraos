@@ -35,7 +35,8 @@ _META = ("owner", "counterpart", "action_type", "operation", "deliverable", "rec
 # The content hash a call's current-revision card was planned at (card_revision compares against it).
 _CALL_COLUMNS = (("card_hash", "TEXT"),)
 # Per-effect failure bookkeeping (run_pending), added to rows from before it existed.
-_EFFECT_COLUMNS = (("attempts", "INTEGER NOT NULL DEFAULT 0"), ("last_error", "TEXT"), ("rerouted", "TEXT"))
+_EFFECT_COLUMNS = (("attempts", "INTEGER NOT NULL DEFAULT 0"), ("last_error", "TEXT"), ("rerouted", "TEXT"),
+                   ("released_at", "TEXT"))   # when a card was released to the outside (throttle quota)
 MAX_EFFECT_ATTEMPTS = 5
 MAX_CALL_ATTEMPTS = 3   # failed_retry(n) -> failed_final (design §1 states); the sweep skips it after
 CLOSED_WINDOW = timedelta(days=14)
@@ -52,6 +53,11 @@ MAX_CARDED_CALLS_PER_DAY = 5
 QUIET_START_MIN = 22 * 60          # 22:00 Tulum
 QUIET_END_MIN = 7 * 60 + 30        # 07:30 Tulum
 _THROTTLE_TZ = "America/Cancun"
+
+
+def _throttle_now():
+    """The throttle's clock (tests pin it; everything else keeps _now)."""
+    return _now()
 
 
 def _tulum(iso):
@@ -408,26 +414,43 @@ class Ledger:
                 eff = Effect(eff.effect_id, eff.kind, {**eff.payload, "seat": "gm", "rerouted_from": rerouted})
         found = adapter.find(eff)
         if found:
+            self._release(eff)
             self._set_effect(eff.effect_id, "confirmed", found)
             return
         if eff.kind == "card" and getattr(adapter, "throttled", False) and self._card_held(eff):
             return                  # stays planned, no attempt counted; a later sweep sends it
+        self._release(eff)          # quota is charged before the write, so a lost ack still counts
         self._set_effect(eff.effect_id, "sent")
         self._set_effect(eff.effect_id, "confirmed", adapter.send(eff))
 
+    def _release(self, eff):
+        if eff.kind == "card":
+            with self._conn() as c:
+                c.execute("UPDATE effects SET released_at=COALESCE(released_at, ?) WHERE effect_id=?",
+                          (_throttle_now(), eff.effect_id))
+
     def _card_held(self, eff):
-        """True when a live card must wait: Tulum quiet hours (22:00-07:30), or 5 calls already carded
-        today (Tulum day) and this card's call is not one of them (a further page is never held)."""
-        now = _tulum(_now())
+        """True when a live card must wait: Tulum quiet hours (22:00-07:30), or 5 calls already had a
+        card released today (Tulum day) and this card's call is not one of them. A further page of a
+        card revision that is already out is never held. Quota counts the release (before the write),
+        so a card whose acknowledgement was lost still uses it."""
+        revision = eff.effect_id.rsplit(":p", 1)[0]
+        with self._conn() as c:
+            call = c.execute("SELECT call_id FROM effects WHERE effect_id=?", (eff.effect_id,)).fetchone()[0]
+            prefix = revision + ":p"
+            out = c.execute("SELECT 1 FROM effects WHERE kind='card' AND substr(effect_id, 1, ?)=? "
+                            "AND effect_id<>? AND COALESCE(released_at, confirmed_at) IS NOT NULL",
+                            (len(prefix), prefix, eff.effect_id)).fetchone()
+            rows = c.execute("SELECT call_id, COALESCE(released_at, confirmed_at) FROM effects WHERE "
+                             "kind='card' AND COALESCE(released_at, confirmed_at) IS NOT NULL").fetchall()
+        if out:
+            return False
+        now = _tulum(_throttle_now())
         minute = now.hour * 60 + now.minute
         if minute >= QUIET_START_MIN or minute < QUIET_END_MIN:
             return True
-        with self._conn() as c:
-            row = c.execute("SELECT call_id FROM effects WHERE effect_id=?", (eff.effect_id,)).fetchone()
-            rows = c.execute("SELECT DISTINCT call_id, confirmed_at FROM effects WHERE kind='card' "
-                             "AND state IN ('sent', 'confirmed') AND confirmed_at IS NOT NULL").fetchall()
-        today = {call for call, at in rows if _tulum(at).date() == now.date()}
-        return row[0] not in today and len(today) >= MAX_CARDED_CALLS_PER_DAY
+        today = {c for c, at in rows if _tulum(at).date() == now.date()}
+        return call not in today and len(today) >= MAX_CARDED_CALLS_PER_DAY
 
     def _effect_failed(self, effect_id, error):
         self._failed_this_run.add(effect_id)
