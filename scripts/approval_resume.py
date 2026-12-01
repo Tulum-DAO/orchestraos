@@ -538,6 +538,11 @@ def _fire_menu_resume(row, store, *, live_fn=None, msg_send=None,
             _fire_menu_inject(row, store, msg_send=(msg_send or _fallback_msg_send),
                               resolve=resolve, inject=inject, via="fallback_durable")
         # else: not a legitimately-answered row -> no inject, no durable send.
+    elif info.get("reason") == "busy":
+        # Another typer held the pane past the lock wait and NOTHING was pressed (phase 0): a free retry. The row stays
+        # answered and the watchdog fires it again next beat; mark_resume_failed is terminal and would lose the answer
+        # (review #772).
+        store.stamp_retry(rid)
     else:
         phase = f" phase={info['phase']}" if info.get("phase") else ""
         store.mark_resume_failed(rid, f"{info.get('reason', 'unknown')}{phase}")

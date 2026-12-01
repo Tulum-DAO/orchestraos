@@ -99,3 +99,45 @@ def test_a_plain_option_on_the_same_menu_still_answers(screen):
     screen["menu"] = SINGLE
     resp = asyncio.run(G.handle_agent_key(_Req({"session": SESSION, "confirm": True, "key": "2"})))
     assert resp.status == 200, resp.text
+
+
+def test_a_busy_pane_leaves_a_ledger_answer_for_the_next_beat(tmp_path, monkeypatch):
+    """approval_resume (an answered own-words card, fired by the answer or the watchdog beat): busy means nothing was
+    pressed, so the row stays answered for the watchdog's next beat. mark_resume_failed is terminal and lost the
+    words (review #772 r1 BLOCK)."""
+    import approval_resume
+    from test_approval_resume_menu import _FakeTransport, _mk_menu_row
+    from approval_schema import ApprovalStore
+    store = ApprovalStore(db_path=str(tmp_path / "t.db"))
+    store.migrate()
+    rid = _mk_menu_row(store, option_n="3", answer_text="use the blue variant")
+    t = _FakeTransport(text_result=(False, {"reason": "busy", "phase": 0}))
+    monkeypatch.setattr(approval_resume, "_menu_transport", lambda: t)
+    monkeypatch.setattr(approval_resume, "_session_is_live", lambda session, live_fn=None: True)
+    approval_resume.fire_resume(store.get(rid), store)
+    row = store.get(rid)
+    assert t.text_calls, "the words were not tried"
+    assert row["status"] == "answered", row["status"]
+    assert not row.get("resume_error"), row.get("resume_error")
+    assert row.get("last_attempt_at"), "the retry is not throttle-stamped"
+
+
+def test_a_busy_pane_is_answered_without_waiting_on_the_send_lock(monkeypatch):
+    """The pane lock is checked first: a busy pane answers busy at once even while another thread holds the
+    in-process send lock (review #772 LOW: the wait used to come before the pane check)."""
+    _transport_env(monkeypatch, [{"state": "idle", "pending_menu": _PM}, {"state": "idle"}])
+    monkeypatch.setattr(GT, "PANE_LOCK_WAIT_S", 0.2)
+    lk = GT._session_send_lock("acme-dev")
+    assert lk.acquire(timeout=1)
+    out = {}
+    try:
+        with pane_lock.pane_lock("acme-dev", wait_s=1):
+            worker = threading.Thread(target=lambda: out.update(r=GT.menu_resume_free_text(
+                "acme-dev", "3", "typed body", expect_question="Which color?")), daemon=True)
+            worker.start()
+            worker.join(3)
+            assert not worker.is_alive(), "a busy pane waited on the in-process send lock"
+    finally:
+        lk.release()
+    ok, info = out["r"]
+    assert not ok and info["reason"] == "busy", info
