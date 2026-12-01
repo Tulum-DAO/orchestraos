@@ -1070,6 +1070,11 @@ def _perm_pseudo_row(session, menu):
     return row
 
 
+#: The cold permission sweep runs one at a time; the rows of the last one serve the polls that arrive meanwhile.
+_PERM_COLD_SCAN_LOCK = _threading.Lock()
+_PERM_COLD_LAST: list = []
+
+
 def _perm_pseudo_rows():
     """Scan the live fleet for permission prompts -> additive pseudo-rows.
     BOUNDED (one detector read per session, the same seam /agents uses) and
@@ -1079,6 +1084,7 @@ def _perm_pseudo_rows():
     one bad scrape doesn't sink the rest."""
     rows = []
     present_keys, scanned = set(), set()
+    cold_held = False
     try:
         ast = _agent_status()
         # Fast path: if _agents_cache has data, target only sessions that flag has_pending_menu
@@ -1090,6 +1096,11 @@ def _perm_pseudo_rows():
             # session was not looked at, and treating it as absent bumped live prompts' instances.
             scanned = {s for s in target_sessions if s}
         else:
+            # COLD (no /agents listing yet: the first minutes after a start). ONE full sweep at a time: a poll that
+            # arrives while one runs gets its last answer, never a second sweep beside it (each is a fork per pane).
+            if not _PERM_COLD_SCAN_LOCK.acquire(blocking=False):
+                return [dict(r) for r in _PERM_COLD_LAST]
+            cold_held = True
             target_sessions = _tmux_session_names()
             scanned = set(target_sessions)
 
@@ -1111,6 +1122,10 @@ def _perm_pseudo_rows():
     except Exception as e:  # noqa: BLE001 — detector hiccup never breaks the feed
         print(f"[watch_gateway] perm pseudo-row scan failed: {e}", file=sys.stderr)
         return []
+    finally:
+        if cold_held:
+            _PERM_COLD_LAST[:] = [dict(r) for r in rows]
+            _PERM_COLD_SCAN_LOCK.release()
     # ABSENCE RECONCILE: this sweep saw every live session, so a tracked prompt on
     # a scanned session that is NOT present now has cleared — observe its absence
     # so a self-cleared prompt (no /agent-key answer) still transitions present->
@@ -1228,7 +1243,11 @@ def _options_n_str(opts):
 async def handle_pending(request):
     if not _authorized(request):
         return _json({"ok": False, "error": "unauthorized"}, status=401)
-    return _json({"ok": True, "pending": _pending_rows(request)})
+    # OFF THE LOOP (2026-12-01 outage, gm msg_900f4074): the rows read sqlite and, until GET /agents has a listing,
+    # sweep the fleet for permission prompts (a ps fork per pane). The phone polls this every few seconds.
+    import asyncio
+    rows = await asyncio.get_event_loop().run_in_executor(None, _pending_rows, request)
+    return _json({"ok": True, "pending": rows})
 
 
 def _pending_rows(request):
@@ -7876,7 +7895,8 @@ async def handle_agent_interrupt(request):
         return _json({"ok": False, "error": "session required"}, status=400)
     if session not in _tmux_session_names():
         return _json({"ok": False, "error": "no such session"}, status=404)
-    st = _agent_status().get_agent_status(session)
+    import asyncio
+    st = await asyncio.get_event_loop().run_in_executor(None, _agent_status().get_agent_status, session)
     if st.get("state") not in ("working", "thinking"):
         return _json({"ok": False, "error": "not mid-turn",
                       "state": _STATE_MAP.get(st.get("state"), st.get("state"))}, status=409)
@@ -13244,7 +13264,7 @@ async def handle_terminal_ws(request):
     session = (request.query.get("session") or "").strip()
     if not TERMINAL_SESSION_RE.match(session):
         return _json({"ok": False, "error": "session required: letters, digits, _ and - (1-80)"}, status=400)
-    if session not in _terminal_known_sessions():
+    if session not in await asyncio.get_event_loop().run_in_executor(None, _terminal_known_sessions):   # a fleet scan
         return _json({"ok": False, "error": "no such session"}, status=404)
     refusal = _protected_refusal(request, session)
     if refusal:
@@ -13609,6 +13629,38 @@ def make_token() -> str:
     return tok
 
 
+def _shutdown_deadline_s(raw, default=20.0):
+    """Seconds a stop may take after SIGTERM. A bad value never stops the boot; 5 s floor, 120 s cap."""
+    try:
+        v = float(raw)
+    except (TypeError, ValueError):
+        return default
+    if v != v:          # NaN
+        return default
+    return min(120.0, max(5.0, v))
+
+
+#: A stop still running this long after SIGTERM dumps every thread's stack to stderr (the gateway log) and exits, so
+#: the supervisor starts a fresh one (2026-12-01: the old gateway ignored TERM for 4 min, and no stack could be taken
+#: from outside: ptrace is locked down). gm msg_cd388544.
+SHUTDOWN_DEADLINE_S = _shutdown_deadline_s(os.environ.get("WATCH_GATEWAY_SHUTDOWN_DEADLINE_S", "20"))
+
+
+async def _install_shutdown_deadline(app):
+    """Startup hook, wired by main() only (build_app serves the tests). aiohttp has already put SIGTERM on the loop
+    (a wakeup-fd write the loop reads, plus a no-op Python handler); this handler arms the deadline at once, from the
+    main thread, even while the loop itself is stuck, and then calls the handler it replaced."""
+    import signal
+    prev = signal.getsignal(signal.SIGTERM)
+
+    def _on_term(signum, frame):
+        import faulthandler
+        faulthandler.dump_traceback_later(SHUTDOWN_DEADLINE_S, exit=True)
+        if callable(prev):
+            prev(signum, frame)
+    signal.signal(signal.SIGTERM, _on_term)
+
+
 def main():
     if "--make-token" in sys.argv:
         make_token(); return
@@ -13629,6 +13681,7 @@ def main():
     except Exception as e:  # noqa: BLE001 — reconcile only: never keep the gateway down for it
         print(f"[watch_gateway] inject-journal reconcile failed: {e!r}", file=sys.stderr)
     app = build_app()
+    app.on_startup.append(_install_shutdown_deadline)
     print(f"[watch_gateway] listening on http://{GATEWAY_HOST}:{GATEWAY_PORT}", file=sys.stderr)
     web.run_app(app, host=GATEWAY_HOST, port=GATEWAY_PORT, print=None)
 
