@@ -1,6 +1,7 @@
-"""Turn a pending approval row into a self-hosted ntfy push with 3 id-bound action buttons.
+"""Turn a pending approval row into a push: the gateway's APNs sender when `[push] delivery = "direct"` and a device
+is registered (apns_sender.py, POST /push/send), else a self-hosted ntfy push with 3 id-bound action buttons.
 Primary trigger: called inline by approval.py request (instant). Backstop: cron re-notify."""
-import json, os, sys, urllib.request
+import json, os, sys, urllib.error, urllib.request
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from approval_config import (NTFY_BASE, NTFY_APPROVALS_TOPIC, NTFY_ANSWERS_TOPIC,
                              ntfy_token, ESCALATE_REPEAT_MINUTES,
@@ -120,12 +121,17 @@ def _ledger():
 def _ledger_claim(action, key):
     """A ledger claim for one send, or None when the ledger refuses it (already running, or the
     one allowed resend is spent): then nothing is sent and the caller logs one line."""
+    return _ledger_claim_state(action, key)[0]
+
+
+def _ledger_claim_state(action, key):
+    """(claim, None) when the send may go, else (None, the refusing row's state)."""
     L = _ledger()
     try:
-        return L.claim_direct(action, {"card_id": key}, actor="approval_notify", policy="at_least_once")
+        return L.claim_direct(action, {"card_id": key}, actor="approval_notify", policy="at_least_once"), None
     except L.LedgerRefused as e:
         print(f"[approval_notify] {action} for {key} not sent: {e.reason} (state: {e.state})", file=sys.stderr)
-        return None
+        return None, e.state
 
 
 def _ledger_finish(claim, state, reason):
@@ -135,12 +141,78 @@ def _ledger_finish(claim, state, reason):
         print(f"[approval_notify] ledger finish {claim['action_hash'][:12]} {state} failed: {e}", file=sys.stderr)
 
 
+def _gateway():
+    """(gateway url, bearer) as every caller outside the gateway finds them (gateway_deliver.py)."""
+    import gateway_deliver
+    return gateway_deliver.gateway_url(), gateway_deliver.gateway_token()
+
+
+STOP = "stop"   # _direct_push: another notifier owns this card's push; send nothing, stamp nothing
+
+
+def _direct_push(field, rid):
+    """With `[push] delivery = "direct"`, ask the gateway's APNs sender (POST /push/send) to push this card. True when
+    it sent a push, or the burst summary that stands for it: the card is notified and ntfy is not used. False (not
+    direct, no device registered, nothing reached a device, the gateway unreachable or refusing) leaves today's ntfy
+    path to run. Claimed in
+    the outward ledger as notify.apns, like the ntfy push."""
+    try:
+        import apns_sender
+        if apns_sender.load_config().delivery != "direct":
+            return False
+    except Exception:  # noqa: BLE001 — an unreadable config is "not direct"
+        return False
+    claim, state = _ledger_claim_state("notify.apns", rid)
+    if claim is None and state == "executing":
+        # The holder may be dead (a notifier killed mid-send, e.g. by a gateway restart): the ledger's sweep marks a
+        # lost claim uncertain, which allows its one resend. Without this a dead holder's card got no push at all
+        # until some approval.py verb happened to sweep.
+        try:
+            _ledger().sweep()
+        except Exception as e:  # noqa: BLE001 — a sweep fault leaves the claim as it was
+            print(f"[approval_notify] ledger sweep failed: {type(e).__name__}", file=sys.stderr)
+        claim, state = _ledger_claim_state("notify.apns", rid)
+    if claim is None:
+        # Another notifier holds this card's push right now (executing): it stamps the card, or falls back to ntfy
+        # itself if nothing reached a device. Sending ntfy here too would buzz the card twice (codex
+        # BLOCK at 1e6942d3). Any other refusal (the one resend after an uncertain try is spent) keeps the ntfy
+        # backup: a card is never left with no push at all.
+        return STOP if state in ("executing", "approved", "asked") else False
+    stage = "before"
+    try:
+        url, bearer = _gateway()
+        req = urllib.request.Request(f"{url}/push/send", data=json.dumps({field: rid}).encode(), method="POST",
+                                     headers={"Authorization": f"Bearer {bearer}", "Content-Type": "application/json"})
+        stage = "during"
+        try:
+            with urllib.request.urlopen(req, timeout=20) as r:
+                got = json.loads(r.read() or b"{}")
+        except urllib.error.HTTPError as e:        # the gateway answered: it refused, nothing went out
+            got = json.loads(e.read() or b"{}")
+    except Exception as e:  # noqa: BLE001 — an APNs fault must never cost the card its ntfy push
+        _ledger_finish(claim, "not_run" if stage == "before" else "uncertain", f"{type(e).__name__}: {stage} send")
+        print(f"[approval_notify] direct push for {rid} not sent: {type(e).__name__}", file=sys.stderr)
+        return False
+    # Sent means a device got a push: the card's own, or the burst summary standing for it (the gateway marks a
+    # summary `coalesced` only when it reached a device). A summary that failed is not the card's push.
+    sent = bool(isinstance(got, dict) and got.get("ok") and got.get("sent", 0) >= 1)
+    reason = "sent" if sent else str((got or {}).get("reason") or (got or {}).get("error") or "not sent")
+    _ledger_finish(claim, "done" if sent else "not_run", reason)
+    return sent
+
+
 def notify(rid, store=None):
     store = store or ApprovalStore()
     row = store.get(rid)
     if not row or row["status"] != "pending":
         return
     if _policy_gate("approval", row, store) != notify_policy.OK:
+        return
+    pushed = _direct_push("card_id", rid)
+    if pushed == STOP:
+        return
+    if pushed:
+        store.set_notified(rid)
         return
     claim = _ledger_claim("notify.ntfy", rid)
     if claim is None:
@@ -178,6 +250,12 @@ def notify_questionnaire(qid, store=None):
     if not row or row["status"] != "pending":
         return
     if _policy_gate("qnr", row, store) != notify_policy.OK:
+        return
+    pushed = _direct_push("qnr_id", qid)
+    if pushed == STOP:
+        return
+    if pushed:
+        store.set_notified(qid)
         return
     token = ntfy_token()
     if not token:                                   # never silently push without auth

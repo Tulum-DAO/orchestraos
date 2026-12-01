@@ -229,6 +229,9 @@ ROUTE_SCOPES: dict[tuple[str, str], str | None] = {
     ("POST", "/menu-submit"): "approve",
     # --- message ---------------------------------------------------------------------
     ("POST", "/agent-message"): "message",
+    # Push one waiting card to the person's devices (APNs). The words come from the ledger, so a caller can only
+    # make a real pending card buzz, at most three alerts a minute (scripts/apns_sender.BurstCap).
+    ("POST", "/push/send"): "message",
     # Switch an agent's model (scripts/agent_model.py). A person's surface only, checked in the
     # handler: the scope alone would let the fleet token agents hold switch any seat.
     ("PUT", "/agent-model"): "message",
@@ -7479,14 +7482,12 @@ SEND_NOW_UNTIL_SLACK_S = 5.0
 #: The full sentence a person reads for each refusal (nothing was sent in any of them).
 SEND_NOW_REFUSALS = {
     "other-agent": "That message was sent to a different agent; nothing was sent.",
-    "other-queued": ("Another message is queued for this agent too, and send-now would submit it as well; "
-                     "nothing was sent."),
     "draft-in-composer": ("Text is typed in this agent's composer, and send-now would submit it too; "
                           "send or clear it first. Nothing was sent."),
     "terminal-attached": "Someone has this agent's terminal open; send it from there.",
     "composer-chip": "A pasted chip sits unsent in this agent's composer; nothing was sent.",
     "prompt-open": "A menu or permission prompt is open on this agent; nothing was sent.",
-    "queue-unclear": "The agent's screen does not show exactly this message queued; nothing was sent.",
+    "queue-unclear": "The agent's screen does not show exactly the queued messages; nothing was sent.",
     "no-transcript": "This agent's transcript could not be read, so its queue cannot be checked; nothing was sent.",
     "busy": "Another sender is typing into this agent right now; try again in a moment. Nothing was sent.",
     "send-failed": "The send-now keys could not reach the agent's pane; nothing was sent.",
@@ -7516,16 +7517,45 @@ def _screen_shows(screen_text, text) -> bool:
     return Q.same_text(screen_text, text)
 
 
+def _pair_queued(session, message_id, people):
+    """The ledger id of each other queued person-kind item, when this seat has exactly one unsent row that can be it:
+    the same words, written within the send window after its enqueue. {item idx: id}; an item with no such row
+    (another agent's mail typed into the turn, words typed at the terminal) has none. None when any pairing is
+    ambiguous (two rows that could be one item, or one row that could be two items: the same words sent close
+    together): which id went cannot be told, so the caller refuses rather than guess."""
+    from scripts import claude_queue as Q
+    from scripts import steered_sends as SS
+    rows = [r for r in SS.unsent_for(ORCH_DIR, session) if r["id"] != message_id]
+    out, claimed = {}, {}
+    for it in people:
+        if it["at"] is None:
+            continue
+        cands = [r["id"] for r in rows if Q.same_text(it["content"], r.get("text") or "")
+                 and it["at"] - SEND_NOW_UNTIL_SLACK_S <= float(r.get("at") or 0) <= it["at"] + SEND_NOW_SINCE_SLACK_S]
+        for c in cands:
+            claimed[c] = claimed.get(c, 0) + 1
+        if len(cands) > 1:
+            return None
+        if cands:
+            out[it["idx"]] = cands[0]
+    if any(n > 1 for n in claimed.values()):
+        return None
+    return out
+
+
 def _send_now(session, message_id):
     """Submit a person's message that Claude Code holds in its own queue, with the CLI's own send-now chord
     (ctrl+x ctrl+s). Returns (http status, body). MEASURED on Claude Code 2.1.284 (docs/DELIVERY.md "Send now"):
     the chord submits the WHOLE queue and any typed draft, and it ends the current step early (a running command
-    moves to the background; a reply being written is cut short). So nothing is sent unless, under the pane lock
-    and immediately before the keys: the ledger row is this seat's, the transcript queue holds this message and no
-    other person's, no terminal is attached, the composer is empty and safe, and the screen shows exactly this one
-    message queued. After the keys, the transcript must show it leave the queue within SEND_NOW_POLLS x
-    SEND_NOW_POLL_S, else 502 unknown, never a retry. From the moment the row is marked, any failure is "unknown":
-    the keys may have gone, so the answer never says nothing was sent."""
+    moves to the background; a reply being written is cut short). Every other queued message goes with it, in queue
+    order (Shaw 2026-11-28: like Esc in Claude Code, never a refusal): the answer names the other ids that went
+    (also_submitted) and the kinds of queued items with no id here (also_submitted_kinds), and each id that went is
+    marked sent, so a later send-now for it answers already-sent. Nothing is sent unless, under the pane lock and
+    immediately before the keys: the ledger row is this seat's, the transcript queue holds this message, no terminal
+    is attached, the composer is empty and safe, and the screen shows exactly the queued messages, in order. After
+    the keys, the transcript must show it leave the queue within SEND_NOW_POLLS x SEND_NOW_POLL_S, else 502 unknown,
+    never a retry. From the moment the rows are marked, any failure is "unknown": the keys may have gone, so the
+    answer never says nothing was sent."""
     import time as _time
     from scripts import claude_queue as Q
     from scripts import steered_sends as SS
@@ -7535,6 +7565,9 @@ def _send_now(session, message_id):
                      "error": "That message is not known here (older than a day, or never queued); nothing was sent."}
     if row.get("session") != session:
         return _send_now_refused("other-agent")
+    if row.get("sent_at"):
+        # It went with an earlier send-now's chord (the whole queue goes): never the keys again.
+        return 200, {"ok": True, "outcome": "already-sent", "message_id": message_id}
     st = _agent_status().get_agent_status(session) or {}
     if _status_runtime(st) != "claude":
         return 501, {"ok": False, "outcome": "unsupported",
@@ -7577,10 +7610,13 @@ def _send_now(session, message_id):
                 refusal = screen_says_empty()
                 if refusal:
                     return _send_now_refused(refusal)
-                SS.drop(ORCH_DIR, message_id)
                 # Only a dequeue or an absorbed_mid_turn remove was measured as delivery; any other remove (a message
                 # pulled back to edit) took it out of the queue without sending it.
                 delivered = item is not None and Q.left_as_delivery(item)
+                if delivered:
+                    SS.mark_sent(ORCH_DIR, message_id)
+                else:
+                    SS.drop(ORCH_DIR, message_id)
                 return 200, {"ok": True, "outcome": "already-sent" if delivered else "not-queued",
                              "message_id": message_id}
             fresh = SS.get(ORCH_DIR, message_id)          # re-read under the lock: a concurrent call may have marked it
@@ -7588,13 +7624,23 @@ def _send_now(session, message_id):
                 return 404, {"ok": False, "outcome": "unknown-id", "message_id": message_id,
                              "error": "That message is not known here (older than a day, or never queued); "
                                       "nothing was sent."}
+            if fresh.get("sent_at"):
+                return 200, {"ok": True, "outcome": "already-sent", "message_id": message_id}
             if fresh.get("chorded_at"):
                 # An earlier send-now sent the keys and could not confirm: never the keys twice for one message.
                 return 502, {"ok": False, "state": "unknown", "outcome": "unknown", "message_id": message_id,
                              "error": SEND_NOW_UNKNOWN}
+            # Every other person-kind message queued goes with it (the chord submits the whole queue).
             people = [o for o in pic["others"] if o["kind"] == "person"]
-            if people:
-                return _send_now_refused("other-queued", queued=len(people))
+            queued = sorted([item] + people, key=lambda o: o["idx"])
+            paired = _pair_queued(session, message_id, people)
+            if paired is None:
+                return _send_now_refused("queue-unclear")
+            ids = [message_id] + [paired[o["idx"]] for o in people if o["idx"] in paired]
+            if any((SS.get(ORCH_DIR, m) or {}).get("chorded_at") for m in ids[1:]):
+                # An earlier send-now pressed the keys for a message still queued with this one: never the keys twice.
+                return 502, {"ok": False, "state": "unknown", "outcome": "unknown", "message_id": message_id,
+                             "error": SEND_NOW_UNKNOWN}
             if _client_attached(session):
                 # A person at the terminal could type between the last look and the keys, and the chord would submit
                 # that too (fails closed when tmux cannot say). They are at the pane: the chord is theirs to press.
@@ -7605,17 +7651,19 @@ def _send_now(session, message_id):
             unsafe = _mid_turn_recheck(session, force=False, raw=raw if raw is not None else "")
             if unsafe:
                 return _send_now_refused(_RECHECK_TO_REFUSAL.get(unsafe["why"], "prompt-open"))
-            if not shown or len(shown) != 1 or not _screen_shows(shown[0], text):
+            if (not shown or len(shown) != len(queued)
+                    or not all(_screen_shows(s, q["content"]) for s, q in zip(shown, queued))):
                 return _send_now_refused("queue-unclear")
             try:
-                SS.mark_chorded(ORCH_DIR, message_id)       # FAIL CLOSED: an unmarked chord could go twice
+                SS.mark_chorded(ORCH_DIR, ids)              # FAIL CLOSED: an unmarked chord could go twice
             except OSError:
+                SS.unmark_chorded(ORCH_DIR, ids)
                 return _send_now_refused("send-failed", status=502)
             unknown = {"ok": False, "state": "unknown", "outcome": "unknown", "message_id": message_id,
                        "error": SEND_NOW_UNKNOWN}
             try:
                 if _tmux("send-keys", "-t", _st(session), "C-x").returncode != 0:
-                    SS.unmark_chorded(ORCH_DIR, message_id)     # tmux refused the first key: nothing reached the pane
+                    SS.unmark_chorded(ORCH_DIR, ids)            # tmux refused the first key: nothing reached the pane
                     return _send_now_refused("send-failed", status=502)
                 keys_at = _time.time()
                 if _tmux("send-keys", "-t", _st(session), "C-s").returncode != 0:
@@ -7623,21 +7671,29 @@ def _send_now(session, message_id):
                     # the pane completes it. Nothing here can clear that safely; the answer says so.
                     log.warning(f"SEND-NOW {session} {message_id}: ctrl+s refused after ctrl+x (chord half-pressed)")
                     return 502, {**unknown, "error": SEND_NOW_HALF}
-                system_before = [o for o in pic["others"] if o["kind"] != "person"]
                 for _ in range(SEND_NOW_POLLS):
                     _time.sleep(SEND_NOW_POLL_S)
                     rows = Q.read_rows(path)
                     now = Q.find(rows, text, **window)
-                    if now["item"] and now["item"]["left"]:
+                    left = bool(now["item"] and now["item"]["left"])
+                    still = {(o["content"], o["at"]) for o in now["others"]}  # never by row index: the tail moves
+                    # The chord submits the whole queue: wait until every queued message has left, not just this one
+                    # (the rows land one by one). At the last poll, what has left is what the answer names; a message
+                    # still queued keeps its mark, so it never gets the keys again.
+                    if left and (any((o["content"], o["at"]) in still for o in people) and _ < SEND_NOW_POLLS - 1):
+                        continue
+                    if left:
+                        gone = [o for o in pic["others"] if (o["content"], o["at"]) not in still]
+                        went_ids = [paired[o["idx"]] for o in gone if o["idx"] in paired]
+                        kinds = sorted({o["kind"] if o["kind"] != "person" else "message"
+                                        for o in gone if o["idx"] not in paired})
                         try:
-                            SS.drop(ORCH_DIR, message_id)
-                        except OSError as e:                # the message went: the answer says so all the same
-                            log.warning(f"SEND-NOW {session} {message_id}: ledger drop failed ({type(e).__name__})")
-                        still = {(o["content"], o["at"]) for o in now["others"]}  # never by row index: the tail moves
-                        went = sorted({o["kind"] for o in system_before if (o["content"], o["at"]) not in still})
+                            SS.mark_sent(ORCH_DIR, [message_id] + went_ids)
+                        except OSError as e:                # the messages went: the answer says so all the same
+                            log.warning(f"SEND-NOW {session} {message_id}: ledger mark failed ({type(e).__name__})")
                         return 200, {"ok": True, "outcome": "delivered-now", "message_id": message_id,
                                      "step_ended": Q.step_ended(rows, now["item"], since=keys_at - 1.0),
-                                     "also_submitted": went}
+                                     "also_submitted": went_ids, "also_submitted_kinds": kinds}
                 return 502, unknown
             except Exception as e:  # noqa: BLE001 — the keys may have gone: unknown, never "nothing was sent"
                 log.warning(f"SEND-NOW {session} {message_id}: failed after the mark ({type(e).__name__}); unknown")
@@ -7646,9 +7702,9 @@ def _send_now(session, message_id):
 
 async def handle_agent_send_now(request):
     """POST /agent-send-now {session, message_id} -> submit a person's message Claude Code already holds in its queue
-    (outcome delivered-steer, the id from that send's answer). 200 {outcome: delivered-now | already-sent |
-    not-queued, step_ended?, also_submitted?}; 409 {outcome: refused, reason, error} when anything else would go with
-    it or the pane is not safe (423 when someone is at the pane: a draft, an attached terminal); 501 unsupported for another runtime or a headless seat; 502 {state: unknown} when the
+    (outcome delivered-steer, the id from that send's answer), and every other message queued with it. 200 {outcome:
+    delivered-now | already-sent | not-queued, step_ended?, also_submitted? (the other ids that went),
+    also_submitted_kinds?}; 409 {outcome: refused, reason, error} when the pane is not safe (423 when someone is at the pane: a draft, an attached terminal); 501 unsupported for another runtime or a headless seat; 502 {state: unknown} when the
     keys went and the leaving was not seen. A person's surface only. See _send_now."""
     import asyncio
     from scripts import steered_sends as SS
@@ -9881,7 +9937,14 @@ async def handle_arturo_gptlive_ws(request):
     import aiohttp
     import asyncio
     from aiohttp import web
+    # Setup timing, one log line per call (measurement only): where a call's seconds go between the device's upgrade
+    # reaching this handler and both sockets being open. gm 11-30: 2-3 s of a 5-6 s tap-to-greeting was in here.
+    _clock = asyncio.get_running_loop().time
+    import time as _time
+    _t0 = _clock()
+    _wall = _time.time() - _t0                   # loop clock -> UTC epoch, for joining with native's and the phone's stamps
     ran, principal = _resolved_principal(request)
+    _t_principal = _clock()
     if not ran or not principal:                 # defence in depth; the middleware refused first
         return _json({"ok": False, "error": "unauthorized"}, status=401)
     if _ws_offers_protocols_without_v1(request):
@@ -9910,6 +9973,7 @@ async def handle_arturo_gptlive_ws(request):
             try:
                 up_headers = _arturo_principal_headers(request, voice=True)
                 up_headers["X-Arturo-Device"] = str(dev)           # built here; a client's own never passes
+                _t_connect = _clock()
                 up = await session.ws_connect(upstream_url, headers=up_headers,
                                               max_msg_size=GPTLIVE_MAX_MSG, autoping=True,
                                               timeout=aiohttp.ClientWSTimeout(ws_close=5))
@@ -9921,8 +9985,16 @@ async def handle_arturo_gptlive_ws(request):
                 return _json({"ok": False, "error": "arturo unreachable"}, status=502)
             ws = web.WebSocketResponse(heartbeat=GPTLIVE_HEARTBEAT_S, max_msg_size=GPTLIVE_MAX_MSG,
                                        protocols=(WS_SUBPROTOCOL,))
+            _t_native = _clock()
             try:
                 await ws.prepare(request)
+                _t_device = _clock()
+                log.info(f"gptlive: setup dev={dev} principal_ms={(_t_principal - _t0) * 1000:.0f} "
+                         f"pre_connect_ms={(_t_connect - _t_principal) * 1000:.0f} "
+                         f"native_connect_ms={(_t_native - _t_connect) * 1000:.0f} "
+                         f"device_accept_ms={(_t_device - _t_native) * 1000:.0f} "
+                         f"total_ms={(_t_device - _t0) * 1000:.0f} upgrade_at={_t0 + _wall:.3f} "
+                         f"native_accepted_at={_t_native + _wall:.3f} device_prepared_at={_t_device + _wall:.3f}")
                 _GPTLIVE_LIVE.add((ws, up))
                 await _gptlive_pump(request, ws, up)
             finally:
@@ -9945,17 +10017,26 @@ async def _gptlive_pump(request, dev_ws, up_ws):
     loop = asyncio.get_running_loop()
     last = [loop.time()]
     ended = {}
+    # Relay timing (measurement only): per direction, frames and the slowest/total forward; plus how late the event
+    # loop woke a 50 ms timer during the call (a blocked loop delays every frame, both ways).
+    stats = {"up": [0, 0.0, 0.0], "down": [0, 0.0, 0.0]}     # frames, max s, sum s
+    lag = [0.0]
 
     async def shovel(src, dst, name):
         reason, code = "", None
+        st = stats["up" if name == "device" else "down"]
         while True:                      # not `async for`: it swallows the CLOSE frame and its reason
             msg = await src.receive()
-            if msg.type == aiohttp.WSMsgType.TEXT:
-                last[0] = loop.time()
-                await dst.send_str(msg.data)
-            elif msg.type == aiohttp.WSMsgType.BINARY:
-                last[0] = loop.time()
-                await dst.send_bytes(msg.data)
+            if msg.type in (aiohttp.WSMsgType.TEXT, aiohttp.WSMsgType.BINARY):
+                last[0] = t = loop.time()
+                if msg.type == aiohttp.WSMsgType.TEXT:
+                    await dst.send_str(msg.data)
+                else:
+                    await dst.send_bytes(msg.data)
+                d = loop.time() - t
+                st[0] += 1
+                st[1] = max(st[1], d)
+                st[2] += d
             elif msg.type == aiohttp.WSMsgType.CLOSE:
                 code, reason = msg.data, msg.extra or ""     # from the frame: close_code lags it
                 break
@@ -9971,15 +10052,26 @@ async def _gptlive_pump(request, dev_ws, up_ws):
                 return
             await asyncio.sleep(left)
 
+    async def loop_lag():
+        while True:
+            t = loop.time()
+            await asyncio.sleep(0.05)
+            lag[0] = max(lag[0], loop.time() - t - 0.05)
+
     tasks = [asyncio.ensure_future(shovel(dev_ws, up_ws, "device")),
              asyncio.ensure_future(shovel(up_ws, dev_ws, "arturo")),
              asyncio.ensure_future(idle())]
+    lag_task = asyncio.ensure_future(loop_lag())
     try:
         await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
     finally:
-        for t in tasks:
+        for t in tasks + [lag_task]:
             t.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
+        await asyncio.gather(*tasks, lag_task, return_exceptions=True)
+        u, dn = stats["up"], stats["down"]     # in finally: a cancelled handler (client gone) still reports
+        log.info(f"gptlive: relay up_frames={u[0]} up_send_max_ms={u[1] * 1000:.1f} up_send_sum_ms={u[2] * 1000:.0f} "
+                 f"down_frames={dn[0]} down_send_max_ms={dn[1] * 1000:.1f} down_send_sum_ms={dn[2] * 1000:.0f} "
+                 f"loop_lag_max_ms={lag[0] * 1000:.0f}")
     who, code, reason = ended.get("by", ("device", None, ""))
     log.info(f"gptlive: session ended by {who} code={code} reason={reason[:60]!r}")
     msg = (reason or "").encode()[:120]
@@ -10541,10 +10633,11 @@ PUSH_DELIVERIES = ("direct", "relay", "none")
 
 def _push_delivery() -> str:
     """How this install delivers pushes: "direct" (it holds an APNs key for the app's topics),
-    "relay" (it forwards through a push relay) or "none". Set by ORCHESTRA_PUSH_DELIVERY; an
-    unset or unknown value is "none", so an install never claims a channel it was not given."""
-    got = (os.environ.get("ORCHESTRA_PUSH_DELIVERY") or "").strip().lower()
-    return got if got in PUSH_DELIVERIES else "none"
+    "relay" (it forwards through a push relay) or "none". ORCHESTRA_PUSH_DELIVERY, else `[push] delivery`
+    in orchestra.toml (scripts/apns_sender.load_config, the file every sender reads); an unset or unknown
+    value is "none", so an install never claims a channel it was not given."""
+    from scripts.apns_sender import load_config
+    return load_config().delivery
 
 
 def _push_bundle_ids():
@@ -10670,6 +10763,97 @@ def push_targets() -> list[dict]:
     device or a rotated fleet bearer are pruned; an owner we cannot read is skipped, never
     pruned (push_tokens rule 4)."""
     return _push_store().live(_push_owner_state)
+
+
+# The APNs sender's state, one per gateway (scripts/apns_sender.py): the provider token (Apple refuses a new one
+# more often than every 20 minutes, so it is minted here once, not per caller), the HTTP/2 connections and the
+# burst count. Rebuilt when the key, key id or team changes.
+_APNS = {"cfg": None, "provider": None, "post": None, "cap": None, "seams": False}
+_APNS_LOCK = _threading.Lock()
+
+
+def _apns_reset(provider=None, post=None):
+    """Drop the sender's state; tests hand in a provider token and a transport (the seams stay until reset)."""
+    import scripts.apns_sender as A
+    with _APNS_LOCK:
+        seams = provider is not None or post is not None
+        _APNS.update(cfg=None, provider=provider, post=post, cap=A.BurstCap(), seams=seams)
+
+
+def _apns_state(cfg):
+    """(provider token, transport, burst cap) for this config, as a snapshot: a config change replaces them for the
+    NEXT send. The old transport is not closed here, since another thread may still be sending on it; it is dropped
+    and closed by the garbage collector."""
+    import scripts.apns_sender as A
+    with _APNS_LOCK:
+        if _APNS["cap"] is None:
+            _APNS["cap"] = A.BurstCap()
+        if not _APNS["seams"] and _APNS["cfg"] != cfg:
+            _APNS.update(cfg=cfg, provider=A.ProviderToken(cfg), post=A.Http2Post())
+        return _APNS["provider"], _APNS["post"], _APNS["cap"]
+
+
+def _push_send_blocking(card: dict, cfg) -> dict:
+    import scripts.apns_sender as A
+    provider, post, cap = _apns_state(cfg)
+    targets = A.choose_targets(push_targets())
+    if not targets:
+        return {"ok": True, "sent": 0, "failed": 0, "reason": "no_tokens", "results": []}
+    unregister = _push_store().remove_unregistered
+    with _APNS_LOCK:
+        verdict = cap.decide()
+        overflow = cap.overflow
+    if verdict == "alert":
+        got = A.send_card(card, targets, provider=provider, post=post, unregister=unregister)
+    else:
+        got = A.send_payload(A.summary_payload(overflow, quiet=verdict == "summary_quiet"), A.SUMMARY_COLLAPSE_ID,
+                             targets, provider=provider, post=post, unregister=unregister)
+        if got["sent"] >= 1:
+            got["coalesced"] = True       # the summary on the device stands for this card
+        else:
+            with _APNS_LOCK:
+                cap.summary_failed()      # nothing arrived: the next summary sounds, and this card falls to ntfy
+    got["ok"] = True
+    log.info("push/send " + json.dumps({"card": card["id"], "kind": card["kind"], "verdict": verdict,
+                                        "sent": got["sent"], "failed": got["failed"], "results": got["results"]}))
+    return got
+
+
+async def handle_push_send(request):
+    """POST /push/send {card_id} | {qnr_id} -> {ok, sent, failed, coalesced?, results}. APNs for one PENDING card.
+
+    The card's words come from the ledger, never from the body: a caller can only make a waiting card buzz. 409
+    `reason` when this install cannot send ("delivery_not_direct", "key_unreadable", "key_mode", "key_id_missing",
+    "team_id_missing") or the card is not pending ("not_pending"). `sent: 0` with `reason: "no_tokens"` when no
+    device has registered. Past three alerts a minute, one summary push stands for the rest (`coalesced: true`, only
+    when the summary reached a device).
+    The caller (approval_notify) stamps the card notified only when something was sent."""
+    import asyncio
+    import scripts.apns_sender as A
+    try:
+        data = await request.json()
+    except Exception:
+        return _json({"ok": False, "error": "bad json"}, status=400)
+    if not isinstance(data, dict) or not (data.get("card_id") or data.get("qnr_id")):
+        return _json({"ok": False, "error": "card_id or qnr_id is required"}, status=400)
+    cfg = A.load_config()
+    problem = cfg.problem()
+    if problem:
+        return _json({"ok": False, "reason": problem}, status=409)
+    if data.get("card_id"):
+        row = ApprovalStore().get(str(data["card_id"]))
+        card = A.card_from_approval(row) if row and row.get("status") == "pending" else None
+    else:
+        row = QuestionnaireStore().get(str(data["qnr_id"]))
+        card = A.card_from_questionnaire(row) if row and row.get("status") == "pending" else None
+    if card is None:
+        return _json({"ok": False, "reason": "not_pending"}, status=409)
+    try:
+        got = await asyncio.to_thread(_push_send_blocking, card, cfg)
+    except Exception as e:  # noqa: BLE001 — a sender fault is a failed send, never a crash of the gateway
+        log.warning(f"push/send: {card['id']} failed: {type(e).__name__}")
+        return _json({"ok": False, "reason": "send_error"}, status=502)
+    return _json(got)
 
 
 async def handle_presence(request):
@@ -10820,6 +11004,26 @@ async def handle_voice_call_ended(request):
         "turns": sanitized,
         "summary": f"Client transcript: {len(sanitized)} turns.",
     }
+    # Voice latency (measurement only): when the server got this post, and the phone's own playback stamps (tap_at,
+    # greeting_played_at, first_audio_at[], posted_at, engine), so tap -> first audio can be split across phone,
+    # gateway and native and the phone's clock offset worked out. Numbers, lists of numbers and a short engine
+    # name only; anything else is dropped, never a 400.
+    import time as _time
+    journal["received_at"] = _time.time()
+    _pb = data.get("playback")
+    if isinstance(_pb, dict):
+        def _num(x):
+            return isinstance(x, (int, float)) and not isinstance(x, bool)
+        kept = {}
+        for k, v in list(_pb.items())[:20]:
+            if not isinstance(k, str) or len(k) > 40:
+                continue
+            if _num(v) or (isinstance(v, list) and len(v) <= 50 and all(_num(x) for x in v)):
+                kept[k] = v
+            elif k == "engine" and isinstance(v, str) and len(v) <= 40:
+                kept[k] = v
+        if kept:
+            journal["playback"] = kept
     if conv_id:
         journal["conv_id"] = conv_id
     if thread_id:
@@ -10945,7 +11149,7 @@ async def handle_agent_key(request):
     """POST /agent-key {session, key, confirm?: bool}
     Two-phase digit-into-menu: confirm absent/false -> 428 needs_confirm;
     confirm true + menu present -> tmux send-keys the digit (no Enter —
-    Claude Code menus commit on digit)."""
+    Claude Code menus commit on digit). A multi-select (checkbox) menu does not: 423 multi_select."""
     if not _authorized(request):
         return _json({"ok": False, "error": "unauthorized"}, status=401)
     try:
@@ -11223,6 +11427,22 @@ async def handle_agent_key(request):
         return _json({"ok": False, "reason": "answer_in_terminal",
                       "error": _terminal_only_reason(st["pending_menu"])}, status=409)
 
+    # A multi-select (checkbox) menu does not commit on a digit: the digit only ticks a box, and the
+    # question stays open until Submit. Sending it here and answering 200 told the surface the question
+    # was answered while it stayed on the pane. Nothing is typed; the answer goes through Submit
+    # (key "submit" with answers[], or POST /menu-submit). 423, not 409: the surfaces read 409 as "the menu is
+    # gone" and show their own words, and this menu is still there; a 423 shows the error sentence as written.
+    # "Chat about this" is not a box: it sits below the options as an action, and its digit ends the question
+    # as on a single-choice menu, so it still goes through. Checked BEFORE the confirm phase, so a voice
+    # client is not asked "Send 3?" only to be refused.
+    _pm = stamp_input_kinds(dict(st["pending_menu"]))
+    _opt = next((o for o in (_pm.get("options") or [])
+                 if isinstance(o, dict) and o.get("n") == key), None)
+    if _pm.get("checkbox") and not (_opt and _opt.get("input_kind") == "chat"):
+        return _json({"ok": False, "reason": "multi_select",
+                      "error": "This question takes several choices, so one tap cannot answer it. Nothing was "
+                               "sent; tick your choices and press Submit."}, status=423)
+
     # Two-phase: first call (confirm absent/false) -> preview; second call
     # (confirm=true) -> actually send the key.
     if not confirm:
@@ -11259,12 +11479,20 @@ async def handle_agent_key(request):
                       "error": f"free-text submit failed: {info.get('reason', 'unknown')}{phase}"},
                      status=502)
 
-    # Send the digit — NO Enter for Claude Code (menus commit on digit);
-    # with Enter for Gemini / Antigravity (menus commit on digit + Enter).
+    # Send the digit; with Enter for Gemini / Antigravity (menus commit on digit + Enter). For Claude Code a
+    # permission prompt commits on its digit, but an AskUserQuestion since 2.1.260 reads "Enter to select": the
+    # digit only moves the highlight (pm-intentmagic, gm msg_28647aec: two picks highlighted option 1 and the
+    # agent sat waiting; that capture parsed as yes_no, not enter_select, so the chrome cannot be trusted to say
+    # which). So after the digit the screen is read again: the SAME question still up -> Enter, then verified gone
+    # (_submit_if_still_up). A permission prompt keeps the digit alone (it commits on it), and a menu the digit
+    # ended, or replaced (the next question of a multi-question ask), gets no Enter. A "Type something" or "Chat about this" digit stays digit-only: it opens
+    # a field or ends the question by itself, and an Enter would submit it empty.
     # Held under the per-session send mutex (F3), on a worker thread. The screen is read again
     # under the lock and nothing is sent unless the menu checked above (same kind, same question
     # and context) is still the one up.
     _checked = (menu.get("kind"), _menu_key(session, menu))
+    _plain_pick = (menu.get("kind") != "permission"
+                   and not (opt and opt.get("input_kind") in ("free_text", "chat")))
 
     def _send_locked():
         # Both locks, pane lock first, as verified_inject takes them: the in-process one alone does not stop
@@ -11280,9 +11508,16 @@ async def handle_agent_key(request):
                 return "changed"
             if _is_gemini_session(session):
                 return _tmux("send-keys", "-t", _st(session), key, "Enter")
-            return _tmux("send-keys", "-t", _st(session), key)
+            _r = _tmux("send-keys", "-t", _st(session), key)
+            if _r.returncode != 0 or not _plain_pick:
+                return _r
+            return _submit_if_still_up(session, _pm2, _r)
 
     r = await asyncio.get_event_loop().run_in_executor(None, _send_locked)
+    if r == "unverified":
+        return _json({"ok": False, "reason": "unverified_submit",
+                      "error": "Your choice was typed but the question is still open on the agent's screen. "
+                               "Nothing was recorded; try again, or answer it in the terminal."}, status=502)
     if r == "busy":
         return _json({"ok": False, "reason": "busy",
                       "error": "another sender is typing into this pane; nothing was sent"}, status=409)
@@ -11301,7 +11536,45 @@ async def handle_agent_key(request):
     if menu.get("kind") == "permission":
         _mark_instance_answered(session, menu.get("question") or "", menu.get("context") or "")
     _record_menu_answer(request, session, menu, option_n=key)
+    try:                                              # its mirror card clears now, not at the next reconcile (~7 min seen)
+        _ast = ApprovalStore(); _ast.migrate(); _ast.resolve_pending_menus_for_session(session)
+    except Exception as _re:  # noqa: BLE001 — the answer itself landed
+        print(f"[watch_gateway] agent-key: mirror resolve failed ({session}): {_re}", file=sys.stderr)
     return _json({"ok": True, "sent": key})
+
+
+# How long a digit gets to end a menu by itself before the screen is read again (/agent-key). A permission prompt
+# is gone well inside it; a 2.1.260 AskUserQuestion is still up with the option highlighted.
+AGENT_KEY_DIGIT_SETTLE_S = 0.3
+
+
+def _same_ask(a, b):
+    """The same question still on screen: same kind, same question text (whitespace ignored). Not the context: an
+    AskUserQuestion with previews redraws its preview pane when the highlight moves, and that is the same ask."""
+    if not isinstance(a, dict) or not isinstance(b, dict):
+        return False
+    return a.get("kind") == b.get("kind") and _q_norm(a.get("question")) == _q_norm(b.get("question"))
+
+
+def _submit_if_still_up(session, menu, sent):
+    """After a digit on a Claude Code menu (under the caller's pane + session locks): when the same question is
+    still up once the digit had time to land, it only highlighted ("Enter to select") -> Enter, then verify the
+    question went away. Returns `sent` (the digit's result) when the digit ended it, the Enter's result once the
+    question is gone, "unverified" when it is still up after Enter, or a failed send's result."""
+    import time as _time
+    _time.sleep(AGENT_KEY_DIGIT_SETTLE_S)
+    st = _agent_status().get_agent_status(session)
+    if not _same_ask((st or {}).get("pending_menu") if isinstance(st, dict) else None, menu):
+        return sent
+    r = _tmux("send-keys", "-t", _st(session), "Enter")
+    if r.returncode != 0:
+        return r
+    for wait_s in MENU_COMMIT_VERIFY_WAITS_S:
+        _time.sleep(wait_s)
+        st = _agent_status().get_agent_status(session)
+        if not _same_ask((st or {}).get("pending_menu") if isinstance(st, dict) else None, menu):
+            return r
+    return "unverified"
 
 
 # ---------------------------------------------------------------------------
@@ -13044,6 +13317,7 @@ def build_app():
     app.router.add_post("/presence", handle_presence)
     app.router.add_put("/push/token", handle_push_token_put)
     app.router.add_delete("/push/token", handle_push_token_delete)
+    app.router.add_post("/push/send", handle_push_send)
     app.router.add_post("/agent-key", handle_agent_key)
     app.router.add_post("/agent-suggest", handle_agent_suggest)
     app.router.add_post("/agent-menu-capture", handle_agent_menu_capture)

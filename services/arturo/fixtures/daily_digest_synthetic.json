@@ -1,0 +1,39 @@
+{
+  "date": "2026-11-27",
+  "tz": "Etc/GMT-9",
+  "generated_at": 1795900000,
+  "counts": {
+    "work_items": 5,
+    "carded": 3,
+    "done": 2,
+    "waiting": 1,
+    "ignored": 1,
+    "by_class": {"client": 2, "partner": 1, "audience": 1, "scheduling": 1}
+  },
+  "items": [
+    {
+      "id": "imessage:9001",
+      "thread": "Contact One",
+      "sender": "Contact One",
+      "klass": "client",
+      "summary": "asks to move Thursday's onboarding call to Friday",
+      "status": "done",
+      "due": "2026-11-28",
+      "card_id": "apr_synthetic_1",
+      "proposals": ["draft a reply confirming Friday 2pm", "hold the slot on the calendar"],
+      "action_taken": "drafted the confirm reply (awaiting your send)"
+    },
+    {
+      "id": "whatsapp:7777",
+      "thread": "Growth JV",
+      "sender": "Contact Two",
+      "klass": "partner",
+      "summary": "wants the Q4 lookalike audience counts before the pitch",
+      "status": "waiting",
+      "due": null,
+      "card_id": "apr_synthetic_2",
+      "proposals": ["build the Q4 lookalike and send the count"],
+      "action_taken": null
+    }
+  ]
+}

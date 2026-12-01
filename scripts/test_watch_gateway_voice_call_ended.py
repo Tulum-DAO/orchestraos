@@ -74,7 +74,9 @@ def test_no_thread_id_journal_is_unchanged(gw):
     d, _ = gw
     status, out = _post(_body())
     j = json.loads((d / f"{out['call_id']}.json").read_text())
-    assert set(j) == {"call_id", "started_at", "ended_at", "page", "status", "source", "turns", "summary", "conv_id"}
+    # received_at: the server's receive time, kept for the voice-latency report (additive)
+    assert set(j) == {"call_id", "started_at", "ended_at", "page", "status", "source", "turns", "summary", "conv_id",
+                      "received_at"}
 
 
 def test_the_journal_names_who_posted_the_thread_for_the_card(gw, monkeypatch):
@@ -84,3 +86,29 @@ def test_the_journal_names_who_posted_the_thread_for_the_card(gw, monkeypatch):
     monkeypatch.setattr(G, "_arturo_principal_headers", lambda request, voice=True: {"X-Arturo-Principal": "device:d1"})
     status, out = _post(_body(thread_id="web_k3j9x2ab", conv_id="native-dev"))
     assert json.loads((d / f"{out['call_id']}.json").read_text())["thread_principal"] == "device:d1"
+
+
+def test_the_phones_playback_stamps_and_the_receive_time_are_kept(gw):
+    """Voice latency leg 2: the phone posts when it was tapped and when audio first played; the journal keeps them,
+    plus the server's received_at, so the phone's clock offset can be worked out."""
+    d, _ = gw
+    pb = {"tap_at": 1764540000.1, "greeting_played_at": 1764540005.9, "first_audio_at": [1764540005.9, 1764540011.2],
+          "posted_at": 1764540100.0, "engine": "gptlive"}
+    status, out = _post(_body(playback=pb))
+    assert status == 200 and out["ok"]
+    j = json.loads((d / f"{out['call_id']}.json").read_text())
+    assert j["playback"] == pb
+    assert isinstance(j["received_at"], float) and j["received_at"] > 1.7e9
+
+
+@pytest.mark.parametrize("bad", ["x", 5, ["tap_at"], {"tap_at": "soon", "engine": 7, "first_audio_at": ["a", 1.0],
+                                                      "extra": {"nested": 1}, "note": "x" * 500}])
+def test_anything_else_in_playback_is_dropped_never_a_400(gw, bad):
+    d, _ = gw
+    status, out = _post(_body(playback=bad))
+    assert status == 200 and out["ok"]
+    j = json.loads((d / f"{out['call_id']}.json").read_text())
+    pb = j.get("playback", {})
+    assert all(isinstance(v, (int, float)) or (isinstance(v, list) and all(isinstance(x, (int, float)) for x in v))
+               or (k == "engine" and isinstance(v, str) and len(v) <= 40) for k, v in pb.items())
+    assert "tap_at" not in pb and "extra" not in pb and "note" not in pb

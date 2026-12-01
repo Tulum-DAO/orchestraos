@@ -1645,7 +1645,7 @@ def _knowledge_lookup(query, category=None):
                 from services.arturo import facts_recall as _fr
             _kws = _fr.extract_keywords(query)
             if _kws:
-                _bf = _fr.query_sources(_kws, k=4)
+                _bf = _fr.query_sources(_kws, k=4, text=query)
                 if _bf:
                     _lines = []
                     for _f in _bf:
@@ -2121,6 +2121,61 @@ TOOLS = [
                     "conversation_id": {"type": "string", "description": "Specific agent-to-agent message thread ID (optional — if omitted, returns the agent's chat and inbox)."},
                 },
                 "required": ["agent_id"],
+            },
+        },
+    },
+    # The owner's received messages (iMessage + WhatsApp), read-only (services/arturo/messages_read.py). Enable only
+    # with the owner's consent: names + summaries / 20-word excerpts reach the voice model; nothing is ever sent.
+    {
+        "type": "function",
+        "function": {
+            "name": "messages_search",
+            "description": "Search the texts the owner RECEIVED (iMessage, WhatsApp): who sent what, newest first, each as a name + one-line gist, never the full text. Use for 'what did Contact One text me', 'did anyone message about the invoice', 'any messages from clients today'. Read-only: it never replies or sends.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "sender": {"type": "string", "description": "Part of the sender's name."},
+                    "thread": {"type": "string", "description": "Part of the chat/thread name (a group or a person)."},
+                    "text": {"type": "string", "description": "A word or phrase in the message."},
+                    "hours": {"type": "number", "description": "Only the last N hours (default: any time)."},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "messages_thread",
+            "description": "The last lines of one chat with a person or group, both sides (the owner's own replies marked 'you'), each as a one-line gist. Use for 'what's going on with Contact One', 'read me the Growth JV chat'.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "thread": {"type": "string", "description": "Part of the chat/thread name."},
+                    "n": {"type": "integer", "description": "How many lines (default 10, max 25)."},
+                },
+                "required": ["thread"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "messages_recent",
+            "description": "What the owner received in the last N hours (default 24), personal chats left out, newest first, each with its category (client, partner, scheduling, ...). Use for 'any new messages', 'what came in today'.",
+            "parameters": {
+                "type": "object",
+                "properties": {"hours": {"type": "number", "description": "How far back, in hours (default 24, max 168)."}},
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "daily_update",
+            "description": "The owner's prepared daily update from their messages: work items, what is done, what is waiting, by person and category. Use for 'give me my daily update', 'what's on my plate from yesterday'. Ask which day if unclear; default today.",
+            "parameters": {
+                "type": "object",
+                "properties": {"date": {"type": "string", "description": "'today', 'yesterday' or YYYY-MM-DD (default today, in the owner's time zone)."}},
             },
         },
     },
@@ -2904,6 +2959,36 @@ def _as_turn(turn, fn, *a, **kw):
 
 def _promise_or_refusal(result, promise):
     return _named(_NOT_FROM_HERE) if str(result or "").startswith("NOT RUN") else promise
+
+
+def _messages_tool(name, args):
+    """The owner's received messages, read-only (messages_read). Never the full text, never a send.
+    Not in _NON_FLEET_ALLOWED: only the fleet and the owner's devices reach it."""
+    from services.arturo import messages_read as _mr
+    # Other people's words come back: like a voice turn after any result (native tools.py G1'), this turn is fenced
+    # down to the allowlist for the rest of it, so a received text can never steer an action before the owner speaks.
+    turn = _TEAM_TURN.get()
+    if isinstance(turn, dict):
+        turn["fenced"] = True
+    try:
+        if name == "messages_search":
+            hours = args.get("hours")
+            since = time.time() - float(hours) * 3600 if hours else None
+            rows = _mr.search(sender=args.get("sender"), thread=args.get("thread"), text=args.get("text"), since=since)
+            return _mr.say_rows(rows, "No received message matches that.")
+        if name == "messages_thread":
+            return _mr.say_rows(_mr.thread(args.get("thread", ""), n=args.get("n", 10)), "No chat by that name.")
+        if name == "messages_recent":
+            return _mr.say_rows(_mr.recent(args.get("hours", 24)), "Nothing new came in then.")
+        day = _mr.resolve_date(args.get("date"), tz=_mr.owner_tz())
+        return _mr.say_digest(_mr.daily_digest(day), day)
+    except _mr.StoreUnavailable:
+        return "The message store isn't reachable right now."
+    except ValueError:
+        return "I need a date like today, yesterday or 2026-11-28."
+    except Exception as e:  # noqa: BLE001 — a lookup never breaks the turn
+        log.warning(f"{name} failed: {e!r}")
+        return "I couldn't read the messages just now."
 
 
 def _is_fleet(turn):
@@ -5393,6 +5478,9 @@ def _execute_tool_raw(name, args, user_turns=None):
 
     elif name == "recent_work":
         return _recent_work(args.get("hours", 24))
+
+    elif name in ("messages_search", "messages_thread", "messages_recent", "daily_update"):
+        return _messages_tool(name, args)
 
     elif name == "read_agent_conversation":
         agent_id = args.get("agent_id", "")
@@ -9108,9 +9196,6 @@ def _call_end_marker(cid):
 # lines in its thread (call_tool_lines.py).
 from services.arturo import call_tool_lines as _call_tool_lines
 _ARCHIVE_LOCK = _threading.Lock()   # one native call archive at a time (the once check and its write)
-# (thread, call) archives whose lines landed without their card: the thread holds no card for the once check to find,
-# so an overlapping finalize that already chose the card is stopped here instead (the journal is marked after).
-_ARCHIVE_PARTIAL = set()
 
 
 def _archive_client_call(call_id, thread_id, turns, principal=None):
@@ -9128,9 +9213,11 @@ def _archive_client_call(call_id, thread_id, turns, principal=None):
         # Once per (thread, call): the journal's thread_card_written flag does not survive a repeated call-ended
         # POST (the gateway rewrites the journal whole, same call id), so the thread itself is asked. The check and
         # the write hold one lock, so two finalizes of the same call (each on its own thread) cannot both pass it.
+        # Every archived line carries archived_call, so lines that landed without their card are found in the thread
+        # too, after a relay restart as well (an in-memory note of them did not survive one).
         # has_meta raises on a store it cannot read: the except below then writes nothing (never post blind).
         with _ARCHIVE_LOCK:
-            if (thread_id, call_id) in _ARCHIVE_PARTIAL:
+            if _THREADS.has_meta(thread_id, **{_call_threads.ARCHIVED_CALL: call_id}):
                 log.info(f"call {call_id}: thread {thread_id[:24]} already holds its lines: not written again")
                 return True
             if _THREADS.has_meta(thread_id, kind="call_end", call_id=call_id):
@@ -9150,8 +9237,8 @@ def _archive_client_call(call_id, thread_id, turns, principal=None):
                 log.warning(f"call {call_id}: nothing was written to thread {thread_id[:24]}: the card is still owed")
                 return False
             if not card:
-                # Some lines landed but not the card: a retry would write them twice, so this call is done as it is.
-                _ARCHIVE_PARTIAL.add((thread_id, call_id))
+                # Some lines landed but not the card: a retry would write them twice, so this call is done as it is
+                # (the lines' archived_call tells any later archive so).
                 log.warning(f"call {call_id}: {lines} line(s) but no call card reached thread {thread_id[:24]}")
         log.info(f"call {call_id}: lines + call card written to thread {thread_id[:24]}")
         _maybe_gist(thread_id, force=True)       # a call ended: its conversation's summary catches up

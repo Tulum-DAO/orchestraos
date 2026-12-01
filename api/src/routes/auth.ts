@@ -1,5 +1,6 @@
 import { Router, type Request, type Response } from 'express';
-import { execFileSync } from 'child_process';
+import { execFile, execFileSync } from 'child_process';
+import { promisify } from 'util';
 import { readFileSync } from 'fs';
 import path from 'path';
 import os from 'os';
@@ -14,6 +15,8 @@ const VPS_HOST = loadConfig().remoteAuthHost;
 const SSH_OPTS = ['-o', 'ConnectTimeout=5', '-o', 'StrictHostKeyChecking=no', '-o', 'IdentitiesOnly=yes', '-i', `${process.env.HOME}/.ssh/id_ed25519`];
 const ORCHESTRA_DIR = process.env.ORCHESTRA_DIR || loadConfig().dataDir;
 
+const execFileAsync = promisify(execFile);
+
 /** Run a command on VPS — SSH if on Mac, local if on VPS */
 function vpsExec(cmd: string, timeout = 10000): string {
   if (IS_MAC) {
@@ -21,6 +24,18 @@ function vpsExec(cmd: string, timeout = 10000): string {
   }
   return execFileSync('bash', ['-c', cmd], { encoding: 'utf-8', timeout });
 }
+
+async function vpsExecAsync(cmd: string, timeout = 10000): Promise<string> {
+  if (IS_MAC) {
+    const { stdout } = await execFileAsync('ssh', [...SSH_OPTS, VPS_HOST, cmd], { encoding: 'utf-8', timeout });
+    return String(stdout);
+  }
+  const { stdout } = await execFileAsync('bash', ['-c', cmd], { encoding: 'utf-8', timeout });
+  return String(stdout);
+}
+
+const GM_STATE_TTL_MS = 10_000;
+let gmStateCache: { at: number; body: Record<string, unknown> } | null = null;
 
 /** The sign-in flow types into gm's TUI. When gm runs headless (and is not in Dev) its pane is the supervisor's, so
  *  the keys would land there: refuse, and say where the TUI is. Only checked here on the box itself. */
@@ -50,17 +65,25 @@ function stripAnsi(s: string): string {
  *   idle            — Claude Code prompt visible, no error
  *   unknown         — can't determine
  */
-router.get('/gm-state', (_req: Request, res: Response) => {
+router.get('/gm-state', async (_req: Request, res: Response) => {
   try {
+    if (gmStateCache && Date.now() - gmStateCache.at < GM_STATE_TTL_MS) {
+      res.json(gmStateCache.body);
+      return;
+    }
+    const send = (body: Record<string, unknown>) => {
+      gmStateCache = { at: Date.now(), body };
+      res.json(body);
+    };
     // Check if GM session exists
     try {
-      vpsExec(`tmux has-session -t gm 2>/dev/null`);
+      await vpsExecAsync(`tmux has-session -t gm 2>/dev/null`);
     } catch {
-      res.json({ state: 'not_running', output: '' });
+      send({ state: 'not_running', output: '' });
       return;
     }
 
-    const raw = vpsExec(`tmux capture-pane -t gm -p -S -40 2>/dev/null || echo ""`);
+    const raw = await vpsExecAsync(`tmux capture-pane -t gm -p -S -40 2>/dev/null || echo ""`);
     const clean = stripAnsi(raw);
     const output = clean.trim().split('\n').slice(-25).join('\n');
 
@@ -95,47 +118,47 @@ router.get('/gm-state', (_req: Request, res: Response) => {
 
     // Login successful — needs Enter to continue (highest priority)
     if (/Login successful|Logged in as/i.test(tail) && /Press Enter to continue/i.test(tail)) {
-      res.json({ state: 'login_success', output });
+      send({ state: 'login_success', output });
       return;
     }
 
     // Check for "Paste code here"
     if (/Paste code here/i.test(tail) && urlMatch) {
-      res.json({ state: 'code_prompt', url: urlMatch, output });
+      send({ state: 'code_prompt', url: urlMatch, output });
       return;
     }
 
     // URL visible but maybe no paste prompt yet
     if (urlMatch && /oauth|authorize|login/i.test(urlMatch) && /sign in|url below/i.test(tail)) {
-      res.json({ state: 'url_ready', url: urlMatch, output });
+      send({ state: 'url_ready', url: urlMatch, output });
       return;
     }
 
     // Login method selection visible
     if (/Select login method/i.test(tail) || /Claude account with subscription/i.test(tail)) {
-      res.json({ state: 'login_options', output });
+      send({ state: 'login_options', output });
       return;
     }
 
     // Needs login — 401, expired token, "Please run /login" (only if in tail)
     if (/OAuth token has expired|authentication_error|Please run \/login/i.test(tail)) {
-      res.json({ state: 'needs_login', output });
+      send({ state: 'needs_login', output });
       return;
     }
 
     // Check for normal working state
     if (/thinking|running|tool|reading|writing|searching/i.test(tail)) {
-      res.json({ state: 'authenticated', output });
+      send({ state: 'authenticated', output });
       return;
     }
 
     // Idle Claude Code prompt (❯ with no error)
     if (/❯\s*$/.test(clean) && !/error|expired|401/i.test(clean)) {
-      res.json({ state: 'idle', output });
+      send({ state: 'idle', output });
       return;
     }
 
-    res.json({ state: 'unknown', output });
+    send({ state: 'unknown', output });
   } catch (err: any) {
     res.status(500).json({ error: err.message, output: '' });
   }
