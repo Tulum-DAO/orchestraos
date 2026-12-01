@@ -1,8 +1,8 @@
 """send_approval.py — the approval server's signature on a person's "Send this reply" tap.
 
 A reply result card (filed with `approval.py request --send-payload`) carries the facts of one reply: the channel,
-the thread, the message it answers, and the reply text. The card's summary must open with the line block
-`Reply: <text>` (the whole text, then the end of the summary or a newline): what the person reads first is exactly what
+the thread, the message it answers, and the reply text. The card's summary must open with the block
+`Reply: <text>` (the whole text, then the end of the summary or a blank line): what the person reads first is exactly what
 gets signed, checked when the card is filed and again when it is signed. The recipient (thread, message) is not shown on
 the card; the device's helper must refuse a reply_msg_id that is not a message in thread_id. When a person
 answers that card with the
@@ -128,14 +128,15 @@ REPLY_PREFIX = "Reply: "
 
 
 def text_is_shown(payload: dict, summary) -> bool:
-    """True when the card's summary opens with `Reply: <the whole text>`, followed by its end or a newline: a substring
-    elsewhere on the card ("Sam" in the question, half a sentence) is not what the person reads as the reply."""
+    """True when the card's summary opens with `Reply: <the whole text>`, followed by its end or a blank line: a
+    substring elsewhere on the card ("Sam" in the question, half a sentence) is not what the person reads as the reply,
+    and a single newline renders as a space in markdown (the rest would read as part of the reply)."""
     t = str((payload or {}).get("text") or "")
     if not t.strip() or not isinstance(summary, str):
         return False
     head = summary.lstrip()
     block = REPLY_PREFIX + t
-    return head.startswith(block) and (len(head) == len(block) or head[len(block)] == "\n")
+    return head.startswith(block) and (len(head) == len(block) or head[len(block):].startswith("\n\n"))
 
 
 def on_answer(row: dict, *, now=None, key=None, spool=None) -> dict | None:

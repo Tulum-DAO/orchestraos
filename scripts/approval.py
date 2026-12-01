@@ -755,9 +755,18 @@ def main(argv=None):
             if send_approval.SEND_LABEL not in labels:
                 print(f"[approval] --send-payload needs an option labelled {send_approval.SEND_LABEL!r}", file=sys.stderr)
                 return 2
+            if args.delegated_by:
+                print("[approval] --send-payload and --delegated-by do not go together: the summary must open with "
+                      "the reply the person signs", file=sys.stderr)
+                return 2
             if not send_approval.text_is_shown(payload, args.summary):
                 print(f"[approval] --summary must open with {send_approval.REPLY_PREFIX!r} + the whole --send-payload "
-                      "text (then the end or a newline): the person signs what the card shows", file=sys.stderr)
+                      "text (then the end or a blank line): the person signs what the card shows", file=sys.stderr)
+                return 2
+            send_n = [str(o.get("n")) for o in menu.get("options") or [] if str(o.get("label")) == send_approval.SEND_LABEL]
+            if args.default_option is not None and str(args.default_option) in send_n:
+                print(f"[approval] --default cannot be {send_approval.SEND_LABEL!r}: only a person sends",
+                      file=sys.stderr)
                 return 2
             evidence = {"send": payload}
         report = {}

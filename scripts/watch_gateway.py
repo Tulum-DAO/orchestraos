@@ -1494,7 +1494,9 @@ def apply_answer(store, rid, answer, *, text=None, option_n=None,
     # refused, the card stays waiting for the person instead of resuming its author as if Send had been chosen.
     send_pick = _is_send_pick(_r0, answer, resolved_option_n)
     if send_pick:
-        why = _gate_answer_refusal(store, _r0, caller)
+        # Only the operator's own edges (the gateway's bearer, the web bridge) stamp "operator": a timeout rule
+        # ("rule:<id>") or an on-behalf agent picking Send would resume the author with nothing signed (r3 delta).
+        why = "not_the_operator" if answered_by != "operator" else _gate_answer_refusal(store, _r0, caller)
         if why:
             return {"ok": False, "status": 403, "error": "agent_cannot_send", "why": why, "id": rid}
 

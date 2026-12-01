@@ -82,6 +82,7 @@ def test_one_signature_per_card_id(tmp_path, key):
     {"summary": f"Reply: {PAYLOAD['text']} and then some"},          # the text is only the start of the reply line
     {"summary": None, "question": f"Reply: {PAYLOAD['text']}"},      # only the summary's opening reply line counts
     {"summary": f"Context first.\nReply: {PAYLOAD['text']}"},        # ...and it must open the summary
+    {"summary": f"Reply: {PAYLOAD['text']}\nand one more line"},      # one newline renders as a space: same paragraph
     {"evidence": json.dumps({"send": {**PAYLOAD, "text": "Running late, at 7"}})},   # evidence swapped after filing
 ])
 def test_nothing_is_signed_but_an_operator_send_tap_on_a_send_card(tmp_path, key, over):
@@ -163,6 +164,20 @@ def test_a_reply_card_needs_the_send_option_and_a_valid_payload(cli):
     assert r.returncode == 2                                          # a word somewhere on the card is not the reply
 
 
+def test_a_reply_card_cannot_default_to_send_or_carry_a_delegation_stamp(cli):
+    """r3 delta: a timeout rule's default of Send resumes the author with nothing signed; a delegation stamp moves the
+    reply off the top of the summary, so the signer never finds it."""
+    pf = Path(cli.db).parent / "payload.json"
+    pf.write_text(json.dumps(PAYLOAD))
+    base = ["request", "--from", "intake-dev", "--worker-kind", "pane", "--options", "Send this reply,Edit,Not now",
+            "--send-payload", f"@{pf}", "--summary", f"Reply: {PAYLOAD['text']}"]
+    r = cli.run(*base, "--default", "1", "Done: reply to Sam - review?")
+    assert r.returncode == 2 and "only a person sends" in r.stderr
+    r = cli.run(*base, "--delegated-by", "gm", "Done: reply to Sam - review?")
+    assert r.returncode == 2 and "--delegated-by" in r.stderr
+    assert cli.run(*base, "--default", "2", "Done: reply to Sam - review?").returncode == 0   # Edit may be the default
+
+
 def _evidence(cli, rid):
     return json.loads(sqlite3.connect(cli.db).execute("SELECT evidence FROM approval_requests WHERE id=?", [rid]).fetchone()[0])
 
@@ -204,10 +219,10 @@ def test_the_operator_send_answer_signs_and_spools_and_notes_it_on_the_card(cli,
 
 
 def test_an_agent_answer_or_another_option_signs_nothing(cli):
-    for n, who in (("1", "agent"), ("2", "operator")):
+    for n, who, code in (("1", "agent", 4), ("2", "operator", 0)):   # Send by a non-operator: refused, not recorded
         rid = _request(cli, "Send this reply,Edit,Not now", PAYLOAD).stdout.strip().splitlines()[-1]
         a = cli.run("answer", "--id", rid, "--answer", "option", "--option-n", n, "--surface", "web", "--answered-by", who)
-        assert a.returncode == 0, a.stderr
+        assert a.returncode == code, a.stderr
         assert not (cli.spool / f"{rid}.send.json").exists()
 
 
@@ -252,6 +267,18 @@ def test_the_answer_core_refuses_a_send_pick_before_recording_it(cli, monkeypatc
     else:
         assert r == {"ok": False, "status": 403, "error": "agent_cannot_send", "why": r["why"], "id": rid}
         assert store.get(rid)["status"] == "pending" and not (cli.spool / f"{rid}.send.json").exists()
+
+
+def test_a_rule_or_any_non_operator_principal_cannot_pick_send(cli, monkeypatch):
+    """r3 delta: a timeout rule answers from the gateway process (no agent in its chain) as "rule:<id>"."""
+    import answer_caller
+    import watch_gateway as G
+    from approval_schema import ApprovalStore
+    monkeypatch.setattr(answer_caller, "self_caller", lambda: answer_caller.PERSON)
+    rid = _request(cli, "Send this reply,Edit,Not now", PAYLOAD).stdout.strip().splitlines()[-1]
+    store = ApprovalStore(cli.db)
+    r = G.apply_answer(store, rid, "option", option_n="1", fire=False, surface="rule", answered_by="rule:r-1")
+    assert r["status"] == 403 and r["why"] == "not_the_operator" and store.get(rid)["status"] == "pending"
 
 
 def test_a_send_that_cannot_be_signed_says_so_in_the_answer(cli, monkeypatch):
