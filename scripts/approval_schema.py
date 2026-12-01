@@ -1050,6 +1050,16 @@ class ApprovalStore:
                       [_now(), _now(), rid]); c.commit()
         finally:
             c.close()
+    def unfire_cheap(self, rid, prev_resumed_at):
+        """A mark_resumed_fired whose attempt turned out CHEAP (nothing entered the pane: the menu keypress path stamps
+        BEFORE it tries, then finds the pane busy). Takes the real-attempt count and the ack window back and keeps
+        last_attempt_at as the throttle stamp, so the row retries next beat and never escalates as "not acking"."""
+        c = self._conn()
+        try:
+            c.execute("UPDATE approval_requests SET resume_attempts=MAX(0, resume_attempts-1), resumed_at=?, "
+                      "last_attempt_at=? WHERE id=?", [prev_resumed_at, _now(), rid]); c.commit()
+        finally:
+            c.close()
     def stamp_retry(self, rid):
         """CHEAP refusal (busy / no-live-head — nothing entered the pane): throttle
         stamp only, never counts toward escalation (SLA spec 2026-08-14)."""

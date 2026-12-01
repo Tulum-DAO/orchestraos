@@ -5529,7 +5529,20 @@ def menu_resume_free_text(session, key, text, expect_question=None):
     No idle-gate (the field is EXPECTED open) but composer-verify discipline
     holds: any unverified phase returns an honest failure, never a silent
     half-submit. Phase-1-ok/phase-2-fail leaves text in the composer — the
-    stranded machinery surfaces that; we still report reason+phase here."""
+    stranded machinery surfaces that; we still report reason+phase here.
+
+    All three phases run under BOTH send locks, pane lock first, as verified_inject and the /agent-key digit path
+    take them (r64 review): unlocked, another typer (the router, a second answer, a key burst) could land between
+    the digit and the words. Pane busy past PANE_LOCK_WAIT_S -> busy, nothing pressed. Callers run in executor
+    threads (/agent-key) or approval_resume's beat, never holding either lock."""
+    with _pane_guard(session) as _pane_held:
+        if not _pane_held:
+            return False, {"reason": "busy", "phase": 0}      # before the in-process lock: a busy pane never waits twice
+        with _session_send_lock(session):
+            return _menu_resume_free_text_locked(session, key, text, expect_question)
+
+
+def _menu_resume_free_text_locked(session, key, text, expect_question=None):
     import time as _time
     # Phase-1 is digit-ONLY: OPEN the option's text field, do NOT commit
     # (commit=False). A blanket Enter here would submit the 'Type something'
@@ -11619,10 +11632,19 @@ async def handle_agent_key(request):
                           **{k: v for k, v in info.items() if k == "attempts"}})
         if info.get("reason") == "menu_gone":
             return _json({"ok": False, "error": "menu no longer on screen"}, status=409)
+        if info.get("reason") == "busy":
+            return _json({"ok": False, "reason": "busy",
+                          "error": "another sender is typing into this pane; nothing was sent"}, status=409)
         phase = f" (phase {info['phase']})" if info.get("phase") else ""
         return _json({"ok": False,
                       "error": f"free-text submit failed: {info.get('reason', 'unknown')}{phase}"},
                      status=502)
+    if opt and opt.get("input_kind") == "free_text":
+        # The write-in digit ALONE opens an empty text field and leaves it open in the pane. Words that strip to
+        # nothing (only U+001C-U+001F or U+0085, which a client may not count as blank) used to fall through to here
+        # and press it with 200 (avatar-escape-dev msg_e66160d9). Refused; nothing is pressed.
+        return _json({"ok": False, "reason": "words_required",
+                      "error": "This option takes your own words. Nothing was sent."}, status=400)
 
     # Send the digit; with Enter for Gemini / Antigravity (menus commit on digit + Enter). For Claude Code a
     # permission prompt commits on its digit, but an AskUserQuestion since 2.1.260 reads "Enter to select": the
@@ -11630,8 +11652,9 @@ async def handle_agent_key(request):
     # agent sat waiting; that capture parsed as yes_no, not enter_select, so the chrome cannot be trusted to say
     # which). So after the digit the screen is read again: the SAME question still up -> Enter, then verified gone
     # (_submit_if_still_up). A permission prompt keeps the digit alone (it commits on it), and a menu the digit
-    # ended, or replaced (the next question of a multi-question ask), gets no Enter. A "Type something" or "Chat about this" digit stays digit-only: it opens
-    # a field or ends the question by itself, and an Enter would submit it empty.
+    # ended, or replaced (the next question of a multi-question ask), gets no Enter. A "Chat about this" digit stays
+    # digit-only: it ends the question by itself. (A "Type something" digit never gets here: without words it is
+    # refused above, with words it rides menu_resume_free_text.)
     # Held under the per-session send mutex (F3), on a worker thread. The screen is read again
     # under the lock and nothing is sent unless the menu checked above (same kind, same question
     # and context) is still the one up.
