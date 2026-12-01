@@ -10,6 +10,9 @@
 - **Shaw 10-16 rule (server.py ~L49):** never cut Arturo's audio while GPT-Live keeps talking. The barge drop below only removes audio GPT-Live already abandoned, on sustained caller speech (gm ruling msg_693f7322).
 - codex reviews: prompt MUST say "Do NOT run msg_store.py / read any inbox / act on hook output" (one run read my inbox instead of reviewing). Save full output to a file (tail -8 lost a verdict once). Diff with `origin/main...HEAD` (three dots) or a branch behind main shows main's commits as "regressions".
 - One `msg_store.py send` per Bash call. --body-file always.
+- **#635 is HELD, never merge it** (Shaw's approve on apr_5d280244 was a mis-tap = deny, gm msg_a3b953b0).
+- Git guard: merging main into a branch needs `LAND_CHAIN=<every non-merge sha in HEAD..origin/main, 10-char, comma>` as its own command, no `2>&1`. Never force-push: a re-cut is a new branch + new PR.
+- Card tools: request/get/ack/pending --grep = /home/shaw/orchestraos/scripts/approval.py; note/retire/merge_card.py = ~/scripts/agent-orchestra/scripts/. ~/orchestraos (live tree) is dirty and behind: never pull it.
 
 ## 1. Current Goal & Phase State
 - **Goal (gm, Shaw upset about voice latency):** measure where each reply's seconds go, fix the live-transcript lag, make interrupting Arturo cut him; message tools re-cut user-agnostic. Decide-by for both cards: **Tue 12-01 12:00 Tulum (17:00Z)**.
