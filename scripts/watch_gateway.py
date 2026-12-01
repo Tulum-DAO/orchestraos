@@ -1072,7 +1072,7 @@ def _perm_pseudo_row(session, menu):
 
 #: The cold permission sweep runs one at a time; the rows of the last one serve the polls that arrive meanwhile.
 _PERM_COLD_SCAN_LOCK = _threading.Lock()
-_PERM_COLD_LAST: list = []
+_PERM_COLD_LAST: tuple = ()
 
 
 def _perm_pseudo_rows():
@@ -1082,6 +1082,7 @@ def _perm_pseudo_rows():
     NEVER break the whole approvals feed (gm gate #2; mirrors the _qnr_pseudo_row
     try/except in handle_pending). Per-session errors are skipped individually so
     one bad scrape doesn't sink the rest."""
+    global _PERM_COLD_LAST
     rows = []
     present_keys, scanned = set(), set()
     cold_held = False
@@ -1099,7 +1100,7 @@ def _perm_pseudo_rows():
             # COLD (no /agents listing yet: the first minutes after a start). ONE full sweep at a time: a poll that
             # arrives while one runs gets its last answer, never a second sweep beside it (each is a fork per pane).
             if not _PERM_COLD_SCAN_LOCK.acquire(blocking=False):
-                return [dict(r) for r in _PERM_COLD_LAST]
+                return [dict(r) for r in _PERM_COLD_LAST]     # one atomic read of a tuple the sweep rebinds whole
             cold_held = True
             target_sessions = _tmux_session_names()
             scanned = set(target_sessions)
@@ -1124,7 +1125,7 @@ def _perm_pseudo_rows():
         return []
     finally:
         if cold_held:
-            _PERM_COLD_LAST[:] = [dict(r) for r in rows]
+            _PERM_COLD_LAST = tuple(dict(r) for r in rows)    # rebound, never edited in place: a reader sees old or new
             _PERM_COLD_SCAN_LOCK.release()
     # ABSENCE RECONCILE: this sweep saw every live session, so a tracked prompt on
     # a scanned session that is NOT present now has cleared — observe its absence
@@ -13629,21 +13630,23 @@ def make_token() -> str:
     return tok
 
 
-def _shutdown_deadline_s(raw, default=20.0):
-    """Seconds a stop may take after SIGTERM. A bad value never stops the boot; 5 s floor, 120 s cap."""
+def _shutdown_deadline_s(raw, default=75.0):
+    """Seconds a stop may take after SIGTERM. A bad value never stops the boot; 5 s floor, 300 s cap. The default is
+    above aiohttp's own 60 s wait for in-flight handlers, so a slow but clean stop is never cut short (review #771)."""
     try:
         v = float(raw)
     except (TypeError, ValueError):
         return default
     if v != v:          # NaN
         return default
-    return min(120.0, max(5.0, v))
+    return min(300.0, max(5.0, v))
 
 
-#: A stop still running this long after SIGTERM dumps every thread's stack to stderr (the gateway log) and exits, so
+#: A stop still running this long after the first SIGTERM dumps every thread's stack to stderr (the gateway log) and exits, so
 #: the supervisor starts a fresh one (2026-12-01: the old gateway ignored TERM for 4 min, and no stack could be taken
 #: from outside: ptrace is locked down). gm msg_cd388544.
-SHUTDOWN_DEADLINE_S = _shutdown_deadline_s(os.environ.get("WATCH_GATEWAY_SHUTDOWN_DEADLINE_S", "20"))
+SHUTDOWN_DEADLINE_S = _shutdown_deadline_s(os.environ.get("WATCH_GATEWAY_SHUTDOWN_DEADLINE_S", "75"))
+_SHUTDOWN_DEADLINE_ARMED = []      # armed once: a second SIGTERM would otherwise restart the timer (review #771)
 
 
 async def _install_shutdown_deadline(app):
@@ -13655,7 +13658,9 @@ async def _install_shutdown_deadline(app):
 
     def _on_term(signum, frame):
         import faulthandler
-        faulthandler.dump_traceback_later(SHUTDOWN_DEADLINE_S, exit=True)
+        if not _SHUTDOWN_DEADLINE_ARMED:
+            _SHUTDOWN_DEADLINE_ARMED.append(True)
+            faulthandler.dump_traceback_later(SHUTDOWN_DEADLINE_S, exit=True)
         if callable(prev):
             prev(signum, frame)
     signal.signal(signal.SIGTERM, _on_term)

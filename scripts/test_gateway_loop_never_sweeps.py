@@ -6,7 +6,7 @@ get_agent_status per tmux session, each a `ps -t` fork at ~0.5 s) ON THE EVENT L
 - /pending-approvals, /agent-interrupt's state read and /terminal/ws's session listing run off the loop;
 - the cold permission scan runs one at a time: a poll that arrives while one is sweeping gets its last answer;
 - a SIGTERM arms a shutdown deadline (faulthandler dumps every thread's stack, then exits) so a stop that hangs
-  names where it hung (gm msg_cd388544: the old gateway ignored TERM for 4 min).
+  names where it hung (gm msg_cd388544: the old gateway ignored TERM for 4 min). Armed once, 75 s by default.
 Each loop test blocks the slow call on an Event and asks /health meanwhile: on the old code /health waits.
 """
 import asyncio
@@ -22,7 +22,8 @@ from test_gateway_person_instant import _headers, box  # noqa: F401  (fixture)
 
 @pytest.fixture(autouse=True)
 def _fresh_cold_scan_state(monkeypatch):
-    monkeypatch.setattr(G, "_PERM_COLD_LAST", [])
+    monkeypatch.setattr(G, "_PERM_COLD_LAST", ())
+    monkeypatch.setattr(G, "_SHUTDOWN_DEADLINE_ARMED", [])
 
 
 def _health_while_blocked(box, block_setup, slow_request):
@@ -186,8 +187,9 @@ def test_sigterm_arms_the_shutdown_deadline_and_still_reaches_the_previous_handl
     asyncio.run(G._install_shutdown_deadline(None))
     handler = installed[signal.SIGTERM]
     handler(signal.SIGTERM, None)
+    handler(signal.SIGTERM, None)                                  # a second TERM must not restart the timer
     assert armed == [(G.SHUTDOWN_DEADLINE_S, True)]
-    assert prev_calls == [signal.SIGTERM], "the loop's own SIGTERM handling must still run"
+    assert prev_calls == [signal.SIGTERM, signal.SIGTERM], "the loop's own SIGTERM handling must still run"
 
 
 def test_the_deadline_hook_is_wired_by_main_not_by_build_app():
@@ -197,7 +199,23 @@ def test_the_deadline_hook_is_wired_by_main_not_by_build_app():
     assert "_install_shutdown_deadline" in inspect.getsource(G.main)
 
 
-@pytest.mark.parametrize("raw,want", [(None, 20.0), ("x", 20.0), ("nan", 20.0), ("1", 5.0), ("45", 45.0),
-                                      ("9999", 120.0)])
+@pytest.mark.parametrize("raw,want", [(None, 75.0), ("x", 75.0), ("nan", 75.0), ("1", 5.0), ("45", 45.0),
+                                      ("9999", 300.0)])
 def test_the_deadline_env_var_never_stops_the_boot(raw, want):
     assert G._shutdown_deadline_s(raw) == want
+
+
+def test_the_default_deadline_outlasts_aiohttps_own_shutdown_wait():
+    assert G.SHUTDOWN_DEADLINE_S > 60.0 or "WATCH_GATEWAY_SHUTDOWN_DEADLINE_S" in __import__("os").environ
+
+
+def test_the_cached_rows_are_rebound_whole_never_edited_in_place(monkeypatch, tmp_path):
+    monkeypatch.setattr(G, "_PERM_INSTANCE_LEDGER", str(tmp_path / "ledger.json"), raising=False)
+    monkeypatch.setitem(G._agents_cache, "data", None)
+    monkeypatch.setattr(G, "_tmux_session_names", lambda: ["s1"])
+    monkeypatch.setattr(G, "_agent_status", lambda: _CountingStatus())
+    before = ({"id": "perm-old"},)
+    monkeypatch.setattr(G, "_PERM_COLD_LAST", before)
+    G._perm_pseudo_rows()
+    assert isinstance(G._PERM_COLD_LAST, tuple) and G._PERM_COLD_LAST == ()
+    assert before == ({"id": "perm-old"},), "the old tuple a reader may hold was changed"
