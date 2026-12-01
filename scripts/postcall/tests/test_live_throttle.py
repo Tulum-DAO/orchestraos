@@ -1,5 +1,5 @@
 """Live throttle (gm msg_56a3dfe7, 11-30): post-call cards keep intake's caps. At most 5 calls get a
-card per Tulum day, and none lands 22:00-07:30 Tulum. A held card stays planned (no attempt is
+card per local day, and none lands 22:00-07:30 local. A held card stays planned (no attempt is
 counted) and goes out on the first sweep that is allowed. Only the live adapter is throttled;
 shadow and test adapters never are. Other effect kinds are never held."""
 import datetime as dt
@@ -62,7 +62,7 @@ def test_at_most_five_calls_carded_per_tulum_day(led, monkeypatch):
     assert len(world.sent) == 5
     held = [r for r in led.effects() if r["state"] == "planned"]
     assert len(held) == 2 and all(r["attempts"] == 0 for r in held)
-    _at(monkeypatch, 8, 0, day=3)                    # next Tulum day
+    _at(monkeypatch, 8, 0, day=3)                    # next local day
     led.run_pending(world)
     assert len(world.sent) == 7
 

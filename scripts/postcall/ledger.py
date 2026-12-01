@@ -50,8 +50,8 @@ def _now():
 
 # Live throttle (gm msg_56a3dfe7, 11-30): post-call keeps intake's caps (message_intake/throttle.py).
 MAX_CARDED_CALLS_PER_DAY = 5
-QUIET_START_MIN = 22 * 60          # 22:00 Tulum
-QUIET_END_MIN = 7 * 60 + 30        # 07:30 Tulum
+QUIET_START_MIN = 22 * 60          # 22:00 local
+QUIET_END_MIN = 7 * 60 + 30        # 07:30 local
 _THROTTLE_TZ = "America/Cancun"
 
 
@@ -430,8 +430,8 @@ class Ledger:
                           (_throttle_now(), eff.effect_id))
 
     def _card_held(self, eff):
-        """True when a live card must wait: Tulum quiet hours (22:00-07:30), or 5 calls already had a
-        card released today (Tulum day) and this card's call is not one of them. A further page of a
+        """True when a live card must wait: local quiet hours (22:00-07:30), or 5 calls already had a
+        card released today (local day) and this card's call is not one of them. A further page of a
         card revision that is already out is never held. Quota counts the release (before the write),
         so a card whose acknowledgement was lost still uses it."""
         revision = eff.effect_id.rsplit(":p", 1)[0]
