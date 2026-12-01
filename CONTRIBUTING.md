@@ -1,7 +1,8 @@
 # Contributing to OrchestraOS
 
 Thanks for building the harness with us. This page is the whole process; the merge rule
-at the bottom is what a reviewer actually checks.
+at the bottom is what a reviewer actually checks, and [docs/LANDING_GATE.md](docs/LANDING_GATE.md) is
+the exact gate a PR passes on its way onto `main`.
 
 ## Before you start
 
@@ -68,7 +69,8 @@ A PR is merged when all of the following hold on the merged tree:
 4. **Proven by effect** section filled in, and the reviewer could reproduce it from the PR.
 5. No new default that points at a private machine, and no credential in any shipped file.
 
-Reviewers merge with a merge commit that repeats the tally and scan counts.
+Reviewers squash-merge, pinned to the exact reviewed head (`gh pr merge <n> --squash --match-head-commit <sha>`),
+and the landing note repeats the tally by job name and the scan counts: [docs/LANDING_GATE.md](docs/LANDING_GATE.md).
 
 ## Running the checks locally
 
@@ -80,6 +82,14 @@ make test-perf                 # perf-ratio tests live here; they assume a quiet
 (cd dashboard && npm run build)
 pip install detect-secrets && detect-secrets-hook --baseline .secrets.baseline $(git ls-files)
 ```
+
+On a box other people (or other agents) share, put each heavy gate command behind
+`scripts/heavy-gate.sh <command> [args...]` — for example `scripts/heavy-gate.sh make test` or
+`scripts/heavy-gate.sh npx tsc --noEmit`. The wrapper takes one machine-wide lock
+(`ORCHESTRA_GATE_LOCK`, default `${XDG_RUNTIME_DIR:-/tmp}/orchestra-heavy-gate.lock`), the same lock
+the pre-push hook's secret scan takes, then runs the command with the lock held for its whole life. A
+second heavy run prints `waiting for the heavy-gate lock held by pid N` and queues instead of stacking
+on the CPU.
 
 Running the full suite on a machine that also runs a live OrchestraOS fleet? Export
 `ORCH_GUARD_RUN=1` for that run:

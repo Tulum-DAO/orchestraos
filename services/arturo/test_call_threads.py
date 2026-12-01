@@ -170,3 +170,48 @@ def test_an_answer_during_the_call_is_not_posted_twice(P, monkeypatch):
     P._openai_delegate("cid_live", [{"role": "user", "content": "hi"}])
     assert not any((t.get("meta") or {}).get("kind") == "after_call"
                    for t in (P._THREADS.get_thread("web_live") or {"turns": []})["turns"])
+
+
+def test_archive_writes_a_finished_calls_lines_then_its_card(tmp_path):
+    """Item 10: a native call (never bound live) is archived at once, in the live path's grammar."""
+    s = ThreadStore(tmp_path / "t.db")
+    seen = []
+    ct = CallThreads(s, on_line=lambda *a: seen.append(a),
+                     end_marker=lambda cid: (f"Call ended ({cid}). [voice-call: {cid} /x.json]",
+                                             {"kind": "call_end", "call_id": cid}))
+    turns = [{"role": "user", "text": "hi", "ts": 1000.0}, {"role": "tool", "name": "x"},
+             {"role": "surface", "text": "nav"}, {"role": "arturo", "text": "  "}, {"role": "arturo", "text": "Hello.", "ts": 1002.0}]
+    assert not ct.archive("vc_client_1", "bad id", turns)
+    assert s.get_thread("bad id") is None
+    assert ct.archive("vc_client_1", "web_n1", turns, principal="fleet")
+    got = s.get_thread("web_n1")["turns"]
+    assert [(t["role"], t["content"], t.get("mode")) for t in got] == [
+        ("user", "hi", "voice"), ("assistant", "x · done", "voice"), ("assistant", "Hello.", "voice"),
+        ("assistant", "Call ended (vc_client_1). [voice-call: vc_client_1 /x.json]", "voice")]
+    assert got[0]["ts"] == 1000.0 and got[3]["meta"] == {"kind": "call_end", "call_id": "vc_client_1"}
+    assert got[1]["meta"] == {"kind": "call_tool", "tool": "x", "ok": True, "tool_call_id": "",   # a tool run is a line
+                              "archived_call": "vc_client_1"}
+    # every line it wrote names the call (a later archive asks the thread); the card keeps its own meta
+    assert [t["meta"].get("archived_call") for t in got] == ["vc_client_1", "vc_client_1", "vc_client_1", None]
+    assert seen[-1] == ("web_n1", "assistant", CALL_ENDED_LINE)
+    assert ct.archived == (3, True)                       # what landed: three lines, then the card
+
+
+def test_archive_says_what_landed_when_a_write_fails_without_raising(tmp_path):
+    # append_message answers None when it cannot write: archive still returns True, and `archived` says so.
+    s = ThreadStore(tmp_path / "t.db")
+    s.append_message = lambda *a, **k: None
+    ct = CallThreads(s, end_marker=lambda cid: ("Call ended.", {"kind": "call_end", "call_id": cid}))
+    assert ct.archive("vc_client_1", "web_n1", [{"role": "user", "text": "hi", "ts": 1000.0}], principal="fleet")
+    assert ct.archived == (0, False)
+
+
+def test_a_line_that_landed_counts_even_when_its_memory_echo_throws(tmp_path):
+    # The line is in the thread; on_line failing after it must not make a retry write it again.
+    s = ThreadStore(tmp_path / "t.db")
+
+    def boom(*a):
+        raise RuntimeError("memory down")
+    ct = CallThreads(s, on_line=boom, end_marker=lambda cid: ("Call ended.", {"kind": "call_end", "call_id": cid}))
+    assert ct.archive("vc_client_1", "web_n1", [{"role": "user", "text": "hi", "ts": 1000.0}], principal="fleet")
+    assert ct.archived == (1, True)

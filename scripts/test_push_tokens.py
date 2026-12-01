@@ -203,6 +203,23 @@ def test_an_older_rev_does_not_overwrite_a_newer_registration(data_dir, devices)
     assert _stored(data_dir)[TOK]["env"] == "production"
 
 
+def test_a_mac_registers_under_its_own_platform(monkeypatch):
+    monkeypatch.setenv("ORCHESTRA_PUSH_BUNDLE_IDS", "co.bizypro.OrchestraOS,org.example.Mac")
+    assert validate_registration(_reg(bundle_id="org.example.Mac", platform="mac"))["platform"] == "mac"
+
+
+def test_topics_can_come_from_the_push_section_of_the_config(monkeypatch, tmp_path):
+    monkeypatch.delenv("ORCHESTRA_PUSH_BUNDLE_IDS", raising=False)
+    cfg = tmp_path / "orchestra.toml"
+    cfg.write_text('[push]\nbundle_ids = ["org.example.Mine", "org.example.Mine.watch"]\n')
+    monkeypatch.setenv("ORCHESTRA_CONFIG", str(cfg))
+    assert validate_registration(_reg(bundle_id="org.example.Mine"))["bundle_id"] == "org.example.Mine"
+    with pytest.raises(PushTokenError):
+        validate_registration(_reg())                   # the published app's id is no longer on the list
+    monkeypatch.setenv("ORCHESTRA_PUSH_BUNDLE_IDS", "org.example.Env")
+    assert validate_registration(_reg(bundle_id="org.example.Env"))["bundle_id"] == "org.example.Env"
+
+
 def test_the_shared_fleet_bearer_files_devices_apart_by_platform(data_dir):
     _put(FLEET, _reg(token=TOK, platform="iphone"))
     _put(FLEET, _reg(token=TOK2, platform="watch", bundle_id="co.bizypro.OrchestraOS.watchkitapp"))

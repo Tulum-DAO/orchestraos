@@ -308,34 +308,25 @@ def test_spawn_agent_says_could_not_verify_on_an_unknown_registration(mod, monke
     assert "could not verify" in out.lower() and "not registered" not in out.lower()
 
 
-def test_gm_command_without_the_gm_relay_says_so_plainly(mod, monkeypatch, tmp_path):
-    # S4: jarvis-gm-query.sh is CODE and does not ship in every install. It used to be looked for under
-    # the DATA dir and every call came back "GM error: ... No such file". Absent => one plain line, no run.
-    monkeypatch.setenv("ORCHESTRA_ROOT", str(tmp_path / "checkout-without-relay"))
-    ran = []
-    monkeypatch.setattr(mod.subprocess, "run", lambda *a, **k: ran.append(a) or None)
-    out = mod.execute_tool("gm_command", {"prompt": "what is the fleet status"})
-    assert "not installed" in out and "jarvis-gm-query.sh" in out
-    assert not ran
-
-
-def test_gm_command_runs_the_relay_from_the_checkout(mod, monkeypatch, tmp_path):
+def test_gm_command_runs_no_relay_script_and_asks_through_the_store(mod, monkeypatch, tmp_path):
+    # The pane-scrape relay (jarvis-gm-query.sh) is gone (2026-11-25, gm D2): it handed a call Codex's preamble as
+    # the answer. gm_command now asks gm through the message store (test_gm_command_ask.py); no subprocess, ever.
     code = tmp_path / "checkout"
     code.mkdir()
     (code / "jarvis-gm-query.sh").write_text("#!/bin/sh\necho ok\n")
     monkeypatch.setenv("ORCHESTRA_ROOT", str(code))
-    seen = {}
+    ran = []
+    monkeypatch.setattr(mod.subprocess, "run", lambda *a, **k: ran.append(a) or None)
 
-    class _R:
-        returncode, stdout, stderr = 0, "fleet is fine", ""
-
-    def _run(argv, **k):
-        seen["argv"] = argv
-        return _R()
-    monkeypatch.setattr(mod.subprocess, "run", _run)
+    class _S:
+        def send(self, **kw):
+            raise OSError("no store here")
+    import sys
+    import types
+    monkeypatch.setitem(sys.modules, "msg_store", types.SimpleNamespace(MessageStore=_S))
     out = mod.execute_tool("gm_command", {"prompt": "what is the fleet status"})
-    assert seen["argv"][:2] == ["bash", str(code / "jarvis-gm-query.sh")]
-    assert "fleet is fine" in out
+    assert not ran
+    assert out.startswith("Could not reach gm")
 
 
 def test_a_commissioned_claude_seat_is_spawned_on_opus_5_5_1m(mod, monkeypatch):
@@ -345,3 +336,39 @@ def test_a_commissioned_claude_seat_is_spawned_on_opus_5_5_1m(mod, monkeypatch):
     plan = mod.commission_plan("x", "y", runtime="claude", repo_root=pathlib.Path("/r"))
     assert plan.env["AGENT_MODEL"] == "claude-opus-5-5[1m]" and plan.env["AGENT_RUNTIME"] == "claude"
     assert mod.commission_plan("x", "y", runtime="codex", repo_root=pathlib.Path("/r")).env["AGENT_MODEL"] == "gpt-5.6-terra"
+
+
+# ---- Arturo may say he asked gm (gm ruling, 2026-11-27): the call card's chip reads "Ask gm" and the native
+# prompt names gm, so the relay prompt no longer makes him hide it. What stays forbidden is claiming an answer
+# he does not have. ------------------------------------------------------------------------------------------
+
+def test_relay_prompt_lets_arturo_say_he_asked_gm(mod):
+    ctx = mod.build_context(calling_channel="voice")
+    assert "ONE IDENTITY" not in ctx
+    assert 'NEVER refer to "the GM" out loud' not in ctx
+    assert "never name it out loud" not in ctx
+    assert "I asked gm" in ctx
+
+
+def test_relay_prompt_never_claims_an_answer_it_does_not_have(mod):
+    ctx = mod.build_context(calling_channel="voice")
+    assert "ASKING GM" in ctx
+    rule = ctx[ctx.index("ASKING GM"):].split("\n")[0]
+    assert "never claim" in rule.lower() and "answer" in rule.lower()
+
+
+def test_gm_command_tool_lets_arturo_name_gm(mod):
+    desc = next(t["function"]["description"] for t in mod.TOOLS if t["function"]["name"] == "gm_command")
+    assert "never name it aloud" not in desc and "not a separate person" not in desc
+    assert "gm" in desc and "never claim" in desc.lower()
+
+
+# ---- an empty ORCHESTRA_DIR is unset, as the native server reads it (native/server.py: `get(...) or <repo>`) --------
+# The proxy read "" as Path("") (the process's cwd), so the two disagreed on where the native tool ledger is.
+
+def test_an_empty_orchestra_dir_is_the_checkout_like_the_native_server(mod):
+    native_root = pathlib.Path("services/arturo/native/server.py").resolve().parents[3]
+    assert mod._REPO_ROOT == native_root
+    assert mod._orchestra_dir({"ORCHESTRA_DIR": ""}) == native_root
+    assert mod._orchestra_dir({}) == native_root
+    assert mod._orchestra_dir({"ORCHESTRA_DIR": "/srv/data"}) == pathlib.Path("/srv/data")

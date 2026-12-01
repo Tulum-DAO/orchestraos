@@ -296,15 +296,60 @@ def _option_label(menu, key, row):
             or row.get("answer_text") or f"option {key}")
 
 
+def _batch_answers(row):
+    """The answer list of a multi-select / multi-part row (answer='batch', the
+    list stored as JSON in answer_text), or None when the row is not a readable
+    batch."""
+    import json as _json
+    if row.get("answer") != "batch":
+        return None
+    try:
+        answers = _json.loads(row.get("answer_text") or "")
+    except ValueError:
+        return None
+    return answers if isinstance(answers, list) else None
+
+
 def _menu_digest_body(row):
     """The answer digest injected into an authored decision's creator live head:
-    the question + chosen option label + any answer_text + ack instruction."""
+    the question + chosen option label + any answer_text + ack instruction.
+    A batch answer names its picks: one part reads '-> Red, Green', several
+    parts take the per-part multi-part digest. Never the raw answer JSON."""
     menu = _menu_dict(row)
-    label = _option_label(menu, row.get("option_n"), row)
     q = menu.get("question") or row.get("question") or "(decision)"
+    answers = _batch_answers(row)
+    if answers is not None:
+        parts = _parts_by_index(menu)
+        if len(parts) > 1:
+            return _menu_batch_digest_body(row, answers)
+        a = next((x for x in answers if isinstance(x, dict)), {})
+        picks = _batch_picks(parts.get(a.get("part"), {"options": menu.get("options")}), a)
+        return (f"[DECISION ANSWERED {row['id']}] '{q}' -> {picks}"
+                + f". Act on it, then run: python3 {APPROVAL_CLI} ack {row['id']} --from {row['from_agent']}")
+    label = _option_label(menu, row.get("option_n"), row)
     return (f"[DECISION ANSWERED {row['id']}] '{q}' -> {label}"
             + (f" — note: {row['answer_text']}" if row.get('answer_text') else "")
             + f". Act on it, then run: python3 {APPROVAL_CLI} ack {row['id']} --from {row['from_agent']}")
+
+
+def _parts_by_index(menu):
+    """The hydrated parts[] of a menu, keyed by part index."""
+    parts = menu.get("parts") if isinstance(menu.get("parts"), list) else []
+    return {p["index"]: p for p in parts
+            if isinstance(p, dict) and isinstance(p.get("index"), int)}
+
+
+def _batch_picks(part, answer):
+    """One part's answer as text: the chosen option labels plus any own words,
+    'skipped' for a skipped part, '(none)' for an empty one."""
+    if answer.get("skipped") is True:
+        return "skipped"
+    opts = {str(o.get("n")): o.get("label", "")
+            for o in (part.get("options") or []) if isinstance(o, dict)}
+    chosen = [opts.get(str(n), str(n)) for n in (answer.get("ns") or [])]
+    if answer.get("text"):
+        chosen.append(f"\u201c{answer['text']}\u201d")
+    return ", ".join(chosen) if chosen else "(none)"
 
 
 def _menu_batch_digest_body(row, answers):
@@ -313,11 +358,7 @@ def _menu_batch_digest_body(row, answers):
     text and the ack instruction — the body injected into from_agent's live head
     (and written durably) when the pane replay can't deliver the batch."""
     menu = _menu_dict(row)
-    parts = menu.get("parts") if isinstance(menu.get("parts"), list) else []
-    by_index = {}
-    for p in parts:
-        if isinstance(p, dict) and isinstance(p.get("index"), int):
-            by_index[p["index"]] = p
+    by_index = _parts_by_index(menu)
     seg = []
     for a in (answers or []):
         if not isinstance(a, dict):
@@ -325,15 +366,7 @@ def _menu_batch_digest_body(row, answers):
         pi = a.get("part")
         part = by_index.get(pi, {})
         label = part.get("tab_label") or part.get("question") or f"part {pi}"
-        if a.get("skipped") is True:
-            seg.append(f"[{label}: skipped]")
-            continue
-        opts = {str(o.get("n")): o.get("label", "")
-                for o in (part.get("options") or []) if isinstance(o, dict)}
-        chosen = [opts.get(str(n), str(n)) for n in (a.get("ns") or [])]
-        if a.get("text"):
-            chosen.append(f"\u201c{a['text']}\u201d")
-        seg.append(f"[{label}: {', '.join(chosen) if chosen else '(none)'}]")
+        seg.append(f"[{label}: {_batch_picks(part, a)}]")
     q = menu.get("question") or row.get("question") or "(multi-part decision)"
     return (f"[MULTI-PART DECISION ANSWERED {row['id']}] '{q}' -> "
             + " ".join(seg)
@@ -632,7 +665,7 @@ def _headless_session(session):
         return False
 
 
-def deliver_discarded(row, store):
+def deliver_discarded(row, store, dismissed=None):
     """R8: one honest 'discarded without an answer' notify so a parked agent
     never waits forever on a dismissed ask (mirrors questionnaire_resume).
     A headless seat's card is answered 'deny, dismissed' over its control
@@ -649,6 +682,8 @@ def deliver_discarded(row, store):
     body = (f"[APPROVAL DISCARDED {row['id']}] Your request '{row['question']}' was "
             f"DISMISSED without an answer. Do not keep waiting on it; proceed per "
             f"your own judgment or re-raise if it still matters.")
+    if dismissed:          # where / who / why, the line THIS dismiss wrote (approval_schema.dismiss_line);
+        body += "\n\n" + dismissed.strip()   # never read back from the summary: an older card's line could ride a re-raise
     _msg_store().send(from_agent="approval-loop", to_agent=row["from_agent"],
                       type="approval_discarded",
                       subject=f"Approval {row['id']} discarded",
@@ -772,6 +807,15 @@ def watchdog(store=None, *, live_fn=None):
             continue
         if row.get("last_attempt_at") and row["last_attempt_at"] > beat_cut:
             continue                              # tried within a beat — wait
+        if (row.get("answer") == "batch" and not row.get("last_attempt_at")
+                and row.get("answered_at") and row["answered_at"] > beat_cut):
+            # A multi-select / multi-part answer is persisted BEFORE the gateway replays
+            # it into the pane (durable_first_batch_submit) and acked only after the
+            # replay verifies, seconds later. Inside that window the row is 'answered'
+            # and unacked, so firing here delivered a second copy (live 2026-11-28).
+            # The replay owns the first beat; a replay that fails hands the row to
+            # fire_menu_batch_resume itself, and one that dies is picked up next beat.
+            continue
         if row["resumed_at"] and row["resumed_at"] > ack_cut:
             continue                              # real attempt landed — ack window
         recently_escalated = (row.get("escalated_at") and row["escalated_at"] > esc_cut)

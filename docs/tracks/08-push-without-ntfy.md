@@ -26,7 +26,7 @@ into the app rather than inherit ntfy's dead-end button pattern.
 The registration route below changed shape after the iOS and watch builders reviewed it.
 What is built:
 
-- `PUT /push/token {token, platform: iphone|ipad|watch, bundle_id, env: sandbox|production, rev}`
+- `PUT /push/token {token, platform: iphone|ipad|watch|mac, bundle_id, env: sandbox|production, rev}`
   and `DELETE /push/token {token, rev}`, in `scripts/watch_gateway.py`, stored by
   `scripts/push_tokens.py` in `<data dir>/state/push-tokens.json` (0600).
 - **Bound to the caller's bearer, not a device id in the path.** The shared fleet bearer has
@@ -66,12 +66,36 @@ What is built:
   aside, never overwritten.
 - `GET /gateway/capabilities` lists `"push"` in `features` whenever the route exists, and
   `push: {delivery: "direct"|"relay"|"none", bundle_ids}`; delivery comes from
-  `ORCHESTRA_PUSH_DELIVERY` and is `"none"` unless set. The app registers only when delivery
+  `ORCHESTRA_PUSH_DELIVERY`, else `[push] delivery` in `orchestra.toml`, and is `"none"` unless set. The app registers only when delivery
   isn't `none`, and keeps polling regardless.
 
-Still to build: the sender (payload with `aps.category` chosen per card, burst coalescing,
-one alert per person when a phone and its watch both hold tokens) and the relay for App Store
-installs, which can't hold the app owner's APNs key.
+## Built (2026-11-28): the direct sender
+
+- `scripts/apns_sender.py`: token auth (an ES256 provider token from the `.p8`, reused 50 minutes,
+  renewed once on `403 ExpiredProviderToken`), HTTP/2 to each token's own host (its `env`) under its
+  own topic (its `bundle_id`). `410 Unregistered` removes the token; every other refusal keeps it.
+  Results and logs name a token by fingerprint only.
+- Config by reference, `[push]` in `orchestra.toml` (`delivery`, `key_path`, `key_id`, `team_id`,
+  `bundle_ids`), each overridden by its env var. Nothing is defaulted; a key file readable by others
+  is refused (`key_mode`).
+- The payload: `aps.alert {title: agent, body: question}`, `aps.category` = `decision` |
+  `questionnaire` | `human_task`, `thread-id` = agent, `apns-collapse-id` = card id, plus `card_id`,
+  `kind` and `deep_link` (`orchestra://card/<id>`). No answer URL or credential: the app answers in
+  the app.
+- Every registered device is alerted: each phone, iPad, Mac and watch token, on its own topic. (A
+  phone's alert reaches a worn watch only while the phone is locked, so the watch gets its own.)
+  Platform `mac` is accepted.
+- Bursts: three alerts a minute, then ONE summary push ("N more cards are waiting",
+  collapse id `orchestra-burst`, a sound only the first time) until the minute moves on.
+- The gateway holds the sender (one provider token, one connection, one burst count):
+  `POST /push/send {card_id} | {qnr_id}` (scope `message`) pushes a PENDING card, its words taken from
+  the ledger. `approval_notify.notify()` / `notify_questionnaire()` call it when delivery is `direct`
+  and stamp the card notified only when something was sent; otherwise (no device registered, the
+  gateway down or refusing) today's ntfy path runs unchanged. Claimed in the outward ledger as
+  `notify.apns`.
+
+Still to build: done/failed pushes (no event source yet), and the relay for App Store installs,
+which can't hold the app owner's APNs key.
 
 ## Design
 

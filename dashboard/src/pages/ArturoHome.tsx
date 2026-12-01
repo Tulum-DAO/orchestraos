@@ -43,6 +43,7 @@ import { useDictation } from '../components/arturo/useDictation.ts';
 import SpawnedAgentCard from '../components/arturo/SpawnedAgentCard';
 import ChoiceDecisionCard from '../components/chat/ChoiceCard';
 import ThreadView from '../components/kit/ThreadView';
+import { useBubbleColour } from '../components/chat/useBubbleColour';
 import { ThreadHeaderMenu } from '../components/arturo/ThreadActions';
 import { loadPrefs, useChatStyle } from '../lib/agentPrefs';
 import { arturoRows, lastUserKey } from '../lib/threadKit/view';
@@ -139,6 +140,8 @@ export default function ArturoHome() {
   const dismissLookCard = () => { writeDismissed(lsStore(), ARTURO_ID); setLookDismissed(true); };
   const gearRef = useRef<HTMLButtonElement>(null);
   const [modelOpen, setModelOpen] = useState(false);
+  // The brain chip in the composer: the model picker floats directly above it (as it does over an agent's pill).
+  const brainChipRef = useRef<HTMLButtonElement>(null);
   const brainChoice = useArturoBrain((s) => s.choice);
   const chooseBrain = useArturoBrain((s) => s.choose);
   // The onboarding terminal. A first-time installer has NO CLI yet, so this is where they
@@ -268,6 +271,7 @@ export default function ArturoHome() {
   // How you see him (lib/agentPrefs.ts): Modern, his own look, or Bubbles, the agent chat's. Switching it in his panel
   // only re-draws the thread: the conversation, the draft and any send in flight are untouched.
   const threadSkin = useChatStyle(ARTURO_ID) === 'bubbles' ? 'bubbles' : 'modern';
+  const bubbleColour = useBubbleColour(ARTURO_ID);
   useEffect(() => { void loadPrefs(ARTURO_ID); }, []);
 
   const say = (text: string, extra: Partial<Turn> = {}) => {
@@ -594,7 +598,8 @@ export default function ArturoHome() {
       </header>
 
       <div className="arturo-glow" />
-      <div className="arturo-feed" ref={feedRef} onScroll={stick.onScroll}>
+      {/* In Bubbles your bubbles take his look's colour (useBubbleColour); Modern never reads it. */}
+      <div className="arturo-feed" ref={feedRef} onScroll={stick.onScroll} style={bubbleColour}>
         {empty ? (
           <div className="arturo-hero">
             {/* Arturo's own face, not the brand mark: its saved look, a pop-in and one wink hello, then calm idle
@@ -621,7 +626,7 @@ export default function ArturoHome() {
             {/* His thread through the kit's thread view (components/kit/ThreadView.tsx): replies, tool runs, calls,
                 finished work, his choice cards; the page adds only what it alone has (extras). */}
             <ThreadView rows={rows} skin={threadSkin} by={aname} lastUserKey={lastUserKey(turns)} stick={stick}
-              call={{ liveSince: callSince, liveUser: call.liveUser, liveArturo: call.liveArturo, connecting: call.callState === 'connecting' }}
+              call={{ liveSince: callSince, liveUser: call.liveUser, liveArturo: call.liveArturo, connecting: call.callState === 'connecting', engine: call.engine }}
               choice={{
                 onAnswer: (m, text, a) => { const c = m.choices!; void send(text, c.card_id ? cardAnswer(c.card_id, c.options, a.picked, a.words) : undefined); },
                 onDismiss: async (m) => {
@@ -709,7 +714,7 @@ export default function ArturoHome() {
           <div className="cluster">
             <button className="circle-btn" aria-label="Attach a file" title="Attach a file"
                     onClick={() => fileInput.current?.click()} disabled={uploading || arturoDisabled}><Plus size={18} /></button>
-            <button className="model-chip" onClick={() => setModelOpen(true)} aria-label={`Brain: ${model}. Change`} title={`Answering on ${model}`}><b>{model}</b>{eff && <span className="eff">{eff}</span>}</button>
+            <button ref={brainChipRef} className="model-chip" onClick={() => setModelOpen(true)} aria-label={`Brain: ${model}. Change`} title={`Answering on ${model}`}><b>{model}</b>{eff && <span className="eff">{eff}</span>}</button>
           </div>
           <div className="cluster">
             {call.inCall ? (
@@ -740,8 +745,9 @@ export default function ArturoHome() {
 
       <LookPickerPopover agentId={ARTURO_ID} open={pickerOpen} onClose={() => setPickerOpen(false)} canSave={canSaveLook} />
       <ArturoPanel open={panelOpen} onClose={() => setPanelOpen(false)} returnFocusTo={gearRef} brain={eff ? `${model} ${eff}` : model} />
-      {/* The kit's model picker, opened by the brain chip; no chip of its own (trigger={false}). */}
-      <ModelPicker chooser="arturo" trigger={false} open={modelOpen} onOpenChange={setModelOpen}
+      {/* The kit's model picker, opened by the brain chip; no chip of its own (trigger={false}): it floats directly
+          above the brain chip (anchorRef), never mid-screen. */}
+      <ModelPicker chooser="arturo" trigger={false} anchorRef={brainChipRef} placement="above" open={modelOpen} onOpenChange={setModelOpen}
         value={brainChoice ? { providerId: brainChoice.provider, modelId: brainChoice.model } : null}
         onValueChange={(p) => chooseBrain({ provider: p.providerId, model: p.modelId, label: p.modelLabel })}
         onPickDefault={() => chooseBrain(null)} />

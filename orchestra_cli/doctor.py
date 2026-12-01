@@ -249,6 +249,131 @@ def grok_path_check(which, home) -> "Check | None":
                  required=False)
 
 
+def tailscale_users_check(probes: DoctorProbes, data_dir: Path) -> "Check":
+    """WARN when no Tailscale login is let in: the web terminal and the voice call then refuse everyone
+    (no install issues a session cookie). Not required: the rest of the stack runs without it."""
+    from . import tailscale_users as TU
+    path = TU.users_path(data_dir)
+    try:
+        raw = probes.read_file(str(path))
+    except (FileNotFoundError, OSError):
+        raw = None
+    ok, detail, kind = TU.status_of(raw, (probes.env_get or os.environ.get)(TU.ENV), path)
+    if ok:
+        return Check("terminal:tailscale-users", OK, detail, required=False)
+    if kind == "env-empty":
+        fix = f"put a login in {TU.ENV} (login [admin|member], comma-separated), or unset it so {path} applies"
+    elif kind == "absent":
+        fix = "orchestra tailscale-users --seed  (writes this machine's own Tailscale login as admin)"
+    else:
+        try:
+            login, _ = TU.self_login(probes.run_cmd(["tailscale", "status", "--json"]))
+        except Exception:  # noqa: BLE001 — no login to offer: the placeholder says what to write
+            login = None
+        fix = TU.hand_fix(path, login)
+    return Check("terminal:tailscale-users", WARN, detail, fix, required=False)
+
+
+def arturo_source_checks(st: Settings) -> list:
+    """One advisory row per prompt source Arturo reads (services/arturo/source_health.SOURCES):
+    fresh OK, stale WARN (age + window), missing INFO (a clean install has none of these; Arturo
+    injects nothing from it), unreadable WARN. Read-only, never required, never raises."""
+    rows: list = []
+    try:
+        if str(st.repo_root) not in sys.path:
+            sys.path.insert(0, str(st.repo_root))
+        from services.arturo import source_health as _sh
+        for name, state, detail in _sh.doctor_rows(st.data_dir):
+            if state == _sh.FRESH:
+                level, remedy = OK, ""
+            elif state == _sh.MISSING:
+                level, remedy = INFO, ""                  # nothing is injected from it: not an alarm
+            elif state == _sh.STALE:
+                level, remedy = WARN, "Its writer has gone quiet; Arturo skips it (learning.db: injected with an as-of date)"
+            else:
+                level, remedy = WARN, "Check the file's permissions; Arturo injects nothing from it"
+            rows.append(Check(f"arturo:source:{name}", level, detail, remedy, required=False))
+    except Exception as e:  # noqa: BLE001 -- a doctor row never crashes the doctor
+        rows.append(Check("arturo:source:any", WARN, f"status unavailable: {e}", required=False))
+    return rows
+
+
+def gateway_arms_check(st: Settings, probes: DoctorProbes) -> "Check":
+    """The running gateway carries <data dir>/config/watch-gateway.env (its arm flags)? Read from the gateway
+    process's own /proc/<pid>/environ, so a relaunch that dropped them shows (gm msg_6d923726: the 11-14
+    cutover relaunched it without MENU_SUBMIT_ARMED; single-option card answers ran dry for days)."""
+    from . import process_table as PT
+    path = PT.gateway_env_path(st)
+    status, want = PT.load_env_file(path)
+    if status == "absent":
+        return Check("gateway:arms", INFO, f"no {path}: the gateway gets no flags from a file (its code defaults, "
+                     "plus whatever its supervisor's own environment carries)",
+                     "To pin the arm flags (MENU_SUBMIT_ARMED=1 ...), write them there; docs/INSTALL.md", required=False)
+    if status == "unreadable":
+        return Check("gateway:arms", WARN, f"{path} cannot be read: the gateway starts without the file's flags",
+                     "Fix the file's permissions/encoding (plain text, readable by the orchestra user)", required=False)
+    if status == "empty":
+        return Check("gateway:arms", WARN, f"{path} has no KEY=VALUE line: the gateway starts without the file's flags",
+                     "Write one flag per line, e.g. MENU_SUBMIT_ARMED=1; docs/INSTALL.md", required=False)
+    pid = probes.port_owner(st.gateway_port)
+    if pid is None:
+        return Check("gateway:arms", INFO, f"{len(want)} flag(s) in {path}; no running gateway to verify "
+                     "(the supervisor gives them to it at its next start)", required=False)
+    if not pid:
+        return Check("gateway:arms", WARN, f":{st.gateway_port} owner unknown: cannot read the gateway's environment",
+                     "Run doctor as the user that runs the gateway", required=False)
+    try:
+        raw = probes.read_file(f"/proc/{pid}/environ")
+    except OSError as e:
+        return Check("gateway:arms", WARN, f"cannot read /proc/{pid}/environ ({type(e).__name__})",
+                     "Run doctor as the user that runs the gateway", required=False)
+    have = dict(kv.split("=", 1) for kv in raw.split("\0") if "=" in kv)
+    # key names only, never values: the file may hold something that must not be printed
+    off = [f"{k} ({'different value' if k in have else 'missing'})"
+           for k, v in sorted(want.items()) if have.get(k) != v]
+    if off:
+        return Check("gateway:arms", WARN, f"running gateway pid {pid} lacks {path}: " + "; ".join(off),
+                     "Restart the gateway; its supervisor reads the file at each start (a supervisor started before "
+                     "this check existed must itself be restarted once: `orchestra up`)", required=False)
+    return Check("gateway:arms", OK, f"running gateway pid {pid} carries all {len(want)} flag(s) from {path}",
+                 required=False)
+
+
+def gateway_env_file_mode_check(st: Settings) -> "Check | None":
+    """WARN when <data dir>/config/watch-gateway.env is readable by group or other (same shape as the
+    reporter-token row). The file is still loaded: refusing it would recreate the dry-run outage the
+    file exists to prevent. None when there is no file (the arms row already says so)."""
+    from . import process_table as PT
+    path = PT.gateway_env_path(st)
+    try:
+        mode = path.stat().st_mode
+    except FileNotFoundError:
+        return None
+    except OSError as e:
+        return Check("gateway:arms-file-mode", WARN, f"cannot stat {path} ({type(e).__name__})",
+                     "Fix the file's permissions (plain text, readable by the orchestra user only)", required=False)
+    if mode & 0o044:
+        return Check("gateway:arms-file-mode", WARN, f"{path} is readable by group/other (mode {mode & 0o777:04o})",
+                     f"chmod 0600 {path} (and chmod 700 its directory)", required=False)
+    return Check("gateway:arms-file-mode", OK, f"{path} mode {mode & 0o777:04o}", required=False)
+
+
+def onboarding_check(data_dir: Path) -> "Check":
+    """Arturo's onboarding flag (<data>/state/arturo/onboarding.json): present, inferred on an upgrade
+    (with the evidence), or a fresh install that has not finished onboarding. READ-ONLY: doctor never
+    writes the flag; Arturo does on its next read (services/arturo/onboarding_progress.py)."""
+    root = str(Path(__file__).resolve().parent.parent)
+    if root not in sys.path:
+        sys.path.insert(0, root)
+    from services.arturo import onboarding_progress as OP
+    state, detail = OP.describe(Path(data_dir) / "state" / "arturo", data_dir)
+    if state == "undecided":
+        return Check("arturo:onboarding", WARN, f"undecided: {detail}",
+                     "Fix or move aside the unreadable file; docs/ARTURO.md (Onboarding)", required=False)
+    return Check("arturo:onboarding", OK if state in ("present", "inferred-on-upgrade") else INFO,
+                 f"{state}: {detail}", required=False)
+
+
 def run_doctor(st: Settings, probes: DoctorProbes) -> list:
     checks: list[Check] = []
     root = st.repo_root
@@ -289,10 +414,26 @@ def run_doctor(st: Settings, probes: DoctorProbes) -> list:
     checks.append(Check("data:registry", OK if reg.exists() else WARN, str(reg),
                         "Run `orchestra init` (seeds an empty registry)", required=False))
 
+    try:
+        checks.append(onboarding_check(st.data_dir))
+    except Exception as e:  # noqa: BLE001 — one row must never sink the doctor
+        checks.append(Check("arturo:onboarding", WARN, f"check unavailable: {e}", required=False))
+
     # -- gateway token
     tok_ok = st.token_file.exists() and bool(st.token_file.read_text().strip())
     checks.append(Check("gateway:token", OK if tok_ok else MISSING, str(st.token_file),
                         "Run `orchestra init` (writes it) — the gateway refuses to start without a bearer"))
+    checks.append(tailscale_users_check(probes, st.data_dir))
+    try:
+        checks.append(gateway_arms_check(st, probes))
+    except Exception as e:  # noqa: BLE001 — one row must never sink the doctor
+        checks.append(Check("gateway:arms", WARN, f"check unavailable: {e}", required=False))
+    try:
+        mode_row = gateway_env_file_mode_check(st)
+        if mode_row is not None:
+            checks.append(mode_row)
+    except Exception as e:  # noqa: BLE001
+        checks.append(Check("gateway:arms-file-mode", WARN, f"check unavailable: {e}", required=False))
 
     # -- runtimes (the SAME probe definitions the API serves at /api/runtimes/available)
     providers_path = root / "config" / "providers.json"
@@ -353,6 +494,10 @@ def run_doctor(st: Settings, probes: DoctorProbes) -> list:
         hs = _hooks.status(settings_path=settings_path, repo_root=root)
         if hs.get("error"):
             checks.append(Check("hooks:claude", WARN, hs["error"], "fix ~/.claude/settings.json, then `orchestra init`"))
+        elif hs.get("stale"):
+            checks.append(Check("hooks:claude", WARN, f"{len(hs['stale'])} hook rows in {settings_path} use the old "
+                                "form that turns a guard's block (exit 2) into exit 0, so blocking guards do not block",
+                                "run `orchestra init` (idempotent) to rewrite them"))
         elif hs["missing"]:
             checks.append(Check("hooks:claude", WARN, f"{len(hs['missing'])} of {len(hs['installed']) + len(hs['missing'])} hook rows missing from {settings_path}",
                                 "run `orchestra init` (idempotent) to install the shipped hooks"))
@@ -414,6 +559,8 @@ def run_doctor(st: Settings, probes: DoctorProbes) -> list:
     checks.append(Check("runtime:any", OK if any_authed else MISSING,
                         ", ".join(r["id"] for r in results if r["authed"] is True) or "no enabled runtime is installed AND authed",
                         RUNTIME_ANY_REMEDY, required=(login_row is None)))
+    if st.arturo_enabled:
+        checks.extend(arturo_source_checks(st))          # the prompt sources Arturo reads, one row each
 
     # -- ports
     sup = probes.supervisor_state(st.data_dir) or {}

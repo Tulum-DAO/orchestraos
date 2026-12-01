@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { fromBlock, fromPart, callLabel, iconKey, callDetail, hasDetail, runSummary, callCode, callLine, liveCall, runTimes } from './toolCalls.ts';
+import { fromBlock, fromPart, callLabel, iconKey, callDetail, hasDetail, runSummary, callRunSummary, callCode, callLine, liveCall, runTimes } from './toolCalls.ts';
 import type { ToolBlock } from './transcript.ts';
 
 const block = (over: Partial<ToolBlock>): ToolBlock =>
@@ -67,6 +67,21 @@ test('the run header says how long it worked and what it did', () => {
   assert.equal(runSummary([fromBlock(block({ key: 'r' }))]).lead, 'Working');
 });
 
+// A voice call's card (gm, 2026-11-27): three tool rows under "used 2 tools, 1 failed" read as a contradiction, so a
+// call card's header counts every row it opens to; the kit's other groups keep counting what worked.
+test("a call card's tool header counts every row: used 3 tools, 1 failed", () => {
+  const part = (callId: string, name: string, status: 'ok' | 'failed' | 'running') =>
+    fromPart({ kind: 'tool', callId, name, argsSummary: '', status, summary: '' });
+  const rows = [part('a', 'list_agents', 'ok'), part('b', 'gm_command', 'failed'), part('c', 'research', 'ok')];
+  assert.equal(callRunSummary(rows).headline, 'used 3 tools, 1 failed');
+  assert.equal(runSummary(rows).headline, 'used 2 tools, 1 failed');   // kit-wide count unchanged
+  assert.equal(callRunSummary(rows).lead, 'Finished');                 // a failure: not "Worked" (below)
+  assert.equal(callRunSummary([part('a', 'list_agents', 'ok'), part('b', 'research', 'ok')]).headline, 'used 2 tools');
+  assert.equal(callRunSummary([part('a', 'gm_command', 'failed'), part('b', 'research', 'failed')]).headline, 'used 2 tools, 2 failed');
+  assert.equal(callRunSummary([part('a', 'list_agents', 'ok'), part('b', 'research', 'running')]).headline, 'used 2 tools, 1 running');
+  assert.equal(callRunSummary([part('a', 'list_agents', 'ok'), part('b', 'research', 'running')], true).headline, 'used 2 tools, 1 interrupted');
+});
+
 test("a call's code block (Bubbles' thin lines): its input as written and what came back, copied together", () => {
   const bash = fromBlock(block({ input: { command: 'ls -la /srv' }, result: 'a\nb' }));
   assert.deepEqual(callCode(bash), { input: '$ ls -la /srv', output: 'a\nb', copy: '$ ls -la /srv\n\na\nb' });
@@ -110,4 +125,31 @@ test("a run's times: when it started, and when it ended if it took more than a m
     { start: '2026-11-02T10:12:00Z' });
   // a runtime that gives no per-call times: none, never a guess
   assert.equal(runTimes([c('a'), c('b')]), null);
+});
+
+// gm on the live call card (2026-11-27): "Worked — used 3 tools, 1 failed" read as all-good. With any failure a call
+// card's header says it finished, not that it worked; all ok keeps "Worked". The kit's other groups are unchanged.
+test("a call card's header with a failure says Finished, not Worked; all ok keeps Worked", () => {
+  const part = (callId: string, name: string, status: 'ok' | 'failed') =>
+    fromPart({ kind: 'tool', callId, name, argsSummary: '', status, summary: '' });
+  const ok = [part('a', 'list_agents', 'ok'), part('b', 'research', 'ok')];
+  const mixed = [part('a', 'gm_command', 'ok'), part('b', 'research', 'failed'), part('c', 'list_agents', 'ok')];
+  assert.equal(callRunSummary(ok).lead, 'Worked');
+  assert.equal(callRunSummary(mixed).lead, 'Finished');
+  assert.doesNotMatch(callRunSummary(mixed).lead, /Worked/);
+  assert.equal(runSummary(mixed).lead, 'Worked');                       // kit unchanged
+  const timed = (callId: string, status: 'ok' | 'failed', ts: string, resultTs: string) =>
+    ({ ...fromPart({ kind: 'tool', callId, name: 'research', argsSummary: '', status, summary: '' }), ts, resultTs });
+  const t = [timed('a', 'ok', '2026-11-27T10:00:00Z', '2026-11-27T10:00:04Z'),
+             timed('b', 'failed', '2026-11-27T10:00:05Z', '2026-11-27T10:00:09Z')];
+  assert.match(runSummary(t).lead, /^Worked for \d+s$/);                // with a duration: "Finished in 5s"
+  assert.equal(callRunSummary(t).lead, runSummary(t).lead.replace(/^Worked for /, 'Finished in '));
+  assert.equal(callRunSummary(t.slice(0, 1)).lead, runSummary(t.slice(0, 1)).lead);   // one ok call: unchanged
+  // Unfinished work is never "Finished": still running reads Working, an interrupted call Stopped, failure or not.
+  const running = [timed('a', 'failed', '2026-11-27T10:00:00Z', '2026-11-27T10:00:04Z'),
+                   { ...fromPart({ kind: 'tool', callId: 'r', name: 'research', argsSummary: '', status: 'running', summary: '' }),
+                     ts: '2026-11-27T10:00:06Z' }];
+  assert.equal(callRunSummary(running).lead, 'Working');
+  assert.match(callRunSummary(running, true).lead, /^Stopped after \d+s$/);
+  assert.equal(callRunSummary(running, true).lead, runSummary(running, true).lead);
 });

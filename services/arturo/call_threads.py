@@ -19,19 +19,26 @@ log = logging.getLogger("arturo.call_threads")
 THREAD_ID_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,200}$")
 
 
+# Stamped on every line archive() writes (its card has its own once check, kind=call_end): the thread itself then says this call's lines are in, which
+# survives a restart. Its own key: other posters name the call too (gm_answers' call_id), and they are not its lines.
+ARCHIVED_CALL = "archived_call"
+
+
 def valid_thread_id(tid):
     return isinstance(tid, str) and bool(THREAD_ID_RE.match(tid))
 
 
 class CallThreads:
-    def __init__(self, store, on_line=None, end_marker=None):
+    def __init__(self, store, on_line=None, end_marker=None, tool_turns=None):
         self.store = store
         self.on_line = on_line              # (thread_id, role, brain_content) -> None
         self.end_marker = end_marker        # (cid) -> (text, meta) for the call's end row
+        self.tool_turns = tool_turns        # (cid, turns) -> the call's tool runs kept outside its journal (archive)
         self._lock = threading.Lock()
         self._by_call = {}                  # relay cid -> thread id
         self._by_thread = {}                # thread id -> relay cid (the live call in that thread)
         self._principal = {}                # relay cid -> who started it (the thread's owner if it is new)
+        self.archived = (0, False)          # archive's last call: (lines that landed, whether its card landed)
 
     def bind(self, cid, thread_id, principal=None):
         """First audio chunk of a call that named its thread. Later chunks are no-ops; a call never moves."""
@@ -55,10 +62,12 @@ class CallThreads:
         with self._lock:
             return self._by_thread.get(thread_id)
 
-    def _write(self, cid, thread_id, role, text, meta=None):
+    def _write(self, cid, thread_id, role, text, meta=None, ts=None, principal=None):
+        """True when the line landed in the thread (whatever its memory echo does after)."""
+        seq = None
         try:
             seq = self.store.append_message(thread_id, role, text, mode="voice", meta=meta,
-                                            principal=self._principal.get(cid))
+                                            principal=principal or self._principal.get(cid), ts=ts)
             if seq is None:
                 log.warning(f"call {cid[:8]}: a line was not archived to {thread_id[:24]}")
             if self.on_line is not None:
@@ -66,6 +75,7 @@ class CallThreads:
                 self.on_line(thread_id, role, brain_content(role, text, "voice", meta))
         except Exception as e:  # noqa: BLE001 — the archive is never worth breaking a call
             log.warning(f"call {cid[:8]}: archiving a line failed: {e!r}")
+        return seq is not None
 
     def observe(self, cid, ev):
         """One relay event, as the browser will get it. Only FINAL lines are archived."""
@@ -98,4 +108,55 @@ class CallThreads:
                 log.warning(f"call {cid[:8]}: end marker failed: {e!r}")
         with self._lock:
             self._principal.pop(cid, None)
+        return True
+
+    def archive(self, cid, thread_id, turns, principal=None):
+        """A call that was never bound live (the dashboard's native GPT-Live engine journals client-side): once it
+        has ended, its lines and its end marker go into its thread at once, as the live path would have written
+        them (the operator's words as "user", Arturo's as "assistant", mode "voice", then the call card). `turns`
+        are call-journal turns ({role: user|arturo|tool|surface, text, ts}). Every tool the call ran is a line too,
+        where it happened (call_tool_lines: the journal's own tool turns, and the runs `tool_turns` finds outside
+        it); a surface turn is not a line anyone saw. Like the live path, the card is written even for a call with
+        no lines. Never raises. What landed is left in `archived`: a write can fail without raising. Every line it writes
+        (not the card) carries meta ARCHIVED_CALL = cid, so a later archive of the same call can ask the thread (has_meta)."""
+        self.archived = (0, False)
+        if not cid or not valid_thread_id(thread_id):
+            return False
+        landed = 0
+        from services.arturo import call_tool_lines
+        turns = [t for t in turns or () if isinstance(t, dict)]
+        if self.tool_turns is not None:
+            # The source of truth for the call's tool runs; a journal's own tool turns come from whichever server
+            # journal the merge linked to it (a time-window fallback can link another call's), so they are dropped.
+            turns = [t for t in turns if t.get("role") != "tool"]
+            try:
+                turns = call_tool_lines.merge(turns, self.tool_turns(cid, turns))
+            except Exception as e:  # noqa: BLE001 — the call's words still go in
+                log.warning(f"call {cid[:8]}: its tool runs could not be read: {e!r}")
+        for t in turns:
+            if t.get("role") == "tool":
+                try:
+                    ts = call_tool_lines._ts(t)
+                    landed += self._write(cid, thread_id, "assistant", call_tool_lines.line_for(t), ts=ts, principal=principal,
+                                meta={"kind": call_tool_lines.KIND, "tool": str(t.get("tool") or t.get("name") or "tool"),
+                                      "ok": call_tool_lines.line_ok(t), "tool_call_id": t.get("tool_call_id") or "",
+                                      ARCHIVED_CALL: cid})
+                except Exception as e:  # noqa: BLE001
+                    log.warning(f"call {cid[:8]}: a tool line failed: {e!r}")
+                continue
+            role = {"user": "user", "arturo": "assistant"}.get(t.get("role"))
+            text = (t.get("text") or "").strip() if isinstance(t.get("text"), str) else ""
+            if role is None or not text:
+                continue
+            ts = t.get("ts")
+            ts = ts if isinstance(ts, (int, float)) and not isinstance(ts, bool) and ts > 0 else None
+            landed += self._write(cid, thread_id, role, text, ts=ts, principal=principal, meta={ARCHIVED_CALL: cid})
+        card = False
+        if self.end_marker is not None:
+            try:
+                text, meta = self.end_marker(cid)
+                card = self._write(cid, thread_id, "assistant", text, meta=meta, principal=principal)
+            except Exception as e:  # noqa: BLE001
+                log.warning(f"call {cid[:8]}: end marker failed: {e!r}")
+        self.archived = (landed, card)
         return True

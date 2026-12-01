@@ -83,3 +83,31 @@ export function groupParts(parts: TurnPart[]): PartGroup[] {
 export function hasToolParts(parts?: TurnPart[] | null): boolean {
   return !!parts && parts.some((p) => p.kind === 'tool');
 }
+
+/** Back-to-back tool-only turns of a call as ONE turn, so they draw as one run, the way the live call keeps them (a
+ *  thread read back holds each tool run as its own row). The first turn's key stays; anything else breaks the run. */
+export function foldToolTurns<T extends { role: string; text: string; parts?: TurnPart[] }>(turns: T[]): T[] {
+  const toolOnly = (t: T) => t.role !== 'user' && !t.text.trim() && !!t.parts?.length && t.parts.every((p) => p.kind === 'tool');
+  const out: T[] = [];
+  for (const t of turns) {
+    const last = out[out.length - 1];
+    if (last && toolOnly(last) && toolOnly(t)) {
+      // one tool card keys its rows by call id: a clash (two stored rows without an id) gets the run's position
+      const seen = new Set(last.parts!.map((p) => (p as ToolPart).callId));
+      const more = t.parts!.map((p, i) => (seen.has((p as ToolPart).callId)
+        ? { ...p, callId: `${(p as ToolPart).callId}#${last.parts!.length + i}` } : p));
+      out[out.length - 1] = { ...last, parts: [...last.parts!, ...more] };
+    } else out.push(t);
+  }
+  return out;
+}
+
+/** Arturo's tools that hand the work to a background job (services/arturo: async_task and the tools built on it). */
+const JOB_TOOLS = new Set(['async_task', 'research', 'deep_query', 'deep_think', 'ask_gm', 'spawn_agent']);
+
+/** Whether a turn's tool group gets the "Background job · open" chip: a job tool started from the turn, never a
+ *  call's own tool runs (`callTools`: a saved call_tool row, or the live call's tool turn), which are no job in
+ *  Arturo's tray. */
+export function jobChip(turn: { callTools?: boolean }, tools: { name: string }[]): boolean {
+  return !turn.callTools && tools.some((t) => JOB_TOOLS.has(t.name));
+}

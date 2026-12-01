@@ -51,8 +51,46 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(me
 # DATA dir (state/, logs/, registry.json) — from orchestra.toml via the supervisor /
 # orchestra-env.sh; defaults to the checkout so a bare run still works.
 _REPO_ROOT = Path(__file__).resolve().parent.parent.parent
-ORCHESTRA_DIR = Path(os.environ.get("ORCHESTRA_DIR", str(_REPO_ROOT)))
+
+
+def _orchestra_dir(env=os.environ):
+    """An empty ORCHESTRA_DIR is unset (the checkout), as the native server reads it: "" used to be Path(""), the
+    process's cwd, so the two disagreed on where the native tool ledger is."""
+    return Path(env.get("ORCHESTRA_DIR") or str(_REPO_ROOT))
+
+
+ORCHESTRA_DIR = _orchestra_dir()
 from services.arturo import secrets_vault as _secrets_vault
+try:
+    from services.arturo import source_health as _source_health   # fresh/stale/missing gate on prompt sources
+except Exception as _sh_err:  # noqa: BLE001 — a broken gate must never fail a turn: behave as before (exists() only)
+    import logging as _sh_logging
+    _sh_logging.getLogger("custom-llm").error(f"source_health unavailable, prompt sources gated on exists() only: {_sh_err}")
+
+    class _source_health:  # type: ignore[no-redef]
+        """The pre-gate behaviour: a source that exists is read; nothing is ever marked stale."""
+        PROFILE_MAX_AGE = TELEGRAM_MAX_AGE = UNIFIED_MAX_AGE = LEARNING_MAX_AGE = None
+
+        class _Status:
+            def __init__(self, path):
+                self.readable = os.path.exists(path)
+                self.state = "fresh" if self.readable else "missing"
+
+        @staticmethod
+        def usable(path, max_age=None, now=None):
+            return os.path.exists(path)
+
+        @staticmethod
+        def source_status(path, max_age=None, now=None):
+            return _source_health._Status(path)
+
+        @staticmethod
+        def as_of_suffix(status):
+            return ""
+
+        @staticmethod
+        def source_path(orchestra_dir, name):
+            return Path(orchestra_dir) / "facts" / "facts_db.json"
 # Keys Arturo uses but never sees or says: loaded into the commands it runs, blanked in all that comes back.
 _VAULT = _secrets_vault.Vault(Path(ORCHESTRA_DIR) / ".env.secrets")
 # The Telegram notifier is CODE, so it lives in the repo; ORCHESTRA_DIR is the DATA dir in an install
@@ -69,6 +107,7 @@ VOICE_API = "http://127.0.0.1:5051"
 # ARTURO INSTANCE — namespaced write roots (never clobber the live :5052 proxy's files).
 ARTURO_PORT = int(os.environ.get("ORCHESTRA_ARTURO_PORT", "5071"))
 ARTURO_STATE = ORCHESTRA_DIR / "state" / "arturo"
+NATIVE_TOOL_LEDGER = ARTURO_STATE / "native" / "tool_ledger.sqlite3"   # the native server's (native/server.py __main__)
 ARTURO_LOGS = ORCHESTRA_DIR / "logs" / "arturo"
 
 # --- §2 per-call transcript journal wiring (spec §2 / agent-state-truth §7 seam) ---
@@ -332,6 +371,7 @@ def _record_spawned_this_turn(session_name):
 # in-flight TEXT response, but ONLY before the partial has committed a side-effecting tool
 # dispatch (cancel cannot un-run execute_tool). Lock is held only for tiny flag ops.
 from services.arturo import thread_store as _thread_store   # G20 durable thread archive
+from services.arturo import thread_context as _thread_ctx   # an agent's chat + calls, every line stamped
 from services.arturo import thread_delete as _thread_delete   # a deleted chat's other traces, and its facts
 from services.arturo import vq6 as _vq6
 from services.arturo import text_stream as _text_stream   # Phase 2 /text/stream
@@ -686,6 +726,9 @@ def _gm_call_note(turns, summary):
     thread), so by default the GM gets a two-line digest for awareness, not the full transcript to mine for
     work (that duplicated what Arturo had already done). ARTURO_GM_INJECT_FULL=1 restores the transcript."""
     from services.arturo import endcall as _endcall
+    literal = _endcall.short_call_literal(turns)
+    if literal is not None:
+        return literal, None
     if os.environ.get("ARTURO_GM_INJECT_FULL", "0") == "1":
         return summary, _endcall.build_full_transcript(turns)
     if os.environ.get("ARTURO_GM_DIGEST", "1") != "1":
@@ -696,8 +739,11 @@ def _gm_call_note(turns, summary):
             {"role": "system", "content": _named(_GM_DIGEST_SYSTEM)},
             {"role": "user", "content": transcript}])
         digest = _endcall.sanitize_summary((resp.choices[0].message.content or "").strip())
-        if digest:
+        if _endcall.digest_is_grounded(digest, turns, wrapper_words=("FYI", "handled", "by", _aname())):
             return digest, None
+        if digest:
+            log.warning("gm digest rejected as ungrounded; sending literal transcript")
+            return summary, transcript
     except Exception as e:  # noqa: BLE001 — the headline still informs the GM
         log.warning(f"gm digest failed, sending the headline: {e!r}")
     return _endcall.sanitize_summary(f"FYI, handled by {_aname()}: {summary}"), None
@@ -741,6 +787,73 @@ def _settle_for_finalize(conv_id="", cap_s=10.0, quiet_s=1.0):
     log.warning(f"finalize settle cap hit ({cap_s}s) for conv={conv_id or '(none)'} — proceeding")
 
 
+def _card_owed(client, own_turns):
+    """(thread, the caller's own lines, caller) when this client journal still owes its Arturo thread a call card."""
+    tid = client.get("thread_id")
+    if (tid and not client.get("thread_card_written") and not client.get("card_gaveup") and not client.get("agent")
+            and _call_threads.valid_thread_id(tid)):
+        return tid, list(own_turns), client.get("thread_principal")
+    return None
+
+
+def _write_call_card(cpath, call_id, thread_id, turns, principal):
+    """The card goes in (once: the thread is asked), and only then is the journal marked: a failed one is owed still."""
+    if not _archive_client_call(call_id, thread_id, turns, principal):
+        return False
+    from services.arturo.call_journal import _atomic_write
+    import json as _json
+    with _JOURNALS_LOCK:
+        try:
+            d = _json.loads(cpath.read_text())
+            d["thread_card_written"] = True
+            d.pop("own_turns", None)
+            _atomic_write(cpath, d)
+        except Exception as e:  # noqa: BLE001 — the card is in; the thread's own once check covers a re-drive
+            log.warning(f"call {call_id}: card written but the journal was not marked: {e!r}")
+    return True
+
+
+_CARD_RETRY_CAP = 8
+
+
+def _retry_owed_cards(now=None):
+    """One sweeper pass: a call card a failed archive still owes (the journal kept the caller's own lines) is written
+    here. Nothing else re-drives a finalize but the gateway's re-POST, which rewrites the journal whole. Backed off
+    (30 s, doubling, 15 min at most) and capped. A refusal counts as a failed attempt rather than ending it at once: a
+    locked store reads as a refusal for a device caller, and a refused thread is never written anyway."""
+    import json as _json
+    from services.arturo.call_journal import _atomic_write
+    now = time.time() if now is None else now
+    for p in VOICE_CALLS_DIR.glob("vc_client_*.json"):
+        try:
+            d = _json.loads(p.read_text())
+        except Exception:
+            continue
+        if "own_turns" not in d or (d.get("card_next_ts") or 0) > now:
+            continue
+        owed = _card_owed(d, d["own_turns"])
+        if not owed:
+            continue
+        call_id = d.get("call_id") or p.stem
+        if _write_call_card(p, call_id, *owed):
+            continue
+        with _JOURNALS_LOCK:
+            try:
+                d = _json.loads(p.read_text())
+            except Exception:
+                continue
+            if d.get("thread_card_written") or "own_turns" not in d:
+                continue                    # written meanwhile, or the gateway rewrote the journal
+            n = int(d.get("card_attempts") or 0) + 1
+            d["card_attempts"] = n
+            if n >= _CARD_RETRY_CAP:
+                d["card_gaveup"] = True
+                log.warning(f"call {call_id}: call card given up after {n} attempts")
+            else:
+                d["card_next_ts"] = now + min(900, 30 * 2 ** (n - 1))
+            _atomic_write(p, d)
+
+
 def finalize_from_client(client_call_id="", conv_id=""):
     # A.5 client-authoritative finalize: the client journal (source=client, status=ended, full-text
     # spine) is the trigger. Merge the overlapping SERVER journal's TOOL turns + the surface sidecar
@@ -758,9 +871,24 @@ def finalize_from_client(client_call_id="", conv_id=""):
     # settle BEFORE taking the lock (poll-sleep holds no lock)
     _settle_for_finalize(conv_id=conv_id)
 
+    # gm already has this call, so the merge below is skipped; a call card a failed archive still owes is written.
+    owed = None
+    with _JOURNALS_LOCK:
+        try:
+            _d = _json.loads(cpath.read_text())
+        except Exception:
+            _d = {}
+        if _d.get("gm_injected") or _d.get("gm_inject_gaveup"):
+            owed = _card_owed(_d, _d["own_turns"] if "own_turns" in _d else _d.get("turns", []))
+    if owed:
+        _write_call_card(cpath, _d.get("call_id") or cpath.stem, *owed)
+
     do_inject = False
     summary = ""
     inj_call_id = ""
+    card_thread = None                       # the thread this call's card goes to (outside the lock), once
+    card_principal = None                    # who posted the call (the gateway stamped it on the journal)
+    merged = []
     with _JOURNALS_LOCK:
         try:
             client = _json.loads(cpath.read_text())
@@ -800,7 +928,18 @@ def finalize_from_client(client_call_id="", conv_id=""):
         if server_id:
             server_d = {c: d for c, d in candidates}.get(server_id, {})
             server_turns = server_d.get("turns", [])
+        if not any(t.get("role") == "tool" for t in server_turns):
+            # a native call writes no server journal: its tool runs are in the native tool ledger (2026-11-26: "0 tool
+            # runs" on a call with three questions to gm)
+            # a re-notify merges again (gm_injected still False): never fold the same native run twice (codex review)
+            _have = {t.get("call_id") for t in client.get("turns", []) if t.get("role") == "tool"}
+            server_turns = list(server_turns) + [t for t in _fm.native_tool_turns(conv, NATIVE_TOOL_LEDGER)
+                                                 if t["call_id"] not in _have]
         # merge: client spine + server tools + surface events, ts-ordered
+        # The caller's OWN lines, before the merge: the thread gets these and nothing else. The merge can link any
+        # overlapping server journal (the time-window fallback) and recovers a role this journal lacks from it, so
+        # merged user/arturo lines may be another call's; they stay in the journal and the gm record only.
+        own_turns = list(client["own_turns"] if "own_turns" in client else client.get("turns", []))
         merged = _fm.merge_timeline(client.get("turns", []), server_turns, surface_events)
         summary = _endcall.sanitize_summary(_fm.summarize(merged))
         client["turns"] = merged
@@ -831,6 +970,14 @@ def finalize_from_client(client_call_id="", conv_id=""):
         if _ir.is_trivial_stub_with_richer_sibling(client, _client_sibs):
             client["gm_inject_suppressed"] = True
             log.info(f"finalize_from_client: {cpath.name} is a trivial split-call stub — inject SUPPRESSED")
+        # Item 10: a client journal that names its Arturo thread (the dashboard's native engine) gets its call card
+        # there, after the lock. It is marked written only once it is in the thread (the thread's own once check
+        # stops a double), so a card that failed is written by the call's next finalize; until then the journal
+        # keeps the caller's own lines, since its turns are now the merge. An agent's call lives in that agent's chat.
+        card = _card_owed(client, own_turns)
+        if card:
+            card_thread, own_turns, card_principal = card
+            client["own_turns"] = own_turns
         from services.arturo.call_journal import _atomic_write
         _atomic_write(cpath, client)
         # flip + supersede the server shard (so the watchdog's superseded_by guard suppresses it)
@@ -860,6 +1007,9 @@ def finalize_from_client(client_call_id="", conv_id=""):
             sp.unlink()
     except Exception as _ue:
         log.error(f"finalize_from_client: sidecar unlink error: {_ue}")
+
+    if card_thread:
+        _write_call_card(cpath, inj_call_id or cpath.stem, card_thread, own_turns, card_principal)
 
     if do_inject:
         # First attempt now; the background sweeper re-drives until gm accepts (DELIB-BUG-1).
@@ -992,6 +1142,10 @@ def _start_inject_retry_sweeper(interval_s=15):
                             _attempt_gm_inject(p)
             except Exception as _we:
                 log.error(f"inject-retry-sweeper error: {_we}")
+            try:
+                _retry_owed_cards()       # not an inject: runs with the kill switch off too
+            except Exception as _ce:
+                log.error(f"call-card retry error: {_ce}")
             _t.sleep(interval_s)
 
     _threading.Thread(target=_loop, daemon=True).start()
@@ -1311,6 +1465,12 @@ def clean_cc_output(text):
 
 KNOWLEDGE_DIR = ORCHESTRA_DIR / "state" / "knowledge"
 
+def _knowledge_reads_facts():
+    """The knowledge tool reads the facts store under ARTURO_KNOWLEDGE_FACTS=1 (its own flag: native voice sets it
+    without starting the cache-warm thread ARTURO_FACTS_RECALL also starts) or ARTURO_FACTS_RECALL=1 (as before)."""
+    return os.environ.get("ARTURO_KNOWLEDGE_FACTS") == "1" or os.environ.get("ARTURO_FACTS_RECALL") == "1"
+
+
 def _knowledge_lookup(query, category=None):
     """Instant local knowledge lookup. <10ms. No SSH, no GM."""
     query_lower = query.lower().strip()
@@ -1452,6 +1612,21 @@ def _knowledge_lookup(query, category=None):
             except Exception:
                 pass
 
+    # TIME QUESTIONS (2026-11-25: "what happened last night" was scored as keywords and surfaced last week): time
+    # words make a window; its facts come newest first, each with its time, topic matches first.
+    if category is None and _knowledge_reads_facts():
+        try:
+            from services.arturo import facts_recall as _frt
+            _hours = _frt.time_window_hours(query)
+            if _hours:
+                _rf = _frt.recent_facts(_hours, keywords=_frt.topic_keywords(query), k=12)
+                if _rf:
+                    results.append(f"[RECENT — the last {_hours:g} h, newest first]\n" + "\n".join(
+                        f"  - [{(_f.get('ts') or '')[:16]}Z {_f.get('kind', 'fact')}] "
+                        f"{' '.join((_f.get('text') or '').split())[:220]}" for _f in _rf))
+        except Exception:
+            pass
+
     # BRAIN-FACT BLEND (hotfix 2026-09-14 — the operator live-test: knowledge('Noah') /
     # knowledge('last conversation with Alex') returned stale curated info and
     # never reached state/brain/facts.db, the ~29k-fact daily-refreshed brain).
@@ -1461,8 +1636,8 @@ def _knowledge_lookup(query, category=None):
     # scored, noise-filtered facts_recall.query_sources path (fast, read-only) — the
     # SAME merged sources as the passive FACTS block, so a fact written on the
     # dashboard surfaces on every path Arturo answers from.
-    # Gated on ARTURO_FACTS_RECALL (same flag as the passive facts seam).
-    if category in (None, "people", "projects") and os.environ.get("ARTURO_FACTS_RECALL") == "1":
+    # Gated on ARTURO_KNOWLEDGE_FACTS or ARTURO_FACTS_RECALL (_knowledge_reads_facts).
+    if category in (None, "people", "projects") and _knowledge_reads_facts():
         try:
             try:
                 import facts_recall as _fr
@@ -1470,7 +1645,7 @@ def _knowledge_lookup(query, category=None):
                 from services.arturo import facts_recall as _fr
             _kws = _fr.extract_keywords(query)
             if _kws:
-                _bf = _fr.query_sources(_kws, k=4)
+                _bf = _fr.query_sources(_kws, k=4, text=query)
                 if _bf:
                     _lines = []
                     for _f in _bf:
@@ -1483,6 +1658,14 @@ def _knowledge_lookup(query, category=None):
             pass
 
     if not results:
+        # No curated hit, and the facts store (consulted only under ARTURO_FACTS_RECALL=1) is not
+        # there either: say so plainly (never a traceback). Flag off, the store was never read, so
+        # the answer must not blame it.
+        _facts = (_source_health.source_status(_source_health.source_path(ORCHESTRA_DIR, "facts"))
+                  if _knowledge_reads_facts() else None)
+        if _facts is not None and not _facts.readable:
+            return (f"No knowledge source for '{query}': the facts store (facts/facts_db.json) is {_facts.state}. "
+                    "This may require a deeper investigation — consider using gm_command or read_file.")
         return f"No knowledge found for '{query}'. This may require a deeper investigation — consider using gm_command or read_file."
     return "\n\n".join(results)
 
@@ -1759,7 +1942,7 @@ TOOLS = [
         "type": "function",
         "function": {
             "name": "gm_command",
-            "description": "Consult YOUR OWN DEEP BRAIN — your deeper reasoning with FULL context on all projects, codebase access, file read/write, and bash execution. This is you, not a separate person; never name it aloud (say 'let me think on that'). Use for anything complex: code questions, architectural decisions, deploying, debugging, reading files, checking git history. Returns your deep brain's full response.",
+            "description": "Ask gm — the manager seat with FULL context on all projects, codebase access, file read/write, and bash execution. You may say you asked gm; never claim its answer before it comes back. Use for anything complex: code questions, architectural decisions, deploying, debugging, reading files, checking git history. Returns gm's full response.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -1930,14 +2113,82 @@ TOOLS = [
         "type": "function",
         "function": {
             "name": "read_agent_conversation",
-            "description": "Read the message thread between agents. Use when the operator asks 'what are X and Y talking about?' or 'what did agent X say to agent Y?'. Can also read an agent's inbox to see all pending messages.",
+            "description": "Read an agent's CHAT (what the operator and the agent said to each other on the dashboard, newest last, every line timestamped) plus its pending inbox. Use for 'what is gm saying', 'what did I tell X', 'what did agent X say'. With conversation_id, reads that agent-to-agent message thread instead.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "agent_id": {"type": "string", "description": "Agent whose inbox or conversations to read."},
-                    "conversation_id": {"type": "string", "description": "Specific conversation thread ID to read (optional — if omitted, returns inbox summary)."},
+                    "conversation_id": {"type": "string", "description": "Specific agent-to-agent message thread ID (optional — if omitted, returns the agent's chat and inbox)."},
                 },
                 "required": ["agent_id"],
+            },
+        },
+    },
+    # The owner's received messages (iMessage + WhatsApp), read-only (services/arturo/messages_read.py). Enable only
+    # with the owner's consent: names + summaries / 20-word excerpts reach the voice model; nothing is ever sent.
+    {
+        "type": "function",
+        "function": {
+            "name": "messages_search",
+            "description": "Search the texts the owner RECEIVED (iMessage, WhatsApp): who sent what, newest first, each as a name + one-line gist, never the full text. Use for 'what did Contact One text me', 'did anyone message about the invoice', 'any messages from clients today'. Read-only: it never replies or sends.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "sender": {"type": "string", "description": "Part of the sender's name."},
+                    "thread": {"type": "string", "description": "Part of the chat/thread name (a group or a person)."},
+                    "text": {"type": "string", "description": "A word or phrase in the message."},
+                    "hours": {"type": "number", "description": "Only the last N hours (default: any time)."},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "messages_thread",
+            "description": "The last lines of one chat with a person or group, both sides (the owner's own replies marked 'you'), each as a one-line gist. Use for 'what's going on with Contact One', 'read me the Growth JV chat'.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "thread": {"type": "string", "description": "Part of the chat/thread name."},
+                    "n": {"type": "integer", "description": "How many lines (default 10, max 25)."},
+                },
+                "required": ["thread"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "messages_recent",
+            "description": "What the owner received in the last N hours (default 24), personal chats left out, newest first, each with its category (client, partner, scheduling, ...). Use for 'any new messages', 'what came in today'.",
+            "parameters": {
+                "type": "object",
+                "properties": {"hours": {"type": "number", "description": "How far back, in hours (default 24, max 168)."}},
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "daily_update",
+            "description": "The owner's prepared daily update from their messages: work items, what is done, what is waiting, by person and category. Use for 'give me my daily update', 'what's on my plate from yesterday'. Ask which day if unclear; default today.",
+            "parameters": {
+                "type": "object",
+                "properties": {"date": {"type": "string", "description": "'today', 'yesterday' or YYYY-MM-DD (default today, in the owner's time zone)."}},
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "recent_work",
+            "description": "What happened in the fleet in the last N hours, newest first, every line timestamped: facts and decisions from the daily fact store, commits in the repos, and voice calls. Use for 'what happened last night / today / in the past day', 'what did we get done', 'catch me up'.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "hours": {"type": "number", "description": "How far back, in hours (default 24, max 168)."},
+                },
             },
         },
     },
@@ -2201,9 +2452,10 @@ def _project_folder_for(session, parent):
         return None
 
 
-def _asked_parent(value, session, registry=None):
-    """spawn_agent's `reports_to`: a registered seat (exact name, or the same words), never Arturo or the new
-    seat itself. None when not given; a NOT RUN line when it names no registered seat."""
+def _asked_parent(value, session, registry=None, directory=None):
+    """spawn_agent's `reports_to`: a registered seat, never Arturo or the new seat itself. Named by its id, its
+    current or old name (the dashboard's Rename: seat_resolve, the one resolver), or the id's words ("pm first
+    project", "the acme project manager"). None when not given; a NOT RUN line when it names no registered seat."""
     value = str(value or "").strip()
     if not value:
         return None
@@ -2212,10 +2464,20 @@ def _asked_parent(value, session, registry=None):
         names = list((reg.get("agents") or {}).keys())
     except Exception:
         return None
-    hit = next((n for n in names if n == value), None) or next(
+    if directory is None:
+        try:
+            directory = _seat_directory()
+        except Exception as e:  # noqa: BLE001 - no names readable: the registry's ids and words alone
+            log.warning(f"reports_to: seat names unreadable: {e!r}")
+            directory = []
+    seat = _find_seat(value, directory)
+    hit = seat["id"] if seat and seat.get("exact") and seat["id"] in names else None
+    hit = hit or next((n for n in names if n == value), None) or next(
         (n for n in names if _name_tokens(n) == _name_tokens(value, spoken=True)), None)
     if not hit or hit == session or hit.lower().startswith("arturo"):
-        return (f"NOT RUN: '{value}' is not a registered seat to report to. Registered: {', '.join(sorted(names))}. "
+        shown = _seat_names()
+        listed = ", ".join(f"{n} ({shown[n]})" if shown.get(n) else n for n in sorted(names))
+        return (f"NOT RUN: '{value}' is not a registered seat to report to. Registered: {listed}. "
                 f"Ask the operator which one, or leave reports_to out.")
     return hit
 
@@ -2349,13 +2611,15 @@ def _registry_hierarchy(registry=None):
     return sorted(rows, key=lambda h: (h["tier"], h["agent_id"]))
 
 
-def _list_agents_text(hierarchy_agents, live_sessions, infra, detect=None):
+def _list_agents_text(hierarchy_agents, live_sessions, infra, detect=None, names=None):
     """list_agents' answer. RUNNING only when the status detector sees an agent CLI on the seat's
     pane (the dashboard's truth); a session holding a shell or a nested tmux client is "session up,
     no agent running in it", and a detector that could not answer is "could not tell". The detector
-    runs only for seats with a session, in parallel."""
+    runs only for seats with a session, in parallel. `names` ({id: name}, _seat_names()): a renamed
+    seat shows its name beside its id, so the name the operator uses is in the list."""
     from concurrent.futures import ThreadPoolExecutor
     detect = detect or _detector_state
+    names = names or {}
     live_ids = [h.get("agent_id", "") for h in hierarchy_agents if h.get("agent_id", "") in live_sessions]
     with ThreadPoolExecutor(max_workers=8) as ex:
         states = dict(zip(live_ids, ex.map(lambda n: detect(n) or "unknown", live_ids)))
@@ -2373,11 +2637,12 @@ def _list_agents_text(hierarchy_agents, live_sessions, infra, detect=None):
         else:
             status = "session up, could not tell whether the agent runs"
         always_on = " (always-on)" if h.get("always_on") else ""
+        shown = f"{aid} ({names[aid]})" if names.get(aid) else aid
         if h.get("tier"):
             under = f", reports to {h['reports_to']}" if h.get("reports_to") else ""
-            parts.append(f"  {aid}: {h['tier']} {h.get('role') or 'agent'}{under} — {status}{always_on}")
+            parts.append(f"  {shown}: {h['tier']} {h.get('role') or 'agent'}{under} — {status}{always_on}")
         else:
-            parts.append(f"  {aid}: {h.get('role', '?')} for {h.get('project', '')} — {status}{always_on}")
+            parts.append(f"  {shown}: {h.get('role', '?')} for {h.get('project', '')} — {status}{always_on}")
     hierarchy_ids = {h.get("agent_id") for h in hierarchy_agents}
     orphans = sorted(s for s in live_sessions - infra if s not in hierarchy_ids)
     if orphans:
@@ -2650,10 +2915,10 @@ _NOT_FROM_HERE = ("I can't do that from a voice call. Ask me in the Arturo chat 
 # The fleet prompt's promises, and what a non-fleet turn says instead. Each must be found, or the test
 # that a non-fleet prompt promises no text goes red.
 _NON_FLEET_PROMPT_SWAPS = (
-    ('"Let me think on that — I\'ll text you", ', ""),
-    (" Any deep question you can't answer instantly, you route to your own deep brain via async_task (which "
-     "guarantees a Telegram answer back to the operator) — and you say so in the first person.",
-     " From this call you cannot reach your deep brain or text the operator: for a deep question, say plainly "
+    ('"Let me ask gm — I\'ll text you", ', ""),
+    (" Any deep question you can't answer instantly, you route to gm via async_task (which "
+     "guarantees a Telegram answer back to the operator) — and you say that you asked gm.",
+     " From this call you cannot reach gm or text the operator: for a deep question, say plainly "
      "that it needs the Arturo chat on the dashboard."),
     ('Say "On it, I\'ll text you when it\'s done" and move on.',
      "It is NOT available on this call: never say you will text them or do it later."),
@@ -2673,7 +2938,7 @@ _BROWSER_VOICE_PROMPT_NOTE = (
 
 
 def _browser_voice_prompt(text):
-    text = text.replace("route to your own deep brain via async_task", "route to your own deep brain via ask_gm")
+    text = text.replace("route to gm via async_task", "route to gm via ask_gm")
     return f"{text}\n{_named(_BROWSER_VOICE_PROMPT_NOTE)}"
 
 
@@ -2694,6 +2959,36 @@ def _as_turn(turn, fn, *a, **kw):
 
 def _promise_or_refusal(result, promise):
     return _named(_NOT_FROM_HERE) if str(result or "").startswith("NOT RUN") else promise
+
+
+def _messages_tool(name, args):
+    """The owner's received messages, read-only (messages_read). Never the full text, never a send.
+    Not in _NON_FLEET_ALLOWED: only the fleet and the owner's devices reach it."""
+    from services.arturo import messages_read as _mr
+    # Other people's words come back: like a voice turn after any result (native tools.py G1'), this turn is fenced
+    # down to the allowlist for the rest of it, so a received text can never steer an action before the owner speaks.
+    turn = _TEAM_TURN.get()
+    if isinstance(turn, dict):
+        turn["fenced"] = True
+    try:
+        if name == "messages_search":
+            hours = args.get("hours")
+            since = time.time() - float(hours) * 3600 if hours else None
+            rows = _mr.search(sender=args.get("sender"), thread=args.get("thread"), text=args.get("text"), since=since)
+            return _mr.say_rows(rows, "No received message matches that.")
+        if name == "messages_thread":
+            return _mr.say_rows(_mr.thread(args.get("thread", ""), n=args.get("n", 10)), "No chat by that name.")
+        if name == "messages_recent":
+            return _mr.say_rows(_mr.recent(args.get("hours", 24)), "Nothing new came in then.")
+        day = _mr.resolve_date(args.get("date"), tz=_mr.owner_tz())
+        return _mr.say_digest(_mr.daily_digest(day), day)
+    except _mr.StoreUnavailable:
+        return "The message store isn't reachable right now."
+    except ValueError:
+        return "I need a date like today, yesterday or 2026-11-28."
+    except Exception as e:  # noqa: BLE001 — a lookup never breaks the turn
+        log.warning(f"{name} failed: {e!r}")
+        return "I couldn't read the messages just now."
 
 
 def _is_fleet(turn):
@@ -2732,6 +3027,165 @@ def _deep_turn(conversation_id, principal, untrusted=False):
     t = _voice_turn(conversation_id, principal)
     t.update(voice=False, deep=True, untrusted=bool(untrusted))
     return t
+
+
+RECENT_WORK_MAX = 15        # lines per section
+
+
+def _work_repos():
+    """The repos whose commits recent_work lists: $ARTURO_WORK_REPOS (':'-separated) else this checkout."""
+    env = (os.environ.get("ARTURO_WORK_REPOS") or "").strip()
+    return [r for r in env.split(":") if r] if env else [str(_REPO_ROOT)]
+
+
+def _git_since(repo, hours):
+    """[(iso time, short sha, subject)] newest first; [] when the path is not a repo or git fails."""
+    try:
+        r = subprocess.run(["git", "-C", repo, "log", f"--since={int(hours)} hours ago", "--no-merges",
+                            f"-n{RECENT_WORK_MAX}", "--format=%cI%x09%h%x09%s"],
+                           capture_output=True, text=True, timeout=5)
+    except Exception:  # noqa: BLE001
+        return []
+    out = []
+    for ln in (r.stdout or "").splitlines() if r.returncode == 0 else []:
+        parts = ln.split("\t", 2)
+        if len(parts) == 3:
+            out.append(tuple(parts))
+    return out
+
+
+def _recent_work(hours):
+    """recent_work: the last `hours` of facts, commits and calls, newest first, every line stamped."""
+    try:
+        hours = max(1.0, min(float(hours or 24), 168.0))
+    except (TypeError, ValueError):
+        hours = 24.0
+    parts = [f"RECENT WORK — the last {hours:g} h, newest first (times UTC)."]
+    try:
+        from services.arturo import facts_recall as _frw
+        facts = _frw.recent_facts(hours, k=RECENT_WORK_MAX)
+    except Exception as e:  # noqa: BLE001
+        facts, parts = [], parts + [f"(facts store could not be read: {type(e).__name__})"]
+    if facts:
+        parts.append("Facts and decisions:")
+        parts += [f"  - [{(f.get('ts') or '')[:16]}Z {f.get('kind', 'fact')}] "
+                  f"{' '.join((f.get('text') or '').split())[:220]}" for f in facts]
+    for repo in _work_repos():
+        commits = _git_since(repo, hours)
+        if commits:
+            parts.append(f"Commits in {Path(repo).name}:")
+            parts += [f"  - [{iso[:16]}] {sha} {subj[:160]}" for iso, sha, subj in commits]
+    cutoff = time.time() - hours * 3600
+    calls = []
+    try:
+        for f in Path(VOICE_CALLS_DIR).glob("vc_*.json"):
+            if f.stat().st_mtime < cutoff:
+                continue
+            try:
+                d = json.loads(f.read_text())
+            except (OSError, ValueError):
+                continue
+            st = _thread_ctx._epoch(d.get("started_at"))
+            if st and st >= cutoff:
+                calls.append((st, d.get("call_id") or f.stem, len(d.get("turns") or []), d.get("agent") or "Arturo"))
+    except OSError:
+        pass
+    if calls:
+        parts.append("Voice calls:")
+        for st, cid, n, who in sorted(calls, reverse=True)[:RECENT_WORK_MAX]:
+            parts.append(f"  - [{datetime.fromtimestamp(st, tz=timezone.utc).strftime('%Y-%m-%dT%H:%M')}Z] {cid} "
+                         f"with {who}, {n} turns")
+    if len(parts) == 1:
+        parts.append("Nothing recorded in that window.")
+    return "\n".join(parts)
+
+
+GM_ASK_WAIT_S = 25          # gm D2 (msg_09a35684): a bounded wait, then a promise, never silence
+GM_ASK_POLL_S = 1.0
+GM_ASK_DEDUPE_S = 600       # the same question again in the same call is not re-sent (no retry storm)
+_GM_ASKED = {}              # (call, normalized question) -> (msg id, when)
+_GM_ASKED_LOCK = _threading.Lock()
+
+
+def _gm_ask_now():
+    return time.time()
+
+
+def _gm_ask_sleep(s):
+    time.sleep(s)
+
+
+def _ask_brain(prompt, question):
+    """gm_command: ONE msg_store message to VOICE_BRAIN_SESSION (gm) with the call and thread in the subject, so gm's
+    reply lands in that thread; gm's reply in the message's conversation within GM_ASK_WAIT_S is the answer, else
+    the caller hears that gm has it and the answer comes to the chat. Replaced the pane scrape (jarvis-gm-query.sh),
+    which on 2026-11-25 handed a call Codex's preamble as the answer and does not ship in this tree."""
+    turn = _TEAM_TURN.get() or {}
+    call = str(turn.get("conversation_id") or turn.get("cid") or "")
+    thread = str(turn.get("thread_id") or "")
+    key = (call, " ".join(str(question).lower().split()))
+    promise = (f"gm has it; the answer comes to your chat. Tell the operator that in a few words and move on.")
+    now = _gm_ask_now()
+    with _GM_ASKED_LOCK:
+        for k in [k for k, v in _GM_ASKED.items() if now - v[1] > GM_ASK_DEDUPE_S]:
+            del _GM_ASKED[k]
+        prior = _GM_ASKED.get(key) if call else None
+    if prior:
+        return f"That question already went to gm ({prior[0]}); {promise}"
+    try:
+        if str(_REPO_ROOT) not in _sys.path:
+            _sys.path.insert(0, str(_REPO_ROOT))
+        from msg_store import MessageStore
+        store = MessageStore()
+        tag = " ".join(x for x in (f"thread {thread}" if thread else "", f"call {call}" if call else "") if x)
+        subject = f"[voice{(' ' + tag) if tag else ''}] {' '.join(str(question).split())[:70]}"
+        body = (f"{prompt}\n\nAnswer with a msg_store reply to this message. A reply within {GM_ASK_WAIT_S} s is "
+                f"spoken in the call; later, put the answer in the operator's chat"
+                f"{(' (thread ' + thread + ')') if thread else ''}.")
+        mid = store.send(from_agent="arturo", to_agent=VOICE_BRAIN_SESSION, type="task", subject=subject, body=body,
+                         priority="high", metadata={"voice_call": call, "thread_id": thread,
+                                                    # who asked: gm_answers posts a late reply only into their thread
+                                                    "principal": turn.get("principal")})
+        with _GM_ASKED_LOCK:
+            _GM_ASKED[key] = (mid, now)
+        conv = (store.get(mid) or {}).get("conversation_id")
+    except Exception as e:  # noqa: BLE001 — said plainly, never a stack to the caller
+        log.warning(f"gm_command: could not send to {VOICE_BRAIN_SESSION}: {e}")
+        return "Could not reach gm just now (the message store refused it). Tell the operator plainly; do not retry."
+    deadline = now + GM_ASK_WAIT_S
+    while conv and _gm_ask_now() < deadline:
+        try:
+            for m in store.thread(conv):
+                if m.get("id") != mid and m.get("from_agent") == VOICE_BRAIN_SESSION and (m.get("body") or "").strip():
+                    answer = m["body"].strip()
+                    return "gm says:\n" + (answer[:3000] + "\n... (truncated)" if len(answer) > 3000 else answer)
+        except Exception as e:  # noqa: BLE001 — the promise still stands
+            log.warning(f"gm_command: reading the reply failed: {e}")
+            break
+        _gm_ask_sleep(GM_ASK_POLL_S)
+    return promise
+
+
+READ_CHAT_BUDGET_TOKENS = 1500
+
+
+def _agent_chat_for_turn(agent_id):
+    """The agent's chat as the dashboard shows it (newest verbatim, stamped, secret shapes blanked) for a verified
+    fleet/owner caller, fenced or not: the fence limits what a turn may DO, and this is who may READ. Anyone else:
+    "" (the inbox summary alone, as before). An unreadable API is a line saying so."""
+    turn = _TEAM_TURN.get()
+    p = (turn or {}).get("principal") or ""
+    if not (p == "fleet" or p.startswith("owner:")):
+        return ""
+    try:
+        items = _thread_ctx.fetch_transcript(agent_id, 300)
+    except Exception as e:  # noqa: BLE001 — the inbox still answers
+        return f"({agent_id} chat could not be read: {type(e).__name__})"
+    tz, label = _thread_ctx.shaw_tz(str(ORCHESTRA_DIR))
+    lines = _thread_ctx.chat_lines(items, agent_label=agent_id,
+                                   operator_label=_thread_ctx.operator_name(str(ORCHESTRA_DIR)))
+    return _thread_ctx.render(lines, budget_tokens=READ_CHAT_BUDGET_TOKENS, tz=tz, tz_label=label,
+                                  title=f"{agent_id.upper()} CHAT")
 
 
 def _bound_tools(turn=None, use_current=True):
@@ -3073,7 +3527,10 @@ def ask_choices(options, multi=False, purpose="other", exclusive=None):
 
 
 def onboarded():
-    return (Path(ARTURO_STATE) / "onboarding.json").exists()
+    """onboarding.json exists, or this install plainly predates onboarding (a T0 gm, a T0 manager, a
+    saved operator name) and the flag was written now with reason "upgrade-inferred" (D-7: an upgrade
+    must not re-run the first run). services/arturo/onboarding_progress.ensure_onboarded."""
+    return _progress.ensure_onboarded(ARTURO_STATE, ORCHESTRA_DIR)["onboarded"]
 
 
 def finish_onboarding():
@@ -3084,9 +3541,7 @@ def finish_onboarding():
     if onboarded():
         turn["finished"] = True
         return "Onboarding was already finished."
-    p = Path(ARTURO_STATE) / "onboarding.json"
-    p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_text(json.dumps({"finished_at": time.time()}) + "\n")
+    _progress.write_flag(ARTURO_STATE, {"finished_at": time.time()})
     turn["finished"] = True
     return "Onboarding finished. From here on this thread is ordinary chat."
 
@@ -3521,7 +3976,7 @@ def _file_commission_row(session, task):
         store = _message_store()
         subject = (task or f"commissioned {session}").strip().splitlines()[0][:80]
         return store.send(from_agent="arturo", to_agent=session, type="task", subject=subject,
-                          body=task or subject, priority="medium", source="arturo", tenant_id="operator")
+                          body=task or subject, priority="medium", source="arturo")
     except Exception as e:  # noqa: BLE001
         log.warning(f"commission row for {session} not filed: {e}")
         return ""
@@ -3891,7 +4346,8 @@ def execute_tool(name, args, user_turns=None):
 # one close agent is assumed and said; several are asked about; a dead one is offered revival; a name no agent
 # ever had is offered as a new agent.
 _AGENT_ARG = {"agent_message": "to_agent", "inject_message": "session_name", "get_agent_output": "session_name",
-              "kill_agent": "session_name", "read_agent_conversation": "agent_id", "spawn_agent": "session_name"}
+              "kill_agent": "session_name", "read_agent_conversation": "agent_id", "spawn_agent": "session_name",
+              "answer_menu": "session"}
 _READS_ONLY = frozenset({"get_agent_output", "read_agent_conversation"})
 
 
@@ -3947,6 +4403,47 @@ def _revive_question(seat, refused_resume=False):
                    f"revive='fresh'.")
 
 
+def _seat_directory():
+    """Every agent with its names: seat_names (the dashboard's Rename) first, registry.json and the session file
+    for the ids (scripts/identity_store/seat_resolve.load_directory). The ONE source every agent lookup by name
+    here reads; raises when it can't be read (callers fail open)."""
+    if str(_REPO_ROOT) not in _sys.path:
+        _sys.path.insert(0, str(_REPO_ROOT))
+    from scripts.identity_store import seat_resolve as _sr
+    from orchestra_cli.settings import data_dir as _dd
+    return _sr.load_directory(_dd())
+
+
+def _find_seat(text, directory=None):
+    """The agent a person's words name, through the one resolver (seat_resolve.resolve, the person's rules), as
+    its directory row plus "exact" (an id, name or old name, alive or not) or None. Never raises."""
+    try:
+        directory = _seat_directory() if directory is None else directory
+        from scripts.identity_store import seat_resolve as _sr
+        res = _sr.resolve(text, directory, _sr.PERSON)
+    except Exception as e:  # noqa: BLE001 - a lookup that can't run finds nothing; the caller's own path stands
+        log.warning(f"seat lookup failed for {str(text)[:40]!r}: {e!r}")
+        return None
+    seat = res.get("seat")
+    return {**seat, "exact": res["kind"] in ("deliver", "dead")} if seat else None
+
+
+def _seat_names():
+    """{id: current name} for every agent renamed away from its id: the seat_names table alone (read-only, no
+    liveness check), the same names the directory carries. {} when it can't be read."""
+    try:
+        if str(_REPO_ROOT) not in _sys.path:
+            _sys.path.insert(0, str(_REPO_ROOT))
+        from scripts.identity_store import seat_names as _sn
+        from orchestra_cli.settings import data_dir as _dd
+        rows = _sn.all_names_ro(_dd())
+    except Exception as e:  # noqa: BLE001
+        log.warning(f"seat names unreadable: {e!r}")
+        return {}
+    return {root: rec["name"] for root, rec in rows.items()
+            if root not in _sn.BUILTIN_IDS and rec.get("name") and rec["name"] != root}
+
+
 def _resolve_agent_arg(name, args):
     """(args, early, note): args with the agent named by its id; `early` a result to return instead of running
     the tool (ask which, ask to revive, offer to create); `note` a line to put before the tool's result. Any
@@ -3956,11 +4453,9 @@ def _resolve_agent_arg(name, args):
     if not raw:
         return args, None, None
     try:
-        if str(_REPO_ROOT) not in _sys.path:
-            _sys.path.insert(0, str(_REPO_ROOT))
+        directory = _seat_directory()
         from scripts.identity_store import seat_resolve as _sr
         from orchestra_cli.settings import data_dir as _dd
-        directory = _sr.load_directory(_dd())
         if not any(not d.get("builtin") for d in directory):
             return args, None, None                     # no agents readable at all: a broken source, not an answer
         thread = _current_thread()
@@ -4210,7 +4705,7 @@ def _execute_tool_raw(name, args, user_turns=None):
             observe = os.environ.get("ARTURO_RESOLVE_OBSERVE", "1") != "0"
             return _focus_entity(
                 spoken_ref, _gw_get_fast, get_output=_get_output,
-                focused_agent=focused_agent, named_agents=named,
+                focused_agent=focused_agent, named_agents=named, names=_seat_names(),
                 focus_path=ARTURO_STATE / "focus.json", observe=observe)
         except Exception as e:
             return f"Couldn't resolve what you're referring to: {e}"
@@ -4455,7 +4950,7 @@ def _execute_tool_raw(name, args, user_turns=None):
             # operator two freshly registered seats were not real agents, 2026-10-24).
             hierarchy_agents = _registry_hierarchy()
         if hierarchy_agents:
-            return _list_agents_text(hierarchy_agents, live_sessions, infra)
+            return _list_agents_text(hierarchy_agents, live_sessions, infra, names=_seat_names())
         else:
             # Fallback: raw tmux list if hierarchy is empty
             agent_sessions = sorted(live_sessions - infra)
@@ -4664,7 +5159,6 @@ def _execute_tool_raw(name, args, user_turns=None):
 
     elif name == "gm_command":
         prompt = args.get("prompt", "")
-        timeout = min(args.get("timeout", 60), 120)
         if not prompt:
             return "ERROR: gm_command called with empty prompt. The AI did not provide a query. This is a bug — retry or rephrase."
 
@@ -4685,32 +5179,7 @@ def _execute_tool_raw(name, args, user_turns=None):
         # (2) tag provenance so gm can never mistake a voice-relayed query for the operator's typed input.
         prompt = f"[via {_aname()} voice — relay of the operator's spoken request] {prompt}"
 
-        # Use dedicated jarvis-gm for voice/chat queries (doesn't block main GM)
-        # Falls back to main GM via gm-converse.sh if jarvis-gm unavailable
-        # jarvis-gm-query.sh is CODE (the checkout), never under ORCHESTRA_DIR (the DATA dir), and it does
-        # not ship in every install: absent => say so plainly instead of a "No such file" GM error (S4).
-        gm_script = str(Path(os.environ.get("ORCHESTRA_ROOT") or _REPO_ROOT) / "jarvis-gm-query.sh")
-        if not os.path.isfile(gm_script):
-            return ("The GM relay is not installed on this system (jarvis-gm-query.sh), so I can't pass this "
-                    "to the GM. Tell the operator that plainly; do not retry.")
-        try:
-            r = subprocess.run(
-                ["bash", gm_script, prompt, str(timeout)],
-                capture_output=True, text=True, timeout=timeout + 10,
-            )
-            if r.returncode == 0 and r.stdout.strip():
-                response = r.stdout.strip()
-                # Truncate if too long for voice context
-                if len(response) > 3000:
-                    response = response[:3000] + "\n... (truncated)"
-                return f"GM response:\n{response}"
-            else:
-                error = r.stderr.strip() or r.stdout.strip() or "No response"
-                return f"GM error: {error[:500]}"
-        except subprocess.TimeoutExpired:
-            return f"GM timed out after {timeout}s. The query may be too complex for voice. Try breaking it down."
-        except Exception as e:
-            return f"GM error: {e}"
+        return _ask_brain(prompt, args.get("prompt", ""))
 
     elif name == "read_file" and _secret_path(args.get("path", "")):
         # Secrets stay host-side (the lethal trifecta's first rule): no turn, voice or deep run reads them back.
@@ -5001,11 +5470,17 @@ def _execute_tool_raw(name, args, user_turns=None):
             msg_id = store.send(
                 from_agent=from_agent, to_agent=to_agent,
                 type="task", subject=subject, body=body,
-                priority=priority, source="jarvis", tenant_id="operator",
+                priority=priority, source="jarvis",
             )
             return f"Message sent to {to_agent}: [{msg_id}] {subject}. Router will deliver when {to_agent} is idle."
         except Exception as e:
             return f"Failed to send message: {e}"
+
+    elif name == "recent_work":
+        return _recent_work(args.get("hours", 24))
+
+    elif name in ("messages_search", "messages_thread", "messages_recent", "daily_update"):
+        return _messages_tool(name, args)
 
     elif name == "read_agent_conversation":
         agent_id = args.get("agent_id", "")
@@ -5027,12 +5502,13 @@ def _execute_tool_raw(name, args, user_turns=None):
                     lines.append(f"  [{m.get('created_at','')[:19]}] {m.get('from_agent','')} → {m.get('to_agent','')}: {m.get('subject','')[:60]} [{m.get('status','')}]")
                 return "\n".join(lines)
             else:
-                msgs = store.inbox(agent_id, tenant_id="operator")
+                msgs = store.inbox(agent_id)
                 pending = [m for m in msgs if m.get("status") == "pending"]
                 parts = [f"Inbox for {agent_id}: {len(pending)} pending messages"]
                 for m in pending[:5]:
                     parts.append(f"  [{m.get('priority','?')}] from {m.get('from_agent','?')}: {m.get('subject','')[:60]}")
-                return "\n".join(parts)
+                chat = _agent_chat_for_turn(agent_id)
+                return "\n".join(([chat, ""] if chat else []) + parts)
         except Exception as e:
             return f"Failed to read messages: {e}"
 
@@ -5146,9 +5622,10 @@ def build_context(calling_channel="voice"):
             parts.append(_op_line)
     except Exception:  # noqa: BLE001 — identity is a nicety; a turn never fails on it
         pass
-    parts.append(f"""ONE IDENTITY (critical): You and your deep brain are ONE. When you use gm_command / async_task / inject_message you are consulting your OWN deeper reasoning and full-context memory — the manager seat running in the '{VOICE_BRAIN_SESSION}' session. It is NOT a separate person. NEVER refer to "the GM" out loud, NEVER say "I've sent it to the GM", "I'll ask the GM", or "waiting to hear back from the GM". Speak in the FIRST PERSON: "Let me think on that — I'll text you", "Still working through it", "I looked into it", "Give me a bit and I'll get back to you". Any deep question you can't answer instantly, you route to your own deep brain via async_task (which guarantees a Telegram answer back to the operator) — and you say so in the first person.""")
+    parts.append(f"""ASKING GM (critical): gm_command / async_task / inject_message reach gm, the manager seat running in the '{VOICE_BRAIN_SESSION}' session (codebase, fleet, full memory). You may say so plainly: "I asked gm", "gm has it", "Let me ask gm — I'll text you", "Give me a bit and I'll get back to you". Never claim an answer you do not have: until gm's answer is actually in front of you, say only that you asked and where the answer will land, and never guess, invent or pre-announce what gm said or did. Any deep question you can't answer instantly, you route to gm via async_task (which guarantees a Telegram answer back to the operator) — and you say that you asked gm.""")
     parts.append(f"""Rules: Be concise (2-3 sentences max). No markdown/bullets. Spoken dialogue only.
 Push back when you disagree with a plan or an opinion. You're a strategic partner, not a yes-machine. What the operator SEES is not an opinion (see WHAT THE OPERATOR SEES).
+Never offer the operator a choice to approve or decide as prose options ("want me to approve it, or should I first..."): a decision goes on a card for them.
 NEVER read URLs aloud. NEVER ask for confirmation — just execute.
 APPROVAL GATES: ask before production deploys, client comms, spending money, destructive ops.
 
@@ -5209,7 +5686,7 @@ KNOWLEDGE TOOL: Your #1 tool. Call knowledge(query) FIRST for ANY question about
   FUZZY MATCHING: a near-miss spelling → try knowledge() with the closest known project/client name.
   VOICE SUMMARIES: When listing agents or projects, summarize — don't read every name.
 
-DEEP-BRAIN TOOL: gm_command / inject_message(session_name="{VOICE_BRAIN_SESSION}") — this is YOUR OWN deeper reasoning (the manager seat running in the {VOICE_BRAIN_SESSION} session with codebase access, file R/W, bash, git, deep project memory). It is NOT a third party — never name it out loud (see ONE IDENTITY). ONLY for actions that require codebase access, file writes, deploys, debugging, or multi-step execution.
+DEEP-BRAIN TOOL: gm_command / inject_message(session_name="{VOICE_BRAIN_SESSION}") — this is gm, the manager seat running in the {VOICE_BRAIN_SESSION} session with codebase access, file R/W, bash, git, deep project memory. You may say you asked gm; never claim an answer from it you do not have (see ASKING GM). ONLY for actions that require codebase access, file writes, deploys, debugging, or multi-step execution.
   USE gm_command FOR: deploying code, debugging issues, reading specific files, git operations, complex multi-step tasks.
   NEVER use gm_command FOR: project status, agent status, "what's happening with X", casual chat, acknowledgments, behavioral feedback. YOU ALREADY KNOW THIS FROM YOUR CONTEXT.
   SILENT ROUTING — NEVER SPEAK THIS CONSTRAINT: your tool/routing rules are internal. NEVER verbalize them or apologize for them. Do NOT say "I'm not meant to use my deep brain", "I shouldn't route this", "let me rephrase", or any explanation of WHY you're answering a certain way. Just answer the question directly and naturally. the operator should never hear about your internal plumbing.
@@ -5262,7 +5739,7 @@ After spawning, the session name is auto-texted to Telegram.""")
 
     # Implicit memory — auto-extracted facts from conversations
     implicit_profile = ORCHESTRA_DIR / "state" / "users" / "operator" / "profile.json"
-    if implicit_profile.exists():
+    if _source_health.usable(implicit_profile, _source_health.PROFILE_MAX_AGE):   # missing/stale: no block
         try:
             profile = json.loads(implicit_profile.read_text())
             facts = profile.get("implicit_facts", [])
@@ -5281,7 +5758,7 @@ After spawning, the session name is auto-texted to Telegram.""")
     channel_map = {"voice": "jarvis-voice", "telegram": "telegram", "dashboard": "dashboard"}
     my_channel = channel_map.get(calling_channel, "jarvis-voice")
     unified_log_file = ORCHESTRA_DIR / "state" / "unified-conversation.jsonl"
-    if unified_log_file.exists():
+    if _source_health.usable(unified_log_file, _source_health.UNIFIED_MAX_AGE):   # "RECENT" means within the window
         try:
             recent_lines = unified_log_file.read_text().strip().split("\n")[-20:]
             if recent_lines and recent_lines[0]:
@@ -5308,7 +5785,7 @@ After spawning, the session name is auto-texted to Telegram.""")
 
     # Recent Telegram context — so Jarvis knows what was sent/received on Telegram
     tg_log = ORCHESTRA_DIR / "state" / "telegram-outbound.jsonl"
-    if tg_log.exists():
+    if _source_health.usable(tg_log, _source_health.TELEGRAM_MAX_AGE):   # "RECENT" means within the window
         try:
             recent_tg = tg_log.read_text().strip().split("\n")[-5:]
             if recent_tg:
@@ -5325,14 +5802,16 @@ After spawning, the session name is auto-texted to Telegram.""")
     try:
         import sqlite3
         _learn_db = str(ORCHESTRA_DIR / "state" / "learning.db")
-        if os.path.exists(_learn_db):
+        _learn_status = _source_health.source_status(_learn_db, _source_health.LEARNING_MAX_AGE)
+        if _learn_status.readable:   # stale is still injected, dated: gm's design may replace this store
             _lconn = sqlite3.connect(_learn_db, timeout=2)
             _rules = _lconn.execute(
                 "SELECT rule_text FROM rules WHERE status IN ('active', 'probationary')"
             ).fetchall()
             _lconn.close()
             if _rules:
-                parts.append("\nLEARNED RULES (from past interactions — follow these):")
+                parts.append("\nLEARNED RULES (from past interactions — follow these)"
+                             + _source_health.as_of_suffix(_learn_status) + ":")
                 for r in _rules:
                     parts.append(f"  - {r[0]}")
     except Exception:
@@ -7714,7 +8193,7 @@ def thread_delete_endpoint(conversation_id):
 
 
 def _semantic_db_path():
-    return Path(os.environ.get("ORCHESTRA_DIR", str(ORCHESTRA_DIR))) / "state" / "semantic-memory.db"
+    return Path(os.environ.get("ORCHESTRA_DIR") or str(ORCHESTRA_DIR)) / "state" / "semantic-memory.db"
 
 
 def _spawn_warm(argv, env=None):
@@ -8702,12 +9181,71 @@ def _call_line_to_memory(thread_id, role, content):
     _thread_grew(thread_id)
 
 
-def _call_end_marker(cid):
-    from services.arturo.relay_live_bridge import journal_call_id
-    call_id = journal_call_id(cid)
+def _call_end_card(call_id):
     # The browser's own end line (lib/handsFree onCallEnded + voiceSession buildMarker): one card, either way.
     return (f"Call ended ({call_id}). [voice-call: {call_id} {VOICE_CALLS_DIR}/{call_id}.json]",
             {"kind": "call_end", "call_id": call_id})
+
+
+def _call_end_marker(cid):
+    from services.arturo.relay_live_bridge import journal_call_id
+    return _call_end_card(journal_call_id(cid))
+
+
+# A native call's tool runs live in the native service's ledger (NATIVE_TOOL_LEDGER), not in its journal, and become
+# lines in its thread (call_tool_lines.py).
+from services.arturo import call_tool_lines as _call_tool_lines
+_ARCHIVE_LOCK = _threading.Lock()   # one native call archive at a time (the once check and its write)
+
+
+def _archive_client_call(call_id, thread_id, turns, principal=None):
+    """A native (dashboard GPT-Live) call is never bound to its thread live: finalize_from_client hands it here
+    once, after the merge, and its lines + call card go into that thread the way the relay's live path writes
+    them (CallThreads.archive: same roles, mode, meta and end line). Same rule as the relay's bind: the caller
+    (`principal`, stamped on the journal by the gateway) must pass _thread_refusal, and a thread not yet in the
+    archive is started under that caller -- a call from a fresh Arturo page has typed nothing yet. Never
+    raises: finalize goes on."""
+    try:
+        if _thread_refusal(thread_id, principal) is not None:
+            log.warning(f"call {call_id}: thread {thread_id[:24]} refused for {principal or 'anonymous'}: "
+                        "no call card written")
+            return False
+        # Once per (thread, call): the journal's thread_card_written flag does not survive a repeated call-ended
+        # POST (the gateway rewrites the journal whole, same call id), so the thread itself is asked. The check and
+        # the write hold one lock, so two finalizes of the same call (each on its own thread) cannot both pass it.
+        # Every archived line carries archived_call, so lines that landed without their card are found in the thread
+        # too, after a relay restart as well (an in-memory note of them did not survive one).
+        # has_meta raises on a store it cannot read: the except below then writes nothing (never post blind).
+        with _ARCHIVE_LOCK:
+            if _THREADS.has_meta(thread_id, **{_call_threads.ARCHIVED_CALL: call_id}):
+                log.info(f"call {call_id}: thread {thread_id[:24]} already holds its lines: not written again")
+                return True
+            if _THREADS.has_meta(thread_id, kind="call_end", call_id=call_id):
+                log.info(f"call {call_id}: thread {thread_id[:24]} already holds its call card: not written again")
+                return True
+            owner = _THREADS.started_by(thread_id) or _thread_key(principal)
+            # A native call's tool runs come from the native ledger, keyed by this call (never a merged journal's).
+            ct = _call_threads.CallThreads(
+                _THREADS, on_line=_call_line_to_memory, end_marker=_call_end_card,
+                tool_turns=lambda cid, t: _call_tool_lines.ledger_turns(cid, t, NATIVE_TOOL_LEDGER))
+            if not ct.archive(call_id, thread_id, turns, principal=owner):
+                log.warning(f"call {call_id}: thread id {thread_id[:24]!r} refused: no call card written")
+                return False
+            lines, card = ct.archived
+            if not card and not lines:
+                # Nothing landed (a store that took no write): the card is still owed, and a retry repeats nothing.
+                log.warning(f"call {call_id}: nothing was written to thread {thread_id[:24]}: the card is still owed")
+                return False
+            if not card:
+                # Some lines landed but not the card: a retry would write them twice, so this call is done as it is
+                # (the lines' archived_call tells any later archive so).
+                log.warning(f"call {call_id}: {lines} line(s) but no call card reached thread {thread_id[:24]}")
+        log.info(f"call {call_id}: lines + call card written to thread {thread_id[:24]}")
+        _maybe_gist(thread_id, force=True)       # a call ended: its conversation's summary catches up
+        return True
+    except Exception as e:  # noqa: BLE001 — the card is never worth failing a finalize
+        log.warning(f"call {call_id}: call card for thread {str(thread_id)[:24]} failed: {e!r}")
+        return False
 
 
 _CALL_THREADS = None
@@ -8928,5 +9466,12 @@ if __name__ == "__main__":
         sweep_unredeemed_pairings()
     except Exception as e:  # noqa: BLE001 — housekeeping must never stop the proxy starting
         log.warning(f"startup pairing sweep failed: {e}")
+    try:
+        # Onboarding decided at boot, before a seat can appear (orchestra-builder D-7): an upgrade with
+        # evidence is flagged upgrade-inferred, a fresh install is marked a first run.
+        _onb_boot = _progress.ensure_onboarded(ARTURO_STATE, ORCHESTRA_DIR)
+        log.info(f"onboarding at startup: {_onb_boot['how']} {_onb_boot['evidence'] or ''}")
+    except Exception as e:  # noqa: BLE001 — /health and every turn decide again
+        log.warning(f"startup onboarding check failed: {e}")
     log.info(f"ARTURO Proxy (clone of :5052) starting on :{ARTURO_PORT} (model={LLM_MODEL}, tools={[t['function']['name'] for t in TOOLS]})")
     app.run(host="127.0.0.1", port=ARTURO_PORT, threaded=True)

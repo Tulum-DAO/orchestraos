@@ -23,14 +23,16 @@ import { existsSync, readFileSync, readdirSync } from 'fs';
 import { loadConfig } from '../lib/config.js';
 import {
   readCanonicalPending,
+  readCanonicalPendingCached,
   readCanonicalPendingOrNull,
   canonicalAnswer,
   answerPeer,
   answerRefusalStatus,
   type CanonicalRow,
+  type AnswerResult,
 } from './_canonical-approvals.js';
 import { principal, installRole, type InstallRole, type Principal } from '../lib/principal.js';
-import { dismissCard, defaultDismissDeps } from '../lib/approval-dismiss.js';
+import { dismissCard, defaultDismissDeps, type DismissFields } from '../lib/approval-dismiss.js';
 import {
   isUnscopedAdmin,
   canPrincipalSeeCard,
@@ -181,6 +183,12 @@ export interface UnifiedApproval {
   agent_id?: string | null;
   /** The row's dedup key (canonical rows): a terminal menu bridged into a card has `menu:<session>:…`. */
   op_key?: string | null;
+  /** A snoozed task for you (kind 'human_task'): when it comes back (ISO); null otherwise. */
+  snoozed_until?: string | null;
+  /** The canonical row's parsed evidence object, when it has one (additive). An outward-action card
+   *  carries `evidence.action` = {hash, action, state, reason, updated_at}: the same truth the phone
+   *  and watch read from the gateway poll. Absent when the row has no (or invalid) evidence. */
+  evidence?: Record<string, unknown>;
 }
 
 function normalizeProposal(p: any): UnifiedApproval {
@@ -278,6 +286,18 @@ export function normalizeCanonical(r: CanonicalRow): UnifiedApproval {
   if (riskLevel === 'high') urgency = 'critical';
   else if (riskLevel === 'low') urgency = 'low';
 
+  // Additive passthrough of the row's evidence (outward-action ledger V7a): a JSON object is handed
+  // through parsed; anything absent or unparseable omits the key, so every other row is unchanged.
+  let evidence: Record<string, unknown> | undefined;
+  if (typeof r.evidence === 'string' && r.evidence) {
+    try {
+      const parsed = JSON.parse(r.evidence);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) evidence = parsed;
+    } catch {
+      /* not JSON: omitted */
+    }
+  }
+
   return {
     id: r.id,
     type: 'agent',
@@ -300,6 +320,9 @@ export function normalizeCanonical(r: CanonicalRow): UnifiedApproval {
     agent_id: r.from_agent || null,
     // A terminal menu bridged into a card has a `menu:<session>:…` key: the dashboard keeps it to a pick OR words.
     op_key: r.op_key ?? null,
+    // A snoozed task for you: when it comes back, so the dashboard can say so and draw it last (as the phone does).
+    snoozed_until: r.snoozed_until ?? null,
+    ...(evidence !== undefined ? { evidence } : {}),
   };
 }
 
@@ -344,17 +367,17 @@ function normalizeAgentApproval(a: any, filename: string): UnifiedApproval {
 // GET /api/approvals/unified — list all approval items
 // ---------------------------------------------------------------------------
 
-router.get('/', (req: Request, res: Response) => {
+router.get('/', async (req: Request, res: Response) => {
   const who = principal(req);
   if (!who) { res.status(401).json({ error: 'unauthenticated' }); return; }
-  res.json(scopeItems(listItems(req), who));
+  res.json(scopeItems(await listItems(req), who));
 });
 
 /** A list, plus the ids of its canonical cards (the only ones an answer route can act on). */
 export interface ApprovalList { items: UnifiedApproval[]; total: number; canonicalIds: Set<string> }
 
 /** Everything the operator sees, filtered by ?type, ?urgency and ?status. */
-function listItems(req: Request): ApprovalList {
+async function listItems(req: Request): Promise<ApprovalList> {
   const typeFilter = (req.query.type as string) || 'all';
   const urgencyFilter = req.query.urgency as string | undefined;
   const statusFilter = req.query.status as string | undefined;
@@ -392,7 +415,7 @@ function listItems(req: Request): ApprovalList {
     if (!statusFilter || statusFilter === 'pending') {
       // W5: gate BEFORE normalizing — a multipart && !walk_complete row never
       // reaches the client raw (see gateMenuRowsForClient above).
-      const canonical = gateMenuRowsForClient(readCanonicalPending(), req);
+      const canonical = gateMenuRowsForClient(await readCanonicalPendingCached(), req);
       // canonical WINS on collision — index its ids AND op_keys.
       const canonicalKeys = new Set<string>();
       for (const r of canonical) {
@@ -474,10 +497,10 @@ export function statsOf(items: UnifiedApproval[]) {
 // GET /api/approvals/unified/stats — counts by type and urgency
 // ---------------------------------------------------------------------------
 
-router.get('/stats', (req: Request, res: Response) => {
+router.get('/stats', async (req: Request, res: Response) => {
   const who = principal(req);
   if (!who) { res.status(401).json({ error: 'unauthenticated' }); return; }
-  if (!isUnscopedAdmin(who)) { res.json(statsOf(scopeItems(listItems(req), who).items)); return; }
+  if (!isUnscopedAdmin(who)) { res.json(statsOf(scopeItems(await listItems(req), who).items)); return; }
 
   const stats = {
     by_type: { learning: 0, agent: 0, deployment: 0 },
@@ -511,7 +534,7 @@ router.get('/stats', (req: Request, res: Response) => {
   }
 
   // Agent approvals: canonical pending UNION filesystem residuals + archive.
-  const canonical = readCanonicalPending();
+  const canonical = await readCanonicalPendingCached();
   const canonicalKeys = new Set<string>();
   for (const r of canonical) {
     canonicalKeys.add(r.id);
@@ -556,6 +579,40 @@ router.get('/stats', (req: Request, res: Response) => {
 // ---------------------------------------------------------------------------
 // POST /api/approvals/unified/:id/approve — approve any item
 // ---------------------------------------------------------------------------
+
+/**
+ * The body of a refused approve / deny / answer. A task for you (kind 'human_task') takes done / cant / snooze, so an
+ * Approve or Deny from a UI that only knows those two gets a readable reason naming the verbs and the dismiss, never
+ * the gateway's bare "human_task verbs are done|cant|snooze" (operator order 2026-11-25: Deny on a commitment card
+ * showed "400" and nothing else). Every other refusal keeps the gateway's own words and its `why`.
+ */
+export function refusalBody(result: AnswerResult, id: string, verb: string): Record<string, unknown> {
+  const base: Record<string, unknown> = { error: result.error || 'answer refused', ...(result.why ? { why: result.why } : {}), id };
+  if (/human_task verbs are/.test(String(result.error || ''))) {
+    return {
+      ...base,
+      error: `This is a task for you, not an approval: ${verb} does not apply. Answer done, cant or snooze, or dismiss the card.`,
+      kind: 'human_task',
+      verbs: [...TASK_VERBS],
+      dismiss: `/api/approvals/unified/${id}/dismiss`,
+    };
+  }
+  return base;
+}
+
+/**
+ * What the dismiss route tells the gateway. The surface is THIS route's word, `web`, pinned here (R7d: the web route
+ * holds the authenticated session and asserts provenance itself; no client hint is read, not even `chat`, which the
+ * answer path accepts as a hint: a dismiss has no server-side chat path to vouch for it). The reason is the one field
+ * taken from the client: a trimmed string, capped at 500 characters. `by` is never read or sent; the gateway stamps
+ * who from its bearer.
+ */
+export function dismissFieldsOf(body: unknown): DismissFields {
+  const b = (body && typeof body === 'object' ? body : {}) as Record<string, unknown>;
+  const out: DismissFields = { surface: 'web' };
+  if (typeof b.reason === 'string' && b.reason.trim()) out.reason = b.reason.trim().slice(0, 500);
+  return out;
+}
 
 router.post('/:id/approve', (req: Request, res: Response) => {
   const id = String(req.params.id);
@@ -612,7 +669,7 @@ router.post('/:id/approve', (req: Request, res: Response) => {
     res.status(404).json({ error: `Approval item '${id}' not found in the canonical store` });
     return;
   }
-  res.status(answerRefusalStatus(result)).json({ error: result.error || 'answer refused', ...(result.why ? { why: result.why } : {}), id });
+  res.status(answerRefusalStatus(result)).json(refusalBody(result, id, 'approve'));
 });
 
 // ---------------------------------------------------------------------------
@@ -668,7 +725,7 @@ router.post('/:id/deny', (req: Request, res: Response) => {
     res.status(404).json({ error: `Approval item '${id}' not found in the canonical store` });
     return;
   }
-  res.status(answerRefusalStatus(result)).json({ error: result.error || 'answer refused', ...(result.why ? { why: result.why } : {}), id });
+  res.status(answerRefusalStatus(result)).json(refusalBody(result, id, 'deny'));
 });
 
 // ---------------------------------------------------------------------------
@@ -693,11 +750,13 @@ router.get('/:id/card', async (req: Request, res: Response) => {
   try {
     // Loaded here, not at the top: lib/db opens tasks.db on import, and this router is imported by tests.
     const { queryDb: tasksDb } = await import('../lib/db.js');
-    const { cardLookup } = await import('./agents.js');
+    const { cardLookup, snoozedUntilSelect } = await import('./agents.js');
+    // A snoozed task opened from a reference must say so (and offer no second Snooze), as in the chat.
+    const snoozed = snoozedUntilSelect(tasksDb);
     const rows = tasksDb(
       `SELECT id, from_agent, kind, status, question, summary, options, menu, risk_level, reversibility, answer,
               answer_text, option_n, answered_by, answer_surface, answer_device, created_at, answered_at,
-              expires_at, retired_at, superseded_by, resumed_at, op_key, origin
+              expires_at, retired_at, superseded_by, resumed_at, op_key, origin${snoozed}
          FROM approval_requests WHERE id = ? LIMIT 1`, [id]) as any[];
     if (!rows.length) { res.status(404).json({ error: `Approval item '${id}' not found in the canonical store` }); return; }
     res.json({ card: cardLookup(rows[0]) });
@@ -732,12 +791,30 @@ export function gateOptionRefusal(
   return isUnscopedAdmin(p) && role === 'admin' ? null : { error: 'all_agents_needs_admin' };
 }
 
+/** A task for you's verbs (kind 'human_task', `approval.py human-task`): the only answers the gateway takes on such a
+ *  card, and only on such a card (watch_gateway.apply_answer). */
+export const TASK_VERBS = ['done', 'cant', 'snooze'] as const;
+
+/** A task verb from the answer body ({ answer: 'done' | 'cant' | 'snooze', answer_text? }), or null for any other body
+ *  (an option / free-text answer). Pure, for the route and its tests. */
+export function taskVerbOf(body: unknown): { verb: (typeof TASK_VERBS)[number]; text?: string } | null {
+  const b = (body && typeof body === 'object' ? body : {}) as Record<string, unknown>;
+  const verb = typeof b.answer === 'string' ? b.answer.trim().toLowerCase() : '';
+  if (!(TASK_VERBS as readonly string[]).includes(verb)) return null;
+  const text = typeof b.answer_text === 'string' && b.answer_text.trim() ? b.answer_text.trim() : undefined;
+  return { verb: verb as (typeof TASK_VERBS)[number], ...(text ? { text } : {}) };
+}
+
 router.post('/:id/answer', (req: Request, res: Response) => {
   const id = String(req.params.id);
-  const optionN = req.body?.option_n != null ? String(req.body.option_n) : undefined;
+  // A task for you answers with its own verb (Done / Can't / Snooze), its words as the note: { answer, answer_text? }.
+  // It carries no option, so the admin check below never applies to it. The gateway refuses these verbs on any other
+  // card, and every other answer on a task, so no card check is repeated here.
+  const task = taskVerbOf(req.body);
+  const optionN = !task && req.body?.option_n != null ? String(req.body.option_n) : undefined;
   const answerText = typeof req.body?.answer_text === 'string' ? req.body.answer_text : undefined;
 
-  if (!optionN && !answerText) {
+  if (!task && !optionN && !answerText) {
     res.status(400).json({ error: 'option_n or answer_text is required' }); // A1
     return;
   }
@@ -755,9 +832,17 @@ router.post('/:id/answer', (req: Request, res: Response) => {
     if (refusal) { res.status(403).json(refusal); return; }
   }
 
-  const result = canonicalAnswer(id, 'option', undefined, { optionN, answerText }, { surface: req.body?.surface, peer: answerPeer(req) });
+  let result: ReturnType<typeof canonicalAnswer>;
+  if (task) result = canonicalAnswer(id, task.verb, task.text, undefined, { surface: req.body?.surface, peer: answerPeer(req) });
+  else result = canonicalAnswer(id, 'option', undefined, { optionN, answerText }, { surface: req.body?.surface, peer: answerPeer(req) });
+  // A snooze records nothing (applied false) and the task stays waiting: it is not "not found".
+  if (task && result.ok && result.snoozed) {
+    res.json({ status: 'snoozed', type: 'agent', id });
+    return;
+  }
   if (result.ok && result.applied) {
-    res.json({ status: 'answered', type: 'agent', id, option_n: optionN, answer_text: answerText });
+    res.json(task ? { status: 'answered', type: 'agent', id, answer: task.verb }
+      : { status: 'answered', type: 'agent', id, option_n: optionN, answer_text: answerText });
     return;
   }
   if (result.ok && result.applied === false) {
@@ -768,13 +853,17 @@ router.post('/:id/answer', (req: Request, res: Response) => {
 });
 
 // ---------------------------------------------------------------------------
-// POST /api/approvals/unified/:id/dismiss — close a pending card without an answer (the card's ✕).
-// The gateway's discard does the work (history + a "don't keep waiting" note to the agent); see
-// lib/approval-dismiss.ts. Scoped like every /:id route by approvalScopeParam above.
+// POST /api/approvals/unified/:id/dismiss — close a pending card of ANY kind without an answer (the card's ✕):
+// approval, task for you (human_task / commitment), menu. Optional body { reason }: the reason and this route's
+// surface (web) go onto the card's history line and into the author's notice; who dismissed is the gateway's word
+// from its bearer (dismissFieldsOf). A menu that is on an agent's screen comes back 423 with a readable error
+// (Escape via /api/agents/:id/agent-key closes the pane's menu and the card together). The gateway's discard does the
+// work (history + a "don't keep waiting" note to the agent); see lib/approval-dismiss.ts. Scoped like every /:id route
+// by approvalScopeParam above.
 // ---------------------------------------------------------------------------
 
 router.post('/:id/dismiss', async (req: Request, res: Response) => {
-  const { status, body } = await dismissCard(String(req.params.id), defaultDismissDeps());
+  const { status, body } = await dismissCard(String(req.params.id), defaultDismissDeps(), dismissFieldsOf(req.body));
   res.status(status).json(body);
 });
 

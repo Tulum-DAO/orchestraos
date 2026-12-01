@@ -19,14 +19,16 @@
  *   APPROVAL_DB_PATH      — inherited by the python child (execFile inherits env),
  *                           so the canonical read/write hit the scratch tasks.db.
  */
-import { execFileSync } from 'child_process';
+import { execFile, execFileSync } from 'child_process';
 import { join } from 'path';
+import { statSync } from 'fs';
 import { loadConfig } from '../lib/config.js';
 import { CODE_ROOT } from '../lib/codeRoot.js';
 
 const ORCHESTRA = process.env.ORCHESTRA_DIR || loadConfig().dataDir;
 const SCRIPTS = process.env.ORCHESTRA_SCRIPTS_DIR || join(CODE_ROOT, 'scripts');   // code, not data (lib/codeRoot.ts)
 const APPROVAL_CLI = join(SCRIPTS, 'approval.py');
+const TASKS_DB = process.env.APPROVAL_DB_PATH || join(ORCHESTRA, 'state', 'tasks.db');   // same default as approval_config.db_path()
 
 export interface CanonicalRow {
   id: string;
@@ -48,6 +50,12 @@ export interface CanonicalRow {
   // for non-menu rows / legacy rows. Additive — every field above is
   // unchanged.
   menu?: { options?: Array<{ n: string; label: string; input_kind?: string; detail?: string }>; [k: string]: any } | null;
+  /** A task for you that was snoozed: when it comes back (ISO). Null / absent otherwise, and on an install whose
+   *  human_task columns are not armed. */
+  snoozed_until?: string | null;
+  /** The row's evidence JSON as stored (a string), additive. An outward-action card carries
+   *  `evidence.action` = {hash, action, state, reason, updated_at} (docs/OUTWARD_ACTIONS.md). */
+  evidence?: string | null;
 }
 
 export interface AnswerResult {
@@ -58,6 +66,10 @@ export interface AnswerResult {
   why?: string;
   id: string;
   status?: number;
+  /** A task for you that was snoozed: answered ok, nothing recorded, still waiting (watch_gateway.apply_answer). */
+  snoozed?: boolean;  /** approval.py ran past its time: the answer may or may not be saved (the resume runs after the save, inside the
+   *  same call). A 504, never "refused". */
+  unconfirmed?: boolean;
 }
 
 /** Who is on the other end of an answer request, for approval.py's caller check (plan Task 7a). */
@@ -99,6 +111,7 @@ export function answerPeer(req: {
 
 /** HTTP status for a refused canonical answer: a gate card refusing an agent is 403, anything else 400. */
 export function answerRefusalStatus(result: AnswerResult): number {
+  if (result.unconfirmed) return 504;   // timed out: the answer may well be saved (answerFailure)
   return result.error === 'agent_cannot_answer_gate_card' ? 403 : 400;
 }
 
@@ -110,6 +123,81 @@ export function answerRefusalStatus(result: AnswerResult): number {
  */
 export function readCanonicalPending(): CanonicalRow[] {
   return readCanonicalPendingOrNull() ?? [];
+}
+
+/** mtime+size of tasks.db and its WAL/SHM: any writer (the API, a gateway answer, the python CLI) changes it. */
+function tasksDbStamp(): string {
+  return [TASKS_DB, `${TASKS_DB}-wal`, `${TASKS_DB}-shm`].map((f) => {
+    try { const st = statSync(f); return `${st.mtimeMs}:${st.size}`; } catch { return '-'; }
+  }).join('|');
+}
+
+export const CANONICAL_TTL_MS = 3_000;
+/** How long the last good rows may stand in for a failing CLI before the list goes empty instead. */
+export const CANONICAL_FALLBACK_MAX_AGE_MS = 60_000;
+let canonicalCache: { at: number; stamp: string; rows: CanonicalRow[]; stale: boolean } | null = null;
+let canonicalInflight: { stamp: string; promise: Promise<CanonicalRow[]> } | null = null;
+
+/**
+ * Mark the kept feed stale (an answer through this process did change it; the stamp catches every other
+ * writer): the next read runs the CLI, and the old rows stay only as the fallback for a failed read.
+ */
+export function invalidateCanonicalPendingCache(): void {
+  if (canonicalCache) canonicalCache.stale = true;   // `at` stays: it dates the rows for the fallback below
+  canonicalInflight = null;          // a read already running may predate the write: nobody else joins it
+}
+
+/**
+ * The pending feed for the list routes: one `approval.py pending --json` per tasks.db stamp, shared by
+ * the concurrent requests that saw that stamp (a stamp change or an answer starts another run; runs are
+ * not capped while tasks.db keeps changing), and kept while tasks.db (and its WAL) is unchanged, for at
+ * most CANONICAL_TTL_MS. tasks.db has many writers across a fleet, so on a busy host the saving is
+ * mostly the concurrent requests; the point is that the event loop never blocks. A write by ANY process
+ * changes the stamp, so a gateway answer drops from the web feed on the next read (the resolve-everywhere
+ * contract, api/test/unified-approvals-canonical.test.mjs c2). A failed read is never kept: it returns
+ * the last good rows while they are younger than CANONICAL_FALLBACK_MAX_AGE_MS, else []. Those rows may
+ * predate an answer (they are marked stale, not dropped), so while the CLI is failing a just-answered
+ * card can show as pending for up to that long; before this change the list went empty instead. A read
+ * never overwrites rows fetched by a read that started after it.
+ */
+export function readCanonicalPendingCached(): Promise<CanonicalRow[]> {
+  const stamp = tasksDbStamp();
+  const now = Date.now();
+  if (canonicalCache && !canonicalCache.stale && canonicalCache.stamp === stamp && now - canonicalCache.at < CANONICAL_TTL_MS) {
+    return Promise.resolve(canonicalCache.rows);
+  }
+  if (canonicalInflight && canonicalInflight.stamp === stamp) return canonicalInflight.promise;
+  const mine: { stamp: string; promise: Promise<CanonicalRow[]> } = { stamp, promise: undefined as unknown as Promise<CanonicalRow[]> };
+  const started = now;
+  mine.promise = (async () => {
+    const rows = await readCanonicalPendingAsync();
+    if (rows) {
+      if (!canonicalCache || canonicalCache.at <= started) canonicalCache = { at: Date.now(), stamp, rows, stale: false };
+      return rows;
+    }
+    const fallbackFresh = canonicalCache && Date.now() - canonicalCache.at < CANONICAL_FALLBACK_MAX_AGE_MS;
+    return fallbackFresh ? canonicalCache!.rows : [];
+  })().finally(() => { if (canonicalInflight === mine) canonicalInflight = null; });
+  canonicalInflight = mine;
+  return mine.promise;
+}
+
+/** Same pending feed as readCanonicalPendingOrNull, without blocking the Node event loop. */
+export function readCanonicalPendingAsync(): Promise<CanonicalRow[] | null> {
+  return new Promise((resolve) => {
+    execFile('python3', [APPROVAL_CLI, 'pending', '--json'], {
+      timeout: 5000,
+      encoding: 'utf-8',
+    }, (err, out) => {
+      if (err) { resolve(null); return; }
+      try {
+        const rows = JSON.parse(String(out).trim());
+        resolve(Array.isArray(rows) ? rows : null);
+      } catch {
+        resolve(null);
+      }
+    });
+  });
 }
 
 /** The pending rows, or null when they could not be read (a timeout, a crash, bad JSON). An authorization
@@ -150,9 +238,11 @@ export function canonicalAnswerArgv(
   // never set these; this bridge is the trusted origin). Provenance only; never gates an authz call.
   const args = [APPROVAL_CLI, 'answer', '--id', id, '--answer', answer,
                 '--surface', answerSurface(opts?.surface), '--answered-by', 'operator'];
-  if (text) args.push('--text', text);
+  // Words go in the --flag=value form: a note or reason that starts with "-" ("--help", "-nope") is then a value,
+  // never read by argparse as a flag of its own (which refused the answer and printed the help).
+  if (text) args.push(`--text=${text}`);
   if (extra?.optionN) args.push('--option-n', extra.optionN);
-  if (extra?.answerText) args.push('--answer-text', extra.answerText);
+  if (extra?.answerText) args.push(`--answer-text=${extra.answerText}`);
   // Task 7a: who is calling. Always a peer flag (a missing socket reads as unknown, never as a person).
   const peer = opts?.peer;
   args.push('--peer', peer?.peer || 'unknown');
@@ -185,13 +275,29 @@ export function canonicalAnswer(
   const args = canonicalAnswerArgv(id, answer, text, extra, opts);
   try {
     const out = execFileSync('python3', args, { timeout: 15000, encoding: 'utf-8' });
+    invalidateCanonicalPendingCache();
     return JSON.parse(out.trim());
   } catch (err: any) {
-    const stdout = (err?.stdout ?? '').toString();
-    try {
-      return JSON.parse(stdout.trim());
-    } catch {
-      return { ok: false, error: err?.message || 'canonical answer failed', id };
-    }
+    return answerFailure(err, id);
   }
+}
+
+/**
+ * A failed `approval.py answer` as the answer's result. A refusal prints its JSON verdict to stdout and exits
+ * non-zero: that verdict is the result (a 400 / 403). A timeout is not a refusal: the answer is saved before the
+ * resume fires inside the same call, so it may well be saved; it is a 504 that says to check the card first. Anything
+ * else (a crash, a parse error) is a plain reason. The thrown error's message holds the whole python command line
+ * (the server's path, the caller's peer, the card id), which goes to the server log and never into a response.
+ */
+export function answerFailure(err: any, id: string): AnswerResult {
+  const stdout = (err?.stdout ?? '').toString();
+  try {
+    const verdict = JSON.parse(stdout.trim());
+    if (verdict && typeof verdict === 'object' && !Array.isArray(verdict)) return verdict;
+  } catch { /* not a verdict */ }
+  console.error(`[approvals] answer for ${id} failed: ${err?.message || err}`);
+  if (err?.code === 'ETIMEDOUT') {
+    return { ok: false, unconfirmed: true, error: 'the answer could not be confirmed: check the card before answering again', id };
+  }
+  return { ok: false, error: 'the answer could not be recorded', id };
 }

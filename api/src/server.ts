@@ -35,6 +35,7 @@ import projectsRouter from './routes/projects.js';
 import authRouter from './routes/auth.js';
 import uploadsRouter from './routes/uploads.js';
 import libraryRouter from './routes/library.js';
+import mediaRouter from './routes/media.js';
 import { startLibraryIndex } from './services/library-index.js';
 import paneUrlRouter from './routes/pane-url.js';
 import adaptiveRouter from './routes/adaptive.js';
@@ -68,13 +69,17 @@ import { initActivityStream } from './services/activity-stream.js';
 import { initStatusStream, addStatusSSEClient } from './services/status-stream.js';
 import { setupTerminalWebSocket } from './routes/terminal.js';
 import { browserIsAuthenticated, isAllowedOrigin, setupVoiceLiveWebSocket, createVoiceLiveReadyRouter } from './routes/voice-live.js';
-import { loadConfig } from './lib/config.js';
+import { setupVoiceNativeWebSocket, createVoiceNativeRouter } from './routes/voice-native.js';
+import { loadConfig, dataDir } from './lib/config.js';
+import { operatorZoneFor } from './lib/operatorZone.js';
 import { principal, installRole } from './lib/principal.js';
 import { accessLog } from './lib/access-log.js';
 import { originDecision, publicOrigins } from './lib/cors-origin.js';
 import { wsOriginDecision } from './lib/ws-origin.js';
 import { isTerminalRelay } from './lib/terminal-relay-secret.js';
 import { capabilities } from './lib/capabilities.js';
+import { baselineHeaders } from './lib/agentHtmlCsp.js';
+import { apiCompression } from './lib/compress.js';
 
 const app = express();
 
@@ -144,6 +149,13 @@ app.use((req, res, next) => cors({
 // Forensic access log. Mounted before the routes and before the body parser so a
 // request is recorded even if parsing rejects it.
 app.use(accessLog);
+// Inert security baseline on every response (CSP default-src 'none' + frame-ancestors 'self', nosniff). JSON is
+// not a document, so it costs nothing; the two routes that serve agent-written HTML set their own policy
+// (lib/agentHtmlCsp.ts). The dashboard is served elsewhere, never by this process.
+app.use(baselineHeaders);
+// gzip for the JSON the dashboard reads per seat (lib/compress.ts): never an event stream, never
+// the media route. Mounted before the routes so every JSON body a route sends goes through it.
+app.use(apiCompression());
 app.use(express.json({ limit: '10mb' }));
 
 app.get('/health', (_, res) => res.json({ status: 'ok', service: 'orchestraOS-api' }));
@@ -180,6 +192,10 @@ app.get('/api/status/stream', (_req, res) => {
 app.get('/api/me', (req, res) => {
   const p = principal(req);
   if (!p) { res.status(401).json({ error: 'unauthenticated' }); return; }
+  // The operator's current zone (lib/operatorZone.ts), read per request, for the install admin only: their client
+  // labels the times it shows with it. ADDITIVE; absent for a client-scoped caller or a member, and when the install
+  // keeps no location file.
+  const zone = operatorZoneFor(req, dataDir());
   res.json({
     username: p.username,
     role: p.role,
@@ -187,6 +203,7 @@ app.get('/api/me', (req, res) => {
     allowed_agents: p.allowedAgents,
     client_scope: p.clientScope,
     trusted: p.trusted,
+    ...(zone ? { zone } : {}),
   });
 });
 
@@ -212,6 +229,7 @@ app.use('/api/system', systemRouter);
 app.use('/api/memory', memoryRouter);
 app.use('/api/roadmaps', roadmapsRouter);
 app.use('/api/voice', createVoiceLiveReadyRouter());   // GET /live/ready: will a call start (read-only)
+app.use('/api/voice', createVoiceNativeRouter());      // GET /native/ready + POST /call-ended (native GPT-Live)
 app.use('/api/voice', voiceRouter);
 app.use('/api', awayRouter); // /api/away + /api/presence (RFC 0002, the away card)
 app.use('/api', usageRouter); // /api/usage: plan usage per provider (admin only)
@@ -225,6 +243,7 @@ app.use('/api/projects', projectsRouter);
 app.use('/api/system/vps-auth', authRouter);
 app.use('/api/uploads', uploadsRouter);
 app.use('/api/library', libraryRouter);
+app.use('/api/media', mediaRouter); // images in the chat by opaque id (routes/media.ts); same scope as the transcript
 // G21: recover a hard-wrapped sign-in URL from a terminal pane so the UI can make it clickable.
 app.use('/api/agents', paneUrlRouter);
 app.use('/api/adaptive', adaptiveRouter);
@@ -328,6 +347,7 @@ server.on('upgrade', (req, socket, head) => {
 });
 setupTerminalWebSocket(wss);
 setupVoiceLiveWebSocket(server);
+setupVoiceNativeWebSocket(server);   // /api/voice/native -> gateway /arturo/gptlive/ws (native GPT-Live)
 
 // HOST must be passed explicitly: server.listen(PORT, cb) makes Node bind ALL interfaces,
 // so `[api] host = "127.0.0.1"` in orchestra.toml was stated intent the code never honoured.

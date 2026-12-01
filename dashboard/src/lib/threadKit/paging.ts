@@ -60,6 +60,19 @@ export function joinHead<T>(page: T[], list: T[], keyOf: KeyOf<T>): T[] {
   return [...page, ...list.slice(i).filter((x) => !inPage.has(keyOf(x)))];
 }
 
+/** An older page, read from cursor `from`, landing on `list` (the list as it is NOW, the live window laid over the
+ *  pages so far; `cursor` is where paging stood, null before the first page). It joins only when the list is still
+ *  the one it was read for: the cursor the list would be read from now is `from`. Otherwise (the live window was
+ *  replaced while the page was on its way: a poll window that held earlier generations, then the stream's snapshot of
+ *  the new one alone) gluing it on top would hide everything between the page's end and the list's start, so it is
+ *  dropped (null) and the next read starts from the list as it is. */
+export function landOlderPage<T>({ from, cursor, list, page, keyOf, firstCursor: first }: {
+  from: string; cursor: string | null; list: T[]; page: T[]; keyOf: KeyOf<T>; firstCursor: (items: T[]) => string | null;
+}): { head: T[] } | null {
+  if ((cursor ?? first(list)) !== from) return null;
+  return { head: joinHead(page, list, keyOf) };
+}
+
 type ItemFields = { uuid?: string; kind?: string; id?: string; tool_use_id?: string; key?: string };
 
 /** An agent transcript item's identity: its log line (uuid), its kind, and its tool call id. */
