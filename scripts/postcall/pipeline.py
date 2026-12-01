@@ -193,12 +193,14 @@ def _obligation_payload(call, ci, tz, match_key=None, offer_ok=True):
     from accountability import card_shape
     if ci.owner not in ("shaw", "participant"):
         return None                                    # promises between two other people: context only
-    person = ci.counterpart if ci.counterpart and ci.counterpart != "unidentified" else f"someone on {call.title}"
+    # An unidentified counterpart is never the recording's title; nor offered (no one to act for).
+    unknown = not ci.counterpart or ci.counterpart == "unidentified"
+    person = "someone you mentioned" if unknown else ci.counterpart
     due = _epoch(ci.due.due_ts) if ci.due.due_ts else None
     by_when = dt.datetime.fromtimestamp(due, ZoneInfo(tz)).strftime("%Y-%m-%d %H:%M") if due else None
     offer = None
     # An offer only when an agent can really act and nothing on the item needs Shaw's own check (⚠).
-    if (offer_ok and ci.owner == "shaw" and ci.agent_work and ci.seat and not card._flagged(ci)
+    if (offer_ok and not unknown and ci.owner == "shaw" and ci.agent_work and ci.seat and not card._flagged(ci)
             and not _LOGISTICS.search(f"{ci.agent_work}\n{ci.text or ''}")):
         who = "an agent" if ci.route else ci.seat
         work = card_shape.short_offer(ci.agent_work, _owner_names())
@@ -208,6 +210,7 @@ def _obligation_payload(call, ci, tz, match_key=None, offer_ok=True):
             "excerpt": f'"{ci.quote}" ({ci.citation})', "sender": "You" if ci.owner == "shaw" else person,
             "label": f"Call: {call.title}", "by_when": by_when, "offer": offer,
             "owning_agent": ci.seat if offer else None, "match_key": match_key,
+            **({"any_person": True} if unknown else {}),
             "dispatch": {"key": ci.key, "seat": ci.seat, "agent_work": ci.agent_work, "route": ci.route,
                          "item": {"text": ci.text, "counterpart": ci.counterpart, "due_ts": ci.due.due_ts,
                                   "due_source": ci.due.due_source, "quote": ci.quote, "citation": ci.citation,

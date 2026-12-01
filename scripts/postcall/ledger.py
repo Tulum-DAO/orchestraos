@@ -65,6 +65,25 @@ def _tulum(iso):
     return datetime.fromisoformat(iso).astimezone(ZoneInfo(_THROTTLE_TZ))
 
 
+ANY_PERSON_WINDOW = timedelta(days=14)
+
+
+def _same_work_row(acct, register, p):
+    """An item with no known counterpart joins the open register row for the same work, whoever it is
+    for: the most similar `what` at the register's own match threshold, same side, created within
+    ANY_PERSON_WINDOW. None: it becomes a new row."""
+    since = (datetime.now(timezone.utc) - ANY_PERSON_WINDOW).timestamp()
+    best, best_score = None, 0.0
+    for r in acct.open_obligations(path=register):
+        if (r["status"] not in acct.MATCHABLE_STATUSES or r["created_at"] < since
+                or (r["direction"] == "owed") != (p["direction"] == "owed")):
+            continue
+        s = acct.similarity(p["what"], r["what"])
+        if s >= acct.MATCH_RATIO and s > best_score:
+            best, best_score = r["id"], s
+    return best
+
+
 class Ledger:
     def __init__(self, path):
         self.path = path
@@ -488,7 +507,9 @@ class Ledger:
 
     def _record_obligation(self, register, payload):
         from accountability import ledger as acct
-        p = {k: v for k, v in payload.items() if k not in ("dispatch", "match_key")}
+        p = {k: v for k, v in payload.items() if k not in ("dispatch", "match_key", "any_person")}
+        if payload.get("any_person") and not payload.get("match_key"):
+            p["match_id"] = _same_work_row(acct, register, p)
         if payload.get("match_key"):
             earlier = self.obligation_effect(key=payload["match_key"], any_state=True)
             if earlier and earlier["state"] in _OPEN:
