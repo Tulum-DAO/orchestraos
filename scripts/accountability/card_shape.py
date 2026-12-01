@@ -12,8 +12,12 @@ from datetime import datetime
 from typing import Any, Dict, List, Optional
 
 TEXT_CAP = 500
+TITLE_OFFER_CHARS = 70
+TURNAROUND = "within 2 hours"
+BACK_BEFORE_DUE_S = 2 * 3600
 OFFER_OPTIONS = ["Yes", "Not now"]  # approval.py splits --options on commas
 RESULT_OPTIONS = ["Looks good", "Needs changes"]
+REMINDER_OPTIONS = ["Done", "Still open", "Drop it"]
 _CHANNEL = {"whatsapp": "WhatsApp", "imessage": "iMessage", "sms": "SMS", "email": "Email",
             "gmail": "Email", "postcall": "Call", "call": "Call"}
 
@@ -30,6 +34,39 @@ def when_label(ts, tz: str) -> str:
     if not ts:
         return "time unknown"
     return datetime.fromtimestamp(int(ts), ZoneInfo(tz)).strftime("%a %b %-d, %-I:%M %p")
+
+
+def back_by(due_ts, *, now: float, tz: str) -> str:
+    """When the agent's work comes back: two hours before the due time, never a time already past."""
+    if due_ts:
+        ready = int(due_ts) - BACK_BEFORE_DUE_S
+        if ready > now:
+            return "by " + when_label(ready, tz)
+    return TURNAROUND
+
+
+def _owner_names(names: Optional[List[str]]) -> List[str]:
+    import os
+    if names is None:
+        names = [n for n in (os.environ.get("OWNER_NAMES") or "").split(",")]
+    return sorted((n.strip() for n in names if n and n.strip()), key=len, reverse=True)
+
+
+def short_offer(work: str, owner_names: Optional[List[str]] = None, cap: int = TITLE_OFFER_CHARS) -> str:
+    """The push names the offer, not its full spec: drop a trailing parenthetical and a "for <owner>
+    ..." tail (whole words only, so "for Ownerly" stays). Never cuts to nothing."""
+    out = work.strip()
+    if " (" in out and out[:out.index(" (")].strip():
+        out = out[:out.index(" (")]
+    names = _owner_names(owner_names)
+    if names:
+        m = re.search(r"\s+for\s+(?:" + "|".join(re.escape(n) for n in names) + r")\b", out, re.I)
+        if m and out[:m.start()].strip():
+            out = out[:m.start()]
+    out = out.strip().rstrip(".,;:") or work.strip()
+    if len(out) > cap:
+        out = out[:cap].rsplit(" ", 1)[0] + "…"
+    return out
 
 
 def collapse(text: str, cap: int = TEXT_CAP) -> str:
@@ -49,7 +86,11 @@ def conversation_block(item: Dict[str, Any], *, tz: str, index: Optional[int] = 
 
 
 def _obligation_line(row: Dict[str, Any]) -> str:
-    verb = "You promised" if row.get("direction") == "promised" else "You were asked"
+    direction = row.get("direction")
+    if direction == "owed":
+        verb = f"{row.get('person') or 'Someone'} owes you"
+    else:
+        verb = "You promised" if direction == "promised" else "You were asked"
     due = f" (by {row['by_when']})" if row.get("by_when") else ""
     return f"{verb}: {row['what']}{due}"
 
@@ -58,7 +99,7 @@ def offer_card(row: Dict[str, Any], evidence: List[Dict[str, Any]], *, decide_by
                tz: str) -> Dict[str, Any]:
     offer = (row.get("offer") or "").strip()
     person = row.get("person") or "Someone"
-    title = offer if offer.lower().startswith(person.lower()) else f"{person}: {offer}"
+    title = offer if re.match(re.escape(person) + r"\b", offer, re.I) else f"{person}: {offer}"
     if not title.endswith("?"):
         title += "?"
     agent = row.get("owning_agent") or "an agent"
@@ -70,6 +111,24 @@ def offer_card(row: Dict[str, Any], evidence: List[Dict[str, Any]], *, decide_by
         parts += ["", "What was said:"]
         parts += [conversation_block(e, tz=tz) for e in evidence]
     return {"question": title, "summary": "\n".join(parts), "options": list(OFFER_OPTIONS)}
+
+
+def reminder_card(row: Dict[str, Any], evidence: List[Dict[str, Any]], *, decide_by: str,
+                  tz: str) -> Dict[str, Any]:
+    """One reminder when an open obligation passes its deadline (any direction)."""
+    person = row.get("person") or "someone"
+    if row.get("direction") == "owed":
+        title = f"Overdue: {person} owes you {row['what']}"
+        cost = "it slips further"
+    else:
+        title = f"Overdue: {row['what']} (for {person})"
+        cost = f"{person} waits longer"
+    parts = [f"Decide by: {decide_by} · If no answer: it stays on your list, no second reminder"
+             f" · Cost of waiting: {cost}", "", _obligation_line(row)]
+    if evidence:
+        parts += ["", "What was said:"]
+        parts += [conversation_block(e, tz=tz) for e in evidence]
+    return {"question": title, "summary": "\n".join(parts), "options": list(REMINDER_OPTIONS)}
 
 
 def result_card(row: Dict[str, Any], *, summary: str, link: str = "", reply_text: str = "",

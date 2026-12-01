@@ -13,7 +13,20 @@ email. Code: `scripts/accountability/ledger.py` (rows) and `scripts/accountabili
 3. **One card per obligation, ever.** A second source of the same obligation attaches its
    evidence to the existing row (and its open card). Every attach is logged (`attach_log`).
 4. **Quiet hours 22:00-07:30 local hold a card until morning.** They never drop or cap one.
-5. **Yes hands the work to the owning agent by mail.** The agent returns the finished work; a
+5. **Three directions.** `promised` (the owner said they would), `asked` (someone asked the
+   owner), `owed` (someone owes the owner). An `owed` row is tracked and reminded, never offered,
+   and never merges with the owner's own rows (not even by `match_id`).
+6. **Names match exactly.** A bare first name ("Chris") never joins a full name ("Chris Lee") by
+   similarity; a writer that knows they are the same person passes `match_id`.
+7. **One overdue reminder per row.** `needing_reminder(now=, tz=)` returns open rows past an ISO
+   `by_when` (a date runs to the end of that local day; free text like "next week" is never
+   reminded); file `card_shape.reminder_card(...)`, then `mark_reminded(id)`.
+8. **Filing order:** `needing_card()` returns promised before asked, a deliverable (draft, send,
+   write, review, ...) before other work, dated before undated.
+9. **Offer wording helpers:** `card_shape.back_by(due_ts, now=, tz=)` is two hours before the due
+   time and never a time already past ("within 2 hours" instead); `card_shape.short_offer(work)`
+   drops a trailing parenthetical and a "for <owner>" tail, matching `OWNER_NAMES` on whole words.
+10. **Yes hands the work to the owning agent by mail.** The agent returns the finished work; a
    result card brings it to the owner, with the reply to the sender when a message spawned it.
    Nothing acts as the owner.
 
@@ -52,7 +65,8 @@ message or transcript text and is for the owner's own card only; no other reader
 
 ## Schema
 
-`obligations(id, person, person_key, what, direction, by_when, owning_agent, offer, status,
-card_id, result_card_id, result_ref, created_at, updated_at)`;
+`obligations(id, person, person_key, what, direction promised|asked|owed, by_when, owning_agent,
+offer, status, card_id, result_card_id, result_ref, reminded_at, created_at, updated_at)`; a
+register made before `owed`/`reminded_at` is rebuilt in place on first connect, keeping its rows;
 `evidence(obligation_id, source, source_ref UNIQUE, sender, label, ts, excerpt, added_at)`;
 `attach_log(obligation_id, source, source_ref, method explicit|similarity, score, at)`.
