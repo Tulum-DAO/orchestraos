@@ -131,6 +131,20 @@ def _names_shaw(text):
     return False
 
 
+def _shaw_by_elimination(label, call_turns):
+    """Shaw is a speaker in every recording (gm standing fact), so when the claimed label is the ONLY
+    generic label and every other label is a person Pocket named who is not Shaw, it is Shaw. Needs
+    his names configured, so a named label can be ruled out as his own voice."""
+    names = _shaw_names()
+    if not names or not label:
+        return False
+    from postcall import participants         # lazy: participants imports this module
+    labels = list(dict.fromkeys(lab for lab, _, _ in call_turns))
+    others = [lab for lab in labels if lab != label]
+    person = lambda lab: participants._pocket_named(lab) and norm_name(lab) not in names
+    return label in labels and not person(label) and bool(others) and all(person(lab) for lab in others)
+
+
 def _named_shaw_label(label, call_turns):
     """A claimed label that IS one of Shaw's configured names proves itself."""
     return bool(label) and norm_name(label) in _shaw_names() and any(lab == label for lab, _, _ in call_turns)
@@ -152,7 +166,8 @@ def ground(call, extraction):
             norm_name(lab) in names for lab, _, _ in call_turns):
         raise AttributionError(f"{call.call_id}: a label names Shaw but shaw_label is {shaw_label!r}")
     voices = shaw_voices(shaw_label, [lab for lab, _, _ in call_turns])
-    if diarized and raw_all.get("items") and not _named_shaw_label(shaw_label, call_turns):
+    if diarized and raw_all.get("items") and not _named_shaw_label(shaw_label, call_turns) and not (
+            _shaw_by_elimination(shaw_label, call_turns)):
         evidence = locate_quote(raw_all.get("shaw_label_evidence"), call.transcript)
         if not shaw_label or evidence is None or _speaker_of(evidence, call_turns) != shaw_label:
             raise AttributionError(f"{call.call_id}: shaw_label {shaw_label!r} not evidenced in that speaker's turn")
