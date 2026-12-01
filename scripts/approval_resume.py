@@ -502,7 +502,10 @@ def _fire_menu_resume(row, store, *, live_fn=None, msg_send=None,
     opt = next((o for o in (menu.get("options") or [])
                 if isinstance(o, dict) and o.get("n") == key), {})
     input_kind = opt.get("input_kind") or "direct"
-    expect_q = menu.get("question")
+    # The pane check is containment: check against what the pane SHOWED (question_visible on a card the bridge
+    # filled from the agent's log), never the longer full text, which a shorter later question could sit inside.
+    from menu_parse import pane_question
+    expect_q = pane_question(menu)
     t = _menu_transport()
     if input_kind == "free_text":
         ok, info = t.menu_resume_free_text(session, key, row.get("answer_text") or "",

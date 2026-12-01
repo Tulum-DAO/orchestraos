@@ -21,8 +21,10 @@ import pytest
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, _HERE)
+import approval_resume  # noqa: E402
 import menu_answer_evidence as E  # noqa: E402
 import menu_bridge as mb  # noqa: E402
+import watch_gateway as G  # noqa: E402  (the real gateway, before the autouse stub hides it from bridge_one)
 from approval_schema import ApprovalStore  # noqa: E402
 
 _spec = importlib.util.spec_from_file_location("agent_status_slice", os.path.join(_HERE, "agent-status.py"))
@@ -143,6 +145,7 @@ def test_a_sliced_question_is_filled_from_the_pending_ask(store, tmp_path, shape
     assert rows[0]["question"] == FULL_Q
     assert [p["question"] for p in menu["parts"]] == [FULL_Q]
     assert not menu.get("question_partial")
+    assert menu["question_visible"] == cap["question"]          # what the pane showed: the answer path's check
     assert [o["label"] for o in menu["options"]][:3] == LABELS
 
 
@@ -245,7 +248,7 @@ def test_pending_question_needs_the_slice_and_the_labels(tmp_path):
     _log(tmp_path, _ask("t1"))
     sl = "survives a reboot; the report build keeps its slot and its priority inside the window; the checker…"
     assert E.pending_question(SID, sl, LABELS + ["Type something.", "Chat about this"]) == FULL_Q
-    assert E.pending_question(SID, "survives a\nreboot;   the report", LABELS) == FULL_Q   # re-wrapped
+    assert E.pending_question(SID, "survives a\nreboot;   the report build", LABELS) == FULL_Q   # re-wrapped
     assert E.pending_question(SID, sl, ["Yes", "No"]) is None
     assert E.pending_question(SID, "words the question never had", LABELS) is None
     assert E.pending_question(SID, "…", LABELS) is None
@@ -255,6 +258,124 @@ def test_pending_question_needs_the_slice_and_the_labels(tmp_path):
 def test_pending_question_takes_the_newest_unanswered_ask(tmp_path):
     older = FULL_Q.replace("02:00", "01:00")
     _log(tmp_path, _ask("t1", question=older), _ask("t2"), _result("t2"))
-    assert E.pending_question(SID, "survives a reboot", LABELS) == older
+    assert E.pending_question(SID, "survives a reboot; the report build", LABELS) == older
     _log(tmp_path, _ask("t1", question=older), _result("t1"), _ask("t2"))
-    assert E.pending_question(SID, "survives a reboot", LABELS) == FULL_Q
+    assert E.pending_question(SID, "survives a reboot; the report build", LABELS) == FULL_Q
+
+
+def test_pending_question_needs_a_slice_of_some_length(tmp_path):
+    _log(tmp_path, _ask("t1"))
+    assert E.pending_question(SID, "survives a reboot", LABELS) is None        # 15 chars: too little to pin a question
+    assert E.pending_question(SID, "survives a reboot; the report", LABELS) == FULL_Q
+
+
+# ---------------- the card's answer path checks the pane against what the pane showed ----------------
+# Q2 is a short later question whose words all sit in the HEAD of the long Q1 (off screen when Q1 was carded).
+Q2 = "Move the nightly backup window to 02:00 so it stops colliding with the report build"
+assert Q2 in FULL_Q
+
+
+def _filled_card(store, tmp_path):
+    cap = _capture(_pane(FULL_Q))
+    _log(tmp_path, _ask("t1"))
+    rid = _bridge(store, cap)
+    menu = json.loads(_rows(store)[0]["menu"])
+    assert menu["question"] == FULL_Q
+    assert Q2 not in " ".join(cap["question"].split())
+    return rid, cap
+
+
+def _live(question):
+    return {"kind": "options", "question": question, "menu_family": "claude",
+            "options": [{"n": str(i), "label": lb} for i, lb in enumerate(LABELS, 1)]}
+
+
+@pytest.fixture
+def pane(monkeypatch):
+    """The gateway's pane seams: what the pane shows now, and every key sent to it."""
+    st = {"menu": None, "keys": []}
+
+    def tmux(*args, **kw):
+        if args and args[0] == "send-keys":
+            st["keys"].append(args)
+            st["menu"] = None                                  # an answer closes the menu
+        return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+    monkeypatch.setattr(G, "_tmux", tmux)
+    monkeypatch.setattr(G, "_current_menu", lambda s: st["menu"])
+    monkeypatch.setattr(G, "_tmux_session_names", lambda: [SESSION])
+    monkeypatch.setattr(G, "_is_gemini_session", lambda s: False)
+    monkeypatch.setattr(G, "_is_codex_session", lambda s: False)
+    monkeypatch.setattr(G, "_pane_readable", lambda s: "ok")
+    monkeypatch.setattr(G, "MENU_COMMIT_VERIFY_WAITS_S", (0,))
+    monkeypatch.setattr(approval_resume, "_menu_transport", lambda: G)
+    monkeypatch.setattr(approval_resume, "_session_is_live", lambda session, live_fn=None: True)
+    monkeypatch.setattr(approval_resume, "_headless_session", lambda s: False)
+    return st
+
+
+def _answer(store, rid):
+    store.record_answer(rid, "option", None, option_n="1")
+    approval_resume._fire_menu_resume(store.get(rid), store, msg_send=lambda *a, **k: None,
+                                      resolve=lambda a: (None, "test"), inject=lambda *a, **k: (False, {}))
+
+
+def test_a_tap_on_a_filled_card_never_lands_on_a_short_question_its_full_text_contains(store, tmp_path, pane):
+    rid, cap = _filled_card(store, tmp_path)
+    pane["menu"] = _live(Q2)                                   # Q1 is gone; Q2 is on screen now
+    _answer(store, rid)
+    assert pane["keys"] == []                                  # nothing pressed on Q2
+
+
+def test_a_tap_on_a_filled_card_still_answers_its_own_menu(store, tmp_path, pane):
+    rid, cap = _filled_card(store, tmp_path)
+    pane["menu"] = _live(cap["question"])                      # control: Q1 still on screen
+    _answer(store, rid)
+    assert [k[-2:] for k in pane["keys"]] == [("1", "Enter")]
+    assert store.get(rid)["status"] == "resumed"
+
+
+def test_discard_and_the_multi_part_anchor_read_the_visible_question(store, tmp_path, pane):
+    rid, cap = _filled_card(store, tmp_path)
+    row = store.get(rid)
+    pane["menu"] = _live(Q2)
+    assert G._on_screen_menu(row) == "off"
+    pane["menu"] = _live(cap["question"])
+    assert G._on_screen_menu(row) == "on"
+    assert G._anchor_expect_questions(row) == {0: cap["question"]}
+
+
+# ---------------- a hydrate walk keeps the fill ----------------
+def _walked(p0_question):
+    opts = [{"n": str(i), "label": lb} for i, lb in enumerate(LABELS, 1)]
+    return {"walk_complete": True, "part_count": 2,
+            "parts": [{"index": 0, "question": p0_question, "select": "single", "options": opts},
+                      {"index": 1, "question": "Which day?", "select": "single", "options": opts}]}
+
+
+def test_a_hydrate_walk_keeps_the_full_question(store, tmp_path):
+    rid, cap = _filled_card(store, tmp_path)
+    assert store.hydrate_menu(SESSION, _walked(cap["question"])) == 1
+    menu = json.loads(store.get(rid)["menu"])
+    assert menu["question"] == FULL_Q and menu["question_visible"] == cap["question"]
+    assert not menu.get("question_partial")
+    assert [p["question"] for p in menu["parts"]] == [FULL_Q, "Which day?"]
+    assert menu["parts"][0]["question_visible"] == cap["question"]
+
+
+def test_a_hydrate_walk_of_another_question_takes_the_walked_text(store, tmp_path):
+    rid, cap = _filled_card(store, tmp_path)
+    assert store.hydrate_menu(SESSION, _walked("A different question altogether?")) == 1
+    menu = json.loads(store.get(rid)["menu"])
+    assert menu["question"] == "A different question altogether?" and "question_visible" not in menu
+
+
+# ---------------- a card already made is not re-filled every tick ----------------
+def test_an_existing_card_skips_the_log_read(store, tmp_path, monkeypatch):
+    cap = _capture(_pane(FULL_Q))
+    _log(tmp_path, _ask("t1"))
+    calls = []
+    real = E.pending_question
+    monkeypatch.setattr(E, "pending_question", lambda *a, **k: calls.append(a) or real(*a, **k))
+    rid = _bridge(store, cap)
+    assert _bridge(store, dict(cap)) == rid
+    assert len(calls) == 1

@@ -552,7 +552,7 @@ def _evidence(r):
 
 # The menu column parser lives in menu_parse (dependency-free, so approval.py's pending feed can use it
 # without importing this module). Kept under its old name for every caller here and in tests.
-from menu_parse import parse_menu as _menu  # noqa: E402
+from menu_parse import parse_menu as _menu, pane_question as _pane_question, q_norm as _q_norm_shared  # noqa: E402
 
 
 # §1a answer-payload validation matrix. Returns an error string (→ 400) or
@@ -5431,10 +5431,9 @@ def _current_menu(session):
     return st.get("pending_menu") if isinstance(st, dict) else None
 
 
-def _q_norm(s):
-    """Normalize a menu question for identity: collapse whitespace, drop the
-    visible truncation ellipsis."""
-    return " ".join((s or "").replace("\u2026", " ").split())
+# Normalize a menu question for identity: collapse whitespace, drop the visible truncation ellipsis.
+# Shared with menu_bridge (menu_parse.q_norm), so the bridge's fill guard and these checks cannot drift.
+_q_norm = _q_norm_shared
 
 
 def _menu_matches(session, expect_question, menu=None):
@@ -6675,7 +6674,7 @@ def _anchor_expect_questions(row):
     out = {}
     for p in (menu.get("parts") or []):
         if isinstance(p, dict) and isinstance(p.get("index"), int) and p.get("question"):
-            out[p["index"]] = p["question"]
+            out[p["index"]] = _pane_question(p)      # what that screen showed (question_visible on a filled part)
     return out
 
 
@@ -13021,7 +13020,10 @@ def _on_screen_menu(row):
     if readable == "unreadable":
         return "unreadable"
     try:
-        return "on" if _ledger_menu_matches(session, row.get("question")) else "off"
+        # what the pane SHOWED (a filled card's question_visible), never a longer filled text: containment
+        # against the full question would call a shorter later question the same menu
+        shown = _pane_question(_menu(row)) or row.get("question")
+        return "on" if _ledger_menu_matches(session, shown) else "off"
     except Exception as e:  # noqa: BLE001 — a menu reader that cannot run (its module failed to load) is not an empty screen
         log.warning(f"discard: the menu reader failed for {row.get('id')} ({session}): {e!r}; answering unreadable")
         return "unreadable"

@@ -21,6 +21,7 @@ import re
 
 CLAUDE_PROJECTS = os.environ.get("CLAUDE_PROJECTS_DIR", os.path.expanduser("~/.claude/projects"))
 TAIL_BYTES = 4 * 1024 * 1024
+MIN_SLICE = 20          # pending_question: fewer non-space characters than this cannot pin one question
 _SID = re.compile(r"\A[0-9A-Za-z][0-9A-Za-z_-]{7,80}\Z")
 
 
@@ -114,7 +115,7 @@ def pending_question(session_id, visible, labels, projects=None):
     and case ignored, like answered_at, so a re-wrap at another pane width still matches. Fail-open: anything missing
     or unreadable is None, and the card keeps the visible text."""
     want = _norm(re.sub(r"…\s*\Z", "", str(visible or "").strip()))
-    if not want:
+    if len(want) < MIN_SLICE:
         return None
     try:
         path = session_log(session_id, projects)

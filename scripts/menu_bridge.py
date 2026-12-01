@@ -182,9 +182,8 @@ def _live_reread(source_session):
     return st.get("pending_menu") if isinstance(st, dict) else None
 
 
-def _q_norm(s):
-    """watch_gateway._q_norm (kept in step; the bridge does not import the gateway for it)."""
-    return " ".join((s or "").replace("\u2026", " ").split())
+# The gateway's own normaliser (watch_gateway._q_norm is this function), so the fill guard cannot drift from it.
+from menu_parse import q_norm as _q_norm  # noqa: E402
 
 
 def _question_is_partial(capture):
@@ -194,6 +193,16 @@ def _question_is_partial(capture):
     needs the log's question to contain the slice and its options to be the menu's."""
     q = str(capture.get("question") or "")
     return bool(capture.get("question_partial")) or q.rstrip().endswith("\u2026")
+
+
+def _has_pending_card(store, op_key):
+    """True when a pending card already holds this op_key: store.create() will hand that card back unchanged, so
+    reading the log for a fill would be wasted (there is no store verb that rewrites a menu card's question, so a
+    first-tick miss is not retried onto an existing card). A store without the lookup, or any error: False."""
+    try:
+        return any(r.get("status") == "pending" for r in store.find_by_op_key(op_key, origin="menu_bridge"))
+    except Exception:  # noqa: BLE001 -- unknown means "no card yet": the fill runs, create() dedups as ever
+        return False
 
 
 def _fill_full_question(source_session, capture, payload):
@@ -232,9 +241,13 @@ def _fill_full_question(source_session, capture, payload):
         if _q_norm(visible) not in _q_norm(full):
             return
         payload["question"] = full
+        # What the pane showed: every check of the live pane before an answer reads this
+        # (menu_parse.pane_question), never the full text, which a shorter later question could sit inside.
+        payload["question_visible"] = visible
         if isinstance(payload.get("parts"), list):
             # a copy: build_menu_payload shares the capture's parts list
-            payload["parts"] = [dict(p, question=full) if isinstance(p, dict) and p.get("question") == visible
+            payload["parts"] = [dict(p, question=full, question_visible=visible)
+                                if isinstance(p, dict) and p.get("question") == visible
                                 else p for p in payload["parts"]]
         payload.pop("question_partial", None)
     except Exception:  # noqa: BLE001 -- the fill is optional; the visible text stays
@@ -315,8 +328,9 @@ def bridge_one(store, source_session, capture, first_seen_ts, now, state,
     # menu dict; we stamp in place before persisting.
     from watch_gateway import stamp_input_kinds
     stamp_input_kinds(payload)
-    _fill_full_question(source_session, capture, payload)
     op_key = core.menu_op_key(source_session, capture["question"], capture.get("context") or "")
+    if not _has_pending_card(store, op_key):
+        _fill_full_question(source_session, capture, payload)
     # Stamp instance onto the menu payload only when the gateway proves it for
     # THIS capture; otherwise omitted. create() dedups exactly as before.
     if instance_fn is not None:
