@@ -183,6 +183,50 @@ class WalStore:
             "SELECT * FROM wal_events WHERE lineage_root=? ORDER BY seq",
             (lineage_root,)))
 
+    # BOUNDED READERS (gm swap 12-01): gm's WAL holds 2.26 M events for its root (900 MB); a hydrate that
+    # materialised events(root) four times took > 8 min and the beat's 600 s cap cut every gm swap mid-way.
+    # These read only what a caller needs, through the (lineage_root, seq) order the table already has.
+    def events_since(self, lineage_root, since_seq, through_seq=None):
+        """Events of lineage_root with since_seq < seq [<= through_seq], in seq order."""
+        if through_seq is None:
+            return list(self._conn.execute(
+                "SELECT * FROM wal_events WHERE lineage_root=? AND seq>? ORDER BY seq",
+                (lineage_root, since_seq)))
+        return list(self._conn.execute(
+            "SELECT * FROM wal_events WHERE lineage_root=? AND seq>? AND seq<=? ORDER BY seq",
+            (lineage_root, since_seq, through_seq)))
+
+    def count_since(self, lineage_root, since_seq):
+        return self._conn.execute(
+            "SELECT COUNT(*) FROM wal_events WHERE lineage_root=? AND seq>?",
+            (lineage_root, since_seq)).fetchone()[0]
+
+    def last_writer_sid(self, lineage_root):
+        """The sid of the most recent event with a real sid ('?' is the marker writer's placeholder)."""
+        row = self._conn.execute(
+            "SELECT sid FROM wal_events WHERE lineage_root=? AND sid IS NOT NULL AND sid NOT IN ('', '?') "
+            "ORDER BY seq DESC LIMIT 1", (lineage_root,)).fetchone()
+        return row[0] if row else None
+
+    def recent_window(self, lineage_root, min_events=5000, min_prompts=20):
+        """The tail of lineage_root that holds at least its last `min_events` events AND its last
+        `min_prompts` prompts (whichever reaches further back), in seq order."""
+        cut = self._conn.execute(
+            "SELECT seq FROM wal_events WHERE lineage_root=? ORDER BY seq DESC LIMIT 1 OFFSET ?",
+            (lineage_root, max(0, min_events - 1))).fetchone()
+        pcut = self._conn.execute(
+            "SELECT seq FROM wal_events WHERE lineage_root=? AND kind='prompt' ORDER BY seq DESC LIMIT 1 OFFSET ?",
+            (lineage_root, max(0, min_prompts - 1))).fetchone()
+        if cut is None:                   # fewer events than the window: all of it
+            return self.events(lineage_root)
+        if pcut is None:                  # fewer prompts than the window: back to the root's first prompt
+            pcut = self._conn.execute(
+                "SELECT MIN(seq) FROM wal_events WHERE lineage_root=? AND kind='prompt'",
+                (lineage_root,)).fetchone()
+            if pcut is None or pcut[0] is None:
+                pcut = cut
+        return self.events_since(lineage_root, min(cut[0], pcut[0]) - 1)
+
     def count_events(self, lineage_root, sid=None):
         """Event count for a lineage; with `sid`, only events keyed to that sid (WAL-at-arm
         freshness: stale prior-capture events under an old sid must not count as live)."""

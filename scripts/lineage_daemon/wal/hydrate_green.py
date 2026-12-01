@@ -59,11 +59,33 @@ def _ingested_view(store, root, *, since_seq, through_seq):
     there is NO separate working_set field."""
     events = [{"seq": r["seq"], "kind": r["kind"], "summary": r["summary"],
                "body_ref": r["body_ref"]}
-              for r in store.events(root)
+              for r in (store.events_since(root, since_seq, through_seq) if hasattr(store, "events_since")
+                        else store.events(root))   # bounded read; older stores/fakes keep the full scan
               if since_seq < r["seq"] <= through_seq]
     return {"lineage_root": root,
             "scope": {"since_seq": since_seq, "through_seq": through_seq},
             "events": events}
+
+
+RECENT_PROMPTS = 100
+
+
+class _RecentView:
+    """The store as the continue-capsule sees it: events(root) is the root's recent window (last 5,000
+    events and last 100 prompts), not its whole history. The capsule reads only the current step, the
+    last artifacts and the last few directives; on a 2.26 M-event WAL the full list plus a transcript read
+    per historical prompt was most of an 8-minute final-cut hydrate, cut by the beat's 600 s limit."""
+
+    def __init__(self, store):
+        self._store = store
+
+    def events(self, lineage_root=None):
+        if lineage_root is not None and hasattr(self._store, "recent_window"):
+            return self._store.recent_window(lineage_root, min_prompts=RECENT_PROMPTS)
+        return self._store.events(lineage_root)
+
+    def __getattr__(self, name):
+        return getattr(self._store, name)
 
 
 def hydrate_green(root, green_alias, *, since_seq, wal_dir, store,
@@ -90,7 +112,8 @@ def hydrate_green(root, green_alias, *, since_seq, wal_dir, store,
 
     digest = render_digest(store, root, since_seq=since_seq,
                            ceiling_tokens=ceiling_tokens, scrub=scrub)
-    count = sum(1 for r in store.events(root) if r["seq"] > since_seq)
+    count = (store.count_since(root, since_seq) if hasattr(store, "count_since")
+             else sum(1 for r in store.events(root) if r["seq"] > since_seq))
     new_since = digest["max_seq"]
 
     if count == 0:
@@ -112,7 +135,7 @@ def hydrate_green(root, green_alias, *, since_seq, wal_dir, store,
         # instead of an INFERRED directive-thread. Fail-safe: absent/broken => None =>
         # build_continue_capsule falls to the directive-thread (unchanged behavior).
         checkpoint = _cc.load_build_checkpoint(orchestra_dir, root) if orchestra_dir else None
-        capsule = _cc.build_continue_capsule(store, root, resolve_body=rb,
+        capsule = _cc.build_continue_capsule(_RecentView(store), root, resolve_body=rb,
                                              scrub=scrub, prompt_n=prompt_n,
                                              checkpoint=checkpoint)
         text = _cc.render_capsule_banner(capsule) + "\n\n" + digest["text"]

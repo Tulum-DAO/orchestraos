@@ -53,7 +53,8 @@ def render_digest(store, lineage_root, *, since_seq=0, ceiling_tokens=800_000,
                   tail_n=DEFAULT_TAIL_N, resolve_body=None, scrub=None,
                   mission_ref=None):
     scrub = scrub or _noop_scrub
-    events = [r for r in store.events(lineage_root) if r["seq"] > since_seq]
+    events = [r for r in (store.events_since(lineage_root, since_seq) if hasattr(store, "events_since")
+                          else store.events(lineage_root)) if r["seq"] > since_seq]
 
     contaminated = False
     dropped_spans = []
