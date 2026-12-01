@@ -1,0 +1,161 @@
+"""The approval server's signature on a "Send this reply" tap (send_approval.py): the nine orchestraos-send-v1 lines
+byte for byte, Ed25519 over them, verified with the public key alone, one signature per card id, and nothing signed
+for anything but an operator's Send tap on a card with a valid send payload. Hermetic: a throwaway key in tmp_path, a
+temp spool; nothing is sent anywhere."""
+import base64
+import json
+import os
+import sys
+
+import pytest
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import send_approval as S  # noqa: E402
+
+PAYLOAD = {"obligation_id": "obl-7", "channel": "imessage", "thread_id": "any;-;+15550000000",
+           "reply_msg_id": "00000000-0000-4000-8000-000000000042", "text": "Sounds good, see you at 6 ✓"}
+MENU = json.dumps({"question": "Done: reply to Sam - review?", "options": [
+    {"n": "1", "label": "Send this reply", "input_kind": "direct"},
+    {"n": "2", "label": "Edit", "input_kind": "direct"},
+    {"n": "3", "label": "Not now", "input_kind": "direct"}]})
+T0 = 1_800_000_000
+
+
+def _row(**over):
+    row = {"id": "apr_0000000a_00000001", "kind": "menu", "menu": MENU, "answer": "option", "option_n": "1",
+           "answered_by": "operator", "evidence": json.dumps({"send": PAYLOAD})}
+    row.update(over)
+    return row
+
+
+@pytest.fixture
+def key():
+    return Ed25519PrivateKey.generate()
+
+
+def test_the_nine_lines_are_exactly_the_contract():
+    got = S.signed_bytes("apr-2026-12", "apr_0000000a_00000001", PAYLOAD, T0 + 900)
+    sha = S.text_sha256(PAYLOAD["text"])
+    assert got == ("orchestraos-send-v1\nkey_id=apr-2026-12\ncard_id=apr_0000000a_00000001\nobligation_id=obl-7\n"
+                   "channel=imessage\nthread_id=any;-;+15550000000\n"
+                   "reply_msg_id=00000000-0000-4000-8000-000000000042\n"
+                   f"text_sha256={sha}\nexpires_at={T0 + 900}\n").encode("utf-8")
+    assert sha == __import__("hashlib").sha256(PAYLOAD["text"].encode("utf-8")).hexdigest() and len(sha) == 64
+
+
+def test_an_operator_send_tap_spools_one_signed_request_the_public_key_verifies(tmp_path, key):
+    req = S.on_answer(_row(), now=T0, key=key, spool=str(tmp_path))
+    path = tmp_path / "apr_0000000a_00000001.send.json"
+    assert json.loads(path.read_text()) == req and oct(path.stat().st_mode & 0o777) == "0o600"
+    assert req["mode"] == "send" and req["requested_at"] == T0 and req["text"] == PAYLOAD["text"]
+    assert req["reply_to"] == {"channel": "imessage", "thread_id": PAYLOAD["thread_id"], "msg_id": PAYLOAD["reply_msg_id"]}
+    a = req["approval"]
+    assert a["key_id"] == S.KEY_ID and a["expires_at"] == T0 + 900
+    sig = base64.b64decode(a["sig"], validate=True)
+    assert len(sig) == 64
+    key.public_key().verify(sig, S.signed_bytes(a["key_id"], req["card_id"], PAYLOAD, a["expires_at"]))
+    assert not [p for p in os.listdir(tmp_path) if p.startswith(".")]          # no temp file left behind
+
+
+def test_one_signature_per_card_id(tmp_path, key):
+    assert S.on_answer(_row(), now=T0, key=key, spool=str(tmp_path)) is not None
+    assert S.on_answer(_row(), now=T0 + 5, key=key, spool=str(tmp_path)) is None
+    (tmp_path / "shipped").mkdir()
+    os.replace(tmp_path / "apr_0000000a_00000001.send.json", tmp_path / "shipped" / "apr_0000000a_00000001.send.json")
+    assert S.on_answer(_row(), now=T0 + 9, key=key, spool=str(tmp_path)) is None   # shipped already: never again
+
+
+@pytest.mark.parametrize("over", [
+    {"answered_by": "agent"},                                        # an agent's answer is never a person's tap
+    {"option_n": "2"},                                               # Edit
+    {"answer": "approve", "option_n": None},
+    {"evidence": None},                                              # a card without a send payload
+    {"evidence": json.dumps({"action": {"x": 1}})},
+])
+def test_nothing_is_signed_but_an_operator_send_tap_on_a_send_card(tmp_path, key, over):
+    assert S.on_answer(_row(**over), now=T0, key=key, spool=str(tmp_path)) is None
+    assert not os.path.exists(tmp_path) or os.listdir(tmp_path) == []
+
+
+def test_no_key_means_nothing_signed(tmp_path, monkeypatch):
+    monkeypatch.setenv("ORCHESTRA_SEND_KEY_PATH", str(tmp_path / "absent.key"))
+    assert S.on_answer(_row(), now=T0, spool=str(tmp_path / "spool")) is None
+    loose = tmp_path / "loose.key"
+    loose.write_text(base64.b64encode(os.urandom(32)).decode())
+    loose.chmod(0o644)
+    assert S.load_private_key(str(loose)) is None                    # readable by others: refused
+    loose.chmod(0o600)
+    assert S.load_private_key(str(loose)) is not None
+
+
+@pytest.mark.parametrize("bad", [
+    {"channel": "sms"}, {"thread_id": ""}, {"reply_msg_id": ""}, {"thread_id": "a\nb"}, {"reply_msg_id": "x\r"},
+    {"thread_id": "t" * 513}, {"text": ""}, {"text": None}, {"channel": 3},
+])
+def test_a_bad_send_payload_is_refused(bad):
+    with pytest.raises(S.SendPayloadError):
+        S.validate_payload({**PAYLOAD, **bad})
+    assert S.validate_payload({**PAYLOAD, "obligation_id": ""})["obligation_id"] == ""
+    assert S.validate_payload({**PAYLOAD, "text": "two\nlines"})["text"] == "two\nlines"   # the text is hashed
+
+
+# ---------------- end to end through approval.py (request -> operator answer -> signed spool) ----------------
+import sqlite3  # noqa: E402
+import subprocess  # noqa: E402
+from pathlib import Path  # noqa: E402
+
+CLI = str(Path(__file__).resolve().parent / "approval.py")
+
+
+@pytest.fixture
+def cli(tmp_path, key):
+    seed = key.private_bytes_raw()
+    kp = tmp_path / "send.key"
+    kp.write_text(base64.b64encode(seed).decode())
+    kp.chmod(0o600)
+    (tmp_path / "state").mkdir()
+    env = {k: v for k, v in os.environ.items() if k not in ("ORCHESTRA_AGENT_ID", "TMUX_PANE", "TMUX")}
+    env.update(APPROVAL_DB_PATH=str(tmp_path / "state" / "tasks.db"), ORCHESTRA_DIR=str(tmp_path), ORCH_DIR=str(tmp_path),
+               APPROVAL_DDL_ARMED="all", GATE_CARDS_NOTIFY="0", APPROVAL_RESUME_BLOCK_REAL_SEAMS="1",
+               NTFY_TOKEN_FILE=str(tmp_path / "no-ntfy-token"), ORCHESTRA_PUSH_DELIVERY="none",
+               ORCHESTRA_CONFIG=str(tmp_path / "none.toml"),
+               ORCHESTRA_SEND_KEY_PATH=str(kp), ORCHESTRA_SEND_SPOOL=str(tmp_path / "spool"))
+    assert env["APPROVAL_DB_PATH"].startswith(str(tmp_path))               # FENCE: never the live ledger
+    run = lambda *a: subprocess.run([sys.executable, CLI, *a], env=env, capture_output=True, text=True, timeout=120)
+    return type("Cli", (), {"run": staticmethod(run), "db": env["APPROVAL_DB_PATH"], "spool": tmp_path / "spool"})
+
+
+def _request(cli, options, payload):
+    pf = Path(cli.db).parent / "payload.json"
+    pf.write_text(json.dumps(payload))
+    return cli.run("request", "--from", "intake-dev", "--worker-kind", "pane", "--options", options,
+                   "--send-payload", f"@{pf}", "Done: reply to Sam - review?")
+
+
+def test_a_reply_card_needs_the_send_option_and_a_valid_payload(cli):
+    assert _request(cli, "Edit,Not now", PAYLOAD).returncode == 2
+    assert _request(cli, "Send this reply,Edit,Not now", {**PAYLOAD, "reply_msg_id": ""}).returncode == 2
+
+
+def test_the_operator_send_answer_signs_and_spools_and_notes_it_on_the_card(cli, key):
+    r = _request(cli, "Send this reply,Edit,Not now", PAYLOAD)
+    assert r.returncode == 0, r.stderr
+    rid = r.stdout.strip().splitlines()[-1]
+    ev = json.loads(sqlite3.connect(cli.db).execute("SELECT evidence FROM approval_requests WHERE id=?", [rid]).fetchone()[0])
+    assert ev == {"send": PAYLOAD}
+    a = cli.run("answer", "--id", rid, "--answer", "option", "--option-n", "1", "--surface", "web",
+                "--answered-by", "operator")
+    assert a.returncode == 0, a.stderr
+    req = json.loads((cli.spool / f"{rid}.send.json").read_text())
+    key.public_key().verify(base64.b64decode(req["approval"]["sig"]),
+                            S.signed_bytes(req["approval"]["key_id"], rid, PAYLOAD, req["approval"]["expires_at"]))
+    ev = json.loads(sqlite3.connect(cli.db).execute("SELECT evidence FROM approval_requests WHERE id=?", [rid]).fetchone()[0])
+    assert ev["send_approval"] == req["approval"] and ev["send"] == PAYLOAD
+
+
+def test_an_agent_answer_or_another_option_signs_nothing(cli):
+    for n, who in (("1", "agent"), ("2", "operator")):
+        rid = _request(cli, "Send this reply,Edit,Not now", PAYLOAD).stdout.strip().splitlines()[-1]
+        cli.run("answer", "--id", rid, "--answer", "option", "--option-n", n, "--surface", "web", "--answered-by", who)
+        assert not (cli.spool / f"{rid}.send.json").exists()

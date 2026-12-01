@@ -430,6 +430,9 @@ def main(argv=None):
     pr.add_argument("--default", dest="default_option", default=None,
                     help="your suggested default, taken if the operator's timeout rule says so: an option "
                          "number for a card with options, approve|deny for a plain approval")
+    pr.add_argument("--send-payload", default=None,
+                    help="JSON (or @file) {obligation_id, channel, thread_id, reply_msg_id, text}: a reply card whose "
+                         "'Send this reply' answer is signed for the sending device (send_approval.py)")
     pr.add_argument("--menu-json", default=None,
                     help="JSON pane-menu capture {question, options[{n,label,detail?,input_kind}], "
                          "selected_n, source_session, captured_at} -> kind='menu' row "
@@ -733,6 +736,26 @@ def main(argv=None):
         # create() says whether it inserted a card or handed an existing one back (op_key dedupe, re-card
         # guard): only a card THIS call made may ever be voided below. A pre-read cannot tell: two
         # requesters can both pre-read nothing, and the loser would then void the winner's live card.
+        evidence = None
+        if args.send_payload:
+            if action is not None:
+                print("[approval] --send-payload and --action do not go together", file=sys.stderr)
+                return 2
+            import send_approval
+            raw = args.send_payload
+            try:
+                if raw.startswith("@"):
+                    with open(raw[1:], encoding="utf-8") as f:
+                        raw = f.read()
+                payload = send_approval.validate_payload(json.loads(raw))
+            except (OSError, ValueError) as e:
+                print(f"[approval] bad --send-payload: {e}", file=sys.stderr)
+                return 2
+            labels = [str(o.get("label")) for o in (menu or {}).get("options") or []] if isinstance(menu, dict) else []
+            if send_approval.SEND_LABEL not in labels:
+                print(f"[approval] --send-payload needs an option labelled {send_approval.SEND_LABEL!r}", file=sys.stderr)
+                return 2
+            evidence = {"send": payload}
         report = {}
         rid = store.create(from_agent=args.from_agent, question=args.question,
                            worker_kind=args.worker_kind, op_key=args.op_key,
@@ -747,7 +770,7 @@ def main(argv=None):
                            provider_session_id=args.provider_session_id,
                            process_instance_id=args.process_instance_id,
                            process_lease_id=args.process_lease_id,
-                           origin=args.origin, urgency=args.urgency,
+                           origin=args.origin, urgency=args.urgency, evidence=evidence,
                            default_option=args.default_option, report=report)
         if action is not None:
             # The ledger row, pointed at the id create() returned, and evidence.action mirrored onto that

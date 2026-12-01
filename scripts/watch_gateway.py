@@ -1325,6 +1325,25 @@ def _answer_device(request) -> str | None:
     return f"{dev_id}:{label}" if label else str(dev_id)
 
 
+def _sign_send_tap(store, row):
+    """The operator's "Send this reply" on a reply card: sign the card's send facts and spool the request for the
+    sending device (send_approval.on_answer), then note the approval (key id, signature, expiry; no text) on the
+    card's evidence as send_approval. Anything else, or any failure, does nothing: the answer stands either way."""
+    try:
+        import send_approval
+        req = send_approval.on_answer(row) if row else None
+        if req is None:
+            return
+        ev = json.loads(row.get("evidence") or "{}")
+        ev["send_approval"] = send_approval.approval_record(req)
+        import sqlite3
+        with sqlite3.connect(store.db_path, timeout=30) as c:
+            c.execute("UPDATE approval_requests SET evidence=? WHERE id=?", [json.dumps(ev), row["id"]])
+    except Exception as e:  # noqa: BLE001 -- the answer is durable; a failed signature means no send
+        print(f"[watch_gateway] send signing failed for {row.get('id') if row else None}: {type(e).__name__}",
+              file=sys.stderr)
+
+
 def apply_answer(store, rid, answer, *, text=None, option_n=None,
                  answer_text=None, fire=True, surface=None, answered_by=None, device=None,
                  caller=None, handed_to=None):
@@ -1458,6 +1477,7 @@ def apply_answer(store, rid, answer, *, text=None, option_n=None,
     resume_row = None
     if applied:
         row = store.get(rid)
+        _sign_send_tap(store, row)
         # R7b telemetry: the submit-tap (answer recorded). Best-effort, never
         # breaks the answer path — the delivery-confirmation lines are emitted
         # from approval_resume's per-lane outcomes.
