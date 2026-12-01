@@ -58,6 +58,8 @@ def env(tmp_path, monkeypatch):
         monkeypatch.setenv(k, v)
     monkeypatch.delenv("ORCHESTRA_PUSH_BUNDLE_IDS", raising=False)
     monkeypatch.setattr(G, "gateway_token", lambda: FLEET_BEARER)
+    # answer_surface/answered_by ride a DDL gate; this host arms it by a ~/runtime sentinel, CI has none (#767 CI red)
+    monkeypatch.setenv("APPROVAL_DDL_ARMED", "m20260825_answer_attribution")
     ledger = ApprovalStore(db_path=str(tmp_path / "ledger.db")); ledger.migrate()
     qstore = QuestionnaireStore(db_path=str(tmp_path / "ledger.db")); qstore.migrate()
     monkeypatch.setattr(G, "ApprovalStore", lambda *a, **k: ledger)
