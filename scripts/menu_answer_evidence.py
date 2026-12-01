@@ -1,0 +1,88 @@
+"""menu_answer_evidence — did the agent's own log record an answer to this question?
+
+A menu card the bridge mirrored from a Claude Code AskUserQuestion is cleared by menu_bridge.reconcile_orphans once
+the menu is gone from the pane. Without more than "not on screen" that waits out a grace (3 ticks and 180 s: a
+parked AskUserQuestion reads state=working, so one read without the menu is not proof). The session log IS proof:
+the AskUserQuestion tool_use that asked this question, followed by its tool_result, means it was answered, and the
+tool_result's timestamp is when. That card is cleared at once, with that time as answered_at (gm msg_eb96fe79: a
+card answered in the pane stayed pending ~95 s after its answer, with no answered_at).
+
+Claude Code only (its log is ~/.claude/projects/<slug>/<session id>.jsonl; CLAUDE_PROJECTS_DIR overrides). Reads at
+most the last TAIL_BYTES of the log. Fail-open: anything missing or unreadable is "no evidence" (None), and the
+grace decides as before.
+"""
+import glob
+import json
+import os
+import re
+
+CLAUDE_PROJECTS = os.environ.get("CLAUDE_PROJECTS_DIR", os.path.expanduser("~/.claude/projects"))
+TAIL_BYTES = 4 * 1024 * 1024
+_SID = re.compile(r"\A[0-9A-Za-z][0-9A-Za-z_-]{7,80}\Z")
+
+
+def _norm(text):
+    return re.sub(r"\s+", "", str(text or "")).lower()
+
+
+def session_log(session_id, projects=None):
+    """The Claude Code log of `session_id`, or None. A session id that is not a plain id never reaches glob."""
+    if not session_id or not _SID.match(str(session_id)):
+        return None
+    hits = glob.glob(os.path.join(projects or CLAUDE_PROJECTS, "*", f"{session_id}.jsonl"))
+    return max(hits, key=os.path.getmtime) if hits else None
+
+
+def _tail_lines(path, limit=TAIL_BYTES):
+    with open(path, "rb") as f:
+        f.seek(0, os.SEEK_END)
+        size = f.tell()
+        start = max(0, size - limit)
+        f.seek(start)
+        data = f.read()
+    lines = data.split(b"\n")
+    if start > 0:
+        lines = lines[1:]                       # the first line may start mid-record
+    return lines
+
+
+def answered_at(session_id, question, projects=None):
+    """The ISO time the log's AskUserQuestion that asked `question` got its tool_result, or None. Matches the
+    question text with whitespace and case ignored (the card holds the detector's capture of the same words).
+    The newest such ask wins: the same question asked again later must be answered again."""
+    want = _norm(question)
+    if not want:
+        return None
+    try:
+        path = session_log(session_id, projects)
+        if not path:
+            return None
+        asked = {}                               # tool_use id -> the order it was asked in
+        answered = {}                            # tool_use id -> tool_result timestamp
+        order = 0
+        for raw in _tail_lines(path):
+            if b"AskUserQuestion" not in raw and b"tool_result" not in raw:
+                continue
+            try:
+                rec = json.loads(raw)
+            except ValueError:
+                continue
+            content = (rec.get("message") or {}).get("content") if isinstance(rec, dict) else None
+            if not isinstance(content, list):
+                continue
+            for part in content:
+                if not isinstance(part, dict):
+                    continue
+                if part.get("type") == "tool_use" and part.get("name") == "AskUserQuestion":
+                    qs = (part.get("input") or {}).get("questions") or []
+                    if any(isinstance(q, dict) and _norm(q.get("question")) == want for q in qs):
+                        order += 1
+                        asked[part.get("id")] = order
+                elif part.get("type") == "tool_result" and part.get("tool_use_id") in asked:
+                    answered[part.get("tool_use_id")] = rec.get("timestamp")
+        if not asked:
+            return None
+        newest = max(asked, key=asked.get)
+        return answered.get(newest) or None
+    except (OSError, ValueError, TypeError):
+        return None
