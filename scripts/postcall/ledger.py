@@ -47,6 +47,18 @@ def _now():
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
+# Live throttle (gm msg_56a3dfe7, 11-30): post-call keeps intake's caps (message_intake/throttle.py).
+MAX_CARDED_CALLS_PER_DAY = 5
+QUIET_START_MIN = 22 * 60          # 22:00 Tulum
+QUIET_END_MIN = 7 * 60 + 30        # 07:30 Tulum
+_THROTTLE_TZ = "America/Cancun"
+
+
+def _tulum(iso):
+    from zoneinfo import ZoneInfo
+    return datetime.fromisoformat(iso).astimezone(ZoneInfo(_THROTTLE_TZ))
+
+
 class Ledger:
     def __init__(self, path):
         self.path = path
@@ -398,8 +410,24 @@ class Ledger:
         if found:
             self._set_effect(eff.effect_id, "confirmed", found)
             return
+        if eff.kind == "card" and getattr(adapter, "throttled", False) and self._card_held(eff):
+            return                  # stays planned, no attempt counted; a later sweep sends it
         self._set_effect(eff.effect_id, "sent")
         self._set_effect(eff.effect_id, "confirmed", adapter.send(eff))
+
+    def _card_held(self, eff):
+        """True when a live card must wait: Tulum quiet hours (22:00-07:30), or 5 calls already carded
+        today (Tulum day) and this card's call is not one of them (a further page is never held)."""
+        now = _tulum(_now())
+        minute = now.hour * 60 + now.minute
+        if minute >= QUIET_START_MIN or minute < QUIET_END_MIN:
+            return True
+        with self._conn() as c:
+            row = c.execute("SELECT call_id FROM effects WHERE effect_id=?", (eff.effect_id,)).fetchone()
+            rows = c.execute("SELECT DISTINCT call_id, confirmed_at FROM effects WHERE kind='card' "
+                             "AND state IN ('sent', 'confirmed') AND confirmed_at IS NOT NULL").fetchall()
+        today = {call for call, at in rows if _tulum(at).date() == now.date()}
+        return row[0] not in today and len(today) >= MAX_CARDED_CALLS_PER_DAY
 
     def _effect_failed(self, effect_id, error):
         self._failed_this_run.add(effect_id)
