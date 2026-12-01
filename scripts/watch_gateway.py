@@ -5441,7 +5441,19 @@ def menu_resume_free_text(session, key, text, expect_question=None):
     No idle-gate (the field is EXPECTED open) but composer-verify discipline
     holds: any unverified phase returns an honest failure, never a silent
     half-submit. Phase-1-ok/phase-2-fail leaves text in the composer — the
-    stranded machinery surfaces that; we still report reason+phase here."""
+    stranded machinery surfaces that; we still report reason+phase here.
+
+    All three phases run under BOTH send locks, pane lock first, as verified_inject and the /agent-key digit path
+    take them (r64 review): unlocked, another typer (the router, a second answer, a key burst) could land between
+    the digit and the words. Pane busy past PANE_LOCK_WAIT_S -> busy, nothing pressed. Callers run in executor
+    threads (/agent-key) or approval_resume's beat, never holding either lock."""
+    with _pane_guard(session) as _pane_held, _session_send_lock(session):
+        if not _pane_held:
+            return False, {"reason": "busy", "phase": 0}
+        return _menu_resume_free_text_locked(session, key, text, expect_question)
+
+
+def _menu_resume_free_text_locked(session, key, text, expect_question=None):
     import time as _time
     # Phase-1 is digit-ONLY: OPEN the option's text field, do NOT commit
     # (commit=False). A blanket Enter here would submit the 'Type something'
@@ -11530,6 +11542,9 @@ async def handle_agent_key(request):
                           **{k: v for k, v in info.items() if k == "attempts"}})
         if info.get("reason") == "menu_gone":
             return _json({"ok": False, "error": "menu no longer on screen"}, status=409)
+        if info.get("reason") == "busy":
+            return _json({"ok": False, "reason": "busy",
+                          "error": "another sender is typing into this pane; nothing was sent"}, status=409)
         phase = f" (phase {info['phase']})" if info.get("phase") else ""
         return _json({"ok": False,
                       "error": f"free-text submit failed: {info.get('reason', 'unknown')}{phase}"},
