@@ -488,7 +488,12 @@ class Ledger:
 
     def _record_obligation(self, register, payload):
         from accountability import ledger as acct
-        p = {k: v for k, v in payload.items() if k not in ("dispatch", "match_key")}
+        p = {k: v for k, v in payload.items() if k not in ("dispatch", "match_key", "any_person")}
+        if payload.get("any_person") and not payload.get("match_key"):
+            # No known counterpart: its own row. Text similarity across people merged different work
+            # ("proposal to the landlord" / "to the investor"), and the neutral label shared by every
+            # such row is never a match key.
+            p["similar"] = False
         if payload.get("match_key"):
             earlier = self.obligation_effect(key=payload["match_key"], any_state=True)
             if earlier and earlier["state"] in _OPEN:

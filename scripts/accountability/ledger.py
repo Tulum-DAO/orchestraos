@@ -225,12 +225,13 @@ def record(*, person: str, what: str, direction: str, source: str, source_ref: s
            label: Optional[str] = None, by_when: Optional[str] = None, kind: str = "work",
            owning_agent: Optional[str] = None, offer: Optional[str] = None,
            match_id: Optional[str] = None, now: Optional[int] = None,
-           path: Optional[str] = None) -> Dict[str, Any]:
+           path: Optional[str] = None, similar: bool = True) -> Dict[str, Any]:
     """Record one sighting of an obligation. Returns {"id", "attached", "new_evidence"}.
 
     The same `source_ref` twice is a no-op. A sighting that matches an open row (explicit
     `match_id`, else same person + similar `what`) ATTACHES its evidence to that row and is
-    logged in attach_log; otherwise it becomes a new row."""
+    logged in attach_log; otherwise it becomes a new row. `similar=False` skips the same-person
+    fallback: the caller already chose (`match_id` or a new row)."""
     if direction not in DIRECTIONS:
         raise ValueError(f"direction must be one of {DIRECTIONS}, not {direction!r}")
     if direction == "owed":
@@ -251,7 +252,7 @@ def record(*, person: str, what: str, direction: str, source: str, source_ref: s
                 if (r is not None and r["status"] in MATCHABLE_STATUSES
                         and _same_side(direction, r["direction"])):
                     target, method, score = dict(r), "explicit", None
-            if target is None:
+            if target is None and similar:
                 m = find_match(con, person, what, direction)
                 if m:
                     target, method, score = m["row"], "similarity", m["score"]

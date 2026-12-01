@@ -15,6 +15,19 @@ from .ledger import _parse as ledger_parse
 # A timeframe that means "before our next meeting" (design §3 rule 3).
 _NEXT_CALL = re.compile(r"\bnext\s+(?:call|meeting|sync)\b|\bbefore\s+we\s+talk\b|\bnext\s+time\s+we\s+talk\b",
                         re.I)
+# Meeting logistics (an invite or call link; scheduling, moving, duplicating or booking a meeting) is
+# recorded but never offered. Narrow on purpose: the logistics must LEAD the phrase ("draft a calendar
+# invite", "reschedule the call with X"), and the meeting word must end its noun phrase, so "set up a
+# demo database", "booking links" or "a brief explaining how to schedule a call" stay real work.
+_MEETING_WORD = r"(?:meeting|call|sync|follow-?up|demo|session|time|slot)s?"
+_MEETING_END = r"(?=\s*(?:$|[.,;:!?)]|(?:with|for|to|on|at|by|in|from|between|before|after|and|or|next|this|"\
+               r"tomorrow|today|tonight)\b))"
+_LOGISTICS = re.compile(
+    r"^\s*(?:(?:draft|send|prepare|create|write|make|get|put|add)\s+(?:\S+\s+){0,2}?)?(?:"
+    r"(?:calendar|meeting|zoom|meet|teams|call)\s+(?:invite|invitation|hold|link)s?(?:\s+(?:details|info))?" + _MEETING_END
+    + r"|(?:(?:re)?schedul(?:e|es|ed|ing)|mov(?:e|es|ed|ing)|duplicat(?:e|es|ed|ing)|book(?:s|ed|ing)?"
+    r"|set(?:ting)?\s+up)\s+(?:(?:a|an|the|our|their|his|her|my|your|next|this|that|new|another|follow-?up"
+    r"|\w+'s|\w+day)\s+){0,3}" + _MEETING_WORD + _MEETING_END + r")", re.I)
 
 
 @dataclass
@@ -183,12 +196,15 @@ def _obligation_payload(call, ci, tz, match_key=None, offer_ok=True):
     from accountability import card_shape
     if ci.owner not in ("shaw", "participant"):
         return None                                    # promises between two other people: context only
-    person = ci.counterpart if ci.counterpart and ci.counterpart != "unidentified" else f"someone on {call.title}"
+    # An unidentified counterpart is never the recording's title; nor offered (no one to act for).
+    unknown = not ci.counterpart or ci.counterpart == "unidentified"
+    person = "someone you mentioned" if unknown else ci.counterpart
     due = _epoch(ci.due.due_ts) if ci.due.due_ts else None
     by_when = dt.datetime.fromtimestamp(due, ZoneInfo(tz)).strftime("%Y-%m-%d %H:%M") if due else None
     offer = None
     # An offer only when an agent can really act and nothing on the item needs Shaw's own check (⚠).
-    if offer_ok and ci.owner == "shaw" and ci.agent_work and ci.seat and not card._flagged(ci):
+    if (offer_ok and not unknown and ci.owner == "shaw" and ci.agent_work and ci.seat and not card._flagged(ci)
+            and not any(_LOGISTICS.search(t or "") for t in (ci.agent_work, ci.text))):
         who = "an agent" if ci.route else ci.seat
         work = card_shape.short_offer(ci.agent_work, _owner_names())
         offer = f"want {who} to {work[:1].lower() + work[1:]} {card_shape.back_by(due, now=time.time(), tz=tz)}?"
@@ -197,6 +213,7 @@ def _obligation_payload(call, ci, tz, match_key=None, offer_ok=True):
             "excerpt": f'"{ci.quote}" ({ci.citation})', "sender": "You" if ci.owner == "shaw" else person,
             "label": f"Call: {call.title}", "by_when": by_when, "offer": offer,
             "owning_agent": ci.seat if offer else None, "match_key": match_key,
+            **({"any_person": True} if unknown else {}),
             "dispatch": {"key": ci.key, "seat": ci.seat, "agent_work": ci.agent_work, "route": ci.route,
                          "item": {"text": ci.text, "counterpart": ci.counterpart, "due_ts": ci.due.due_ts,
                                   "due_source": ci.due.due_source, "quote": ci.quote, "citation": ci.citation,
