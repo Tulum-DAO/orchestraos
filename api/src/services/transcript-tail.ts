@@ -36,7 +36,7 @@
 import { statSync } from 'fs';
 import {
   normalizeTranscript, normalizeTranscriptFile, buildRenderItems, dropWakeReplies, GRAMMAR_VERSION,
-  mergeInterruptedTurns, readInterruptedTurns, interruptedTurnsSig, type InterruptedTurn,
+  mergeInterruptedTurns, readInterruptedTurns, interruptedTurnsSig, stitchedOlder, type InterruptedTurn,
 } from '../routes/chat-transcript.js';
 import { storeRules } from './conversation-store.js';
 import { finalReplyUuids, turnScan } from './live-step.js';
@@ -346,7 +346,7 @@ export class TranscriptTailer {
     const key = `${limit}:${reset ? 1 : 0}`;
     const kept = memo?.get(key);
     if (kept) return kept;
-    const windowed = this.items.slice(-limit);
+    const windowed = this.withOlder(this.items.slice(-limit), limit);
     const ev: TailEvent = {
       type: 'snapshot',
       id: this.eventId(),
@@ -359,6 +359,28 @@ export class TranscriptTailer {
     if (reset) ev.reset = true;
     memo?.set(key, ev);
     return ev;
+  }
+
+  /** A window the current log does not fill, topped up with the earlier generations' newest items, as the poll route's
+   *  stitched window is: a page opened (or a swap seen) soon after a rotation is one chat on both lanes, never the new
+   *  generation alone (whose snapshot replaced the poll's window under an older page read for it: gm's reply hidden
+   *  across swap 645). Deltas still carry only the current log's new items. A subagent's own log is never stitched. */
+  private withOlder(windowed: any[], limit: number): any[] {
+    if (this.keepSidechain || !this.path || windowed.length >= limit) return windowed;
+    const first = windowed.find((it) => typeof it?.uuid === 'string' && it.uuid && !/^(cmp-|rot:)/.test(it.uuid)
+      && it.kind !== 'compaction' && it.kind !== 'rotation')?.uuid;
+    // No line of the current log to read above (just promoted: nothing written yet, or only a compaction/rotation
+    // marker): the window is the poll's first page itself, every generation's newest, so both lanes start as one
+    // chat. Nothing there (no earlier generation, or a failure): the current log alone, as before.
+    if (!first) {
+      const whole = stitchedOlder(this.agentId, this.sid, this.path, limit, null);
+      return whole.length ? whole : windowed;
+    }
+    const older = stitchedOlder(this.agentId, this.sid, this.path, limit - windowed.length, first);
+    if (!older.length) return windowed;
+    // The page ends just before the cursor's log line; an item of that line it also holds is the window's copy.
+    const have = new Set(windowed.map(itemKey));
+    return [...older.filter((it) => !have.has(itemKey(it))), ...windowed];
   }
 
   /** The newest `count` items (the ones a subscriber has not had). */
