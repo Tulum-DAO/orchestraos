@@ -7,6 +7,7 @@ const crypto = require("crypto");
 const { WebSocketServer } = require("ws");
 const { wsOriginDecision } = require("./dashboard-ws-origin");
 const { comboProxyVouched, safeEqual } = require("./dashboard-proxy-vouch");
+const { attachTerminalKeepalive } = require("./dashboard-terminal-keepalive");
 const { listedLoginShell } = require("./dashboard-login-shells");
 const { allowedLogins } = require("./dashboard-tailscale-users");
 let pty = null;
@@ -175,21 +176,8 @@ function registeredTerminalSession(session) {
   return listedLoginShell(session, process.env.ORCHESTRA_DIR);
 }
 
-// Dev-terminal keepalive (~20s). The browser cannot send protocol pings, so we also
-// exchange a JSON {type:"ping"}/{type:"pong"} data frame. Those must never go to the pty.
+// Dev-terminal keepalive (~20s): dashboard-terminal-keepalive.js, one timer per socket across reincarnations.
 const TERMINAL_PING_MS = Number(process.env.ORCHESTRA_TERMINAL_PING_MS || 20000);
-function attachTerminalKeepalive(ws) {
-  const timer = setInterval(() => {
-    if (ws.readyState === 1) {
-      try { ws.ping(); } catch { /* closing */ }
-      try { ws.send(JSON.stringify({ type: "ping" })); } catch { /* closing */ }
-    }
-  }, TERMINAL_PING_MS);
-  if (timer.unref) timer.unref();
-  const stop = () => clearInterval(timer);
-  ws.on("close", stop);
-  ws.on("error", stop);
-}
 function writeTerminalInput(ws, term, m) {
   const s = m.toString();
   let c = null;
@@ -242,7 +230,7 @@ wss.on("connection", (ws, req) => {
   const term = pty.spawn(shell, args, { name:"xterm-256color", cols:initCols, rows:initRows, cwd:process.env.HOME, env:ptyEnv });
   console.log("[ws-terminal] pid=" + term.pid);
   term.onData(d => { if(ws.readyState===1) ws.send(d); });
-  attachTerminalKeepalive(ws);
+  attachTerminalKeepalive(ws, TERMINAL_PING_MS);
   ws.on("message", m => writeTerminalInput(ws, term, m));
   const cleanup = () => { try{term.kill();}catch{} };
   ws.on("close", cleanup); ws.on("error", cleanup);
@@ -275,7 +263,7 @@ wss.on("connection", (ws, req) => {
             ws.on("message", m => writeTerminalInput(ws, newTerm, m));
             const newCleanup = () => { try{newTerm.kill();}catch{} };
             ws.removeAllListeners("close"); ws.removeAllListeners("error");
-            attachTerminalKeepalive(ws);
+            attachTerminalKeepalive(ws, TERMINAL_PING_MS);
             ws.on("close", newCleanup); ws.on("error", newCleanup);
             newTerm.onExit(() => { if(ws.readyState===1){ws.send("\r\n\x1b[33m[Session ended]\x1b[0m\r\n");ws.close();} });
           } catch(e) {
