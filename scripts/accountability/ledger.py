@@ -10,6 +10,10 @@ Cards (gm contract v2; NO quota anywhere):
   * one card per obligation, ever: a second source attaches its evidence to the existing row;
   * quiet hours (22:00-07:30 local) hold a card until morning, they never cap anything.
 
+Overdue: the SAME card is re-pushed in place ("still open: ..."), once at overdue and then no
+more often than every 3 days (`reminders_due` / `mark_reminded`); it also leads the daily update.
+Every row is work or personal (`kind`); `render_update()` groups them.
+
 Lifecycle: open -> offered -> handed -> delivered [-> reply_offered] -> done; declined / dropped are terminal for
 cards (a declined row stays on the list). offered = card asks "want <agent> to <work>?";
 handed = the owner said yes and the owning agent has the task; delivered = the result card
@@ -40,6 +44,8 @@ OPEN_STATUSES = ("open", "offered", "declined", "handed", "delivered", "reply_of
 MATCHABLE_STATUSES = ("open", "offered", "declined", "handed")  # a delivered row is finished work
 MATCH_RATIO = 0.72      # difflib ratio on normalised `what`
 MATCH_JACCARD = 0.5     # content-token overlap on `what`
+REMINDER_EVERY_S = 3 * 86400   # overdue: re-push the SAME card at overdue, then at most every 3 days
+REMIND_STATUSES = ("offered", "declined")  # the owner's move; a handed row is the agent's
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS obligations (
@@ -48,6 +54,7 @@ CREATE TABLE IF NOT EXISTS obligations (
   person_key    TEXT NOT NULL,
   what          TEXT NOT NULL,
   direction     TEXT NOT NULL CHECK (direction IN ('promised','asked')),
+  kind          TEXT NOT NULL DEFAULT 'work' CHECK (kind IN ('work','personal')),
   by_when       TEXT,
   owning_agent  TEXT,
   offer         TEXT,
@@ -55,6 +62,7 @@ CREATE TABLE IF NOT EXISTS obligations (
   card_id       TEXT,
   result_card_id TEXT,
   result_ref    TEXT,
+  last_reminded_at INTEGER,
   created_at    INTEGER NOT NULL,
   updated_at    INTEGER NOT NULL
 );
@@ -103,6 +111,11 @@ def connect(path: Optional[str] = None) -> sqlite3.Connection:
     con.row_factory = sqlite3.Row
     con.execute("PRAGMA journal_mode=WAL")
     con.executescript(_SCHEMA)
+    have = {r[1] for r in con.execute("PRAGMA table_info(obligations)")}
+    if "kind" not in have:
+        con.execute("ALTER TABLE obligations ADD COLUMN kind TEXT NOT NULL DEFAULT 'work'")
+    if "last_reminded_at" not in have:
+        con.execute("ALTER TABLE obligations ADD COLUMN last_reminded_at INTEGER")
     return con
 
 
@@ -177,7 +190,7 @@ def _new_id(person: str, what: str, source_ref: str) -> str:
 
 def record(*, person: str, what: str, direction: str, source: str, source_ref: str,
            ts: Optional[int] = None, excerpt: str = "", sender: Optional[str] = None,
-           label: Optional[str] = None, by_when: Optional[str] = None,
+           label: Optional[str] = None, by_when: Optional[str] = None, kind: str = "work",
            owning_agent: Optional[str] = None, offer: Optional[str] = None,
            match_id: Optional[str] = None, now: Optional[int] = None,
            path: Optional[str] = None) -> Dict[str, Any]:
@@ -188,6 +201,8 @@ def record(*, person: str, what: str, direction: str, source: str, source_ref: s
     logged in attach_log; otherwise it becomes a new row."""
     if direction not in ("promised", "asked"):
         raise ValueError(f"direction must be promised|asked, not {direction!r}")
+    if kind not in ("work", "personal"):
+        raise ValueError(f"kind must be work|personal, not {kind!r}")
     now = int(now if now is not None else time.time())
     con = connect(path)
     try:
@@ -208,10 +223,10 @@ def record(*, person: str, what: str, direction: str, source: str, source_ref: s
             if target is None:
                 oid = _new_id(person, what, source_ref)
                 con.execute(
-                    "INSERT INTO obligations (id, person, person_key, what, direction, by_when,"
+                    "INSERT INTO obligations (id, person, person_key, what, direction, kind, by_when,"
                     " owning_agent, offer, status, created_at, updated_at)"
-                    " VALUES (?,?,?,?,?,?,?,?, 'open', ?, ?)",
-                    (oid, person, person_key(person), what, direction, by_when,
+                    " VALUES (?,?,?,?,?,?,?,?,?, 'open', ?, ?)",
+                    (oid, person, person_key(person), what, direction, kind, by_when,
                      owning_agent if offer else None, offer or None, now, now))
                 attached = False
             else:
@@ -279,8 +294,8 @@ def mark_dropped(oid: str, path: Optional[str] = None) -> None:
 
 # --------------------------------------------------------------------------- reads
 
-_PUBLIC_COLS = ("id, person, what, direction, by_when, owning_agent, offer, status, card_id,"
-                " result_card_id, result_ref, created_at, updated_at")
+_PUBLIC_COLS = ("id, person, what, direction, kind, by_when, owning_agent, offer, status, card_id,"
+                " result_card_id, result_ref, last_reminded_at, created_at, updated_at")
 
 
 def get(oid: str, path: Optional[str] = None) -> Optional[Dict[str, Any]]:
@@ -355,6 +370,58 @@ def attach_log(oid: str, path: Optional[str] = None) -> List[Dict[str, Any]]:
         con.close()
 
 
+def _today(now: Optional[float], tz: Optional[str]) -> str:
+    from zoneinfo import ZoneInfo
+    zone = ZoneInfo(tz or os.environ.get("OWNER_TZ") or "America/Cancun")
+    return datetime.fromtimestamp(now if now is not None else time.time(), zone).strftime("%Y-%m-%d")
+
+
+def reminders_due(now: Optional[float] = None, tz: Optional[str] = None,
+                  path: Optional[str] = None) -> List[Dict[str, Any]]:
+    """Carded rows past their by-when that are the owner's move, due a reminder: never reminded,
+    or last reminded REMINDER_EVERY_S ago. The reminder re-pushes the SAME card (never a new one)."""
+    now = int(now if now is not None else time.time())
+    today = _today(now, tz)
+    con = connect(path)
+    try:
+        marks = ",".join("?" * len(REMIND_STATUSES))
+        rows = con.execute(
+            f"SELECT {_PUBLIC_COLS} FROM obligations WHERE status IN ({marks}) AND card_id IS NOT NULL"
+            " AND by_when IS NOT NULL AND by_when < ?"
+            " AND (last_reminded_at IS NULL OR last_reminded_at <= ?) ORDER BY by_when",
+            (*REMIND_STATUSES, today, now - REMINDER_EVERY_S))
+        return [dict(r) for r in rows]
+    finally:
+        con.close()
+
+
+def mark_reminded(oid: str, now: Optional[float] = None, path: Optional[str] = None) -> None:
+    _set(oid, path, last_reminded_at=int(now if now is not None else time.time()))
+
+
+def render_update(now: Optional[float] = None, tz: Optional[str] = None,
+                  path: Optional[str] = None) -> str:
+    """The daily update: open obligations grouped work / personal, overdue first. Paraphrases only."""
+    today = _today(now, tz)
+    rows = open_obligations(path)
+    out = []
+    for kind in ("work", "personal"):
+        group = [r for r in rows if r.get("kind", "work") == kind]
+        if not group:
+            continue
+        group.sort(key=lambda r: (not (r["by_when"] and r["by_when"] < today), r["by_when"] or "9999"))
+        out.append(f"{kind.capitalize()} ({len(group)})")
+        for r in group:
+            late = " OVERDUE" if r["by_when"] and r["by_when"] < today else ""
+            due = f" by {r['by_when']}" if r["by_when"] else ""
+            verb = "you promised" if r["direction"] == "promised" else "asked of you"
+            state = {"handed": " (an agent is on it)", "delivered": " (work is back, on a card)",
+                     "reply_offered": " (work + reply on a card)", "declined": " (you're doing it)",
+                     "offered": " (offer on a card)"}.get(r["status"], "")
+            out.append(f"- {r['person']}: {r['what']}{due}{late} [{verb}]{state}")
+    return "\n".join(out) if out else "No open obligations."
+
+
 def in_quiet_hours(now: Optional[float] = None, tz: Optional[str] = None) -> bool:
     from zoneinfo import ZoneInfo
     zone = ZoneInfo(tz or os.environ.get("OWNER_TZ") or "America/Cancun")
@@ -366,9 +433,9 @@ def in_quiet_hours(now: Optional[float] = None, tz: Optional[str] = None) -> boo
 def main(argv=None) -> int:
     import argparse
     ap = argparse.ArgumentParser(description="the owner's commitment ledger (paraphrases only)")
-    ap.add_argument("cmd", choices=["list"])
-    ap.parse_args(argv)
-    print(json.dumps(open_obligations(), indent=1))
+    ap.add_argument("cmd", choices=["list", "update"])
+    a = ap.parse_args(argv)
+    print(render_update() if a.cmd == "update" else json.dumps(open_obligations(), indent=1))
     return 0
 
 

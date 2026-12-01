@@ -142,3 +142,43 @@ def test_db_file_is_private(db):
     _rec()
     assert stat.S_IMODE(os.stat(db).st_mode) == 0o600
     assert stat.S_IMODE(os.stat(os.path.dirname(db)).st_mode) == 0o700
+
+
+def test_kind_is_recorded_and_grouped(db):
+    _rec()
+    _rec(person="Mom", source="intake:imessage", source_ref="im:2", what="send Aunt Carolyn a birthday note",
+         kind="personal", offer=None, owning_agent=None)
+    kinds = {r["person"]: r["kind"] for r in ledger.open_obligations()}
+    assert kinds == {"Osman Khan": "work", "Mom": "personal"}
+    u = ledger.render_update(now=_ts(2026, 12, 1, 9), tz=TZ)
+    assert u.index("Work (1)") < u.index("Personal (1)")
+    assert "excerpt" not in u and "I'll work on" not in u  # paraphrases only
+
+
+def test_overdue_reminder_same_card_every_three_days(db):
+    r = _rec(by_when="2026-12-02")
+    assert ledger.reminders_due(now=_ts(2026, 12, 3, 9), tz=TZ) == []  # never carded: nothing to re-push
+    ledger.mark_offered(r["id"], "apr_card_1")
+    assert ledger.reminders_due(now=_ts(2026, 12, 2, 9), tz=TZ) == []  # due today is not overdue
+    due = ledger.reminders_due(now=_ts(2026, 12, 3, 9), tz=TZ)
+    assert [d["card_id"] for d in due] == ["apr_card_1"]
+    ledger.mark_reminded(r["id"], now=_ts(2026, 12, 3, 9))
+    assert ledger.reminders_due(now=_ts(2026, 12, 5, 9), tz=TZ) == []   # < 3 days later
+    assert ledger.reminders_due(now=_ts(2026, 12, 6, 9), tz=TZ)         # 3 days later
+    ledger.mark_handed(r["id"])
+    assert ledger.reminders_due(now=_ts(2026, 12, 9, 9), tz=TZ) == []   # agent's move, not his
+    u = ledger.render_update(now=_ts(2026, 12, 9, 9), tz=TZ)
+    assert "OVERDUE" in u
+
+
+def test_old_file_migrates(tmp_path, monkeypatch):
+    import sqlite3
+    p = str(tmp_path / "old" / "obligations.db")
+    monkeypatch.setenv("ACCOUNTABILITY_DB", p)
+    ledger.connect().close()
+    con = sqlite3.connect(p)
+    con.execute("ALTER TABLE obligations DROP COLUMN kind")
+    con.execute("ALTER TABLE obligations DROP COLUMN last_reminded_at")
+    con.commit(); con.close()
+    _rec()
+    assert ledger.open_obligations()[0]["kind"] == "work"

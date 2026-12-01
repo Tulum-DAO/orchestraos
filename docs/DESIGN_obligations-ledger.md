@@ -13,6 +13,12 @@ email. Code: `scripts/accountability/ledger.py` (rows) and `scripts/accountabili
 3. **One card per obligation, ever.** A second source of the same obligation attaches its
    evidence to the existing row (and its open card). Every attach is logged (`attach_log`).
 4. **Quiet hours 22:00-07:30 local hold a card until morning.** They never drop or cap one.
+4a. **Overdue re-pushes the SAME card** in place ("still open: ..."), once at overdue, then no
+   more often than every 3 days, while it is the owner's move (offered / declined); it also
+   leads the daily update. Never a second card row. (`reminders_due` / `mark_reminded`.)
+4b. **Work and personal both count.** Every row has `kind` work|personal; the daily update
+   groups them (`render_update`, CLI `update`). Personal rows get an offer card only where an
+   agent can really act (draft a reply, book, look something up).
 5. **Yes hands the work to the owning agent by mail.** The agent returns the finished work; a
    result card brings it to the owner, with the reply to the sender when a message spawned it.
    Nothing acts as the owner.
@@ -26,7 +32,7 @@ from accountability import ledger, card_shape
 
 r = ledger.record(person="Osman Khan", what="draft the API documentation", direction="promised",
                   source="postcall", source_ref="call-<id>#<n>", ts=..., excerpt="<real text>",
-                  by_when="2026-12-02", owning_agent="gm",
+                  by_when="2026-12-02", owning_agent="gm", kind="work",   # or "personal"
                   offer="want an agent to draft the API docs by Tue?",   # None = no agent can act
                   match_id=None)            # pass a known row id when your extractor saw a match
 # -> {"id": "obl_...", "attached": bool, "new_evidence": bool}
@@ -40,7 +46,7 @@ for row in ledger.needing_card(source_prefix="postcall"):  # open, offer set, ne
 Lifecycle: `open -> offered -> handed -> delivered [-> reply_offered] -> done`; `declined` (Not now: stays on the
 list, never re-carded) and `dropped`. Setters: `mark_offered / mark_declined / mark_handed /
 mark_delivered / mark_reply_offered / mark_done / mark_dropped`. Lookups: `get`, `by_card` (offer or result card),
-`open_obligations`, `needing_card`, `evidence`, `attach_log`. CLI: `python3 -m accountability.ledger list`.
+`open_obligations`, `needing_card`, `evidence`, `attach_log`. CLI: `python3 -m accountability.ledger list|update` (update = the grouped daily view).
 
 Before filing, one writer per source should call `needing_card()` only from its own filing loop;
 `source_ref` is globally unique, so a sighting recorded twice is a no-op.
@@ -52,8 +58,8 @@ message or transcript text and is for the owner's own card only; no other reader
 
 ## Schema
 
-`obligations(id, person, person_key, what, direction, by_when, owning_agent, offer, status,
-card_id, result_card_id, result_ref, created_at, updated_at)`;
+`obligations(id, person, person_key, what, direction, kind, by_when, owning_agent, offer, status,
+card_id, result_card_id, result_ref, last_reminded_at, created_at, updated_at)`;
 `evidence(obligation_id, source, source_ref UNIQUE, sender, label, ts, excerpt, added_at)`;
 `attach_log(obligation_id, source, source_ref, method explicit|similarity, score, at)`.
 
