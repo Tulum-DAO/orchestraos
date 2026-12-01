@@ -571,3 +571,21 @@ def test_cli_if_answered_at_refuses_with_exit_4(store, tmp_path):
              "--if-answered-at", "none")
     assert p.returncode == 4 and "REFUSED: answered-since" in p.stderr, (p.returncode, p.stderr[-300:])
     assert _row(store, rid)["status"] == "resumed"
+
+
+def test_a_dismissed_card_is_refused_as_dismissed_not_as_answered_since(store):
+    """review r1 SF1: mark_discarded stamps answered_at with no answer; never tell the caller to apply None."""
+    rid = _offer(store)
+    c = sqlite3.connect(store.db_path)
+    c.execute("UPDATE approval_requests SET status='discarded', answered_at='2026-12-01T22:00:00+00:00' WHERE id=?",
+              [rid])
+    c.commit()
+    c.close()
+    ok, why, _, _ = store.repush(rid, "intake-g6", "still open", ledger_has_card=_no_ledger, if_answered_at="none")
+    assert not ok and "discarded" in why and not why.startswith("answered-since")
+
+
+@pytest.mark.parametrize("unset", ["none", "null", "", "NONE"])
+def test_unset_spellings_all_mean_no_answer(store, unset):
+    rid = _offer(store)
+    assert store.repush(rid, "intake-g6", "still open", ledger_has_card=_no_ledger, if_answered_at=unset)[0]

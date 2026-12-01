@@ -264,10 +264,13 @@ def repush_card(c, rid, caller, title, reg, seq=None, now_iso=None, ledger_has_c
     the caller may push that seq again (the push is claimed per (card, seq)). None = last + 1, so two callers
     repushing at once without --seq both take the same number: one wins, the other gets the retry result and its
     title is not used (pass --seq when that matters).
-    if_answered_at: compare-and-swap on what the caller read (postcall-dev msg_b63d2dee). 'none' = repush only if the
-    card has never been answered; an ISO stamp = only if its answered_at is still exactly that. An answer that landed
-    (and was resumed) after the caller looked would otherwise be cleared by this repush; with it, the repush is
-    refused with a reason starting "answered-since" and nothing changes. None = no check.
+    if_answered_at: compare-and-swap on what the caller read (postcall-dev msg_b63d2dee). 'none' = repush only if
+    the card holds no answer (never answered, or not answered since its last repush, which clears the answer); an
+    ISO stamp = only if its answered_at is still exactly that. An answer that landed (and was resumed) after the
+    caller looked would otherwise be cleared by this repush; with it, the repush is refused with a reason starting
+    "answered-since" and nothing changes ('null' and '' read as 'none'). None = no check. A retry (a seq at or
+    below the card's last) is answered before this check: it changes nothing. Pass --seq with it: without one, an
+    answer that landed and was cleared by another seat's repush in between is not seen.
     Returns (ok, reason, seq, changed)."""
     title = " ".join(str(title or "").split())
     if not title:
@@ -296,8 +299,11 @@ def repush_card(c, rid, caller, title, reg, seq=None, now_iso=None, ledger_has_c
     if seq is not None and seq <= last:
         return True, None, seq, False          # a retry: the card already carries this reminder
     if if_answered_at is not None:
-        want = None if str(if_answered_at).strip().lower() in ("", "none") else str(if_answered_at).strip()
-        if (row.get("answered_at") or None) != want:
+        want = None if str(if_answered_at).strip().lower() in ("", "none", "null") else str(if_answered_at).strip()
+        # Only a real answer the caller has not seen is reported as answered-since. A stamp with no answer behind it
+        # (a dismissed card stamps answered_at too; another seat's repush cleared it) falls through to the usual
+        # status refusals, so the token never asks the caller to apply an answer that does not exist.
+        if (row.get("answered_at") or None) != want and row.get("answer") is not None:
             return False, (f"answered-since: {rid} was answered at {row.get('answered_at')} "
                            f"('{row.get('answer')}'), after you read it; apply that answer instead"), None, False
     status = row["status"]
@@ -377,7 +383,8 @@ def repush_card(c, rid, caller, title, reg, seq=None, now_iso=None, ledger_has_c
             won = None
         if isinstance(won, int) and won >= seq:
             return True, None, seq, False
-        if if_answered_at is not None and now_row and (now_row["answered_at"] or None) != (row.get("answered_at") or None):
+        if (if_answered_at is not None and now_row and now_row["answer"] is not None
+                and (now_row["answered_at"] or None) != (row.get("answered_at") or None)):
             return False, (f"answered-since: {rid} was answered at {now_row['answered_at']} ('{now_row['answer']}') "
                            f"while this repush ran; apply that answer instead"), None, False
         return False, f"{rid} changed under us: not repushed", None, False

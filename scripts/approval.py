@@ -616,8 +616,9 @@ def main(argv=None):
     rp.add_argument("--seq", type=int, default=None,
                     help="your reminder number; the same --seq again never pushes twice (default: last + 1)")
     rp.add_argument("--if-answered-at", dest="if_answered_at", default=None,
-                    help="repush only if the card's answered_at is still what you read: 'none' (never answered) or "
-                         "the exact stamp; otherwise exit 4 'REFUSED: answered-since ...' and nothing changes")
+                    help="repush only if the card's answered_at is still what you read: 'none' (no answer since it "
+                         "was filed or last repushed) or the exact stamp; otherwise exit 4 'REFUSED: answered-since "
+                         "...' and nothing changes. Pass --seq with it.")
     cm = sub.add_parser("close-menu")  # a menu card answered another way
     cm.add_argument("--id", required=True)
     cm.add_argument("--from", dest="from_agent", required=True)
