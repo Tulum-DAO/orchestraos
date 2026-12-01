@@ -2,10 +2,11 @@
 
 B1 (gm carry list 2026-12-01): every status sweep walked each codex pane with `pgrep -P` (one fork per
 pane plus one per child), ~28 forks/min. The walk now reads /proc/<pid>/task/*/children, the same
-way #779 fixed the beat. These tests run real process trees under the test process and fail if any
-subprocess is spawned during the walk.
+way #779 fixed the beat. Each test starts its own "pane" process (a bash in a new session) holding a
+real process tree, and fails if the walk calls subprocess.run (the only way this module spawns).
 """
 import os
+import signal
 import subprocess
 import sys
 import time
@@ -16,8 +17,12 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import codex_context as CC  # noqa: E402
 
 
-def _spawn(cmd):
-    return subprocess.Popen(["bash", "-c", cmd])
+def _argv0(pid):
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as f:
+            return f.read().split(b"\x00")[0].decode(errors="replace")
+    except OSError:
+        return ""
 
 
 def _wait_for(pred, timeout=5.0):
@@ -30,12 +35,33 @@ def _wait_for(pred, timeout=5.0):
     return pred()
 
 
-def _comm(pid):
-    try:
-        with open(f"/proc/{pid}/cmdline", "rb") as f:
-            return f.read().split(b"\x00")[0].decode(errors="replace")
-    except OSError:
-        return ""
+def _codex_below(pid, depth=2):
+    """Every codex pid within `depth` levels under pid (fixture readiness only)."""
+    found, level = [], [pid]
+    for _ in range(depth):
+        level = [k for p in level for k in CC._child_pids(p)]
+        found += [k for k in level if _argv0(k).rsplit("/", 1)[-1] == "codex"]
+    return found
+
+
+@pytest.fixture
+def pane():
+    """Start a pane shell running `script`; wait until `want` codex processes exist under it."""
+    procs = []
+
+    def start(script, want):
+        p = subprocess.Popen(["bash", "-c", script + "\nwait"], start_new_session=True)
+        procs.append(p)
+        assert _wait_for(lambda: len(_codex_below(p.pid)) == want), "fixture: codex tree never appeared"
+        return p.pid
+
+    yield start
+    for p in procs:
+        try:
+            os.killpg(p.pid, signal.SIGKILL)
+        except OSError:
+            pass
+        p.wait(timeout=5)
 
 
 @pytest.fixture
@@ -51,51 +77,27 @@ def no_fork(monkeypatch):
     return calls
 
 
-def _kill(p):
-    try:
-        p.kill()
-    except OSError:
-        pass
-    p.wait(timeout=5)
+def test_direct_child_found_without_fork(pane, no_fork):
+    pid = pane("exec -a /opt/bin/codex sleep 30 &", 1)
+    no_fork.clear()
+    assert CC._codex_pid_under(pid) == _codex_below(pid)[0]
+    assert no_fork == []
 
 
-def test_direct_child_found_without_fork(no_fork):
-    p = _spawn("exec -a /opt/bin/codex sleep 30")
-    try:
-        assert _wait_for(lambda: _comm(p.pid).endswith("codex"))
-        assert CC._codex_pid_under(os.getpid()) == p.pid
-        assert no_fork == []
-    finally:
-        _kill(p)
+def test_grandchild_under_bash_wrapper_found_without_fork(pane, no_fork):
+    pid = pane('bash -c "exec -a codex sleep 30 & wait" &', 1)
+    no_fork.clear()
+    kid = _codex_below(pid)
+    assert kid[0] not in CC._child_pids(pid), "fixture: codex must be a grandchild"
+    assert CC._codex_pid_under(pid) == kid[0]
+    assert no_fork == []
 
 
-def test_grandchild_under_bash_wrapper_found_without_fork(no_fork):
-    p = _spawn("exec -a codex sleep 30 & wait")
-    try:
-        kid = _wait_for(lambda: [c for c in CC._child_pids(p.pid) if _comm(c) == "codex"])
-        assert kid, "fixture: codex grandchild never appeared"
-        no_fork.clear()
-        assert CC._codex_pid_under(os.getpid()) == kid[0]
-        assert no_fork == []
-    finally:
-        for c in CC._child_pids(p.pid):
-            try:
-                os.kill(c, 9)
-            except OSError:
-                pass
-        _kill(p)
-
-
-def test_two_codex_children_fail_closed(no_fork):
-    a = _spawn("exec -a codex sleep 30")
-    b = _spawn("exec -a codex sleep 30")
-    try:
-        assert _wait_for(lambda: _comm(a.pid) == "codex" and _comm(b.pid) == "codex")
-        assert CC._codex_pid_under(os.getpid()) is None
-        assert no_fork == []
-    finally:
-        _kill(a)
-        _kill(b)
+def test_two_codex_children_fail_closed(pane, no_fork):
+    pid = pane("exec -a codex sleep 30 &\nexec -a codex sleep 30 &", 2)
+    no_fork.clear()
+    assert CC._codex_pid_under(pid) is None
+    assert no_fork == []
 
 
 def test_child_pids_of_gone_pid_is_empty(no_fork):
@@ -103,3 +105,24 @@ def test_child_pids_of_gone_pid_is_empty(no_fork):
     p.wait(timeout=5)
     assert CC._child_pids(p.pid) == []
     assert no_fork == []
+
+
+def test_child_pids_are_unique(monkeypatch, tmp_path):
+    # The same child listed in two task files (it moved threads mid-read) counts once.
+    for t in ("1", "2"):
+        d = tmp_path / t
+        d.mkdir()
+        (d / "children").write_text("42 43 ")
+    monkeypatch.setattr(CC.glob, "glob", lambda pat: [str(tmp_path / "1" / "children"),
+                                                      str(tmp_path / "2" / "children")])
+    assert CC._child_pids(7) == [42, 43]
+
+
+def test_pgrep_fallback_only_without_children_file(pane, monkeypatch, no_fork):
+    # A kernel without CONFIG_PROC_CHILDREN has no task/*/children file: a live pid falls back to pgrep.
+    pid = pane("exec -a codex sleep 30 &", 1)
+    kid = _codex_below(pid)[0]
+    monkeypatch.setattr(CC.glob, "glob", lambda pat: [])
+    no_fork.clear()
+    assert CC._child_pids(pid) == [kid]
+    assert no_fork and no_fork[0][:2] == ["pgrep", "-P"]

@@ -59,7 +59,9 @@ def _child_pids(pid: int) -> list[int]:
                     out += [int(x) for x in fh.read().split()]
             except (OSError, ValueError):
                 continue
-        return out
+        # A child can move between task files while they are read (its thread exited); never count it twice,
+        # or one codex reads as two and fails closed.
+        return sorted(set(out))
     if not os.path.exists(f"/proc/{pid}"):
         return []
     try:
