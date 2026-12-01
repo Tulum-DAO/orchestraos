@@ -24,6 +24,7 @@ T0 = 1_800_000_000
 
 def _row(**over):
     row = {"id": "apr_0000000a_00000001", "kind": "menu", "menu": MENU, "answer": "option", "option_n": "1",
+           "question": "Done: reply to Sam - review?", "summary": f"Reply: {PAYLOAD['text']}",
            "answered_by": "operator", "evidence": json.dumps({"send": PAYLOAD})}
     row.update(over)
     return row
@@ -72,6 +73,8 @@ def test_one_signature_per_card_id(tmp_path, key):
     {"answer": "approve", "option_n": None},
     {"evidence": None},                                              # a card without a send payload
     {"evidence": json.dumps({"action": {"x": 1}})},
+    {"summary": "Reply: Sounds good"},                               # the card does not show the text it would sign
+    {"evidence": json.dumps({"send": {**PAYLOAD, "text": "Running late, at 7"}})},   # evidence swapped after filing
 ])
 def test_nothing_is_signed_but_an_operator_send_tap_on_a_send_card(tmp_path, key, over):
     assert S.on_answer(_row(**over), now=T0, key=key, spool=str(tmp_path)) is None
@@ -123,21 +126,50 @@ def cli(tmp_path, key):
                ORCHESTRA_SEND_KEY_PATH=str(kp), ORCHESTRA_SEND_SPOOL=str(tmp_path / "spool"))
     assert env["APPROVAL_DB_PATH"].startswith(str(tmp_path))               # FENCE: never the live ledger
     run = lambda *a: subprocess.run([sys.executable, CLI, *a], env=env, capture_output=True, text=True, timeout=120)
-    return type("Cli", (), {"run": staticmethod(run), "db": env["APPROVAL_DB_PATH"], "spool": tmp_path / "spool"})
+    run_as = lambda agent, *a: subprocess.run([sys.executable, CLI, *a], env={**env, "ORCHESTRA_AGENT_ID": agent},
+                                              capture_output=True, text=True, timeout=120)
+    return type("Cli", (), {"run": staticmethod(run), "run_as": staticmethod(run_as), "db": env["APPROVAL_DB_PATH"],
+                            "spool": tmp_path / "spool"})
 
 
-def _request(cli, options, payload):
+def _request(cli, options, payload, summary=None):
     pf = Path(cli.db).parent / "payload.json"
     pf.write_text(json.dumps(payload))
+    summary = f"Reply: {payload.get('text')}" if summary is None else summary
     return cli.run("request", "--from", "intake-dev", "--worker-kind", "pane", "--options", options,
-                   "--send-payload", f"@{pf}", "Done: reply to Sam - review?")
+                   "--send-payload", f"@{pf}", "--summary", summary, "Done: reply to Sam - review?")
+
+
+def _runner_is_an_agent() -> bool:
+    import answer_caller
+    return bool(answer_caller.of_process().agents)
 
 
 def test_a_reply_card_needs_the_send_option_and_a_valid_payload(cli):
     assert _request(cli, "Edit,Not now", PAYLOAD).returncode == 2
     assert _request(cli, "Send this reply,Edit,Not now", {**PAYLOAD, "reply_msg_id": ""}).returncode == 2
+    # What the person reads is what gets signed: a reply text the card does not show is refused at filing.
+    r = _request(cli, "Send this reply,Edit,Not now", PAYLOAD, summary="Reply: Sounds good")
+    assert r.returncode == 2 and "verbatim" in r.stderr
 
 
+def _evidence(cli, rid):
+    return json.loads(sqlite3.connect(cli.db).execute("SELECT evidence FROM approval_requests WHERE id=?", [rid]).fetchone()[0])
+
+
+def test_an_agent_claiming_to_be_the_operator_gets_nothing_signed(cli):
+    """Review #763 r2: --answered-by is self-asserted on the CLI edge. An agent's process (ORCHESTRA_AGENT_ID in its
+    chain, as every seat has) that answers "Send this reply" as "operator" records the answer, signs nothing."""
+    rid = _request(cli, "Send this reply,Edit,Not now", PAYLOAD).stdout.strip().splitlines()[-1]
+    a = cli.run_as("some-agent", "answer", "--id", rid, "--answer", "option", "--option-n", "1", "--surface", "web",
+                   "--answered-by", "operator")
+    assert a.returncode == 0, a.stderr
+    assert "send not signed" in a.stderr
+    assert not (cli.spool / f"{rid}.send.json").exists()
+    assert "send_approval" not in _evidence(cli, rid)
+
+
+@pytest.mark.skipif(_runner_is_an_agent(), reason="signs only for a person: this runner's own chain has an agent")
 def test_the_operator_send_answer_signs_and_spools_and_notes_it_on_the_card(cli, key):
     r = _request(cli, "Send this reply,Edit,Not now", PAYLOAD)
     assert r.returncode == 0, r.stderr
@@ -157,17 +189,19 @@ def test_the_operator_send_answer_signs_and_spools_and_notes_it_on_the_card(cli,
 def test_an_agent_answer_or_another_option_signs_nothing(cli):
     for n, who in (("1", "agent"), ("2", "operator")):
         rid = _request(cli, "Send this reply,Edit,Not now", PAYLOAD).stdout.strip().splitlines()[-1]
-        cli.run("answer", "--id", rid, "--answer", "option", "--option-n", n, "--surface", "web", "--answered-by", who)
+        a = cli.run("answer", "--id", rid, "--answer", "option", "--option-n", n, "--surface", "web", "--answered-by", who)
+        assert a.returncode == 0, a.stderr
         assert not (cli.spool / f"{rid}.send.json").exists()
 
 
-# ---------------- the shipper (spool -> device outbox) and the key generator ----------------
 def test_signing_keeps_evidence_another_writer_added_after_the_answer_was_read(cli, monkeypatch):
     """Review #763 r1: the signer held a snapshot of the card read at answer time and wrote that whole evidence blob
     back, erasing any key another writer added in between (the outward ledger's `action`, a done-brief). It now
     merges only `send_approval`, under the store's write lock."""
+    import answer_caller
     import watch_gateway as G
     from approval_schema import ApprovalStore
+    monkeypatch.setattr(answer_caller, "self_caller", lambda: answer_caller.PERSON)
     rid = _request(cli, "Send this reply,Edit,Not now", PAYLOAD).stdout.strip().splitlines()[-1]
     store = ApprovalStore(cli.db)
     stale = {**store.get(rid), "answer": "option", "option_n": "1", "answered_by": "operator"}
@@ -180,6 +214,27 @@ def test_signing_keeps_evidence_another_writer_added_after_the_answer_was_read(c
     assert ev["send"] == PAYLOAD and ev["send_approval"]["key_id"] == S.KEY_ID
 
 
+@pytest.mark.parametrize("who,signed", [
+    (lambda AC: AC.PERSON, True),
+    (lambda AC: AC.Caller(("intake-dev",), False, "process"), False),   # the card's own author
+    (lambda AC: AC.Caller(("another-seat",), False, "process"), False),
+    (lambda AC: AC.Caller((), True, "incomplete_chain"), False),       # could not see: treated as an agent
+])
+def test_only_a_person_in_the_caller_chain_gets_a_send_signed(cli, monkeypatch, who, signed):
+    import answer_caller
+    import watch_gateway as G
+    from approval_schema import ApprovalStore
+    monkeypatch.setattr(answer_caller, "self_caller", lambda: who(answer_caller))
+    monkeypatch.setenv("ORCHESTRA_SEND_KEY_PATH", str(Path(cli.db).parent.parent / "send.key"))
+    monkeypatch.setenv("ORCHESTRA_SEND_SPOOL", str(cli.spool))
+    rid = _request(cli, "Send this reply,Edit,Not now", PAYLOAD).stdout.strip().splitlines()[-1]
+    store = ApprovalStore(cli.db)
+    row = {**store.get(rid), "answer": "option", "option_n": "1", "answered_by": "operator"}
+    G._sign_send_tap(store, row)
+    assert (cli.spool / f"{rid}.send.json").exists() is signed
+
+
+# ---------------- the shipper (spool -> device outbox) and the key generator ----------------
 import send_keygen  # noqa: E402
 import send_shipper  # noqa: E402
 
@@ -211,6 +266,22 @@ def test_a_failed_copy_waits_and_an_expired_one_is_set_aside_unsent(tmp_path, ke
     assert got["expired"] == [name] and sent == [] and (tmp_path / "expired" / name).exists()
 
 
+def test_one_shipper_run_at_a_time(tmp_path, key):
+    """Review #763 r2: two overlapping runs (a timer firing during a slow ssh) would both put the same request."""
+    import fcntl
+    name = _spooled(tmp_path, key)
+    sent = []
+    put = lambda *a: sent.append(a) or True
+    fd = os.open(tmp_path / ".ship.lock", os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        got = send_shipper.run_once(str(tmp_path), now=T0 + 10, put=put, config=("u@mac", "/o", None))
+        assert got.get("busy") is True and sent == [] and (tmp_path / name).exists()
+    finally:
+        os.close(fd)
+    assert send_shipper.run_once(str(tmp_path), now=T0 + 10, put=put, config=("u@mac", "/o", None))["shipped"] == [name]
+
+
 def test_the_ssh_put_writes_a_dot_tmp_then_renames(monkeypatch):
     seen = {}
 
@@ -233,3 +304,19 @@ def test_keygen_makes_a_0600_seed_and_a_public_key_that_verifies_and_never_overw
     pk.verify(k.sign(b"x"), b"x")
     with pytest.raises(FileExistsError):
         send_keygen.make("test", p)
+
+
+def test_a_keygen_that_fails_half_way_leaves_no_key_behind(tmp_path, monkeypatch):
+    p = str(tmp_path / "approval-send-half.key")
+    real_open = open
+
+    def failing_open(f, *a, **k):
+        if str(f).endswith(".pub"):
+            raise OSError("disk full")
+        return real_open(f, *a, **k)
+    monkeypatch.setattr("builtins.open", failing_open)
+    with pytest.raises(OSError):
+        send_keygen.make("half", p)
+    monkeypatch.undo()
+    assert not os.path.exists(p) and not os.path.exists(p + ".pub")
+    assert send_keygen.make("half", p).endswith(".pub")           # the key id is free again

@@ -755,6 +755,10 @@ def main(argv=None):
             if send_approval.SEND_LABEL not in labels:
                 print(f"[approval] --send-payload needs an option labelled {send_approval.SEND_LABEL!r}", file=sys.stderr)
                 return 2
+            if not send_approval.text_is_shown(payload, args.question, args.summary):
+                print("[approval] --send-payload text must appear verbatim in the question or --summary: "
+                      "the person signs what the card shows", file=sys.stderr)
+                return 2
             evidence = {"send": payload}
         report = {}
         rid = store.create(from_agent=args.from_agent, question=args.question,

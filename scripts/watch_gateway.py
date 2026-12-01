@@ -1325,13 +1325,22 @@ def _answer_device(request) -> str | None:
     return f"{dev_id}:{label}" if label else str(dev_id)
 
 
-def _sign_send_tap(store, row):
-    """The operator's "Send this reply" on a reply card: sign the card's send facts and spool the request for the
+def _sign_send_tap(store, row, caller=None):
+    """A person's "Send this reply" on a reply card: sign the card's send facts and spool the request for the
     sending device (send_approval.on_answer), then merge the approval (key id, signature, expiry; no text) into the
     card's evidence as send_approval, leaving every other evidence key as it is now. Anything else, or any failure, does nothing: the answer stands either way."""
     try:
         import send_approval
-        req = send_approval.on_answer(row) if row else None
+        if not row or send_approval.payload_of(row) is None:
+            return
+        # `answered_by` is self-asserted on the CLI edge (an agent may pass "operator"), so it never authorizes a
+        # send. The person check that guards permission cards decides: no agent in the caller's process chain, the
+        # card's author included, and a chain that could not be read counts as an agent (review #763 r2).
+        why = _gate_answer_refusal(store, row, caller)
+        if why:
+            print(f"[watch_gateway] send not signed for {row.get('id')}: {why}", file=sys.stderr)
+            return
+        req = send_approval.on_answer(row)
         if req is None:
             return
         # Merge the one key under the store's write lock: `row` is a snapshot from answer time, and writing its
@@ -1476,7 +1485,7 @@ def apply_answer(store, rid, answer, *, text=None, option_n=None,
     resume_row = None
     if applied:
         row = store.get(rid)
-        _sign_send_tap(store, row)
+        _sign_send_tap(store, row, caller)
         # R7b telemetry: the submit-tap (answer recorded). Best-effort, never
         # breaks the answer path — the delivery-confirmation lines are emitted
         # from approval_resume's per-lane outcomes.

@@ -25,10 +25,18 @@ def make(key_id: str, path: str) -> str:
     seed = k.private_bytes(serialization.Encoding.Raw, serialization.PrivateFormat.Raw, serialization.NoEncryption())
     pub = k.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    with os.fdopen(fd, "w") as f:
-        f.write(base64.b64encode(seed).decode() + "\n")
-    with open(path + ".pub", "w") as f:
-        f.write(base64.b64encode(pub).decode() + "\n")
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(base64.b64encode(seed).decode() + "\n")
+        with open(path + ".pub", "w") as f:
+            f.write(base64.b64encode(pub).decode() + "\n")
+    except BaseException:
+        for p in (path, path + ".pub"):          # a half-written pair would block this key id for good
+            try:
+                os.unlink(p)
+            except FileNotFoundError:
+                pass
+        raise
     return path + ".pub"
 
 

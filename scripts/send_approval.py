@@ -1,7 +1,9 @@
 """send_approval.py — the approval server's signature on a person's "Send this reply" tap.
 
 A reply result card (filed with `approval.py request --send-payload`) carries the facts of one reply: the channel,
-the thread, the message it answers, and the exact text the card shows. When the operator answers that card with the
+the thread, the message it answers, and the reply text, which must appear verbatim in the card's question or summary
+(what the person reads is what gets signed: checked when the card is filed and again when it is signed). When a person
+answers that card with the
 option labelled SEND_LABEL, the answer path signs those facts with an Ed25519 key only this server holds and writes the
 signed request into a local spool. A separate shipper copies the spool to the device that sends (it verifies the
 signature offline with the public key it was built with).
@@ -117,16 +119,26 @@ def payload_of(row: dict):
     return ev.get("send") if isinstance(ev, dict) else None
 
 
+def text_is_shown(payload: dict, *shown) -> bool:
+    """True when the reply text appears verbatim in one of the card's visible fields (its question or summary)."""
+    t = str((payload or {}).get("text") or "").strip()
+    return bool(t) and any(isinstance(v, str) and t in v for v in shown)
+
+
 def on_answer(row: dict, *, now=None, key=None, spool=None) -> dict | None:
     """Sign and spool the send for an answered card, or do nothing. Returns the request written, or None.
     Signs only: an operator's answer, with the option labelled SEND_LABEL, on a card that carries a valid send
-    payload, whose card id has no request spooled yet (one signature per card id)."""
+    payload whose text the card shows, and whose card id has no request spooled yet (one signature per card id). Who
+    answered is the caller's job (watch_gateway._sign_send_tap runs the person check): `answered_by` alone is
+    self-asserted on the CLI edge."""
     if row.get("answered_by") != "operator" or row.get("answer") != "option" or chosen_label(row) != SEND_LABEL:
         return None
     p = payload_of(row)
     if p is None:
         return None
     p = validate_payload(p)
+    if not text_is_shown(p, row.get("question"), row.get("summary")):
+        return None
     card_id = str(row["id"])
     spool = spool or spool_dir()
     final = os.path.join(spool, f"{card_id}.send.json")
