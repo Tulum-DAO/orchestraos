@@ -1327,18 +1327,17 @@ def _answer_device(request) -> str | None:
 
 def _sign_send_tap(store, row):
     """The operator's "Send this reply" on a reply card: sign the card's send facts and spool the request for the
-    sending device (send_approval.on_answer), then note the approval (key id, signature, expiry; no text) on the
-    card's evidence as send_approval. Anything else, or any failure, does nothing: the answer stands either way."""
+    sending device (send_approval.on_answer), then merge the approval (key id, signature, expiry; no text) into the
+    card's evidence as send_approval, leaving every other evidence key as it is now. Anything else, or any failure, does nothing: the answer stands either way."""
     try:
         import send_approval
         req = send_approval.on_answer(row) if row else None
         if req is None:
             return
-        ev = json.loads(row.get("evidence") or "{}")
-        ev["send_approval"] = send_approval.approval_record(req)
-        import sqlite3
-        with sqlite3.connect(store.db_path, timeout=30) as c:
-            c.execute("UPDATE approval_requests SET evidence=? WHERE id=?", [json.dumps(ev), row["id"]])
+        # Merge the one key under the store's write lock: `row` is a snapshot from answer time, and writing its
+        # whole evidence back would erase a key another writer added since (review #763 r1).
+        if not store.merge_evidence(row["id"], "send_approval", send_approval.approval_record(req)):
+            print(f"[watch_gateway] send approval not noted on {row['id']}: evidence unreadable", file=sys.stderr)
     except Exception as e:  # noqa: BLE001 -- the answer is durable; a failed signature means no send
         print(f"[watch_gateway] send signing failed for {row.get('id') if row else None}: {type(e).__name__}",
               file=sys.stderr)

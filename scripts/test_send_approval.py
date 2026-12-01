@@ -162,6 +162,24 @@ def test_an_agent_answer_or_another_option_signs_nothing(cli):
 
 
 # ---------------- the shipper (spool -> device outbox) and the key generator ----------------
+def test_signing_keeps_evidence_another_writer_added_after_the_answer_was_read(cli, monkeypatch):
+    """Review #763 r1: the signer held a snapshot of the card read at answer time and wrote that whole evidence blob
+    back, erasing any key another writer added in between (the outward ledger's `action`, a done-brief). It now
+    merges only `send_approval`, under the store's write lock."""
+    import watch_gateway as G
+    from approval_schema import ApprovalStore
+    rid = _request(cli, "Send this reply,Edit,Not now", PAYLOAD).stdout.strip().splitlines()[-1]
+    store = ApprovalStore(cli.db)
+    stale = {**store.get(rid), "answer": "option", "option_n": "1", "answered_by": "operator"}
+    assert store.merge_evidence(rid, "action", {"hash": "h", "state": "asked"})   # lands after the snapshot
+    monkeypatch.setenv("ORCHESTRA_SEND_KEY_PATH", str(Path(cli.db).parent.parent / "send.key"))
+    monkeypatch.setenv("ORCHESTRA_SEND_SPOOL", str(cli.spool))
+    G._sign_send_tap(store, stale)
+    ev = json.loads(sqlite3.connect(cli.db).execute("SELECT evidence FROM approval_requests WHERE id=?", [rid]).fetchone()[0])
+    assert ev["action"] == {"hash": "h", "state": "asked"}, "the concurrent key survives"
+    assert ev["send"] == PAYLOAD and ev["send_approval"]["key_id"] == S.KEY_ID
+
+
 import send_keygen  # noqa: E402
 import send_shipper  # noqa: E402
 
