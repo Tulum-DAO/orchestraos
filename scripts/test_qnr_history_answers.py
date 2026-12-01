@@ -69,3 +69,17 @@ def test_a_discarded_questionnaire_shows_its_questions_with_no_answers(tmp_path,
     row = next(r for r in d["history"] if r["id"] == qid)
     assert row["questions"] == [{"n": 1, "prompt": "Name?", "kind": "free_text", "option_n": None,
                                  "answer_label": None, "answer_text": None, "state": None}]
+
+
+def test_a_number_label_and_a_skipped_question_never_break_the_feed(tmp_path, monkeypatch):
+    """A label that is not a string (a "which year?" menu) must not drop every questionnaire from history."""
+    box = Box(tmp_path, monkeypatch)
+    qid = box.qstore.create(from_agent="gm", title="Year", questions=[
+        {"prompt": "Which year?", "kind": "menu", "menu": {"options": [{"n": "1", "label": 2026}]}},
+        {"prompt": "Why?", "kind": "free_text", "optional": True},
+    ])
+    assert box.qstore.submit(qid, {1: {"option_n": "1"}, 2: {"skip": True}}).get("applied")
+    _, d = box.call("GET", "/history")
+    q = next(r for r in d["history"] if r["id"] == qid)["questions"]
+    assert q[0]["answer_label"] == "2026"
+    assert q[1]["option_n"] is None and q[1]["answer_text"] is None

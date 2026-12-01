@@ -54,7 +54,8 @@ def _option_label(menu_json, option_n):
         options = (json.loads(menu_json) or {}).get("options") or []
     except (ValueError, TypeError, AttributeError):
         return None
-    by_n = {str(o.get("n")): (None if o.get("input_kind") == "free_text" else o.get("label"))
+    by_n = {str(o.get("n")): (None if o.get("input_kind") == "free_text" or o.get("label") is None
+                              else str(o.get("label")))
             for o in options if isinstance(o, dict)}
     labels = [by_n.get(p.strip()) for p in str(option_n).split(",") if p.strip()]
     return ", ".join(labels) if labels and all(labels) else None
