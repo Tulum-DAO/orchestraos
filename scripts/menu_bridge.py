@@ -526,9 +526,10 @@ def reconcile_orphans(store, previously_bridged, currently_present, db_path=None
 
 def _answered_in_log(c, op_key, evidence_fn):
     """The answer time `evidence_fn` finds for this orphan's pending bridge row (its question, its agent's session),
-    or None. Only a row this bridge made, still pending."""
+    or None. Only a row this bridge made, still pending, and only an answer AFTER the card was made: an earlier ask of
+    the same question, answered before this card existed, says nothing about this one."""
     try:
-        row = c.execute("SELECT menu, question, provider_session_id FROM approval_requests WHERE op_key=? "
+        row = c.execute("SELECT menu, question, provider_session_id, created_at FROM approval_requests WHERE op_key=? "
                         "AND kind='menu' AND status='pending' AND origin='menu_bridge' LIMIT 1", [op_key]).fetchone()
         if not row or not row[2]:
             return None
@@ -537,9 +538,20 @@ def _answered_in_log(c, op_key, evidence_fn):
             question = (json.loads(row[0] or "{}") or {}).get("question") or question
         except ValueError:
             pass
-        return evidence_fn(question, row[2]) or None
-    except Exception:  # noqa: BLE001 -- no evidence; the grace decides
+        answered = evidence_fn(question, row[2]) or None
+        if not answered or _parse_iso(answered) <= _parse_iso(row[3]):
+            return None
+        return answered
+    except Exception:  # noqa: BLE001 -- no evidence (an unparseable time included); the grace decides
         return None
+
+
+def _parse_iso(ts):
+    """An ISO-8601 time (a trailing Z or an offset) as an aware datetime; a naive one is taken as UTC. Raises on
+    anything else."""
+    from datetime import datetime, timezone
+    t = datetime.fromisoformat(str(ts).replace("Z", "+00:00"))
+    return t if t.tzinfo else t.replace(tzinfo=timezone.utc)
 
 
 # ---------------------------------------------------------------------------

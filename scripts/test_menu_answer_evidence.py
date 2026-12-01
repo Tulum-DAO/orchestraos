@@ -4,6 +4,7 @@ Without that evidence the grace decides as before, and the card still gets an an
 seen gone). Synthetic logs only; the store is a real ApprovalStore in tmp_path."""
 import json
 import os
+import sqlite3
 import sys
 
 import pytest
@@ -13,11 +14,12 @@ import menu_answer_evidence as E  # noqa: E402
 import menu_bridge as mb  # noqa: E402
 from approval_schema import ApprovalStore  # noqa: E402
 
-SID = "5f0c1d2e-aaaa-bbbb-cccc-0123456789ab"
+SID = "00000000-0000-4000-8000-000000000001"
 SESSION = "builder-x"
 Q = "Which branch should the fix go on?"
-ASKED = "2026-12-01T01:00:00.000Z"
-ANSWERED = "2026-12-01T01:00:07.250Z"
+CREATED = "2026-01-01T00:00:00+00:00"   # the card, made after the ask was shown
+ASKED = "2026-01-01T00:00:00Z"
+ANSWERED = "2026-01-01T00:01:00Z"
 
 
 @pytest.fixture(autouse=True)
@@ -64,10 +66,10 @@ def test_another_question_answered_is_no_evidence(tmp_path):
 
 
 def test_the_same_question_asked_again_must_be_answered_again(tmp_path):
-    projects = _log(tmp_path, _ask("t1"), _result("t1"), _ask("t2", ts="2026-12-01T01:05:00.000Z"))
+    projects = _log(tmp_path, _ask("t1"), _result("t1"), _ask("t2", ts="2026-01-01T00:05:00Z"))
     assert E.answered_at(SID, Q, projects) is None
-    projects = _log(tmp_path, _ask("t1"), _result("t1"), _ask("t2"), _result("t2", ts="2026-12-01T01:06:00.000Z"))
-    assert E.answered_at(SID, Q, projects) == "2026-12-01T01:06:00.000Z"
+    projects = _log(tmp_path, _ask("t1"), _result("t1"), _ask("t2"), _result("t2", ts="2026-01-01T00:06:00Z"))
+    assert E.answered_at(SID, Q, projects) == "2026-01-01T00:06:00Z"
 
 
 def test_a_missing_log_or_a_path_shaped_session_id_is_no_evidence(tmp_path):
@@ -94,11 +96,13 @@ def store(tmp_path):
     return s
 
 
-def _card(store, hexs="abc"):
+def _card(store, hexs="abc", created=CREATED):
     op_key = f"menu:{SESSION}:{hexs}"
     rid = store.create(from_agent=SESSION, question=Q, op_key=op_key, worker_kind="pane", kind="menu",
                        menu={"question": Q, "options": [{"n": "1", "label": "main"}]}, origin="menu_bridge",
                        provider_session_id=SID)
+    with sqlite3.connect(store.db_path) as c:
+        c.execute("UPDATE approval_requests SET created_at=? WHERE id=?", [created, rid])
     return rid, op_key
 
 
@@ -165,3 +169,19 @@ def test_an_answer_already_recorded_is_kept(store):
     assert _tick(store, op_key, 1_000_000.0, lambda q, s: ANSWERED) == []
     row = store.get(rid)
     assert row["status"] == "answered" and row["answered_at"] != ANSWERED
+
+
+def test_an_answer_from_before_the_card_was_made_is_no_evidence(store):
+    # An earlier ask of the same question, answered before this card existed, must not clear it.
+    rid, op_key = _card(store, created="2026-01-01T00:02:00+00:00")
+    assert _tick(store, op_key, 1_000_000.0, lambda q, s: ANSWERED) == []
+    assert store.get(rid)["status"] == "pending"
+    rid2, op_key2 = _card(store, hexs="def", created=ANSWERED.replace("Z", "+00:00"))
+    assert _tick(store, op_key2, 1_000_000.0, lambda q, s: ANSWERED) == []     # at the same instant: not after
+    assert store.get(rid2)["status"] == "pending"
+
+
+def test_an_unparseable_answer_time_is_no_evidence(store):
+    rid, op_key = _card(store)
+    assert _tick(store, op_key, 1_000_000.0, lambda q, s: "yesterday") == []
+    assert store.get(rid)["status"] == "pending"
