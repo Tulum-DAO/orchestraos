@@ -22,6 +22,7 @@ multi-MB transcript.
 """
 from __future__ import annotations
 
+import glob
 import json
 import os
 import re
@@ -45,9 +46,35 @@ def _pane_pid(session_name: str) -> int | None:
         return None
 
 
+def _child_pids(pid: int) -> list[int]:
+    """Direct children of `pid` from /proc/<pid>/task/*/children: no fork (B1: a `pgrep -P` per
+    codex pane per status sweep was ~28 forks/min; same read as the beat's #779). Falls back to
+    pgrep only when the kernel lacks the file for a pid that still exists."""
+    files = glob.glob(f"/proc/{pid}/task/*/children")
+    if files:
+        out: list[int] = []
+        for f in files:
+            try:
+                with open(f) as fh:
+                    out += [int(x) for x in fh.read().split()]
+            except (OSError, ValueError):
+                continue
+        # A child can move between task files while they are read (its thread exited); never count it twice,
+        # or one codex reads as two and fails closed.
+        return sorted(set(out))
+    if not os.path.exists(f"/proc/{pid}"):
+        return []
+    try:
+        r = subprocess.run(["pgrep", "-P", str(pid)],
+                           capture_output=True, text=True, timeout=5)
+        return [int(x) for x in r.stdout.split()] if r.returncode == 0 else []
+    except (subprocess.SubprocessError, OSError, ValueError):
+        return []
+
+
 def _codex_pid_under(pane_pid: int) -> int | None:
     """The codex process under the pane shell. Checks the pane pid itself, then
-    children (pgrep -P), matching the executable/cmdline — NEVER assumes the
+    its children (/proc, _child_pids), matching the executable/cmdline — NEVER assumes the
     wrapper is the process (the wrapper-vs-child specimen class)."""
     def is_codex(pid: int) -> bool:
         try:
@@ -59,25 +86,12 @@ def _codex_pid_under(pane_pid: int) -> int | None:
 
     if is_codex(pane_pid):
         return pane_pid
-    try:
-        r = subprocess.run(["pgrep", "-P", str(pane_pid)],
-                           capture_output=True, text=True, timeout=5)
-        kids = [int(x) for x in r.stdout.split()] if r.returncode == 0 else []
-    except (subprocess.SubprocessError, OSError, ValueError):
-        kids = []
+    kids = _child_pids(pane_pid)
     hits = [k for k in kids if is_codex(k)]
     # descend one more level (bash -c wrapper case)
     if not hits:
         for k in kids:
-            try:
-                r2 = subprocess.run(["pgrep", "-P", str(k)],
-                                    capture_output=True, text=True, timeout=5)
-                for g in ([int(x) for x in r2.stdout.split()]
-                          if r2.returncode == 0 else []):
-                    if is_codex(g):
-                        hits.append(g)
-            except (subprocess.SubprocessError, OSError, ValueError):
-                continue
+            hits += [g for g in _child_pids(k) if is_codex(g)]
     return hits[0] if len(hits) == 1 else None   # ambiguity => fail closed
 
 
