@@ -131,6 +131,7 @@ class Shadow:
 
 
 class Live:
+    throttled = True        # ledger holds its cards in quiet hours; no daily cap (gm msg_e9abc29d)
     """Files through the approval CLI (never by writing its DB). find() is a read-only lookup by op_key,
     any status, so recovery sees writes that landed but were never recorded (design §1)."""
 
