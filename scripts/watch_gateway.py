@@ -11549,6 +11549,12 @@ async def handle_agent_key(request):
         return _json({"ok": False,
                       "error": f"free-text submit failed: {info.get('reason', 'unknown')}{phase}"},
                      status=502)
+    if opt and opt.get("input_kind") == "free_text":
+        # The write-in digit ALONE opens an empty text field and leaves it open in the pane. Words that strip to
+        # nothing (only U+001C-U+001F or U+0085, which a client may not count as blank) used to fall through to here
+        # and press it with 200 (avatar-escape-dev msg_e66160d9). Refused; nothing is pressed.
+        return _json({"ok": False, "reason": "words_required",
+                      "error": "This option takes your own words. Nothing was sent."}, status=400)
 
     # Send the digit; with Enter for Gemini / Antigravity (menus commit on digit + Enter). For Claude Code a
     # permission prompt commits on its digit, but an AskUserQuestion since 2.1.260 reads "Enter to select": the

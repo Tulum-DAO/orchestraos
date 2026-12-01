@@ -79,3 +79,23 @@ def test_agent_key_words_on_a_busy_pane_is_409_busy_not_502(screen, monkeypatch)
     body = json.loads(resp.text)
     assert resp.status == 409 and body["reason"] == "busy", (resp.status, body)
     assert "nothing was sent" in body["error"]
+
+
+@pytest.mark.parametrize("words", [None, "", "   ", "\x1c\x1d", "\x85", "\x1f \x1e"])
+def test_a_write_in_option_without_words_presses_nothing(screen, words):
+    """Words that strip to nothing must not fall through to the digit path: the write-in digit alone opens an empty
+    text field and strands it in the pane (avatar-escape-dev msg_e66160d9)."""
+    screen["menu"] = SINGLE
+    payload = {"session": SESSION, "confirm": True, "key": "3"}
+    if words is not None:
+        payload["text"] = words
+    resp = asyncio.run(G.handle_agent_key(_Req(payload)))
+    body = json.loads(resp.text)
+    assert resp.status == 400 and body["reason"] == "words_required", (resp.status, body)
+    assert screen["sent"] == [] and screen["free_text"] == [], "a key reached the pane"
+
+
+def test_a_plain_option_on_the_same_menu_still_answers(screen):
+    screen["menu"] = SINGLE
+    resp = asyncio.run(G.handle_agent_key(_Req({"session": SESSION, "confirm": True, "key": "2"})))
+    assert resp.status == 200, resp.text
