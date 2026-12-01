@@ -335,6 +335,24 @@ def composer_typed_text(raw_line: str) -> str:
     return text if state == "typed" else ""
 
 
+def _codex_status_footer_fn():
+    """is_codex_status_footer from the composer_state.py NEXT TO THIS FILE, by path. A plain import can
+    resolve to the old tree's scripts/composer_state.py (the beat's PYTHONPATH puts that tree first, and a
+    module already cached under the bare name wins too), which lacks the function: the ImportError killed
+    agent-status.py --all and with it whole fleet beats (gm msg_c0acfb1f, 12-01)."""
+    try:
+        from scripts.composer_state import is_codex_status_footer
+        return is_codex_status_footer
+    except ImportError:
+        pass
+    import importlib.util
+    here = os.path.join(os.path.dirname(os.path.abspath(__file__)), "composer_state.py")
+    spec = importlib.util.spec_from_file_location("_agent_status_composer_state", here)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod.is_codex_status_footer
+
+
 def _find_chrome(stripped: list[str], raw_lines: list[str] | None = None) -> dict | None:
     """Locate the live input box: bottom-most '❯', '›' (Codex), or '>' line framed by rule lines.
 
@@ -359,7 +377,7 @@ def _find_chrome(stripped: list[str], raw_lines: list[str] | None = None) -> dic
         if top is None or bottom is None:
             continue
         # display text (ghost + typed), may wrap across lines i..bottom-1
-        from scripts.composer_state import is_codex_status_footer
+        is_codex_status_footer = _codex_status_footer_fn()
         disp = [stripped[i].replace('\xa0', ' ').strip().lstrip('❯>›').strip()]
         typed = [composer_typed_text(raw_lines[i])]
         for k in range(i + 1, bottom):
