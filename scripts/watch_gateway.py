@@ -11563,8 +11563,9 @@ async def handle_agent_key(request):
     # agent sat waiting; that capture parsed as yes_no, not enter_select, so the chrome cannot be trusted to say
     # which). So after the digit the screen is read again: the SAME question still up -> Enter, then verified gone
     # (_submit_if_still_up). A permission prompt keeps the digit alone (it commits on it), and a menu the digit
-    # ended, or replaced (the next question of a multi-question ask), gets no Enter. A "Type something" or "Chat about this" digit stays digit-only: it opens
-    # a field or ends the question by itself, and an Enter would submit it empty.
+    # ended, or replaced (the next question of a multi-question ask), gets no Enter. A "Chat about this" digit stays
+    # digit-only: it ends the question by itself. (A "Type something" digit never gets here: without words it is
+    # refused above, with words it rides menu_resume_free_text.)
     # Held under the per-session send mutex (F3), on a worker thread. The screen is read again
     # under the lock and nothing is sent unless the menu checked above (same kind, same question
     # and context) is still the one up.

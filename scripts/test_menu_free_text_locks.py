@@ -103,8 +103,8 @@ def test_a_plain_option_on_the_same_menu_still_answers(screen):
 
 def test_a_busy_pane_leaves_a_ledger_answer_for_the_next_beat(tmp_path, monkeypatch):
     """approval_resume (an answered own-words card, fired by the answer or the watchdog beat): busy means nothing was
-    pressed, so the row stays answered for the watchdog's next beat. mark_resume_failed is terminal and lost the
-    words (review #772 r1 BLOCK)."""
+    pressed, so the row stays answered with no real attempt counted. mark_resume_failed is terminal and lost the
+    words (review #772 r1 BLOCK); counting the attempt delayed the retry 5 min and escalated after 3 (r2)."""
     import approval_resume
     from test_approval_resume_menu import _FakeTransport, _mk_menu_row
     from approval_schema import ApprovalStore
@@ -119,7 +119,36 @@ def test_a_busy_pane_leaves_a_ledger_answer_for_the_next_beat(tmp_path, monkeypa
     assert t.text_calls, "the words were not tried"
     assert row["status"] == "answered", row["status"]
     assert not row.get("resume_error"), row.get("resume_error")
+    assert row["resume_attempts"] == 0 and not row.get("resumed_at"), "a busy pane counted as a real attempt"
     assert row.get("last_attempt_at"), "the retry is not throttle-stamped"
+
+
+def test_the_watchdog_retries_a_busy_answer_on_its_next_beat_and_delivers_it(tmp_path, monkeypatch):
+    import approval_resume
+    from datetime import datetime, timedelta, timezone
+    from test_approval_resume_menu import _FakeTransport, _mk_menu_row
+    from approval_schema import ApprovalStore
+    store = ApprovalStore(db_path=str(tmp_path / "t.db"))
+    store.migrate()
+    rid = _mk_menu_row(store, option_n="3", answer_text="use the blue variant")
+    t = _FakeTransport(text_result=(False, {"reason": "busy", "phase": 0}))
+    monkeypatch.setattr(approval_resume, "_menu_transport", lambda: t)
+    monkeypatch.setattr(approval_resume, "_session_is_live", lambda session, live_fn=None: True)
+    monkeypatch.setattr(approval_resume, "escalate", lambda *a, **k: pytest.fail("escalated a busy pane"))
+    approval_resume.fire_resume(store.get(rid), store)                 # the answer's own fire: busy
+    for _ in range(4):                                                 # four more beats of a busy pane
+        past = (datetime.now(timezone.utc) - timedelta(seconds=approval_resume.WATCHDOG_RETRY_BEAT_SECONDS + 5))
+        c = store._conn(); c.execute("UPDATE approval_requests SET last_attempt_at=? WHERE id=?",
+                                     [past.isoformat(), rid]); c.commit(); c.close()
+        approval_resume.watchdog(store)
+    assert len(t.text_calls) == 5, "a beat skipped the retry"
+    assert store.get(rid)["status"] == "answered" and store.get(rid)["resume_attempts"] == 0
+    t._text_result = (True, {})                                        # the pane frees up
+    past = (datetime.now(timezone.utc) - timedelta(seconds=approval_resume.WATCHDOG_RETRY_BEAT_SECONDS + 5))
+    c = store._conn(); c.execute("UPDATE approval_requests SET last_attempt_at=? WHERE id=?",
+                                 [past.isoformat(), rid]); c.commit(); c.close()
+    approval_resume.watchdog(store)
+    assert store.get(rid)["status"] == "resumed", "the words were never delivered once the pane freed"
 
 
 def test_a_busy_pane_is_answered_without_waiting_on_the_send_lock(monkeypatch):
