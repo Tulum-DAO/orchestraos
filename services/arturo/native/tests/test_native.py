@@ -1989,6 +1989,73 @@ def test_a_fallback_start_that_raises_takes_the_notice_path(tmp_path, monkeypatc
     assert [m.get("code") for m in _drain(call) if isinstance(m, dict) and m.get("type") == "notice"] == ["backend_rejected"]
 
 
+def test_each_reply_is_timed_from_the_end_of_the_callers_voice_to_the_first_frame_sent(tmp_path, monkeypatch):
+    """The report only timed the LAST TRANSCRIPT delta to the
+    model's audio, which starts after GPT-Live's own end-of-turn wait. A turn now carries, on the accept clock:
+    voiced_end_s (the caller's last voiced uplink chunk), transcript_end_s, model_audio_s (first non-zero model audio)
+    and sent_s (that utterance's first frame on the phone socket), plus accepted_at in UTC to join the gateway and
+    the phone."""
+    async def script(ws, p):
+        p.push({"type": "session.started"})
+        await asyncio.sleep(0.1)
+        for _ in range(3):
+            await ws.send_bytes(_pcm(0.1))                         # the caller speaks...
+            await asyncio.sleep(0.05)
+        for _ in range(4):
+            await ws.send_bytes(_pcm(0.1, rms=0))                  # ...then is quiet
+        await asyncio.sleep(0.1)
+        p.push({"type": "session.input_transcript.delta", "delta": "are you there"})
+        await asyncio.sleep(0.3)                                   # GPT-Live's turn decision + first audio
+        p.push({"type": "session.output_transcript.delta", "delta": "Yep, I'm here."})
+        for _ in range(3):
+            p.push(_audio_frame())
+        for _ in range(10):
+            p.push(_audio_frame(rms=0))
+        await asyncio.sleep(0.8)
+
+    async def go():
+        s = _server(tmp_path, monkeypatch)
+        c = await _client(s)
+        try:
+            await _call(c, script)
+        finally:
+            await c.close()
+    _run(go())
+    rep = json.loads(next((tmp_path / "native" / "calls").glob("*.json")).read_text())
+    assert rep["accepted_at"].endswith("Z"), rep.get("accepted_at")
+    turns = rep["turn_latency"]
+    assert len(turns) == 1, turns
+    t = turns[0]
+    assert t["voiced_end_s"] < t["transcript_end_s"] < t["model_audio_s"] <= t["sent_s"], t
+    # when the words came vs the voice (the live-transcript lag): first voiced chunk, first input transcript delta
+    assert t["voiced_start_s"] < t["voiced_end_s"] and t["transcript_first_s"] == t["transcript_end_s"], t
+    assert t["transcript_first_s"] - t["voiced_start_s"] >= 0.2, t     # 0.15 s of voice + 0.1 s before the words
+    assert t["model_audio_s"] - t["voiced_end_s"] >= 0.35, t     # the 0.1 s quiet + 0.3 s wait, measured from voice
+    assert t["voice_to_sent_s"] == round(t["sent_s"] - t["voiced_end_s"], 3), t
+
+
+def test_a_reply_is_never_credited_with_an_earlier_or_later_utterances_frame():
+    """A new utterance must not inherit the last one's queued frame, and an utterance
+    nothing of which was sent (claim gate / barge) keeps sent_s None instead of taking the next frame."""
+    c = srv.NativeCall.__new__(srv.NativeCall)
+    c._accepted, c._turn_lat, c._turn_open, c._turn_frame = time.monotonic(), [], None, None
+    c._voiced_start = c._heard_first = None
+    c.session = type("S", (), {"_last_user_t": None})()
+    c.downlink = srv.DownlinkPacer("t")
+    c.out = asyncio.Queue()
+    c._voiced_end = time.monotonic()
+    c._time_reply(time.monotonic())
+    old = b"\x01\x00" * 160
+    c.emit(old)                                         # utterance 1's first frame, still queued
+    c._voiced_end = time.monotonic() + 0.01
+    c._time_reply(time.monotonic() + 0.02)              # utterance 2 starts before it was sent
+    new = b"\x02\x00" * 160
+    c.emit(new)
+    assert c._turn_frame is new
+    c._sent_reply()
+    assert c._turn_lat[0]["sent_s"] is None and c._turn_lat[1]["sent_s"] is not None
+
+
 def test_the_callers_words_reach_the_phone_at_once_even_behind_queued_audio(tmp_path, monkeypatch):
     """A call on 2026-11-30: the caller's words showed seconds late while they talked. GPT-Live sends audio faster than real
     time; native paces it, so seconds of Arturo's audio wait in the sender queue, and the caller's transcript text sat
