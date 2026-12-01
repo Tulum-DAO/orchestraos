@@ -193,7 +193,7 @@ test('older pages never reveal a hold phase or a wake, at every page size, with 
   });
 });
 
-test('the live stream starts the green at the same line, and a later wake is never sent', () => {
+test('the live stream is the poll\'s chat: the blue\'s last turn above the green\'s, and a later wake is never sent', () => {
   const tailer = new TranscriptTailer({
     agentId: SEAT, resolve: () => ({ path: greenFile, sid: GREEN }),
     interrupted: { read: () => [], sig: () => '' }, windowGone: () => false,
@@ -202,7 +202,9 @@ test('the live stream starts the green at the same line, and a later wake is nev
   const off = tailer.subscribe((ev) => events.push(ev));
   try {
     assert.equal(events[0].type, 'snapshot');
-    assert.deepEqual(lines(events[0].items), GREEN_SHOWN);
+    // Stitched like the poll (services/transcript-tail.ts withOlder): the green alone here let an older page read
+    // for the poll's window glue on top of it and hide everything between (gm msg_61b0fcce).
+    assert.deepEqual(lines(events[0].items), [...BLUE_SHOWN, ...GREEN_SHOWN]);
     assert.ok(!events[0].render_items.some((n: any) => n.kind === 'rotation'));
     // A stray hydrate and its answer land: nothing to send.
     appendFileSync(greenFile, [user('g28', '09:00:00', mail('lineage-daemon', '[WAL DELTA] late hydrate')),
@@ -219,6 +221,24 @@ test('the live stream starts the green at the same line, and a later wake is nev
     off();
     writeFileSync(greenFile, GREEN_LINES.join('\n') + '\n');
   }
+});
+
+test('the stream snapshot and the poll window are the same items at every window size', async () => {
+  await withServer(async (get) => {
+    for (const limit of [1, 2, 3, 5, 8, 10, 11, 14, 150]) {
+      const tailer = new TranscriptTailer({
+        agentId: SEAT, resolve: () => ({ path: greenFile, sid: GREEN }), limit,
+        interrupted: { read: () => [], sig: () => '' }, windowGone: () => false,
+      });
+      const events: any[] = [];
+      const off = tailer.subscribe((ev) => events.push(ev));
+      off();
+      const poll = await get(`?limit=${limit}`);
+      // Whole items, in order (not just their ids): the client joins the two lanes item by item.
+      assert.deepEqual(events[0].items.map((i: any) => JSON.stringify(i)), poll.items.map((i: any) => JSON.stringify(i)),
+        `limit ${limit}`);
+    }
+  });
 });
 
 test('the one-log builder (stream, export) cuts where the poll route does', async () => {
