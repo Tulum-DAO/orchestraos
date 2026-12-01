@@ -1,7 +1,7 @@
 """An item whose counterpart is unidentified (Shaw tells someone on one call what he will do for a
 person from another call) gets no offer: an agent cannot act for an unknown person, and the card
-would name the recording. It joins the open row for the same work when one exists (any person, last
-14 days); otherwise it is a new row for "someone you mentioned". All data is synthetic."""
+would name the recording. It is its own row for "someone you mentioned" and never joins another
+person's row by text similarity. All data is synthetic."""
 import json
 import time
 
@@ -53,14 +53,14 @@ def _told_on_another_call(led, world, monkeypatch, text="Hold the follow-up call
         call_id="pocket:c2", content_hash="h2", when="2026-11-25T19:00:00Z", title=FAMILY)
 
 
-def test_unidentified_item_attaches_to_the_open_row_for_the_same_work(led, world, monkeypatch):
+def test_unidentified_item_is_its_own_row_even_beside_the_same_work(led, world, monkeypatch):
+    # Text similarity across people merged different work in review ("proposal to the landlord" /
+    # "to the investor"), so an unidentified item never joins another person's row: its own row, no offer.
     _process(led, world, monkeypatch, [_item(FIRST, "Michael", "Hold the follow-up call with Michael next week")])
     assert _told_on_another_call(led, world, monkeypatch).status == "recorded"
-    (row,) = acct.open_obligations(path=world.register_path)
-    assert row["person"] == "Michael" and row["offer"] is None
-    refs = [e["source_ref"].split("#")[0] for e in acct.evidence(row["id"], path=world.register_path)]
-    assert refs == ["pocket:c1", "pocket:c2"]
-    assert len(acct.attach_log(row["id"], path=world.register_path)) == 1
+    rows = {r["person"]: r for r in acct.open_obligations(path=world.register_path)}
+    assert set(rows) == {"Michael", "someone you mentioned"}
+    assert acct.attach_log(rows["Michael"]["id"], path=world.register_path) == []
     (b,) = [e for e in led.effects() if e["kind"] == "obligation" and e["call_id"] == "pocket:c2"]
     payload = json.loads(b["payload_json"])
     assert payload["offer"] is None and payload["person"] == "someone you mentioned"
@@ -103,10 +103,12 @@ def test_an_old_row_for_someone_you_mentioned_is_not_joined_by_its_label(led, wo
     assert acct.attach_log(old["id"], path=world.register_path) == []
 
 
-def test_unidentified_item_never_joins_the_same_work_for_another_named_party(led, world, monkeypatch):
-    acct.record(person="Dana", what="Send the revised proposal to Acme", direction="promised",
-                source="message", source_ref="msg:acme-1", path=world.register_path)
-    _told_on_another_call(led, world, monkeypatch, text="Send the revised proposal to Globex")
-    rows = acct.open_obligations(path=world.register_path)
-    assert sorted(r["what"] for r in rows) == ["Send the revised proposal to Acme",
-                                               "Send the revised proposal to Globex"]
+@pytest.mark.parametrize("theirs,ours", [
+    ("Send the revised proposal to Acme", "Send the revised proposal to Globex"),
+    ("Send the revised proposal to the landlord", "Send the revised proposal to the investor"),
+])
+def test_unidentified_item_never_joins_similar_work_for_another_party(led, world, monkeypatch, theirs, ours):
+    acct.record(person="Dana", what=theirs, direction="promised", source="message", source_ref="msg:1",
+                path=world.register_path)
+    _told_on_another_call(led, world, monkeypatch, text=ours)
+    assert sorted(r["what"] for r in acct.open_obligations(path=world.register_path)) == sorted([theirs, ours])

@@ -1,7 +1,6 @@
 """Post-call ledger (design §1). One sqlite file per mode."""
 import json
 import os
-import re
 import secrets
 import sqlite3
 from datetime import datetime, timedelta, timezone
@@ -64,34 +63,6 @@ def _throttle_now():
 def _tulum(iso):
     from zoneinfo import ZoneInfo
     return datetime.fromisoformat(iso).astimezone(ZoneInfo(_THROTTLE_TZ))
-
-
-ANY_PERSON_WINDOW = timedelta(days=14)
-
-
-_NAME = re.compile(r"(?<!^)(?<![.!?]\s)\b[A-Z][\w'&-]*")
-
-
-def _names(what):
-    """The capitalised words inside `what` (not its first word): the people, companies and products
-    the work is for. Two `what`s naming different parties are different work, however similar."""
-    return {w.lower().rstrip("'s") for w in _NAME.findall((what or "").strip())}
-
-
-def _same_work_row(acct, register, p):
-    """An item with no known counterpart joins the open register row for the same work, whoever it is
-    for: the most similar `what` at the register's own match threshold, same side, created within
-    ANY_PERSON_WINDOW. None: it becomes a new row."""
-    since = (datetime.now(timezone.utc) - ANY_PERSON_WINDOW).timestamp()
-    best, best_score = None, 0.0
-    for r in acct.open_obligations(path=register):
-        if (r["status"] not in acct.MATCHABLE_STATUSES or r["created_at"] < since
-                or (r["direction"] == "owed") != (p["direction"] == "owed")):
-            continue
-        s = acct.similarity(p["what"], r["what"])
-        if s >= acct.MATCH_RATIO and s > best_score and _names(p["what"]) == _names(r["what"]):
-            best, best_score = r["id"], s
-    return best
 
 
 class Ledger:
@@ -519,9 +490,10 @@ class Ledger:
         from accountability import ledger as acct
         p = {k: v for k, v in payload.items() if k not in ("dispatch", "match_key", "any_person")}
         if payload.get("any_person") and not payload.get("match_key"):
-            # The neutral label is shared by every unidentified row, so it is never a match key: only
-            # the same-work row inside the window, else a new row.
-            p["match_id"], p["similar"] = _same_work_row(acct, register, p), False
+            # No known counterpart: its own row. Text similarity across people merged different work
+            # ("proposal to the landlord" / "to the investor"), and the neutral label shared by every
+            # such row is never a match key.
+            p["similar"] = False
         if payload.get("match_key"):
             earlier = self.obligation_effect(key=payload["match_key"], any_state=True)
             if earlier and earlier["state"] in _OPEN:
