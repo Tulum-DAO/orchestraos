@@ -200,3 +200,72 @@ test('status of a send nobody made is a 404; a malformed id a 400', () => {
   handleSendStatus(ld, req({}, { params: { id: 'gm', sendId: '../x' } }), b.res);
   assert.equal(b.calls.status, 400);
 });
+
+test('a send that typed nothing may go again under the same id: the force retry after a composer hold', async () => {
+  const { ledger, ld } = setup();
+  let typed = 0;
+  const d = deps(async (_s, _t, force) => {
+    typed++;
+    return force ? DELIVERED : { httpStatus: 409, ok: false, composer_text: 'half typed', state: 'idle' };
+  });
+  const first = fakeRes();
+  await handleNamedSend(d, ld, req(body()), first.res);
+  assert.equal(first.calls.status, 409);
+  assert.equal(ledger.get('gm', ID)?.state, 'composer_hold');
+  const forced = fakeRes();
+  await handleNamedSend(d, ld, req(body({ force: true })), forced.res);
+  assert.equal(forced.calls.status, 200, 'not the replayed 409');
+  assert.equal(forced.calls.json.state, 'delivered');
+  assert.equal(typed, 2);
+  const after = fakeRes();
+  await handleNamedSend(d, ld, req(body({ force: true })), after.res);
+  assert.equal(after.calls.json.replayed, true);
+  assert.equal(typed, 2, 'once delivered, never again');
+});
+
+test('a refused send (unknown agent) may go again under the same id once it can', async () => {
+  const { ld } = setup();
+  let known = false;
+  let typed = 0;
+  const d = { ...deps(async () => { typed++; return DELIVERED; }), agentExists: () => known };
+  const a = fakeRes();
+  await handleNamedSend(d, ld, req(body()), a.res);
+  assert.equal(a.calls.status, 404);
+  known = true;
+  const b = fakeRes();
+  await handleNamedSend(d, ld, req(body()), b.res);
+  assert.equal(b.calls.status, 200);
+  assert.equal(typed, 1);
+});
+
+test('a client without send-states keeps today\'s answers: its id is ignored, nothing on the ledger', async () => {
+  const { ledger, ld } = setup(20);
+  let release!: () => void;
+  const slow = new Promise<void>((r) => { release = r; });
+  const { res, calls } = fakeRes();
+  const p = handleNamedSend(deps(async () => { await slow; return DELIVERED; }), ld,
+                            req({ text: 'ship it', client_send_id: ID }), res);
+  await tick(60);
+  assert.equal(calls.status, undefined, 'no 202 for a legacy client: it waits for the real answer');
+  release();
+  await p;
+  assert.equal(calls.status, 200);
+  assert.equal(calls.json.ok, true);
+  assert.equal(ledger.get('gm', ID), null);
+});
+
+test('a ledger that fails on the retry still never types a send it already holds', async () => {
+  const { ledger, ld } = setup();
+  let typed = 0;
+  const d = deps(async () => { typed++; return DELIVERED; });
+  await handleNamedSend(d, ld, req(body()), fakeRes().res);
+  const flaky: SendLedgerDeps = { ledger: () => ({
+    claim: () => { throw new Error('SQLITE_BUSY'); },
+    finish: ledger.finish.bind(ledger),
+    get: ledger.get.bind(ledger),
+  }) };
+  const r = fakeRes();
+  await handleNamedSend(d, flaky, req(body()), r.res);
+  assert.equal(typed, 1);
+  assert.equal(r.calls.json.replayed, true);
+});

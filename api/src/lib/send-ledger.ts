@@ -39,6 +39,15 @@ export interface SendLedgerEntry {
 
 export const KEEP_DAYS = 2;
 
+/** A finished send whose words were never typed may be claimed again under the same id: a refusal (bad input, unknown
+ *  agent), a composer hold (the force retry "Overwrite draft & send" re-POSTs the same id), or a durable write that
+ *  failed after the gateway declined it. Anything that may have reached the pane (delivered, queued, held, unknown,
+ *  unconfirmed, any other failure) is never claimed again. */
+export function reclaimable(e: Pick<SendLedgerEntry, 'state' | 'result'>): boolean {
+  if (e.state === 'refused' || e.state === 'composer_hold') return true;
+  return e.state === 'failed' && e.result?.reason === 'durable_write_failed';
+}
+
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS sends (
   agent TEXT NOT NULL,
@@ -85,21 +94,35 @@ export class SendLedger {
     this.db = new Database(path);
     this.db.pragma('journal_mode = WAL');
     this.db.pragma('busy_timeout = 3000');
+    // WAL + NORMAL: a commit survives an API crash (the case the ledger exists for) without an fsync per send on the
+    // event loop; only a power loss can drop the last commits.
+    this.db.pragma('synchronous = NORMAL');
     this.db.exec(SCHEMA);
     // One API process owns the ledger: whatever is still `accepted` now was cut off by the last process's exit.
     this.db.prepare(`UPDATE sends SET state = 'unconfirmed', updated_at = ? WHERE state = 'accepted'`).run(now.toISOString());
     this.db.prepare(`DELETE FROM sends WHERE created_at < ?`).run(new Date(now.getTime() - KEEP_DAYS * 86400 * 1000).toISOString());
   }
 
-  /** Record a new send as `accepted`. Returns null when it is new (the caller types it), or the existing row when this
-   *  (agent, client_send_id) was seen before (the caller answers from the row and types nothing). */
+  /** Record a new send as `accepted`. Returns null when the caller may type it (a new id, or one whose earlier send
+   *  typed nothing: reclaimable), or the existing row when this (agent, client_send_id) was seen before (the caller
+   *  answers from the row and types nothing). */
   claim(agent: string, clientSendId: string, now: Date = new Date()): SendLedgerEntry | null {
     const ts = now.toISOString();
     const r = this.db.prepare(
       `INSERT OR IGNORE INTO sends (agent, client_send_id, state, http_status, result, created_at, updated_at)
        VALUES (?, ?, 'accepted', NULL, NULL, ?, ?)`,
     ).run(agent, clientSendId, ts, ts);
-    return r.changes === 1 ? null : this.get(agent, clientSendId);
+    if (r.changes === 1) return null;
+    const seen = this.get(agent, clientSendId);
+    if (seen && reclaimable(seen)) {
+      const again = this.db.prepare(
+        `UPDATE sends SET state = 'accepted', http_status = NULL, result = NULL, updated_at = ?
+         WHERE agent = ? AND client_send_id = ? AND state = ? AND updated_at = ?`,
+      ).run(ts, agent, clientSendId, seen.state, seen.updated_at);
+      if (again.changes === 1) return null;
+      return this.get(agent, clientSendId);
+    }
+    return seen;
   }
 
   /** The route's answer for this send. Only an `accepted` row moves: a finished one is never rewritten. */

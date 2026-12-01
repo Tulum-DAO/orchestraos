@@ -784,7 +784,9 @@ function answerFromLedger(res: Response, e: SendLedgerEntry): void {
  *  event. A ledger that cannot be opened or written falls back to today's path (the send matters more than the name). */
 export async function handleNamedSend(deps: AgentSendDeps, ld: SendLedgerDeps, req: Request, res: Response): Promise<void> {
   const id = clientSendIdOf(req);
-  if (id === undefined) return handleAgentSend(deps, req, res);
+  // Named sends speak the state enum (202 accepted, the ledger's states): a client without 'send-states' reads the
+  // legacy {ok} shapes, so its id is ignored and it gets exactly today's answers.
+  if (id === undefined || !clientWantsSendStates(req)) return handleAgentSend(deps, req, res);
   if (id === null) { res.status(400).json({ error: 'bad client_send_id' }); return; }
   const agent = String(req.params.id || '').trim();
   let ledger: Pick<SendLedger, 'claim' | 'finish' | 'get'>;
@@ -793,6 +795,10 @@ export async function handleNamedSend(deps: AgentSendDeps, ld: SendLedgerDeps, r
     ledger = ld.ledger();
     seen = ledger.claim(agent, id);
   } catch (err) {
+    // A row this id already has (a busy or failing ledger on the retry) must still never be typed again.
+    let prior: SendLedgerEntry | null = null;
+    try { prior = ld.ledger().get(agent, id); } catch { /* unreadable too: nothing known about this id */ }
+    if (prior) { answerFromLedger(res, prior); return; }
     console.error('[agent-send] send ledger unavailable, sending unnamed:', (err as any)?.message || err);
     return handleAgentSend(deps, req, res);
   }
