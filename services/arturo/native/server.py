@@ -75,6 +75,7 @@ BACKEND_REJECTED_REASON = "Arturo lost his connection to his tools: please call 
 BACKEND_REJECTED_LINE = ("The connection to your tools was lost in this call. Say exactly this, once, and nothing else: "
                          "\"I've lost my connection to my tools; please call back.\"")
 NO_INPUT_S = 6.0           # gm msg_5b124db0: a live call this old with no input tells the client why it is silent
+_WAKE = object()                 # sender-queue token: the caller's words are waiting in NativeCall._fast
 DOWNLINK_WARN_S = float(os.environ.get("ARTURO_NATIVE_DOWNLINK_WARN_S", "2.0"))
 # gm's answer to a question a call asked lands in that call's chat thread (services/arturo/gm_answers.py), swept this
 # often; "0" in ARTURO_NATIVE_GM_ANSWERS switches it off. It lives and dies with this service.
@@ -447,6 +448,10 @@ class NativeCall:
         self._host_sends = 0
         self._snapshot = None                                      # None | "fetching" | text to send | "done"
         self.downlink = DownlinkPacer(self.binding.conversation_id)
+        # the caller's own words never wait behind paced audio (a call on 2026-11-30: seconds of Arturo's audio sat
+        # ahead of them in the sender queue): they go out while the pacer waits, from the sender task itself
+        self._fast, self._fast_evt = collections.deque(), asyncio.Event()
+        self.downlink.sleeper = self._paced_sleep
 
     def _use(self, toolset, boundary):
         self.toolset = toolset
@@ -480,9 +485,34 @@ class NativeCall:
 
     # ---- plumbing --------------------------------------------------------------------------------------------
     def emit(self, msg):
+        if isinstance(msg, dict) and msg.get("type") == "transcript" and msg.get("who") == "user":
+            self._fast.append(msg)
+            self._fast_evt.set()
+            self.out.put_nowait(_WAKE)                    # an idle sender sends it now
+            return
         if isinstance(msg, (bytes, bytearray)):
             self.downlink.enqueue(msg)
         self.out.put_nowait(msg)
+
+    async def _flush_fast(self):
+        while self._fast:
+            await self.sock.send_str(json.dumps(self._fast.popleft()))
+
+    async def _paced_sleep(self, wait_s):
+        """The pacer's wait between audio frames, during which the caller's words still go out at once."""
+        end = time.monotonic() + wait_s
+        while True:
+            await self._flush_fast()
+            self._fast_evt.clear()
+            if self._fast:                                 # appended between the flush and the clear
+                continue
+            left = end - time.monotonic()
+            if left <= 0:
+                return
+            try:
+                await asyncio.wait_for(self._fast_evt.wait(), left)
+            except asyncio.TimeoutError:
+                pass
 
     async def _sender(self):
         while True:
@@ -490,6 +520,9 @@ class NativeCall:
             if msg is None:
                 return
             try:
+                await self._flush_fast()
+                if msg is _WAKE:
+                    continue
                 if isinstance(msg, (bytes, bytearray)):
                     await self.downlink.await_turn(msg)
                     await self.sock.send_bytes(msg)
