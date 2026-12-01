@@ -11,8 +11,10 @@
  *   a "simple" POST, so without this any page could write lines into the log.
  * - kind: lowercase letters, digits and '-', at most 40.
  * - Body: a JSON object, at most MAX_BYTES (2 KB) as received. text/plain (the beacon) or application/json.
- * - One line per kind per client per minute; the rest get 429 and write nothing.
- * - The line is `[client-log] kind=<kind> <json>`, the JSON re-serialised, so it is always one line.
+ * - One line per kind per client per minute, and at most GLOBAL_PER_MIN lines a minute in all (a caller can vary
+ *   kind or its own address; the total bounds the log regardless); the rest get 429 and write nothing.
+ * - The line is `[client-log] kind=<kind> <json>`, the JSON re-serialised, so it is always one line; DEL, the C1
+ *   controls and U+2028/U+2029 (which JSON.stringify leaves raw) are escaped too.
  */
 import express, { Router, type NextFunction, type Request, type Response } from 'express';
 import { isCrossSiteWrite, isForeignOriginWrite } from '../lib/cross-site-write.js';
@@ -22,6 +24,8 @@ export const MAX_BYTES = 2048;
 export const WINDOW_MS = 60_000;
 const KIND_RE = /^[a-z0-9][a-z0-9-]{0,39}$/;
 const MAX_CLIENTS = 1000;
+export const GLOBAL_PER_MIN = 30;
+const UNSAFE = /[\u007f-\u009f\u2028\u2029]/g;
 
 export interface ClientLogDeps {
   log: (line: string) => void;
@@ -33,17 +37,21 @@ export function defaultClientLogDeps(): ClientLogDeps {
   return { log: (line) => console.log(line), now: () => Date.now(), originAllowed: defaultOriginAllowed };
 }
 
-/** Who is reporting, for the rate limit: the forwarded client when the dashboard proxy (loopback) relays it. */
+/** Who is reporting, for the rate limit. Behind the dashboard proxy (a loopback peer) it is the LAST
+ * X-Forwarded-For entry: the proxy passes the client's own header through and Tailscale Serve appends the real
+ * address, so earlier entries are whatever the caller wrote (as _canonical-approvals.ts reads it). */
 function clientKey(req: Request): string {
   const peer = req.socket?.remoteAddress || '';
   const peerIsLocal = peer === '127.0.0.1' || peer === '::1' || peer === '::ffff:127.0.0.1';
-  const fwd = peerIsLocal ? String(req.headers['x-forwarded-for'] || '').split(',')[0].trim() : '';
-  return `${fwd || peer}|${String(req.headers['user-agent'] || '').slice(0, 200)}`;
+  const fwd = peerIsLocal ? (String(req.headers['x-forwarded-for'] || '').split(',').pop() || '').trim() : '';
+  return fwd || peer;
 }
 
 export function createClientLogRouter(deps: ClientLogDeps = defaultClientLogDeps()): Router {
   const router = Router();
   const last = new Map<string, number>();
+  let windowStart = 0;
+  let windowCount = 0;
   // The global express.json() has already parsed an application/json body; a beacon's text/plain arrives here raw.
   const text = express.text({ type: 'text/plain', limit: MAX_BYTES });
 
@@ -67,17 +75,21 @@ export function createClientLogRouter(deps: ClientLogDeps = defaultClientLogDeps
     if (!note || typeof note !== 'object' || Array.isArray(note)) {
       res.status(400).json({ ok: false, error: 'body must be a JSON object' }); return;
     }
-    const line = JSON.stringify(note);
+    const line = JSON.stringify(note).replace(UNSAFE, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`);
     if (Buffer.byteLength(line) > MAX_BYTES) { res.status(413).json({ ok: false, error: `body over ${MAX_BYTES} bytes` }); return; }
     const key = `${kind}|${clientKey(req)}`;
     const now = deps.now();
     const prev = last.get(key);
     if (prev !== undefined && now - prev < WINDOW_MS) { res.status(429).json({ ok: false, error: 'one per minute' }); return; }
-    if (last.size >= MAX_CLIENTS) {
+    if (now - windowStart >= WINDOW_MS) { windowStart = now; windowCount = 0; }
+    if (windowCount >= GLOBAL_PER_MIN) { res.status(429).json({ ok: false, error: 'too many reports this minute' }); return; }
+    if (prev === undefined && last.size >= MAX_CLIENTS) {
       for (const [k, t] of last) if (now - t >= WINDOW_MS) last.delete(k);
-      if (last.size >= MAX_CLIENTS) last.clear();
+      // Still full: refuse the newcomer rather than wipe everyone's budget.
+      if (last.size >= MAX_CLIENTS) { res.status(429).json({ ok: false, error: 'too many reporters' }); return; }
     }
     last.set(key, now);
+    windowCount += 1;
     deps.log(`[client-log] kind=${kind} ${line}`);
     res.status(204).end();
   });

@@ -7,7 +7,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import express from 'express';
 import http from 'node:http';
-import { createClientLogRouter, MAX_BYTES, WINDOW_MS, type ClientLogDeps } from './client-log.js';
+import { createClientLogRouter, GLOBAL_PER_MIN, MAX_BYTES, WINDOW_MS, type ClientLogDeps } from './client-log.js';
 
 function rig(over: Partial<ClientLogDeps> = {}) {
   const lines: string[] = [];
@@ -115,11 +115,68 @@ test('one line per kind per client per minute; another kind is its own budget', 
   assert.equal(lines.length, 3);
 });
 
-test('two clients behind the dashboard proxy each get their own budget', async () => {
+test('two clients behind the dashboard proxy each get their own budget (the LAST forwarded address)', async () => {
   const { app, lines } = rig();
   const body = JSON.stringify(NOTE);
   assert.equal((await post(app, '/api/client-log/composer-gap', body, { 'X-Forwarded-For': '100.1.1.1' })).status, 204);
   assert.equal((await post(app, '/api/client-log/composer-gap', body, { 'X-Forwarded-For': '100.2.2.2' })).status, 204);
   assert.equal((await post(app, '/api/client-log/composer-gap', body, { 'X-Forwarded-For': '100.1.1.1' })).status, 429);
   assert.equal(lines.length, 2);
+});
+
+test('a caller-written first X-Forwarded-For entry buys no new budget', async () => {
+  const { app, lines } = rig();
+  const body = JSON.stringify(NOTE);
+  // The proxy passes the caller's header through; Tailscale Serve appends the real address last.
+  assert.equal((await post(app, '/api/client-log/composer-gap', body, { 'X-Forwarded-For': '1.1.1.1, 100.9.9.9' })).status, 204);
+  assert.equal((await post(app, '/api/client-log/composer-gap', body, { 'X-Forwarded-For': '2.2.2.2, 100.9.9.9' })).status, 429);
+  assert.equal((await post(app, '/api/client-log/composer-gap', body, { 'X-Forwarded-For': '3.3.3.3, 100.9.9.9', 'User-Agent': 'other' })).status, 429);
+  assert.equal(lines.length, 1);
+});
+
+test('at most GLOBAL_PER_MIN lines a minute in all, whatever kind or address', async () => {
+  const { app, lines, advance } = rig();
+  const body = JSON.stringify(NOTE);
+  for (let i = 0; i < GLOBAL_PER_MIN; i++) {
+    assert.equal((await post(app, `/api/client-log/k${i}`, body, { 'X-Forwarded-For': `100.0.0.${i}` })).status, 204);
+  }
+  assert.equal((await post(app, '/api/client-log/one-more', body, { 'X-Forwarded-For': '100.0.1.1' })).status, 429);
+  assert.equal(lines.length, GLOBAL_PER_MIN);
+  advance(WINDOW_MS);
+  assert.equal((await post(app, '/api/client-log/one-more', body, { 'X-Forwarded-For': '100.0.1.1' })).status, 204);
+});
+
+test('DEL, C1 controls and U+2028/U+2029 are escaped in the line', async () => {
+  const { app, lines } = rig();
+  const r = await post(app, '/api/client-log/composer-gap', JSON.stringify({ el: 'a\u007fb\u009bc\u2028d\u2029e' }));
+  assert.equal(r.status, 204);
+  assert.ok(!/[\u007f-\u009f\u2028\u2029]/.test(lines[0]), JSON.stringify(lines[0]));
+  assert.ok(lines[0].includes('\\u2028') && lines[0].includes('\\u009b'), lines[0]);
+});
+
+test('a chunked body over 2 KB (no Content-Length) is refused as JSON 413 and logs nothing', async () => {
+  const big = JSON.stringify({ pad: 'x'.repeat(MAX_BYTES) });
+  for (const type of ['text/plain;charset=UTF-8', 'application/json']) {
+    const { app, lines } = rig();
+    const server = app.listen(0);
+    const port = (server.address() as any).port;
+    try {
+      const r = await new Promise<{ status: number; body: string }>((resolve, reject) => {
+        const q = http.request({ host: '127.0.0.1', port, path: '/api/client-log/composer-gap', method: 'POST',
+          headers: { 'Content-Type': type, 'Transfer-Encoding': 'chunked' } }, (res) => {
+          let out = '';
+          res.on('data', (c) => (out += c));
+          res.on('end', () => resolve({ status: res.statusCode || 0, body: out }));
+        });
+        q.on('error', reject);
+        q.write(big.slice(0, 1000));
+        q.end(big.slice(1000));
+      });
+      assert.equal(r.status, 413, type);
+      assert.equal(JSON.parse(r.body).ok, false, r.body);
+      assert.equal(lines.length, 0);
+    } finally {
+      server.close();
+    }
+  }
 });
