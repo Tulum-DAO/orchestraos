@@ -12,7 +12,7 @@ from datetime import datetime
 from typing import Any, Dict, List, Optional
 
 TEXT_CAP = 500
-OFFER_OPTIONS = ["Yes, do it", "Not now"]
+OFFER_OPTIONS = ["Yes", "Not now"]  # approval.py splits --options on commas
 RESULT_OPTIONS = ["Looks good", "Needs changes"]
 _CHANNEL = {"whatsapp": "WhatsApp", "imessage": "iMessage", "sms": "SMS", "email": "Email",
             "gmail": "Email", "postcall": "Call", "call": "Call"}

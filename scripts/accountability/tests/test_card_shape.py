@@ -31,7 +31,8 @@ def test_summary_starts_with_mandated_line_then_obligation_then_evidence():
 
 def test_yes_no_options():
     c = card_shape.offer_card(ROW, EVIDENCE, decide_by="x", tz=TZ)
-    assert c["options"] == ["Yes, do it", "Not now"]
+    assert c["options"] == ["Yes", "Not now"]
+    assert not any("," in o for o in c["options"])  # approval.py splits --options on commas
 
 
 def test_asked_direction_wording():
