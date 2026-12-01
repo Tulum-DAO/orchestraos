@@ -2054,3 +2054,46 @@ def test_a_reply_is_never_credited_with_an_earlier_or_later_utterances_frame():
     assert c._turn_frame is new
     c._sent_reply()
     assert c._turn_lat[0]["sent_s"] is None and c._turn_lat[1]["sent_s"] is not None
+
+
+def test_the_callers_words_reach_the_phone_at_once_even_behind_queued_audio(tmp_path, monkeypatch):
+    """A call on 2026-11-30: the caller's words showed seconds late while they talked. GPT-Live sends audio faster than real
+    time; native paces it, so seconds of Arturo's audio wait in the sender queue, and the caller's transcript text sat
+    BEHIND it. The caller's words now go out at once; Arturo's own audio, text and audio_end keep their order."""
+    arrivals = []
+
+    async def go():
+        s = _server(tmp_path, monkeypatch)
+        c = await _client(s)
+        try:
+            ws = await c.ws_connect("/native/ws", headers=HDRS)
+            await ws.send_str(json.dumps({"type": "start", "settle": "fast"}))
+            for _ in range(40):
+                if FakeProvider.instances:
+                    break
+                await asyncio.sleep(0.02)
+            p = FakeProvider.instances[0]
+
+            async def reader():
+                async for m in ws:
+                    arrivals.append((time.monotonic(), "audio" if m.type.name == "BINARY" else json.loads(m.data)))
+            rt = asyncio.ensure_future(reader())
+            p.push({"type": "session.started"})
+            p.push({"type": "session.output_transcript.delta", "delta": "Let me tell you a long story."})
+            for _ in range(30):                                     # 3 s of Arturo's audio, delivered at once
+                p.push(_audio_frame())
+            await asyncio.sleep(0.4)
+            said_at = time.monotonic()
+            p.push({"type": "session.input_transcript.delta", "delta": "wait, stop"})
+            await asyncio.sleep(1.0)
+            await ws.send_str(json.dumps({"type": "disconnect"}))
+            await asyncio.wait_for(rt, 10)
+            return said_at
+        finally:
+            await c.close()
+    said_at = _run(go())
+    user = [t for t, m in arrivals if isinstance(m, dict) and m.get("type") == "transcript" and m.get("who") == "user"]
+    assert user, arrivals
+    assert user[0] - said_at < 0.3, f"the caller's words reached the phone {user[0] - said_at:.2f} s late"
+    audio_after = [t for t, m in arrivals if m == "audio" and t > user[0]]
+    assert audio_after, "the queued audio still plays (nothing dropped here)"
