@@ -389,7 +389,7 @@ def test_each_rankers_best_answer_is_served(store, monkeypatch):
     _add(con, [(f"x{i}", "fact", f"filler fact number {i}", "active") for i in range(6)])
     con.close()
     both = [f"x{i}" for i in range(6)]
-    monkeypatch.setattr(fi, "search", lambda text, index_path=None, keywords=None: (["f-bill"] + both, both, 10 ** 9))
+    monkeypatch.setattr(fi, "search", lambda text, index_path=None, keywords=None: (["f-bill"] + both, both, (0, None)))
     got = _ids(fr.query_hybrid("anything at all", ["anything"], dbpath=store["db"], jsonpath=store["json"]))
     assert len(got) == fr.K and got[0] == "f-bill"
 
@@ -413,7 +413,7 @@ def test_word_counts_follow_sync(store):
     fi.sync(store["db"], store["index"], embed=fake_embed)
     ix = dict(sqlite3.connect(store["index"]).execute("SELECT term, n FROM df"))
     m = fi._state["matrix"]
-    assert m.refresh(max_inline=10) and ix["luna"] == m.snap.df["luna"] == 2
+    assert m.refresh() and ix["luna"] == m.snap.df["luna"] == 2
     assert "f-luna2" in fi.search("luna sofa", index_path=store["index"], keywords=["luna", "sofa"])[0]
 
 
@@ -494,9 +494,9 @@ def test_a_lookup_never_refreshes_on_its_own_thread(store, monkeypatch):
     seen = []
     real = fi._Matrix.refresh
 
-    def spy(self, max_inline=None):
+    def spy(self):
         seen.append(threading.current_thread().name)
-        return real(self, max_inline)
+        return real(self)
     monkeypatch.setattr(fi._Matrix, "refresh", spy)
     con = sqlite3.connect(store["db"])
     _add(con, [("f-boat", "fact", "The sailboat needs new sails before the regatta", "active")])
@@ -570,3 +570,40 @@ def test_a_lookup_sees_a_row_that_replaced_the_top_one(store, monkeypatch):
             break
         time.sleep(0.01)
     assert found
+
+
+def test_a_fact_on_a_reused_top_rowid_is_served_before_any_sync(store, monkeypatch):
+    """gating review N1 (a): the new fact sits AT the index's top rowid, not past it, so the tail alone misses it."""
+    monkeypatch.setenv(fi.FLAG, "1")
+    fi.sync(store["db"], store["index"], embed=fake_embed)
+    _ready(store["index"])
+    con = sqlite3.connect(store["db"])
+    con.execute("DELETE FROM facts WHERE fact_id='f-dog'")
+    con.commit()
+    _add(con, [("f-boat", "fact", "The sailboat needs new sails before the regatta", "active")])
+    assert con.execute("SELECT rowid FROM facts WHERE fact_id='f-boat'").fetchone()[0] == len(ROWS)
+    con.close()
+    q = "sailboat regatta"
+    kws = fr.extract_keywords(q)
+    assert fr.query_hybrid(q, kws) is None
+    assert "f-boat" in _ids(fr.query_sources(kws, text=q))
+
+
+def test_a_replaced_store_is_served_by_keyword_recall_before_any_sync(store, monkeypatch):
+    """gating review N1 (b): every row of the new store is at or below the old index's top rowid."""
+    monkeypatch.setenv(fi.FLAG, "1")
+    fi.sync(store["db"], store["index"], embed=fake_embed)
+    _ready(store["index"])
+    os.remove(store["db"])
+    _make_db(store["db"], [("g-" + fid, kind, text, state) for fid, kind, text, state in ROWS[:2]])
+    q = "what about the northwind invoice"
+    kws = fr.extract_keywords(q)
+    assert fr.query_sources(kws, text=q) == fr._query_sources_keyword(kws)
+    assert "g-f-bill" in _ids(fr.query_sources(kws, text=q))
+
+
+def test_status_says_how_far_behind_the_index_is(store):
+    out = fi.sync(store["db"], store["index"], embed=fake_embed, max_rows=3)
+    assert out["behind"] == len(ROWS) - 3
+    assert fi.status(store["db"], store["index"])["behind"] == len(ROWS) - 3
+    assert fi.sync(store["db"], store["index"], embed=fake_embed)["behind"] == 0

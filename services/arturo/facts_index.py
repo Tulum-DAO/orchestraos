@@ -298,8 +298,9 @@ def sync(facts_path=None, index_path=None, embed=None, batch=256, max_rows=None,
             if added:
                 con.execute("INSERT INTO fts(fts) VALUES('optimize')")
         indexed = con.execute("SELECT COUNT(*) FROM doc").fetchone()[0]
+        behind = src.execute("SELECT COUNT(*) FROM facts WHERE rowid > ?", (mark,)).fetchone()[0]
         return {"added": added, "indexed": indexed, "source_rows": top_src, "rebuilt": rebuilt,
-                "removed": removed, "complete": _meta(con, "complete") == "1"}
+                "removed": removed, "complete": _meta(con, "complete") == "1", "behind": behind}
     finally:
         con.close()
         src.close()
@@ -324,6 +325,8 @@ def status(facts_path=None, index_path=None):
         src = _open_ro(facts_path)
         try:
             out["source_rows"] = src.execute("SELECT COALESCE(MAX(rowid), 0) FROM facts").fetchone()[0]
+            if "mark" in out:
+                out["behind"] = src.execute("SELECT COUNT(*) FROM facts WHERE rowid > ?", (out["mark"],)).fetchone()[0]
         finally:
             src.close()
     return out
@@ -408,19 +411,13 @@ class _Matrix:
         st = os.stat(self.path)
         return (st.st_dev, st.st_ino)
 
-    def refresh(self, max_inline=None):
-        """Publish a snapshot with every row the sidecar holds. Runs on the loader thread (search never calls it:
-        appending 1,500 rows copies the whole matrix, ~0.5-1 s CPU measured on 50k rows). With max_inline set it
-        refuses (False) when more than that many rows wait or a full reload is due. Never waits behind another
-        refresh."""
-        if not self.rlock.acquire(blocking=max_inline is None):
-            return True
-        try:
-            return self._refresh(max_inline)
-        finally:
-            self.rlock.release()
+    def refresh(self):
+        """Publish a snapshot with every row the sidecar holds. Runs on the loader thread only (search never calls
+        it: appending 1,500 rows copies the whole matrix, ~0.5-1 s CPU measured on 50k rows), one at a time."""
+        with self.rlock:
+            return self._refresh()
 
-    def _refresh(self, max_inline):
+    def _refresh(self):
         np = _np()
         ident = self._file_ident()
         old = self.snap
@@ -438,14 +435,14 @@ class _Matrix:
                 return True
             base = 0 if full else old.top
             n_new = con.execute("SELECT COUNT(*) FROM doc WHERE rowid > ?", (base,)).fetchone()[0]
-            if max_inline is not None and (full or n_new > max_inline):
-                return False
             if full:
                 mem, mlock, df = _new_mem(), threading.Lock(), dict(con.execute("SELECT term, n FROM df"))
             else:
                 mem, mlock, df = old.mem, old.mlock, dict(old.df)
-            src_mark = con.execute("SELECT COALESCE(MAX(src_rowid), 0) FROM doc WHERE rowid <= ?",
-                                   (top,)).fetchone()[0]
+            # the highest facts.db row this snapshot holds, by rowid AND fact_id: a reader checks both, since
+            # SQLite hands a deleted top rowid to the next insert (see facts_recall._query_tail)
+            src_mark = tuple(con.execute("SELECT src_rowid, fact_id FROM doc WHERE rowid <= ? ORDER BY src_rowid "
+                                         "DESC LIMIT 1", (top,)).fetchone() or (0, None))
             cur = con.execute("SELECT doc.rowid, doc.fact_id, doc.vec, fts.text FROM doc JOIN fts "
                               "ON fts.rowid = doc.rowid WHERE doc.rowid > ? ORDER BY doc.rowid", (base,))
             # streamed in chunks into one preallocated block: the first load is 50k rows, and holding every row
@@ -520,8 +517,10 @@ def _reset_for_tests():
 def _loader(index_path, embed_factory):
     try:
         os.environ.setdefault("OMP_NUM_THREADS", str(QUERY_THREADS))
-        embed = _state["embed"] or embed_factory()
-        embed(["warmup: facts hybrid recall"])
+        embed = _state["embed"]
+        if embed is None:                            # the first load; later runs are refreshes
+            embed = embed_factory()
+            embed(["warmup: facts hybrid recall"])
         m = _state["matrix"] if (_state["matrix"] and _state["matrix"].path == index_path) else _Matrix(index_path)
         m.refresh()
         with _lock:
@@ -563,8 +562,8 @@ def min_cos():
 
 def search(text, index_path=None, depth=DEPTH, embed_factory=None, keywords=None):
     """(fts_fact_ids, vector_fact_ids, src_mark) for `text`: two ranked lists, each up to `depth` long, best first,
-    and the highest facts.db rowid the snapshot holds (rows above it are not indexed yet; facts_recall covers
-    them with a keyword pass).
+    and (rowid, fact_id) of the highest facts.db row the snapshot holds (rows above it are not indexed yet;
+    facts_recall covers them with a keyword pass, and checks the fact at that rowid is still the same one).
     A vector hit below min_cos() is left out: the nearest neighbours of an unrelated question are not answers.
     The FTS list is the FTS_POOL best bm25 rows re-ranked by how many of `keywords` (default: the topic words
     of `text`) each one holds, bm25 breaking ties: keyword recall's own signal, over a better candidate set.

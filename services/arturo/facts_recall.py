@@ -434,13 +434,20 @@ TAIL_LIMIT = 5000            # unindexed facts.db rows a lookup will keyword-sca
 
 
 def _query_tail(dbpath, src_mark, keywords):
-    """Keyword-ranked facts.db rows past `src_mark` (not in the index yet), same filters and scorer as
-    query_facts. [] when there are none or no keywords; None when more than TAIL_LIMIT rows wait, which
-    sends the whole lookup back to keyword recall rather than serve an index that far behind."""
+    """Keyword-ranked facts.db rows past the index's top row `src_mark` = (rowid, fact_id), with the same filters
+    and scorer as query_facts. [] when there are none or no keywords. None (the whole lookup goes back to
+    keyword recall) when more than TAIL_LIMIT rows wait, or when facts.db's row at that rowid is no longer that
+    fact: SQLite gave a deleted top rowid to a new fact, or the store was replaced, so rows at or below the mark
+    may be missing from the index too."""
+    mark, mark_fid = src_mark
     con = _connect_ro(dbpath)
     try:
+        if mark:
+            live = con.execute("SELECT fact_id FROM facts WHERE rowid = ?", (mark,)).fetchone()
+            if live is None or live[0] != mark_fid:
+                return None
         waiting = con.execute("SELECT COUNT(*) FROM (SELECT 1 FROM facts WHERE rowid > ? LIMIT ?)",
-                              (src_mark, TAIL_LIMIT + 1)).fetchone()[0]
+                              (mark, TAIL_LIMIT + 1)).fetchone()[0]
         if waiting > TAIL_LIMIT:
             return None
         if not waiting or not keywords:
@@ -451,7 +458,7 @@ def _query_tail(dbpath, src_mark, keywords):
             "SELECT fact_id, ts, kind, text, expiry_class, confidence FROM facts "
             f"WHERE rowid > ? AND ({like}) AND COALESCE(state,'active') != 'superseded'"
             + ((" AND " + noise_clause) if noise_clause else ""),
-            [src_mark] + [f"%{kw}%" for kw in keywords] + [p + "%" for p in _NOISE_PREFIXES]).fetchall()
+            [mark] + [f"%{kw}%" for kw in keywords] + [p + "%" for p in _NOISE_PREFIXES]).fetchall()
     finally:
         con.close()
     return _score(_row_dicts(rows), keywords, facts_index.DEPTH)
