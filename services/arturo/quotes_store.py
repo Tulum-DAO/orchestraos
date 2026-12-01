@@ -169,6 +169,8 @@ SCHEMA = (
     #   quote_scores  machine_suspect per by-elimination quote, rescored on every sync (quotes_score)
     #   text_convs / text_days / prefix_convs  the conversations and UTC days a long text (or its 60-char
     #                 prefix) appeared in: the template rule's corpus-wide counts
+    #   conv_text_turns  which turns of one conversation share a long text (template-repeat)
+    #   quote_near    a kept quote's max cosine to the machine corpus, when >= the soft threshold (quotes_near)
     #   cli_seen      every transcript user turn seen, skipped ones included: the cli-day horizon and de-dup
     "CREATE TABLE IF NOT EXISTS quote_scores (quote_id TEXT PRIMARY KEY, machine_suspect REAL NOT NULL, "
     "rules TEXT NOT NULL, scored_at TEXT NOT NULL)",
@@ -178,6 +180,9 @@ SCHEMA = (
     "PRIMARY KEY (text_hash, day)) WITHOUT ROWID",
     "CREATE TABLE IF NOT EXISTS prefix_convs (prefix_hash TEXT NOT NULL, conv_id TEXT NOT NULL, "
     "PRIMARY KEY (prefix_hash, conv_id)) WITHOUT ROWID",
+    "CREATE TABLE IF NOT EXISTS conv_text_turns (conv_id TEXT NOT NULL, text_hash TEXT NOT NULL, "
+    "quote_id TEXT NOT NULL, PRIMARY KEY (conv_id, text_hash, quote_id)) WITHOUT ROWID",
+    "CREATE TABLE IF NOT EXISTS quote_near (quote_id TEXT PRIMARY KEY, max_cos REAL NOT NULL, ref_hash TEXT)",
     "CREATE TABLE IF NOT EXISTS cli_seen (uuid TEXT PRIMARY KEY, raw_hash TEXT, ts TEXT, skipped INTEGER NOT NULL)",
     "CREATE INDEX IF NOT EXISTS idx_cli_seen_hash ON cli_seen(raw_hash)",
     # C2: provenance is immutable, quotes are never deleted

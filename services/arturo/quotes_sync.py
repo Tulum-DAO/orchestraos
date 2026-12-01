@@ -4,6 +4,7 @@
     python3 -m services.arturo.quotes_sync index [--max-rows N]
     python3 -m services.arturo.quotes_sync status
     python3 -m services.arturo.quotes_sync reconcile
+    python3 -m services.arturo.quotes_sync audit-knn --n 50 --seed S
 
 `sync` is incremental and idempotent. Each source keeps per-file checkpoints (size and mtime), so an unchanged
 transcript, day file or recording is not read again; quote ids are stable (C1), so a turn read twice is inserted
@@ -39,7 +40,9 @@ import time
 from collections import Counter
 
 from services.arturo import facts_index as fi
+from services.arturo import quotes_index
 from services.arturo import quotes_link as ql
+from services.arturo import quotes_near as qn
 from services.arturo import quotes_score as qsc
 from services.arturo import quotes_sources as src
 from services.arturo import quotes_store as qs
@@ -137,9 +140,14 @@ class _CliPlan:
       - de-dup verdicts, in reading order (transcripts first);
       - the template rule: a long text kept in TEMPLATE_MIN_CONVS+ conversations or on TEMPLATE_MIN_DAYS+ UTC
         days, counting this run's turns and everything recorded by earlier runs (text_convs, text_days), is
-        machine-made and skipped (`template`)."""
+        machine-made and skipped (`template`);
+      - template-repeat: the same 40+ char text 4+ times in ONE conversation (a cron prompt in one day file);
+      - near-machine (quotes_near): the machine corpus (turns the CLI reader skipped for a machine reason, and the
+        transcript turns the template rules skip) is embedded into machine_ref FIRST, then every candidate of 40+
+        chars gets its max cosine to it. write_refs=False (reconcile) embeds missing refs in memory only."""
 
-    def __init__(self, reg, dedup, want_cli, want_day, cp_cli=None, cp_day=None, db_convs=None):
+    def __init__(self, reg, dedup, want_cli, want_day, cp_cli=None, cp_day=None, db_convs=None, db_repeats=None,
+                 embed=None, write_refs=False, index_path=None):
         self.items = {"cli": [], "cli-day": []}
         self.readers = {}
         self.verdict = {}
@@ -184,9 +192,73 @@ class _CliPlan:
                           if len(c | earlier.get(h, none)[0]) >= qsc.TEMPLATE_MIN_CONVS
                           or len(d | earlier.get(h, none)[1]) >= qsc.TEMPLATE_MIN_DAYS}
 
+        self._repeats(db_repeats)
+        self._near(embed, write_refs, index_path)
+
+    def _kept(self):
+        for s in ("cli", "cli-day"):
+            for t in self.items[s]:
+                if isinstance(t, src.Turn) and id(t) not in self.verdict:
+                    yield t
+
+    def _repeats(self, db_repeats):
+        seen = {}
+        self.repeat_rows = []
+        for t in self._kept():
+            if len(qs.key_text(t.text)) >= REPEAT_MIN_CHARS:
+                k = (t.conv_id, qs.key_hash(t.text))
+                seen.setdefault(k, set()).add(t.quote_id)
+                self.repeat_rows.append((k[0], k[1], t.quote_id))
+        earlier = db_repeats(seen.keys()) if db_repeats else {}
+        self.repeats = {k for k, q in seen.items() if len(q | earlier.get(k, set())) >= REPEAT_MIN_TIMES}
+
+    def _near(self, embed, write_refs, index_path):
+        machine = list(self.readers["cli"].machine) if "cli" in self.readers else []
+        cands = []
+        for t in self._kept():
+            if self.is_template(t) or self.is_repeat(t):
+                if t.source == "cli":
+                    mt = src.machine_text(t.text)
+                    machine.append((qs.key_hash(mt), t.ts, mt, t.locator))
+            else:
+                cands.append(t)
+        embed = embed or _LazyEmbed()
+        self.refs = qn.load_refs(index_path or quotes_index.default_index_path(), machine, embed, write=write_refs)
+        self.near = dict(zip((id(t) for t in cands), qn.nearest(self.refs, [t.text for t in cands], embed)))
+
     def is_template(self, t):
         keys = qsc.template_keys(t.text)
         return bool(keys) and keys[0] in self.templates
+
+    def is_repeat(self, t):
+        return (t.conv_id, qs.key_hash(t.text)) in self.repeats
+
+    def near_of(self, t):
+        return self.near.get(id(t), (0.0, None))
+
+
+REPEAT_MIN_CHARS = 40          # a text this long (normalised) ...
+REPEAT_MIN_TIMES = 4           # ... this many times in one conversation is a machine template (template-repeat)
+
+
+class _LazyEmbed:
+    """facts_index's MiniLM embedder, loaded on first use only (nothing to embed: no model load), 2 threads."""
+
+    def __init__(self):
+        self.fn = None
+
+    def __call__(self, texts):
+        if self.fn is None:
+            self.fn = fi.fastembed_embedder(fi.BUILD_THREADS)
+        return self.fn(texts)
+
+
+def _db_repeats(con, keys):
+    out = {}
+    for conv, h in keys:
+        out[(conv, h)] = {r[0] for r in con.execute(
+            "SELECT quote_id FROM conv_text_turns WHERE conv_id = ? AND text_hash = ?", (conv, h))}
+    return out
 
 
 def _store(con, source, items, reader, decide, reg, max_rows, budget):
@@ -267,7 +339,7 @@ def _exists(con, qid):
     return con.execute("SELECT 1 FROM quotes WHERE quote_id = ?", (qid,)).fetchone() is not None
 
 
-def sync(source=None, max_rows=None, db_path=None):
+def sync(source=None, max_rows=None, db_path=None, embed=None):
     """Read the sources into quotes.db, then rescore. Returns {source: stats} for each source run."""
     reg = ql.Registry.load(qs.orchestra_dir())
     con = qs.open_db(db_path)
@@ -276,19 +348,36 @@ def sync(source=None, max_rows=None, db_path=None):
         want = [s for s in SOURCE_ORDER if not source or s == source]
         out, budget, stopped = {}, [0], False
         if "cli" in want or "cli-day" in want:
+            index_path = quotes_index.default_index_path()
             plan = _CliPlan(reg, dedup, "cli" in want, "cli-day" in want, _checkpoints(con, "cli"),
-                            _checkpoints(con, "cli-day"), lambda hs: _db_convs(con, hs))
+                            _checkpoints(con, "cli-day"), lambda hs: _db_convs(con, hs),
+                            lambda ks: _db_repeats(con, ks), embed, True, index_path)
             with con:
                 con.executemany("INSERT OR IGNORE INTO cli_seen(uuid, raw_hash, ts, skipped) VALUES (?, ?, ?, ?)",
                                 [(u, h, ts, int(sk)) for u, h, ts, sk in plan.seen])
                 qsc.note_candidates(con, plan.candidates)
+                con.executemany("INSERT OR IGNORE INTO conv_text_turns(conv_id, text_hash, quote_id) VALUES (?, ?, ?)",
+                                plan.repeat_rows)
+            near_skips = []
 
             def decide(t):
                 kind = plan.verdict.get(id(t))
                 if kind:
                     return "merge", kind
-                if plan.is_template(t) and not _exists(con, t.quote_id):
+                stored = _exists(con, t.quote_id)
+                if plan.is_template(t) and not stored:
                     return "skip", "template"
+                if plan.is_repeat(t) and not stored:
+                    return "skip", "template-repeat"
+                cos, ref = plan.near_of(t)
+                if qn.verdict(cos) == "skip" and not stored:
+                    near_skips.append((qs.key_hash(t.text), t.locator, ref, plan.refs.locator(ref), cos))
+                    return "skip", "near-machine"
+                if cos >= qn.NEAR_SOFT_COS:
+                    con.execute("INSERT INTO quote_near(quote_id, max_cos, ref_hash) VALUES (?, ?, ?) "
+                                "ON CONFLICT(quote_id) DO UPDATE SET max_cos = excluded.max_cos, ref_hash = "
+                                "excluded.ref_hash WHERE max_cos IS NOT excluded.max_cos OR ref_hash IS NOT "
+                                "excluded.ref_hash", (t.quote_id, cos, ref))
                 return "keep", None
             for s in ("cli", "cli-day"):
                 if s not in want or stopped:
@@ -298,6 +387,7 @@ def sync(source=None, max_rows=None, db_path=None):
                     continue
                 st, stopped = _store(con, s, plan.items[s], plan.readers[s], decide, reg, max_rows, budget)
                 out[s] = _jsonable(st)
+            qn.record_skips(index_path, near_skips)
         for s in ("voice", "recording"):
             if s not in want or stopped:
                 continue
@@ -322,7 +412,7 @@ def _redaction(turns):
     return {"turns": len(n), "secrets": sum(n)}
 
 
-def reconcile(db_path=None):
+def reconcile(db_path=None, embed=None):
     """Re-read every source from scratch (no writes) and check the store against it. See the module doc."""
     db_path = db_path or qs.default_db_path()
     reg = ql.Registry.load(qs.orchestra_dir())
@@ -344,12 +434,14 @@ def reconcile(db_path=None):
         finally:
             con.close()
     dedup = src.Dedup()
-    plan = _CliPlan(reg, dedup, True, True)
+    plan = _CliPlan(reg, dedup, True, True, embed=embed, write_refs=False)
+    near_hist = {">=0.92": 0, "[0.8,0.92)": 0, "<0.8": 0}
     out, ok = {}, plan.error is None
     for s in SOURCE_ORDER:
         stored = have.get(s, set())
         merged, skipped, expected, kept = Counter(), Counter(), set(), []
-        then_template = 0
+        then_template = then_near = 0
+        soft = 0
         if s in ("cli", "cli-day"):
             reader = plan.readers.get(s)
             items = plan.items[s]
@@ -361,12 +453,27 @@ def reconcile(db_path=None):
                 continue
             if s in ("cli", "cli-day"):
                 kind = plan.verdict.get(id(item))
-                if not kind and plan.is_template(item):
-                    if item.quote_id in stored:
-                        then_template += 1            # stored before it became a template: scored, never deleted
-                    else:
-                        skipped["template"] += 1
+                rule = None
+                if not kind:
+                    if plan.is_template(item):
+                        rule = "template"
+                    elif plan.is_repeat(item):
+                        rule = "template-repeat"
+                    elif qn.verdict(plan.near_of(item)[0]) == "skip":
+                        rule = "near-machine"
+                if rule:
+                    if item.quote_id not in stored:
+                        skipped[rule] += 1
                         continue
+                    if rule == "near-machine":
+                        then_near += 1                # stored before a later ref caught it: scored, never deleted
+                    else:
+                        then_template += 1            # stored before it became a template: scored, never deleted
+                if not kind:
+                    cos = plan.near_of(item)[0]
+                    near_hist[">=0.92" if cos >= qn.NEAR_SKIP_COS else "[0.8,0.92)" if cos >= qn.NEAR_SOFT_COS
+                              else "<0.8"] += 1
+                    soft += int(qn.verdict(cos) == "soft")
             else:
                 kind = dedup.check(item)
                 if not kind:
@@ -385,6 +492,8 @@ def reconcile(db_path=None):
         r["unexplained"] = r["raw"] - sum(r["skipped"].values()) - sum(r["merged"].values()) - in_db
         if s in ("cli", "cli-day"):
             r["stored_then_template"] = then_template
+            r["stored_then_near_machine"] = then_near
+            r["near_machine_soft_kept"] = soft
             r["machine_marked_stored"] = sum(1 for t in texts.get(s, ()) if src.text_skip_reason(t))
             ok = ok and r["machine_marked_stored"] == 0
         if s == "cli":
@@ -403,6 +512,9 @@ def reconcile(db_path=None):
         ok = ok and r["unexplained"] == 0 and r["extra"] == 0 and r["missing"] == 0
         out[s] = r
     out["machine_suspect"] = hist
+    out["near_machine"] = {"kept_cos": near_hist, "refs": len(plan.refs.hashes),
+                           "knn_skips_recorded": qn.skip_count(quotes_index.default_index_path()),
+                           "skip_cos": qn.NEAR_SKIP_COS, "soft_cos": qn.NEAR_SOFT_COS}
     out["unscored"] = unscored
     out["ok"] = ok and unscored == 0
     return out
@@ -421,13 +533,13 @@ def status(db_path=None):
             out["synced_at"] = row[0] if row else None
         finally:
             con.close()
-    from services.arturo import quotes_index  # noqa: PLC0415
     out["index"] = quotes_index.status(db_path)
     return out
 
 
 def main(argv=None):
-    ap = argparse.ArgumentParser(prog="quotes_sync", description="quotes store: sync, index, status, reconcile")
+    ap = argparse.ArgumentParser(prog="quotes_sync",
+                                 description="quotes store: sync, index, status, reconcile, audit-knn")
     sub = ap.add_subparsers(dest="cmd", required=True)
     s = sub.add_parser("sync", help="read the sources into quotes.db (run under the heavy-job lock)")
     s.add_argument("--source", choices=SOURCE_ORDER, default=None)
@@ -437,7 +549,13 @@ def main(argv=None):
     i.add_argument("--batch", type=int, default=256)
     sub.add_parser("status", help="rows per source, and the index's state")
     sub.add_parser("reconcile", help="re-read every source and check the store adds up (exit 1 if not)")
+    k = sub.add_parser("audit-knn", help="N random near-machine skips: locators and cosine only, never text")
+    k.add_argument("--n", type=int, default=50)
+    k.add_argument("--seed", type=int, default=0)
     a = ap.parse_args(argv)
+    if a.cmd == "audit-knn":
+        print(json.dumps(qn.audit_sample(quotes_index.default_index_path(), a.n, a.seed), sort_keys=True))
+        return 0
     if a.cmd == "status":
         print(json.dumps(status(), sort_keys=True))
         return 0
@@ -449,7 +567,6 @@ def main(argv=None):
         print(json.dumps(out, sort_keys=True))
         return 1 if any("error" in v for v in out.values()) else 0
     elif a.cmd == "index":
-        from services.arturo import quotes_index  # noqa: PLC0415
         out = quotes_index.sync(max_rows=a.max_rows, batch=a.batch)
         out["wall_s"] = round(time.time() - t0, 1)
     else:

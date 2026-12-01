@@ -101,3 +101,19 @@ def test_scores_table_is_mutable_quotes_are_not(tmp_path):
     con.execute("UPDATE quote_scores SET machine_suspect = 0.5 WHERE quote_id = 'q1'")
     with pytest.raises(sqlite3.DatabaseError):
         con.execute("UPDATE quotes SET text = 'x' WHERE quote_id = 'q1'")
+
+
+def test_near_machine_soft_signal():
+    s, rules = sc.score_text("plain words here", near_cos=0.85)
+    assert rules == ["near-machine-soft"] and s == pytest.approx(sc.WEIGHTS["near-machine-soft"]) == pytest.approx(0.5)
+    assert sc.score_text("plain words here", near_cos=0.79)[1] == []
+
+
+def test_rescore_reads_near_cos_and_repeats(tmp_path):
+    con = _store(tmp_path)
+    con.execute("INSERT INTO quote_near(quote_id, max_cos, ref_hash) VALUES ('q1', 0.85, 'r')")
+    for i in range(4):
+        con.execute("INSERT INTO conv_text_turns VALUES ('cli:s3', ?, ?)", (qs.key_hash(LONG_TPL), f"x{i}"))
+    sc.rescore(con)
+    rules = {q: json.loads(r) for q, r in con.execute("SELECT quote_id, rules FROM quote_scores")}
+    assert rules["q1"] == ["near-machine-soft"] and rules["q3"] == ["became-template"]

@@ -102,12 +102,29 @@ CLI_SKIP = (
     ("via-seat", "regex", r"(?s).{0,80}?\(via [a-z0-9-]+\)"),
     ("read-tmp", "regex", r"Read /tmp/\S+\s+\S"),                     # an instruction pointer, not a bare one
     # the operator named in the third person: built from the operator's aliases (quotes_link.Registry)
+    # round 4: seat tags, caps or role headers, rotation notices, AskUserQuestion harnesses, mid-turn injects
+    ("gm-seat-tag", "regex", r"\[(?:gm|[a-z0-9-]+-g\d+|[a-z0-9-]+-gen\d+)\]"),
+    ("seat-tag-shout", "regex", r"\[[a-z0-9-]+\]\s+[A-Z]{3,}"),
+    ("caps-header", "regex", r"#{1,3} [A-Z][A-Z ]{3,}\b"),
+    ("role-header", "regex", r"#{1,3} You are\b"),
+    ("you-were", "regex", r"You were (?:resumed|rotated|promoted|retired|seated)\b"),
+    ("askuser-invoke", "regex", r"(?is).{0,100}?\b(?:invoke|call|use)\b.{0,30}\bAskUserQuestion\b"),
+    ("embedded-inject", "search", r"\[from [a-z0-9-]+\]"),
     ("relayed", "regex", r"(?is).{0,30}?\brelay(?:ing|ed)?\b"),        # "relay" starting in the first 30 chars
     ("operator-third-person", "operator", "third-person patterns over the operator alias set"),
 )
 _TEXT_RULES = tuple((r, k, p if k == "prefix" else re.compile(p)) for r, k, p in CLI_SKIP
                     if k in ("prefix", "regex", "search"))
 _TMP_PREFIX = next(p for r, k, p in CLI_SKIP if k == "project-dir")
+
+# Skip reasons whose turns are machine-made wording: the near-machine corpus (quotes_near). Every CLI_SKIP text row,
+# the sdk entrypoint and the template rules. Not tool results, meta or pasted-only (no machine wording), and not
+# `relayed` / `operator-third-person`: those carry the operator's own words, relayed, and as references they
+# would pull genuine operator turns towards "machine".
+MACHINE_REASONS = frozenset(
+    {r for r, k, _ in CLI_SKIP if k in ("prefix", "regex", "search")} - {"relayed"}
+) | {"sdk-entrypoint", "template", "template-repeat"}
+MACHINE_TEXT_CHARS = 1200      # MiniLM reads ~256 tokens; the rest of a long prompt adds nothing
 
 # Outcomes of the strip steps (not machine markers, so not in CLI_SKIP): attachment-only, pasted-only, empty.
 PASTED_MIN_CHARS = 12          # ruling 2c: under this many characters left after the cut is pasted-only
@@ -281,6 +298,14 @@ def seen_hash(raw):
     return qs.key_hash(cut) if len(qs.key_text(cut)) >= SEEN_MIN_CHARS else None
 
 
+def machine_text(raw):
+    """The text a machine turn is embedded by: reminders, attachment markers and a telegram tag cut, bounded,
+    redacted."""
+    t = _ATTACH.sub("", _REMINDER.sub("", raw or ""))
+    t = _TELEGRAM.sub("", t).strip()[:MACHINE_TEXT_CHARS * 2]
+    return qr.redact(t)[0][:MACHINE_TEXT_CHARS].strip()
+
+
 def _content_text(content):
     """(text, had_attachment) of a transcript message's content (a str, or a list of typed items)."""
     if isinstance(content, str):
@@ -322,6 +347,7 @@ class CliReader(_Reader):
         self.root = Path(root or default_cli_root())
         self.reg = reg
         self.seen = []                 # (uuid, seen_hash, ts, skipped) for EVERY user turn read, skipped ones too
+        self.machine = []              # (hash, ts, text, locator) of turns skipped for a MACHINE_REASONS reason
 
     @staticmethod
     def _first_ts(path):
@@ -412,6 +438,10 @@ class CliReader(_Reader):
                     self.seen.append((uuid, seen_hash(content), ts, bool(reason)))
                 if reason:
                     self._skip(reason)
+                    if reason in MACHINE_REASONS:
+                        mt = machine_text(content)
+                        if mt:
+                            self.machine.append((qs.key_hash(mt), ts, mt, f"{path}#{uuid}"))
                     continue
                 text, n_red = qr.redact(text)
                 session = r.get("sessionId") or path.stem

@@ -83,8 +83,35 @@ def make_registry(orchestra_dir, projects=None, clients=None, people=None, agent
         (cd / "client.json").write_text(json.dumps({"slug": c}))
 
 
+# A fake embedder for the near-machine check and the index: a bag of words over hashed buckets, where words that
+# mean the same thing share a bucket, so a paraphrase embeds like the original. Never the real model.
+CONCEPT = {"regenerate": "rebuild", "rebuilding": "rebuild", "nightly": "nightly", "daily": "nightly",
+           "summary": "report", "reports": "report", "kindly": "please"}
+_FAKE_STOP = set("a an the and or but if of to in on at by for with from is are was were be it this that then "
+                 "you your me my we our".split())
+
+
+def fake_vec(text, dim=384):
+    import hashlib
+    import numpy as np
+    v = np.zeros(dim, dtype=np.float32)
+    for w in "".join(c.lower() if c.isalnum() else " " for c in text).split():
+        w = CONCEPT.get(w, w)
+        if len(w) < 3 or w in _FAKE_STOP:
+            continue
+        v[int(hashlib.sha1(w.encode()).hexdigest(), 16) % dim] += 1.0
+    if not v.any():
+        v[0] = 1.0
+    return v / np.linalg.norm(v)
+
+
+def fake_embed(texts):
+    return [fake_vec(t) for t in texts]
+
+
 def world(tmp_path, monkeypatch):
-    """Point every quotes env var at tmp_path and return the paths. Nothing outside tmp_path is read or written."""
+    """Point every quotes env var at tmp_path and return the paths. Nothing outside tmp_path is read or written,
+    and the real embedding model is never loaded: facts_index's embedder factory returns fake_embed."""
     od = tmp_path / "orch"
     paths = {"orch": od, "cli": tmp_path / "cli-projects", "day": tmp_path / "day-files",
              "rec": tmp_path / "recordings", "db": od / "state" / "brain" / "quotes.db",
@@ -101,4 +128,6 @@ def world(tmp_path, monkeypatch):
     monkeypatch.setenv("QUOTES_OPERATOR", "op-one")
     monkeypatch.setenv("QUOTES_OPERATOR_ALIASES", "Op One,the boss")
     make_registry(od)
+    from services.arturo import facts_index
+    monkeypatch.setattr(facts_index, "fastembed_embedder", lambda threads: fake_embed)
     return paths

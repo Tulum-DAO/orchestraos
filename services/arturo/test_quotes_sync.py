@@ -361,3 +361,71 @@ def test_the_same_long_text_on_three_days_is_a_template(w):
     rep = sync.sync()
     assert rep["cli"]["skipped"]["template"] == 2 + 3          # the round-2 template plus the daily prompt
     assert q(w, "SELECT COUNT(*) FROM quotes WHERE text = ?", daily) == [(0,)]
+
+
+# --- round 4: template-repeat and near-machine ----------------------------------------------------------------
+
+def test_a_text_repeated_in_one_conversation_is_a_template_short_ones_stay(w):
+    cron = "nightly: sweep the queue, close stale cards and post the digest to the channel"
+    write_jsonl(w["day"] / "2026-08-02.jsonl",
+                [day_row(cron, ts=f"2026-08-02T0{h}:00:00Z", agent="seat-cron") for h in range(4)]
+                + [day_row("continue", ts=f"2026-08-02T1{m}:00:00Z", agent="seat-cron") for m in range(10)])
+    rep = sync.sync()
+    assert rep["cli-day"]["skipped"]["template-repeat"] == 4
+    assert q(w, "SELECT COUNT(*) FROM quotes WHERE text = ?", cron) == [(0,)]
+    assert q(w, "SELECT COUNT(*) FROM quotes WHERE text = 'continue'") == [(10,)]
+    assert sync.reconcile()["cli-day"]["skipped"]["template-repeat"] == 4
+
+
+NEAR_SESSION = uid(9006)
+
+
+def _near_world(w):
+    cli_file(w["cli"], "-work-seats-bluebird-dev", NEAR_SESSION, [
+        cli_row("please rebuild the nightly index and report back to the fleet", 30, session=NEAR_SESSION,
+                ts="2026-10-03T07:00:00Z", entrypoint="sdk-cli"),                               # machine wording
+        cli_row("kindly regenerate the daily index and summary back to the fleet", 31, session=NEAR_SESSION,
+                ts="2026-10-03T07:05:00Z"),                                                     # a paraphrase
+        cli_row("please rebuild the nightly index and report back to the fleet, thanks everyone", 32,
+                session=NEAR_SESSION, ts="2026-10-03T07:10:00Z"),                               # close, not the same
+        cli_row("lunch with the design team on friday next week, all of us together", 33, session=NEAR_SESSION,
+                ts="2026-10-03T07:15:00Z"),                                                     # unrelated
+    ])
+
+
+def test_near_machine_skips_a_paraphrase_keeps_the_rest_and_leaves_an_audit_trail(w, capsys):
+    _near_world(w)
+    rep = sync.sync()
+    assert rep["cli"]["skipped"]["near-machine"] == 1
+    texts = {r[0] for r in q(w, "SELECT text FROM quotes WHERE conv_id = ?", f"cli:{NEAR_SESSION}")}
+    assert texts == {"please rebuild the nightly index and report back to the fleet, thanks everyone",
+                     "lunch with the design team on friday next week, all of us together"}
+    (cos,) = q(w, "SELECT n.max_cos FROM quote_near n JOIN quotes q USING (quote_id) WHERE q.text LIKE '%thanks%'")[0]
+    assert 0.80 <= cos < 0.92
+    (rules,) = q(w, "SELECT s.rules FROM quote_scores s JOIN quotes q USING (quote_id) WHERE q.text LIKE '%thanks%'")[0]
+    assert "near-machine-soft" in json.loads(rules)
+    con = sqlite3.connect(w["index"])
+    rows = con.execute("SELECT candidate_locator, ref_locator, cos FROM skipped_near_machine").fetchall()
+    con.close()
+    assert len(rows) == 1 and uid(31) in rows[0][0] and uid(30) in rows[0][1] and rows[0][2] >= 0.92
+    assert sync.main(["audit-knn", "--n", "5", "--seed", "1"]) == 0
+    audit = json.loads(capsys.readouterr().out)
+    assert audit == [{"candidate_locator": rows[0][0], "cos": rows[0][2], "ref_locator": rows[0][1]}]
+    rec = sync.reconcile()
+    assert rec["ok"] is True and rec["cli"]["skipped"]["near-machine"] == 1
+    assert rec["cli"]["near_machine_soft_kept"] == 1
+    assert rec["near_machine"]["kept_cos"][">=0.92"] == 0 and rec["near_machine"]["kept_cos"]["[0.8,0.92)"] == 1
+    assert rec["near_machine"]["knn_skips_recorded"] == 1
+
+
+def test_near_machine_is_idempotent_on_a_cleared_checkpoint_resync(w):
+    _near_world(w)
+    sync.sync()
+    before = dump(w)
+    con = sqlite3.connect(w["db"])
+    con.execute("DELETE FROM checkpoints")
+    con.commit()
+    con.close()
+    rep = sync.sync()
+    assert all(rep[s]["added"] == 0 and rep[s]["changed"] == 0 for s in qs.SOURCES)
+    assert dump(w) == before
