@@ -182,3 +182,47 @@ def test_old_file_migrates(tmp_path, monkeypatch):
     con.commit(); con.close()
     _rec()
     assert ledger.open_obligations()[0]["kind"] == "work"
+
+
+def test_follow_up_after_delivery_attaches_to_the_finished_row(db):
+    # Shaw 2026-12-01: Sanjay's follow-up message became a SECOND row and a second offer card
+    # for work already delivered. A same-thing sighting soon after delivery joins that row.
+    first = _rec(what="Suggest worthwhile events or conferences happening in January",
+                 person="Sanjay Bhatia", source="intake:imessage", source_ref="im:1")
+    ledger.mark_offered(first["id"], "apr_1"); ledger.mark_handed(first["id"])
+    ledger.mark_delivered(first["id"], "apr_2")
+    again = _rec(what="Suggest worthwhile events or conferences in January",
+                 person="Sanjay Bhatia", source="intake:imessage", source_ref="im:2",
+                 ts=_ts(2026, 11, 30, 16))
+    assert again["id"] == first["id"] and again["attached"] is True
+    assert not ledger.needing_card()
+
+
+def test_same_ask_long_after_it_was_done_is_new(db):
+    first = _rec(source_ref="call-1", ts=_ts(2026, 10, 1, 10), now=_ts(2026, 10, 1, 10))
+    ledger.mark_done(first["id"])
+    later = _rec(source_ref="call-9", ts=_ts(2026, 11, 30, 10), now=_ts(2026, 11, 30, 10))
+    assert later["id"] != first["id"]
+
+
+def test_duplicate_offer_is_found_and_merged_into_the_handled_row(db):
+    a = _rec(what="Suggest worthwhile events or conferences happening in January",
+             person="Sanjay Bhatia", source_ref="im:1")
+    ledger.mark_offered(a["id"], "apr_1"); ledger.mark_handed(a["id"])
+    # a duplicate that slipped in before the follow-up rule (or via another source)
+    con = ledger.connect()
+    with con:
+        con.execute("INSERT INTO obligations (id, person, person_key, what, direction, kind,"
+                    " owning_agent, offer, status, card_id, created_at, updated_at) VALUES"
+                    " ('obl_dup','Sanjay Bhatia','sanjay bhatia','Suggest worthwhile events or"
+                    " conferences in January','promised','work','gm','research?','offered','apr_9',9999999999,9999999999)")
+        con.execute("INSERT INTO evidence (obligation_id, source, source_ref, sender, label, ts,"
+                    " excerpt, added_at) VALUES ('obl_dup','intake:imessage','im:2','Sanjay',NULL,?,'x',1)",
+                    (_ts(2026, 11, 30, 16),))
+    con.close()
+    pairs = ledger.duplicate_offers()
+    assert pairs == [{"dup": "obl_dup", "into": a["id"], "card_id": "apr_9"}]
+    ledger.merge("obl_dup", a["id"])
+    assert ledger.get("obl_dup")["status"] == "dropped"
+    assert {e["source_ref"] for e in ledger.evidence(a["id"])} == {"im:1", "im:2"}
+    assert ledger.duplicate_offers() == []
