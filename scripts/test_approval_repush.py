@@ -139,6 +139,28 @@ def test_answer_after_repush_is_a_fresh_answer(store):
     assert r["resumed_at"] is None and r["resume_acked_at"] is None   # the resume path sees a first answer
 
 
+def test_second_answer_resumes_once_and_repush_resumes_nothing(store, monkeypatch):
+    """gm msg_962f1875: answer -> ack -> repush -> answer again = exactly one new inbox row, zero duplicate
+    resumes. The real resume path runs; only its two side-effect seams (inbox row, pane inject) are recorded."""
+    import approval_resume as ar
+    inbox, injects = [], []
+    monkeypatch.setattr(ar, "_default_msg_send", lambda row, body: inbox.append((row["id"], row["answer"])))
+    monkeypatch.setattr(ar, "_default_resolve", lambda agent: ("intake", None))
+    monkeypatch.setattr(ar, "_default_inject", lambda session, text: (injects.append(text), (True, {}))[1])
+    rid = _offer(store)
+    store.record_answer(rid, "Not now", None)
+    ar.fire_resume(store.get(rid), store)
+    assert store.ack(rid)
+    assert inbox == [(rid, "Not now")] and len(injects) == 1
+    assert store.repush(rid, "intake-g6", "still open: the deck", ledger_has_card=_no_ledger)[0]
+    assert inbox == [(rid, "Not now")] and len(injects) == 1        # the repush itself resumes nothing
+    store.record_answer(rid, "Yes", None)
+    ar.fire_resume(store.get(rid), store)
+    assert inbox == [(rid, "Not now"), (rid, "Yes")]                 # exactly one new inbox row
+    assert len(injects) == 2 and "Yes" in injects[1]
+    assert store.get(rid)["resume_attempts"] == 1                    # counted as a first attempt
+
+
 def test_pending_card_keeps_pending_and_counts_seq(store):
     rid = _offer(store)
     assert store.repush(rid, "intake-g6", "still open: one", ledger_has_card=_no_ledger)[2] == 1
