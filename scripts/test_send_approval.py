@@ -59,6 +59,11 @@ def test_an_operator_send_tap_spools_one_signed_request_the_public_key_verifies(
     assert not [p for p in os.listdir(tmp_path) if p.startswith(".")]          # no temp file left behind
 
 
+def test_the_reply_line_may_be_followed_by_context_on_the_next_lines(tmp_path, key):
+    row = _row(summary=f"Reply: {PAYLOAD['text']}\n\nSam asked whether 6 still works.")
+    assert S.on_answer(row, now=T0, key=key, spool=str(tmp_path)) is not None
+
+
 def test_one_signature_per_card_id(tmp_path, key):
     assert S.on_answer(_row(), now=T0, key=key, spool=str(tmp_path)) is not None
     assert S.on_answer(_row(), now=T0 + 5, key=key, spool=str(tmp_path)) is None
@@ -74,6 +79,9 @@ def test_one_signature_per_card_id(tmp_path, key):
     {"evidence": None},                                              # a card without a send payload
     {"evidence": json.dumps({"action": {"x": 1}})},
     {"summary": "Reply: Sounds good"},                               # the card does not show the text it would sign
+    {"summary": f"Reply: {PAYLOAD['text']} and then some"},          # the text is only the start of the reply line
+    {"summary": None, "question": f"Reply: {PAYLOAD['text']}"},      # only the summary's opening reply line counts
+    {"summary": f"Context first.\nReply: {PAYLOAD['text']}"},        # ...and it must open the summary
     {"evidence": json.dumps({"send": {**PAYLOAD, "text": "Running late, at 7"}})},   # evidence swapped after filing
 ])
 def test_nothing_is_signed_but_an_operator_send_tap_on_a_send_card(tmp_path, key, over):
@@ -150,7 +158,9 @@ def test_a_reply_card_needs_the_send_option_and_a_valid_payload(cli):
     assert _request(cli, "Send this reply,Edit,Not now", {**PAYLOAD, "reply_msg_id": ""}).returncode == 2
     # What the person reads is what gets signed: a reply text the card does not show is refused at filing.
     r = _request(cli, "Send this reply,Edit,Not now", PAYLOAD, summary="Reply: Sounds good")
-    assert r.returncode == 2 and "verbatim" in r.stderr
+    assert r.returncode == 2 and "the person signs what the card shows" in r.stderr
+    r = _request(cli, "Send this reply,Edit,Not now", {**PAYLOAD, "text": "Sam"}, summary="Reply to Sam: Sounds good")
+    assert r.returncode == 2                                          # a word somewhere on the card is not the reply
 
 
 def _evidence(cli, rid):
@@ -158,15 +168,22 @@ def _evidence(cli, rid):
 
 
 def test_an_agent_claiming_to_be_the_operator_gets_nothing_signed(cli):
-    """Review #763 r2: --answered-by is self-asserted on the CLI edge. An agent's process (ORCHESTRA_AGENT_ID in its
-    chain, as every seat has) that answers "Send this reply" as "operator" records the answer, signs nothing."""
+    """Review #763 r2/r3: --answered-by is self-asserted on the CLI edge. An agent's process (ORCHESTRA_AGENT_ID in its
+    chain, as every seat has) that picks "Send this reply" as "operator" is refused BEFORE anything is recorded: nothing
+    signed, and the card stays waiting for the person (its author is not resumed as if Send had been chosen)."""
     rid = _request(cli, "Send this reply,Edit,Not now", PAYLOAD).stdout.strip().splitlines()[-1]
     a = cli.run_as("some-agent", "answer", "--id", rid, "--answer", "option", "--option-n", "1", "--surface", "web",
                    "--answered-by", "operator")
-    assert a.returncode == 0, a.stderr
-    assert "send not signed" in a.stderr
+    assert a.returncode == 4, (a.returncode, a.stderr)
+    assert "only a person can send this reply" in a.stderr
+    assert json.loads(a.stdout)["error"] == "agent_cannot_send"
     assert not (cli.spool / f"{rid}.send.json").exists()
     assert "send_approval" not in _evidence(cli, rid)
+    status = sqlite3.connect(cli.db).execute("SELECT status FROM approval_requests WHERE id=?", [rid]).fetchone()[0]
+    assert status == "pending"
+    e = cli.run_as("some-agent", "answer", "--id", rid, "--answer", "option", "--option-n", "2", "--surface", "web",
+                   "--answered-by", "agent")
+    assert e.returncode == 0, e.stderr                                # any other option is anyone's to pick
 
 
 @pytest.mark.skipif(_runner_is_an_agent(), reason="signs only for a person: this runner's own chain has an agent")
@@ -212,6 +229,42 @@ def test_signing_keeps_evidence_another_writer_added_after_the_answer_was_read(c
     ev = json.loads(sqlite3.connect(cli.db).execute("SELECT evidence FROM approval_requests WHERE id=?", [rid]).fetchone()[0])
     assert ev["action"] == {"hash": "h", "state": "asked"}, "the concurrent key survives"
     assert ev["send"] == PAYLOAD and ev["send_approval"]["key_id"] == S.KEY_ID
+
+
+@pytest.mark.parametrize("who,ok", [
+    (lambda AC: AC.PERSON, True),
+    (lambda AC: AC.Caller(("intake-dev",), False, "process"), False),
+    (lambda AC: AC.Caller((), True, "incomplete_chain"), False),
+])
+def test_the_answer_core_refuses_a_send_pick_before_recording_it(cli, monkeypatch, who, ok):
+    import answer_caller
+    import watch_gateway as G
+    from approval_schema import ApprovalStore
+    monkeypatch.setattr(answer_caller, "self_caller", lambda: who(answer_caller))
+    monkeypatch.setenv("ORCHESTRA_SEND_KEY_PATH", str(Path(cli.db).parent.parent / "send.key"))
+    monkeypatch.setenv("ORCHESTRA_SEND_SPOOL", str(cli.spool))
+    rid = _request(cli, "Send this reply,Edit,Not now", PAYLOAD).stdout.strip().splitlines()[-1]
+    store = ApprovalStore(cli.db)
+    r = G.apply_answer(store, rid, "option", option_n="1", fire=False, surface="web", answered_by="operator")
+    if ok:
+        assert r["ok"] and r["applied"] and r["send_signed"] is True
+        assert (cli.spool / f"{rid}.send.json").exists()
+    else:
+        assert r == {"ok": False, "status": 403, "error": "agent_cannot_send", "why": r["why"], "id": rid}
+        assert store.get(rid)["status"] == "pending" and not (cli.spool / f"{rid}.send.json").exists()
+
+
+def test_a_send_that_cannot_be_signed_says_so_in_the_answer(cli, monkeypatch):
+    import answer_caller
+    import watch_gateway as G
+    from approval_schema import ApprovalStore
+    monkeypatch.setattr(answer_caller, "self_caller", lambda: answer_caller.PERSON)
+    monkeypatch.setenv("ORCHESTRA_SEND_KEY_PATH", str(Path(cli.db).parent / "no-such.key"))
+    monkeypatch.setenv("ORCHESTRA_SEND_SPOOL", str(cli.spool))
+    rid = _request(cli, "Send this reply,Edit,Not now", PAYLOAD).stdout.strip().splitlines()[-1]
+    r = G.apply_answer(ApprovalStore(cli.db), rid, "option", option_n="1", fire=False, surface="web",
+                       answered_by="operator")
+    assert r["applied"] and r["send_signed"] is False
 
 
 @pytest.mark.parametrize("who,signed", [

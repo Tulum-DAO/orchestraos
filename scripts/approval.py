@@ -755,9 +755,9 @@ def main(argv=None):
             if send_approval.SEND_LABEL not in labels:
                 print(f"[approval] --send-payload needs an option labelled {send_approval.SEND_LABEL!r}", file=sys.stderr)
                 return 2
-            if not send_approval.text_is_shown(payload, args.question, args.summary):
-                print("[approval] --send-payload text must appear verbatim in the question or --summary: "
-                      "the person signs what the card shows", file=sys.stderr)
+            if not send_approval.text_is_shown(payload, args.summary):
+                print(f"[approval] --summary must open with {send_approval.REPLY_PREFIX!r} + the whole --send-payload "
+                      "text (then the end or a newline): the person signs what the card shows", file=sys.stderr)
                 return 2
             evidence = {"send": payload}
         report = {}
@@ -1213,6 +1213,12 @@ def main(argv=None):
         if result.get("error") == "agent_cannot_answer_gate_card":
             import answer_caller
             print(f"[approval] REFUSED: only a person can answer this permission card "
+                  f"({answer_caller.REFUSAL_TEXT.get(result.get('why'), result.get('why'))}). "
+                  f"It stays waiting for them.", file=sys.stderr)
+            return 4
+        if result.get("error") == "agent_cannot_send":
+            import answer_caller
+            print(f"[approval] REFUSED: only a person can send this reply "
                   f"({answer_caller.REFUSAL_TEXT.get(result.get('why'), result.get('why'))}). "
                   f"It stays waiting for them.", file=sys.stderr)
             return 4

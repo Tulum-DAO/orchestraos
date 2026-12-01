@@ -1,10 +1,12 @@
 """send_approval.py — the approval server's signature on a person's "Send this reply" tap.
 
 A reply result card (filed with `approval.py request --send-payload`) carries the facts of one reply: the channel,
-the thread, the message it answers, and the reply text, which must appear verbatim in the card's question or summary
-(what the person reads is what gets signed: checked when the card is filed and again when it is signed). When a person
+the thread, the message it answers, and the reply text. The card's summary must open with the line block
+`Reply: <text>` (the whole text, then the end of the summary or a newline): what the person reads first is exactly what
+gets signed, checked when the card is filed and again when it is signed. The recipient (thread, message) is not shown on
+the card; the device's helper must refuse a reply_msg_id that is not a message in thread_id. When a person
 answers that card with the
-option labelled SEND_LABEL, the answer path signs those facts with an Ed25519 key only this server holds and writes the
+option labelled SEND_LABEL, the answer path signs those facts with the server's Ed25519 key and writes the
 signed request into a local spool. A separate shipper copies the spool to the device that sends (it verifies the
 signature offline with the public key it was built with).
 
@@ -14,7 +16,10 @@ option, or for a card without a send payload. Values come from the card row, nev
 
 Key: a 32-byte Ed25519 private seed, base64 on one line, mode 0600, read by reference from ORCHESTRA_SEND_KEY_PATH
 (default ~/.secrets/approval-send-<key id>.key). It is never logged or printed. Missing key = nothing signed (the card
-still records the answer; the send just does not happen).
+still records the answer; the send just does not happen). Mode 0600 keeps out other Unix users, not agents running as
+the same user: like the person check on the answer path, this guards against mistakes, not a deliberate agent.
+Double sends: the shipper delivers at least once; the helper must keep sent card ids for at least the expiry window
+(plus clock skew) and refuse a repeat.
 """
 from __future__ import annotations
 
@@ -119,10 +124,18 @@ def payload_of(row: dict):
     return ev.get("send") if isinstance(ev, dict) else None
 
 
-def text_is_shown(payload: dict, *shown) -> bool:
-    """True when the reply text appears verbatim in one of the card's visible fields (its question or summary)."""
-    t = str((payload or {}).get("text") or "").strip()
-    return bool(t) and any(isinstance(v, str) and t in v for v in shown)
+REPLY_PREFIX = "Reply: "
+
+
+def text_is_shown(payload: dict, summary) -> bool:
+    """True when the card's summary opens with `Reply: <the whole text>`, followed by its end or a newline: a substring
+    elsewhere on the card ("Sam" in the question, half a sentence) is not what the person reads as the reply."""
+    t = str((payload or {}).get("text") or "")
+    if not t.strip() or not isinstance(summary, str):
+        return False
+    head = summary.lstrip()
+    block = REPLY_PREFIX + t
+    return head.startswith(block) and (len(head) == len(block) or head[len(block)] == "\n")
 
 
 def on_answer(row: dict, *, now=None, key=None, spool=None) -> dict | None:
@@ -137,7 +150,7 @@ def on_answer(row: dict, *, now=None, key=None, spool=None) -> dict | None:
     if p is None:
         return None
     p = validate_payload(p)
-    if not text_is_shown(p, row.get("question"), row.get("summary")):
+    if not text_is_shown(p, row.get("summary")):
         return None
     card_id = str(row["id"])
     spool = spool or spool_dir()
