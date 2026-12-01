@@ -194,6 +194,8 @@ class Live:
             return self._send_repush(effect)
         if effect.kind == "rack":
             rid = effect.payload["request"]
+            if self._card_seq(rid) > effect.payload.get("seq", 0):
+                return f"rack-{rid}-superseded"     # the card was re-pushed since: that answer is history
             r = _run([_sys.executable, self.cli, "ack", rid, "--from", AUTHOR], capture_output=True, text=True,
                      timeout=60)
             if r.returncode != 0:
@@ -233,6 +235,15 @@ class Live:
         if r.returncode not in (0, 6, 7):
             raise RuntimeError(f"approval.py repush failed rc={r.returncode}: {(r.stderr or '')[-300:]}")
         return f"repush-{p['request']}-s{p['seq']}"
+
+    def _card_seq(self, rid):
+        """The card's repush number (0 = never re-pushed), from evidence.repush.seq; read-only."""
+        raw = self._ro(self._db(), "SELECT evidence FROM approval_requests WHERE id=?", (rid,))
+        try:
+            seq = (_json.loads(raw or "{}").get("repush") or {}).get("seq") or 0
+        except (ValueError, AttributeError):
+            seq = 0
+        return seq if isinstance(seq, int) else 0
 
     def request_answer(self, rid):
         """(status, chosen option number or None) for a filed offer / reminder card, read-only."""
@@ -376,14 +387,15 @@ class Live:
         if effect.kind == "repush":
             # Out once the card carries this reminder number (approval.py keeps it in evidence.repush.seq).
             p = effect.payload
-            raw = self._ro(self._db(), "SELECT evidence FROM approval_requests WHERE id=?", (p["request"],))
-            try:
-                done = (_json.loads(raw or "{}").get("repush") or {}).get("seq") or 0
-            except (ValueError, AttributeError):
-                done = 0
-            return f"repush-{p['request']}-s{p['seq']}" if isinstance(done, int) and done >= p["seq"] else None
+            return f"repush-{p['request']}-s{p['seq']}" if self._card_seq(p["request"]) >= p["seq"] else None
         if effect.kind == "rack":
             rid = effect.payload["request"]
+            # Bound to its generation: a stamp from a later repush's answer is not this ack.
+            seq = self._card_seq(rid)
+            if seq > effect.payload.get("seq", 0):
+                return f"rack-{rid}-superseded"
+            if seq < effect.payload.get("seq", 0):
+                return None
             acked = self._ro(self._db(), "SELECT resume_acked_at FROM approval_requests WHERE id=?", (rid,))
             return f"rack-{rid}" if acked else None
         if effect.kind == "qack":

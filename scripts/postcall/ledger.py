@@ -355,6 +355,11 @@ class Ledger:
             self._decide(key, action, f"{card_id}#{q_n}", json.loads(item_json) if item_json else None)
         return "applied"
 
+    def obsolete(self, effect_id):
+        """A planned effect that must never go out now (its reason went away)."""
+        with self._conn() as c:
+            c.execute("UPDATE effects SET state='obsolete' WHERE effect_id=? AND state='planned'", (effect_id,))
+
     def _reopen_not_now(self, key, src):
         """Undo a "not_now" that card `src` itself recorded, so a later answer on that same (re-pushed)
         card decides afresh. Any other decision, or one from another card, stays."""

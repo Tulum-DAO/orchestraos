@@ -22,6 +22,24 @@ DAY = 86400
 LATER = NOW + 30 * DAY      # long past the row's by-when
 
 
+@pytest.fixture(autouse=True)
+def clock(monkeypatch):
+    """The ledger's clock follows the sweep's `now`, so "went out at" is test time."""
+    import datetime as dt
+
+    from postcall import ledger as pledger
+    t = {"now": NOW}
+    monkeypatch.setattr(pledger, "_now", lambda: dt.datetime.fromtimestamp(t["now"], dt.timezone.utc)
+                        .isoformat(timespec="seconds"))
+    real = pipeline.file_register
+
+    def file_register(led, world, *, now=None):
+        t["now"] = now
+        return real(led, world, now=now)
+    monkeypatch.setattr(pipeline, "file_register", file_register)
+    return t
+
+
 class RepushWorld(World):
     """A repush puts the card back to pending: its earlier answer is cleared."""
 
@@ -72,17 +90,39 @@ def test_a_lost_register_mark_never_pushes_twice(led, world, monkeypatch):
     assert acct.get(oid, path=world.register_path)["last_reminded_at"] == LATER   # re-made from the plan
 
 
-def test_quiet_hours_hold_a_repush(led, world, monkeypatch):
+def test_quiet_hours_hold_a_repush_and_the_cadence_counts_from_when_it_went_out(led, world, monkeypatch):
     from postcall import ledger as pledger
     offer, _ = _offered(led, world, monkeypatch)
     oid = offer.payload["obligation"]
     monkeypatch.setattr(pledger, "_throttle_now", lambda: "2026-12-03T04:00:00+00:00")   # 23:00 local
     world.throttled = True
     pipeline.file_register(led, world, now=LATER)
-    assert _repushes(world, oid) == []                       # held, still planned
+    pipeline.file_register(led, world, now=LATER + 4 * DAY)  # still held: no second one piles up
+    assert _repushes(world, oid) == []
+    assert [e["effect_id"] for e in led.effects() if e["kind"] == "repush" and oid in e["effect_id"]] == \
+        [f"repush:{oid}:s1"]
     monkeypatch.setattr(pledger, "_throttle_now", lambda: "2026-12-03T15:00:00+00:00")   # 10:00 local
-    pipeline.file_register(led, world, now=LATER + 600)
+    pipeline.file_register(led, world, now=LATER + 4 * DAY + 600)
+    pipeline.file_register(led, world, now=LATER + 4 * DAY + 700)
     assert [e.payload["seq"] for e in _repushes(world, oid)] == [1]
+    assert acct.get(oid, path=world.register_path)["last_reminded_at"] == LATER + 4 * DAY + 600
+
+
+def test_an_answer_while_a_repush_is_held_drops_the_repush(led, tmp_path, monkeypatch):
+    from postcall import ledger as pledger
+    world = RepushWorld(str(tmp_path / "register" / "obligations.db"))
+    offer, apr = _offered(led, world, monkeypatch)
+    oid = offer.payload["obligation"]
+    monkeypatch.setattr(pledger, "_throttle_now", lambda: "2026-12-03T04:00:00+00:00")
+    world.throttled = True
+    pipeline.file_register(led, world, now=LATER)            # overdue, held by quiet hours
+    world.answers[apr] = ("resumed", 1)                      # the owner says Yes on the card meanwhile
+    pipeline.apply_register_answers(led, world)
+    monkeypatch.setattr(pledger, "_throttle_now", lambda: "2026-12-03T15:00:00+00:00")
+    pipeline.file_register(led, world, now=LATER + 600)
+    assert _repushes(world, oid) == []                       # sending it would have wiped the Yes
+    assert len([e for e in world.sent if e.kind == "dispatch"]) == 1
+    assert acct.get(oid, path=world.register_path)["status"] == "handed"
 
 
 def test_yes_on_a_repushed_card_after_not_now_hands_the_work_over(led, tmp_path, monkeypatch):
@@ -154,4 +194,10 @@ def test_a_repush_reopens_the_same_card_with_the_new_title(request, monkeypatch)
     assert live.request_answer(rid) == ("pending", None)
     assert live.find(rp) == f"repush-{rid}-s1"
     assert live.send(rp) == f"repush-{rid}-s1"               # the same seq again is a no-op retry
+    # The old answer's ack, still pending from before the repush, is history now: it never acks seq 1.
+    old_ack = Effect(f"rack:{rid}", "rack", {"request": rid})
+    assert live.find(old_ack) == f"rack-{rid}-superseded" and live.send(old_ack) == f"rack-{rid}-superseded"
+    assert _approval_row(rid)["resume_acked_at"] is None
+    new_ack = Effect(f"rack:{rid}:s1", "rack", {"request": rid, "seq": 1})
+    assert live.find(new_ack) is None
 
