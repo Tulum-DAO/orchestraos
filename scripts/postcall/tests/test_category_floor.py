@@ -61,11 +61,18 @@ def test_short_two_voice_fragment_still_hits_the_duration_floor(base):
     assert sources.below_floor(_call(base, "fragment", duration=90.0)).startswith("duration")
 
 
-def test_media_with_two_voices_is_still_skipped(base):
-    assert sources.below_floor(_call(base, "media")) == "category media"
+@pytest.mark.parametrize("cat", ["media", "ad"])
+def test_ad_or_media_with_two_voices_is_still_skipped(base, cat):
+    assert sources.below_floor(_call(base, cat)) == f"category {cat}"
 
 
-def test_media_with_shaw_as_a_named_speaker_is_a_conversation(base, monkeypatch):
+@pytest.mark.parametrize("cat", ["media", "ad"])
+def test_ad_or_media_with_shaw_as_a_named_speaker_is_a_conversation(base, monkeypatch, cat):
     monkeypatch.setenv("POSTCALL_SHAW_NAMES", "Shaw Cole,Shaw")
     t = TWO_VOICES.replace("**SPEAKER_00**", "**Shaw Cole**")
-    assert sources.below_floor(_call(base, "media", transcript=t)) is None
+    assert sources.below_floor(_call(base, cat, transcript=t)) is None
+
+
+@pytest.mark.parametrize("duration,runs", [(119.0, False), (120.0, True)])
+def test_duration_floor_boundary_for_a_two_voice_fragment(base, duration, runs):
+    assert (sources.below_floor(_call(base, "fragment", duration=duration)) is None) is runs
