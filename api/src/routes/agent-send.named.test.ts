@@ -49,7 +49,7 @@ function setup(acceptWaitMs = 200) {
   return { ledger, events, ld };
 }
 
-const body = (extra: Record<string, unknown> = {}) => ({ text: 'ship it', client_caps: ['send-states'], client_send_id: ID, ...extra });
+const body = (extra: Record<string, unknown> = {}) => ({ text: 'ship it', client_caps: ['send-states', 'send-accepted'], client_send_id: ID, ...extra });
 const tick = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 test('no client_send_id: exactly today\'s send (nothing written to the ledger)', async () => {
@@ -290,4 +290,28 @@ test('only states where nothing was typed are ever claimed again', () => {
   });
   assert.equal(reclaimable({ state: 'unconfirmed', result: null }), false);
   assert.equal(reclaimable({ state: 'failed', result: { reason: 'durable_write_failed' } }), true);
+});
+
+test('today\'s client (send-states, no send-accepted): written first and never retyped, but never a 202', async () => {
+  const { ledger, ld } = setup(20);
+  let typed = 0;
+  let release!: () => void;
+  const slow = new Promise<void>((r) => { release = r; });
+  const d = deps(async () => { typed++; await slow; return DELIVERED; });
+  const r64 = { text: 'ship it', client_caps: ['send-states'], client_send_id: ID };
+  const first = fakeRes();
+  const p = handleNamedSend(d, ld, req(r64), first.res);
+  await tick(60);
+  assert.equal(first.calls.status, undefined, 'no 202: it waits for the real answer');
+  assert.equal(ledger.get('gm', ID)?.state, 'accepted', 'but the row is there before the answer');
+  const again = fakeRes();
+  await handleNamedSend(d, ld, req(r64), again.res);
+  assert.equal(again.calls.status, 502, 'in flight: the unknown it already handles (check the transcript)');
+  assert.equal(again.calls.json.state, 'unknown');
+  assert.equal(again.calls.json.reason, 'in_flight');
+  release();
+  await p;
+  assert.equal(first.calls.status, 200);
+  assert.equal(first.calls.json.state, 'delivered');
+  assert.equal(typed, 1);
 });

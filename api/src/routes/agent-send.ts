@@ -347,12 +347,22 @@ export const defaultAgentSendDeps: AgentSendDeps = {
 
 // ── capability gate (D5) ─────────────────────────────────────────────────
 
-export function clientWantsSendStates(req: Request): boolean {
+/** The client's capabilities: body client_caps and the X-Client-Capabilities header, lower-cased. */
+function clientCaps(req: Request): Set<string> {
   const bodyCaps: string[] = Array.isArray((req.body as SendBody)?.client_caps) ? (req.body as SendBody).client_caps! : [];
-  const headerRaw = (req.headers['x-client-capabilities'] as string) || '';
+  const headerRaw = (req.headers?.['x-client-capabilities'] as string) || '';
   const headerCaps = headerRaw.split(/[,\s]+/).map((t) => t.trim().toLowerCase()).filter(Boolean);
-  const all = new Set([...bodyCaps.map((c) => String(c).toLowerCase()), ...headerCaps]);
-  return all.has('send-states');
+  return new Set([...bodyCaps.map((c) => String(c).toLowerCase()), ...headerCaps]);
+}
+
+export function clientWantsSendStates(req: Request): boolean {
+  return clientCaps(req).has('send-states');
+}
+
+/** The client renders a 202 {state:'accepted'} as a Queued bubble (dashboard r65+). Without it a named send still
+ *  goes through the ledger but waits for the real answer: today's client reads an unknown 2xx as "Not sent." */
+export function clientAcceptsAccepted(req: Request): boolean {
+  return clientCaps(req).has('send-accepted');
 }
 
 // ── message text (marker grammar) ───────────────────────────────────────
@@ -764,10 +774,15 @@ export function clientSendIdOf(req: Request): string | null | undefined {
   return CLIENT_SEND_ID_RE.test(id) ? id : null;
 }
 
-/** A repeat of a send the ledger already holds: its answer, and nothing typed again. */
-function answerFromLedger(res: Response, e: SendLedgerEntry): void {
+/** A repeat of a send the ledger already holds: its answer, and nothing typed again. Still being typed: 202 for a
+ *  client that reads it, else today's `unknown` (the client checks the transcript, never says "not sent"). */
+function answerFromLedger(res: Response, e: SendLedgerEntry, acceptsAccepted = true): void {
   const base = { client_send_id: e.client_send_id, replayed: true };
-  if (e.state === 'accepted') { res.status(202).json({ state: 'accepted', ...base }); return; }
+  if (e.state === 'accepted') {
+    if (acceptsAccepted) res.status(202).json({ state: 'accepted', ...base });
+    else res.status(502).json({ state: 'unknown', reason: 'in_flight', ...base });
+    return;
+  }
   // The API restarted while this send was being typed: it may have landed. Same contract as a gateway `unknown`
   // (the client checks the transcript; it never says "not sent").
   if (e.state === 'unconfirmed' || !e.result || e.http_status === null) {
@@ -789,6 +804,7 @@ export async function handleNamedSend(deps: AgentSendDeps, ld: SendLedgerDeps, r
   if (id === undefined || !clientWantsSendStates(req)) return handleAgentSend(deps, req, res);
   if (id === null) { res.status(400).json({ error: 'bad client_send_id' }); return; }
   const agent = String(req.params.id || '').trim();
+  const acceptsAccepted = clientAcceptsAccepted(req);
   let ledger: Pick<SendLedger, 'claim' | 'finish' | 'get'>;
   let seen: SendLedgerEntry | null;
   try {
@@ -798,11 +814,11 @@ export async function handleNamedSend(deps: AgentSendDeps, ld: SendLedgerDeps, r
     // A row this id already has (a busy or failing ledger on the retry) must still never be typed again.
     let prior: SendLedgerEntry | null = null;
     try { prior = ld.ledger().get(agent, id); } catch { /* unreadable too: nothing known about this id */ }
-    if (prior) { answerFromLedger(res, prior); return; }
+    if (prior) { answerFromLedger(res, prior, acceptsAccepted); return; }
     console.error('[agent-send] send ledger unavailable, sending unnamed:', (err as any)?.message || err);
     return handleAgentSend(deps, req, res);
   }
-  if (seen) { answerFromLedger(res, seen); return; }
+  if (seen) { answerFromLedger(res, seen, acceptsAccepted); return; }
 
   let status = 500;
   let body: Record<string, unknown> = { ok: false, error: 'internal error' };
@@ -823,6 +839,11 @@ export async function handleNamedSend(deps: AgentSendDeps, ld: SendLedgerDeps, r
       try { ld.publish?.({ seat: agent, client_send_id: id, state, ts: new Date().toISOString() }); }
       catch { /* a stream hiccup never fails the send: the row has it */ }
     });
+  if (!acceptsAccepted) {                 // written first and never typed twice, but answered only when done
+    await run;
+    res.status(status).json({ ...body, client_send_id: id });
+    return;
+  }
   let timer: NodeJS.Timeout | undefined;
   const finished = await Promise.race([
     run.then(() => true),
