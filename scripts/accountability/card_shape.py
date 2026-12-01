@@ -138,18 +138,23 @@ def result_card(row: Dict[str, Any], *, summary: str, link: str = "", reply_text
                 reply_channel: str = "", decide_by: str, send_armed: bool = False) -> Dict[str, Any]:
     """ONE card: the finished work and, when a message spawned it, the exact reply text.
     With a send path armed, "Send this reply" approves that exact text (one send per tap);
-    without one the card says so and the owner sends it themselves."""
+    without one the card says so and the owner sends it themselves.
+    Armed (#763): the summary OPENS with "Reply: <exact text>" + a blank line, because a card
+    filed with --send-payload is refused unless what Shaw reads first is exactly what is signed."""
     parts = [f"Decide by: {decide_by} \u00b7 If no answer: the work waits for you here"
              f" \u00b7 Cost of waiting: {row.get('person') or 'they'} waits longer",
              "", _obligation_line(row), "", f"Finished work: {summary}"]
     if link:
         parts.append(f"Where: {link}")
     options = list(RESULT_OPTIONS)
-    if reply_text:
-        how = ("" if send_armed else
-               " (sending from here is not switched on yet: copy it and send it yourself)")
-        parts += ["", f"Reply to {row.get('person')} on {reply_channel or 'the same channel'}{how}:",
+    if reply_text and send_armed:
+        parts = [f"Reply: {reply_text}", ""] + parts + [
+            "", f"Reply to {row.get('person')} on {reply_channel or 'the same channel'}: the text at the top."]
+        options = list(REPLY_OPTIONS_ARMED)
+    elif reply_text:
+        parts += ["", f"Reply to {row.get('person')} on {reply_channel or 'the same channel'}"
+                  " (sending from here is not switched on yet: copy it and send it yourself):",
                   reply_text]
-        options = list(REPLY_OPTIONS_ARMED if send_armed else REPLY_OPTIONS_MANUAL)
+        options = list(REPLY_OPTIONS_MANUAL)
     return {"question": f"Done: {row['what']} \u2014 review?", "summary": "\n".join(parts),
             "options": options}

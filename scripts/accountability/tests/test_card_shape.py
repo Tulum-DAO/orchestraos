@@ -70,3 +70,23 @@ def test_result_card_options_follow_the_send_path():
     assert no_reply["options"] == ["Looks good", "Needs changes"]
     for c in (manual, armed, no_reply):
         assert not any("," in o for o in c["options"])
+
+
+def test_armed_reply_card_opens_with_the_exact_signed_text():
+    # #763: a card filed with --send-payload must OPEN with "Reply: <payload text>" then a blank
+    # line (or end), so what Shaw reads first is exactly what gets signed; anything else exit 2.
+    text = "Sent you the API docs draft.\nShout if anything is off."
+    armed = card_shape.result_card(ROW, summary="s", link="docs/api.md", reply_text=text,
+                                   reply_channel="WhatsApp", decide_by="x", send_armed=True)
+    head, sep, rest = armed["summary"].partition(f"Reply: {text}")
+    assert head == "" and sep
+    assert rest == "" or rest.startswith("\n\n")
+    assert rest.count(text) == 0  # the text appears once, at the top
+    assert "Decide by: x" in rest and "docs/api.md" in rest
+    assert "Reply to Osman Khan on WhatsApp" in rest
+
+
+def test_manual_reply_card_still_opens_with_decide_by():
+    manual = card_shape.result_card(ROW, summary="s", reply_text="hi", reply_channel="WhatsApp",
+                                    decide_by="x")
+    assert manual["summary"].startswith("Decide by: x")
