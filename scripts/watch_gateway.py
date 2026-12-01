@@ -1325,6 +1325,47 @@ def _answer_device(request) -> str | None:
     return f"{dev_id}:{label}" if label else str(dev_id)
 
 
+def _is_send_pick(row, answer, option_n) -> bool:
+    """True when this answer picks "Send this reply" on a card that carries a send payload (never raises)."""
+    try:
+        import send_approval
+        return (row is not None and answer == "option" and send_approval.payload_of(row) is not None
+                and send_approval.chosen_label({**row, "option_n": option_n}) == send_approval.SEND_LABEL)
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _sign_send_tap(store, row, caller=None):
+    """A person's "Send this reply" on a reply card: sign the card's send facts and spool the request for the
+    sending device (send_approval.on_answer), then merge the approval (key id, signature, expiry; no text) into the
+    card's evidence as send_approval, leaving every other evidence key as it is now. Anything else, or any failure, does nothing: the answer stands either way."""
+    try:
+        import send_approval
+        if not row or send_approval.payload_of(row) is None:
+            return False
+        # `answered_by` is self-asserted on the CLI edge (an agent may pass "operator"), so it never authorizes a
+        # send. The person check that guards permission cards decides: no agent in the caller's process chain, the
+        # card's author included, and a chain that could not be read counts as an agent (review #763 r2).
+        why = _gate_answer_refusal(store, row, caller)
+        if why:
+            print(f"[watch_gateway] send not signed for {row.get('id')}: {why}", file=sys.stderr)
+            return False
+        req = send_approval.on_answer(row)
+        if req is None:
+            print(f"[watch_gateway] send not signed for {row.get('id')}: no key, a payload the card does not show, "
+                  "or already signed", file=sys.stderr)
+            return False
+        # Merge the one key under the store's write lock: `row` is a snapshot from answer time, and writing its
+        # whole evidence back would erase a key another writer added since (review #763 r1).
+        if not store.merge_evidence(row["id"], "send_approval", send_approval.approval_record(req)):
+            print(f"[watch_gateway] send approval not noted on {row['id']}: evidence unreadable", file=sys.stderr)
+        return True
+    except Exception as e:  # noqa: BLE001 -- the answer is durable; a failed signature means no send
+        print(f"[watch_gateway] send signing failed for {row.get('id') if row else None}: {type(e).__name__}",
+              file=sys.stderr)
+        return False
+
+
 def apply_answer(store, rid, answer, *, text=None, option_n=None,
                  answer_text=None, fire=True, surface=None, answered_by=None, device=None,
                  caller=None, handed_to=None):
@@ -1449,6 +1490,16 @@ def apply_answer(store, rid, answer, *, text=None, option_n=None,
             return {"ok": False, "status": 400,
                     "error": "menu rows answer via answer=='option' only", "id": rid}
 
+    # "Send this reply" on a reply card is a person's pick, checked BEFORE the answer is recorded (review #763 r3):
+    # refused, the card stays waiting for the person instead of resuming its author as if Send had been chosen.
+    send_pick = _is_send_pick(_r0, answer, resolved_option_n)
+    if send_pick:
+        # Only the operator's own edges (the gateway's bearer, the web bridge) stamp "operator": a timeout rule
+        # ("rule:<id>") or an on-behalf agent picking Send would resume the author with nothing signed (r3 delta).
+        why = "not_the_operator" if answered_by != "operator" else _gate_answer_refusal(store, _r0, caller)
+        if why:
+            return {"ok": False, "status": 403, "error": "agent_cannot_send", "why": why, "id": rid}
+
     # R7d: the edge's provenance tag rides through to the ONE core. surface/
     # answered_by are provenance-only (audit/forensics) — record_answer never
     # branches on them; a missing tag defaults to surface='unknown' (back-compat).
@@ -1456,8 +1507,11 @@ def apply_answer(store, rid, answer, *, text=None, option_n=None,
                                   surface=surface, answered_by=answered_by,
                                   device=device, gate_checked=gate_ok)  # id-bound + answer-once
     resume_row = None
+    send_signed = None
     if applied:
         row = store.get(rid)
+        if send_pick:
+            send_signed = _sign_send_tap(store, row, caller)
         # R7b telemetry: the submit-tap (answer recorded). Best-effort, never
         # breaks the answer path — the delivery-confirmation lines are emitted
         # from approval_resume's per-lane outcomes.
@@ -1505,8 +1559,10 @@ def apply_answer(store, rid, answer, *, text=None, option_n=None,
                     print(f"[watch_gateway] fire_resume failed for {rid}: {e}",
                           file=sys.stderr)
     # applied=False -> unknown/already-answered id: report cleanly, not an error.
-    return {"ok": True, "status": 200, "applied": applied, "id": rid,
-            "resume_row": resume_row}
+    out = {"ok": True, "status": 200, "applied": applied, "id": rid, "resume_row": resume_row}
+    if send_pick and applied:
+        out["send_signed"] = bool(send_signed)   # False: recorded, but no send will happen (no key, bad payload)
+    return out
 
 
 def _is_gate_row(row) -> bool:

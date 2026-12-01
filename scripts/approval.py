@@ -430,6 +430,9 @@ def main(argv=None):
     pr.add_argument("--default", dest="default_option", default=None,
                     help="your suggested default, taken if the operator's timeout rule says so: an option "
                          "number for a card with options, approve|deny for a plain approval")
+    pr.add_argument("--send-payload", default=None,
+                    help="JSON (or @file) {obligation_id, channel, thread_id, reply_msg_id, text}: a reply card whose "
+                         "'Send this reply' answer is signed for the sending device (send_approval.py)")
     pr.add_argument("--menu-json", default=None,
                     help="JSON pane-menu capture {question, options[{n,label,detail?,input_kind}], "
                          "selected_n, source_session, captured_at} -> kind='menu' row "
@@ -733,6 +736,39 @@ def main(argv=None):
         # create() says whether it inserted a card or handed an existing one back (op_key dedupe, re-card
         # guard): only a card THIS call made may ever be voided below. A pre-read cannot tell: two
         # requesters can both pre-read nothing, and the loser would then void the winner's live card.
+        evidence = None
+        if args.send_payload:
+            if action is not None:
+                print("[approval] --send-payload and --action do not go together", file=sys.stderr)
+                return 2
+            import send_approval
+            raw = args.send_payload
+            try:
+                if raw.startswith("@"):
+                    with open(raw[1:], encoding="utf-8") as f:
+                        raw = f.read()
+                payload = send_approval.validate_payload(json.loads(raw))
+            except (OSError, ValueError) as e:
+                print(f"[approval] bad --send-payload: {e}", file=sys.stderr)
+                return 2
+            labels = [str(o.get("label")) for o in (menu or {}).get("options") or []] if isinstance(menu, dict) else []
+            if send_approval.SEND_LABEL not in labels:
+                print(f"[approval] --send-payload needs an option labelled {send_approval.SEND_LABEL!r}", file=sys.stderr)
+                return 2
+            if args.delegated_by:
+                print("[approval] --send-payload and --delegated-by do not go together: the summary must open with "
+                      "the reply the person signs", file=sys.stderr)
+                return 2
+            if not send_approval.text_is_shown(payload, args.summary):
+                print(f"[approval] --summary must open with {send_approval.REPLY_PREFIX!r} + the whole --send-payload "
+                      "text (then the end or a blank line): the person signs what the card shows", file=sys.stderr)
+                return 2
+            send_n = [str(o.get("n")) for o in menu.get("options") or [] if str(o.get("label")) == send_approval.SEND_LABEL]
+            if args.default_option is not None and str(args.default_option) in send_n:
+                print(f"[approval] --default cannot be {send_approval.SEND_LABEL!r}: only a person sends",
+                      file=sys.stderr)
+                return 2
+            evidence = {"send": payload}
         report = {}
         rid = store.create(from_agent=args.from_agent, question=args.question,
                            worker_kind=args.worker_kind, op_key=args.op_key,
@@ -747,7 +783,7 @@ def main(argv=None):
                            provider_session_id=args.provider_session_id,
                            process_instance_id=args.process_instance_id,
                            process_lease_id=args.process_lease_id,
-                           origin=args.origin, urgency=args.urgency,
+                           origin=args.origin, urgency=args.urgency, evidence=evidence,
                            default_option=args.default_option, report=report)
         if action is not None:
             # The ledger row, pointed at the id create() returned, and evidence.action mirrored onto that
@@ -1186,6 +1222,12 @@ def main(argv=None):
         if result.get("error") == "agent_cannot_answer_gate_card":
             import answer_caller
             print(f"[approval] REFUSED: only a person can answer this permission card "
+                  f"({answer_caller.REFUSAL_TEXT.get(result.get('why'), result.get('why'))}). "
+                  f"It stays waiting for them.", file=sys.stderr)
+            return 4
+        if result.get("error") == "agent_cannot_send":
+            import answer_caller
+            print(f"[approval] REFUSED: only a person can send this reply "
                   f"({answer_caller.REFUSAL_TEXT.get(result.get('why'), result.get('why'))}). "
                   f"It stays waiting for them.", file=sys.stderr)
             return 4

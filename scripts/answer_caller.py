@@ -401,4 +401,5 @@ REFUSAL_TEXT = {
                          "gateway or API may have been started from an agent's shell: restart `orchestra up` from "
                          "your own terminal)"),
     "caller_unknown": "OrchestraOS could not tell who is answering, so it is treated as an agent",
+    "not_the_operator": "only the person's own surfaces (the watch, the phone, the dashboard) may pick Send",
 }
