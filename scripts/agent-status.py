@@ -656,7 +656,12 @@ def _truncate_on_word_boundary(text: str, limit: int = 200) -> str:
 
 
 def _menu_question(lines: list[str], first_opt_idx: int | None) -> str:
-    """The CONTIGUOUS prose block above the options, top-down (task #8 fix,
+    """The question text above the options (_menu_question_read without its partial flag)."""
+    return _menu_question_read(lines, first_opt_idx)[0]
+
+
+def _menu_question_read(lines: list[str], first_opt_idx: int | None) -> tuple[str, bool]:
+    """(question, partial). The CONTIGUOUS prose block above the options, top-down (task #8 fix,
     E2E-found apr_11a45610): the old nearest-'?'-line capture dropped the HEAD
     of a wrapped multi-line question — the [G1-E2E test] prefix never reached
     the operator's card. Walk up gathering consecutive prose lines until a blank /
@@ -664,10 +669,15 @@ def _menu_question(lines: list[str], first_opt_idx: int | None) -> str:
     cap (the head carries prefixes/labels): 600 chars with a visible '…'.
     NOTE: question text feeds menu_op_key — menus parked ACROSS a deploy of
     this change may re-card once (dedup key shifts); accepted, one-time. The same
-    holds for _menu_context, which feeds the key too."""
+    holds for _menu_context, which feeds the key too.
+    `partial` is True when the text is not the whole question: the walk ran out (its 7-row reach, or the
+    pane's top row) while still inside the prose, so no blank or frame bounded the block and its head is
+    missing, or the 600-char cap cut it. A long AskUserQuestion wraps past both; the bridge then fills
+    the full text from the agent's log (menu_bridge._fill_full_question)."""
     if first_opt_idx is None:
         first_opt_idx = len(lines)
     block: list[str] = []
+    bounded = False                       # a blank or the frame above the prose ended the walk
     rule_label = ""                       # labeled top-rule "─── Q ───" fallback question
     for i in range(first_opt_idx - 1, max(-1, first_opt_idx - 8), -1):
         s = lines[i].strip()
@@ -684,11 +694,13 @@ def _menu_question(lines: list[str], first_opt_idx: int | None) -> str:
             # the frame, so they are unaffected.)
             if not block and rm and rm.group(1):
                 rule_label = rm.group(1).strip(' ─━')
+            bounded = True
             break
         if _MENU_OPT_RE.match(s):
             continue
         if not s:
             if block:
+                bounded = True
                 break                     # blank ABOVE gathered prose bounds the block
             continue                      # blanks between options and prose: keep walking
         # 2.1.260 renders a long/bordered question as "│ <question>" and a short
@@ -698,9 +710,11 @@ def _menu_question(lines: list[str], first_opt_idx: int | None) -> str:
         block.insert(0, re.sub(r'^[│┃╎╏┆┇┊┋|☐☑☒✔✓✗]\s*', '', s))
     q = ' '.join(block) or rule_label
     q = re.sub(r'^(?:Question\s+\d+/\d+:\s*|\?\s*)', '', q)
+    partial = bool(block) and not bounded
     if len(q) > 600:
         q = q[:600] + '…'
-    return q
+        partial = True
+    return q, partial
 
 
 _CONTEXT_MAX_LINES = 120
@@ -1080,7 +1094,7 @@ def _parse_pending_menu(stripped: list[str], now: float | None,
     else:
         kind = 'yes_no' if yes_no_shaped else 'options'
 
-    question = _menu_question(lines, first_idx)
+    question, question_partial = _menu_question_read(lines, first_idx)
     _ctx = _menu_context(lines, first_idx, kind)
     if kind == 'permission':
         tool = _menu_tool(lines, _ctx, _menu_has_frame(lines, first_idx))
@@ -1089,8 +1103,14 @@ def _parse_pending_menu(stripped: list[str], now: float | None,
         if tool and not re.search(rf'\[{re.escape(tool)}\]', question, re.I):
             question = f'{question} [{tool}]' if question else f'Permission: {tool}'
 
-    result = {'kind': kind, 'question': _truncate_on_word_boundary(question or ''), 'options': opts,
+    shown = _truncate_on_word_boundary(question or '')
+    result = {'kind': kind, 'question': shown, 'options': opts,
               'selected_n': selected, 'chrome': chrome, 'captured_at': round(now, 3)}
+    # The card's question is not the whole question (head cut by the walk's reach or the pane top, or
+    # the length cap): the bridge fills it from the agent's log. Additive: absent on a whole question,
+    # so a fully shown menu's capture is unchanged. Never on a permission prompt (never bridged).
+    if kind != 'permission' and (question_partial or shown != (question or '')):
+        result['question_partial'] = True
     # Identity context (what the prompt is about). Additive: absent when empty, so every
     # consumer that ignores it is unchanged.
     if _ctx:
