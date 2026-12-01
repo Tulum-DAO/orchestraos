@@ -231,6 +231,47 @@ def test_second_answer_resumes_once_and_repush_resumes_nothing(store, monkeypatc
     assert store.get(rid)["resume_attempts"] == 1                    # counted as a first attempt
 
 
+def _authored_menu(store, author="intake-g6"):
+    """What `approval.py request --options` files: kind 'menu', a {question, options} menu, no pane behind it. Every
+    live intake and postcall card has this shape."""
+    q = "Draft the reply to Sam?"
+    return store.create(from_agent=author, question=q, worker_kind="pane", kind="menu", options=["Yes", "Not now"],
+                        menu={"question": q, "options": [{"n": "1", "label": "Yes", "input_kind": "direct"},
+                                                         {"n": "2", "label": "Not now", "input_kind": "direct"}]})
+
+
+def test_an_authored_menu_card_is_repushed_with_its_menu_question(store):
+    rid = _authored_menu(store)
+    store.record_answer(rid, "option", None, option_n=2)
+    store.mark_resumed_fired(rid)
+    assert store.ack(rid)
+    ok, why, seq, changed = store.repush(rid, "intake-g6", "still open: the deck", ledger_has_card=_no_ledger)
+    assert ok and changed, why
+    r = _row(store, rid)
+    assert r["status"] == "pending" and r["option_n"] is None
+    assert r["question"] == json.loads(r["menu"])["question"] == "still open: the deck"
+    assert len(json.loads(r["menu"])["options"]) == 2                     # the buttons are kept
+
+
+def test_an_authored_menu_resumes_once_on_the_next_answer(store, monkeypatch):
+    import approval_resume as ar
+    inbox, injects = [], []
+    monkeypatch.setattr(ar, "_default_msg_send", lambda row, body: inbox.append((row["id"], row["option_n"])))
+    monkeypatch.setattr(ar, "_default_resolve", lambda agent: ("intake", None))
+    monkeypatch.setattr(ar, "_default_inject", lambda session, text: (injects.append(text), (True, {}))[1])
+    monkeypatch.setattr(ar, "_session_is_live", lambda *a, **k: False)
+    rid = _authored_menu(store)
+    store.record_answer(rid, "option", None, option_n=2)
+    ar.fire_resume(store.get(rid), store)
+    store.ack(rid)
+    assert len(inbox) == 1
+    assert store.repush(rid, "intake-g6", "still open", ledger_has_card=_no_ledger)[0]
+    assert len(inbox) == 1
+    store.record_answer(rid, "option", None, option_n=1)
+    ar.fire_resume(store.get(rid), store)
+    assert inbox == [(rid, "2"), (rid, "1")]                                 # one new inbox row, the new pick
+
+
 def test_pending_card_keeps_pending_and_counts_seq(store):
     rid = _offer(store)
     assert store.repush(rid, "intake-g6", "still open: one", ledger_has_card=_no_ledger)[2] == 1
@@ -306,8 +347,11 @@ def test_other_end_states_are_refused(store, status):
     assert not ok and status in why
 
 
-@pytest.mark.parametrize("kw", [dict(kind="menu", menu={"question": "q", "options": []}),
-                                dict(origin="gate"), dict(origin="headless"), dict(kind="human_task")])
+@pytest.mark.parametrize("kw", [
+    dict(kind="menu", menu={"question": "q", "options": [], "source_session": "intake"}),     # a live pane menu
+    dict(kind="menu", origin="menu_bridge", menu={"question": "q", "options": []}),
+    dict(kind="menu", menu={"question": "q", "options": [], "bridge": {"kind": "headless"}}),
+    dict(origin="gate"), dict(origin="headless"), dict(kind="human_task")])
 def test_cards_with_their_own_answer_machinery_are_refused(store, kw):
     rid = _offer(store, **kw)
     ok, why, _, _ = store.repush(rid, "intake-g6", "still open", ledger_has_card=_no_ledger)

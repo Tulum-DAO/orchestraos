@@ -296,9 +296,22 @@ def repush_card(c, rid, caller, title, reg, seq=None, now_iso=None, ledger_has_c
         hint = (": its answer is still being handed to the author; repush after it is resumed"
                 if status == "answered" else "")
         return False, f"{rid} is {status}{hint}; only a pending or resumed card can be repushed", None, False
-    if (row.get("kind") or "") in ("menu", "human_task") or row.get("origin") in ("headless",) \
-            or is_gate_row(row):
-        what = "a safety-gate" if is_gate_row(row) else (row.get("kind") or row.get("origin"))
+    menu = None
+    if row.get("menu"):
+        try:
+            menu = json.loads(row["menu"])
+        except ValueError:
+            menu = None
+        if not isinstance(menu, dict):
+            return False, f"{rid}: its menu is not a JSON object, so its question cannot be updated", None, False
+    # An AUTHORED menu (approval.py request --options: kind 'menu', no pane behind it) is answered in the app and
+    # resumes its author by inject, like a plain card: it may be repushed. A BRIDGED pane menu (a keypress into a
+    # live pane), a headless or safety-gate card, and a human_task have their own answer paths.
+    bridged = row.get("origin") in ("menu_bridge", "headless") or bool((menu or {}).get("source_session")) \
+        or "bridge" in (menu or {})
+    if is_gate_row(row) or (row.get("kind") or "") == "human_task" or bridged:
+        what = ("a safety-gate" if is_gate_row(row) else "a human_task" if row.get("kind") == "human_task"
+                else "a pane-bridged menu")
         return False, f"{rid} is {what} card: it has its own answer path and is never repushed", None, False
     if row.get("superseded_by"):
         return False, f"{rid} was superseded by {row['superseded_by']}: repush that card", None, False
@@ -329,6 +342,10 @@ def repush_card(c, rid, caller, title, reg, seq=None, now_iso=None, ledger_has_c
             "summary=COALESCE(summary, question, '') || ?"]
     sets.append("expires_at=?")
     vals = [title, json.dumps(ev), now_dt.isoformat(), line, (now_dt + ttl).isoformat()]
+    if menu is not None and "question" in menu:     # the app shows a menu card's own question
+        menu["question"] = title
+        sets.append("menu=?")
+        vals.append(json.dumps(menu))
     sets += [f"{col}=NULL" for col in _REPUSH_CLEAR if col in cols]
     # one statement, guarded on what we read: an answer or another repush landing in between wins
     res = c.execute(f"UPDATE approval_requests SET {', '.join(sets)} WHERE id=? AND status=? "
