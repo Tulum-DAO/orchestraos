@@ -471,6 +471,9 @@ class Ledger:
             return
         if eff.kind in ("offer", "remind", "repush") and getattr(adapter, "throttled", False) and self._quiet():
             return                  # quiet hours hold an offer or reminder; never a cap
+        if eff.kind == "repush" and adapter.card_has_new_answer(eff.payload["request"]):
+            self.obsolete(eff.effect_id)    # sending it now would clear an answer not yet applied
+            return
         if eff.kind == "card" and getattr(adapter, "throttled", False) and self._card_held(eff):
             return                  # stays planned, no attempt counted; a later sweep sends it
         self._release(eff)          # stamped before the write, so a lost ack still marks the card out

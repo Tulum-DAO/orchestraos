@@ -49,6 +49,21 @@ class RepushWorld(World):
         return super().send(effect)
 
 
+class DeferredWorld(RepushWorld):
+    """approval.py repush exit 6: the card is updated, the backstop delivers the push later."""
+
+    def __init__(self, register):
+        super().__init__(register)
+        self.notified = {}
+
+    def send(self, effect):
+        ext = super().send(effect)
+        return ext + "-deferred" if effect.kind == "repush" else ext
+
+    def card_notified_at(self, rid):
+        return self.notified.get(rid)
+
+
 def _repushes(world, oid=None):
     """Repushes sent (for one row when oid is given: the owed row is overdue too and has its own)."""
     return [e for e in world.sent if e.kind == "repush" and oid in (None, e.payload["obligation"])]
@@ -125,6 +140,39 @@ def test_an_answer_while_a_repush_is_held_drops_the_repush(led, tmp_path, monkey
     assert acct.get(oid, path=world.register_path)["status"] == "handed"
 
 
+def test_an_answer_on_the_card_before_a_held_repush_goes_out_is_never_wiped(led, tmp_path, monkeypatch):
+    from postcall import sweep  # noqa: F401  (the sweep runs recovery before it reads answers)
+    from postcall import ledger as pledger
+    world = RepushWorld(str(tmp_path / "register" / "obligations.db"))
+    offer, apr = _offered(led, world, monkeypatch)
+    oid = offer.payload["obligation"]
+    monkeypatch.setattr(pledger, "_throttle_now", lambda: "2026-12-03T04:00:00+00:00")
+    world.throttled = True
+    pipeline.file_register(led, world, now=LATER)            # repush planned, held overnight
+    world.answers[apr] = ("resumed", 1)                      # answered on the card before morning
+    monkeypatch.setattr(pledger, "_throttle_now", lambda: "2026-12-03T15:00:00+00:00")
+    led.run_pending(world)                                   # morning recovery runs before answers
+    assert _repushes(world, oid) == []
+    pipeline.apply_register_answers(led, world)
+    assert len([e for e in world.sent if e.kind == "dispatch"]) == 1
+    assert acct.get(oid, path=world.register_path)["status"] == "handed"
+
+
+def test_a_deferred_push_holds_the_next_until_it_is_delivered_and_counts_from_then(led, tmp_path, monkeypatch):
+    world = DeferredWorld(str(tmp_path / "register" / "obligations.db"))
+    offer, apr = _offered(led, world, monkeypatch)
+    oid = offer.payload["obligation"]
+    pipeline.file_register(led, world, now=LATER)            # s1 updated, push deferred
+    pipeline.file_register(led, world, now=LATER + 5 * DAY)  # still not delivered: hold
+    assert [e.payload["seq"] for e in _repushes(world, oid)] == [1]
+    world.notified[apr] = LATER + 4 * DAY                    # the backstop delivered it on day 4
+    pipeline.file_register(led, world, now=LATER + 6 * DAY)  # 2 days after delivery: wait
+    assert [e.payload["seq"] for e in _repushes(world, oid)] == [1]
+    assert acct.get(oid, path=world.register_path)["last_reminded_at"] == LATER + 4 * DAY
+    pipeline.file_register(led, world, now=LATER + 7 * DAY + 1)
+    assert [e.payload["seq"] for e in _repushes(world, oid)] == [1, 2]
+
+
 def test_yes_on_a_repushed_card_after_not_now_hands_the_work_over(led, tmp_path, monkeypatch):
     world = RepushWorld(str(tmp_path / "register" / "obligations.db"))
     offer, apr = _offered(led, world, monkeypatch)
@@ -188,16 +236,21 @@ def test_a_repush_reopens_the_same_card_with_the_new_title(request, monkeypatch)
     rp = Effect("repush:obl_000000000009:s1", "repush", {"request": rid, "seq": 1, "obligation": "obl_000000000009",
                                                           "title": "still open: Send Dana the pricing deck"})
     assert live.find(rp) is None
-    assert live.send(rp) == f"repush-{rid}-s1"
+    assert live.card_has_new_answer(rid) is False            # that answer was acked
+    assert live.send(rp).startswith(f"repush-{rid}-s1")
     row = _approval_row(rid)
     assert row["status"] == "pending" and row["question"] == "still open: Send Dana the pricing deck"
     assert live.request_answer(rid) == ("pending", None)
-    assert live.find(rp) == f"repush-{rid}-s1"
-    assert live.send(rp) == f"repush-{rid}-s1"               # the same seq again is a no-op retry
+    assert live.find(rp) == f"repush-{rid}-s1-deferred"     # found later: the cadence waits for notified_at
+    assert live.send(rp).startswith(f"repush-{rid}-s1")      # the same seq again is a no-op retry
+    assert live.card_seq(rid) == 1
     # The old answer's ack, still pending from before the repush, is history now: it never acks seq 1.
     old_ack = Effect(f"rack:{rid}", "rack", {"request": rid})
     assert live.find(old_ack) == f"rack-{rid}-superseded" and live.send(old_ack) == f"rack-{rid}-superseded"
     assert _approval_row(rid)["resume_acked_at"] is None
     new_ack = Effect(f"rack:{rid}:s1", "rack", {"request": rid, "seq": 1})
     assert live.find(new_ack) is None
+    with sqlite3.connect(os.environ["APPROVAL_DB_PATH"]) as c:
+        c.execute("UPDATE approval_requests SET status='resumed', option_n=1, answer='Yes' WHERE id=?", (rid,))
+    assert live.card_has_new_answer(rid) is True             # a repush now would wipe this Yes
 

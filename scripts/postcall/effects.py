@@ -38,6 +38,20 @@ class Recorder:
     def request_answer(self, external_id):
         return "pending", None
 
+    def card_seq(self, rid):
+        return sum(1 for e in self.sent if e.kind == "repush" and e.payload["request"] == rid)
+
+    def card_has_new_answer(self, rid):
+        """An answer showing on the card that this generation's ack has not taken yet."""
+        if self.request_answer(rid)[1] is None:
+            return False
+        seq = self.card_seq(rid)
+        return not any(e.kind == "rack" and e.payload["request"] == rid and e.payload.get("seq", 0) == seq
+                       for e in self.sent)
+
+    def card_notified_at(self, rid):
+        return None
+
 
 # --- mode + adapters ---------------------------------------------------------------------------
 import json as _json
@@ -139,6 +153,15 @@ class Shadow:
     def request_answer(self, external_id):
         return "pending", None
 
+    def card_seq(self, rid):
+        return sum(1 for r in self._rows() if r["kind"] == "repush" and r["payload"]["request"] == rid)
+
+    def card_has_new_answer(self, rid):
+        return False
+
+    def card_notified_at(self, rid):
+        return None
+
 
 class Live:
     throttled = True        # ledger holds its cards in quiet hours; no daily cap (gm msg_e9abc29d)
@@ -234,7 +257,34 @@ class Live:
                   "--title", p["title"], "--seq", str(p["seq"])], capture_output=True, text=True, timeout=120)
         if r.returncode not in (0, 6, 7):
             raise RuntimeError(f"approval.py repush failed rc={r.returncode}: {(r.stderr or '')[-300:]}")
-        return f"repush-{p['request']}-s{p['seq']}"
+        # 6: the push is the backstop's to deliver later; its time is the card's notified_at, read later.
+        return f"repush-{p['request']}-s{p['seq']}" + ("-deferred" if r.returncode == 6 else "")
+
+    def card_seq(self, rid):
+        return self._card_seq(rid)
+
+    def card_has_new_answer(self, rid):
+        """An answer on the card that postcall has not acked yet (applied or not): a repush would clear it."""
+        if not _os.path.exists(self._db()):
+            return False
+        with _sqlite3.connect(f"file:{self._db()}?mode=ro", uri=True) as c:
+            row = c.execute("SELECT status, option_n, answer, resume_acked_at FROM approval_requests WHERE id=?",
+                            (rid,)).fetchone()
+        if row is None:
+            return False
+        status, opt, answer, acked = row
+        return status in ("answered", "resumed") and (opt is not None or bool(answer)) and not acked
+
+    def card_notified_at(self, rid):
+        """When the card's push went out (epoch seconds), or None while it has not."""
+        at = self._ro(self._db(), "SELECT notified_at FROM approval_requests WHERE id=?", (rid,))
+        if not at:
+            return None
+        from .ledger import _parse
+        try:
+            return _parse(at).timestamp()
+        except ValueError:
+            return None
 
     def _card_seq(self, rid):
         """The card's repush number (0 = never re-pushed), from evidence.repush.seq; read-only."""
@@ -387,7 +437,11 @@ class Live:
         if effect.kind == "repush":
             # Out once the card carries this reminder number (approval.py keeps it in evidence.repush.seq).
             p = effect.payload
-            return f"repush-{p['request']}-s{p['seq']}" if self._card_seq(p["request"]) >= p["seq"] else None
+            if self._card_seq(p["request"]) < p["seq"]:
+                return None
+            # Found after a crash: when (or whether) its push went is not known here, so the cadence
+            # waits for the card's notified_at like a deferred push.
+            return f"repush-{p['request']}-s{p['seq']}-deferred"
         if effect.kind == "rack":
             rid = effect.payload["request"]
             # Bound to its generation: a stamp from a later repush's answer is not this ack.

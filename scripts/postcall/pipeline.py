@@ -236,8 +236,8 @@ def file_register(ledger, adapter, *, now=None):
     for row in acct.needing_card(path=reg, source_prefix="postcall"):
         c = card_shape.offer_card(row, acct.evidence(row["id"], path=reg), decide_by=_decide_by(row, now, tz), tz=tz)
         ledger.plan(Effect(f"offer:{row['id']}", "offer", {**c, "obligation": row["id"]}), call_id=None)
-    _mark_repushes(ledger, acct, reg)
-    repushed, racks_open = _repushes_by_card(ledger), _open_racks(ledger)
+    _mark_repushes(ledger, adapter, acct, reg)
+    repushed, racks_open = _repushes_by_card(ledger, adapter), _open_racks(ledger)
     for row in acct.reminders_due(now, tz, path=reg, source_prefix="postcall"):
         if row["card_id"] is None:
             # An owed row's first overdue reminder IS its one card (register rule 4c).
@@ -252,15 +252,15 @@ def file_register(ledger, adapter, *, now=None):
         if row["card_id"] in racks_open or any(r["state"] in _OPEN_STATES for r in prior):
             continue
         out = [r["delivered"] for r in prior if r["state"] == "confirmed"]
-        if out and max(out) > now - acct.REMINDER_EVERY_S:
-            continue
+        if None in out or (out and max(out) > now - acct.REMINDER_EVERY_S):
+            continue            # the last one's push is not known to have gone, or went too recently
         seq = max((r["payload"]["seq"] for r in prior), default=0) + 1
         ledger.plan(Effect(f"repush:{row['id']}:s{seq}", "repush", {
             "request": row["card_id"], "seq": seq, "title": _still_open(row), "obligation": row["id"]}),
             call_id=None)
     _drop_answered_repushes(ledger)
     ledger.run_pending(adapter)
-    _mark_repushes(ledger, acct, reg)
+    _mark_repushes(ledger, adapter, acct, reg)
     for e in ledger.effects():
         if e["kind"] not in ("offer", "remind") or e["state"] != "confirmed":
             continue
@@ -278,15 +278,22 @@ def file_register(ledger, adapter, *, now=None):
 _OPEN_STATES = ("planned", "sent")
 
 
-def _repushes_by_card(ledger):
+def _repushes_by_card(ledger, adapter=None):
     """{card id: [{"payload", "state", "delivered"}, ...]} for this ledger's repush effects. `delivered`
-    is when a confirmed one went out (epoch seconds), else None."""
+    is when a confirmed one's push went out (epoch seconds). A deferred push (the backstop delivers it)
+    or one found after a crash counts from the card's notified_at, read through the adapter; None while
+    that is unknown, which holds the next repush."""
     from .ledger import _parse
     out = {}
     for e in ledger.effects():
         if e["kind"] == "repush":
             p = json.loads(e["payload_json"])
-            at = _parse(e["confirmed_at"]).timestamp() if e["state"] == "confirmed" and e["confirmed_at"] else None
+            at = None
+            if e["state"] == "confirmed" and e["confirmed_at"]:
+                at = _parse(e["confirmed_at"]).timestamp()
+                if str(e["external_id"] or "").endswith("-deferred"):
+                    sent = adapter.card_notified_at(p["request"]) if adapter is not None else None
+                    at = max(at, sent) if sent is not None else None
             out.setdefault(p["request"], []).append({"payload": p, "state": e["state"], "delivered": at})
     return out
 
@@ -315,10 +322,10 @@ def _drop_answered_repushes(ledger):
             ledger.obsolete(eid)
 
 
-def _mark_repushes(ledger, acct, reg):
+def _mark_repushes(ledger, adapter, acct, reg):
     """The register's last_reminded_at follows the last repush that went out. Re-made every pass, so a
     lost mark heals and never lets a second repush through early."""
-    for rid, prior in _repushes_by_card(ledger).items():
+    for rid, prior in _repushes_by_card(ledger, adapter).items():
         out = [r for r in prior if r["state"] == "confirmed" and r["delivered"]]
         if not out:
             continue
@@ -353,6 +360,8 @@ def apply_register_answers(ledger, adapter):
             continue
         rid = e["external_id"]
         seq = _card_seq(repushed, rid)
+        if adapter.card_seq(rid) != seq:
+            continue            # the card and this ledger disagree on its generation: settle first
         rack_id = f"rack:{rid}" + (f":s{seq}" if seq else "")
         if rack_id in acked:
             continue
