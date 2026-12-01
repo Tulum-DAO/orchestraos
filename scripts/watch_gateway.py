@@ -4355,20 +4355,28 @@ def _ends_session(text: str) -> bool:
 # under the onset, counted in UTF-16 units (the CLI is Node: an emoji is two). Measured for Claude Code only:
 # every other runtime keeps the conservative 600-char / 3-line rule until its own onset is measured.
 CHIP_DODGE_CLAUDE_MAX_UNITS = 780
+CHIP_DODGE_CLAUDE_MAX_NEWLINES = 8   # measured up to 8 lines only (pane height not varied): cap here until more is
+                                     # measured (orchestraos-builder gate msg_b0222b2c)
 CHIP_DODGE_MAX_CHARS = 600
 CHIP_DODGE_MAX_LINES = 3          # other runtimes: payloads with >2 newlines dodge
 CHIP_DODGE_TMP_DIR = os.environ.get("CHIP_DODGE_TMP_DIR", "/tmp")
 
 
-def chipsafe_text(text, tmp_dir=None, runtime=None):
+def chipsafe_text(text, tmp_dir=None, runtime=None, force=False):
     """Returns (send_text, pointer_path|None). Under-threshold text passes
     through byte-identical; over-threshold text is written whole to a pointer
     file and replaced by a one-line banner telling the recipient where to
     read. Fail-open: if the pointer write fails, the original text is sent
-    (chip risk beats silent loss)."""
+    (chip risk beats silent loss). runtime="claude" uses the measured onset
+    (CHIP_DODGE_CLAUDE_MAX_UNITS / _MAX_NEWLINES); every other runtime the
+    conservative 600-char / 3-line rule. force=True always writes the file
+    (a caller that needs the delivery evidence, e.g. services/arturo/endcall.py)."""
     t = text or ""
-    if runtime == "claude":
-        if len(t.encode("utf-16-le")) // 2 <= CHIP_DODGE_CLAUDE_MAX_UNITS:
+    if force:
+        pass
+    elif runtime == "claude":
+        if (len(t.encode("utf-16-le")) // 2 <= CHIP_DODGE_CLAUDE_MAX_UNITS
+                and t.count("\n") <= CHIP_DODGE_CLAUDE_MAX_NEWLINES):
             return t, None
     elif len(t) <= CHIP_DODGE_MAX_CHARS and t.count("\n") < CHIP_DODGE_MAX_LINES:
         return t, None
@@ -4434,7 +4442,8 @@ def _status_runtime(st) -> str:
     return (rt or "").strip().lower()
 
 
-def verified_inject(session, text, force=False, idle_only=False, source="mail", interrupt=False):
+def verified_inject(session, text, force=False, idle_only=False, source="mail", interrupt=False,
+                    evidence_file=False):
     """_verified_inject_locked under the ONE cross-process pane lock (pane_lock.py) for the WHOLE
     call, gates included: the composer read that protects the operator's typed text must not race another
     typer's in-flight burst (measured in test_pane_lock_race: read outside the lock, a router paste
@@ -4465,8 +4474,8 @@ def verified_inject(session, text, force=False, idle_only=False, source="mail", 
             # before the keys (_mid_turn_recheck). Mail keeps its call exactly as it was. `interrupt` (a
             # person's "now": Escape first, then the words) exists only on this path.
             return _verified_inject_locked(session, text, force, idle_only, strict_mid_turn=True,
-                                           interrupt=bool(interrupt))
-        return _verified_inject_locked(session, text, force, idle_only)
+                                           interrupt=bool(interrupt), evidence_file=evidence_file)
+        return _verified_inject_locked(session, text, force, idle_only, evidence_file=evidence_file)
 
 
 COMPACT_OFF = "Compacting isn't turned on for this agent yet."
@@ -4561,7 +4570,8 @@ def _headless_inject(seat, text, idle_only=False, source="mail"):
                   "msg_state": out.get("state")}
 
 
-def _verified_inject_locked(session, text, force=False, idle_only=False, strict_mid_turn=False, interrupt=False):
+def _verified_inject_locked(session, text, force=False, idle_only=False, strict_mid_turn=False, interrupt=False,
+                            evidence_file=False):
     """Inject text into an agent pane with VERIFIED submit.
 
     strict_mid_turn (a person's send, verified_inject source="person"): when the pane is mid-turn,
@@ -4704,7 +4714,7 @@ def _verified_inject_locked(session, text, force=False, idle_only=False, strict_
     # the pane receives a one-line banner + /tmp pointer, never a chippable body.
     # (Slash-guard above ran on the ORIGINAL text; the banner cannot be a slash.)
     text = (text or "").rstrip("\r\n")
-    text, _chip_pointer = chipsafe_text(text, runtime=_rt)
+    text, _chip_pointer = chipsafe_text(text, runtime=_rt, force=evidence_file)
 
     marker = text.strip().splitlines()[0][:40] if text.strip() else ""
     # Per-session send mutex (F3): serialize this keystroke burst against a
@@ -7340,12 +7350,15 @@ async def handle_agent_message(request):
         log.info(f"AGENT-MESSAGE -> {session}: interrupt refused (not a person's instant send) {_caller_desc(request)}")
 
     import asyncio
+    # A caller whose duplicate guard reads the /tmp/agent-inject-*.md file (services/arturo/endcall.py) asks for it
+    # with evidence_file:true; a short message would otherwise be typed inline and leave no file.
+    _ev = {"evidence_file": True} if data.get("evidence_file") is True else {}
     if idle_only:
         ok, info = await asyncio.get_event_loop().run_in_executor(
-            None, lambda: verified_inject(session, text, force, idle_only=True, source=source))
+            None, lambda: verified_inject(session, text, force, idle_only=True, source=source, **_ev))
     else:
         # The call keeps its exact shape unless an interrupt was asked for (mail and automation never see the keyword).
-        _kw = {"interrupt": True} if interrupt else {}
+        _kw = dict({"interrupt": True} if interrupt else {}, **_ev)
         ok, info = await asyncio.get_event_loop().run_in_executor(
             None, lambda: verified_inject(session, text, force, source=source, **_kw))
     if not ok and info.get("reason") == "compact_refused":

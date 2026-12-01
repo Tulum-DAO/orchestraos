@@ -109,7 +109,9 @@ def _default_post(session, text):
     import urllib.request
     import urllib.error
     from services.arturo import gateway_conf as gc
-    body = _json.dumps({"session": session, "text": text, "accepts": ["held"]}).encode()
+    # evidence_file: the gateway always leaves the agent-inject-*.md file delivered_evidence() reads, even for a short
+    # transcript a Claude pane would take inline (#733 gate, orchestraos-builder msg_b0222b2c).
+    body = _json.dumps({"session": session, "text": text, "accepts": ["held"], "evidence_file": True}).encode()
     req = urllib.request.Request(gc.AGENT_MESSAGE_URL, data=body, method="POST",
         headers={"Content-Type": "application/json", "Authorization": f"Bearer {gc.token()}"})
     try:
@@ -119,8 +121,9 @@ def _default_post(session, text):
         return e.code
 
 
-# Each gateway delivery to a seat leaves an agent-inject-*.md file with the full text, under the
-# gateway's CHIP_DODGE_TMP_DIR (default /tmp; watch_gateway.py reads the same variable).
+# The gateway leaves an agent-inject-*.md file with the full text for every delivery that asks for it
+# (evidence_file:true, as _default_post does) and for every long one, under its CHIP_DODGE_TMP_DIR
+# (default /tmp; watch_gateway.py reads the same variable).
 INJECT_EVIDENCE_GLOB = _os.path.join(_os.environ.get("CHIP_DODGE_TMP_DIR", "/tmp"), "agent-inject-*.md")
 
 

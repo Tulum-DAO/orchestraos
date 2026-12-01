@@ -1,6 +1,7 @@
 /**
- * The gateway's chip-dodge (scripts/watch_gateway.py chipsafe_text): a message longer than
- * 600 chars or with more than 2 newlines is written to /tmp/agent-inject-<time>-<hex>.md and
+ * The gateway's chip-dodge (scripts/watch_gateway.py chipsafe_text): a message over the pane's
+ * chip onset (Claude: 780 UTF-16 units or 8 newlines; other runtimes: 600 chars or 2 newlines),
+ * or one sent with evidence_file:true, is written to /tmp/agent-inject-<time>-<hex>.md and
  * the pane receives ONE line instead:
  *
  *   [LONG-MSG chip-dodge] <first 120 chars, whitespace collapsed>… — FULL TEXT (<n> chars): read <path>
