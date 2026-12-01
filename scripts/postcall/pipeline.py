@@ -236,14 +236,28 @@ def file_register(ledger, adapter, *, now=None):
     for row in acct.needing_card(path=reg, source_prefix="postcall"):
         c = card_shape.offer_card(row, acct.evidence(row["id"], path=reg), decide_by=_decide_by(row, now, tz), tz=tz)
         ledger.plan(Effect(f"offer:{row['id']}", "offer", {**c, "obligation": row["id"]}), call_id=None)
+    repushed = _repushes_by_card(ledger)
     for row in acct.reminders_due(now, tz, path=reg, source_prefix="postcall"):
         if row["card_id"] is None:
             # An owed row's first overdue reminder IS its one card (register rule 4c).
             c = card_shape.reminder_card(row, acct.evidence(row["id"], path=reg),
                                          decide_by=_decide_by(row, now, tz), tz=tz)
             ledger.plan(Effect(f"remind:{row['id']}", "remind", {**c, "obligation": row["id"]}), call_id=None)
-        # A carded row re-pushes its SAME card (rule 4a) once approval.py repush exists; until then
-        # it stays on the daily update, never a second card.
+            continue
+        # A carded row re-pushes its SAME card (rule 4a, approval.py repush): at overdue, then at most
+        # every REMINDER_EVERY_S. The cadence is read from this ledger's own repush plans, so a lost
+        # register mark never pushes twice; the mark is re-made from the last plan instead.
+        prior = repushed.get(row["card_id"], [])
+        last = max((p["planned_at"] for p in prior), default=None)
+        if last is not None and last > now - acct.REMINDER_EVERY_S:
+            if (row["last_reminded_at"] or 0) < last:
+                acct.mark_reminded(row["id"], now=last, path=reg)
+            continue
+        seq = len(prior) + 1
+        ledger.plan(Effect(f"repush:{row['id']}:s{seq}", "repush", {
+            "request": row["card_id"], "seq": seq, "title": _still_open(row), "obligation": row["id"],
+            "planned_at": int(now)}), call_id=None)
+        acct.mark_reminded(row["id"], now=now, path=reg)
     ledger.run_pending(adapter)
     for e in ledger.effects():
         if e["kind"] not in ("offer", "remind") or e["state"] != "confirmed":
@@ -259,6 +273,26 @@ def file_register(ledger, adapter, *, now=None):
             acct.mark_reminded(oid, now=now, path=reg)
 
 
+def _repushes_by_card(ledger, confirmed_only=False):
+    """{card id: [repush payload, ...]} from this ledger's repush effects (planned or sent count too,
+    unless confirmed_only: a repush that went out is the card's current generation)."""
+    out = {}
+    for e in ledger.effects():
+        if e["kind"] == "repush" and (e["state"] == "confirmed" or not confirmed_only):
+            p = json.loads(e["payload_json"])
+            out.setdefault(p["request"], []).append(p)
+    return out
+
+
+def _still_open(row):
+    """The re-pushed card's new title: what is still open, in the register's own words."""
+    what = " ".join(str(row.get("what") or "").split())
+    if row.get("direction") == "owed":
+        what = f"{row.get('person') or 'someone'} owes you {what[:1].lower() + what[1:]}"
+    title = f"still open: {what}"
+    return title if len(title) <= 120 else title[:119].rstrip() + "…"
+
+
 def apply_register_answers(ledger, adapter):
     """Shaw's answers on offer / reminder cards, each applied once: Yes hands the work to the seat
     (one dispatch carrying the obligation id), Not now declines; a reminder's Done / Drop it closes
@@ -266,20 +300,26 @@ def apply_register_answers(ledger, adapter):
     answer that cannot be applied is returned as an error and never stops the others."""
     from accountability import ledger as acct
     reg = adapter.register_path
-    acked = {json.loads(e["payload_json"])["request"] for e in ledger.effects() if e["kind"] == "rack"}
+    # One ack per answer: a re-pushed card is a new generation whose answer is applied (and acked) anew.
+    acked = {e["effect_id"] for e in ledger.effects() if e["kind"] == "rack"}
+    gens = {rid: len(ps) for rid, ps in _repushes_by_card(ledger, confirmed_only=True).items()}
     errors = []
     for e in ledger.effects():
-        if e["kind"] not in ("offer", "remind") or e["state"] != "confirmed" or e["external_id"] in acked:
+        if e["kind"] not in ("offer", "remind") or e["state"] != "confirmed":
+            continue
+        rid = e["external_id"]
+        rack_id = f"rack:{rid}" + (f":s{gens[rid]}" if gens.get(rid) else "")
+        if rack_id in acked:
             continue
         try:
-            _apply_one(ledger, adapter, acct, reg, e)
+            _apply_one(ledger, adapter, acct, reg, e, rack_id)
         except Exception as err:
             errors.append(f"{e['effect_id']}: {err}")
     ledger.run_pending(adapter)
     return errors
 
 
-def _apply_one(ledger, adapter, acct, reg, e):
+def _apply_one(ledger, adapter, acct, reg, e, rack_id):
     _, opt = adapter.request_answer(e["external_id"])
     if opt is None:
         return
@@ -290,6 +330,8 @@ def _apply_one(ledger, adapter, acct, reg, e):
         if opt == 1:
             if key is None:
                 raise RuntimeError(f"offer {rid}: no undecided recorded item for {oid}; nothing dispatched")
+            # A Yes on a re-pushed card that was "Not now" before: this card's own earlier no gives way.
+            ledger._reopen_not_now(key, rid)
             if not (ledger._decide(key, {**action, "obligation": oid}, rid, item)
                     or (ledger._commitment(key) or {}).get("decision_src") == rid):
                 raise RuntimeError(f"offer {rid}: {key} already decided elsewhere; nothing dispatched")
@@ -307,7 +349,7 @@ def _apply_one(ledger, adapter, acct, reg, e):
             acct.mark_dropped(oid, path=reg)
         elif opt != 2:
             return
-    ledger.plan(Effect(f"rack:{rid}", "rack", {"request": rid}), call_id=None)
+    ledger.plan(Effect(rack_id, "rack", {"request": rid}), call_id=None)
 
 
 def _offer_dispatch(ledger, oid, row, rid):

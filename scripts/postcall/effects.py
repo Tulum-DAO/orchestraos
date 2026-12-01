@@ -190,6 +190,8 @@ class Live:
             return f"retire-{qid}"
         if effect.kind in ("offer", "remind"):
             return self._send_request(effect)
+        if effect.kind == "repush":
+            return self._send_repush(effect)
         if effect.kind == "rack":
             rid = effect.payload["request"]
             r = _run([_sys.executable, self.cli, "ack", rid, "--from", AUTHOR], capture_output=True, text=True,
@@ -219,6 +221,18 @@ class Live:
                   "--op-key", effect.effect_id, "--feature", "post_call", "--summary", p["summary"],
                   "--options", ",".join(p["options"]), p["question"]], capture_output=True, text=True, timeout=120)
         return self._last_line(r, "apr_", "approval.py request")
+
+    def _send_repush(self, effect):
+        """An overdue reminder: the SAME card back to pending with a new title (approval.py repush).
+        Exit 0 = pushed (now or before, or answered since), 6 = the card is updated and the backstop
+        delivers the push, 7 = an earlier try may have gone: all three mean the reminder is out. 4 and
+        anything else = refused or broken: raise, so the effect records the failure."""
+        p = effect.payload
+        r = _run([_sys.executable, self.cli, "repush", "--id", p["request"], "--from", AUTHOR,
+                  "--title", p["title"], "--seq", str(p["seq"])], capture_output=True, text=True, timeout=120)
+        if r.returncode not in (0, 6, 7):
+            raise RuntimeError(f"approval.py repush failed rc={r.returncode}: {(r.stderr or '')[-300:]}")
+        return f"repush-{p['request']}-s{p['seq']}"
 
     def request_answer(self, rid):
         """(status, chosen option number or None) for a filed offer / reminder card, read-only."""
@@ -359,6 +373,15 @@ class Live:
             return self._task_row(effect.payload["cmt"])
         if effect.kind in ("offer", "remind"):
             return self._task_row(effect.effect_id)
+        if effect.kind == "repush":
+            # Out once the card carries this reminder number (approval.py keeps it in evidence.repush.seq).
+            p = effect.payload
+            raw = self._ro(self._db(), "SELECT evidence FROM approval_requests WHERE id=?", (p["request"],))
+            try:
+                done = (_json.loads(raw or "{}").get("repush") or {}).get("seq") or 0
+            except (ValueError, AttributeError):
+                done = 0
+            return f"repush-{p['request']}-s{p['seq']}" if isinstance(done, int) and done >= p["seq"] else None
         if effect.kind == "rack":
             rid = effect.payload["request"]
             acked = self._ro(self._db(), "SELECT resume_acked_at FROM approval_requests WHERE id=?", (rid,))
