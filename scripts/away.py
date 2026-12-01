@@ -79,7 +79,7 @@ def _rows(db, sql, args=()):
         return []
 
 
-_SURFACES = ("voice", "phone", "watch", "web", "unknown")
+_SURFACES = ("voice", "phone", "watch", "web", "notification", "unknown")
 _SURFACE_ALIASES = {"ios": "phone", "iphone": "phone", "ipad": "phone"}   # /surface device keys, X-Surface
 
 

@@ -36,6 +36,8 @@ HOSTS = {"production": "api.push.apple.com", "sandbox": "api.sandbox.push.apple.
 TOKEN_TTL_S = 50 * 60
 #: The alert body is cut to keep the whole payload well under APNs' 4 KB.
 BODY_MAX = 1000
+MAX_PAYLOAD_BYTES = 4096                 # APNs refuses a larger alert payload (PayloadTooLarge): the card gets no push
+LABEL_MAX = 200                         # an option button's label (the app shortens it further to fit)
 SUMMARY_COLLAPSE_ID = "orchestra-burst"
 PHONE_PLATFORMS = ("iphone", "ipad")
 
@@ -140,19 +142,46 @@ def fingerprint(token: str) -> str:
     return hashlib.sha256(str(token).encode()).hexdigest()[:12]
 
 
-def _cut(text: str) -> str:
+def _cut(text: str, limit: int = BODY_MAX) -> str:
     text = str(text or "").strip()
-    return text if len(text) <= BODY_MAX else text[:BODY_MAX - 1].rstrip() + "…"
+    return text if len(text) <= limit else text[:limit - 1].rstrip() + "…"
 
 
 def card_payload(card: dict) -> dict:
-    """The APNs body for one card: who asks and what, its category, a thread per agent, a deep link to the card."""
-    return {
+    """The APNs body for one card: who asks and what, its action category (card_category), a thread per agent, a deep
+    link to the card. A card.options card also carries its option buttons (n = the option_n the answer route takes);
+    card.options and card.words carry whether the card takes the agent's own words."""
+    body = {
         "aps": {"alert": {"title": _cut(card.get("title") or card.get("agent") or "Orchestra"),
                           "body": _cut(card.get("body"))},
-                "category": card["kind"], "thread-id": card.get("agent") or "orchestra", "sound": "default"},
+                "category": card.get("category") or CATEGORY_OPEN, "thread-id": card.get("agent") or "orchestra",
+                "sound": "default"},
         "card_id": card["id"], "kind": card["kind"], "deep_link": f"orchestra://card/{card['id']}",
     }
+    if body["aps"]["category"] == CATEGORY_OPTIONS:
+        body["options"] = [{"n": o["n"], "label": _cut(o["label"], LABEL_MAX)} for o in card.get("options") or []]
+    if body["aps"]["category"] in (CATEGORY_OPTIONS, CATEGORY_WORDS):
+        body["free_text"] = bool(card.get("free_text"))
+    # Sized as sent (UTF-8, not ASCII-escaped): buttons that do not fit are dropped (the card opens instead), then the
+    # body is shortened, so a card never loses its push to its own buttons or words.
+    if payload_bytes(body) > MAX_PAYLOAD_BYTES:
+        body.pop("options", None)
+        body.pop("free_text", None)
+        body["aps"]["category"] = CATEGORY_OPEN
+    alert = body["aps"]["alert"]
+    while payload_bytes(body) > MAX_PAYLOAD_BYTES and (len(alert["body"]) > 40 or len(alert["title"]) > 40):
+        key = "body" if len(alert["body"]) >= len(alert["title"]) else "title"
+        alert[key] = _cut(alert[key], max(40, len(alert[key]) // 2))
+    return body
+
+
+def payload_body(payload: dict) -> str:
+    """The exact JSON text sent to APNs (UTF-8: a non-ASCII character is its own bytes, not a 6-byte escape)."""
+    return json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
+
+
+def payload_bytes(payload: dict) -> int:
+    return len(payload_body(payload).encode("utf-8"))
 
 
 def summary_payload(n: int, *, quiet: bool) -> dict:
@@ -164,17 +193,105 @@ def summary_payload(n: int, *, quiet: bool) -> dict:
     return {"aps": aps, "deep_link": "orchestra://cards"}
 
 
+# Notification action categories (the app registers the same five ids on the phone and the watch). Chosen here from
+# the card row, by allow-list: anything not certain is card.open (the banner opens the card; no answer from the banner).
+CATEGORY_APPROVE, CATEGORY_OPTIONS, CATEGORY_WORDS = "card.approve", "card.options", "card.words"
+CATEGORY_TASK, CATEGORY_OPEN = "card.task", "card.open"
+_MENU_KEYS = {"options", "question"}            # a card an agent filed with --options: nothing captured from a screen
+
+
+def carries_outward_action(row: dict) -> bool:
+    """True when the card ROW says answering it runs something outward: the outward ledger's mirror (evidence.action,
+    outward_ledger._mirror) or a signed reply send (evidence.send, written by `approval.py request --send-payload`,
+    PR #763). The mirror is best effort, so banner_category also asks the ledger itself. Such a card is always opened
+    and read; a banner button never answers it (review #767)."""
+    try:
+        ev = json.loads(row.get("evidence") or "null")
+    except (TypeError, ValueError):
+        return True                                    # unreadable evidence: not certain, so open the card
+    return isinstance(ev, dict) and ("action" in ev or "send" in ev)
+
+
+def card_category(row: dict) -> tuple[str, list[dict], bool]:
+    """(category, option buttons, takes own words) for a card row.
+    card.approve: a plain approval whose verbs are exactly approve/deny. card.task: a task for you (done/can't).
+    card.options: a card an agent filed with 2-4 single-choice options (origin unset; its menu holds only options and
+    the question). card.words: such a card with no option but the agent's own words. Everything else (a menu mirrored
+    from an agent's screen, a safety gate, a grant, a permission prompt, more than 4 options, an unreadable row) is
+    card.open."""
+    kind = row.get("kind")
+    if carries_outward_action(row):
+        return CATEGORY_OPEN, [], False
+    if kind == "human_task":
+        return CATEGORY_TASK, [], False
+    try:
+        verbs = json.loads(row.get("options") or "null")
+    except (TypeError, ValueError):
+        verbs = None
+    if kind is None and verbs == ["approve", "deny"]:
+        return CATEGORY_APPROVE, [], False
+    if kind != "menu" or row.get("origin"):
+        return CATEGORY_OPEN, [], False
+    try:
+        menu = json.loads(row.get("menu") or "null")
+    except (TypeError, ValueError):
+        return CATEGORY_OPEN, [], False
+    if not isinstance(menu, dict) or set(menu) - _MENU_KEYS or not isinstance(menu.get("options"), list):
+        return CATEGORY_OPEN, [], False
+    direct, words = [], False
+    for o in menu["options"]:
+        if not isinstance(o, dict) or not str(o.get("n") or "").strip() or not str(o.get("label") or "").strip():
+            return CATEGORY_OPEN, [], False
+        k = o.get("input_kind") or "direct"
+        if k == "direct":
+            direct.append({"n": str(o["n"]), "label": str(o["label"])})
+        elif k == "free_text":
+            words = True
+        else:
+            return CATEGORY_OPEN, [], False
+    if 2 <= len(direct) <= 4:
+        return CATEGORY_OPTIONS, direct, words
+    if not direct and words:
+        return CATEGORY_WORDS, [], True
+    return CATEGORY_OPEN, [], False
+
+
+def ledger_names_card(card_id) -> bool:
+    """True when the outward-action ledger holds a row for this card (any state), or when the ledger cannot be read:
+    not certain, so the card is opened. The ledger is the truth; the card's evidence.action is only its mirror."""
+    try:
+        import outward_ledger
+        c = outward_ledger._conn()
+        try:
+            return c.execute("SELECT 1 FROM outward_actions WHERE card_id=? LIMIT 1", [str(card_id)]).fetchone() is not None
+        finally:
+            c.close()
+    except Exception:  # noqa: BLE001
+        return True
+
+
+def banner_category(row: dict) -> tuple[str, list[dict], bool]:
+    """card_category, and card.open for a card the outward ledger names (its mirror on the row may have failed)."""
+    got = card_category(row)
+    if got[0] != CATEGORY_OPEN and ledger_names_card(row.get("id")):
+        return CATEGORY_OPEN, [], False
+    return got
+
+
 def card_from_approval(row: dict) -> dict:
     kind = "human_task" if row.get("kind") == "human_task" else "decision"
     agent = str(row.get("from_agent") or "")
-    return {"id": row["id"], "kind": kind, "agent": agent, "title": agent, "body": str(row.get("question") or "")}
+    category, options, words = banner_category(row)
+    return {"id": row["id"], "kind": kind, "agent": agent, "title": agent, "body": str(row.get("question") or ""),
+            "category": category, "options": options, "free_text": words}
 
 
 def card_from_questionnaire(row: dict) -> dict:
     agent = str(row.get("from_agent") or "")
     n = row.get("question_count")
     body = f"{row.get('title') or 'Questionnaire'}" + (f" ({n} questions)" if n else "")
-    return {"id": row["id"], "kind": "questionnaire", "agent": agent, "title": agent, "body": body}
+    return {"id": row["id"], "kind": "questionnaire", "agent": agent, "title": agent, "body": body,
+            "category": CATEGORY_OPEN}
 
 
 def choose_targets(tokens: list[dict]) -> list[dict]:
@@ -217,7 +334,7 @@ def _post_one(post, provider, tok: dict, body: str, collapse_id: str):
 def send_payload(payload: dict, collapse_id: str, targets: list[dict], *, provider, post, unregister) -> dict:
     """Send one payload to each target. 410 Unregistered removes the token (APNs is the authority on a gone install);
     every other refusal keeps it. Never raises for one token; results carry fingerprints, not tokens."""
-    body = json.dumps(payload, separators=(",", ":"))
+    body = payload_body(payload)
     out = {"sent": 0, "failed": 0, "results": []}
     for tok in targets:
         row = {"fp": fingerprint(tok.get("token", "")), "platform": tok.get("platform"), "env": tok.get("env")}

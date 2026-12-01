@@ -12,6 +12,12 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import apns_sender as A
 
 
+@pytest.fixture(autouse=True)
+def _ledger(tmp_path, monkeypatch):
+    """banner_category asks the outward ledger: a scratch one (an unreadable ledger opens every card)."""
+    monkeypatch.setenv("OUTWARD_LEDGER_PATH", str(tmp_path / "outward-actions.db"))
+
+
 def _tok(n):
     return f"{n:x}".rjust(64, "a")
 
@@ -153,7 +159,7 @@ def test_provider_token_is_minted_once_under_concurrent_sends(tmp_path, monkeypa
 def test_payload_names_the_card_and_deep_links_to_it():
     body = A.card_payload(CARD)
     assert body["aps"]["alert"] == {"title": "builder", "body": "Merge PR #12?"}
-    assert body["aps"]["category"] == "decision"
+    assert body["aps"]["category"] == "card.open"                # no category given: the banner only opens the card
     assert body["aps"]["thread-id"] == "builder"
     assert body["aps"]["sound"] == "default"
     assert body["card_id"] == "apr_0001" and body["kind"] == "decision"
@@ -170,11 +176,13 @@ def test_payload_body_is_cut_to_fit_apns():
 
 def test_card_from_rows():
     row = {"id": "apr_1", "from_agent": "gm", "question": "Ship it?", "kind": "menu"}
-    assert A.card_from_approval(row) == {"id": "apr_1", "kind": "decision", "agent": "gm", "title": "gm", "body": "Ship it?"}
+    assert A.card_from_approval(row) == {"id": "apr_1", "kind": "decision", "agent": "gm", "title": "gm", "body": "Ship it?",
+                                         "category": "card.open", "options": [], "free_text": False}
     assert A.card_from_approval({**row, "kind": "human_task"})["kind"] == "human_task"
     q = {"id": "qnr_1", "from_agent": "pm", "title": "Launch plan", "question_count": 3}
     assert A.card_from_questionnaire(q) == {"id": "qnr_1", "kind": "questionnaire", "agent": "pm", "title": "pm",
-                                            "body": "Launch plan (3 questions)"}
+                                            "body": "Launch plan (3 questions)",
+                                            "category": "card.open"}   # a form opens the app, no buttons
 
 
 # ---------------- targets: every device the person registered ----------------
@@ -278,3 +286,131 @@ def test_summary_payload_replaces_itself_on_the_device():
     assert quiet["aps"]["alert"]["body"] == "4 more cards are waiting"
     assert "sound" in loud["aps"] and "sound" not in quiet["aps"]
     assert A.SUMMARY_COLLAPSE_ID == "orchestra-burst"
+
+
+# ---------------- action categories: which buttons a banner offers ----------------
+def _menu(options, **extra):
+    return json.dumps({"question": "Ship it?", "options": options, **extra})
+
+
+def _opt(n, label, kind="direct"):
+    return {"n": str(n), "label": label, "input_kind": kind}
+
+
+WRITE_IN = _opt(3, "Other / Write-in...", "free_text")
+FILED = {"id": "apr_9", "from_agent": "builder", "question": "Ship it?", "kind": "menu", "origin": None,
+         "options": json.dumps(["Ship", "Hold", "Other / Write-in..."]),
+         "menu": _menu([_opt(1, "Ship"), _opt(2, "Hold"), WRITE_IN])}
+
+
+def test_a_plain_approve_deny_card_gets_approve_and_deny():
+    row = {"id": "apr_1", "kind": None, "options": json.dumps(["approve", "deny"])}
+    assert A.card_category(row) == ("card.approve", [], False)
+    assert A.card_category({**row, "options": json.dumps(["approve", "deny", "hold"])})[0] == "card.open"
+
+
+def test_a_card_that_runs_something_outward_is_never_answered_from_a_banner():
+    """Review #767: one tap on Approve moved an outward-ledger action to approved without the banner showing the action;
+    a reply card's Send would sign a reply nobody read."""
+    plain = {"id": "apr_1", "kind": None, "options": json.dumps(["approve", "deny"])}
+    action = {**plain, "evidence": json.dumps({"action": {"hash": "h", "state": "asked"}})}
+    assert A.card_category(action) == ("card.open", [], False)
+    reply = {**FILED, "evidence": json.dumps({"send": {"text": "ok"}})}
+    assert A.card_category(FILED)[0] == "card.options" and A.card_category(reply)[0] == "card.open"
+    assert A.card_category({**plain, "evidence": "{not json"})[0] == "card.open"   # unreadable: not certain
+    assert A.card_category({**plain, "evidence": json.dumps({"assist": 1})})[0] == "card.approve"
+
+
+def test_the_ledger_decides_not_the_cards_mirror_of_it(monkeypatch):
+    """Review #767 delta: evidence.action is a best-effort mirror; a ledger row whose mirror never landed must still
+    keep the banner's buttons off, and a ledger that cannot be read opens the card."""
+    import outward_ledger
+    row = {"id": "apr_ledger_1", "kind": None, "options": json.dumps(["approve", "deny"]), "from_agent": "a",
+           "question": "Send it?"}
+    assert A.card_from_approval(row)["category"] == "card.approve"
+    c = outward_ledger._conn()
+    c.execute("INSERT INTO outward_actions (id, action_hash, action, material_args, card_id, run_on, actor, state, policy, "
+              "attempt, created_at, updated_at) VALUES ('oa_1','h1','send_email','{}','apr_ledger_1','[\"approve\"]',"
+              "'t','asked','once',1,'2026-12-01T00:00:00Z','2026-12-01T00:00:00Z')")
+    c.close()
+    assert A.card_category(row)[0] == "card.approve"                 # the row alone cannot tell
+    assert A.card_from_approval(row)["category"] == "card.open"      # the ledger can
+    monkeypatch.setattr(outward_ledger, "_conn", lambda: (_ for _ in ()).throw(OSError("locked")))
+    assert A.card_from_approval({**row, "id": "apr_other"})["category"] == "card.open"
+
+
+def test_a_task_for_you_gets_done_and_cant():
+    assert A.card_category({"kind": "human_task", "options": json.dumps(["done", "cant", "snooze"])})[0] == "card.task"
+
+
+def test_a_filed_card_with_two_to_four_options_gets_its_option_buttons_and_own_words():
+    assert A.card_category(FILED) == ("card.options", [{"n": "1", "label": "Ship"}, {"n": "2", "label": "Hold"}], True)
+    no_words = {**FILED, "menu": _menu([_opt(1, "Ship"), _opt(2, "Hold")])}
+    assert A.card_category(no_words) == ("card.options", [{"n": "1", "label": "Ship"}, {"n": "2", "label": "Hold"}], False)
+    four = {**FILED, "menu": _menu([_opt(i, f"o{i}") for i in range(1, 5)] + [_opt(5, "Other", "free_text")])}
+    assert [o["n"] for o in A.card_category(four)[1]] == ["1", "2", "3", "4"]
+
+
+def test_one_option_or_more_than_four_is_open_only():
+    assert A.card_category({**FILED, "menu": _menu([_opt(1, "Ship"), WRITE_IN])})[0] == "card.open"
+    five = {**FILED, "menu": _menu([_opt(i, f"o{i}") for i in range(1, 6)])}
+    assert A.card_category(five)[0] == "card.open"
+
+
+def test_a_card_that_only_takes_words_gets_the_words_button():
+    assert A.card_category({**FILED, "menu": _menu([_opt(1, "Your answer", "free_text")])}) == ("card.words", [], True)
+
+
+def test_screen_mirrors_gates_grants_and_odd_menus_only_open_the_card():
+    assert A.card_category({**FILED, "origin": "menu_bridge"})[0] == "card.open"     # a menu on an agent's screen
+    assert A.card_category({**FILED, "origin": "gate"})[0] == "card.open"            # a held tool call
+    captured = {**FILED, "menu": _menu([_opt(1, "Ship"), _opt(2, "Hold")], checkbox=True)}
+    assert A.card_category(captured)[0] == "card.open"                               # multi-select / captured fields
+    chat = {**FILED, "menu": _menu([_opt(1, "Ship"), _opt(2, "Hold"), _opt(3, "Chat about this", "chat")])}
+    assert A.card_category(chat)[0] == "card.open"
+    for bad in ("not json", json.dumps([1, 2]), json.dumps({"question": "q", "options": [{"n": "", "label": "x"}]})):
+        assert A.card_category({**FILED, "menu": bad})[0] == "card.open"
+    assert A.card_category({"kind": "permission"})[0] == "card.open"
+
+
+def test_the_payload_carries_buttons_only_where_the_category_uses_them():
+    body = A.card_payload(A.card_from_approval(FILED))
+    assert body["aps"]["category"] == "card.options"
+    assert body["options"] == [{"n": "1", "label": "Ship"}, {"n": "2", "label": "Hold"}] and body["free_text"] is True
+    task = A.card_payload(A.card_from_approval({"id": "apr_2", "kind": "human_task", "question": "Plug in"}))
+    assert task["aps"]["category"] == "card.task" and "options" not in task and "free_text" not in task
+    q = A.card_payload(A.card_from_questionnaire({"id": "qnr_1", "from_agent": "pm", "title": "Plan"}))
+    assert q["aps"]["category"] == "card.open" and q["kind"] == "questionnaire"
+
+
+def test_long_labels_still_fit_one_push():
+    long = {**FILED, "menu": _menu([_opt(i, "x" * 5000) for i in range(1, 5)] + [WRITE_IN])}
+    body = A.card_payload({**A.card_from_approval(long), "body": "y" * 10_000})
+    assert len(json.dumps(body).encode()) < 4096
+    assert all(o["label"].endswith("…") for o in body["options"])
+
+
+def test_the_size_is_counted_in_the_bytes_actually_sent():
+    """Review #767: the sender ASCII-escaped non-ASCII (6-12 bytes a character) while the cut counted characters, so
+    four long Spanish/emoji labels pushed a card past 4 KB and it got no push at all."""
+    wide = {**FILED, "menu": _menu([_opt(i, "ñ😀" * 150) for i in range(1, 5)] + [WRITE_IN])}
+    body = A.card_payload({**A.card_from_approval(wide), "body": "é" * 900})
+    assert A.payload_bytes(body) <= A.MAX_PAYLOAD_BYTES
+    assert "\\u" not in A.payload_body(body)                                          # sent as UTF-8, not escaped
+    small = A.card_payload({**A.card_from_approval({**FILED, "menu": _menu([_opt(1, "sí"), _opt(2, "no")])}), "body": "¿ok?"})
+    assert small["aps"]["category"] == "card.options" and small["options"][0]["label"] == "sí"
+
+
+def test_buttons_that_do_not_fit_are_dropped_before_the_push_is():
+    wide = {**FILED, "menu": _menu([_opt(i, "😀" * 200) for i in range(1, 5)] + [WRITE_IN])}
+    body = A.card_payload({**A.card_from_approval(wide), "body": "😀" * 1000})
+    assert A.payload_bytes(body) <= A.MAX_PAYLOAD_BYTES
+    assert body["aps"]["category"] == "card.open" and "options" not in body and "free_text" not in body
+    assert body["aps"]["alert"]["body"]                                                # still says what it is
+    posted = []
+    A.send_payload(body, "c", [{"token": "t", "bundle_id": "b", "platform": "iphone"}],
+                   provider=type("P", (), {"get": lambda self: "jwt", "invalidate": lambda self: None})(),
+                   post=lambda host, path, headers, data: posted.append(data) or (200, ""), unregister=lambda t: None)
+    assert posted == [A.payload_body(body)] and len(posted[0].encode("utf-8")) <= A.MAX_PAYLOAD_BYTES
+    titled = A.card_payload({**A.card_from_approval(FILED), "title": "😀" * 1000, "body": "😀" * 1000})
+    assert A.payload_bytes(titled) <= A.MAX_PAYLOAD_BYTES                                # a long title is shortened too

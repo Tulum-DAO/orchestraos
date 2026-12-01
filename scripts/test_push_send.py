@@ -58,6 +58,8 @@ def env(tmp_path, monkeypatch):
         monkeypatch.setenv(k, v)
     monkeypatch.delenv("ORCHESTRA_PUSH_BUNDLE_IDS", raising=False)
     monkeypatch.setattr(G, "gateway_token", lambda: FLEET_BEARER)
+    # answer_surface/answered_by ride a DDL gate; this host arms it by a ~/runtime sentinel, CI has none (#767 CI red)
+    monkeypatch.setenv("APPROVAL_DDL_ARMED", "m20260825_answer_attribution")
     ledger = ApprovalStore(db_path=str(tmp_path / "ledger.db")); ledger.migrate()
     qstore = QuestionnaireStore(db_path=str(tmp_path / "ledger.db")); qstore.migrate()
     monkeypatch.setattr(G, "ApprovalStore", lambda *a, **k: ledger)
@@ -101,7 +103,7 @@ def test_a_questionnaire_is_sent_as_one(env):
     qid = env.qstore.create("pm", "Launch plan", [{"prompt": "When?", "kind": "free_text"}])
     status, body = _send({"qnr_id": qid})
     assert status == 200 and body["sent"] == 1
-    assert env.fake.posts[0]["body"]["aps"]["category"] == "questionnaire"
+    assert env.fake.posts[0]["body"]["aps"]["category"] == "card.open"        # a questionnaire opens; no banner buttons
 
 
 def test_not_direct_or_not_ready_is_refused_and_sends_nothing(env, monkeypatch):
@@ -311,3 +313,79 @@ def test_a_dead_notifiers_claim_does_not_leave_the_card_without_a_push(env, monk
                              pid=4194000, pid_start="1", host=socket.gethostname())
     N.notify(rid, store=ledger)
     assert len(calls) == 1 and ntfy == [] and ledger.get(rid)["notified_at"]
+
+
+# ---------------- notification action buttons ----------------
+def test_a_filed_card_with_options_pushes_its_buttons(env):
+    _register(PHONE, WATCH)
+    rid = env.ledger.create(from_agent="builder", question="Ship it?", worker_kind="pane", kind="menu",
+                            options=["Ship", "Hold", "Other / Write-in..."],
+                            menu={"question": "Ship it?", "options": [
+                                {"n": "1", "label": "Ship", "input_kind": "direct"},
+                                {"n": "2", "label": "Hold", "input_kind": "direct"},
+                                {"n": "3", "label": "Other / Write-in...", "input_kind": "free_text"}]})
+    status, body = _send({"card_id": rid})
+    assert status == 200 and body["sent"] == 2
+    for post in env.fake.posts:                                  # the same buttons on the phone and the watch
+        assert post["body"]["aps"]["category"] == "card.options"
+        assert post["body"]["options"] == [{"n": "1", "label": "Ship"}, {"n": "2", "label": "Hold"}]
+        assert post["body"]["free_text"] is True
+
+
+def test_an_approve_card_pushes_approve_deny(env):
+    _register(PHONE)
+    _send({"card_id": _card(env.ledger)})
+    assert env.fake.posts[0]["body"]["aps"]["category"] == "card.approve"
+
+
+def _answer(payload):
+    r = asyncio.run(G.handle_answer(_Req(payload)))
+    return r.status, json.loads(r.body)
+
+
+def test_an_answer_from_a_notification_button_is_recorded_as_one_and_a_repeat_changes_nothing(env, monkeypatch):
+    monkeypatch.setattr(G.approval_resume, "fire_resume", lambda *a, **k: None)   # no agent is woken from a test
+    rid = _card(env.ledger)
+    assert _answer({"id": rid, "answer": "approve", "surface": "phone", "via": "notification"}) == \
+        (200, {"ok": True, "applied": True, "id": rid, "snoozed": None})
+    row = env.ledger.get(rid)
+    assert row["answer"] == "approve" and row["answer_surface"] == "notification" and row["answered_by"] == "operator"
+    status, again = _answer({"id": rid, "answer": "deny", "surface": "watch", "via": "notification"})
+    assert (status, again["error"]) == (409, "already_answered")         # the apps read 409 as "already handled"
+    assert env.ledger.get(rid)["answer"] == "approve"                    # never a second resolve
+    status, other = _answer({"id": rid, "answer": "deny", "surface": "phone"})
+    assert status == 200 and other["applied"] is False                   # other clients keep 200 {applied: false}
+
+
+def test_a_banner_button_cannot_answer_a_card_that_must_be_opened(env, monkeypatch):
+    """Review #767: an outward action attached to the card (even after its push went out) means the card is opened and
+    read; the gateway refuses the banner's answer and the card keeps waiting. The same card answered in the app works."""
+    monkeypatch.setattr(G.approval_resume, "fire_resume", lambda *a, **k: None)
+    rid = _card(env.ledger)
+    assert env.ledger.merge_evidence(rid, "action", {"hash": "h", "state": "asked"})   # attached after the push
+    status, body = _answer({"id": rid, "answer": "approve", "surface": "phone", "via": "notification"})
+    assert (status, body["error"]) == (403, "open_the_card")
+    assert env.ledger.get(rid)["status"] == "pending"
+    status, body = _answer({"id": rid, "answer": "approve", "surface": "phone"})
+    assert status == 200 and body["applied"] is True
+
+
+def test_a_ledger_row_whose_card_mirror_never_landed_still_refuses_the_banner(env, monkeypatch):
+    monkeypatch.setattr(G.approval_resume, "fire_resume", lambda *a, **k: None)
+    import outward_ledger
+    monkeypatch.setattr(outward_ledger, "_approval_store", lambda: env.ledger)
+    monkeypatch.setattr(outward_ledger, "_mirror", lambda row: None)          # the best-effort mirror failed
+    rid = _card(env.ledger)
+    outward_ledger.ask("send_email", {"to": "x"}, rid, "tester")
+    assert "action" not in (json.loads(env.ledger.get(rid).get("evidence") or "{}") or {})
+    status, body = _answer({"id": rid, "answer": "approve", "surface": "phone", "via": "notification"})
+    assert (status, body["error"]) == (403, "open_the_card") and env.ledger.get(rid)["status"] == "pending"
+
+
+def test_surface_stays_watch_or_phone_without_the_notification_marker(env, monkeypatch):
+    monkeypatch.setattr(G.approval_resume, "fire_resume", lambda *a, **k: None)
+    rid = _card(env.ledger)
+    _answer({"id": rid, "answer": "approve", "surface": "notification"})   # a bare surface claim is not the marker
+    assert env.ledger.get(rid)["answer_surface"] == "watch"
+    assert G._gateway_answer_tags({"surface": "phone", "via": "notification"}) == ("notification", "operator")
+    assert G._gateway_answer_tags({"surface": "phone", "via": "dashboard"}) == ("phone", "operator")

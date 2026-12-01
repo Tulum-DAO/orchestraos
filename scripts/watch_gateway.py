@@ -1294,8 +1294,15 @@ def _gateway_answer_tags(body):
     able to forge a DIFFERENT authenticated edge, so it is constrained to
     watch|phone (the app declares which); anything else falls back to 'watch'.
 
+    An answer from a notification's action button (the app sends via="notification" beside its watch|phone surface)
+    is recorded as surface 'notification'; which device it came from stays in answer_device.
+
     Returns (surface, answered_by). Never trust the body for the principal —
-    surface is audit-only and NEVER gates an authz decision (§ trust boundary)."""
+    surface is audit-only and NEVER gates an authz decision (§ trust boundary). The one thing the notification
+    marker does is NARROW what this answer may do (handle_answer refuses it on a card that must be opened): a client
+    that leaves it out is the operator answering in the app, as before."""
+    if (body or {}).get("via") == "notification":
+        return "notification", "operator"
     surface = (body or {}).get("surface")
     if surface not in ("watch", "phone"):
         surface = "watch"
@@ -1684,6 +1691,18 @@ async def handle_answer(request):
     # SERVER-SIDE (principal='operator' from the bearer, surface=watch|phone as the
     # app declares). A client-claimed answered_by is ignored (spoof guard).
     surface, answered_by = _gateway_answer_tags(data)
+    if surface == "notification":
+        # A banner button may answer only a card that would get buttons NOW (apns_sender.card_category, read at answer
+        # time): a card that runs an outward action, a gate, a screen mirror... must be opened and read. Judged here as
+        # well as at push time, because a card's action can be attached just after its push went out (review #767).
+        _row = store.get(data.get("id") or "")
+        try:
+            import apns_sender
+            _cat = apns_sender.banner_category(_row)[0] if _row is not None else apns_sender.CATEGORY_OPEN
+        except Exception:  # noqa: BLE001 -- not certain: the card is opened instead
+            _cat = "card.open"
+        if _cat == "card.open":
+            return _json({"ok": False, "error": "open_the_card", "id": data.get("id")}, status=403)
     # Delegate the validation + transition to the ONE shared core; fire=False so
     # the resume runs in the executor below (the menu free-text resume sleeps
     # between phases — must not block the event loop, byte-equivalent to before).
@@ -1697,6 +1716,10 @@ async def handle_answer(request):
         if result.get("why"):
             body["why"] = result["why"]
         return _json(body, status=result["status"])
+    if surface == "notification" and not result["applied"] and not result.get("snoozed"):
+        # A notification button answering a card that is no longer waiting: 409 (the apps read it as "already
+        # handled"). Every other client keeps 200 {applied: false}.
+        return _json({"ok": False, "error": "already_answered", "id": result["id"]}, status=409)
     resume_row = result.get("resume_row")
     if resume_row is not None:
         try:
