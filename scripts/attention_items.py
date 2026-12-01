@@ -29,7 +29,7 @@ from typing import Callable
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import attention_push  # noqa: E402
 
-SURFACES = ("web", "phone", "watch", "chat", "rule")
+SURFACES = ("web", "phone", "watch", "chat", "rule", "notification")
 _ANSWERED_STATUSES = ("answered", "resumed", "resolved_elsewhere", "resume_failed", "discarded",
                       "submitted", "stale_target")
 _GEN_SUFFIX = re.compile(r"-gen\d+$")

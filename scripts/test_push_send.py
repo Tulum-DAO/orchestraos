@@ -355,6 +355,19 @@ def test_an_answer_from_a_notification_button_is_recorded_as_one_and_a_repeat_ch
     assert status == 200 and other["applied"] is False                   # other clients keep 200 {applied: false}
 
 
+def test_a_banner_button_cannot_answer_a_card_that_must_be_opened(env, monkeypatch):
+    """Review #767: an outward action attached to the card (even after its push went out) means the card is opened and
+    read; the gateway refuses the banner's answer and the card keeps waiting. The same card answered in the app works."""
+    monkeypatch.setattr(G.approval_resume, "fire_resume", lambda *a, **k: None)
+    rid = _card(env.ledger)
+    assert env.ledger.merge_evidence(rid, "action", {"hash": "h", "state": "asked"})   # attached after the push
+    status, body = _answer({"id": rid, "answer": "approve", "surface": "phone", "via": "notification"})
+    assert (status, body["error"]) == (403, "open_the_card")
+    assert env.ledger.get(rid)["status"] == "pending"
+    status, body = _answer({"id": rid, "answer": "approve", "surface": "phone"})
+    assert status == 200 and body["applied"] is True
+
+
 def test_surface_stays_watch_or_phone_without_the_notification_marker(env, monkeypatch):
     monkeypatch.setattr(G.approval_resume, "fire_resume", lambda *a, **k: None)
     rid = _card(env.ledger)

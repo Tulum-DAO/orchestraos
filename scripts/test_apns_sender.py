@@ -303,6 +303,18 @@ def test_a_plain_approve_deny_card_gets_approve_and_deny():
     assert A.card_category({**row, "options": json.dumps(["approve", "deny", "hold"])})[0] == "card.open"
 
 
+def test_a_card_that_runs_something_outward_is_never_answered_from_a_banner():
+    """Review #767: one tap on Approve moved an outward-ledger action to approved without the banner showing the action;
+    a reply card's Send would sign a reply nobody read."""
+    plain = {"id": "apr_1", "kind": None, "options": json.dumps(["approve", "deny"])}
+    action = {**plain, "evidence": json.dumps({"action": {"hash": "h", "state": "asked"}})}
+    assert A.card_category(action) == ("card.open", [], False)
+    reply = {**FILED, "evidence": json.dumps({"send": {"text": "ok"}})}
+    assert A.card_category(FILED)[0] == "card.options" and A.card_category(reply)[0] == "card.open"
+    assert A.card_category({**plain, "evidence": "{not json"})[0] == "card.open"   # unreadable: not certain
+    assert A.card_category({**plain, "evidence": json.dumps({"assist": 1})})[0] == "card.approve"
+
+
 def test_a_task_for_you_gets_done_and_cant():
     assert A.card_category({"kind": "human_task", "options": json.dumps(["done", "cant", "snooze"])})[0] == "card.task"
 
@@ -352,3 +364,23 @@ def test_long_labels_still_fit_one_push():
     body = A.card_payload({**A.card_from_approval(long), "body": "y" * 10_000})
     assert len(json.dumps(body).encode()) < 4096
     assert all(o["label"].endswith("…") for o in body["options"])
+
+
+def test_the_size_is_counted_in_the_bytes_actually_sent():
+    """Review #767: the sender ASCII-escaped non-ASCII (6-12 bytes a character) while the cut counted characters, so
+    four long Spanish/emoji labels pushed a card past 4 KB and it got no push at all."""
+    wide = {**FILED, "menu": _menu([_opt(i, "ñ😀" * 150) for i in range(1, 5)] + [WRITE_IN])}
+    body = A.card_payload({**A.card_from_approval(wide), "body": "é" * 900})
+    assert A.payload_bytes(body) <= A.MAX_PAYLOAD_BYTES
+    assert A.payload_body(body).encode("utf-8") == A.payload_body(body).encode()       # what send_payload posts
+    assert "\\u" not in A.payload_body(body)                                          # sent as UTF-8, not escaped
+    small = A.card_payload({**A.card_from_approval({**FILED, "menu": _menu([_opt(1, "sí"), _opt(2, "no")])}), "body": "¿ok?"})
+    assert small["aps"]["category"] == "card.options" and small["options"][0]["label"] == "sí"
+
+
+def test_buttons_that_do_not_fit_are_dropped_before_the_push_is():
+    wide = {**FILED, "menu": _menu([_opt(i, "😀" * 200) for i in range(1, 5)] + [WRITE_IN])}
+    body = A.card_payload({**A.card_from_approval(wide), "body": "😀" * 1000})
+    assert A.payload_bytes(body) <= A.MAX_PAYLOAD_BYTES
+    assert body["aps"]["category"] == "card.open" and "options" not in body and "free_text" not in body
+    assert body["aps"]["alert"]["body"]                                                # still says what it is

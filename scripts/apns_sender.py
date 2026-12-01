@@ -36,6 +36,7 @@ HOSTS = {"production": "api.push.apple.com", "sandbox": "api.sandbox.push.apple.
 TOKEN_TTL_S = 50 * 60
 #: The alert body is cut to keep the whole payload well under APNs' 4 KB.
 BODY_MAX = 1000
+MAX_PAYLOAD_BYTES = 4096                 # APNs refuses a larger alert payload (PayloadTooLarge): the card gets no push
 LABEL_MAX = 200                         # an option button's label (the app shortens it further to fit)
 SUMMARY_COLLAPSE_ID = "orchestra-burst"
 PHONE_PLATFORMS = ("iphone", "ipad")
@@ -161,7 +162,24 @@ def card_payload(card: dict) -> dict:
         body["options"] = [{"n": o["n"], "label": _cut(o["label"], LABEL_MAX)} for o in card.get("options") or []]
     if body["aps"]["category"] in (CATEGORY_OPTIONS, CATEGORY_WORDS):
         body["free_text"] = bool(card.get("free_text"))
+    # Sized as sent (UTF-8, not ASCII-escaped): buttons that do not fit are dropped (the card opens instead), then the
+    # body is shortened, so a card never loses its push to its own buttons or words.
+    if payload_bytes(body) > MAX_PAYLOAD_BYTES:
+        body.pop("options", None)
+        body.pop("free_text", None)
+        body["aps"]["category"] = CATEGORY_OPEN
+    while payload_bytes(body) > MAX_PAYLOAD_BYTES and len(body["aps"]["alert"]["body"]) > 40:
+        body["aps"]["alert"]["body"] = _cut(body["aps"]["alert"]["body"], len(body["aps"]["alert"]["body"]) // 2)
     return body
+
+
+def payload_body(payload: dict) -> str:
+    """The exact JSON text sent to APNs (UTF-8: a non-ASCII character is its own bytes, not a 6-byte escape)."""
+    return json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
+
+
+def payload_bytes(payload: dict) -> int:
+    return len(payload_body(payload).encode("utf-8"))
 
 
 def summary_payload(n: int, *, quiet: bool) -> dict:
@@ -180,6 +198,16 @@ CATEGORY_TASK, CATEGORY_OPEN = "card.task", "card.open"
 _MENU_KEYS = {"options", "question"}            # a card an agent filed with --options: nothing captured from a screen
 
 
+def carries_outward_action(row: dict) -> bool:
+    """True when answering this card runs something outward: an outward-ledger action (evidence.action) or a signed
+    reply send (evidence.send). Such a card is always opened and read; a banner button never answers it (review #767)."""
+    try:
+        ev = json.loads(row.get("evidence") or "null")
+    except (TypeError, ValueError):
+        return True                                    # unreadable evidence: not certain, so open the card
+    return isinstance(ev, dict) and ("action" in ev or "send" in ev)
+
+
 def card_category(row: dict) -> tuple[str, list[dict], bool]:
     """(category, option buttons, takes own words) for a card row.
     card.approve: a plain approval whose verbs are exactly approve/deny. card.task: a task for you (done/can't).
@@ -188,6 +216,8 @@ def card_category(row: dict) -> tuple[str, list[dict], bool]:
     from an agent's screen, a safety gate, a grant, a permission prompt, more than 4 options, an unreadable row) is
     card.open."""
     kind = row.get("kind")
+    if carries_outward_action(row):
+        return CATEGORY_OPEN, [], False
     if kind == "human_task":
         return CATEGORY_TASK, [], False
     try:
@@ -278,7 +308,7 @@ def _post_one(post, provider, tok: dict, body: str, collapse_id: str):
 def send_payload(payload: dict, collapse_id: str, targets: list[dict], *, provider, post, unregister) -> dict:
     """Send one payload to each target. 410 Unregistered removes the token (APNs is the authority on a gone install);
     every other refusal keeps it. Never raises for one token; results carry fingerprints, not tokens."""
-    body = json.dumps(payload, separators=(",", ":"))
+    body = payload_body(payload)
     out = {"sent": 0, "failed": 0, "results": []}
     for tok in targets:
         row = {"fp": fingerprint(tok.get("token", "")), "platform": tok.get("platform"), "env": tok.get("env")}

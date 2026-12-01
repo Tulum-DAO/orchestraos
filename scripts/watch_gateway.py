@@ -1633,6 +1633,18 @@ async def handle_answer(request):
     # SERVER-SIDE (principal='operator' from the bearer, surface=watch|phone as the
     # app declares). A client-claimed answered_by is ignored (spoof guard).
     surface, answered_by = _gateway_answer_tags(data)
+    if surface == "notification":
+        # A banner button may answer only a card that would get buttons NOW (apns_sender.card_category, read at answer
+        # time): a card that runs an outward action, a gate, a screen mirror... must be opened and read. Judged here as
+        # well as at push time, because a card's action can be attached just after its push went out (review #767).
+        _row = store.get(data.get("id") or "")
+        try:
+            import apns_sender
+            _cat = apns_sender.card_category(_row)[0] if _row is not None else apns_sender.CATEGORY_OPEN
+        except Exception:  # noqa: BLE001 -- not certain: the card is opened instead
+            _cat = "card.open"
+        if _cat == "card.open":
+            return _json({"ok": False, "error": "open_the_card", "id": data.get("id")}, status=403)
     # Delegate the validation + transition to the ONE shared core; fire=False so
     # the resume runs in the executor below (the menu free-text resume sleeps
     # between phases — must not block the event loop, byte-equivalent to before).
