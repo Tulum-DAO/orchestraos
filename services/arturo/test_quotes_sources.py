@@ -58,7 +58,7 @@ EXAMPLES = {
     "hydrate-digest": ("ingest your hydrate digest at /tmp/x", {}, None),
     "fwd-from": ("[fwd from seat-b] the note", {}, None),
     "cron": ("[cron] nightly check", {}, None),
-    "voice-call-ended": ("Voice call ended: FYI the summary", {}, None),
+    "voice-call-ended": ("FYI from the bridge: Voice call ended, summary below", {}, None),
     "check-inbox": ("Check your inbox: python3 tool.py read", {}, None),
     "bash-output": ("<bash-stdout>ok</bash-stdout>", {}, None),
     "login-switched": ("The shared Claude login was switched to the spare", {}, None),
@@ -68,6 +68,26 @@ EXAMPLES = {
     "seat-resumed": ("You are seat-a, resumed (session 3) after a restart", {}, None),
     "seat-successor": ("You are the successor for canonical seat seat-a", {}, None),
     "seat-promoted": ("You are the newly promoted CANONICAL seat", {}, None),
+    # round 2: relayed words, fleet ids, more prefixes, headless job prompts
+    "from-tag": ("[from seat-a] the operator says go", {}, None),
+    "relayed": ("ok, relaying the operator's explicit go on the deploy", {}, None),
+    "msg-id": ("please answer " + "msg" + "_" + "0" * 8 + " today", {}, None),
+    "decision-id": ("see DEC-000001 for the call", {}, None),
+    "direct-inject": ("this is a Direct Inject from the dashboard", {}, None),
+    "relay-stage": ("RELAY STAGE 2: forward to the pm", {}, None),
+    "manual-rotation": ("MANUAL ROTATION of seat-a now", {}, None),
+    "rotation-grade": ("ROTATION GRADE: B, details follow", {}, None),
+    "wake-from": ("WAKE from gm: check the queue", {}, None),
+    "include-long-msg": ("Include [LONG-MSG part 2] next", {}, None),
+    "probe": ("probe 3 (latency) ping", {}, None),
+    "goal-extraction": ("You are a goal-extraction agent. Read the day", {}, None),
+    "memory-extraction": ("You are a memory extraction agent for the fleet", {}, None),
+    "distill-recording": ("Distill this recorded conversation into facts", {}, None),
+    "classify-recording": ("Classify each Pocket recording below by topic", {}, None),
+    "dream-agent": ("# You are the Dream Agent\nRun the nightly pass", {}, None),
+    "security-review": ("Review this change for security issues please", {}, None),
+    "role-play": ("You are role-playing a real person in a call", {}, None),
+    "agent-prompt": ("Context first.\nYou are a careful code reviewer. Check the diff.", {}, None),
 }
 
 
@@ -131,7 +151,7 @@ def test_text_change_moves_no_cli_id(tmp_path, reg):
     ("> line one of a mail\n> line two\n> line three\nmy answer: yes, go ahead", "my answer: yes, go ahead", 1, None),
     ("> only two quoted\n> lines here\nkeep all of this", "> only two quoted\n> lines here\nkeep all of this", 0,
      None),
-    ("see below\n[MSG from seat-a] the relayed note\nsecond line of it\n\nwhat do you make of it",
+    ("see below\n[MSG from seat-a] the forwarded note\nsecond line of it\n\nwhat do you make of it",
      "see below\n\nwhat do you make of it", 1, None),
 ])
 def test_clean_keeps_only_the_words_typed(raw, want, pasted, channel):
@@ -302,3 +322,59 @@ def test_recording_text_change_moves_no_id(tmp_path, reg):
     ia = [t for t in src.RecordingReader(tmp_path / "a", reg) if isinstance(t, src.Turn)][0]
     ib = [t for t in src.RecordingReader(tmp_path / "b", reg) if isinstance(t, src.Turn)][0]
     assert ia.quote_id == ib.quote_id and ia.turn_key == "0:1500"
+
+
+# --- round 2: near-miss texts that must stay the operator's -------------------------------------------------
+
+@pytest.mark.parametrize("text", [
+    "the voice call went fine, nothing ended early",       # "Voice call ended" absent
+    "we should not depend too much on the relay switch",  # "relay" starts past the first 30 chars
+    "You are right, let's go",                            # not an agent prompt
+    "decide on DEC-12 later",                             # too few digits for a decision id
+    "msg_store is the tool name",                          # not a message id
+])
+def test_near_misses_are_kept(text):
+    assert src.clean_cli_text(text)[0] is None
+
+
+# --- round 2: what the CLI reader records about EVERY user turn (skipped ones too) --------------------------
+
+def test_cli_reader_records_every_user_turn_seen(tmp_path, reg):
+    cli_file(tmp_path / "cli", "-work-x", SESSION, [
+        cli_row("You are a memory extraction agent. Extract the facts of the day now", 1, ts="2026-08-24T08:00:00Z"),
+        cli_row("ship it", 2, ts="2026-08-25T08:00:00Z"),
+        cli_row([{"type": "tool_result", "tool_use_id": "t", "content": "x"}], 3, ts="2026-08-25T09:00:00Z")])
+    r, turns = read_cli(tmp_path / "cli", reg)
+    seen = {u: (h, ts, sk) for u, h, ts, sk in r.seen}
+    assert len(seen) == 3 and min(ts for _, ts, _ in seen.values()) == "2026-08-24T08:00:00.000Z"
+    assert seen[uid(1)][0] == qs.norm_hash("You are a memory extraction agent. Extract the facts of the day now")
+    assert seen[uid(1)][2] is True and seen[uid(2)][2] is False
+    assert seen[uid(2)][0] is None                                   # under 12 chars: too short to match on
+    assert seen[uid(3)][0] is None                                   # a tool result has no typed text
+
+
+def test_day_reader_keeps_only_rows_before_the_horizon(tmp_path, reg):
+    write_jsonl(tmp_path / "day" / "2026-08-24.jsonl", [
+        day_row("words from before the transcripts", ts="2026-08-23T23:59:59Z"),
+        day_row("words on the horizon itself", ts="2026-08-24T08:00:00Z"),
+        day_row("words after it", ts="2026-08-25T00:00:00Z")])
+    r = src.CliDayReader(tmp_path / "day", reg, horizon="2026-08-24T08:00:00.000Z")
+    turns = [t for t in r if isinstance(t, src.Turn)]
+    assert [t.text for t in turns] == ["words from before the transcripts"]
+    assert dict(r.skips) == {"after-horizon": 2}
+    assert turns[0].raw_hash == qs.norm_hash("words from before the transcripts")
+
+
+# --- round 2: secrets are cut before the id and the insert ---------------------------------------------------
+
+def test_readers_redact_before_keying(tmp_path, reg):
+    secret = "gh" + "p_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"  # pragma: allowlist secret (fake test fixture)
+    cli_file(tmp_path / "cli", "-work-x", SESSION, [cli_row(f"use {secret} for the push", 1)])
+    _, (t,) = read_cli(tmp_path / "cli", reg)
+    assert t.text == "use [REDACTED:github] for the push" and t.meta["redacted"] == 1
+    write_jsonl(tmp_path / "day" / "2026-08-01.jsonl", [day_row(f"use {secret} for the push")])
+    (d,) = [x for x in src.CliDayReader(tmp_path / "day", reg) if isinstance(x, src.Turn)]
+    assert secret not in d.turn_key and d.turn_key == qs.key_cli_day("seat-a", "2026-08-01", d.ts, d.text)[2]
+    make_recording(tmp_path / "rec", "r", "rec-9", [(0, 1, "SPEAKER_0", f"the key is {secret}")])
+    (rt,) = [x for x in src.RecordingReader(tmp_path / "rec", reg) if isinstance(x, src.Turn)]
+    assert secret not in rt.text and rt.meta["redacted"] == 1

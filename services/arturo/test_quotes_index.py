@@ -131,3 +131,20 @@ def test_index_command_self_limits_cpu(store, monkeypatch, capsys):
     monkeypatch.setattr(fi, "fastembed_embedder", lambda threads: fake_embed)
     assert quotes_sync.main(["index"]) == 0
     assert yielded == [1] and json.loads(capsys.readouterr().out)["added"] == 5
+
+
+def test_search_can_leave_out_machine_suspects(store):
+    from services.arturo import quotes_score
+    qs.add_conversation(store, {"conv_id": "cli:s", "source": "cli", "source_ref": "s", "meta": {}})
+    for i, text in enumerate(["DEPLOY REPORT: the launch moved to monday", "the launch moved to monday, ok"]):
+        qs.add_quote(store, {"quote_id": f"cli-{i}", "source": "cli", "turn_key": f"u{i}", "conv_id": "cli:s",
+                             "seq": i, "ts": qs.iso_utc(i), "speaker": "op-one", "speaker_raw": "user",
+                             "speaker_how": "by-elimination", "text": text, "locator": f"f#{i}", "meta": {}})
+    store.commit()
+    quotes_score.rescore(store)
+    qi.sync(embed=fake_embed)
+    every = {h["quote_id"] for h in qs.search("launch moved monday", k=10, embed=fake_embed)}
+    assert {"cli-0", "cli-1"} <= every
+    calm = [h["quote_id"] for h in qs.search("launch moved monday", k=10, embed=fake_embed, max_suspect=0.3)]
+    assert "cli-1" in calm and "cli-0" not in calm
+    assert any(q.startswith("cli-") is False for q in calm)             # unscored (not by-elimination) stay in

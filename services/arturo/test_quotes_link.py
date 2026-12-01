@@ -1,4 +1,6 @@
 """Plan step 2: conversation-level project/company links and the people/operator alias registry. Synthetic only."""
+from pathlib import Path
+
 import pytest
 
 from services.arturo import quotes_link as ql
@@ -55,7 +57,7 @@ def test_person_for_label_exact_alias_only(reg):
 
 
 def test_cli_link_by_cwd_component(reg):
-    assert ql.link_cli("/work/seats/pm-bluebird/bluebird-dev", reg) == ("bluebird", None, "cwd")
+    assert ql.link_cli("/work/seats/pm-bluebird/bluebird-dev", reg) == ("bluebird", None, "seat")
     assert ql.link_cli("/work/repos/northwind/src", reg) == ("northwind", None, "cwd")
     assert ql.link_cli("/work/repos/acme-co/app", reg) == (None, "acme-co", "cwd")
     assert ql.link_cli("/work/repos/nw-portal", reg) == ("northwind", None, "cwd")
@@ -78,3 +80,52 @@ def test_text_link_needs_whole_words_and_ignores_short_aliases(reg):
     assert ql.link_text("bluebirds flew", [], reg) == (None, None, "none")
     assert ql.link_text("bb", ["bb bb"], reg) == (None, None, "none")              # 2-char alias never matches
     assert ql.link_text("Notes", ["the acme-co renewal"], reg) == (None, "acme-co", "title-alias")
+
+
+# --- round 2: seat -> parent -> project through the fleet registry ------------------------------------------
+
+CHAIN_PROJECTS = {
+    "bluebird": {"name": "Bluebird", "aliases": [], "agents": [], "pm": "pm-bb", "team": []},
+    "northwind": {"name": "Northwind", "aliases": [], "agents": [], "pm": "pm-north", "team": ["nw-design"]},
+}
+AGENTS = {
+    "bb-builder": {"cwd": "/work/seats/pm-bb/bb-builder", "parent": "pm-bb"},
+    "bb-helper": {"cwd": "/work/elsewhere/helper", "reports_to": "bb-builder"},
+    "pm-bb": {"cwd": "/work/seats/pm-bb"},
+    "loop-a": {"cwd": "/work/loop", "parent": "loop-b"},
+    "loop-b": {"parent": "loop-a"},
+}
+
+
+@pytest.fixture()
+def chain(tmp_path, monkeypatch):
+    make_registry(tmp_path, CHAIN_PROJECTS, ["acme-co"], {}, AGENTS)
+    return ql.Registry.load(tmp_path)
+
+
+def test_seat_dir_resolves_through_its_parent_pm(chain):
+    assert ql.link_cli("/work/seats/pm-bb/bb-builder/src/app", chain) == ("bluebird", None, "seat")
+
+
+def test_registry_cwd_and_reports_to_chain(chain):
+    assert ql.link_cli("/work/elsewhere/helper/x", chain) == ("bluebird", None, "seat")
+
+
+def test_a_worktree_belongs_to_its_seat(chain):
+    wt = Path.home() / "wt" / "bb-builder" / "feature-x"
+    assert ql.link_cli(str(wt), chain) == ("bluebird", None, "seat")
+
+
+def test_an_unregistered_seat_under_a_pm_dir_takes_the_pm(chain):
+    assert ql.link_cli("/work/seats/pm-north/brand-new-seat", chain) == ("northwind", None, "seat")
+    assert ql.link_cli("/work/seats/pm-north/nw-design", chain) == ("northwind", None, "seat")   # team member
+
+
+def test_a_parent_loop_or_unknown_seat_stays_null(chain):
+    assert ql.link_cli("/work/loop/x", chain) == (None, None, "none")
+    assert ql.link_seat("nobody", chain) == (None, None, "none")
+    assert ql.link_seat("bb-builder", chain) == ("bluebird", None, "seat")
+
+
+def test_company_still_comes_from_the_path(chain):
+    assert ql.link_cli("/work/seats/pm-bb/bb-builder/acme-co", chain) == ("bluebird", "acme-co", "seat")

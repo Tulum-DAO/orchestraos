@@ -1,0 +1,96 @@
+"""Plan step 2, round 2: the machine_suspect score (soft signals, none of which skips a turn on its own) and the
+template counts it reads. Synthetic data only."""
+import json
+import sqlite3
+
+import pytest
+
+from services.arturo import quotes_score as sc
+from services.arturo import quotes_store as qs
+
+LONG_TPL = "Please run the nightly checklist for the whole fleet and report every failing step back to me"
+
+
+@pytest.mark.parametrize("rule,text", [
+    ("shouty-lead", "STATUS UPDATE: all green"),
+    ("shouty-lead", "NIGHTLY RUN(3) finished"),
+    ("fleet-path", "open scripts/agent-orchestra/state and look"),
+    ("fleet-path", "read /tmp/agent-notes first"),
+    ("fleet-path", "use msg_store.py to send it"),
+    ("seat-name", "ask bluebird-gen12 about it"),
+    ("seat-name", "ask seat-g4 about it"),
+    ("seat-name", "ask bluebird-dev about it"),
+    ("long", "word " * 400),
+])
+def test_each_text_signal_fires_alone_with_its_weight(rule, text):
+    score, rules = sc.score_text(text)
+    assert rules == [rule] and score == pytest.approx(sc.WEIGHTS[rule])
+
+
+def test_plain_words_score_zero():
+    assert sc.score_text("move the launch to friday please") == (0.0, [])
+    assert sc.score_text("Status: fine, nothing new")[1] == []           # not shouty: lower case follows
+
+
+def test_count_signals_and_the_combination():
+    s, rules = sc.score_text(LONG_TPL, text_convs=2, prefix_convs=3)
+    assert rules == ["near-template"] and s == pytest.approx(sc.WEIGHTS["near-template"])
+    s, rules = sc.score_text(LONG_TPL, text_convs=3, prefix_convs=3)
+    assert rules == ["became-template"]                                 # the full match subsumes the prefix one
+    s, rules = sc.score_text("STATUS UPDATE: ask bluebird-dev", text_convs=0)
+    w = sc.WEIGHTS
+    assert rules == ["shouty-lead", "seat-name"]
+    assert s == pytest.approx(1 - (1 - w["shouty-lead"]) * (1 - w["seat-name"]))
+    assert 0.0 <= sc.score_text("STATUS: x scripts/agent-orchestra bluebird-dev " + "y" * 1600,
+                                text_convs=5, prefix_convs=5)[0] <= 1.0
+
+
+def test_template_keys_only_for_long_texts():
+    assert sc.template_keys("short text") is None
+    th, ph = sc.template_keys(LONG_TPL)
+    assert th == qs.norm_hash(LONG_TPL)
+    assert ph == sc.template_keys(LONG_TPL + " and more words at the end")[1]       # same 60-char prefix
+
+
+def _store(tmp_path):
+    con = qs.open_db(str(tmp_path / "quotes.db"))
+    for i, (how, text) in enumerate([("by-elimination", "STATUS UPDATE: done"), ("by-elimination", "plain words"),
+                                     ("source-field", "STATUS UPDATE: voice side"),
+                                     ("by-elimination", LONG_TPL)]):
+        conv = f"cli:s{i}"
+        qs.add_conversation(con, {"conv_id": conv, "source": "cli", "source_ref": f"s{i}", "meta": {}})
+        qs.add_quote(con, {"quote_id": f"q{i}", "source": "cli", "turn_key": f"u{i}", "conv_id": conv, "seq": i,
+                           "ts": qs.iso_utc(i), "speaker": "op-one", "speaker_raw": "user", "speaker_how": how,
+                           "text": text, "locator": f"f#{i}", "meta": {}})
+    con.commit()
+    return con
+
+
+def test_rescore_covers_by_elimination_quotes_and_is_idempotent(tmp_path):
+    con = _store(tmp_path)
+    assert sc.rescore(con) == 3
+    rows = {r[0]: (r[1], json.loads(r[2])) for r in con.execute("SELECT quote_id, machine_suspect, rules FROM quote_scores")}
+    assert set(rows) == {"q0", "q1", "q3"}                               # the voice quote is not by elimination
+    assert rows["q0"] == (pytest.approx(sc.WEIGHTS["shouty-lead"]), ["shouty-lead"])
+    assert rows["q1"] == (0.0, [])
+    before = con.total_changes
+    assert sc.rescore(con) == 0 and con.total_changes == before
+
+
+def test_a_turn_that_becomes_a_template_later_is_flagged_on_rescore(tmp_path):
+    con = _store(tmp_path)
+    sc.rescore(con)
+    th, ph = sc.template_keys(LONG_TPL)
+    sc.note_candidates(con, [(th, ph, "cli:s3"), (th, ph, "cli-day:a:2026-08-01"), (th, ph, "cli-day:b:2026-08-01")])
+    assert sc.rescore(con) == 1
+    s, rules = con.execute("SELECT machine_suspect, rules FROM quote_scores WHERE quote_id = 'q3'").fetchone()
+    assert json.loads(rules) == ["became-template"] and s == pytest.approx(sc.WEIGHTS["became-template"])
+    assert con.execute("SELECT text FROM quotes WHERE quote_id = 'q3'").fetchone()[0] == LONG_TPL   # never deleted
+
+
+def test_scores_table_is_mutable_quotes_are_not(tmp_path):
+    con = _store(tmp_path)
+    sc.rescore(con)
+    con.execute("UPDATE quote_scores SET machine_suspect = 0.5 WHERE quote_id = 'q1'")
+    with pytest.raises(sqlite3.DatabaseError):
+        con.execute("UPDATE quotes SET text = 'x' WHERE quote_id = 'q1'")

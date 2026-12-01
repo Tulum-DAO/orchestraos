@@ -14,7 +14,18 @@ transcript turns already kept. `--max-rows` stops after that many new quotes; th
 `reconcile` re-reads every source from scratch with the same readers and the same de-dup, writes nothing, and
 prints per source: raw rows seen, skipped by reason, de-dup merges by kind, how many of the expected quotes are
 in the store, and `unexplained` = raw - skipped - merged - in_db, which must be 0 (also `missing` and `extra`).
+It also reports, per source, the redactions (turns, secrets), `stored_then_template` (turns stored before
+their text became a template: never deleted, scored instead), the transcript horizon, and over the store the
+machine_suspect histogram and how many by-elimination quotes have no score yet.
 Exit status 0 only when every source reconciles.
+
+Round 2 rules (the CLI audit found machine text stored as the operator):
+  - cli-day keeps only rows before the transcript horizon (the earliest transcript user turn seen, from the
+    cli_seen table), and drops rows that cite, or repeat the text of, a transcript turn the CLI reader skipped.
+  - template: a long text kept in 3+ conversations across cli and cli-day is machine-made. The counts are
+    corpus-wide (text_convs keeps every run's), computed before anything is inserted.
+  - every text is redacted before its id is computed (quotes_redact), and every by-elimination quote is
+    rescored after each sync (quotes_score).
 
 CPU (the host's shared-CPU rule): run as
     flock -w 3600 /tmp/heavy-job.lock nice -n 19 taskset -c 6,7 env OMP_NUM_THREADS=2 python3 -m ...
@@ -29,6 +40,7 @@ from collections import Counter
 
 from services.arturo import facts_index as fi
 from services.arturo import quotes_link as ql
+from services.arturo import quotes_score as qsc
 from services.arturo import quotes_sources as src
 from services.arturo import quotes_store as qs
 
@@ -79,15 +91,13 @@ def _link(t, conv, reg):
     if t.source == "cli":
         return ql.link_cli(t.cwd, reg)
     if t.source == "cli-day":
-        p, c, how = ql.link_cli("/" + str((t.conv_meta or {}).get("agent") or ""), reg)
-        return p, c, ("seat" if how == "cwd" else how)
+        return ql.link_seat((t.conv_meta or {}).get("agent"), reg)
     return ql.link_text(t.title, conv.texts, reg)
 
 
 def _finalize(con, convs, reg):
     for conv_id, conv in convs.items():
-        widen = conv.first and conv.last
-        if widen:
+        if conv.first and conv.last:
             qs.widen_bounds(con, conv_id, conv.first, conv.last)
         row = con.execute("SELECT project, company, link_how FROM conversations WHERE conv_id = ?",
                           (conv_id,)).fetchone()
@@ -104,16 +114,81 @@ def _new_stats():
             "unchanged_files": 0}
 
 
-def _run_source(con, source, reg, dedup, max_rows, budget):
-    """One source through reader -> de-dup -> store. Returns (stats, stopped_early)."""
-    reader = _reader(source, reg, _checkpoints(con, source))
+# --- the CLI family: transcripts and day files are planned together -----------------------------------------
+
+def _db_convs(con, hashes):
+    out = {}
+    hs = list(hashes)
+    for i in range(0, len(hs), 500):
+        chunk = hs[i:i + 500]
+        for h, c in con.execute(f"SELECT text_hash, conv_id FROM text_convs WHERE text_hash IN "
+                                f"({', '.join('?' * len(chunk))})", chunk):
+            out.setdefault(h, set()).add(c)
+    return out
+
+
+class _CliPlan:
+    """Read the transcripts and the day files, then decide before anything is stored:
+      - every transcript user turn seen (skipped ones too) fixes the horizon and feeds the day-row de-dup;
+      - day rows at or after the horizon are skipped (`after-horizon`), the transcripts hold that period;
+      - de-dup verdicts, in reading order (transcripts first);
+      - the template rule: a long text kept in TEMPLATE_MIN_CONVS+ conversations, counting this run's turns and
+        every conversation recorded by earlier runs (text_convs), is machine-made and skipped (`template`)."""
+
+    def __init__(self, reg, dedup, want_cli, want_day, cp_cli=None, cp_day=None, db_convs=None):
+        self.items = {"cli": [], "cli-day": []}
+        self.readers = {}
+        self.verdict = {}
+        self.error = None
+        self.seen = []
+        if want_cli:
+            r = src.CliReader(None, reg, cp_cli)
+            self.items["cli"] = list(r)
+            self.readers["cli"] = r
+            self.seen = r.seen
+            dedup.note_seen(r.seen)
+        self.horizon = dedup.horizon
+        if want_day:
+            if self.horizon is None:
+                self.error = "no transcript user turn seen yet: sync cli first (the horizon comes from it)"
+            else:
+                r = src.CliDayReader(None, reg, cp_day, horizon=self.horizon)
+                self.items["cli-day"] = list(r)
+                self.readers["cli-day"] = r
+        convs = {}
+        self.candidates = []
+        for s in ("cli", "cli-day"):
+            for t in self.items[s]:
+                if not isinstance(t, src.Turn):
+                    continue
+                kind = dedup.check(t)
+                if kind:
+                    self.verdict[id(t)] = kind
+                    continue
+                dedup.add(t)
+                keys = qsc.template_keys(t.text)
+                if keys:
+                    self.candidates.append((keys[0], keys[1], t.conv_id))
+                    convs.setdefault(keys[0], set()).add(t.conv_id)
+        earlier = db_convs(convs.keys()) if db_convs else {}
+        self.templates = {h for h, c in convs.items() if len(c | earlier.get(h, set())) >= qsc.TEMPLATE_MIN_CONVS}
+
+    def is_template(self, t):
+        keys = qsc.template_keys(t.text)
+        return bool(keys) and keys[0] in self.templates
+
+
+def _store(con, source, items, reader, decide, reg, max_rows, budget):
+    """Items (Turns and FileDone marks) -> the store. `decide(turn)` returns ("merge", kind), ("skip", reason),
+    or ("keep", None). Returns (stats, stopped_early)."""
     st = _new_stats()
+    extra_skips = Counter()
     convs = {}
     known = set()
     start_changes = con.total_changes
     cp_changes = 0
     stopped = False
-    for item in reader:
+    for item in items:
         if isinstance(item, src.FileDone):
             _finalize(con, convs, reg)
             convs.clear()
@@ -125,11 +200,13 @@ def _run_source(con, source, reg, dedup, max_rows, budget):
             con.commit()
             continue
         t = item
-        kind = dedup.check(t)
-        if kind:
-            st["merged"][kind] += 1
+        what, why = decide(t)
+        if what == "merge":
+            st["merged"][why] += 1
             continue
-        dedup.add(t)
+        if what == "skip":
+            extra_skips[why] += 1
+            continue
         cid = t.conv_id
         if cid not in convs:
             convs[cid] = _Conv(t)
@@ -155,29 +232,67 @@ def _run_source(con, source, reg, dedup, max_rows, budget):
             break
     _finalize(con, convs, reg)
     con.commit()
-    st["raw"], st["skipped"], st["unchanged_files"] = reader.raw, reader.skips, reader.unchanged
+    st["raw"], st["unchanged_files"] = reader.raw, reader.unchanged
+    st["skipped"] = reader.skips + extra_skips
     st["changed"] = con.total_changes - start_changes - cp_changes
     return st, stopped
+
+
+def _stream_decider(dedup):
+    def decide(t):
+        kind = dedup.check(t)
+        if kind:
+            return "merge", kind
+        dedup.add(t)
+        return "keep", None
+    return decide
 
 
 def _jsonable(st):
     return {k: (dict(sorted(v.items())) if isinstance(v, Counter) else v) for k, v in st.items()}
 
 
+def _exists(con, qid):
+    return con.execute("SELECT 1 FROM quotes WHERE quote_id = ?", (qid,)).fetchone() is not None
+
+
 def sync(source=None, max_rows=None, db_path=None):
-    """Read the sources into quotes.db. Returns {source: stats} for each source run."""
+    """Read the sources into quotes.db, then rescore. Returns {source: stats} for each source run."""
     reg = ql.Registry.load(qs.orchestra_dir())
     con = qs.open_db(db_path)
     try:
         dedup = src.Dedup.from_db(con)
-        out, budget = {}, [0]
-        for s in SOURCE_ORDER:
-            if source and s != source:
+        want = [s for s in SOURCE_ORDER if not source or s == source]
+        out, budget, stopped = {}, [0], False
+        if "cli" in want or "cli-day" in want:
+            plan = _CliPlan(reg, dedup, "cli" in want, "cli-day" in want, _checkpoints(con, "cli"),
+                            _checkpoints(con, "cli-day"), lambda hs: _db_convs(con, hs))
+            with con:
+                con.executemany("INSERT OR IGNORE INTO cli_seen(uuid, raw_hash, ts, skipped) VALUES (?, ?, ?, ?)",
+                                [(u, h, ts, int(sk)) for u, h, ts, sk in plan.seen])
+                qsc.note_candidates(con, plan.candidates)
+
+            def decide(t):
+                kind = plan.verdict.get(id(t))
+                if kind:
+                    return "merge", kind
+                if plan.is_template(t) and not _exists(con, t.quote_id):
+                    return "skip", "template"
+                return "keep", None
+            for s in ("cli", "cli-day"):
+                if s not in want or stopped:
+                    continue
+                if s == "cli-day" and plan.error:
+                    out[s] = {"error": plan.error}
+                    continue
+                st, stopped = _store(con, s, plan.items[s], plan.readers[s], decide, reg, max_rows, budget)
+                out[s] = _jsonable(st)
+        for s in ("voice", "recording"):
+            if s not in want or stopped:
                 continue
-            st, stopped = _run_source(con, s, reg, dedup, max_rows, budget)
+            st, stopped = _store_stream(con, s, reg, dedup, max_rows, budget)
             out[s] = _jsonable(st)
-            if stopped:
-                break
+        qsc.rescore(con)
         with con:
             con.execute("INSERT INTO meta(key, value) VALUES ('synced_at', ?) ON CONFLICT(key) DO UPDATE SET "
                         "value = excluded.value", (time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),))
@@ -186,13 +301,22 @@ def sync(source=None, max_rows=None, db_path=None):
         con.close()
 
 
+def _store_stream(con, source, reg, dedup, max_rows, budget):
+    reader = _reader(source, reg, _checkpoints(con, source))
+    return _store(con, source, reader, reader, _stream_decider(dedup), reg, max_rows, budget)
+
+
+def _redaction(turns):
+    n = [t.meta.get("redacted", 0) for t in turns if t.meta.get("redacted")]
+    return {"turns": len(n), "secrets": sum(n)}
+
+
 def reconcile(db_path=None):
     """Re-read every source from scratch (no writes) and check the store against it. See the module doc."""
     db_path = db_path or qs.default_db_path()
     reg = ql.Registry.load(qs.orchestra_dir())
-    have = {}
-    texts = {}
-    rec_rows = []
+    have, texts, rec_rows = {}, {}, []
+    hist, unscored = qsc.histogram(None), 0
     if os.path.exists(db_path):
         con = qs.open_ro(db_path)
         try:
@@ -203,33 +327,59 @@ def reconcile(db_path=None):
                     texts.setdefault(source, []).append(text)
                 elif source == "recording":
                     rec_rows.append((speaker, raw))
+            hist = qsc.histogram(con)
+            unscored = con.execute("SELECT COUNT(*) FROM quotes q LEFT JOIN quote_scores s USING (quote_id) "
+                                   "WHERE q.speaker_how = 'by-elimination' AND s.quote_id IS NULL").fetchone()[0]
         finally:
             con.close()
     dedup = src.Dedup()
-    out = {}
-    ok = True
+    plan = _CliPlan(reg, dedup, True, True)
+    out, ok = {}, plan.error is None
     for s in SOURCE_ORDER:
-        reader = _reader(s, reg)
-        merged = Counter()
-        expected = set()
-        for item in reader:
+        stored = have.get(s, set())
+        merged, skipped, expected, kept = Counter(), Counter(), set(), []
+        then_template = 0
+        if s in ("cli", "cli-day"):
+            reader = plan.readers.get(s)
+            items = plan.items[s]
+        else:
+            reader = _reader(s, reg)
+            items = reader
+        for item in items:
             if isinstance(item, src.FileDone):
                 continue
-            kind = dedup.check(item)
+            if s in ("cli", "cli-day"):
+                kind = plan.verdict.get(id(item))
+                if not kind and plan.is_template(item):
+                    if item.quote_id in stored:
+                        then_template += 1            # stored before it became a template: scored, never deleted
+                    else:
+                        skipped["template"] += 1
+                        continue
+            else:
+                kind = dedup.check(item)
+                if not kind:
+                    dedup.add(item)
             if kind:
                 merged[kind] += 1
                 continue
-            dedup.add(item)
             expected.add(item.quote_id)
-        stored = have.get(s, set())
+            kept.append(item)
+        if reader is not None:
+            skipped = reader.skips + skipped
         in_db = len(expected & stored)
-        r = {"raw": reader.raw, "skipped": dict(sorted(reader.skips.items())), "merged": dict(sorted(merged.items())),
-             "expected": len(expected), "in_db": in_db, "missing": len(expected - stored),
-             "extra": len(stored - expected)}
+        r = {"raw": reader.raw if reader else 0, "skipped": dict(sorted(skipped.items())),
+             "merged": dict(sorted(merged.items())), "expected": len(expected), "in_db": in_db,
+             "missing": len(expected - stored), "extra": len(stored - expected), "redacted": _redaction(kept)}
         r["unexplained"] = r["raw"] - sum(r["skipped"].values()) - sum(r["merged"].values()) - in_db
         if s in ("cli", "cli-day"):
+            r["stored_then_template"] = then_template
             r["machine_marked_stored"] = sum(1 for t in texts.get(s, ()) if src.text_skip_reason(t))
             ok = ok and r["machine_marked_stored"] == 0
+        if s == "cli":
+            r["horizon"] = plan.horizon
+        if s == "cli-day" and plan.error:
+            r["error"] = plan.error
         if s == "voice":
             r["raw_by_store"] = dict(sorted(reader.raw_by_store.items()))
         if s == "recording":
@@ -241,7 +391,9 @@ def reconcile(db_path=None):
                                             if sp is None and raw and not qs.is_generic(raw))}
         ok = ok and r["unexplained"] == 0 and r["extra"] == 0 and r["missing"] == 0
         out[s] = r
-    out["ok"] = ok
+    out["machine_suspect"] = hist
+    out["unscored"] = unscored
+    out["ok"] = ok and unscored == 0
     return out
 
 
@@ -283,6 +435,8 @@ def main(argv=None):
     t0 = time.time()
     if a.cmd == "sync":
         out = sync(a.source, a.max_rows)
+        print(json.dumps(out, sort_keys=True))
+        return 1 if any("error" in v for v in out.values()) else 0
     elif a.cmd == "index":
         from services.arturo import quotes_index  # noqa: PLC0415
         out = quotes_index.sync(max_rows=a.max_rows, batch=a.batch)

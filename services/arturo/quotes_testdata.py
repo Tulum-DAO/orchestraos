@@ -69,12 +69,14 @@ def make_recording(root, slug, recording_id, segments, title="Weekly sync", crea
     return d
 
 
-def make_registry(orchestra_dir, projects=None, clients=None, people=None):
-    """projects: {slug: {"aliases": [...], "agents": [...]}}; clients: [slug]; people: {slug: {...}}."""
+def make_registry(orchestra_dir, projects=None, clients=None, people=None, agents=None):
+    """projects: {slug: {"aliases": [...], "agents": [...], "pm": ..., "team": [...]}}; clients: [slug];
+    people: {slug: {...}}; agents: the fleet registry's {id: {"cwd": ..., "parent": ...}}."""
     k = Path(orchestra_dir) / "state" / "knowledge"
     k.mkdir(parents=True, exist_ok=True)
     (k / "projects.json").write_text(json.dumps(projects or {}))
     (k / "people.json").write_text(json.dumps(people or {}))
+    (Path(orchestra_dir) / "registry.json").write_text(json.dumps({"agents": agents or {}}))
     for c in clients or []:
         cd = Path(orchestra_dir) / "state" / "clients" / c
         cd.mkdir(parents=True, exist_ok=True)

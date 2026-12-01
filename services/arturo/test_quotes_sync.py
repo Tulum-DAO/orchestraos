@@ -10,6 +10,8 @@ from services.arturo.quotes_testdata import (cli_file, cli_row, day_row, make_re
                                              make_threads_db, uid, world, write_jsonl)
 
 A, B = uid(9002), uid(9001)          # B sorts first by path; A is the original session (earliest timestamp)
+TEMPLATE = "Run the standard morning checklist for this seat and report each failing step back to the pm"
+SECRET = "gh" + "p_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"  # pragma: allowlist secret (fake test fixture)
 
 
 def build(paths):
@@ -26,22 +28,31 @@ def build(paths):
         cli_row("Context: This summary will be shown in a list", 3, session=A, cwd=cwd),
         cli_row("<pasted_content>log</pasted_content>\nwhy did the deploy fail here", 4, session=A, cwd=cwd,
                 ts="2026-10-01T10:05:00Z"),
+        cli_row("please summarise the open pull requests for me", 7, session=A, cwd=cwd, ts="2026-10-01T10:10:00Z",
+                entrypoint="sdk-cli"),                                       # a headless prompt: skipped
+        cli_row(TEMPLATE, 8, session=A, cwd=cwd, ts="2026-10-01T10:20:00Z"),
     ])
     # a forked session copies turn 1 under the same uuid into a new file with its own session id
     cli_file(paths["cli"], "-work-seats-bluebird-dev", B, [
         cli_row("ship the hotfix today", 1, session=B, ts="2026-10-01T10:00:00Z", cwd=cwd),
         cli_row("and tell the team", 5, session=B, ts="2026-10-01T11:00:00Z", cwd=cwd),
+        cli_row(TEMPLATE, 9, session=B, ts="2026-10-01T11:10:00Z", cwd=cwd),
     ])
     cli_file(paths["cli"], "-tmp-claude-1001-x-scratchpad", uid(9003), [cli_row("a probe", 6, session=uid(9003))])
+    # the transcript horizon is 09:00 on 10-01 (turn 10, the earliest transcript user turn)
     write_jsonl(paths["day"] / "2026-10-01.jsonl", [
-        day_row("ship the hotfix today", ts="2026-10-01T10:01:30Z", agent="bluebird-dev"),     # 90 s: same turn
-        day_row("ship the hotfix today", ts="2026-10-01T10:03:20Z", agent="bluebird-dev"),     # 200 s: a new one
-        day_row("tell the team, reworded", ts="2026-10-01T11:00:00Z", agent="bluebird-dev",
-                citation={"transcript": "x", "uuid": uid(5), "part": 0}),                    # cites turn 5
+        day_row("start with the release notes", ts="2026-10-01T08:59:30Z", agent="bluebird-dev"),  # 30 s: same turn
+        day_row("ship the hotfix today", ts="2026-10-01T10:01:30Z", agent="bluebird-dev"),         # after the horizon
+        day_row("tell the team, reworded", ts="2026-10-01T08:00:00Z", agent="bluebird-dev",
+                citation={"transcript": "x", "uuid": uid(5), "part": 0}),                        # cites turn 5
+        day_row("please summarise the open pull requests for me", ts="2026-10-01T07:00:00Z",
+                agent="bluebird-dev"),                                       # the skipped headless prompt again
         day_row("hook output", actor="hook"),
+        day_row("an operator note typed before transcripts existed", ts="2026-10-01T06:00:00Z", agent="bluebird-dev"),
     ])
     write_jsonl(paths["day"] / "2026-08-01.jsonl", [
-        day_row("old words from before the transcripts", ts="2026-08-01T10:00:00Z", agent="seat-old")])
+        day_row("old words from before the transcripts", ts="2026-08-01T10:00:00Z", agent="seat-old"),
+        day_row(TEMPLATE, ts="2026-08-01T11:00:00Z", agent="seat-old")])           # third conversation: a template
     make_threads_db(paths["threads"], [("thread-1", "Northwind call")],
                     [("thread-1", 1, "user", "what is on today", 1790000000.0),
                      ("thread-1", 2, "assistant", "two meetings", 1790000001.0)])
@@ -64,7 +75,7 @@ def build(paths):
         (5.0, 6.0, "Patty", ""),
     ], title="Bluebird weekly")
     make_recording(paths["rec"], "2026-10-03-generic", "rec-2", [(0, 1, "SPEAKER_0", "hello"),
-                                                                 (1, 2, "Unknown Speaker 1", "hi there")],
+                                                                 (1, 2, "Unknown Speaker 1", f"hi, key {SECRET}")],
                    title="Untitled")
 
 
@@ -87,7 +98,8 @@ def dump(paths):
     con = sqlite3.connect(paths["db"])
     try:
         return {t: con.execute(f"SELECT * FROM {t} ORDER BY 1, 2").fetchall()
-                for t in ("conversations", "quotes", "speaker_map", "speaker_history")}
+                for t in ("conversations", "quotes", "speaker_map", "speaker_history", "quote_scores", "text_convs",
+                          "prefix_convs", "cli_seen")}
     finally:
         con.close()
 
@@ -107,14 +119,57 @@ def test_uuid_dedup_across_a_forked_copy_earliest_file_owns(w):
     assert q(w, "SELECT COUNT(*) FROM quotes WHERE turn_key = ?", uid(5)) == [(1,)]
 
 
-def test_session_lost_rows_dedup_against_transcripts_within_two_minutes(w):
+def test_session_lost_rows_only_before_the_horizon_and_not_seen_in_transcripts(w):
     rep = sync.sync()
-    assert rep["cli-day"]["merged"] == {"cli-text": 1, "uuid": 1}
+    assert rep["cli-day"]["merged"] == {"cli-text": 1, "transcript-skipped-text": 1, "transcript-uuid": 1}
+    assert rep["cli-day"]["skipped"] == {"actor-hook": 1, "after-horizon": 1, "template": 1}
     day = q(w, "SELECT conv_id, ts, text FROM quotes WHERE source = 'cli-day' ORDER BY ts")
     assert day == [("cli-day:seat-old:2026-08-01", "2026-08-01T10:00:00.000Z", "old words from before the transcripts"),
-                   ("cli-day:bluebird-dev:2026-10-01", "2026-10-01T10:03:20.000Z", "ship the hotfix today")]
+                   ("cli-day:bluebird-dev:2026-10-01", "2026-10-01T06:00:00.000Z",
+                    "an operator note typed before transcripts existed")]
+    assert q(w, "SELECT MIN(ts) FROM cli_seen") == [("2026-10-01T09:00:00.000Z",)]
     assert q(w, "SELECT source, session_lost FROM conversations WHERE conv_id = 'cli-day:seat-old:2026-08-01'") == \
         [("cli", 1)]
+
+
+def test_template_text_in_three_conversations_is_never_stored(w):
+    rep = sync.sync()
+    assert rep["cli"]["skipped"]["template"] == 2
+    assert q(w, "SELECT COUNT(*) FROM quotes WHERE text = ?", TEMPLATE) == [(0,)]
+
+
+def test_a_text_that_becomes_a_template_later_is_scored_not_deleted(w, tmp_path):
+    rm = w["day"] / "2026-08-01.jsonl"
+    write_jsonl(rm, [day_row("old words from before the transcripts", ts="2026-08-01T10:00:00Z", agent="seat-old")])
+    sync.sync()
+    assert q(w, "SELECT COUNT(*) FROM quotes WHERE text = ?", TEMPLATE) == [(2,)]    # two conversations: kept
+    cli_file(w["cli"], "-work-seats-bluebird-dev", uid(9004), [cli_row(TEMPLATE, 11, session=uid(9004),
+                                                                       ts="2026-10-02T08:00:00Z")])
+    rep = sync.sync()
+    assert rep["cli"]["skipped"] == {"template": 1}
+    rows = q(w, "SELECT s.rules FROM quotes q JOIN quote_scores s USING (quote_id) WHERE q.text = ?", TEMPLATE)
+    assert [json.loads(r[0]) for r in rows] == [["became-template"], ["became-template"]]
+    rec = sync.reconcile()
+    assert rec["ok"] is True and rec["cli"]["stored_then_template"] == 2
+
+
+def test_secrets_never_reach_the_store(w):
+    sync.sync()
+    assert q(w, "SELECT COUNT(*) FROM quotes WHERE text LIKE ?", f"%{SECRET}%") == [(0,)]
+    (meta,) = q(w, "SELECT meta FROM quotes WHERE text LIKE '%[REDACTED:github]%'")[0]
+    assert json.loads(meta)["redacted"] == 1
+
+
+def test_every_by_elimination_quote_is_scored(w):
+    sync.sync()
+    assert q(w, "SELECT COUNT(*) FROM quotes WHERE speaker_how = 'by-elimination'") == [(6,)]
+    assert q(w, "SELECT COUNT(*) FROM quote_scores") == [(6,)]
+
+
+def test_cli_day_alone_needs_the_transcripts_first(w, capsys):
+    assert sync.main(["sync", "--source", "cli-day"]) == 1
+    assert "sync cli first" in json.loads(capsys.readouterr().out)["cli-day"]["error"]
+    assert q(w, "SELECT COUNT(*) FROM quotes") == [(0,)]
 
 
 def test_voice_one_copy_per_text_speaker_and_two_seconds(w):
@@ -150,7 +205,7 @@ def test_a_generic_label_stays_null_through_a_full_sync(w):
 def test_links_per_conversation_and_inherited_by_quotes(w):
     sync.sync()
     conv = {r[0]: r[1:] for r in q(w, "SELECT conv_id, project, company, link_how FROM conversations")}
-    assert conv[f"cli:{A}"] == ("bluebird", None, "cwd")
+    assert conv[f"cli:{A}"] == ("bluebird", None, "seat")
     assert conv["voice:thread-1"] == ("northwind", None, "title-alias")
     assert conv["recording:rec-1"] == ("bluebird", "acme-co", "title-alias")
     assert conv["recording:rec-2"] == (None, None, "none")
@@ -198,9 +253,15 @@ def test_reconcile_adds_up_with_nothing_unexplained(w):
         r = rec[s]
         assert r["raw"] == sum(r["skipped"].values()) + sum(r["merged"].values()) + r["in_db"], s
         assert r["unexplained"] == 0 and r["missing"] == 0 and r["extra"] == 0, s
-    assert rec["cli"]["skipped"]["compaction-summary"] == 1
-    assert rec["cli"]["skipped"]["tmp-project"] == 1
+    assert rec["cli"]["skipped"] == {"compaction-summary": 1, "msg-from": 1, "sdk-entrypoint": 1, "template": 2,
+                                     "tmp-project": 1}
+    assert rec["cli"]["merged"] == {"uuid": 1}
+    assert rec["cli-day"]["skipped"] == {"actor-hook": 1, "after-horizon": 1, "template": 1}
+    assert rec["cli-day"]["merged"] == {"cli-text": 1, "transcript-skipped-text": 1, "transcript-uuid": 1}
     assert rec["cli"]["machine_marked_stored"] == 0
+    assert rec["recording"]["redacted"] == {"turns": 1, "secrets": 1} and rec["cli"]["redacted"]["turns"] == 0
+    assert sum(rec["machine_suspect"].values()) == 6 and rec["unscored"] == 0
+    assert set(rec["machine_suspect"]) == {"0", "(0,0.3]", "(0.3,0.6]", "(0.6,1]"}
     assert rec["recording"]["recordings"] == {"seen": 2, "no_segments": 0, "all_generic": 1, "diarized_flag": 2}
     assert rec["recording"]["speakers"] == {"mapped": 2, "generic_null": 3, "named_unmatched_null": 1}
 
@@ -214,11 +275,14 @@ def test_reconcile_sees_what_a_partial_sync_left_out(w):
 
 
 def test_cli_entry_points(w, capsys):
+    assert sync.main(["sync", "--source", "cli"]) == 0
+    # alone, the transcripts hold the long text in two conversations only: kept, and scored once it is a template
+    assert json.loads(capsys.readouterr().out)["cli"]["added"] == 6
     assert sync.main(["sync", "--source", "cli-day"]) == 0
     out = json.loads(capsys.readouterr().out)
-    assert set(out) == {"cli-day"} and out["cli-day"]["added"] == 4      # no transcripts synced yet: no merges
+    assert set(out) == {"cli-day"} and out["cli-day"]["added"] == 2
     assert sync.main(["status"]) == 0
     st = json.loads(capsys.readouterr().out)
-    assert st["quotes"]["cli-day"] == 4 and st["db_exists"] is True
-    assert sync.main(["reconcile"]) == 1                                 # cli never synced: not reconciled
+    assert st["quotes"]["cli-day"] == 2 and st["db_exists"] is True
+    assert sync.main(["reconcile"]) == 1                                 # voice never synced: not reconciled
     assert json.loads(capsys.readouterr().out)["ok"] is False

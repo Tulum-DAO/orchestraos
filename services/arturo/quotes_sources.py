@@ -24,12 +24,14 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from services.arturo import quotes_redact as qr
 from services.arturo import quotes_store as qs
 
 # --- the CLI skip list (pm-nod ruling 2a): data, one named reason per row, tested row by row ------------------
 # kind: "project-dir" = the transcript's project directory starts with the pattern; "field" = a row field
 # (handled in CliReader._field_reason); "shape" = what is left of the text after a strip step; "prefix" = the
-# text (system reminders cut, leading whitespace dropped) starts with the pattern; "regex" = re.match on it.
+# text (system reminders cut, leading whitespace dropped) starts with the pattern; "regex" = re.match on it;
+# "search" = re.search anywhere in it. The first matching row names the reason.
 CLI_SKIP = (
     ("tmp-project", "project-dir", "-tmp-"),                   # sessions run from a temp/scratchpad dir: harness probes
     ("sidechain", "field", "isSidechain"),
@@ -57,7 +59,7 @@ CLI_SKIP = (
     ("hydrate-digest", "prefix", "ingest your hydrate digest"),
     ("fwd-from", "prefix", "[fwd from "),
     ("cron", "prefix", "[cron] "),
-    ("voice-call-ended", "prefix", "Voice call ended: FYI"),
+    ("voice-call-ended", "regex", r"(?s).{0,40}?Voice call ended"),     # anywhere in the first 40 chars
     ("check-inbox", "prefix", "Check your inbox: python3"),
     ("bash-output", "prefix", "<bash-"),
     ("login-switched", "prefix", "The shared Claude login was switched"),
@@ -67,8 +69,30 @@ CLI_SKIP = (
     ("seat-resumed", "regex", r"You are [\w.-]+, resumed \(session"),
     ("seat-successor", "regex", r"You are the successor for canonical seat"),
     ("seat-promoted", "regex", r"You are the newly promoted CANONICAL"),
+    # round 2 (pm-nod ruling 3): relayed words are not the operator's typed turn, and fleet ids mean machine text
+    ("from-tag", "prefix", "[from "),
+    ("msg-id", "search", r"\bmsg_[0-9a-f]{8}(?:_\d+)?\b"),
+    ("decision-id", "search", r"\bDEC-\d{6,}\b"),
+    ("direct-inject", "search", r"(?i)direct inject"),
+    # round 2 (ruling 4): more fleet prefixes and the headless job prompts
+    ("relay-stage", "prefix", "RELAY STAGE"),
+    ("manual-rotation", "prefix", "MANUAL ROTATION"),
+    ("rotation-grade", "prefix", "ROTATION GRADE"),
+    ("wake-from", "prefix", "WAKE from "),
+    ("include-long-msg", "prefix", "Include [LONG-MSG"),
+    ("probe", "regex", r"probe \d+ \("),
+    ("goal-extraction", "prefix", "You are a goal-extraction agent"),
+    ("memory-extraction", "prefix", "You are a memory extraction agent"),
+    ("distill-recording", "prefix", "Distill this recorded conversation"),
+    ("classify-recording", "prefix", "Classify each Pocket recording"),
+    ("dream-agent", "prefix", "# You are the Dream Agent"),
+    ("security-review", "prefix", "Review this change for security"),
+    ("role-play", "prefix", "You are role-playing a real person"),
+    ("agent-prompt", "search", r"(?m)^You are (?:a|an|the) [\w -]{3,40}(?:agent|reviewer|assistant)\b"),
+    ("relayed", "regex", r"(?is).{0,30}?\brelay(?:ing|ed)?\b"),        # "relay" starting in the first 30 chars
 )
-_TEXT_RULES = tuple((r, k, re.compile(p) if k == "regex" else p) for r, k, p in CLI_SKIP if k in ("prefix", "regex"))
+_TEXT_RULES = tuple((r, k, p if k == "prefix" else re.compile(p)) for r, k, p in CLI_SKIP
+                    if k in ("prefix", "regex", "search"))
 _TMP_PREFIX = next(p for r, k, p in CLI_SKIP if k == "project-dir")
 
 # Outcomes of the strip steps (not machine markers, so not in CLI_SKIP): attachment-only, pasted-only, empty.
@@ -118,6 +142,7 @@ class Turn:
     session_lost: bool = False
     map_to: object = None          # recording: the person this named label is an exact alias of
     conv_meta: dict = field(default_factory=dict)
+    raw_hash: object = None        # cli-day: seen_hash of the row's raw text, to match skipped transcript turns
 
     @property
     def quote_id(self):
@@ -153,10 +178,14 @@ def _sig(*paths):
 # --- CLI text cleaning --------------------------------------------------------------------------------------
 
 def text_skip_reason(text):
-    """The CLI_SKIP reason whose prefix/regex row matches `text`, or None."""
+    """The CLI_SKIP reason whose prefix/regex/search row matches `text`, or None."""
     s = (text or "").lstrip()
     for reason, kind, pat in _TEXT_RULES:
-        if (s.startswith(pat) if kind == "prefix" else pat.match(s)):
+        if kind == "prefix":
+            hit = s.startswith(pat)
+        else:
+            hit = pat.match(s) if kind == "regex" else pat.search(s)
+        if hit:
             return reason
     return None
 
@@ -229,6 +258,31 @@ def clean_cli_text(raw, had_attachment=False):
 
 # --- readers ------------------------------------------------------------------------------------------------
 
+SEEN_MIN_CHARS = 12            # a seen turn shorter than this ("yes", "go on") is too common to match a day row on
+
+
+def seen_hash(raw):
+    """Hash of a turn's raw text (system reminders cut) for matching day rows against transcript turns, or None
+    when it is too short to match on."""
+    norm = qs.text_norm(_REMINDER.sub("", raw or ""))
+    return qs.norm_hash(norm) if len(norm) >= SEEN_MIN_CHARS else None
+
+
+def _content_text(content):
+    """(text, had_attachment) of a transcript message's content (a str, or a list of typed items)."""
+    if isinstance(content, str):
+        return content, False
+    if not isinstance(content, list):
+        return "", False
+    texts, attached = [], False
+    for it in content:
+        if isinstance(it, dict) and it.get("type") == "text":
+            texts.append(it.get("text") or "")
+        elif isinstance(it, dict) and it.get("type") in ("image", "document"):
+            attached = True
+    return "\n".join(texts), attached
+
+
 class _Reader:
     source = ""
 
@@ -249,6 +303,7 @@ class CliReader(_Reader):
         super().__init__(checkpoint)
         self.root = Path(root or default_cli_root())
         self.reg = reg
+        self.seen = []                 # (uuid, seen_hash, ts, skipped) for EVERY user turn read, skipped ones too
 
     @staticmethod
     def _first_ts(path):
@@ -321,38 +376,31 @@ class CliReader(_Reader):
                 if not isinstance(r, dict) or r.get("type") != "user":
                     continue
                 self.raw += 1
-                reason = self._field_reason(r, tmp)
-                if reason:
-                    self._skip(reason)
-                    continue
-                content = (r.get("message") or {}).get("content")
-                had_attachment = False
-                if isinstance(content, list):
-                    texts = []
-                    for it in content:
-                        if isinstance(it, dict) and it.get("type") == "text":
-                            texts.append(it.get("text") or "")
-                        elif isinstance(it, dict) and it.get("type") in ("image", "document"):
-                            had_attachment = True
-                    content = "\n".join(texts)
-                elif not isinstance(content, str):
-                    content = ""
-                reason, text, pasted, channel = clean_cli_text(content, had_attachment)
-                if reason:
-                    self._skip(reason)
-                    continue
+                content, had_attachment = _content_text((r.get("message") or {}).get("content"))
                 uuid = r.get("uuid")
-                if not uuid:
-                    self._skip("no-uuid")
-                    continue
                 try:
                     ts = qs.iso_utc(r.get("timestamp"))
                 except (ValueError, TypeError):
-                    self._skip("bad-ts")
+                    ts = None
+                reason = self._field_reason(r, tmp)
+                text = pasted = channel = None
+                if not reason:
+                    reason, text, pasted, channel = clean_cli_text(content, had_attachment)
+                if not reason and not uuid:
+                    reason = "no-uuid"
+                if not reason and ts is None:
+                    reason = "bad-ts"
+                if uuid:
+                    self.seen.append((uuid, seen_hash(content), ts, bool(reason)))
+                if reason:
+                    self._skip(reason)
                     continue
+                text, n_red = qr.redact(text)
                 session = r.get("sessionId") or path.stem
                 src, ref, key = qs.key_cli(session, uuid)
                 meta = {"channel": channel} if channel else {}
+                if n_red:
+                    meta["redacted"] = n_red
                 yield Turn(src, ref, key, "cli", ts, lineno, self.reg.operator if self.reg else "operator",
                            (r.get("message") or {}).get("role") or "user", "by-elimination", text,
                            f"{path}#{uuid}", pasted, meta, uuid=uuid, cwd=r.get("cwd"),
@@ -362,10 +410,11 @@ class CliReader(_Reader):
 class CliDayReader(_Reader):
     source = "cli-day"
 
-    def __init__(self, root=None, reg=None, checkpoint=None):
+    def __init__(self, root=None, reg=None, checkpoint=None, horizon=None):
         super().__init__(checkpoint)
         self.root = Path(root or default_day_root())
         self.reg = reg
+        self.horizon = horizon         # keep only rows before the earliest transcript user turn (None: no cut)
 
     def __iter__(self):
         if not self.root.is_dir():
@@ -398,24 +447,31 @@ class CliDayReader(_Reader):
                 if actor in DAY_SKIP_ACTORS:
                     self._skip(f"actor-{actor}")
                     continue
-                reason, text, pasted, channel = clean_cli_text(r.get("text") or "")
-                if reason:
-                    self._skip(reason)
-                    continue
                 try:
                     ts = qs.iso_utc(r.get("ts"))
                 except (ValueError, TypeError):
                     self._skip("bad-ts")
                     continue
+                if self.horizon is not None and ts >= self.horizon:
+                    self._skip("after-horizon")        # the transcripts hold this period; they are the source
+                    continue
+                raw_text = r.get("text") or ""
+                reason, text, pasted, channel = clean_cli_text(raw_text)
+                if reason:
+                    self._skip(reason)
+                    continue
+                text, n_red = qr.redact(text)
                 agent = r.get("agent") or "unknown"
                 src, ref, key = qs.key_cli_day(agent, day, ts, text)
                 cite = r.get("citation") if isinstance(r.get("citation"), dict) else {}
                 meta = {"channel": channel} if channel else {}
                 if cite.get("uuid"):
                     meta["cited_uuid"] = cite["uuid"]
+                if n_red:
+                    meta["redacted"] = n_red
                 yield Turn(src, ref, key, "cli", ts, lineno, self.reg.operator if self.reg else "operator", actor,
                            "by-elimination", text, f"{path}:{lineno}", pasted, meta, uuid=cite.get("uuid"),
-                           session_lost=True, conv_meta={"agent": agent, "day": day})
+                           session_lost=True, conv_meta={"agent": agent, "day": day}, raw_hash=seen_hash(raw_text))
 
 
 def voice_speaker(raw, reg):
@@ -470,10 +526,11 @@ class VoiceReader(_Reader):
             if not text:
                 self._skip("empty")
                 continue
+            text, n_red = qr.redact(text)
             speaker, how = voice_speaker(role, self.reg)
             src, ref, key = qs.key_voice_thread(tid, seq)
             yield Turn(src, ref, key, "voice", qs.iso_utc(float(ts)), int(seq), speaker, role, how, text,
-                       f"threads.db:{tid}:{seq}", title=title or None,
+                       f"threads.db:{tid}:{seq}", meta={"redacted": n_red} if n_red else {}, title=title or None,
                        conv_meta={"store": "threads.db"})
 
     def _log(self, store, path):
@@ -508,10 +565,14 @@ class VoiceReader(_Reader):
                 except (ValueError, TypeError):
                     self._skip("bad-ts")
                     continue
+                text, n_red = qr.redact(text)
                 src, ref, key = qs.key_voice_log(r.get("conversation_id"), channel, ts, r.get("message_id"), role, text)
                 speaker, how = voice_speaker(role, self.reg)
+                meta = {"channel": channel}
+                if n_red:
+                    meta["redacted"] = n_red
                 yield Turn(src, ref, key, "voice", ts, lineno, speaker, role, how, text, f"{path}:{lineno}",
-                           meta={"channel": channel}, conv_meta={"store": store, "channel": channel})
+                           meta=meta, conv_meta={"store": store, "channel": channel})
 
 
 class RecordingReader(_Reader):
@@ -581,10 +642,14 @@ class RecordingReader(_Reader):
             map_to = None
             if label and not qs.is_generic(label) and self.reg:
                 map_to = self.reg.person_for_label(label)
+            text, n_red = qr.redact(text)
             src, ref, key = qs.key_recording(rid, idx, start)
             ts = qs.iso_utc(base_s + start) if base_s is not None else None
+            meta = {"start": start, "end": end}
+            if n_red:
+                meta["redacted"] = n_red
             yield Turn(src, ref, key, "recording", ts, idx, None, label, "unattributed", text,
-                       f"recording:{rid}:{idx}:{start:g}-{end:g}", meta={"start": start, "end": end},
+                       f"recording:{rid}:{idx}:{start:g}-{end:g}", meta=meta,
                        title=title, map_to=map_to, conv_meta=conv_meta)
 
 
@@ -603,10 +668,24 @@ class Dedup:
         self.cli_uuid = {}                         # transcript uuid -> quote_id that owns it
         self.day_uuid = {}                         # uuid a kept day row cites -> its quote_id
         self.by_hash = defaultdict(list)           # (source, text hash) -> [(epoch s, speaker key, quote_id)]
+        self.transcript_uuids = set()              # every transcript user turn seen, skipped ones included
+        self.skipped_hashes = set()                # seen_hash of every transcript user turn the CLI reader skipped
+        self.horizon = None                        # earliest transcript user turn: day rows must come before it
+
+    def note_seen(self, rows):
+        """Record transcript user turns (uuid, seen_hash, ts, skipped), from CliReader.seen or cli_seen."""
+        for uuid, h, ts, skipped in rows:
+            if uuid:
+                self.transcript_uuids.add(uuid)
+            if skipped and h:
+                self.skipped_hashes.add(h)
+            if ts and (self.horizon is None or ts < self.horizon):
+                self.horizon = ts
 
     @classmethod
     def from_db(cls, con):
         d = cls()
+        d.note_seen(con.execute("SELECT uuid, raw_hash, ts, skipped FROM cli_seen"))
         for qid, source, turn_key, h, ts, speaker, raw, meta in con.execute(
                 "SELECT quote_id, source, turn_key, text_norm_hash, ts, speaker, speaker_raw, meta FROM quotes "
                 "WHERE source IN ('cli', 'cli-day', 'voice')"):
@@ -643,8 +722,10 @@ class Dedup:
             if self._near("cli-day", t, DAY_WINDOW_S, False):
                 return "day-text"
         elif t.source == "cli-day":
-            if t.uuid and t.uuid in self.cli_uuid:
-                return "uuid"
+            if t.uuid and (t.uuid in self.cli_uuid or t.uuid in self.transcript_uuids):
+                return "transcript-uuid"           # it cites a transcript turn: that turn decides, kept or skipped
+            if t.raw_hash and t.raw_hash in self.skipped_hashes:
+                return "transcript-skipped-text"   # the transcript reader skipped this text as machine-made
             if self._near("cli", t, DAY_WINDOW_S, False):
                 return "cli-text"
         elif t.source == "voice":

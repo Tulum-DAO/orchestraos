@@ -9,8 +9,13 @@ The operator (the human whose words the CLI turns are) is never named in code: t
 slug if there is one, and the literal "operator".
 
 Links are per conversation and record how they were made (`link_how`):
-  cwd          a CLI session's working directory has a path component equal to a project slug, alias or seat
-               (projects.json `agents`), or to a company slug. The deepest matching component decides.
+  seat         a CLI session's working directory is a seat's: a fleet registry agent's cwd ($ORCHESTRA_DIR/
+               registry.json, agents.<id>.cwd, the longest that contains it), a worktree `.../wt/<seat>/...`, or
+               `.../seats/<pm>/<seat>`. The seat resolves to the one project whose `pm`, `agents` or `team` names
+               it, else its registry parent (`parent`, else `reports_to`), and so on up the chain.
+               Session-lost day conversations resolve their agent the same way.
+  cwd          failing that, a path component equal to a project slug, alias or seat, or to a company slug.
+               The deepest matching component decides. A company always comes from the path.
   title-alias  a voice or recording conversation's title names exactly one project (or company) by slug or alias,
                as a whole word; failing that, its text does.
   none         anything weaker or ambiguous: project and company stay NULL. Nothing is guessed.
@@ -36,13 +41,14 @@ def _load(path, default):
 
 
 class Registry:
-    def __init__(self, projects, project_seats, clients, people, operator, operator_aliases):
+    def __init__(self, projects, project_seats, clients, people, operator, operator_aliases, agents=None):
         self.projects = projects              # slug -> set of normalised names (slug, name, aliases)
         self.project_seats = project_seats    # slug -> set of seat ids (cwd only)
         self.clients = clients                # slug -> set of normalised names
         self.people = people                  # slug -> set of normalised names
         self.operator = operator
         self.operator_aliases = operator_aliases
+        self.agents = agents or {}            # seat id -> {"cwd", "parent"} from the fleet registry
         self._label_index = None
         self._patterns = {}
 
@@ -56,7 +62,8 @@ class Registry:
             p = p if isinstance(p, dict) else {}
             names = {_norm(slug), _norm(p.get("name"))} | {_norm(a) for a in p.get("aliases") or []}
             projects[slug] = {n for n in names if n}
-            seats[slug] = {_norm(a) for a in p.get("agents") or [] if _norm(a)}
+            members = list(p.get("agents") or []) + list(p.get("team") or []) + [p.get("pm")]
+            seats[slug] = {_norm(a) for a in members if isinstance(a, str) and _norm(a)}
         clients = {}
         cdir = state / "clients"
         if cdir.is_dir():
@@ -77,7 +84,19 @@ class Registry:
         operator = os.environ.get("QUOTES_OPERATOR", "").strip() or "operator"
         op = {_norm(operator), "operator"} | {_norm(a) for a in os.environ.get("QUOTES_OPERATOR_ALIASES", "").split(",")}
         op |= people.get(operator, set())
-        return cls(projects, seats, clients, people, operator, {a for a in op if a})
+        agents = {}
+        rawr = _load(od / "registry.json", {})
+        rawa = rawr.get("agents") if isinstance(rawr, dict) else None
+        for aid, a in (rawa.items() if isinstance(rawa, dict) else []):
+            if not isinstance(a, dict):
+                continue
+            entry = {"cwd": os.path.expanduser(a["cwd"]).rstrip("/") if isinstance(a.get("cwd"), str) and a["cwd"]
+                     else None,
+                     "parent": _norm(a.get("parent") or a.get("reports_to")) or None}
+            for name in (aid, a.get("name")):
+                if isinstance(name, str) and _norm(name):
+                    agents.setdefault(_norm(name), entry)
+        return cls(projects, seats, clients, people, operator, {a for a in op if a}, agents)
 
     # --- speakers ---------------------------------------------------------------------------------------------
 
@@ -130,10 +149,63 @@ def _unique(hits):
     return next(iter(hits)) if len(hits) == 1 else None
 
 
+MAX_CHAIN = 8                  # registry parent hops before giving up (and the guard against a parent loop)
+
+
+def project_for_seat(seat, reg):
+    """The one project a seat belongs to, walking registry parents; None when unknown or ambiguous."""
+    s, seen = _norm(seat), set()
+    while s and s not in seen and len(seen) < MAX_CHAIN:
+        seen.add(s)
+        hits = {slug for slug, members in reg.project_seats.items() if s in members}
+        if hits:
+            return _unique(hits)
+        s = (reg.agents.get(s) or {}).get("parent")
+    return None
+
+
+def link_seat(seat, reg):
+    """(project, None, link_how) for a seat id (a session-lost day conversation's agent)."""
+    p = project_for_seat(seat, reg) if seat else None
+    return (p, None, "seat") if p else (None, None, "none")
+
+
+def seat_candidates(cwd, reg):
+    """Seat ids a working directory belongs to, most specific first."""
+    out = []
+    best = None
+    for aid, a in reg.agents.items():
+        ac = a.get("cwd")
+        if ac and (cwd == ac or cwd.startswith(ac + "/")) and (best is None or len(ac) > len(best[1])):
+            best = (aid, ac)
+    if best:
+        out.append(best[0])
+    parts = Path(cwd).parts
+    if "wt" in parts:
+        i = len(parts) - 1 - parts[::-1].index("wt")
+        out += list(parts[i + 1:i + 2])
+    if "seats" in parts:
+        i = len(parts) - 1 - parts[::-1].index("seats")
+        out += list(parts[i + 1:i + 3][::-1])               # the seat first, then its pm directory
+    return [c for n, c in enumerate(out) if c not in out[:n]]
+
+
 def link_cli(cwd, reg):
     """(project, company, link_how) for a CLI session from its working directory."""
     if not cwd:
         return None, None, "none"
+    seat_project = None
+    for seat in seat_candidates(cwd, reg):
+        seat_project = project_for_seat(seat, reg)
+        if seat_project:
+            break
+    project, company, how = _link_path(cwd, reg)
+    if seat_project:
+        return seat_project, company, "seat"
+    return project, company, how
+
+
+def _link_path(cwd, reg):
     home = set(Path.home().parts)
     parts = [p for p in Path(cwd).parts if p not in home and p != os.sep]
     project = company = None

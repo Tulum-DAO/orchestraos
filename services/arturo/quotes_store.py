@@ -147,6 +147,18 @@ SCHEMA = (
     "how TEXT NOT NULL, mapped_at TEXT NOT NULL, PRIMARY KEY (recording_id, label))",
     "CREATE TABLE IF NOT EXISTS speaker_history (id INTEGER PRIMARY KEY AUTOINCREMENT, quote_id TEXT NOT NULL, "
     "old_speaker TEXT, new_speaker TEXT, old_how TEXT, new_how TEXT, changed_at TEXT NOT NULL)",
+    # round 2, mutable side tables (never part of a quote's provenance):
+    #   quote_scores  machine_suspect per by-elimination quote, rescored on every sync (quotes_score)
+    #   text_convs / prefix_convs  which conversations a long text / its 60-char prefix appeared in (templates)
+    #   cli_seen      every transcript user turn seen, skipped ones included: the cli-day horizon and de-dup
+    "CREATE TABLE IF NOT EXISTS quote_scores (quote_id TEXT PRIMARY KEY, machine_suspect REAL NOT NULL, "
+    "rules TEXT NOT NULL, scored_at TEXT NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS text_convs (text_hash TEXT NOT NULL, conv_id TEXT NOT NULL, "
+    "PRIMARY KEY (text_hash, conv_id)) WITHOUT ROWID",
+    "CREATE TABLE IF NOT EXISTS prefix_convs (prefix_hash TEXT NOT NULL, conv_id TEXT NOT NULL, "
+    "PRIMARY KEY (prefix_hash, conv_id)) WITHOUT ROWID",
+    "CREATE TABLE IF NOT EXISTS cli_seen (uuid TEXT PRIMARY KEY, raw_hash TEXT, ts TEXT, skipped INTEGER NOT NULL)",
+    "CREATE INDEX IF NOT EXISTS idx_cli_seen_hash ON cli_seen(raw_hash)",
     # C2: provenance is immutable, quotes are never deleted
     f"CREATE TRIGGER IF NOT EXISTS quotes_immutable BEFORE UPDATE OF {', '.join(_IMMUTABLE)} ON quotes BEGIN "
     "SELECT RAISE(ABORT, 'quotes: immutable column, provenance never changes'); END",
@@ -331,9 +343,26 @@ def get_quotes(quote_ids, db_path=None):
         con.close()
 
 
-def search(query, k=10, db_path=None, index_path=None, embed=None):
+def search(query, k=10, db_path=None, index_path=None, embed=None, max_suspect=None):
     """The k quotes that best match `query`: FTS5 bm25 and MiniLM vectors from quotes_index.db, rank-fused the
-    way facts_index does it. [] while the index is missing or still being built."""
+    way facts_index does it. [] while the index is missing or still being built.
+
+    max_suspect: leave out quotes whose machine_suspect (quote_scores) is above it. Quotes with no score (not
+    by elimination: voice, recordings) are never left out by it."""
     from services.arturo import quotes_index  # noqa: PLC0415 — numpy/fastembed only when a search runs
-    ids = quotes_index.search_ids(query, k=k, index_path=index_path, embed=embed)
-    return get_quotes(ids, db_path)
+    if max_suspect is None:
+        return get_quotes(quotes_index.search_ids(query, k=k, index_path=index_path, embed=embed), db_path)
+    ids = quotes_index.search_ids(query, k=k * 4, index_path=index_path, embed=embed)
+    if not ids:
+        return []
+    con = open_ro(db_path)
+    try:
+        high = set()
+        for i in range(0, len(ids), 500):
+            chunk = ids[i:i + 500]
+            high.update(r[0] for r in con.execute(
+                f"SELECT quote_id FROM quote_scores WHERE machine_suspect > ? AND quote_id IN "
+                f"({', '.join('?' * len(chunk))})", [max_suspect] + chunk))
+    finally:
+        con.close()
+    return get_quotes([q for q in ids if q not in high][:k], db_path)

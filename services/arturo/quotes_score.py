@@ -1,0 +1,109 @@
+"""machine_suspect: how likely a by-elimination quote is machine text after all (plan step 2, round 2).
+
+The hard rules (CLI_SKIP, the template rule) skip a turn before it is stored. These are SOFT signals: none skips
+a turn on its own, they only score it, 0..1, so a reader can filter (quotes_store.search(max_suspect=...)) and the
+gate's hand audit can look at the high end first. Quotes are immutable, so the score lives in its own mutable
+table, quote_scores(quote_id, machine_suspect, rules JSON, scored_at), and every sync rescores every quote whose
+speaker_how is 'by-elimination'. A turn that only became a template after it was stored is caught here.
+
+score = 1 - prod(1 - weight) over the rules that fired; `rules` keeps their names, in table order.
+"""
+import json
+import re
+
+from services.arturo import quotes_store as qs
+
+TEMPLATE_MIN_CHARS = 60        # a normalised text this long ...
+TEMPLATE_MIN_CONVS = 3         # ... seen identically in this many conversations is a machine template
+
+# (rule, weight, kind, pattern): kind "match" = re.match on the text, "search" = anywhere in it.
+TEXT_RULES = (
+    ("shouty-lead", 0.35, "match", re.compile(r"[A-Z][A-Z0-9 _-]{6,}[:(=]")),
+    ("fleet-path", 0.4, "search", re.compile(r"scripts/agent-orchestra|/tmp/agent-|msg_store\.py")),
+    ("seat-name", 0.25, "search", re.compile(r"-gen\d+|-g\d+\b|-dev\b")),
+)
+LONG_CHARS = 1500
+WEIGHTS = {name: w for name, w, _, _ in TEXT_RULES}
+WEIGHTS.update({"long": 0.3, "near-template": 0.5, "became-template": 0.9})
+RULE_ORDER = [n for n, _, _, _ in TEXT_RULES] + ["long", "near-template", "became-template"]
+
+
+def template_keys(text):
+    """(text hash, 60-char-prefix hash) of a text long enough to count as a template, else None."""
+    norm = qs.text_norm(text)
+    if len(norm) < TEMPLATE_MIN_CHARS:
+        return None
+    return qs.norm_hash(text), qs.norm_hash(norm[:TEMPLATE_MIN_CHARS])
+
+
+def score_text(text, text_convs=0, prefix_convs=0):
+    """(score, rule names) for one text, given how many conversations hold the same text / the same prefix."""
+    fired = []
+    for name, _, kind, rx in TEXT_RULES:
+        if (rx.match(text) if kind == "match" else rx.search(text)):
+            fired.append(name)
+    if len(text) > LONG_CHARS:
+        fired.append("long")
+    if text_convs >= TEMPLATE_MIN_CONVS:
+        fired.append("became-template")
+    elif prefix_convs >= TEMPLATE_MIN_CONVS:
+        fired.append("near-template")
+    fired.sort(key=RULE_ORDER.index)
+    keep = 1.0
+    for name in fired:
+        keep *= 1.0 - WEIGHTS[name]
+    return round(1.0 - keep, 6), fired
+
+
+def note_candidates(con, rows):
+    """Record (text_hash, prefix_hash, conv_id) for long turns: the corpus-wide counts the template rule uses."""
+    rows = list(rows)
+    con.executemany("INSERT OR IGNORE INTO text_convs(text_hash, conv_id) VALUES (?, ?)", [(t, c) for t, _, c in rows])
+    con.executemany("INSERT OR IGNORE INTO prefix_convs(prefix_hash, conv_id) VALUES (?, ?)",
+                    [(p, c) for _, p, c in rows])
+
+
+def conv_counts(con, text_hashes=None):
+    """{text_hash: number of conversations} (all, or only for the hashes given)."""
+    if text_hashes is None:
+        return dict(con.execute("SELECT text_hash, COUNT(*) FROM text_convs GROUP BY text_hash"))
+    out = {}
+    hs = list(text_hashes)
+    for i in range(0, len(hs), 500):
+        chunk = hs[i:i + 500]
+        out.update(con.execute(f"SELECT text_hash, COUNT(*) FROM text_convs WHERE text_hash IN "
+                               f"({', '.join('?' * len(chunk))}) GROUP BY text_hash", chunk))
+    return out
+
+
+def rescore(con):
+    """Score every by-elimination quote; write only rows whose score or rules changed. Returns rows written."""
+    texts = {h: n for h, n in con.execute("SELECT text_hash, COUNT(*) FROM text_convs GROUP BY text_hash "
+                                          "HAVING COUNT(*) >= ?", (TEMPLATE_MIN_CONVS,))}
+    prefixes = {h: n for h, n in con.execute("SELECT prefix_hash, COUNT(*) FROM prefix_convs GROUP BY prefix_hash "
+                                             "HAVING COUNT(*) >= ?", (TEMPLATE_MIN_CONVS,))}
+    have = {q: (s, r) for q, s, r in con.execute("SELECT quote_id, machine_suspect, rules FROM quote_scores")}
+    writes = []
+    for qid, text in con.execute("SELECT quote_id, text FROM quotes WHERE speaker_how = 'by-elimination'"):
+        keys = template_keys(text)
+        tc = texts.get(keys[0], 0) if keys else 0
+        pc = prefixes.get(keys[1], 0) if keys else 0
+        score, rules = score_text(text, tc, pc)
+        rj = json.dumps(rules)
+        old = have.get(qid)
+        if old is None or old[1] != rj or abs(old[0] - score) > 1e-9:
+            writes.append((qid, score, rj))
+    con.executemany("INSERT INTO quote_scores(quote_id, machine_suspect, rules, scored_at) VALUES "
+                    "(?, ?, ?, strftime('%Y-%m-%dT%H:%M:%fZ', 'now')) ON CONFLICT(quote_id) DO UPDATE SET "
+                    "machine_suspect = excluded.machine_suspect, rules = excluded.rules, scored_at = excluded.scored_at",
+                    writes)
+    con.commit()
+    return len(writes)
+
+
+def histogram(con):
+    """machine_suspect buckets over the scored quotes: 0, (0,0.3], (0.3,0.6], (0.6,1]."""
+    out = {"0": 0, "(0,0.3]": 0, "(0.3,0.6]": 0, "(0.6,1]": 0}
+    for (s,) in (con.execute("SELECT machine_suspect FROM quote_scores") if con is not None else ()):
+        out["0" if s <= 0 else "(0,0.3]" if s <= 0.3 else "(0.3,0.6]" if s <= 0.6 else "(0.6,1]"] += 1
+    return out
