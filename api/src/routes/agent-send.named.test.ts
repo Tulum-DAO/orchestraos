@@ -1,0 +1,202 @@
+/**
+ * Named sends (send confirm under load, 2026-12-01): a send that carries client_send_id is written to the ledger
+ * BEFORE it is typed, answers 202 `accepted` when the inject is slow, never types twice for the same id, and lands its
+ * outcome on the ledger + the status stream. Drives handleNamedSend / handleSendStatus with fake req/res and a ledger
+ * in a temp dir.
+ *
+ * Run: npx tsx --test src/routes/agent-send.named.test.ts   (from api/)
+ */
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { join } from 'path';
+import type { Request, Response } from 'express';
+import { handleNamedSend, handleSendStatus, clientSendIdOf, type AgentSendDeps, type GatewayInjectResult,
+         type SendLedgerDeps } from './agent-send.js';
+import { SendLedger, stateOf } from '../lib/send-ledger.js';
+import { testTmpDir } from '../lib/testTmp.js';
+import type { SendEvent } from '../services/status-stream.js';
+
+const ID = '00000000-0000-4000-8000-000000000042';
+
+function req(body: Record<string, unknown>, opts: { headers?: Record<string, string>; params?: any } = {}): Request {
+  return { params: opts.params || { id: 'gm' }, body, headers: opts.headers || {}, query: {} } as unknown as Request;
+}
+
+function fakeRes() {
+  const calls: { status?: number; json?: any } = {};
+  const res = {
+    status(code: number) { calls.status = code; return res; },
+    json(body: any) { calls.json = body; return res; },
+  } as unknown as Response;
+  return { res, calls };
+}
+
+function deps(gatewayInject: AgentSendDeps['gatewayInject']): AgentSendDeps {
+  return {
+    agentExists: () => true,
+    resolveSession: (id: string) => `session-${id}`,
+    gatewayInject,
+    msgStoreSend: async () => ({ sent: true, id: 'msg_q1' }),
+  };
+}
+
+const DELIVERED: GatewayInjectResult = { httpStatus: 200, ok: true, delivered: true, attempts: 1 };
+
+function setup(acceptWaitMs = 200) {
+  const ledger = new SendLedger(join(testTmpDir('send-ledger-'), 'state', 'send-ledger.db'));
+  const events: SendEvent[] = [];
+  const ld: SendLedgerDeps = { ledger: () => ledger, publish: (ev) => events.push(ev), acceptWaitMs };
+  return { ledger, events, ld };
+}
+
+const body = (extra: Record<string, unknown> = {}) => ({ text: 'ship it', client_caps: ['send-states'], client_send_id: ID, ...extra });
+const tick = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+test('no client_send_id: exactly today\'s send (nothing written to the ledger)', async () => {
+  const { ledger, events, ld } = setup();
+  const { res, calls } = fakeRes();
+  await handleNamedSend(deps(async () => DELIVERED), ld, req({ text: 'hi', client_caps: ['send-states'] }), res);
+  assert.equal(calls.status, 200);
+  assert.equal(calls.json.state, 'delivered');
+  assert.equal(calls.json.client_send_id, undefined);
+  assert.equal(events.length, 0);
+  assert.equal(ledger.get('gm', ID), null);
+});
+
+test('a malformed client_send_id is a 400 and nothing is typed', async () => {
+  const { ld } = setup();
+  let typed = 0;
+  const { res, calls } = fakeRes();
+  await handleNamedSend(deps(async () => { typed++; return DELIVERED; }), ld, req(body({ client_send_id: 'x y' })), res);
+  assert.equal(calls.status, 400);
+  assert.equal(typed, 0);
+  assert.equal(clientSendIdOf(req({}, { headers: { 'x-client-send-id': ID } })), ID, 'the header names a send too');
+});
+
+test('the send is on the ledger BEFORE anything is typed', async () => {
+  const { ledger, ld } = setup();
+  let atType: string | undefined;
+  const { res } = fakeRes();
+  await handleNamedSend(deps(async () => { atType = ledger.get('gm', ID)?.state; return DELIVERED; }), ld, req(body()), res);
+  assert.equal(atType, 'accepted');
+});
+
+test('a quick inject answers its real outcome at once, and the ledger + stream say the same', async () => {
+  const { ledger, events, ld } = setup();
+  const { res, calls } = fakeRes();
+  await handleNamedSend(deps(async () => DELIVERED), ld, req(body()), res);
+  assert.equal(calls.status, 200);
+  assert.equal(calls.json.state, 'delivered');
+  assert.equal(calls.json.client_send_id, ID);
+  assert.equal(ledger.get('gm', ID)?.state, 'delivered');
+  assert.equal(events.length, 1);
+  assert.deepEqual({ ...events[0], ts: undefined }, { seat: 'gm', client_send_id: ID, state: 'delivered', ts: undefined });
+});
+
+test('a slow inject answers 202 accepted at once; the outcome lands on the ledger and the stream when it finishes', async () => {
+  const { ledger, events, ld } = setup(20);
+  let release!: () => void;
+  const slow = new Promise<void>((r) => { release = r; });
+  const { res, calls } = fakeRes();
+  const t0 = Date.now();
+  await handleNamedSend(deps(async () => { await slow; return DELIVERED; }), ld, req(body()), res);
+  assert.ok(Date.now() - t0 < 1000, 'answered without waiting for the inject');
+  assert.equal(calls.status, 202);
+  assert.deepEqual(calls.json, { state: 'accepted', client_send_id: ID });
+  assert.equal(ledger.get('gm', ID)?.state, 'accepted');
+  assert.equal(events.length, 0);
+  release();
+  await tick(20);
+  assert.equal(ledger.get('gm', ID)?.state, 'delivered');
+  assert.equal(events.length, 1);
+  assert.equal(events[0].state, 'delivered');
+  const s = fakeRes();
+  handleSendStatus(ld, req({}, { params: { id: 'gm', sendId: ID } }), s.res);
+  assert.equal(s.calls.status, 200);
+  assert.equal(s.calls.json.state, 'delivered');
+  assert.equal(s.calls.json.http_status, 200);
+  assert.equal(s.calls.json.result.state, 'delivered', 'the full answer, as the route would have given it');
+});
+
+test('a retry of the same send never types it again: in flight -> 202, finished -> the same answer', async () => {
+  const { ld } = setup(20);
+  let typed = 0;
+  let release!: () => void;
+  const slow = new Promise<void>((r) => { release = r; });
+  const d = deps(async () => { typed++; await slow; return DELIVERED; });
+  await handleNamedSend(d, ld, req(body()), fakeRes().res);
+  const again = fakeRes();
+  await handleNamedSend(d, ld, req(body()), again.res);
+  assert.equal(again.calls.status, 202);
+  assert.equal(again.calls.json.replayed, true);
+  release();
+  await tick(20);
+  const late = fakeRes();
+  await handleNamedSend(d, ld, req(body()), late.res);
+  assert.equal(late.calls.status, 200);
+  assert.equal(late.calls.json.state, 'delivered');
+  assert.equal(late.calls.json.replayed, true);
+  assert.equal(typed, 1, 'typed once, whatever the client retried');
+});
+
+test('the same id for another agent is another send', async () => {
+  const { ld } = setup();
+  let typed = 0;
+  const d = deps(async () => { typed++; return DELIVERED; });
+  await handleNamedSend(d, ld, req(body()), fakeRes().res);
+  await handleNamedSend(d, ld, req(body(), { params: { id: 'pm-x' } }), fakeRes().res);
+  assert.equal(typed, 2);
+});
+
+test('an API restart mid-inject: the row becomes unconfirmed, and a retry is told "unknown", never retyped', async () => {
+  const dir = testTmpDir('send-ledger-restart-');
+  const path = join(dir, 'state', 'send-ledger.db');
+  const before = new SendLedger(path);
+  assert.equal(before.claim('gm', ID), null);
+  before.close();
+  const after = new SendLedger(path);
+  assert.equal(after.get('gm', ID)?.state, 'unconfirmed');
+  let typed = 0;
+  const { res, calls } = fakeRes();
+  await handleNamedSend(deps(async () => { typed++; return DELIVERED; }), { ledger: () => after }, req(body()), res);
+  assert.equal(typed, 0);
+  assert.equal(calls.status, 502);
+  assert.equal(calls.json.state, 'unknown');
+  assert.equal(calls.json.reason, 'unconfirmed');
+});
+
+test('a ledger that cannot be opened never blocks the send: it goes as an unnamed send', async () => {
+  let typed = 0;
+  const { res, calls } = fakeRes();
+  const broken: SendLedgerDeps = { ledger: () => { throw new Error('SQLITE_CANTOPEN'); } };
+  await handleNamedSend(deps(async () => { typed++; return DELIVERED; }), broken, req(body()), res);
+  assert.equal(typed, 1);
+  assert.equal(calls.status, 200);
+  assert.equal(calls.json.state, 'delivered');
+});
+
+test('outcomes map to ledger states (gateway timeout, held, composer hold, refusal, durable write failure)', async () => {
+  const { ledger, ld } = setup();
+  const cases: Array<[string, GatewayInjectResult, string]> = [
+    ['a1b2c3d4-timeout', { httpStatus: 0, ok: false, timedOut: true }, 'unknown'],
+    ['a1b2c3d4-held', { httpStatus: 200, ok: true, held: true, message_id: 'msg_h1' }, 'held'],
+    ['a1b2c3d4-draft', { httpStatus: 409, ok: false, composer_text: 'half typed', state: 'idle' }, 'composer_hold'],
+  ];
+  for (const [id, gw, want] of cases) {
+    await handleNamedSend(deps(async () => gw), ld, req(body({ client_send_id: id })), fakeRes().res);
+    assert.equal(ledger.get('gm', id)?.state, want, id);
+  }
+  assert.equal(stateOf(404, { ok: false, error: 'unknown agent' }), 'refused');
+  assert.equal(stateOf(502, { state: 'held', reason: 'durable_write_failed' }), 'failed');
+  assert.equal(stateOf(200, { state: 'queued' }), 'queued');
+});
+
+test('status of a send nobody made is a 404; a malformed id a 400', () => {
+  const { ld } = setup();
+  const a = fakeRes();
+  handleSendStatus(ld, req({}, { params: { id: 'gm', sendId: ID } }), a.res);
+  assert.equal(a.calls.status, 404);
+  const b = fakeRes();
+  handleSendStatus(ld, req({}, { params: { id: 'gm', sendId: '../x' } }), b.res);
+  assert.equal(b.calls.status, 400);
+});

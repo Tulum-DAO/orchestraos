@@ -60,6 +60,8 @@ import { resolveMsgStorePath } from './messages.js';
 import { agentScopeParam } from '../lib/agent-scope.js';
 import { gatewayUrl } from '../lib/gateway-url.js';
 import { replyToStore, validateReplyTo, type ReplyTo, type SentReply } from '../lib/reply-to-store.js';
+import { CLIENT_SEND_ID_RE, sendLedger, stateOf, type SendLedger, type SendLedgerEntry } from '../lib/send-ledger.js';
+import { broadcastSend, type SendEvent } from '../services/status-stream.js';
 
 const ORCHESTRA_DIR = process.env.ORCHESTRA_DIR || loadConfig().dataDir;   // the same rule as lib/db.ts
 const UPLOADS_DIR = join(ORCHESTRA_DIR, 'state', 'uploads');
@@ -736,6 +738,106 @@ export async function handleAgentSendNow(deps: AgentSendNowDeps, req: Request, r
   res.status(502).json({ outcome: 'refused', reason: 'gateway-error', session, error: SEND_NOW_WORDS.failed });
 }
 
+// ── named sends: written first, answered at once, never typed twice (lib/send-ledger.ts) ──────────────────────────
+
+/** How long a named send waits for the inject before answering 202 `accepted`. A quick inject still answers with its
+ *  real outcome; a slow one (pane lock, a busy host) no longer holds the client past its own timeout. */
+export const ACCEPT_WAIT_MS = 1500;
+
+export interface SendLedgerDeps {
+  ledger(): Pick<SendLedger, 'claim' | 'finish' | 'get'>;
+  publish?(ev: SendEvent): void;
+  acceptWaitMs?: number;
+}
+
+export const defaultSendLedgerDeps: SendLedgerDeps = {
+  ledger: () => sendLedger(),
+  publish: (ev) => broadcastSend(ev),
+};
+
+/** The client's name for this send (body client_send_id, else the X-Client-Send-Id header): undefined when there is
+ *  none, null when it is malformed. */
+export function clientSendIdOf(req: Request): string | null | undefined {
+  const raw = (req.body as any)?.client_send_id ?? req.headers?.['x-client-send-id'];
+  if (raw === undefined || raw === null || raw === '') return undefined;
+  const id = String(Array.isArray(raw) ? raw[0] : raw).trim();
+  return CLIENT_SEND_ID_RE.test(id) ? id : null;
+}
+
+/** A repeat of a send the ledger already holds: its answer, and nothing typed again. */
+function answerFromLedger(res: Response, e: SendLedgerEntry): void {
+  const base = { client_send_id: e.client_send_id, replayed: true };
+  if (e.state === 'accepted') { res.status(202).json({ state: 'accepted', ...base }); return; }
+  // The API restarted while this send was being typed: it may have landed. Same contract as a gateway `unknown`
+  // (the client checks the transcript; it never says "not sent").
+  if (e.state === 'unconfirmed' || !e.result || e.http_status === null) {
+    res.status(502).json({ state: 'unknown', reason: 'unconfirmed', ...base });
+    return;
+  }
+  res.status(e.http_status).json({ ...e.result, ...base });
+}
+
+/** POST /api/agents/:id/send. Without a client_send_id: exactly handleAgentSend. With one: the send is written to the
+ *  ledger BEFORE anything is typed; a repeat of the same id answers from the ledger and types nothing; a new one runs
+ *  handleAgentSend and answers its real outcome if it is done within acceptWaitMs, else 202 {state:'accepted'} at once
+ *  while the inject finishes. Either way the outcome lands on the ledger row and goes out as a status-stream `send`
+ *  event. A ledger that cannot be opened or written falls back to today's path (the send matters more than the name). */
+export async function handleNamedSend(deps: AgentSendDeps, ld: SendLedgerDeps, req: Request, res: Response): Promise<void> {
+  const id = clientSendIdOf(req);
+  if (id === undefined) return handleAgentSend(deps, req, res);
+  if (id === null) { res.status(400).json({ error: 'bad client_send_id' }); return; }
+  const agent = String(req.params.id || '').trim();
+  let ledger: Pick<SendLedger, 'claim' | 'finish' | 'get'>;
+  let seen: SendLedgerEntry | null;
+  try {
+    ledger = ld.ledger();
+    seen = ledger.claim(agent, id);
+  } catch (err) {
+    console.error('[agent-send] send ledger unavailable, sending unnamed:', (err as any)?.message || err);
+    return handleAgentSend(deps, req, res);
+  }
+  if (seen) { answerFromLedger(res, seen); return; }
+
+  let status = 500;
+  let body: Record<string, unknown> = { ok: false, error: 'internal error' };
+  const capture = {
+    status(code: number) { status = code; return capture; },
+    json(b: Record<string, unknown>) { body = b; return capture; },
+  } as unknown as Response;
+  const run = handleAgentSend(deps, req, capture)
+    .catch((err) => {
+      console.error('[agent-send] unhandled error:', err);
+      status = 500;
+      body = { ok: false, error: 'internal error' };
+    })
+    .then(() => {
+      let state: string;
+      try { state = ledger.finish(agent, id, status, body); }
+      catch (err) { console.error('[agent-send] send ledger finish failed:', (err as any)?.message || err); state = stateOf(status, body); }
+      try { ld.publish?.({ seat: agent, client_send_id: id, state, ts: new Date().toISOString() }); }
+      catch { /* a stream hiccup never fails the send: the row has it */ }
+    });
+  let timer: NodeJS.Timeout | undefined;
+  const finished = await Promise.race([
+    run.then(() => true),
+    new Promise<boolean>((resolve) => { timer = setTimeout(() => resolve(false), ld.acceptWaitMs ?? ACCEPT_WAIT_MS); }),
+  ]);
+  if (timer) clearTimeout(timer);
+  if (finished) { res.status(status).json({ ...body, client_send_id: id }); return; }
+  res.status(202).json({ state: 'accepted', client_send_id: id });
+}
+
+/** GET /api/agents/:id/send/:client_send_id: a named send's state, and the route's full answer once it is final. */
+export function handleSendStatus(ld: SendLedgerDeps, req: Request, res: Response): void {
+  const agent = String(req.params.id || '').trim();
+  const id = String(req.params.sendId || '').trim();
+  if (!CLIENT_SEND_ID_RE.test(id)) { res.status(400).json({ error: 'bad client_send_id' }); return; }
+  const e = ld.ledger().get(agent, id);
+  if (!e) { res.status(404).json({ error: 'unknown send', client_send_id: id }); return; }
+  res.status(200).json({ client_send_id: e.client_send_id, state: e.state, http_status: e.http_status, result: e.result,
+                         created_at: e.created_at, updated_at: e.updated_at });
+}
+
 const router = Router();
 // Every /:id route on this router is scoped to the caller's principal — the same rule GET /
 // applies (lib/agent-scope.ts). Registered as a param handler so a /:id route added later is
@@ -743,12 +845,20 @@ const router = Router();
 router.param('id', agentScopeParam);
 
 router.post('/:id/send', (req: Request, res: Response) => {
-  handleAgentSend(defaultAgentSendDeps, req, res).catch((err) => {
+  handleNamedSend(defaultAgentSendDeps, defaultSendLedgerDeps, req, res).catch((err) => {
     // Same rule as the 502 above: an unexpected throw's message routinely
     // carries local paths (ENOENT /Users/...). Log it, don't ship it.
     console.error('[agent-send] unhandled error:', err);
     res.status(500).json({ ok: false, error: 'internal error' });
   });
+});
+
+router.get('/:id/send/:sendId', (req: Request, res: Response) => {
+  try { handleSendStatus(defaultSendLedgerDeps, req, res); }
+  catch (err) {
+    console.error('[agent-send] send status failed:', err);
+    res.status(500).json({ error: 'internal error' });
+  }
 });
 
 router.post('/:id/send-now', (req: Request, res: Response) => {
