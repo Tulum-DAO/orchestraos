@@ -47,6 +47,35 @@ def _answered(a):
                 or (txt is not None and str(txt).strip() != ""))
 
 
+def _option_label(menu_json, option_n):
+    """The label of the chosen option ("2", or "1,3" for several), or None when it is not in the menu or is the
+    write-in row (input_kind free_text: its words are the answer, its label is only the "Type something" prompt)."""
+    try:
+        options = (json.loads(menu_json) or {}).get("options") or []
+    except (ValueError, TypeError, AttributeError):
+        return None
+    by_n = {str(o.get("n")): (None if o.get("input_kind") == "free_text" else o.get("label"))
+            for o in options if isinstance(o, dict)}
+    labels = [by_n.get(p.strip()) for p in str(option_n).split(",") if p.strip()]
+    return ", ".join(labels) if labels and all(labels) else None
+
+
+def _ended_questions(c, qid, arows):
+    """History: every question with the answer it ended with, so a history row shows what was answered
+    without a second call (Shaw 2026-12-01: his questionnaire answers were missing from the phone's history)."""
+    ans = {a["n"]: a for a in arows}
+    out = []
+    for row in c.execute("SELECT n, prompt, kind, menu FROM questionnaire_questions WHERE qnr_id=? ORDER BY n",
+                         [qid]).fetchall():
+        a = ans.get(row["n"])
+        opt = a["option_n"] if a else None
+        opt = None if opt is None or str(opt) == "" else str(opt)
+        out.append({"n": row["n"], "prompt": row["prompt"], "kind": row["kind"], "option_n": opt,
+                    "answer_label": _option_label(row["menu"], opt) if opt and row["menu"] else None,
+                    "answer_text": a["answer_text"] if a else None, "state": a["state"] if a else None})
+    return out
+
+
 DDL = """
 CREATE TABLE IF NOT EXISTS questionnaires (
   id               TEXT PRIMARY KEY,
@@ -595,9 +624,10 @@ class QuestionnaireStore:
                     args + [int(limit)]).fetchall():
                 d = dict(q)
                 arows = c.execute(
-                    "SELECT option_n, answer_text FROM questionnaire_answers WHERE qnr_id=?",
+                    "SELECT n, option_n, answer_text, state FROM questionnaire_answers WHERE qnr_id=?",
                     [q["id"]]).fetchall()
                 d["answered_count"] = sum(1 for a in arows if _answered(a))
+                d["questions"] = _ended_questions(c, q["id"], arows)
                 out.append(d)
             return out
         finally:

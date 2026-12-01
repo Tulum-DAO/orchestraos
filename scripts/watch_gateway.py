@@ -1810,6 +1810,8 @@ async def handle_history(request):
                 "questionnaire": {"question_count": q["question_count"],
                                   "answered_count": q.get("answered_count", 0),
                                   "draft_rev": q["draft_rev"]},
+                # Each question with the answer it ended with (additive; installed apps ignore it).
+                "questions": q.get("questions") or [],
             }, q))
         out.sort(key=lambda r: r.get("answered_at") or "", reverse=True)
         out = out[:limit]
