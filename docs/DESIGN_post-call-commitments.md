@@ -173,6 +173,7 @@ Precedence, first hit wins; `due_source` names the rule.
 4. **Otherwise `due_ts` stays null**, and the card reads `Due: unknown (<phrase>)` or `Due: none stated`. There is never a silent default.
 
 ## 4. The card: one questionnaire per call (paged only beyond 19 items)
+- **Offer first (Shaw on apr_942d75a7, 12-01; gm msg_30317e12).** The push title is the first agent offer: "<call>: want <agent> to <deliverable> (+N more)?". A promised deliverable (operation send, draft or review) leads over meeting prep. Q1 becomes "Let agents start these now?", with the same three bulk rules. Each offer names the owning agent (or gm routing to it), what it delivers, and by when (2 h before the due, or within 2 hours), and always ends "you send it". A card with no offer is titled "<call>: N items to track".
 
 - **Filed as:** `approval.py questionnaire --from postcall-dev --feature post_call --op-key card:<call>:r<n>:p<k> --title "<call title>: N items" --summary … --questions-json @file`.
 - **Two sections, in order (v4):** **(a) Yours**, Shaw's commitments and intentions, then **(b) Theirs**, each participant's promises, shown as `<name> owes you: <action>`. Within each section, items are ordered earliest due first.
