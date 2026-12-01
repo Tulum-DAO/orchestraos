@@ -173,7 +173,12 @@ def test_a_poll_behind_a_cold_sweep_gets_the_last_sweeps_rows(monkeypatch, tmp_p
         G._PERM_COLD_SCAN_LOCK.release()
     assert [r["id"] for r in again] == ["perm-s1"] and st.calls == 1
     again[0]["id"] = "mutated"
-    assert G._perm_pseudo_rows()[0]["id"] == "perm-s1", "a caller's edit reached the shared copy"
+    assert G._PERM_COLD_SCAN_LOCK.acquire(blocking=False)       # read the CACHE again, not a fresh sweep
+    try:
+        third = G._perm_pseudo_rows()
+    finally:
+        G._PERM_COLD_SCAN_LOCK.release()
+    assert third[0]["id"] == "perm-s1" and st.calls == 1, "a caller's edit reached the shared copy"
 
 
 # ------------------------------------------------------------------ a stop that hangs names where it hung
@@ -217,5 +222,5 @@ def test_the_cached_rows_are_rebound_whole_never_edited_in_place(monkeypatch, tm
     before = ({"id": "perm-old"},)
     monkeypatch.setattr(G, "_PERM_COLD_LAST", before)
     G._perm_pseudo_rows()
-    assert isinstance(G._PERM_COLD_LAST, tuple) and G._PERM_COLD_LAST == ()
-    assert before == ({"id": "perm-old"},), "the old tuple a reader may hold was changed"
+    assert isinstance(G._PERM_COLD_LAST, tuple) and G._PERM_COLD_LAST == ()   # rebound, not edited in place
+    assert before == ({"id": "perm-old"},), "a row of the old tuple a reader may hold was changed"
