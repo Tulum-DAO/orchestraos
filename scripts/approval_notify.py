@@ -233,6 +233,41 @@ def notify(rid, store=None):
     _ledger_finish(claim, "done", "sent")
     store.set_notified(rid)
 
+def repush_notify(rid, seq, store=None):
+    """The push for one `approval.py repush` (gm msg_ac992165): at most once per (card, seq), so a caller retrying
+    the same reminder never buzzes twice. The push itself is the normal notify() path (policy gate, direct APNs
+    with the card id as collapse id, ntfy fallback). Returns:
+      sent      notify() stamped the card notified
+      already   this (card, seq) was pushed before
+      held      another repush of this (card, seq) is running
+      not_sent  nothing went out (policy held it, no device, ntfy failed): the same seq may be retried
+    A done row does not block a new ledger claim, so 'already' is checked first; the claim covers two retries
+    racing each other."""
+    store = store or ApprovalStore()
+    L = _ledger()
+    args = {"card_id": rid, "seq": int(seq)}
+    h = L.canonical_hash("notify.repush", args)
+    if any(r.get("state") == "done" for r in L.show(action_hash=h)):
+        return "already"
+    try:
+        claim = L.claim_direct("notify.repush", args, actor="approval_notify", policy="once")
+    except L.LedgerRefused as e:
+        print(f"[approval_notify] repush {rid} #{seq} not sent: {e.reason} (state: {e.state})", file=sys.stderr)
+        return "already" if e.state == "done" else "held"
+    try:
+        notify(rid, store=store)
+    except Exception as e:  # noqa: BLE001 — notify's own claims settled that push; this seq stays retryable
+        _ledger_finish(claim, "not_run", f"notify raised {type(e).__name__}")
+        print(f"[approval_notify] repush {rid} #{seq} not sent: {type(e).__name__}: {e}", file=sys.stderr)
+        return "not_sent"
+    row = store.get(rid) or {}
+    if row.get("notified_at"):
+        _ledger_finish(claim, "done", "sent")
+        return "sent"
+    _ledger_finish(claim, "not_run", "notify sent nothing (policy, no device or not pending)")
+    return "not_sent"
+
+
 def build_qnr_payload(row):
     """Questionnaire push (spec §5): title + 'N questions', NO per-question
     actions — the container answers via the app's paged flow, so the default

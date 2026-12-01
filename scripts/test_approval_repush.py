@@ -1,0 +1,338 @@
+"""approval.py repush: push the SAME card again, in place, with a new title (gm msg_ac992165).
+
+Consumer: overdue obligation reminders (intake-dev, postcall-dev). The ruling: an overdue obligation re-pushes
+the card it already has ("still open: <what>"), never a second card. So repush:
+- keeps the row (same id, so the APNs collapse id is the same and the banner is replaced, not duplicated);
+- sets the new title (the `question` column, the banner body) and makes an answered card pending again, clearing
+  the answer and every resume stamp so the next answer resumes the author like a first one;
+- keeps the history: the earlier answer and the earlier title go on a REPUSHED line in the summary;
+- is author-only, and refuses cards it must not touch (resume in flight, retired, menu, gate, headless,
+  superseded, ledger-settled);
+- pushes once per (card, seq): a retry with the same seq never pushes twice.
+
+Hermetic: tmp tasks.db + registry beside it, tmp HOME, tmp outward ledger, ntfy fenced, notify stubbed.
+"""
+import json
+import os
+import sqlite3
+import subprocess
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import pytest  # noqa: E402
+
+from approval_schema import ApprovalStore  # noqa: E402
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+NO_NTFY = "/nonexistent/ntfy-token-for-tests"
+REG_DDL = """
+CREATE TABLE lineages (root TEXT PRIMARY KEY);
+CREATE TABLE generations (id INTEGER PRIMARY KEY AUTOINCREMENT, root TEXT NOT NULL, generation INTEGER NOT NULL,
+  promoted_at TEXT, retired_at TEXT, UNIQUE(root, generation));
+CREATE TABLE canonical (root TEXT PRIMARY KEY, generation_id INTEGER NOT NULL, tmux_session TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'online');
+"""
+
+
+def _registry(d):
+    """intake: g5 retired, g6 canonical. gm: g102 canonical."""
+    c = sqlite3.connect(os.path.join(d, "orchestra-registry.db"))
+    c.executescript(REG_DDL)
+    for root, gens, cur in (("intake", (5, 6), 6), ("gm", (101, 102), 102)):
+        for n in gens:
+            gid = c.execute("INSERT INTO generations(root, generation, promoted_at, retired_at) VALUES (?,?,?,?)",
+                            [root, n, "2026-11-01T00:00:00+00:00",
+                             None if n == cur else "2026-10-31T00:00:00Z"]).lastrowid
+            if n == cur:
+                c.execute("INSERT INTO canonical VALUES (?,?,?, 'online')", (root, gid, root))
+    c.commit()
+    c.close()
+
+
+@pytest.fixture(autouse=True)
+def fenced(tmp_path, monkeypatch):
+    h = tmp_path / "home"
+    (h / "runtime").mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(h))
+    monkeypatch.setenv("NTFY_TOKEN_FILE", NO_NTFY)
+    monkeypatch.setenv("ORCHESTRA_DIR", str(tmp_path / "orch"))
+    monkeypatch.setenv("OUTWARD_LEDGER_PATH", str(tmp_path / "outward-actions.db"))
+    monkeypatch.setenv("ORCHESTRA_CONFIG", str(tmp_path / "none.toml"))
+    monkeypatch.delenv("OUTWARD_CLAIM_TTL_S", raising=False)
+    return h
+
+
+@pytest.fixture
+def store(tmp_path, monkeypatch):
+    _registry(str(tmp_path))
+    s = ApprovalStore(db_path=str(tmp_path / "tasks.db"))
+    s.migrate()
+    monkeypatch.setenv("APPROVAL_DB_PATH", s.db_path)
+    return s
+
+
+def _row(store, rid):
+    c = sqlite3.connect(store.db_path)
+    c.row_factory = sqlite3.Row
+    try:
+        return dict(c.execute("SELECT * FROM approval_requests WHERE id=?", [rid]).fetchone())
+    finally:
+        c.close()
+
+
+def _count(store):
+    c = sqlite3.connect(store.db_path)
+    try:
+        return c.execute("SELECT COUNT(*) FROM approval_requests").fetchone()[0]
+    finally:
+        c.close()
+
+
+def _offer(store, author="intake-g6", **kw):
+    return store.create(from_agent=author, question="Draft the reply to Sam?", worker_kind="pane",
+                        options=["Yes", "Not now"], summary="Sam asked for the deck on Monday.", **kw)
+
+
+def _answered_and_acked(store, rid, answer="Not now"):
+    store.record_answer(rid, answer, None, surface="phone", answered_by="operator")
+    store.mark_resumed_fired(rid)
+    assert store.ack(rid)
+    r = _row(store, rid)
+    assert r["status"] == "resumed" and r["resumed_at"] and r["resume_acked_at"]
+
+
+def _no_ledger(rid):
+    return False
+
+
+# ------------------------------------------------------------------ in place
+def test_answered_card_goes_pending_in_place_with_history(store):
+    rid = _offer(store)
+    _answered_and_acked(store, rid)
+    n = _count(store)
+    ok, why, seq, changed = store.repush(rid, "intake-g6", "still open: the deck for Sam",
+                                         ledger_has_card=_no_ledger)
+    assert ok, why
+    assert (seq, changed) == (1, True)
+    r = _row(store, rid)
+    assert _count(store) == n                                    # no new card
+    assert r["status"] == "pending"
+    assert r["question"] == "still open: the deck for Sam"
+    for col in ("answer", "answer_text", "option_n", "answered_at", "resumed_at", "resume_acked_at",
+                "last_attempt_at", "notified_at"):
+        assert r.get(col) is None, col
+    assert r["resume_attempts"] == 0
+    # history keeps the earlier answer and the earlier title
+    assert "REPUSHED" in r["summary"] and "#1" in r["summary"]
+    assert "Not now" in r["summary"] and "Draft the reply to Sam?" in r["summary"]
+    assert r["summary"].startswith("Sam asked for the deck on Monday.")
+    assert json.loads(r["evidence"])["repush"]["seq"] == 1
+
+
+def test_answer_after_repush_is_a_fresh_answer(store):
+    rid = _offer(store)
+    _answered_and_acked(store, rid)
+    assert store.repush(rid, "intake-g6", "still open: deck", ledger_has_card=_no_ledger)[0]
+    store.record_answer(rid, "Yes", None, surface="watch", answered_by="operator")
+    r = _row(store, rid)
+    assert r["status"] == "answered" and r["answer"] == "Yes"
+    assert r["resumed_at"] is None and r["resume_acked_at"] is None   # the resume path sees a first answer
+
+
+def test_pending_card_keeps_pending_and_counts_seq(store):
+    rid = _offer(store)
+    assert store.repush(rid, "intake-g6", "still open: one", ledger_has_card=_no_ledger)[2] == 1
+    ok, why, seq, changed = store.repush(rid, "intake-g6", "still open: two", ledger_has_card=_no_ledger)
+    assert ok and (seq, changed) == (2, True)
+    r = _row(store, rid)
+    assert r["status"] == "pending" and r["question"] == "still open: two"
+    assert r["summary"].count("REPUSHED") == 2
+
+
+def test_existing_evidence_is_kept(store):
+    rid = _offer(store, evidence={"obligation_id": "obl_1"})
+    assert store.repush(rid, "intake-g6", "still open", ledger_has_card=_no_ledger)[0]
+    ev = json.loads(_row(store, rid)["evidence"])
+    assert ev["obligation_id"] == "obl_1" and ev["repush"]["seq"] == 1
+
+
+# ------------------------------------------------------------------ retries
+def test_same_seq_again_changes_nothing(store):
+    rid = _offer(store)
+    _answered_and_acked(store, rid)
+    assert store.repush(rid, "intake-g6", "still open", seq=3, ledger_has_card=_no_ledger)[1:] == (None, 3, True)
+    before = _row(store, rid)
+    ok, why, seq, changed = store.repush(rid, "intake-g6", "still open", seq=3, ledger_has_card=_no_ledger)
+    assert ok and (seq, changed) == (3, False)
+    assert _row(store, rid) == before
+    ok, why, seq, changed = store.repush(rid, "intake-g6", "still open", seq=2, ledger_has_card=_no_ledger)
+    assert ok and (seq, changed) == (2, False)                 # an older seq is a retry too
+    ok, why, seq, changed = store.repush(rid, "intake-g6", "still open", ledger_has_card=_no_ledger)
+    assert ok and (seq, changed) == (4, True)
+
+
+def test_a_retry_of_an_old_seq_on_an_answered_card_is_not_reopened(store):
+    rid = _offer(store)
+    assert store.repush(rid, "intake-g6", "still open", seq=1, ledger_has_card=_no_ledger)[0]
+    store.record_answer(rid, "Yes", None)
+    ok, why, seq, changed = store.repush(rid, "intake-g6", "still open", seq=1, ledger_has_card=_no_ledger)
+    assert ok and not changed
+    assert _row(store, rid)["status"] == "answered"
+
+
+# ------------------------------------------------------------------ refusals
+@pytest.mark.parametrize("caller", ["gm", "gm-g102", "postcall", "intake-g5"])
+def test_only_the_author_seat_may_repush(store, caller):
+    rid = _offer(store)
+    ok, why, _, _ = store.repush(rid, caller, "still open", ledger_has_card=_no_ledger)
+    assert not ok and why
+    assert _row(store, rid)["question"] == "Draft the reply to Sam?"
+
+
+@pytest.mark.parametrize("caller", ["intake", "intake-g6"])
+def test_the_author_root_and_current_generation_may_repush(store, caller):
+    rid = _offer(store, author="intake-g5")
+    assert store.repush(rid, caller, "still open", ledger_has_card=_no_ledger)[0]
+
+
+def test_answered_card_whose_resume_is_in_flight_is_refused(store):
+    rid = _offer(store)
+    store.record_answer(rid, "Yes", None)
+    ok, why, _, _ = store.repush(rid, "intake-g6", "still open", ledger_has_card=_no_ledger)
+    assert not ok and "answered" in why
+    assert _row(store, rid)["status"] == "answered"
+
+
+@pytest.mark.parametrize("status", ["expired", "discarded", "resume_failed", "stale_target", "resolved_elsewhere"])
+def test_other_end_states_are_refused(store, status):
+    rid = _offer(store)
+    c = sqlite3.connect(store.db_path)
+    c.execute("UPDATE approval_requests SET status=? WHERE id=?", [status, rid])
+    c.commit()
+    c.close()
+    ok, why, _, _ = store.repush(rid, "intake-g6", "still open", ledger_has_card=_no_ledger)
+    assert not ok and status in why
+
+
+@pytest.mark.parametrize("kw", [dict(kind="menu", menu={"question": "q", "options": []}),
+                                dict(origin="gate"), dict(origin="headless"), dict(kind="human_task")])
+def test_cards_with_their_own_answer_machinery_are_refused(store, kw):
+    rid = _offer(store, **kw)
+    ok, why, _, _ = store.repush(rid, "intake-g6", "still open", ledger_has_card=_no_ledger)
+    assert not ok and why
+
+
+@pytest.mark.parametrize("held", [True, None])
+def test_ledger_settled_or_unreadable_is_refused(store, held):
+    rid = _offer(store)
+    ok, why, _, _ = store.repush(rid, "intake-g6", "still open", ledger_has_card=lambda r: held)
+    assert not ok and "ledger" in why
+
+
+@pytest.mark.parametrize("title", ["", "   ", None])
+def test_a_title_is_required(store, title):
+    rid = _offer(store)
+    ok, why, _, _ = store.repush(rid, "intake-g6", title, ledger_has_card=_no_ledger)
+    assert not ok and "title" in why
+
+
+def test_unknown_card_is_refused(store):
+    ok, why, _, _ = store.repush("apr_nope", "intake-g6", "still open", ledger_has_card=_no_ledger)
+    assert not ok and "apr_nope" in why
+
+
+# ------------------------------------------------------------------ the push
+@pytest.fixture
+def pushes(store, monkeypatch):
+    import approval_notify as N
+    sent = []
+
+    def fake_notify(rid, store=None):
+        (store or ApprovalStore()).set_notified(rid)
+        sent.append(rid)
+
+    monkeypatch.setattr(N, "notify", fake_notify)
+    return sent
+
+
+def test_one_push_per_card_and_seq(store, pushes):
+    import approval_notify as N
+    rid = _offer(store)
+    assert N.repush_notify(rid, 1, store=store) == "sent"
+    assert N.repush_notify(rid, 1, store=store) == "already"   # a retry of the same seq
+    assert N.repush_notify(rid, 2, store=store) == "sent"
+    assert pushes == [rid, rid]
+
+
+def test_a_push_that_did_not_go_can_be_retried(store, monkeypatch):
+    import approval_notify as N
+    rid = _offer(store)
+    monkeypatch.setattr(N, "notify", lambda rid, store=None: None)     # policy held it: nothing stamped
+    assert N.repush_notify(rid, 1, store=store) == "not_sent"
+    calls = []
+    monkeypatch.setattr(N, "notify", lambda r, store=None: (calls.append(r), store.set_notified(r)))
+    assert N.repush_notify(rid, 1, store=store) == "sent"
+    assert calls == [rid]
+
+
+def test_a_push_that_raised_can_be_retried(store, monkeypatch):
+    import approval_notify as N
+    rid = _offer(store)
+
+    def boom(rid, store=None):
+        raise RuntimeError("ntfy down")
+
+    monkeypatch.setattr(N, "notify", boom)
+    assert N.repush_notify(rid, 1, store=store) == "not_sent"
+    monkeypatch.setattr(N, "notify", lambda r, store=None: store.set_notified(r))
+    assert N.repush_notify(rid, 1, store=store) == "sent"
+
+
+def test_banner_replaces_the_old_one_and_shows_the_new_title(store, monkeypatch):
+    import apns_sender as A
+    rid = _offer(store)
+    first = A.card_from_approval(_row(store, rid))
+    assert store.repush(rid, "intake-g6", "still open: the deck", ledger_has_card=_no_ledger)[0]
+    again = A.card_from_approval(_row(store, rid))
+    seen = []
+    monkeypatch.setattr(A, "_post_one", lambda post, provider, tok, body, collapse_id:
+                        (seen.append((collapse_id, json.loads(body)["aps"]["alert"]["body"])), (200, "ok"))[1])
+    for card in (first, again):
+        A.send_card(card, [{"token": "t", "bundle_id": "b", "platform": "iphone"}],
+                    provider=None, post=None, unregister=lambda t: None)
+    assert seen[0][0] == seen[1][0] == rid                     # same collapse id: the banner is replaced
+    assert seen[1][1] == "still open: the deck"
+
+
+# ------------------------------------------------------------------ CLI
+def _cli(store, tmp_path, *args):
+    env = {**os.environ, "APPROVAL_DB_PATH": store.db_path, "HOME": os.environ["HOME"],
+           "NTFY_TOKEN_FILE": NO_NTFY, "WATCH_GATEWAY_URL": "http://127.0.0.1:9",
+           "ORCHESTRA_DIR": str(tmp_path / "orch"), "OUTWARD_LEDGER_PATH": str(tmp_path / "outward-actions.db"),
+           "ORCHESTRA_CONFIG": str(tmp_path / "none.toml")}
+    env.pop("TMUX_PANE", None)
+    env.pop("TMUX", None)
+    return subprocess.run([sys.executable, os.path.join(HERE, "approval.py"), *args],
+                          capture_output=True, text=True, env=env, timeout=60)
+
+
+def test_cli_repush_updates_in_place_and_reports_the_push(store, tmp_path):
+    rid = _offer(store)
+    _answered_and_acked(store, rid)
+    p = _cli(store, tmp_path, "repush", "--id", rid, "--from", "intake-g6", "--title", "still open: deck",
+             "--seq", "1")
+    # ntfy is fenced (no token) and there is no direct push: the card is updated, the push is not sent
+    assert p.returncode == 6, (p.returncode, p.stdout, p.stderr)
+    r = _row(store, rid)
+    assert r["status"] == "pending" and r["question"] == "still open: deck"
+    p2 = _cli(store, tmp_path, "repush", "--id", rid, "--from", "intake-g6", "--title", "still open: deck",
+              "--seq", "1")
+    assert p2.returncode == 6
+    assert _row(store, rid)["summary"].count("REPUSHED") == 1      # the retry did not repush the card again
+
+
+def test_cli_refuses_a_foreign_seat(store, tmp_path):
+    rid = _offer(store)
+    p = _cli(store, tmp_path, "repush", "--id", rid, "--from", "postcall", "--title", "still open")
+    assert p.returncode == 4 and "REFUSED" in p.stderr
+    assert _row(store, rid)["question"] == "Draft the reply to Sam?"
