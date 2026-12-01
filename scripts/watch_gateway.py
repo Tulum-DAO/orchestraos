@@ -4344,6 +4344,25 @@ _SEND_LOCKS: dict = {}
 PANE_LOCK_WAIT_S = float(os.environ.get("WATCH_GATEWAY_PANE_LOCK_WAIT_S", "8.0"))
 
 
+def _send_lock_wait_s(raw, default=2.0):
+    """How long a send waits for the in-process send lock (a /agent-key, a menu walk or another send on the same pane
+    holds it). A bad value never stops the boot; 0.1 s floor, PANE_LOCK_WAIT_S cap."""
+    try:
+        v = float(raw)
+    except (TypeError, ValueError):
+        return default
+    if v != v:          # NaN
+        return default
+    return min(PANE_LOCK_WAIT_S, max(0.1, v))
+
+
+#: The send-lock wait of verified_inject (gm msg_d7779899): it used to wait with no limit, under the pane lock, while
+#: the chat gives up at 15 s. Past it the answer is busy (a person's send is held for the boundary) and nothing is typed.
+#: NOT in the interrupt's lock budget below: the wait happens before any sleep, and the holder is an in-process key or
+#: menu burst, so a cross-process sender behind this pane lock may wait up to this much longer and get its usual busy.
+SEND_LOCK_WAIT_S = _send_lock_wait_s(os.environ.get("WATCH_GATEWAY_SEND_LOCK_WAIT_S", "2.0"))
+
+
 from contextlib import contextmanager as _contextmanager
 
 
@@ -4371,6 +4390,28 @@ def _session_send_lock(session):
         if lk is None:
             lk = _SEND_LOCKS[session] = _threading.Lock()
         return lk
+
+
+@_contextmanager
+def _send_lock_held(session):
+    """The per-session send lock, waited for at most SEND_LOCK_WAIT_S. Yields True when held, False when another
+    sender kept it longer (nothing may be typed then). A stand-in with no acquire (tests) is entered as before."""
+    lk = _session_send_lock(session)
+    if not callable(getattr(lk, "acquire", None)):
+        with lk:
+            yield True
+        return
+    if not lk.acquire(timeout=SEND_LOCK_WAIT_S):
+        yield False
+        return
+    try:
+        yield True
+    finally:
+        lk.release()
+
+
+#: What a send answers when another send to the same pane kept the send lock past SEND_LOCK_WAIT_S.
+SEND_LOCK_BUSY_WORDS = "another send to this pane is still in progress; nothing was typed"
 
 
 # Session-killing slash-commands that must NEVER ride a message inject into an
@@ -4741,7 +4782,9 @@ def _verified_inject_locked(session, text, force=False, idle_only=False, strict_
 
     # Auto-dismiss modal rating prompts (e.g. Antigravity "How's the CLI experience so far? [0] Skip")
     if any("How's the CLI experience so far" in ln or "[0] Skip" in ln for ln in pre.splitlines()):
-        with _session_send_lock(session):
+        with _send_lock_held(session) as _send_held:
+            if not _send_held:
+                return False, {"reason": "busy", "state": "busy", "activity": SEND_LOCK_BUSY_WORDS}
             _tmux("send-keys", "-t", _st(session), "0")
             _time.sleep(RATING_DISMISS_WAIT_S)
             pre_raw = _capture_pane(session, lines=0, ansi=True) or ""
@@ -4783,7 +4826,9 @@ def _verified_inject_locked(session, text, force=False, idle_only=False, strict_
     # concurrent /agent-suggest (two-phase Tab->Enter) or /agent-key on the
     # same pane so their keystrokes can't interleave.
     mid_turn = st.get("state") in (MID_TURN_STATES | STALLED_STATES)
-    with _session_send_lock(session):
+    with _send_lock_held(session) as _send_held:
+        if not _send_held:
+            return False, {"reason": "busy", "state": "busy", "activity": SEND_LOCK_BUSY_WORDS}
         # TYPED-NOT-ENTERED JOURNAL (gm msg_40dcd58a): the row exists from just before the text is
         # typed until the submit is verified, so a process killed in between (crash, SIGKILL, a
         # respawn-pane -k) leaves evidence the next start reconciles (reconcile_inject_journal).
