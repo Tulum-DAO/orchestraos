@@ -18,8 +18,11 @@ _NEXT_CALL = re.compile(r"\bnext\s+(?:call|meeting|sync)\b|\bbefore\s+we\s+talk\
 # Meeting logistics (an invite or call link; scheduling, moving, duplicating or booking a meeting) is
 # recorded but never offered. Narrow on purpose: work that only mentions a meeting ("meeting brief",
 # "prep for Thursday's follow-up", "booking links") is not logistics.
-_MEETING = (r"(?:meeting|call|sync|follow-?up|demo|session|time|slot)s?\b"
-            r"(?![\s-]*(?:notes?|recording|transcript|summary|brief|agenda|prep)\b)")
+_MEETING_WORD = r"(?:meeting|call|sync|follow-?up|demo|session|time|slot)s?\b"
+# The LAST meeting word decides: "follow-up session deck" is a deck, "follow-up call" is a call.
+_MEETING = (_MEETING_WORD + r"(?![\s-]*(?:" + _MEETING_WORD
+            + r"|notes?|recording|transcript|summary|brief|agenda|prep|accounts?|decks?|slides?|pages?"
+            r"|sites?|videos?|environments?|workspaces?|logins?|materials?|scripts?)\b)")
 _LOGISTICS = re.compile(
     r"\b(?:calendar|meeting|zoom|meet|teams)\s+(?:invite|invitation|hold|link)s?\b"
     r"|\b(?:(?:re)?schedul(?:e|es|ed|ing)|mov(?:e|es|ed|ing)|duplicat(?:e|es|ed|ing)|book(?:s|ed|ing)?"

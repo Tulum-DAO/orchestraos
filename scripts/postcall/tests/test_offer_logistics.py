@@ -50,6 +50,8 @@ def test_meeting_logistics_are_recorded_without_an_offer(tmp_path, monkeypatch, 
     "draft the onboarding step copy and list of booking links",
     "meeting brief on TruTech",
     "draft the agenda for the next sync",
+    "set up a demo account for Osman",
+    "set up the follow-up session deck",
 ])
 def test_real_work_that_mentions_a_meeting_is_still_offered(tmp_path, monkeypatch, agent_work):
     row = _row(tmp_path, monkeypatch, agent_work)
