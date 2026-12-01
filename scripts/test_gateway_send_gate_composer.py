@@ -128,8 +128,7 @@ def test_mid_turn_submit_is_NOT_proven_by_a_turn_that_was_already_running(monkey
     # refuses first and this never reaches the verification it is meant to test. (My first
     # fixture made that mistake and "passed" for the wrong reason.)
     stuck = "✻ Sautéing… (esc to interrupt)\n❯ run the audit\n"
-    looks = len(G._submit_poll_steps(G.ENTER_CHECK_WAIT_S[0])) + len(G._submit_poll_steps(G.ENTER_CHECK_WAIT_S[1]))
-    t = _env(monkeypatch, "working", [WORKING_PANE] + [stuck] * (looks + 2))   # one per look, + the clear read
+    t = _env(monkeypatch, "working", [WORKING_PANE, stuck, stuck, stuck, stuck])
     ok, info = G.verified_inject("tgt", "run the audit")
     assert not ok, "a mid-turn swallowed Enter must not report success"
     assert info["reason"] == "unverified_submit", info

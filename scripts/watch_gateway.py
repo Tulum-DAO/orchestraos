@@ -4278,7 +4278,9 @@ def _send_lock_wait_s(raw, default=2.0):
 
 
 #: The send-lock wait of verified_inject (gm msg_d7779899): it used to wait with no limit, under the pane lock, while
-#: the chat gives up at 15 s. Past it the answer is busy and nothing is typed.
+#: the chat gives up at 15 s. Past it the answer is busy (a person's send is held for the boundary) and nothing is typed.
+#: NOT in the interrupt's lock budget below: the wait happens before any sleep, and the holder is an in-process key or
+#: menu burst, so a cross-process sender behind this pane lock may wait up to this much longer and get its usual busy.
 SEND_LOCK_WAIT_S = _send_lock_wait_s(os.environ.get("WATCH_GATEWAY_SEND_LOCK_WAIT_S", "2.0"))
 
 
@@ -4703,7 +4705,7 @@ def _verified_inject_locked(session, text, force=False, idle_only=False, strict_
     if any("How's the CLI experience so far" in ln or "[0] Skip" in ln for ln in pre.splitlines()):
         with _send_lock_held(session) as _send_held:
             if not _send_held:
-                return False, {"reason": "busy", "state": state, "activity": SEND_LOCK_BUSY_WORDS}
+                return False, {"reason": "busy", "state": "busy", "activity": SEND_LOCK_BUSY_WORDS}
             _tmux("send-keys", "-t", _st(session), "0")
             _time.sleep(RATING_DISMISS_WAIT_S)
             pre_raw = _capture_pane(session, lines=0, ansi=True) or ""
@@ -4747,7 +4749,7 @@ def _verified_inject_locked(session, text, force=False, idle_only=False, strict_
     mid_turn = st.get("state") in (MID_TURN_STATES | STALLED_STATES)
     with _send_lock_held(session) as _send_held:
         if not _send_held:
-            return False, {"reason": "busy", "state": state, "activity": SEND_LOCK_BUSY_WORDS}
+            return False, {"reason": "busy", "state": "busy", "activity": SEND_LOCK_BUSY_WORDS}
         # TYPED-NOT-ENTERED JOURNAL (gm msg_40dcd58a): the row exists from just before the text is
         # typed until the submit is verified, so a process killed in between (crash, SIGKILL, a
         # respawn-pane -k) leaves evidence the next start reconciles (reconcile_inject_journal).
@@ -4872,51 +4874,40 @@ def _verified_inject_locked(session, text, force=False, idle_only=False, strict_
                 if st_retry.get("state") not in allowed and not own_text_waiting:
                     break
             _tmux("send-keys", "-t", _st(session), "Enter")
-            # POLLED, NOT SLEPT (gm msg_d7779899): look every SUBMIT_POLL_S up to the same wait the single look
-            # used to sleep, and answer at the first look that witnesses the submit. Before the last look only a
-            # composer ON SCREEN without our text counts (a redraw or a menu shows none, and that is no evidence);
-            # the last look reads exactly as the single look did.
-            steps = _submit_poll_steps(ENTER_CHECK_WAIT_S[0] if attempt == 1 else ENTER_CHECK_WAIT_S[1])
-            submitted = False
-            for look, step in enumerate(steps, 1):
-                _time.sleep(step)
-                pane = _strip_ansi(_capture_pane(session, lines=0) or "")   # visible only
-                # Submitted messages ALSO render as "❯ text" or "> text" in scrollback — only the
-                # BOTTOM-MOST prompt line is the live composer. Submit is verified when that
-                # line no longer holds the text (or a new turn visibly started).
-                last_composer = _bottom_composer_rows(pane)
-                live_composer = last_composer
-                try:
-                    find_chrome_fn = getattr(_agent_status(), "_find_chrome", None)
-                    if callable(find_chrome_fn):
-                        chrome = find_chrome_fn(pane.splitlines())
-                        if chrome and "composer_text" in chrome:
-                            live_composer = chrome["composer_text"]
-                except Exception:
-                    pass
+            _time.sleep(ENTER_CHECK_WAIT_S[0] if attempt == 1 else ENTER_CHECK_WAIT_S[1])
+            pane = _strip_ansi(_capture_pane(session, lines=0) or "")   # visible only
+            # Submitted messages ALSO render as "❯ text" or "> text" in scrollback — only the
+            # BOTTOM-MOST prompt line is the live composer. Submit is verified when that
+            # line no longer holds the text (or a new turn visibly started).
+            last_composer = _bottom_composer_rows(pane)
+            live_composer = last_composer
+            try:
+                find_chrome_fn = getattr(_agent_status(), "_find_chrome", None)
+                if callable(find_chrome_fn):
+                    chrome = find_chrome_fn(pane.splitlines())
+                    if chrome and "composer_text" in chrome:
+                        live_composer = chrome["composer_text"]
+            except Exception:
+                pass
 
-                # Whitespace-blind: a marker wrapped across rows comes back with a space or a row
-                # break inside it, and must still read as our text in the box.
-                _flat = lambda v: "".join(str(v or "").split())
-                still_in_composer = bool(marker) and (_flat(marker) in _flat(live_composer)
-                                                      or _flat(marker) in _flat(last_composer))
-                # defensive (task #16): a chip in the composer = payload landed but
-                # unsubmitted — keep retrying Enter, never read it as submitted.
-                if any(p in live_composer or p in last_composer for p in ("[Pasted text", "[Pasted Content", "[Pasted")):
-                    still_in_composer = True
-                # ⚠ A VISIBLE TURN IS A FALSE WITNESS MID-TURN. A turn that was ALREADY running before
-                # we typed is not evidence that our Enter landed: keying success on it would report a
-                # swallowed Enter as a successful send, which is the merge-3 class this verified
-                # submit exists to catch. Mid-turn, the only honest witness is that the composer
-                # CLEARED (the text left the box / became a queued entry).
-                turn_visible = ("esc to interrupt" in pane or "esc to cancel" in pane
-                                or any(c in pane for c in "⣾⣽⣻⢿⡿⣟⣯⣷"))
-                turn_started_now = turn_visible and not turn_already_running
-                if turn_started_now or (not still_in_composer
-                                        and (look == len(steps) or _pane_has_composer(pane))):
-                    submitted = True
-                    break
-            if submitted:
+            # Whitespace-blind: a marker wrapped across rows comes back with a space or a row
+            # break inside it, and must still read as our text in the box.
+            _flat = lambda v: "".join(str(v or "").split())
+            still_in_composer = bool(marker) and (_flat(marker) in _flat(live_composer)
+                                                  or _flat(marker) in _flat(last_composer))
+            # defensive (task #16): a chip in the composer = payload landed but
+            # unsubmitted — keep retrying Enter, never read it as submitted.
+            if any(p in live_composer or p in last_composer for p in ("[Pasted text", "[Pasted Content", "[Pasted")):
+                still_in_composer = True
+            # ⚠ A VISIBLE TURN IS A FALSE WITNESS MID-TURN. A turn that was ALREADY running before
+            # we typed is not evidence that our Enter landed: keying success on it would report a
+            # swallowed Enter as a successful send, which is the merge-3 class this verified
+            # submit exists to catch. Mid-turn, the only honest witness is that the composer
+            # CLEARED (the text left the box / became a queued entry).
+            turn_visible = ("esc to interrupt" in pane or "esc to cancel" in pane
+                            or any(c in pane for c in "⣾⣽⣻⢿⡿⣟⣯⣷"))
+            turn_started_now = turn_visible and not turn_already_running
+            if turn_started_now or not still_in_composer:
                 inject_journal.clear(session)
                 ok_info = {"state": state, "attempts": attempt}
                 if interrupted:
@@ -4979,24 +4970,12 @@ MID_TURN_HOOK_WAITING_TTL_S = 900
 #: Every sleep a send spends under the pane lock, by name, so the interrupt's budget below is computed from the
 #: same numbers the code sleeps (a literal changed in one place cannot drift from the sum).
 RATING_DISMISS_WAIT_S = 0.5                 # after "0" to a rating prompt, before the pre-inject capture
-ENTER_CHECK_WAIT_S = (2.5, 2.0)             # after Enter, first and later attempts (the submit witness, at most)
-SUBMIT_POLL_S = 0.5                         # the witness looks this often inside that wait (one capture per look)
-CLEAR_WAIT_S = 0.5                         # after C-u, before the composer is read back
+ENTER_CHECK_WAIT_S = (2.5, 2.0)             # after Enter, first and later attempts (the submit witness)
+CLEAR_WAIT_S = 0.5                          # after C-u, before the composer is read back
 LOCK_OVERHEAD_S = 0.75                      # ~20 tmux forks under the lock (measured 14 ms each on the dev box, 2026-11-25:
 #                                             ~0.3 s), two detector reads and the journal I/O; the rest is margin. A single
 #                                             tmux call that hangs to its own 5 s timeout blows the budget whatever this says.
 SUBMIT_WITNESS_S = ENTER_CHECK_WAIT_S[0] + ENTER_CHECK_WAIT_S[1] + CLEAR_WAIT_S
-
-
-def _submit_poll_steps(wait_s):
-    """The witness's sleeps inside one ENTER_CHECK_WAIT_S wait: SUBMIT_POLL_S each, the last one shorter, adding up
-    to exactly wait_s (so the lock budget above still holds at its worst)."""
-    steps, left = [], float(wait_s)
-    while left > 1e-9:
-        step = min(SUBMIT_POLL_S, left)
-        steps.append(step)
-        left -= step
-    return steps or [0.0]
 
 #: How long a person's interrupt waits for the composer after Escape, and how often it looks. The wait runs
 #: under the pane lock AND the per-session send lock, so its cap is DERIVED from the lock budget: PANE_LOCK_WAIT_S

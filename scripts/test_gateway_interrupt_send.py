@@ -242,11 +242,9 @@ def test_the_sleeps_under_the_lock_are_exactly_the_names_in_the_budget_sum():
     import inspect, re
     src = inspect.getsource(G._verified_inject_locked)
     args = set(re.findall(r"_time\.sleep\(([^)]*)\)", src))
-    summed = {"RATING_DISMISS_WAIT_S", "INJECT_INGEST_WAIT_S", "CLEAR_WAIT_S", "step"}
+    summed = {"RATING_DISMISS_WAIT_S", "INJECT_INGEST_WAIT_S", "CLEAR_WAIT_S",
+              "ENTER_CHECK_WAIT_S[0] if attempt == 1 else ENTER_CHECK_WAIT_S[1]"}
     assert args == summed, f"sleeps under the lock {args} != the budget's names {summed}"
-    # `step` is the polled witness: its steps come from ENTER_CHECK_WAIT_S and add up to exactly it
-    assert "_submit_poll_steps(ENTER_CHECK_WAIT_S[0] if attempt == 1 else ENTER_CHECK_WAIT_S[1])" in src
-    assert all(sum(G._submit_poll_steps(w)) == pytest.approx(w) for w in G.ENTER_CHECK_WAIT_S)
     assert G.SUBMIT_WITNESS_S == sum(G.ENTER_CHECK_WAIT_S) + G.CLEAR_WAIT_S
     assert G.INTERRUPT_WAIT_MAX_S == 0.75 or G.PANE_LOCK_WAIT_S != 8.0 or G.INJECT_INGEST_WAIT_S != 1.0
 
