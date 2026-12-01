@@ -47,7 +47,7 @@ def test_new_obligation_is_one_row(db):
 def test_second_source_attaches_not_new_row(db):
     first = _rec()
     second = _rec(source="intake:whatsapp", source_ref="wa:77", what="API documentation draft",
-                  person="Osman", excerpt="any update on the API docs?", direction="asked")
+                  person="Osman Khan", excerpt="any update on the API docs?", direction="asked")
     assert second["attached"] is True and second["id"] == first["id"]
     assert len(ledger.open_obligations()) == 1
     ev = ledger.evidence(first["id"])
@@ -94,7 +94,7 @@ def test_one_card_per_obligation_ever(db):
     r = _rec()
     ledger.mark_offered(r["id"], "apr_card_1")
     assert ledger.needing_card() == []
-    _rec(source="intake:whatsapp", source_ref="wa:78", person="Osman", what="the API docs")
+    _rec(source="intake:whatsapp", source_ref="wa:78", person="Osman Khan", what="the API docs")
     assert ledger.needing_card() == []  # attached evidence never re-cards
     ledger.mark_declined(r["id"])
     assert ledger.needing_card() == []  # "not now" stays on the list, no second card
@@ -104,7 +104,7 @@ def test_one_card_per_obligation_ever(db):
 def test_each_source_files_only_rows_it_found_first(db):
     _rec()  # first seen on a call
     _rec(person="Cody West", source="intake:imessage", source_ref="im:1", what="send the list update")
-    _rec(source="intake:whatsapp", source_ref="wa:79", person="Osman", what="the API docs")  # attaches
+    _rec(source="intake:whatsapp", source_ref="wa:79", person="Osman Khan", what="the API docs")  # attaches
     assert [r["person"] for r in ledger.needing_card(source_prefix="intake:")] == ["Cody West"]
     assert [r["person"] for r in ledger.needing_card(source_prefix="postcall")] == ["Osman Khan"]
 
