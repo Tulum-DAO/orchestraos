@@ -368,6 +368,18 @@ def test_a_banner_button_cannot_answer_a_card_that_must_be_opened(env, monkeypat
     assert status == 200 and body["applied"] is True
 
 
+def test_a_ledger_row_whose_card_mirror_never_landed_still_refuses_the_banner(env, monkeypatch):
+    monkeypatch.setattr(G.approval_resume, "fire_resume", lambda *a, **k: None)
+    import outward_ledger
+    monkeypatch.setattr(outward_ledger, "_approval_store", lambda: env.ledger)
+    monkeypatch.setattr(outward_ledger, "_mirror", lambda row: None)          # the best-effort mirror failed
+    rid = _card(env.ledger)
+    outward_ledger.ask("send_email", {"to": "x"}, rid, "tester")
+    assert "action" not in (json.loads(env.ledger.get(rid).get("evidence") or "{}") or {})
+    status, body = _answer({"id": rid, "answer": "approve", "surface": "phone", "via": "notification"})
+    assert (status, body["error"]) == (403, "open_the_card") and env.ledger.get(rid)["status"] == "pending"
+
+
 def test_surface_stays_watch_or_phone_without_the_notification_marker(env, monkeypatch):
     monkeypatch.setattr(G.approval_resume, "fire_resume", lambda *a, **k: None)
     rid = _card(env.ledger)

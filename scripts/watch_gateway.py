@@ -1298,7 +1298,9 @@ def _gateway_answer_tags(body):
     is recorded as surface 'notification'; which device it came from stays in answer_device.
 
     Returns (surface, answered_by). Never trust the body for the principal —
-    surface is audit-only and NEVER gates an authz decision (§ trust boundary)."""
+    surface is audit-only and NEVER gates an authz decision (§ trust boundary). The one thing the notification
+    marker does is NARROW what this answer may do (handle_answer refuses it on a card that must be opened): a client
+    that leaves it out is the operator answering in the app, as before."""
     if (body or {}).get("via") == "notification":
         return "notification", "operator"
     surface = (body or {}).get("surface")
@@ -1640,7 +1642,7 @@ async def handle_answer(request):
         _row = store.get(data.get("id") or "")
         try:
             import apns_sender
-            _cat = apns_sender.card_category(_row)[0] if _row is not None else apns_sender.CATEGORY_OPEN
+            _cat = apns_sender.banner_category(_row)[0] if _row is not None else apns_sender.CATEGORY_OPEN
         except Exception:  # noqa: BLE001 -- not certain: the card is opened instead
             _cat = "card.open"
         if _cat == "card.open":

@@ -12,6 +12,12 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import apns_sender as A
 
 
+@pytest.fixture(autouse=True)
+def _ledger(tmp_path, monkeypatch):
+    """banner_category asks the outward ledger: a scratch one (an unreadable ledger opens every card)."""
+    monkeypatch.setenv("OUTWARD_LEDGER_PATH", str(tmp_path / "outward-actions.db"))
+
+
 def _tok(n):
     return f"{n:x}".rjust(64, "a")
 
@@ -315,6 +321,24 @@ def test_a_card_that_runs_something_outward_is_never_answered_from_a_banner():
     assert A.card_category({**plain, "evidence": json.dumps({"assist": 1})})[0] == "card.approve"
 
 
+def test_the_ledger_decides_not_the_cards_mirror_of_it(monkeypatch):
+    """Review #767 delta: evidence.action is a best-effort mirror; a ledger row whose mirror never landed must still
+    keep the banner's buttons off, and a ledger that cannot be read opens the card."""
+    import outward_ledger
+    row = {"id": "apr_ledger_1", "kind": None, "options": json.dumps(["approve", "deny"]), "from_agent": "a",
+           "question": "Send it?"}
+    assert A.card_from_approval(row)["category"] == "card.approve"
+    c = outward_ledger._conn()
+    c.execute("INSERT INTO outward_actions (id, action_hash, action, material_args, card_id, run_on, actor, state, policy, "
+              "attempt, created_at, updated_at) VALUES ('oa_1','h1','send_email','{}','apr_ledger_1','[\"approve\"]',"
+              "'t','asked','once',1,'2026-12-01T00:00:00Z','2026-12-01T00:00:00Z')")
+    c.close()
+    assert A.card_category(row)[0] == "card.approve"                 # the row alone cannot tell
+    assert A.card_from_approval(row)["category"] == "card.open"      # the ledger can
+    monkeypatch.setattr(outward_ledger, "_conn", lambda: (_ for _ in ()).throw(OSError("locked")))
+    assert A.card_from_approval({**row, "id": "apr_other"})["category"] == "card.open"
+
+
 def test_a_task_for_you_gets_done_and_cant():
     assert A.card_category({"kind": "human_task", "options": json.dumps(["done", "cant", "snooze"])})[0] == "card.task"
 
@@ -372,7 +396,6 @@ def test_the_size_is_counted_in_the_bytes_actually_sent():
     wide = {**FILED, "menu": _menu([_opt(i, "ñ😀" * 150) for i in range(1, 5)] + [WRITE_IN])}
     body = A.card_payload({**A.card_from_approval(wide), "body": "é" * 900})
     assert A.payload_bytes(body) <= A.MAX_PAYLOAD_BYTES
-    assert A.payload_body(body).encode("utf-8") == A.payload_body(body).encode()       # what send_payload posts
     assert "\\u" not in A.payload_body(body)                                          # sent as UTF-8, not escaped
     small = A.card_payload({**A.card_from_approval({**FILED, "menu": _menu([_opt(1, "sí"), _opt(2, "no")])}), "body": "¿ok?"})
     assert small["aps"]["category"] == "card.options" and small["options"][0]["label"] == "sí"
@@ -384,3 +407,10 @@ def test_buttons_that_do_not_fit_are_dropped_before_the_push_is():
     assert A.payload_bytes(body) <= A.MAX_PAYLOAD_BYTES
     assert body["aps"]["category"] == "card.open" and "options" not in body and "free_text" not in body
     assert body["aps"]["alert"]["body"]                                                # still says what it is
+    posted = []
+    A.send_payload(body, "c", [{"token": "t", "bundle_id": "b", "platform": "iphone"}],
+                   provider=type("P", (), {"get": lambda self: "jwt", "invalidate": lambda self: None})(),
+                   post=lambda host, path, headers, data: posted.append(data) or (200, ""), unregister=lambda t: None)
+    assert posted == [A.payload_body(body)] and len(posted[0].encode("utf-8")) <= A.MAX_PAYLOAD_BYTES
+    titled = A.card_payload({**A.card_from_approval(FILED), "title": "😀" * 1000, "body": "😀" * 1000})
+    assert A.payload_bytes(titled) <= A.MAX_PAYLOAD_BYTES                                # a long title is shortened too

@@ -168,8 +168,10 @@ def card_payload(card: dict) -> dict:
         body.pop("options", None)
         body.pop("free_text", None)
         body["aps"]["category"] = CATEGORY_OPEN
-    while payload_bytes(body) > MAX_PAYLOAD_BYTES and len(body["aps"]["alert"]["body"]) > 40:
-        body["aps"]["alert"]["body"] = _cut(body["aps"]["alert"]["body"], len(body["aps"]["alert"]["body"]) // 2)
+    alert = body["aps"]["alert"]
+    while payload_bytes(body) > MAX_PAYLOAD_BYTES and (len(alert["body"]) > 40 or len(alert["title"]) > 40):
+        key = "body" if len(alert["body"]) >= len(alert["title"]) else "title"
+        alert[key] = _cut(alert[key], max(40, len(alert[key]) // 2))
     return body
 
 
@@ -199,8 +201,10 @@ _MENU_KEYS = {"options", "question"}            # a card an agent filed with --o
 
 
 def carries_outward_action(row: dict) -> bool:
-    """True when answering this card runs something outward: an outward-ledger action (evidence.action) or a signed
-    reply send (evidence.send). Such a card is always opened and read; a banner button never answers it (review #767)."""
+    """True when the card ROW says answering it runs something outward: the outward ledger's mirror (evidence.action,
+    outward_ledger._mirror) or a signed reply send (evidence.send, written by `approval.py request --send-payload`,
+    PR #763). The mirror is best effort, so banner_category also asks the ledger itself. Such a card is always opened
+    and read; a banner button never answers it (review #767)."""
     try:
         ev = json.loads(row.get("evidence") or "null")
     except (TypeError, ValueError):
@@ -252,10 +256,32 @@ def card_category(row: dict) -> tuple[str, list[dict], bool]:
     return CATEGORY_OPEN, [], False
 
 
+def ledger_names_card(card_id) -> bool:
+    """True when the outward-action ledger holds a row for this card (any state), or when the ledger cannot be read:
+    not certain, so the card is opened. The ledger is the truth; the card's evidence.action is only its mirror."""
+    try:
+        import outward_ledger
+        c = outward_ledger._conn()
+        try:
+            return c.execute("SELECT 1 FROM outward_actions WHERE card_id=? LIMIT 1", [str(card_id)]).fetchone() is not None
+        finally:
+            c.close()
+    except Exception:  # noqa: BLE001
+        return True
+
+
+def banner_category(row: dict) -> tuple[str, list[dict], bool]:
+    """card_category, and card.open for a card the outward ledger names (its mirror on the row may have failed)."""
+    got = card_category(row)
+    if got[0] != CATEGORY_OPEN and ledger_names_card(row.get("id")):
+        return CATEGORY_OPEN, [], False
+    return got
+
+
 def card_from_approval(row: dict) -> dict:
     kind = "human_task" if row.get("kind") == "human_task" else "decision"
     agent = str(row.get("from_agent") or "")
-    category, options, words = card_category(row)
+    category, options, words = banner_category(row)
     return {"id": row["id"], "kind": kind, "agent": agent, "title": agent, "body": str(row.get("question") or ""),
             "category": category, "options": options, "free_text": words}
 
