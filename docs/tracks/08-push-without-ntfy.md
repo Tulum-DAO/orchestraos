@@ -82,8 +82,9 @@ What is built:
   `questionnaire` | `human_task`, `thread-id` = agent, `apns-collapse-id` = card id, plus `card_id`,
   `kind` and `deep_link` (`orchestra://card/<id>`). No answer URL or credential: the app answers in
   the app.
-- One alert per person: every phone, iPad and Mac token; a watch token only when no phone or iPad is
-  live (a worn watch shows the phone's alert). Platform `mac` is accepted.
+- Every registered device is alerted: each phone, iPad, Mac and watch token, on its own topic. (A
+  phone's alert reaches a worn watch only while the phone is locked, so the watch gets its own.)
+  Platform `mac` is accepted.
 - Bursts: three alerts a minute, then ONE summary push ("N more cards are waiting",
   collapse id `orchestra-burst`, a sound only the first time) until the minute moves on.
 - The gateway holds the sender (one provider token, one connection, one burst count):

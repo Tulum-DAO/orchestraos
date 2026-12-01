@@ -83,17 +83,17 @@ def _send(payload, principal=FLEET):
     return r.status, json.loads(r.body)
 
 
-def test_a_pending_card_reaches_the_phone_once_with_its_own_topic(env):
+def test_a_pending_card_reaches_the_phone_and_the_watch_each_on_its_own_topic(env):
     _register(PHONE, WATCH)
     rid = _card(env.ledger)
     status, body = _send({"card_id": rid})
-    assert status == 200 and body["ok"] and body["sent"] == 1
-    assert len(env.fake.posts) == 1                          # phone only: the worn watch shows the phone's alert
-    post = env.fake.posts[0]
-    assert post["host"] == "api.sandbox.push.apple.com"
-    assert post["headers"]["apns-topic"] == "co.bizypro.OrchestraOS"
-    assert post["body"]["card_id"] == rid and post["body"]["aps"]["alert"]["body"] == "Merge PR #12?"
-    assert PHONE["token"] not in json.dumps(body)
+    assert status == 200 and body["ok"] and body["sent"] == 2
+    assert [p["headers"]["apns-topic"] for p in env.fake.posts] == ["co.bizypro.OrchestraOS",
+                                                                     "co.bizypro.OrchestraOS.watchkitapp"]
+    for post in env.fake.posts:
+        assert post["host"] == "api.sandbox.push.apple.com"
+        assert post["body"]["card_id"] == rid and post["body"]["aps"]["alert"]["body"] == "Merge PR #12?"
+    assert PHONE["token"] not in json.dumps(body) and WATCH["token"] not in json.dumps(body)
 
 
 def test_a_questionnaire_is_sent_as_one(env):

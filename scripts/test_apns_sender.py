@@ -177,9 +177,11 @@ def test_card_from_rows():
                                             "body": "Launch plan (3 questions)"}
 
 
-# ---------------- targets: one alert per person ----------------
-def test_phone_and_watch_alert_the_phone_only():
-    assert A.choose_targets([PHONE, WATCH, IPAD]) == [PHONE, IPAD]
+# ---------------- targets: every device the person registered ----------------
+def test_phone_and_watch_are_both_alerted():
+    # The watch gets its own alert: a phone's alert reaches the wrist only while the phone is locked, so a watch
+    # left out whenever a phone token exists stayed silent all the time the phone was in use.
+    assert A.choose_targets([PHONE, WATCH, IPAD]) == [PHONE, IPAD, WATCH]
 
 
 def test_a_watch_alone_is_alerted():
@@ -190,9 +192,13 @@ def test_a_watch_alone_is_alerted():
 MAC = {"token": _tok(4), "platform": "mac", "bundle_id": "org.example.mac", "env": "sandbox"}
 
 
-def test_a_mac_is_alerted_and_does_not_stand_in_for_the_phone_on_the_wrist():
-    assert A.choose_targets([PHONE, MAC, WATCH]) == [PHONE, MAC]
-    assert A.choose_targets([MAC, WATCH]) == [MAC, WATCH]       # a Mac's alert never reaches the watch
+def test_every_platform_is_alerted_phones_first():
+    assert A.choose_targets([WATCH, MAC, PHONE]) == [PHONE, MAC, WATCH]
+    assert A.choose_targets([MAC, WATCH]) == [MAC, WATCH]
+
+
+def test_an_unknown_platform_is_not_alerted():
+    assert A.choose_targets([{**PHONE, "platform": "tv"}, WATCH]) == [WATCH]
 
 
 # ---------------- sending ----------------
