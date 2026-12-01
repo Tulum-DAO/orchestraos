@@ -17,6 +17,7 @@
  *   event: gone     data: { seat }                          — seat left the file
  *   event: step     data: { seat, text, ts }               — what the seat is doing now ('' = nothing)
  *   event: setting  data: { key, value, changedBy, changedAt }  — an Everyone setting changed (routes/settings.ts)
+ *   event: menu     data: { seat, session, has_pending_menu: false, ts }  — a page's pick was accepted (routes/agents.ts)
  *
  * HEADLESS SEATS are left out (<data dir>/state/headless-seats.json, scripts/headless_switch.py): telemetryd
  * reads a seat from its pane, and a headless seat's pane holds its supervisor, not the agent, so its words
@@ -226,4 +227,12 @@ export interface SettingChangeEvent { key: string; value: unknown; changedBy: st
 /** Settings: an Everyone change, so every other open dashboard shows it without a reload. */
 export function broadcastSetting(change: SettingChangeEvent): void {
   send(`event: setting\ndata: ${JSON.stringify(change)}\n\n`);
+}
+
+/** A menu answered from a page: the gateway accepted the pick and sent it, so every open page drops the seat's
+ *  "needs you" lock now instead of on its next /api/agents poll (routes/agents.ts POST /:id/agent-key). `seat` is
+ *  the agent id the page asked for, `session` its tmux session. Only `false` is ever sent: a NEW menu still
+ *  arrives on the /api/agents poll, which stays the truth. */
+export function broadcastMenuAnswered(seat: string, session: string): void {
+  send(`event: menu\ndata: ${JSON.stringify({ seat, session, has_pending_menu: false, ts: Date.now() / 1000 })}\n\n`);
 }

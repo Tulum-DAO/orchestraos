@@ -32,7 +32,7 @@ import { gatewayUrl } from '../lib/gateway-url.js';
 import { gatewayChips } from '../lib/gatewayChips.js';
 import { sessionFor, held, deliverNow, defaultDeliverNowDeps } from '../lib/deliverNow.js';
 import { MODEL_PUT_TIMEOUT_MS, parseModelPut } from '../lib/agentModelPut.js';
-import { headlessSeats } from '../services/status-stream.js';
+import { headlessSeats, broadcastMenuAnswered } from '../services/status-stream.js';
 import { headlessInDev, paneHoldsSupervisor, PANE_IS_SUPERVISOR } from '../lib/paneGuard.js';
 import { agentCallGoesToSeat, agentCallSwitch, liveEngine, writeAgentCallSwitch } from '../lib/agentCallGate.js';
 import { recordSettingChange } from '../lib/settingsLog.js';
@@ -920,6 +920,12 @@ export function menuExpectOf(raw: unknown): MenuExpect | null | 'bad' {
   return { question, context: (context as string | null | undefined) ?? '' };
 }
 
+/** True when the gateway's /agent-key answer means keys reached the pane: a 200 with ok, and not a dry run
+ *  (armed:false). The confirm step (428), a menu already gone (409) and every refusal send nothing. */
+export function menuAnswered(status: number, body: any): boolean {
+  return status === 200 && !!body && body.ok === true && body.armed !== false;
+}
+
 async function gatewayKey(session: string, key: string, confirm: boolean, expect: MenuExpect | null,
                           answer?: 'dismiss'): Promise<{ status: number; body: any }> {
   const token = readGatewayToken();
@@ -1206,7 +1212,7 @@ router.post('/:id/inject-raw', (req: Request, res: Response) => {
 // POST /api/agents/:id/agent-key — answer a pending decision menu (OptionsCard).
 // Proxies the gateway's two-phase /agent-key; passes the status through so the
 // web card mirrors iOS (428 needs_confirm, 409 menu gone, 403 key not enabled).
-router.post('/:id/agent-key', async (req: Request, res: Response) => {
+export async function handleAgentKey(req: Request, res: Response): Promise<void> {
   const { key, confirm } = req.body || {};
   // answer:"dismiss" refuses the menu (the gateway presses Escape on the checked menu); it carries no key.
   const dismiss = (req.body || {}).answer === 'dismiss';
@@ -1237,10 +1243,13 @@ router.post('/:id/agent-key', async (req: Request, res: Response) => {
   try {
     const r = await gatewayKey(session, dismiss ? '' : String(key), !!confirm, expect, dismiss ? 'dismiss' : undefined);
     res.status(r.status).json(r.body);
+    // Every other open page unlocks now, not on its next poll (services/status-stream.ts `event: menu`).
+    if (menuAnswered(r.status, r.body)) broadcastMenuAnswered(String(req.params.id), session);
   } catch (err: any) {
     res.status(502).json({ ok: false, error: 'gateway unreachable', detail: err.message });
   }
-});
+}
+router.post('/:id/agent-key', handleAgentKey);
 
 // Helper: a POST to the gateway as the operator (the dashboard); its status comes back as is.
 async function gatewayPost(path: string, body: Record<string, unknown>, timeoutMs: number): Promise<{ status: number; body: any }> {
