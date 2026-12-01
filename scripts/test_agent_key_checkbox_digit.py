@@ -60,7 +60,16 @@ def screen(monkeypatch, tmp_path):
     class _R:
         returncode = 0
 
-    monkeypatch.setattr(G, "_tmux", lambda *a: state["sent"].append(a) or _R())
+    def tmux(*a):
+        # The pane: Enter ends a single-choice menu the digit only highlighted (2.1.260 AskUserQuestion).
+        state["sent"].append(a)
+        if "Enter" in a:
+            state["menu"] = None
+        return _R()
+
+    monkeypatch.setattr(G, "_tmux", tmux)
+    monkeypatch.setattr(G, "AGENT_KEY_DIGIT_SETTLE_S", 0)
+    monkeypatch.setattr(G, "MENU_COMMIT_VERIFY_WAITS_S", (0, 0))
     state["log"] = tmp_path / "menu-answers.jsonl"
     return state
 
@@ -88,7 +97,8 @@ def test_a_digit_on_a_single_choice_menu_still_answers_it(screen):
     screen["menu"] = SINGLE
     status, body = _tap({"key": "2"})
     assert status == 200 and body == {"ok": True, "sent": "2"}
-    assert screen["sent"] == [("send-keys", "-t", G._st(SESSION), "2")]
+    # The digit, then Enter: the single-choice ask was still up after the digit (test_agent_key_digit_submits.py).
+    assert screen["sent"] == [("send-keys", "-t", G._st(SESSION), "2"), ("send-keys", "-t", G._st(SESSION), "Enter")]
 
 
 def test_the_refusal_comes_before_the_confirm_phase(screen):
