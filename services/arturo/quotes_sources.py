@@ -60,7 +60,7 @@ CLI_SKIP = (
     ("fwd-from", "prefix", "[fwd from "),
     ("cron", "prefix", "[cron] "),
     ("voice-call-ended", "regex", r"(?s).{0,40}?Voice call ended"),     # anywhere in the first 40 chars
-    ("check-inbox", "prefix", "Check your inbox: python3"),
+    ("check-inbox", "prefix", "Check your inbox"),
     ("bash-output", "prefix", "<bash-"),
     ("login-switched", "prefix", "The shared Claude login was switched"),
     ("seat-init", "regex", r"You are [^\n]{1,80}?\. Read /tmp/agent-init"),
@@ -89,7 +89,21 @@ CLI_SKIP = (
     ("security-review", "prefix", "Review this change for security"),
     ("role-play", "prefix", "You are role-playing a real person"),
     ("agent-prompt", "search", r"(?m)^You are (?:a|an|the) [\w -]{3,40}(?:agent|reviewer|assistant)\b"),
+    # round 3: spawn/succession prompts, harness probes, bracket tags, headless jobs, continuations, pointers
+    ("spawn-prompt", "regex", r"You are [a-z0-9][\w.-]*-[\w.-]*,"),       # "You are <hyphenated-seat>, ..."
+    ("askuser-probe", "regex", r"(?:Call|Use) the AskUserQuestion tool"),
+    ("warm-up", "prefix", "warm up:"),
+    ("reply-ok", "regex", r"(?is).{0,60}?\breply (?:with )?(?:just )?(?:the word )?[\"']?ok\b"),
+    ("bracket-tag", "regex", r"\[[^\]]{0,60}(?:\b[A-Z]{4,}\b|/)[^\]]*\]"),  # after [telegram]/[IMAGE:] handling
+    ("json-job", "regex", r"(?s).{0,300}?(?:(?i:emit (?:a )?JSON)|Output ONLY a JSON)"),
+    ("for-each", "prefix", "For each of the following"),
+    ("continued-session", "prefix", "This session is being continued from a previous conversation"),
+    ("new-task", "prefix", "--- NEW TASK"),
+    ("via-seat", "regex", r"(?s).{0,80}?\(via [a-z0-9-]+\)"),
+    ("read-tmp", "regex", r"Read /tmp/\S+\s+\S"),                     # an instruction pointer, not a bare one
+    # the operator named in the third person: built from the operator's aliases (quotes_link.Registry)
     ("relayed", "regex", r"(?is).{0,30}?\brelay(?:ing|ed)?\b"),        # "relay" starting in the first 30 chars
+    ("operator-third-person", "operator", "third-person patterns over the operator alias set"),
 )
 _TEXT_RULES = tuple((r, k, p if k == "prefix" else re.compile(p)) for r, k, p in CLI_SKIP
                     if k in ("prefix", "regex", "search"))
@@ -154,7 +168,7 @@ class Turn:
 
     @property
     def text_hash(self):
-        return qs.norm_hash(self.text)
+        return qs.key_hash(self.text)
 
 
 @dataclass
@@ -221,30 +235,29 @@ def _cut_pasted(text):
     return "\n".join(ln for ln, k in zip(lines, keep) if k), pasted
 
 
-def clean_cli_text(raw, had_attachment=False):
+def clean_cli_text(raw, had_attachment=False, operator_re=None):
     """(skip_reason or None, text, pasted 0/1, channel or None) for one CLI turn's text.
 
-    System reminders are cut first; the CLI_SKIP text rows are checked; [IMAGE: ...] / [FILE: ...] markers and a
-    leading [telegram] tag are cut (channel='telegram'); the skip rows are checked again; pasted blocks are cut."""
+    System reminders are cut first; [IMAGE: ...] / [FILE: ...] markers and a leading [telegram] tag are cut
+    (channel='telegram'); then the CLI_SKIP text rows are checked, and the operator-third-person row when
+    `operator_re` (quotes_link.Registry.third_person_re) is given; then pasted blocks are cut."""
     raw = raw or ""
     t = _REMINDER.sub("", raw)
     if not t.strip():
         if t != raw:
             return "system-reminder-only", "", 0, None
         return ("attachment-only" if had_attachment else "empty"), "", 0, None
-    reason = text_skip_reason(t)
-    if reason:
-        return reason, "", 0, None
     t2 = _ATTACH.sub("", t)
     attached = had_attachment or t2 != t
     channel = None
     m = _TELEGRAM.match(t2)
     if m:
         t2, channel = t2[m.end():], "telegram"
-    if t2 != t:
-        reason = text_skip_reason(t2)
-        if reason:
-            return reason, "", 0, None
+    reason = text_skip_reason(t2)
+    if reason:
+        return reason, "", 0, None
+    if operator_re is not None and operator_re.search(t2):
+        return "operator-third-person", "", 0, None
     if not t2.strip():
         return ("attachment-only" if attached else "empty"), "", 0, None
     t3, pasted = _cut_pasted(t2)
@@ -264,8 +277,8 @@ SEEN_MIN_CHARS = 12            # a seen turn shorter than this ("yes", "go on") 
 def seen_hash(raw):
     """Hash of a turn's raw text (system reminders cut) for matching day rows against transcript turns, or None
     when it is too short to match on."""
-    norm = qs.text_norm(_REMINDER.sub("", raw or ""))
-    return qs.norm_hash(norm) if len(norm) >= SEEN_MIN_CHARS else None
+    cut = qr.redact(_REMINDER.sub("", raw or ""))[0]        # hashed as stored: redacted, placeholders folded
+    return qs.key_hash(cut) if len(qs.key_text(cut)) >= SEEN_MIN_CHARS else None
 
 
 def _content_text(content):
@@ -285,6 +298,11 @@ def _content_text(content):
 
 class _Reader:
     source = ""
+    reg = None
+
+    @property
+    def _op_re(self):
+        return self.reg.third_person_re if self.reg is not None else None
 
     def __init__(self, checkpoint=None):
         self.raw = 0
@@ -385,7 +403,7 @@ class CliReader(_Reader):
                 reason = self._field_reason(r, tmp)
                 text = pasted = channel = None
                 if not reason:
-                    reason, text, pasted, channel = clean_cli_text(content, had_attachment)
+                    reason, text, pasted, channel = clean_cli_text(content, had_attachment, self._op_re)
                 if not reason and not uuid:
                     reason = "no-uuid"
                 if not reason and ts is None:
@@ -456,7 +474,7 @@ class CliDayReader(_Reader):
                     self._skip("after-horizon")        # the transcripts hold this period; they are the source
                     continue
                 raw_text = r.get("text") or ""
-                reason, text, pasted, channel = clean_cli_text(raw_text)
+                reason, text, pasted, channel = clean_cli_text(raw_text, operator_re=self._op_re)
                 if reason:
                     self._skip(reason)
                     continue
@@ -686,9 +704,10 @@ class Dedup:
     def from_db(cls, con):
         d = cls()
         d.note_seen(con.execute("SELECT uuid, raw_hash, ts, skipped FROM cli_seen"))
-        for qid, source, turn_key, h, ts, speaker, raw, meta in con.execute(
-                "SELECT quote_id, source, turn_key, text_norm_hash, ts, speaker, speaker_raw, meta FROM quotes "
+        for qid, source, turn_key, text, ts, speaker, raw, meta in con.execute(
+                "SELECT quote_id, source, turn_key, text, ts, speaker, speaker_raw, meta FROM quotes "
                 "WHERE source IN ('cli', 'cli-day', 'voice')"):
+            h = qs.key_hash(text)
             if source == "cli":
                 d.cli_uuid[turn_key] = qid
             elif source == "cli-day":

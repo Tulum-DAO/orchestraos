@@ -51,6 +51,7 @@ class Registry:
         self.agents = agents or {}            # seat id -> {"cwd", "parent"} from the fleet registry
         self._label_index = None
         self._patterns = {}
+        self._third = None
 
     @classmethod
     def load(cls, orchestra_dir=None):
@@ -99,6 +100,24 @@ class Registry:
         return cls(projects, seats, clients, people, operator, {a for a in op if a}, agents)
 
     # --- speakers ---------------------------------------------------------------------------------------------
+
+    @property
+    def third_person_re(self):
+        """The operator named in the third person ("per <alias>", "<alias>'s directive", "<ALIAS> DIRECTIVE"), a
+        shape the operator does not type about themself: relayed or machine text. Built from the operator's
+        aliases (env and people.json), never from a name in code; None when only the literal "operator" is known,
+        since that word alone is ordinary prose."""
+        if self._third is None:
+            names = sorted((a for a in self.operator_aliases if a != "operator"), key=len, reverse=True)
+            if not names:
+                self._third = False
+            else:
+                alt = "|".join(re.escape(a).replace("\\ ", r"\s+") for a in names)
+                self._third = re.compile(
+                    r"\b(?:per|from|by|via|told|asked|tell|ask)\s+(?:" + alt + r")\b"
+                    r"|\b(?:" + alt + r")(?:'s|\u2019s)?\s+(?:confirmed|said|says|wants|directive|approved|ruled|chose)\b",
+                    re.IGNORECASE)
+        return self._third or None
 
     def operator_label(self, label):
         """The operator's slug when `label` is one of the operator's aliases, else None."""

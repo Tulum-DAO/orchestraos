@@ -14,13 +14,16 @@ import re
 from services.arturo import quotes_store as qs
 
 TEMPLATE_MIN_CHARS = 60        # a normalised text this long ...
-TEMPLATE_MIN_CONVS = 3         # ... seen identically in this many conversations is a machine template
+TEMPLATE_MIN_CONVS = 3         # ... seen identically in this many conversations, or on this many UTC days,
+TEMPLATE_MIN_DAYS = 3          # is a machine template (a daily cron prompt can sit in one conversation)
 
 # (rule, weight, kind, pattern): kind "match" = re.match on the text, "search" = anywhere in it.
 TEXT_RULES = (
     ("shouty-lead", 0.35, "match", re.compile(r"[A-Z][A-Z0-9 _-]{6,}[:(=]")),
     ("fleet-path", 0.4, "search", re.compile(r"scripts/agent-orchestra|/tmp/agent-|msg_store\.py")),
     ("seat-name", 0.25, "search", re.compile(r"-gen\d+|-g\d+\b|-dev\b")),
+    ("report-lead", 0.4, "match", re.compile(r"(?:README|PR|Commit|Merged|Landed|Done|Fixed|Shipped|Deployed)\b"
+                                             r".{0,40}\b(?:updated|landed|merged|deployed|implemented)\b")),
 )
 LONG_CHARS = 1500
 WEIGHTS = {name: w for name, w, _, _ in TEXT_RULES}
@@ -29,11 +32,12 @@ RULE_ORDER = [n for n, _, _, _ in TEXT_RULES] + ["long", "near-template", "becam
 
 
 def template_keys(text):
-    """(text hash, 60-char-prefix hash) of a text long enough to count as a template, else None."""
-    norm = qs.text_norm(text)
+    """(text hash, 60-char-prefix hash) of a text long enough to count as a template, else None. Hashed through
+    quotes_store.key_text, so redaction placeholders do not split one template into several."""
+    norm = qs.key_text(text)
     if len(norm) < TEMPLATE_MIN_CHARS:
         return None
-    return qs.norm_hash(text), qs.norm_hash(norm[:TEMPLATE_MIN_CHARS])
+    return qs.key_hash(text), qs.norm_hash(norm[:TEMPLATE_MIN_CHARS])
 
 
 def score_text(text, text_convs=0, prefix_convs=0):
@@ -56,11 +60,15 @@ def score_text(text, text_convs=0, prefix_convs=0):
 
 
 def note_candidates(con, rows):
-    """Record (text_hash, prefix_hash, conv_id) for long turns: the corpus-wide counts the template rule uses."""
-    rows = list(rows)
-    con.executemany("INSERT OR IGNORE INTO text_convs(text_hash, conv_id) VALUES (?, ?)", [(t, c) for t, _, c in rows])
+    """Record (text_hash, prefix_hash, conv_id, day) for long turns: the corpus-wide counts the template rule
+    uses. `day` may be None (no timestamp)."""
+    rows = [tuple(r) + (None,) * (4 - len(r)) for r in rows]
+    con.executemany("INSERT OR IGNORE INTO text_convs(text_hash, conv_id) VALUES (?, ?)",
+                    [(t, c) for t, _, c, _ in rows])
+    con.executemany("INSERT OR IGNORE INTO text_days(text_hash, day) VALUES (?, ?)",
+                    [(t, d) for t, _, _, d in rows if d])
     con.executemany("INSERT OR IGNORE INTO prefix_convs(prefix_hash, conv_id) VALUES (?, ?)",
-                    [(p, c) for _, p, c in rows])
+                    [(p, c) for _, p, c, _ in rows])
 
 
 def conv_counts(con, text_hashes=None):
@@ -80,6 +88,9 @@ def rescore(con):
     """Score every by-elimination quote; write only rows whose score or rules changed. Returns rows written."""
     texts = {h: n for h, n in con.execute("SELECT text_hash, COUNT(*) FROM text_convs GROUP BY text_hash "
                                           "HAVING COUNT(*) >= ?", (TEMPLATE_MIN_CONVS,))}
+    for h, _ in con.execute("SELECT text_hash, COUNT(*) FROM text_days GROUP BY text_hash HAVING COUNT(*) >= ?",
+                            (TEMPLATE_MIN_DAYS,)):
+        texts.setdefault(h, TEMPLATE_MIN_CONVS)          # a template by days counts as one here
     prefixes = {h: n for h, n in con.execute("SELECT prefix_hash, COUNT(*) FROM prefix_convs GROUP BY prefix_hash "
                                              "HAVING COUNT(*) >= ?", (TEMPLATE_MIN_CONVS,))}
     have = {q: (s, r) for q, s, r in con.execute("SELECT quote_id, machine_suspect, rules FROM quote_scores")}

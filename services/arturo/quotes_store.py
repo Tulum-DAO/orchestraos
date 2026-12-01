@@ -14,7 +14,9 @@ Tables
   speaker_history  append-only log of every speaker change on a quote.
   checkpoints    per-source sync marks (what quotes_sync has already read).
 
-Stable ids (C1): quote_id = sha256(source 0x1F source_ref 0x1F turn_key), hex. One key function per source
+Stable ids (C1): quote_id = sha256(source 0x1F source_ref 0x1F turn_key), hex. Where the text is part of the key
+(cli-day, and voice log rows without a message id) it is hashed through key_text: text_norm with redaction
+placeholders folded, so a source scrubbed after a sync keeps the id it had. One key function per source
 below (key_cli, key_cli_day, key_voice_thread, key_voice_log, key_recording); the same input always gives the
 same id, so a re-run inserts nothing (INSERT OR IGNORE).
 """
@@ -60,6 +62,22 @@ def norm_hash(text):
     return hashlib.sha256(text_norm(text).encode("utf-8")).hexdigest()
 
 
+# Redaction placeholders: ours ([REDACTED:<kind>]), the fleet redactor's (<REDACTED>) and the older
+# "[redacted: ...]" form. A source can be scrubbed AFTER a sync (a secret replaced by <REDACTED> in place); every
+# hash that keys or de-dups a turn folds a run of placeholders to one token, so the scrubbed copy keeps its id.
+_PLACEHOLDERS = re.compile(r"(?:\[REDACTED:[A-Za-z0-9_-]+\]|<REDACTED>|\[redacted[^\]\n]{0,60}\])+", re.IGNORECASE)
+
+
+def key_text(text):
+    """text_norm with every run of redaction placeholders folded to one '<REDACTED>'."""
+    return text_norm(_PLACEHOLDERS.sub("<REDACTED>", text or ""))
+
+
+def key_hash(text):
+    """The hash text-keyed ids and de-dup use: norm_hash of key_text (equal to norm_hash with no placeholder)."""
+    return hashlib.sha256(key_text(text).encode("utf-8")).hexdigest()
+
+
 def quote_id(source, source_ref, turn_key):
     return hashlib.sha256("\x1f".join((str(source), str(source_ref), str(turn_key))).encode("utf-8")).hexdigest()
 
@@ -94,7 +112,7 @@ def key_cli(session_id, uuid):
 
 def key_cli_day(agent, day, ts, text):
     """Session-lost CLI turn from a dream day file: `<agent>:<YYYY-MM-DD>`, `<ts ISO>:<sha256(text_norm)[:16]>`."""
-    return ("cli-day", f"{agent}:{day}", f"{iso_utc(ts)}:{norm_hash(text)[:16]}")
+    return ("cli-day", f"{agent}:{day}", f"{iso_utc(ts)}:{key_hash(text)[:16]}")
 
 
 def key_voice_thread(thread_id, seq):
@@ -106,7 +124,7 @@ def key_voice_log(conversation_id, channel, ts, message_id, role, text):
     """Unified-log row: conversation_id else `<channel>:<UTC day>`; message_id else `<ts ISO>:<role>:<hash16>`."""
     iso = iso_utc(ts)
     ref = conversation_id or f"{channel}:{iso[:10]}"
-    key = message_id or f"{iso}:{role}:{norm_hash(text)[:16]}"
+    key = message_id or f"{iso}:{role}:{key_hash(text)[:16]}"
     return ("voice", str(ref), str(key))
 
 
@@ -149,12 +167,15 @@ SCHEMA = (
     "old_speaker TEXT, new_speaker TEXT, old_how TEXT, new_how TEXT, changed_at TEXT NOT NULL)",
     # round 2, mutable side tables (never part of a quote's provenance):
     #   quote_scores  machine_suspect per by-elimination quote, rescored on every sync (quotes_score)
-    #   text_convs / prefix_convs  which conversations a long text / its 60-char prefix appeared in (templates)
+    #   text_convs / text_days / prefix_convs  the conversations and UTC days a long text (or its 60-char
+    #                 prefix) appeared in: the template rule's corpus-wide counts
     #   cli_seen      every transcript user turn seen, skipped ones included: the cli-day horizon and de-dup
     "CREATE TABLE IF NOT EXISTS quote_scores (quote_id TEXT PRIMARY KEY, machine_suspect REAL NOT NULL, "
     "rules TEXT NOT NULL, scored_at TEXT NOT NULL)",
     "CREATE TABLE IF NOT EXISTS text_convs (text_hash TEXT NOT NULL, conv_id TEXT NOT NULL, "
     "PRIMARY KEY (text_hash, conv_id)) WITHOUT ROWID",
+    "CREATE TABLE IF NOT EXISTS text_days (text_hash TEXT NOT NULL, day TEXT NOT NULL, "
+    "PRIMARY KEY (text_hash, day)) WITHOUT ROWID",
     "CREATE TABLE IF NOT EXISTS prefix_convs (prefix_hash TEXT NOT NULL, conv_id TEXT NOT NULL, "
     "PRIMARY KEY (prefix_hash, conv_id)) WITHOUT ROWID",
     "CREATE TABLE IF NOT EXISTS cli_seen (uuid TEXT PRIMARY KEY, raw_hash TEXT, ts TEXT, skipped INTEGER NOT NULL)",

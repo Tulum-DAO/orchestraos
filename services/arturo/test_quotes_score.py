@@ -21,10 +21,17 @@ LONG_TPL = "Please run the nightly checklist for the whole fleet and report ever
     ("seat-name", "ask seat-g4 about it"),
     ("seat-name", "ask bluebird-dev about it"),
     ("long", "word " * 400),
+    ("report-lead", "Merged the quotes branch and deployed it"),
+    ("report-lead", "Done: README updated for the new flag"),
 ])
 def test_each_text_signal_fires_alone_with_its_weight(rule, text):
     score, rules = sc.score_text(text)
     assert rules == [rule] and score == pytest.approx(sc.WEIGHTS[rule])
+
+
+def test_report_lead_needs_the_verb_close_to_the_opening():
+    assert sc.score_text("Done with lunch, let us talk later about what got merged")[1] == []
+    assert sc.score_text("PRs need review before anything is merged")[1] == []
 
 
 def test_plain_words_score_zero():

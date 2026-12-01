@@ -208,3 +208,15 @@ def test_for_conversation_returns_turns_in_order(con, tmp_path):
     assert [q["text"] for q in got] == ["hello", "hi", "bye"]
     assert got[0]["speaker_raw"] == "Pat Example" and got[0]["text_norm_hash"] == qs.norm_hash("hello")
     assert qs.for_conversation("nope", db_path=str(tmp_path / "quotes.db")) == []
+
+
+# --- round 3: a source scrubbed after the fact keeps its ids ------------------------------------------------
+
+def test_redaction_placeholders_fold_to_one_key():
+    ours = "deploy with [REDACTED:stripe-like] and Bearer [REDACTED:auth-header] now"
+    fleet = "deploy with <REDACTED> and Bearer <REDACTED> now"
+    assert qs.key_hash(ours) == qs.key_hash(fleet) == qs.key_hash("deploy  with [redacted: key] and Bearer <REDACTED> now")
+    assert qs.key_hash(ours) != qs.key_hash("deploy with <REDACTED> now")
+    assert qs.key_cli_day("a", "2026-08-01", 0, ours) == qs.key_cli_day("a", "2026-08-01", 0, fleet)
+    assert qs.key_voice_log(None, "voice", 0, None, "user", ours) == qs.key_voice_log(None, "voice", 0, None, "user", fleet)
+    assert qs.key_hash("plain words") == qs.norm_hash("plain words")      # no placeholder: the C1 hash as before

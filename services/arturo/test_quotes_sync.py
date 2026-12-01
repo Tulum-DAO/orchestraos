@@ -286,3 +286,78 @@ def test_cli_entry_points(w, capsys):
     assert st["quotes"]["cli-day"] == 2 and st["db_exists"] is True
     assert sync.main(["reconcile"]) == 1                                 # voice never synced: not reconciled
     assert json.loads(capsys.readouterr().out)["ok"] is False
+
+
+
+# --- round 3: the keep decision is a pure function of the corpus --------------------------------------------
+
+def _rows(paths):
+    con = sqlite3.connect(paths["db"])
+    try:
+        return sorted(con.execute("SELECT quote_id, conv_id, seq, ts, text, speaker, speaker_how, project, company "
+                                  "FROM quotes"))
+    finally:
+        con.close()
+
+
+@pytest.mark.parametrize("order", ["by-path", "reversed", "shuffled"])
+def test_shuffled_read_order_and_a_cleared_checkpoint_resync_give_identical_rows(w, tmp_path, monkeypatch, order):
+    """Whatever order the filesystem lists files in, the same rows come out: the keep decision (fork owner,
+    de-dup, templates, horizon) is a function of the corpus, not of reading order. "by-path" lists the forked
+    copy before the original session, the order a missing timestamp sort would get wrong."""
+    sync.sync()
+    want = _rows(w)
+    import pathlib
+    import random
+    real_glob, real_iterdir = pathlib.Path.glob, pathlib.Path.iterdir
+
+    def reorder(fn):
+        def inner(self, *a, **k):
+            out = sorted(fn(self, *a, **k))
+            if order == "reversed":
+                out.reverse()
+            elif order == "shuffled":
+                random.Random(7).shuffle(out)
+            return iter(out)
+        return inner
+    other = tmp_path / f"again-{order}"
+    other.mkdir()
+    paths2 = world(other, monkeypatch)
+    build(paths2)
+    monkeypatch.setattr(pathlib.Path, "glob", reorder(real_glob))
+    monkeypatch.setattr(pathlib.Path, "iterdir", reorder(real_iterdir))
+    sync.sync()
+    assert [r[0] for r in _rows(paths2)] == [r[0] for r in want]
+    con = sqlite3.connect(paths2["db"])
+    con.execute("DELETE FROM checkpoints")
+    con.commit()
+    con.close()
+    rep = sync.sync()
+    assert all(rep[s]["added"] == 0 and rep[s]["changed"] == 0 for s in qs.SOURCES)
+    assert sync.reconcile()["ok"] is True
+
+
+def test_a_source_scrubbed_after_sync_keeps_its_ids(w):
+    secret = "sk" + "_live_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4"  # pragma: allowlist secret (fake test fixture)
+    day = w["day"] / "2026-08-01.jsonl"
+    write_jsonl(day, [day_row(f"pay with {secret} today", ts="2026-08-01T09:00:00Z", agent="seat-old")])
+    sync.sync()
+    before = dump(w)
+    write_jsonl(day, [day_row("pay with <REDACTED> today", ts="2026-08-01T09:00:00Z", agent="seat-old")])
+    con = sqlite3.connect(w["db"])
+    con.execute("DELETE FROM checkpoints")
+    con.commit()
+    con.close()
+    rep = sync.sync()
+    assert rep["cli-day"]["added"] == 0 and dump(w)["quotes"] == before["quotes"]
+    rec = sync.reconcile()
+    assert rec["cli-day"]["missing"] == 0 and rec["cli-day"]["extra"] == 0 and rec["ok"] is True
+
+
+def test_the_same_long_text_on_three_days_is_a_template(w):
+    daily = "Nightly digest: list every open card older than a week and say who owns each one"
+    cli_file(w["cli"], "-work-seats-bluebird-dev", uid(9005), [
+        cli_row(daily, 20 + i, session=uid(9005), ts=f"2026-10-0{i + 2}T07:00:00Z") for i in range(3)])
+    rep = sync.sync()
+    assert rep["cli"]["skipped"]["template"] == 2 + 3          # the round-2 template plus the daily prompt
+    assert q(w, "SELECT COUNT(*) FROM quotes WHERE text = ?", daily) == [(0,)]

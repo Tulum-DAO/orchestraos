@@ -59,7 +59,7 @@ EXAMPLES = {
     "fwd-from": ("[fwd from seat-b] the note", {}, None),
     "cron": ("[cron] nightly check", {}, None),
     "voice-call-ended": ("FYI from the bridge: Voice call ended, summary below", {}, None),
-    "check-inbox": ("Check your inbox: python3 tool.py read", {}, None),
+    "check-inbox": ("Check your inbox now and answer the pm", {}, None),
     "bash-output": ("<bash-stdout>ok</bash-stdout>", {}, None),
     "login-switched": ("The shared Claude login was switched to the spare", {}, None),
     "seat-init": ("You are seat-a. Read /tmp/agent-init-seat-a.md and start", {}, None),
@@ -88,6 +88,19 @@ EXAMPLES = {
     "security-review": ("Review this change for security issues please", {}, None),
     "role-play": ("You are role-playing a real person in a call", {}, None),
     "agent-prompt": ("Context first.\nYou are a careful code reviewer. Check the diff.", {}, None),
+    # round 3
+    "spawn-prompt": ("You are reports-page-3, successor to the last seat", {}, None),
+    "askuser-probe": ("Use the AskUserQuestion tool to ask me one thing", {}, None),
+    "warm-up": ("warm up: say hi", {}, None),
+    "reply-ok": ("Quick check. Please reply with just the word \"ok\" and stop", {}, None),
+    "bracket-tag": ("[gm ROTATION DRIVING] take over the queue", {}, None),
+    "json-job": ("Here are ten notes from today. Read them and emit a JSON list of tasks", {}, None),
+    "for-each": ("For each of the following items, give a one-line status", {}, None),
+    "continued-session": ("This session is being continued from a previous conversation that ran out", {}, None),
+    "new-task": ("--- NEW TASK ---\nfix the tests", {}, None),
+    "via-seat": ("ship it today (via pm-bluebird) thanks", {}, None),
+    "read-tmp": ("Read /tmp/brief-7.md and do what it says", {}, None),
+    "operator-third-person": ("per Op One, ship the release tonight", {}, None),
 }
 
 
@@ -332,6 +345,13 @@ def test_recording_text_change_moves_no_id(tmp_path, reg):
     "You are right, let's go",                            # not an agent prompt
     "decide on DEC-12 later",                             # too few digits for a decision id
     "msg_store is the tool name",                          # not a message id
+    "YOU ARE DOING TOO MUCH",                              # shouting, not a spawn prompt
+    "You are right, let's go",                             # no hyphenated seat name
+    "[note] check the logs",                               # a bracket tag with no uppercase word or slash
+    "[telegram] ship the release tonight",                 # telegram handling runs first
+    "[IMAGE: /tmp/a.png] what is WRONG here",              # attachment handling runs first
+    "please reply when you are ok with it",                # "reply ... ok" but not a probe shape
+    "Read /tmp/agent-notes",                               # a bare pointer is its own row, see agent-pointer
 ])
 def test_near_misses_are_kept(text):
     assert src.clean_cli_text(text)[0] is None
@@ -378,3 +398,35 @@ def test_readers_redact_before_keying(tmp_path, reg):
     make_recording(tmp_path / "rec", "r", "rec-9", [(0, 1, "SPEAKER_0", f"the key is {secret}")])
     (rt,) = [x for x in src.RecordingReader(tmp_path / "rec", reg) if isinstance(x, src.Turn)]
     assert secret not in rt.text and rt.meta["redacted"] == 1
+
+
+
+# --- round 3: the operator named in the third person (built from the alias set, never hard-coded) -----------
+
+@pytest.mark.parametrize("text,machine", [
+    ("per pat, the launch moves to friday", True),
+    ("asked pat about the invoice and she agreed", True),
+    ("Pat's directive is to ship now", True),
+    ("pat confirmed the budget", True),
+    ("PAT DIRECTIVE: freeze the branch", True),
+    ("tell Pat Example the build is green", True),
+    ("patrol the logs tonight", False),
+    ("pat and I agreed on it", False),
+    ("ship the release tonight", False),
+])
+def test_operator_third_person_from_the_alias_set(tmp_path, monkeypatch, text, machine):
+    monkeypatch.setenv("QUOTES_OPERATOR", "op-one")
+    monkeypatch.setenv("QUOTES_OPERATOR_ALIASES", "pat, Pat Example")
+    make_registry(tmp_path / "o2", {}, [], {})
+    reg2 = ql.Registry.load(tmp_path / "o2")
+    got = src.clean_cli_text(text, operator_re=reg2.third_person_re)[0]
+    assert (got == "operator-third-person") is machine, got
+
+
+def test_without_aliases_the_third_person_rule_is_off(tmp_path, monkeypatch):
+    monkeypatch.delenv("QUOTES_OPERATOR", raising=False)
+    monkeypatch.delenv("QUOTES_OPERATOR_ALIASES", raising=False)
+    make_registry(tmp_path / "o3", {}, [], {})
+    r = ql.Registry.load(tmp_path / "o3")
+    assert r.third_person_re is None                          # the literal "operator" alone never fires it
+    assert src.clean_cli_text("per operator policy, ship it", operator_re=r.third_person_re)[0] is None

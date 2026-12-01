@@ -117,13 +117,16 @@ def _new_stats():
 # --- the CLI family: transcripts and day files are planned together -----------------------------------------
 
 def _db_convs(con, hashes):
+    """{text_hash: (conversations, days)} recorded by earlier runs, for the hashes given."""
     out = {}
     hs = list(hashes)
     for i in range(0, len(hs), 500):
         chunk = hs[i:i + 500]
-        for h, c in con.execute(f"SELECT text_hash, conv_id FROM text_convs WHERE text_hash IN "
-                                f"({', '.join('?' * len(chunk))})", chunk):
-            out.setdefault(h, set()).add(c)
+        marks = ", ".join("?" * len(chunk))
+        for h, c in con.execute(f"SELECT text_hash, conv_id FROM text_convs WHERE text_hash IN ({marks})", chunk):
+            out.setdefault(h, (set(), set()))[0].add(c)
+        for h, d in con.execute(f"SELECT text_hash, day FROM text_days WHERE text_hash IN ({marks})", chunk):
+            out.setdefault(h, (set(), set()))[1].add(d)
     return out
 
 
@@ -132,8 +135,9 @@ class _CliPlan:
       - every transcript user turn seen (skipped ones too) fixes the horizon and feeds the day-row de-dup;
       - day rows at or after the horizon are skipped (`after-horizon`), the transcripts hold that period;
       - de-dup verdicts, in reading order (transcripts first);
-      - the template rule: a long text kept in TEMPLATE_MIN_CONVS+ conversations, counting this run's turns and
-        every conversation recorded by earlier runs (text_convs), is machine-made and skipped (`template`)."""
+      - the template rule: a long text kept in TEMPLATE_MIN_CONVS+ conversations or on TEMPLATE_MIN_DAYS+ UTC
+        days, counting this run's turns and everything recorded by earlier runs (text_convs, text_days), is
+        machine-made and skipped (`template`)."""
 
     def __init__(self, reg, dedup, want_cli, want_day, cp_cli=None, cp_day=None, db_convs=None):
         self.items = {"cli": [], "cli-day": []}
@@ -168,10 +172,17 @@ class _CliPlan:
                 dedup.add(t)
                 keys = qsc.template_keys(t.text)
                 if keys:
-                    self.candidates.append((keys[0], keys[1], t.conv_id))
-                    convs.setdefault(keys[0], set()).add(t.conv_id)
+                    day = t.ts[:10] if t.ts else None
+                    self.candidates.append((keys[0], keys[1], t.conv_id, day))
+                    c, d = convs.setdefault(keys[0], (set(), set()))
+                    c.add(t.conv_id)
+                    if day:
+                        d.add(day)
         earlier = db_convs(convs.keys()) if db_convs else {}
-        self.templates = {h for h, c in convs.items() if len(c | earlier.get(h, set())) >= qsc.TEMPLATE_MIN_CONVS}
+        none = (set(), set())
+        self.templates = {h for h, (c, d) in convs.items()
+                          if len(c | earlier.get(h, none)[0]) >= qsc.TEMPLATE_MIN_CONVS
+                          or len(d | earlier.get(h, none)[1]) >= qsc.TEMPLATE_MIN_DAYS}
 
     def is_template(self, t):
         keys = qsc.template_keys(t.text)
