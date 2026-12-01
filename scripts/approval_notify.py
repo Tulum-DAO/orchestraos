@@ -121,12 +121,17 @@ def _ledger():
 def _ledger_claim(action, key):
     """A ledger claim for one send, or None when the ledger refuses it (already running, or the
     one allowed resend is spent): then nothing is sent and the caller logs one line."""
+    return _ledger_claim_state(action, key)[0]
+
+
+def _ledger_claim_state(action, key):
+    """(claim, None) when the send may go, else (None, the refusing row's state)."""
     L = _ledger()
     try:
-        return L.claim_direct(action, {"card_id": key}, actor="approval_notify", policy="at_least_once")
+        return L.claim_direct(action, {"card_id": key}, actor="approval_notify", policy="at_least_once"), None
     except L.LedgerRefused as e:
         print(f"[approval_notify] {action} for {key} not sent: {e.reason} (state: {e.state})", file=sys.stderr)
-        return None
+        return None, e.state
 
 
 def _ledger_finish(claim, state, reason):
@@ -142,6 +147,9 @@ def _gateway():
     return gateway_deliver.gateway_url(), gateway_deliver.gateway_token()
 
 
+STOP = "stop"   # _direct_push: another notifier owns this card's push; send nothing, stamp nothing
+
+
 def _direct_push(field, rid):
     """With `[push] delivery = "direct"`, ask the gateway's APNs sender (POST /push/send) to push this card. True when
     it sent a push, or the burst summary that stands for it: the card is notified and ntfy is not used. False (not
@@ -154,9 +162,22 @@ def _direct_push(field, rid):
             return False
     except Exception:  # noqa: BLE001 — an unreadable config is "not direct"
         return False
-    claim = _ledger_claim("notify.apns", rid)
+    claim, state = _ledger_claim_state("notify.apns", rid)
+    if claim is None and state == "executing":
+        # The holder may be dead (a notifier killed mid-send, e.g. by a gateway restart): the ledger's sweep marks a
+        # lost claim uncertain, which allows its one resend. Without this a dead holder's card got no push at all
+        # until some approval.py verb happened to sweep.
+        try:
+            _ledger().sweep()
+        except Exception as e:  # noqa: BLE001 — a sweep fault leaves the claim as it was
+            print(f"[approval_notify] ledger sweep failed: {type(e).__name__}", file=sys.stderr)
+        claim, state = _ledger_claim_state("notify.apns", rid)
     if claim is None:
-        return False
+        # Another notifier holds this card's push right now (executing): it stamps the card, or falls back to ntfy
+        # itself if nothing reached a device. Sending ntfy here too would buzz the card twice (codex
+        # BLOCK at 1e6942d3). Any other refusal (the one resend after an uncertain try is spent) keeps the ntfy
+        # backup: a card is never left with no push at all.
+        return STOP if state in ("executing", "approved", "asked") else False
     stage = "before"
     try:
         url, bearer = _gateway()
@@ -187,7 +208,10 @@ def notify(rid, store=None):
         return
     if _policy_gate("approval", row, store) != notify_policy.OK:
         return
-    if _direct_push("card_id", rid):
+    pushed = _direct_push("card_id", rid)
+    if pushed == STOP:
+        return
+    if pushed:
         store.set_notified(rid)
         return
     claim = _ledger_claim("notify.ntfy", rid)
@@ -227,7 +251,10 @@ def notify_questionnaire(qid, store=None):
         return
     if _policy_gate("qnr", row, store) != notify_policy.OK:
         return
-    if _direct_push("qnr_id", qid):
+    pushed = _direct_push("qnr_id", qid)
+    if pushed == STOP:
+        return
+    if pushed:
         store.set_notified(qid)
         return
     token = ntfy_token()
