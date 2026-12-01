@@ -1706,9 +1706,24 @@ def _inject_unlocked(session: str, text: str, runtime: str = DEFAULT_RUNTIME, jo
 
     # Stage 1: receipt — paste and confirm it landed (literal text OR new chip)
     landed = False
+    chips_first = None
     for attempt in (1, 2):
         _, line_before, okb = pane_split(session, runtime)
+        if (attempt == 2 and okb and paste_receipt_ok(line_before, probe, chips_first)
+                and not composer_is_ghost(session, runtime)):
+            # A slow host: attempt 1 reached the composer after its receipt read. Pasting again
+            # delivered one turn carrying the message TWICE (msg_a658d998 -> macos-dev, 12-01).
+            log(f"paste attempt 1 landed late in {session} — not pasting again")
+            landed = True
+            try:
+                import inject_journal
+                inject_journal.mark_typed(session)
+            except OSError:
+                pass
+            break
         chips_before = count_paste_chips(line_before if okb else "")
+        if chips_first is None:
+            chips_first = chips_before
         tmux("set-buffer", "-b", "msg-router", text)
         tmux("paste-buffer", "-b", "msg-router", "-t", session, "-d")
         time.sleep(0.7)
