@@ -376,6 +376,7 @@ Precedence, first hit wins; `due_source` names the rule.
 1. **Author:** `--from postcall-dev` now; a runtime=service identity (spawn_adopt) is a rollout item.
 2. **Calendar:** gm asks Shaw for the ICS URL (§3). Phase 2 isn't blocked on it.
 3. **Short-call floor:** 120 s. Confirmed.
+   - **Category is advisory (11-30):** Pocket labels real 17-32 min diarized calls `fragment`. A diarized recording with two or more voices is a conversation whatever its label; `ad`/`media` stay out unless a label is one of Shaw's configured names; `pitch-inbound` counts as a call. The 120 s floor still applies.
 4. **Promises between two other people:** ledger context rows only, never on the card.
 5. **No backfill:** the first run starts at activation time.
 6. **Stale cards:** retired 14 days after Decide-by, reason "no answer", chase items kept in the ledger.
