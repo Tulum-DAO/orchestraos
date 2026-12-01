@@ -12,7 +12,7 @@
  * reader gets there.
  */
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject } from 'react';
-import { joinHead, joinTail, type KeyOf } from './paging';
+import { joinTail, landOlderPage, type KeyOf } from './paging';
 
 /** How the list so far and the live window are joined (paging.ts joinTail, or joinBySeq for a numbered thread). */
 export type JoinLive<T> = (list: T[], live: T[]) => { items: T[]; reset: boolean };
@@ -37,6 +37,7 @@ export function useOlderPages<T>({ live, keyOf, firstCursor, load, resetKey, ena
   const [stored, setPages] = useState<Pages>(() => fresh(resetKey));
   const pages = stored.key === resetKey ? stored : fresh(resetKey);
   const busy = useRef<string | null>(null);              // the conversation a load is running for
+  const drops = useRef(0);                                // pages dropped in a row (landOlderPage): re-read twice at most
   const liveRef = useRef(live);
   const pagesRef = useRef(pages);
   const resetRef = useRef(resetKey);
@@ -67,17 +68,32 @@ export function useOlderPages<T>({ live, keyOf, firstCursor, load, resetKey, ena
     // the next change to the list checks again (useNearTop's `watch`).
     if (!from) return;
     busy.current = key;
+    let dropped = false;
     update(key, (q) => ({ ...q, loading: true }));
     try {
       const page = await load(from);
-      update(key, (q) => ({ ...q, head: joinHead(page.items, joinLive(q.head, liveRef.current).items, keyOf),
-        cursor: page.next, hasOlder: page.hasOlder && !!page.next, loading: false }));
+      // The list as the page finds it (the refs hold the last render): replaced meanwhile, the page is not for it, and
+      // it is read again from the list as it is now (twice at most in a row, so a list that keeps moving cannot loop).
+      const now = pagesRef.current;
+      dropped = !landOlderPage({ from, cursor: now.key === key ? now.cursor : null,
+        list: joinLive(now.key === key ? now.head : [], liveRef.current).items, page: [], keyOf, firstCursor });
+      update(key, (q) => {
+        // Only onto the list it was read for (paging.ts landOlderPage): a live window replaced meanwhile drops it.
+        const landed = landOlderPage({ from, cursor: q.cursor, list: joinLive(q.head, liveRef.current).items,
+          page: page.items, keyOf, firstCursor });
+        if (!landed) return { ...q, loading: false };
+        return { ...q, head: landed.head, cursor: page.next, hasOlder: page.hasOlder && !!page.next, loading: false };
+      });
     } catch {
       update(key, (q) => ({ ...q, hasOlder: false, loading: false }));
     } finally {
       if (busy.current === key) busy.current = null;
     }
+    if (dropped && drops.current < 2) { drops.current += 1; setTimeout(() => { void again.current(); }, 0); }
+    else drops.current = 0;
   }, [enabled, keyOf, joinLive, firstCursor, load, resetKey, update]);
+  const again = useRef(loadOlder);
+  useLayoutEffect(() => { again.current = loadOlder; });
 
   return { items: joined.items, hasOlder: pages.hasOlder, loading: pages.loading, loadOlder };
 }

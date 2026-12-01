@@ -26,8 +26,13 @@ import re
 import sqlite3
 import threading
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
+
+try:
+    from services.arturo import facts_index
+except ImportError:                                    # loaded as a top-level module (the proxy's fallback import)
+    import facts_index
 
 log = logging.getLogger("arturo-facts-recall")
 
@@ -121,6 +126,63 @@ def extract_keywords(text):
         if len(seen) >= MAX_KEYWORDS:
             break
     return seen
+
+
+# Time words make a question about WHEN, not a topic (2026-11-25: "what happened in the past day" matched every row
+# with "day" in it and surfaced last week). They become a window and are dropped from the search terms.
+_TIME_WORDS = set("yesterday tonight overnight night last past day days hours hour week weeks morning recent "
+                  "recently since lately earlier happened happening new".split())
+_N_UNITS = re.compile(r"\b(?:past|last)\s+(\d{1,3})\s+(hours?|days?|weeks?)\b")
+_PHRASES = (("last night", 18), ("overnight", 18), ("yesterday", 36), ("past day", 24), ("last day", 24),
+            ("this morning", 12), ("this week", 168), ("past week", 168), ("last week", 168),
+            ("last few days", 72), ("past few days", 72))
+
+
+def time_window_hours(text):
+    """Hours back the question reaches, or None when it names no time."""
+    low = " ".join((text or "").lower().replace("'s", "").split())
+    m = _N_UNITS.search(low)
+    if m:
+        n, unit = int(m.group(1)), m.group(2)
+        return n * (1 if unit.startswith("hour") else 24 if unit.startswith("day") else 168)
+    for phrase, hours in _PHRASES:
+        if phrase in low:
+            return hours
+    return None
+
+
+def topic_keywords(text):
+    """extract_keywords without the time words (and the numbers they come with)."""
+    return [w for w in extract_keywords(text) if w not in _TIME_WORDS and not w.isdigit()]
+
+
+def recent_facts(hours, keywords=None, k=12, dbpath=None, now=None):
+    """Facts from the last `hours`, newest first, noise and superseded rows left out; with keywords, the rows that
+    match one come first (still newest first within each group). Read-only; no store, or an unreadable one: []."""
+    dbpath = dbpath or default_db_path()
+    if not os.path.exists(dbpath):
+        return []
+    now = now or datetime.now(timezone.utc)
+    cutoff = (now - timedelta(hours=float(hours))).strftime("%Y-%m-%dT%H:%M:%S")
+    noise_clause = " AND ".join(["lower(ltrim(text)) NOT LIKE ?"] * len(_NOISE_PREFIXES))
+    try:
+        con = _connect_ro(dbpath)
+        try:
+            rows = con.execute(
+                "SELECT fact_id, ts, kind, text, expiry_class, confidence FROM facts "
+                "WHERE ts >= ? AND COALESCE(state,'active') != 'superseded'"
+                + ((" AND " + noise_clause) if noise_clause else "") + " ORDER BY ts DESC LIMIT ?",
+                [cutoff] + [p + "%" for p in _NOISE_PREFIXES] + [max(k * 8, 100)]).fetchall()
+        finally:
+            con.close()
+    except sqlite3.Error as e:
+        log.error(f"facts-recall: recent_facts store error (non-fatal): {e}")
+        return []
+    facts = [f for f in _row_dicts(rows) if not _is_noise(f["text"])]
+    if keywords:
+        hit = [f for f in facts if any(kw in f["text"].lower() for kw in keywords)]
+        facts = hit + [f for f in facts if f not in hit]
+    return facts[:k]
 
 
 def _is_noise(txt):
@@ -314,12 +376,28 @@ def query_facts_json(path, keywords, k=K):
     return _score(cands, keywords, k)
 
 
-def query_sources(keywords, k=K, dbpath=None, jsonpath=None):
+def query_sources(keywords, k=K, dbpath=None, jsonpath=None, text=None):
     """ONE entrypoint over every facts source on the box — the sqlite ingest store
     when it exists (private nightly cron) and the dashboard JSON store — merged and
     re-ranked on the shared scale. Both the passive FACTS block and the knowledge
     tool read through here so a fact written on the dashboard surfaces on every
-    path Arturo answers from."""
+    path Arturo answers from.
+
+    With `text` (the caller's own words) and ARTURO_FACTS_HYBRID=1, the ranking is
+    the hybrid one (query_hybrid). Any other case, and any time the hybrid index is
+    not ready, returns exactly the keyword ranking below."""
+    if text and facts_index.enabled():
+        try:
+            hy = query_hybrid(text, keywords, k=k, dbpath=dbpath, jsonpath=jsonpath)
+        except Exception as e:                         # noqa: BLE001 — hybrid trouble = keyword recall
+            log.error(f"facts-recall: hybrid error, keyword recall used (non-fatal): {e}")
+            hy = None
+        if hy is not None:
+            return hy
+    return _query_sources_keyword(keywords, k=k, dbpath=dbpath, jsonpath=jsonpath)
+
+
+def _query_sources_keyword(keywords, k=K, dbpath=None, jsonpath=None):
     dbpath = dbpath or default_db_path()
     jsonpath = jsonpath or default_json_path()
     cands = []
@@ -332,6 +410,98 @@ def query_sources(keywords, k=K, dbpath=None, jsonpath=None):
     for c in cands:                                    # re-rank: give the scorer confidence back
         c.setdefault("confidence", 1.0)
     return _score(cands, keywords, k)
+
+
+def _facts_by_id(dbpath, fact_ids):
+    """facts.db rows for these ids, as scorer dicts, with the same state and noise filters as query_facts:
+    the index only points; what may be served is decided here, on the live row. Unknown ids drop out."""
+    if not fact_ids:
+        return {}
+    noise_clause = " AND ".join(["lower(ltrim(text)) NOT LIKE ?"] * len(_NOISE_PREFIXES))
+    con = _connect_ro(dbpath)
+    try:
+        rows = con.execute(
+            "SELECT fact_id, ts, kind, text, expiry_class, confidence FROM facts "
+            f"WHERE fact_id IN ({','.join('?' * len(fact_ids))}) AND COALESCE(state,'active') != 'superseded'"
+            + ((" AND " + noise_clause) if noise_clause else ""),
+            list(fact_ids) + [p + "%" for p in _NOISE_PREFIXES]).fetchall()
+    finally:
+        con.close()
+    return {f["fact_id"]: f for f in _row_dicts(rows) if not _is_noise(f["text"])}
+
+
+TAIL_LIMIT = 5000            # unindexed facts.db rows a lookup will keyword-scan; more means sync is broken
+
+
+def _query_tail(dbpath, src_mark, keywords):
+    """Keyword-ranked facts.db rows past the index's top row `src_mark` = (rowid, fact_id), with the same filters
+    and scorer as query_facts. [] when there are none or no keywords. None (the whole lookup goes back to
+    keyword recall) when more than TAIL_LIMIT rows wait, or when facts.db's row at that rowid is no longer that
+    fact: SQLite gave a deleted top rowid to a new fact, or the store was replaced, so rows at or below the mark
+    may be missing from the index too."""
+    mark, mark_fid = src_mark
+    con = _connect_ro(dbpath)
+    try:
+        if mark:
+            live = con.execute("SELECT fact_id FROM facts WHERE rowid = ?", (mark,)).fetchone()
+            if live is None or live[0] != mark_fid:
+                return None
+        waiting = con.execute("SELECT COUNT(*) FROM (SELECT 1 FROM facts WHERE rowid > ? LIMIT ?)",
+                              (mark, TAIL_LIMIT + 1)).fetchone()[0]
+        if waiting > TAIL_LIMIT:
+            return None
+        if not waiting or not keywords:
+            return []
+        like = " OR ".join(["text LIKE ?"] * len(keywords))
+        noise_clause = " AND ".join(["lower(ltrim(text)) NOT LIKE ?"] * len(_NOISE_PREFIXES))
+        rows = con.execute(
+            "SELECT fact_id, ts, kind, text, expiry_class, confidence FROM facts "
+            f"WHERE rowid > ? AND ({like}) AND COALESCE(state,'active') != 'superseded'"
+            + ((" AND " + noise_clause) if noise_clause else ""),
+            [mark] + [f"%{kw}%" for kw in keywords] + [p + "%" for p in _NOISE_PREFIXES]).fetchall()
+    finally:
+        con.close()
+    return _score(_row_dicts(rows), keywords, facts_index.DEPTH)
+
+
+def query_hybrid(text, keywords, k=K, dbpath=None, jsonpath=None, index_path=None):
+    """Hybrid recall, the operator's chosen design: FTS5 bm25 + MiniLM vectors, fused by reciprocal rank.
+    Returns None when the index cannot answer yet (the caller then serves the keyword ranking unchanged).
+
+    Ranked lists fused:
+      1. FTS5 bm25 over the indexed fact text (its rarest words; see facts_index.fts_match), re-ranked by how
+         many of the question's keywords each fact holds;
+      2. cosine similarity of the question to every fact vector, which finds the same fact in other words;
+      3. keyword recall over the facts.db rows the index does not hold yet (ingested since the last sync);
+      4. the dashboard JSON store's keyword ranking, which the index does not cover.
+    facts.db's LIKE scan is NOT re-run here: it costs as much as the whole hybrid lookup (p95 63 ms measured
+    2026-11-27), and on 230 labelled queries lists 1+2 lost none of its answers (the step-1 gate in the PR)."""
+    dbpath = dbpath or default_db_path()
+    if not os.path.exists(dbpath):
+        return None
+    lists = facts_index.search(text, index_path=index_path, keywords=keywords)
+    if lists is None:
+        return None
+    fts_ids, vec_ids, src_mark = lists
+    tail = _query_tail(dbpath, src_mark, keywords)
+    if tail is None:
+        return None
+    rows = _facts_by_id(dbpath, list(dict.fromkeys(fts_ids + vec_ids)))
+    rows.update({f["fact_id"]: f for f in tail})
+    jsonpath = jsonpath or default_json_path()
+    js = query_facts_json(jsonpath, keywords, k=facts_index.DEPTH) if keywords else []
+    rows.update({f["fact_id"]: f for f in js})
+    # an id the live store no longer serves (superseded, noise, gone) takes no place in any list
+    ranked = ([[i for i in lst if i in rows] for lst in (fts_ids, vec_ids)]
+              + [[f["fact_id"] for f in tail], [f["fact_id"] for f in js]])
+    score = facts_index.rrf(ranked)
+    order = sorted(score, key=lambda i: (score[i], rows[i].get("ts") or ""), reverse=True)
+    # each ranker's best answer goes first. Fusion alone lets facts that sit mid-list in BOTH lists push out a
+    # fact one ranker is sure of (measured: 5 of 230 answers keyword recall found were lost that way)
+    order = list(dict.fromkeys([lst[0] for lst in ranked if lst] + order))
+    return [{"fact_id": i, "ts": rows[i].get("ts"), "kind": rows[i].get("kind") or "fact",
+             "text": rows[i].get("text") or "", "expiry_class": rows[i].get("expiry_class") or "standard"}
+            for i in order[:k]]
 
 
 def _render(facts):
@@ -394,6 +564,8 @@ def warm_cache(dbpath=None):
         if not os.path.exists(dbpath) and not os.path.exists(default_json_path()):
             return 0.0
         query_sources(["__bootwarm__"], k=K, dbpath=dbpath)
+        if facts_index.enabled():
+            facts_index.search("boot warm")             # starts the embedder + vector load off the turn path
         ms = (time.perf_counter() - t0) * 1000.0
         log.info(f"facts-recall: cache warm in {ms:.0f}ms")
         return ms
@@ -431,7 +603,7 @@ def facts_preamble(user_text, dbpath=None, budget_ms=None):
     def _work():
         try:
             _t0 = time.perf_counter()
-            result["r"] = query_sources(keywords, k=K, dbpath=dbpath)
+            result["r"] = query_sources(keywords, k=K, dbpath=dbpath, text=text)
             result["ms"] = (time.perf_counter() - _t0) * 1000.0
         except Exception as e:               # noqa: BLE001 — degrade, never raise into the turn
             result["e"] = e

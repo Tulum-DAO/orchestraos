@@ -22,9 +22,11 @@ export interface TextItem {
   role: 'user' | 'assistant';
   text: string;
   is_system?: boolean;
+  reply_to?: ReplyTo;
   queued?: boolean;
   mid_turn?: boolean;
   machine?: 'decision' | 'questionnaire' | 'approval' | 'human_task' | 'relay' | 'task' | 'system';
+  images?: ImageRef[];
   model?: string;
   usage?: TokenUsage;
   ts?: string;
@@ -52,6 +54,7 @@ export interface ToolUseItem {
   input: Record<string, unknown>;
   summary: string;
   input_full?: string;
+  images?: ImageRef[];
   id?: string;
   model?: string;
   usage?: TokenUsage;
@@ -69,6 +72,18 @@ export interface ToolResultItem {
   is_error?: boolean;
   ts?: string;
   uuid?: string;
+}
+
+export interface ReplyTo {
+  uuid?: string;
+  excerpt: string;
+}
+
+export interface ImageRef {
+  id: string;
+  path: string;
+  name: string;
+  kind?: 'image' | 'video';
 }
 
 export interface TokenUsage {
@@ -160,6 +175,7 @@ export interface RenderAssistant {
   exchange?: string;
   kind: 'assistant';
   text: string;
+  images?: ImageRef[];
   ts?: string;
   key: string;
 }
@@ -182,6 +198,7 @@ export interface RenderTool {
   input: Record<string, unknown>;
   input_full?: string;
   result?: string;
+  images?: ImageRef[];
   is_error?: boolean;
   ts?: string;
   key: string;

@@ -853,6 +853,8 @@ in the shell that runs `orchestra up`, then restart it, e.g.
 but its terminal fails to connect, and `<data>/logs/dashboard.log` shows
 `[ws] refused ... (host-not-served)`.
 
+The web terminal and the voice call let in only the Tailscale logins in `<data>/state/tailscale-users` (one `login [admin|member]` per line); `orchestra init` (so also `orchestra upgrade`) and the client installer write the Tailscale account this server is signed in with there as admin when the file is absent; `ORCHESTRA_TAILSCALE_USERS`, while set, overrides the file. If the log shows `[ws] refused /ws/terminal: authenticated session required`, run `orchestra tailscale-users --seed`, or add yours by hand: `echo 'you@example.com admin' >> ~/.orchestra/state/tailscale-users`.
+
 No Tailscale? From your laptop, `ssh -L 8891:127.0.0.1:8891 <user>@<server>` and then
 open `http://127.0.0.1:8891` while that ssh session stays open.
 
@@ -1243,6 +1245,29 @@ What happens next, and how to see it:
 
 A card requested from an ambient shell behaves exactly like one a seat requested for
 itself: the seat named in `--from` is the one that receives the answer.
+
+### Gateway arm flags
+
+Some gateway behaviour is switched by environment flags. The supervisor gives the gateway every
+`KEY=VALUE` line of `<data dir>/config/watch-gateway.env` (default `~/.orchestra/config/watch-gateway.env`)
+each time it starts it, so a restart keeps them. No file means the gateway's built-in defaults.
+
+| Flag | Built-in default | What it does |
+|---|---|---|
+| `MENU_SUBMIT_ARMED` | off | `1` = a single-option answer to an in-agent menu card is typed into the seat's pane. Off, the card records the answer but the pane keeps its menu. |
+| `MENU_MULTIPART_SUBMIT_ARMED` | on | `0` = multi-part menu answers are recorded but not typed into the pane. |
+| `MENU_MULTIPART_TEXT_ARMED` | on | `0` = typed (own words) parts of a multi-part answer are refused; option picks still go through. |
+| `EXPIRE_PENDING` | off | `1` = pending cards expire on their own; `0` (or unset) = they never do. |
+
+```bash
+mkdir -p ~/.orchestra/config && chmod 700 ~/.orchestra/config
+printf 'MENU_SUBMIT_ARMED=1\n' > ~/.orchestra/config/watch-gateway.env
+```
+
+Edit the file, then restart the gateway: the supervisor reads the file each time it starts the
+gateway, so no other restart is needed. The
+`gateway:arms` row of `orchestra doctor` reads the running gateway's own environment and warns when
+it lacks a flag from the file or carries a different value.
 
 ## 6. Rotate a seat (manual, lossless)
 

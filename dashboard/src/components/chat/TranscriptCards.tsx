@@ -35,6 +35,8 @@ import CallCard from '../kit/CallCard';
 import CompactionRow from '../kit/CompactionRow';
 import { pendingLabel } from '../../lib/pendingSends';
 import { type ToolDensity } from '../../lib/toolCardDetail';
+import { ImageStrip } from '../kit/ChatImages';
+import { stampedImages } from '../../lib/imageRefs';
 
 /**
  * The disclosure control for every expandable card here.
@@ -240,15 +242,17 @@ export function SystemMessageCard({ msg, raw }: { msg: SystemMessage; raw: strin
   );
 }
 
-/** A just-sent message, until its own transcript row replaces it (lib/pendingSends). Faded while
- *  the agent has it but has not logged it; a "queued" chip when it landed mid-turn and waits in the
- *  agent's input queue; a dimmer blue when the server holds or stores it for later delivery. */
+/** A just-sent message, until its own transcript row replaces it (lib/pendingSends): the person's bubble in the
+ *  agent's colour (.bubble-user-colour), its background faded toward the page while the agent has it but has not
+ *  logged it (.is-sent); a "queued" chip when it landed mid-turn and waits in the agent's input queue; fainter still
+ *  when the server holds or stores it for later delivery (.is-held). Only the background fades: the words keep AA
+ *  contrast (lib/bubbleColour.ts). */
 export function PendingBubble({ text, kind }: { text: string; kind: 'sent' | 'queuedInTurn' | 'held' | 'queued' }) {
   const waiting = kind === 'held' || kind === 'queued';
   return (
     <div className="flex flex-col items-end" data-testid="pending-bubble" data-pending-kind={kind}>
-      <div className={clsx(BUBBLES_WIDTH, 'rounded-2xl rounded-br-sm px-3.5 py-2 text-px13 leading-relaxed whitespace-pre-wrap break-words',
-        waiting ? 'bg-blue-600/25 text-white/70' : 'bg-blue-600/50 text-white/85')}>
+      <div className={clsx(BUBBLES_WIDTH, 'rounded-2xl rounded-br-sm bubble-user-colour px-3.5 py-2 text-px13 leading-relaxed whitespace-pre-wrap break-words',
+        waiting ? 'is-held' : 'is-sent')}>
         {withRefs(text)}
       </div>
       {pendingLabel(kind) && (
@@ -359,8 +363,10 @@ export function ToolCard({ block, density, look = 'card' }: { block: ToolBlock; 
   if (asked) return asked;
   // The kit's one tool card (components/kit/ToolCard.tsx), shared with Arturo's page.
   return (
-    <div className="flex justify-start">
+    <div className="flex flex-col items-start">
       <ToolCalls calls={[fromBlock(block)]} density={density} look={look} />
+      {/* The image a Write made: its thumbnail under the call (components/kit/ChatImages.tsx). */}
+      <ImageStrip images={stampedImages(block.images)} />
     </div>
   );
 }
@@ -378,11 +384,13 @@ export function ToolGroupCard({ group, interrupted = false, density, look = 'car
     ? { kind: 'call', call: fromBlock(c) }
     : { kind: 'note', key: c.key, node: <RenderNodeView node={c} density={density} look={look} /> });
   const calls = entries.flatMap((e) => (e.kind === 'call' ? [e.call] : []));
+  const images = stampedImages(children.flatMap((c) => (c.kind === 'tool' && c.images ? c.images : [])));
   return (
     <>
       {calls.length > 0 && (
-        <div className="flex justify-start">
+        <div className="flex flex-col items-start">
           <ToolCalls calls={calls} entries={entries} interrupted={interrupted} density={density} look={look} />
+          <ImageStrip images={images} />
         </div>
       )}
       {asked}
@@ -441,7 +449,7 @@ export function RenderNodeView({ node, density, look = 'card' }: { node: RenderN
         ? <MessageGroup text={node.text} sender="assistant" />
         // The kit's reply: the time, and a copy button (the words, as written) that shows on hover, or always on touch.
         // A reply streamed here a moment ago carries on its reveal (found by its key; an old one never animates).
-        : <Message text={node.text} skin="bubbles" meta={<MessageTime ts={node.ts} />} revealKey={node.key} />;
+        : <Message text={node.text} skin="bubbles" meta={<MessageTime ts={node.ts} />} revealKey={node.key} images={stampedImages(node.images)} />;
     case 'thinking':
       return <ThinkingCard text={node.text} />;
     case 'tool':

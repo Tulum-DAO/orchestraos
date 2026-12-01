@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import os
 import secrets
+import shlex
 import subprocess
 import sys
 from dataclasses import dataclass
@@ -45,6 +46,25 @@ def grok_link_step(home: Path, which: Callable[[str], Optional[str]] = None) -> 
     except OSError as e:
         return Step("grok-link", False, f"could not link {link} -> {real}: {e} (link it by hand)")
     return Step("grok-link", True, f"linked {link} -> {real} (the service PATH looks in ~/.local/bin)")
+
+
+def onboarding_step(data_dir: Path) -> Step:
+    try:
+        pkg_root = str(Path(__file__).resolve().parent.parent)        # where services/arturo ships
+        if pkg_root not in sys.path:
+            sys.path.insert(0, pkg_root)
+        from services.arturo import onboarding_progress as OP
+        res = OP.ensure_onboarded(Path(data_dir) / "state" / "arturo", data_dir)
+    except Exception as e:  # noqa: BLE001 — Arturo decides on its own first read instead
+        return Step("arturo-onboarding", False, f"not decided here ({type(e).__name__}); Arturo decides when it starts")
+    if res["how"] == "inferred":
+        return Step("arturo-onboarding", True, "an earlier install: onboarding.json written (upgrade-inferred: "
+                    + "; ".join(res["evidence"]) + ")")
+    if res["how"] == "undecided":
+        return Step("arturo-onboarding", False, "undecided: cannot read " + ", ".join(res["unreadable"])
+                    + " (Arturo looks again when it starts)")
+    return Step("arturo-onboarding", False, "onboarding finished (flag present)" if res["how"] == "flag"
+                else "a first run: Arturo's onboarding runs")
 
 
 def failed_steps(report):
@@ -359,6 +379,12 @@ def run_init(repo_root: Path, data_dir: Optional[Path] = None, *, run: Callable 
             p.write_text(json.dumps(payload, indent=2) + "\n")
             report.append(Step(f"seed:{rel}", True, f"wrote {p}"))
 
+    # 4a. Arturo's onboarding, decided at the first moment the new code runs on this data dir: on a fresh
+    # install nothing has registered a seat yet (`orchestra starter` and --demo come later), so it is
+    # marked a first run; on an upgrade (`orchestra upgrade` runs init) a T0 seat or a saved operator
+    # name writes onboarding.json as upgrade-inferred (orchestra-builder D-7). Never fails init.
+    report.append(onboarding_step(data_dir))
+
     # 4b. the data dir is a small local git repo: rotation writes the successor's readback
     # there and the promotion gate (T4) proves it by commit — "unverifiable is never a pass".
     # Only state/agent-handoffs/ and docs/ are meant to be committed; everything else is ignored.
@@ -388,6 +414,17 @@ def run_init(repo_root: Path, data_dir: Optional[Path] = None, *, run: Callable 
         tok.write_text(secrets.token_urlsafe(32))
         os.chmod(tok, 0o600)
         report.append(Step("gateway-token", True, f"wrote {tok} (chmod 600)"))
+
+    # 5a. who the web terminal and the voice call let in: no install issues a session cookie, so with no
+    # state/tailscale-users nobody got in, the owner included. Absent -> this machine's own Tailscale
+    # login, as admin. A present file (even an empty one) is never touched; no login -> a hint, never a failure.
+    try:
+        from . import tailscale_users as TU
+        ts = TU.seed(data_dir)
+        report.append(Step("tailscale-users", ts.did, ts.detail))
+    except Exception as e:  # noqa: BLE001 — seed() never raises; this keeps init (and upgrade) going if it ever does
+        report.append(Step("tailscale-users", False, f"not written ({type(e).__name__}); add your login by hand: "
+                                                     f"echo 'you@example.com admin' >> {shlex.quote(str(data_dir / 'state' / 'tailscale-users'))}"))
 
     # 5b. tasks.db schema — msg_store.py, scripts/message-router.py and the rotation beat
     # open <data>/state/tasks.db expecting messages + conversations; only the api created

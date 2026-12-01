@@ -789,7 +789,8 @@ def _grok_is_idle(session: str, sig: dict) -> bool:
       1. delivery is armed (env ROUTER_GROK_DELIVERY_ARMED=1 or ~/runtime sentinel),
       2. the grok composer signature is VERIFIED (runtime_signatures 'verified'),
       3. the seat's own events.jsonl says its last turn ENDED (grok_context),
-      4. the composer line carries no human-typed text (same input_line_state check).
+      4. the live composer is an empty ❯ line with the grok footer under it.
+         A ❯ that appears only in scrollback does not count.
     The pane's claude-era hook file is NOT consulted (a pane outlives its occupants).
     Any failure => False: the row stays pending and note_hold SLA-escalates it."""
     try:
@@ -803,10 +804,7 @@ def _grok_is_idle(session: str, sig: dict) -> bool:
     ansi = tmux("capture-pane", "-t", session, "-e", "-p")
     if ansi.returncode != 0:
         return False
-    prompt_lines = [l for l in ansi.stdout.split("\n") if sig["prompt_char"] in l]
-    if not prompt_lines:
-        return False
-    return input_line_state(prompt_lines[-1], sig) != "typed"
+    return grok_composer_line_state(ansi.stdout, sig) == "empty"
 
 
 def agent_is_idle(session: str, runtime: str = DEFAULT_RUNTIME) -> bool:
@@ -1584,6 +1582,10 @@ def _input_line_typed(session: str, runtime: str = DEFAULT_RUNTIME) -> bool:
     ansi = tmux("capture-pane", "-t", session, "-e", "-p")
     if ansi.returncode != 0:
         return True
+    if runtime == "grok":
+        # Grok's composer has its own reader (the ❯ glyph is also Claude's, and a ❯ in scrollback
+        # is not the composer); same "empty" rule as _grok_is_idle, anything else holds.
+        return grok_composer_line_state(ansi.stdout or "", sig) != "empty"
     prompt_lines = [l for l in (ansi.stdout or "").split("\n") if sig["prompt_char"] in l]
     return not prompt_lines or input_line_state(prompt_lines[-1], sig) == "typed"
 
@@ -1749,11 +1751,17 @@ def _inject_unlocked(session: str, text: str, runtime: str = DEFAULT_RUNTIME, jo
     return "stuck"
 
 
-def confirm_processing(session: str, timeout: int = 20) -> bool:
+def capture_text(session: str) -> str:
+    cap = tmux("capture-pane", "-t", session, "-p")
+    return cap.stdout if cap.returncode == 0 else ""
+
+
+def confirm_processing(session: str, timeout: int = 20, base_text: str | None = None) -> bool:
     """Stage 3: agent visibly started working (generation markers or pane
-    movement) within timeout seconds."""
-    base = tmux("capture-pane", "-t", session, "-p")
-    base_text = base.stdout if base.returncode == 0 else ""
+    movement) within timeout seconds. base_text = the pane right after the submit, taken by the caller when the
+    poll may start later (the confirm pool); else it is taken here."""
+    if base_text is None:
+        base_text = capture_text(session)
     deadline = time.time() + timeout
     while time.time() < deadline:
         time.sleep(3)
@@ -1767,6 +1775,27 @@ def confirm_processing(session: str, timeout: int = 20) -> bool:
         if cap.stdout != base_text:
             return True  # pane moved — agent is responding
     return False
+
+
+CONFIRM_WORKERS = 4
+_CONFIRM_POOL = None
+
+
+def _confirm_pool():
+    global _CONFIRM_POOL
+    if _CONFIRM_POOL is None:
+        from concurrent.futures import ThreadPoolExecutor
+        _CONFIRM_POOL = ThreadPoolExecutor(max_workers=CONFIRM_WORKERS, thread_name_prefix="confirm")
+    return _CONFIRM_POOL
+
+
+def _confirm_delivery(store, session: str, msg_id: str, agent: str, base_text: str | None = None) -> None:
+    """Stage 3 for one delivered row, off the delivery loop: acknowledge it when the seat visibly starts."""
+    if confirm_processing(session, base_text=base_text):
+        store.acknowledge(msg_id)
+        log(f"ACKNOWLEDGED {msg_id} -> {agent} (submitted + processing)")
+    else:
+        log(f"DELIVERED {msg_id} -> {agent} (submitted, no processing signal in 20s)")
 
 
 STALE_BANNER_MINUTES = 5   # §9.6 addendum: inject-time banner past this age
@@ -2220,7 +2249,29 @@ def load_cooldowns() -> dict:
 
 
 def save_cooldowns(cd: dict):
-    COOLDOWN_FILE.write_text(json.dumps(cd))
+    """Merge into the file, newest stamp per seat wins, under a lock, by atomic replace. The router saves the dict it
+    loaded at pass start, and send-time delivery (scripts/send_time_delivery.py) stamps seats during the pass: a
+    plain overwrite dropped those stamps, and a read mid-write saw partial JSON and wiped every seat's cooldown."""
+    import fcntl
+    import tempfile
+    lock = COOLDOWN_FILE.with_name(COOLDOWN_FILE.name + ".lock")
+    with open(lock, "a") as lk:
+        fcntl.flock(lk, fcntl.LOCK_EX)
+        merged = load_cooldowns()
+        for seat, ts in (cd or {}).items():
+            if ts > merged.get(seat, 0):
+                merged[seat] = ts
+        fd, tmp = tempfile.mkstemp(prefix=".cooldowns.", dir=str(COOLDOWN_FILE.parent))
+        try:
+            with os.fdopen(fd, "w") as fh:
+                json.dump(merged, fh)
+            os.replace(tmp, COOLDOWN_FILE)
+        except BaseException:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
 
 
 def load_downs() -> dict:
@@ -3038,13 +3089,60 @@ def merge_forwarded_meta(store, msg_id: str, forwarded_from: str) -> None:
 
 # --- Main ---------------------------------------------------------------------
 
+#: A send kicks a pass at once (msg_store.kick_router_after_send), but a kick that lands while
+#: another pass holds LOCKFILE exits on the spot, and that pass already read its candidates: the
+#: row then waited for the next beat (up to a minute). So a pass that ran ends by asking whether a
+#: pending row arrived after it began, and if so runs once more as a FRESH process with the same
+#: argv (no in-process cache carries over). Any burst of sends is one catch-up; at most
+#: ROUTER_CATCHUP_MAX in a row. 0 turns catch-up off.
+ROUTER_CATCHUP_MAX = int(os.environ.get("ROUTER_CATCHUP_MAX", "2"))
+
+
+def _cpu_seconds() -> float:
+    import resource
+    own = resource.getrusage(resource.RUSAGE_SELF)
+    kids = resource.getrusage(resource.RUSAGE_CHILDREN)
+    return own.ru_utime + own.ru_stime + kids.ru_utime + kids.ru_stime
+
+
+def pending_since(conn, since_iso: str) -> int:
+    """Pending rows created after since_iso (msg_store writes created_at as UTC isoformat)."""
+    return conn.execute("SELECT COUNT(*) FROM messages WHERE status='pending' AND created_at > ?",
+                        (since_iso,)).fetchone()[0]
+
+
+def finish_pass(ran, started_iso, wall0, cpu0, *, store=None, execve=None, env=None):
+    """Log one PASS line, then re-exec once more if mail arrived during the pass."""
+    if not ran:
+        return None
+    env = os.environ if env is None else env
+    depth = int(env.get("ROUTER_CATCHUP_DEPTH") or 0)
+    try:
+        store = store or MessageStore()
+        with store._conn() as conn:
+            fresh = pending_since(conn, started_iso)
+    except Exception as e:  # noqa: BLE001 — the beat stays the backstop
+        log(f"[catchup] pending check failed (non-fatal): {e}")
+        fresh = 0
+    again = bool(fresh) and depth < ROUTER_CATCHUP_MAX
+    log(f"PASS wall={time.monotonic() - wall0:.1f}s cpu={_cpu_seconds() - cpu0:.2f}s "
+        f"depth={depth} new_pending={fresh}{' -> catch-up pass' if again else ''}")
+    if not again:
+        return False
+    sys.stdout.flush()
+    sys.stderr.flush()
+    (execve or os.execve)(sys.executable, [sys.executable, *sys.argv],
+                          {**env, "ROUTER_CATCHUP_DEPTH": str(depth + 1)})
+    return True
+
+
 # Delivery model: see docs/DELIVERY.md
 def main():
     # Lock (stale after 5 min)
     if LOCKFILE.exists():
         try:
             if time.time() - LOCKFILE.stat().st_mtime < 300:
-                return
+                return False
         except OSError:
             pass
     LOCKFILE.write_text(str(os.getpid()))
@@ -3134,6 +3232,7 @@ def main():
         # queued rows must not cost N probes). Cleared every cycle by scope.
         _down_cache = {}
         _down_errors = []          # (session, error) per failed probe THIS cycle
+        _confirms = []             # confirm_processing futures, drained before the pass ends
         for msg in pending:
             agent = msg["to_agent"]
 
@@ -3425,12 +3524,12 @@ def main():
                 store.deliver(msg["id"])
                 cooldowns[session] = now
                 delivered_to.add(session)
-                # Stage 3: confirm the agent actually started processing
-                if confirm_processing(session):
-                    store.acknowledge(msg["id"])
-                    log(f"ACKNOWLEDGED {msg['id']} -> {agent} (submitted + processing)")
-                else:
-                    log(f"DELIVERED {msg['id']} -> {agent} (submitted, no processing signal in 20s)")
+                # Stage 3: confirm the agent actually started processing. On the pool: the poll takes
+                # 3-20 s per seat, and inline it made a burst deliver one seat every ~6 s.
+                # The before-picture is taken now: with more than CONFIRM_WORKERS queued, a worker may start late,
+                # after a short reply already finished, and would see no change.
+                _confirms.append(_confirm_pool().submit(_confirm_delivery, store, session, msg["id"], agent,
+                                                        capture_text(session)))
             elif result == "stuck":
                 # Text sits in the agent's input box; Enter wouldn't take.
                 # Mark delivered (a re-pend would double-paste after the operator's
@@ -3475,6 +3574,13 @@ def main():
                         f"{st[1]} failed deliveries. Subject: {msg.get('subject')}"
                     )
 
+        # Every confirm started this pass finishes before the pass ends (ACKNOWLEDGED stays a pass's own line).
+        for _f in _confirms:
+            try:
+                _f.result()
+            except Exception as e:  # noqa: BLE001 — a failed confirm leaves the row delivered
+                log(f"confirm error (row stays delivered): {e!r}")
+
         # leg-4 act 2: ONE summary per (sender, target-class) at end of cycle —
         # never one notice per dead-lettered row (gm bind).
         if _dl_batch:
@@ -3497,10 +3603,17 @@ def main():
         save_downs(down_state)
     finally:
         LOCKFILE.unlink(missing_ok=True)
+    return True
 
 
 if __name__ == "__main__":
     # DEC-1787031444 bind 2: --would-digest = shadow (log would-digest
     # composition, deliver nothing via the digest path; singles unchanged).
     DIGEST_SHADOW = "--would-digest" in sys.argv[1:]
-    main()
+    # Read the catch-up depth and take it OUT of the environment: mail this pass sends kicks a
+    # router that inherits os.environ, and that pass must start with its own full budget.
+    _depth = os.environ.pop("ROUTER_CATCHUP_DEPTH", "0")
+    _pass_started = now_iso()
+    _wall0, _cpu0 = time.monotonic(), _cpu_seconds()
+    _ran = main()
+    finish_pass(_ran, _pass_started, _wall0, _cpu0, env={**os.environ, "ROUTER_CATCHUP_DEPTH": _depth})

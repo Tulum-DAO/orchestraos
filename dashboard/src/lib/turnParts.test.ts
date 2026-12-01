@@ -6,7 +6,7 @@
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { applyTextDelta, applyToolCall, applyToolResult, groupParts, type TurnPart } from './turnParts.js';
+import { applyTextDelta, applyToolCall, applyToolResult, groupParts, jobChip, type TurnPart } from './turnParts.js';
 
 const call = (call_id: string, name = 'list_agents', args_summary = '{}') => ({ call_id, name, args_summary });
 
@@ -73,4 +73,34 @@ test('consecutive tool parts group into one run; text breaks the run', () => {
   const g = groupParts(p);
   assert.deepEqual(g.map((x) => x.kind), ['tools', 'text', 'tools']);
   assert.equal((g[0] as any).tools.length, 2);
+});
+
+test('back-to-back tool-only turns of a call fold into one run; words between them break it', async () => {
+  const { foldToolTurns } = await import('./turnParts');
+  const tool = (id: string) => ({ kind: 'tool' as const, callId: id, name: id, argsSummary: '', status: 'ok' as const });
+  const turns = [
+    { role: 'user', text: 'do three things', key: 'u' },
+    { role: 'arturo', text: '', parts: [tool('a')], key: 'a' },
+    { role: 'arturo', text: '', parts: [tool('b')], key: 'b' },
+    { role: 'arturo', text: '', parts: [tool('c')], key: 'c' },
+    { role: 'arturo', text: 'done', key: 'w' },
+    { role: 'arturo', text: '', parts: [tool('d')], key: 'd' },
+  ];
+  const out = foldToolTurns(turns);
+  assert.deepEqual(out.map((t) => [t.key, (t.parts || []).map((p) => p.callId)]),
+                   [['u', []], ['a', ['a', 'b', 'c']], ['w', []], ['d', ['d']]]);
+  assert.deepEqual(foldToolTurns(out), out);                              // folding again changes nothing
+  assert.equal(turns.length, 6);                                          // the input is never changed
+  assert.equal(turns[1].parts!.length, 1);
+  const twins = foldToolTurns([{ role: 'arturo', text: '', parts: [tool('tool')] }, { role: 'arturo', text: '', parts: [tool('tool')] }]);
+  assert.deepEqual(twins[0].parts!.map((p) => p.callId), ['tool', 'tool#1']);   // one card never repeats a row id
+});
+
+// gm on the live call card (2026-11-27): a call's own tool runs drew "Background job · open" under the call card. A run
+// the call made (a call_tool row, or the live call's tool turn) is not a job in Arturo's tray: no chip for it.
+test("the job chip is for a turn's background work, never for a call's own tool runs", () => {
+  const tools = [{ name: 'gm_command' }, { name: 'research' }];
+  assert.equal(jobChip({}, tools), true);                                 // a typed turn that started research
+  assert.equal(jobChip({ callTools: true }, tools), false);               // the call's own runs
+  assert.equal(jobChip({}, [{ name: 'list_agents' }]), false);
 });

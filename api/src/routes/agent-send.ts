@@ -59,6 +59,7 @@ import { gatewayTokenFile } from '../lib/gateway-token.js';
 import { resolveMsgStorePath } from './messages.js';
 import { agentScopeParam } from '../lib/agent-scope.js';
 import { gatewayUrl } from '../lib/gateway-url.js';
+import { replyToStore, validateReplyTo, type ReplyTo, type SentReply } from '../lib/reply-to-store.js';
 
 const ORCHESTRA_DIR = process.env.ORCHESTRA_DIR || loadConfig().dataDir;   // the same rule as lib/db.ts
 const UPLOADS_DIR = join(ORCHESTRA_DIR, 'state', 'uploads');
@@ -100,6 +101,13 @@ export interface SendBody {
   /** The page the person is on as they send (pageContextLine). It reaches the agent with this turn, never as
    *  their words: the transcript reader strips it from the user's bubble. */
   page_context?: { path?: unknown; title?: unknown };
+  /** The message these words answer (reply threads P1): the transcript line's uuid when the server named it, and the
+   *  quote (one line). The words ALREADY carry the client's one-line quote header; the server adds none. Kept on the
+   *  turn (lib/reply-to-store.ts) and stamped back onto the transcript item as `reply_to`. */
+  reply_to?: { uuid?: unknown; excerpt?: unknown };
+  /** The person's "now": Escape first when the seat is mid-turn and the last look is safe (the gateway decides
+   *  whether this caller may interrupt at all). */
+  interrupt?: boolean;
 }
 
 // The quiet page line: one tag at the end of the text the agent receives. One line, so a pane delivery is not turned
@@ -173,7 +181,29 @@ export interface GatewayInjectResult {
   attempts?: number;
   /** The gateway's plain words for a refusal (shown to the person as written), e.g. a /compact refused. */
   detail?: string;
+  /** The honest outcome of an accepted send. */
+  outcome?: SendOutcome;
+  /** Escape was sent and the words typed on the idle prompt that followed. */
+  interrupted?: boolean;
+  /** interrupt was asked for and there was no Escape, or the turn did not stop in time: the words went in as a
+   *  steer (or onto an idle prompt), and this says why. */
+  interrupt_failed?: string;
+  /** On a held or refused answer: Escape WAS sent but the words were not typed. */
+  escape_sent?: boolean;
+  /** With escape_sent: whether the turn was seen to stop within the wait. */
+  turn_stopped?: boolean;
 }
+
+/** What happened to an accepted send, as the gateway said it. */
+export type SendOutcome = 'delivered-now' | 'delivered-steer' | 'interrupted' | 'held';
+export const SEND_OUTCOMES: readonly SendOutcome[] = ['delivered-now', 'delivered-steer', 'interrupted', 'held'];
+export const asOutcome = (v: unknown): SendOutcome | undefined => {
+  if (v === undefined || v === null || v === '') return undefined;
+  if ((SEND_OUTCOMES as readonly string[]).includes(String(v))) return v as SendOutcome;
+  // A word neither side knows (a newer gateway, a typo) is dropped, but never silently.
+  console.warn(`[agent-send] unknown gateway outcome dropped: ${JSON.stringify(v)}`);
+  return undefined;
+};
 
 export interface MsgStoreSendResult {
   sent: boolean;
@@ -188,13 +218,15 @@ export interface AgentSendDeps {
   resolveSession(agentId: string): string;
   /** Calls watch_gateway.py POST /agent-message. Never throws — network/auth
    * failures come back as {unreachable:true}. */
-  gatewayInject(session: string, text: string, force?: boolean): Promise<GatewayInjectResult>;
+  gatewayInject(session: string, text: string, force?: boolean, interrupt?: boolean): Promise<GatewayInjectResult>;
   /** Durable-first fallback: python3 msg_store.py send --body-file <tmp>. */
   msgStoreSend(params: { fromAgent: string; toAgent: string; body: string; reason: string }): Promise<MsgStoreSendResult>;
   /** A "voice"-mode call with this seat is live (voiceCallLive). Optional: absent = never. */
   voiceCallLive?(seat: string): boolean;
   /** The typed words, to the live call's relay at once (noteTypedOnCall). */
   noteTypedOnCall?(seat: string, text: string): void;
+  /** Keep a send's reply_to on its turn (lib/reply-to-store.ts), at a 2xx only. Optional: absent = not kept. */
+  recordReplyTo?(r: SentReply): void;
 }
 
 // ── real deps ────────────────────────────────────────────────────────────
@@ -216,8 +248,8 @@ function realResolveSession(agentId: string): string {
  *  next boundary (a held_message row). The reaction wake passes hold:false: a busy pane answers 409 and NOTHING is
  *  stored (spec "Agent wake": no force, no store). `actor` is the X-Actor header. */
 export async function postAgentMessage(session: string, text: string,
-  opts: { force?: boolean; hold?: boolean; actor?: string } = {}): Promise<GatewayInjectResult> {
-  const { force = false, hold = true, actor = 'operator:web' } = opts;
+  opts: { force?: boolean; hold?: boolean; actor?: string; interrupt?: boolean } = {}): Promise<GatewayInjectResult> {
+  const { force = false, hold = true, actor = 'operator:web', interrupt = false } = opts;
   let token = '';
   try { token = readFileSync(GATEWAY_TOKEN_FILE, 'utf-8').trim(); } catch { /* no token provisioned */ }
   if (!token) return { httpStatus: 0, ok: false, unreachable: true, error: 'gateway token unavailable' };
@@ -230,7 +262,10 @@ export async function postAgentMessage(session: string, text: string,
       // accepts:['held'] lets the gateway durable-hold the cases it must — a menu or
       // permission prompt on screen, or a pane that is not running — rather than 409-ing
       // them back to us. It no longer holds a plain mid-turn 'working' seat: that injects.
-      body: JSON.stringify({ session, text, ...(hold ? { accepts: ['held'] } : {}), ...(force ? { force: true } : {}) }),
+      // interrupt:true = the person's "now": the gateway sends Escape first when the seat is mid-turn and the last
+      // look is safe, then types; absent = today's queued steer. Only a person's surface may ask (the gateway checks).
+      body: JSON.stringify({ session, text, ...(hold ? { accepts: ['held'] } : {}), ...(force ? { force: true } : {}),
+                             ...(interrupt ? { interrupt: true } : {}) }),
       signal: AbortSignal.timeout(25000),
     });
     const body: any = await resp.json().catch(() => ({}));
@@ -250,6 +285,11 @@ export async function postAgentMessage(session: string, text: string,
       error: body.error,
       attempts: body.attempts,
       detail: typeof body.detail === 'string' ? body.detail : undefined,
+      outcome: asOutcome(body.outcome),
+      interrupted: body.interrupted === true ? true : undefined,
+      interrupt_failed: typeof body.interrupt_failed === 'string' ? body.interrupt_failed : undefined,
+      escape_sent: body.escape_sent === true ? true : undefined,
+      turn_stopped: body.escape_sent === true ? body.turn_stopped === true : undefined,
     };
   } catch (err: any) {
     const timedOut = err?.name === 'TimeoutError' || err?.name === 'AbortError';
@@ -259,8 +299,8 @@ export async function postAgentMessage(session: string, text: string,
 
 /** The web send's gateway call: held accepted, force only when the person asked for it. Body unchanged from before
  *  postAgentMessage existed ({session, text, accepts} or {session, text, accepts, force:true}). */
-function realGatewayInject(session: string, text: string, force = false): Promise<GatewayInjectResult> {
-  return postAgentMessage(session, text, { force });
+function realGatewayInject(session: string, text: string, force = false, interrupt = false): Promise<GatewayInjectResult> {
+  return postAgentMessage(session, text, { force, interrupt });
 }
 
 async function realMsgStoreSend(params: { fromAgent: string; toAgent: string; body: string; reason: string }): Promise<MsgStoreSendResult> {
@@ -300,6 +340,7 @@ export const defaultAgentSendDeps: AgentSendDeps = {
   msgStoreSend: realMsgStoreSend,
   voiceCallLive: (seat) => voiceCallLive(seat),
   noteTypedOnCall: (seat, text) => noteTypedOnCall(seat, text),
+  recordReplyTo: (r) => replyToStore().record(r),
 };
 
 // ── capability gate (D5) ─────────────────────────────────────────────────
@@ -394,11 +435,24 @@ export async function handleAgentSend(deps: AgentSendDeps, req: Request, res: Re
   }
   const tags = [context, onCall ? VOICE_CALL_LIVE_TAG : ''].filter(Boolean).join(' ');
   const deliveredText = tags ? `${messageText} ${tags}` : messageText;
+  // reply_to (reply threads P1): validated here, never part of what the agent receives (the words already carry the
+  // client's quote header), kept on the turn at a 2xx so the transcript item can be stamped with it. Fail-open: a
+  // store that cannot be written never fails the send.
+  const replyTo: ReplyTo | undefined = validateReplyTo(body.reply_to);
+  const keepReplyTo = (message_id?: string) => {
+    if (!replyTo || !deps.recordReplyTo) return;
+    try { deps.recordReplyTo({ agent: agentId, sent_text: messageText, reply_to: replyTo, ...(message_id ? { message_id } : {}), ts: new Date().toISOString() }); }
+    catch (err) { console.error('[agent-send] reply_to not kept:', (err as any)?.message || err); }
+  };
 
   // force: the route's own contract (header: "a client can re-POST with force:true") was never
   // honoured. It was dropped here, so "Overwrite draft & send" got the same 409 forever (review of #198).
   // Only an explicit boolean true counts.
-  const gw = await deps.gatewayInject(session, deliveredText, body.force === true);
+  // interrupt: the person's "now" (body interrupt:true or ?interrupt=1). Only an explicit boolean true or the
+  // literal "1" counts; the gateway decides whether this caller may interrupt at all.
+  const qi = (req.query as any)?.interrupt;
+  const interrupt = body.interrupt === true || String((Array.isArray(qi) ? qi[0] : qi) ?? '').trim() === '1';
+  const gw = await deps.gatewayInject(session, deliveredText, body.force === true, interrupt);
 
   const shape = (state: SendState, extra: Record<string, unknown> = {}) =>
     capable ? { state, ...extra } : { ok: state === 'delivered' || state === 'queued' || state === 'held', ...extra };
@@ -408,11 +462,25 @@ export async function handleAgentSend(deps: AgentSendDeps, req: Request, res: Re
     sent_text: messageText,
     ...(gw.chip_dodge_pointer ? { chip_dodge_pointer: gw.chip_dodge_pointer } : {}),
   };
+  // The honest outcome, as the gateway said it (delivered-now | delivered-steer | interrupted | held), and the
+  // interrupt facts when they apply. A client keys its bubble on `outcome`; `state` + `agent_state` stay for the
+  // clients that already read them.
+  const outcome = {
+    ...(gw.outcome ? { outcome: gw.outcome } : {}),
+    ...(gw.interrupted ? { interrupted: true } : {}),
+    ...(gw.interrupt_failed ? { interrupt_failed: gw.interrupt_failed } : {}),
+    ...(gw.escape_sent ? { escape_sent: true, turn_stopped: gw.turn_stopped === true } : {}),
+  };
 
   // Delivered — the parser-confirmed submit landed. agent_state says whether the agent was
   // mid-turn (the CLI then holds it in its input queue until the turn ends), for the "queued" chip.
   if (gw.ok && gw.delivered) {
-    res.status(200).json(shape('delivered', { session, attempts: gw.attempts, agent_state: gw.state, ...pointer }));
+    // message_id only on delivered-steer (the words sit in the CLI's queue): the id POST /:id/send-now takes. Additive.
+    const steerId = gw.outcome === 'delivered-steer' && typeof gw.message_id === 'string' && STEER_ID.test(gw.message_id)
+      ? gw.message_id : undefined;
+    keepReplyTo();
+    res.status(200).json(shape('delivered', { session, attempts: gw.attempts, agent_state: gw.state, ...pointer, ...outcome,
+                                              ...(steerId ? { message_id: steerId } : {}) }));
     return;
   }
 
@@ -422,16 +490,21 @@ export async function handleAgentSend(deps: AgentSendDeps, req: Request, res: Re
   // checks the transcript and says "delivered" or "couldn't confirm"; it never says "not sent".
   if ((gw.httpStatus === 502 && gw.reason === 'unverified_submit') || gw.timedOut) {
     const reason = gw.timedOut ? 'gateway_timeout' : 'unverified_submit';
+    // An Escape that went before the unconfirmed Enter is still a fact the person should see.
+    const esc = gw.escape_sent ? { escape_sent: true, turn_stopped: gw.turn_stopped === true } : {};
     res.status(502).json(capable
-      ? { state: 'unknown', reason, ...pointer }
-      : { ok: false, delivery: 'unknown', reason, ...pointer });
+      ? { state: 'unknown', reason, ...pointer, ...esc }
+      : { ok: false, delivery: 'unknown', reason, ...pointer, ...esc });
     return;
   }
 
   // Gateway durable-held it (accepts:['held']). NOT a plain mid-turn seat any more — those
   // inject — but a pane that genuinely cannot take a keystroke right now.
   if (gw.ok && gw.held) {
-    res.status(200).json(shape('held', { message_id: gw.message_id, reason: 'busy_working', ...pointer }));
+    keepReplyTo(typeof gw.message_id === 'string' ? gw.message_id : undefined);
+    res.status(200).json(shape('held', { message_id: gw.message_id, reason: 'busy_working',
+                                         outcome: 'held', ...(gw.escape_sent ? { escape_sent: true, turn_stopped: gw.turn_stopped === true } : {}),
+                                         ...pointer }));
     return;
   }
 
@@ -445,6 +518,8 @@ export async function handleAgentSend(deps: AgentSendDeps, req: Request, res: Re
       activity: gw.activity,
       composer_text: gw.composer_text,
       stranded: gw.stranded,
+      // An interrupt whose look after Escape found text: Escape went, nothing was typed.
+      ...(gw.escape_sent ? { escape_sent: true, turn_stopped: gw.turn_stopped === true } : {}),
     };
     res.status(409).json({
       ...legacy,
@@ -490,13 +565,175 @@ export async function handleAgentSend(deps: AgentSendDeps, req: Request, res: Re
   }
 
   const state: SendState = isMenuOrPrompt ? 'held' : 'queued';
+  keepReplyTo(write.id);
   res.status(200).json(shape(state, {
     message_id: write.id,
+    outcome: 'held',
+    // An interrupt refusal the gateway could not hold (a stranded chip after Escape): the Escape still went.
+    ...(gw.escape_sent ? { escape_sent: true, turn_stopped: gw.turn_stopped === true } : {}),
     sent_text: messageText,
     reason: isMenuOrPrompt
       ? 'agent pane is showing a menu/permission prompt'
       : (gw.unreachable ? 'gateway unreachable' : (gw.reason || 'agent busy')),
   }));
+}
+
+// ── send-now: a queued message, submitted at once ───────────────────────
+
+/** The id the gateway mints for a delivered-steer send (scripts/steered_sends.py). */
+export const STEER_ID = /^stq_[0-9a-f]{16}$/;
+export type SendNowOutcome = 'delivered-now' | 'already-sent' | 'not-queued';
+export const SEND_NOW_OUTCOMES: readonly SendNowOutcome[] = ['delivered-now', 'already-sent', 'not-queued'];
+/** What submitting the queue did to the step that was running (measured on Claude Code 2.1.284): a running command
+ *  moved to the background, a reply being written cut short, nothing, or the transcript did not say. */
+export type StepEnded = 'none' | 'backgrounded' | 'truncated' | 'unknown';
+const STEP_ENDED: readonly StepEnded[] = ['none', 'backgrounded', 'truncated', 'unknown'];
+
+export interface GatewaySendNowResult {
+  httpStatus: number;
+  body: Record<string, any>;
+  /** The request never reached the gateway (no token, or the connection was refused): nothing was sent. */
+  unreachable?: boolean;
+  /** The request went and no answer came back (a timeout, a reset): the gateway may have sent the keys. */
+  maybeSent?: boolean;
+}
+
+export interface AgentSendNowDeps {
+  agentExists(agentId: string): boolean;
+  resolveSession(agentId: string): string;
+  /** POST /agent-send-now on the watch gateway. Never throws. */
+  gatewaySendNow(session: string, messageId: string): Promise<GatewaySendNowResult>;
+}
+
+export async function postAgentSendNow(session: string, messageId: string,
+  opts: { tokenFile?: () => string } = {}): Promise<GatewaySendNowResult> {
+  let token = '';
+  try { token = (opts.tokenFile ? opts.tokenFile() : readFileSync(GATEWAY_TOKEN_FILE, 'utf-8')).trim(); } catch { /* no token provisioned */ }
+  if (!token) return { httpStatus: 0, body: {}, unreachable: true };
+  try {
+    const resp = await fetch(`${GATEWAY_URL}/agent-send-now`, {
+      method: 'POST',
+      // operator:web: a person pressed it in the web chat (the gateway refuses anything that is not a person's surface)
+      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json', 'X-Actor': 'operator:web' },
+      body: JSON.stringify({ session, message_id: messageId }),
+      // the gateway waits up to ~8 s for the pane lock, then up to 5 s for the transcript to show the message leave
+      signal: AbortSignal.timeout(20000),
+    });
+    const body: any = await resp.json().catch(() => ({}));
+    return { httpStatus: resp.status, body: body && typeof body === 'object' ? body : {} };
+  } catch (err: any) {
+    // Only a refused connection proves the request never arrived. A timeout or a reset (a gateway restarting inside
+    // its window) may come after the keys went.
+    const code = err?.cause?.code || err?.code;
+    if (code === 'ECONNREFUSED') return { httpStatus: 0, body: {}, unreachable: true };
+    return { httpStatus: 0, body: {}, maybeSent: true };
+  }
+}
+
+export const defaultAgentSendNowDeps: AgentSendNowDeps = {
+  agentExists: realAgentExists,
+  resolveSession: realResolveSession,
+  gatewaySendNow: postAgentSendNow,
+};
+
+const SEND_NOW_WORDS = {
+  badId: 'A message_id from a queued send (delivered-steer) is required.',
+  unreachable: "The agent's gateway could not be reached; nothing was sent.",
+  unknown: 'Send-now may have gone through, but it could not be confirmed. It will not be retried.',
+  refused: 'Send-now was refused; nothing was sent.',
+  failed: 'Send-now failed; nothing was sent.',
+};
+const sentence = (v: unknown, fallback: string) => (typeof v === 'string' && v.trim() ? v.trim().slice(0, 400) : fallback);
+
+/** POST /api/agents/:id/send-now {message_id} -> the CLI's own send-now for a message it already holds in its queue.
+ *  200 {outcome: delivered-now | already-sent | not-queued, session, message_id, step_ended?, also_submitted? (the
+ *  other queued ids that went with it: the chord submits the whole queue), also_submitted_kinds?};
+ *  404 {outcome:"unknown-id"} for an id the gateway does not know;
+ *  409 {outcome:"refused", reason, error} when the pane is not safe, 423 the same shape when someone is at the pane (draft-in-composer, terminal-attached); 501 {outcome:"unsupported"} for a runtime with no such key; 502 {state:"unknown"} when the keys
+ *  went and the leaving was not seen (never retried). Who asked is the principal (actingAgent); the body is the id only. */
+export async function handleAgentSendNow(deps: AgentSendNowDeps, req: Request, res: Response): Promise<void> {
+  const agentId = String(req.params.id || '').trim();
+  const messageId = String((req.body || {}).message_id ?? '').trim();
+  if (!agentId || !STEER_ID.test(messageId)) {
+    res.status(400).json({ error: SEND_NOW_WORDS.badId });
+    return;
+  }
+  if (!deps.agentExists(agentId)) {
+    res.status(404).json({ ok: false, error: 'unknown agent', agent: agentId });
+    return;
+  }
+  if (!actingAgent(req)) {
+    res.status(401).json({ ok: false, error: 'unauthenticated' });
+    return;
+  }
+  const session = deps.resolveSession(agentId);
+  const gw = await deps.gatewaySendNow(session, messageId);
+  const b = gw.body || {};
+  if (gw.maybeSent) {
+    res.status(502).json({ state: 'unknown', outcome: 'unknown', session, message_id: messageId, error: SEND_NOW_WORDS.unknown });
+    return;
+  }
+  if (gw.unreachable) {
+    res.status(502).json({ outcome: 'refused', reason: 'gateway-unreachable', session, error: SEND_NOW_WORDS.unreachable });
+    return;
+  }
+  if (gw.httpStatus === 200 && (SEND_NOW_OUTCOMES as readonly string[]).includes(String(b.outcome))) {
+    const delivered = b.outcome === 'delivered-now';
+    res.status(200).json({
+      outcome: b.outcome, session, message_id: messageId,
+      ...(delivered ? {
+        step_ended: (STEP_ENDED as readonly string[]).includes(String(b.step_ended)) ? b.step_ended : 'unknown',
+        // Every other queued message goes with the chord (Shaw 2026-11-28): the ids that went, and the kinds of queued
+        // items with no id (another agent's mail, a task notification).
+        also_submitted: Array.isArray(b.also_submitted)
+          ? b.also_submitted.filter((k: unknown) => typeof k === 'string' && STEER_ID.test(k)) : [],
+        also_submitted_kinds: Array.isArray(b.also_submitted_kinds)
+          ? b.also_submitted_kinds.filter((k: unknown) => typeof k === 'string').map((k: string) => k.slice(0, 40)) : [],
+      } : {}),
+    });
+    return;
+  }
+  if (gw.httpStatus === 502 && b.state === 'unknown') {
+    res.status(502).json({ state: 'unknown', outcome: 'unknown', session, message_id: messageId, error: sentence(b.error, SEND_NOW_WORDS.unknown) });
+    return;
+  }
+  // 423 = someone is at the pane (a draft in the composer, an attached terminal): its own status, never 409, which the
+  // dashboard reads elsewhere as "already answered".
+  if (gw.httpStatus === 409 || gw.httpStatus === 423 || gw.httpStatus === 403 || (gw.httpStatus === 502 && b.outcome === 'refused')) {
+    res.status(gw.httpStatus).json({
+      outcome: 'refused', reason: typeof b.reason === 'string' ? b.reason : 'refused', session,
+      error: sentence(b.error, SEND_NOW_WORDS.refused),
+    });
+    return;
+  }
+  if (gw.httpStatus === 501) {
+    res.status(501).json({ outcome: 'unsupported', session, error: sentence(b.error, "This agent has no send-now key.") });
+    return;
+  }
+  if (gw.httpStatus === 404 && b.outcome === 'unknown-id') {
+    res.status(404).json({ outcome: 'unknown-id', session, message_id: messageId,
+                           error: sentence(b.error, 'That message is not known here; nothing was sent.') });
+    return;
+  }
+  if (gw.httpStatus === 404) {
+    res.status(404).json({ ok: false, error: 'agent not running', agent: agentId });
+    return;
+  }
+  // Any other 5xx (a gateway that failed mid-request): the keys may have gone, so unknown, never "nothing was sent".
+  if (gw.httpStatus >= 500) {
+    console.error(`[agent-send] send-now: gateway answered ${gw.httpStatus}; reported as unknown`);
+    res.status(502).json({ state: 'unknown', outcome: 'unknown', session, message_id: messageId, error: SEND_NOW_WORDS.unknown });
+    return;
+  }
+  // A 2xx with no outcome the API knows (an unreadable or truncated body): the keys may have gone, so unknown.
+  if (gw.httpStatus >= 200 && gw.httpStatus < 300) {
+    console.error(`[agent-send] send-now: gateway answered ${gw.httpStatus} with no known outcome; reported as unknown`);
+    res.status(502).json({ state: 'unknown', outcome: 'unknown', session, message_id: messageId, error: SEND_NOW_WORDS.unknown });
+    return;
+  }
+  // A 4xx nobody expected (400, 401): refused before anything was pressed. Said once, never the gateway's raw body.
+  console.error(`[agent-send] send-now: unexpected gateway answer ${gw.httpStatus}`);
+  res.status(502).json({ outcome: 'refused', reason: 'gateway-error', session, error: SEND_NOW_WORDS.failed });
 }
 
 const router = Router();
@@ -510,6 +747,13 @@ router.post('/:id/send', (req: Request, res: Response) => {
     // Same rule as the 502 above: an unexpected throw's message routinely
     // carries local paths (ENOENT /Users/...). Log it, don't ship it.
     console.error('[agent-send] unhandled error:', err);
+    res.status(500).json({ ok: false, error: 'internal error' });
+  });
+});
+
+router.post('/:id/send-now', (req: Request, res: Response) => {
+  handleAgentSendNow(defaultAgentSendNowDeps, req, res).catch((err) => {
+    console.error('[agent-send] send-now unhandled error:', err);
     res.status(500).json({ ok: false, error: 'internal error' });
   });
 });

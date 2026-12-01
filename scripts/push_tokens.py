@@ -42,7 +42,7 @@ from pathlib import Path
 
 log = logging.getLogger("push_tokens")
 
-PLATFORMS = ("iphone", "ipad", "watch")
+PLATFORMS = ("iphone", "ipad", "watch", "mac")
 ENVS = ("sandbox", "production")
 #: The published app's two topics. An install that ships its own build overrides this with
 #: ORCHESTRA_PUSH_BUNDLE_IDS. It is an allowlist so a client cannot make the sender push under
@@ -70,9 +70,29 @@ class PushTokenError(ValueError):
 
 
 def allowed_bundle_ids() -> tuple[str, ...]:
+    """The topics this gateway sends to: ORCHESTRA_PUSH_BUNDLE_IDS, else `[push] bundle_ids` in orchestra.toml, else
+    the published app's two."""
     raw = os.environ.get("ORCHESTRA_PUSH_BUNDLE_IDS", "")
     got = tuple(b.strip() for b in raw.split(",") if b.strip())
+    if not got:
+        listed = _config_push().get("bundle_ids")
+        if isinstance(listed, list):
+            got = tuple(b.strip() for b in listed if isinstance(b, str) and b.strip())
     return got or DEFAULT_BUNDLE_IDS
+
+
+def _config_push() -> dict:
+    """`[push]` from orchestra.toml (ORCHESTRA_CONFIG, else <ORCHESTRA_ROOT or the repo>/orchestra.toml); {} when
+    unreadable."""
+    root = Path(os.environ.get("ORCHESTRA_ROOT") or Path(__file__).resolve().parent.parent)
+    path = Path(os.environ.get("ORCHESTRA_CONFIG") or root / "orchestra.toml")
+    try:
+        import tomllib
+        with path.open("rb") as f:
+            sec = tomllib.load(f).get("push")
+    except (OSError, ValueError):
+        return {}
+    return sec if isinstance(sec, dict) else {}
 
 
 def _token(value) -> str:

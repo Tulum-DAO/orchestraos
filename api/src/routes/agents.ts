@@ -14,7 +14,7 @@ import { logInteraction } from '../services/learning.js';
 import { isTranscriptActive } from '../services/transcript-activity.js';
 import { getDetectorStates, detectorCacheAgeMs, classifyNoSession, type DetectorStatus } from '../services/agent-status.js';
 import { isCutoverActive, getCanonicalAgents, canonicalTmuxSession, getGenerationCounts, getGenerations } from '../services/identity-store-reader.js';
-import { buildCanonicalIndex, supersededBy, type CanonicalIndex } from '../services/rotation-leftovers.js';
+import { buildCanonicalIndex, supersededBy, rootHasAnotherHead, type CanonicalIndex } from '../services/rotation-leftovers.js';
 import { hierarchyFieldsFor } from './agentHierarchy.js';
 import { applyIdentityPrecedence, resolveMachineAndLiveness, discoverUnregistered, baseAgentId } from './agents-identity.js';
 import { loadConfig, dataDir } from '../lib/config.js';
@@ -36,7 +36,7 @@ import { headlessSeats } from '../services/status-stream.js';
 import { headlessInDev, paneHoldsSupervisor, PANE_IS_SUPERVISOR } from '../lib/paneGuard.js';
 import { agentCallGoesToSeat, agentCallSwitch, liveEngine, writeAgentCallSwitch } from '../lib/agentCallGate.js';
 import { recordSettingChange } from '../lib/settingsLog.js';
-import { headlessStep, stepFromProbe } from '../services/live-step.js';
+import { headlessStep, stepFromProbe, streamStep } from '../services/live-step.js';
 
 function macSshTarget(): string {
   const cfg = loadConfig();
@@ -95,10 +95,12 @@ export function isGenerationLeftover(args: {
 }): boolean {
   const { id, def, defs, alive, index } = args;
   if (String(def?.status || '') !== 'retired') return false;
-  if (alive) return false;
   if (index && (index.roots.has(id) || index.sessions.has(id))) return false;
-  if (def.test === true) return true;
   const rootId = typeof def.lineage_root === 'string' ? def.lineage_root : '';
+  // An alive retired generation stays listed only while nothing else answers for its root: once the
+  // root has a different canonical live head, the still-running predecessor pane is a leftover.
+  if (alive && !(index && rootHasAnotherHead(id, rootId || null, index))) return false;
+  if (def.test === true) return true;
   const root = rootId && rootId !== id ? defs[rootId] : undefined;
   return !!root && root !== def;
 }
@@ -422,12 +424,14 @@ router.get('/', async (_req: Request, res: Response) => {
     } catch { /* detector unavailable -> legacy fields stand */ }
 
     // The live step (services/live-step.ts), for the cards' line: a headless seat from its supervisor log, a tmux seat
-    // from the pane probe's verdict merged above (no tool input here; an open chat's stream adds the summary).
+    // from its open chat stream's step when one is open (its transcript: the call's own description), else the pane
+    // probe's verdict merged above.
     try {
       const headless = headlessSeats();
       for (const agent of allAgents) {
         const st = headless.has(agent.id)
           ? (headlessInDev(agent.id) ? null : headlessStep(agent.id, dataDir()))
+          : streamStep(agent.id) !== undefined ? streamStep(agent.id) ?? null
           : (agent.status_source === 'detector' || agent.status_source === 'transcript')
             ? stepFromProbe({ state: agent.status, tool: agent.tool as string | undefined, state_age_s: agent.state_age_s as number | undefined }, null)
             : null;
@@ -1414,6 +1418,20 @@ export function decisionDelivery(row: { status?: string | null; resumed_at?: str
   return null;
 }
 
+/** ", snoozed_until" when approval_requests has that column (it comes with the human_task columns, which an install
+ *  arms separately), else "". queryDb answers a SELECT naming a missing column with no rows at all, which would
+ *  empty the whole chat's cards, so the column is named only when it exists. Pure over the column names. */
+export function snoozedUntilColumn(columns: Iterable<string>): string {
+  return new Set(columns).has('snoozed_until') ? ', snoozed_until' : '';
+}
+
+/** The probe itself: snoozedUntilColumn over approval_requests' columns as they are now (an arm adds them at runtime,
+ *  so this is read per request, not cached). A failed probe reads as no column, so the cards still show. Used by the
+ *  chat's /decisions and by /approvals/unified/:id/card (a card opened from a reference). */
+export function snoozedUntilSelect(query: (sql: string) => unknown[]): string {
+  return snoozedUntilColumn((query(`SELECT name FROM pragma_table_info('approval_requests')`) as { name: string }[]).map((c) => c.name));
+}
+
 router.get('/:id/decisions', async (req: Request, res: Response) => {
   // Loaded here, not at the top: lib/db opens tasks.db on import, and this router is imported by tests.
   const { queryDb } = await import('../lib/db.js');
@@ -1422,10 +1440,11 @@ router.get('/:id/decisions', async (req: Request, res: Response) => {
   const registry = getRegistry() as any;
   const seat = registry?.agents?.[id] ? id : id.replace(/^unregistered:/, '');
   try {
+    const snoozed = snoozedUntilSelect(queryDb);
     const rows = queryDb(
       `SELECT id, from_agent, kind, status, question, summary, options, menu, risk_level, reversibility, answer,
               answer_text, option_n, answered_by, answer_surface, answer_device, created_at, answered_at,
-              expires_at, retired_at, superseded_by, resumed_at, resume_acked_at
+              expires_at, retired_at, superseded_by, resumed_at, resume_acked_at${snoozed}
          FROM approval_requests
         WHERE from_agent = ? AND (op_key IS NULL OR op_key NOT LIKE 'menu:%') AND COALESCE(origin, '') != 'menu_bridge'
           AND created_at >= ?

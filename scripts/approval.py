@@ -3,6 +3,11 @@
   approval.py request "<question>" --from <agent> --worker-kind pane|node [--op-key K] [--thread-key T] [--options approve,deny,hold]
   approval.py get <id>
   approval.py ack <id> --from <agent>
+  approval.py pending [--json] [--grep WORD] [--mine AGENT]
+  approval.py note --id <id> --from <agent> --text "<correction>"
+  approval.py retire --id <id> --from <agent> --reason "<why>" [--superseded-by <id>]
+  approval.py reopen --id <id> --from gm --reason "<why the retire was wrong>"
+  approval.py close-menu --id <id> --from <agent> [--reason "<basis>"]
 On 'request' the agent should then PARK (end its turn) — it will be resumed when the operator answers."""
 import argparse, json, os, sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -33,6 +38,47 @@ def _lint_commitment_feature(store):
         c.close()
 
 
+def read_pane_menu(session):
+    """'menu' | 'none' | 'no-session' | 'error:<why>' for close-menu and a bridge menu retire.
+    READ-ONLY: tmux has-session + capture-pane on the EXACT target (=NAME), then the bridge's own
+    parser (agent-status.parse_status -> pending_menu). Never sends keys, never injects."""
+    import importlib
+    import subprocess
+    try:
+        hs = tmux_has_session(session)
+        if hs is False:
+            return "no-session"          # tmux's own "no such session" / "no server" answer only
+        if hs is None:
+            return "error:has-session could not tell"
+        cap = subprocess.run(["tmux", "capture-pane", "-t", f"={session}:", "-p", "-e"],
+                             capture_output=True, text=True, timeout=5)
+        if cap.returncode != 0:
+            return f"error:capture rc={cap.returncode}"
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        st = importlib.import_module("agent-status").parse_status(cap.stdout)
+        return "menu" if st.get("pending_menu") else "none"
+    except Exception as e:   # any failure to look = refuse (the caller treats non-none as refuse)
+        return f"error:{type(e).__name__}"
+
+
+def tmux_has_session(name):
+    """True | False | None for retire's dead-seat rule on a menu card. READ-ONLY: tmux has-session
+    on the EXACT name (=NAME). False only on tmux's own "no such session" / "no server" answers;
+    anything else (timeout, other error) is None = could not tell, which the caller treats as live."""
+    import subprocess
+    try:
+        r = subprocess.run(["tmux", "has-session", "-t", f"={name}"], capture_output=True, text=True,
+                           timeout=5)
+    except Exception:  # noqa: BLE001 — no tmux binary etc. => could not tell
+        return None
+    if r.returncode == 0:
+        return True
+    err = (r.stderr or "").lower()
+    if "can't find session" in err or "no server running" in err:
+        return False
+    return None
+
+
 def _store():
     # APPROVAL_DB_PATH env override (mirrors ORCHESTRA_DIR / REGISTRY_PATH): lets a
     # provider ADAPTER or a hermetic test drive the canonical service against a
@@ -58,6 +104,14 @@ def _canon(name):
     """Canonical seat name: strip a -genN rotation-alias suffix."""
     import re
     return re.sub(r"-gen\d+$", "", (name or "").strip())
+
+
+def _canon_author(name):
+    """Seat name with a rotation-alias suffix stripped, in BOTH spellings (-genN and -gN), for the
+    read-only `pending --mine` filter. Deliberately separate from _canon: widening _canon would
+    widen the authorship guard; a search filter may be generous."""
+    import re
+    return re.sub(r"-(?:gen|g)\d+$", "", (name or "").strip())
 
 
 def _caller_identities():
@@ -109,9 +163,26 @@ def _caller_identities():
     return idents or None
 
 
-def _authorship_guard(from_agent):
+OPERATOR_IDENTITIES = {"operator"}   # the identity append_note lets past the author check
+
+
+def _ledger_has_card(rid):
+    """True | False for an outward-action ledger row naming this card; None when the ledger cannot be read."""
+    try:
+        import outward_ledger
+        c = outward_ledger._conn()
+        try:
+            return c.execute("SELECT 1 FROM outward_actions WHERE card_id=? LIMIT 1", [rid]).fetchone() is not None
+        finally:
+            c.close()
+    except Exception:  # noqa: BLE001 — could not tell = the caller refuses
+        return None
+
+
+def _authorship_guard(from_agent, advice=True):
     """True = proceed. False = REFUSE (caller is provably authoring a card
-    for a different agent — the interposer anti-pattern)."""
+    for a different agent — the interposer anti-pattern). advice=False prints only
+    the refusal, for a verb whose remedy is not --delegated-by (patch)."""
     idents = _caller_identities()
     if idents is None:
         print("[approval] authorship-guard: no caller signal (non-tmux/cron/"
@@ -120,6 +191,10 @@ def _authorship_guard(from_agent):
     if _canon(from_agent) in idents:
         return True
     caller = sorted(idents)[0]
+    if not advice:
+        print(f"[approval] REFUSED (interposer guard): you are '{caller}' but "
+              f"acting --from '{from_agent}'.", file=sys.stderr)
+        return False
     print(f"[approval] REFUSED (interposer guard): you are '{caller}' but "
           f"authoring --from '{from_agent}'. A decision card is a two-party "
           f"edge — the agent that NEEDS the decision authors it so the operator's "
@@ -295,6 +370,47 @@ def _peer_caller(args):
                                       forwarded_for=args.forwarded_for)
 
 
+def _patch_refusal(store, rid, fields, caller=None):
+    """One line saying why `patch` changed nothing (update_fields refuses a missing id, a card that is not
+    pending, a card that is not a human_task, a caller outside the author/gm circle, or no patchable field)."""
+    if not any(k in store._PATCHABLE for k in fields):
+        return "nothing to change: pass --summary, --feature, --evidence, --block-task or --blocks-what"
+    row = store.get(rid)
+    if row is None:
+        return f"card {rid} not found"
+    if row.get("status") != "pending":
+        return (f"card {rid} is {row.get('status')}, not pending: a card that is no longer pending is never changed; "
+                f"file a new card if the operator must see something new")
+    if row.get("kind") != "human_task":
+        return f"card {rid} is a {row.get('kind') or 'approval'} card: patch changes only human_task cards"
+    if caller is not None:
+        import seat_identity
+        ok, why = seat_identity.may_patch(seat_identity.registry_beside(store.db_path), caller,
+                                          row.get("from_agent"))
+        if not ok:
+            return why
+    return f"card {rid} could not be changed"
+
+
+def _void_superseded(store, rid, from_agent, winner):
+    """The request race: this card was created, then the outward ledger refused its row because
+    `winner` already holds the action. A pending approval card with no ledger row is a card that
+    could run outside the ledger, so it is taken out of pending here, in the same call. Retire it
+    as superseded by the winner when the retire columns are armed; else discard it (terminal,
+    kept in history). Either way it can never be answered or resumed."""
+    if not rid or rid == winner:
+        return
+    reason = (f"superseded by {winner}: the same outward action is already carded" if winner
+              else "voided: the outward ledger refused this card's action")
+    ok, _why = store.retire(rid, from_agent, reason, superseded_by=winner)
+    if not ok:
+        store.mark_discarded(rid)
+    if winner:
+        print(f"[approval] {rid} superseded by {winner} (not pending; answer the winner)", file=sys.stderr)
+    else:
+        print(f"[approval] {rid} voided (not pending): the ledger refused its action", file=sys.stderr)
+
+
 def main(argv=None):
     p = argparse.ArgumentParser()
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -347,6 +463,17 @@ def main(argv=None):
                          "originally needed this decision, when YOU (the card "
                          "author) carry it as its delegated authority. Never "
                          "a bypass — --from must still be YOU.")
+    # Outward-action ledger (docs/OUTWARD_ACTIONS.md): the card approves ONE outward action with
+    # EXACTLY these material arguments. The executor later claims the same action+args; a changed
+    # argument, a second run, or a run after an interrupted one is refused by the ledger.
+    pr.add_argument("--action", default=None, metavar="NAME",
+                    help="the outward action this card approves (e.g. deploy, pay, send_email); "
+                         "needs --material-args")
+    pr.add_argument("--material-args", dest="material_args", default=None, metavar="JSON",
+                    help="JSON object of the arguments that make the action what it is: str/int/bool/"
+                         "null/list/object, no floats (pass amounts as strings); list order is material")
+    pr.add_argument("--run-on", dest="run_on", default="approve",
+                    help="comma-separated answers that mean RUN (default approve; an option n for a menu card)")
     # Evidence-attached completion brief (spec §3.4 — the anti-"claiming done").
     # Agent reports DONE with proof; the operator accepts (archive) or responds (follow-up).
     pc = sub.add_parser("complete")
@@ -430,7 +557,16 @@ def main(argv=None):
                      help="actually set status=expired + notify authors (default is dry-run)")
     pp = sub.add_parser("pending")
     pp.add_argument("--json", action="store_true",
-                    help="emit the canonical pending rows as a JSON list")
+                    help="emit the canonical pending rows as a JSON list (the default; "
+                         "explicit so a --grep/--mine caller can force JSON back on)")
+    pp.add_argument("--grep", metavar="WORD",
+                    help="HAS THE OPERATOR ALREADY BEEN ASKED? case-insensitive substring over id, "
+                         "author, question/title, summary, feature, task and blocks, printing ONE line "
+                         "per hit: id | from_agent | feature | question. Use this BEFORE asking the "
+                         "operator anything.")
+    pp.add_argument("--mine", metavar="AGENT",
+                    help="only cards authored by AGENT (rotation-alias tolerant: -gN/-genN "
+                         "collapse, so --mine gm matches gm-gen27). One line per hit.")
     pan = sub.add_parser("answer")
     pan.add_argument("--id", dest="rid", required=True)
     pan.add_argument("--answer", required=True,
@@ -465,7 +601,26 @@ def main(argv=None):
     rt.add_argument("--reason", required=True, help="plain words: why the card is no longer needed")
     rt.add_argument("--superseded-by", dest="superseded_by", default=None,
                     help="apr_/qnr_ id of the card that replaced it")
+    ro = sub.add_parser("reopen")  # undo a retire done in error: gm only
+    ro.add_argument("--id", required=True)
+    ro.add_argument("--from", dest="from_agent", required=True)
+    ro.add_argument("--reason", required=True, help="plain words: why the retire was wrong")
+    cm = sub.add_parser("close-menu")  # a menu card answered another way
+    cm.add_argument("--id", required=True)
+    cm.add_argument("--from", dest="from_agent", required=True)
+    cm.add_argument("--reason", default="", help="required for CLI-minted menu cards: the actual basis")
+    nt = sub.add_parser("note")   # author-only annotation, appended; never re-notifies
+    nt.add_argument("--id", required=True)
+    nt.add_argument("--from", dest="from_agent", required=True)
+    nt.add_argument("--text", required=True)
     args = p.parse_args(argv)
+    try:
+        # Outward-action ledger backstop: a lost claim becomes uncertain and an unreconciled asked row
+        # meets its card's answer on ANY later invocation. Never a reason to block the verb.
+        import outward_ledger
+        outward_ledger.sweep()
+    except Exception as e:  # noqa: BLE001
+        print(f"[approval] outward ledger sweep skipped: {type(e).__name__}: {e}", file=sys.stderr)
     store = _store(); store.migrate()
 
     if args.cmd == "request":
@@ -547,6 +702,38 @@ def main(argv=None):
                       file=sys.stderr)
                 return 2
             args.default_option = d
+        action = None
+        if args.action or args.material_args:
+            if not (args.action and args.material_args):
+                print("[approval] --action and --material-args go together", file=sys.stderr)
+                return 2
+            import outward_ledger
+            try:
+                material = json.loads(args.material_args)
+                if not isinstance(material, dict):
+                    raise ValueError("--material-args must be a JSON object")
+                action_hash = outward_ledger.canonical_hash(args.action, material)
+            except ValueError as e:
+                print(f"[approval] bad --material-args: {e}", file=sys.stderr)
+                return 2
+            run_on = [o.strip() for o in str(args.run_on or "approve").split(",") if o.strip()] or ["approve"]
+            # V7c: the hash already has a row. asked/approved -> that card is the answer (idempotent
+            # re-requesters keep working, like the op_key dedupe). executing / unreleased uncertain ->
+            # refused: nothing files a second run of an action that is running or may have run.
+            live = outward_ledger.live_row(action_hash=action_hash)
+            if live is not None:
+                if live["state"] in ("asked", "approved") and live.get("card_id"):
+                    print(f"[approval] {args.action} {action_hash[:12]} is already {live['state']} on card "
+                          f"{live['card_id']}: no second card", file=sys.stderr)
+                    print(live["card_id"])
+                    return 0
+                print(f"REFUSED: {action_hash[:12]} is {live['state']}: release it or wait", file=sys.stderr)
+                return 3
+            action = (args.action, material, run_on, action_hash)
+        # create() says whether it inserted a card or handed an existing one back (op_key dedupe, re-card
+        # guard): only a card THIS call made may ever be voided below. A pre-read cannot tell: two
+        # requesters can both pre-read nothing, and the loser would then void the winner's live card.
+        report = {}
         rid = store.create(from_agent=args.from_agent, question=args.question,
                            worker_kind=args.worker_kind, op_key=args.op_key,
                            thread_key=args.thread_key, options=opts,
@@ -561,7 +748,60 @@ def main(argv=None):
                            process_instance_id=args.process_instance_id,
                            process_lease_id=args.process_lease_id,
                            origin=args.origin, urgency=args.urgency,
-                           default_option=args.default_option)
+                           default_option=args.default_option, report=report)
+        if action is not None:
+            # The ledger row, pointed at the id create() returned, and evidence.action mirrored onto that
+            # card (D4) by ask() itself. create() may hand back an EXISTING card (op_key dedupe, or the
+            # re-card guard): a card approves exactly ONE outward action, so an existing card that already
+            # carries a different action, or one that is no longer pending, gets no ledger row and is
+            # never voided (it is legitimately there for its own action). A card this call created is
+            # voided whenever the ledger refuses its row: a pending card with no row could run unledgered.
+            name, material, run_on, action_hash = action
+            created_new = bool(report.get("inserted"))
+            card = store.get(rid) or {}
+            if card.get("status") != "pending":
+                # create()'s re-card guard (RECARD_GUARD_S) returns a RECENT same-op_key card whatever its
+                # status: an already-answered card must never carry a new action (its one answer is spent).
+                from approval_schema import RECARD_GUARD_S
+                from datetime import datetime, timezone
+                try:
+                    age = (datetime.now(timezone.utc) - datetime.fromisoformat(card["created_at"])).total_seconds()
+                except (KeyError, TypeError, ValueError):
+                    age = 0
+                wait = max(0, int(RECARD_GUARD_S - age))
+                print(f"REFUSED: op-key {args.op_key} re-card guard returned {card.get('status') or 'missing'} card "
+                      f"{rid}; wait {wait}s or use a new --op-key", file=sys.stderr)
+                return 3
+            held = outward_ledger.card_live_row(rid)
+            if held is not None and held["action_hash"] != action_hash:
+                print(f"REFUSED: card {rid} already carries action {held['action_hash'][:8]} ({held['state']}); "
+                      f"file a new card with a different --op-key", file=sys.stderr)
+                return 3
+            try:
+                outward_ledger.ask(name, material, card_id=rid, actor=args.from_agent, run_on=run_on)
+            except outward_ledger.CardBusy as e:
+                # The card demonstrably carries a live row for another requester's action: it is THEIR
+                # live card (a concurrent requester can reach here on a card it did not make, whatever
+                # it believes). Touch nothing.
+                print(f"REFUSED: card {rid} already carries action {e.existing_hash[:8]} ({e.state}); file a new "
+                      f"card with a different --op-key", file=sys.stderr)
+                return 3
+            except outward_ledger.DuplicateAction as e:
+                live = e.row                      # the row that holds the hash, as the ledger saw it
+                if created_new:
+                    _void_superseded(store, rid, args.from_agent, live.get("card_id"))
+                if live.get("state") in ("asked", "approved") and live.get("card_id"):
+                    print(f"[approval] {name} {action_hash[:12]} is already {live['state']} on card "
+                          f"{live['card_id']}: no second card", file=sys.stderr)
+                    print(live["card_id"])
+                    return 0
+                print(f"REFUSED: {action_hash[:12]} is {e.state}: release it or wait", file=sys.stderr)
+                return 3
+            except outward_ledger.LedgerRefused as e:
+                if created_new:
+                    _void_superseded(store, rid, args.from_agent, None)
+                print(f"REFUSED: {e.reason} (state: {e.state})", file=sys.stderr)
+                return 3
         try:
             notify(rid, store=store)            # primary trigger: instant push
         except Exception as e:  # noqa: BLE001 — cron backstop will re-notify
@@ -642,20 +882,81 @@ def main(argv=None):
             v = getattr(args, k, None)
             if v is not None:
                 fields[k] = v
-        ok = store.update_fields(args.id, **fields)
+        # The caller must be who --from says (interposer guard, as request/human-task/questionnaire);
+        # then the store checks that seat is the author, its current generation, or gm.
+        if not _authorship_guard(args.from_agent, advice=False):
+            # the guard's generic advice (--delegated-by) does not exist for patch: say what does
+            print(f"REFUSED: only the author of {args.id} or gm may patch it; patch with --from set to your "
+                  f"own seat (if you are the author or gm), otherwise ask that seat", file=sys.stderr)
+            return 4
+        ok = store.update_fields(args.id, caller=args.from_agent, **fields)
+        if not ok:
+            # Say why: a silent exit 4 had a client agent retry the same patch for several turns.
+            print(f"REFUSED: {_patch_refusal(store, args.id, fields, caller=args.from_agent)}", file=sys.stderr)
         print(args.id if ok else "")
         return 0 if ok else 4
     if args.cmd == "retire":
         # A PENDING card that is no longer needed (superseded, done another way, obsolete):
         # status 'retired' with who/why/what replaced it, out of the pending feed, kept in
-        # history. Only the author, its current generation, or gm. Never a kind='menu' row.
+        # history. Only the author, its current generation, or gm. A kind='menu' row only once its
+        # menu is gone (approval_schema.menu_gone); never a safety-gate card.
         # Sends NO notification and resumes nothing: it is not an answer (operator ruling
         # 2026-10-10, gm msg_c16b5264 / msg_3f3a4d05).
         if args.id.startswith("qnr_"):
             qs = _qstore(); qs.migrate()     # applies the armed retire columns to questionnaires
             ok, why = qs.retire(args.id, args.from_agent, args.reason, args.superseded_by)
         else:
-            ok, why = store.retire(args.id, args.from_agent, args.reason, args.superseded_by)
+            ok, why = store.retire(args.id, args.from_agent, args.reason, args.superseded_by,
+                                   read_pane=read_pane_menu, has_session=tmux_has_session)
+        if ok:
+            print(args.id)
+            return 0
+        print(f"REFUSED: {why}", file=sys.stderr)
+        return 4
+    if args.cmd == "reopen":
+        # retired -> pending, retire columns cleared, a RE-OPENED history line; gm only. Sends NO
+        # notification (notified_at untouched) and resumes nothing.
+        if args.id.startswith("qnr_"):
+            print("REFUSED: re-open covers approval cards (apr_) only; a questionnaire is not re-opened",
+                  file=sys.stderr)
+            return 4
+        if not _authorship_guard(args.from_agent):
+            return 4
+        ok, why = store.reopen(args.id, args.from_agent, args.reason, ledger_has_card=_ledger_has_card)
+        if ok:
+            print(args.id)
+            return 0
+        print(f"REFUSED: {why}", file=sys.stderr)
+        return 4
+    if args.cmd == "close-menu":
+        # A PENDING kind='menu' card whose question was answered another way. Bridge rows: the
+        # owner pane is READ (capture only, never keys) and a menu still on screen refuses.
+        # CLI-minted rows: no pane read, --reason states the basis. -> 'resolved_elsewhere'.
+        if not _authorship_guard(args.from_agent):
+            return 4
+        ok, why, note = store.close_menu(args.id, args.from_agent, args.reason, read_pane_menu)
+        if ok:
+            print(f"{args.id} closed: {note}")
+            return 0
+        print(f"REFUSED: {why}", file=sys.stderr)
+        return 4
+    if args.cmd == "note":
+        # AUTHOR-ONLY timestamped annotation, appended. Works on apr_ (every kind) and qnr_.
+        # When a card's facts turn out wrong, the honest correction is a note that leaves the
+        # original visible beside it. (A card that is no longer NEEDED is retired instead.)
+        # Never re-notifies and never touches status or any answer.
+        if _canon(args.from_agent) in OPERATOR_IDENTITIES:
+            # the operator annotates from the dashboard; a seat typing --from operator would put
+            # words in the operator's name on any card
+            print(f"REFUSED: --from {args.from_agent}: the operator's identity is never taken from the CLI",
+                  file=sys.stderr)
+            return 4
+        if not _authorship_guard(args.from_agent):
+            return 4
+        if args.id.startswith("qnr_"):
+            ok, why = _qstore().append_note(args.id, args.from_agent, args.text)
+        else:
+            ok, why = store.append_note(args.id, args.from_agent, args.text)
         if ok:
             print(args.id)
             return 0
@@ -802,7 +1103,53 @@ def main(argv=None):
                 "feature": r.get("feature"), "provider": r.get("provider"),
                 # §6.1 human_task feed export (additive; None on legacy/unarmed rows).
                 "block_task": r.get("block_task"), "blocks_what": r.get("blocks_what"),
-                "snoozed_until": r.get("snoozed_until")} for r in rows]
+                "snoozed_until": r.get("snoozed_until"),
+                # The evidence JSON as stored (additive): the web reads evidence.action (the outward-action
+                # state) from the same column the phone and watch already decode.
+                "evidence": r.get("evidence")} for r in rows]
+        # --grep / --mine: the "has the operator already been asked" check. The default feed is a
+        # large JSON blob; a seat that free-text-greps it can miss the card it wants among many
+        # hits, conclude there is none, and ask the operator AGAIN. One line per hit is the point:
+        # the answer has to be readable without scrolling. The default JSON output is unchanged.
+        if args.grep or args.mine:
+            # EVERY pending kind: the approvals feed already carries approval / menu / human_task
+            # rows; pending questionnaires live in their own store and join here as search-only rows.
+            hits = list(out)
+            try:
+                for q in _qstore().list_pending():
+                    hits.append({"id": q.get("id"), "from_agent": q.get("from_agent"),
+                                 "question": q.get("title"), "summary": q.get("summary"),
+                                 "feature": q.get("feature"), "kind": "questionnaire"})
+            except Exception as e:  # noqa: BLE001 — say so rather than silently searching fewer kinds
+                print(f"[approval] questionnaires NOT searched ({e}); a qnr_ card would not show",
+                      file=sys.stderr)
+            if args.mine:
+                want = _canon_author(args.mine)
+                hits = [r for r in hits if _canon_author(r.get("from_agent") or "") == want]
+            if args.grep:
+                needle = args.grep.lower()
+                hits = [r for r in hits
+                        if needle in " ".join(str(r.get(k) or "")
+                                              for k in ("id", "from_agent", "question", "summary", "feature",
+                                                        "block_task", "blocks_what")).lower()]
+            if args.json:                    # the filtered hits, as JSON (never the whole feed)
+                print(json.dumps(hits, default=str))
+                return 0
+            for r in hits:
+                # collapse whitespace so a multi-line question stays ONE line; NOT truncated:
+                # truncating can hide the very phrase the caller searched for.
+                q = " ".join(str(r.get("question") or "").split())
+                print(f"{r['id']} | {r.get('from_agent') or '-'} | {r.get('feature') or '-'} | {q}")
+            if not hits:
+                print(f"[approval] no pending card matches "
+                      f"{'--mine ' + args.mine if args.mine else ''}"
+                      f"{' ' if args.mine and args.grep else ''}"
+                      f"{'--grep ' + args.grep if args.grep else ''}"
+                      f" -- the operator has NOT been asked this, as far as the pending feed shows"
+                      f" (searched pending approval, menu, human_task and questionnaire cards by id, author,"
+                      f" question/title, summary, feature, task and blocks)",
+                      file=sys.stderr)
+            return 0
         print(json.dumps(out, default=str))
         return 0
     if args.cmd == "answer" and args.on_behalf_of:

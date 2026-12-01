@@ -28,6 +28,7 @@
 import type { Request } from 'express';
 import { loadConfig } from './config.js';
 import { isLoopback, tailscaleRole, tailscaleUsers, type InstallRole, type TailscaleUser } from './tailscale-identity.js';
+import { comboProxyAdmin } from './combo-vouch.js';
 export type { InstallRole };
 
 export interface Principal {
@@ -128,7 +129,14 @@ export function tailscaleLogin(req: Request): string | null {
 export function installRole(req: Request, users?: TailscaleUser[]): InstallRole {
   if (trustsIdentityHeaders()) return principal(req)?.role === 'admin' ? 'admin' : 'member';
   const login = tailscaleLogin(req);
-  return login ? tailscaleRole(login, users ?? tailscaleUsers()) : 'member';
+  if (login) return tailscaleRole(login, users ?? tailscaleUsers());
+  // The combo-proxy path (2026-11-21: the owner read as member there): combo authenticates the tailnet caller and
+  // stamps x-orchestra-tailnet-login with its shared secret. Only a request whose secret verifies (lib/combo-vouch.ts,
+  // loopback, timing-safe) and whose combo role is admin counts, and then only for a login listed as admin in
+  // tailscale-users. A bare or forged header without the secret stays a member.
+  const comboLogin = comboProxyAdmin(req) ? header(req, 'x-orchestra-tailnet-login').toLowerCase() : '';
+  if (comboLogin && tailscaleRole(comboLogin, users ?? tailscaleUsers()) === 'admin') return 'admin';
+  return 'member';
 }
 
 /** Who to name in "Changed by …": the Tailscale login when there is one, else the principal. */

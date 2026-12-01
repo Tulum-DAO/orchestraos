@@ -150,6 +150,10 @@ def brain_content(role, content, mode, meta):
     a call's end marker is a plain note, not the card's path grammar."""
     if (meta or {}).get("kind") == "call_end":
         return CALL_ENDED_LINE
+    if (meta or {}).get("kind") == "call_tool":
+        # A tool the call ran (call_tool_lines.py), written when the call ended: a record, never words anyone said,
+        # so neither brain takes "Asked gm: ... · gm has it" for a line to repeat.
+        return f"(A tool ran on the call; a record, not something said: {content})"
     if (meta or {}).get("kind") == "job_result":
         # Posted by a background job (web research, an image, the GM): the brain reads it as what came back,
         # labelled, because web content is untrusted. A reader's job is read as its structured result (the
@@ -196,6 +200,11 @@ _CONTEXT_LINE = re.compile(r"^\[Context: route=[^\n]*\]\n")
 _CONTEXT_TITLE = re.compile(r"^\[Context: route=[^\]\n]*\] ")
 # The page's hidden opener (services/arturo/onboarding.py OPENER_SENTINEL): never a title.
 _OPENER = "(first run:"
+# The client's one-line quote header on a reply (dashboard replyTo.ts withReply / PREFIX_RE), stored with the words
+# because the model saw it: `[Replying to <sender> <HH:MM> <zone>: "<excerpt>"] <words>`. Kept in what a client reads
+# (the client draws the quote from it); never a title. Group 1 is the excerpt, the fallback title for a reply that
+# carries only a file. One leading header only: the words after it are kept whole.
+_REPLY_HEADER = re.compile(r'^\[Replying to [^\n]*?: "([^"\n]*)"\] ?')
 
 
 def strip_context_line(text):
@@ -214,7 +223,13 @@ def derive_title(text, limit=TITLE_MAX):
     opener is not the operator's words: it titles nothing (""), and the first real message does."""
     if _is_opener(text):
         return ""
-    one_line = " ".join(strip_context_line(text).split())
+    body = strip_context_line(text)
+    reply = _REPLY_HEADER.match(body)
+    if reply:
+        body = body[reply.end():]
+        if not body.strip():
+            body = reply.group(1)          # a reply with only a file: the excerpt names the thread
+    one_line = " ".join(body.split())
     if len(one_line) <= limit:
         return one_line
     cut = one_line[:limit]
@@ -609,11 +624,14 @@ class ThreadStore:
         except Exception:  # noqa: BLE001
             return []
 
-    def append_message(self, conversation_id, role, content, mode="", meta=None, principal=None, ts=None):
+    def append_message(self, conversation_id, role, content, mode="", meta=None, principal=None, ts=None,
+                       require_owner=False):
         """Archive ONE message on its own: a line said on a call (a call is not question/answer pairs: a
         greeting, an interrupted line, small talk), or a call's end marker. Same thread, same seq space as
         record_turn, so typed and spoken turns read back in the order they happened. Returns the seq, or
-        None (never raises, like record_turn)."""
+        None (never raises, like record_turn). require_owner: a non-fleet principal writes only a thread it started
+        (or starts a new one), checked inside the write transaction, so a thread created by someone else between a
+        caller's check and this write is refused (codex round 4 on #698)."""
         if not self.usable or not conversation_id or role not in ("user", "assistant"):
             return None
         now = float(ts if ts is not None else time.time())
@@ -622,7 +640,11 @@ class ThreadStore:
             conn = self._connect()
             conn.execute("BEGIN IMMEDIATE")
             with conn:
-                row = conn.execute("SELECT turns, title FROM threads WHERE id = ?", (conversation_id,)).fetchone()
+                row = conn.execute("SELECT turns, title, started_by FROM threads WHERE id = ?",
+                                   (conversation_id,)).fetchone()
+                if (require_owner and row is not None and principal != "fleet"
+                        and (row["started_by"] or "fleet") != principal):
+                    return None
                 title = derive_title(content) if role == "user" else ""
                 if row is None:
                     conn.execute(
@@ -707,6 +729,19 @@ class ThreadStore:
             return None if row is None else (row["started_by"] or "fleet")
         except Exception:  # noqa: BLE001
             return "fleet"
+
+    def has_meta(self, conversation_id, **match):
+        """True if a message in this thread carries meta with every key=value in `match` (a poster's dedupe: e.g.
+        kind="gm_answer", msg_id=<reply id>). A store that cannot be read raises: the caller must not post blind."""
+        if not conversation_id or not match:
+            return False
+        with self._connect() as conn:
+            rows = conn.execute("SELECT meta FROM turns WHERE thread_id = ? AND meta != ''", (conversation_id,))
+            for (raw,) in rows:
+                m = _meta(raw) or {}
+                if all(m.get(k) == v for k, v in match.items()):
+                    return True
+        return False
 
     def list_threads(self, limit=50, offset=0, started_by=None):
         """Newest first, paged. Summaries only — never the turns. `started_by` = only the threads that
