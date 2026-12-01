@@ -17,6 +17,14 @@ _Q1 = [
      "Only the items you answer are acted on; the rest are kept as unreviewed."),
     ("Drop all", "Unanswered items are dropped. An answer you give an item still wins."),
 ]
+# Offer first (Shaw on apr_942d75a7, gm msg_30317e12): with agent offers on the card, Q1 asks to let the
+# agents start. Same three bulk rules as _Q1, in the same order, so answers read the same way.
+_Q1_OFFERS = [
+    ("Yes, start every offer and track the rest (⚠ items need your own answer)", _Q1[0][1]),
+    ("Pick per item (unanswered = nothing happens)", _Q1[1][1]),
+    _Q1[2],
+]
+OFFER_TURNAROUND = "within 2 hours"
 
 
 @dataclass
@@ -34,6 +42,7 @@ class CardItem:
     chase_date: str | None = None
     uncertain_match: dict | None = None
     route: bool = False      # no client seat resolved: the seat (gm) routes the draft
+    operation: str = ""      # the extractor's operation (send/draft/review/schedule/do/decide)
 
 
 @dataclass
@@ -54,6 +63,50 @@ def _due_text(due, tz, label):
     return _local(due.due_ts, tz, label) if due.due_ts else due.due_source
 
 
+def _is_offer(it):
+    return it.owner == "shaw" and bool(it.seat and it.agent_work)
+
+
+# A promised deliverable (Shaw's own example: the API docs he said he'd send Osman) leads the push.
+_DELIVERABLE_OPS = ("send", "draft", "review")
+TITLE_OFFER_CHARS = 70
+
+
+def _short(work):
+    """The push names the offer, not its full spec: drop a parenthetical and "for Shaw ..." tail."""
+    for cut in (" (", " for Shaw"):
+        if cut in work:
+            work = work[:work.index(cut)]
+    work = work.strip().rstrip(".,;:")
+    if len(work) > TITLE_OFFER_CHARS:
+        work = work[:TITLE_OFFER_CHARS].rsplit(" ", 1)[0] + "…"
+    return work
+
+
+def _lc(text):
+    return text[:1].lower() + text[1:] if text else text
+
+
+def _third_person(work):
+    """"Draft the API docs" -> "drafts the API docs" (the agent's deliverable, said of the agent)."""
+    verb, _, rest = work.partition(" ")
+    v = verb.lower()
+    if v.endswith(("s", "sh", "ch", "x", "z")):
+        v += "es"
+    elif v.endswith("y") and len(v) > 1 and v[-2] not in "aeiou":
+        v = v[:-1] + "ies"
+    else:
+        v += "s"
+    return f"{v} {rest}".strip()
+
+
+def _back_by(it, tz, label):
+    if it.due.due_ts:
+        ready = dt.datetime.fromisoformat(it.due.due_ts) - dt.timedelta(hours=2)
+        return "by " + _local(ready.isoformat(), tz, label)
+    return OFFER_TURNAROUND
+
+
 def _flagged(it):
     return it.trust != "verified" or it.uncertain_match is not None
 
@@ -70,11 +123,12 @@ def _options(it, tz, label):
             opts.append((f"Assign to {it.seat}: draft a follow-up nudge for me to send",
                          {"action": "assign", "seat": it.seat, "agent_work": "draft a follow-up nudge"}))
     elif it.seat and it.agent_work and it.route:
-        opts = [(f"Assign to {it.seat} to route: {it.agent_work} (you send it)",
+        opts = [(f"Yes: {it.seat} routes it to the owning agent, who {_third_person(it.agent_work)}, "
+                 f"back to you {_back_by(it, tz, label)}; you send it",
                  {"action": "assign", "seat": it.seat, "agent_work": it.agent_work, "route": True}),
                 ("Take it myself", {"action": "take"})]
     elif it.seat and it.agent_work:
-        opts = [(f"Assign to {it.seat}: {it.agent_work}",
+        opts = [(f"Yes: {it.seat} {_third_person(it.agent_work)}, back to you {_back_by(it, tz, label)}; you send it",
                  {"action": "assign", "seat": it.seat, "agent_work": it.agent_work}),
                 ("Take it myself", {"action": "take"})]
     else:
@@ -88,6 +142,11 @@ def _options(it, tz, label):
 
 
 def _prompt(it, tz, label):
+    if _is_offer(it):
+        who = "an agent" if it.route else it.seat
+        head = (f"Offer: {who} can {_lc(it.agent_work)} · for: {it.text} · {it.counterpart} · "
+                f"Due: {_due_text(it.due, tz, label)}")
+        return f"{'⚠ ' if _flagged(it) else ''}{head}\n\"{it.quote[:200]}\" ({it.citation})"
     head = (f"{it.counterpart} owes you: {it.text} · Due: {_due_text(it.due, tz, label)}" if it.owner == "participant"
             else f"{it.text} · {it.counterpart} · Due: {_due_text(it.due, tz, label)}")
     return f"{'⚠ ' if _flagged(it) else ''}{head}\n\"{it.quote[:200]}\" ({it.citation})"
@@ -95,7 +154,8 @@ def _prompt(it, tz, label):
 
 def _order(items):
     def k(it):
-        return (it.owner != "shaw", it.due.due_ts is None,
+        return (not _is_offer(it), _is_offer(it) and it.operation not in _DELIVERABLE_OPS,
+                it.owner != "shaw", it.due.due_ts is None,
                 dt.datetime.fromisoformat(it.due.due_ts) if it.due.due_ts else dt.datetime.max.replace(tzinfo=dt.timezone.utc))
     return sorted(items, key=k)
 
@@ -119,6 +179,14 @@ def build(*, title, items, tz, tz_label, call_start, call_end, participants, now
     start = dt.datetime.fromisoformat(call_start.replace("Z", "+00:00"))
     minutes = round((dt.datetime.fromisoformat(call_end.replace("Z", "+00:00")) - start).total_seconds() / 60)
     chunks = [ordered[i:i + PAGE_ITEMS] for i in range(0, len(ordered), PAGE_ITEMS)]
+    offers = [it for it in ordered if _is_offer(it)]
+    if offers:
+        who = "an agent" if offers[0].route else offers[0].seat
+        head = f"{title}: want {who} to {_lc(_short(offers[0].agent_work))}" + (
+            f" (+{len(offers) - 1} more)" if len(offers) > 1 else "") + "?"
+        q1_prompt, q1 = "Let agents start these now?", _Q1_OFFERS
+    else:
+        head, q1_prompt, q1 = f"{title}: {len(items)} items to track", "How should I handle the items below?", _Q1
     pages = []
     for n, chunk in enumerate(chunks, 1):
         paged = len(chunks) > 1
@@ -126,8 +194,8 @@ def build(*, title, items, tz, tz_label, call_start, call_end, participants, now
                  f"dispatched · Cost of waiting: {cost}")
         line2 = (f"From: {title} · {_local(call_start, tz, tz_label)} · {minutes} min · With: {', '.join(participants)}"
                  + (f" · Page {n} of {len(chunks)}" if paged else ""))
-        questions = [{"prompt": "How should I handle the items below?", "kind": "menu", "required": True,
-                      "menu": {"options": [{"label": lab, "detail": det} for lab, det in _Q1]}}]
+        questions = [{"prompt": q1_prompt, "kind": "menu", "required": True,
+                      "menu": {"options": [{"label": lab, "detail": det} for lab, det in q1]}}]
         frozen = []
         for q_n, it in enumerate(chunk, 2):
             opts = _options(it, tz, tz_label)
@@ -138,7 +206,7 @@ def build(*, title, items, tz, tz_label, call_start, call_end, participants, now
                            "item": {"owner": it.owner, "text": it.text, "counterpart": it.counterpart,
                                     "due_ts": it.due.due_ts, "due_source": it.due.due_source, "quote": it.quote,
                                     "citation": it.citation, "call_title": title}})
-        pages.append(Page(title=f"{title}: {len(items)} items" + (f" (page {n} of {len(chunks)})" if paged else ""),
+        pages.append(Page(title=head + (f" (page {n} of {len(chunks)})" if paged else ""),
                           summary=f"{line1}\n{line2}", questions=questions, frozen=frozen,
                           decide_by=decide.isoformat()))
     return pages

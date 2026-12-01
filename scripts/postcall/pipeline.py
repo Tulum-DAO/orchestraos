@@ -278,6 +278,7 @@ def _card_items(call, items, location, *, roster, events):
             key=_source_key(call, it.quote, f), owner=it.owner, text=f.get("commitment_text") or it.quote,
             counterpart=counterpart, due=due, quote=it.quote, citation=it.citation,
             trust=it.trust, seat=seat, agent_work=work if seat else None, route=route,
+            operation=f.get("operation") or "",
             chase_date=deadlines.chase_date(due.due_ts, call.created_at, tz) if it.owner == "participant" else None))
     return out
 

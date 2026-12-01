@@ -80,7 +80,8 @@ def test_shaw_item_options_suggest_taking_it_myself():
 def test_agent_takeable_item_suggests_the_named_seat():
     page, = _build([_item("a1", seat="pm-example", agent_work="draft the pricing deck")])
     assert [o["label"] for o in page.questions[1]["menu"]["options"]] == [
-        "Assign to pm-example: draft the pricing deck (suggested)", "Take it myself", "Drop"]
+        "Yes: pm-example drafts the pricing deck, back to you by Fri 27 Nov 15:00 Local; you send it (suggested)",
+        "Take it myself", "Drop"]
     assert page.frozen[0]["options"][0] == {"action": "assign", "seat": "pm-example",
                                            "agent_work": "draft the pricing deck"}
 
@@ -107,7 +108,7 @@ def test_more_than_19_items_page_with_q1_on_every_page():
     items = [_item(f"k{n:02d}") for n in range(25)]
     pages = _build(items)
     assert [len(p.questions) for p in pages] == [20, 7]
-    assert pages[0].title == "Synthetic Vendor Sync: 25 items (page 1 of 2)"
+    assert pages[0].title == "Synthetic Vendor Sync: 25 items to track (page 1 of 2)"
     assert "Page 2 of 2" in pages[1].summary.splitlines()[1]
     assert all(p.questions[0]["required"] for p in pages)
 
@@ -149,7 +150,8 @@ def test_gm_routed_agent_work_is_offered_and_says_sending_stays_human():
     it = _item("a1", seat="gm", agent_work="draft the pricing deck email", route=True)
     page, = _build([it])
     labels = [o["label"] for o in page.questions[1]["menu"]["options"]]
-    assert labels[0].startswith("Assign to gm to route: draft the pricing deck email (you send it)")
+    assert labels[0].startswith("Yes: gm routes it to the owning agent, who drafts the pricing deck email, back to you")
+    assert "you send it" in labels[0]
     assert page.frozen[0]["options"][0] == {"action": "assign", "seat": "gm", "agent_work":
                                             "draft the pricing deck email", "route": True}
     assert page.frozen[0]["options"][1] == {"action": "take"}

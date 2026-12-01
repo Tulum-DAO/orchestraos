@@ -72,7 +72,8 @@ def test_agent_takeable_item_with_a_live_seat_offers_assign_first(tmp_path, clie
     assert card.payload["frozen"][0]["options"][0] == {"action": "assign", "seat": "pm-example",
                                                        "agent_work": "draft the pricing deck"}
     labels = [o["label"] for o in card.payload["questions"][1]["menu"]["options"]]
-    assert labels[0] == "Assign to pm-example: draft the pricing deck (suggested)"
+    assert labels[0].startswith("Yes: pm-example drafts the pricing deck, back to you ")
+    assert labels[0].endswith("; you send it (suggested)")
 
 
 @pytest.mark.parametrize("why", ["seat_not_live", "no_client"])
