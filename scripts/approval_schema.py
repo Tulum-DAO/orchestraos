@@ -261,7 +261,9 @@ def repush_card(c, rid, caller, title, reg, seq=None, now_iso=None, ledger_has_c
     human_task), a superseded card, a card the outward-action ledger holds (ledger_has_card(rid) -> True |
     False | None; None = cannot tell = refuse).
     seq: the caller's reminder number. A seq at or below the card's last one is a retry: nothing changes and
-    the caller may push that seq again (the push is claimed per (card, seq)). None = last + 1.
+    the caller may push that seq again (the push is claimed per (card, seq)). None = last + 1, so two callers
+    repushing at once without --seq both take the same number: one wins, the other gets the retry result and its
+    title is not used (pass --seq when that matters).
     Returns (ok, reason, seq, changed)."""
     title = " ".join(str(title or "").split())
     if not title:
@@ -307,7 +309,7 @@ def repush_card(c, rid, caller, title, reg, seq=None, now_iso=None, ledger_has_c
         return False, (f"{rid} has an outward-action ledger row: an answer would not run its action again; "
                        f"file a new card instead"), None, False
     seq = seq if seq is not None else last + 1
-    now_dt = datetime.now(timezone.utc)
+    now_dt = _iso(now_iso) or datetime.now(timezone.utc)
     stamp = now_iso or now_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
     if row.get("answer"):
         said = f" with the note '{row['answer_text']}'" if row.get("answer_text") else ""
@@ -322,13 +324,11 @@ def repush_card(c, rid, caller, title, reg, seq=None, now_iso=None, ledger_has_c
     # The reminder is asked anew, so its clock restarts: "unanswered" attention rules time from created_at and fire
     # once per card, and the pending-expiry sweep reads expires_at. The first created_at stays in evidence.repush.
     created, expires = _iso(row.get("created_at")), _iso(row.get("expires_at"))
-    ttl = (expires - created) if created and expires and expires > created else None
+    ttl = (expires - created) if created and expires and expires > created else timedelta(hours=EXPIRY_HOURS)
     sets = ["question=?", "status='pending'", "resume_attempts=0", "evidence=?", "created_at=?",
             "summary=COALESCE(summary, question, '') || ?"]
-    vals = [title, json.dumps(ev), now_dt.isoformat(), line]
-    if ttl is not None:
-        sets.append("expires_at=?")
-        vals.append((now_dt + ttl).isoformat())
+    sets.append("expires_at=?")
+    vals = [title, json.dumps(ev), now_dt.isoformat(), line, (now_dt + ttl).isoformat()]
     sets += [f"{col}=NULL" for col in _REPUSH_CLEAR if col in cols]
     # one statement, guarded on what we read: an answer or another repush landing in between wins
     res = c.execute(f"UPDATE approval_requests SET {', '.join(sets)} WHERE id=? AND status=? "

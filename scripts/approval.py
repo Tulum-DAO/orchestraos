@@ -974,9 +974,10 @@ def main(argv=None):
     if args.cmd == "repush":
         # Same row, new title, pending again (an answered + resumed card keeps its answer in the history), then
         # one push per (card, seq). Exit 0 = pushed now or before, or the card was answered since (nothing to
-        # push); 6 = the card is updated but nothing went out (quiet hours, no device, ntfy down): a held push is
-        # delivered by the backstop and a retry with the same --seq never pushes twice; 7 = an earlier try of this
-        # --seq died mid-send and may have gone: it is never resent, use a new --seq; 4 = refused, nothing changed.
+        # push); 6 = the card is updated but nothing went out yet (quiet hours, no device, ntfy down, or another
+        # try of this --seq is running): the backstop delivers the card's push, and a retry with the same --seq
+        # never pushes twice; 7 = an earlier try of this --seq died mid-send and may have gone: this seq is never
+        # resent and nothing is needed (the backstop owns the card's one allowed resend); 4 = refused.
         if args.id.startswith("qnr_"):
             print("REFUSED: repush covers approval cards (apr_) only", file=sys.stderr)
             return 4

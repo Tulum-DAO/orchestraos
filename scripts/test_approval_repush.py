@@ -164,6 +164,22 @@ def test_the_reminder_clock_restarts(store):
     assert json.loads(r["evidence"])["repush"]["first_created_at"] == old_created    # kept across repushes
 
 
+def test_a_card_with_an_unreadable_lifetime_gets_the_default_one(store):
+    """delta review LOW3: an expires_at that cannot be read, or is not after created_at, never leaves the reminder
+    expired on arrival."""
+    from datetime import datetime, timedelta, timezone
+    from approval_config import EXPIRY_HOURS
+    rid = _offer(store)
+    c = sqlite3.connect(store.db_path)
+    c.execute("UPDATE approval_requests SET expires_at='not a time' WHERE id=?", [rid])
+    c.commit()
+    c.close()
+    assert store.repush(rid, "intake-g6", "still open", ledger_has_card=_no_ledger)[0]
+    r = _row(store, rid)
+    life = datetime.fromisoformat(r["expires_at"]) - datetime.fromisoformat(r["created_at"])
+    assert abs(life - timedelta(hours=EXPIRY_HOURS)) < timedelta(seconds=5)
+
+
 def test_a_concurrent_repush_of_the_same_seq_is_a_retry_not_a_refusal(store, monkeypatch):
     """review r1 LOW6: two callers with the same --seq; the loser gets the retry result."""
     import seat_identity

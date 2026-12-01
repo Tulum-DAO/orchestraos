@@ -243,7 +243,8 @@ def repush_notify(rid, seq, store=None):
                    after quiet hours, or another notifier)
       not_pending  the card was answered or closed since: nothing to push
       held         another repush of this (card, seq) is running now
-      uncertain    an earlier try of this (card, seq) died mid-send: it may have gone; never resent, use a new --seq
+      uncertain    an earlier try of this (card, seq) died mid-send: it may have gone; this seq is never resent (the
+                   backstop owns the card's one allowed resend)
       not_sent     nothing went out (policy held it, no device, ntfy failed): retry the same seq, or let the
                    backstop deliver a held push
     A done row does not block a new ledger claim, so 'already' is checked first; the claim covers two retries
