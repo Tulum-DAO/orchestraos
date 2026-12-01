@@ -237,10 +237,15 @@ def repush_notify(rid, seq, store=None):
     """The push for one `approval.py repush` (gm msg_ac992165): at most once per (card, seq), so a caller retrying
     the same reminder never buzzes twice. The push itself is the normal notify() path (policy gate, direct APNs
     with the card id as collapse id, ntfy fallback). Returns:
-      sent      notify() stamped the card notified
-      already   this (card, seq) was pushed before
-      held      another repush of this (card, seq) is running
-      not_sent  nothing went out (policy held it, no device, ntfy failed): the same seq may be retried
+      sent         notify() stamped the card notified
+      already      this reminder is already out: a done row for (card, seq), or the card is stamped notified (repush
+                   clears notified_at, so a stamp means the new title went out: by an earlier try, the backstop
+                   after quiet hours, or another notifier)
+      not_pending  the card was answered or closed since: nothing to push
+      held         another repush of this (card, seq) is running now
+      uncertain    an earlier try of this (card, seq) died mid-send: it may have gone; never resent, use a new --seq
+      not_sent     nothing went out (policy held it, no device, ntfy failed): retry the same seq, or let the
+                   backstop deliver a held push
     A done row does not block a new ledger claim, so 'already' is checked first; the claim covers two retries
     racing each other."""
     store = store or ApprovalStore()
@@ -249,11 +254,18 @@ def repush_notify(rid, seq, store=None):
     h = L.canonical_hash("notify.repush", args)
     if any(r.get("state") == "done" for r in L.show(action_hash=h)):
         return "already"
+    row = store.get(rid) or {}
+    if row.get("status") != "pending":
+        return "not_pending"
+    if row.get("notified_at"):
+        return "already"
     try:
         claim = L.claim_direct("notify.repush", args, actor="approval_notify", policy="once")
     except L.LedgerRefused as e:
         print(f"[approval_notify] repush {rid} #{seq} not sent: {e.reason} (state: {e.state})", file=sys.stderr)
-        return "already" if e.state == "done" else "held"
+        if e.state == "done":
+            return "already"
+        return "uncertain" if e.state == "uncertain" else "held"
     try:
         notify(rid, store=store)
     except Exception as e:  # noqa: BLE001 — notify's own claims settled that push; this seq stays retryable

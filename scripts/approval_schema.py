@@ -307,14 +307,28 @@ def repush_card(c, rid, caller, title, reg, seq=None, now_iso=None, ledger_has_c
         return False, (f"{rid} has an outward-action ledger row: an answer would not run its action again; "
                        f"file a new card instead"), None, False
     seq = seq if seq is not None else last + 1
-    stamp = now_iso or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    was = (f"earlier answer '{row['answer']}' at {row.get('answered_at')}" if row.get("answer")
-           else "not answered")
+    now_dt = datetime.now(timezone.utc)
+    stamp = now_iso or now_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+    if row.get("answer"):
+        said = f" with the note '{row['answer_text']}'" if row.get("answer_text") else ""
+        by = "".join(f" {k} {row[c_]}" for k, c_ in (("by", "answered_by"), ("from", "answer_surface"))
+                     if row.get(c_))
+        was = f"earlier answer '{row['answer']}'{said} at {row.get('answered_at')}{by}"
+    else:
+        was = "not answered"
     line = f"\n\n— REPUSHED #{seq} {stamp} by {caller}: {was}; title was: {row['question']}"
-    ev["repush"] = {"seq": seq, "at": stamp}
-    sets = ["question=?", "status='pending'", "resume_attempts=0", "evidence=?",
+    first = (ev.get("repush") or {}).get("first_created_at") if isinstance(ev.get("repush"), dict) else None
+    ev["repush"] = {"seq": seq, "at": stamp, "first_created_at": first or row.get("created_at")}
+    # The reminder is asked anew, so its clock restarts: "unanswered" attention rules time from created_at and fire
+    # once per card, and the pending-expiry sweep reads expires_at. The first created_at stays in evidence.repush.
+    created, expires = _iso(row.get("created_at")), _iso(row.get("expires_at"))
+    ttl = (expires - created) if created and expires and expires > created else None
+    sets = ["question=?", "status='pending'", "resume_attempts=0", "evidence=?", "created_at=?",
             "summary=COALESCE(summary, question, '') || ?"]
-    vals = [title, json.dumps(ev), line]
+    vals = [title, json.dumps(ev), now_dt.isoformat(), line]
+    if ttl is not None:
+        sets.append("expires_at=?")
+        vals.append((now_dt + ttl).isoformat())
     sets += [f"{col}=NULL" for col in _REPUSH_CLEAR if col in cols]
     # one statement, guarded on what we read: an answer or another repush landing in between wins
     res = c.execute(f"UPDATE approval_requests SET {', '.join(sets)} WHERE id=? AND status=? "
@@ -322,6 +336,14 @@ def repush_card(c, rid, caller, title, reg, seq=None, now_iso=None, ledger_has_c
                     vals + [rid, status, row.get("evidence")])
     c.commit()
     if res.rowcount != 1:
+        # A concurrent repush of the SAME seq won the race: that is this call's retry result, not a refusal.
+        now_row = c.execute("SELECT evidence FROM approval_requests WHERE id=?", [rid]).fetchone()
+        try:
+            won = json.loads((now_row and now_row["evidence"]) or "{}").get("repush", {}).get("seq")
+        except (ValueError, AttributeError):
+            won = None
+        if isinstance(won, int) and won >= seq:
+            return True, None, seq, False
         return False, f"{rid} changed under us: not repushed", None, False
     return True, None, seq, True
 

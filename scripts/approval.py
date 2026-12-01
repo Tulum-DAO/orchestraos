@@ -973,9 +973,10 @@ def main(argv=None):
         return 4
     if args.cmd == "repush":
         # Same row, new title, pending again (an answered + resumed card keeps its answer in the history), then
-        # one push per (card, seq). Exit 0 = pushed now or before; 6 = the card is updated but nothing went out
-        # (quiet hours, no device, ntfy down): the backstop delivers a held push later, or retry with the same
-        # --seq; 4 = refused, nothing changed.
+        # one push per (card, seq). Exit 0 = pushed now or before, or the card was answered since (nothing to
+        # push); 6 = the card is updated but nothing went out (quiet hours, no device, ntfy down): a held push is
+        # delivered by the backstop and a retry with the same --seq never pushes twice; 7 = an earlier try of this
+        # --seq died mid-send and may have gone: it is never resent, use a new --seq; 4 = refused, nothing changed.
         if args.id.startswith("qnr_"):
             print("REFUSED: repush covers approval cards (apr_) only", file=sys.stderr)
             return 4
@@ -990,7 +991,7 @@ def main(argv=None):
         pushed = approval_notify.repush_notify(args.id, seq, store=store)
         print(json.dumps({"id": args.id, "seq": seq, "card": "updated" if changed else "unchanged (retry)",
                           "push": pushed}))
-        return 0 if pushed in ("sent", "already") else 6
+        return 0 if pushed in ("sent", "already", "not_pending") else 7 if pushed == "uncertain" else 6
     if args.cmd == "close-menu":
         # A PENDING kind='menu' card whose question was answered another way. Bridge rows: the
         # owner pane is READ (capture only, never keys) and a menu still on screen refuses.

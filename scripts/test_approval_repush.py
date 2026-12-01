@@ -25,6 +25,7 @@ from approval_schema import ApprovalStore  # noqa: E402
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 NO_NTFY = "/nonexistent/ntfy-token-for-tests"
+LIVE_ARMED = "m20260825_answer_attribution,m20260825_human_task,m20261010_card_retire"
 REG_DDL = """
 CREATE TABLE lineages (root TEXT PRIMARY KEY);
 CREATE TABLE generations (id INTEGER PRIMARY KEY AUTOINCREMENT, root TEXT NOT NULL, generation INTEGER NOT NULL,
@@ -59,6 +60,9 @@ def fenced(tmp_path, monkeypatch):
     monkeypatch.setenv("OUTWARD_LEDGER_PATH", str(tmp_path / "outward-actions.db"))
     monkeypatch.setenv("ORCHESTRA_CONFIG", str(tmp_path / "none.toml"))
     monkeypatch.delenv("OUTWARD_CLAIM_TTL_S", raising=False)
+    # The live host arms these column batches by sentinel (~/runtime); arm the same ones so CI (empty HOME) sees
+    # the live schema.
+    monkeypatch.setenv("APPROVAL_DDL_ARMED", LIVE_ARMED)
     return h
 
 
@@ -126,7 +130,57 @@ def test_answered_card_goes_pending_in_place_with_history(store):
     assert "REPUSHED" in r["summary"] and "#1" in r["summary"]
     assert "Not now" in r["summary"] and "Draft the reply to Sam?" in r["summary"]
     assert r["summary"].startswith("Sam asked for the deck on Monday.")
+    assert "by operator" in r["summary"] and "from phone" in r["summary"]
     assert json.loads(r["evidence"])["repush"]["seq"] == 1
+
+
+def test_history_keeps_the_typed_note(store):
+    """review r1 SF2: the operator's words are part of the earlier answer."""
+    rid = _offer(store)
+    store.record_answer(rid, "Not now", "after the board meeting", surface="watch", answered_by="operator")
+    store.mark_resumed_fired(rid)
+    assert store.ack(rid)
+    assert store.repush(rid, "intake-g6", "still open", ledger_has_card=_no_ledger)[0]
+    assert "after the board meeting" in _row(store, rid)["summary"]
+
+
+def test_the_reminder_clock_restarts(store):
+    """review r1 SF3: 'unanswered' attention rules time from created_at and the expiry sweep reads expires_at."""
+    from datetime import datetime, timedelta, timezone
+    rid = _offer(store)
+    old_created = (datetime.now(timezone.utc) - timedelta(days=5)).isoformat()
+    old_expires = (datetime.now(timezone.utc) - timedelta(days=4)).isoformat()      # a 1-day card, long expired
+    c = sqlite3.connect(store.db_path)
+    c.execute("UPDATE approval_requests SET created_at=?, expires_at=? WHERE id=?", [old_created, old_expires, rid])
+    c.commit()
+    c.close()
+    assert store.repush(rid, "intake-g6", "still open", ledger_has_card=_no_ledger)[0]
+    assert store.repush(rid, "intake-g6", "still open again", ledger_has_card=_no_ledger)[0]
+    r = _row(store, rid)
+    created = datetime.fromisoformat(r["created_at"])
+    expires = datetime.fromisoformat(r["expires_at"])
+    assert datetime.now(timezone.utc) - created < timedelta(minutes=1)
+    assert abs((expires - created) - timedelta(days=1)) < timedelta(seconds=5)      # same lifetime, from now
+    assert json.loads(r["evidence"])["repush"]["first_created_at"] == old_created    # kept across repushes
+
+
+def test_a_concurrent_repush_of_the_same_seq_is_a_retry_not_a_refusal(store, monkeypatch):
+    """review r1 LOW6: two callers with the same --seq; the loser gets the retry result."""
+    import seat_identity
+    rid = _offer(store)
+    real = seat_identity.may_annotate
+    raced = []
+
+    def racing(reg, caller, author):
+        if not raced:                                     # between our read and our write, the other caller lands
+            raced.append(1)
+            assert store.repush(rid, caller, "still open", seq=1, ledger_has_card=_no_ledger)[3] is True
+        return real(reg, caller, author)
+
+    monkeypatch.setattr(seat_identity, "may_annotate", racing)
+    ok, why, seq, changed = store.repush(rid, "intake-g6", "still open", seq=1, ledger_has_card=_no_ledger)
+    assert ok and (seq, changed) == (1, False), why
+    assert _row(store, rid)["summary"].count("REPUSHED") == 1
 
 
 def test_answer_after_repush_is_a_fresh_answer(store):
@@ -280,10 +334,50 @@ def pushes(store, monkeypatch):
 def test_one_push_per_card_and_seq(store, pushes):
     import approval_notify as N
     rid = _offer(store)
+    assert store.repush(rid, "intake-g6", "still open", seq=1, ledger_has_card=_no_ledger)[0]
     assert N.repush_notify(rid, 1, store=store) == "sent"
     assert N.repush_notify(rid, 1, store=store) == "already"   # a retry of the same seq
+    assert store.repush(rid, "intake-g6", "still open", seq=2, ledger_has_card=_no_ledger)[0]
     assert N.repush_notify(rid, 2, store=store) == "sent"
+    assert N.repush_notify(rid, 1, store=store) == "already"   # an old seq retried after a newer one went out
     assert pushes == [rid, rid]
+
+
+def test_a_push_held_for_quiet_hours_and_then_retried_goes_out_once(store, monkeypatch):
+    """review r1 SF1: held (quiet hours), the backstop delivers it later, the caller retries the same seq."""
+    import approval_notify as N
+    rid = _offer(store)
+    assert store.repush(rid, "intake-g6", "still open", seq=1, ledger_has_card=_no_ledger)[0]
+    monkeypatch.setattr(N, "notify", lambda r, store=None: None)          # quiet hours: held, nothing stamped
+    assert N.repush_notify(rid, 1, store=store) == "not_sent"
+    store.set_notified(rid)                                                # the backstop delivers it after quiet
+    calls = []
+    monkeypatch.setattr(N, "notify", lambda r, store=None: calls.append(r))
+    assert N.repush_notify(rid, 1, store=store) == "already"
+    assert calls == []
+
+
+def test_a_retry_after_the_card_was_answered_pushes_nothing(store, pushes):
+    import approval_notify as N
+    rid = _offer(store)
+    assert store.repush(rid, "intake-g6", "still open", seq=1, ledger_has_card=_no_ledger)[0]
+    store.record_answer(rid, "Yes", None)
+    assert N.repush_notify(rid, 1, store=store) == "not_pending"
+    assert pushes == []
+
+
+def test_a_seq_that_died_mid_send_is_never_resent(store, monkeypatch, pushes):
+    import approval_notify as N
+    import outward_ledger as L
+    rid = _offer(store)
+    assert store.repush(rid, "intake-g6", "still open", seq=1, ledger_has_card=_no_ledger)[0]
+
+    def refused(*a, **k):
+        raise L.LedgerRefused("uncertain", "an earlier try may have sent")
+
+    monkeypatch.setattr(L, "claim_direct", refused)
+    assert N.repush_notify(rid, 1, store=store) == "uncertain"
+    assert pushes == []
 
 
 def test_a_push_that_did_not_go_can_be_retried(store, monkeypatch):
@@ -331,7 +425,7 @@ def _cli(store, tmp_path, *args):
     env = {**os.environ, "APPROVAL_DB_PATH": store.db_path, "HOME": os.environ["HOME"],
            "NTFY_TOKEN_FILE": NO_NTFY, "WATCH_GATEWAY_URL": "http://127.0.0.1:9",
            "ORCHESTRA_DIR": str(tmp_path / "orch"), "OUTWARD_LEDGER_PATH": str(tmp_path / "outward-actions.db"),
-           "ORCHESTRA_CONFIG": str(tmp_path / "none.toml")}
+           "ORCHESTRA_CONFIG": str(tmp_path / "none.toml"), "APPROVAL_DDL_ARMED": LIVE_ARMED}
     env.pop("TMUX_PANE", None)
     env.pop("TMUX", None)
     return subprocess.run([sys.executable, os.path.join(HERE, "approval.py"), *args],
