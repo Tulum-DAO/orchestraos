@@ -11,7 +11,7 @@ no such hook (Codex, Gemini, Grok; Claude only with ACK_FLEET_CLAUDE=1, see clau
      menu, a running turn or a composer someone is typing in).
      With Claude opted in, a seat whose hook already continued it is busy again by then, so it is skipped.
   3. A reply fires at most once (keyed by its hash); at most ACK_CAP consecutive continues per seat, reset by any reply
-     without the marker. Each continue (and each cap) writes one line to logs/ack-continue.log, the hook's format.
+     without the marker. The cap latches: every marker after it is refused until such a reply. Each continue (and each cap) writes one line to logs/ack-continue.log, the hook's format.
 
 Never raises into its caller: telemetryd keeps classifying whatever happens here. Inert unless ACK_FLEET_ARMED=1.
 """
@@ -145,6 +145,7 @@ class AckFleet:
         self._pending = {}     # session -> reply key awaiting the confirm tick
         self._fired = {}       # session -> last reply key continued (never twice)
         self._n = {}           # session -> consecutive continues
+        self._capped = set()   # sessions at the cap: latched until a reply without the marker
 
     def observe(self, session, runtime, status):
         """Returns "fired", "pending", "capped" or None. Never raises."""
@@ -164,8 +165,11 @@ class AckFleet:
                     return None
                 n = self._n.get(session, 0)
                 if n >= ACK_CAP:
-                    self._n[session] = 0
-                    _log(session, n, True, runtime, self._log_path)
+                    # LATCHED: the count stays at the cap, so every later marker is refused too; only a reply without
+                    # the marker (below) opens it. Logged once per latch.
+                    if session not in self._capped:
+                        self._capped.add(session)
+                        _log(session, n, True, runtime, self._log_path)
                     return "capped"
                 ok, _detail = self._inject(session)
                 if not ok:
@@ -179,6 +183,7 @@ class AckFleet:
             text = self._capture(session)
             if not is_ack(text):
                 self._n.pop(session, None)      # a reply without the marker resets the run
+                self._capped.discard(session)   # and opens the cap's latch
                 return None
             key = reply_key(text)
             if self._fired.get(session) == key:

@@ -150,27 +150,36 @@ def test_a_menu_on_the_confirm_tick_refuses(tmp_path):
     assert f.observe("cx", "codex", "idle") is None and seat.injected == []
 
 
-def test_cap_twelve_then_capped_and_a_plain_reply_resets(tmp_path):
+def test_cap_twelve_then_latched_until_a_plain_reply(tmp_path):
+    """At most ACK_CAP continues in a row. The cap LATCHES: every later marker is refused (logged once), and only a
+    reply without the marker opens it again (codex-gm #724 rounds 1-2: the 13th marker reset the count, so the 14th
+    was continued with no plain reply in between)."""
     seat = _Seat([CODEX_ACK])
     f = _fleet(seat, tmp_path)
-    fired = 0
-    for i in range(13):
-        seat.screen = CODEX_ACK.replace("now.", f"now ({i}).")
+
+    def marker(tag):
+        seat.screen = CODEX_ACK.replace("now.", f"now ({tag}).")
         f.observe("cx", "codex", "streaming")
         f.observe("cx", "codex", "idle")
-        r = f.observe("cx", "codex", "idle")
-        fired += r == "fired"
-        if i == 12:
-            assert r == "capped"
-    assert fired == 12
+        return f.observe("cx", "codex", "idle")
+
+    results = [marker(i) for i in range(13)]
+    assert results.count("fired") == 12 and results[12] == "capped"
+    # Still latched: the 14th and 15th markers deliver nothing.
+    assert [marker("again"), marker("again 2")] == ["capped", "capped"]
+    assert len(seat.injected) == 12
     log = (tmp_path / "ack.log").read_text().splitlines()
-    assert len(log) == 13 and log[-1].endswith("n=12 capped=yes")
-    seat.screen = CODEX_ACK.replace("now.", "now (again).")
-    f.observe("cx", "codex", "streaming"); f.observe("cx", "codex", "idle")
-    assert f.observe("cx", "codex", "idle") == "fired"      # the cap reset the run
+    assert len(log) == 13 and log[-1].endswith("n=12 capped=yes"), "the cap is logged once, not per refused marker"
+    # A plain reply opens the latch; the next marker is continued again.
     seat.screen = "• Here is the answer.\n\n› \n"
     f.observe("cx", "codex", "streaming")
     assert f.observe("cx", "codex", "idle") is None and "cx" not in f._n
+    assert marker("after plain") == "fired" and len(seat.injected) == 13
+    # A new run: 11 more continue, the next caps again and is logged again (its own latch).
+    again = [marker(f"run2 {i}") for i in range(12)]
+    assert again.count("fired") == 11 and again[-1] == "capped"
+    log = (tmp_path / "ack.log").read_text().splitlines()
+    assert sum(line.endswith("capped=yes") for line in log) == 2
 
 
 def test_a_refused_inject_is_not_counted_as_fired(tmp_path):
