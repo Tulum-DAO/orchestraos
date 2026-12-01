@@ -157,10 +157,14 @@ def test_quota_counts_the_release_day_not_a_later_recovery(led, monkeypatch):
     for n in range(5):
         led.plan(_card(f"c{n}"), call_id=f"pocket:c{n}")
     led.run_pending(world)                            # released on day 2, acks lost
+    released = {r["effect_id"]: r["released_at"] for r in led.effects()}
     _at(monkeypatch, 9, 0, day=3)
+    led = ledger.Ledger(led.path)                     # next sweep: a fresh Ledger, as in production
     ok = LiveLike()
     ok.find = lambda eff: f"ext:{eff.effect_id}"     # recovery finds them on day 3
     led.run_pending(ok)
+    rows = {r["effect_id"]: r for r in led.effects()}
+    assert all(rows[e]["state"] == "confirmed" and rows[e]["released_at"] == at for e, at in released.items())
     led.plan(_card("new"), call_id="pocket:new")
     led.run_pending(LiveLike())
     row = [r for r in led.effects() if r["effect_id"] == "card:pocket:new:r0:p1"][0]
