@@ -11479,12 +11479,20 @@ async def handle_agent_key(request):
                       "error": f"free-text submit failed: {info.get('reason', 'unknown')}{phase}"},
                      status=502)
 
-    # Send the digit — NO Enter for Claude Code (menus commit on digit);
-    # with Enter for Gemini / Antigravity (menus commit on digit + Enter).
+    # Send the digit; with Enter for Gemini / Antigravity (menus commit on digit + Enter). For Claude Code a
+    # permission prompt commits on its digit, but an AskUserQuestion since 2.1.260 reads "Enter to select": the
+    # digit only moves the highlight (pm-intentmagic, gm msg_28647aec: two picks highlighted option 1 and the
+    # agent sat waiting; that capture parsed as yes_no, not enter_select, so the chrome cannot be trusted to say
+    # which). So after the digit the screen is read again: the SAME question still up -> Enter, then verified gone
+    # (_submit_if_still_up). A permission prompt keeps the digit alone (it commits on it), and a menu the digit
+    # ended, or replaced (the next question of a multi-question ask), gets no Enter. A "Type something" or "Chat about this" digit stays digit-only: it opens
+    # a field or ends the question by itself, and an Enter would submit it empty.
     # Held under the per-session send mutex (F3), on a worker thread. The screen is read again
     # under the lock and nothing is sent unless the menu checked above (same kind, same question
     # and context) is still the one up.
     _checked = (menu.get("kind"), _menu_key(session, menu))
+    _plain_pick = (menu.get("kind") != "permission"
+                   and not (opt and opt.get("input_kind") in ("free_text", "chat")))
 
     def _send_locked():
         # Both locks, pane lock first, as verified_inject takes them: the in-process one alone does not stop
@@ -11500,9 +11508,16 @@ async def handle_agent_key(request):
                 return "changed"
             if _is_gemini_session(session):
                 return _tmux("send-keys", "-t", _st(session), key, "Enter")
-            return _tmux("send-keys", "-t", _st(session), key)
+            _r = _tmux("send-keys", "-t", _st(session), key)
+            if _r.returncode != 0 or not _plain_pick:
+                return _r
+            return _submit_if_still_up(session, _pm2, _r)
 
     r = await asyncio.get_event_loop().run_in_executor(None, _send_locked)
+    if r == "unverified":
+        return _json({"ok": False, "reason": "unverified_submit",
+                      "error": "Your choice was typed but the question is still open on the agent's screen. "
+                               "Nothing was recorded; try again, or answer it in the terminal."}, status=502)
     if r == "busy":
         return _json({"ok": False, "reason": "busy",
                       "error": "another sender is typing into this pane; nothing was sent"}, status=409)
@@ -11526,6 +11541,40 @@ async def handle_agent_key(request):
     except Exception as _re:  # noqa: BLE001 — the answer itself landed
         print(f"[watch_gateway] agent-key: mirror resolve failed ({session}): {_re}", file=sys.stderr)
     return _json({"ok": True, "sent": key})
+
+
+# How long a digit gets to end a menu by itself before the screen is read again (/agent-key). A permission prompt
+# is gone well inside it; a 2.1.260 AskUserQuestion is still up with the option highlighted.
+AGENT_KEY_DIGIT_SETTLE_S = 0.3
+
+
+def _same_ask(a, b):
+    """The same question still on screen: same kind, same question text (whitespace ignored). Not the context: an
+    AskUserQuestion with previews redraws its preview pane when the highlight moves, and that is the same ask."""
+    if not isinstance(a, dict) or not isinstance(b, dict):
+        return False
+    return a.get("kind") == b.get("kind") and _q_norm(a.get("question")) == _q_norm(b.get("question"))
+
+
+def _submit_if_still_up(session, menu, sent):
+    """After a digit on a Claude Code menu (under the caller's pane + session locks): when the same question is
+    still up once the digit had time to land, it only highlighted ("Enter to select") -> Enter, then verify the
+    question went away. Returns `sent` (the digit's result) when the digit ended it, the Enter's result once the
+    question is gone, "unverified" when it is still up after Enter, or a failed send's result."""
+    import time as _time
+    _time.sleep(AGENT_KEY_DIGIT_SETTLE_S)
+    st = _agent_status().get_agent_status(session)
+    if not _same_ask((st or {}).get("pending_menu") if isinstance(st, dict) else None, menu):
+        return sent
+    r = _tmux("send-keys", "-t", _st(session), "Enter")
+    if r.returncode != 0:
+        return r
+    for wait_s in MENU_COMMIT_VERIFY_WAITS_S:
+        _time.sleep(wait_s)
+        st = _agent_status().get_agent_status(session)
+        if not _same_ask((st or {}).get("pending_menu") if isinstance(st, dict) else None, menu):
+            return r
+    return "unverified"
 
 
 # ---------------------------------------------------------------------------
