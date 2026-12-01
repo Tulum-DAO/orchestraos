@@ -351,6 +351,9 @@ def test_other_end_states_are_refused(store, status):
     dict(kind="menu", menu={"question": "q", "options": [], "source_session": "intake"}),     # a live pane menu
     dict(kind="menu", origin="menu_bridge", menu={"question": "q", "options": []}),
     dict(kind="menu", menu={"question": "q", "options": [], "bridge": {"kind": "headless"}}),
+    dict(kind="menu", op_key="menu:intake:abc", menu={"question": "q", "options": []}),
+    dict(kind="menu", menu={"question": "q", "options": [], "parts": [{"question": "a"}, {"question": "b"}]}),
+    dict(kind="menu", menu={"question": "q", "options": []}, evidence={"send_approval": {"key_id": "k"}}),
     dict(origin="gate"), dict(origin="headless"), dict(kind="human_task")])
 def test_cards_with_their_own_answer_machinery_are_refused(store, kw):
     rid = _offer(store, **kw)

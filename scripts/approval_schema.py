@@ -307,12 +307,19 @@ def repush_card(c, rid, caller, title, reg, seq=None, now_iso=None, ledger_has_c
     # An AUTHORED menu (approval.py request --options: kind 'menu', no pane behind it) is answered in the app and
     # resumes its author by inject, like a plain card: it may be repushed. A BRIDGED pane menu (a keypress into a
     # live pane), a headless or safety-gate card, and a human_task have their own answer paths.
+    # A 'menu:' op_key is a terminal menu to the gateway and the dashboard, whatever its origin.
     bridged = row.get("origin") in ("menu_bridge", "headless") or bool((menu or {}).get("source_session")) \
-        or "bridge" in (menu or {})
+        or "bridge" in (menu or {}) or str(row.get("op_key") or "").startswith("menu:")
     if is_gate_row(row) or (row.get("kind") or "") == "human_task" or bridged:
         what = ("a safety-gate" if is_gate_row(row) else "a human_task" if row.get("kind") == "human_task"
-                else "a pane-bridged menu")
+                else "a pane-bridged or headless")
         return False, f"{rid} is {what} card: it has its own answer path and is never repushed", None, False
+    if isinstance((menu or {}).get("parts"), list) and len(menu["parts"]) > 1:
+        return False, (f"{rid} is a multi-part menu: each part keeps its own question, so a new title cannot "
+                       f"replace them; file a new card"), None, False
+    if isinstance(ev, dict) and ev.get("send_approval"):
+        return False, (f"{rid} carries a signed send: a second 'Send this reply' would not send again; file a new "
+                       f"card"), None, False
     if row.get("superseded_by"):
         return False, f"{rid} was superseded by {row['superseded_by']}: repush that card", None, False
     held = ledger_has_card(rid) if ledger_has_card else False
