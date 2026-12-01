@@ -20,6 +20,7 @@ import memoryRouter from './routes/memory.js';
 import roadmapsRouter from './routes/roadmaps.js';
 import voiceRouter from './routes/voice.js';
 import awayRouter from './routes/away.js';
+import clientLogRouter from './routes/client-log.js';
 import usageRouter from './routes/usage.js';
 import arturoRouter from './routes/arturo.js';
 import agentsNewRouter, { loginShellSessionExists } from './routes/agents-new.js';
@@ -232,6 +233,7 @@ app.use('/api/voice', createVoiceLiveReadyRouter());   // GET /live/ready: will 
 app.use('/api/voice', createVoiceNativeRouter());      // GET /native/ready + POST /call-ended (native GPT-Live)
 app.use('/api/voice', voiceRouter);
 app.use('/api', awayRouter); // /api/away + /api/presence (RFC 0002, the away card)
+app.use('/api', clientLogRouter); // POST /api/client-log/:kind: a dashboard tripwire's one log line
 app.use('/api', usageRouter); // /api/usage: plan usage per provider (admin only)
 app.use('/api/arturo', arturoRouter);
 app.use('/api/approvals', approvalsRouter);
