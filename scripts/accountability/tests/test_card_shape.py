@@ -61,7 +61,7 @@ def test_result_card_carries_work_and_reply_offer():
 def test_result_card_options_follow_the_send_path():
     manual = card_shape.result_card(ROW, summary="s", reply_text="hi", reply_channel="WhatsApp",
                                     decide_by="x")
-    assert manual["options"] == ["Got it", "Edit", "Not now"]
+    assert manual["options"] == ["I sent it to Osman", "Change the reply", "Not now"]
     assert "copy it and send it yourself" in manual["summary"]
     armed = card_shape.result_card(ROW, summary="s", reply_text="hi", reply_channel="WhatsApp",
                                    decide_by="x", send_armed=True)
@@ -90,3 +90,32 @@ def test_manual_reply_card_still_opens_with_decide_by():
     manual = card_shape.result_card(ROW, summary="s", reply_text="hi", reply_channel="WhatsApp",
                                     decide_by="x")
     assert manual["summary"].startswith("Decide by: x")
+
+
+def test_result_card_has_no_dead_end_got_it():
+    # Shaw 2026-12-01: "Got it is not a viable option... these should be dynamic".
+    manual = card_shape.result_card(ROW, summary="s", reply_text="hi", reply_channel="WhatsApp",
+                                    decide_by="x")
+    assert "Got it" not in manual["options"]
+    assert manual["options"][0] == "I sent it to Osman"
+
+
+def test_result_card_takes_work_specific_options():
+    opts = ["I sent it to Osman", "Make the reply shorter", "Put the list on a page", "Not now"]
+    c = card_shape.result_card(ROW, summary="s", reply_text="hi", decide_by="x", options=opts)
+    assert c["options"] == opts
+
+
+def test_result_card_options_are_sanitised_for_approval_py():
+    c = card_shape.result_card(ROW, summary="s", decide_by="x",
+                               options=["Shorter, please", "shorter please", "x" * 80, "A", "B", "C"])
+    assert all("," not in o and len(o) <= 40 for o in c["options"])
+    assert len(c["options"]) <= 4
+    assert len({o.lower() for o in c["options"]}) == len(c["options"])
+
+
+def test_result_card_hides_server_paths_shaw_cannot_open():
+    local = card_shape.result_card(ROW, summary="s", link="/home/shaw/x/report.md", decide_by="x")
+    assert "/home/shaw" not in local["summary"]
+    web = card_shape.result_card(ROW, summary="s", link="https://example.netlify.app", decide_by="x")
+    assert "Where: https://example.netlify.app" in web["summary"]

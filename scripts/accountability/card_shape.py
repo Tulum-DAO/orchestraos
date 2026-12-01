@@ -18,7 +18,11 @@ BACK_BEFORE_DUE_S = 2 * 3600
 OFFER_OPTIONS = ["Yes", "Not now"]  # approval.py splits --options on commas
 RESULT_OPTIONS = ["Looks good", "Needs changes"]              # finished work, nothing to send
 REPLY_OPTIONS_ARMED = ["Send this reply", "Edit", "Not now"]   # a send path exists: one send per tap
-REPLY_OPTIONS_MANUAL = ["Got it", "Edit", "Not now"]           # no send path yet: owner sends it
+# No send path yet: the owner sends it. Never a dead-end "Got it" (Shaw 2026-12-01); the first
+# option names the person. Callers pass work-specific options (next steps) when they have them.
+REPLY_OPTIONS_MANUAL = ["I sent it to {first}", "Change the reply", "Not now"]
+OPTION_CHARS = 40
+MAX_OPTIONS = 4
 REMINDER_OPTIONS = ["Done", "Still open", "Drop it"]
 _CHANNEL = {"whatsapp": "WhatsApp", "imessage": "iMessage", "sms": "SMS", "email": "Email",
             "gmail": "Email", "postcall": "Call", "call": "Call"}
@@ -134,8 +138,28 @@ def reminder_card(row: Dict[str, Any], evidence: List[Dict[str, Any]], *, decide
     return {"question": title, "summary": "\n".join(parts), "options": list(REMINDER_OPTIONS)}
 
 
+def first_name(person: Optional[str]) -> str:
+    return (person or "").split()[0] if (person or "").split() else "them"
+
+
+def is_local_path(link: str) -> bool:
+    """A server path the owner cannot open from his phone."""
+    return (link or "").strip().startswith(("/", "~", "file:"))
+
+
+def clean_options(options: List[str]) -> List[str]:
+    """approval.py splits --options on commas; keep labels short, distinct and few."""
+    out: List[str] = []
+    for o in options:
+        o = re.sub(r"\s+", " ", (o or "").replace(",", " ")).strip()[:OPTION_CHARS].strip()
+        if o and o.lower() not in {x.lower() for x in out}:
+            out.append(o)
+    return out[:MAX_OPTIONS]
+
+
 def result_card(row: Dict[str, Any], *, summary: str, link: str = "", reply_text: str = "",
-                reply_channel: str = "", decide_by: str, send_armed: bool = False) -> Dict[str, Any]:
+                reply_channel: str = "", decide_by: str, send_armed: bool = False,
+                options: Optional[List[str]] = None) -> Dict[str, Any]:
     """ONE card: the finished work and, when a message spawned it, the exact reply text.
     With a send path armed, "Send this reply" approves that exact text (one send per tap);
     without one the card says so and the owner sends it themselves.
@@ -144,8 +168,9 @@ def result_card(row: Dict[str, Any], *, summary: str, link: str = "", reply_text
     parts = [f"Decide by: {decide_by} \u00b7 If no answer: the work waits for you here"
              f" \u00b7 Cost of waiting: {row.get('person') or 'they'} waits longer",
              "", _obligation_line(row), "", f"Finished work: {summary}"]
-    if link:
+    if link and not is_local_path(link):
         parts.append(f"Where: {link}")
+    given = options
     options = list(RESULT_OPTIONS)
     if reply_text and send_armed:
         parts = [f"Reply: {reply_text}", ""] + parts + [
@@ -155,6 +180,8 @@ def result_card(row: Dict[str, Any], *, summary: str, link: str = "", reply_text
         parts += ["", f"Reply to {row.get('person')} on {reply_channel or 'the same channel'}"
                   " (sending from here is not switched on yet: copy it and send it yourself):",
                   reply_text]
-        options = list(REPLY_OPTIONS_MANUAL)
+        options = [o.format(first=first_name(row.get("person"))) for o in REPLY_OPTIONS_MANUAL]
+    if given:
+        options = list(given)
     return {"question": f"Done: {row['what']} \u2014 review?", "summary": "\n".join(parts),
-            "options": options}
+            "options": clean_options(options)}
