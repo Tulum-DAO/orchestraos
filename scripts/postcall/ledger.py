@@ -509,7 +509,9 @@ class Ledger:
         from accountability import ledger as acct
         p = {k: v for k, v in payload.items() if k not in ("dispatch", "match_key", "any_person")}
         if payload.get("any_person") and not payload.get("match_key"):
-            p["match_id"] = _same_work_row(acct, register, p)
+            # The neutral label is shared by every unidentified row, so it is never a match key: only
+            # the same-work row inside the window, else a new row.
+            p["match_id"], p["similar"] = _same_work_row(acct, register, p), False
         if payload.get("match_key"):
             earlier = self.obligation_effect(key=payload["match_key"], any_state=True)
             if earlier and earlier["state"] in _OPEN:

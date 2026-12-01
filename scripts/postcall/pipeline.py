@@ -16,18 +16,18 @@ from .ledger import _parse as ledger_parse
 _NEXT_CALL = re.compile(r"\bnext\s+(?:call|meeting|sync)\b|\bbefore\s+we\s+talk\b|\bnext\s+time\s+we\s+talk\b",
                         re.I)
 # Meeting logistics (an invite or call link; scheduling, moving, duplicating or booking a meeting) is
-# recorded but never offered. Narrow on purpose: work that only mentions a meeting ("meeting brief",
-# "prep for Thursday's follow-up", "booking links") is not logistics.
-_MEETING_WORD = r"(?:meeting|call|sync|follow-?up|demo|session|time|slot)s?\b"
-# The LAST meeting word decides: "follow-up session deck" is a deck, "follow-up call" is a call.
-_MEETING = (_MEETING_WORD + r"(?![\s-]*(?:" + _MEETING_WORD
-            + r"|notes?|recording|transcript|summary|brief|agenda|prep|accounts?|decks?|slides?|pages?"
-            r"|sites?|videos?|environments?|workspaces?|logins?|materials?|scripts?)\b)")
+# recorded but never offered. Narrow on purpose: the logistics must LEAD the phrase ("draft a calendar
+# invite", "reschedule the call with X"), and the meeting word must end its noun phrase, so "set up a
+# demo database", "booking links" or "a brief explaining how to schedule a call" stay real work.
+_MEETING_WORD = r"(?:meeting|call|sync|follow-?up|demo|session|time|slot)s?"
+_MEETING_END = r"(?=\s*(?:$|[.,;:!?)]|(?:with|for|to|on|at|by|in|from|between|before|after|and|or|next|this|"\
+               r"tomorrow|today|tonight)\b))"
 _LOGISTICS = re.compile(
-    r"\b(?:calendar|meeting|zoom|meet|teams)\s+(?:invite|invitation|hold|link)s?\b"
-    r"|\b(?:(?:re)?schedul(?:e|es|ed|ing)|mov(?:e|es|ed|ing)|duplicat(?:e|es|ed|ing)|book(?:s|ed|ing)?"
+    r"^\s*(?:(?:draft|send|prepare|create|write|make|get|put|add)\s+(?:\S+\s+){0,2}?)?"
+    r"(?:(?:calendar|meeting|zoom|meet|teams|call)\s+(?:invite|invitation|hold|link)s?\b"
+    r"|(?:(?:re)?schedul(?:e|es|ed|ing)|mov(?:e|es|ed|ing)|duplicat(?:e|es|ed|ing)|book(?:s|ed|ing)?"
     r"|set(?:ting)?\s+up)\s+(?:(?:a|an|the|our|their|his|her|my|your|next|this|that|new|another|follow-?up"
-    r"|\w+'s|\w+day)\s+){0,3}" + _MEETING, re.I)
+    r"|\w+'s|\w+day)\s+){0,3}" + _MEETING_WORD + _MEETING_END + r")", re.I)
 
 
 @dataclass
@@ -204,7 +204,7 @@ def _obligation_payload(call, ci, tz, match_key=None, offer_ok=True):
     offer = None
     # An offer only when an agent can really act and nothing on the item needs Shaw's own check (⚠).
     if (offer_ok and not unknown and ci.owner == "shaw" and ci.agent_work and ci.seat and not card._flagged(ci)
-            and not _LOGISTICS.search(f"{ci.agent_work}\n{ci.text or ''}")):
+            and not any(_LOGISTICS.search(t or "") for t in (ci.agent_work, ci.text))):
         who = "an agent" if ci.route else ci.seat
         work = card_shape.short_offer(ci.agent_work, _owner_names())
         offer = f"want {who} to {work[:1].lower() + work[1:]} {card_shape.back_by(due, now=time.time(), tz=tz)}?"

@@ -89,3 +89,15 @@ def test_unidentified_item_does_not_join_a_row_older_than_14_days(led, world, mo
     assert len(rows) == 2
     assert acct.attach_log(old["id"], path=world.register_path) == []
     assert {r["person"] for r in rows} == {"Michael", "someone you mentioned"}
+
+
+def test_an_old_row_for_someone_you_mentioned_is_not_joined_by_its_label(led, world, monkeypatch):
+    # The neutral label is shared by every unidentified row: it must not become a match key that
+    # skips the 14-day window.
+    old = acct.record(person="someone you mentioned", what="Hold the follow-up call with Michael next week",
+                      direction="promised", source="postcall", source_ref="pocket:old#1",
+                      now=int(time.time()) - 15 * 86400, path=world.register_path)
+    _told_on_another_call(led, world, monkeypatch)
+    rows = acct.open_obligations(path=world.register_path)
+    assert len(rows) == 2
+    assert acct.attach_log(old["id"], path=world.register_path) == []
