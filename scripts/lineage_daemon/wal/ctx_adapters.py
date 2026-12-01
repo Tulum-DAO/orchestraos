@@ -444,8 +444,7 @@ def _claude_proc_info(seat):
             if "/claude" in cl or cl.strip().startswith("claude") or " claude " in cl:
                 claude_pid = pid
                 break
-            ch = _sp.run(["pgrep", "-P", str(pid)], capture_output=True, text=True)
-            nxt += [int(x) for x in ch.stdout.split()]
+            nxt += _child_pids(pid, _sp)
         frontier, depth = nxt, depth + 1
     if claude_pid is None:
         return None
@@ -456,6 +455,32 @@ def _claude_proc_info(seat):
         return None
     return {"cmdline": cmdline, "cwd": cwd, "start_epoch": _proc_start_epoch(claude_pid),
             "pid": claude_pid}
+
+
+def _child_pids(pid, sp=None):
+    """Direct children of `pid` from /proc/<pid>/task/*/children: no fork (B3, gm msg_4ff9f7ac: the beat's
+    `pgrep -P` per process was ~32 forks/min). Falls back to pgrep only when the kernel lacks the file."""
+    import glob as _glob
+    files = _glob.glob(f"/proc/{pid}/task/*/children")
+    if files:
+        out = []
+        for f in files:
+            try:
+                with open(f) as fh:
+                    out += [int(x) for x in fh.read().split()]
+            except (OSError, ValueError):
+                continue
+        return out
+    if not _os_path_exists(f"/proc/{pid}"):
+        return []
+    import subprocess as _subprocess
+    ch = (sp or _subprocess).run(["pgrep", "-P", str(pid)], capture_output=True, text=True)
+    return [int(x) for x in ch.stdout.split()]
+
+
+def _os_path_exists(p):
+    import os as _os
+    return _os.path.exists(p)
 
 
 def _proc_start_epoch(pid):
