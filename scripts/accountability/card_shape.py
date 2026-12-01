@@ -126,7 +126,7 @@ def reminder_card(row: Dict[str, Any], evidence: List[Dict[str, Any]], *, decide
     else:
         title = f"Overdue: {row['what']} (for {person})"
         cost = f"{person} waits longer"
-    parts = [f"Decide by: {decide_by} · If no answer: it stays on your list, no second reminder"
+    parts = [f"Decide by: {decide_by} · If no answer: it stays on your list and is re-sent in 3 days"
              f" · Cost of waiting: {cost}", "", _obligation_line(row)]
     if evidence:
         parts += ["", "What was said:"]
