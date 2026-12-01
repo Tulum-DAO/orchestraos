@@ -60,6 +60,7 @@ import { resolveMsgStorePath } from './messages.js';
 import { agentScopeParam } from '../lib/agent-scope.js';
 import { gatewayUrl } from '../lib/gateway-url.js';
 import { replyToStore, validateReplyTo, type ReplyTo, type SentReply } from '../lib/reply-to-store.js';
+import { createSendDedupe, logDedupe, sendHash, sendIdOf, type SendDedupe, type StoredAnswer } from '../lib/sendDedupe.js';
 
 const ORCHESTRA_DIR = process.env.ORCHESTRA_DIR || loadConfig().dataDir;   // the same rule as lib/db.ts
 const UPLOADS_DIR = join(ORCHESTRA_DIR, 'state', 'uploads');
@@ -108,6 +109,8 @@ export interface SendBody {
   /** The person's "now": Escape first when the seat is mid-turn and the last look is safe (the gateway decides
    *  whether this caller may interrupt at all). */
   interrupt?: boolean;
+  /** The composer's id for this draft (lib/sendDedupe.ts): reused on a retry of the same words, new on an edit. */
+  client_send_id?: unknown;
 }
 
 // The quiet page line: one tag at the end of the text the agent receives. One line, so a pane delivery is not turned
@@ -227,6 +230,8 @@ export interface AgentSendDeps {
   noteTypedOnCall?(seat: string, text: string): void;
   /** Keep a send's reply_to on its turn (lib/reply-to-store.ts), at a 2xx only. Optional: absent = not kept. */
   recordReplyTo?(r: SentReply): void;
+  /** The resend map (lib/sendDedupe.ts). Optional: absent = the module's own. Tests pass a fresh one. */
+  sendDedupe?: SendDedupe;
 }
 
 // ── real deps ────────────────────────────────────────────────────────────
@@ -386,7 +391,56 @@ export function buildMessageText(text: string, attachments: Attachment[] | undef
 // ── the handler (exported standalone so tests can drive it with fake req/res,
 // no server/supertest needed — same pattern as unified-approvals.menu.test.ts) ──
 
+/** The words' resend key (lib/sendDedupe.ts): a repeat of a send that already got a 2xx is answered with that answer
+ *  and nothing reaches the agent again. Without a client_send_id (or with a malformed one) the send runs as before. */
+const defaultSendDedupe = createSendDedupe();
+
 export async function handleAgentSend(deps: AgentSendDeps, req: Request, res: Response): Promise<void> {
+  const body: SendBody = req.body || {};
+  const id = sendIdOf(body.client_send_id);
+  const who = id ? actingAgent(req) : null;
+  const agentId = String(req.params.id || '').trim();
+  if (!id || !who || !agentId) return sendOnce(deps, req, res);
+  const dedupe = deps.sendDedupe ?? defaultSendDedupe;
+  const hash = sendHash(String(body.text || '').trim(), (body.attachments || []).map((a) => String(a?.upload_id ?? '')));
+  const claim = await dedupe.claim(who, agentId, id, hash);
+  if (claim.kind === 'conflict') {
+    logDedupe(agentId, who, id, 'conflict');
+    res.status(409).json({ ok: false, state: 'refused', reason: 'send_id_reused',
+      error: 'This message id was already used for different words. Nothing was sent.' });
+    return;
+  }
+  if (claim.kind === 'replay') {
+    logDedupe(agentId, who, id, claim.waited ? 'replayed-after-wait' : 'replayed');
+    (res as any).setHeader?.('X-Orchestra-Replayed', '1');
+    const b = claim.answer.body;
+    res.status(claim.answer.status).json(b && typeof b === 'object' ? { ...(b as object), replayed: true } : b);
+    return;
+  }
+  // first: record what this send answers (status + body), whichever return path it takes
+  let answer: StoredAnswer | undefined;
+  let code = 200;
+  const status = res.status.bind(res);
+  const json = res.json.bind(res);
+  (res as any).status = (c: number) => { code = c; status(c); return res; };
+  (res as any).json = (b: unknown) => { answer = { status: code, body: b }; return json(b); };
+  try {
+    await sendOnce(deps, req, res);
+  } finally {
+    claim.finish(answer, answer ? mayHaveReachedAgent(answer) : false);
+  }
+}
+
+/** Kept for a replay: the words may be with the agent. Any 2xx (delivered, held, queued), and a 502 "unknown" (the
+ *  keys were typed, the submit was not confirmed: a resend could deliver twice). Never a refusal where nothing was
+ *  sent, or the person's retry of the restored words would get that refusal back for TTL_MS and could never send. */
+export function mayHaveReachedAgent(a: StoredAnswer): boolean {
+  if (a.status >= 200 && a.status < 300) return true;
+  const b = (a.body || {}) as { state?: unknown; delivery?: unknown };
+  return a.status === 502 && (b.state === 'unknown' || b.delivery === 'unknown');
+}
+
+async function sendOnce(deps: AgentSendDeps, req: Request, res: Response): Promise<void> {
   const agentId = String(req.params.id || '').trim();
   const body: SendBody = req.body || {};
   const text = String(body.text || '').trim();
