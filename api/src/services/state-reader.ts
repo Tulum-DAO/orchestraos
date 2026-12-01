@@ -92,23 +92,41 @@ export function getAgentState(id: string): Record<string, unknown> {
   return { ...(base || {}), ...(overlay || {}) };
 }
 
+/** Parsed state files, kept while a file's mtime and size are unchanged. The agent list reads every json in state/
+ *  (2,000+ files, one over 1 MB) on each request; re-parsing them all synchronously was seconds of event loop under
+ *  load (2026-12-01). A stat per file is what each read costs now. Entries for files no longer listed are dropped. */
+const stateCache = new Map<string, { mtimeMs: number; size: number; data: Record<string, unknown> | null }>();
+
+function readStateCached(filePath: string, seen: Set<string>): Record<string, unknown> | null {
+  seen.add(filePath);
+  let st: fs.Stats;
+  try { st = fs.statSync(filePath); } catch { stateCache.delete(filePath); return null; }
+  const hit = stateCache.get(filePath);
+  if (hit && hit.mtimeMs === st.mtimeMs && hit.size === st.size) return hit.data;
+  const data = readJsonSafe<Record<string, unknown>>(filePath);
+  stateCache.set(filePath, { mtimeMs: st.mtimeMs, size: st.size, data });
+  return data;
+}
+
 export function getAllAgentStates(): Record<string, Record<string, unknown>> {
+  const seen = new Set<string>();
   const dir = path.join(ORCHESTRA_DIR, 'state');
   const files = listJsonFiles(dir).filter((f) => !STATE_EXCLUDES.has(f));
   const states: Record<string, Record<string, unknown>> = {};
   for (const f of files) {
     const id = f.replace('.json', '');
-    const data = readJsonSafe<Record<string, unknown>>(path.join(dir, f));
-    if (data) states[id] = data;
+    const data = readStateCached(path.join(dir, f), seen);
+    if (data) states[id] = { ...data };          // a copy: a caller's change never reaches the cache
   }
   // Overlay state/agents/*.json (authoritative per-agent state)
   const agentsDir = path.join(ORCHESTRA_DIR, 'state', 'agents');
   const agentFiles = listJsonFiles(agentsDir);
   for (const f of agentFiles) {
     const id = f.replace('.json', '');
-    const data = readJsonSafe<Record<string, unknown>>(path.join(agentsDir, f));
+    const data = readStateCached(path.join(agentsDir, f), seen);
     if (data) states[id] = { ...(states[id] || {}), ...data };
   }
+  for (const k of stateCache.keys()) if (!seen.has(k)) stateCache.delete(k);
   return states;
 }
 
