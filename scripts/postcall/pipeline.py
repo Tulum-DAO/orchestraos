@@ -23,9 +23,9 @@ _MEETING_WORD = r"(?:meeting|call|sync|follow-?up|demo|session|time|slot)s?"
 _MEETING_END = r"(?=\s*(?:$|[.,;:!?)]|(?:with|for|to|on|at|by|in|from|between|before|after|and|or|next|this|"\
                r"tomorrow|today|tonight)\b))"
 _LOGISTICS = re.compile(
-    r"^\s*(?:(?:draft|send|prepare|create|write|make|get|put|add)\s+(?:\S+\s+){0,2}?)?"
-    r"(?:(?:calendar|meeting|zoom|meet|teams|call)\s+(?:invite|invitation|hold|link)s?\b"
-    r"|(?:(?:re)?schedul(?:e|es|ed|ing)|mov(?:e|es|ed|ing)|duplicat(?:e|es|ed|ing)|book(?:s|ed|ing)?"
+    r"^\s*(?:(?:draft|send|prepare|create|write|make|get|put|add)\s+(?:\S+\s+){0,2}?)?(?:"
+    r"(?:calendar|meeting|zoom|meet|teams|call)\s+(?:invite|invitation|hold|link)s?(?:\s+(?:details|info))?" + _MEETING_END
+    + r"|(?:(?:re)?schedul(?:e|es|ed|ing)|mov(?:e|es|ed|ing)|duplicat(?:e|es|ed|ing)|book(?:s|ed|ing)?"
     r"|set(?:ting)?\s+up)\s+(?:(?:a|an|the|our|their|his|her|my|your|next|this|that|new|another|follow-?up"
     r"|\w+'s|\w+day)\s+){0,3}" + _MEETING_WORD + _MEETING_END + r")", re.I)
 

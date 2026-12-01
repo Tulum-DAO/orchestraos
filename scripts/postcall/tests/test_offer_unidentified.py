@@ -101,3 +101,12 @@ def test_an_old_row_for_someone_you_mentioned_is_not_joined_by_its_label(led, wo
     rows = acct.open_obligations(path=world.register_path)
     assert len(rows) == 2
     assert acct.attach_log(old["id"], path=world.register_path) == []
+
+
+def test_unidentified_item_never_joins_the_same_work_for_another_named_party(led, world, monkeypatch):
+    acct.record(person="Dana", what="Send the revised proposal to Acme", direction="promised",
+                source="message", source_ref="msg:acme-1", path=world.register_path)
+    _told_on_another_call(led, world, monkeypatch, text="Send the revised proposal to Globex")
+    rows = acct.open_obligations(path=world.register_path)
+    assert sorted(r["what"] for r in rows) == ["Send the revised proposal to Acme",
+                                               "Send the revised proposal to Globex"]

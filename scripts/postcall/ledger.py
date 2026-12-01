@@ -1,6 +1,7 @@
 """Post-call ledger (design §1). One sqlite file per mode."""
 import json
 import os
+import re
 import secrets
 import sqlite3
 from datetime import datetime, timedelta, timezone
@@ -68,6 +69,15 @@ def _tulum(iso):
 ANY_PERSON_WINDOW = timedelta(days=14)
 
 
+_NAME = re.compile(r"(?<!^)(?<![.!?]\s)\b[A-Z][\w'&-]*")
+
+
+def _names(what):
+    """The capitalised words inside `what` (not its first word): the people, companies and products
+    the work is for. Two `what`s naming different parties are different work, however similar."""
+    return {w.lower().rstrip("'s") for w in _NAME.findall((what or "").strip())}
+
+
 def _same_work_row(acct, register, p):
     """An item with no known counterpart joins the open register row for the same work, whoever it is
     for: the most similar `what` at the register's own match threshold, same side, created within
@@ -79,7 +89,7 @@ def _same_work_row(acct, register, p):
                 or (r["direction"] == "owed") != (p["direction"] == "owed")):
             continue
         s = acct.similarity(p["what"], r["what"])
-        if s >= acct.MATCH_RATIO and s > best_score:
+        if s >= acct.MATCH_RATIO and s > best_score and _names(p["what"]) == _names(r["what"]):
             best, best_score = r["id"], s
     return best
 
