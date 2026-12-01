@@ -23,6 +23,7 @@ registered into the store AT PREWARM (register-then-spawn), so the out-of-lock
 */10 reconcile never sees a prewarming Green as "absent from store".
 """
 import os
+import sys
 
 from . import bg_quarantine
 from .bg_state import BgStateStore, is_armed, degraded_action
@@ -33,6 +34,13 @@ from .store import WalStore
 # to produce events before the beat REFUSES to prewarm. "Zero events after one beat" =>
 # refuse. 1 => the first empty beat kicks/awaits capture; the next still-empty beat refuses.
 WAL_ARM_MAX_BEATS = 1
+
+# SWAPPING WITH NO OUTCOME the fleet beat is cut at 600 s (timeout -k 30), and a
+# cut between write_state("SWAPPING") and the swap outcome left a seat SWAPPING for 7 h (four hand resets). A
+# SWAPPING is STALE only when the process that wrote it is dead, or, with no recorded pid (legacy), when it
+# is older than the cut plus a margin: a hand-run beat may legitimately be mid-swap for many minutes.
+SWAPPING_STALE_S = 600 + 30 + 270
+SWAPPING_NO_OUTCOME = "swapping-no-outcome"
 
 
 class ArmRefused(Exception):
@@ -53,8 +61,10 @@ class BgArm:
     def __init__(self, wal_dir, root, seams, cutover_active,
                  effect_timeout_s=120.0, forced=False, blue_pane_pid_fn=None,
                  green_ingested_seq_fn=None, blue_wal_event_count_fn=None,
-                 green_wake_fn=None, green_quota_fn=None):
+                 green_wake_fn=None, green_quota_fn=None, swap_pid_alive_fn=None):
         self._wal_dir = wal_dir
+        # fn(pid) -> bool for the stale-SWAPPING check; None = /proc/<pid>/stat (a zombie is dead).
+        self._swap_pid_alive_fn = swap_pid_alive_fn
         # Vendor-quota gate (gm msg_7b3ffa11): fn(green_alias) -> {exhausted, kind, limit_id,
         # reset_at} or None (unknown). None (legacy callers) => never gates.
         self._green_quota_fn = green_quota_fn
@@ -122,6 +132,25 @@ class BgArm:
         action = decision["action"]
         state = self._store.read()["state"]
 
+        # NO STATE WITHOUT AN EXIT PATH : beats are serialized, so a SWAPPING seen at the
+        # START of a beat is a swap whose beat died before writing an outcome. Count, DEGRADE, re-decide.
+        if state == "SWAPPING":
+            if not self._swapping_is_stale():
+                return                      # a swap is still running in another process: never touch it
+            if decision.get("never_gated") and self._identity_unchanged(obs):
+                # DEATH is never held: the swap never committed, so rescue the dead blue on THIS beat
+                # (_do_swap runs from any state and records a fresh SWAPPING).
+                print(f"[bg_arm] {self._root}: stale SWAPPING + death: re-driving the swap now", file=sys.stderr)
+            else:
+                print(f"[bg_arm] {self._root}: SWAPPING with no outcome -> DEGRADED ({SWAPPING_NO_OUTCOME}); "
+                      f"re-decided next beat", file=sys.stderr)
+                self._store.write_state("DEGRADED", reason=SWAPPING_NO_OUTCOME)
+                return
+        elif state == "DEGRADED" and self._last_reason() == SWAPPING_NO_OUTCOME:
+            if not self._redecide_after_no_outcome(obs, decision):
+                return
+            state = self._store.read()["state"]
+
         # leg (i): a swap SUPPRESSED because blue's live occupant != the canonical seat
         # (a fresh successor already took the seat) must never be silent — record a
         # durable breadcrumb (the offending live sid) for gm/telemetry. decide_bg has
@@ -165,6 +194,59 @@ class BgArm:
             self._do_prewarm_or_verify(state, obs)
         # noop / uncalibrated-solo-alarm: nothing to orchestrate here (the alarm
         # is surfaced by decide_bg's reason token; the beat records no transition)
+
+    def _last_reason(self):
+        return ((self._store.read().get("history") or [{}])[-1].get("reason")) or ""
+
+    def _swapping_is_stale(self):
+        """True when no process can still be running the recorded swap: its writer pid is dead (or is this
+        very process, which is not inside a swap while it runs beat()), or, with no pid recorded, the
+        SWAPPING is older than SWAPPING_STALE_S (swapping_at, else the first beat that saw it)."""
+        pid = self._store.read_meta("swapping_pid")
+        if pid is not None:
+            if int(pid) == os.getpid():
+                return True
+            return not self._pid_alive(int(pid))
+        ts = self._store.read_meta("swapping_at")
+        if ts is None:
+            # A SWAPPING written before swapping_at existed: age it from the first beat that saw it.
+            ts = self._store.read_meta("swapping_seen_at")
+            if ts is None:
+                self._store.write_meta("swapping_seen_at", self._now())
+                return False
+        return (self._now() - float(ts)) > SWAPPING_STALE_S
+
+    def _pid_alive(self, pid):
+        if self._swap_pid_alive_fn is not None:
+            return self._swap_pid_alive_fn(pid)
+        try:
+            with open(f"/proc/{int(pid)}/stat") as fh:
+                return fh.read().rsplit(")", 1)[1].split()[0] not in ("Z", "X")
+        except (OSError, IndexError, ValueError):
+            return False
+
+    def _now(self):
+        import time as _time
+        return _time.time()
+
+    def _identity_unchanged(self, obs):
+        start = self._store.read_meta("swapping_blue_generation_id")
+        now = obs.get("blue_generation_id")
+        return start is not None and now is not None and now == start
+
+    def _redecide_after_no_outcome(self, obs, decision):
+        """Identity unchanged (canonical still names the generation the swap started from): nothing was
+        committed. The seat goes back to the state the swap started from (READY only if it was READY, so an
+        unverified green never reads READY), and this beat dispatches from there: a ctx swap is re-driven
+        through every READY gate, a death swap fires. Identity moved, or unknown: stay DEGRADED and keep
+        paging; never guess a completion (the post-commit generation is not the blue to reap).
+        Returns True when the beat should go on dispatching."""
+        if not self._identity_unchanged(obs):
+            return False
+        back = self._store.read_meta("swapping_from_state")
+        back = back if back in ("SOLO", "PREWARMING", "READY") else "PREWARMING"
+        self._store.write_state(back, reason=f"re-decide:{SWAPPING_NO_OUTCOME}")
+        return True
 
     def _register_then_project_then_spawn(self, green):
         """Invariant #2 + F3 read-your-writes: register the provisional Green in
@@ -412,6 +494,13 @@ class BgArm:
             # death cold-spawn carries the same register->spawn race; guard it
             # with the F3 read-your-writes project_now (abort before spawn on raise).
             self._register_then_project_then_spawn(obs["green"])
+        _from = self._store.read()["state"]
+        self._store.write_meta("swapping_blue_generation_id", obs.get("blue_generation_id"))
+        self._store.write_meta("swapping_from_state", _from if _from != "SWAPPING" else
+                               self._store.read_meta("swapping_from_state"))
+        self._store.write_meta("swapping_pid", os.getpid())
+        self._store.write_meta("swapping_at", self._now())
+        self._store.write_meta("swapping_seen_at", None)
         self._store.write_state("SWAPPING", reason=decision["reason"])
 
         # M1b (leg-(ii)): FINAL-CUT hydrate — ship Blue's last WAL delta to Green ONE
