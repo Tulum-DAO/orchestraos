@@ -376,9 +376,24 @@ def _orphan_owner(op_key):
     return parts[1] if len(parts) == 3 and parts[0] == "menu" else None
 
 
+def _log_evidence(question, provider_session_id):
+    """The answer time the agent's own log records for this question (menu_answer_evidence), or None."""
+    try:
+        import menu_answer_evidence
+        return menu_answer_evidence.answered_at(provider_session_id, question)
+    except Exception:  # noqa: BLE001 -- evidence is optional; the grace decides without it
+        return None
+
+
+def _iso(ts):
+    from datetime import datetime, timezone
+    return datetime.fromtimestamp(float(ts), tz=timezone.utc).isoformat()
+
+
 def reconcile_orphans(store, previously_bridged, currently_present, db_path=None,
                       now=None, grace_ticks=None, grace_s=None,
-                      scanned_sessions=None, errored_sessions=None, max_resolves=None):
+                      scanned_sessions=None, errored_sessions=None, max_resolves=None,
+                      evidence_fn=None):
     """For each op_key bridged last cycle but absent now, mark its still-pending
     menu row 'resolved_elsewhere' — but ONLY after a grace window (1.1) and ONLY
     when the scan is trustworthy (1.2). Guarded UPDATE (status='pending' only) so
@@ -406,6 +421,12 @@ def reconcile_orphans(store, previously_bridged, currently_present, db_path=None
     fleet scan (nothing read at all) still refuses wholesale. Callers that pass
     neither keep the legacy count guard unchanged.
 
+    ANSWERED IN THE PANE (positive evidence, gm msg_eb96fe79). An orphan whose agent's own log shows the
+    AskUserQuestion that asked its question answered (`evidence_fn(question, provider_session_id)` -> that
+    tool_result's time; default menu_answer_evidence) is resolved on this tick, grace or no grace, with that time as
+    answered_at. The grace stays the fallback when there is no such evidence. Every resolve sets answered_at: the
+    evidence time, else when the menu was first seen gone.
+
     Grace state is persisted in a self-contained menu_bridge_absence table
     (op_key -> absent_ticks, first_absent_at) so a STATELESS */N cron carries the
     absence streak across ticks. Self-contained: opens the SAME DB the store uses
@@ -416,6 +437,7 @@ def reconcile_orphans(store, previously_bridged, currently_present, db_path=None
     grace_ticks = MENU_RECONCILE_GRACE_TICKS if grace_ticks is None else grace_ticks
     grace_s = MENU_RECONCILE_GRACE_S if grace_s is None else grace_s
     max_resolves = MENU_RECONCILE_MAX_RESOLVES_PER_TICK if max_resolves is None else max_resolves
+    evidence_fn = _log_evidence if evidence_fn is None else evidence_fn
     prev = set(previously_bridged)
     present = set(currently_present)
     path = _db_path(store, db_path)
@@ -449,8 +471,13 @@ def reconcile_orphans(store, previously_bridged, currently_present, db_path=None
         # 1.1 — grace: an orphan resolves only after GRACE_TICKS consecutive
         # absences AND GRACE_S elapsed since the first absence.
         # Pass 1 (read-only): decide each orphan's fate this tick.
-        plan = []   # (op_key, ticks, first_absent, ripe)
+        plan = []   # (op_key, ticks, first_absent, ripe, answered_at)
         for op_key in core.orphans(prev, present):
+            # The agent's log says the question was answered: resolve now (the pane read is not needed for that).
+            answered = _answered_in_log(c, op_key, evidence_fn)
+            if answered:
+                plan.append((op_key, 0, now, True, answered))
+                continue
             # L1b — with evidence, an orphan whose owner pane could not be read
             # this tick is HELD untouched: absence is only evidence when we
             # actually looked. (Owner not in tmux at all = cannot show a menu.)
@@ -464,22 +491,23 @@ def reconcile_orphans(store, previously_bridged, currently_present, db_path=None
             else:
                 ticks, first_absent = int(row[0]) + 1, float(row[1])
             ripe = ticks >= grace_ticks and (now - first_absent) >= grace_s
-            plan.append((op_key, ticks, first_absent, ripe))
+            plan.append((op_key, ticks, first_absent, ripe, _iso(first_absent)))
         # Per-tick resolve cap: too many ripe at once = mass-death signature.
-        n_ripe = sum(1 for _, _, _, r in plan if r)
+        n_ripe = sum(1 for p in plan if p[3])
         if n_ripe > max_resolves:
             _reconcile_log(f"WARN menu-reconcile REFUSED (resolve_cap:{n_ripe}>{max_resolves}): "
                            f"pending={len(prev)} present={len(present)} — kept all cards")
             c.rollback()
             return []
         # Pass 2 (write): resolve the ripe, persist streaks for the rest.
-        for op_key, ticks, first_absent, ripe in plan:
+        for op_key, ticks, first_absent, ripe, answered_at in plan:
             if ripe:
                 res = c.execute(
-                    "UPDATE approval_requests SET status='resolved_elsewhere' "
+                    "UPDATE approval_requests SET status='resolved_elsewhere', "
+                    "answered_at=COALESCE(answered_at, ?) "
                     "WHERE op_key=? AND kind='menu' AND status='pending' "
                     "AND origin='menu_bridge' AND op_key LIKE 'menu:%'",
-                    [op_key],
+                    [answered_at, op_key],
                 )
                 if res.rowcount > 0:
                     transitioned.append(op_key)
@@ -494,6 +522,24 @@ def reconcile_orphans(store, previously_bridged, currently_present, db_path=None
     finally:
         c.close()
     return transitioned
+
+
+def _answered_in_log(c, op_key, evidence_fn):
+    """The answer time `evidence_fn` finds for this orphan's pending bridge row (its question, its agent's session),
+    or None. Only a row this bridge made, still pending."""
+    try:
+        row = c.execute("SELECT menu, question, provider_session_id FROM approval_requests WHERE op_key=? "
+                        "AND kind='menu' AND status='pending' AND origin='menu_bridge' LIMIT 1", [op_key]).fetchone()
+        if not row or not row[2]:
+            return None
+        question = row[1]
+        try:
+            question = (json.loads(row[0] or "{}") or {}).get("question") or question
+        except ValueError:
+            pass
+        return evidence_fn(question, row[2]) or None
+    except Exception:  # noqa: BLE001 -- no evidence; the grace decides
+        return None
 
 
 # ---------------------------------------------------------------------------
