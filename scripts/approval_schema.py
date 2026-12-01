@@ -241,6 +241,137 @@ def reopen_card(c, rid, caller, reason, reg, now_iso=None, ledger_has_card=None)
     return True, None
 
 
+REPUSH_FROM = ("pending", "resumed")
+# Cleared on a repush so the next answer is a first answer: a left-over resumed_at/last_attempt_at skips the
+# answer's inbox row, a resume_acked_at hides it from the watchdog, resume_attempts would escalate it.
+_REPUSH_CLEAR = ("answer", "answer_text", "option_n", "answered_at", "resumed_at", "resume_acked_at",
+                 "last_attempt_at", "escalated_at", "resume_error", "answer_surface", "answered_by",
+                 "answer_device", "notified_at", "notify_skipped")
+
+
+def repush_card(c, rid, caller, title, reg, seq=None, now_iso=None, ledger_has_card=None):
+    """THE one REPUSH transition (gm msg_ac992165, overdue obligation reminders): the SAME card, in place, with a
+    new title, pending again. Same row, so the push's collapse id is the same and the banner is replaced. From
+    'pending' (push it again) or 'resumed' (answered and its author already resumed); the answer and every resume
+    stamp are cleared so the next answer resumes the author like a first one, and the earlier answer and title go
+    on a REPUSHED history line. notified_at is cleared too, so a push held by quiet hours is delivered later by
+    the backstop, never dropped.
+    Author only (the author, its bare root or current generation; not gm). Refused: a resume in flight
+    ('answered'), every other end state, cards with their own answer machinery (menu, gate, headless,
+    human_task), a superseded card, a card the outward-action ledger holds (ledger_has_card(rid) -> True |
+    False | None; None = cannot tell = refuse).
+    seq: the caller's reminder number. A seq at or below the card's last one is a retry: nothing changes and
+    the caller may push that seq again (the push is claimed per (card, seq)). None = last + 1, so two callers
+    repushing at once without --seq both take the same number: one wins, the other gets the retry result and its
+    title is not used (pass --seq when that matters).
+    Returns (ok, reason, seq, changed)."""
+    title = " ".join(str(title or "").split())
+    if not title:
+        return False, "a title is required: the text the reminder shows", None, False
+    if seq is not None and (not isinstance(seq, int) or seq < 1):
+        return False, "--seq must be a whole number from 1", None, False
+    cols = _cols(c, "approval_requests")
+    row = c.execute("SELECT * FROM approval_requests WHERE id=?", [rid]).fetchone()
+    if not row:
+        return False, f"no card {rid}", None, False
+    row = dict(row)
+    import seat_identity
+    same, why = seat_identity.may_annotate(reg, caller, row["from_agent"])
+    if not same or why == "orphan-steward":
+        return False, ((why if why and why != "orphan-steward" else None) or
+                       f"{caller} may not repush {rid}: only its author ({row['from_agent']}), the author's "
+                       f"root or current generation may"), None, False
+    try:
+        ev = json.loads(row.get("evidence") or "{}")
+    except ValueError:
+        ev = None
+    if not isinstance(ev, dict):
+        return False, f"{rid}: its evidence is not a JSON object, so the repush count cannot be kept", None, False
+    last = (ev.get("repush") or {}).get("seq") if isinstance(ev.get("repush"), dict) else None
+    last = last if isinstance(last, int) else 0
+    if seq is not None and seq <= last:
+        return True, None, seq, False          # a retry: the card already carries this reminder
+    status = row["status"]
+    if status not in REPUSH_FROM:
+        hint = (": its answer is still being handed to the author; repush after it is resumed"
+                if status == "answered" else "")
+        return False, f"{rid} is {status}{hint}; only a pending or resumed card can be repushed", None, False
+    menu = None
+    if row.get("menu"):
+        try:
+            menu = json.loads(row["menu"])
+        except ValueError:
+            menu = None
+        if not isinstance(menu, dict):
+            return False, f"{rid}: its menu is not a JSON object, so its question cannot be updated", None, False
+    # An AUTHORED menu (approval.py request --options: kind 'menu', no pane behind it) is answered in the app and
+    # resumes its author by inject, like a plain card: it may be repushed. A BRIDGED pane menu (a keypress into a
+    # live pane), a headless or safety-gate card, and a human_task have their own answer paths.
+    # A 'menu:' op_key is a terminal menu to the gateway and the dashboard, whatever its origin.
+    bridged = row.get("origin") in ("menu_bridge", "headless") or bool((menu or {}).get("source_session")) \
+        or "bridge" in (menu or {}) or str(row.get("op_key") or "").startswith("menu:")
+    if is_gate_row(row) or (row.get("kind") or "") == "human_task" or bridged:
+        what = ("a safety-gate" if is_gate_row(row) else "a human_task" if row.get("kind") == "human_task"
+                else "a pane-bridged or headless")
+        return False, f"{rid} is {what} card: it has its own answer path and is never repushed", None, False
+    if isinstance((menu or {}).get("parts"), list) and len(menu["parts"]) > 1:
+        return False, (f"{rid} is a multi-part menu: each part keeps its own question, so a new title cannot "
+                       f"replace them; file a new card"), None, False
+    if isinstance(ev, dict) and ev.get("send_approval"):
+        return False, (f"{rid} carries a signed send: a second 'Send this reply' would not send again; file a new "
+                       f"card"), None, False
+    if row.get("superseded_by"):
+        return False, f"{rid} was superseded by {row['superseded_by']}: repush that card", None, False
+    held = ledger_has_card(rid) if ledger_has_card else False
+    if held is None:
+        return False, f"{rid}: the outward-action ledger cannot be read, so repush is refused", None, False
+    if held:
+        return False, (f"{rid} has an outward-action ledger row: an answer would not run its action again; "
+                       f"file a new card instead"), None, False
+    seq = seq if seq is not None else last + 1
+    now_dt = _iso(now_iso) or datetime.now(timezone.utc)
+    stamp = now_iso or now_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+    if row.get("answer"):
+        said = f" with the note '{row['answer_text']}'" if row.get("answer_text") else ""
+        by = "".join(f" {k} {row[c_]}" for k, c_ in (("by", "answered_by"), ("from", "answer_surface"))
+                     if row.get(c_))
+        was = f"earlier answer '{row['answer']}'{said} at {row.get('answered_at')}{by}"
+    else:
+        was = "not answered"
+    line = f"\n\n— REPUSHED #{seq} {stamp} by {caller}: {was}; title was: {row['question']}"
+    first = (ev.get("repush") or {}).get("first_created_at") if isinstance(ev.get("repush"), dict) else None
+    ev["repush"] = {"seq": seq, "at": stamp, "first_created_at": first or row.get("created_at")}
+    # The reminder is asked anew, so its clock restarts: "unanswered" attention rules time from created_at and fire
+    # once per card, and the pending-expiry sweep reads expires_at. The first created_at stays in evidence.repush.
+    created, expires = _iso(row.get("created_at")), _iso(row.get("expires_at"))
+    ttl = (expires - created) if created and expires and expires > created else timedelta(hours=EXPIRY_HOURS)
+    sets = ["question=?", "status='pending'", "resume_attempts=0", "evidence=?", "created_at=?",
+            "summary=COALESCE(summary, question, '') || ?"]
+    sets.append("expires_at=?")
+    vals = [title, json.dumps(ev), now_dt.isoformat(), line, (now_dt + ttl).isoformat()]
+    if menu is not None and "question" in menu:     # the app shows a menu card's own question
+        menu["question"] = title
+        sets.append("menu=?")
+        vals.append(json.dumps(menu))
+    sets += [f"{col}=NULL" for col in _REPUSH_CLEAR if col in cols]
+    # one statement, guarded on what we read: an answer or another repush landing in between wins
+    res = c.execute(f"UPDATE approval_requests SET {', '.join(sets)} WHERE id=? AND status=? "
+                    f"AND COALESCE(evidence, '') = COALESCE(?, '')",
+                    vals + [rid, status, row.get("evidence")])
+    c.commit()
+    if res.rowcount != 1:
+        # A concurrent repush of the SAME seq won the race: that is this call's retry result, not a refusal.
+        now_row = c.execute("SELECT evidence FROM approval_requests WHERE id=?", [rid]).fetchone()
+        try:
+            won = json.loads((now_row and now_row["evidence"]) or "{}").get("repush", {}).get("seq")
+        except (ValueError, AttributeError):
+            won = None
+        if isinstance(won, int) and won >= seq:
+            return True, None, seq, False
+        return False, f"{rid} changed under us: not repushed", None, False
+    return True, None, seq, True
+
+
 def _iso(ts):
     try:
         d = datetime.fromisoformat(str(ts).replace("Z", "+00:00"))
@@ -859,6 +990,16 @@ class ApprovalStore:
         c = self._conn()
         try:
             return reopen_card(c, rid, caller, reason, seat_identity.registry_beside(self.db_path), now_iso,
+                               ledger_has_card=ledger_has_card)
+        finally:
+            c.close()
+
+    def repush(self, rid, caller, title, seq=None, now_iso=None, ledger_has_card=None):
+        """See repush_card. Returns (ok, reason, seq, changed)."""
+        import seat_identity
+        c = self._conn()
+        try:
+            return repush_card(c, rid, caller, title, seat_identity.registry_beside(self.db_path), seq, now_iso,
                                ledger_has_card=ledger_has_card)
         finally:
             c.close()

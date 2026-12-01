@@ -233,6 +233,54 @@ def notify(rid, store=None):
     _ledger_finish(claim, "done", "sent")
     store.set_notified(rid)
 
+def repush_notify(rid, seq, store=None):
+    """The push for one `approval.py repush` (gm msg_ac992165): at most once per (card, seq), so a caller retrying
+    the same reminder never buzzes twice. The push itself is the normal notify() path (policy gate, direct APNs
+    with the card id as collapse id, ntfy fallback). Returns:
+      sent         notify() stamped the card notified
+      already      this reminder is already out: a done row for (card, seq), or the card is stamped notified (repush
+                   clears notified_at, so a stamp means the new title went out: by an earlier try, the backstop
+                   after quiet hours, or another notifier)
+      not_pending  the card was answered or closed since: nothing to push
+      held         another repush of this (card, seq) is running now
+      uncertain    an earlier try of this (card, seq) died mid-send: it may have gone; this seq is never resent (the
+                   backstop owns the card's one allowed resend)
+      not_sent     nothing went out (policy held it, no device, ntfy failed): retry the same seq, or let the
+                   backstop deliver a held push
+    A done row does not block a new ledger claim, so 'already' is checked first; the claim covers two retries
+    racing each other."""
+    store = store or ApprovalStore()
+    L = _ledger()
+    args = {"card_id": rid, "seq": int(seq)}
+    h = L.canonical_hash("notify.repush", args)
+    if any(r.get("state") == "done" for r in L.show(action_hash=h)):
+        return "already"
+    row = store.get(rid) or {}
+    if row.get("status") != "pending":
+        return "not_pending"
+    if row.get("notified_at"):
+        return "already"
+    try:
+        claim = L.claim_direct("notify.repush", args, actor="approval_notify", policy="once")
+    except L.LedgerRefused as e:
+        print(f"[approval_notify] repush {rid} #{seq} not sent: {e.reason} (state: {e.state})", file=sys.stderr)
+        if e.state == "done":
+            return "already"
+        return "uncertain" if e.state == "uncertain" else "held"
+    try:
+        notify(rid, store=store)
+    except Exception as e:  # noqa: BLE001 — notify's own claims settled that push; this seq stays retryable
+        _ledger_finish(claim, "not_run", f"notify raised {type(e).__name__}")
+        print(f"[approval_notify] repush {rid} #{seq} not sent: {type(e).__name__}: {e}", file=sys.stderr)
+        return "not_sent"
+    row = store.get(rid) or {}
+    if row.get("notified_at"):
+        _ledger_finish(claim, "done", "sent")
+        return "sent"
+    _ledger_finish(claim, "not_run", "notify sent nothing (policy, no device or not pending)")
+    return "not_sent"
+
+
 def build_qnr_payload(row):
     """Questionnaire push (spec §5): title + 'N questions', NO per-question
     actions — the container answers via the app's paged flow, so the default
