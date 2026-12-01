@@ -165,6 +165,32 @@ class Ledger:
                           "VALUES(?,?,?, 'carding', ?,?) ON CONFLICT(call_id) DO UPDATE SET "
                           "card_hash=excluded.card_hash", (call_id, content_hash, content_hash, now, now))
 
+    def plan_obligations(self, planned, *, call_id, meta, content_hash):
+        """Register mode (DESIGN_postcall-register-switch.md): each new item's `obl:` intent and its
+        commitment row (state `recorded`, undecided) in one transaction, like plan_cards."""
+        with self._conn() as c:
+            for effect, key in planned:
+                self.plan(effect, call_id=call_id, conn=c)
+                if key is None:          # an auto-linked occurrence: its commitment row already exists
+                    continue
+                m = meta.get(key) or {}
+                c.execute(f"INSERT OR IGNORE INTO commitments(key, cmt, state, {', '.join(_META)}) "
+                          f"VALUES (?,?, 'recorded', {', '.join('?' * len(_META))})",
+                          (key, "cmt_" + secrets.token_hex(6), *[_meta_value(m, k) for k in _META]))
+            now = _now()
+            c.execute("INSERT INTO calls(call_id, content_hash, card_hash, status, created_at, updated_at) "
+                      "VALUES(?,?,?, 'recording', ?,?) ON CONFLICT(call_id) DO UPDATE SET "
+                      "card_hash=excluded.card_hash", (call_id, content_hash, content_hash, now, now))
+
+    def obligation_effect(self, *, key=None, obligation=None):
+        """The confirmed `obl:` effect for a commitment key or a register row id (oldest first)."""
+        for e in self.effects():
+            if e["kind"] != "obligation" or e["state"] != "confirmed":
+                continue
+            if (key and e["effect_id"] == f"obl:{key}") or (obligation and e["external_id"] == obligation):
+                return {**e, "payload": json.loads(e["payload_json"])}
+        return None
+
     def due_of(self, cmt):
         with self._conn() as c:
             row = c.execute("SELECT due_ts FROM commitments WHERE cmt=?", (cmt,)).fetchone()
@@ -286,6 +312,12 @@ class Ledger:
             row = c.execute("SELECT * FROM commitments WHERE key=?", (key,)).fetchone()
         return dict(row) if row else None
 
+    def _commitment_by_cmt(self, cmt):
+        with self._conn() as c:
+            c.row_factory = sqlite3.Row
+            row = c.execute("SELECT * FROM commitments WHERE cmt=?", (cmt,)).fetchone()
+        return dict(row) if row else None
+
     def decision(self, key):
         return (self._commitment(key) or {}).get("decision")
 
@@ -356,7 +388,9 @@ class Ledger:
             elif action["action"] == "assign":
                 self.plan(Effect(f"dispatch:{cmt}", "dispatch", {**base, "seat": action["seat"],
                                                                   "agent_work": action["agent_work"],
-                                                                  **({"route": True} if action.get("route") else {})}),
+                                                                  **({"route": True} if action.get("route") else {}),
+                                                                  **({"obligation": action["obligation"]}
+                                                                     if action.get("obligation") else {})}),
                           call_id=None, conn=c)
         return True
 
@@ -412,11 +446,18 @@ class Ledger:
                 c.execute("UPDATE effects SET rerouted=? WHERE effect_id=?", (rerouted, eff.effect_id))
             if rerouted:
                 eff = Effect(eff.effect_id, eff.kind, {**eff.payload, "seat": "gm", "rerouted_from": rerouted})
+        if eff.kind == "obligation":
+            # A register write, not an outside one: record() is idempotent by source_ref, so a crash
+            # anywhere here re-records the same row on the next sweep.
+            self._set_effect(eff.effect_id, "confirmed", self._record_obligation(adapter.register_path, eff.payload))
+            return
         found = adapter.find(eff)
         if found:
             self._release(eff)
             self._set_effect(eff.effect_id, "confirmed", found)
             return
+        if eff.kind in ("offer", "remind") and getattr(adapter, "throttled", False) and self._quiet():
+            return                  # quiet hours hold an offer or reminder; never a cap
         if eff.kind == "card" and getattr(adapter, "throttled", False) and self._card_held(eff):
             return                  # stays planned, no attempt counted; a later sweep sends it
         self._release(eff)          # stamped before the write, so a lost ack still marks the card out
@@ -429,6 +470,19 @@ class Ledger:
                 c.execute("UPDATE effects SET released_at=COALESCE(released_at, ?) WHERE effect_id=?",
                           (_throttle_now(), eff.effect_id))
 
+    def _record_obligation(self, register, payload):
+        from accountability import ledger as acct
+        p = {k: v for k, v in payload.items() if k not in ("dispatch", "match_key")}
+        if payload.get("match_key"):
+            earlier = self.obligation_effect(key=payload["match_key"])
+            p["match_id"] = earlier["external_id"] if earlier else None
+        return acct.record(path=register, **p)["id"]
+
+    def _quiet(self):
+        now = _tulum(_throttle_now())
+        minute = now.hour * 60 + now.minute
+        return minute >= QUIET_START_MIN or minute < QUIET_END_MIN
+
     def _card_held(self, eff):
         """True when a live card must wait: local quiet hours (22:00-07:30). A further page of a card
         revision that is already out (released or confirmed) is never held. No per-day count."""
@@ -440,9 +494,7 @@ class Ledger:
                             (len(prefix), prefix, eff.effect_id)).fetchone()
         if out:
             return False
-        now = _tulum(_throttle_now())
-        minute = now.hour * 60 + now.minute
-        return minute >= QUIET_START_MIN or minute < QUIET_END_MIN
+        return self._quiet()
 
     def _effect_failed(self, effect_id, error):
         self._failed_this_run.add(effect_id)

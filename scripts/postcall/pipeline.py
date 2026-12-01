@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import re
+import time
 
 from . import calendar_ics, card, deadlines, dedupe, extract, participants, seats, sources
 from .effects import Effect
@@ -24,7 +25,13 @@ class Result:
     dupes: dict = field(default_factory=dict)
 
 
-_DONE = ("carded", "no_card", "no_card_dupes", "skipped_floor")
+_DONE = ("carded", "recorded", "no_card", "no_card_dupes", "skipped_floor")
+
+
+def register_mode():
+    """POSTCALL_CARDS=register: cards come only from the obligations register
+    (DESIGN_postcall-register-switch.md). Anything else keeps the per-call card."""
+    return (os.environ.get("POSTCALL_CARDS") or "register").strip().lower() == "register"
 
 
 def process(call, *, ledger, extractor, effects):
@@ -74,6 +81,8 @@ def process(call, *, ledger, extractor, effects):
     items, new_items = [it for it, _ in fresh], [ci for _, ci in fresh]
     revision = ledger.card_revision(call.call_id, call.content_hash)
     card_items, meta, dupes = dedupe.link(ledger, call, items, new_items)
+    if register_mode():
+        return _record(call, ledger, effects, items, new_items, card_items, meta, dupes)
     if not card_items:
         ledger.set_call_status(call.call_id, "no_card_dupes", content_hash=call.content_hash)
         ledger.run_pending(effects)
@@ -91,6 +100,165 @@ def process(call, *, ledger, extractor, effects):
     ledger.set_call_status(call.call_id, "carded", content_hash=call.content_hash)
     ledger.run_pending(effects)
     return Result("carded", items=items, dupes=dupes)
+
+
+# --- the obligations register (DESIGN_postcall-register-switch.md) ------------------------------------
+
+def _record(call, ledger, effects, items, new_items, card_items, meta, dupes):
+    """One register row per new item (promised: Shaw's own; owed: a participant's promise to him),
+    and an evidence line on the existing row for an occurrence auto-linked to an earlier call."""
+    tz, _, _ = deadlines.zone_at_call(call.created_at, sources.shaw_location())
+    planned = []
+    for ci in card_items:
+        p = _obligation_payload(call, ci, tz)
+        if p:
+            planned.append((Effect(f"obl:{ci.key}", "obligation", p), ci.key))
+    kept = {ci.key for ci in card_items}
+    for ci in new_items:
+        if ci.key in kept:
+            continue
+        row = ledger._commitment(ci.key) or {}
+        target = ledger._commitment_by_cmt(row.get("linked_cmt")) if row.get("linked_cmt") else None
+        if target and not target.get("closed_at"):
+            p = _obligation_payload(call, ci, tz, match_key=target["key"])
+            if p:
+                planned.append((Effect(f"obl:{ci.key}", "obligation", p), None))
+    if not planned and not card_items:
+        ledger.set_call_status(call.call_id, "no_card_dupes", content_hash=call.content_hash)
+        ledger.run_pending(effects)
+        return Result("no_card_dupes", items=items, dupes=dupes)
+    ledger.plan_obligations(planned, call_id=call.call_id, meta=meta, content_hash=call.content_hash)
+    ledger.set_call_status(call.call_id, "recorded", content_hash=call.content_hash)
+    ledger.run_pending(effects)
+    return Result("recorded", items=items, dupes=dupes)
+
+
+def _epoch(iso):
+    return dt.datetime.fromisoformat(iso.replace("Z", "+00:00")).timestamp()
+
+
+def _owner_names():
+    return [n.strip() for n in (os.environ.get("POSTCALL_SHAW_NAMES") or "").split(",") if n.strip()]
+
+
+def _obligation_payload(call, ci, tz, match_key=None):
+    from zoneinfo import ZoneInfo
+
+    from accountability import card_shape
+    if ci.owner not in ("shaw", "participant"):
+        return None                                    # promises between two other people: context only
+    person = ci.counterpart if ci.counterpart and ci.counterpart != "unidentified" else f"someone on {call.title}"
+    due = _epoch(ci.due.due_ts) if ci.due.due_ts else None
+    by_when = dt.datetime.fromtimestamp(due, ZoneInfo(tz)).strftime("%Y-%m-%d %H:%M") if due else None
+    offer = None
+    # An offer only when an agent can really act and nothing on the item needs Shaw's own check (⚠).
+    if ci.owner == "shaw" and ci.agent_work and ci.seat and not card._flagged(ci):
+        who = "an agent" if ci.route else ci.seat
+        work = card_shape.short_offer(ci.agent_work, _owner_names())
+        offer = f"want {who} to {work[:1].lower() + work[1:]} {card_shape.back_by(due, now=time.time(), tz=tz)}?"
+    return {"person": person, "what": ci.text, "direction": "promised" if ci.owner == "shaw" else "owed",
+            "source": "postcall", "source_ref": f"{call.call_id}#{ci.key}", "ts": int(_epoch(call.created_at)),
+            "excerpt": f'"{ci.quote}" ({ci.citation})', "sender": "You" if ci.owner == "shaw" else person,
+            "label": f"Call: {call.title}", "by_when": by_when, "offer": offer,
+            "owning_agent": ci.seat if offer else None, "match_key": match_key,
+            "dispatch": {"key": ci.key, "seat": ci.seat, "agent_work": ci.agent_work, "route": ci.route,
+                         "item": {"text": ci.text, "counterpart": ci.counterpart, "due_ts": ci.due.due_ts,
+                                  "due_source": ci.due.due_source, "quote": ci.quote, "citation": ci.citation,
+                                  "call_title": call.title}}}
+
+
+def _owner_tz():
+    try:
+        return sources.shaw_location().get("tz") or "America/Cancun"
+    except (OSError, ValueError):
+        return "America/Cancun"
+
+
+def _decide_by(row, now, tz):
+    """24 h out, or the row's own deadline when that is sooner (and still ahead)."""
+    from accountability import card_shape
+    from accountability import ledger as acct
+    at = now + 86400
+    try:
+        from zoneinfo import ZoneInfo
+        due = dt.datetime.fromisoformat(row.get("by_when") or "").replace(tzinfo=ZoneInfo(tz)).timestamp()
+    except ValueError:
+        due = None
+    if due and now < due < at:
+        at = due
+    return card_shape.when_label(at, tz)
+
+
+def file_register(ledger, adapter, *, now=None):
+    """Offers for rows a call found first that an agent can act on, and the first overdue reminder of
+    an owed row (its one card); each through the effect log (op_key = effect id), then marked on the
+    register once confirmed. A crash between confirm and mark re-marks on the next sweep."""
+    from accountability import card_shape
+    from accountability import ledger as acct
+    now = time.time() if now is None else now
+    reg, tz = adapter.register_path, _owner_tz()
+    for row in acct.needing_card(path=reg, source_prefix="postcall"):
+        c = card_shape.offer_card(row, acct.evidence(row["id"], path=reg), decide_by=_decide_by(row, now, tz), tz=tz)
+        ledger.plan(Effect(f"offer:{row['id']}", "offer", {**c, "obligation": row["id"]}), call_id=None)
+    for row in acct.reminders_due(now, tz, path=reg, source_prefix="postcall"):
+        if row["card_id"] is None:
+            # An owed row's first overdue reminder IS its one card (register rule 4c).
+            c = card_shape.reminder_card(row, acct.evidence(row["id"], path=reg),
+                                         decide_by=_decide_by(row, now, tz), tz=tz)
+            ledger.plan(Effect(f"remind:{row['id']}", "remind", {**c, "obligation": row["id"]}), call_id=None)
+        # A carded row re-pushes its SAME card (rule 4a) once approval.py repush exists; until then
+        # it stays on the daily update, never a second card.
+    ledger.run_pending(adapter)
+    for e in ledger.effects():
+        if e["kind"] not in ("offer", "remind") or e["state"] != "confirmed":
+            continue
+        oid = json.loads(e["payload_json"])["obligation"]
+        row = acct.get(oid, path=reg)
+        if row is None:
+            continue
+        if e["kind"] == "offer" and row["card_id"] is None and row["status"] == "open":
+            acct.mark_offered(oid, e["external_id"], path=reg)
+        elif e["kind"] == "remind" and row["card_id"] is None:
+            acct.mark_offered(oid, e["external_id"], path=reg)     # the reminder is the owed row's card
+            acct.mark_reminded(oid, now=now, path=reg)
+
+
+def apply_register_answers(ledger, adapter):
+    """Shaw's answers on offer / reminder cards, each applied once: Yes hands the work to the seat
+    (one dispatch carrying the obligation id), Not now declines; a reminder's Done / Drop it closes
+    the row. A write-in changes nothing here (the card stays answered for a person to read)."""
+    from accountability import ledger as acct
+    reg = adapter.register_path
+    acked = {json.loads(e["payload_json"])["request"] for e in ledger.effects() if e["kind"] == "rack"}
+    for e in ledger.effects():
+        if e["kind"] not in ("offer", "remind") or e["state"] != "confirmed" or e["external_id"] in acked:
+            continue
+        _, opt = adapter.request_answer(e["external_id"])
+        if opt is None:
+            continue
+        oid, rid = json.loads(e["payload_json"])["obligation"], e["external_id"]
+        if e["kind"] == "offer":
+            obl = ledger.obligation_effect(obligation=oid)
+            d = (obl or {}).get("payload", {}).get("dispatch") or {}
+            if opt == 1 and d.get("key"):
+                ledger._decide(d["key"], {"action": "assign", "seat": d["seat"], "agent_work": d["agent_work"],
+                                          "route": d.get("route"), "obligation": oid}, rid, d.get("item"))
+                acct.mark_handed(oid, path=reg)
+            elif opt == 2:
+                if d.get("key"):
+                    ledger._decide(d["key"], {"action": "not_now"}, rid)
+                acct.mark_declined(oid, path=reg)
+            else:
+                continue
+        else:
+            if opt == 1:
+                acct.mark_done(oid, path=reg)
+            elif opt == 3:
+                acct.mark_dropped(oid, path=reg)
+            elif opt != 2:
+                continue
+        ledger.plan(Effect(f"rack:{rid}", "rack", {"request": rid}), call_id=None)
+    ledger.run_pending(adapter)
 
 
 def results_due(ledger, now):

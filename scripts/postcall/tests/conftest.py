@@ -41,6 +41,8 @@ def _fence_env(tmp):
         "SHAW_LOCATION_FILE": os.path.join(FIXTURES, "shaw-location.json"),
         "POSTCALL_CLIENTS_DIR": os.path.join(tmp, "no-clients"),                 # never the live client files
         "POSTCALL_REGISTRY_FILE": os.path.join(tmp, "no-registry", "registry.json"),  # nor the live registry
+        "ACCOUNTABILITY_DB": os.path.join(tmp, "no-register", "obligations.db"),       # nor the live register
+        "POSTCALL_CARDS": "call",          # the per-call card path; test_register_switch.py opts in
     }
 
 
@@ -61,7 +63,7 @@ def _no_outside_effects(monkeypatch, request, tmp_path):
         monkeypatch.delenv(key)
     monkeypatch.delenv("POSTCALL_SHAW_NAMES", raising=False)   # a test opts in; never the sweep's own value
     for key in ("APPROVAL_DB_PATH", "NTFY_TOKEN_FILE", "MSG_DB_PATH", "POSTCALL_STATE_DIR", "POSTCALL_CLIENTS_DIR",
-                "POSTCALL_REGISTRY_FILE", "POSTCALL_CALENDAR_URL_FILE"):
+                "POSTCALL_REGISTRY_FILE", "POSTCALL_CALENDAR_URL_FILE", "ACCOUNTABILITY_DB"):
         assert not _under_live(os.environ[key]), f"postcall fence: {key} points at a live path"
     assert not os.path.exists(os.environ["NTFY_TOKEN_FILE"]), "postcall fence: ntfy token must be absent"
     real_run, real_popen = subprocess.run, subprocess.Popen

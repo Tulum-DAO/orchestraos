@@ -139,7 +139,7 @@ def _default_extractor():
     return default_extractor
 
 
-def run_once(*, now=None, extractor=None, adapter=None, mode=None, root=None):
+def run_once(*, now=None, extractor=None, adapter=None, mode=None, root=None, backfill=None):
     now = time.time() if now is None else now
     mode = mode or effects.mode()
     extractor = extractor or _default_extractor()   # fail loudly before touching any state
@@ -169,6 +169,11 @@ def run_once(*, now=None, extractor=None, adapter=None, mode=None, root=None):
             pipeline.apply_submitted(led, adapter)
         except Exception as e:
             out["errors"].append({"call": None, "error": f"answers: {e!r}"})
+        if pipeline.register_mode():
+            try:
+                pipeline.apply_register_answers(led, adapter)
+            except Exception as e:
+                out["errors"].append({"call": None, "error": f"register answers: {e!r}"})
 
         # Cards nobody answered: retired 14 days after their Decide-by (gm ruling §9.6).
         out["retired"] = []
@@ -187,6 +192,14 @@ def run_once(*, now=None, extractor=None, adapter=None, mode=None, root=None):
 
         start_ts = ensure_start_ts(path, now)
         found = scan(root, start_ts, now)
+        if backfill:
+            # One named recording from before start_ts (gm's go-live order: the first live card), and
+            # only that one this run.
+            rec = os.path.join(root, os.path.basename(backfill))
+            if not os.path.isfile(os.path.join(rec, "transcript.md")):
+                out["status"] = "backfill_missing"
+                return out
+            found = {**found, "ready": [rec]}
         out["before_start"], out["settling"] = found["before_start"], found["settling"]
         out["errors"] += [{"call": name, "error": err} for name, err in found["bad"]]
 
@@ -207,6 +220,13 @@ def run_once(*, now=None, extractor=None, adapter=None, mode=None, root=None):
                 continue
             out["processed"] += 1
             out["statuses"][result.status] = out["statuses"].get(result.status, 0) + 1
+
+        # Cards from the obligations register: offers for new rows, one reminder per overdue row.
+        if pipeline.register_mode():
+            try:
+                pipeline.file_register(led, adapter, now=now)
+            except Exception as e:
+                out["errors"].append({"call": None, "error": f"register filing: {e!r}"})
 
         # Seat replies to our dispatches, then the one-per-card gm results notice where due (design §6).
         out["results_recorded"] = out["results_planned"] = 0
@@ -230,8 +250,10 @@ def run_once(*, now=None, extractor=None, adapter=None, mode=None, root=None):
 def main(argv=None):
     p = argparse.ArgumentParser(prog="python3 -m postcall.sweep", description=__doc__.split("\n")[0])
     p.add_argument("--once", action="store_true", help="run one sweep and exit (the only mode; cron calls it)")
-    p.parse_args(argv)
-    print(json.dumps(run_once(), sort_keys=True))
+    p.add_argument("--backfill", default=None,
+                   help="process this one recording directory name even if it is older than start_ts")
+    args = p.parse_args(argv)
+    print(json.dumps(run_once(backfill=args.backfill), sort_keys=True))
     return 0
 
 

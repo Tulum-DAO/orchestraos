@@ -17,7 +17,10 @@ class Recorder:
     """Test adapter: an in-memory outside world. Touches nothing outside the process."""
 
     def __init__(self):
+        import os
         self.sent = []
+        # The register this mode writes (DESIGN_postcall-register-switch.md): never the live one.
+        self.register_path = os.path.join(state_dir(), "test", "obligations.db")
 
     def send(self, effect):
         self.sent.append(effect)
@@ -31,6 +34,9 @@ class Recorder:
 
     def card_answers(self, external_id):
         return "pending", {}
+
+    def request_answer(self, external_id):
+        return "pending", None
 
 
 # --- mode + adapters ---------------------------------------------------------------------------
@@ -105,6 +111,7 @@ class Shadow:
     def __init__(self, path):
         self.path = path
         _os.makedirs(_os.path.dirname(path), exist_ok=True)
+        self.register_path = _os.path.join(_os.path.dirname(path), "obligations.db")
 
     def _rows(self):
         try:
@@ -129,6 +136,9 @@ class Shadow:
     def card_answers(self, external_id):
         return "pending", {}  # nobody answers a shadow card
 
+    def request_answer(self, external_id):
+        return "pending", None
+
 
 class Live:
     throttled = True        # ledger holds its cards in quiet hours; no daily cap (gm msg_e9abc29d)
@@ -136,8 +146,10 @@ class Live:
     any status, so recovery sees writes that landed but were never recorded (design §1)."""
 
     def __init__(self):
+        from accountability import ledger as acct
         self.cli = _os.environ.get("POSTCALL_APPROVAL_CLI") or _os.path.join(REPO, "scripts", "approval.py")
         self.msg_cli = _os.environ.get("POSTCALL_MSG_CLI") or _os.path.join(REPO, "msg_store.py")
+        self.register_path = acct.db_path()     # THE obligations register (ACCOUNTABILITY_DB)
 
     def _db(self):
         return _os.environ.get("APPROVAL_DB_PATH") or _os.path.expanduser("~/.orchestra/state/tasks.db")
@@ -176,6 +188,15 @@ class Live:
                       "--reason", effect.payload["reason"]], capture_output=True, text=True, timeout=60)
             self._last_line(r, qid, "approval.py retire")
             return f"retire-{qid}"
+        if effect.kind in ("offer", "remind"):
+            return self._send_request(effect)
+        if effect.kind == "rack":
+            rid = effect.payload["request"]
+            r = _run([_sys.executable, self.cli, "ack", rid, "--from", AUTHOR], capture_output=True, text=True,
+                     timeout=60)
+            if r.returncode != 0:
+                raise RuntimeError(f"approval.py ack failed rc={r.returncode}: {(r.stderr or '')[-300:]}")
+            return f"rack-{rid}"
         if effect.kind != "card":
             raise NotImplementedError(f"live adapter: {effect.kind} not wired yet")
         p = effect.payload
@@ -190,6 +211,25 @@ class Live:
         finally:
             _os.unlink(qfile)
         return self._last_line(r, "qnr_", "approval.py questionnaire")
+
+    def _send_request(self, effect):
+        """An offer or overdue reminder from the register: one menu card, op_key = the effect id."""
+        p = effect.payload
+        r = _run([_sys.executable, self.cli, "request", "--from", AUTHOR, "--worker-kind", "node",
+                  "--op-key", effect.effect_id, "--feature", "post_call", "--summary", p["summary"],
+                  "--options", ",".join(p["options"]), p["question"]], capture_output=True, text=True, timeout=120)
+        return self._last_line(r, "apr_", "approval.py request")
+
+    def request_answer(self, rid):
+        """(status, chosen option number or None) for a filed offer / reminder card, read-only."""
+        if not _os.path.exists(self._db()):
+            return "missing", None
+        with _sqlite3.connect(f"file:{self._db()}?mode=ro", uri=True) as c:
+            row = c.execute("SELECT status, option_n FROM approval_requests WHERE id=?", (rid,)).fetchone()
+        if row is None:
+            return "missing", None
+        status, opt = row
+        return status, int(opt) if opt is not None and str(opt).isdigit() else None
 
     def _send_task(self, effect):
         """One human task per commitment (feature=commitment, op_key = the cmt_ id, H1 contract)."""
@@ -243,7 +283,10 @@ class Live:
             f'Quote: "{it["quote"]}" ({it["citation"]})',
             "Scope: drafts, research or internal artefacts only; never send anything as Shaw.",
             f"Idempotency key: {effect.effect_id}. If you already have it, reply with the existing result.",
-            "Later due changes arrive as duenote:<cmt>:s<seq>; apply only a higher seq. Reply to: postcall-dev."])
+            "Later due changes arrive as duenote:<cmt>:s<seq>; apply only a higher seq."] + (
+            [f"Obligation: {p['obligation']}. When it is done, reply to intake-dev: \"obligation {p['obligation']}: "
+             "delivered\" + the path + a one-line summary + the reply text for the other person, if any."]
+            if p.get("obligation") else ["Reply to: postcall-dev."]))
         subject = (f"seat {lost} not live, please route: {p['agent_work']}" if lost
                    else f"please route: {p['agent_work']}" if p.get("route") else p["agent_work"])
         return self._message(effect, p["seat"], "task", subject, body)
@@ -314,6 +357,12 @@ class Live:
                                         "ORDER BY created_at LIMIT 1", (AUTHOR, effect.effect_id))
         if effect.kind == "task":
             return self._task_row(effect.payload["cmt"])
+        if effect.kind in ("offer", "remind"):
+            return self._task_row(effect.effect_id)
+        if effect.kind == "rack":
+            rid = effect.payload["request"]
+            acked = self._ro(self._db(), "SELECT resume_acked_at FROM approval_requests WHERE id=?", (rid,))
+            return f"rack-{rid}" if acked else None
         if effect.kind == "qack":
             qid = effect.payload["questionnaire"]
             st = self._ro(self._db(), "SELECT status FROM questionnaires WHERE id=?", (qid,))

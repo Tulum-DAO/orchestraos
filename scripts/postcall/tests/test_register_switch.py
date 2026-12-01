@@ -1,0 +1,241 @@
+"""Post-call on the shared obligations register (DESIGN_postcall-register-switch.md, gm msg_88b42fe8).
+
+With POSTCALL_CARDS=register a call writes one register row per new item (promised for Shaw's own,
+owed for what a participant promised him) through the effect log; cards come only from the
+register: one offer per row an agent can act on, one reminder per overdue row. Answers are applied
+once. All data is synthetic."""
+import os
+
+import pytest
+
+from accountability import ledger as acct
+from postcall import effects, ledger, pipeline
+
+from . import _calls
+
+DECK = "I'll send you the pricing deck by Friday."
+THEIRS = "I'll get you the signed contract tomorrow."
+NOW = 1796200000    # 2026-12-02, mid-morning local: outside quiet hours
+
+
+class World(effects.Recorder):
+    """The test adapter plus answers on filed offer / reminder cards."""
+
+    def __init__(self, register):
+        super().__init__()
+        self.register_path = register
+        self.answers = {}
+
+    def request_answer(self, external_id):
+        return self.answers.get(external_id, ("pending", None))
+
+
+@pytest.fixture(autouse=True)
+def register_mode(monkeypatch):
+    monkeypatch.setenv("POSTCALL_CARDS", "register")
+
+
+@pytest.fixture
+def world(tmp_path):
+    return World(str(tmp_path / "register" / "obligations.db"))
+
+
+@pytest.fixture
+def led(tmp_path):
+    return ledger.Ledger(str(tmp_path / "ledger.db"))
+
+
+def _two_items(**mine):
+    return [_calls.item(DECK, agent_takeable=True, agent_work="draft the pricing deck email", **mine),
+            _calls.item(THEIRS, owner="participant", deliverable="signed contract", operation="send",
+                        action_type="document_send", text="Dana sends the signed contract",
+                        timeframe="tomorrow")]
+
+
+def _process(led, world, items, monkeypatch, **kw):
+    _calls.verified(monkeypatch)
+    call, ex = _calls.call(items, **kw)
+    return pipeline.process(call, ledger=led, extractor=ex, effects=world)
+
+
+def _rows(world):
+    return acct.open_obligations(path=world.register_path)
+
+
+def test_a_call_records_register_rows_and_files_no_questionnaire(led, world, monkeypatch):
+    res = _process(led, world, _two_items(), monkeypatch)
+    assert res.status == "recorded"
+    assert {e["kind"] for e in led.effects()} == {"obligation"} and world.sent == []
+    rows = {r["direction"]: r for r in _rows(world)}
+    assert set(rows) == {"promised", "owed"}
+    assert rows["promised"]["person"] == "Dana Reyes"
+    assert rows["promised"]["offer"].startswith("want ")
+    assert "draft the pricing deck email" in rows["promised"]["offer"]
+    assert rows["owed"]["offer"] is None
+    ev = acct.evidence(rows["promised"]["id"], path=world.register_path)
+    assert ev[0]["source"] == "postcall" and ev[0]["source_ref"].startswith("pocket:c1#src_")
+    assert DECK in ev[0]["excerpt"]
+
+
+def test_an_unverified_item_is_recorded_without_an_offer(led, world, monkeypatch):
+    call, ex = _calls.call(_two_items()[:1])          # no verified roster: the item carries ⚠
+    pipeline.process(call, ledger=led, extractor=ex, effects=world)
+    (row,) = _rows(world)
+    assert row["direction"] == "promised" and row["offer"] is None
+
+
+def test_the_same_call_twice_adds_nothing(led, world, monkeypatch):
+    _process(led, world, _two_items(), monkeypatch)
+    _process(led, world, _two_items(), monkeypatch)
+    _process(led, world, _two_items(), monkeypatch, content_hash="h2")   # re-ingest, same items
+    assert len(_rows(world)) == 2
+
+
+def test_a_later_call_restating_it_attaches_evidence_to_the_same_row(led, world, monkeypatch):
+    _process(led, world, _two_items()[:1], monkeypatch)
+    _process(led, world, _two_items()[:1], monkeypatch, call_id="pocket:c2", when="2026-11-26T19:00:00Z")
+    (row,) = _rows(world)
+    assert [e["source_ref"].split("#")[0] for e in acct.evidence(row["id"], path=world.register_path)] == \
+        ["pocket:c1", "pocket:c2"]
+    assert [a["method"] for a in acct.attach_log(row["id"], path=world.register_path)] == ["explicit"]
+
+
+def test_filing_sends_one_offer_per_row_and_marks_it_offered(led, world, monkeypatch):
+    _process(led, world, _two_items(), monkeypatch)
+    pipeline.file_register(led, world, now=NOW)
+    pipeline.file_register(led, world, now=NOW)
+    offers = [e for e in world.sent if e.kind == "offer"]
+    assert len(offers) == 1
+    promised = next(r for r in _rows(world) if r["direction"] == "promised")
+    assert offers[0].effect_id == f"offer:{promised['id']}"
+    assert offers[0].payload["options"] == ["Yes", "Not now"]
+    assert offers[0].payload["question"].startswith("Dana Reyes: want ")
+    assert promised["status"] == "offered" and promised["card_id"] == world.find(offers[0])
+
+
+def test_quiet_hours_hold_an_offer(led, world, monkeypatch):
+    monkeypatch.setattr(ledger, "_throttle_now", lambda: "2026-12-03T04:00:00+00:00")   # 23:00 local
+    world.throttled = True
+    _process(led, world, _two_items(), monkeypatch)
+    pipeline.file_register(led, world, now=NOW)
+    assert [e for e in world.sent if e.kind == "offer"] == []
+    promised = next(r for r in _rows(world) if r["direction"] == "promised")
+    assert promised["status"] == "open"
+
+
+def _offered(led, world, monkeypatch):
+    _process(led, world, _two_items(), monkeypatch)
+    pipeline.file_register(led, world, now=NOW)
+    offer = next(e for e in world.sent if e.kind == "offer")
+    return offer, world.find(offer)
+
+
+def test_yes_hands_the_work_to_the_seat_once(led, world, monkeypatch):
+    offer, apr = _offered(led, world, monkeypatch)
+    world.answers[apr] = ("resumed", 1)
+    pipeline.apply_register_answers(led, world)
+    pipeline.apply_register_answers(led, world)
+    dispatches = [e for e in world.sent if e.kind == "dispatch"]
+    assert len(dispatches) == 1
+    oid = offer.payload["obligation"]
+    assert dispatches[0].payload["obligation"] == oid
+    assert dispatches[0].payload["agent_work"] == "draft the pricing deck email"
+    assert acct.get(oid, path=world.register_path)["status"] == "handed"
+    assert [e.payload["request"] for e in world.sent if e.kind == "rack"] == [apr]
+
+
+def test_not_now_declines_and_never_re_cards(led, world, monkeypatch):
+    offer, apr = _offered(led, world, monkeypatch)
+    world.answers[apr] = ("resumed", 2)
+    pipeline.apply_register_answers(led, world)
+    pipeline.file_register(led, world, now=NOW)
+    assert acct.get(offer.payload["obligation"], path=world.register_path)["status"] == "declined"
+    assert [e.kind for e in world.sent].count("offer") == 1
+    assert [e for e in world.sent if e.kind == "dispatch"] == []
+
+
+def test_a_write_in_answer_changes_nothing(led, world, monkeypatch):
+    offer, apr = _offered(led, world, monkeypatch)
+    world.answers[apr] = ("resumed", 3)
+    pipeline.apply_register_answers(led, world)
+    assert acct.get(offer.payload["obligation"], path=world.register_path)["status"] == "offered"
+    assert [e for e in world.sent if e.kind in ("dispatch", "rack")] == []
+
+
+def test_an_overdue_owed_row_gets_one_reminder_and_done_closes_it(led, world, monkeypatch):
+    _process(led, world, _two_items(), monkeypatch)
+    later = NOW + 30 * 86400
+    pipeline.file_register(led, world, now=later)
+    pipeline.file_register(led, world, now=later)
+    reminders = [e for e in world.sent if e.kind == "remind"]
+    owed = next(r for r in acct.open_obligations(path=world.register_path) if r["direction"] == "owed")
+    assert [e.payload["obligation"] for e in reminders].count(owed["id"]) == 1
+    rem = next(e for e in reminders if e.payload["obligation"] == owed["id"])
+    assert rem.payload["question"].startswith("Overdue: Dana Reyes owes you")
+    world.answers[world.find(rem)] = ("resumed", 1)
+    pipeline.apply_register_answers(led, world)
+    assert acct.get(owed["id"], path=world.register_path)["status"] == "done"
+
+
+def test_each_mode_has_its_own_register_and_none_is_the_live_one(live_roots):
+    for which in ("shadow", "test"):
+        path = effects.adapter_for(which).register_path
+        assert os.path.realpath(path).startswith(os.path.realpath(effects.state_dir()))
+        assert not any(os.path.realpath(path).startswith(r) for r in live_roots)
+    assert not any(os.path.realpath(os.environ["ACCOUNTABILITY_DB"]).startswith(r) for r in live_roots)
+
+
+def test_the_sweep_records_files_and_reports_no_errors_in_register_mode(tmp_path, monkeypatch, fixture_dir):
+    import json
+    import shutil
+
+    from postcall import extract, sweep
+    state, root = tmp_path / "state", tmp_path / "pocket"
+    root.mkdir()
+    monkeypatch.setenv("POSTCALL_STATE_DIR", str(state))
+    monkeypatch.setenv("POCKET_ROOT", str(root))
+    start = 1795996800.0                                     # 2026-11-30 00:00Z
+    sweep.ensure_start_ts(effects.ledger_path("test"), start)
+    dst = root / "sync"
+    shutil.copytree(os.path.join(fixture_dir, "pocket", "two-party-call"), dst)
+    meta = json.loads((dst / "meta.json").read_text())
+    meta["created_at"] = "2026-11-30T15:00:00Z"
+    (dst / "meta.json").write_text(json.dumps(meta))
+    for f in ("meta.json", "transcript.md"):
+        os.utime(dst / f, (start + 3600, start + 3600))
+    with open(os.path.join(fixture_dir, "llm", "two-party-ok.json")) as f:
+        raw = json.load(f)
+    adapter = effects.Recorder()
+    out = sweep.run_once(now=start + 86400, extractor=lambda c, existing=None: extract.Extraction(ok=True, raw=raw),
+                         adapter=adapter)
+    assert out["errors"] == [] and out["statuses"] == {"recorded": 1}
+    kinds = {e["kind"] for e in ledger.Ledger(out["ledger"]).effects()}
+    assert "card" not in kinds and "obligation" in kinds
+    assert acct.open_obligations(path=adapter.register_path)
+
+
+def test_backfill_processes_one_named_recording_from_before_start(tmp_path, monkeypatch, fixture_dir):
+    import json
+    import shutil
+
+    from postcall import extract, sweep
+    state, root = tmp_path / "state", tmp_path / "pocket"
+    root.mkdir()
+    monkeypatch.setenv("POSTCALL_STATE_DIR", str(state))
+    monkeypatch.setenv("POCKET_ROOT", str(root))
+    start = 1795996800.0
+    sweep.ensure_start_ts(effects.ledger_path("test"), start)
+    for name in ("old-a", "old-b"):
+        dst = root / name
+        shutil.copytree(os.path.join(fixture_dir, "pocket", "two-party-call"), dst)
+        meta = json.loads((dst / "meta.json").read_text())
+        meta["created_at"], meta["recording_id"] = "2026-11-24T15:00:00Z", name    # before start_ts
+        (dst / "meta.json").write_text(json.dumps(meta))
+    with open(os.path.join(fixture_dir, "llm", "two-party-ok.json")) as f:
+        raw = json.load(f)
+    ex = lambda c, existing=None: extract.Extraction(ok=True, raw=raw)    # noqa: E731
+    assert sweep.run_once(now=start + 86400, extractor=ex, adapter=effects.Recorder())["processed"] == 0
+    out = sweep.run_once(now=start + 86400, extractor=ex, adapter=effects.Recorder(), backfill="old-a")
+    assert out["processed"] == 1 and out["statuses"] == {"recorded": 1}
+    assert sweep.run_once(now=start + 86400, extractor=ex, adapter=effects.Recorder(),
+                          backfill="no-such")["status"] == "backfill_missing"
