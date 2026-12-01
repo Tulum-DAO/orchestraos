@@ -70,7 +70,7 @@ test('a newline inside a value stays on one line', async () => {
 });
 
 test('a write another site started is refused and logs nothing', async () => {
-  for (const headers of [{ 'Sec-Fetch-Site': 'cross-site' }, { 'Sec-Fetch-Site': 'same-site' }, { Origin: 'https://evil.test' }]) {
+  for (const headers of [{ 'Sec-Fetch-Site': 'cross-site' }, { 'Sec-Fetch-Site': 'same-site' }, { Origin: 'https://evil.test' }] as Record<string, string>[]) {
     const { app, lines } = rig();
     const r = await post(app, '/api/client-log/composer-gap', JSON.stringify(NOTE), headers);
     assert.equal(r.status, 403, JSON.stringify(headers));
