@@ -116,6 +116,12 @@ class _Tmux:
         return types.SimpleNamespace(returncode=0, stdout=out)
 
 
+#: Looks the submit witness takes per Enter (it polls the screen inside ENTER_CHECK_WAIT_S): a screen that must still
+#: show our words "after Enter" is supplied once per look.
+_L1 = len(G._submit_poll_steps(G.ENTER_CHECK_WAIT_S[0]))
+_L2 = len(G._submit_poll_steps(G.ENTER_CHECK_WAIT_S[1]))
+
+
 def _env(monkeypatch, jdir, states, captures, **kw):
     t = _Tmux(captures, jdir, **kw)
     monkeypatch.setattr(G, "_tmux", t)
@@ -137,7 +143,7 @@ def test_row_exists_while_typed_and_is_cleared_after_verified_submit(jdir, monke
 
 def test_row_kept_when_submit_unverified(jdir, monkeypatch):
     stuck = "out\n❯ run the audit\n"
-    t = _env(monkeypatch, jdir, ["idle"], [IDLE, stuck, stuck])
+    t = _env(monkeypatch, jdir, ["idle"], [IDLE] + [stuck] * (_L1 + _L2))
     ok, info = G.verified_inject("tgt", "run the audit")
     assert not ok and info["reason"] == "unverified_submit"
     assert [r["session"] for r in J.rows()] == ["tgt"]
@@ -154,7 +160,7 @@ def test_D1_retry_enter_is_pressed_for_our_own_stranded_text(jdir, monkeypatch):
     """First Enter swallowed -> our text sits in the composer -> state reads stranded_input. The
     retry must still press Enter (it used to `break`) and the submit verifies on attempt 2."""
     stuck = "out\n❯ run the audit\n"
-    t = _env(monkeypatch, jdir, ["idle", "stranded_input"], [IDLE, stuck, "out\n❯ \n"])
+    t = _env(monkeypatch, jdir, ["idle", "stranded_input"], [IDLE] + [stuck] * _L1 + ["out\n❯ \n"])
     ok, info = G.verified_inject("tgt", "run the audit")
     assert ok and info["attempts"] == 2, info
     assert sum(1 for c in t.calls if c[0] == "send-keys" and c[-1] == "Enter") == 2
@@ -163,7 +169,7 @@ def test_D1_retry_enter_is_pressed_for_our_own_stranded_text(jdir, monkeypatch):
 def test_D1_retry_still_refused_when_the_composer_does_not_START_with_our_text(jdir, monkeypatch):
     """Our text behind someone else's (a forced send over the operator's draft): not ours to Enter again."""
     other = "out\n❯ the operator typed this himself run the audit\n"
-    t = _env(monkeypatch, jdir, ["idle", "stranded_input"], [IDLE, other, other])
+    t = _env(monkeypatch, jdir, ["idle", "stranded_input"], [IDLE] + [other] * (_L1 + 1))
     ok, info = G.verified_inject("tgt", "run the audit")
     assert not ok
     assert sum(1 for c in t.calls if c[0] == "send-keys" and c[-1] == "Enter") == 1
@@ -283,7 +289,7 @@ def test_main_reconciles_BEFORE_the_port_binds(monkeypatch):
 # ------------------------------------------------------------------ clear-own: never strand, never drop
 def test_unverified_submit_clears_OUR_text_and_returns_it(jdir, monkeypatch):
     stuck = "out\n❯ run the audit\n"
-    t = _env(monkeypatch, jdir, ["idle", "stranded_input"], [IDLE, stuck, stuck, stuck, "out\n❯ \n"])
+    t = _env(monkeypatch, jdir, ["idle", "stranded_input"], [IDLE] + [stuck] * (_L1 + _L2 + 1) + ["out\n❯ \n"])
     ok, info = G.verified_inject("tgt", "run the audit")
     assert not ok and info["reason"] == "unverified_submit"
     assert info["cleared"] is True and info["text_returned"] == "run the audit"
@@ -293,7 +299,7 @@ def test_unverified_submit_clears_OUR_text_and_returns_it(jdir, monkeypatch):
 
 def test_unverified_submit_never_clears_text_that_is_not_ours(jdir, monkeypatch):
     other = "out\n❯ the operator typed this himself run the audit\n"
-    t = _env(monkeypatch, jdir, ["idle", "stranded_input"], [IDLE, other, other, other])
+    t = _env(monkeypatch, jdir, ["idle", "stranded_input"], [IDLE] + [other] * (_L1 + 2))
     ok, info = G.verified_inject("tgt", "run the audit")
     assert not ok and info["cleared"] is False and "text_returned" not in info
     assert not any(c[-1] == "C-u" for c in t.calls)
