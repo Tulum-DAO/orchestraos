@@ -1,7 +1,7 @@
-"""Live throttle (gm msg_56a3dfe7, 11-30): post-call cards keep intake's caps. At most 5 calls get a
-card per local day, and none lands 22:00-07:30 local. A held card stays planned (no attempt is
-counted) and goes out on the first sweep that is allowed. Only the live adapter is throttled;
-shadow and test adapters never are. Other effect kinds are never held."""
+"""Live hold (gm msg_56a3dfe7, corrected by msg_e9abc29d/msg_c97aa97c, 12-01): no live card lands
+22:00-07:30 local. Quiet hours are a hold, never a cap: there is NO per-day count. A held card stays
+planned (no attempt is counted) and goes out on the first sweep that is allowed. Only the live adapter
+is held; shadow and test adapters never are. Other effect kinds are never held."""
 import datetime as dt
 
 import pytest
@@ -53,29 +53,21 @@ def test_quiet_window_edges(led, monkeypatch, hh, mm, held):
     assert (world.sent == []) is held
 
 
-def test_at_most_five_calls_carded_per_tulum_day(led, monkeypatch):
+def test_no_daily_cap_every_call_is_carded_outside_quiet_hours(led, monkeypatch):
     _at(monkeypatch, 10)
     world = LiveLike()
-    for n in range(7):
+    for n in range(20):
         led.plan(_card(f"c{n}"), call_id=f"pocket:c{n}")
     led.run_pending(world)
-    assert len(world.sent) == 5
-    held = [r for r in led.effects() if r["state"] == "planned"]
-    assert len(held) == 2 and all(r["attempts"] == 0 for r in held)
-    _at(monkeypatch, 8, 0, day=3)                    # next local day
+    assert len(world.sent) == 20
+    _at(monkeypatch, 21, 59)                          # same local day, still no count
+    led.plan(_card("late"), call_id="pocket:late")
     led.run_pending(world)
-    assert len(world.sent) == 7
+    assert "card:pocket:late:r0:p1" in [e.effect_id for e in world.sent]
 
 
-def test_a_second_page_of_an_already_carded_call_is_not_capped(led, monkeypatch):
-    _at(monkeypatch, 10)
-    world = LiveLike()
-    for n in range(5):
-        led.plan(_card(f"c{n}"), call_id=f"pocket:c{n}")
-    led.run_pending(world)
-    led.plan(_card("c0", page=2), call_id="pocket:c0")
-    led.run_pending(world)
-    assert "card:pocket:c0:r0:p2" in [e.effect_id for e in world.sent]
+def test_no_per_day_count_is_defined():
+    assert not hasattr(ledger, "MAX_CARDED_CALLS_PER_DAY")
 
 
 def test_shadow_and_test_adapters_are_never_throttled(led, monkeypatch):
@@ -110,16 +102,18 @@ class LostAck(LiveLike):
         raise RuntimeError("ack lost")
 
 
-def test_a_sent_but_unconfirmed_card_uses_quota(led, monkeypatch):
-    _at(monkeypatch, 10)
-    world = LostAck()
-    for n in range(6):
-        led.plan(_card(f"c{n}"), call_id=f"pocket:c{n}")
+def test_a_sent_but_unconfirmed_card_is_released_and_its_next_page_is_not_held(led, monkeypatch):
+    _at(monkeypatch, 21, 50)
+    led.plan(_card("a"), call_id="pocket:a")
+    led.run_pending(LostAck())                        # written, ack lost: the row stays sent
+    _at(monkeypatch, 23, 30)                          # quiet hours
+    world = LiveLike()
+    led.plan(_card("a", page=2), call_id="pocket:a")
     led.run_pending(world)
-    assert len(world.sent) == 5                       # the 6th waits although none confirmed
+    assert "card:pocket:a:r0:p2" in [e.effect_id for e in world.sent]
 
 
-def test_further_page_of_a_released_card_is_never_held_quiet_or_next_day_cap(led, monkeypatch):
+def test_further_page_of_a_released_card_is_never_held_in_quiet_hours(led, monkeypatch):
     _at(monkeypatch, 21, 50)
     world = LiveLike()
     led.plan(_card("a"), call_id="pocket:a")
@@ -128,44 +122,3 @@ def test_further_page_of_a_released_card_is_never_held_quiet_or_next_day_cap(led
     led.plan(_card("a", page=2), call_id="pocket:a")
     led.run_pending(world)
     assert "card:pocket:a:r0:p2" in [e.effect_id for e in world.sent]
-    _at(monkeypatch, 10, 0, day=3)                    # next day, cap already full
-    for n in range(5):
-        led.plan(_card(f"d{n}"), call_id=f"pocket:d{n}")
-    led.run_pending(world)
-    led.plan(_card("a", page=3), call_id="pocket:a")
-    led.run_pending(world)
-    assert "card:pocket:a:r0:p3" in [e.effect_id for e in world.sent]
-
-
-def test_a_new_revision_of_yesterdays_call_counts_against_todays_cap(led, monkeypatch):
-    _at(monkeypatch, 10)
-    world = LiveLike()
-    led.plan(_card("a"), call_id="pocket:a")
-    led.run_pending(world)
-    _at(monkeypatch, 10, 0, day=3)
-    for n in range(5):
-        led.plan(_card(f"d{n}"), call_id=f"pocket:d{n}")
-    led.run_pending(world)
-    led.plan(Effect(effect_id="card:pocket:a:r1:p1", kind="card", payload={"title": "a r1"}), call_id="pocket:a")
-    led.run_pending(world)
-    assert "card:pocket:a:r1:p1" not in [e.effect_id for e in world.sent]
-
-
-def test_quota_counts_the_release_day_not_a_later_recovery(led, monkeypatch):
-    _at(monkeypatch, 21, 0)
-    world = LostAck()
-    for n in range(5):
-        led.plan(_card(f"c{n}"), call_id=f"pocket:c{n}")
-    led.run_pending(world)                            # released on day 2, acks lost
-    released = {r["effect_id"]: r["released_at"] for r in led.effects()}
-    _at(monkeypatch, 9, 0, day=3)
-    led = ledger.Ledger(led.path)                     # next sweep: a fresh Ledger, as in production
-    ok = LiveLike()
-    ok.find = lambda eff: f"ext:{eff.effect_id}"     # recovery finds them on day 3
-    led.run_pending(ok)
-    rows = {r["effect_id"]: r for r in led.effects()}
-    assert all(rows[e]["state"] == "confirmed" and rows[e]["released_at"] == at for e, at in released.items())
-    led.plan(_card("new"), call_id="pocket:new")
-    led.run_pending(LiveLike())
-    row = [r for r in led.effects() if r["effect_id"] == "card:pocket:new:r0:p1"][0]
-    assert row["state"] == "confirmed"                # day 3 quota untouched by day-2 releases

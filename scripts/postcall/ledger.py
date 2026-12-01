@@ -36,7 +36,7 @@ _META = ("owner", "counterpart", "action_type", "operation", "deliverable", "rec
 _CALL_COLUMNS = (("card_hash", "TEXT"),)
 # Per-effect failure bookkeeping (run_pending), added to rows from before it existed.
 _EFFECT_COLUMNS = (("attempts", "INTEGER NOT NULL DEFAULT 0"), ("last_error", "TEXT"), ("rerouted", "TEXT"),
-                   ("released_at", "TEXT"))   # when a card was released to the outside (throttle quota)
+                   ("released_at", "TEXT"))   # when a card was released to the outside (live hold)
 MAX_EFFECT_ATTEMPTS = 5
 MAX_CALL_ATTEMPTS = 3   # failed_retry(n) -> failed_final (design §1 states); the sweep skips it after
 CLOSED_WINDOW = timedelta(days=14)
@@ -48,8 +48,8 @@ def _now():
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
-# Live throttle (gm msg_56a3dfe7, 11-30): post-call keeps intake's caps (message_intake/throttle.py).
-MAX_CARDED_CALLS_PER_DAY = 5
+# Live hold (gm msg_56a3dfe7, corrected by msg_e9abc29d, 12-01): quiet hours are a hold, never a cap;
+# there is no per-day count.
 QUIET_START_MIN = 22 * 60          # 22:00 local
 QUIET_END_MIN = 7 * 60 + 30        # 07:30 local
 _THROTTLE_TZ = "America/Cancun"
@@ -419,7 +419,7 @@ class Ledger:
             return
         if eff.kind == "card" and getattr(adapter, "throttled", False) and self._card_held(eff):
             return                  # stays planned, no attempt counted; a later sweep sends it
-        self._release(eff)          # quota is charged before the write, so a lost ack still counts
+        self._release(eff)          # stamped before the write, so a lost ack still marks the card out
         self._set_effect(eff.effect_id, "sent")
         self._set_effect(eff.effect_id, "confirmed", adapter.send(eff))
 
@@ -430,27 +430,19 @@ class Ledger:
                           (_throttle_now(), eff.effect_id))
 
     def _card_held(self, eff):
-        """True when a live card must wait: local quiet hours (22:00-07:30), or 5 calls already had a
-        card released today (local day) and this card's call is not one of them. A further page of a
-        card revision that is already out is never held. Quota counts the release (before the write),
-        so a card whose acknowledgement was lost still uses it."""
+        """True when a live card must wait: local quiet hours (22:00-07:30). A further page of a card
+        revision that is already out (released or confirmed) is never held. No per-day count."""
         revision = eff.effect_id.rsplit(":p", 1)[0]
         with self._conn() as c:
-            call = c.execute("SELECT call_id FROM effects WHERE effect_id=?", (eff.effect_id,)).fetchone()[0]
             prefix = revision + ":p"
             out = c.execute("SELECT 1 FROM effects WHERE kind='card' AND substr(effect_id, 1, ?)=? "
                             "AND effect_id<>? AND COALESCE(released_at, confirmed_at) IS NOT NULL",
                             (len(prefix), prefix, eff.effect_id)).fetchone()
-            rows = c.execute("SELECT call_id, COALESCE(released_at, confirmed_at) FROM effects WHERE "
-                             "kind='card' AND COALESCE(released_at, confirmed_at) IS NOT NULL").fetchall()
         if out:
             return False
         now = _tulum(_throttle_now())
         minute = now.hour * 60 + now.minute
-        if minute >= QUIET_START_MIN or minute < QUIET_END_MIN:
-            return True
-        today = {c for c, at in rows if _tulum(at).date() == now.date()}
-        return call not in today and len(today) >= MAX_CARDED_CALLS_PER_DAY
+        return minute >= QUIET_START_MIN or minute < QUIET_END_MIN
 
     def _effect_failed(self, effect_id, error):
         self._failed_this_run.add(effect_id)
