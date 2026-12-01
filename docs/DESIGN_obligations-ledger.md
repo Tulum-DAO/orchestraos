@@ -19,13 +19,16 @@ email. Code: `scripts/accountability/ledger.py` (rows) and `scripts/accountabili
 6. **Names match exactly.** A bare first name ("Chris") never joins a full name ("Chris Lee") by
    similarity; a writer that knows they are the same person passes `match_id`.
 7. **One overdue reminder per row.** `needing_reminder(now=, tz=)` returns open rows past an ISO
-   `by_when` (a date runs to the end of that local day; free text like "next week" is never
-   reminded); file `card_shape.reminder_card(...)`, then `mark_reminded(id)`.
+   `by_when` (a date, `2026-12-01` or `20261201`, runs to the end of that local day; free text like
+   "next week" is never reminded). The filer calls `claim_reminder(id)` (atomic; True for exactly
+   one caller) BEFORE filing `card_shape.reminder_card(...)` from its own outbox keyed
+   `remind:<id>`, so a crash re-sends and two filers never double. `source_prefix=` as in
+   `needing_card`.
 8. **Filing order:** `needing_card()` returns promised before asked, a deliverable (draft, send,
    write, review, ...) before other work, dated before undated.
 9. **Offer wording helpers:** `card_shape.back_by(due_ts, now=, tz=)` is two hours before the due
    time and never a time already past ("within 2 hours" instead); `card_shape.short_offer(work)`
-   drops a trailing parenthetical and a "for <owner>" tail, matching `OWNER_NAMES` on whole words.
+   drops a "for <owner>" tail (`OWNER_NAMES`, whole name only), then a trailing parenthetical.
 10. **Yes hands the work to the owning agent by mail.** The agent returns the finished work; a
    result card brings it to the owner, with the reply to the sender when a message spawned it.
    Nothing acts as the owner.

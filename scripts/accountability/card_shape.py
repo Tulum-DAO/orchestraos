@@ -53,16 +53,17 @@ def _owner_names(names: Optional[List[str]]) -> List[str]:
 
 
 def short_offer(work: str, owner_names: Optional[List[str]] = None, cap: int = TITLE_OFFER_CHARS) -> str:
-    """The push names the offer, not its full spec: drop a trailing parenthetical and a "for <owner>
-    ..." tail (whole words only, so "for Ownerly" stays). Never cuts to nothing."""
+    """The push names the offer, not its full spec: drop a "for <owner> ..." tail (whole name only,
+    so "for Ownerly" stays), then a trailing parenthetical. Never cuts to nothing."""
     out = work.strip()
-    if " (" in out and out[:out.index(" (")].strip():
-        out = out[:out.index(" (")]
     names = _owner_names(owner_names)
     if names:
-        m = re.search(r"\s+for\s+(?:" + "|".join(re.escape(n) for n in names) + r")\b", out, re.I)
+        m = re.search(r"\s+for\s+(?:" + "|".join(re.escape(n) for n in names) + r")(?!\w)", out, re.I)
         if m and out[:m.start()].strip():
             out = out[:m.start()]
+    m = re.search(r"\s+\([^()]*\)\s*$", out)          # a TRAILING parenthetical only
+    if m and out[:m.start()].strip():
+        out = out[:m.start()]
     out = out.strip().rstrip(".,;:") or work.strip()
     if len(out) > cap:
         out = out[:cap].rsplit(" ", 1)[0] + "…"

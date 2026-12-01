@@ -45,7 +45,7 @@ MATCHABLE_STATUSES = ("open", "offered", "declined", "handed")  # a delivered ro
 MATCH_RATIO = 0.72      # difflib ratio on normalised `what`
 MATCH_JACCARD = 0.5     # content-token overlap on `what`
 DIRECTIONS = ("promised", "asked", "owed")
-REMINDABLE_STATUSES = ("open", "offered", "declined", "handed")
+REMINDABLE_STATUSES = OPEN_STATUSES   # a delivered draft awaiting review is still open work
 # A promised deliverable leads the filing order (the owner's example: API docs promised on a call).
 DELIVERABLE_VERBS = {"draft", "send", "write", "review", "share", "deliver", "finish", "email"}
 
@@ -313,8 +313,22 @@ def mark_dropped(oid: str, path: Optional[str] = None) -> None:
     _set(oid, path, status="dropped")
 
 
+def claim_reminder(oid: str, path: Optional[str] = None) -> bool:
+    """Atomically claim the one overdue reminder for a row. True for exactly one caller; a filer
+    claims BEFORE it files (with its own outbox keyed `remind:<id>` so a crash re-sends, never
+    doubles)."""
+    con = connect(path)
+    try:
+        with con:
+            n = con.execute("UPDATE obligations SET reminded_at=?, updated_at=? WHERE id=?"
+                            " AND reminded_at IS NULL", (int(time.time()), int(time.time()), oid)).rowcount
+        return n == 1
+    finally:
+        con.close()
+
+
 def mark_reminded(oid: str, path: Optional[str] = None) -> None:
-    _set(oid, path, reminded_at=int(time.time()))
+    claim_reminder(oid, path)
 
 
 # --------------------------------------------------------------------------- reads
@@ -388,8 +402,8 @@ def _deadline(by_when: Optional[str], tz: str) -> Optional[float]:
     from zoneinfo import ZoneInfo
     s = (by_when or "").strip()
     try:
-        if re.fullmatch(r"\d{4}-\d{2}-\d{2}", s):
-            d = datetime.fromisoformat(s).replace(tzinfo=ZoneInfo(tz)) + timedelta(days=1)
+        if re.fullmatch(r"\d{4}-?\d{2}-?\d{2}", s):   # a date alone, dashed or compact
+            d = datetime.strptime(s.replace("-", ""), "%Y%m%d").replace(tzinfo=ZoneInfo(tz)) + timedelta(days=1)
         else:
             d = datetime.fromisoformat(s)
             if d.tzinfo is None:
@@ -400,17 +414,22 @@ def _deadline(by_when: Optional[str], tz: str) -> Optional[float]:
 
 
 def needing_reminder(path: Optional[str] = None, *, now: Optional[float] = None,
-                     tz: Optional[str] = None) -> List[Dict[str, Any]]:
+                     tz: Optional[str] = None, source_prefix: Optional[str] = None) -> List[Dict[str, Any]]:
     """Open rows (any direction) past their stated deadline that were never reminded: one reminder
-    per row."""
+    per row. With `source_prefix`, only rows FIRST seen by that source (one filer per row)."""
     tz = tz or os.environ.get("OWNER_TZ") or "America/Cancun"
     now = now if now is not None else time.time()
     con = connect(path)
     try:
         marks = ",".join("?" * len(REMINDABLE_STATUSES))
-        rows = con.execute(f"SELECT {_PUBLIC_COLS} FROM obligations WHERE status IN ({marks})"
-                           " AND reminded_at IS NULL AND by_when IS NOT NULL ORDER BY created_at",
-                           REMINDABLE_STATUSES)
+        sql = (f"SELECT {_PUBLIC_COLS} FROM obligations o WHERE status IN ({marks})"
+               " AND reminded_at IS NULL AND by_when IS NOT NULL")
+        args: tuple = REMINDABLE_STATUSES
+        if source_prefix:
+            sql += (" AND (SELECT source FROM evidence e WHERE e.obligation_id=o.id"
+                    " ORDER BY e.id LIMIT 1) LIKE ?")
+            args += (source_prefix + "%",)
+        rows = con.execute(sql + " ORDER BY created_at", args)
         out = []
         for r in rows:
             due = _deadline(r["by_when"], tz)

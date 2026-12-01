@@ -156,3 +156,44 @@ def test_owed_wording_and_reminder_card():
     mine = card_shape.reminder_card(dict(row, direction="promised", what="draft the API docs"), [],
                                     decide_by="x", tz=TZ)
     assert mine["question"] == "Overdue: draft the API docs (for Osman Khan)"
+
+
+def test_each_source_reminds_only_rows_it_found_first(db):
+    a = _rec(by_when="2026-12-01")
+    b = _rec(person="Cody West", what="send the list", source="intake:imessage", source_ref="im:1",
+             by_when="2026-12-01")
+    now = _ts(2026, 12, 2, 9)
+    assert [r["id"] for r in ledger.needing_reminder(now=now, tz=TZ, source_prefix="postcall")] == [a["id"]]
+    assert [r["id"] for r in ledger.needing_reminder(now=now, tz=TZ, source_prefix="intake:")] == [b["id"]]
+
+
+# --- codex round 1 -------------------------------------------------------------------------
+
+def test_a_reminder_is_claimed_once(db):
+    a = _rec(by_when="2026-12-01")
+    assert ledger.claim_reminder(a["id"]) is True
+    assert ledger.claim_reminder(a["id"]) is False          # a second filer loses the claim
+    assert ledger.needing_reminder(now=_ts(2026, 12, 2, 9), tz=TZ) == []
+
+
+def test_a_delivered_row_past_its_deadline_is_reminded(db):
+    a = _rec(by_when="2026-12-01")
+    ledger.mark_delivered(a["id"], "apr_r1")
+    assert [r["id"] for r in ledger.needing_reminder(now=_ts(2026, 12, 2, 9), tz=TZ)] == [a["id"]]
+
+
+def test_a_compact_date_also_runs_to_the_end_of_the_day(db):
+    _rec(by_when="20261201")
+    assert ledger.needing_reminder(now=_ts(2026, 12, 1, 16), tz=TZ) == []
+    assert len(ledger.needing_reminder(now=_ts(2026, 12, 2, 0, 1), tz=TZ)) == 1
+
+
+def test_short_offer_keeps_an_internal_parenthetical():
+    assert card_shape.short_offer("Send the draft (v2) to Chris by Friday", ["Owner"]) == \
+        "Send the draft (v2) to Chris by Friday"
+    assert card_shape.short_offer("Send the draft to Chris (v2)", ["Owner"]) == "Send the draft to Chris"
+
+
+def test_short_offer_owner_name_ending_in_punctuation():
+    assert card_shape.short_offer("Draft notes for A. by Friday", ["A."]) == "Draft notes"
+    assert card_shape.short_offer("Draft notes for A.x by Friday", ["A."]) == "Draft notes for A.x by Friday"
