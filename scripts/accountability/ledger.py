@@ -46,6 +46,9 @@ MATCH_RATIO = 0.72      # difflib ratio on normalised `what`
 MATCH_JACCARD = 0.5     # content-token overlap on `what`
 REMINDER_EVERY_S = 3 * 86400   # overdue: re-push the SAME card at overdue, then at most every 3 days
 REMIND_STATUSES = ("offered", "declined")  # the owner's move; a handed row is the agent's
+DIRECTIONS = ("promised", "asked", "owed")
+# A promised deliverable leads the filing order (the owner's example: API docs promised on a call).
+DELIVERABLE_VERBS = {"draft", "send", "write", "review", "share", "deliver", "finish", "email"}
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS obligations (
@@ -53,7 +56,7 @@ CREATE TABLE IF NOT EXISTS obligations (
   person        TEXT NOT NULL,
   person_key    TEXT NOT NULL,
   what          TEXT NOT NULL,
-  direction     TEXT NOT NULL CHECK (direction IN ('promised','asked')),
+  direction     TEXT NOT NULL CHECK (direction IN ('promised','asked','owed')),
   kind          TEXT NOT NULL DEFAULT 'work' CHECK (kind IN ('work','personal')),
   by_when       TEXT,
   owning_agent  TEXT,
@@ -116,7 +119,34 @@ def connect(path: Optional[str] = None) -> sqlite3.Connection:
         con.execute("ALTER TABLE obligations ADD COLUMN kind TEXT NOT NULL DEFAULT 'work'")
     if "last_reminded_at" not in have:
         con.execute("ALTER TABLE obligations ADD COLUMN last_reminded_at INTEGER")
+    _widen_direction(con)
     return con
+
+
+def _widen_direction(con: sqlite3.Connection) -> None:
+    """A register made before `owed` is rebuilt in place (SQLite cannot widen a CHECK), keeping
+    every row and every column it already had (kind, last_reminded_at included)."""
+    sql = con.execute("SELECT sql FROM sqlite_master WHERE name='obligations'").fetchone()[0]
+    if "'owed'" in sql:
+        return
+    con.execute("BEGIN IMMEDIATE")
+    try:
+        sql = con.execute("SELECT sql FROM sqlite_master WHERE name='obligations'").fetchone()[0]
+        if "'owed'" in sql:
+            con.rollback()
+            return
+        cols = [r[1] for r in con.execute("PRAGMA table_info(obligations)")]
+        table = _SCHEMA[:_SCHEMA.index(");") + 2].replace("IF NOT EXISTS obligations", "obligations_new")
+        con.execute(table)
+        names = ", ".join(cols)
+        con.execute(f"INSERT INTO obligations_new ({names}) SELECT {names} FROM obligations")
+        con.execute("DROP TABLE obligations")
+        con.execute("ALTER TABLE obligations_new RENAME TO obligations")
+        con.execute("CREATE INDEX IF NOT EXISTS obligations_person ON obligations(person_key, status)")
+        con.commit()
+    except Exception:
+        con.rollback()
+        raise
 
 
 # --------------------------------------------------------------------------- matching
@@ -130,13 +160,14 @@ def person_key(name: str) -> str:
 
 
 def _same_person(a: str, b: str) -> bool:
-    if not a or not b:
-        return False
-    if a == b:
-        return True
-    ta, tb = a.split(), b.split()
-    # "osman" vs "osman khan": a bare first name matches the full name's first token.
-    return (len(ta) == 1 or len(tb) == 1) and ta[0] == tb[0]
+    # Exact name only: a bare "Chris" never joins "Chris Lee" by itself (a writer that knows they
+    # are the same person passes match_id).
+    return bool(a) and a == b
+
+
+def _same_side(a: str, b: str) -> bool:
+    """owed (someone owes the owner) never joins the owner's own promised/asked rows."""
+    return (a == "owed") == (b == "owed")
 
 
 def _norm_what(what: str) -> str:
@@ -168,12 +199,13 @@ def similarity(a: str, b: str) -> float:
     return max(ratio, jac * MATCH_RATIO / MATCH_JACCARD if jac >= MATCH_JACCARD else jac)
 
 
-def find_match(con: sqlite3.Connection, person: str, what: str) -> Optional[Dict[str, Any]]:
+def find_match(con: sqlite3.Connection, person: str, what: str,
+               direction: str = "promised") -> Optional[Dict[str, Any]]:
     pk = person_key(person)
     best, best_score = None, 0.0
     marks = ",".join("?" * len(MATCHABLE_STATUSES))
     for r in con.execute(f"SELECT * FROM obligations WHERE status IN ({marks})", MATCHABLE_STATUSES):
-        if not _same_person(pk, r["person_key"]):
+        if not _same_person(pk, r["person_key"]) or not _same_side(direction, r["direction"]):
             continue
         s = similarity(what, r["what"])
         if s >= MATCH_RATIO and s > best_score:
@@ -199,8 +231,10 @@ def record(*, person: str, what: str, direction: str, source: str, source_ref: s
     The same `source_ref` twice is a no-op. A sighting that matches an open row (explicit
     `match_id`, else same person + similar `what`) ATTACHES its evidence to that row and is
     logged in attach_log; otherwise it becomes a new row."""
-    if direction not in ("promised", "asked"):
-        raise ValueError(f"direction must be promised|asked, not {direction!r}")
+    if direction not in DIRECTIONS:
+        raise ValueError(f"direction must be one of {DIRECTIONS}, not {direction!r}")
+    if direction == "owed":
+        offer, owning_agent = None, None   # tracked and reminded, never offered
     if kind not in ("work", "personal"):
         raise ValueError(f"kind must be work|personal, not {kind!r}")
     now = int(now if now is not None else time.time())
@@ -214,10 +248,11 @@ def record(*, person: str, what: str, direction: str, source: str, source_ref: s
             target, method, score = None, None, None
             if match_id:
                 r = con.execute("SELECT * FROM obligations WHERE id=?", (match_id,)).fetchone()
-                if r is not None and r["status"] in MATCHABLE_STATUSES:
+                if (r is not None and r["status"] in MATCHABLE_STATUSES
+                        and _same_side(direction, r["direction"])):
                     target, method, score = dict(r), "explicit", None
             if target is None:
-                m = find_match(con, person, what)
+                m = find_match(con, person, what, direction)
                 if m:
                     target, method, score = m["row"], "similarity", m["score"]
             if target is None:
@@ -344,9 +379,16 @@ def needing_card(path: Optional[str] = None, *,
                     " ORDER BY e.id LIMIT 1) LIKE ?")
             args = (source_prefix + "%",)
         rows = con.execute(sql + " ORDER BY created_at", args)
-        return [dict(r) for r in rows]
+        return sorted((dict(r) for r in rows), key=_card_rank)
     finally:
         con.close()
+
+
+def _card_rank(row: Dict[str, Any]):
+    """Filing order: promised before asked, a deliverable before other work, dated before undated."""
+    verb = (_norm_what(row["what"]).split() or [""])[0]
+    return (row["direction"] != "promised", verb not in DELIVERABLE_VERBS, not row["by_when"],
+            row["created_at"])
 
 
 def evidence(oid: str, path: Optional[str] = None) -> List[Dict[str, Any]]:
@@ -377,19 +419,28 @@ def _today(now: Optional[float], tz: Optional[str]) -> str:
 
 
 def reminders_due(now: Optional[float] = None, tz: Optional[str] = None,
-                  path: Optional[str] = None) -> List[Dict[str, Any]]:
-    """Carded rows past their by-when that are the owner's move, due a reminder: never reminded,
-    or last reminded REMINDER_EVERY_S ago. The reminder re-pushes the SAME card (never a new one)."""
+                  path: Optional[str] = None, *, source_prefix: Optional[str] = None) -> List[Dict[str, Any]]:
+    """Rows past their by-when that are the owner's move, due a reminder: never reminded, or last
+    reminded REMINDER_EVERY_S ago. A carded row re-pushes the SAME card (never a new one). An `owed`
+    row (someone owes the owner) has no offer card, so its first reminder IS its one card
+    (`card_id` is NULL until the filer stores it with mark_offered). With `source_prefix`, only
+    rows FIRST seen by that source (one filer per row)."""
     now = int(now if now is not None else time.time())
     today = _today(now, tz)
     con = connect(path)
     try:
         marks = ",".join("?" * len(REMIND_STATUSES))
-        rows = con.execute(
-            f"SELECT {_PUBLIC_COLS} FROM obligations WHERE status IN ({marks}) AND card_id IS NOT NULL"
-            " AND by_when IS NOT NULL AND by_when < ?"
-            " AND (last_reminded_at IS NULL OR last_reminded_at <= ?) ORDER BY by_when",
-            (*REMIND_STATUSES, today, now - REMINDER_EVERY_S))
+        sql = (f"SELECT {_PUBLIC_COLS} FROM obligations o WHERE"
+               f" ((status IN ({marks}) AND card_id IS NOT NULL)"
+               "   OR (direction='owed' AND status='open' AND card_id IS NULL))"
+               " AND by_when IS NOT NULL AND by_when < ?"
+               " AND (last_reminded_at IS NULL OR last_reminded_at <= ?)")
+        args: tuple = (*REMIND_STATUSES, today, now - REMINDER_EVERY_S)
+        if source_prefix:
+            sql += (" AND (SELECT source FROM evidence e WHERE e.obligation_id=o.id"
+                    " ORDER BY e.id LIMIT 1) LIKE ?")
+            args += (source_prefix + "%",)
+        rows = con.execute(sql + " ORDER BY by_when", args)
         return [dict(r) for r in rows]
     finally:
         con.close()
