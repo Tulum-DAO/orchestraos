@@ -12,7 +12,7 @@ import { join } from 'path';
 import type { Request, Response } from 'express';
 import { handleNamedSend, handleSendStatus, clientSendIdOf, type AgentSendDeps, type GatewayInjectResult,
          type SendLedgerDeps } from './agent-send.js';
-import { SendLedger, stateOf } from '../lib/send-ledger.js';
+import { SendLedger, reclaimable, stateOf } from '../lib/send-ledger.js';
 import { testTmpDir } from '../lib/testTmp.js';
 import type { SendEvent } from '../services/status-stream.js';
 
@@ -268,4 +268,26 @@ test('a ledger that fails on the retry still never types a send it already holds
   await handleNamedSend(d, flaky, req(body()), r.res);
   assert.equal(typed, 1);
   assert.equal(r.calls.json.replayed, true);
+});
+
+test('only states where nothing was typed are ever claimed again', () => {
+  const { ledger } = setup();
+  const cases: Array<[number, Record<string, unknown>, boolean]> = [
+    [400, { error: 'agent id and (text or attachments) required' }, true],          // refused
+    [409, { busy: true, composer_text: 'draft' }, true],                             // composer_hold
+    [502, { state: 'held', reason: 'durable_write_failed' }, true],                  // failed, nothing stored or typed
+    [200, { state: 'delivered' }, false],
+    [200, { state: 'queued' }, false],
+    [200, { state: 'held' }, false],
+    [502, { state: 'unknown', reason: 'gateway_timeout' }, false],                   // typed, not confirmed
+    [500, { ok: false, error: 'internal error' }, false],                            // failed with no reason
+  ];
+  cases.forEach(([status, result, again], i) => {
+    const id = `reclaim-case-${i}`;
+    assert.equal(ledger.claim('gm', id), null);
+    ledger.finish('gm', id, status, result);
+    assert.equal(ledger.claim('gm', id) === null, again, `${status} ${JSON.stringify(result)}`);
+  });
+  assert.equal(reclaimable({ state: 'unconfirmed', result: null }), false);
+  assert.equal(reclaimable({ state: 'failed', result: { reason: 'durable_write_failed' } }), true);
 });
