@@ -7,6 +7,8 @@ import json
 import os
 import time
 
+import pytest
+
 from services.arturo.native import native_config, server as srv
 from services.arturo.native.tests.test_native import (FakeExecutor, FakeProvider, FakeUsage, HDRS, _client,
                                                       _fence, _pcm, _run)  # noqa: F401 — _fence: autouse, temp tree
@@ -631,7 +633,11 @@ def test_audio_the_model_already_abandoned_is_dropped_when_it_stops_for_the_call
     assert _report(tmp_path)["barge_dropped_audio_s"] > 1.0
 
 
-def test_a_short_backchannel_never_drops_a_finished_answer(tmp_path, monkeypatch):
+@pytest.mark.parametrize("voice", [
+    [1, 1, 1],                          # one "mm-hm": 0.3 s of voice
+    [1, 1, 1, 1, 1, 0, 0, 0, 1, 1],     # codex: 0.5 s, a 0.3 s pause, 0.2 s more: two backchannels, not a barge
+])
+def test_a_short_backchannel_never_drops_a_finished_answer(tmp_path, monkeypatch, voice):
     """GPT-Live often finishes sending a whole answer in a second; a quick "mm-hm" over its playback is not a barge."""
     from services.arturo.native.tests.test_native import _audio_frame
     got_audio = []
@@ -656,8 +662,8 @@ def test_a_short_backchannel_never_drops_a_finished_answer(tmp_path, monkeypatch
             for _ in range(30):                                    # 3 s of answer, sent at once
                 p.push(_audio_frame())
             await asyncio.sleep(0.4)
-            for _ in range(3):                                     # "mm-hm": 0.3 s of voice, then quiet
-                await ws.send_bytes(_pcm(0.1))
+            for v in voice:
+                await ws.send_bytes(_pcm(0.1, rms=3000 if v else 0))
                 await asyncio.sleep(0.1)
             for _ in range(30):
                 await ws.send_bytes(_pcm(0.1, rms=0))

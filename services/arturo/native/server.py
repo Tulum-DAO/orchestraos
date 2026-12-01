@@ -46,6 +46,7 @@ BARGE_GIVEUP_S = 1.5       # he kept talking: the cue was noise (Shaw 10-14: "a 
 # the server mutes Arturo's audio + caption itself until that utterance ends. Cue 0.3 s + force 0.6 s = silent < 1.0 s.
 BARGE_FORCE_S = 0.6
 BARGE_SUSTAIN_S = 0.4
+BARGE_GAP_S = 0.2          # a quiet stretch this long ends the caller's "really talking" run (word gaps are shorter)
 # Shaw 10-16 (ios msg_a562c821, verbatim): "I want it to natively play its full interruption audio while I am
 # speaking." Call native-86d00024c532 cut Arturo 23 times (9 forced mutes + 14 held-audio drops) into ~0.3 s pieces.
 # Default now: the server never cuts Arturo's audio; GPT-Live's own judgement decides when he stops (it does: test
@@ -409,6 +410,9 @@ class NativeCall:
         self._uplink_speech_s = 0.0
         self._barge_cue = None
         self._cue_speech_s = 0.0
+        # one continuous stretch of the caller's voice since the cue (gaps < BARGE_GAP_S between words still count)
+        self._cue_run_s = self._cue_gap_s = 0.0
+        self._cue_sustained = False
         self._force_muted = False
         self.forced_barges = 0
         self.barge_dropped_s = 0.0
@@ -1123,6 +1127,10 @@ class NativeCall:
                 self._uplink_speech_s += len(chunk) / 32000.0
                 if self._barge_cue is not None:
                     self._cue_speech_s += len(chunk) / 32000.0
+                    self._cue_run_s += len(chunk) / 32000.0
+                    self._cue_gap_s = 0.0
+                    if self._cue_run_s >= BARGE_SUSTAIN_S:
+                        self._cue_sustained = True
                 if self.mode == "offline":
                     if self.provider.speaking and self._uplink_speech_s >= BARGE_S:
                         self.provider.interrupt()                 # the simulator really stops (= GPT-Live yielding)
@@ -1134,9 +1142,15 @@ class NativeCall:
                 if self.session.assistant_speaking and self._uplink_speech_s >= BARGE_S and self._barge_cue is None:
                     self._barge_cue = time.monotonic()            # GPT-Live decides; _check_barge confirms
                     self._cue_speech_s = 0.0
+                    self._cue_run_s = self._cue_gap_s = 0.0
+                    self._cue_sustained = False
                     self._uplink_speech_s = 0.0
             else:
                 self._uplink_speech_s = 0.0
+                if self._barge_cue is not None:
+                    self._cue_gap_s += len(chunk) / 32000.0
+                    if self._cue_gap_s >= BARGE_GAP_S:          # a pause, not a gap between words: a new stretch
+                        self._cue_run_s = 0.0
 
     def _backlog_s(self):
         return sum(len(m) for m in list(self.out._queue) if isinstance(m, (bytes, bytearray))) / 32000.0
@@ -1156,9 +1170,9 @@ class NativeCall:
         for m in kept:
             self.out.put_nowait(m)
         s = round(dropped / 32000.0, 2)
-        if s:
+        if dropped:
             self.downlink.queued_s = max(0.0, self.downlink.queued_s - dropped / 32000.0)
-            self.barge_dropped_s = round(self.barge_dropped_s + s, 2)
+            self.barge_dropped_s = round(self.barge_dropped_s + dropped / 32000.0, 2)
             log.info(f"native {self.binding.conversation_id}: BARGE-DROP {s}s of queued audio GPT-Live had abandoned")
         return s
 
@@ -1170,7 +1184,7 @@ class NativeCall:
             # GPT-Live is no longer sending speech. What still waits in the paced queue (a 2026-11-30 call held 7.8 s)
             # is dropped only when the caller is REALLY talking (>= BARGE_SUSTAIN_S since the cue): a short "mm-hm"
             # over a finished answer never cuts it. The 10-16 rule (audio while GPT-Live keeps talking) is untouched.
-            sustained = self._cue_speech_s >= BARGE_SUSTAIN_S
+            sustained = self._cue_sustained
             if not sustained and self._backlog_s() > 0 and now - self._barge_cue < BARGE_GIVEUP_S:
                 return                                        # wait: he may be talking, or it was a backchannel
             if FORCED_BARGE:
