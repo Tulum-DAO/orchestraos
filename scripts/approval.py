@@ -8,7 +8,7 @@
   approval.py retire --id <id> --from <agent> --reason "<why>" [--superseded-by <id>]
   approval.py reopen --id <id> --from gm --reason "<why the retire was wrong>"
   approval.py close-menu --id <id> --from <agent> [--reason "<basis>"]
-  approval.py repush --id <id> --from <author> --title "still open: <what>" [--seq N]
+  approval.py repush --id <id> --from <author> --title "still open: <what>" [--seq N] [--if-answered-at none|<iso>]
 On 'request' the agent should then PARK (end its turn) — it will be resumed when the operator answers."""
 import argparse, json, os, sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -615,6 +615,9 @@ def main(argv=None):
     rp.add_argument("--title", required=True, help="what the reminder shows, e.g. 'still open: <what>'")
     rp.add_argument("--seq", type=int, default=None,
                     help="your reminder number; the same --seq again never pushes twice (default: last + 1)")
+    rp.add_argument("--if-answered-at", dest="if_answered_at", default=None,
+                    help="repush only if the card's answered_at is still what you read: 'none' (never answered) or "
+                         "the exact stamp; otherwise exit 4 'REFUSED: answered-since ...' and nothing changes")
     cm = sub.add_parser("close-menu")  # a menu card answered another way
     cm.add_argument("--id", required=True)
     cm.add_argument("--from", dest="from_agent", required=True)
@@ -984,7 +987,7 @@ def main(argv=None):
         if not _authorship_guard(args.from_agent):
             return 4
         ok, why, seq, changed = store.repush(args.id, args.from_agent, args.title, seq=args.seq,
-                                             ledger_has_card=_ledger_has_card)
+                                             ledger_has_card=_ledger_has_card, if_answered_at=args.if_answered_at)
         if not ok:
             print(f"REFUSED: {why}", file=sys.stderr)
             return 4

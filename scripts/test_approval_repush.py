@@ -515,3 +515,59 @@ def test_cli_refuses_a_foreign_seat(store, tmp_path):
     p = _cli(store, tmp_path, "repush", "--id", rid, "--from", "postcall", "--title", "still open")
     assert p.returncode == 4 and "REFUSED" in p.stderr
     assert _row(store, rid)["question"] == "Draft the reply to Sam?"
+
+
+# ------------------------------------------------------------------ --if-answered-at (postcall-dev msg_b63d2dee)
+def test_if_never_answered_repushes_an_unanswered_card(store):
+    rid = _offer(store)
+    ok, why, seq, changed = store.repush(rid, "intake-g6", "still open", ledger_has_card=_no_ledger,
+                                         if_answered_at="none")
+    assert ok and changed, why
+
+
+def test_if_never_answered_refuses_an_answer_that_landed_and_was_resumed_since(store):
+    """The race: the caller read 'unanswered', then an answer landed and was resumed (an authored menu self-acks on
+    delivery), so the card is 'resumed' and a plain repush would clear an answer its author never consumed."""
+    rid = _offer(store)
+    _answered_and_acked(store, rid, answer="Yes")
+    before = _row(store, rid)
+    ok, why, _, _ = store.repush(rid, "intake-g6", "still open", ledger_has_card=_no_ledger, if_answered_at="none")
+    assert not ok and why.startswith("answered-since") and "Yes" in why
+    assert _row(store, rid) == before                                # nothing changed: the answer stands
+
+
+def test_if_answered_at_the_stamp_read_repushes_and_a_newer_answer_refuses(store):
+    rid = _offer(store)
+    _answered_and_acked(store, rid, answer="Not now")
+    seen = _row(store, rid)["answered_at"]
+    assert store.repush(rid, "intake-g6", "still open", ledger_has_card=_no_ledger, if_answered_at=seen)[0]
+    _answered_and_acked(store, rid, answer="Yes")                    # answered again after the repush
+    ok, why, _, _ = store.repush(rid, "intake-g6", "still open", ledger_has_card=_no_ledger, if_answered_at=seen)
+    assert not ok and why.startswith("answered-since")
+
+
+def test_an_answer_landing_during_the_call_is_reported_as_answered_since(store, monkeypatch):
+    import seat_identity
+    rid = _offer(store)
+    real = seat_identity.may_annotate
+    raced = []
+
+    def racing(reg, caller, author):
+        if not raced:                       # between our read and our write: answered and resumed
+            raced.append(1)
+            _answered_and_acked(store, rid, answer="Yes")
+        return real(reg, caller, author)
+
+    monkeypatch.setattr(seat_identity, "may_annotate", racing)
+    ok, why, _, _ = store.repush(rid, "intake-g6", "still open", ledger_has_card=_no_ledger, if_answered_at="none")
+    assert not ok and why.startswith("answered-since"), why
+    assert _row(store, rid)["answer"] == "Yes"
+
+
+def test_cli_if_answered_at_refuses_with_exit_4(store, tmp_path):
+    rid = _offer(store)
+    _answered_and_acked(store, rid)
+    p = _cli(store, tmp_path, "repush", "--id", rid, "--from", "intake-g6", "--title", "still open",
+             "--if-answered-at", "none")
+    assert p.returncode == 4 and "REFUSED: answered-since" in p.stderr, (p.returncode, p.stderr[-300:])
+    assert _row(store, rid)["status"] == "resumed"

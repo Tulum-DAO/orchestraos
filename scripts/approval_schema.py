@@ -249,7 +249,7 @@ _REPUSH_CLEAR = ("answer", "answer_text", "option_n", "answered_at", "resumed_at
                  "answer_device", "notified_at", "notify_skipped")
 
 
-def repush_card(c, rid, caller, title, reg, seq=None, now_iso=None, ledger_has_card=None):
+def repush_card(c, rid, caller, title, reg, seq=None, now_iso=None, ledger_has_card=None, if_answered_at=None):
     """THE one REPUSH transition (gm msg_ac992165, overdue obligation reminders): the SAME card, in place, with a
     new title, pending again. Same row, so the push's collapse id is the same and the banner is replaced. From
     'pending' (push it again) or 'resumed' (answered and its author already resumed); the answer and every resume
@@ -264,6 +264,10 @@ def repush_card(c, rid, caller, title, reg, seq=None, now_iso=None, ledger_has_c
     the caller may push that seq again (the push is claimed per (card, seq)). None = last + 1, so two callers
     repushing at once without --seq both take the same number: one wins, the other gets the retry result and its
     title is not used (pass --seq when that matters).
+    if_answered_at: compare-and-swap on what the caller read (postcall-dev msg_b63d2dee). 'none' = repush only if the
+    card has never been answered; an ISO stamp = only if its answered_at is still exactly that. An answer that landed
+    (and was resumed) after the caller looked would otherwise be cleared by this repush; with it, the repush is
+    refused with a reason starting "answered-since" and nothing changes. None = no check.
     Returns (ok, reason, seq, changed)."""
     title = " ".join(str(title or "").split())
     if not title:
@@ -291,6 +295,11 @@ def repush_card(c, rid, caller, title, reg, seq=None, now_iso=None, ledger_has_c
     last = last if isinstance(last, int) else 0
     if seq is not None and seq <= last:
         return True, None, seq, False          # a retry: the card already carries this reminder
+    if if_answered_at is not None:
+        want = None if str(if_answered_at).strip().lower() in ("", "none") else str(if_answered_at).strip()
+        if (row.get("answered_at") or None) != want:
+            return False, (f"answered-since: {rid} was answered at {row.get('answered_at')} "
+                           f"('{row.get('answer')}'), after you read it; apply that answer instead"), None, False
     status = row["status"]
     if status not in REPUSH_FROM:
         hint = (": its answer is still being handed to the author; repush after it is resumed"
@@ -356,18 +365,21 @@ def repush_card(c, rid, caller, title, reg, seq=None, now_iso=None, ledger_has_c
     sets += [f"{col}=NULL" for col in _REPUSH_CLEAR if col in cols]
     # one statement, guarded on what we read: an answer or another repush landing in between wins
     res = c.execute(f"UPDATE approval_requests SET {', '.join(sets)} WHERE id=? AND status=? "
-                    f"AND COALESCE(evidence, '') = COALESCE(?, '')",
-                    vals + [rid, status, row.get("evidence")])
+                    f"AND COALESCE(evidence, '') = COALESCE(?, '') AND COALESCE(answered_at, '') = COALESCE(?, '')",
+                    vals + [rid, status, row.get("evidence"), row.get("answered_at")])
     c.commit()
     if res.rowcount != 1:
         # A concurrent repush of the SAME seq won the race: that is this call's retry result, not a refusal.
-        now_row = c.execute("SELECT evidence FROM approval_requests WHERE id=?", [rid]).fetchone()
+        now_row = c.execute("SELECT evidence, answered_at, answer FROM approval_requests WHERE id=?", [rid]).fetchone()
         try:
             won = json.loads((now_row and now_row["evidence"]) or "{}").get("repush", {}).get("seq")
         except (ValueError, AttributeError):
             won = None
         if isinstance(won, int) and won >= seq:
             return True, None, seq, False
+        if if_answered_at is not None and now_row and (now_row["answered_at"] or None) != (row.get("answered_at") or None):
+            return False, (f"answered-since: {rid} was answered at {now_row['answered_at']} ('{now_row['answer']}') "
+                           f"while this repush ran; apply that answer instead"), None, False
         return False, f"{rid} changed under us: not repushed", None, False
     return True, None, seq, True
 
@@ -994,13 +1006,13 @@ class ApprovalStore:
         finally:
             c.close()
 
-    def repush(self, rid, caller, title, seq=None, now_iso=None, ledger_has_card=None):
+    def repush(self, rid, caller, title, seq=None, now_iso=None, ledger_has_card=None, if_answered_at=None):
         """See repush_card. Returns (ok, reason, seq, changed)."""
         import seat_identity
         c = self._conn()
         try:
             return repush_card(c, rid, caller, title, seat_identity.registry_beside(self.db_path), seq, now_iso,
-                               ledger_has_card=ledger_has_card)
+                               ledger_has_card=ledger_has_card, if_answered_at=if_answered_at)
         finally:
             c.close()
 
