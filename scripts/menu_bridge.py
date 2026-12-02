@@ -779,8 +779,10 @@ def _run_tripwire(fleet, now, check=None):
         if check is None:
             import menu_card_tripwire
             check = menu_card_tripwire.check
-        mailed = check(fleet, now=now, skip=_pickup_skip(_load_pickup_cfg()),
-                       killswitch=os.path.exists(SURFACE_PICKUP_KILLSWITCH))
+        cfg = _load_pickup_cfg()
+        # A disabled pickup writes no cards either: one summary mail, not a page per menu (r2 SF5).
+        mailed = check(fleet, now=now, skip=_pickup_skip(cfg),
+                       killswitch=os.path.exists(SURFACE_PICKUP_KILLSWITCH) or not cfg.get("enabled"))
         if mailed:
             print(f"[menu-card-tripwire] mailed gm about {mailed}")
     except Exception as e:  # noqa: BLE001

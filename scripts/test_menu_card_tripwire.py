@@ -92,19 +92,71 @@ def test_the_detector_reads_last_nights_subagent_prompt_as_a_permission_menu_wit
     assert "rm -f $RB/*.err" in menu["context"] and "Dangerous rm operation" in menu["context"]
 
 
-def test_a_permission_prompt_with_its_command_is_the_gateways_card_and_stays_silent(box):
+PERM = {**RM_GUARD, "kind": "permission", "context": "rm -f $RB/*.err\nDangerous rm operation"}
+
+
+def test_a_permission_prompt_the_gateway_served_recently_is_its_card_and_stays_silent(box):
     db, sent, tick = box
-    menu = {**RM_GUARD, "kind": "permission", "context": "rm -f $RB/*.err\nDangerous rm operation"}
-    fleet = {"pm-intentmagic": {"state": "working", "pending_menu": menu}}
+    logged = []
+    fleet = {"pm-intentmagic": {"state": "working", "pending_menu": PERM}}
     tick(fleet, 1000.0)
-    assert tick(fleet, 1100.0) == [] and sent == []
+    assert tick(fleet, 1100.0, served_fn=lambda s, m, now: 12.0, log=logged.append) == [] and sent == []
+    assert tick(fleet, 1160.0, served_fn=lambda s, m, now: 3.0, log=logged.append) == []
+    assert logged == ["pm-intentmagic: prompt is carded (perm: row served 12 s ago)"]   # where it went, logged once
+
+
+def test_a_permission_prompt_the_gateway_never_served_pages(box):
+    """gm (b): a perm: row counts only with positive evidence that a client got it."""
+    db, sent, tick = box
+    fleet = {"pm-intentmagic": {"state": "working", "pending_menu": PERM}}
+    tick(fleet, 1000.0)
+    assert tick(fleet, 1100.0, served_fn=lambda s, m, now: None) == ["pm-intentmagic"]
+
+
+def test_a_permission_prompt_last_served_long_ago_pages(box):
+    db, sent, tick = box
+    fleet = {"pm-intentmagic": {"state": "working", "pending_menu": PERM}}
+    tick(fleet, 1000.0)
+    assert tick(fleet, 1100.0, served_fn=lambda s, m, now: T.SERVED_WINDOW_S + 1.0) == ["pm-intentmagic"]
 
 
 def test_a_permission_prompt_with_no_command_is_terminal_only_and_pages(box):
     db, sent, tick = box
     fleet = {"pm-intentmagic": {"state": "working", "pending_menu": {**RM_GUARD, "kind": "permission"}}}
     tick(fleet, 1000.0)
-    assert tick(fleet, 1100.0) == ["pm-intentmagic"]
+    assert tick(fleet, 1100.0, served_fn=lambda s, m, now: 1.0) == ["pm-intentmagic"]
+
+
+def test_a_codex_permission_prompt_no_device_may_answer_pages_even_when_served(box):
+    """r2 SF1: the gateway serves a codex menu as terminal-only."""
+    db, sent, tick = box
+    codex = {**PERM, "menu_family": "codex", "answer_in_terminal": True}
+    fleet = {"codex-seat": {"state": "working", "pending_menu": codex}}
+    tick(fleet, 1000.0)
+    assert tick(fleet, 1100.0, served_fn=lambda s, m, now: 1.0) == ["codex-seat"]
+
+
+def test_the_tripwires_copies_of_the_gateways_rules_match_the_gateway():
+    """The tripwire restates three gateway rules to keep its cron light; any drift is a red here."""
+    import scripts.watch_gateway as G
+    assert T.PERM_INSTANCE_LEDGER.resolve() == Path(G._PERM_INSTANCE_LEDGER).resolve()
+    for menu in (PERM, {**PERM, "context": ""}, {**PERM, "menu_family": "codex"}, {**PERM, "answer_in_terminal": True},
+                 {**RM_GUARD, "kind": "options"}, {**RM_GUARD, "kind": "options", "answer_in_terminal": True}, None):
+        assert T.terminal_only(menu) == G._terminal_only(menu), menu
+    for q, ctx in (("Do you want to proceed?", ""), ("Do you want to proceed? [Bash]", PERM["context"]),
+                   ("  Do you   want to proceed? ", "rm -rf x")):
+        assert T.perm_digest("seat-1", q, ctx) == G._perm_digest("seat-1", q, ctx)
+
+
+def test_the_served_evidence_is_the_gateways_own_ledger_entry_for_this_prompt(monkeypatch, tmp_path):
+    led = tmp_path / "ledger.json"
+    monkeypatch.setattr(T, "PERM_INSTANCE_LEDGER", led)
+    key = f"s|{T.perm_digest('s', PERM['question'], PERM['context'])}"
+    led.write_text('{"%s": {"phase": "present", "last_present_ts": 950.0}}' % key)
+    assert T.perm_served_age("s", PERM, 1000.0) == 50.0
+    assert T.perm_served_age("s", {**PERM, "context": "rm -rf /other"}, 1000.0) is None   # another prompt
+    led.write_text('{"%s": {"phase": "gone", "last_present_ts": 950.0}}' % key)
+    assert T.perm_served_age("s", PERM, 1000.0) is None
 
 
 def test_a_guard_menu_with_only_an_old_resumed_row_pages_gm_once_after_60_s(box):
@@ -197,6 +249,85 @@ def test_two_different_guard_prompts_in_a_row_are_two_prompts(box):
     assert tick(fleet, 1100.0, screen=RM_SCREEN) == ["s"]
     tick(fleet, 1160.0, screen=PM_INTENTMAGIC_SCREEN)
     assert tick(fleet, 1260.0, screen=PM_INTENTMAGIC_SCREEN) == ["s"]
+
+
+def test_a_detector_that_misses_one_tick_while_the_screen_shows_the_prompt_does_not_mail_twice(box):
+    """r2 SF3: the same prompt keeps one identity whichever reader saw it."""
+    db, sent, tick = box
+    seen = {"s": {"state": "waiting", "pending_menu": RM_GUARD}}
+    missed = {"s": {"state": "working", "pending_menu": None}}
+    tick(seen, 1000.0, screen=RM_SCREEN)
+    assert tick(seen, 1061.0, screen=RM_SCREEN) == ["s"]
+    for t, f in ((1120.0, missed), (1180.0, seen), (1240.0, seen), (1300.0, seen)):
+        assert tick(f, t, screen=RM_SCREEN) == []
+    assert len(sent) == 1
+
+
+def test_a_detector_alternating_every_tick_still_pages(box):
+    db, sent, tick = box
+    seen = {"s": {"state": "waiting", "pending_menu": RM_GUARD}}
+    missed = {"s": {"state": "working", "pending_menu": None}}
+    tick(seen, 1000.0, screen=RM_SCREEN)
+    tick(missed, 1030.0, screen=RM_SCREEN)
+    assert tick(seen, 1061.0, screen=RM_SCREEN) == ["s"]
+
+
+def test_a_rotating_spinner_above_the_prompt_does_not_restart_its_clock(box):
+    db, sent, tick = box
+    fleet = {"s": {"state": "working", "pending_menu": None}}
+    spin = iter(["✻ Pondering… (3s)", "✶ Thinking… (9s)", "✳ Brewing… (15s)", "✢ Musing… (21s)"])
+    screen = lambda: "\n".join(RM_SCREEN.splitlines()[:3] + [next(spin)] + RM_SCREEN.splitlines()[3:])  # noqa: E731
+    tick(fleet, 1000.0, screen=screen)
+    tick(fleet, 1030.0, screen=screen)
+    assert tick(fleet, 1061.0, screen=screen) == ["s"]
+
+
+def test_two_commands_with_the_same_guard_reason_are_two_prompts(box):
+    """r2 L1: the identity holds the command, not only the reason above the question."""
+    db, sent, tick = box
+    other = RM_SCREEN.replace('rm -rf "$OUT_DIR"/*', 'rm -rf "$TMP_DIR"/*')
+    fleet = {"s": {"state": "working", "pending_menu": None}}
+    tick(fleet, 1000.0, screen=RM_SCREEN)
+    assert tick(fleet, 1100.0, screen=RM_SCREEN) == ["s"]
+    tick(fleet, 1160.0, screen=other)
+    assert tick(fleet, 1260.0, screen=other) == ["s"]
+
+
+def test_a_seat_the_detector_could_not_scan_is_still_read_from_its_screen(box):
+    """r2 SF4: a detector that crashes on a prompt screen must not hide the prompt."""
+    db, sent, tick = box
+    fleet = {"s": {"state": None, "pending_menu": None, "scan_error": True}}
+    tick(fleet, 1000.0, screen=PM_INTENTMAGIC_SCREEN)
+    assert tick(fleet, 1100.0, screen=PM_INTENTMAGIC_SCREEN) == ["s"]
+
+
+def test_an_unrelated_pending_card_of_the_seat_does_not_answer_a_screen_prompt(box):
+    """r2 SF6: a merge card waiting on Shaw is not the card for a stuck guard prompt."""
+    db, sent, tick = box
+    c = sqlite3.connect(db)
+    c.execute("INSERT INTO approval_requests VALUES ('apr_merge', 's', 'merge-pr-1', 'pending', 'decision')")
+    c.commit(); c.close()
+    fleet = {"s": {"state": "working", "pending_menu": None}}
+    tick(fleet, 1000.0, screen=RM_SCREEN)
+    assert tick(fleet, 1100.0, screen=RM_SCREEN) == ["s"]
+
+
+def test_an_agents_reply_that_asks_in_prose_is_not_a_prompt(box):
+    """r2 SF7: the phrase plus a numbered list in a reply, with the composer below it, is not a menu."""
+    db, sent, tick = box
+    prose = ("● Two ways to go:\n  1. Rebuild the index\n  2. Keep the old one\n  Do you want to proceed with 1?\n\n"
+             "────────────────────────────\n❯ \n────────────────────────────\n  ⏵⏵ bypass permissions on · 41% context\n")
+    fleet = {"s": {"state": "idle", "pending_menu": None}}
+    tick(fleet, 1000.0, screen=prose)
+    assert tick(fleet, 1100.0, screen=prose) == [] and sent == []
+
+
+def test_a_state_file_that_is_not_a_dict_does_not_stop_every_later_tick(box, tmp_path):
+    db, sent, tick = box
+    (tmp_path / "state.json").write_text("[1, 2]")
+    fleet = {"s": {"state": "waiting", "pending_menu": RM_GUARD}}
+    tick(fleet, 1000.0)
+    assert tick(fleet, 1100.0) == ["s"]
 
 
 def test_one_missed_tick_or_a_scan_error_does_not_page_the_same_prompt_again(box):
@@ -294,5 +425,13 @@ def test_the_bridge_hands_the_tripwire_its_skip_list_and_kill_switch(monkeypatch
     monkeypatch.setattr(mb, "_load_pickup_cfg", lambda: {"skip_prefixes": ["lab-"]})
     monkeypatch.setattr(mb, "SURFACE_PICKUP_KILLSWITCH", str(tmp_path / "OFF"))
     (tmp_path / "OFF").write_text("")
-    mb._run_tripwire({}, 1.0, check=lambda fleet, now, skip, killswitch: got.update(skip=skip, ks=killswitch) or [])
+    probe = lambda fleet, now, skip, killswitch: got.update(skip=skip, ks=killswitch) or []  # noqa: E731
+    mb._run_tripwire({}, 1.0, check=probe)
     assert got["ks"] is True and got["skip"]("lab-7") and not got["skip"]("gm")
+    (tmp_path / "OFF").unlink()
+    monkeypatch.setattr(mb, "_load_pickup_cfg", lambda: {"enabled": True})
+    mb._run_tripwire({}, 1.0, check=probe)
+    assert got["ks"] is False
+    monkeypatch.setattr(mb, "_load_pickup_cfg", lambda: {"enabled": False})   # r2 SF5: disabled = no cards either
+    mb._run_tripwire({}, 1.0, check=probe)
+    assert got["ks"] is True
