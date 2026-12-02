@@ -30,7 +30,7 @@ from pathlib import Path
 from services.arturo import quotes_redact as qr
 from services.arturo import quotes_store as qs
 
-# --- the CLI skip list (pm-nod ruling 2a): data, one named reason per row, tested row by row ------------------
+# --- the CLI skip list: data, one named reason per row, tested row by row --------------------------------
 # kind: "project-dir" = the transcript's project directory starts with the pattern; "field" = a row field
 # (handled in CliReader._field_reason); "shape" = what is left of the text after a strip step; "prefix" = the
 # text (system reminders cut, leading whitespace dropped) starts with the pattern; "regex" = re.match on it;
@@ -72,7 +72,7 @@ CLI_SKIP = (
     ("seat-resumed", "regex", r"You are [\w.-]+, resumed \(session"),
     ("seat-successor", "regex", r"You are the successor for canonical seat"),
     ("seat-promoted", "regex", r"You are the newly promoted CANONICAL"),
-    # round 2 (pm-nod ruling 3): relayed words are not the operator's typed turn, and fleet ids mean machine text
+    # round 2: relayed words are not the operator's typed turn, and fleet ids mean machine text
     ("from-tag", "prefix", "[from "),
     ("msg-id", "search", r"\bmsg_[0-9a-f]{8}(?:_\d+)?\b"),
     ("decision-id", "search", r"\bDEC-\d{6,}\b"),
