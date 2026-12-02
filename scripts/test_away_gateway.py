@@ -65,6 +65,23 @@ def test_away_rejects_an_unknown_anchor_mode(box):
     assert _call(box, "GET", "/away", params={"anchor": "everything"})[0] == 400
 
 
+def test_away_for_one_agent_anchors_on_your_last_send_to_it(box, monkeypatch):
+    monkeypatch.setattr(G, "verified_inject", lambda s, t, f=False, source="mail", **k: (True, {"verified": True}))
+    assert _call(box, "POST", "/agent-message", token="dev", body={"session": "gm", "text": "fix the card"},
+                 headers={"X-Surface": "phone"})[0] == 200
+    with open(box["data"] / "state" / "operator-actions.jsonl", "a") as f:     # a newer send to another agent
+        f.write(json.dumps({"kind": "message", "at": "2099-01-01T00:00:00Z", "target": "pm-alpha",
+                            "said": "ship alpha", "device": None, "surface": "phone"}) + "\n")
+    assert _call(box, "GET", "/away")[1]["anchor"]["target"] == "pm-alpha"
+    status, body = _call(box, "GET", "/away", params={"agent": "gm"})
+    assert status == 200 and (body["anchor"]["target"], body["anchor"]["said"]) == ("gm", "fix the card")
+
+
+def test_away_refuses_an_agent_that_is_not_an_agent_id(box):
+    for bad in ("../x", "-lead", "a b", "x" * 101):
+        assert _call(box, "GET", "/away", params={"agent": bad})[0] == 400, bad
+
+
 # ---- the ledger: delivered or held only ---------------------------------------------------------------
 
 def test_a_delivered_send_from_a_device_is_the_anchor_with_its_device(box, monkeypatch):

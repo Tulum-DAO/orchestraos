@@ -19,6 +19,7 @@ import glob
 import hashlib
 import json
 import os
+import re
 import sqlite3
 import tempfile
 import time
@@ -31,6 +32,9 @@ VOICE_CALLS = ("state", "voice-calls")
 PRESENCE_DEBOUNCE_S = 60
 SAID_MAX = 140
 MOVED_MAX = 6
+MOVED_MAX_AGENT = 20        # one agent's card (?agent=): its own items, so more of them fit
+_LEDGER_LINES = 200         # the operator-actions ledger's tail read for the fleet anchor
+_LEDGER_LINES_AGENT = 5000  # ...and for one agent's: its last message can sit behind many to other agents
 _JOURNALS_SCANNED = 500     # newest first; stops at the first journal with your words
 _KIND_ORDER = {"answer": 0, "call": 1, "message": 2, "screen": 3}   # deterministic tie-break
 
@@ -62,6 +66,29 @@ def iso(t):
 def _trim(text, n=SAID_MAX):
     t = " ".join(str(text or "").split())
     return t if len(t) <= n else t[: n - 1].rstrip() + "…"
+
+
+# A seat's names: its registry id (the root) and the tmux session of each generation, `<root>-gN` / `<root>-genN`
+# (seat_identity._GEN). The chat ledger records the session, a card's from_agent can be either, the agents list and
+# generations.root use the root (PR #799 r1).
+_GEN = re.compile(r"^(?P<root>.+)-g(?:en)?(?P<n>\d+)$")
+
+
+def seat_root(name):
+    """The seat's registry id for any of its names. Looser than seat_identity on purpose (no registry check): a
+    display read, and every live `-gN` / `-genN` id is an older generation of the same seat."""
+    m = _GEN.match(name or "")
+    return m.group("root") if m else name
+
+
+def is_seat(name, agent):
+    """True when `name` is one of the seat `agent`'s names (agent = the root)."""
+    return isinstance(name, str) and (name == agent or seat_root(name) == agent)
+
+
+def _seat_where(col, agent):
+    """A SQL condition matching every name of the seat (rows are re-checked with is_seat: GLOB is looser)."""
+    return f" AND ({col} = ? OR {col} GLOB ? OR {col} GLOB ?)", (agent, f"{agent}-g[0-9]*", f"{agent}-gen[0-9]*")
 
 
 def _rows(db, sql, args=()):
@@ -100,12 +127,18 @@ def _device_label(stamp):
 
 # ---- anchor candidates ----------------------------------------------------------------------------
 
-def _answer_candidate(data_dir):
-    # Filtered in SQL, so the newest OPERATOR answer is found however many agent gates were answered since.
-    rows = _rows(_p(data_dir, ("state", "tasks.db")),
-                 "SELECT * FROM approval_requests WHERE status='answered' AND answered_at IS NOT NULL "
-                 "AND answered_by='operator' AND COALESCE(answer_surface,'') != 'agent_cli' "
-                 "ORDER BY answered_at DESC LIMIT 20")
+def _answer_candidate(data_dir, agent=None):
+    # Filtered in SQL, so the newest OPERATOR answer is found however many agent gates were answered since
+    # (and, for one agent, however many of the operator's answers went to other agents since).
+    sql = ("SELECT * FROM approval_requests WHERE status='answered' AND answered_at IS NOT NULL "
+           "AND answered_by='operator' AND COALESCE(answer_surface,'') != 'agent_cli'")
+    args = ()
+    if agent is not None:
+        where, args = _seat_where("from_agent", agent)
+        sql += where
+    rows = _rows(_p(data_dir, ("state", "tasks.db")), sql + " ORDER BY answered_at DESC LIMIT 20", args)
+    if agent is not None:
+        rows = [r for r in rows if is_seat(r.get("from_agent"), agent)]
     for r in rows:
         # The operator's answers only: a self-authored gate (answered_by=<agent>) or a CLI answer is not you.
         # Only rows stamped answered_by='operator' (RFC 0002 §5.2). Older rows carry NULL, and so did agents'
@@ -152,20 +185,29 @@ def _call_candidate(data_dir):
     return best
 
 
-def _message_candidate(data_dir):
-    """The newest operator chat send the gateway delivered or held (operator-actions ledger)."""
+def _message_candidate(data_dir, agent=None):
+    """The newest operator chat send the gateway delivered or held (operator-actions ledger); with `agent`, the
+    newest one to that agent."""
     path = _p(data_dir, LEDGER)
     try:
         with open(path) as f:
-            lines = f.readlines()[-200:]
+            lines = f.readlines()
     except OSError:
         return None
+    if agent is not None and len(lines) < _LEDGER_LINES_AGENT:
+        # One agent's last message can predate the ledger's last rotation (record_operator_message keeps .1).
+        try:
+            with open(path + ".1") as f:
+                lines = f.readlines() + lines
+        except OSError:
+            pass
+    lines = lines[-(_LEDGER_LINES if agent is None else _LEDGER_LINES_AGENT):]
     for line in reversed(lines):
         try:
             e = json.loads(line)
         except ValueError:
             continue
-        if e.get("kind") != "message":
+        if e.get("kind") != "message" or (agent is not None and not is_seat(e.get("target"), agent)):
             continue
         at = epoch(e.get("at"))
         if at is None:
@@ -207,10 +249,14 @@ def _screen_candidate(data_dir):
     return best
 
 
-def pick_anchor(data_dir, mode="action"):
+def pick_anchor(data_dir, mode="action", agent=None):
+    """Your last action (or, with `agent`, your last action toward that agent: your last message in its chat or
+    your last answer on one of its cards; a voice call is the voice assistant's). The screen anchor is the
+    last time an app of yours was on screen, whichever agent it showed."""
     if mode == "screen":
         return _screen_candidate(data_dir)
-    cands = [c for c in (_answer_candidate(data_dir), _call_candidate(data_dir), _message_candidate(data_dir)) if c]
+    calls = _call_candidate(data_dir) if agent is None or agent == "arturo" else None
+    cands = [c for c in (_answer_candidate(data_dir, agent), calls, _message_candidate(data_dir, agent)) if c]
     if not cands:
         return None
     return max(cands, key=lambda c: (c["at"], -_KIND_ORDER[c["kind"]]))
@@ -218,7 +264,7 @@ def pick_anchor(data_dir, mode="action"):
 
 # ---- outcome ----------------------------------------------------------------------------------------
 
-def outcome(anchor, agents, pending_cards):
+def outcome(anchor, agents, pending_cards, same=None):
     """done / working / waiting_on_you / unknown, deterministic (RFC 0002 section 5.2)."""
     if anchor["kind"] == "call":
         return dict(anchor.get("journal_outcome") or {"state": "unknown"}, link="/arturo")
@@ -226,7 +272,9 @@ def outcome(anchor, agents, pending_cards):
     if not target:
         return {"state": "unknown", "link": None}
     link = f"/agents/{target}"
-    mine = [c for c in pending_cards if c.get("from_agent") == target and (epoch(c.get("created_at")) or 0) > anchor["at"]]
+    # `same`: one agent's card passes a matcher for every name of the seat (a green files cards as <root>-gN).
+    same = same or (lambda name: name == target)
+    mine = [c for c in pending_cards if same(c.get("from_agent")) and (epoch(c.get("created_at")) or 0) > anchor["at"]]
     if mine:
         return {"state": "waiting_on_you", "link": f"/approvals/{mine[0]['id']}", "card_id": mine[0]["id"]}
     row = next((a for a in agents if a.get("id") == target), None)
@@ -246,35 +294,48 @@ def outcome(anchor, agents, pending_cards):
 
 # ---- moved since ------------------------------------------------------------------------------------
 
-def moved_since(data_dir, at, pending_cards):
+def moved_since(data_dir, at, pending_cards, agent=None):
     """Dated events after the anchor. Seat STATUS (down, retired, service) is not an event and lives in
-    down_now; these are cards, tasks, messages and rotations, each only when strictly after `at`."""
+    down_now; these are cards, tasks, messages and rotations, each only when strictly after `at`. With
+    `agent`, only that agent's, filtered in SQL so the LIMITs count its rows, never the fleet's."""
     out = []
+    def where(col):
+        return _seat_where(col, agent) if agent is not None else ("", ())
+    mine = (lambda name: True) if agent is None else (lambda name: is_seat(name, agent))
     for c in pending_cards:
+        if not mine(c.get("from_agent")):
+            continue
         t = epoch(c.get("created_at"))
         if t is not None and t > at:
             out.append({"kind": "card", "at": t, "agent": c.get("from_agent"),
                         "text": f"{c.get('from_agent')} asks: {_trim(c.get('question'), 100)}",
                         "link": f"/approvals/{c['id']}"})
     db = _p(data_dir, ("state", "tasks.db"))
+    w, a = where("assigned_to")
     for r in _rows(db, "SELECT id, title, assigned_to, completed_at FROM tasks "
-                       "WHERE status IN ('done','completed') AND completed_at IS NOT NULL "
-                       "ORDER BY completed_at DESC LIMIT 50"):
+                       "WHERE status IN ('done','completed') AND completed_at IS NOT NULL"
+                       + w + " ORDER BY completed_at DESC LIMIT 50", a):
+        if not mine(r.get("assigned_to")):
+            continue
         t = epoch(r.get("completed_at"))
         if t is not None and t > at:
             who = r.get("assigned_to")
             out.append({"kind": "task_done", "at": t, "agent": who,
                         "text": f"Done: {_trim(r.get('title'), 100)}" + (f" ({who})" if who else ""),
                         "link": f"/tasks/{r['id']}"})
-    for r in _rows(db, "SELECT id, from_agent, subject, created_at FROM messages WHERE to_agent='operator' "
-                       "ORDER BY created_at DESC LIMIT 50"):
+    w, a = where("from_agent")
+    for r in _rows(db, "SELECT id, from_agent, subject, created_at FROM messages WHERE to_agent='operator'"
+                       + w + " ORDER BY created_at DESC LIMIT 50", a):
+        if not mine(r.get("from_agent")):
+            continue
         t = epoch(r.get("created_at"))
         if t is not None and t > at:
             out.append({"kind": "message", "at": t, "agent": r.get("from_agent"),
                         "text": f"{r.get('from_agent')}: {_trim(r.get('subject'), 100)}", "link": "/chat"})
     for r in _rows(_p(data_dir, ("state", "orchestra-registry.db")),
-                   "SELECT root, generation, promoted_at FROM generations WHERE promoted_at IS NOT NULL "
-                   "ORDER BY promoted_at DESC LIMIT 50"):
+                   "SELECT root, generation, promoted_at FROM generations WHERE promoted_at IS NOT NULL"
+                   + (" AND root = ?" if agent is not None else "") + " ORDER BY promoted_at DESC LIMIT 50",
+                   (agent,) if agent is not None else ()):
         t = epoch(r.get("promoted_at"))
         if t is not None and t > at:
             out.append({"kind": "rotation", "at": t, "agent": r.get("root"),
@@ -314,8 +375,11 @@ def _service_ids(data_dir):
 
 # ---- summary ----------------------------------------------------------------------------------------
 
-def anchor_id(anchor):
-    return "a_" + hashlib.sha256(f"{anchor['kind']}|{anchor['ref']}".encode()).hexdigest()[:12]
+def anchor_id(anchor, agent=None):
+    """The anchor's id, also the summary cache key. One agent's card gets its own (the same action can anchor
+    the fleet card and that agent's, with different moved lists: one key would rewrite the cache each time)."""
+    key = f"{anchor['kind']}|{anchor['ref']}" + (f"|agent={agent}" if agent is not None else "")
+    return "a_" + hashlib.sha256(key.encode()).hexdigest()[:12]
 
 
 def rules_summary(moved):
@@ -372,32 +436,52 @@ def store_summary(data_dir, aid, moved_count, text, source, *, scan):
 
 # ---- the card ---------------------------------------------------------------------------------------
 
-def build(data_dir, agents, pending_cards, *, mode="action", scan, write_brain=None):
-    anchor = pick_anchor(data_dir, mode)
+def build(data_dir, agents, pending_cards, *, mode="action", scan, write_brain=None, agent=None):
+    """The card. With `agent` (GET /away?agent=<id>): that agent's card: your last action toward it, its own
+    items since (up to MOVED_MAX_AGENT; moved_count counts up to 50 per source), its summary, and down_now for it alone,
+    and `agent`: the registry id it is for (a client draws a strip only when this names its chat's agent; an API
+    without ?agent= support answers the fleet card, which never carries it). Without: the fleet card, unchanged."""
+    card = _card(data_dir, agents, pending_cards, mode=mode, scan=scan, write_brain=write_brain, agent=agent)
+    if agent is not None:
+        card["agent"] = seat_root(agent)
+    return card
+
+
+def _card(data_dir, agents, pending_cards, *, mode, scan, write_brain, agent):
+    cap = MOVED_MAX if agent is None else MOVED_MAX_AGENT
+    if agent is not None:
+        agent = seat_root(agent)       # any of the seat's names asks for the seat (send the registry id)
+    downs = down_now(data_dir, agents)
+    if agent is not None:
+        downs = [d for d in downs if d.get("agent") == agent]
+    anchor = pick_anchor(data_dir, mode, agent)
     if anchor is None:
         if mode == "screen":
             return {"ok": True, "anchor": None, "reason": "no_presence_yet",
-                    "moved": [], "moved_count": 0, "down_now": down_now(data_dir, agents), "summary": None}
-        # No action of yours yet (a fresh install): "Welcome back" with everything since the install started
-        # (RFC 0002 §5.2), i.e. every dated event, newest first.
-        moved = moved_since(data_dir, 0.0, pending_cards)
-        return {"ok": True, "anchor": None, "reason": "no_action_yet", "moved": moved[:MOVED_MAX],
-                "moved_count": len(moved), "down_now": down_now(data_dir, agents), "summary": None}
-    moved = moved_since(data_dir, anchor["at"], pending_cards)
-    aid = anchor_id(anchor)
+                    "moved": [], "moved_count": 0, "down_now": downs, "summary": None}
+        # No action of yours yet (a fresh install, or none toward this agent): "Welcome back" with everything
+        # since the install started (RFC 0002 §5.2), i.e. every dated event, newest first.
+        moved = moved_since(data_dir, 0.0, pending_cards, agent)
+        return {"ok": True, "anchor": None, "reason": "no_action_yet", "moved": moved[:cap],
+                "moved_count": len(moved), "down_now": downs, "summary": None}
+    moved = moved_since(data_dir, anchor["at"], pending_cards, agent)
+    if agent is not None:
+        anchor = dict(anchor, target=agent)   # a session name in the ledger is the seat: outcome reads the agents list
+    aid = anchor_id(anchor, agent)
     out_anchor = {k: anchor.get(k) for k in ("kind", "surface", "device", "device_source", "said", "target")}
     out_anchor["surface"] = norm_surface(out_anchor.get("surface"))
     out_anchor["said"] = _safe(out_anchor.get("said"), scan)
     out_anchor.update(id=aid, at=iso(anchor["at"]))
     if anchor["kind"] != "screen":
-        out_anchor["outcome"] = outcome(anchor, agents, pending_cards)
+        out_anchor["outcome"] = outcome(anchor, agents, pending_cards,
+                                        None if agent is None else (lambda name: is_seat(name, agent)))
         if out_anchor["outcome"].get("summary") is not None:
             out_anchor["outcome"]["summary"] = _safe(out_anchor["outcome"]["summary"], scan)
-    shown = moved[:MOVED_MAX]
+    shown = moved[:cap]
     for m in shown:
         m["text"] = _safe(m["text"], scan) or "(hidden: looked like a secret)"
     return {"ok": True, "anchor": out_anchor, "moved": shown, "moved_count": len(moved),
-            "down_now": down_now(data_dir, agents),
+            "down_now": downs,
             "summary": summary(data_dir, aid, moved, scan=scan, write_brain=write_brain)}
 
 

@@ -380,3 +380,160 @@ def test_last_person_message_finds_an_old_one_and_the_rotated_file(tmp_path):
     A.record_message(tmp_path, "old-agent", "again", scan=no_secrets, now=T0 + 9999, person=True)
     assert A.last_person_message_at(tmp_path)["old-agent"] == A.iso(T0 + 9999)     # the cache follows a send
     assert A.last_person_message_at(tmp_path / "nowhere") == {}
+
+
+# ---- one agent's card (GET /away?agent=<id>) ---------------------------------------------------------
+
+def _card(d, rid, agent, at):
+    return {"id": rid, "from_agent": agent, "question": f"{agent} needs you", "created_at": _iso(at)}
+
+
+def _task(d, tid, agent, at):
+    con = sqlite3.connect(d / "state" / "tasks.db")
+    con.execute("INSERT INTO tasks VALUES (?,?,?,?,?)", (tid, f"task {tid}", "done", agent, _iso(at)))
+    con.commit(); con.close()
+
+
+def test_one_agent_card_anchors_on_your_last_action_toward_that_agent(data):
+    _ledger(data, T0, target="alpha", said="alpha, fix it")
+    _answer(data, "apr_beta", T0 + 100, agent="beta")          # newer, but toward another agent
+    _ledger(data, T0 + 200, target="beta", said="beta, ship it")
+    fleet = A.build(data, [], [], scan=no_secrets)
+    one = A.build(data, [], [], scan=no_secrets, agent="alpha")
+    assert fleet["anchor"]["target"] == "beta"
+    assert one["anchor"]["target"] == "alpha" and one["anchor"]["said"] == "alpha, fix it"
+    assert one["anchor"]["id"] != A.build(data, [], [], scan=no_secrets, agent="beta")["anchor"]["id"]
+
+
+def test_one_agent_card_answer_anchor_is_found_past_twenty_newer_answers_to_others(data):
+    _answer(data, "apr_alpha", T0, agent="alpha")
+    for i in range(25):
+        _answer(data, f"apr_o{i}", T0 + 10 + i, agent="other")
+    one = A.build(data, [], [], scan=no_secrets, agent="alpha")
+    assert one["anchor"]["kind"] == "answer" and one["anchor"]["target"] == "alpha"
+
+
+def test_one_agent_card_message_anchor_is_found_past_the_fleet_ledger_window(data):
+    _ledger(data, T0, target="alpha", said="alpha, fix it")
+    for i in range(300):                                        # more than the fleet's 200-line tail
+        _ledger(data, T0 + 10 + i, target="other", said=f"other {i}")
+    assert A.build(data, [], [], scan=no_secrets, agent="alpha")["anchor"]["said"] == "alpha, fix it"
+
+
+def test_one_agent_card_lists_only_its_items_up_to_twenty_with_the_full_count(data):
+    _ledger(data, T0, target="alpha")
+    for i in range(60):                                         # the fleet's LIMIT 50 would cut alpha's out
+        _task(data, f"o{i}", "other", T0 + 1000 + i)
+    for i in range(25):
+        _task(data, f"a{i}", "alpha", T0 + 10 + i)
+    cards = [_card(data, "apr_a1", "alpha", T0 + 5), _card(data, "apr_o1", "other", T0 + 6)]
+    one = A.build(data, [], cards, scan=no_secrets, agent="alpha")
+    assert one["moved_count"] == 26 and len(one["moved"]) == 20
+    assert {m["agent"] for m in one["moved"]} == {"alpha"}
+    fleet = A.build(data, [], cards, scan=no_secrets)
+    assert len(fleet["moved"]) == A.MOVED_MAX                  # the fleet card is unchanged
+
+
+def test_one_agent_card_down_now_is_that_agent_alone(data):
+    _ledger(data, T0, target="alpha")
+    agents = [{"id": "alpha", "state": "crashed"}, {"id": "beta", "state": "crashed"}]
+    assert [d["agent"] for d in A.build(data, agents, [], scan=no_secrets, agent="alpha")["down_now"]] == ["alpha"]
+    assert len(A.build(data, agents, [], scan=no_secrets)["down_now"]) == 2
+
+
+def test_no_action_toward_this_agent_is_a_null_anchor_with_its_items(data):
+    _ledger(data, T0, target="beta")
+    _task(data, "a1", "alpha", T0 + 5)
+    one = A.build(data, [], [], scan=no_secrets, agent="alpha")
+    assert one["anchor"] is None and one["reason"] == "no_action_yet"
+    assert [m["agent"] for m in one["moved"]] == ["alpha"]
+
+
+def test_a_voice_call_anchors_only_the_voice_assistants_card(data):
+    _call(data, "c1", T0, ended=T0 + 30)
+    assert A.build(data, [], [], scan=no_secrets, agent="arturo")["anchor"]["kind"] == "call"
+    assert A.build(data, [], [], scan=no_secrets, agent="alpha")["anchor"] is None
+
+
+def test_the_same_action_anchoring_the_fleet_and_one_agent_keeps_two_summary_caches(data):
+    """One action can anchor both cards with different moved lists; one cache key would rewrite each time."""
+    _ledger(data, T0, target="alpha")
+    _task(data, "o1", "other", T0 + 5)
+    fleet = A.build(data, [], [], scan=no_secrets)
+    one = A.build(data, [], [], scan=no_secrets, agent="alpha")
+    assert fleet["anchor"]["at"] == one["anchor"]["at"]           # the same action
+    assert fleet["anchor"]["id"] != one["anchor"]["id"]
+    assert fleet["summary"]["text"] != one["summary"]["text"]     # each card's own moved list
+
+
+# ---- r1: a rotated seat's names, the message and rotation filters, the fleet cache key ---------------
+
+def test_a_rotated_seat_is_found_under_its_session_names(data):
+    """The ledger records the tmux session (gm-g5), a green may file cards as gm-g5; the dashboard asks ?agent=gm."""
+    _ledger(data, T0, target="gm-g5", said="gm, fix it")
+    _ledger(data, T0 + 1, target="gmx", said="not gm")             # a different seat whose name starts with gm
+    _task(data, "t1", "gm-gen6", T0 + 10)
+    # gm-gx first: a matcher loose enough to take it would link /approvals/apr_x (r3 LOW)
+    cards = [_card(data, "apr_x", "gm-gx", T0 + 21), _card(data, "apr_g", "gm-g5", T0 + 20)]
+    agents = [{"id": "gm", "state": "working"}]
+    one = A.build(data, agents, cards, scan=no_secrets, agent="gm")
+    assert (one["anchor"]["kind"], one["anchor"]["said"], one["anchor"]["target"]) == ("message", "gm, fix it", "gm")
+    # a card the green filed as gm-g5 after your message: waiting on you, linked to that card (r2 BLOCKER)
+    assert one["anchor"]["outcome"]["state"] == "waiting_on_you"
+    assert one["anchor"]["outcome"]["link"] == "/approvals/apr_g"
+    assert sorted(m["text"][:8] for m in one["moved"]) == sorted(["Done: ta", "gm-g5 as"])
+    assert A.build(data, agents, cards, scan=no_secrets, agent="gm-g5")["anchor"]["id"] == one["anchor"]["id"]
+
+
+def test_an_answer_on_a_card_a_green_filed_anchors_the_seat(data):
+    _answer(data, "apr_g", T0, agent="gm-g7", answer="yes, gm")
+    _answer(data, "apr_o", T0 + 5, agent="gmail-bot", answer="yes, mail")   # newer, another seat: never gm's anchor
+    assert A.build(data, [], [], scan=no_secrets, agent="gm")["anchor"]["kind"] == "answer"
+    assert A.build(data, [], [], scan=no_secrets, agent="gm")["anchor"]["said"] == "yes, gm"
+
+
+def test_one_agent_card_messages_and_rotations_are_its_own(data):
+    _ledger(data, T0, target="alpha")
+    con = sqlite3.connect(data / "state" / "tasks.db")
+    for i, who in enumerate(["alpha", "beta"] * 30):                # 60 rows: beta's would fill a fleet LIMIT 50
+        con.execute("INSERT INTO messages VALUES (?,?,?,?,?)", (f"m{i}", who, "operator", f"from {who}", _iso(T0 + 10 + i)))
+    con.commit(); con.close()
+    reg = sqlite3.connect(data / "state" / "orchestra-registry.db")
+    reg.execute("CREATE TABLE generations (root TEXT, generation INTEGER, promoted_at TEXT)")
+    reg.executemany("INSERT INTO generations VALUES (?,?,?)", [("alpha", 2, _iso(T0 + 5)), ("beta", 9, _iso(T0 + 6))])
+    reg.commit(); reg.close()
+    one = A.build(data, [], [], scan=no_secrets, agent="alpha")
+    assert {m["agent"] for m in one["moved"]} == {"alpha"}
+    # 30 of alpha's messages + alpha's rotation; beta's 30 messages or its rotation leaking in would change it
+    assert one["moved_count"] == 31
+
+
+def test_one_agents_last_message_survives_a_ledger_rotation(data):
+    led = data / "state" / "operator-actions.jsonl"
+    _ledger(data, T0, target="alpha", said="before the rotation")
+    os.replace(led, str(led) + ".1")
+    _ledger(data, T0 + 10, target="beta")
+    assert A.build(data, [], [], scan=no_secrets, agent="alpha")["anchor"]["said"] == "before the rotation"
+
+
+def test_the_fleet_anchor_id_is_unchanged():
+    """The fleet summary cache key must not move (every cached summary would miss once)."""
+    import hashlib
+    a = {"kind": "message", "ref": "gm@2026-01-01T00:00:00Z"}
+    assert A.anchor_id(a) == "a_" + hashlib.sha256(b"message|gm@2026-01-01T00:00:00Z").hexdigest()[:12]
+
+
+# ---- avatar-dev 12-02 (msg_4d099c6f): the answer names the agent it is for ------------------------------------
+
+def test_every_one_agent_answer_names_its_agent_and_the_fleet_answer_never_does(data):
+    """The client draws a strip only when the answer names its chat's agent: an API that ignores ?agent= answers the
+    fleet card, which may be anchored on that very agent, and must not read as its card."""
+    no_action = A.build(data, [], [], scan=no_secrets, agent="gm-g5")
+    assert (no_action["anchor"], no_action["reason"], no_action["agent"]) == (None, "no_action_yet", "gm")
+    no_presence = A.build(data, [], [], mode="screen", scan=no_secrets, agent="gm")
+    assert (no_presence["reason"], no_presence["agent"]) == ("no_presence_yet", "gm")
+    _ledger(data, T0, target="gm-g5", said="gm, fix it")
+    one = A.build(data, [], [], scan=no_secrets, agent="gm")
+    assert (one["anchor"]["target"], one["agent"]) == ("gm", "gm")
+    fleet = A.build(data, [], [], scan=no_secrets)
+    assert fleet["anchor"]["target"] == "gm-g5" and "agent" not in fleet
