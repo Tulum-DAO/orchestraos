@@ -525,21 +525,71 @@ function initDb(): DB {
  * Idempotent additive migrations for tables that already exist (CREATE TABLE
  * IF NOT EXISTS does NOT add new columns to an existing table). SQLite's
  * ALTER TABLE ADD COLUMN has no IF NOT EXISTS, so we guard on table_info.
- * CRM P0 (spec 2026-08-11-crm-pipeline-split §4.1): people.company_slugs +
- * people.resolved. Additive + backward-compatible.
+ * CRM P0: people.company_slugs + people.resolved.
+ * People handles: JSON-array TEXT columns plus contact timestamps and a
+ * merge tombstone. Existing phone/email columns stay; an empty phones/emails
+ * array is filled from that scalar once.
  */
+const PEOPLE_ADDED_COLUMNS = [
+  'channels', 'recording_ids', 'thread_ids', 'phones', 'emails',
+  'first_contact', 'last_contact', 'merged_into',
+] as const;
+
+function storedJsonList(v: unknown): string[] {
+  if (typeof v !== 'string' || !v.trim()) return [];
+  try {
+    const parsed = JSON.parse(v);
+    return Array.isArray(parsed) ? parsed.map((item) => String(item)) : [];
+  } catch {
+    return [];
+  }
+}
+
+function mirrorLegacyHandles(d: DB): void {
+  const rows = d.prepare('SELECT id, phone, email, phones, emails FROM people').all() as Array<{
+    id: string; phone: string | null; email: string | null; phones: string | null; emails: string | null;
+  }>;
+  const upd = d.prepare('UPDATE people SET phones = ?, emails = ? WHERE id = ?');
+  const run = d.transaction(() => {
+    for (const row of rows) {
+      let phones = storedJsonList(row.phones);
+      let emails = storedJsonList(row.emails);
+      let changed = false;
+      if (phones.length === 0 && row.phone && String(row.phone).trim()) {
+        phones = [String(row.phone)];
+        changed = true;
+      }
+      if (emails.length === 0 && row.email && String(row.email).trim()) {
+        emails = [String(row.email)];
+        changed = true;
+      }
+      if (changed) upd.run(JSON.stringify(phones), JSON.stringify(emails), row.id);
+    }
+  });
+  run();
+}
+
 function ensureAdditiveColumns(d: DB): void {
   const has = (table: string, col: string) =>
     (d.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>).some((c) => c.name === col);
   try {
     if (!has('people', 'company_slugs')) d.exec('ALTER TABLE people ADD COLUMN company_slugs TEXT');
     if (!has('people', 'resolved')) d.exec('ALTER TABLE people ADD COLUMN resolved INTEGER NOT NULL DEFAULT 1');
+    for (const col of PEOPLE_ADDED_COLUMNS) {
+      if (!has('people', col)) d.exec(`ALTER TABLE people ADD COLUMN ${col} TEXT`);
+    }
+    if (has('people', 'phones') && has('people', 'emails')) mirrorLegacyHandles(d);
   } catch (e: any) {
     console.error(`[db] additive-column migration error: ${e.message}`);
   }
 }
 
 const db: DB = initDb();
+
+/** Re-run the additive people migration. Idempotent: existing columns and filled arrays are left alone. */
+export function applyPeopleAdditions(): void {
+  ensureAdditiveColumns(db);
+}
 
 export default db;
 
