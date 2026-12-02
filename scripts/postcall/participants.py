@@ -208,8 +208,8 @@ def resolve(call, raw, events, *, shaw_emails, contacts=()):
     named_ids = {id(p) for p in named.values()} | lent
     generic = tuple(l for l in labels if l not in named and _norm(l) not in shaw_names)
     # Pocket names verify only when Shaw's names are configured (so a named label can be ruled out as
-    # his own voice) AND his label is proven: a generic label (ground() requires a quoted proof whenever
-    # there are items) or his configured name. Anything else fails closed: names are shown but stay
+    # his own voice) AND his label is proven: a generic label (ground() requires a quoted proof, or
+    # elimination beside named people, whenever there are items) or his configured name. Anything else fails closed: names are shown but stay
     # unverified.
     shaw_proven = bool(shaw_names) and bool(voices) and (
         not _pocket_named(shaw_label) or _norm(shaw_label) in shaw_names)

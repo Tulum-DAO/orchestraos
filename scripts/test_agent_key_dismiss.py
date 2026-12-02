@@ -126,3 +126,19 @@ def test_both_locks_are_released_after_an_answer(screen, store):
         pass
     assert G._session_send_lock(SESSION).acquire(blocking=False)
     G._session_send_lock(SESSION).release()
+
+
+def test_a_digit_answer_clears_its_mirror_card_at_once(screen, store):
+    """avatar-dev / gm 11-30: a pick from the chat card (POST /agent-key) left the bridge's card pending for ~7 min on
+    Approvals and the watch, until the reconciler called it resolved_elsewhere. The dismiss and multi-part paths
+    already clear it at once; the digit path now does too."""
+    _serve(CMD_A, now=100.0)
+    status, _ = _tap(key="2")
+    assert status == 200
+    assert store == [SESSION]
+
+
+def test_a_refused_digit_clears_nothing(screen, store):
+    screen["menu"] = None
+    status, _ = _tap(key="2")
+    assert status == 409 and store == []

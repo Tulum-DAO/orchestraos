@@ -200,8 +200,32 @@ def get_tmux_output(session: str, lines: int = 0) -> str | None:
         return None
 
 
+_PROC_SNAPSHOT = None
+
+
+def _snap():
+    """The shared ps + pane snapshot (scripts/proc_snapshot.py next to this file, loaded by path so an older
+    tree first on sys.path cannot shadow it). None = unavailable: callers keep their per-pane reads."""
+    global _PROC_SNAPSHOT
+    try:
+        if _PROC_SNAPSHOT is None:
+            import importlib.util
+            here = os.path.join(os.path.dirname(os.path.abspath(__file__)), "proc_snapshot.py")
+            spec = importlib.util.spec_from_file_location("_agent_status_proc_snapshot", here)
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            _PROC_SNAPSHOT = mod
+        return _PROC_SNAPSHOT, _PROC_SNAPSHOT.get(runner=subprocess.run)
+    except Exception:  # noqa: BLE001
+        return None, None
+
+
 def get_pane_tty(session: str) -> str | None:
     """Get the TTY device for a tmux session's active pane."""
+    mod, snap = _snap()
+    hit = mod.pane(snap, session) if snap else None
+    if hit and hit.get("tty"):
+        return hit["tty"]
     try:
         result = subprocess.run(
             ['tmux', 'display-message', '-t', session, '-p', '#{pane_tty}'],
@@ -224,6 +248,10 @@ def get_pane_id(session: str) -> str | None:
         sup = _supervisor_status(seat)
         if sup and isinstance(sup.get("pane_id"), str) and sup["pane_id"]:
             return sup["pane_id"]
+    mod, snap = _snap()
+    hit = mod.pane(snap, session) if snap else None
+    if hit and hit.get("pane_id"):
+        return hit["pane_id"]
     try:
         result = subprocess.run(
             ['tmux', 'display-message', '-t', session, '-p', '#{pane_id}'],
@@ -253,6 +281,9 @@ def check_claude_process(session: str) -> dict:
     tty = get_pane_tty(session)
     if not tty:
         return empty
+    mod, snap = _snap()
+    if snap:
+        return _claude_from_rows(mod.rows_on_tty(snap, tty), empty)
     try:
         result = subprocess.run(
             # -ww: width-unlimited args. ps honours the caller's COLUMNS (pytest, some cron/hook
@@ -268,6 +299,14 @@ def check_claude_process(session: str) -> dict:
             parts = line.split(None, 5)
             if len(parts) >= 6:
                 rows.append(parts)
+        return _claude_from_rows(rows, empty)
+    except (subprocess.TimeoutExpired, FileNotFoundError, ValueError):
+        return empty
+
+
+def _claude_from_rows(rows, empty):
+    """The claude (or other agent CLI) row among one tty's ps rows [pid, ppid, pcpu, rss, etime, args]."""
+    try:
         claude = None
         runtime = None
         for p in rows:
@@ -1768,6 +1807,15 @@ def _pid_process(pid) -> dict | None:
     """check_claude_process's shape for one known pid (the headless CLI), from ps."""
     if not isinstance(pid, int) or pid <= 0:
         return None
+    mod, snap = _snap()
+    row = mod.row_for_pid(snap, pid) if snap else None
+    if row:
+        try:
+            return {'running': True, 'runtime': 'claude', 'pid': pid, 'cpu': float(row[3]),
+                    'rss_mb': round(int(row[4]) / 1024), 'elapsed': row[5],
+                    'children': mod.children_of(snap, pid)}
+        except (ValueError, IndexError):
+            pass
     try:
         r = subprocess.run(['ps', '-o', 'pcpu=,rss=,etime=', '-p', str(pid)],
                            capture_output=True, text=True, timeout=5)

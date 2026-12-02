@@ -40,6 +40,36 @@ ORCH = os.environ.get("ORCHESTRA_DIR") or os.environ.get("ORCH_DIR") or _default
 AGE_GATE_S = 30
 MAX_LINES = 12
 QUERY_LIMIT = 50
+#: A row the seat was shown (stop-hook surfacing) is not listed again until this long after (token program A2).
+REMIND_AFTER_S = 3600
+
+
+def _delta_fresh(rows, now=None):
+    """Token program A2 (gm msg_ba6cd899): the rows this Stop must list. A row is fresh when the stop hook never
+    surfaced it, when its last surfacing is older than REMIND_AFTER_S, or when it is an answer (approval_resolved).
+    Before this, an ack changed the pending set and the next Stop re-listed every row already shown: 143 of 748
+    forced turns in a week, each re-reading the seat's whole context. rows: (id, from, subject, created_at, type,
+    metadata)."""
+    from datetime import datetime
+    t = time.time() if now is None else now
+    out = []
+    for r in rows:
+        if r[4] == "approval_resolved":
+            out.append(r); continue
+        try:
+            md = json.loads(r[5]) if r[5] else {}
+            md = md if isinstance(md, dict) else {}
+        except (ValueError, TypeError):
+            md = {}
+        shown = str(md.get("surfaced_by") or "").startswith("stop-hook:") or md.get("batch_id")
+        at = md.get("hook_surfaced_at")
+        try:
+            age = t - datetime.fromisoformat(str(at)).timestamp() if at else None
+        except ValueError:
+            age = None
+        if not shown or (age is not None and age > REMIND_AFTER_S):
+            out.append(r)
+    return out
 
 
 def _p(env, key, default):
@@ -188,7 +218,7 @@ def run(payload, env=None):
             # no router fast-path worth waiting 120s for). All other mail
             # keeps the gate.
             rows = c.execute(
-                f"SELECT id, from_agent, subject, created_at FROM messages "
+                f"SELECT id, from_agent, subject, created_at, type, metadata FROM messages "
                 f"WHERE to_agent IN ({ph}) AND status='pending' "
                 f"AND type != 'held_message' "
                 f"AND (type = 'approval_resolved' OR strftime('%s', created_at) < ?) "
@@ -201,6 +231,8 @@ def run(payload, env=None):
             c.close()
         except Exception:
             return None
+        pending_n = len(rows)
+        rows = _delta_fresh(rows)
         if not rows:
             marker = os.path.join(_p(env, "AQD_MARKER_DIR", os.path.join(ORCH, "state")),
                                   f".agent-queue-drain-marker.{canon}")
@@ -235,6 +267,9 @@ def run(payload, env=None):
             for r in rows[:MAX_LINES]
         ]
         more = f" (+{len(rows) - MAX_LINES} more)" if len(rows) > MAX_LINES else ""
+        earlier = pending_n - len(rows)
+        if earlier > 0:
+            lines.append(f"  (+{earlier} still pending, shown earlier)")
         return {"decision": "block",
                 "reason": (f"[QUEUE-DIGEST] {len(rows)} pending message(s) for {canon} "
                            f"older than {AGE_GATE_S}s{more} — batch-process now (read "

@@ -19,6 +19,11 @@ log = logging.getLogger("arturo.call_threads")
 THREAD_ID_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,200}$")
 
 
+# Stamped on every line archive() writes (its card has its own once check, kind=call_end): the thread itself then says this call's lines are in, which
+# survives a restart. Its own key: other posters name the call too (gm_answers' call_id), and they are not its lines.
+ARCHIVED_CALL = "archived_call"
+
+
 def valid_thread_id(tid):
     return isinstance(tid, str) and bool(THREAD_ID_RE.match(tid))
 
@@ -112,7 +117,8 @@ class CallThreads:
         are call-journal turns ({role: user|arturo|tool|surface, text, ts}). Every tool the call ran is a line too,
         where it happened (call_tool_lines: the journal's own tool turns, and the runs `tool_turns` finds outside
         it); a surface turn is not a line anyone saw. Like the live path, the card is written even for a call with
-        no lines. Never raises. What landed is left in `archived`: a write can fail without raising."""
+        no lines. Never raises. What landed is left in `archived`: a write can fail without raising. Every line it writes
+        (not the card) carries meta ARCHIVED_CALL = cid, so a later archive of the same call can ask the thread (has_meta)."""
         self.archived = (0, False)
         if not cid or not valid_thread_id(thread_id):
             return False
@@ -133,7 +139,8 @@ class CallThreads:
                     ts = call_tool_lines._ts(t)
                     landed += self._write(cid, thread_id, "assistant", call_tool_lines.line_for(t), ts=ts, principal=principal,
                                 meta={"kind": call_tool_lines.KIND, "tool": str(t.get("tool") or t.get("name") or "tool"),
-                                      "ok": call_tool_lines.line_ok(t), "tool_call_id": t.get("tool_call_id") or ""})
+                                      "ok": call_tool_lines.line_ok(t), "tool_call_id": t.get("tool_call_id") or "",
+                                      ARCHIVED_CALL: cid})
                 except Exception as e:  # noqa: BLE001
                     log.warning(f"call {cid[:8]}: a tool line failed: {e!r}")
                 continue
@@ -143,7 +150,7 @@ class CallThreads:
                 continue
             ts = t.get("ts")
             ts = ts if isinstance(ts, (int, float)) and not isinstance(ts, bool) and ts > 0 else None
-            landed += self._write(cid, thread_id, role, text, ts=ts, principal=principal)
+            landed += self._write(cid, thread_id, role, text, ts=ts, principal=principal, meta={ARCHIVED_CALL: cid})
         card = False
         if self.end_marker is not None:
             try:

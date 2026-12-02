@@ -402,6 +402,61 @@ def usage_rows(data_dir: Path, providers=None, now: float | None = None,
         elif polling:
             local = [dict(r, reason=PENDING_REASON, pending=True) for r in local]
         rows += merged or local
+    return reset_and_age(rows, now, data_dir)
+
+
+# ---- reset inference + age (gm msg_b94397e4, 12-01) ----------------------------------------------
+
+def _poll_status(data_dir: Path) -> dict:
+    """usage_poll's per-login state ({"claude:work": {last_status, ...}}); {} when absent or unreadable."""
+    try:
+        d = json.loads((claude_usage_dir(data_dir) / "poll-state.json").read_text())
+    except (OSError, ValueError, TypeError):
+        return {}
+    return d if isinstance(d, dict) else {}
+
+
+WINDOW_SPAN_S = {"5h": 5 * 3600, "weekly": 7 * 24 * 3600}
+
+
+def _ago(s: int) -> str:
+    return f"{s // 60} min" if s < 3600 else f"{s // 3600} h" if s < 48 * 3600 else f"{s // 86400} d"
+
+
+def reset_and_age(rows: list, now: float, data_dir: Path) -> list:
+    """Every row with a number says how old it is (measured_age_s) and, when the last poll of its login did
+    not succeed, why (poll_status: "token expired ..."), so a stale percentage is never shown bare.
+
+    A window whose resets_at has passed was reset by the vendor whether or not anyone has measured it since
+    (Shaw 12-01: a login with an expired token kept showing weekly 100% nine hours after its reset). Such a
+    row reads used_pct 0.0 with inferred_reset True, keeps the measured number in measured_used_pct and the
+    old reset time in reset_at, and drops resets_at (the next reset is not known). It stays stale (greyed,
+    "as of <time>"): a reset is inferred, not measured. A window with no reset time on record (a 5 h row
+    read at 0%) is inferred reset once its own length has passed since the reading. The account pool counts it as room
+    (profile_switcher.account_level reads inferred_reset), since a passed reset cannot be over a limit."""
+    status = _poll_status(data_dir)
+    for r in rows:
+        if not isinstance(r, dict) or r.get("used_pct") is None:
+            continue
+        at = r.get("as_of")
+        if isinstance(at, (int, float)) and not isinstance(at, bool):
+            r["measured_age_s"] = max(0, int(now - at))
+        st = status.get(f"{r.get('provider')}:{r.get('account')}")
+        last = st.get("last_status") if isinstance(st, dict) else None
+        if isinstance(last, str) and last not in ("200", "in-flight"):
+            r["poll_status"] = last[:120]
+        ra = r.get("resets_at")
+        if not (isinstance(ra, (int, float)) and not isinstance(ra, bool)):
+            # no reset time recorded: a window can last no longer than its own length past the reading
+            span = WINDOW_SPAN_S.get(str(r.get("window") or "").split("-")[0])
+            ra = at + span if span and isinstance(at, (int, float)) and not isinstance(at, bool) else None
+        if ra is not None and ra <= now:
+            age = r.get("measured_age_s")
+            r.update(measured_used_pct=r["used_pct"], used_pct=0.0, inferred_reset=True, reset_at=int(ra),
+                     resets_at=None, stale=True,
+                     reason=f"reset {_ago(int(now - ra))} ago, not re-measured"
+                     + (f" for {_ago(age)}" if age is not None else "")
+                     + (f": {r['poll_status']}" if r.get("poll_status") else ""))
     return rows
 
 

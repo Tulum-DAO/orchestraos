@@ -203,6 +203,23 @@ def test_an_older_rev_does_not_overwrite_a_newer_registration(data_dir, devices)
     assert _stored(data_dir)[TOK]["env"] == "production"
 
 
+def test_a_mac_registers_under_its_own_platform(monkeypatch):
+    monkeypatch.setenv("ORCHESTRA_PUSH_BUNDLE_IDS", "co.bizypro.OrchestraOS,org.example.Mac")
+    assert validate_registration(_reg(bundle_id="org.example.Mac", platform="mac"))["platform"] == "mac"
+
+
+def test_topics_can_come_from_the_push_section_of_the_config(monkeypatch, tmp_path):
+    monkeypatch.delenv("ORCHESTRA_PUSH_BUNDLE_IDS", raising=False)
+    cfg = tmp_path / "orchestra.toml"
+    cfg.write_text('[push]\nbundle_ids = ["org.example.Mine", "org.example.Mine.watch"]\n')
+    monkeypatch.setenv("ORCHESTRA_CONFIG", str(cfg))
+    assert validate_registration(_reg(bundle_id="org.example.Mine"))["bundle_id"] == "org.example.Mine"
+    with pytest.raises(PushTokenError):
+        validate_registration(_reg())                   # the published app's id is no longer on the list
+    monkeypatch.setenv("ORCHESTRA_PUSH_BUNDLE_IDS", "org.example.Env")
+    assert validate_registration(_reg(bundle_id="org.example.Env"))["bundle_id"] == "org.example.Env"
+
+
 def test_the_shared_fleet_bearer_files_devices_apart_by_platform(data_dir):
     _put(FLEET, _reg(token=TOK, platform="iphone"))
     _put(FLEET, _reg(token=TOK2, platform="watch", bundle_id="co.bizypro.OrchestraOS.watchkitapp"))
@@ -564,3 +581,18 @@ def test_a_retire_failure_never_aborts_the_rotation(data_dir, monkeypatch):
     assert run_rotate_fleet_token(_Args(), out=said.append) == 0
     assert token_file.read_text().strip() != FLEET_BEARER, "the bearer still rotated"
     assert any("could not record" in s for s in said)
+
+
+def test_permission_pushes_are_advertised_only_when_this_install_sends_direct(data_dir, monkeypatch):
+    """The watch drops its own local permission banner only on this flag (ITEM 0 d), so it must never be claimed by a
+    gateway that cannot push."""
+    assert "push_permission" not in _capabilities(monkeypatch)["features"]
+    monkeypatch.setenv("ORCHESTRA_PUSH_DELIVERY", "direct")
+    assert "push_permission" not in _capabilities(monkeypatch)["features"]   # direct but no key: /push/send 409s
+    key = data_dir / "AuthKey.p8"
+    key.write_text("not read here")
+    key.chmod(0o600)
+    for k, v in {"ORCHESTRA_APNS_KEY_PATH": str(key), "ORCHESTRA_APNS_KEY_ID": "KEY1234567",
+                 "ORCHESTRA_APNS_TEAM_ID": "TEAM123456"}.items():
+        monkeypatch.setenv(k, v)
+    assert "push_permission" in _capabilities(monkeypatch)["features"]

@@ -84,6 +84,21 @@ def log_submit(row):
            "answered_at": row.get("answered_at")})
 
 
+def log_menu_answer(rec):
+    """A live in-agent menu (permission prompt included) answered or dismissed on a seat's pane via /agent-key.
+    These have no ledger row, so without this line an answer from any surface left no telemetry."""
+    rec = rec or {}
+    _emit({"event": "menu_answered",
+           "session": rec.get("session"),
+           "kind": rec.get("kind"),
+           "question": (rec.get("question") or "")[:200],
+           "option_n": rec.get("option_n"),
+           "dismissed": bool(rec.get("dismissed")),
+           "device": rec.get("device"),
+           "by": rec.get("by"),
+           "answered_at": rec.get("at")})
+
+
 def log_delivery(row, *, lane, ok, reason=None, via=None, now=None):
     """A delivery attempt outcome for a recorded answer. `lane` names the
     transport (see LANES); `ok` -> delivery_confirmed else delivery_failed;

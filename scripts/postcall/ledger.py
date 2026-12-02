@@ -35,7 +35,8 @@ _META = ("owner", "counterpart", "action_type", "operation", "deliverable", "rec
 # The content hash a call's current-revision card was planned at (card_revision compares against it).
 _CALL_COLUMNS = (("card_hash", "TEXT"),)
 # Per-effect failure bookkeeping (run_pending), added to rows from before it existed.
-_EFFECT_COLUMNS = (("attempts", "INTEGER NOT NULL DEFAULT 0"), ("last_error", "TEXT"), ("rerouted", "TEXT"))
+_EFFECT_COLUMNS = (("attempts", "INTEGER NOT NULL DEFAULT 0"), ("last_error", "TEXT"), ("rerouted", "TEXT"),
+                   ("released_at", "TEXT"))   # when a card was released to the outside (live hold)
 MAX_EFFECT_ATTEMPTS = 5
 MAX_CALL_ATTEMPTS = 3   # failed_retry(n) -> failed_final (design §1 states); the sweep skips it after
 CLOSED_WINDOW = timedelta(days=14)
@@ -45,6 +46,23 @@ _OPEN = ("planned", "sent")
 
 def _now():
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+# Live hold (gm msg_56a3dfe7, corrected by msg_e9abc29d, 12-01): quiet hours are a hold, never a cap;
+# there is no per-day count.
+QUIET_START_MIN = 22 * 60          # 22:00 local
+QUIET_END_MIN = 7 * 60 + 30        # 07:30 local
+_THROTTLE_TZ = "America/Cancun"
+
+
+def _throttle_now():
+    """The throttle's clock (tests pin it; everything else keeps _now)."""
+    return _now()
+
+
+def _tulum(iso):
+    from zoneinfo import ZoneInfo
+    return datetime.fromisoformat(iso).astimezone(ZoneInfo(_THROTTLE_TZ))
 
 
 class Ledger:
@@ -146,6 +164,33 @@ class Ledger:
                 c.execute("INSERT INTO calls(call_id, content_hash, card_hash, status, created_at, updated_at) "
                           "VALUES(?,?,?, 'carding', ?,?) ON CONFLICT(call_id) DO UPDATE SET "
                           "card_hash=excluded.card_hash", (call_id, content_hash, content_hash, now, now))
+
+    def plan_obligations(self, planned, *, call_id, meta, content_hash):
+        """Register mode (DESIGN_postcall-register-switch.md): each new item's `obl:` intent and its
+        commitment row (state `recorded`, undecided) in one transaction, like plan_cards."""
+        with self._conn() as c:
+            for effect, key in planned:
+                self.plan(effect, call_id=call_id, conn=c)
+                if key is None:          # an auto-linked occurrence: its commitment row already exists
+                    continue
+                m = meta.get(key) or {}
+                c.execute(f"INSERT OR IGNORE INTO commitments(key, cmt, state, {', '.join(_META)}) "
+                          f"VALUES (?,?, 'recorded', {', '.join('?' * len(_META))})",
+                          (key, "cmt_" + secrets.token_hex(6), *[_meta_value(m, k) for k in _META]))
+            now = _now()
+            c.execute("INSERT INTO calls(call_id, content_hash, card_hash, status, created_at, updated_at) "
+                      "VALUES(?,?,?, 'recording', ?,?) ON CONFLICT(call_id) DO UPDATE SET "
+                      "card_hash=excluded.card_hash", (call_id, content_hash, content_hash, now, now))
+
+    def obligation_effect(self, *, key=None, obligation=None, any_state=False):
+        """The confirmed (or, with any_state, any) `obl:` effect for a commitment key or a register row
+        id (oldest first)."""
+        for e in self.effects():
+            if e["kind"] != "obligation" or (e["state"] != "confirmed" and not any_state):
+                continue
+            if (key and e["effect_id"] == f"obl:{key}") or (obligation and e["external_id"] == obligation):
+                return {**e, "payload": json.loads(e["payload_json"])}
+        return None
 
     def due_of(self, cmt):
         with self._conn() as c:
@@ -268,6 +313,12 @@ class Ledger:
             row = c.execute("SELECT * FROM commitments WHERE key=?", (key,)).fetchone()
         return dict(row) if row else None
 
+    def _commitment_by_cmt(self, cmt):
+        with self._conn() as c:
+            c.row_factory = sqlite3.Row
+            row = c.execute("SELECT * FROM commitments WHERE cmt=?", (cmt,)).fetchone()
+        return dict(row) if row else None
+
     def decision(self, key):
         return (self._commitment(key) or {}).get("decision")
 
@@ -304,6 +355,18 @@ class Ledger:
             self._decide(key, action, f"{card_id}#{q_n}", json.loads(item_json) if item_json else None)
         return "applied"
 
+    def obsolete(self, effect_id):
+        """A planned effect that must never go out now (its reason went away)."""
+        with self._conn() as c:
+            c.execute("UPDATE effects SET state='obsolete' WHERE effect_id=? AND state='planned'", (effect_id,))
+
+    def _reopen_not_now(self, key, src):
+        """Undo a "not_now" that card `src` itself recorded, so a later answer on that same (re-pushed)
+        card decides afresh. Any other decision, or one from another card, stays."""
+        with self._conn() as c:
+            c.execute("UPDATE commitments SET decision=NULL, decision_src=NULL, decided_at=NULL, state='unreviewed' "
+                      "WHERE key=? AND decision='not_now' AND decision_src=?", (key, src))
+
     def _decide(self, key, action, src, item=None):
         from .effects import Effect
         kind = action["action"]
@@ -338,7 +401,9 @@ class Ledger:
             elif action["action"] == "assign":
                 self.plan(Effect(f"dispatch:{cmt}", "dispatch", {**base, "seat": action["seat"],
                                                                   "agent_work": action["agent_work"],
-                                                                  **({"route": True} if action.get("route") else {})}),
+                                                                  **({"route": True} if action.get("route") else {}),
+                                                                  **({"obligation": action["obligation"]}
+                                                                     if action.get("obligation") else {})}),
                           call_id=None, conn=c)
         return True
 
@@ -394,12 +459,71 @@ class Ledger:
                 c.execute("UPDATE effects SET rerouted=? WHERE effect_id=?", (rerouted, eff.effect_id))
             if rerouted:
                 eff = Effect(eff.effect_id, eff.kind, {**eff.payload, "seat": "gm", "rerouted_from": rerouted})
+        if eff.kind == "obligation":
+            # A register write, not an outside one: record() is idempotent by source_ref, so a crash
+            # anywhere here re-records the same row on the next sweep.
+            self._set_effect(eff.effect_id, "confirmed", self._record_obligation(adapter.register_path, eff.payload))
+            return
         found = adapter.find(eff)
         if found:
+            self._release(eff)
             self._set_effect(eff.effect_id, "confirmed", found)
             return
+        if eff.kind in ("offer", "remind", "repush") and getattr(adapter, "throttled", False) and self._quiet():
+            return                  # quiet hours hold an offer or reminder; never a cap
+        if eff.kind == "repush" and adapter.card_has_new_answer(eff.payload["request"]):
+            self.obsolete(eff.effect_id)    # sending it now would clear an answer not yet applied
+            return
+        if eff.kind == "card" and getattr(adapter, "throttled", False) and self._card_held(eff):
+            return                  # stays planned, no attempt counted; a later sweep sends it
+        self._release(eff)          # stamped before the write, so a lost ack still marks the card out
         self._set_effect(eff.effect_id, "sent")
         self._set_effect(eff.effect_id, "confirmed", adapter.send(eff))
+
+    def _release(self, eff):
+        if eff.kind == "card":
+            with self._conn() as c:
+                c.execute("UPDATE effects SET released_at=COALESCE(released_at, ?) WHERE effect_id=?",
+                          (_throttle_now(), eff.effect_id))
+
+    def _record_obligation(self, register, payload):
+        from accountability import ledger as acct
+        p = {k: v for k, v in payload.items() if k not in ("dispatch", "match_key", "any_person")}
+        if payload.get("any_person") and not payload.get("match_key"):
+            # No known counterpart: its own row. Text similarity across people merged different work
+            # ("proposal to the landlord" / "to the investor"), and the neutral label shared by every
+            # such row is never a match key.
+            p["similar"] = False
+        if payload.get("match_key"):
+            earlier = self.obligation_effect(key=payload["match_key"], any_state=True)
+            if earlier and earlier["state"] in _OPEN:
+                # The row it restates is not on the register yet: retry next sweep, never a second row.
+                raise RuntimeError(f"obl:{payload['match_key']} not recorded yet")
+            p["match_id"] = earlier["external_id"] if earlier and earlier["state"] == "confirmed" else None
+            target = acct.get(p["match_id"], path=register) if p["match_id"] else None
+            if target is not None and target["status"] not in acct.MATCHABLE_STATUSES:
+                return target["id"]       # it was settled meanwhile: record nothing (no second row or card)
+            if target is None:
+                p["offer"], p["owning_agent"] = None, None
+        return acct.record(path=register, **p)["id"]
+
+    def _quiet(self):
+        now = _tulum(_throttle_now())
+        minute = now.hour * 60 + now.minute
+        return minute >= QUIET_START_MIN or minute < QUIET_END_MIN
+
+    def _card_held(self, eff):
+        """True when a live card must wait: local quiet hours (22:00-07:30). A further page of a card
+        revision that is already out (released or confirmed) is never held. No per-day count."""
+        revision = eff.effect_id.rsplit(":p", 1)[0]
+        with self._conn() as c:
+            prefix = revision + ":p"
+            out = c.execute("SELECT 1 FROM effects WHERE kind='card' AND substr(effect_id, 1, ?)=? "
+                            "AND effect_id<>? AND COALESCE(released_at, confirmed_at) IS NOT NULL",
+                            (len(prefix), prefix, eff.effect_id)).fetchone()
+        if out:
+            return False
+        return self._quiet()
 
     def _effect_failed(self, effect_id, error):
         self._failed_this_run.add(effect_id)

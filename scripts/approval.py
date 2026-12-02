@@ -8,6 +8,7 @@
   approval.py retire --id <id> --from <agent> --reason "<why>" [--superseded-by <id>]
   approval.py reopen --id <id> --from gm --reason "<why the retire was wrong>"
   approval.py close-menu --id <id> --from <agent> [--reason "<basis>"]
+  approval.py repush --id <id> --from <author> --title "still open: <what>" [--seq N]
 On 'request' the agent should then PARK (end its turn) — it will be resumed when the operator answers."""
 import argparse, json, os, sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -430,6 +431,9 @@ def main(argv=None):
     pr.add_argument("--default", dest="default_option", default=None,
                     help="your suggested default, taken if the operator's timeout rule says so: an option "
                          "number for a card with options, approve|deny for a plain approval")
+    pr.add_argument("--send-payload", default=None,
+                    help="JSON (or @file) {obligation_id, channel, thread_id, reply_msg_id, text}: a reply card whose "
+                         "'Send this reply' answer is signed for the sending device (send_approval.py)")
     pr.add_argument("--menu-json", default=None,
                     help="JSON pane-menu capture {question, options[{n,label,detail?,input_kind}], "
                          "selected_n, source_session, captured_at} -> kind='menu' row "
@@ -605,6 +609,12 @@ def main(argv=None):
     ro.add_argument("--id", required=True)
     ro.add_argument("--from", dest="from_agent", required=True)
     ro.add_argument("--reason", required=True, help="plain words: why the retire was wrong")
+    rp = sub.add_parser("repush")  # the SAME card again, in place, new title: overdue reminders (gm msg_ac992165)
+    rp.add_argument("--id", required=True)
+    rp.add_argument("--from", dest="from_agent", required=True)
+    rp.add_argument("--title", required=True, help="what the reminder shows, e.g. 'still open: <what>'")
+    rp.add_argument("--seq", type=int, default=None,
+                    help="your reminder number; the same --seq again never pushes twice (default: last + 1)")
     cm = sub.add_parser("close-menu")  # a menu card answered another way
     cm.add_argument("--id", required=True)
     cm.add_argument("--from", dest="from_agent", required=True)
@@ -733,6 +743,39 @@ def main(argv=None):
         # create() says whether it inserted a card or handed an existing one back (op_key dedupe, re-card
         # guard): only a card THIS call made may ever be voided below. A pre-read cannot tell: two
         # requesters can both pre-read nothing, and the loser would then void the winner's live card.
+        evidence = None
+        if args.send_payload:
+            if action is not None:
+                print("[approval] --send-payload and --action do not go together", file=sys.stderr)
+                return 2
+            import send_approval
+            raw = args.send_payload
+            try:
+                if raw.startswith("@"):
+                    with open(raw[1:], encoding="utf-8") as f:
+                        raw = f.read()
+                payload = send_approval.validate_payload(json.loads(raw))
+            except (OSError, ValueError) as e:
+                print(f"[approval] bad --send-payload: {e}", file=sys.stderr)
+                return 2
+            labels = [str(o.get("label")) for o in (menu or {}).get("options") or []] if isinstance(menu, dict) else []
+            if send_approval.SEND_LABEL not in labels:
+                print(f"[approval] --send-payload needs an option labelled {send_approval.SEND_LABEL!r}", file=sys.stderr)
+                return 2
+            if args.delegated_by:
+                print("[approval] --send-payload and --delegated-by do not go together: the summary must open with "
+                      "the reply the person signs", file=sys.stderr)
+                return 2
+            if not send_approval.text_is_shown(payload, args.summary):
+                print(f"[approval] --summary must open with {send_approval.REPLY_PREFIX!r} + the whole --send-payload "
+                      "text (then the end or a blank line): the person signs what the card shows", file=sys.stderr)
+                return 2
+            send_n = [str(o.get("n")) for o in menu.get("options") or [] if str(o.get("label")) == send_approval.SEND_LABEL]
+            if args.default_option is not None and str(args.default_option) in send_n:
+                print(f"[approval] --default cannot be {send_approval.SEND_LABEL!r}: only a person sends",
+                      file=sys.stderr)
+                return 2
+            evidence = {"send": payload}
         report = {}
         rid = store.create(from_agent=args.from_agent, question=args.question,
                            worker_kind=args.worker_kind, op_key=args.op_key,
@@ -747,7 +790,7 @@ def main(argv=None):
                            provider_session_id=args.provider_session_id,
                            process_instance_id=args.process_instance_id,
                            process_lease_id=args.process_lease_id,
-                           origin=args.origin, urgency=args.urgency,
+                           origin=args.origin, urgency=args.urgency, evidence=evidence,
                            default_option=args.default_option, report=report)
         if action is not None:
             # The ledger row, pointed at the id create() returned, and evidence.action mirrored onto that
@@ -928,6 +971,28 @@ def main(argv=None):
             return 0
         print(f"REFUSED: {why}", file=sys.stderr)
         return 4
+    if args.cmd == "repush":
+        # Same row, new title, pending again (an answered + resumed card keeps its answer in the history), then
+        # one push per (card, seq). Exit 0 = pushed now or before, or the card was answered since (nothing to
+        # push); 6 = the card is updated but nothing went out yet (quiet hours, no device, ntfy down, or another
+        # try of this --seq is running): the backstop delivers the card's push, and a retry with the same --seq
+        # never pushes twice; 7 = an earlier try of this --seq died mid-send and may have gone: this seq is never
+        # resent and nothing is needed (the backstop owns the card's one allowed resend); 4 = refused.
+        if args.id.startswith("qnr_"):
+            print("REFUSED: repush covers approval cards (apr_) only", file=sys.stderr)
+            return 4
+        if not _authorship_guard(args.from_agent):
+            return 4
+        ok, why, seq, changed = store.repush(args.id, args.from_agent, args.title, seq=args.seq,
+                                             ledger_has_card=_ledger_has_card)
+        if not ok:
+            print(f"REFUSED: {why}", file=sys.stderr)
+            return 4
+        import approval_notify
+        pushed = approval_notify.repush_notify(args.id, seq, store=store)
+        print(json.dumps({"id": args.id, "seq": seq, "card": "updated" if changed else "unchanged (retry)",
+                          "push": pushed}))
+        return 0 if pushed in ("sent", "already", "not_pending") else 7 if pushed == "uncertain" else 6
     if args.cmd == "close-menu":
         # A PENDING kind='menu' card whose question was answered another way. Bridge rows: the
         # owner pane is READ (capture only, never keys) and a menu still on screen refuses.
@@ -1186,6 +1251,12 @@ def main(argv=None):
         if result.get("error") == "agent_cannot_answer_gate_card":
             import answer_caller
             print(f"[approval] REFUSED: only a person can answer this permission card "
+                  f"({answer_caller.REFUSAL_TEXT.get(result.get('why'), result.get('why'))}). "
+                  f"It stays waiting for them.", file=sys.stderr)
+            return 4
+        if result.get("error") == "agent_cannot_send":
+            import answer_caller
+            print(f"[approval] REFUSED: only a person can send this reply "
                   f"({answer_caller.REFUSAL_TEXT.get(result.get('why'), result.get('why'))}). "
                   f"It stays waiting for them.", file=sys.stderr)
             return 4

@@ -64,6 +64,27 @@ const router = Router();
 router.param('id', agentScopeParam);
 
 const TICK_MS = 1000;
+/** A seat's log is re-resolved at most this often by its stream. One resolve reads the session store, every seat's
+ *  record, the pane's processes and the codex db, synchronously: under load that was seconds of event loop per second
+ *  per open seat, and every other request (the agent list, the chat pages) waited behind it (2026-12-01: 5-18 s
+ *  answers, chat AbortError). A swap now reaches the stream at most this much later. A cached path whose file is
+ *  gone is resolved again at once. */
+export const RESOLVE_TTL_MS = 3000;
+
+/** `fn`, answered from its last result for `ttlMs` (a stat says the cached file is still there). */
+export function cachedResolve<T extends { path: string | null }>(fn: () => T, ttlMs = RESOLVE_TTL_MS,
+                                                                  now: () => number = Date.now,
+                                                                  exists: (p: string) => boolean = existsSync): () => T {
+  let at = -Infinity;
+  let last: T | null = null;
+  return () => {
+    const t = now();
+    if (last && t - at < ttlMs && (last.path === null || exists(last.path))) return last;
+    last = fn();
+    at = t;
+    return last;
+  };
+}
 const HEARTBEAT_MS = 25000;
 /** Items in the snapshot a new connection gets (was 150). A seat switch opens one stream per visible
  *  seat; 150 items of a busy seat were 230 KB-1 MB of JSON each and the first screen shows a dozen.
@@ -208,7 +229,7 @@ function getTailer(agentId: string, limit: number): Live {
   const tmux = seatTmuxSession(agentId);
   const tailer = new TranscriptTailer({
     agentId,
-    resolve: () => resolveTranscriptPath(agentId),
+    resolve: cachedResolve(() => resolveTranscriptPath(agentId)),
     limit,
     windowGone: () => !tmux || paneGone(tmux),
   });

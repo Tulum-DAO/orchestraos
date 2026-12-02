@@ -279,9 +279,19 @@ def _boot_inject_unlocked(session, text, runtime=DEFAULT_RUNTIME, *, allow_canon
 
     if not (ok0 and probe[:30] in line0):
         landed = False
+        chips_first = None
         for attempt in (1, 2):
             _, before, okb = split()
+            if attempt == 2 and okb and paste_receipt_ok(before, probe, chips_first):
+                # A slow host: attempt 1 reached the composer after its receipt read. Pasting again is
+                # how the boot line sat in the composer TWICE (intentmagic-draft-lock-g3, gm msg_b7c7051d).
+                log("paste attempt 1 landed late: not pasting again")
+                landed = True
+                _mark_typed(session)
+                break
             chips_before = count_paste_chips(before if okb else "")
+            if chips_first is None:
+                chips_first = chips_before
             tmux_fn("set-buffer", "-b", BUFFER, text)
             tmux_fn("paste-buffer", "-b", BUFFER, "-t", _target(session), "-d")
             sleep_fn(0.7)
