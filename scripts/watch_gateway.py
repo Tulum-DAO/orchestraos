@@ -10995,7 +10995,11 @@ def _perm_push_card(session, perm_key=None):
     caller can only make a prompt that is up buzz. None when there is no permission prompt, no device may answer it
     (_terminal_only), or `perm_key` ("<digest>:<n>") names an instance that is no longer the one up."""
     import scripts.apns_sender as A
-    st = _agent_status().get_agent_status(session)
+    try:
+        st = _agent_status().get_agent_status(session)
+    except Exception as e:  # noqa: BLE001 -- an unreadable screen is "nothing up" (409), never a 500
+        log.warning(f"push/send: perm read failed for {session}: {type(e).__name__}")
+        return None
     menu = st.get("pending_menu") if isinstance(st, dict) else None
     if not isinstance(menu, dict) or menu.get("kind") != "permission" or _terminal_only(menu):
         return None

@@ -20,6 +20,8 @@ REPEAT = 1800   # 30 min, matches ESCALATE_REPEAT_MINUTES
 def _no_real_push(monkeypatch):
     """The backstop's default APNs call never runs in a test (r1 LOW): a test that wants it passes apns=."""
     monkeypatch.setattr(N, "_perm_direct_push", lambda *a: False)
+    monkeypatch.setattr(N, "_perm_already_pushed", lambda op_key: False)
+    monkeypatch.setattr(N.notify_policy, "decision", lambda event, agent, *a, **k: N.notify_policy.OK)
 
 
 @pytest.fixture

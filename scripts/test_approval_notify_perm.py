@@ -23,6 +23,8 @@ _REAL_PERM_PUSH = N._perm_direct_push
 def _no_real_push(monkeypatch):
     """The backstop's default APNs call never runs in a test (r1 LOW): a test that wants it passes apns=."""
     monkeypatch.setattr(N, "_perm_direct_push", lambda *a: False)
+    monkeypatch.setattr(N, "_perm_already_pushed", lambda op_key: False)
+    monkeypatch.setattr(N.notify_policy, "decision", lambda event, agent, *a, **k: N.notify_policy.OK)
 
 def _epoch(y, m, d, hh, mm, ss=0):
     return datetime(y, m, d, hh, mm, ss, tzinfo=ET).timestamp()
@@ -222,3 +224,40 @@ def test_a_row_gone_for_three_beats_may_push_again_when_asked_again(statef):
         beat(t0 + 120 + 60 * i, {})
     beat(t0 + 400, present); beat(t0 + 461, present)
     assert apns == ["menu:pm-x:abcd:1", "menu:pm-x:abcd:1"]
+
+
+def _beats(statef, times, present, apns):
+    for t in times:
+        N.permission_backstop(now=t, state_path=statef, scan=lambda: present, send=lambda *a: None,
+                              apns=lambda k, s: apns.append(k) or True)
+
+
+def test_quiet_hours_hold_the_permission_push_and_it_goes_once_they_end(statef, monkeypatch):
+    """r2 BLOCKER: Settings > Notifications applies to this push like every card push."""
+    present = {"menu:pm-x:abcd:1": {"agent": "pm-x", "question": "Q"}}
+    apns, mode = [], {"d": N.notify_policy.QUIET}
+    monkeypatch.setattr(N.notify_policy, "decision", lambda event, agent, *a, **k: mode["d"])
+    _beats(statef, (1000.0, 1061.0, 1200.0), present, apns)
+    assert apns == []
+    mode["d"] = N.notify_policy.OK
+    _beats(statef, (1300.0, 1400.0), present, apns)
+    assert apns == ["menu:pm-x:abcd:1"]
+
+
+def test_a_muted_agent_never_gets_a_permission_push(statef, monkeypatch):
+    present = {"menu:pm-x:abcd:1": {"agent": "pm-x", "question": "Q"}}
+    apns, mode = [], {"d": N.notify_policy.SUPPRESSED}
+    monkeypatch.setattr(N.notify_policy, "decision", lambda event, agent, *a, **k: mode["d"])
+    _beats(statef, (1000.0, 1061.0), present, apns)
+    mode["d"] = N.notify_policy.OK                              # switching back to All does not flood old prompts
+    _beats(statef, (1200.0, 1300.0), present, apns)
+    assert apns == []
+
+
+def test_an_overlapping_beat_that_already_pushed_the_row_is_not_repeated(statef, monkeypatch):
+    """r2 SF1: a done notify.apns ledger row from the other beat counts as pushed."""
+    present = {"menu:pm-x:abcd:1": {"agent": "pm-x", "question": "Q"}}
+    apns = []
+    monkeypatch.setattr(N, "_perm_already_pushed", lambda op_key: op_key == "menu:pm-x:abcd:1")
+    _beats(statef, (1000.0, 1061.0, 1200.0), present, apns)
+    assert apns == []

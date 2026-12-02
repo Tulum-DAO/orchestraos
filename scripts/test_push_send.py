@@ -440,3 +440,16 @@ def test_a_prompt_no_device_may_answer_is_not_pushed(env, perm_up):
     perm_up["menu"] = {**PERM_MENU, "menu_family": "codex"}
     assert _send({"perm_session": "pm-x"})[0] == 409
     assert env.fake.posts == []
+
+
+
+def test_a_screen_read_error_is_nothing_up_not_a_500(env, perm_up, monkeypatch):
+    """r2 SF2: a 500 text body made the notifier record a refused push as 'may have sent'."""
+    _register(PHONE)
+
+    class _Boom:
+        def get_agent_status(self, session):
+            raise RuntimeError("tmux timed out")
+
+    monkeypatch.setattr(G, "_agent_status", lambda: _Boom())
+    assert _send({"perm_session": "pm-x"}) == (409, {"ok": False, "reason": "not_pending"})

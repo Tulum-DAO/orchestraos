@@ -188,7 +188,10 @@ def _direct_push(field, rid, body=None):
             with urllib.request.urlopen(req, timeout=20) as r:
                 got = json.loads(r.read() or b"{}")
         except urllib.error.HTTPError as e:        # the gateway answered: it refused, nothing went out
-            got = json.loads(e.read() or b"{}")
+            try:
+                got = json.loads(e.read() or b"{}")
+            except ValueError:                     # a non-JSON refusal (an aiohttp 500) is still "nothing went out"
+                got = {"ok": False, "reason": f"http_{e.code}"}
     except Exception as e:  # noqa: BLE001 — an APNs fault must never cost the card its ntfy push
         _ledger_finish(claim, "not_run" if stage == "before" else "uncertain", f"{type(e).__name__}: {stage} send")
         print(f"[approval_notify] direct push for {rid} not sent: {type(e).__name__}", file=sys.stderr)
@@ -963,9 +966,9 @@ def _send_perm_push(agent, question, kind):
 
 
 def _perm_direct_push(op_key, session):
-    """APNs for a live permission prompt (ITEM 0 d), once per row: the outward-ledger claim notify.apns is keyed on
-    op_key (menu:<session>:<digest>:<n>), so a re-scan or a flicker of the same instance never pushes twice. The
-    gateway re-reads the screen and refuses when that instance is no longer the one up."""
+    """APNs for a live permission prompt (ITEM 0 d). The claim notify.apns is keyed on op_key
+    (menu:<session>:<digest>:<n>) and covers two senders racing; once-per-row is _perm_apns_beat's sidecar plus the
+    done ledger row. The gateway re-reads the screen and refuses when that instance is no longer the one up."""
     perm_key = ":".join(op_key.rsplit(":", 2)[1:])
     return _direct_push("perm_session", op_key, body={"perm_session": session, "perm_key": perm_key})
 
@@ -973,33 +976,58 @@ def _perm_direct_push(op_key, session):
 APNS_FORGET_AFTER_BEATS = 3   # a row's push is forgotten only after this many beats without the prompt
 
 
-def _perm_apns_beat(state_path, present, now, apns, actions):
-    """APNs for each stuck permission prompt, ONCE per row (op_key). Its own sidecar (<state>.apns) remembers what was
-    pushed, so neither a Telegram failure (which leaves push1 unset and retries) nor a one-beat scan miss (which drops
-    the prompt's backstop state) pushes the same row again. A row is forgotten after APNS_FORGET_AFTER_BEATS beats
-    without it, so the same instance asked again later can push. Never raises; never delays the Telegram line on a
-    fault."""
+def _perm_already_pushed(op_key):
+    """A done notify.apns ledger row for this row: pushed by an earlier beat (two beats can overlap; a done row does
+    not block a new claim, so it is checked first, as repush_notify does)."""
+    try:
+        L = _ledger()
+        h = L.canonical_hash("notify.apns", {"card_id": op_key})
+        return any(r.get("state") == "done" for r in L.show(action_hash=h))
+    except Exception:  # noqa: BLE001 -- an unreadable ledger falls back to the sidecar alone
+        return False
+
+
+def _perm_apns_beat(state_path, present, now, apns, actions, decide=None, pushed_before=None):
+    """APNs for each stuck permission prompt, ONCE per row (op_key). A sidecar (<state>.apns), saved after every push,
+    plus the done notify.apns ledger row remember what was pushed, so neither a Telegram failure (push1 retries), a
+    one-beat scan miss (backstop state dropped) nor an overlapping beat pushes the same row again. A row is forgotten
+    after APNS_FORGET_AFTER_BEATS beats without it, so the same instance asked again later can push.
+    Settings > Notifications applies as for every card push (notify_policy "needs_me"): suppressed = handled, never
+    pushed; quiet = not now, pushed once quiet hours end if it is still up. Never raises."""
+    decide = decide or (lambda agent: notify_policy.decision("needs_me", agent))
+    pushed_before = pushed_before or _perm_already_pushed
     path = state_path + ".apns"
-    sent = _load_perm_state(path)
-    for k in list(sent):
-        if k in present:
-            sent[k]["absent"] = 0
-        else:
-            sent[k]["absent"] = sent[k].get("absent", 0) + 1
-            if sent[k]["absent"] >= APNS_FORGET_AFTER_BEATS:
-                del sent[k]
-    for op_key, meta in present.items():
-        if op_key in sent or not meta.get("_due"):
-            continue
-        try:
-            pushed = apns(op_key, meta["agent"])
-        except Exception as e:  # noqa: BLE001 -- an APNs fault never costs the Telegram line
-            print(f"[approval_notify] perm apns {op_key} failed: {type(e).__name__}", file=sys.stderr)
-            continue
-        if pushed and pushed != STOP:
-            sent[op_key] = {"at": now, "absent": 0}
-            actions.append((op_key, "apns"))
-    _save_perm_state(path, sent)
+    try:
+        sent = {k: v for k, v in _load_perm_state(path).items() if isinstance(v, dict)}
+        for k in list(sent):
+            if k in present:
+                sent[k]["absent"] = 0
+            else:
+                sent[k]["absent"] = int(sent[k].get("absent", 0)) + 1
+                if sent[k]["absent"] >= APNS_FORGET_AFTER_BEATS:
+                    del sent[k]
+        _save_perm_state(path, sent)
+        for op_key, meta in present.items():
+            if op_key in sent or not meta.get("_due"):
+                continue
+            d = decide(meta["agent"])
+            if d == notify_policy.QUIET:
+                continue
+            if d == notify_policy.SUPPRESSED or pushed_before(op_key):
+                sent[op_key] = {"at": now, "absent": 0, "why": "suppressed" if d == notify_policy.SUPPRESSED else "done"}
+                _save_perm_state(path, sent)
+                continue
+            try:
+                pushed = apns(op_key, meta["agent"])
+            except Exception as e:  # noqa: BLE001 -- an APNs fault never costs the Telegram line
+                print(f"[approval_notify] perm apns {op_key} failed: {type(e).__name__}", file=sys.stderr)
+                continue
+            if pushed and pushed != STOP:
+                sent[op_key] = {"at": now, "absent": 0}
+                _save_perm_state(path, sent)
+                actions.append((op_key, "apns"))
+    except Exception as e:  # noqa: BLE001 -- the backstop's own state is saved after this, whatever happens here
+        print(f"[approval_notify] perm apns beat failed: {type(e).__name__}", file=sys.stderr)
 
 
 def permission_backstop(now=None, state_path=None, scan=None, send=None, apns=None):
