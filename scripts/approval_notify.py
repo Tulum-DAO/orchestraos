@@ -150,7 +150,7 @@ def _gateway():
 STOP = "stop"   # _direct_push: another notifier owns this card's push; send nothing, stamp nothing
 
 
-def _direct_push(field, rid):
+def _direct_push(field, rid, body=None):
     """With `[push] delivery = "direct"`, ask the gateway's APNs sender (POST /push/send) to push this card. True when
     it sent a push, or the burst summary that stands for it: the card is notified and ntfy is not used. False (not
     direct, no device registered, nothing reached a device, the gateway unreachable or refusing) leaves today's ntfy
@@ -181,7 +181,7 @@ def _direct_push(field, rid):
     stage = "before"
     try:
         url, bearer = _gateway()
-        req = urllib.request.Request(f"{url}/push/send", data=json.dumps({field: rid}).encode(), method="POST",
+        req = urllib.request.Request(f"{url}/push/send", data=json.dumps(body or {field: rid}).encode(), method="POST",
                                      headers={"Authorization": f"Bearer {bearer}", "Content-Type": "application/json"})
         stage = "during"
         try:
@@ -962,7 +962,15 @@ def _send_perm_push(agent, question, kind):
                    capture_output=True, text=True, timeout=15)
 
 
-def permission_backstop(now=None, state_path=None, scan=None, send=None):
+def _perm_direct_push(op_key, session):
+    """APNs for a live permission prompt (ITEM 0 d), once per row: the outward-ledger claim notify.apns is keyed on
+    op_key (menu:<session>:<digest>:<n>), so a re-scan or a flicker of the same instance never pushes twice. The
+    gateway re-reads the screen and refuses when that instance is no longer the one up."""
+    perm_key = ":".join(op_key.rsplit(":", 2)[1:])
+    return _direct_push("perm_session", op_key, body={"perm_session": session, "perm_key": perm_key})
+
+
+def permission_backstop(now=None, state_path=None, scan=None, send=None, apns=None):
     """One cron beat of the D2 permission backstop. Pure-ish: now/scan/send/state
     are injectable for tests. Returns the list of (op_key, "push1"|"push2") fired
     this beat. See module header for the 2-push cap + reset semantics."""
@@ -971,6 +979,7 @@ def permission_backstop(now=None, state_path=None, scan=None, send=None):
     state_path = state_path or _PERM_STATE_DEFAULT
     scan = scan or _scan_permission_prompts
     send = send or _send_perm_push
+    apns = apns or _perm_direct_push
 
     try:
         present = scan()
@@ -997,6 +1006,12 @@ def permission_backstop(now=None, state_path=None, scan=None, send=None):
         # PUSH #1 — persisted past the delay, not yet pushed.
         if st.get("push1_at") is None:
             if (now - st["first_seen"]) >= PERM_PUSH1_DELAY_S:
+                try:
+                    pushed = apns(op_key, meta["agent"])
+                    if pushed and pushed != STOP:
+                        actions.append((op_key, "apns"))
+                except Exception as e:  # noqa: BLE001 -- an APNs fault never costs the Telegram line
+                    print(f"[approval_notify] perm apns {op_key} failed: {type(e).__name__}", file=sys.stderr)
                 try:
                     send(meta["agent"], meta["question"], "stuck")
                     st["push1_at"] = now; actions.append((op_key, "push1"))
@@ -1051,7 +1066,7 @@ def _perm_durable_enabled(path=None):
 
 def permission_durable_backstop(now=None, state_path=None, scan=None, send=None,
                                 push1_delay_s=PERM_PUSH1_DELAY_S,
-                                escalate_repeat_s=None):
+                                escalate_repeat_s=None, apns=None):
     """One beat of the SLA-based permission escalator. Push #1 once the prompt has
     persisted past push1_delay_s, then re-escalate every escalate_repeat_s while
     it is still present (UNCAPPED — the differentiator from the 2-push cap). Guard
@@ -1063,6 +1078,8 @@ def permission_durable_backstop(now=None, state_path=None, scan=None, send=None,
     state_path = state_path or PERM_DURABLE_STATE_DEFAULT
     scan = scan or _scan_permission_prompts
     send = send or _send_perm_push
+    apns = apns or _perm_direct_push
+    apns = apns or _perm_direct_push
     escalate_repeat_s = (PERM_ESCALATE_REPEAT_S if escalate_repeat_s is None
                          else escalate_repeat_s)
 

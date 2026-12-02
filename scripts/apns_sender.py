@@ -294,6 +294,16 @@ def card_from_questionnaire(row: dict) -> dict:
             "category": CATEGORY_OPEN}
 
 
+def card_from_permission(row: dict) -> dict:
+    """A live permission prompt (the gateway's perm: pseudo-row). It only opens the card: /approval-answers refuses a
+    perm: id, so it never carries buttons. Title = the seat and the first line of the prompt."""
+    agent = str(row.get("from_agent") or row.get("session") or "")
+    ctx = str((row.get("menu") or {}).get("context") or "")
+    first = next((s for s in (ln.strip(" \t│|") for ln in ctx.splitlines()) if s), "")
+    return {"id": row["id"], "kind": "permission", "agent": agent, "title": f"{agent}: {first}" if first else agent,
+            "body": str(row.get("question") or ""), "category": CATEGORY_OPEN}
+
+
 def choose_targets(tokens: list[dict]) -> list[dict]:
     """Every registered phone, iPad, Mac and watch, phones first. The watch gets its own alert: a phone's alert reaches
     the wrist only while the phone is locked, so leaving the watch out whenever a phone was live kept it silent all

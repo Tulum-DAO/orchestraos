@@ -581,3 +581,11 @@ def test_a_retire_failure_never_aborts_the_rotation(data_dir, monkeypatch):
     assert run_rotate_fleet_token(_Args(), out=said.append) == 0
     assert token_file.read_text().strip() != FLEET_BEARER, "the bearer still rotated"
     assert any("could not record" in s for s in said)
+
+
+def test_permission_pushes_are_advertised_only_when_this_install_sends_direct(data_dir, monkeypatch):
+    """The watch drops its own local permission banner only on this flag (ITEM 0 d), so it must never be claimed by a
+    gateway that cannot push."""
+    assert "push_permission" not in _capabilities(monkeypatch)["features"]
+    monkeypatch.setenv("ORCHESTRA_PUSH_DELIVERY", "direct")
+    assert "push_permission" in _capabilities(monkeypatch)["features"]

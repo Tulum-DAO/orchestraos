@@ -141,3 +141,42 @@ def test_read_instance_n_fallback_is_1(tmp_path):
     assert N._read_instance_n({}, "red-team", "abc") == 1
     assert N._read_instance_n({"red-team|abc": {"instance_n": 3}}, "red-team", "abc") == 3
     assert N._read_instance_n({"red-team|abc": {}}, "red-team", "abc") == 1
+
+
+# --- ITEM 0 (d): APNs for a permission prompt, once per row -------------------------------------------------------
+def test_a_stuck_permission_prompt_gets_one_apns_push_at_push1_and_none_after(statef):
+    t0 = _epoch(2026, 12, 1, 18, 16)
+    present = {"menu:pm-x:abcd:1": {"agent": "pm-x", "question": "Do you want to proceed?"}}
+    apns, sent = [], []
+    run = lambda now, p: N.permission_backstop(now=now, state_path=statef, scan=lambda: p,  # noqa: E731
+                                               send=lambda *a: sent.append(a), apns=lambda k, s: apns.append((k, s)) or True)
+    run(t0, present)
+    assert apns == []                                            # inside the 60 s
+    acts = run(t0 + 61, present)
+    assert apns == [("menu:pm-x:abcd:1", "pm-x")] and ("menu:pm-x:abcd:1", "apns") in acts
+    run(t0 + 200, present)
+    run(_epoch(2026, 12, 2, 8, 1), present)                      # the overnight push2 is Telegram only
+    assert len(apns) == 1 and len(sent) == 2
+    run(_epoch(2026, 12, 2, 8, 5), {})                           # cleared: nothing is pushed for a clear
+    assert len(apns) == 1
+
+
+def test_an_apns_fault_never_costs_the_telegram_line(statef):
+    t0 = _epoch(2026, 12, 1, 18, 16)
+    present = {"menu:pm-x:abcd:1": {"agent": "pm-x", "question": "Q"}}
+    sent = []
+
+    def boom(k, s):
+        raise RuntimeError("gateway down")
+
+    for t in (t0, t0 + 61):
+        N.permission_backstop(now=t, state_path=statef, scan=lambda: present, send=lambda *a: sent.append(a), apns=boom)
+    assert len(sent) == 1
+
+
+def test_the_apns_push_names_the_prompt_instance_for_the_gateway_to_check(monkeypatch):
+    got = {}
+    monkeypatch.setattr(N, "_direct_push", lambda field, rid, body=None: got.update(field=field, rid=rid, body=body) or True)
+    assert N._perm_direct_push("menu:pm-x:abcd1234abcd1234:3", "pm-x") is True
+    assert got == {"field": "perm_session", "rid": "menu:pm-x:abcd1234abcd1234:3",
+                   "body": {"perm_session": "pm-x", "perm_key": "abcd1234abcd1234:3"}}

@@ -10980,6 +10980,21 @@ def _push_send_blocking(card: dict, cfg) -> dict:
     return got
 
 
+def _perm_push_card(session, perm_key=None):
+    """The push card for the permission prompt on `session` NOW, or None. Read from the screen, never the body: a
+    caller can only make a prompt that is up buzz. None when there is no permission prompt, no device may answer it
+    (_terminal_only), or `perm_key` ("<digest>:<n>") names an instance that is no longer the one up."""
+    import scripts.apns_sender as A
+    st = _agent_status().get_agent_status(session)
+    menu = st.get("pending_menu") if isinstance(st, dict) else None
+    if not isinstance(menu, dict) or menu.get("kind") != "permission" or _terminal_only(menu):
+        return None
+    row = _perm_pseudo_row(session, menu)
+    if perm_key is not None and row.get("instance_id") != str(perm_key):
+        return None
+    return A.card_from_permission(row)
+
+
 async def handle_push_send(request):
     """POST /push/send {card_id} | {qnr_id} -> {ok, sent, failed, coalesced?, results}. APNs for one PENDING card.
 
@@ -10995,13 +11010,15 @@ async def handle_push_send(request):
         data = await request.json()
     except Exception:
         return _json({"ok": False, "error": "bad json"}, status=400)
-    if not isinstance(data, dict) or not (data.get("card_id") or data.get("qnr_id")):
-        return _json({"ok": False, "error": "card_id or qnr_id is required"}, status=400)
+    if not isinstance(data, dict) or not (data.get("card_id") or data.get("qnr_id") or data.get("perm_session")):
+        return _json({"ok": False, "error": "card_id, qnr_id or perm_session is required"}, status=400)
     cfg = A.load_config()
     problem = cfg.problem()
     if problem:
         return _json({"ok": False, "reason": problem}, status=409)
-    if data.get("card_id"):
+    if data.get("perm_session"):
+        card = await asyncio.to_thread(_perm_push_card, str(data["perm_session"]), data.get("perm_key"))
+    elif data.get("card_id"):
         row = ApprovalStore().get(str(data["card_id"]))
         card = A.card_from_approval(row) if row and row.get("status") == "pending" else None
     else:
@@ -12212,6 +12229,10 @@ async def handle_gateway_capabilities(request):
     # agent_file: GET /agent-file exists AND the operator has allowlisted at least one [code] root.
     if _code_roots():
         body["features"].append("agent_file")
+    # push_permission: a live permission prompt gets its own APNs push (approval_notify -> POST /push/send
+    # {perm_session}). The watch drops its local permission banner only when this is advertised.
+    if _push_delivery() == "direct":
+        body["features"].append("push_permission")
     body["push"] = {"delivery": _push_delivery(), "bundle_ids": list(_push_bundle_ids())}
     body["menu_submit"] = {"armed": _menu_multipart_armed(),
                            "text_armed": _menu_submit_text_armed()}
