@@ -3296,7 +3296,7 @@ export function sizedTail(items: readonly any[], limit: number, sizing: Sizing):
     const it = items[items.length - 1 - n];
     n += 1;
     if (anchorsExchange(it)) openers += 1;
-    bytes += itemBytes(it);
+    if (Number.isFinite(sizing.bytes)) bytes += itemBytes(it);
   }
   const start = items.length - n;
   const wants = n < limit || (openers < sizing.openers && n < cap && bytes < sizing.bytes);
@@ -3371,8 +3371,10 @@ router.get('/:id/transcript', (req: Request, res: Response) => {
   const limit = Math.min(parseInt(String(req.query.limit)) || (before === null ? FIRST_PAGE_LIMIT : PAGE_LIMIT), 500);
   // Every first page is sized by conversation, the client's ?limit= its minimum (r1 B1: the dashboard asks 150, the
   // iOS proxy 120, Arturo 40; none of them ever got the sizing while an explicit limit opted out). A cursor page
-  // keeps the raw-item limit.
-  const sizing = firstPageSizing;
+  // keeps the raw-item limit, and so does a reader that is not a chat screen and asks for it (?raw=1, r2 S-1: a
+  // script scanning the newest items need not pay for a ~1 MB page).
+  const raw = req.query.raw === '1' || req.query.raw === 'true';
+  const sizing: Sizing = raw ? { openers: 0, cap: limit, bytes: Infinity } : firstPageSizing;
   const paged = (body: Record<string, unknown>) => before === null ? body : { has_older: false, oldest_id: null, ...body };
   // Resolution is INSIDE the try (gm ruling on DEC-1790239929422621): it touches the filesystem,
   // tmux and now a sqlite index, and this route is reachable on a PUBLIC ingress — an
@@ -3435,7 +3437,7 @@ router.get('/:id/transcript', (req: Request, res: Response) => {
     // A cursor page is not kept: it is read once, scrolling back.
     let built = false;
     // The sizing is part of the kept page's validity (r1 B2): a page built under other openers/caps is not this one.
-    const sized = `sized=${sizing.openers}/${sizing.cap}/${sizing.bytes}`;
+    const sized = raw ? 'raw' : `sized=${sizing.openers}/${sizing.cap}/${sizing.bytes}`;
     const page = firstPage(agentId, limit, `${firstPageValidity(agentId, sid, current)}|dividers=${dividers}|${sized}`, () => {
       built = true;
       const body = build() ?? {};

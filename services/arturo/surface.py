@@ -231,7 +231,7 @@ def _focus_block(focus, gw_get, voice_calls_dir=None):
         pane_txt = pane.get("pane") if isinstance(pane, dict) else None
         if pane_txt:
             parts.append("Current activity:\n" + pane_txt[-1500:])
-        tx = gw_get(f"/transcript?agent={ident}&limit=10")
+        tx = gw_get(f"/transcript?agent={ident}&limit=10&raw=1")
         if isinstance(tx, dict) and tx.get("turns"):
             parts.append("Recent transcript:\n" + "\n".join(
                 f"{t.get('role','?')}: {str(t.get('content', t.get('text','')))[:120]}"
@@ -402,7 +402,7 @@ def _resolve_screen_page(surface_path, gw_get=None, voice_calls_dir=None, focus_
     if kind == "agent":
         pane = gw_get(f"/agent-screen?session={ident}&lines=60")
         agents = gw_get("/agents")
-        tx = gw_get(f"/transcript?agent={ident}&limit=40")
+        tx = gw_get(f"/transcript?agent={ident}&limit=40&raw=1")
         row = None
         if isinstance(agents, dict):
             for a in (agents.get("agents") or []):

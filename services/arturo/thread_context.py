@@ -368,7 +368,9 @@ def api_base() -> str:
 
 
 def fetch_transcript(agent: str, limit: int = 300, base: Optional[str] = None, timeout: float = 5.0) -> list:
-    url = f"{base or api_base()}/api/agents/{urllib.parse.quote(str(agent), safe='')}/transcript?limit={int(limit)}"
+    # raw=1: the newest `limit` items, as pageItemsFor (the /call-context twin) builds them; the chat screen's first
+    # page is sized by conversation and can be ~1 MB (PR #796), which a 5 s read need not pay for.
+    url = f"{base or api_base()}/api/agents/{urllib.parse.quote(str(agent), safe='')}/transcript?limit={int(limit)}&raw=1"
     with urllib.request.urlopen(url, timeout=timeout) as resp:
         return (json.loads(resp.read() or b"{}") or {}).get("items") or []
 

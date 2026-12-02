@@ -10640,8 +10640,13 @@ async def handle_transcript(request):
     import aiohttp
     try:
         async with aiohttp.ClientSession() as s:
+            # raw=1 passes through: a reader that is not a chat screen (Arturo) keeps the raw newest `limit`; the
+            # app's chat gets the first page sized by conversation (PR #796).
+            params = {"limit": str(limit)}
+            if request.query.get("raw") in ("1", "true"):
+                params["raw"] = "1"
             async with s.get(f"{API_URL}/api/agents/{agent}/transcript",
-                             params={"limit": str(limit)},
+                             params=params,
                              timeout=aiohttp.ClientTimeout(total=15)) as r:
                 body = await r.json(content_type=None)
                 return _json(body, status=r.status)

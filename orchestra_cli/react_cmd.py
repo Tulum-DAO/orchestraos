@@ -118,7 +118,8 @@ def said_by_operator(it) -> bool:
 
 
 def last_user_ref(base: str, agent: str) -> str:
-    status, doc = _call("GET", f"{base}/api/agents/{urllib.parse.quote(agent, safe='')}/transcript?limit={LAST_SCAN}")
+    # raw=1: the newest LAST_SCAN items, not the chat screen's conversation-sized first page (PR #796).
+    status, doc = _call("GET", f"{base}/api/agents/{urllib.parse.quote(agent, safe='')}/transcript?limit={LAST_SCAN}&raw=1")
     if status != 200:
         raise _failed("could not read your chat", status, doc)
     for it in reversed(doc.get("items") or []):

@@ -476,7 +476,8 @@ def api_base() -> str:
 def message_text(agent, ref, base=None, limit=300) -> str:
     """The text of the message `ref` names in the agent's chat (the API's transcript items carry server refs), or ""
     when it is not among the newest `limit` items, has no text, or the API cannot be read."""
-    url = f"{base or api_base()}/api/agents/{urllib.parse.quote(str(agent), safe='')}/transcript?limit={int(limit)}"
+    # raw=1: the newest `limit` items, not the chat screen's conversation-sized first page (PR #796).
+    url = f"{base or api_base()}/api/agents/{urllib.parse.quote(str(agent), safe='')}/transcript?limit={int(limit)}&raw=1"
     try:
         with urllib.request.urlopen(url, timeout=10) as resp:
             doc = json.loads(resp.read() or b"{}")

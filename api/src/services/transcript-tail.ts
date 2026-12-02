@@ -157,6 +157,7 @@ export class TranscriptTailer {
   private keepSidechain: boolean;
   /** Snapshots are first pages sized by conversation (the chat's stream route); otherwise the raw `limit`. */
   private sized: boolean;
+  private sizedMemo: { items: any[]; limit: number; sizing: object; out: ReturnType<typeof sizedTail> } | null = null;
 
   constructor(opts: { agentId: string; resolve: Resolver; limit?: number; interrupted?: Interrupted;
     windowGone?: () => boolean; keepSidechain?: boolean; sized?: boolean }) {
@@ -393,7 +394,11 @@ export class TranscriptTailer {
   private withOlder(limit: number): any[] {
     if (this.keepSidechain) return this.items.slice(-limit);
     const sizing = this.sized ? firstPageSizingNow() : { openers: 0, cap: limit, bytes: Infinity };
-    const { start, short } = sizedTail(this.items, limit, sizing);
+    // Kept per read (r2 S-1): a re-sent snapshot with nothing new read (Codex's late usage, a store-rule change) does
+    // not walk and stringify up to 2000 items again. `items` is a new array on every read that changed it.
+    const m = this.sizedMemo;
+    const { start, short } = m && m.items === this.items && m.limit === limit && m.sizing === sizing
+      ? m.out : (this.sizedMemo = { items: this.items, limit, sizing, out: sizedTail(this.items, limit, sizing) }).out;
     const windowed = this.items.slice(start);
     // A read the item cap cut: what is older is in this same log, not an earlier generation's.
     if (!this.path || !short || this.items.length >= tailItemCap) return windowed;
