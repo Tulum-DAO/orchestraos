@@ -1,0 +1,12 @@
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+←  ☒ Fruits  ✔ Submit  →
+
+Review your answers
+
+ ● LAB which fruits?
+   → Apple, Banana, and a mango
+
+Ready to submit your answers?
+
+❯ 1. Submit answers
+  2. Cancel

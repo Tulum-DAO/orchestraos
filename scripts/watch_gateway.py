@@ -5825,6 +5825,112 @@ def _cursor_n(menu):
     return menu.get("selected_n") if isinstance(menu, dict) else None
 
 
+def _part_options(menu):
+    """The current on-screen part's option dicts."""
+    part = (menu.get("parts") or [None])[0] if isinstance(menu, dict) else None
+    opts = (part or {}).get("options") or (menu.get("options") if isinstance(menu, dict) else []) or []
+    return [o for o in opts if isinstance(o, dict)]
+
+
+def _part_is_multi(menu):
+    """The current part is a checkbox (multi-select) part: a digit toggles a tick that a read can see."""
+    part = (menu.get("parts") or [None])[0] if isinstance(menu, dict) else None
+    return (part or {}).get("select") == "multi" or bool(isinstance(menu, dict) and menu.get("checkbox"))
+
+
+def _toggle_verified(n, want_on, *, read_fn, key_fn, settle_s, polls=3):
+    """Press digit `n` ONCE and read the pane back until its tick shows the wanted state (gm msg_d0e51e99).
+
+    Never pressed twice: a slow pane that shows the first press late would have it undone by a second.
+    A tick that is still wrong after `polls` reads fails closed with the digit named; nothing further is
+    pressed, so the menu is left as it is for the durable fallback."""
+    import time as _time
+    if not key_fn(n):
+        return False, {"reason": "send_failed", "n": n}
+    for _ in range(max(1, polls)):
+        if settle_s:
+            _time.sleep(settle_s)
+        menu = read_fn()
+        if not isinstance(menu, dict):
+            return False, {"reason": "menu_gone", "n": n}
+        if (n in _part_current_checked(menu)) == want_on:
+            return True, {}
+    return False, {"reason": "toggle_not_landed", "n": n, "want_on": want_on}
+
+
+def _review_answers(menu):
+    """[(question, answers)] from Claude Code's "Review your answers" screen, which the parser keeps in `context`
+    as "● <question>" then "→ <answers>". Either may wrap onto following lines (2.1.284 wraps a long answer, no
+    "…"; captured 2026-12-02): a line that starts with neither marker continues the one before it. Empty when the
+    screen has no such list."""
+    out, q, a = [], None, None
+    for ln in str((menu or {}).get("context") or "").splitlines():
+        t = ln.strip()
+        if not t:
+            continue
+        if t.startswith("●"):
+            if q is not None and a is not None:
+                out.append((q, a))
+            q, a = t[1:].strip(), None
+        elif t.startswith("→") and q is not None:
+            a = t[1:].strip()
+        elif a is not None:
+            a = f"{a} {t}"
+        elif q is not None:
+            q = f"{q} {t}"
+    if q is not None and a is not None:
+        out.append((q, a))
+    return out
+
+
+def _review_line_matches(line, items):
+    """The review's answer line shows exactly `items` (the ticked labels, then the own words), in any order.
+
+    Not split on commas (PR #794 r2): a label or own words may hold a comma or a double quote, and 2.1.284 quotes
+    some of them ("and a mango, then ..."). Instead every expected item is taken out of the line, longest first;
+    what is left must be separators only (commas, quotes, spaces). A line the CLI cut with "…" must start the
+    answer."""
+    got = " ".join(str(line).replace('\\"', '"').split())
+    want = [" ".join(str(i).split()) for i in items if str(i).strip()]
+    if got.endswith("…"):
+        head = got[:-1].rstrip()
+        return any(", ".join(f.format(w) if "," in w or '"' in w else w for w in want).startswith(head)
+                   for f in ("{}", '"{}"'))
+    rest = got
+    for w in sorted(want, key=len, reverse=True):
+        i = rest.find(w)
+        if i < 0:
+            return False
+        rest = rest[:i] + " " + rest[i + len(w):]
+    return not re.sub(r'[\s,"]', "", rest)
+
+
+def _review_mismatch(menu, expected):
+    """None when every answered part on the review screen shows exactly what was asked for, else the first
+    part that does not. A part the screen does not list (an older layout, no review list) is not asserted:
+    the per-part read-backs already checked it."""
+    review = _review_answers(menu)
+    if not review:
+        return None
+    by_pos = len(review) == ((menu or {}).get("part_count") or len(review))   # the list is in part order
+    for pi, exp in sorted(expected.items()):
+        qn = _q_norm(exp.get("question"))
+        hit = None
+        if by_pos and pi < len(review) and qn and _q_norm(review[pi][0]) and \
+                (_q_norm(review[pi][0]) in qn or qn in _q_norm(review[pi][0])):
+            hit = review[pi][1]
+        if hit is None:                                  # else: an exact question first, then containment
+            hit = next((a for q, a in review if qn and _q_norm(q) == qn), None)
+        if hit is None:
+            hit = next((a for q, a in review if qn and _q_norm(q) and (_q_norm(q) in qn or qn in _q_norm(q))), None)
+        if hit is None:
+            continue
+        items = list(exp.get("labels") or []) + ([exp["text"]] if exp.get("text") else [])
+        if not _review_line_matches(hit, items):
+            return {"part": pi, "want": items, "on_screen": hit}
+    return None
+
+
 def _free_text_value_present(menu, typed_text):
     """Positive-ingest signal: the typed text (head) now appears in the current
     part's option labels — the AUQ renders the entered value on the 'type
@@ -6405,6 +6511,7 @@ def menu_batch_submit(session, *, answers, armed=False, read_fn=None, key_fn=Non
                            "parts": pre_missing}
         if len(skipped) >= n_all:
             return False, {"reason": "nothing_answered", "phase": "pre_submit"}
+        expected = {}                                # part -> what the review screen must show
 
         for pi in range(n_all):
             # Navigate to the EXPECTED part (Right/Left as needed), NOT a blind advance —
@@ -6448,29 +6555,66 @@ def menu_batch_submit(session, *, answers, armed=False, read_fn=None, key_fn=Non
             if _off is not None:
                 return False, {"reason": "n_not_on_part", "part": pi, "n": _off,
                                "phase": f"identity{pi}"}
-            # (1)-(4) FREE-TEXT FIRST: cursor-nav -> focus-verify -> type -> close +
-            # positive close-proof, BEFORE any toggle digit (else the digit is typed
-            # into an open field — the DEC-1787556508 hazard).
-            if text:
-                if ft_n is None:
-                    return False, {"reason": "no_free_text_option", "phase": f"text{pi}"}
-                ok, info = _inject_part_free_text(
-                    ft_n, text, read_fn=read_fn, key_fn=key_fn,
-                    type_fn=type_fn, settle_s=settle_s)
-                if not ok:
-                    info["phase"] = f"freetext{pi}"
-                    return False, info
-            # (5) preset delta toggles — ONLY after the field is proven closed.
-            menu = read_fn()
-            if not isinstance(menu, dict):
-                return False, {"reason": "menu_gone", "phase": f"togglepart{pi}"}
-            have = _part_current_checked(menu)
-            have.discard(ft_n)                       # never toggle the free-text row off
-            for n in sorted(want ^ have):            # DELTA toggles only
-                if not key_fn(n):
-                    return False, {"reason": "send_failed", "phase": f"toggle{pi}"}
-                if settle_s:
-                    _time.sleep(settle_s)
+            _labels = {o.get("n"): o.get("label") for o in _part_options(menu)}
+            expected[pi] = {"question": menu.get("question"), "text": text,
+                            "labels": [_labels.get(n) for n in _part_option_ns(menu) if n in want]}
+            if text and ft_n is None:
+                # Refused before any key for this part: a filled or unrecognised own-words row would
+                # otherwise read as an unwanted tick and be toggled off first.
+                return False, {"reason": "no_free_text_option", "phase": f"text{pi}"}
+            if _part_is_multi(menu):
+                # MULTI-SELECT, DETERMINISTIC (gm msg_d0e51e99, the 12-01 lab): (1) every tick FIRST, each
+                # read back before the next, while no field is open, so a digit can never be typed into
+                # the own-words field; (2) then the own words; (3) then the whole part is checked against
+                # the answer before anything moves on. The old order (words, then blind digits) lost both
+                # digits on a lab seat and would have submitted what was left.
+                have = _part_current_checked(menu)
+                have.discard(ft_n)                   # never toggle the free-text row off
+                for n in sorted(want ^ have):        # DELTA toggles only
+                    ok, info = _toggle_verified(n, n in want, read_fn=read_fn, key_fn=key_fn,
+                                                settle_s=settle_s)
+                    if not ok:
+                        return False, {**info, "part": pi, "phase": f"toggle{pi}"}
+                if text:
+                    if ft_n is None:
+                        return False, {"reason": "no_free_text_option", "phase": f"text{pi}"}
+                    ok, info = _inject_part_free_text(
+                        ft_n, text, read_fn=read_fn, key_fn=key_fn,
+                        type_fn=type_fn, settle_s=settle_s)
+                    if not ok:
+                        info["phase"] = f"freetext{pi}"
+                        return False, info
+                menu = read_fn()
+                if not isinstance(menu, dict):
+                    return False, {"reason": "menu_gone", "phase": f"verify{pi}"}
+                got = _part_current_checked(menu) - {ft_n}
+                if got != want:
+                    return False, {"reason": "answer_not_on_screen", "part": pi, "phase": f"verify{pi}",
+                                   "want": sorted(want), "on_screen": sorted(got)}
+                if text and not (ft_n in _part_current_checked(menu) and _free_text_value_present(menu, text)):
+                    return False, {"reason": "free_text_not_on_screen", "part": pi, "phase": f"verify{pi}"}
+            else:
+                # SINGLE-SELECT: a digit answers and moves on (auto-advance), so the own words go first
+                # (cursor-nav -> focus-verify -> type -> close + positive close-proof), then the digit.
+                if text:
+                    if ft_n is None:
+                        return False, {"reason": "no_free_text_option", "phase": f"text{pi}"}
+                    ok, info = _inject_part_free_text(
+                        ft_n, text, read_fn=read_fn, key_fn=key_fn,
+                        type_fn=type_fn, settle_s=settle_s)
+                    if not ok:
+                        info["phase"] = f"freetext{pi}"
+                        return False, info
+                menu = read_fn()
+                if not isinstance(menu, dict):
+                    return False, {"reason": "menu_gone", "phase": f"togglepart{pi}"}
+                have = _part_current_checked(menu)
+                have.discard(ft_n)
+                for n in sorted(want ^ have):
+                    if not key_fn(n):
+                        return False, {"reason": "send_failed", "phase": f"toggle{pi}"}
+                    if settle_s:
+                        _time.sleep(settle_s)
             # NO blind Right here — the next iteration's _nav_to_part positions us,
             # absorbing a single-select auto-advance (the double-advance root cause).
 
@@ -6518,6 +6662,12 @@ def menu_batch_submit(session, *, answers, armed=False, read_fn=None, key_fn=Non
                 if skip_answered:
                     return False, {"reason": "skipped_part_answered_on_screen", "phase": "confirm",
                                    "parts": skip_answered}
+            # REVIEW = THE ANSWER (gm msg_d0e51e99): the review screen lists each question with what will
+            # be submitted for it. Every answered part must show exactly the ticks and words asked for,
+            # or nothing is submitted (a tab's ☒ alone is satisfied by the own-words tick).
+            _rv = _review_mismatch(_cmenu, expected)
+            if _rv is not None:
+                return False, {"reason": "review_mismatch", "phase": "review", **_rv}
 
         # Submit tab: Enter through the confirm chain, DRIVEN BY on-screen state
         # (verify the menu is gone; the "Ready to submit? -> 1. Submit answers"
@@ -6897,8 +7047,15 @@ def durable_first_batch_submit(session, answers, *, store, armed=False,
         # fallback delivery hiccups; the watchdog re-fires an 'answered' row.
         print(f"[watch_gateway] durable_first: fallback delivery failed "
               f"({row['id']}): {e}", file=sys.stderr)
-    notice = ("Answer recorded \u2014 the live menu had already closed, so the "
-              "agent will process your answer from the durable record.")
+    if delivery == "menu_gone":
+        notice = ("Answer recorded \u2014 the live menu had already closed, so the "
+                  "agent will process your answer from the durable record.")
+    else:
+        # The replay stopped with the menu still on the agent's screen (a tick that did not land, a review
+        # that did not match): say so, instead of claiming it closed (PR #794 r1 S1).
+        notice = ("Answer recorded, but it did not land on the agent's screen "
+                  f"({delivery}). It is delivered from the durable record once no menu is open "
+                  "there; or answer it at the terminal.")
     return True, {"durable": True, "delivered": False, "delivery": delivery,
                   "notice": notice, "id": row["id"], "replay": sinfo}
 
@@ -11826,6 +11983,20 @@ MENU_ANSWER_AUDIT_PATH = os.environ.get(
     str(Path(__file__).resolve().parent.parent / "logs" / "menu-answer-audit.jsonl"))
 
 
+def _menu_submit_audit_line(session, card_id, answers, armed, device, ok, info):
+    """One /menu-submit audit row. `ok` alone hid a 200 that delivered nothing (the 12-01 lab: ok true,
+    reason null, the answer never on the pane): the row also says whether the pane replay delivered it,
+    and if not, the reason and the step it stopped at (gm msg_d0e51e99 (3))."""
+    import time as _time
+    info = info if isinstance(info, dict) else {}
+    replay = info.get("replay") if isinstance(info.get("replay"), dict) else {}
+    return {"ts": _time.time(), "route": "menu-submit", "session": session, "card_id": card_id,
+            "parts": [a.get("part") for a in answers if isinstance(a, dict)], "armed": armed,
+            "device": device, "ok": ok, "reason": info.get("reason"),
+            "delivered": info.get("delivered"), "delivery": info.get("delivery"),
+            "replay_reason": replay.get("reason"), "replay_phase": replay.get("phase")}
+
+
 async def handle_menu_answer(request):
     """POST /menu-answer {session, option_n, expect:{question, options:[{n,label}]}}."""
     if not _authorized(request):
@@ -12044,10 +12215,8 @@ async def handle_menu_submit(request):
         p = Path(MENU_ANSWER_AUDIT_PATH)
         p.parent.mkdir(parents=True, exist_ok=True)
         with open(p, "a") as f:
-            f.write(json.dumps({"ts": _time.time(), "route": "menu-submit", "session": session,
-                                "card_id": card_id, "parts": [a.get("part") for a in answers],
-                                "armed": armed, "device": device, "ok": ok,
-                                "reason": info.get("reason")}) + "\n")
+            f.write(json.dumps(_menu_submit_audit_line(session, card_id, answers, armed, device, ok,
+                                                       info)) + "\n")
     except OSError:
         pass
     if ok:
