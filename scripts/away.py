@@ -29,6 +29,9 @@ LEDGER = ("state", "operator-actions.jsonl")
 PRESENCE = ("state", "away-presence.json")
 SURFACE = ("state", "arturo", "active-surface.json")
 SUMMARY_DIR = ("state", "away-summary")
+MENU_ANSWERS = ("state", "menu-answers.jsonl")   # the gateway's record of each live-menu answer (_record_menu_answer)
+# Shaw 12-02: the card appears only after this long without any input from you. orchestra.toml [away] min_away_s.
+AWAY_MIN_S_DEFAULT = 1800
 VOICE_CALLS = ("state", "voice-calls")
 PRESENCE_DEBOUNCE_S = 60
 SAID_MAX = 140
@@ -450,14 +453,86 @@ def store_summary(data_dir, aid, moved_count, text, source, *, scan):
 
 # ---- the card ---------------------------------------------------------------------------------------
 
-def build(data_dir, agents, pending_cards, *, mode="action", scan, write_brain=None, agent=None):
+def _tail_json(path, n):
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            lines = f.readlines()[-n:]
+    except OSError:
+        return []
+    out = []
+    for line in lines:
+        try:
+            e = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(e, dict):
+            out.append(e)
+    return out
+
+
+def last_input_at(data_dir):
+    """Epoch of your last input ANYWHERE, or None: a message you sent any agent (never automation's), an answer on
+    any card, a voice call, or an answer to a live menu on an agent's screen (never an agent answering itself)."""
+    times = [c["at"] for c in (_answer_candidate(data_dir), _call_candidate(data_dir)) if c]
+    for e in _tail_json(_p(data_dir, LEDGER), _LEDGER_LINES):
+        person = e.get("person")
+        if e.get("kind") == "message" and person is not False and (person or e.get("device") or e.get("surface")):
+            times.append(epoch(e.get("at")))
+    for e in _tail_json(_p(data_dir, MENU_ANSWERS), _LEDGER_LINES):
+        # `by` names an agent that answered for itself; a person's answer has none, or comes from the web
+        if e.get("surface") == "web" or not e.get("by"):
+            times.append(epoch(e.get("at")))
+    times = [t for t in times if t is not None]
+    return max(times) if times else None
+
+
+_MIN_AWAY_CACHE = {}
+
+
+def min_away_s():
+    """orchestra.toml (ORCHESTRA_CONFIG) [away] min_away_s, a whole number of seconds >= 0; else 1800. Re-read when
+    the file changes, so it can be tuned without a release or a restart."""
+    cfg = os.environ.get("ORCHESTRA_CONFIG") or ""
+    try:
+        key = (cfg, os.stat(cfg).st_mtime_ns) if cfg else None
+    except OSError:
+        key = None
+    if key is None:
+        return AWAY_MIN_S_DEFAULT
+    if _MIN_AWAY_CACHE.get("key") == key:
+        return _MIN_AWAY_CACHE["value"]
+    value = AWAY_MIN_S_DEFAULT
+    try:
+        import tomllib
+        with open(cfg, "rb") as fh:
+            raw = (tomllib.load(fh).get("away") or {}).get("min_away_s")
+        if isinstance(raw, int) and not isinstance(raw, bool) and raw >= 0:
+            value = raw
+    except Exception:   # noqa: BLE001 -- an unreadable config keeps the default, never a crash
+        pass
+    _MIN_AWAY_CACHE.update(key=key, value=value)
+    return value
+
+
+def build(data_dir, agents, pending_cards, *, mode="action", scan, write_brain=None, agent=None, now=None):
     """The card. With `agent` (GET /away?agent=<id>): that agent's card: your last action toward it, its own
     items since (up to MOVED_MAX_AGENT; moved_count counts up to 50 per source), its summary, and down_now for it alone,
     and `agent`: the registry id it is for (a client draws a strip only when this names its chat's agent; an API
-    without ?agent= support answers the fleet card, which never carries it). Without: the fleet card, unchanged."""
+    without ?agent= support answers the fleet card, which never carries it). Without: the fleet card, unchanged.
+
+    Every answer carries `away_for_s` (seconds since your last input anywhere; None when there has been none) and
+    `show` (away_for_s >= min_away_s(), or no input yet). Shaw 12-02: the card appears only after that long without
+    input from you. With show false the card keeps its anchor and moved_count but sends no items and no summary;
+    the client draws nothing."""
     card = _card(data_dir, agents, pending_cards, mode=mode, scan=scan, write_brain=write_brain, agent=agent)
     if agent is not None:
         card["agent"] = seat_root(agent)
+    last = last_input_at(data_dir)
+    now = time.time() if now is None else now
+    card["away_for_s"] = None if last is None else max(0, int(now - last))
+    card["show"] = last is None or card["away_for_s"] >= min_away_s()
+    if not card["show"]:
+        card["moved"], card["summary"] = [], None
     return card
 
 

@@ -116,6 +116,17 @@ No anchor at all (a fresh install): `anchor: null`, and the card falls back to "
 - **Rules path** (no brain configured, or the call failed): the first three `moved` items joined as a sentence. `source` says which one ran, so a client can show it honestly.
 - Cost: at most one brain call per new anchor, so a handful a day.
 
+### 5.4a Only after a while without input (2026-12-02)
+
+The operator's rule: the card appears only after a certain time with no input from them. Every answer carries
+`away_for_s`, the seconds since the operator's last input anywhere, and `show`. The last input is a message they
+sent any agent (never an automated send), an answer on any card, a voice call, or an answer to a live menu on an
+agent's screen (never an agent answering itself). `away_for_s` is `null` when there has been no input yet.
+`show` is true when `away_for_s >= min_away_s`, or when there has been no input yet. `min_away_s` comes from
+`orchestra.toml` `[away] min_away_s`: whole seconds, default 1800, re-read when the file changes. With `show`
+false the answer keeps its anchor and `moved_count` but sends `moved: []` and `summary: null`, and the client
+draws nothing.
+
 ### 5.5 `/briefing` and `/voice-memory` stay
 
 Shipped apps read it. It keeps its shape and gets two honesty fixes in the same PR:
