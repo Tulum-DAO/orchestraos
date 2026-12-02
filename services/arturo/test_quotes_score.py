@@ -14,7 +14,7 @@ LONG_TPL = "Please run the nightly checklist for the whole fleet and report ever
 @pytest.mark.parametrize("rule,text", [
     ("shouty-lead", "STATUS UPDATE: all green"),
     ("shouty-lead", "NIGHTLY RUN(3) finished"),
-    ("fleet-path", "open scripts/agent-orchestra/state and look"),
+    ("fleet-path", "open /tmp/agent-msg-123.md and look"),
     ("fleet-path", "read /tmp/agent-notes first"),
     ("fleet-path", "use msg_store.py to send it"),
     ("seat-name", "ask bluebird-gen12 about it"),
@@ -48,7 +48,7 @@ def test_count_signals_and_the_combination():
     w = sc.WEIGHTS
     assert rules == ["shouty-lead", "seat-name"]
     assert s == pytest.approx(1 - (1 - w["shouty-lead"]) * (1 - w["seat-name"]))
-    assert 0.0 <= sc.score_text("STATUS: x scripts/agent-orchestra bluebird-dev " + "y" * 1600,
+    assert 0.0 <= sc.score_text("STATUS: x /tmp/agent-msg-9.md bluebird-dev " + "y" * 1600,
                                 text_convs=5, prefix_convs=5)[0] <= 1.0
 
 
@@ -158,3 +158,11 @@ def test_harness_probes_score(text):
 ])
 def test_harness_near_misses_do_not_score(text):
     assert "harness" not in sc.score_text(text)[1]
+
+
+def test_fleet_path_comes_from_the_data_dir_and_env(monkeypatch, tmp_path):
+    monkeypatch.setenv("ORCHESTRA_DIR", str(tmp_path / "fleetroot"))
+    monkeypatch.setenv("QUOTES_FLEET_PATHS", "ops/relay-box/")
+    assert "fleet-path" in sc.score_text("look in fleetroot/state for it")[1]
+    assert "fleet-path" in sc.score_text("see ops/relay-box/inbox")[1]
+    assert "fleet-path" not in sc.score_text("look in the garden for it")[1]

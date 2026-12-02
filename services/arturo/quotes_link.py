@@ -29,6 +29,13 @@ import os
 import re
 from pathlib import Path
 
+try:
+    from scripts import tier_rule as _tier_rule
+except ImportError:                                      # run from outside the checkout root
+    import sys
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+    from scripts import tier_rule as _tier_rule
+
 MIN_ALIAS_LEN = 3            # "bb" or "ai" as a whole word says nothing about which project a call was about
 
 
@@ -304,7 +311,7 @@ def seat_candidates(cwd, reg):
 
 def is_pm(seat, reg):
     a = reg.agents.get(_norm(seat)) or {}
-    return a.get("role") == "pm" or a.get("tier") == "t1" or _norm(seat) in reg.project_pms
+    return _tier_rule.role_of(a) == "pm" or _norm(seat) in reg.project_pms   # the fleet's one PM rule
 
 
 def seat_tier(seat, reg, implied_parent=None):

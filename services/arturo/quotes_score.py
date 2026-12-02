@@ -11,6 +11,7 @@ speaker_how is 'by-elimination'. A turn that only became a template after it was
 score = 1 - prod(1 - weight) over the rules that fired; `rules` keeps their names, in table order.
 """
 import json
+import os
 import re
 
 from services.arturo import quotes_store as qs
@@ -22,7 +23,7 @@ TEMPLATE_MIN_DAYS = 3          # is a machine template (a daily cron prompt can 
 # (rule, weight, kind, pattern): kind "match" = re.match on the text, "search" = anywhere in it.
 TEXT_RULES = (
     ("shouty-lead", 0.35, "match", re.compile(r"[A-Z][A-Z0-9 _-]{6,}[:(=]")),
-    ("fleet-path", 0.4, "search", re.compile(r"scripts/agent-orchestra|/tmp/agent-|msg_store\.py")),
+    ("fleet-path", 0.4, "search", None),          # built by _fleet_path_rx(): this checkout's data dir + env
     ("seat-name", 0.25, "search", re.compile(r"-gen\d+|-g\d+\b|-dev\b")),
     ("report-lead", 0.4, "match", re.compile(r"(?:README|PR|Commit|Merged|Landed|Done|Fixed|Shipped|Deployed)\b"
                                              r".{0,40}\b(?:updated|landed|merged|deployed|implemented)\b")),
@@ -36,6 +37,14 @@ TEXT_RULES = (
 )
 LONG_CHARS = 1500
 WEIGHTS = {name: w for name, w, _, _ in TEXT_RULES}
+
+
+def _fleet_path_rx():
+    """Fleet paths in a turn: the agent-message temp files, the message tool, the data dir's own name and any
+    extra paths in QUOTES_FLEET_PATHS (comma-separated). Built at run time so no machine path ships in code."""
+    parts = ["/tmp/agent-", "msg_store.py", qs.orchestra_dir().name + "/"]
+    parts += [p.strip() for p in os.environ.get("QUOTES_FLEET_PATHS", "").split(",") if p.strip()]
+    return re.compile("|".join(re.escape(p) for p in parts if p and p != "/"))
 WEIGHTS.update({"long": 0.3, "near-template": 0.5, "template": 0.5, "template-repeat": 0.9,
                 "near-machine": 0.6, "near-machine-soft": 0.5, "seat-tier": 0.3})
 RULE_ORDER = [n for n, _, _, _ in TEXT_RULES] + ["long", "near-template", "template", "template-repeat",
@@ -60,6 +69,8 @@ def score_text(text, text_convs=0, prefix_convs=0, near_cos=0.0, repeat=False, d
     (stored before that was so), and whether it was typed into a dev seat (quotes_link.seat_tier)."""
     fired = []
     for name, _, kind, rx in TEXT_RULES:
+        if rx is None:
+            rx = _fleet_path_rx()
         if (rx.match(text) if kind == "match" else rx.search(text)):
             fired.append(name)
     if len(text) > LONG_CHARS:
