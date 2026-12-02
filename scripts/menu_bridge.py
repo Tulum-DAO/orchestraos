@@ -772,6 +772,23 @@ def _would_surface(fleet, skip=None):
     return out
 
 
+def _run_tripwire(fleet, now, check=None):
+    """A prompt on a seat's screen with no card for it pages gm (Shaw ruling 2026-12-01). Runs even when the pickup
+    raised (that is when menus go without cards), with the pickup's own skip-list and kill switch. Never raises."""
+    try:
+        if check is None:
+            import menu_card_tripwire
+            check = menu_card_tripwire.check
+        cfg = _load_pickup_cfg()
+        # A disabled pickup writes no cards either: one summary mail, not a page per menu (r2 SF5).
+        mailed = check(fleet, now=now, skip=_pickup_skip(cfg),
+                       killswitch=os.path.exists(SURFACE_PICKUP_KILLSWITCH) or not cfg.get("enabled"))
+        if mailed:
+            print(f"[menu-card-tripwire] mailed gm about {mailed}")
+    except Exception as e:  # noqa: BLE001
+        print(f"[menu-card-tripwire] error {e!r}")
+
+
 def run_pickup_cron(store, fleet, now, cfg=None, killswitch_path=None, shadow=False,
                     instance_fn=None):
     """One PASSIVE surface-pickup tick. Kill-switch first, then (shadow OR
@@ -973,13 +990,17 @@ def main(argv=None, store=None, seen_state=None, now=None):
     if cron or would_surface:
         if only is not None:
             fleet = {s: v for s, v in fleet.items() if s == only}
-        store = None
-        if cron:
-            from approval_schema import ApprovalStore
-            store = ApprovalStore(); store.migrate()
-        res = run_pickup_cron(store, fleet, now=now, shadow=would_surface,
-                              instance_fn=None if would_surface else make_instance_fn())
-        print(f"[surface-pickup] {json.dumps(res)}")
+        try:
+            store = None
+            if cron:
+                from approval_schema import ApprovalStore
+                store = ApprovalStore(); store.migrate()
+            res = run_pickup_cron(store, fleet, now=now, shadow=would_surface,
+                                  instance_fn=None if would_surface else make_instance_fn())
+            print(f"[surface-pickup] {json.dumps(res)}")
+        finally:
+            if cron and only is None:
+                _run_tripwire(fleet, now)
         return 0
 
     # Canary scope: --only <session> restricts the cycle to ONE agent's menu, so
