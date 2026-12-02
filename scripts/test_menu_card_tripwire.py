@@ -30,12 +30,12 @@ RM_SCREEN = """● Bash(rm -rf "$OUT_DIR"/*)
 
  Esc to cancel"""
 
-# pm-intentmagic 2026-12-01 23:16-23:45Z, as on Shaw's screenshot: a subagent's Bash raised Claude Code's rm guard.
+# A seat's screen on 2026-12-01 (23:16-23:45Z): a subagent's Bash raised Claude Code's rm guard (paths shortened).
 PM_INTENTMAGIC_SCREEN = """────────────────────────────────────────────────────────────────────────────────
  Bash command · from the general-purpose agent
 
-   │ RB=~/intentmagic-deploy/functions/build/rollback-r2-20261201; mkdir -p $RB; chmod 700 $RB;
-   │ D=/tmp/claude-1001/-home-shaw-repos-intentmagic-site/dab9f23a/scratchpad/r2a; comm -12 $D/deploy-names.txt $D/live-names.txt | xargs -P 8 -I{} sh -c
+   │ RB=~/deploy/functions/build/rollback-r2-20261201; mkdir -p $RB; chmod 700 $RB;
+   │ D=/tmp/scratch/r2a; comm -12 $D/deploy-names.txt $D/live-names.txt | xargs -P 8 -I{} sh -c
    │ 'gcloud functions describe {} --region us-east1 --format=yaml > '$RB'/{}.yaml
    │ 2>'$RB'/{}.err || echo FAIL {}'; ls $RB/*.yaml | wc -l; find $RB -name '*.err' -size +0 | head; rm -f $RB/*.err; cp $D/fn-list-before.csv $RB/
    Save rollback describes for live functions
