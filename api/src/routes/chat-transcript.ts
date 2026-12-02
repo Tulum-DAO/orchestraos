@@ -1258,7 +1258,7 @@ function readableLog(path: string): void {
  *  positions just older than `before`. A page never starts inside one log line's items, so the
  *  next page, read from its `oldest_id`, neither repeats nor skips any. Read tail-first: see TAIL_WANT0. */
 export function chatWindow(agentId: string, segs: Segment[], limit: number, before: string | null,
-                           opts: { dividers?: boolean } = {}):
+                           opts: { dividers?: boolean; openers?: number; cap?: number } = {}):
     { items: any[]; has_older: boolean; oldest_id: string | null; cursor_ts: string | null } | null {
   const views = new Views(agentId, segs, { want: TAIL_WANT0 });
   const last = segs.length - 1;
@@ -1293,19 +1293,27 @@ export function chatWindow(agentId: string, segs: Segment[], limit: number, befo
     const walk = olderThan(views, from.seg, from.at, opts.dividers === true);
     const units: Unit[] = [];
     let done = false;
-    // Never one step past `limit` without a cursor: a window the current log fills must not look
-    // for, or read, an older generation's file.
-    while (units.length < limit) {
+    // Sized by CONVERSATION on a first page (gm msg_cbb8a68a): past `limit`, keep reading until the window holds
+    // `openers` person messages, up to `cap` items. 40 raw items of a tool-heavy seat were ~25 minutes of tool
+    // calls, and every reply before them sat behind a "load older" the client never asked for.
+    const wantOpeners = before === null ? Math.max(0, opts.openers ?? 0) : 0;
+    const cap = Math.max(limit, opts.cap ?? limit);
+    let openers = 0;
+    // Never one step past `limit` (or past the openers wanted, within `cap`) without a cursor: a window the
+    // current log fills must not look for, or read, an older generation's file.
+    while (units.length < limit || (openers < wantOpeners && units.length < cap)) {
       const got = walk.next();
       if (got.done) { done = true; break; }
       units.push(got.value);
+      if (anchorsExchange(got.value.item)) openers += 1;
     }
+    const target = units.length < limit ? limit : cap;
     const stopSeg = units.length ? units[units.length - 1].seg : from.seg;
     if (done && isPartial(views.get(stopSeg))) {
       // The chunk ran out before the page was full: what is older is in the same file, below it. Sized from the
       // lines read so far: the rest of the page, one more line, and a quarter over.
       const r = views.ranges[stopSeg];
-      const need = bytesFor(r, views.get(stopSeg)?.items.length ?? 0, limit - units.length + 2);
+      const need = bytesFor(r, views.get(stopSeg)?.items.length ?? 0, Math.max(target - units.length, 1) + 2);
       views.reset(stopSeg, widened(r, need));
       continue;
     }
@@ -1318,7 +1326,7 @@ export function chatWindow(agentId: string, segs: Segment[], limit: number, befo
       // assistant's text and its tool call share a uuid) takes the rest of that line, so oldest_id names a
       // whole line and the next page continues from it without losing an item. Only while the edge has
       // lines below it in its own segment (edge.at > 0): no step into an older generation's file.
-      let edge = units.length >= limit ? units[units.length - 1] : undefined;
+      let edge = units.length >= limit && !done ? units[units.length - 1] : undefined;
       while (edge && edge.at > 0 && edge.item?.uuid) {
         const next = walk.next();
         if (next.done) break;
@@ -3167,7 +3175,7 @@ function withNotices(agentId: string, win: { items: any[]; has_older: boolean; c
     const notices = compactionNotices(agentId);
     if (!notices.length) return win.items;
     const firstTs = win.items.find((it) => it?.ts)?.ts ?? null;
-    const whole = before === null ? win.items.length < limit : !win.has_older;
+    const whole = before === null ? (win.items.length < limit || !win.has_older) : !win.has_older;
     return mergeNotices(win.items, notices, { from: whole ? null : firstTs, to: before === null ? null : win.cursor_ts });
   } catch {
     return win.items;
@@ -3184,7 +3192,7 @@ function withCalls(agentId: string, win: { items: any[]; has_older: boolean; cur
     const calls = listAgentCalls(dataDir(), agentId).filter((c) => !handed[c.call_id]);
     if (!calls.length) return body;
     const firstTs = win.items.find((it) => it?.ts)?.ts ?? null;
-    const whole = before === null ? win.items.length < limit : !win.has_older;
+    const whole = before === null ? (win.items.length < limit || !win.has_older) : !win.has_older;
     return mergeCallMarkers(body, calls, dataDir(), { from: whole ? null : firstTs, to: before === null ? null : win.cursor_ts });
   } catch {
     return body;
@@ -3253,6 +3261,10 @@ export function pageItemsFor(agentId: string, limit = 300): any[] {
 // tell the client where the rest is. A cursor page still defaults to PAGE_LIMIT.
 const PAGE_LIMIT = 100;
 export const FIRST_PAGE_LIMIT = 40;
+/** A first page with no explicit ?limit= reads past FIRST_PAGE_LIMIT until it holds this many person messages
+ *  (gm msg_cbb8a68a: N=10), but never more than FIRST_PAGE_CAP raw items. */
+export const FIRST_PAGE_OPENERS = 10;
+export const FIRST_PAGE_CAP = 2000;
 
 /** `size:mtime` of a file, '' when it is not there. */
 function fileSig(p: string): string {
@@ -3319,6 +3331,8 @@ router.get('/:id/transcript', (req: Request, res: Response) => {
   const agentId = String(req.params.id);
   const before = typeof req.query.before === 'string' && req.query.before ? req.query.before.slice(0, 300) : null;
   const limit = Math.min(parseInt(String(req.query.limit)) || (before === null ? FIRST_PAGE_LIMIT : PAGE_LIMIT), 500);
+  // An explicit ?limit= keeps its raw-item meaning; only the default first page is sized by conversation.
+  const sizedByConversation = before === null && !(parseInt(String(req.query.limit)) > 0);
   const paged = (body: Record<string, unknown>) => before === null ? body : { has_older: false, oldest_id: null, ...body };
   // Resolution is INSIDE the try (gm ruling on DEC-1790239929422621): it touches the filesystem,
   // tmux and now a sqlite index, and this route is reachable on a PUBLIC ingress — an
@@ -3359,7 +3373,7 @@ router.get('/:id/transcript', (req: Request, res: Response) => {
       let segs: Segment[];
       try { segs = chatSegments(agentId, sid, current); } catch { segs = [{ session: sid ?? '', generation: null, promotedAt: null, file: () => current }]; }
       segs = segs.map((s) => ({ ...s, file: () => { const f = s.file(); if (f && f !== current) read.add(f); else if (!f && s.refind) missing.push(s); return f; } }));
-      const win = chatWindow(agentId, segs, limit, before, { dividers });
+      const win = chatWindow(agentId, segs, limit, before, { dividers, ...(sizedByConversation ? { openers: FIRST_PAGE_OPENERS, cap: FIRST_PAGE_CAP } : {}) });
       if (!win) return null;
       const cursorMs = win.cursor_ts ? Date.parse(String(win.cursor_ts)) : NaN;
       const body = withCalls(agentId, win, limit, before,
