@@ -68,3 +68,33 @@ def test_a_broken_telemetry_log_never_fails_the_answer_record(monkeypatch, tmp_p
     G._record_menu_answer(_Req(), "pm-x", MENU, option_n="2")
     answers, _ = rows()
     assert answers[-1]["option_n"] == "2"
+
+
+def test_a_web_answer_records_who_answered_and_the_web(monkeypatch, tmp_path):
+    """gm 12-02 (msg_d1009583): the dashboard answers through the API as the fleet bearer, which names no person; the
+    API says who in X-Actor operator:web:<user>, so the answer is by that person on the web, not a blank."""
+    rows = _answers(tmp_path, monkeypatch)
+    G._record_menu_answer(_Req({"id": "legacy"}, actor="operator:web:shaw"), "pm-x", MENU, option_n="1")
+    answers, tel = rows()
+    assert (answers[-1]["by"], answers[-1]["surface"], answers[-1]["device"]) == ("shaw", "web", None)
+    assert (tel[-1]["by"], tel[-1]["surface"], tel[-1]["device"]) == ("shaw", "web", None)
+
+
+def test_only_the_fleet_bearer_may_say_web_and_an_agent_stays_named(monkeypatch, tmp_path):
+    rows = _answers(tmp_path, monkeypatch)
+    # a paired device is its own principal: its X-Actor cannot make it "web" or name another person
+    G._record_menu_answer(_Req({"id": "dev_7", "label": "iPhone"}, actor="operator:web:eve"), "pm-x", MENU, option_n="1")
+    # the dashboard with no user, and an agent answering for itself
+    G._record_menu_answer(_Req({"id": "legacy"}, actor="operator:web"), "pm-x", MENU, option_n="1")
+    G._record_menu_answer(_Req({"id": "legacy"}, actor="interactive:gm"), "pm-x", MENU, option_n="1")
+    G._record_menu_answer(_Req({"id": "legacy"}, actor="operator:webby:eve"), "pm-x", MENU, option_n="1")
+    answers, _ = rows()
+    assert [(a["by"], a["surface"], a["device"]) for a in answers[-4:]] == [
+        (None, None, "dev_7:iPhone"), (None, "web", None), ("gm", None, None), (None, None, None)]
+
+
+def test_an_empty_web_name_is_no_person(monkeypatch, tmp_path):
+    rows = _answers(tmp_path, monkeypatch)
+    G._record_menu_answer(_Req({"id": "legacy"}, actor="operator:web: "), "pm-x", MENU, option_n="1")
+    answers, _ = rows()
+    assert (answers[-1]["by"], answers[-1]["surface"]) == (None, "web")

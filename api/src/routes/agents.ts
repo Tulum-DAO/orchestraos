@@ -20,7 +20,7 @@ import { applyIdentityPrecedence, resolveMachineAndLiveness, discoverUnregistere
 import { loadConfig, dataDir } from '../lib/config.js';
 import { readGatewayToken } from '../lib/gateway-token.js';
 import { resolveSpecialKey } from '../lib/special-keys.js';
-import { actingAgent, principal, installRole, changedBy } from '../lib/principal.js';
+import { actingAgent, principal, installRole, changedBy, tailscaleLogin } from '../lib/principal.js';
 import { agentScopeParam, canPrincipalSeeAgent } from '../lib/agent-scope.js';
 import { CODE_ROOT } from '../lib/codeRoot.js';
 import { decorateIdentity, readSeatNames } from '../lib/agentIdentity.js';
@@ -940,13 +940,23 @@ export function writeInOf(raw: unknown): { n: string; text: string } | null | 'b
   return { n: num, text };
 }
 
-async function gatewayKey(session: string, key: string, confirm: boolean, expect: MenuExpect | null,
+/** Who answers a menu from the dashboard, as the gateway records it (by + surface web): this API holds the fleet bearer,
+ *  which names no person, so the request says who (X-Actor operator:web:<user>, as deliver-now does). A name that is
+ *  not printable ASCII is left out whole: fetch refuses a header value above U+00FF (a name must never cost the answer),
+ *  and a name with letters cut out would read like evidence of someone else. */
+export function menuAnswerActor(who?: string | null): string {
+  const raw = (who || '').trim();
+  const name = /^[\x20-\x7e]*$/.test(raw) ? raw.slice(0, 48).trim() : '';
+  return `operator:web${name ? ':' + name : ''}`;
+}
+
+async function gatewayKey(session: string, key: string, confirm: boolean, expect: MenuExpect | null, actor: string,
                           answer?: 'dismiss', text?: string): Promise<{ status: number; body: any }> {
   const token = readGatewayToken();
   if (!token) throw new Error('gateway token unavailable');
   const resp = await fetch(`${GATEWAY_URL}/agent-key`, {
     method: 'POST',
-    headers: { 'Authorization': `Bearer ${token}`, 'Content-Type': 'application/json' },
+    headers: { 'Authorization': `Bearer ${token}`, 'Content-Type': 'application/json', 'X-Actor': actor },
     body: JSON.stringify({ session, key, confirm, ...(expect ? { expect } : {}), ...(answer ? { answer } : {}), ...(text ? { text } : {}) }),
     signal: AbortSignal.timeout(10000),
   });
@@ -1259,8 +1269,11 @@ router.post('/:id/agent-key', async (req: Request, res: Response) => {
   }
 
   try {
-    const r = writeIn ? await gatewayKey(session, writeIn.n, !!confirm, expect, undefined, writeIn.text)
-      : await gatewayKey(session, dismiss ? '' : String(key), !!confirm, expect, dismiss ? 'dismiss' : undefined);
+    // The Tailscale login when there is one (a tailnet member is not the configured operator), else the principal;
+    // no name at all is no name (never changedBy's 'unknown').
+    const actor = menuAnswerActor(tailscaleLogin(req) ?? principal(req)?.username);
+    const r = writeIn ? await gatewayKey(session, writeIn.n, !!confirm, expect, actor, undefined, writeIn.text)
+      : await gatewayKey(session, dismiss ? '' : String(key), !!confirm, expect, actor, dismiss ? 'dismiss' : undefined);
     res.status(r.status).json(r.body);
   } catch (err: any) {
     res.status(502).json({ ok: false, error: 'gateway unreachable', detail: err.message });
@@ -1426,7 +1439,10 @@ export function menuAnswerDecisions(lines: string[], session: string, agent: str
       menu: r.option_n ? { options: [{ n: String(r.option_n), label: String(r.label || '') }] } : null,
       risk_level: null, reversibility: null, answer: r.dismissed ? 'dismiss' : 'answer',
       answer_text: r.text || null, option_n: r.option_n ? String(r.option_n) : null,
-      answered_by: r.by || null, answer_surface: null, answer_device: null,
+      // A web answer is the person at the dashboard (the line reads "Chose: …", not "<name> · Chose: …"); `by` on any
+      // other record is an agent that answered for itself.
+      answered_by: r.surface === 'web' ? null : (r.by || null), answer_surface: r.surface === 'web' ? 'web' : null,
+      answer_device: null,
       created_at: r.at, answered_at: r.at, expires_at: null,
     });
   });
