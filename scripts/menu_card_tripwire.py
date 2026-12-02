@@ -13,8 +13,9 @@ What counts as the card:
   - a detector menu: the PENDING ledger row with that menu's own op_key (menu_bridge_core.menu_op_key);
   - a detector PERMISSION prompt: the gateway's read-time perm: row (the bridge never ledgers one), but only when a
     device can answer it (not watch_gateway._terminal_only: it shows its command and is not a codex menu) AND the
-    gateway's own instance ledger shows it SERVED to a client within SERVED_WINDOW_S. No client polling = no evidence =
-    it pages. Each prompt counted this way is logged once with how long ago it was served;
+    gateway's own instance ledger shows its scan put the row on the approvals feed within SERVED_WINDOW_S (a client
+    poll or the gateway's own attention tick; it does not prove a device fetched it). No such scan = no evidence = it
+    pages. Each prompt counted this way is logged once with how long ago the gateway last had it on the feed;
   - a prompt read only from the screen: a pending menu card of the seat's.
 """
 from __future__ import annotations
@@ -39,7 +40,9 @@ _FOOTER_RE = re.compile(r"esc to cancel|enter to select|enter to confirm", re.I)
 _SELECTED_RE = re.compile(r"^\s*[❯›>]\s*\d+\.\s+\S")      # the highlighted option of a live menu
 _COMPOSER_RE = re.compile(r"^\s*[❯>]\s*$")                    # an empty input box: the seat is at its prompt
 #: Lines that end the prompt's context going up: a frame rule, the transcript's tool and result lines, a spinner.
-_ABOVE_STOP_RE = re.compile(r"^\s*(?:[─━╌]{3,}|[●⎿✻✶✳✢✽·*]\s)")
+_ABOVE_STOP_RE = re.compile(r"^\s*(?:[─━]{3,}|[●⎿✻✶✳✢✽·*]\s)")
+_DASHED_RE = re.compile(r"^\s*[╌]{3,}\s*$")
+_MARK_RE = re.compile(r"^\s*[❯›>]?\s*(\d+)\.\s*(?:\[[ xX✔✓]?\]\s*)?")   # highlight + checkbox state are not identity
 _KEEP_S = 6 * 3600          # forget a prompt this long after it was last seen, whatever else happened
 ABSENT_TICKS = 3            # a prompt missing for fewer ticks than this is a flicker, not gone (bridge GRACE_TICKS)
 FOOTER_WITHIN = 8           # the prompt's footer or last option sits within this many non-blank lines of the bottom
@@ -133,9 +136,12 @@ def prompt_block(text: str) -> str:
     out = []
     for ln in lines[max(top, 0):bottom + 1]:
         m = _OPTION_LINE_RE.match(ln)
-        head = ln[:m.end() - 1] if m else ""
-        out.append((head + re.sub(r"\d", "#", ln[len(head):])).strip())
-    return "\n".join(s for s in out if s)
+        if _DASHED_RE.match(ln):
+            continue
+        mk = _MARK_RE.match(ln) if m else None
+        line = (mk.group(1) + "." + re.sub(r"\d", "#", ln[mk.end():])) if mk else re.sub(r"\d", "#", ln)
+        out.append(re.sub(r"\s+", "", line))
+    return "".join(out)                                  # a re-wrap or resize is the same prompt (menu_identity)
 
 
 def _menu_text(menu: dict) -> str:
@@ -188,13 +194,13 @@ def card_for(db_path, session: str, menu, now: float, served_fn=None) -> str | N
             if not device_answerable(menu):
                 return None
             age = (served_fn or perm_served_age)(session, menu, now)
-            return f"perm: row served {int(age)} s ago" if age is not None and age <= SERVED_WINDOW_S else None
+            return f"perm: row on the gateway feed {int(age)} s ago" if age is not None and age <= SERVED_WINDOW_S else None
         q, args = "SELECT 1 FROM approval_requests WHERE status='pending' AND op_key=? LIMIT 1", \
             [_menu_op_key(session, menu)]
     else:
         prefix = f"menu:{session}:"
         q, args = ("SELECT 1 FROM approval_requests WHERE status='pending' AND kind='menu' "
-                   "AND (from_agent=? OR substr(op_key, 1, ?)=?) LIMIT 1"), [session, len(prefix), prefix]
+                   "AND substr(op_key, 1, ?)=? LIMIT 1"), [len(prefix), prefix]
     c = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=3)
     try:
         return "ledger card" if c.execute(q, args).fetchone() is not None else None
@@ -278,7 +284,7 @@ def check(fleet: dict, now: float | None = None, *, db_path=None, state_path=Non
     capture_fn = capture_fn or _capture
     send_fn = send_fn or _send_gm
     mailed, showing, errors = [], {}, []
-    started = clock()
+    send_spent = 0.0
     for session, status in (fleet or {}).items():
         try:
             if skip is not None and skip(session):
@@ -300,17 +306,24 @@ def check(fleet: dict, now: float | None = None, *, db_path=None, state_path=Non
             if not ent or ent.get("key") != key:
                 ent = state[session] = {"key": key, "first_seen": now, "mailed": False}
             ent["last_seen"], ent["absent"] = now, 0
+            menu = status.get("pending_menu")
+            if isinstance(menu, dict) and menu:
+                ent["menu"] = menu
+            menu = menu if isinstance(menu, dict) and menu else ent.get("menu")
             if killswitch or ent["mailed"] or now - ent["first_seen"] < GRACE_S or now < ent.get("retry_at", 0):
                 continue
-            card = card_for(db_path, session, status.get("pending_menu"), now, served_fn)
+            card = card_for(db_path, session, menu, now, served_fn)
             if card:
                 if ent.get("card") != card.split(" ")[0]:
                     ent["card"] = card.split(" ")[0]
                     log(f"{session}: prompt is carded ({card})")
                 continue
-            if clock() - started > SEND_BUDGET_S:
+            if send_spent > SEND_BUDGET_S:
                 continue                                 # r1 S6: the rest wait for the next tick
-            if send_fn(session, text, now - ent["first_seen"]):
+            t0 = clock()
+            ok = send_fn(session, text, now - ent["first_seen"])
+            send_spent += clock() - t0
+            if ok:
                 ent["mailed"] = True
                 mailed.append(session)
             else:

@@ -102,7 +102,7 @@ def test_a_permission_prompt_the_gateway_served_recently_is_its_card_and_stays_s
     tick(fleet, 1000.0)
     assert tick(fleet, 1100.0, served_fn=lambda s, m, now: 12.0, log=logged.append) == [] and sent == []
     assert tick(fleet, 1160.0, served_fn=lambda s, m, now: 3.0, log=logged.append) == []
-    assert logged == ["pm-intentmagic: prompt is carded (perm: row served 12 s ago)"]   # where it went, logged once
+    assert logged == ["pm-intentmagic: prompt is carded (perm: row on the gateway feed 12 s ago)"]   # where it went, logged once
 
 
 def test_a_permission_prompt_the_gateway_never_served_pages(box):
@@ -380,7 +380,7 @@ def test_sending_stops_for_the_tick_once_the_budget_is_spent(box):
     db, sent, tick = box
     fleet = {f"s{i}": {"state": "waiting", "pending_menu": RM_GUARD} for i in range(4)}
     tick(fleet, 1000.0)
-    t = iter([0.0, 0.0, 0.0, 99.0, 99.0, 99.0, 99.0])
+    t = iter([0.0, 6.0, 6.0, 12.0])                       # each send takes 6 s: two fit the 10 s budget
     assert tick(fleet, 1100.0, clock=lambda: next(t)) == ["s0", "s1"]
     assert tick(fleet, 1160.0) == ["s2", "s3"]             # the rest go next tick
 
@@ -435,3 +435,63 @@ def test_the_bridge_hands_the_tripwire_its_skip_list_and_kill_switch(monkeypatch
     monkeypatch.setattr(mb, "_load_pickup_cfg", lambda: {"enabled": False})   # r2 SF5: disabled = no cards either
     mb._run_tripwire({}, 1.0, check=probe)
     assert got["ks"] is True
+
+
+def test_slow_screen_reads_do_not_spend_the_send_budget(box):
+    """r3 SF5: under load the captures are slow; only mailing time counts."""
+    db, sent, tick = box
+    fleet = {f"s{i}": {"state": "waiting", "pending_menu": RM_GUARD} for i in range(4)}
+    tick(fleet, 1000.0)
+    t = iter(range(0, 10_000, 50))                          # the clock jumps 50 s between ANY two reads
+    assert tick(fleet, 1100.0, clock=lambda: float(next(t)), send_fn=lambda *a: True) == ["s0"]   # 50 s for one send
+    tick(fleet, 1160.0, clock=lambda: 0.0)
+    assert len(sent) == 3
+
+
+def test_a_detector_miss_does_not_page_a_permission_prompt_the_gateway_has_up(box):
+    """r3 SF1: the tick the detector misses still checks the card for the menu it saw last."""
+    db, sent, tick = box
+    seen = {"s": {"state": "working", "pending_menu": PERM}}
+    missed = {"s": {"state": "working", "pending_menu": None}}
+    on_feed = lambda s, m, now: 5.0  # noqa: E731
+    tick(seen, 1000.0, screen=RM_SCREEN, served_fn=on_feed)
+    for t, f in ((1061.0, seen), (1120.0, missed), (1180.0, seen), (1240.0, missed)):
+        assert tick(f, t, screen=RM_SCREEN, served_fn=on_feed) == []
+    assert sent == []
+
+
+def test_moving_the_highlight_or_a_resize_is_the_same_prompt(box):
+    """r3 SF2: Shaw attaching from his phone and pressing down once must not page gm again."""
+    db, sent, tick = box
+    fleet = {"s": {"state": "working", "pending_menu": None}}
+    moved = RM_SCREEN.replace(" ❯ 1. Yes\n   2. No", "   1. Yes\n ❯ 2. No")
+    rewrapped = RM_SCREEN.replace('   rm -rf "$OUT_DIR"/*', '   rm -rf\n   "$OUT_DIR"/*')
+    tick(fleet, 1000.0, screen=RM_SCREEN)
+    assert tick(fleet, 1061.0, screen=RM_SCREEN) == ["s"]
+    for t, scr in ((1120.0, moved), (1180.0, rewrapped), (1240.0, moved), (1300.0, RM_SCREEN)):
+        assert tick(fleet, t, screen=scr) == []
+    assert len(sent) == 1
+
+
+def test_on_the_dashed_frame_two_commands_are_two_prompts(box):
+    """r3 SF3: Claude Code 2.1.286+ draws a dashed rule between the command and the question."""
+    db, sent, tick = box
+    dashed = (_HERE / "fixtures" / "claude-2.1.295" / "perm_bash_dashed.pane.txt").read_text()
+    other = dashed.replace("touch /tmp/probe-2-1-295.txt", "rm -rf /tmp/build-out")
+    assert T.prompt_block(dashed) != T.prompt_block(other)
+    fleet = {"s": {"state": "working", "pending_menu": None}}
+    tick(fleet, 1000.0, screen=dashed)
+    assert tick(fleet, 1100.0, screen=dashed) == ["s"]
+    tick(fleet, 1160.0, screen=other)
+    assert tick(fleet, 1260.0, screen=other) == ["s"]
+
+
+def test_a_menu_card_the_agent_filed_itself_does_not_answer_a_screen_prompt(box):
+    """r3 SF4: the 12-01 shape: the parent has its own card out, a subagent hits a guard the detector misses."""
+    db, sent, tick = box
+    c = sqlite3.connect(db)
+    c.execute("INSERT INTO approval_requests VALUES ('apr_own', 's', 'authored-menu-7', 'pending', 'menu')")
+    c.commit(); c.close()
+    fleet = {"s": {"state": "working", "pending_menu": None}}
+    tick(fleet, 1000.0, screen=RM_SCREEN)
+    assert tick(fleet, 1100.0, screen=RM_SCREEN) == ["s"]
