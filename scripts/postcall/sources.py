@@ -53,19 +53,36 @@ def call_end(call):
 
 
 def _conversation_category(cat):
-    # Same predicate as dream/pocket-extract.py:34-39, so both pipelines agree on what a call is.
+    # Started as dream/pocket-extract.py:34-39's predicate; "pitch-inbound" added (it is a call).
     cat = (cat or "uncategorized").lower()
     if cat in {"ad", "media", "fragment"}:
         return False
-    return cat.startswith(("call", "meeting", "client", "prospect",
+    return cat.startswith(("call", "meeting", "client", "prospect", "pitch",
                            "internal", "external", "team")) or cat == "uncategorized"
+
+
+def _is_conversation(call):
+    """Pocket's category is advisory (Shaw 2026-11-27: every diarized recording runs). Pocket labels
+    real 17-32 min diarized calls "fragment", so a diarized recording with two or more voices is a
+    conversation whatever its label. Ad/media stay out unless Shaw is a named speaker on it."""
+    from postcall import extract
+    if _conversation_category(call.category):
+        return True
+    if not getattr(call, "diarized", False):
+        return False
+    labels = {lab for lab, _, _ in extract.turns(call.transcript)}
+    if len(labels) < 2:
+        return False
+    if (call.category or "").lower() in {"ad", "media"}:
+        return any(extract.norm_name(lab) in extract._shaw_names() for lab in labels)
+    return True
 
 
 def below_floor(call):
     """Reason the call is never sent to the extractor, or None."""
     if not call.ingested or not call.transcript.strip():
         return "not ingested"
-    if not _conversation_category(call.category):
+    if not _is_conversation(call):
         return f"category {call.category}"
     if call.duration_s < MIN_DURATION_S:
         return f"duration {call.duration_s:.0f}s < {MIN_DURATION_S}s"

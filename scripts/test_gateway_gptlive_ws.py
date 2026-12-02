@@ -47,8 +47,8 @@ class Upstream:
     """A fake arturo-proxy native endpoint: records the upgrade headers, echoes frames, and can
     be told to refuse, close with a code, or say something first."""
 
-    def __init__(self, refuse=None, close_with=None):
-        self.refuse, self.close_with = refuse, close_with
+    def __init__(self, refuse=None, close_with=None, delay=0.0):
+        self.refuse, self.close_with, self.delay = refuse, close_with, delay
         self.headers, self.query, self.got, self.closed = [], [], [], asyncio.Event()
         self.close_code = None
 
@@ -57,6 +57,8 @@ class Upstream:
         self.query.append(dict(request.query))
         if self.refuse:
             return web.Response(status=self.refuse, text="nope")
+        if self.delay:
+            await asyncio.sleep(self.delay)          # native slow to accept the call
         ws = web.WebSocketResponse()
         await ws.prepare(request)
         if self.close_with:
@@ -408,3 +410,56 @@ async def test_arturos_refusal_still_reaches_the_device_as_http_status(gw, upstr
     await upstream(refuse=503)
     _, tok = _mint(tmp_path, ["ptt"])
     assert await _refused(gw, _bearer(tok)) == 503
+
+
+# --------------------------------------------------------------------- call setup + relay timing (measurement only)
+
+def _fields(line):
+    return dict(kv.split("=", 1) for kv in line.split() if "=" in kv)
+
+
+async def test_each_call_logs_its_setup_timing_by_stage(gw, upstream, tmp_path, caplog):
+    """gm: 2-3 s of a voice call's 5-6 s tap-to-greeting was spent inside the gateway. One line per call names where:
+    the principal, the connect to native (native's own accept included), the device's upgrade."""
+    import logging
+    await upstream(delay=0.3)
+    _, tok = _mint(tmp_path, ["ptt"])
+    with caplog.at_level(logging.INFO):
+        ws = await gw.ws_connect("/arturo/gptlive/ws", headers=_bearer(tok))
+        await ws.close()
+        await asyncio.sleep(0.2)
+    lines = [r.getMessage() for r in caplog.records if r.getMessage().startswith("gptlive: setup ")]
+    assert len(lines) == 1, lines
+    f = _fields(lines[0])
+    for k in ("principal_ms", "native_connect_ms", "device_accept_ms", "total_ms"):
+        assert float(f[k]) >= 0, (k, lines[0])
+    assert float(f["native_connect_ms"]) >= 250          # the slow native accept shows in its own stage
+    assert float(f["total_ms"]) >= float(f["native_connect_ms"])
+    # UTC epoch stamps to join with native's accepted_at and the phone's playback stamps
+    import time
+    ua, na, dp = (float(f[k]) for k in ("upgrade_at", "native_accepted_at", "device_prepared_at"))
+    assert abs(time.time() - ua) < 30 and ua <= na <= dp and na - ua >= 0.25
+
+
+async def test_each_call_logs_its_relay_lag_per_direction(gw, upstream, tmp_path, caplog):
+    import logging
+    up = await upstream()
+    _, tok = _mint(tmp_path, ["ptt"])
+    with caplog.at_level(logging.INFO):
+        ws = await gw.ws_connect("/arturo/gptlive/ws", headers=_bearer(tok))
+        await ws.send_str("a")
+        await ws.receive(timeout=2)
+        await ws.send_bytes(b"pcm")
+        await ws.receive(timeout=2)
+        await ws.close()
+        await asyncio.wait_for(up.closed.wait(), 2)
+        for _ in range(40):
+            lines = [r.getMessage() for r in caplog.records if r.getMessage().startswith("gptlive: relay ")]
+            if lines:
+                break
+            await asyncio.sleep(0.05)
+    assert len(lines) == 1, lines
+    f = _fields(lines[0])
+    assert f["up_frames"] == "2" and f["down_frames"] == "2"
+    for k in ("up_send_max_ms", "down_send_max_ms", "loop_lag_max_ms"):
+        assert float(f[k]) >= 0

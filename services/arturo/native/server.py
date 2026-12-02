@@ -46,6 +46,7 @@ BARGE_GIVEUP_S = 1.5       # he kept talking: the cue was noise (Shaw 10-14: "a 
 # the server mutes Arturo's audio + caption itself until that utterance ends. Cue 0.3 s + force 0.6 s = silent < 1.0 s.
 BARGE_FORCE_S = 0.6
 BARGE_SUSTAIN_S = 0.4
+BARGE_GAP_S = 0.2          # a quiet stretch this long ends the caller's "really talking" run (word gaps are shorter)
 # Shaw 10-16 (ios msg_a562c821, verbatim): "I want it to natively play its full interruption audio while I am
 # speaking." Call native-86d00024c532 cut Arturo 23 times (9 forced mutes + 14 held-audio drops) into ~0.3 s pieces.
 # Default now: the server never cuts Arturo's audio; GPT-Live's own judgement decides when he stops (it does: test
@@ -75,6 +76,7 @@ BACKEND_REJECTED_REASON = "Arturo lost his connection to his tools: please call 
 BACKEND_REJECTED_LINE = ("The connection to your tools was lost in this call. Say exactly this, once, and nothing else: "
                          "\"I've lost my connection to my tools; please call back.\"")
 NO_INPUT_S = 6.0           # gm msg_5b124db0: a live call this old with no input tells the client why it is silent
+_WAKE = object()                 # sender-queue token: the caller's words are waiting in NativeCall._fast
 DOWNLINK_WARN_S = float(os.environ.get("ARTURO_NATIVE_DOWNLINK_WARN_S", "2.0"))
 # gm's answer to a question a call asked lands in that call's chat thread (services/arturo/gm_answers.py), swept this
 # often; "0" in ARTURO_NATIVE_GM_ANSWERS switches it off. It lives and dies with this service.
@@ -393,6 +395,11 @@ class NativeCall:
         self.transport = self.driver = None
         self.t0 = None
         self._accepted = time.monotonic()                          # the leg clock's zero: this socket accepted
+        self._accepted_at = _utc()                                 # the same zero in UTC: joins the gateway + phone logs
+        # per reply: the caller's last voiced uplink chunk -> model audio -> first frame sent
+        self._voiced_end = None
+        self._voiced_start = self._heard_first = None   # this turn's first voiced chunk / first input transcript delta
+        self._turn_lat, self._turn_open, self._turn_frame = [], None, None
         self.legs = {}                                             # leg -> seconds since accept (first time only)
         self.closed = False
         self.close_reason = None
@@ -408,8 +415,12 @@ class NativeCall:
         self._uplink_speech_s = 0.0
         self._barge_cue = None
         self._cue_speech_s = 0.0
+        # one continuous stretch of the caller's voice since the cue (gaps < BARGE_GAP_S between words still count)
+        self._cue_run_s = self._cue_gap_s = 0.0
+        self._cue_sustained = False
         self._force_muted = False
         self.forced_barges = 0
+        self.barge_dropped_s = 0.0
         self._out_speech_t = 0.0
         # 10-16 call native-c2e8af2f7a10: OpenAI billed 0.0 s and nothing here could say where the audio stopped.
         self.up_frames = self.up_bytes = self.up_pre_start = 0
@@ -447,6 +458,10 @@ class NativeCall:
         self._host_sends = 0
         self._snapshot = None                                      # None | "fetching" | text to send | "done"
         self.downlink = DownlinkPacer(self.binding.conversation_id)
+        # the caller's own words never wait behind paced audio (a call on 2026-11-30: seconds of Arturo's audio sat
+        # ahead of them in the sender queue): they go out while the pacer waits, from the sender task itself
+        self._fast, self._fast_evt = collections.deque(), asyncio.Event()
+        self.downlink.sleeper = self._paced_sleep
 
     def _use(self, toolset, boundary):
         self.toolset = toolset
@@ -479,10 +494,58 @@ class NativeCall:
         return kind == ("action", "start") and running is not None and running(CLAIM_BACKERS["start"])
 
     # ---- plumbing --------------------------------------------------------------------------------------------
+    def _time_reply(self, now):
+        """A model utterance began: time it from the caller's last voiced chunk, if the caller spoke since the last."""
+        voiced = self._voiced_end
+        if voiced is None or (self._turn_lat and voiced - self._accepted <= self._turn_lat[-1]["voiced_end_s"]):
+            return
+        heard = getattr(self.session, "_last_user_t", None)
+        rel = lambda t: round(t - self._accepted, 3)
+        first_heard, self._heard_first = self._heard_first, None
+        first_voiced, self._voiced_start = self._voiced_start, None
+        self._turn_open = {"voiced_start_s": rel(first_voiced) if first_voiced else None,
+                           "transcript_first_s": rel(first_heard) if first_heard else None,
+                           "voiced_end_s": rel(voiced), "transcript_end_s": rel(heard) if heard else None,
+                           "model_audio_s": rel(now), "sent_s": None}
+        self._turn_lat.append(self._turn_open)
+        self._turn_frame = None                  # a frame still queued from the last utterance is not this one's
+
+    def _sent_reply(self):
+        t, self._turn_open, self._turn_frame = self._turn_open, None, None
+        t["sent_s"] = round(time.monotonic() - self._accepted, 3)
+        t["voice_to_sent_s"] = round(t["sent_s"] - t["voiced_end_s"], 3)
+
     def emit(self, msg):
+        if isinstance(msg, dict) and msg.get("type") == "transcript" and msg.get("who") == "user":
+            self._fast.append(msg)
+            self._fast_evt.set()
+            self.out.put_nowait(_WAKE)                    # an idle sender sends it now
+            return
         if isinstance(msg, (bytes, bytearray)):
             self.downlink.enqueue(msg)
+            if self._turn_open is not None and self._turn_frame is None:
+                self._turn_frame = msg                            # this utterance's first frame to the phone
         self.out.put_nowait(msg)
+
+    async def _flush_fast(self):
+        while self._fast:
+            await self.sock.send_str(json.dumps(self._fast.popleft()))
+
+    async def _paced_sleep(self, wait_s):
+        """The pacer's wait between audio frames, during which the caller's words still go out at once."""
+        end = time.monotonic() + wait_s
+        while True:
+            await self._flush_fast()
+            self._fast_evt.clear()
+            if self._fast:                                 # appended between the flush and the clear
+                continue
+            left = end - time.monotonic()
+            if left <= 0:
+                return
+            try:
+                await asyncio.wait_for(self._fast_evt.wait(), left)
+            except asyncio.TimeoutError:
+                pass
 
     async def _sender(self):
         while True:
@@ -490,10 +553,15 @@ class NativeCall:
             if msg is None:
                 return
             try:
+                await self._flush_fast()
+                if msg is _WAKE:
+                    continue
                 if isinstance(msg, (bytes, bytearray)):
                     await self.downlink.await_turn(msg)
                     await self.sock.send_bytes(msg)
                     self.downlink.frames += 1
+                    if msg is self._turn_frame:
+                        self._sent_reply()
                     n0 = len(self._out_gaps)
                     self._out_t = _gap(self._out_gaps, self._out_t)
                     if len(self._out_gaps) > n0 and self._out_gaps[-1] > 0.15:
@@ -531,6 +599,7 @@ class NativeCall:
             # non-zero sample, however quiet, is an utterance starting.
             if self._utterance_t0 is None and pcm.strip(b"\x00"):
                 self._utterance_t0 = now
+                self._time_reply(now)
             if pcm:
                 from services.arturo import openai_live
                 if openai_live.is_speech(pcm):
@@ -563,6 +632,8 @@ class NativeCall:
                 self.arturo_text += frame.get("delta") or ""
                 self.emit({"type": "transcript", "who": "arturo", "text": self.arturo_text.strip(), "new": fresh})
         elif t == "session.input_transcript.delta":
+            if self._heard_first is None:
+                self._heard_first = now
             self.arturo_text = ""
             self._arturo_row_done = True
             fresh = self._user_row_done
@@ -585,6 +656,8 @@ class NativeCall:
     def _end_utterance(self, now):
         for pcm in self.gate.end_utterance(now):
             self.emit(pcm)
+        if self._turn_open is not None and self._turn_frame is None:
+            self._turn_open = None               # nothing of it reached the phone (claim gate / barge): sent_s stays None
         self.emit({"type": "audio_end"})                  # ios item 1: the client's turn-end signal
         self._force_muted = False
         self._arturo_row_done = True
@@ -1084,11 +1157,18 @@ class NativeCall:
                 asyncio.ensure_future(self.close("connection lost"))
                 return
             if openai_live.is_speech(chunk, floor=500):
+                self._voiced_end = time.monotonic()
+                if self._voiced_start is None:
+                    self._voiced_start = self._voiced_end
                 self.spend.activity()
                 self.up_speech_s += len(chunk) / 32000.0
                 self._uplink_speech_s += len(chunk) / 32000.0
                 if self._barge_cue is not None:
                     self._cue_speech_s += len(chunk) / 32000.0
+                    self._cue_run_s += len(chunk) / 32000.0
+                    self._cue_gap_s = 0.0
+                    if self._cue_run_s >= BARGE_SUSTAIN_S:
+                        self._cue_sustained = True
                 if self.mode == "offline":
                     if self.provider.speaking and self._uplink_speech_s >= BARGE_S:
                         self.provider.interrupt()                 # the simulator really stops (= GPT-Live yielding)
@@ -1100,18 +1180,55 @@ class NativeCall:
                 if self.session.assistant_speaking and self._uplink_speech_s >= BARGE_S and self._barge_cue is None:
                     self._barge_cue = time.monotonic()            # GPT-Live decides; _check_barge confirms
                     self._cue_speech_s = 0.0
+                    self._cue_run_s = self._cue_gap_s = 0.0
+                    self._cue_sustained = False
                     self._uplink_speech_s = 0.0
             else:
                 self._uplink_speech_s = 0.0
+                if self._barge_cue is not None:
+                    self._cue_gap_s += len(chunk) / 32000.0
+                    if self._cue_gap_s >= BARGE_GAP_S:          # a pause, not a gap between words: a new stretch
+                        self._cue_run_s = 0.0
+
+    def _backlog_s(self):
+        return sum(len(m) for m in list(self.out._queue) if isinstance(m, (bytes, bytearray))) / 32000.0
+
+    def _drop_backlog(self):
+        """Drop the audio frames still waiting to be sent (everything else keeps its place). Returns seconds dropped."""
+        kept, dropped = [], 0
+        while True:
+            try:
+                m = self.out.get_nowait()
+            except asyncio.QueueEmpty:
+                break
+            if isinstance(m, (bytes, bytearray)):
+                dropped += len(m)
+            else:
+                kept.append(m)
+        for m in kept:
+            self.out.put_nowait(m)
+        s = round(dropped / 32000.0, 2)
+        if dropped:
+            self.downlink.queued_s = max(0.0, self.downlink.queued_s - dropped / 32000.0)
+            self.barge_dropped_s = round(self.barge_dropped_s + dropped / 32000.0, 2)
+            log.info(f"native {self.binding.conversation_id}: BARGE-DROP {s}s of queued audio GPT-Live had abandoned")
+        return s
 
     def _check_barge(self):
         if self._barge_cue is None:
             return
         now = time.monotonic()
         if now - self._barge_cue >= BARGE_STOP_S and now - self._out_speech_t >= BARGE_STOP_S:
+            # GPT-Live is no longer sending speech. What still waits in the paced queue (a 2026-11-30 call held 7.8 s)
+            # is dropped only when the caller is REALLY talking (>= BARGE_SUSTAIN_S since the cue): a short "mm-hm"
+            # over a finished answer never cuts it. The 10-16 rule (audio while GPT-Live keeps talking) is untouched.
+            sustained = self._cue_sustained
+            if not sustained and self._backlog_s() > 0 and now - self._barge_cue < BARGE_GIVEUP_S:
+                return                                        # wait: he may be talking, or it was a backchannel
             if FORCED_BARGE:
                 self.gate.barge()                             # legacy: drop what the gate still holds
-            self.emit({"type": "barge", "cut": FORCED_BARGE})
+            dropped = self._drop_backlog() if sustained else 0
+            self.emit({"type": "barge", "cut": FORCED_BARGE, "dropped_s": dropped})
             self._barge_cue = None
         elif (FORCED_BARGE and now - self._barge_cue >= BARGE_FORCE_S
               and self._cue_speech_s >= BARGE_SUSTAIN_S):
@@ -1262,9 +1379,11 @@ class NativeCall:
         legs = {k: self.legs.get(k) for k in ("start_frame_s", "provider_connected_s", "start_s", "session_started_s",
                                               "first_transcript_s", "first_audio_s")}
         rep.update(start=getattr(self, "start_kind", None), legs=legs, reason=reason,
+                   accepted_at=self._accepted_at, turn_latency=self._turn_lat,
                    spent_usd=self.spend.usd(billed), claims_blocked=self.gate.blocks,
                    claim_dropped_audio_s=round(self.gate.dropped_s, 2), claim_late=self.gate.late,
                    claim_hold_s=self.gate.hold_s, forced_barges=self.forced_barges,
+                   barge_dropped_audio_s=self.barge_dropped_s,
                    uplink=self.uplink_report(), downlink=self.downlink.report(), no_input=self.no_input,
                    backend_rejected=self.backend_rejected, backend_fallback=self.backend_fallback,
                    cadence=self.cadence_report(),
@@ -1289,7 +1408,8 @@ class NativeCall:
                  f"in_gap_p50/p90/max={_gap_line(rep['cadence']['provider_in'])} "
                  f"out_gap_p50/p90/max={_gap_line(rep['cadence']['phone_out'])} "
                  f"out_gaps>150ms={rep['cadence']['phone_out']['over_150ms']} "
-                 f"opening_tokens={self.opening_tokens} chat_feed_sent={self.feed_sent}")
+                 f"opening_tokens={self.opening_tokens} chat_feed_sent={self.feed_sent} "
+                 f"voice_to_sent_s={[t.get('voice_to_sent_s') for t in self._turn_lat]}")
         self.emit({"type": "stopped", "reason": reason, "report": {
             k: rep[k] for k in ("tool_calls", "duplicate_call_events", "spent_usd", "claims_blocked")}})
 

@@ -17,6 +17,7 @@
  *   event: gone     data: { seat }                          — seat left the file
  *   event: step     data: { seat, text, ts }               — what the seat is doing now ('' = nothing)
  *   event: setting  data: { key, value, changedBy, changedAt }  — an Everyone setting changed (routes/settings.ts)
+ *   event: send     data: { seat, client_send_id, state, ts }     — a named send finished (routes/agent-send.ts; no words)
  *
  * HEADLESS SEATS are left out (<data dir>/state/headless-seats.json, scripts/headless_switch.py): telemetryd
  * reads a seat from its pane, and a headless seat's pane holds its supervisor, not the agent, so its words
@@ -226,4 +227,12 @@ export interface SettingChangeEvent { key: string; value: unknown; changedBy: st
 /** Settings: an Everyone change, so every other open dashboard shows it without a reload. */
 export function broadcastSetting(change: SettingChangeEvent): void {
   send(`event: setting\ndata: ${JSON.stringify(change)}\n\n`);
+}
+
+export interface SendEvent { seat: string; client_send_id: string; state: string; ts: string }
+
+/** A named send's outcome (lib/send-ledger.ts): the chat's Queued bubble resolves from this, never from a timeout.
+ *  The words never ride the stream; a client fetches GET /api/agents/:id/send/:client_send_id for the full answer. */
+export function broadcastSend(ev: SendEvent): void {
+  send(`event: send\ndata: ${JSON.stringify(ev)}\n\n`);
 }

@@ -61,7 +61,17 @@ def screen(monkeypatch, tmp_path):
     class _R:
         returncode = 0
 
-    monkeypatch.setattr(G, "_tmux", lambda *a: state["sent"].append(a) or _R())
+    def tmux(*a):
+        # The pane: Enter ends a menu the digit only highlighted (a 2.1.260 AskUserQuestion; agent-key's
+        # _submit_if_still_up). A permission prompt is answered by its digit alone.
+        state["sent"].append(a)
+        if "Enter" in a:
+            state["menu"] = None
+        return _R()
+
+    monkeypatch.setattr(G, "_tmux", tmux)
+    monkeypatch.setattr(G, "AGENT_KEY_DIGIT_SETTLE_S", 0)
+    monkeypatch.setattr(G, "MENU_COMMIT_VERIFY_WAITS_S", (0, 0))
     monkeypatch.setattr(G, "_SERVED", G._OrderedDict())
     return state
 

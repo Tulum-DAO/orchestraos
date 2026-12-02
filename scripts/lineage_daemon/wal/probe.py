@@ -14,11 +14,12 @@ def _working_set_from_events(events):
     """Distinct working-set paths from file_mod events (body_ref = 'git:<cwd>#<path>').
     The green's producer derives its working-set the SAME way over the delivered
     events, so grader + producer stay byte-identical (SR2 single source)."""
-    paths = []
-    for r in events:
+    paths, seen = [], set()   # same first-seen order; the set makes it linear (a list scan per event was
+    for r in events:          # quadratic: 127 s for gm's 99k-event delta with ~13k distinct paths, 12-01)
         if r["kind"] == "file_mod" and r["body_ref"] and "#" in r["body_ref"]:
             p = r["body_ref"].split("#", 1)[1]
-            if p and p not in paths:
+            if p and p not in seen:
+                seen.add(p)
                 paths.append(p)
     return paths
 

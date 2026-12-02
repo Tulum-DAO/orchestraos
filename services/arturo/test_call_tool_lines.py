@@ -137,7 +137,8 @@ def test_the_archive_writes_each_tool_run_in_place_as_a_visible_call_line(tmp_pa
         ("user", "there is latency", "voice"), ("assistant", "Let me check.", "voice"),
         ("assistant", "Asked gm: why the latency? · gm has it", "voice"),
         ("assistant", "I've passed that to gm.", "voice")]
-    assert got[2]["meta"] == {"kind": "call_tool", "tool": "gm_command", "ok": True, "tool_call_id": "call_0"}
+    assert got[2]["meta"] == {"kind": "call_tool", "tool": "gm_command", "ok": True, "tool_call_id": "call_0",
+                              "archived_call": CALL}
     assert got[2]["ts"] == T0 + 13
     assert got[4]["meta"]["kind"] == "call_end"
 

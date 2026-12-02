@@ -1,0 +1,87 @@
+# Obligations ledger (accountability)
+
+One register of every obligation the owner made or was asked for, across calls, messages and
+email. Code: `scripts/accountability/ledger.py` (rows) and `scripts/accountability/card_shape.py`
+(the shared offer-first card). Owner of the module: intake-dev. Contract: gm v2, 2026-12-01.
+
+## The rules (no quota anywhere)
+
+1. **One row per obligation**: person, what, by when, promised|asked, owning agent, evidence
+   from every source. The open list is the tracking; briefings and "give me my update" read it.
+2. **A card only when an agent can really act** (`offer` set). No offer means no card; the row
+   still shows in the update.
+3. **One card per obligation, ever.** A second source of the same obligation attaches its
+   evidence to the existing row (and its open card). Every attach is logged (`attach_log`).
+4. **Quiet hours 22:00-07:30 local hold a card until morning.** They never drop or cap one.
+4a. **Overdue re-pushes the SAME card** in place ("still open: ..."), once at overdue, then no
+   more often than every 3 days, while it is the owner's move (offered / declined); it also
+   leads the daily update. Never a second card row. (`reminders_due` / `mark_reminded`.)
+4b. **Work and personal both count.** Every row has `kind` work|personal; the daily update
+   groups them (`render_update`, CLI `update`). Personal rows get an offer card only where an
+   agent can really act (draft a reply, book, look something up).
+4c. **Three directions.** `promised` (the owner said they would), `asked` (someone asked the
+   owner), `owed` (someone owes the owner). An `owed` row never gets an offer and never merges with
+   the owner's own rows (not even by `match_id`). Its first overdue reminder IS its one card: the
+   filer files `card_shape.reminder_card(...)` (op_key `remind:<id>`), stores it with
+   `mark_offered(id, card)` and `mark_reminded(id)`; later reminders re-push that card like 4a.
+   `reminders_due(..., source_prefix=)` keeps one filer per row, as `needing_card` does.
+4d. **Names match exactly.** A bare first name ("Chris") never joins a full name ("Chris Lee") by
+   similarity; a writer that knows they are the same person passes `match_id`.
+4e. **Filing order:** `needing_card()` returns promised before asked, a deliverable (draft, send,
+   write, review, ...) before other work, dated before undated.
+4f. **Offer wording helpers:** `card_shape.back_by(due_ts, now=, tz=)` is two hours before the due
+   time and never a time already past ("within 2 hours" instead); `card_shape.short_offer(work)`
+   drops a "for <owner>" tail (`OWNER_NAMES`, read at call time, whole name only), then a trailing
+   parenthetical.
+5. **Yes hands the work to the owning agent by mail.** The agent returns the finished work; a
+   result card brings it to the owner, with the reply to the sender when a message spawned it.
+   Nothing acts as the owner.
+
+## API (paths come from the environment at call time)
+
+`ACCOUNTABILITY_DB` (default `~/.orchestra/state/accountability/obligations.db`, 0600 in 0700).
+
+```python
+from accountability import ledger, card_shape
+
+r = ledger.record(person="Osman Khan", what="draft the API documentation", direction="promised",
+                  source="postcall", source_ref="call-<id>#<n>", ts=..., excerpt="<real text>",
+                  by_when="2026-12-02", owning_agent="gm", kind="work",   # or "personal"
+                  offer="want an agent to draft the API docs by Tue?",   # None = no agent can act
+                  match_id=None)            # pass a known row id when your extractor saw a match
+# -> {"id": "obl_...", "attached": bool, "new_evidence": bool}
+
+for row in ledger.needing_card(source_prefix="postcall"):  # open, offer set, never carded, first seen here
+    c = card_shape.offer_card(row, ledger.evidence(row["id"]), decide_by=..., tz=...)
+    # file c["question"] / c["summary"] / c["options"] via approval.py, then:
+    ledger.mark_offered(row["id"], card_id)
+```
+
+Lifecycle: `open -> offered -> handed -> delivered [-> reply_offered] -> done`; `declined` (Not now: stays on the
+list, never re-carded) and `dropped`. Setters: `mark_offered / mark_declined / mark_handed /
+mark_delivered / mark_reply_offered / mark_done / mark_dropped`. Lookups: `get`, `by_card` (offer or result card),
+`open_obligations`, `needing_card`, `evidence`, `attach_log`. CLI: `python3 -m accountability.ledger list|update` (update = the grouped daily view).
+
+Before filing, one writer per source should call `needing_card()` only from its own filing loop;
+`source_ref` is globally unique, so a sighting recorded twice is a no-op.
+
+## Privacy
+
+`what` and `offer` are short paraphrases any reader may show. `evidence.excerpt` holds the real
+message or transcript text and is for the owner's own card only; no other reader quotes it.
+
+## Schema
+
+`obligations(id, person, person_key, what, direction promised|asked|owed, kind, by_when, owning_agent, offer, status,
+card_id, result_card_id, result_ref, last_reminded_at, created_at, updated_at)` (a register made
+before `owed` is rebuilt in place on first connect, keeping every row and column);
+`evidence(obligation_id, source, source_ref UNIQUE, sender, label, ts, excerpt, added_at)`;
+`attach_log(obligation_id, source, source_ref, method explicit|similarity, score, at)`.
+
+## Return contract (binding fleet-wide, gm 2026-12-01)
+
+An agent handed an obligation replies to intake-dev with subject `obligation <obligation_id>: delivered`
+and a body of: the path/link to the finished work, a 2-line summary, and (if a message spawned it)
+a proposed reply text for the sender. intake-dev files ONE result card: the work and the exact reply,
+options `Send this reply / Edit / Not now` once a send path is armed (one send per tap, never auto),
+`Got it / Edit / Not now` until then (the owner sends the text themselves).
