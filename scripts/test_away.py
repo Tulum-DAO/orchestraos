@@ -207,19 +207,23 @@ def test_a_rotation_is_never_a_thing_that_moved(data):
 
 
 def test_an_item_that_only_reports_a_rotation_is_dropped_and_real_work_stays(data):
+    lineage = ["promoted: orchestraos-builder swap 704", "[WAL DELTA] hydrate from gm blue", "blue-green swap done"]
+    work = ["Rotate the API keys: done", "Spring promotion campaign is live",
+            # real client work that shares a word (r1 BLOCKER): never dropped
+            "Fix hydration mismatch on the home page", "Swap 2 hero images", "Prewarm the CDN cache before launch",
+            "Spring promotion for Green Valley is live", "Promoted the new page and fixed its canonical tag"]
     con = sqlite3.connect(data / "state" / "tasks.db")
-    for i, (who, subj) in enumerate([("gm", "promoted: orchestraos-builder swap 704"), ("gm", "[WAL DELTA] hydrate from gm blue"),
-                                     ("gm", "blue-green swap done"), ("gm", "Rotate the API keys: done"),
-                                     ("gm", "Spring promotion campaign is live")]):
-        con.execute("INSERT INTO messages VALUES (?,?,?,?,?)", (f"m{i}", who, "operator", subj, _iso(T0 + 10 + i)))
-    con.execute("INSERT INTO tasks VALUES (?,?,?,?,?)", ("t1", "gen 81 readback", "done", "gm", _iso(T0 + 30)))
-    con.execute("INSERT INTO tasks VALUES (?,?,?,?,?)", ("t3", "Fix the parser", "done", "gm-gen6", _iso(T0 + 32)))
-    con.execute("INSERT INTO tasks VALUES (?,?,?,?,?)", ("t2", "Ship the next generation of the app", "done", "gm", _iso(T0 + 31)))
+    for i, subj in enumerate(lineage + work):
+        con.execute("INSERT INTO messages VALUES (?,?,?,?,?)", (f"m{i}", "pm-x", "operator", subj, _iso(T0 + 10 + i)))
+    for tid, title, who, dt in [("t1", "gen 81 readback", "gm", 30),
+                                ("t2", "Ship the next generation of the app", "gm", 31),
+                                ("t3", "Fix the parser", "gm-gen6", 32)]:
+        con.execute("INSERT INTO tasks VALUES (?,?,?,?,?)", (tid, title, "done", who, _iso(T0 + dt)))
     con.commit(); con.close()
     texts = [m["text"] for m in A.moved_since(data, T0, [_card(data, "apr_r", "gm-g5", T0 + 40)])]
-    assert sorted(texts) == sorted(["gm-g5 asks: gm-g5 needs you", "Done: Ship the next generation of the app (gm)",
-                                    "Done: Fix the parser (gm-gen6)",                    # a session name is not lineage
-                                    "gm: Rotate the API keys: done", "gm: Spring promotion campaign is live"])
+    assert sorted(texts) == sorted(["gm asks: gm-g5 needs you", "Done: Ship the next generation of the app (gm)",
+                                    "Done: Fix the parser (gm)",   # a generation's session name shows as the seat
+                                    *[f"pm-x: {w}" for w in work]])
 
 
 def test_a_cached_or_brain_summary_that_speaks_of_a_rotation_is_never_served(data):
@@ -230,7 +234,7 @@ def test_a_cached_or_brain_summary_that_speaks_of_a_rotation_is_never_served(dat
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps({"moved_count": 0, "text": "gm moved to generation 156.", "source": "brain"}))
     assert "generation" not in A.build(data, [], [], scan=no_secrets, agent="gm")["summary"]["text"]
-    assert A.store_summary(data, aid, 0, "gm was promoted to generation 157 in a swap.", "brain", scan=no_secrets) is False
+    assert A.store_summary(data, aid, 0, "gm was promoted to generation 157.", "brain", scan=no_secrets) is False
 
 
 # ---- summary cache -----------------------------------------------------------------------------------
@@ -515,7 +519,8 @@ def test_a_rotated_seat_is_found_under_its_session_names(data):
     # a card the green filed as gm-g5 after your message: waiting on you, linked to that card (r2 BLOCKER)
     assert one["anchor"]["outcome"]["state"] == "waiting_on_you"
     assert one["anchor"]["outcome"]["link"] == "/approvals/apr_g"
-    assert sorted(m["text"][:8] for m in one["moved"]) == sorted(["Done: ta", "gm-g5 as"])
+    # the seat, never a generation's name
+    assert sorted(m["text"][:8] for m in one["moved"]) == sorted(["Done: ta", "gm asks:"])
     assert A.build(data, agents, cards, scan=no_secrets, agent="gm-g5")["anchor"]["id"] == one["anchor"]["id"]
 
 
@@ -570,4 +575,4 @@ def test_every_one_agent_answer_names_its_agent_and_the_fleet_answer_never_does(
     one = A.build(data, [], [], scan=no_secrets, agent="gm")
     assert (one["anchor"]["target"], one["agent"]) == ("gm", "gm")
     fleet = A.build(data, [], [], scan=no_secrets)
-    assert fleet["anchor"]["target"] == "gm-g5" and "agent" not in fleet
+    assert fleet["anchor"]["target"] == "gm" and "agent" not in fleet       # the seat on the fleet card too

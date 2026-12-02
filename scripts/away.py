@@ -309,8 +309,9 @@ def moved_since(data_dir, at, pending_cards, agent=None):
             continue
         t = epoch(c.get("created_at"))
         if t is not None and t > at:
-            out.append({"kind": "card", "at": t, "agent": c.get("from_agent"),
-                        "text": f"{c.get('from_agent')} asks: {_trim(c.get('question'), 100)}",
+            who = seat_root(c.get("from_agent"))      # the seat, never a generation's session name
+            out.append({"kind": "card", "at": t, "agent": who,
+                        "text": f"{who} asks: {_trim(c.get('question'), 100)}",
                         "link": f"/approvals/{c['id']}"})
     db = _p(data_dir, ("state", "tasks.db"))
     w, a = where("assigned_to")
@@ -321,7 +322,7 @@ def moved_since(data_dir, at, pending_cards, agent=None):
             continue
         t = epoch(r.get("completed_at"))
         if t is not None and t > at:
-            who = r.get("assigned_to")
+            who = seat_root(r.get("assigned_to"))
             out.append({"kind": "task_done", "at": t, "agent": who,
                         "text": f"Done: {_trim(r.get('title'), 100)}" + (f" ({who})" if who else ""),
                         "link": f"/tasks/{r['id']}"})
@@ -332,8 +333,9 @@ def moved_since(data_dir, at, pending_cards, agent=None):
             continue
         t = epoch(r.get("created_at"))
         if t is not None and t > at:
-            out.append({"kind": "message", "at": t, "agent": r.get("from_agent"),
-                        "text": f"{r.get('from_agent')}: {_trim(r.get('subject'), 100)}", "link": "/chat"})
+            who = seat_root(r.get("from_agent"))
+            out.append({"kind": "message", "at": t, "agent": who,
+                        "text": f"{who}: {_trim(r.get('subject'), 100)}", "link": "/chat"})
     dated = sorted((m for m in out if m["at"] is not None and not is_lineage(m["text"])),
                    key=lambda m: m["at"], reverse=True)
     return [dict(m, at=iso(m["at"])) for m in dated]
@@ -379,9 +381,10 @@ def anchor_id(anchor, agent=None):
 # Words that only a rotation (blue/green swap) or the machinery around it uses. A card item, task or message whose
 # text reads like one is lineage bookkeeping, not work; a summary that says one is never served (gm 12-02).
 _LINEAGE = re.compile(
-    r"\bgeneration\s*#?\d+|(?<![-\w])gen\s*\d+\b|\bswap\s*#?\d+|\b(?:blue|green)[- ]?(?:green|blue)?\s+swap|\bswap(?:ped)?\s+(?:to|in)\s+(?:the\s+)?green"
-    r"|\bpromoted:|\bpromot(?:ed|ion)\b.*\b(?:canonical|swap|generation|green)\b|\bprewarm|\bhydrat|\bWAL DELTA\b"
-    r"|\breincarnat|\[LINEAGE|\[ROTATION\]|\b(?:predecessor|successor)\s+(?:seat|generation|agent|session)\b"
+    r"\bgeneration\s*#?\d+|(?<![-\w])gen\s*\d+\b|\bswap\s*#\d+|\bswap\s+\d{3,}\b|\bblue[- ]green\s+swap"
+    r"|\bpromoted:|\bpromoted\s+\S+\s*->|\bpromot\w*\b[^;.]{0,40}\bcanonical\s+(?:agent|seat)\b"
+    r"|\bhydrate\s+(?:from|digest)\b|\bbg-hydrate\b|\bWAL DELTA\b|\breincarnat|\[LINEAGE|\[ROTATION\]"
+    r"|\b(?:predecessor|successor)\s+(?:seat|generation|agent|session)\b|\brotation\s+(?:complete|done|landed)\b"
     r"|\brotat(?:ed|ion|ing)\s+(?:to|into)\s+(?:a\s+)?(?:new\s+)?(?:generation|gen|seat|session|green)\b", re.I)
 
 
@@ -476,13 +479,18 @@ def _card(data_dir, agents, pending_cards, *, mode, scan, write_brain, agent):
     if agent is not None:
         anchor = dict(anchor, target=agent)   # a session name in the ledger is the seat: outcome reads the agents list
     aid = anchor_id(anchor, agent)
+    if agent is None and anchor.get("target"):
+        # The fleet card names the seat too (its ledger target is a generation's session name); after the id, which
+        # stays keyed as it was so cached summaries keep their anchor.
+        anchor = dict(anchor, target=seat_root(anchor["target"]))
+    seat = anchor.get("target")
     out_anchor = {k: anchor.get(k) for k in ("kind", "surface", "device", "device_source", "said", "target")}
     out_anchor["surface"] = norm_surface(out_anchor.get("surface"))
     out_anchor["said"] = _safe(out_anchor.get("said"), scan)
     out_anchor.update(id=aid, at=iso(anchor["at"]))
     if anchor["kind"] != "screen":
         out_anchor["outcome"] = outcome(anchor, agents, pending_cards,
-                                        None if agent is None else (lambda name: is_seat(name, agent)))
+                                        None if not seat else (lambda name: is_seat(name, seat)))
         if out_anchor["outcome"].get("summary") is not None:
             out_anchor["outcome"]["summary"] = _safe(out_anchor["outcome"]["summary"], scan)
     shown = moved[:cap]
