@@ -107,3 +107,16 @@ def test_through_the_real_resume_and_watchdog_the_answer_is_delivered_once(store
         R.watchdog(store, live_fn=lambda: set())
     assert seat.deliveries() == 1 and len(seat.typed) == 1, (seat.inbox, seat.typed)
     assert store.get(store.rid)["status"] == "resumed"
+
+
+def test_the_take_back_restores_an_earlier_attempts_stamp_not_an_empty_one(store):
+    """r1 LOW 1: a watchdog re-fire after a real attempt: the held take-back returns the count and resumed_at to
+    the earlier attempt's, so its ack window stands (a take-back that always cleared it would let the next inject
+    land inside it)."""
+    store.mark_resumed_fired(store.rid)                                  # an earlier real attempt
+    before = store.get(store.rid)
+    assert before["resume_attempts"] == 1 and before["resumed_at"]
+    store.mark_resumed_fired(store.rid)                                  # the caller's stamp for this try
+    R._fire_menu_inject(before, store, **Seat(menu_open=True).seams())   # the row as read before that stamp
+    after = store.get(store.rid)
+    assert after["resume_attempts"] == 1 and after["resumed_at"] == before["resumed_at"]
