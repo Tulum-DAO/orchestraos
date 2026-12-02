@@ -205,3 +205,43 @@ def test_progress_lines_go_to_stderr(capsys, monkeypatch):
     err = capsys.readouterr().err
     lines = [json.loads(x) for x in err.splitlines() if x.startswith("{")]
     assert lines and lines[0]["phase"] == "refs" and {"rows", "rows_per_s", "mean_chars"} <= set(lines[0])
+
+
+
+# --- round 7: the audits reuse the scan cache, or refuse --------------------------------------------------------
+
+def test_audit_skips_refuses_to_rescan_without_a_cache(tmp_path, monkeypatch, capsys):
+    paths = world(tmp_path, monkeypatch)
+    build(paths)
+    assert sync.main(["audit-skips", "--n", "5"]) == 2                  # no store, so no cache: refuse
+    err = json.loads(capsys.readouterr().out)
+    assert err["error"].startswith("scan cache") and err["files"] > 0 and err["cache_hits"] == 0
+    assert sync.main(["audit-skips", "--n", "5", "--allow-scan"]) == 0
+    capsys.readouterr()
+    assert sync.main(["reconcile"]) == 2                                 # the same for reconcile
+    capsys.readouterr()
+
+
+def test_audits_run_from_the_cache_without_parsing(tmp_path, monkeypatch, capsys):
+    paths = world(tmp_path, monkeypatch)
+    build(paths)
+    sync.sync()
+    reads = []
+    real = src.CliReader._read
+
+    def counting(self, path):
+        reads.append(path.name)
+        return real(self, path)
+    monkeypatch.setattr(src.CliReader, "_read", counting)
+    assert sync.main(["audit-skips", "--n", "5"]) == 0
+    assert sync.main(["reconcile"]) == 0
+    assert reads == []
+
+
+def test_a_changed_rules_key_is_a_cache_miss_not_a_silent_rescan(tmp_path, monkeypatch, capsys):
+    paths = world(tmp_path, monkeypatch)
+    build(paths)
+    sync.sync()
+    monkeypatch.setenv("QUOTES_OPERATOR_ALIASES", "someone else entirely")
+    assert sync.main(["audit-skips"]) == 2
+    assert json.loads(capsys.readouterr().out)["cache_hits"] == 0

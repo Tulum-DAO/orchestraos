@@ -114,7 +114,7 @@ def test_dev_seat_turns_score_seat_tier(tmp_path, monkeypatch):
         w, "SELECT x.text, s.rules FROM quotes x JOIN quote_scores s USING (quote_id)")}
     assert tier["ship the dashboard change today please"] and tier["ship the pricing change today please"]
     assert tier["check the north invoices"]                               # parent is a project's pm
-    assert tier["fix the flaky test now"]                                 # its own tier says dev seat
+    assert not tier["fix the flaky test now"]                             # T3, but its parent is no PM: unknown
     assert not tier["what is the status of the board"] and not tier["plan the week with me"]
     assert not tier["an unknown place entirely"]
     assert sc.WEIGHTS["seat-tier"] == 0.3

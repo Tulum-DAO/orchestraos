@@ -3,9 +3,13 @@
     python3 -m services.arturo.quotes_sync sync [--source cli|cli-day|voice|recording] [--max-rows N]
     python3 -m services.arturo.quotes_sync index [--max-rows N]
     python3 -m services.arturo.quotes_sync status
-    python3 -m services.arturo.quotes_sync reconcile
+    python3 -m services.arturo.quotes_sync reconcile [--allow-scan]
     python3 -m services.arturo.quotes_sync audit-knn --n 50 --seed S
-    python3 -m services.arturo.quotes_sync audit-skips --n 50 --seed S
+    python3 -m services.arturo.quotes_sync audit-skips --n 50 --seed S [--allow-scan]
+
+reconcile and audit-skips read the transcripts through the scan cache a sync fills. When the cache cannot serve
+(no store, other rules, or never built) they say so and exit 2 instead of a full rescan (~20-30 min, which belongs
+under the heavy-job lock); --allow-scan parses anyway. A few live files changed since the last sync are parsed.
 
 `sync` is incremental and idempotent. Each source keeps per-file checkpoints (size and mtime), so an unchanged
 transcript, day file or recording is not read again; quote ids are stable (C1), so a turn read twice is inserted
@@ -102,7 +106,7 @@ def _link(t, conv, reg):
     if t.source == "cli":
         return ql.link_cli(t.cwd, reg)
     if t.source == "cli-day":
-        return ql.link_seat((t.conv_meta or {}).get("agent"), reg)
+        return ql.link_day_agent((t.conv_meta or {}).get("agent"), reg)
     return ql.link_text(t.title, conv.texts, reg)
 
 
@@ -432,7 +436,7 @@ def _redaction(turns):
     return {"turns": len(n), "secrets": sum(n)}
 
 
-def reconcile(db_path=None, embed=None, use_cache=True):
+def reconcile(db_path=None, embed=None, use_cache=True, allow_scan=False):
     """Re-read every source from scratch (no writes) and check the store against it. See the module doc."""
     db_path = db_path or qs.default_db_path()
     reg = ql.Registry.load(qs.orchestra_dir())
@@ -454,10 +458,9 @@ def reconcile(db_path=None, embed=None, use_cache=True):
         finally:
             con.close()
     dedup = src.Dedup()
-    cache_con = qs.open_ro(db_path) if (use_cache and os.path.exists(db_path)) else None
+    cache_con, cache = (_cache_for_pass(db_path, reg, allow_scan) if use_cache else (None, None))
     try:
-        plan = _CliPlan(reg, dedup, True, True, embed=embed, write_refs=False,
-                        cache=src.ScanCache(cache_con, reg, write=False) if cache_con is not None else None)
+        plan = _CliPlan(reg, dedup, True, True, embed=embed, write_refs=False, cache=cache)
     finally:
         if cache_con is not None:
             cache_con.close()
@@ -536,17 +539,51 @@ def reconcile(db_path=None, embed=None, use_cache=True):
     return out
 
 
-def audit_skips(n=50, seed=0, db_path=None):
+class CacheMiss(Exception):
+    """The scan cache cannot serve a read-only pass; the report says how much would be parsed instead."""
+
+    def __init__(self, report):
+        super().__init__(report["error"])
+        self.report = report
+
+
+def scan_allowance(files):
+    """Transcript files a read-only pass may still parse itself: the few live sessions that changed since the
+    last sync. More than this means the cache does not serve (no store, other rules, or never built)."""
+    return max(SCAN_MISS_MIN, int(files * SCAN_MISS_FRACTION))
+
+
+SCAN_MISS_MIN = 50
+SCAN_MISS_FRACTION = 0.02
+
+
+def _cache_for_pass(db_path, reg, allow_scan):
+    """(open read-only store or None, ScanCache or None) for reconcile / audit-skips. Raises CacheMiss when the
+    cache cannot serve and allow_scan is False: a full transcript scan is ~20-30 min and belongs under the
+    heavy-job lock, never in an audit run by hand."""
+    con = qs.open_ro(db_path) if os.path.exists(db_path) else None
+    cache = src.ScanCache(con, reg, write=False) if con is not None else None
+    if not allow_scan:
+        files, hits = cache.coverage() if cache is not None else (src.CliReader(None, reg)._count_files(), 0)
+        if files and (hits == 0 or files - hits > scan_allowance(files)):
+            if con is not None:
+                con.close()
+            raise CacheMiss({"error": "scan cache cannot serve this pass: run a sync first (it fills the cache) "
+                                      "or pass --allow-scan to parse the transcripts",
+                             "files": files, "cache_hits": hits})
+    return con, cache
+
+
+def audit_skips(n=50, seed=0, db_path=None, allow_scan=False):
     """N random CLI / session-lost turns skipped by a TEXT rule (quotes_sources.TEXT_RULE_SKIPS: the skip rows and
     template-repeat; not the structural skips), as {reason, locator}: never text. For the hand check that no
     skipped turn is the operator's own words. Reads through the scan cache; embeds nothing."""
     db_path = db_path or qs.default_db_path()
     reg = ql.Registry.load(qs.orchestra_dir())
-    con = qs.open_ro(db_path) if os.path.exists(db_path) else None
+    con, cache = _cache_for_pass(db_path, reg, allow_scan)
     try:
         dedup = src.Dedup.from_db(con) if con is not None else src.Dedup()
-        plan = _CliPlan(reg, dedup, True, True, near=False,
-                        cache=src.ScanCache(con, reg, write=False) if con is not None else None)
+        plan = _CliPlan(reg, dedup, True, True, near=False, cache=cache)
         stored = {r[0] for r in con.execute("SELECT quote_id FROM quotes")} if con is not None else set()
     finally:
         if con is not None:
@@ -593,20 +630,32 @@ def main(argv=None):
     i.add_argument("--max-rows", type=int, default=None)
     i.add_argument("--batch", type=int, default=256)
     sub.add_parser("status", help="rows per source, and the index's state")
-    sub.add_parser("reconcile", help="re-read every source and check the store adds up (exit 1 if not)")
+    r = sub.add_parser("reconcile", help="re-read every source and check the store adds up (exit 1 if not)")
+    r.add_argument("--allow-scan", action="store_true", help="parse transcripts the scan cache cannot serve")
     k = sub.add_parser("audit-knn", help="N random quotes the k-NN scored strong: locators and cosine only")
     k.add_argument("--n", type=int, default=50)
     k.add_argument("--seed", type=int, default=0)
     k2 = sub.add_parser("audit-skips", help="N random CLI turns skipped by a text rule: reason and locator only")
     k2.add_argument("--n", type=int, default=50)
     k2.add_argument("--seed", type=int, default=0)
+    k2.add_argument("--allow-scan", action="store_true", help="parse transcripts the scan cache cannot serve")
     a = ap.parse_args(argv)
     if a.cmd == "audit-knn":
         print(json.dumps(qn.audit_sample(None, a.n, a.seed), sort_keys=True))
         return 0
-    if a.cmd == "audit-skips":
-        print(json.dumps(audit_skips(a.n, a.seed), sort_keys=True))
-        return 0
+    if a.cmd in ("audit-skips", "reconcile"):
+        try:
+            if a.cmd == "audit-skips":
+                print(json.dumps(audit_skips(a.n, a.seed, allow_scan=a.allow_scan), sort_keys=True))
+                return 0
+            os.environ.setdefault("OMP_NUM_THREADS", str(fi.BUILD_THREADS))
+            fi._yield_cpu()
+            out = reconcile(allow_scan=a.allow_scan)
+        except CacheMiss as e:
+            print(json.dumps(e.report, sort_keys=True))
+            return 2
+        print(json.dumps(out, sort_keys=True))
+        return 0 if out["ok"] else 1
     if a.cmd == "status":
         print(json.dumps(status(), sort_keys=True))
         return 0
@@ -618,13 +667,8 @@ def main(argv=None):
         out["wall_s"] = round(time.time() - t0, 1)
         print(json.dumps(out, sort_keys=True))
         return 1 if any(isinstance(v, dict) and "error" in v for v in out.values()) else 0
-    elif a.cmd == "index":
-        out = quotes_index.sync(max_rows=a.max_rows, batch=a.batch)
-        out["wall_s"] = round(time.time() - t0, 1)
-    else:
-        out = reconcile()
-        print(json.dumps(out, sort_keys=True))
-        return 0 if out["ok"] else 1
+    out = quotes_index.sync(max_rows=a.max_rows, batch=a.batch)            # a.cmd == "index"
+    out["wall_s"] = round(time.time() - t0, 1)
     print(json.dumps(out, sort_keys=True))
     return 0
 

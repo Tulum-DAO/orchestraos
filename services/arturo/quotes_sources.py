@@ -382,6 +382,9 @@ class CliReader(_Reader):
         self.seen = []                 # (uuid, seen_hash, ts, skipped) for EVERY user turn read, skipped ones too
         self.machine = []              # (hash, ts, text, locator) of turns skipped for a MACHINE_REASONS reason
 
+    def _count_files(self):
+        return len(list(self.root.glob("*/*.jsonl"))) if self.root.is_dir() else 0
+
     @staticmethod
     def _first_ts(path):
         """The file's earliest row timestamp: files are read earliest first, so the first copy of a turn that a
@@ -794,6 +797,16 @@ class ScanCache:
         self.pending = 0
         if write:
             con.execute("DELETE FROM scan_cache WHERE rules_key IS NOT ?", (self.key,))
+
+    def coverage(self, root=None):
+        """(transcript files now, files this cache can serve as they are): a stat per file, nothing parsed."""
+        try:
+            have = set(self.con.execute("SELECT path, sig FROM scan_cache WHERE rules_key = ?", (self.key,)))
+        except sqlite3.Error:
+            have = set()
+        root = Path(root or default_cli_root())
+        files = list(root.glob("*/*.jsonl")) if root.is_dir() else []
+        return len(files), sum(1 for p in files if (str(p), _sig(p)) in have)
 
     def get(self, path, sig):
         try:

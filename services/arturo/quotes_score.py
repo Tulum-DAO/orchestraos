@@ -26,6 +26,13 @@ TEXT_RULES = (
     ("seat-name", 0.25, "search", re.compile(r"-gen\d+|-g\d+\b|-dev\b")),
     ("report-lead", 0.4, "match", re.compile(r"(?:README|PR|Commit|Merged|Landed|Done|Fixed|Shipped|Deployed)\b"
                                              r".{0,40}\b(?:updated|landed|merged|deployed|implemented)\b")),
+    # test-harness probes: "reply/respond with exactly ...", "call/use/invoke the <Tool> tool", "this is a UI /
+    # gateway / canary test", and a bare ping or pong
+    ("harness", 0.6, "search", re.compile(
+        r"\A\s*(?:ping|pong)[\s.!?]*\Z"
+        r"|\b(?:reply|respond)\s+with\s+(?:exactly|only|just)\b"
+        r"|\b(?:call|use|invoke)\s+the\s+[\w-]+\s+tool\b"
+        r"|\bthis\s+is\s+an?\s+(?:ui|gateway|canary)\s+test\b", re.IGNORECASE)),
 )
 LONG_CHARS = 1500
 WEIGHTS = {name: w for name, w, _, _ in TEXT_RULES}
@@ -109,7 +116,7 @@ def _dev_convs(con, reg):
     out = set()
     for conv_id, meta, lost in con.execute("SELECT conv_id, meta, session_lost FROM conversations WHERE source = 'cli'"):
         m = json.loads(meta or "{}")
-        tier = ql.seat_tier(m.get("agent"), reg) if lost else ql.seat_tier_for_cwd(m.get("cwd"), reg)
+        tier = ql.day_agent_tier(m.get("agent"), reg) if lost else ql.seat_tier_for_cwd(m.get("cwd"), reg)
         if tier == "dev":
             out.add(conv_id)
     return out

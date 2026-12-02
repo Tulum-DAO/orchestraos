@@ -117,3 +117,32 @@ def test_rescore_reads_near_cos_and_repeats(tmp_path):
     sc.rescore(con)
     rules = {q: json.loads(r) for q, r in con.execute("SELECT quote_id, rules FROM quote_scores")}
     assert rules["q1"] == ["near-machine-soft"] and rules["q3"] == ["template-repeat"]
+
+
+# --- round 7: test-harness probes score `harness` --------------------------------------------------------------
+
+@pytest.mark.parametrize("text", [
+    "Reply with exactly the word banana and nothing else",
+    "please respond with only OK",
+    "Call the WebSearch tool and tell me what it returns",
+    "use the AskUserQuestion tool now",
+    "invoke the screenshot tool",
+    "This is a UI test, ignore it",
+    "this is a gateway test",
+    "This is a canary test from the deploy",
+    "ping",
+    "  Pong! ",
+])
+def test_harness_probes_score(text):
+    s, rules = sc.score_text(text)
+    assert "harness" in rules and sc.WEIGHTS["harness"] == 0.6
+
+
+@pytest.mark.parametrize("text", [
+    "ping me when the deploy is done",
+    "reply to the client with the new quote",
+    "we should use the new pricing tool later",
+    "this is a test of patience",
+])
+def test_harness_near_misses_do_not_score(text):
+    assert "harness" not in sc.score_text(text)[1]
