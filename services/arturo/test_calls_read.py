@@ -71,7 +71,7 @@ def _voice_calls(tmp_path):
     return root
 
 
-def _store(tmp_path):
+def _store(tmp_path, contacts=False):
     p = tmp_path / "intake-store.db"
     c = sqlite3.connect(p)
     c.execute("CREATE TABLE items (id TEXT PRIMARY KEY, source TEXT NOT NULL, thread TEXT, sender TEXT, from_me INTEGER,"
@@ -85,6 +85,11 @@ def _store(tmp_path):
         ("imessage:5", "imessage", "Dr Riley Smith", "Dr Riley Smith", 0, NOW - 400, "labs are in", "labs are in"),
         ("whatsapp:6", "whatsapp", "Riley Brook", "Riley Brook", 0, NOW - 300, "boat at 9", "boat at 9"),
     ])
+    if contacts:   # the intake service's name for a number-only sender (last 10 digits -> name + aliases)
+        c.execute("CREATE TABLE contacts (handle_key TEXT PRIMARY KEY, handle TEXT, name TEXT NOT NULL, aliases TEXT,"
+                  " source TEXT, updated_at INTEGER)")
+        c.execute("INSERT INTO contacts VALUES (?,?,?,?,?,?)",
+                  ("5550001111", "+15550001111", "Jordan Reed", json.dumps(["Jordan Read", "Supplement JR"]), "test", NOW))
     c.commit()
     c.close()
     return p
@@ -198,6 +203,21 @@ def test_the_owners_zone_comes_from_the_location_file(tmp_path, monkeypatch):
     assert str(mr.owner_tz(str(tmp_path / "no-store.db"))) == "Europe/Paris"
 
 
+def test_a_bad_zone_falls_through_to_the_next_source(tmp_path, monkeypatch):
+    # codex r2: an unknown zone in the location file must not skip the digest's zone
+    monkeypatch.setenv(mr.TZ_ENV, "Mars/Olympus")
+    loc = tmp_path / "loc.json"
+    loc.write_text(json.dumps({"tz": "America/Invalid"}))
+    monkeypatch.setenv(mr.LOCATION_ENV, str(loc))
+    p = tmp_path / "s.db"
+    c = sqlite3.connect(p)
+    c.execute("CREATE TABLE daily_digest (date TEXT PRIMARY KEY, payload TEXT)")
+    c.execute("INSERT INTO daily_digest VALUES ('2026-12-01', ?)", (json.dumps({"tz": "Asia/Tokyo"}),))
+    c.commit()
+    c.close()
+    assert str(mr.owner_tz(str(p))) == "Asia/Tokyo"
+
+
 # ---- the first-name check ----------------------------------------------------------------------------------------
 
 def test_one_first_name_two_people_is_ambiguous_naming_channel_and_source(tmp_path):
@@ -219,6 +239,30 @@ def test_one_first_name_one_person_is_not_ambiguous(tmp_path):
     roots = _roots(tmp_path)
     people = cr.people_named("Casey", store=str(_store(tmp_path)), rec_root=roots["rec_root"], tz=roots["tz"], now=NOW)
     assert people == ["Casey Two (iMessage messages)"], people
+
+
+# ---- names the intake service gave to number-only senders ---------------------------------------------------------
+
+def test_a_number_only_sender_is_found_and_spoken_by_its_contact_name(tmp_path):
+    store = str(_store(tmp_path, contacts=True))
+    for asked in ("Jordan Reed", "jordan read", "Supplement JR"):           # the name or any alias
+        rows = mr.search(sender=asked, path=store)
+        assert [r["id"] for r in rows] == ["imessage:3"], (asked, rows)
+        assert rows[0]["sender"] == "Jordan Reed", rows                       # a name, never the number, is spoken
+    assert "Jordan Reed" in mr.say_rows(rows, "none", path=store) and "5550001111" not in mr.say_rows(rows, "none", path=store)
+    assert [r["id"] for r in mr.search(sender="Jordan Pool", path=store)] == ["whatsapp:2", "whatsapp:1"]
+
+
+def test_a_named_contact_is_a_candidate_for_its_first_name(tmp_path):
+    roots = _roots(tmp_path)
+    people = cr.people_named("Jordan", store=str(_store(tmp_path, contacts=True)), rec_root=roots["rec_root"],
+                             tz=roots["tz"], now=NOW)
+    assert people[:2] == ["Jordan Pool (WhatsApp messages)", "Jordan Reed (iMessage messages)"], people
+    assert len(people) == 3 and "recorded call 'Supplement Ads Discussion'" in people[2], people
+
+
+def test_a_store_without_contacts_still_works(tmp_path):
+    assert mr.search(sender="Jordan Reed", path=str(_store(tmp_path))) == []
 
 
 # ---- the replays through Arturo's tools --------------------------------------------------------------------------

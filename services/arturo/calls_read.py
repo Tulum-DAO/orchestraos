@@ -221,7 +221,8 @@ def transcript(call_id, rec_root=None, vc_root=None):
 
 def people_named(name, store=None, rec_root=None, tz=None, now=None):
     """Everyone a bare first name could mean: every received-message sender the search would match (one per sender and
-    channel), and the recent recordings that mention the name but none of those senders' full names."""
+    channel, number-only senders by the name the intake service gave them), and the recent recordings that mention the
+    name but none of those people's full names or aliases."""
     now = now if now is not None else time.time()
     people, full = [], []
     try:
@@ -230,11 +231,20 @@ def people_named(name, store=None, rec_root=None, tz=None, now=None):
                 "SELECT sender, source FROM items WHERE (from_me IS NULL OR from_me = 0) AND "
                 "lower(coalesce(sender, '')) LIKE ? ESCAPE '\\' GROUP BY sender, source ORDER BY max(ts) DESC",
                 (mr._like(name),)).fetchall()
+            contacts = mr._contacts(conn)
+            named = []
+            for key in mr.contact_keys(contacts, name):     # number-only senders the intake service has named
+                src = conn.execute(f"SELECT source FROM items i WHERE {mr._key_sql('sender')} = ?"
+                                   " ORDER BY ts DESC LIMIT 1", (key,)).fetchone()
+                named.append((contacts[key][0], src["source"] if src else "", contacts[key][1]))
     except mr.StoreUnavailable:
-        rows = []
+        rows, named = [], []
     for r in rows:
         full.append(r["sender"])
         people.append(f"{r['sender']} ({CHANNELS.get(r['source'], r['source'])} messages)")
+    for contact, source, aliases in named:
+        full += [contact] + aliases
+        people.append(f"{contact} ({CHANNELS.get(source, source or 'unknown')} messages)")
     spoken = name[:1].upper() + name[1:]
     for rec in _all(OTHERS, rec_root or default_rec_root(), None):
         if rec["created_at"] < now - PEOPLE_DAYS * 86400:

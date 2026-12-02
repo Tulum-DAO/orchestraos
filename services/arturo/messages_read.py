@@ -16,6 +16,7 @@ the zone the newest digest declares, else the host's zone.
 """
 import json
 import os
+import re
 import sqlite3
 import time
 from contextlib import closing
@@ -57,24 +58,34 @@ def _location_tz():
     return tz if isinstance(tz, str) else None
 
 
-def owner_tz(path=None):
-    """ARTURO_TZ, else the owner's location file, else the zone the newest digest declares, else the host's zone
-    (None = local time)."""
-    name = os.environ.get(TZ_ENV) or _location_tz()
-    if not name:
-        try:
-            with closing(_connect(path)) as conn:
-                if _has_table(conn, "daily_digest"):
-                    r = conn.execute("SELECT payload FROM daily_digest ORDER BY date DESC LIMIT 1").fetchone()
-                    name = (json.loads(r["payload"]) or {}).get("tz") if r else None
-        except (StoreUnavailable, sqlite3.Error, TypeError, ValueError, AttributeError):
-            name = None
+def _zone(name):
     if not isinstance(name, str) or not name:
         return None
     try:
         return ZoneInfo(name)
-    except (KeyError, ValueError, TypeError):      # an unknown zone name: local time, never a crash
+    except (KeyError, ValueError, TypeError):      # an unknown zone name: try the next source, never a crash
         return None
+
+
+def _digest_tz(path):
+    try:
+        with closing(_connect(path)) as conn:
+            if _has_table(conn, "daily_digest"):
+                r = conn.execute("SELECT payload FROM daily_digest ORDER BY date DESC LIMIT 1").fetchone()
+                return (json.loads(r["payload"]) or {}).get("tz") if r else None
+    except (StoreUnavailable, sqlite3.Error, TypeError, ValueError, AttributeError):
+        return None
+    return None
+
+
+def owner_tz(path=None):
+    """ARTURO_TZ, else the owner's location file, else the zone the newest digest declares, else the host's zone
+    (None = local time). A source naming an unknown zone is skipped."""
+    for source in (lambda: os.environ.get(TZ_ENV), _location_tz, lambda: _digest_tz(path)):
+        tz = _zone(source())
+        if tz:
+            return tz
+    return None
 
 
 def _connect(path=None):
@@ -100,8 +111,49 @@ def gist(summary, text):
     return " ".join(words[:EXCERPT_WORDS]) + (" ..." if len(words) > EXCERPT_WORDS else "")
 
 
-def _row(r, klass=None):
-    out = {"id": r["id"], "source": r["source"], "thread": r["thread"] or "", "sender": r["sender"] or "",
+def _key(handle):
+    """A phone handle's last 10 digits (the contacts table's handle_key); None for a name."""
+    h = str(handle or "")
+    digits = re.sub(r"\D", "", h)
+    return digits[-10:] if len(digits) >= 10 and not re.search(r"[A-Za-z]", h) else None
+
+
+def _key_sql(col):
+    d = f"coalesce(i.{col}, '')"
+    for ch in "+- ()":
+        d = f"replace({d}, '{ch}', '')"
+    return f"substr({d}, -10)"
+
+
+def _contacts(conn):
+    """handle_key -> (name, [aliases]) from the intake service's contacts table; {} when it has none."""
+    if not _has_table(conn, "contacts"):
+        return {}
+    out = {}
+    for r in conn.execute("SELECT handle_key, name, aliases FROM contacts"):
+        try:
+            aliases = [a for a in json.loads(r["aliases"] or "[]") if isinstance(a, str)]
+        except (ValueError, TypeError):
+            aliases = []
+        out[str(r["handle_key"])] = (r["name"], aliases)
+    return out
+
+
+def contact_keys(contacts, val):
+    """The contacts whose name or an alias contains val (case-insensitive), as the search's own substring match."""
+    v = str(val).lower()
+    return [k for k, (name, aliases) in contacts.items() if any(v in str(x).lower() for x in [name] + aliases)]
+
+
+def _named(contacts, handle):
+    c = contacts.get(_key(handle))
+    return c[0] if c else handle
+
+
+def _row(r, klass=None, contacts=None):
+    contacts = contacts or {}
+    out = {"id": r["id"], "source": r["source"], "thread": _named(contacts, r["thread"] or ""),
+           "sender": _named(contacts, r["sender"] or ""),
            "from_me": bool(r["from_me"]), "ts": r["ts"], "gist": gist(r["summary"], r["text"])}
     if r["due"]:
         out["due"] = r["due"]
@@ -110,8 +162,18 @@ def _row(r, klass=None):
     return out
 
 
-def _query(where, args, limit, path=None, work_only=False):
+def _query(where, args, limit, path=None, work_only=False, named=()):
+    """named: (column, words) filters matched against the stored name AND the contacts' names for number handles."""
     with closing(_connect(path)) as conn:
+        contacts = _contacts(conn)
+        where, args = list(where), list(args)
+        for col, val in named:
+            keys = contact_keys(contacts, val)
+            clause = f"lower(coalesce(i.{col}, '')) LIKE ? ESCAPE '\\'"
+            if keys:
+                clause = f"({clause} OR {_key_sql(col)} IN ({', '.join('?' * len(keys))}))"
+            where.append(clause)
+            args += [_like(val)] + keys
         joined = _has_table(conn, "classification")
         sel = ", ".join(f"i.{c}" for c in ITEM_COLS)
         if joined:
@@ -125,7 +187,7 @@ def _query(where, args, limit, path=None, work_only=False):
             sql += " WHERE " + " AND ".join(where)
         sql += " ORDER BY i.ts DESC LIMIT ?"
         rows = conn.execute(sql, list(args) + [max(1, min(int(limit), MAX_ROWS))]).fetchall()
-    return [_row(r, r["klass"]) for r in rows]
+    return [_row(r, r["klass"], contacts) for r in rows]
 
 
 def _like(val):
@@ -138,24 +200,24 @@ def search(sender=None, thread=None, text=None, since=None, until=None, limit=10
     """Messages the owner RECEIVED matching every given filter (case-insensitive substrings; since/until = epoch seconds),
     newest first."""
     where, args = ["(i.from_me IS NULL OR i.from_me = 0)"], []
-    for col, val in (("sender", sender), ("thread", thread), ("text", text)):
-        if val:
-            where.append(f"lower(coalesce(i.{col}, '')) LIKE ? ESCAPE '\\'")
-            args.append(_like(val))
+    if text:
+        where.append("lower(coalesce(i.text, '')) LIKE ? ESCAPE '\\'")
+        args.append(_like(text))
     if since is not None:
         where.append("i.ts >= ?")
         args.append(int(since))
     if until is not None:
         where.append("i.ts < ?")
         args.append(int(until))
-    return _query(where, args, limit, path)
+    named = [(col, val) for col, val in (("sender", sender), ("thread", thread)) if val]
+    return _query(where, args, limit, path, named=named)
 
 
 def thread(thread_name, n=10, path=None):
     """The last n lines of one thread, both sides (from_me says which were the owner's), newest first."""
     if not thread_name:
         return []
-    return _query(["lower(coalesce(i.thread, '')) LIKE ? ESCAPE '\\'"], [_like(thread_name)], n, path)
+    return _query([], [], n, path, named=[("thread", thread_name)])
 
 
 def recent(hours=24, path=None, now=None):
