@@ -109,10 +109,11 @@ export function answerPeer(req: {
   return out;
 }
 
-/** HTTP status for a refused canonical answer: a gate card refusing an agent is 403, anything else 400. */
+/** HTTP status for a refused canonical answer: a gate card or a reply card's Send refusing an agent is 403, anything
+ *  else 400. */
 export function answerRefusalStatus(result: AnswerResult): number {
   if (result.unconfirmed) return 504;   // timed out: the answer may well be saved (answerFailure)
-  return result.error === 'agent_cannot_answer_gate_card' ? 403 : 400;
+  return result.error === 'agent_cannot_answer_gate_card' || result.error === 'agent_cannot_send' ? 403 : 400;
 }
 
 /**

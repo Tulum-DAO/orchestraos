@@ -103,6 +103,20 @@ chat_id = ""
 token_env = "ORCHESTRA_WHATSAPP_TOKEN"
 phone_id = ""
 
+[push]
+# Push notifications to the iPhone / Watch / Mac apps (scripts/apns_sender.py). "none" (the default):
+# the apps poll and nothing is pushed. "direct": this gateway sends through Apple's APNs with YOUR key
+# (an Apple Developer account's .p8 push key). The apps register only when this is not "none".
+# Every field can be overridden by its env var (ORCHESTRA_PUSH_DELIVERY, ORCHESTRA_APNS_KEY_PATH,
+# ORCHESTRA_APNS_KEY_ID, ORCHESTRA_APNS_TEAM_ID, ORCHESTRA_PUSH_BUNDLE_IDS).
+delivery = "none"
+# The .p8 key FILE (mode 0600), by path: never paste the key here.
+key_path = ""
+key_id = ""          # the key's 10-character id
+team_id = ""         # your Apple team id
+# The app ids your builds use (the APNs topics). Empty = the published app's phone and watch ids.
+bundle_ids = []
+
 [operator]
 # The default tenant/operator id used wherever a row needs an owner and none
 # was given (SQL DEFAULTs, unauthenticated request fallbacks, single-user

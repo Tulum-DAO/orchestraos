@@ -29,7 +29,7 @@ from typing import Callable
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import attention_push  # noqa: E402
 
-SURFACES = ("web", "phone", "watch", "chat", "rule")
+SURFACES = ("web", "phone", "watch", "chat", "rule", "notification")
 _ANSWERED_STATUSES = ("answered", "resumed", "resolved_elsewhere", "resume_failed", "discarded",
                       "submitted", "stale_target")
 _GEN_SUFFIX = re.compile(r"-gen\d+$")
@@ -368,6 +368,8 @@ def from_history(row, ctx):
         "answer": row.get("answer"), "answer_label": _answer_label(row), "answer_text": row.get("answer_text"),
         "answer_device": _device_label(row.get("answer_device")), "on_behalf": ctx.on_behalf.get(row["id"]),
     }
+    if is_qnr:
+        it["questions"] = row.get("questions") or []    # each question with the answer it ended with
     return it
 
 

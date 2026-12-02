@@ -387,3 +387,35 @@ def test_an_attachment_check_that_fails_types_nothing():
     out = B.boot_inject("pm-x", TEXT, tmux_fn=broken, sleep_fn=lambda s: None, log_fn=lambda m: None)
     assert out == ("failed", "client-attached")
     assert not [c for c in p.calls if c[0] in ("paste-buffer", "set-buffer")]
+
+
+class LatePane(Pane):
+    """A slow host (steal ~65%): a paste reaches the composer only after `late` screen reads."""
+
+    def __init__(self, late=1, **kw):
+        super().__init__(**kw)
+        self.late, self._pending = late, []
+
+    def __call__(self, *args, timeout=10):
+        if args[0] == "paste-buffer":
+            self.calls.append(args)
+            self.pastes += 1
+            self._pending.append([self.late, self.buffer])
+            return 0, ""
+        if args[0] == "capture-pane":
+            for p in self._pending:
+                p[0] -= 1
+            while self._pending and self._pending[0][0] < 0:
+                self.composer += self._pending.pop(0)[1]
+        return super().__call__(*args, timeout=timeout)
+
+
+def test_a_paste_that_lands_late_is_never_pasted_a_second_time():
+    """intentmagic-draft-lock-g3, 12-01 (gm msg_b7c7051d): the first paste reached the composer after
+    the receipt read, attempt 2 pasted again, and the composer held the boot line TWICE."""
+    p = LatePane(late=1)
+    out, _stage = run(p)
+    assert p.pastes == 1, p.pastes
+    assert out == "submitted"
+    assert sum(l.count("You are pm-x.") for l in p.scroll) == 1     # one copy reached the seat
+    assert p.composer == ""                                           # and the composer is empty

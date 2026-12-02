@@ -920,14 +920,34 @@ export function menuExpectOf(raw: unknown): MenuExpect | null | 'bad' {
   return { question, context: (context as string | null | undefined) ?? '' };
 }
 
+/** The gateway's bound on a typed answer (watch_gateway ANSWER_TEXT_MAX). */
+const WRITE_IN_MAX = 2000;
+
+/** Own words on a live menu ({write_in: {n, text}}, Shaw 11-30): the write-in option's number and the words, exactly as
+ *  typed, or 'bad'. They ride their own field, never `key` + `text`: an API without this answers 400 "key required" and
+ *  sends nothing, where a dropped `text` would have pressed the write-in digit alone and stranded an open text field. */
+export function writeInOf(raw: unknown): { n: string; text: string } | null | 'bad' {
+  if (raw === undefined || raw === null) return null;
+  if (typeof raw !== 'object') return 'bad';
+  const { n, text } = raw as Record<string, unknown>;
+  const num = typeof n === 'number' && Number.isInteger(n) ? String(n) : n;
+  if (typeof num !== 'string' || !/^[1-9]$/.test(num)) return 'bad';
+  // Blank as the gateway reads it (Python's strip also drops U+0085 and U+001C-U+001F, which JS trim keeps): words it
+  // would strip to nothing would send the write-in digit alone (review r64 MAJOR).
+  if (typeof text !== 'string' || !text.replace(/[\s\x1c-\x1f\x85]/g, '') || text.length > WRITE_IN_MAX) return 'bad';
+  // A NUL or a lone surrogate fails the gateway's typing AFTER it pressed the write-in digit (an open field left behind).
+  if (text.includes('\0') || /[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(text)) return 'bad';
+  return { n: num, text };
+}
+
 async function gatewayKey(session: string, key: string, confirm: boolean, expect: MenuExpect | null,
-                          answer?: 'dismiss'): Promise<{ status: number; body: any }> {
+                          answer?: 'dismiss', text?: string): Promise<{ status: number; body: any }> {
   const token = readGatewayToken();
   if (!token) throw new Error('gateway token unavailable');
   const resp = await fetch(`${GATEWAY_URL}/agent-key`, {
     method: 'POST',
     headers: { 'Authorization': `Bearer ${token}`, 'Content-Type': 'application/json' },
-    body: JSON.stringify({ session, key, confirm, ...(expect ? { expect } : {}), ...(answer ? { answer } : {}) }),
+    body: JSON.stringify({ session, key, confirm, ...(expect ? { expect } : {}), ...(answer ? { answer } : {}), ...(text ? { text } : {}) }),
     signal: AbortSignal.timeout(10000),
   });
   const body: any = await resp.json().catch(() => ({}));
@@ -1210,7 +1230,11 @@ router.post('/:id/agent-key', async (req: Request, res: Response) => {
   const { key, confirm } = req.body || {};
   // answer:"dismiss" refuses the menu (the gateway presses Escape on the checked menu); it carries no key.
   const dismiss = (req.body || {}).answer === 'dismiss';
-  if (!key && !dismiss) { res.status(400).json({ error: 'key required' }); return; }
+  // Own words: the write-in option and the words, typed into the live menu at once (the gateway's three-phase).
+  const writeIn = writeInOf((req.body || {}).write_in);
+  if (writeIn === 'bad') { res.status(400).json({ error: 'write_in must be {n: 1-9, text: non-blank, <= 2000 chars}' }); return; }
+  if (writeIn && (key || dismiss)) { res.status(400).json({ error: 'key and write_in are exclusive' }); return; }
+  if (!key && !dismiss && !writeIn) { res.status(400).json({ error: 'key required' }); return; }
   const expect = menuExpectOf((req.body || {}).expect);
   if (expect === 'bad') { res.status(400).json({ error: 'expect must be {question, context?} strings' }); return; }
 
@@ -1235,7 +1259,8 @@ router.post('/:id/agent-key', async (req: Request, res: Response) => {
   }
 
   try {
-    const r = await gatewayKey(session, dismiss ? '' : String(key), !!confirm, expect, dismiss ? 'dismiss' : undefined);
+    const r = writeIn ? await gatewayKey(session, writeIn.n, !!confirm, expect, undefined, writeIn.text)
+      : await gatewayKey(session, dismiss ? '' : String(key), !!confirm, expect, dismiss ? 'dismiss' : undefined);
     res.status(r.status).json(r.body);
   } catch (err: any) {
     res.status(502).json({ ok: false, error: 'gateway unreachable', detail: err.message });

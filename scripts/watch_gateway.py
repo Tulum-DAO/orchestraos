@@ -229,6 +229,9 @@ ROUTE_SCOPES: dict[tuple[str, str], str | None] = {
     ("POST", "/menu-submit"): "approve",
     # --- message ---------------------------------------------------------------------
     ("POST", "/agent-message"): "message",
+    # Push one waiting card to the person's devices (APNs). The words come from the ledger, so a caller can only
+    # make a real pending card buzz, at most three alerts a minute (scripts/apns_sender.BurstCap).
+    ("POST", "/push/send"): "message",
     # Switch an agent's model (scripts/agent_model.py). A person's surface only, checked in the
     # handler: the scope alone would let the fleet token agents hold switch any seat.
     ("PUT", "/agent-model"): "message",
@@ -1051,7 +1054,10 @@ def _perm_pseudo_row(session, menu):
            "options": [o["label"] for o in opt_objs],
            "menu": {"question": q, "options": opt_objs,
                     "selected_n": menu.get("selected_n"),
-                    "source_session": session, "captured_at": captured},
+                    "source_session": session, "captured_at": captured,
+                    # The command the prompt is about, exactly as the detector read it: a client answering via
+                    # /agent-key sends it back as expect.context, and the gateway's check digests both.
+                    "context": menu.get("context") or ""},
            "selected_n": menu.get("selected_n"),
            "chrome": menu.get("chrome"), "instance_id": f"{_digest}:{_n}",
            "created_at": created_iso, "urgency": 2}
@@ -1067,6 +1073,11 @@ def _perm_pseudo_row(session, menu):
     return row
 
 
+#: The cold permission sweep runs one at a time; the rows of the last one serve the polls that arrive meanwhile.
+_PERM_COLD_SCAN_LOCK = _threading.Lock()
+_PERM_COLD_LAST: tuple = ()
+
+
 def _perm_pseudo_rows():
     """Scan the live fleet for permission prompts -> additive pseudo-rows.
     BOUNDED (one detector read per session, the same seam /agents uses) and
@@ -1074,8 +1085,10 @@ def _perm_pseudo_rows():
     NEVER break the whole approvals feed (gm gate #2; mirrors the _qnr_pseudo_row
     try/except in handle_pending). Per-session errors are skipped individually so
     one bad scrape doesn't sink the rest."""
+    global _PERM_COLD_LAST
     rows = []
     present_keys, scanned = set(), set()
+    cold_held = False
     try:
         ast = _agent_status()
         # Fast path: if _agents_cache has data, target only sessions that flag has_pending_menu
@@ -1087,6 +1100,11 @@ def _perm_pseudo_rows():
             # session was not looked at, and treating it as absent bumped live prompts' instances.
             scanned = {s for s in target_sessions if s}
         else:
+            # COLD (no /agents listing yet: the first minutes after a start). ONE full sweep at a time: a poll that
+            # arrives while one runs gets its last answer, never a second sweep beside it (each is a fork per pane).
+            if not _PERM_COLD_SCAN_LOCK.acquire(blocking=False):
+                return [dict(r) for r in _PERM_COLD_LAST]     # one atomic read of a tuple the sweep rebinds whole
+            cold_held = True
             target_sessions = _tmux_session_names()
             scanned = set(target_sessions)
 
@@ -1108,6 +1126,10 @@ def _perm_pseudo_rows():
     except Exception as e:  # noqa: BLE001 — detector hiccup never breaks the feed
         print(f"[watch_gateway] perm pseudo-row scan failed: {e}", file=sys.stderr)
         return []
+    finally:
+        if cold_held:
+            _PERM_COLD_LAST = tuple(dict(r) for r in rows)    # rebound, never edited in place: a reader sees old or new
+            _PERM_COLD_SCAN_LOCK.release()
     # ABSENCE RECONCILE: this sweep saw every live session, so a tracked prompt on
     # a scanned session that is NOT present now has cleared — observe its absence
     # so a self-cleared prompt (no /agent-key answer) still transitions present->
@@ -1225,7 +1247,11 @@ def _options_n_str(opts):
 async def handle_pending(request):
     if not _authorized(request):
         return _json({"ok": False, "error": "unauthorized"}, status=401)
-    return _json({"ok": True, "pending": _pending_rows(request)})
+    # OFF THE LOOP (2026-12-01 outage, gm msg_900f4074): the rows read sqlite and, until GET /agents has a listing,
+    # sweep the fleet for permission prompts (a ps fork per pane). The phone polls this every few seconds.
+    import asyncio
+    rows = await asyncio.get_event_loop().run_in_executor(None, _pending_rows, request)
+    return _json({"ok": True, "pending": rows})
 
 
 def _pending_rows(request):
@@ -1291,8 +1317,15 @@ def _gateway_answer_tags(body):
     able to forge a DIFFERENT authenticated edge, so it is constrained to
     watch|phone (the app declares which); anything else falls back to 'watch'.
 
+    An answer from a notification's action button (the app sends via="notification" beside its watch|phone surface)
+    is recorded as surface 'notification'; which device it came from stays in answer_device.
+
     Returns (surface, answered_by). Never trust the body for the principal —
-    surface is audit-only and NEVER gates an authz decision (§ trust boundary)."""
+    surface is audit-only and NEVER gates an authz decision (§ trust boundary). The one thing the notification
+    marker does is NARROW what this answer may do (handle_answer refuses it on a card that must be opened): a client
+    that leaves it out is the operator answering in the app, as before."""
+    if (body or {}).get("via") == "notification":
+        return "notification", "operator"
     surface = (body or {}).get("surface")
     if surface not in ("watch", "phone"):
         surface = "watch"
@@ -1320,6 +1353,47 @@ def _answer_device(request) -> str | None:
         return None
     label = (principal.get("label") or "").strip()
     return f"{dev_id}:{label}" if label else str(dev_id)
+
+
+def _is_send_pick(row, answer, option_n) -> bool:
+    """True when this answer picks "Send this reply" on a card that carries a send payload (never raises)."""
+    try:
+        import send_approval
+        return (row is not None and answer == "option" and send_approval.payload_of(row) is not None
+                and send_approval.chosen_label({**row, "option_n": option_n}) == send_approval.SEND_LABEL)
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _sign_send_tap(store, row, caller=None):
+    """A person's "Send this reply" on a reply card: sign the card's send facts and spool the request for the
+    sending device (send_approval.on_answer), then merge the approval (key id, signature, expiry; no text) into the
+    card's evidence as send_approval, leaving every other evidence key as it is now. Anything else, or any failure, does nothing: the answer stands either way."""
+    try:
+        import send_approval
+        if not row or send_approval.payload_of(row) is None:
+            return False
+        # `answered_by` is self-asserted on the CLI edge (an agent may pass "operator"), so it never authorizes a
+        # send. The person check that guards permission cards decides: no agent in the caller's process chain, the
+        # card's author included, and a chain that could not be read counts as an agent (review #763 r2).
+        why = _gate_answer_refusal(store, row, caller)
+        if why:
+            print(f"[watch_gateway] send not signed for {row.get('id')}: {why}", file=sys.stderr)
+            return False
+        req = send_approval.on_answer(row)
+        if req is None:
+            print(f"[watch_gateway] send not signed for {row.get('id')}: no key, a payload the card does not show, "
+                  "or already signed", file=sys.stderr)
+            return False
+        # Merge the one key under the store's write lock: `row` is a snapshot from answer time, and writing its
+        # whole evidence back would erase a key another writer added since (review #763 r1).
+        if not store.merge_evidence(row["id"], "send_approval", send_approval.approval_record(req)):
+            print(f"[watch_gateway] send approval not noted on {row['id']}: evidence unreadable", file=sys.stderr)
+        return True
+    except Exception as e:  # noqa: BLE001 -- the answer is durable; a failed signature means no send
+        print(f"[watch_gateway] send signing failed for {row.get('id') if row else None}: {type(e).__name__}",
+              file=sys.stderr)
+        return False
 
 
 def apply_answer(store, rid, answer, *, text=None, option_n=None,
@@ -1446,6 +1520,16 @@ def apply_answer(store, rid, answer, *, text=None, option_n=None,
             return {"ok": False, "status": 400,
                     "error": "menu rows answer via answer=='option' only", "id": rid}
 
+    # "Send this reply" on a reply card is a person's pick, checked BEFORE the answer is recorded (review #763 r3):
+    # refused, the card stays waiting for the person instead of resuming its author as if Send had been chosen.
+    send_pick = _is_send_pick(_r0, answer, resolved_option_n)
+    if send_pick:
+        # Only the operator's own edges (the gateway's bearer, the web bridge) stamp "operator": a timeout rule
+        # ("rule:<id>") or an on-behalf agent picking Send would resume the author with nothing signed (r3 delta).
+        why = "not_the_operator" if answered_by != "operator" else _gate_answer_refusal(store, _r0, caller)
+        if why:
+            return {"ok": False, "status": 403, "error": "agent_cannot_send", "why": why, "id": rid}
+
     # R7d: the edge's provenance tag rides through to the ONE core. surface/
     # answered_by are provenance-only (audit/forensics) — record_answer never
     # branches on them; a missing tag defaults to surface='unknown' (back-compat).
@@ -1453,8 +1537,11 @@ def apply_answer(store, rid, answer, *, text=None, option_n=None,
                                   surface=surface, answered_by=answered_by,
                                   device=device, gate_checked=gate_ok)  # id-bound + answer-once
     resume_row = None
+    send_signed = None
     if applied:
         row = store.get(rid)
+        if send_pick:
+            send_signed = _sign_send_tap(store, row, caller)
         # R7b telemetry: the submit-tap (answer recorded). Best-effort, never
         # breaks the answer path — the delivery-confirmation lines are emitted
         # from approval_resume's per-lane outcomes.
@@ -1502,8 +1589,10 @@ def apply_answer(store, rid, answer, *, text=None, option_n=None,
                     print(f"[watch_gateway] fire_resume failed for {rid}: {e}",
                           file=sys.stderr)
     # applied=False -> unknown/already-answered id: report cleanly, not an error.
-    return {"ok": True, "status": 200, "applied": applied, "id": rid,
-            "resume_row": resume_row}
+    out = {"ok": True, "status": 200, "applied": applied, "id": rid, "resume_row": resume_row}
+    if send_pick and applied:
+        out["send_signed"] = bool(send_signed)   # False: recorded, but no send will happen (no key, bad payload)
+    return out
 
 
 def _is_gate_row(row) -> bool:
@@ -1625,6 +1714,18 @@ async def handle_answer(request):
     # SERVER-SIDE (principal='operator' from the bearer, surface=watch|phone as the
     # app declares). A client-claimed answered_by is ignored (spoof guard).
     surface, answered_by = _gateway_answer_tags(data)
+    if surface == "notification":
+        # A banner button may answer only a card that would get buttons NOW (apns_sender.card_category, read at answer
+        # time): a card that runs an outward action, a gate, a screen mirror... must be opened and read. Judged here as
+        # well as at push time, because a card's action can be attached just after its push went out (review #767).
+        _row = store.get(data.get("id") or "")
+        try:
+            import apns_sender
+            _cat = apns_sender.banner_category(_row)[0] if _row is not None else apns_sender.CATEGORY_OPEN
+        except Exception:  # noqa: BLE001 -- not certain: the card is opened instead
+            _cat = "card.open"
+        if _cat == "card.open":
+            return _json({"ok": False, "error": "open_the_card", "id": data.get("id")}, status=403)
     # Delegate the validation + transition to the ONE shared core; fire=False so
     # the resume runs in the executor below (the menu free-text resume sleeps
     # between phases — must not block the event loop, byte-equivalent to before).
@@ -1638,6 +1739,10 @@ async def handle_answer(request):
         if result.get("why"):
             body["why"] = result["why"]
         return _json(body, status=result["status"])
+    if surface == "notification" and not result["applied"] and not result.get("snoozed"):
+        # A notification button answering a card that is no longer waiting: 409 (the apps read it as "already
+        # handled"). Every other client keeps 200 {applied: false}.
+        return _json({"ok": False, "error": "already_answered", "id": result["id"]}, status=409)
     resume_row = result.get("resume_row")
     if resume_row is not None:
         try:
@@ -1708,6 +1813,8 @@ async def handle_history(request):
                 "questionnaire": {"question_count": q["question_count"],
                                   "answered_count": q.get("answered_count", 0),
                                   "draft_rev": q["draft_rev"]},
+                # Each question with the answer it ended with (additive; installed apps ignore it).
+                "questions": q.get("questions") or [],
             }, q))
         out.sort(key=lambda r: r.get("answered_at") or "", reverse=True)
         out = out[:limit]
@@ -4262,6 +4369,25 @@ _SEND_LOCKS: dict = {}
 PANE_LOCK_WAIT_S = float(os.environ.get("WATCH_GATEWAY_PANE_LOCK_WAIT_S", "8.0"))
 
 
+def _send_lock_wait_s(raw, default=2.0):
+    """How long a send waits for the in-process send lock (a /agent-key, a menu walk or another send on the same pane
+    holds it). A bad value never stops the boot; 0.1 s floor, PANE_LOCK_WAIT_S cap."""
+    try:
+        v = float(raw)
+    except (TypeError, ValueError):
+        return default
+    if v != v:          # NaN
+        return default
+    return min(PANE_LOCK_WAIT_S, max(0.1, v))
+
+
+#: The send-lock wait of verified_inject (gm msg_d7779899): it used to wait with no limit, under the pane lock, while
+#: the chat gives up at 15 s. Past it the answer is busy (a person's send is held for the boundary) and nothing is typed.
+#: NOT in the interrupt's lock budget below: the wait happens before any sleep, and the holder is an in-process key or
+#: menu burst, so a cross-process sender behind this pane lock may wait up to this much longer and get its usual busy.
+SEND_LOCK_WAIT_S = _send_lock_wait_s(os.environ.get("WATCH_GATEWAY_SEND_LOCK_WAIT_S", "2.0"))
+
+
 from contextlib import contextmanager as _contextmanager
 
 
@@ -4289,6 +4415,28 @@ def _session_send_lock(session):
         if lk is None:
             lk = _SEND_LOCKS[session] = _threading.Lock()
         return lk
+
+
+@_contextmanager
+def _send_lock_held(session):
+    """The per-session send lock, waited for at most SEND_LOCK_WAIT_S. Yields True when held, False when another
+    sender kept it longer (nothing may be typed then). A stand-in with no acquire (tests) is entered as before."""
+    lk = _session_send_lock(session)
+    if not callable(getattr(lk, "acquire", None)):
+        with lk:
+            yield True
+        return
+    if not lk.acquire(timeout=SEND_LOCK_WAIT_S):
+        yield False
+        return
+    try:
+        yield True
+    finally:
+        lk.release()
+
+
+#: What a send answers when another send to the same pane kept the send lock past SEND_LOCK_WAIT_S.
+SEND_LOCK_BUSY_WORDS = "another send to this pane is still in progress; nothing was typed"
 
 
 # Session-killing slash-commands that must NEVER ride a message inject into an
@@ -4659,7 +4807,9 @@ def _verified_inject_locked(session, text, force=False, idle_only=False, strict_
 
     # Auto-dismiss modal rating prompts (e.g. Antigravity "How's the CLI experience so far? [0] Skip")
     if any("How's the CLI experience so far" in ln or "[0] Skip" in ln for ln in pre.splitlines()):
-        with _session_send_lock(session):
+        with _send_lock_held(session) as _send_held:
+            if not _send_held:
+                return False, {"reason": "busy", "state": "busy", "activity": SEND_LOCK_BUSY_WORDS}
             _tmux("send-keys", "-t", _st(session), "0")
             _time.sleep(RATING_DISMISS_WAIT_S)
             pre_raw = _capture_pane(session, lines=0, ansi=True) or ""
@@ -4701,7 +4851,9 @@ def _verified_inject_locked(session, text, force=False, idle_only=False, strict_
     # concurrent /agent-suggest (two-phase Tab->Enter) or /agent-key on the
     # same pane so their keystrokes can't interleave.
     mid_turn = st.get("state") in (MID_TURN_STATES | STALLED_STATES)
-    with _session_send_lock(session):
+    with _send_lock_held(session) as _send_held:
+        if not _send_held:
+            return False, {"reason": "busy", "state": "busy", "activity": SEND_LOCK_BUSY_WORDS}
         # TYPED-NOT-ENTERED JOURNAL (gm msg_40dcd58a): the row exists from just before the text is
         # typed until the submit is verified, so a process killed in between (crash, SIGKILL, a
         # respawn-pane -k) leaves evidence the next start reconciles (reconcile_inject_journal).
@@ -5382,7 +5534,20 @@ def menu_resume_free_text(session, key, text, expect_question=None):
     No idle-gate (the field is EXPECTED open) but composer-verify discipline
     holds: any unverified phase returns an honest failure, never a silent
     half-submit. Phase-1-ok/phase-2-fail leaves text in the composer — the
-    stranded machinery surfaces that; we still report reason+phase here."""
+    stranded machinery surfaces that; we still report reason+phase here.
+
+    All three phases run under BOTH send locks, pane lock first, as verified_inject and the /agent-key digit path
+    take them (r64 review): unlocked, another typer (the router, a second answer, a key burst) could land between
+    the digit and the words. Pane busy past PANE_LOCK_WAIT_S -> busy, nothing pressed. Callers run in executor
+    threads (/agent-key) or approval_resume's beat, never holding either lock."""
+    with _pane_guard(session) as _pane_held:
+        if not _pane_held:
+            return False, {"reason": "busy", "phase": 0}      # before the in-process lock: a busy pane never waits twice
+        with _session_send_lock(session):
+            return _menu_resume_free_text_locked(session, key, text, expect_question)
+
+
+def _menu_resume_free_text_locked(session, key, text, expect_question=None):
     import time as _time
     # Phase-1 is digit-ONLY: OPEN the option's text field, do NOT commit
     # (commit=False). A blanket Enter here would submit the 'Type something'
@@ -5663,6 +5828,112 @@ def _part_option_ns(menu):
 def _cursor_n(menu):
     """The currently-focused option n (the ❯ cursor / selected_n), or None."""
     return menu.get("selected_n") if isinstance(menu, dict) else None
+
+
+def _part_options(menu):
+    """The current on-screen part's option dicts."""
+    part = (menu.get("parts") or [None])[0] if isinstance(menu, dict) else None
+    opts = (part or {}).get("options") or (menu.get("options") if isinstance(menu, dict) else []) or []
+    return [o for o in opts if isinstance(o, dict)]
+
+
+def _part_is_multi(menu):
+    """The current part is a checkbox (multi-select) part: a digit toggles a tick that a read can see."""
+    part = (menu.get("parts") or [None])[0] if isinstance(menu, dict) else None
+    return (part or {}).get("select") == "multi" or bool(isinstance(menu, dict) and menu.get("checkbox"))
+
+
+def _toggle_verified(n, want_on, *, read_fn, key_fn, settle_s, polls=3):
+    """Press digit `n` ONCE and read the pane back until its tick shows the wanted state (gm msg_d0e51e99).
+
+    Never pressed twice: a slow pane that shows the first press late would have it undone by a second.
+    A tick that is still wrong after `polls` reads fails closed with the digit named; nothing further is
+    pressed, so the menu is left as it is for the durable fallback."""
+    import time as _time
+    if not key_fn(n):
+        return False, {"reason": "send_failed", "n": n}
+    for _ in range(max(1, polls)):
+        if settle_s:
+            _time.sleep(settle_s)
+        menu = read_fn()
+        if not isinstance(menu, dict):
+            return False, {"reason": "menu_gone", "n": n}
+        if (n in _part_current_checked(menu)) == want_on:
+            return True, {}
+    return False, {"reason": "toggle_not_landed", "n": n, "want_on": want_on}
+
+
+def _review_answers(menu):
+    """[(question, answers)] from Claude Code's "Review your answers" screen, which the parser keeps in `context`
+    as "● <question>" then "→ <answers>". Either may wrap onto following lines (2.1.284 wraps a long answer, no
+    "…"; captured 2026-12-02): a line that starts with neither marker continues the one before it. Empty when the
+    screen has no such list."""
+    out, q, a = [], None, None
+    for ln in str((menu or {}).get("context") or "").splitlines():
+        t = ln.strip()
+        if not t:
+            continue
+        if t.startswith("●"):
+            if q is not None and a is not None:
+                out.append((q, a))
+            q, a = t[1:].strip(), None
+        elif t.startswith("→") and q is not None:
+            a = t[1:].strip()
+        elif a is not None:
+            a = f"{a} {t}"
+        elif q is not None:
+            q = f"{q} {t}"
+    if q is not None and a is not None:
+        out.append((q, a))
+    return out
+
+
+def _review_line_matches(line, items):
+    """The review's answer line shows exactly `items` (the ticked labels, then the own words), in any order.
+
+    Not split on commas (PR #794 r2): a label or own words may hold a comma or a double quote, and 2.1.284 quotes
+    some of them ("and a mango, then ..."). Instead every expected item is taken out of the line, longest first;
+    what is left must be separators only (commas, quotes, spaces). A line the CLI cut with "…" must start the
+    answer."""
+    got = " ".join(str(line).replace('\\"', '"').split())
+    want = [" ".join(str(i).split()) for i in items if str(i).strip()]
+    if got.endswith("…"):
+        head = got[:-1].rstrip()
+        return any(", ".join(f.format(w) if "," in w or '"' in w else w for w in want).startswith(head)
+                   for f in ("{}", '"{}"'))
+    rest = got
+    for w in sorted(want, key=len, reverse=True):
+        i = rest.find(w)
+        if i < 0:
+            return False
+        rest = rest[:i] + " " + rest[i + len(w):]
+    return not re.sub(r'[\s,"]', "", rest)
+
+
+def _review_mismatch(menu, expected):
+    """None when every answered part on the review screen shows exactly what was asked for, else the first
+    part that does not. A part the screen does not list (an older layout, no review list) is not asserted:
+    the per-part read-backs already checked it."""
+    review = _review_answers(menu)
+    if not review:
+        return None
+    by_pos = len(review) == ((menu or {}).get("part_count") or len(review))   # the list is in part order
+    for pi, exp in sorted(expected.items()):
+        qn = _q_norm(exp.get("question"))
+        hit = None
+        if by_pos and pi < len(review) and qn and _q_norm(review[pi][0]) and \
+                (_q_norm(review[pi][0]) in qn or qn in _q_norm(review[pi][0])):
+            hit = review[pi][1]
+        if hit is None:                                  # else: an exact question first, then containment
+            hit = next((a for q, a in review if qn and _q_norm(q) == qn), None)
+        if hit is None:
+            hit = next((a for q, a in review if qn and _q_norm(q) and (_q_norm(q) in qn or qn in _q_norm(q))), None)
+        if hit is None:
+            continue
+        items = list(exp.get("labels") or []) + ([exp["text"]] if exp.get("text") else [])
+        if not _review_line_matches(hit, items):
+            return {"part": pi, "want": items, "on_screen": hit}
+    return None
 
 
 def _free_text_value_present(menu, typed_text):
@@ -6245,6 +6516,7 @@ def menu_batch_submit(session, *, answers, armed=False, read_fn=None, key_fn=Non
                            "parts": pre_missing}
         if len(skipped) >= n_all:
             return False, {"reason": "nothing_answered", "phase": "pre_submit"}
+        expected = {}                                # part -> what the review screen must show
 
         for pi in range(n_all):
             # Navigate to the EXPECTED part (Right/Left as needed), NOT a blind advance —
@@ -6288,29 +6560,66 @@ def menu_batch_submit(session, *, answers, armed=False, read_fn=None, key_fn=Non
             if _off is not None:
                 return False, {"reason": "n_not_on_part", "part": pi, "n": _off,
                                "phase": f"identity{pi}"}
-            # (1)-(4) FREE-TEXT FIRST: cursor-nav -> focus-verify -> type -> close +
-            # positive close-proof, BEFORE any toggle digit (else the digit is typed
-            # into an open field — the DEC-1787556508 hazard).
-            if text:
-                if ft_n is None:
-                    return False, {"reason": "no_free_text_option", "phase": f"text{pi}"}
-                ok, info = _inject_part_free_text(
-                    ft_n, text, read_fn=read_fn, key_fn=key_fn,
-                    type_fn=type_fn, settle_s=settle_s)
-                if not ok:
-                    info["phase"] = f"freetext{pi}"
-                    return False, info
-            # (5) preset delta toggles — ONLY after the field is proven closed.
-            menu = read_fn()
-            if not isinstance(menu, dict):
-                return False, {"reason": "menu_gone", "phase": f"togglepart{pi}"}
-            have = _part_current_checked(menu)
-            have.discard(ft_n)                       # never toggle the free-text row off
-            for n in sorted(want ^ have):            # DELTA toggles only
-                if not key_fn(n):
-                    return False, {"reason": "send_failed", "phase": f"toggle{pi}"}
-                if settle_s:
-                    _time.sleep(settle_s)
+            _labels = {o.get("n"): o.get("label") for o in _part_options(menu)}
+            expected[pi] = {"question": menu.get("question"), "text": text,
+                            "labels": [_labels.get(n) for n in _part_option_ns(menu) if n in want]}
+            if text and ft_n is None:
+                # Refused before any key for this part: a filled or unrecognised own-words row would
+                # otherwise read as an unwanted tick and be toggled off first.
+                return False, {"reason": "no_free_text_option", "phase": f"text{pi}"}
+            if _part_is_multi(menu):
+                # MULTI-SELECT, DETERMINISTIC (gm msg_d0e51e99, the 12-01 lab): (1) every tick FIRST, each
+                # read back before the next, while no field is open, so a digit can never be typed into
+                # the own-words field; (2) then the own words; (3) then the whole part is checked against
+                # the answer before anything moves on. The old order (words, then blind digits) lost both
+                # digits on a lab seat and would have submitted what was left.
+                have = _part_current_checked(menu)
+                have.discard(ft_n)                   # never toggle the free-text row off
+                for n in sorted(want ^ have):        # DELTA toggles only
+                    ok, info = _toggle_verified(n, n in want, read_fn=read_fn, key_fn=key_fn,
+                                                settle_s=settle_s)
+                    if not ok:
+                        return False, {**info, "part": pi, "phase": f"toggle{pi}"}
+                if text:
+                    if ft_n is None:
+                        return False, {"reason": "no_free_text_option", "phase": f"text{pi}"}
+                    ok, info = _inject_part_free_text(
+                        ft_n, text, read_fn=read_fn, key_fn=key_fn,
+                        type_fn=type_fn, settle_s=settle_s)
+                    if not ok:
+                        info["phase"] = f"freetext{pi}"
+                        return False, info
+                menu = read_fn()
+                if not isinstance(menu, dict):
+                    return False, {"reason": "menu_gone", "phase": f"verify{pi}"}
+                got = _part_current_checked(menu) - {ft_n}
+                if got != want:
+                    return False, {"reason": "answer_not_on_screen", "part": pi, "phase": f"verify{pi}",
+                                   "want": sorted(want), "on_screen": sorted(got)}
+                if text and not (ft_n in _part_current_checked(menu) and _free_text_value_present(menu, text)):
+                    return False, {"reason": "free_text_not_on_screen", "part": pi, "phase": f"verify{pi}"}
+            else:
+                # SINGLE-SELECT: a digit answers and moves on (auto-advance), so the own words go first
+                # (cursor-nav -> focus-verify -> type -> close + positive close-proof), then the digit.
+                if text:
+                    if ft_n is None:
+                        return False, {"reason": "no_free_text_option", "phase": f"text{pi}"}
+                    ok, info = _inject_part_free_text(
+                        ft_n, text, read_fn=read_fn, key_fn=key_fn,
+                        type_fn=type_fn, settle_s=settle_s)
+                    if not ok:
+                        info["phase"] = f"freetext{pi}"
+                        return False, info
+                menu = read_fn()
+                if not isinstance(menu, dict):
+                    return False, {"reason": "menu_gone", "phase": f"togglepart{pi}"}
+                have = _part_current_checked(menu)
+                have.discard(ft_n)
+                for n in sorted(want ^ have):
+                    if not key_fn(n):
+                        return False, {"reason": "send_failed", "phase": f"toggle{pi}"}
+                    if settle_s:
+                        _time.sleep(settle_s)
             # NO blind Right here — the next iteration's _nav_to_part positions us,
             # absorbing a single-select auto-advance (the double-advance root cause).
 
@@ -6358,6 +6667,12 @@ def menu_batch_submit(session, *, answers, armed=False, read_fn=None, key_fn=Non
                 if skip_answered:
                     return False, {"reason": "skipped_part_answered_on_screen", "phase": "confirm",
                                    "parts": skip_answered}
+            # REVIEW = THE ANSWER (gm msg_d0e51e99): the review screen lists each question with what will
+            # be submitted for it. Every answered part must show exactly the ticks and words asked for,
+            # or nothing is submitted (a tab's ☒ alone is satisfied by the own-words tick).
+            _rv = _review_mismatch(_cmenu, expected)
+            if _rv is not None:
+                return False, {"reason": "review_mismatch", "phase": "review", **_rv}
 
         # Submit tab: Enter through the confirm chain, DRIVEN BY on-screen state
         # (verify the menu is gone; the "Ready to submit? -> 1. Submit answers"
@@ -6737,8 +7052,15 @@ def durable_first_batch_submit(session, answers, *, store, armed=False,
         # fallback delivery hiccups; the watchdog re-fires an 'answered' row.
         print(f"[watch_gateway] durable_first: fallback delivery failed "
               f"({row['id']}): {e}", file=sys.stderr)
-    notice = ("Answer recorded \u2014 the live menu had already closed, so the "
-              "agent will process your answer from the durable record.")
+    if delivery == "menu_gone":
+        notice = ("Answer recorded \u2014 the live menu had already closed, so the "
+                  "agent will process your answer from the durable record.")
+    else:
+        # The replay stopped with the menu still on the agent's screen (a tick that did not land, a review
+        # that did not match): say so, instead of claiming it closed (PR #794 r1 S1).
+        notice = ("Answer recorded, but it did not land on the agent's screen "
+                  f"({delivery}). It is delivered from the durable record once no menu is open "
+                  "there; or answer it at the terminal.")
     return True, {"durable": True, "delivered": False, "delivery": delivery,
                   "notice": notice, "id": row["id"], "replay": sinfo}
 
@@ -7817,7 +8139,8 @@ async def handle_agent_interrupt(request):
         return _json({"ok": False, "error": "session required"}, status=400)
     if session not in _tmux_session_names():
         return _json({"ok": False, "error": "no such session"}, status=404)
-    st = _agent_status().get_agent_status(session)
+    import asyncio
+    st = await asyncio.get_event_loop().run_in_executor(None, _agent_status().get_agent_status, session)
     if st.get("state") not in ("working", "thinking"):
         return _json({"ok": False, "error": "not mid-turn",
                       "state": _STATE_MAP.get(st.get("state"), st.get("state"))}, status=409)
@@ -9934,7 +10257,14 @@ async def handle_arturo_gptlive_ws(request):
     import aiohttp
     import asyncio
     from aiohttp import web
+    # Setup timing, one log line per call (measurement only): where a call's seconds go between the device's upgrade
+    # reaching this handler and both sockets being open. gm 11-30: 2-3 s of a 5-6 s tap-to-greeting was in here.
+    _clock = asyncio.get_running_loop().time
+    import time as _time
+    _t0 = _clock()
+    _wall = _time.time() - _t0                   # loop clock -> UTC epoch, for joining with native's and the phone's stamps
     ran, principal = _resolved_principal(request)
+    _t_principal = _clock()
     if not ran or not principal:                 # defence in depth; the middleware refused first
         return _json({"ok": False, "error": "unauthorized"}, status=401)
     if _ws_offers_protocols_without_v1(request):
@@ -9963,6 +10293,7 @@ async def handle_arturo_gptlive_ws(request):
             try:
                 up_headers = _arturo_principal_headers(request, voice=True)
                 up_headers["X-Arturo-Device"] = str(dev)           # built here; a client's own never passes
+                _t_connect = _clock()
                 up = await session.ws_connect(upstream_url, headers=up_headers,
                                               max_msg_size=GPTLIVE_MAX_MSG, autoping=True,
                                               timeout=aiohttp.ClientWSTimeout(ws_close=5))
@@ -9974,8 +10305,16 @@ async def handle_arturo_gptlive_ws(request):
                 return _json({"ok": False, "error": "arturo unreachable"}, status=502)
             ws = web.WebSocketResponse(heartbeat=GPTLIVE_HEARTBEAT_S, max_msg_size=GPTLIVE_MAX_MSG,
                                        protocols=(WS_SUBPROTOCOL,))
+            _t_native = _clock()
             try:
                 await ws.prepare(request)
+                _t_device = _clock()
+                log.info(f"gptlive: setup dev={dev} principal_ms={(_t_principal - _t0) * 1000:.0f} "
+                         f"pre_connect_ms={(_t_connect - _t_principal) * 1000:.0f} "
+                         f"native_connect_ms={(_t_native - _t_connect) * 1000:.0f} "
+                         f"device_accept_ms={(_t_device - _t_native) * 1000:.0f} "
+                         f"total_ms={(_t_device - _t0) * 1000:.0f} upgrade_at={_t0 + _wall:.3f} "
+                         f"native_accepted_at={_t_native + _wall:.3f} device_prepared_at={_t_device + _wall:.3f}")
                 _GPTLIVE_LIVE.add((ws, up))
                 await _gptlive_pump(request, ws, up)
             finally:
@@ -9998,17 +10337,26 @@ async def _gptlive_pump(request, dev_ws, up_ws):
     loop = asyncio.get_running_loop()
     last = [loop.time()]
     ended = {}
+    # Relay timing (measurement only): per direction, frames and the slowest/total forward; plus how late the event
+    # loop woke a 50 ms timer during the call (a blocked loop delays every frame, both ways).
+    stats = {"up": [0, 0.0, 0.0], "down": [0, 0.0, 0.0]}     # frames, max s, sum s
+    lag = [0.0]
 
     async def shovel(src, dst, name):
         reason, code = "", None
+        st = stats["up" if name == "device" else "down"]
         while True:                      # not `async for`: it swallows the CLOSE frame and its reason
             msg = await src.receive()
-            if msg.type == aiohttp.WSMsgType.TEXT:
-                last[0] = loop.time()
-                await dst.send_str(msg.data)
-            elif msg.type == aiohttp.WSMsgType.BINARY:
-                last[0] = loop.time()
-                await dst.send_bytes(msg.data)
+            if msg.type in (aiohttp.WSMsgType.TEXT, aiohttp.WSMsgType.BINARY):
+                last[0] = t = loop.time()
+                if msg.type == aiohttp.WSMsgType.TEXT:
+                    await dst.send_str(msg.data)
+                else:
+                    await dst.send_bytes(msg.data)
+                d = loop.time() - t
+                st[0] += 1
+                st[1] = max(st[1], d)
+                st[2] += d
             elif msg.type == aiohttp.WSMsgType.CLOSE:
                 code, reason = msg.data, msg.extra or ""     # from the frame: close_code lags it
                 break
@@ -10024,15 +10372,26 @@ async def _gptlive_pump(request, dev_ws, up_ws):
                 return
             await asyncio.sleep(left)
 
+    async def loop_lag():
+        while True:
+            t = loop.time()
+            await asyncio.sleep(0.05)
+            lag[0] = max(lag[0], loop.time() - t - 0.05)
+
     tasks = [asyncio.ensure_future(shovel(dev_ws, up_ws, "device")),
              asyncio.ensure_future(shovel(up_ws, dev_ws, "arturo")),
              asyncio.ensure_future(idle())]
+    lag_task = asyncio.ensure_future(loop_lag())
     try:
         await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
     finally:
-        for t in tasks:
+        for t in tasks + [lag_task]:
             t.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
+        await asyncio.gather(*tasks, lag_task, return_exceptions=True)
+        u, dn = stats["up"], stats["down"]     # in finally: a cancelled handler (client gone) still reports
+        log.info(f"gptlive: relay up_frames={u[0]} up_send_max_ms={u[1] * 1000:.1f} up_send_sum_ms={u[2] * 1000:.0f} "
+                 f"down_frames={dn[0]} down_send_max_ms={dn[1] * 1000:.1f} down_send_sum_ms={dn[2] * 1000:.0f} "
+                 f"loop_lag_max_ms={lag[0] * 1000:.0f}")
     who, code, reason = ended.get("by", ("device", None, ""))
     log.info(f"gptlive: session ended by {who} code={code} reason={reason[:60]!r}")
     msg = (reason or "").encode()[:120]
@@ -10592,12 +10951,23 @@ async def handle_voice_calls(request):
 PUSH_DELIVERIES = ("direct", "relay", "none")
 
 
+def _push_ready() -> bool:
+    """Direct delivery with a usable key: what /push/send needs to send anything (cfg.problem() is None)."""
+    try:
+        from scripts.apns_sender import load_config
+        cfg = load_config()
+        return cfg.delivery == "direct" and cfg.problem() is None
+    except Exception:  # noqa: BLE001 -- an unreadable config cannot push
+        return False
+
+
 def _push_delivery() -> str:
     """How this install delivers pushes: "direct" (it holds an APNs key for the app's topics),
-    "relay" (it forwards through a push relay) or "none". Set by ORCHESTRA_PUSH_DELIVERY; an
-    unset or unknown value is "none", so an install never claims a channel it was not given."""
-    got = (os.environ.get("ORCHESTRA_PUSH_DELIVERY") or "").strip().lower()
-    return got if got in PUSH_DELIVERIES else "none"
+    "relay" (it forwards through a push relay) or "none". ORCHESTRA_PUSH_DELIVERY, else `[push] delivery`
+    in orchestra.toml (scripts/apns_sender.load_config, the file every sender reads); an unset or unknown
+    value is "none", so an install never claims a channel it was not given."""
+    from scripts.apns_sender import load_config
+    return load_config().delivery
 
 
 def _push_bundle_ids():
@@ -10723,6 +11093,124 @@ def push_targets() -> list[dict]:
     device or a rotated fleet bearer are pruned; an owner we cannot read is skipped, never
     pruned (push_tokens rule 4)."""
     return _push_store().live(_push_owner_state)
+
+
+# The APNs sender's state, one per gateway (scripts/apns_sender.py): the provider token (Apple refuses a new one
+# more often than every 20 minutes, so it is minted here once, not per caller), the HTTP/2 connections and the
+# burst count. Rebuilt when the key, key id or team changes.
+_APNS = {"cfg": None, "provider": None, "post": None, "cap": None, "seams": False}
+_APNS_LOCK = _threading.Lock()
+
+
+def _apns_reset(provider=None, post=None):
+    """Drop the sender's state; tests hand in a provider token and a transport (the seams stay until reset)."""
+    import scripts.apns_sender as A
+    with _APNS_LOCK:
+        seams = provider is not None or post is not None
+        _APNS.update(cfg=None, provider=provider, post=post, cap=A.BurstCap(), seams=seams)
+
+
+def _apns_state(cfg):
+    """(provider token, transport, burst cap) for this config, as a snapshot: a config change replaces them for the
+    NEXT send. The old transport is not closed here, since another thread may still be sending on it; it is dropped
+    and closed by the garbage collector."""
+    import scripts.apns_sender as A
+    with _APNS_LOCK:
+        if _APNS["cap"] is None:
+            _APNS["cap"] = A.BurstCap()
+        if not _APNS["seams"] and _APNS["cfg"] != cfg:
+            _APNS.update(cfg=cfg, provider=A.ProviderToken(cfg), post=A.Http2Post())
+        return _APNS["provider"], _APNS["post"], _APNS["cap"]
+
+
+def _push_send_blocking(card: dict, cfg) -> dict:
+    import scripts.apns_sender as A
+    provider, post, cap = _apns_state(cfg)
+    targets = A.choose_targets(push_targets())
+    if not targets:
+        return {"ok": True, "sent": 0, "failed": 0, "reason": "no_tokens", "results": []}
+    unregister = _push_store().remove_unregistered
+    with _APNS_LOCK:
+        verdict = cap.decide()
+        overflow = cap.overflow
+    if verdict == "alert":
+        got = A.send_card(card, targets, provider=provider, post=post, unregister=unregister)
+    else:
+        got = A.send_payload(A.summary_payload(overflow, quiet=verdict == "summary_quiet"), A.SUMMARY_COLLAPSE_ID,
+                             targets, provider=provider, post=post, unregister=unregister)
+        if got["sent"] >= 1:
+            got["coalesced"] = True       # the summary on the device stands for this card
+        else:
+            with _APNS_LOCK:
+                cap.summary_failed()      # nothing arrived: the next summary sounds, and this card falls to ntfy
+    got["ok"] = True
+    log.info("push/send " + json.dumps({"card": card["id"], "kind": card["kind"], "verdict": verdict,
+                                        "sent": got["sent"], "failed": got["failed"], "results": got["results"]}))
+    return got
+
+
+def _perm_push_card(session, perm_key=None):
+    """The push card for the permission prompt on `session` NOW, or None. Read from the screen, never the body: a
+    caller can only make a prompt that is up buzz. None when there is no permission prompt, no device may answer it
+    (_terminal_only), or `perm_key` ("<digest>:<n>") names an instance that is no longer the one up."""
+    import scripts.apns_sender as A
+    try:
+        st = _agent_status().get_agent_status(session)
+    except Exception as e:  # noqa: BLE001 -- an unreadable screen is "nothing up" (409), never a 500
+        log.warning(f"push/send: perm read failed for {session}: {type(e).__name__}")
+        return None
+    menu = st.get("pending_menu") if isinstance(st, dict) else None
+    if not isinstance(menu, dict) or menu.get("kind") != "permission" or _terminal_only(menu):
+        return None
+    # Read-only: a push request is not a sighting. Stamping here bumped the instance number under the notifier,
+    # which then saw a new prompt and sent a second Telegram line (r3 SF-1). The ledger copy gives the id a poll
+    # would serve; the check is on the prompt (digest), not on n.
+    with _INSTANCE_LEDGER_LOCK:
+        led = json.loads(json.dumps(_load_instance_ledger()))
+    n, digest = _stamp_instance(session, menu, ledger=led, persist=False)
+    if perm_key is not None and str(perm_key).split(":")[0] != digest:
+        return None
+    return A.card_from_permission({"id": f"perm:{session}:{digest}:{n}", "from_agent": session,
+                                   "question": menu.get("question") or "", "menu": {"context": menu.get("context")}})
+
+
+async def handle_push_send(request):
+    """POST /push/send {card_id} | {qnr_id} -> {ok, sent, failed, coalesced?, results}. APNs for one PENDING card.
+
+    The card's words come from the ledger, never from the body: a caller can only make a waiting card buzz. 409
+    `reason` when this install cannot send ("delivery_not_direct", "key_unreadable", "key_mode", "key_id_missing",
+    "team_id_missing") or the card is not pending ("not_pending"). `sent: 0` with `reason: "no_tokens"` when no
+    device has registered. Past three alerts a minute, one summary push stands for the rest (`coalesced: true`, only
+    when the summary reached a device).
+    The caller (approval_notify) stamps the card notified only when something was sent."""
+    import asyncio
+    import scripts.apns_sender as A
+    try:
+        data = await request.json()
+    except Exception:
+        return _json({"ok": False, "error": "bad json"}, status=400)
+    if not isinstance(data, dict) or not (data.get("card_id") or data.get("qnr_id") or data.get("perm_session")):
+        return _json({"ok": False, "error": "card_id, qnr_id or perm_session is required"}, status=400)
+    cfg = A.load_config()
+    problem = cfg.problem()
+    if problem:
+        return _json({"ok": False, "reason": problem}, status=409)
+    if data.get("perm_session"):
+        card = await asyncio.to_thread(_perm_push_card, str(data["perm_session"]), data.get("perm_key"))
+    elif data.get("card_id"):
+        row = ApprovalStore().get(str(data["card_id"]))
+        card = A.card_from_approval(row) if row and row.get("status") == "pending" else None
+    else:
+        row = QuestionnaireStore().get(str(data["qnr_id"]))
+        card = A.card_from_questionnaire(row) if row and row.get("status") == "pending" else None
+    if card is None:
+        return _json({"ok": False, "reason": "not_pending"}, status=409)
+    try:
+        got = await asyncio.to_thread(_push_send_blocking, card, cfg)
+    except Exception as e:  # noqa: BLE001 — a sender fault is a failed send, never a crash of the gateway
+        log.warning(f"push/send: {card['id']} failed: {type(e).__name__}")
+        return _json({"ok": False, "reason": "send_error"}, status=502)
+    return _json(got)
 
 
 async def handle_presence(request):
@@ -10873,6 +11361,26 @@ async def handle_voice_call_ended(request):
         "turns": sanitized,
         "summary": f"Client transcript: {len(sanitized)} turns.",
     }
+    # Voice latency (measurement only): when the server got this post, and the phone's own playback stamps (tap_at,
+    # greeting_played_at, first_audio_at[], posted_at, engine), so tap -> first audio can be split across phone,
+    # gateway and native and the phone's clock offset worked out. Numbers, lists of numbers and a short engine
+    # name only; anything else is dropped, never a 400.
+    import time as _time
+    journal["received_at"] = _time.time()
+    _pb = data.get("playback")
+    if isinstance(_pb, dict):
+        def _num(x):
+            return isinstance(x, (int, float)) and not isinstance(x, bool)
+        kept = {}
+        for k, v in list(_pb.items())[:20]:
+            if not isinstance(k, str) or len(k) > 40:
+                continue
+            if _num(v) or (isinstance(v, list) and len(v) <= 50 and all(_num(x) for x in v)):
+                kept[k] = v
+            elif k == "engine" and isinstance(v, str) and len(v) <= 40:
+                kept[k] = v
+        if kept:
+            journal["playback"] = kept
     if conv_id:
         journal["conv_id"] = conv_id
     if thread_id:
@@ -10982,7 +11490,15 @@ def _record_menu_answer(request, session, menu, *, option_n=None, dismissed=Fals
                "dismissed": bool(dismissed), "option_n": option_n,
                "label": (opt or {}).get("label"), "text": (text or "")[:500] or None,
                # An agent answering (X-Actor interactive/automation:<name>) is named; a person is not.
-               "by": _name if _cls in ("interactive", "automation") and _name else None}
+               "by": _name if _cls in ("interactive", "automation") and _name else None,
+               # Which device answered, from the principal (never the body); None = the fleet bearer (the
+               # dashboard through the API, or an agent).
+               "device": _answer_device(request)}
+        try:
+            import answer_telemetry
+            answer_telemetry.log_menu_answer(row)
+        except Exception as _te:  # noqa: BLE001
+            print(f"[watch_gateway] answer_telemetry menu answer failed ({session}): {_te}", file=sys.stderr)
         path = _menu_answer_log()
         path.parent.mkdir(parents=True, exist_ok=True)
         if path.exists() and path.stat().st_size > MENU_ANSWER_LOG_MAX_BYTES:
@@ -10998,7 +11514,7 @@ async def handle_agent_key(request):
     """POST /agent-key {session, key, confirm?: bool}
     Two-phase digit-into-menu: confirm absent/false -> 428 needs_confirm;
     confirm true + menu present -> tmux send-keys the digit (no Enter —
-    Claude Code menus commit on digit)."""
+    Claude Code menus commit on digit). A multi-select (checkbox) menu does not: 423 multi_select."""
     if not _authorized(request):
         return _json({"ok": False, "error": "unauthorized"}, status=401)
     try:
@@ -11276,6 +11792,22 @@ async def handle_agent_key(request):
         return _json({"ok": False, "reason": "answer_in_terminal",
                       "error": _terminal_only_reason(st["pending_menu"])}, status=409)
 
+    # A multi-select (checkbox) menu does not commit on a digit: the digit only ticks a box, and the
+    # question stays open until Submit. Sending it here and answering 200 told the surface the question
+    # was answered while it stayed on the pane. Nothing is typed; the answer goes through Submit
+    # (key "submit" with answers[], or POST /menu-submit). 423, not 409: the surfaces read 409 as "the menu is
+    # gone" and show their own words, and this menu is still there; a 423 shows the error sentence as written.
+    # "Chat about this" is not a box: it sits below the options as an action, and its digit ends the question
+    # as on a single-choice menu, so it still goes through. Checked BEFORE the confirm phase, so a voice
+    # client is not asked "Send 3?" only to be refused.
+    _pm = stamp_input_kinds(dict(st["pending_menu"]))
+    _opt = next((o for o in (_pm.get("options") or [])
+                 if isinstance(o, dict) and o.get("n") == key), None)
+    if _pm.get("checkbox") and not (_opt and _opt.get("input_kind") == "chat"):
+        return _json({"ok": False, "reason": "multi_select",
+                      "error": "This question takes several choices, so one tap cannot answer it. Nothing was "
+                               "sent; tick your choices and press Submit."}, status=423)
+
     # Two-phase: first call (confirm absent/false) -> preview; second call
     # (confirm=true) -> actually send the key.
     if not confirm:
@@ -11307,17 +11839,35 @@ async def handle_agent_key(request):
                           **{k: v for k, v in info.items() if k == "attempts"}})
         if info.get("reason") == "menu_gone":
             return _json({"ok": False, "error": "menu no longer on screen"}, status=409)
+        if info.get("reason") == "busy":
+            return _json({"ok": False, "reason": "busy",
+                          "error": "another sender is typing into this pane; nothing was sent"}, status=409)
         phase = f" (phase {info['phase']})" if info.get("phase") else ""
         return _json({"ok": False,
                       "error": f"free-text submit failed: {info.get('reason', 'unknown')}{phase}"},
                      status=502)
+    if opt and opt.get("input_kind") == "free_text":
+        # The write-in digit ALONE opens an empty text field and leaves it open in the pane. Words that strip to
+        # nothing (only U+001C-U+001F or U+0085, which a client may not count as blank) used to fall through to here
+        # and press it with 200 (avatar-escape-dev msg_e66160d9). Refused; nothing is pressed.
+        return _json({"ok": False, "reason": "words_required",
+                      "error": "This option takes your own words. Nothing was sent."}, status=400)
 
-    # Send the digit — NO Enter for Claude Code (menus commit on digit);
-    # with Enter for Gemini / Antigravity (menus commit on digit + Enter).
+    # Send the digit; with Enter for Gemini / Antigravity (menus commit on digit + Enter). For Claude Code a
+    # permission prompt commits on its digit, but an AskUserQuestion since 2.1.260 reads "Enter to select": the
+    # digit only moves the highlight (pm-intentmagic, gm msg_28647aec: two picks highlighted option 1 and the
+    # agent sat waiting; that capture parsed as yes_no, not enter_select, so the chrome cannot be trusted to say
+    # which). So after the digit the screen is read again: the SAME question still up -> Enter, then verified gone
+    # (_submit_if_still_up). A permission prompt keeps the digit alone (it commits on it), and a menu the digit
+    # ended, or replaced (the next question of a multi-question ask), gets no Enter. A "Chat about this" digit stays
+    # digit-only: it ends the question by itself. (A "Type something" digit never gets here: without words it is
+    # refused above, with words it rides menu_resume_free_text.)
     # Held under the per-session send mutex (F3), on a worker thread. The screen is read again
     # under the lock and nothing is sent unless the menu checked above (same kind, same question
     # and context) is still the one up.
     _checked = (menu.get("kind"), _menu_key(session, menu))
+    _plain_pick = (menu.get("kind") != "permission"
+                   and not (opt and opt.get("input_kind") in ("free_text", "chat")))
 
     def _send_locked():
         # Both locks, pane lock first, as verified_inject takes them: the in-process one alone does not stop
@@ -11333,9 +11883,16 @@ async def handle_agent_key(request):
                 return "changed"
             if _is_gemini_session(session):
                 return _tmux("send-keys", "-t", _st(session), key, "Enter")
-            return _tmux("send-keys", "-t", _st(session), key)
+            _r = _tmux("send-keys", "-t", _st(session), key)
+            if _r.returncode != 0 or not _plain_pick:
+                return _r
+            return _submit_if_still_up(session, _pm2, _r)
 
     r = await asyncio.get_event_loop().run_in_executor(None, _send_locked)
+    if r == "unverified":
+        return _json({"ok": False, "reason": "unverified_submit",
+                      "error": "Your choice was typed but the question is still open on the agent's screen. "
+                               "Nothing was recorded; try again, or answer it in the terminal."}, status=502)
     if r == "busy":
         return _json({"ok": False, "reason": "busy",
                       "error": "another sender is typing into this pane; nothing was sent"}, status=409)
@@ -11354,7 +11911,45 @@ async def handle_agent_key(request):
     if menu.get("kind") == "permission":
         _mark_instance_answered(session, menu.get("question") or "", menu.get("context") or "")
     _record_menu_answer(request, session, menu, option_n=key)
+    try:                                              # its mirror card clears now, not at the next reconcile (~7 min seen)
+        _ast = ApprovalStore(); _ast.migrate(); _ast.resolve_pending_menus_for_session(session)
+    except Exception as _re:  # noqa: BLE001 — the answer itself landed
+        print(f"[watch_gateway] agent-key: mirror resolve failed ({session}): {_re}", file=sys.stderr)
     return _json({"ok": True, "sent": key})
+
+
+# How long a digit gets to end a menu by itself before the screen is read again (/agent-key). A permission prompt
+# is gone well inside it; a 2.1.260 AskUserQuestion is still up with the option highlighted.
+AGENT_KEY_DIGIT_SETTLE_S = 0.3
+
+
+def _same_ask(a, b):
+    """The same question still on screen: same kind, same question text (whitespace ignored). Not the context: an
+    AskUserQuestion with previews redraws its preview pane when the highlight moves, and that is the same ask."""
+    if not isinstance(a, dict) or not isinstance(b, dict):
+        return False
+    return a.get("kind") == b.get("kind") and _q_norm(a.get("question")) == _q_norm(b.get("question"))
+
+
+def _submit_if_still_up(session, menu, sent):
+    """After a digit on a Claude Code menu (under the caller's pane + session locks): when the same question is
+    still up once the digit had time to land, it only highlighted ("Enter to select") -> Enter, then verify the
+    question went away. Returns `sent` (the digit's result) when the digit ended it, the Enter's result once the
+    question is gone, "unverified" when it is still up after Enter, or a failed send's result."""
+    import time as _time
+    _time.sleep(AGENT_KEY_DIGIT_SETTLE_S)
+    st = _agent_status().get_agent_status(session)
+    if not _same_ask((st or {}).get("pending_menu") if isinstance(st, dict) else None, menu):
+        return sent
+    r = _tmux("send-keys", "-t", _st(session), "Enter")
+    if r.returncode != 0:
+        return r
+    for wait_s in MENU_COMMIT_VERIFY_WAITS_S:
+        _time.sleep(wait_s)
+        st = _agent_status().get_agent_status(session)
+        if not _same_ask((st or {}).get("pending_menu") if isinstance(st, dict) else None, menu):
+            return r
+    return "unverified"
 
 
 # ---------------------------------------------------------------------------
@@ -11436,6 +12031,20 @@ def menu_answer_live(session, option_n, expect, *, read_fn=None, press_fn=None):
 MENU_ANSWER_AUDIT_PATH = os.environ.get(
     "WATCH_GATEWAY_MENU_ANSWER_AUDIT",
     str(Path(__file__).resolve().parent.parent / "logs" / "menu-answer-audit.jsonl"))
+
+
+def _menu_submit_audit_line(session, card_id, answers, armed, device, ok, info):
+    """One /menu-submit audit row. `ok` alone hid a 200 that delivered nothing (the 12-01 lab: ok true,
+    reason null, the answer never on the pane): the row also says whether the pane replay delivered it,
+    and if not, the reason and the step it stopped at (gm msg_d0e51e99 (3))."""
+    import time as _time
+    info = info if isinstance(info, dict) else {}
+    replay = info.get("replay") if isinstance(info.get("replay"), dict) else {}
+    return {"ts": _time.time(), "route": "menu-submit", "session": session, "card_id": card_id,
+            "parts": [a.get("part") for a in answers if isinstance(a, dict)], "armed": armed,
+            "device": device, "ok": ok, "reason": info.get("reason"),
+            "delivered": info.get("delivered"), "delivery": info.get("delivery"),
+            "replay_reason": replay.get("reason"), "replay_phase": replay.get("phase")}
 
 
 async def handle_menu_answer(request):
@@ -11656,10 +12265,8 @@ async def handle_menu_submit(request):
         p = Path(MENU_ANSWER_AUDIT_PATH)
         p.parent.mkdir(parents=True, exist_ok=True)
         with open(p, "a") as f:
-            f.write(json.dumps({"ts": _time.time(), "route": "menu-submit", "session": session,
-                                "card_id": card_id, "parts": [a.get("part") for a in answers],
-                                "armed": armed, "device": device, "ok": ok,
-                                "reason": info.get("reason")}) + "\n")
+            f.write(json.dumps(_menu_submit_audit_line(session, card_id, answers, armed, device, ok,
+                                                       info)) + "\n")
     except OSError:
         pass
     if ok:
@@ -11813,6 +12420,10 @@ async def handle_gateway_capabilities(request):
     # agent_file: GET /agent-file exists AND the operator has allowlisted at least one [code] root.
     if _code_roots():
         body["features"].append("agent_file")
+    # push_permission: a live permission prompt gets its own APNs push (approval_notify -> POST /push/send
+    # {perm_session}). The watch drops its local permission banner only when this is advertised.
+    if _push_ready():
+        body["features"].append("push_permission")
     body["push"] = {"delivery": _push_delivery(), "bundle_ids": list(_push_bundle_ids())}
     body["menu_submit"] = {"armed": _menu_multipart_armed(),
                            "text_armed": _menu_submit_text_armed()}
@@ -12968,7 +13579,7 @@ async def handle_terminal_ws(request):
     session = (request.query.get("session") or "").strip()
     if not TERMINAL_SESSION_RE.match(session):
         return _json({"ok": False, "error": "session required: letters, digits, _ and - (1-80)"}, status=400)
-    if session not in _terminal_known_sessions():
+    if session not in await asyncio.get_event_loop().run_in_executor(None, _terminal_known_sessions):   # a fleet scan
         return _json({"ok": False, "error": "no such session"}, status=404)
     refusal = _protected_refusal(request, session)
     if refusal:
@@ -13097,6 +13708,7 @@ def build_app():
     app.router.add_post("/presence", handle_presence)
     app.router.add_put("/push/token", handle_push_token_put)
     app.router.add_delete("/push/token", handle_push_token_delete)
+    app.router.add_post("/push/send", handle_push_send)
     app.router.add_post("/agent-key", handle_agent_key)
     app.router.add_post("/agent-suggest", handle_agent_suggest)
     app.router.add_post("/agent-menu-capture", handle_agent_menu_capture)
@@ -13332,6 +13944,42 @@ def make_token() -> str:
     return tok
 
 
+def _shutdown_deadline_s(raw, default=75.0):
+    """Seconds a stop may take after SIGTERM. A bad value never stops the boot; 5 s floor, 300 s cap. The default is
+    above aiohttp's own 60 s wait for in-flight handlers, so a slow but clean stop is never cut short (review #771)."""
+    try:
+        v = float(raw)
+    except (TypeError, ValueError):
+        return default
+    if v != v:          # NaN
+        return default
+    return min(300.0, max(5.0, v))
+
+
+#: A stop still running this long after the first SIGTERM dumps every thread's stack to stderr (the gateway log) and exits, so
+#: the supervisor starts a fresh one (2026-12-01: the old gateway ignored TERM for 4 min, and no stack could be taken
+#: from outside: ptrace is locked down). gm msg_cd388544.
+SHUTDOWN_DEADLINE_S = _shutdown_deadline_s(os.environ.get("WATCH_GATEWAY_SHUTDOWN_DEADLINE_S", "75"))
+_SHUTDOWN_DEADLINE_ARMED = []      # armed once: a second SIGTERM would otherwise restart the timer (review #771)
+
+
+async def _install_shutdown_deadline(app):
+    """Startup hook, wired by main() only (build_app serves the tests). aiohttp has already put SIGTERM on the loop
+    (a wakeup-fd write the loop reads, plus a no-op Python handler); this handler arms the deadline at once, from the
+    main thread, even while the loop itself is stuck, and then calls the handler it replaced."""
+    import signal
+    prev = signal.getsignal(signal.SIGTERM)
+
+    def _on_term(signum, frame):
+        import faulthandler
+        if not _SHUTDOWN_DEADLINE_ARMED:
+            _SHUTDOWN_DEADLINE_ARMED.append(True)
+            faulthandler.dump_traceback_later(SHUTDOWN_DEADLINE_S, exit=True)
+        if callable(prev):
+            prev(signum, frame)
+    signal.signal(signal.SIGTERM, _on_term)
+
+
 def main():
     if "--make-token" in sys.argv:
         make_token(); return
@@ -13352,6 +14000,7 @@ def main():
     except Exception as e:  # noqa: BLE001 — reconcile only: never keep the gateway down for it
         print(f"[watch_gateway] inject-journal reconcile failed: {e!r}", file=sys.stderr)
     app = build_app()
+    app.on_startup.append(_install_shutdown_deadline)
     print(f"[watch_gateway] listening on http://{GATEWAY_HOST}:{GATEWAY_PORT}", file=sys.stderr)
     web.run_app(app, host=GATEWAY_HOST, port=GATEWAY_PORT, print=None)
 

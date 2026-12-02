@@ -558,6 +558,52 @@ def test_two_overlapping_finalizes_never_double_a_call_whose_card_failed(tmp_pat
     assert said == ["hi"]
 
 
+def _restarted(m, tmp_path):
+    """The same proxy after a relay restart: a fresh module (nothing held in memory), the same journals and thread store."""
+    spec = importlib.util.spec_from_file_location("arturo_proxy_restarted",
+                                                  str(REPO / "services" / "arturo" / "arturo-proxy.py"))
+    m2 = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(m2)
+    from services.arturo.thread_store import ThreadStore
+    m2.VOICE_CALLS_DIR = m.VOICE_CALLS_DIR
+    m2._THREADS = ThreadStore(tmp_path / "threads.db")
+    m2._GM_INJECT_ENABLED = False
+    m2._settle_for_finalize = lambda **k: None
+    return m2
+
+
+def test_a_relay_restart_after_a_partial_archive_never_doubles_its_lines(tmp_path, monkeypatch):
+    # Lines landed but not the card, then the relay restarted before the gateway's re-POST (or the sweeper's pass):
+    # the thread itself must say the call's lines are in, since nothing held in memory survives the restart.
+    m = _native_proxy(tmp_path, monkeypatch)
+    m._THREADS.record_turn("web_abc123", "typed first", "typed answer", principal="fleet")
+    store = m._THREADS
+    real = store.append_message
+    turns = [{"role": "user", "text": "hi", "ts": 1_800_000_001.0}]
+    monkeypatch.setattr(store, "append_message",
+                        lambda tid, role, text, **k: None if (k.get("meta") or {}).get("kind") == "call_end"
+                        else real(tid, role, text, **k))
+    assert m._archive_client_call(NATIVE, "web_abc123", turns, "fleet") is True     # lines in, card not: done
+    monkeypatch.undo()
+    m2 = _restarted(m, tmp_path)
+    assert m2._archive_client_call(NATIVE, "web_abc123", turns, "fleet") is True
+    said = [t["content"] for t in m2._THREADS.get_thread("web_abc123")["turns"][2:]]
+    assert said == ["hi"]
+
+
+def test_another_poster_naming_the_call_never_stops_its_archive(tmp_path, monkeypatch):
+    # gm's answer to a question the call asked lands in the thread with meta call_id = this call, often before the
+    # archive: that line is not the call's lines and must not read as "already archived".
+    m = _native_proxy(tmp_path, monkeypatch)
+    m._THREADS.record_turn("web_abc123", "typed first", "typed answer", principal="fleet")
+    m._THREADS.append_message("web_abc123", "assistant", "gm: the answer", mode="text", principal="fleet",
+                              meta={"kind": "gm_answer", "call_id": NATIVE, "msg_id": "msg_x"})
+    turns = [{"role": "user", "text": "hi", "ts": 1_800_000_001.0}]
+    assert m._archive_client_call(NATIVE, "web_abc123", turns, "fleet") is True
+    said = [t["content"] for t in m._THREADS.get_thread("web_abc123")["turns"][3:]]
+    assert said[0] == "hi" and len(_cards(m, "web_abc123")) == 1
+
+
 def test_a_retried_card_after_gm_has_the_call_still_carries_only_the_callers_lines(tmp_path, monkeypatch):
     # The pre-check path (gm already has the call) must read the kept own lines too, never the merge.
     m = _native_proxy(tmp_path, monkeypatch)

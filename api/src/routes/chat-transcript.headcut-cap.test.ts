@@ -175,7 +175,7 @@ test('a late-promoted old generation keeps its real the operator exchanges, on e
   });
 });
 
-test('the live stream and the one-log builder keep the same pre-promotion exchange', () => {
+test('the live stream and the one-log builder keep the same pre-promotion exchange', async () => {
   assert.deepEqual(lines(normalizeTranscript(GREEN_LINES, SEAT, GREEN, 500).items), GREEN_SHOWN);
   const tailer = new TranscriptTailer({
     agentId: SEAT, resolve: () => ({ path: greenFile, sid: GREEN }),
@@ -185,7 +185,11 @@ test('the live stream and the one-log builder keep the same pre-promotion exchan
   const off = tailer.subscribe((ev) => events.push(ev));
   try {
     assert.equal(events[0].type, 'snapshot');
-    assert.deepEqual(lines(events[0].items), GREEN_SHOWN);
+    const shown = lines(events[0].items);
+    // The green's own lines end the snapshot, kept as the one-log builder keeps them; the window it does not fill is
+    // topped up with the old generation, as the poll's stitched window is: the two lanes show one chat.
+    assert.deepEqual(shown.slice(-GREEN_SHOWN.length), GREEN_SHOWN);
+    await withServer(async (get) => assert.deepEqual(shown, lines((await get('')).items)));
   } finally {
     off();
   }
