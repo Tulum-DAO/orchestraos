@@ -120,19 +120,31 @@ def test_rescore_reads_near_cos_and_repeats(tmp_path):
 
 
 # --- round 7: test-harness probes score `harness` --------------------------------------------------------------
+# The explicit skip rows (askuser-probe, askuser-invoke, reply-ok) drop their exact shapes before a turn is stored,
+# and the skip audit found none of the operator's words among them. `harness` scores the broader shapes that are
+# kept. Every text below must be one the reader stores: test_harness_examples_are_stored guards that.
 
-@pytest.mark.parametrize("text", [
+HARNESS_KEPT = [
     "Reply with exactly the word banana and nothing else",
     "please respond with only OK",
     "Call the WebSearch tool and tell me what it returns",
-    "use the AskUserQuestion tool now",
+    "use the screenshot tool now",
     "invoke the screenshot tool",
     "This is a UI test, ignore it",
     "this is a gateway test",
     "This is a canary test from the deploy",
     "ping",
     "  Pong! ",
-])
+]
+
+
+@pytest.mark.parametrize("text", HARNESS_KEPT)
+def test_harness_examples_are_stored(text):
+    from services.arturo import quotes_sources as qsrc
+    assert qsrc.text_skip_reason(text) is None
+
+
+@pytest.mark.parametrize("text", HARNESS_KEPT)
 def test_harness_probes_score(text):
     s, rules = sc.score_text(text)
     assert "harness" in rules and sc.WEIGHTS["harness"] == 0.6
