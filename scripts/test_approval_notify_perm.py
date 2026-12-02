@@ -261,3 +261,28 @@ def test_an_overlapping_beat_that_already_pushed_the_row_is_not_repeated(statef,
     monkeypatch.setattr(N, "_perm_already_pushed", lambda op_key: op_key == "menu:pm-x:abcd:1")
     _beats(statef, (1000.0, 1061.0, 1200.0), present, apns)
     assert apns == []
+
+
+
+def test_only_a_recent_done_push_stands_for_this_sighting(monkeypatch):
+    """r3 SF-2: an old done row must not block a re-asked prompt forever."""
+    from datetime import datetime, timezone, timedelta
+    now = datetime(2026, 12, 2, 14, 0, tzinfo=timezone.utc)
+    rows = {"r": []}
+
+    class _L:
+        def canonical_hash(self, action, args):
+            return "h"
+
+        def show(self, action_hash=None):
+            return rows["r"]
+
+    monkeypatch.setattr(N, "_ledger", lambda: _L())
+    monkeypatch.undo()                                   # the autouse stub replaced it; test the real one
+    monkeypatch.setattr(N, "_ledger", lambda: _L())
+    rows["r"] = [{"state": "done", "finished_at": (now - timedelta(seconds=60)).isoformat()}]
+    assert N._perm_already_pushed("menu:s:d:1", now=now.timestamp()) is True
+    rows["r"] = [{"state": "done", "finished_at": (now - timedelta(hours=2)).isoformat()}]
+    assert N._perm_already_pushed("menu:s:d:1", now=now.timestamp()) is False
+    rows["r"] = [{"state": "uncertain", "finished_at": now.isoformat()}]
+    assert N._perm_already_pushed("menu:s:d:1", now=now.timestamp()) is False

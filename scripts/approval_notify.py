@@ -976,13 +976,28 @@ def _perm_direct_push(op_key, session):
 APNS_FORGET_AFTER_BEATS = 3   # a row's push is forgotten only after this many beats without the prompt
 
 
-def _perm_already_pushed(op_key):
-    """A done notify.apns ledger row for this row: pushed by an earlier beat (two beats can overlap; a done row does
-    not block a new claim, so it is checked first, as repush_notify does)."""
+PERM_PUSHED_RECENT_S = 600   # a done push this recent stands for this sighting; older = a re-asked prompt
+
+
+def _perm_already_pushed(op_key, now=None):
+    """A RECENT done notify.apns ledger row for this row: pushed by an overlapping beat (a done row does not block a
+    new claim, so it is checked first, as repush_notify does). Only within PERM_PUSHED_RECENT_S: the same instance
+    asked again later is a new prompt to the person and may push again."""
+    import time as _time
+    from datetime import datetime, timezone
+    now = _time.time() if now is None else now
     try:
         L = _ledger()
         h = L.canonical_hash("notify.apns", {"card_id": op_key})
-        return any(r.get("state") == "done" for r in L.show(action_hash=h))
+        for r in L.show(action_hash=h):
+            if r.get("state") != "done":
+                continue
+            ts = datetime.fromisoformat(str(r.get("finished_at") or r.get("updated_at")))
+            if ts.tzinfo is None:
+                ts = ts.replace(tzinfo=timezone.utc)
+            if now - ts.timestamp() <= PERM_PUSHED_RECENT_S:
+                return True
+        return False
     except Exception:  # noqa: BLE001 -- an unreadable ledger falls back to the sidecar alone
         return False
 
@@ -1082,9 +1097,9 @@ def permission_backstop(now=None, state_path=None, scan=None, send=None, apns=No
                 except Exception as e:  # noqa: BLE001
                     print(f"[approval_notify] perm push2 {op_key} failed: {e}", file=sys.stderr)
 
-    _perm_apns_beat(state_path, {k: {**m, "_due": k in state and (now - state[k]["first_seen"]) >= PERM_PUSH1_DELAY_S}
-                                 for k, m in present.items()}, now, apns, actions)   # after Telegram: a slow gateway never delays it
     _save_perm_state(state_path, state)
+    _perm_apns_beat(state_path, {k: {**m, "_due": k in state and (now - state[k]["first_seen"]) >= PERM_PUSH1_DELAY_S}
+                                 for k, m in present.items()}, now, apns, actions)   # after Telegram and the save: a slow gateway delays neither
     return actions
 
 
@@ -1180,9 +1195,9 @@ def permission_durable_backstop(now=None, state_path=None, scan=None, send=None,
             except Exception as e:  # noqa: BLE001
                 print(f"[approval_notify] perm durable escalate {op_key} failed: {e}", file=sys.stderr)
 
-    _perm_apns_beat(state_path, {k: {**m, "_due": k in state and (now - state[k]["first_seen"]) >= push1_delay_s}
-                                 for k, m in present.items()}, now, apns, fired)   # after Telegram: a slow gateway never delays it
     _save_perm_state(state_path, state)
+    _perm_apns_beat(state_path, {k: {**m, "_due": k in state and (now - state[k]["first_seen"]) >= push1_delay_s}
+                                 for k, m in present.items()}, now, apns, fired)   # after Telegram and the save: a slow gateway delays neither
     return fired
 
 

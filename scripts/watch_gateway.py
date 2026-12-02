@@ -11003,10 +11003,16 @@ def _perm_push_card(session, perm_key=None):
     menu = st.get("pending_menu") if isinstance(st, dict) else None
     if not isinstance(menu, dict) or menu.get("kind") != "permission" or _terminal_only(menu):
         return None
-    row = _perm_pseudo_row(session, menu)
-    if perm_key is not None and row.get("instance_id") != str(perm_key):
+    # Read-only: a push request is not a sighting. Stamping here bumped the instance number under the notifier,
+    # which then saw a new prompt and sent a second Telegram line (r3 SF-1). The ledger copy gives the id a poll
+    # would serve; the check is on the prompt (digest), not on n.
+    with _INSTANCE_LEDGER_LOCK:
+        led = json.loads(json.dumps(_load_instance_ledger()))
+    n, digest = _stamp_instance(session, menu, ledger=led, persist=False)
+    if perm_key is not None and str(perm_key).split(":")[0] != digest:
         return None
-    return A.card_from_permission(row)
+    return A.card_from_permission({"id": f"perm:{session}:{digest}:{n}", "from_agent": session,
+                                   "question": menu.get("question") or "", "menu": {"context": menu.get("context")}})
 
 
 async def handle_push_send(request):

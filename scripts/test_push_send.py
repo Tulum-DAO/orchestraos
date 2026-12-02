@@ -453,3 +453,15 @@ def test_a_screen_read_error_is_nothing_up_not_a_500(env, perm_up, monkeypatch):
 
     monkeypatch.setattr(G, "_agent_status", lambda: _Boom())
     assert _send({"perm_session": "pm-x"}) == (409, {"ok": False, "reason": "not_pending"})
+
+
+
+def test_a_push_request_never_changes_the_prompts_instance_number(env, perm_up):
+    """r3 SF-1: stamping on push bumped n under the notifier -> a second Telegram line for one prompt."""
+    _register(PHONE)
+    row = G._perm_pseudo_row("pm-x", PERM_MENU)                      # what a poll served: ...:1
+    G._mark_instance_answered("pm-x", PERM_MENU["question"], PERM_MENU["context"])   # answered, then asked again
+    before = (env.dir / "perm-ledger.json").read_text()
+    status, body = _send({"perm_session": "pm-x", "perm_key": row["instance_id"]})     # the notifier still has n=1
+    assert status == 200 and body["sent"] == 1
+    assert (env.dir / "perm-ledger.json").read_text() == before
