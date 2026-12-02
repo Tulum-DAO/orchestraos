@@ -45,6 +45,8 @@ _DASHED_RE = re.compile(r"^\s*[╌]{3,}\s*$")
 _MARK_RE = re.compile(r"^\s*[❯›>]?\s*(\d+)\.\s*(?:\[[ xX✔✓]?\]\s*)?")   # highlight + checkbox state are not identity
 _OPTION_N_RE = re.compile(r"^\s*[❯›>]?\s*(\d+)\.\s+\S")
 #: A ticking counter in brackets, "(12s · 340 tokens)": the only digits that are not identity (r4 SF1).
+#: Redrawn per row and per width, never identity (r5 SF-A): whitespace, box borders and rules.
+_LAYOUT_RE = re.compile(r"[\s│┃─━╌╭╮╰╯┌┐└┘├┤]+")
 _TICK_RE = re.compile(r"\([^()]*\d+(?:\.\d+)?\s*(?:ms|s|m|h|k?\s*tokens)\b[^()]*\)")
 _KEEP_S = 6 * 3600          # forget a prompt this long after it was last seen, whatever else happened
 ABSENT_TICKS = 3            # a prompt missing for fewer ticks than this is a flicker, not gone (bridge GRACE_TICKS)
@@ -111,14 +113,15 @@ def screen_prompt(screen: str) -> str | None:
 
 def prompt_block(text: str) -> str:
     """The prompt's identity out of a screen tail: every line above the question up to a frame rule or a
-    transcript/spinner line (its command and reason), the question, its options and its footer, with whitespace,
-    highlight and checkbox state dropped, so a re-wrap, a resize or a moved highlight is the same prompt (r4 SF2).
+    transcript/spinner line (its command and reason), the question and its options, with whitespace, box borders,
+    rules, highlight and checkbox state dropped, so a re-wrap, a redraw at another width or a moved highlight is the
+    same prompt (r4 SF2, r5 SF-A).
     Digits are kept (two commands that differ in a number are two prompts, r4 SF1); only a ticking counter in
     brackets is blanked."""
     lines = text.splitlines()
     opts = [(i, int(m.group(1))) for i, ln in enumerate(lines) if (m := _OPTION_N_RE.match(ln))]
     if not opts:
-        return re.sub(r"\s+", "", _TICK_RE.sub("(#)", text))
+        return _LAYOUT_RE.sub("", _TICK_RE.sub("(#)", text))
     last, want = opts[-1][0], opts[-1][1] - 1
     first = last
     for i, n in reversed(opts[:-1]):                     # the option block is 1..N counted back from the last one,
@@ -133,18 +136,13 @@ def prompt_block(text: str) -> str:
         if lines[k].strip():
             top = k
         k -= 1
-    bottom = last
-    for j in range(last + 1, min(len(lines), last + 6)):
-        if _FOOTER_RE.search(lines[j]):
-            bottom = j
-            break
     out = []
-    for ln in lines[max(top, 0):bottom + 1]:
+    for ln in lines[max(top, 0):last + 1]:               # up to the last option: a footer re-wraps with the width
         if _DASHED_RE.match(ln):
             continue
         mk = _MARK_RE.match(ln) if _OPTION_LINE_RE.match(ln) else None
         line = (mk.group(1) + "." + ln[mk.end():]) if mk else ln
-        out.append(re.sub(r"\s+", "", _TICK_RE.sub("(#)", line)))
+        out.append(_LAYOUT_RE.sub("", _TICK_RE.sub("(#)", line)))
     return "".join(out)                                  # a re-wrap or resize is the same prompt (menu_identity)
 
 
@@ -312,7 +310,6 @@ def check(fleet: dict, now: float | None = None, *, db_path=None, state_path=Non
                         state.pop(session, None)
                 continue
             text, ident = found
-            showing[session] = text
             key = hashlib.sha256(ident.encode()).hexdigest()[:16]
             if not ent or ent.get("key") != key:
                 ent = state[session] = {"key": key, "first_seen": now, "mailed": False}
@@ -323,7 +320,11 @@ def check(fleet: dict, now: float | None = None, *, db_path=None, state_path=Non
             menu = menu if isinstance(menu, dict) and menu else ent.get("menu")
             # The kill switch stops menu cards, not the gateway's perm: rows: those still page per seat (r4 SF3).
             perm = isinstance(menu, dict) and menu.get("kind") == "permission"
-            if (killswitch and not perm) or ent["mailed"] or now - ent["first_seen"] < GRACE_S or now < ent.get("retry_at", 0):
+            if killswitch and not perm:
+                if now - ent["first_seen"] >= GRACE_S:
+                    showing[session] = text              # the summary: menus up past their grace (r5 SF-B)
+                continue
+            if ent["mailed"] or now - ent["first_seen"] < GRACE_S or now < ent.get("retry_at", 0):
                 continue
             card = card_for(db_path, session, menu, now, served_fn)
             if card:
@@ -346,6 +347,18 @@ def check(fleet: dict, now: float | None = None, *, db_path=None, state_path=Non
             continue
     if errors:
         log(f"{len(errors)} seat(s) not checked: {'; '.join(errors[:5])}")
+    try:
+        state = _after_seats(state, showing, now, killswitch, send_fn, mailed)
+    except Exception as e:  # noqa: BLE001 -- a bad entry must not stop every later tick (r5 LOW 6)
+        log(f"error after the seats: {e!r}; the summary state is reset")
+        state.pop(KILLSWITCH_SEAT, None)
+        state = {s: e for s, e in state.items() if isinstance(e.get("last_seen", now), (int, float))}
+    _save(state_path, state)
+    return mailed
+
+
+def _after_seats(state: dict, showing: dict, now: float, killswitch: bool, send_fn, mailed: list) -> dict:
+    """The kill-switch summary and the prune, after every seat was looked at."""
     if killswitch:
         ks = state.get(KILLSWITCH_SEAT) or {}
         new = sorted(set(showing) - set(ks.get("seats") or []))   # a seat not in the last summary is news (r4 SF3)
@@ -360,6 +373,4 @@ def check(fleet: dict, now: float | None = None, *, db_path=None, state_path=Non
         state[KILLSWITCH_SEAT] = ks
     else:
         state.pop(KILLSWITCH_SEAT, None)
-    state = {s: e for s, e in state.items() if now - e.get("last_seen", now) < _KEEP_S}
-    _save(state_path, state)
-    return mailed
+    return {s: e for s, e in state.items() if now - e.get("last_seen", now) < _KEEP_S}

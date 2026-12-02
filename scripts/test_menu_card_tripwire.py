@@ -1,6 +1,8 @@
 """A prompt on a seat's screen with no card for it pages gm once (Shaw ruling 2026-12-01). Scratch store and state
 file; the mail and the pane capture are stubs, so nothing reaches gm, tmux or the live ledger."""
 import importlib.util
+import json
+import re
 import sqlite3
 import sys
 from pathlib import Path
@@ -545,7 +547,7 @@ def test_long_options_that_wrap_apart_are_still_one_option_block(box):
     screen = RM_SCREEN.replace(" ❯ 1. Yes\n", " ❯ 1. Yes\n      first line of a long label\n      second line\n"
                                              "      third line\n      fourth line\n")
     block = T.prompt_block(screen)
-    assert block.startswith("Bashcommand") and 'rm-rf"$OUT_DIR"/*' in block and block.endswith("Esctocancel")
+    assert block.startswith("Bashcommand") and 'rm-rf"$OUT_DIR"/*' in block and block.endswith("2.No")
 
 
 def test_with_the_pickup_off_a_permission_prompt_with_no_card_still_pages(box):
@@ -568,3 +570,66 @@ def test_with_the_pickup_off_a_new_seat_showing_a_menu_sends_a_new_summary(box):
     tick(two, 1300.0, killswitch=True)
     assert [s for s, _ in sent] == [T.KILLSWITCH_SEAT, T.KILLSWITCH_SEAT]
     assert "b:" in sent[1][1]
+
+
+def _rerender(screen: str, cols: int) -> str:
+    """The screen as Claude Code redraws it at cols: a `│`-bordered line repeats its border on every row, a rule is
+    redrawn at the new width, anything else is hard-wrapped (r5 SF-A: _wrap alone kept the border and rule counts)."""
+    out = []
+    for ln in screen.splitlines():
+        if ln.strip() and set(ln.strip()) <= set("─"):
+            out.append("─" * cols)
+            continue
+        m = re.match(r"^(\s*│\s)", ln)
+        pre, body = (m.group(1), ln[m.end():]) if m else ("", ln)
+        width = cols - len(pre)
+        out += [pre + body[i:i + width] for i in range(0, max(len(body), 1), width)]
+    return "\n".join(out)
+
+
+def test_a_redraw_at_another_width_is_the_same_prompt(box):
+    """r5 SF-A: the border and the rules are redrawn per row and per width; neither is identity."""
+    for cols in (60, 45, 120):
+        assert T.prompt_block(_rerender(PM_INTENTMAGIC_SCREEN, cols)) == T.prompt_block(PM_INTENTMAGIC_SCREEN), cols
+    auq = (_HERE / "fixtures" / "claude-2.1.295" / "askuserquestion.pane.txt").read_text()
+    assert T.prompt_block(_rerender(auq, 50)) == T.prompt_block(auq)
+
+
+def test_a_ticking_counter_inside_the_prompt_does_not_restart_its_clock(box):
+    """r5 LOW 5: a counter the walk does reach is blanked by _TICK_RE (the spinner test stops before it)."""
+    db, sent, tick = box
+    fleet = {"s": {"state": "working", "pending_menu": None}}
+    n = iter(range(1000))
+    screen = lambda: RM_SCREEN.replace("   Remove the previous build output",  # noqa: E731
+                                       f"   Remove the previous build output (running {next(n)}s · {next(n)} tokens)")
+    tick(fleet, 1000.0, screen=screen)
+    tick(fleet, 1030.0, screen=screen)
+    assert tick(fleet, 1061.0, screen=screen) == ["s"]
+
+
+def test_with_the_pickup_off_the_summary_waits_its_grace_and_leaves_permission_prompts_out(box):
+    """r5 SF-B: a permission prompt pages on its own (or is carded); the summary is for menus, after GRACE_S."""
+    db, sent, tick = box
+    fleet = {"p": {"state": "working", "pending_menu": PERM}}
+    on_feed = lambda s, m, now: 5.0  # noqa: E731
+    for t in (1000.0, 1030.0, 1100.0, 1200.0):
+        tick(fleet, t, killswitch=True, served_fn=on_feed)
+    assert sent == []
+    menu = {"m": {"state": "waiting", "pending_menu": RM_GUARD}}
+    tick(menu, 1300.0, killswitch=True)
+    assert sent == []                                      # inside its grace: no summary yet
+    tick(menu, 1361.0, killswitch=True)
+    assert [s for s, _ in sent] == [T.KILLSWITCH_SEAT]
+
+
+def test_a_corrupt_state_entry_does_not_stop_every_later_tick(box, tmp_path):
+    """r5 LOW 6: the kill-switch block and the prune run guarded; the state is rewritten."""
+    db, sent, tick = box
+    (tmp_path / "state.json").write_text(json.dumps({T.KILLSWITCH_SEAT: {"retry_at": "soon", "last_seen": "x"}}))
+    fleet = {"a": {"state": "waiting", "pending_menu": RM_GUARD}}
+    tick(fleet, 1000.0, killswitch=True)
+    tick(fleet, 1100.0, killswitch=True)                   # the bad retry_at raises here: reset, state still saved
+    assert T.KILLSWITCH_SEAT not in json.loads((tmp_path / "state.json").read_text())
+    tick(fleet, 1200.0, killswitch=True)
+    assert json.loads((tmp_path / "state.json").read_text())[T.KILLSWITCH_SEAT]["last_seen"] == 1200.0
+    assert [s for s, _ in sent] == [T.KILLSWITCH_SEAT]
