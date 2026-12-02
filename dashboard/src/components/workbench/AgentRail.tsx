@@ -33,6 +33,9 @@ import { isDegraded, lastSeenLabel, type FeedVerdict } from '../../lib/feedLiven
 import { asChip, contextLeftLabel, contextLeftLow, providerTitle, railStatus, railPendingMenu, kindLabel, type AgentChip } from '../../lib/agentChip';
 import { useProviderMarks, type ProviderMarks } from '../../hooks/useProviderMarks';
 import { useTextAvatar } from '../../lib/deviceSettings';
+import { prefetchWindow } from '../../lib/seatWindow';
+import { fetchTranscript } from '../../lib/transcript';
+import { CHAT_WINDOW } from '../../lib/transcriptUrl';
 
 const SECTIONS: { key: keyof Omit<RailGroups, 'other'>; label: string; badge?: boolean }[] = [
   { key: 'needsYou', label: 'Needs you', badge: true },
@@ -80,6 +83,9 @@ function RailRow({ agent, active, onPick, feed, showProvider, marks, label, pinn
       type="button"
       data-rail-row={agent.id}
       onClick={() => onPick(agent.id)}
+      // Read its chat ahead of the click: a resting pointer or a landing finger (lib/seatWindow prefetchWindow).
+      onPointerEnter={active ? undefined : () => { void prefetchWindow(agent.id, (id) => fetchTranscript(id, CHAT_WINDOW)); }}
+      onTouchStart={active ? undefined : () => { void prefetchWindow(agent.id, (id) => fetchTranscript(id, CHAT_WINDOW)); }}
       aria-current={active ? 'true' : undefined}
       className={clsx(
         'w-full flex items-center gap-2 px-2 py-[calc(6px*var(--ui-gap,1))] min-h-8 max-md:min-h-11 rounded text-left text-sm min-w-0',

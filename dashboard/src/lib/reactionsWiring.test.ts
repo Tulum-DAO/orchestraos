@@ -11,7 +11,7 @@ const src = (p: string) => readFileSync(new URL(`../${p}`, import.meta.url), 'ut
 
 test('the agent chat reads its reactions and provides them around the thread', () => {
   const chat = src('components/chat/TranscriptChatView.tsx');
-  assert.match(chat, /useReactions\('agent-chat', agentId\)/);
+  assert.match(chat, /useReactions\('agent-chat', seatReady \|\| fixtureItems \? agentId : null\)/);
   assert.match(chat, /agentRows\(entries, loading \? \[\] : pending, st, \{ modern, reactions: reactions\.map \}\)/);
   assert.match(chat, /<ReactionsContext\.Provider value=\{reactionsCtx\}>\s*<ThreadView /);
 });
