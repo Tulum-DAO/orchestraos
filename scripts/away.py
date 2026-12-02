@@ -378,14 +378,17 @@ def anchor_id(anchor, agent=None):
     return "a_" + hashlib.sha256(key.encode()).hexdigest()[:12]
 
 
-# Words that only a rotation (blue/green swap) or the machinery around it uses. A card item, task or message whose
-# text reads like one is lineage bookkeeping, not work; a summary that says one is never served (gm 12-02).
+# Phrasings only a rotation (blue/green swap) or the machinery around it writes, each tied to the fleet's own wording
+# (a bare "hydrate", "swap 2", "promoted ->" or "rotation complete" is ordinary client work). A card item, task or
+# message whose text reads like one is lineage bookkeeping, not work; a summary that says one is never served
+# (gm 12-02).
 _LINEAGE = re.compile(
-    r"\bgeneration\s*#?\d+|(?<![-\w])gen\s*\d+\b|\bswap\s*#\d+|\bswap\s+\d{3,}\b|\bblue[- ]green\s+swap"
-    r"|\bpromoted:|\bpromoted\s+\S+\s*->|\bpromot\w*\b[^;.]{0,40}\bcanonical\s+(?:agent|seat)\b"
-    r"|\bhydrate\s+(?:from|digest)\b|\bbg-hydrate\b|\bWAL DELTA\b|\breincarnat|\[LINEAGE|\[ROTATION\]"
-    r"|\b(?:predecessor|successor)\s+(?:seat|generation|agent|session)\b|\brotation\s+(?:complete|done|landed)\b"
-    r"|\brotat(?:ed|ion|ing)\s+(?:to|into)\s+(?:a\s+)?(?:new\s+)?(?:generation|gen|seat|session|green)\b", re.I)
+    r"\bmoved to generation\s+\d+|\(generation\s+\d+\)|\bcanonical\b[^;.]{0,40}\bgeneration\s+\d+"
+    r"|\[WAL DELTA\]|\[LINEAGE|\[ROTATION\]|\[PROMOTE\]|\bpromoted:\s|\bpromoted\s+\S+-g(?:en)?\d+\s*->"
+    r"|\bblue[- ]green\s+swap|\bbg-hydrate\b|\bhydrate\s+digest\b|\bhydrate\s+from\s+\S+\s+blue\b|\breincarnat"
+    r"|\b(?:predecessor|successor)\s+(?:seat|generation|session)\b"
+    r"|\brotat(?:ed|ion|ing)\s+(?:to|into)\s+(?:a\s+)?(?:new\s+)?(?:generation|gen)\b"
+    r"|\brotation\s+(?:complete|done|landed)\s+for\s+\S+-g(?:en)?\d+", re.I)
 
 
 def is_lineage(text):
