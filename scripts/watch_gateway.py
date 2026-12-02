@@ -1054,7 +1054,10 @@ def _perm_pseudo_row(session, menu):
            "options": [o["label"] for o in opt_objs],
            "menu": {"question": q, "options": opt_objs,
                     "selected_n": menu.get("selected_n"),
-                    "source_session": session, "captured_at": captured},
+                    "source_session": session, "captured_at": captured,
+                    # The command the prompt is about, exactly as the detector read it: a client answering via
+                    # /agent-key sends it back as expect.context, and the gateway's check digests both.
+                    "context": menu.get("context") or ""},
            "selected_n": menu.get("selected_n"),
            "chrome": menu.get("chrome"), "instance_id": f"{_digest}:{_n}",
            "created_at": created_iso, "urgency": 2}
@@ -11291,7 +11294,15 @@ def _record_menu_answer(request, session, menu, *, option_n=None, dismissed=Fals
                "dismissed": bool(dismissed), "option_n": option_n,
                "label": (opt or {}).get("label"), "text": (text or "")[:500] or None,
                # An agent answering (X-Actor interactive/automation:<name>) is named; a person is not.
-               "by": _name if _cls in ("interactive", "automation") and _name else None}
+               "by": _name if _cls in ("interactive", "automation") and _name else None,
+               # Which device answered, from the principal (never the body); None = the fleet bearer (the
+               # dashboard through the API, or an agent).
+               "device": _answer_device(request)}
+        try:
+            import answer_telemetry
+            answer_telemetry.log_menu_answer(row)
+        except Exception as _te:  # noqa: BLE001
+            print(f"[watch_gateway] answer_telemetry menu answer failed ({session}): {_te}", file=sys.stderr)
         path = _menu_answer_log()
         path.parent.mkdir(parents=True, exist_ok=True)
         if path.exists() and path.stat().st_size > MENU_ANSWER_LOG_MAX_BYTES:
