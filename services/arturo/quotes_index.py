@@ -37,13 +37,10 @@ _SCHEMA = (
     "CREATE INDEX IF NOT EXISTS idx_doc_src ON doc(src_n)",
     "CREATE VIRTUAL TABLE IF NOT EXISTS fts USING fts5(text, tokenize='porter unicode61')",
     "CREATE TABLE IF NOT EXISTS df (term TEXT PRIMARY KEY, n INTEGER NOT NULL) WITHOUT ROWID",
-    # near-machine (quotes_near): the machine corpus's vectors, and every k-NN skip with what it matched
+    # near-machine (quotes_near): the machine corpus's vectors, and each candidate's cached vector and best match
     "CREATE TABLE IF NOT EXISTS machine_ref (hash TEXT PRIMARY KEY, vec BLOB NOT NULL, ts TEXT, locator TEXT)",
     "CREATE TABLE IF NOT EXISTS cand_near (hash TEXT PRIMARY KEY, vec BLOB NOT NULL, max_cos REAL NOT NULL, "
     "ref_hash TEXT, ref_upto INTEGER NOT NULL)",
-    "CREATE TABLE IF NOT EXISTS skipped_near_machine (candidate_hash TEXT NOT NULL, candidate_locator TEXT NOT NULL, "
-    "ref_hash TEXT NOT NULL, ref_locator TEXT, cos REAL NOT NULL, decided_at TEXT NOT NULL, "
-    "PRIMARY KEY (candidate_hash, candidate_locator))",
 )
 
 

@@ -1,34 +1,32 @@
 """near-machine: a by-elimination turn that MEANS the same as a turn already known to be machine-made (plan step 2,
-round 4). Plain rules keep missing new phrasings of the same fleet prompts; this generalises them.
+rounds 4-6). Plain rules keep missing new phrasings of the same fleet prompts; this generalises them, as a SOFT
+score signal only. By the gate ruling it never skips a turn: a near match is evidence, not proof.
 
-The machine corpus is every transcript turn the CLI reader skipped for a machine reason (MACHINE_REASONS), plus
-the turns the template rules skipped, de-duplicated by norm hash, the newest CORPUS_CAP of each build. Its vectors
-live in quotes_index.db, table machine_ref(hash, vec, ts, locator), embedded with facts_index's MiniLM path (by
-import). The table only grows: a build adds the refs it has not embedded yet, so a turn judged against the refs
-of an earlier run is judged against a superset later (a stored turn never loses its place; reconcile reports one
-that a later ref would have caught as stored_then_near_machine).
+The machine corpus is every transcript turn the CLI reader skipped for an explicit machine marker
+(quotes_sources.MACHINE_REASONS: not attachment-only, not template-derived), with REF_MIN_CHARS+ characters left
+once attachment markers are cut, de-duplicated by norm hash, the newest CORPUS_CAP of each build. Its vectors live
+in quotes_index.db, table machine_ref(hash, vec, ts, locator), embedded with facts_index's MiniLM path (by import,
+through quotes_budget.embed_bounded). The table only grows.
 
-For each candidate quote of NEAR_MIN_CHARS+ normalised characters, the max cosine to machine_ref decides:
-  >= NEAR_SKIP_COS   skipped as `near-machine`, recorded in skipped_near_machine (candidate hash + locator, the
-                     matched ref's hash + locator, the cosine), so every such skip can be traced by hand;
-  >= NEAR_SOFT_COS   kept, with the soft score signal `near-machine-soft` (quotes_score);
-  below              kept.
-Shorter turns go by the rules only: a short line ("rebuild it") says too little for a vector to judge.
+For each candidate quote of NEAR_MIN_CHARS+ normalised characters (attachment markers cut), the max cosine to
+machine_ref is kept in quote_near (quotes.db) with the matched ref's hash and locator, and scores:
+  >= NEAR_SKIP_COS   `near-machine`, weight 0.6;
+  >= NEAR_SOFT_COS   `near-machine-soft`, weight 0.5.
+audit-knn samples those rows (locators and cosine only) for the hand audit.
 
 CPU: the corpus and the candidates are embedded inside quotes_sync's sync / reconcile, which run under the heavy
 job lock with nice 19, cores 6,7 and the embedder capped at 2 threads, like facts_index.
 """
 import random
 import sqlite3
-import time
 
 from services.arturo import facts_index as fi
 from services.arturo import quotes_budget as qb
 from services.arturo import quotes_sources as src
 from services.arturo import quotes_store as qs
 
-# Thresholds on MiniLM cosine. Starting points, to be tuned on the gate's hand audit (audit-knn): raise
-# NEAR_SKIP_COS if more than 1 in 50 sampled skips turns out to be a real operator turn.
+# Thresholds on MiniLM cosine, to be tuned on the gate's hand audit (audit-knn). NEAR_SKIP_COS keeps its name from
+# when it was a skip; it is now the strong soft signal's threshold.
 NEAR_SKIP_COS = 0.92
 NEAR_SOFT_COS = 0.80
 NEAR_MIN_CHARS = 40            # k-NN judges only turns this long (normalised); shorter ones go by the rules
@@ -40,8 +38,9 @@ MACHINE_REASONS = src.MACHINE_REASONS       # see quotes_sources: which skip rea
 
 
 def verdict(cos):
+    """'strong' (the near-machine signal), 'soft' (near-machine-soft) or None. A score input, never a skip."""
     if cos >= NEAR_SKIP_COS:
-        return "skip"
+        return "strong"
     if cos >= NEAR_SOFT_COS:
         return "soft"
     return None
@@ -168,6 +167,7 @@ def nearest(refs, texts, embed, index_path=None, write=False, budget=qb.NO_BUDGE
     out = [(0.0, None)] * len(texts)
     if not len(refs.hashes):
         return out
+    texts = [src.strip_attachments(t) for t in texts]                 # an attachment marker says nothing
     idx = [i for i, t in enumerate(texts) if len(qs.key_text(t)) >= NEAR_MIN_CHARS]
     keys = {i: qs.key_hash(texts[i]) for i in idx}
     cache = _cached(index_path, set(keys.values()))
@@ -210,42 +210,27 @@ def nearest(refs, texts, embed, index_path=None, write=False, budget=qb.NO_BUDGE
     return out
 
 
-# --- the audit trail of k-NN skips --------------------------------------------------------------------------
+# --- the audit trail: the matched ref of every scored quote -------------------------------------------------
 
-def record_skips(index_path, rows):
-    """rows: (candidate_hash, candidate_locator, ref_hash, ref_locator, cos). Idempotent."""
-    if not rows:
-        return
-    from services.arturo import quotes_index  # noqa: PLC0415
-    con = quotes_index._open_rw(index_path)
+def audit_sample(db_path=None, n=50, seed=0, min_cos=None):
+    """n random quotes the k-NN scored (quote_near, max cosine >= min_cos, default NEAR_SKIP_COS), as
+    {candidate_locator, cos, ref_locator}: locators and the cosine only, never text."""
+    db_path = db_path or qs.default_db_path()
+    floor = NEAR_SKIP_COS if min_cos is None else min_cos
     try:
-        with con:
-            con.executemany("INSERT OR IGNORE INTO skipped_near_machine(candidate_hash, candidate_locator, ref_hash, "
-                            "ref_locator, cos, decided_at) VALUES (?, ?, ?, ?, ?, ?)",
-                            [tuple(r) + (time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),) for r in rows])
-    finally:
-        con.close()
-
-
-def _skips(index_path):
-    con = _open(index_path, False)
-    if con is None:
-        return []
-    try:
-        return con.execute("SELECT candidate_locator, cos, ref_locator FROM skipped_near_machine "
-                           "ORDER BY candidate_locator, candidate_hash").fetchall()
+        con = qs.open_ro(db_path)
     except sqlite3.Error:
         return []
+    try:
+        rows = con.execute("SELECT q.locator, n.max_cos, n.ref_locator FROM quote_near n JOIN quotes q "
+                           "USING (quote_id) WHERE n.max_cos >= ? ORDER BY q.locator", (floor,)).fetchall()
+    except sqlite3.Error:
+        rows = []
     finally:
         con.close()
-
-
-def skip_count(index_path):
-    return len(_skips(index_path))
-
-
-def audit_sample(index_path, n=50, seed=0):
-    """n random k-NN skips as {candidate_locator, cos, ref_locator}: locators only, never text."""
-    rows = _skips(index_path)
     pick = random.Random(seed).sample(rows, min(n, len(rows)))
     return [{"candidate_locator": a, "cos": c, "ref_locator": b} for a, c, b in pick]
+
+
+def near_count(db_path=None, min_cos=NEAR_SKIP_COS):
+    return len(audit_sample(db_path, n=10 ** 9, seed=0, min_cos=min_cos))

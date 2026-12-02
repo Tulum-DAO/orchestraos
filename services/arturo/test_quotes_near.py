@@ -22,18 +22,18 @@ class Counting:
         return fake_embed(texts)
 
 
-@pytest.mark.parametrize("cos,want", [(1.0, "skip"), (0.92, "skip"), (0.9199, "soft"), (0.80, "soft"),
+@pytest.mark.parametrize("cos,want", [(1.0, "strong"), (0.92, "strong"), (0.9199, "soft"), (0.80, "soft"),
                                       (0.7999, None), (0.0, None)])
 def test_thresholds(cos, want):
     assert qn.verdict(cos) == want
 
 
 def test_the_machine_corpus_reasons():
-    for r in ("msg-from", "task-notification", "seat-init", "compaction-summary", "hydrate-digest", "template",
-              "template-repeat", "sdk-entrypoint", "msg-id", "bracket-tag", "embedded-inject", "you-were"):
+    for r in ("msg-from", "task-notification", "seat-init", "compaction-summary", "hydrate-digest",
+              "sdk-entrypoint", "msg-id", "bracket-tag", "embedded-inject", "you-were"):
         assert r in qn.MACHINE_REASONS, r
     for r in ("tool-result", "meta", "pasted-only", "empty", "attachment-only", "near-machine", "relayed",
-              "operator-third-person"):
+              "operator-third-person", "template", "template-repeat"):
         assert r not in qn.MACHINE_REASONS, r
 
 
@@ -103,18 +103,25 @@ def test_matrix_rows_are_unit_vectors(tmp_path):
     assert isinstance(src.CLI_SKIP, tuple)
 
 
-def test_skips_are_recorded_for_audit(tmp_path):
-    idx = str(tmp_path / "i.db")
-    qn.record_skips(idx, [("c1", "cand#1", "r1", "ref#1", 0.95), ("c2", "cand#2", "r1", "ref#1", 0.97)])
-    qn.record_skips(idx, [("c1", "cand#1", "r1", "ref#1", 0.95)])                 # same again: no new row
-    rows = qn.audit_sample(idx, n=5, seed=3)
-    assert sorted(r["candidate_locator"] for r in rows) == ["cand#1", "cand#2"]
+def test_audit_sample_reads_scored_quotes_locators_only(tmp_path):
+    db = str(tmp_path / "quotes.db")
+    con = qs.open_db(db)
+    qs.add_conversation(con, {"conv_id": "cli:s", "source": "cli", "source_ref": "s", "meta": {}})
+    for i, cos in enumerate((0.95, 0.97, 0.85)):
+        qs.add_quote(con, {"quote_id": f"q{i}", "source": "cli", "turn_key": f"u{i}", "conv_id": "cli:s", "seq": i,
+                           "ts": qs.iso_utc(i), "speaker": "op-one", "speaker_raw": "user",
+                           "speaker_how": "by-elimination", "text": f"words {i}", "locator": f"cand#{i}", "meta": {}})
+        con.execute("INSERT INTO quote_near VALUES (?, ?, 'r1', 'ref#1')", (f"q{i}", cos))
+    con.commit()
+    con.close()
+    rows = qn.audit_sample(db, n=5, seed=3)
+    assert sorted(r["candidate_locator"] for r in rows) == ["cand#0", "cand#1"]          # the strong ones
     assert set(rows[0]) == {"candidate_locator", "cos", "ref_locator"}                  # never text
-    assert qn.audit_sample(idx, n=1, seed=3) == qn.audit_sample(idx, n=1, seed=3)
-    assert qn.skip_count(idx) == 2
+    assert qn.audit_sample(db, n=1, seed=3) == qn.audit_sample(db, n=1, seed=3)
+    assert qn.near_count(db) == 2 and qn.near_count(db, min_cos=0.8) == 3
 
 
 def test_the_score_and_the_sync_use_the_same_constants():
     from services.arturo import quotes_score, quotes_sync
-    assert quotes_score.NEAR_SOFT_COS == qn.NEAR_SOFT_COS
+    assert quotes_score.NEAR_SOFT_COS == qn.NEAR_SOFT_COS and quotes_score.NEAR_SKIP_COS == qn.NEAR_SKIP_COS
     assert quotes_score.REPEAT_MIN_TIMES == quotes_sync.REPEAT_MIN_TIMES

@@ -43,7 +43,7 @@ def test_count_signals_and_the_combination():
     s, rules = sc.score_text(LONG_TPL, text_convs=2, prefix_convs=3)
     assert rules == ["near-template"] and s == pytest.approx(sc.WEIGHTS["near-template"])
     s, rules = sc.score_text(LONG_TPL, text_convs=3, prefix_convs=3)
-    assert rules == ["became-template"]                                 # the full match subsumes the prefix one
+    assert rules == ["template"] and s == pytest.approx(0.5)            # the full match subsumes the prefix one
     s, rules = sc.score_text("STATUS UPDATE: ask bluebird-dev", text_convs=0)
     w = sc.WEIGHTS
     assert rules == ["shouty-lead", "seat-name"]
@@ -91,7 +91,7 @@ def test_a_turn_that_becomes_a_template_later_is_flagged_on_rescore(tmp_path):
     sc.note_candidates(con, [(th, ph, "cli:s3"), (th, ph, "cli-day:a:2026-08-01"), (th, ph, "cli-day:b:2026-08-01")])
     assert sc.rescore(con) == 1
     s, rules = con.execute("SELECT machine_suspect, rules FROM quote_scores WHERE quote_id = 'q3'").fetchone()
-    assert json.loads(rules) == ["became-template"] and s == pytest.approx(sc.WEIGHTS["became-template"])
+    assert json.loads(rules) == ["template"] and s == pytest.approx(sc.WEIGHTS["template"])
     assert con.execute("SELECT text FROM quotes WHERE quote_id = 'q3'").fetchone()[0] == LONG_TPL   # never deleted
 
 
@@ -116,4 +116,4 @@ def test_rescore_reads_near_cos_and_repeats(tmp_path):
         con.execute("INSERT INTO conv_text_turns VALUES ('cli:s3', ?, ?)", (qs.key_hash(LONG_TPL), f"x{i}"))
     sc.rescore(con)
     rules = {q: json.loads(r) for q, r in con.execute("SELECT quote_id, rules FROM quote_scores")}
-    assert rules["q1"] == ["near-machine-soft"] and rules["q3"] == ["became-template"]
+    assert rules["q1"] == ["near-machine-soft"] and rules["q3"] == ["template-repeat"]

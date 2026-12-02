@@ -106,7 +106,7 @@ def dump(paths):
 
 def test_full_sync_stores_each_source(w):
     rep = sync.sync()
-    assert {s: rep[s]["added"] for s in qs.SOURCES} == {"cli": 4, "cli-day": 2, "voice": 4, "recording": 6}
+    assert {s: rep[s]["added"] for s in qs.SOURCES} == {"cli": 6, "cli-day": 3, "voice": 4, "recording": 6}
     assert q(w, "SELECT DISTINCT speaker FROM quotes WHERE source IN ('cli', 'cli-day')") == [("op-one",)]
 
 
@@ -122,9 +122,10 @@ def test_uuid_dedup_across_a_forked_copy_earliest_file_owns(w):
 def test_session_lost_rows_only_before_the_horizon_and_not_seen_in_transcripts(w):
     rep = sync.sync()
     assert rep["cli-day"]["merged"] == {"cli-text": 1, "transcript-skipped-text": 1, "transcript-uuid": 1}
-    assert rep["cli-day"]["skipped"] == {"actor-hook": 1, "after-horizon": 1, "template": 1}
+    assert rep["cli-day"]["skipped"] == {"actor-hook": 1, "after-horizon": 1}
     day = q(w, "SELECT conv_id, ts, text FROM quotes WHERE source = 'cli-day' ORDER BY ts")
     assert day == [("cli-day:seat-old:2026-08-01", "2026-08-01T10:00:00.000Z", "old words from before the transcripts"),
+                   ("cli-day:seat-old:2026-08-01", "2026-08-01T11:00:00.000Z", TEMPLATE),
                    ("cli-day:bluebird-dev:2026-10-01", "2026-10-01T06:00:00.000Z",
                     "an operator note typed before transcripts existed")]
     assert q(w, "SELECT MIN(ts) FROM cli_seen") == [("2026-10-01T09:00:00.000Z",)]
@@ -132,10 +133,11 @@ def test_session_lost_rows_only_before_the_horizon_and_not_seen_in_transcripts(w
         [("cli", 1)]
 
 
-def test_template_text_in_three_conversations_is_never_stored(w):
-    rep = sync.sync()
-    assert rep["cli"]["skipped"]["template"] == 2
-    assert q(w, "SELECT COUNT(*) FROM quotes WHERE text = ?", TEMPLATE) == [(0,)]
+def test_template_text_in_three_conversations_is_stored_and_scored(w):
+    rep = sync.sync()                                 # the gate ruling: a template only scores, never skips
+    assert "template" not in rep["cli"]["skipped"]
+    rows = q(w, "SELECT s.rules FROM quotes x JOIN quote_scores s USING (quote_id) WHERE x.text = ?", TEMPLATE)
+    assert len(rows) == 3 and all("template" in json.loads(r[0]) for r in rows)
 
 
 def test_a_text_that_becomes_a_template_later_is_scored_not_deleted(w, tmp_path):
@@ -146,11 +148,10 @@ def test_a_text_that_becomes_a_template_later_is_scored_not_deleted(w, tmp_path)
     cli_file(w["cli"], "-work-seats-bluebird-dev", uid(9004), [cli_row(TEMPLATE, 11, session=uid(9004),
                                                                        ts="2026-10-02T08:00:00Z")])
     rep = sync.sync()
-    assert rep["cli"]["skipped"] == {"template": 1}
+    assert rep["cli"]["added"] == 1 and not rep["cli"]["skipped"]
     rows = q(w, "SELECT s.rules FROM quotes q JOIN quote_scores s USING (quote_id) WHERE q.text = ?", TEMPLATE)
-    assert [json.loads(r[0]) for r in rows] == [["became-template"], ["became-template"]]
-    rec = sync.reconcile()
-    assert rec["ok"] is True and rec["cli"]["stored_then_template"] == 2
+    assert [json.loads(r[0]) for r in rows] == [["template"]] * 3          # all three rescored, none deleted
+    assert sync.reconcile()["ok"] is True
 
 
 def test_secrets_never_reach_the_store(w):
@@ -162,8 +163,8 @@ def test_secrets_never_reach_the_store(w):
 
 def test_every_by_elimination_quote_is_scored(w):
     sync.sync()
-    assert q(w, "SELECT COUNT(*) FROM quotes WHERE speaker_how = 'by-elimination'") == [(6,)]
-    assert q(w, "SELECT COUNT(*) FROM quote_scores") == [(6,)]
+    assert q(w, "SELECT COUNT(*) FROM quotes WHERE speaker_how = 'by-elimination'") == [(9,)]
+    assert q(w, "SELECT COUNT(*) FROM quote_scores") == [(9,)]
 
 
 def test_cli_day_alone_needs_the_transcripts_first(w, capsys):
@@ -213,7 +214,7 @@ def test_links_per_conversation_and_inherited_by_quotes(w):
     assert q(w, "SELECT DISTINCT project, company FROM quotes WHERE conv_id = 'recording:rec-1'") == \
         [("bluebird", "acme-co")]
     assert q(w, "SELECT started_at, ended_at FROM conversations WHERE conv_id = ?", f"cli:{A}") == \
-        [("2026-10-01T09:00:00.000Z", "2026-10-01T10:05:00.000Z")]
+        [("2026-10-01T09:00:00.000Z", "2026-10-01T10:20:00.000Z")]
 
 
 @pytest.mark.parametrize("clear_checkpoints", [False, True])
@@ -253,14 +254,13 @@ def test_reconcile_adds_up_with_nothing_unexplained(w):
         r = rec[s]
         assert r["raw"] == sum(r["skipped"].values()) + sum(r["merged"].values()) + r["in_db"], s
         assert r["unexplained"] == 0 and r["missing"] == 0 and r["extra"] == 0, s
-    assert rec["cli"]["skipped"] == {"compaction-summary": 1, "msg-from": 1, "sdk-entrypoint": 1, "template": 2,
-                                     "tmp-project": 1}
+    assert rec["cli"]["skipped"] == {"compaction-summary": 1, "msg-from": 1, "sdk-entrypoint": 1, "tmp-project": 1}
     assert rec["cli"]["merged"] == {"uuid": 1}
-    assert rec["cli-day"]["skipped"] == {"actor-hook": 1, "after-horizon": 1, "template": 1}
+    assert rec["cli-day"]["skipped"] == {"actor-hook": 1, "after-horizon": 1}
     assert rec["cli-day"]["merged"] == {"cli-text": 1, "transcript-skipped-text": 1, "transcript-uuid": 1}
     assert rec["cli"]["machine_marked_stored"] == 0
     assert rec["recording"]["redacted"] == {"turns": 1, "secrets": 1} and rec["cli"]["redacted"]["turns"] == 0
-    assert sum(rec["machine_suspect"].values()) == 6 and rec["unscored"] == 0
+    assert sum(rec["machine_suspect"].values()) == 9 and rec["unscored"] == 0
     assert set(rec["machine_suspect"]) == {"0", "(0,0.3]", "(0.3,0.6]", "(0.6,1]"}
     assert rec["recording"]["recordings"] == {"seen": 2, "no_segments": 0, "all_generic": 1, "diarized_flag": 2}
     assert rec["recording"]["speakers"] == {"mapped": 2, "generic_null": 3, "named_unmatched_null": 1}
@@ -270,21 +270,20 @@ def test_reconcile_sees_what_a_partial_sync_left_out(w):
     sync.sync(source="cli", max_rows=1)
     rec = sync.reconcile()
     assert rec["ok"] is False
-    assert rec["cli"]["missing"] == 3 and rec["cli"]["unexplained"] == 3
+    assert rec["cli"]["missing"] == 5 and rec["cli"]["unexplained"] == 5
     assert rec["voice"]["missing"] == 4
 
 
 def test_cli_entry_points(w, capsys):
     assert sync.main(["sync", "--source", "cli"]) == 0
-    # alone, the transcripts hold the long text in two conversations only: kept, and scored once it is a template
     assert json.loads(capsys.readouterr().out)["cli"]["added"] == 6
     assert sync.main(["sync", "--source", "cli-day"]) == 0
     out = json.loads(capsys.readouterr().out)
     assert isinstance(out.pop("wall_s"), float)
-    assert set(out) == {"cli-day"} and out["cli-day"]["added"] == 2
+    assert set(out) == {"cli-day"} and out["cli-day"]["added"] == 3
     assert sync.main(["status"]) == 0
     st = json.loads(capsys.readouterr().out)
-    assert st["quotes"]["cli-day"] == 2 and st["db_exists"] is True
+    assert st["quotes"]["cli-day"] == 3 and st["db_exists"] is True
     assert sync.main(["reconcile"]) == 1                                 # voice never synced: not reconciled
     assert json.loads(capsys.readouterr().out)["ok"] is False
 
@@ -359,9 +358,9 @@ def test_the_same_long_text_on_three_days_is_a_template(w):
     daily = "Nightly digest: list every open card older than a week and say who owns each one"
     cli_file(w["cli"], "-work-seats-bluebird-dev", uid(9005), [
         cli_row(daily, 20 + i, session=uid(9005), ts=f"2026-10-0{i + 2}T07:00:00Z") for i in range(3)])
-    rep = sync.sync()
-    assert rep["cli"]["skipped"]["template"] == 2 + 3          # the round-2 template plus the daily prompt
-    assert q(w, "SELECT COUNT(*) FROM quotes WHERE text = ?", daily) == [(0,)]
+    sync.sync()
+    rows = q(w, "SELECT s.rules FROM quotes x JOIN quote_scores s USING (quote_id) WHERE x.text = ?", daily)
+    assert len(rows) == 3 and all("template" in json.loads(r[0]) for r in rows)   # one conversation, three days
 
 
 # --- round 4: template-repeat and near-machine ----------------------------------------------------------------
@@ -394,29 +393,18 @@ def _near_world(w):
     ])
 
 
-def test_near_machine_skips_a_paraphrase_keeps_the_rest_and_leaves_an_audit_trail(w, capsys):
+def test_near_machine_scores_and_audit_knn_prints_locators_only(w, capsys):
     _near_world(w)
-    rep = sync.sync()
-    assert rep["cli"]["skipped"]["near-machine"] == 1
-    texts = {r[0] for r in q(w, "SELECT text FROM quotes WHERE conv_id = ?", f"cli:{NEAR_SESSION}")}
-    assert texts == {"please rebuild the nightly index and report back to the fleet, thanks everyone",
-                     "lunch with the design team on friday next week, all of us together"}
-    (cos,) = q(w, "SELECT n.max_cos FROM quote_near n JOIN quotes q USING (quote_id) WHERE q.text LIKE '%thanks%'")[0]
-    assert 0.80 <= cos < 0.92
-    (rules,) = q(w, "SELECT s.rules FROM quote_scores s JOIN quotes q USING (quote_id) WHERE q.text LIKE '%thanks%'")[0]
-    assert "near-machine-soft" in json.loads(rules)
-    con = sqlite3.connect(w["index"])
-    rows = con.execute("SELECT candidate_locator, ref_locator, cos FROM skipped_near_machine").fetchall()
-    con.close()
-    assert len(rows) == 1 and uid(31) in rows[0][0] and uid(30) in rows[0][1] and rows[0][2] >= 0.92
+    sync.sync()
+    rows = q(w, "SELECT x.locator, n.max_cos, n.ref_locator FROM quote_near n JOIN quotes x USING (quote_id) "
+                "WHERE n.max_cos >= 0.92")
+    assert len(rows) == 1 and uid(31) in rows[0][0] and uid(30) in rows[0][2]
     assert sync.main(["audit-knn", "--n", "5", "--seed", "1"]) == 0
-    audit = json.loads(capsys.readouterr().out)
-    assert audit == [{"candidate_locator": rows[0][0], "cos": rows[0][2], "ref_locator": rows[0][1]}]
+    assert json.loads(capsys.readouterr().out) == [{"candidate_locator": rows[0][0], "cos": rows[0][1],
+                                                    "ref_locator": rows[0][2]}]
     rec = sync.reconcile()
-    assert rec["ok"] is True and rec["cli"]["skipped"]["near-machine"] == 1
-    assert rec["cli"]["near_machine_soft_kept"] == 1
-    assert rec["near_machine"]["kept_cos"][">=0.92"] == 0 and rec["near_machine"]["kept_cos"]["[0.8,0.92)"] == 1
-    assert rec["near_machine"]["knn_skips_recorded"] == 1
+    assert rec["ok"] is True and rec["cli"]["near_machine_kept"] == 1 and rec["cli"]["near_machine_soft_kept"] == 1
+    assert rec["near_machine"]["knn_scored_strong"] == 1
 
 
 def test_near_machine_is_idempotent_on_a_cleared_checkpoint_resync(w):

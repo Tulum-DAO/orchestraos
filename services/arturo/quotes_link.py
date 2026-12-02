@@ -48,7 +48,8 @@ class Registry:
         self.people = people                  # slug -> set of normalised names
         self.operator = operator
         self.operator_aliases = operator_aliases
-        self.agents = agents or {}            # seat id -> {"cwd", "parent"} from the fleet registry
+        self.agents = agents or {}            # seat id -> {"cwd", "parent", "role", "tier"} from the fleet registry
+        self.project_pms = set()              # the `pm` of every project
         self._label_index = None
         self._patterns = {}
         self._third = None
@@ -85,6 +86,10 @@ class Registry:
         operator = os.environ.get("QUOTES_OPERATOR", "").strip() or "operator"
         op = {_norm(operator), "operator"} | {_norm(a) for a in os.environ.get("QUOTES_OPERATOR_ALIASES", "").split(",")}
         op |= people.get(operator, set())
+        pms = set()
+        for p in (raw.values() if isinstance(raw, dict) else []):
+            if isinstance(p, dict) and isinstance(p.get("pm"), str) and _norm(p["pm"]):
+                pms.add(_norm(p["pm"]))
         agents = {}
         rawr = _load(od / "registry.json", {})
         rawa = rawr.get("agents") if isinstance(rawr, dict) else None
@@ -93,11 +98,14 @@ class Registry:
                 continue
             entry = {"cwd": os.path.expanduser(a["cwd"]).rstrip("/") if isinstance(a.get("cwd"), str) and a["cwd"]
                      else None,
-                     "parent": _norm(a.get("parent") or a.get("reports_to")) or None}
+                     "parent": _norm(a.get("parent") or a.get("reports_to")) or None,
+                     "role": _norm(a.get("role")) or None, "tier": _norm(a.get("tier")) or None}
             for name in (aid, a.get("name")):
                 if isinstance(name, str) and _norm(name):
                     agents.setdefault(_norm(name), entry)
-        return cls(projects, seats, clients, people, operator, {a for a in op if a}, agents)
+        reg = cls(projects, seats, clients, people, operator, {a for a in op if a}, agents)
+        reg.project_pms = pms
+        return reg
 
     # --- speakers ---------------------------------------------------------------------------------------------
 
@@ -207,6 +215,43 @@ def seat_candidates(cwd, reg):
         i = len(parts) - 1 - parts[::-1].index("seats")
         out += list(parts[i + 1:i + 3][::-1])               # the seat first, then its pm directory
     return [c for n, c in enumerate(out) if c not in out[:n]]
+
+
+# --- seat tier (a soft score signal: the operator types mostly to top-level panes, dev seats get mostly mail) --
+
+DEV_TIERS = ("t2", "t3")
+
+
+def is_pm(seat, reg):
+    a = reg.agents.get(_norm(seat)) or {}
+    return a.get("role") == "pm" or a.get("tier") == "t1" or _norm(seat) in reg.project_pms
+
+
+def seat_tier(seat, reg):
+    """'dev' for a seat under a PM (its registry parent is a PM: role pm, tier T1, or a project's pm) or whose own
+    tier is T2/T3; 'top' for any other registered seat (gm, PMs, an assistant seat); None when unknown."""
+    a = reg.agents.get(_norm(seat))
+    if a is None:
+        return None
+    if a.get("tier") in DEV_TIERS or (a.get("parent") and is_pm(a["parent"], reg)):
+        return "dev"
+    return "top"
+
+
+def seat_tier_for_cwd(cwd, reg):
+    """seat_tier of the seat a working directory belongs to; an unregistered seat directory directly under a
+    PM's directory (`.../seats/<pm>/<seat>`) is a dev seat."""
+    if not cwd:
+        return None
+    for seat in seat_candidates(cwd, reg):
+        if _norm(seat) in reg.agents:
+            return seat_tier(seat, reg)
+    parts = Path(cwd).parts
+    if "seats" in parts:
+        i = len(parts) - 1 - parts[::-1].index("seats")
+        if len(parts) > i + 2 and is_pm(parts[i + 1], reg):
+            return "dev"
+    return None
 
 
 def link_cli(cwd, reg):

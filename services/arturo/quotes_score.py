@@ -1,8 +1,10 @@
 """machine_suspect: how likely a by-elimination quote is machine text after all (plan step 2, round 2).
 
-The hard rules (CLI_SKIP, the template rule) skip a turn before it is stored. These are SOFT signals: none skips
-a turn on its own, they only score it, 0..1, so a reader can filter (quotes_store.search(max_suspect=...)) and the
-gate's hand audit can look at the high end first. Quotes are immutable, so the score lives in its own mutable
+The hard rules (CLI_SKIP, template-repeat) skip a turn before it is stored. These are SOFT signals: none skips a
+turn, they only score it, 0..1, so a reader can filter (quotes_store.search(max_suspect=...)) and the gate's hand
+audit can look at the high end first. By the gate ruling (round 6) the cross-conversation template and the k-NN
+are soft signals too: the operator sends the same long instruction to several seats, and a near match to a
+machine line is evidence, not proof. Quotes are immutable, so the score lives in its own mutable
 table, quote_scores(quote_id, machine_suspect, rules JSON, scored_at), and every sync rescores every quote whose
 speaker_how is 'by-elimination'. A turn that only became a template after it was stored is caught here.
 
@@ -27,8 +29,11 @@ TEXT_RULES = (
 )
 LONG_CHARS = 1500
 WEIGHTS = {name: w for name, w, _, _ in TEXT_RULES}
-WEIGHTS.update({"long": 0.3, "near-template": 0.5, "became-template": 0.9, "near-machine-soft": 0.5})
-RULE_ORDER = [n for n, _, _, _ in TEXT_RULES] + ["long", "near-template", "became-template", "near-machine-soft"]
+WEIGHTS.update({"long": 0.3, "near-template": 0.5, "template": 0.5, "template-repeat": 0.9,
+                "near-machine": 0.6, "near-machine-soft": 0.5, "seat-tier": 0.3})
+RULE_ORDER = [n for n, _, _, _ in TEXT_RULES] + ["long", "near-template", "template", "template-repeat",
+                                                 "near-machine", "near-machine-soft", "seat-tier"]
+NEAR_SKIP_COS = 0.92           # = quotes_near.NEAR_SKIP_COS: the strong k-NN signal (named for its old role)
 NEAR_SOFT_COS = 0.80           # = quotes_near.NEAR_SOFT_COS (kept here so the score has no model imports)
 REPEAT_MIN_TIMES = 4           # = quotes_sync.REPEAT_MIN_TIMES
 
@@ -42,9 +47,10 @@ def template_keys(text):
     return qs.key_hash(text), qs.norm_hash(norm[:TEMPLATE_MIN_CHARS])
 
 
-def score_text(text, text_convs=0, prefix_convs=0, near_cos=0.0):
-    """(score, rule names) for one text, given how many conversations hold the same text / the same prefix, and
-    its max cosine to the machine corpus (quotes_near)."""
+def score_text(text, text_convs=0, prefix_convs=0, near_cos=0.0, repeat=False, dev_seat=False):
+    """(score, rule names) for one text, given how many conversations (or days) hold the same text / the same
+    prefix, its max cosine to the machine corpus (quotes_near), whether its conversation holds it 4+ times
+    (stored before that was so), and whether it was typed into a dev seat (quotes_link.seat_tier)."""
     fired = []
     for name, _, kind, rx in TEXT_RULES:
         if (rx.match(text) if kind == "match" else rx.search(text)):
@@ -52,11 +58,17 @@ def score_text(text, text_convs=0, prefix_convs=0, near_cos=0.0):
     if len(text) > LONG_CHARS:
         fired.append("long")
     if text_convs >= TEMPLATE_MIN_CONVS:
-        fired.append("became-template")
+        fired.append("template")
     elif prefix_convs >= TEMPLATE_MIN_CONVS:
         fired.append("near-template")
-    if near_cos >= NEAR_SOFT_COS:
+    if repeat:
+        fired.append("template-repeat")
+    if near_cos >= NEAR_SKIP_COS:
+        fired.append("near-machine")
+    elif near_cos >= NEAR_SOFT_COS:
         fired.append("near-machine-soft")
+    if dev_seat:
+        fired.append("seat-tier")
     fired.sort(key=RULE_ORDER.index)
     keep = 1.0
     for name in fired:
@@ -89,8 +101,23 @@ def conv_counts(con, text_hashes=None):
     return out
 
 
-def rescore(con):
-    """Score every by-elimination quote; write only rows whose score or rules changed. Returns rows written."""
+def _dev_convs(con, reg):
+    """conv_ids typed into a dev seat: a CLI session by its working directory, a session-lost day by its agent."""
+    if reg is None:
+        return set()
+    from services.arturo import quotes_link as ql  # noqa: PLC0415
+    out = set()
+    for conv_id, meta, lost in con.execute("SELECT conv_id, meta, session_lost FROM conversations WHERE source = 'cli'"):
+        m = json.loads(meta or "{}")
+        tier = ql.seat_tier(m.get("agent"), reg) if lost else ql.seat_tier_for_cwd(m.get("cwd"), reg)
+        if tier == "dev":
+            out.add(conv_id)
+    return out
+
+
+def rescore(con, reg=None):
+    """Score every by-elimination quote; write only rows whose score or rules changed. Returns rows written.
+    `reg` (quotes_link.Registry) enables the seat-tier signal."""
     texts = {h: n for h, n in con.execute("SELECT text_hash, COUNT(*) FROM text_convs GROUP BY text_hash "
                                           "HAVING COUNT(*) >= ?", (TEMPLATE_MIN_CONVS,))}
     for h, _ in con.execute("SELECT text_hash, COUNT(*) FROM text_days GROUP BY text_hash HAVING COUNT(*) >= ?",
@@ -101,16 +128,16 @@ def rescore(con):
     repeats = set(con.execute("SELECT conv_id, text_hash FROM conv_text_turns GROUP BY conv_id, text_hash "
                               "HAVING COUNT(*) >= ?", (REPEAT_MIN_TIMES,)))
     near = dict(con.execute("SELECT quote_id, max_cos FROM quote_near"))
+    dev = _dev_convs(con, reg)
     have = {q: (s, r) for q, s, r in con.execute("SELECT quote_id, machine_suspect, rules FROM quote_scores")}
     writes = []
     for qid, conv, text in con.execute("SELECT quote_id, conv_id, text FROM quotes "
                                        "WHERE speaker_how = 'by-elimination'"):
         keys = template_keys(text)
         tc = texts.get(keys[0], 0) if keys else 0
-        if (conv, qs.key_hash(text)) in repeats:
-            tc = max(tc, TEMPLATE_MIN_CONVS)                # repeated in its own conversation: a template too
         pc = prefixes.get(keys[1], 0) if keys else 0
-        score, rules = score_text(text, tc, pc, near.get(qid, 0.0))
+        score, rules = score_text(text, tc, pc, near.get(qid, 0.0), (conv, qs.key_hash(text)) in repeats,
+                                  conv in dev)
         rj = json.dumps(rules)
         old = have.get(qid)
         if old is None or old[1] != rj or abs(old[0] - score) > 1e-9:

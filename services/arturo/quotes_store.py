@@ -4,6 +4,12 @@ A quote is one turn somebody said or typed, kept word for word with where it cam
 turn (both sides), or a recording segment. facts.db, the ingest and the brain's write paths are not touched;
 dropping this file is the rollback. Nothing in a live path reads it yet (step 4/7 serves it).
 
+BINDING RULE for every reader of this store (the gate ruling after step 2): a quote whose speaker_how is
+'by-elimination' (a CLI turn or a session-lost day row) is never presented as the operator's verbatim words. The
+transcripts cannot prove who typed a turn, and machine text can still pass every rule, so such a quote is at most
+"a turn in the operator's session" and its machine_suspect score (quote_scores) travels with it. It ranks below
+voice quotes and recording quotes with a named speaker, whose speakers come from the source itself.
+
 Tables
   conversations  one row per CLI session, session-lost CLI day, voice thread/conversation, or recording.
   quotes         one row per turn. Provenance never changes (C2): SQLite triggers refuse an UPDATE of any
@@ -183,7 +189,8 @@ SCHEMA = (
     "PRIMARY KEY (prefix_hash, conv_id)) WITHOUT ROWID",
     "CREATE TABLE IF NOT EXISTS conv_text_turns (conv_id TEXT NOT NULL, text_hash TEXT NOT NULL, "
     "quote_id TEXT NOT NULL, PRIMARY KEY (conv_id, text_hash, quote_id)) WITHOUT ROWID",
-    "CREATE TABLE IF NOT EXISTS quote_near (quote_id TEXT PRIMARY KEY, max_cos REAL NOT NULL, ref_hash TEXT)",
+    "CREATE TABLE IF NOT EXISTS quote_near (quote_id TEXT PRIMARY KEY, max_cos REAL NOT NULL, ref_hash TEXT, "
+    "ref_locator TEXT)",
     "CREATE TABLE IF NOT EXISTS scan_cache (path TEXT PRIMARY KEY, sig TEXT NOT NULL, rules_key TEXT NOT NULL, "
     "payload BLOB NOT NULL)",
     "CREATE TABLE IF NOT EXISTS cli_seen (uuid TEXT PRIMARY KEY, raw_hash TEXT, ts TEXT, skipped INTEGER NOT NULL)",
@@ -252,6 +259,9 @@ def open_db(path=None):
     with con:
         for s in SCHEMA:
             con.execute(s)
+        cols = {r[1] for r in con.execute("PRAGMA table_info(quote_near)")}
+        if "ref_locator" not in cols:                     # a store made before round 6
+            con.execute("ALTER TABLE quote_near ADD COLUMN ref_locator TEXT")
     return con
 
 

@@ -120,13 +120,23 @@ _TEXT_RULES = tuple((r, k, p if k == "prefix" else re.compile(p)) for r, k, p in
                     if k in ("prefix", "regex", "search"))
 _TMP_PREFIX = next(p for r, k, p in CLI_SKIP if k == "project-dir")
 
-# Skip reasons whose turns are machine-made wording: the near-machine corpus (quotes_near). Every CLI_SKIP text row,
-# the sdk entrypoint and the template rules. Not tool results, meta or pasted-only (no machine wording), and not
-# `relayed` / `operator-third-person`: those carry the operator's own words, relayed, and as references they
-# would pull genuine operator turns towards "machine".
+# Skip reasons whose turns are machine-made wording: the near-machine corpus (quotes_near). Only explicit-marker
+# machine turns: every CLI_SKIP text row and the sdk entrypoint. Not tool results, meta, pasted-only or
+# attachment-only (no machine wording); not template-derived turns (the operator sends one long instruction to
+# several seats, so a repeated text is not proof of a machine); and not `relayed` / `operator-third-person`: those
+# carry the operator's own words, relayed, and as references they would pull genuine operator turns towards
+# "machine".
 MACHINE_REASONS = frozenset(
     {r for r, k, _ in CLI_SKIP if k in ("prefix", "regex", "search")} - {"relayed"}
-) | {"sdk-entrypoint", "template", "template-repeat"}
+) | {"sdk-entrypoint"}
+REF_MIN_CHARS = 40             # = quotes_near.NEAR_MIN_CHARS: a shorter machine line ("ok") is not a reference
+
+# Skips decided by the words of a turn (audit-skips samples these for a hand check). Not the structural ones
+# (tool-result, meta, sidechain, sdk-entrypoint, tmp-project, no-uuid, actor-*, after-horizon) and not the
+# outcomes that leave no words (unparseable, bad-ts, empty, attachment-only, system-reminder-only).
+TEXT_RULE_SKIPS = frozenset(
+    {r for r, k, _ in CLI_SKIP if k in ("prefix", "regex", "search", "operator")}
+) | {"pasted-only", "template-repeat"}
 MACHINE_TEXT_CHARS = 1000      # = quotes_budget.EMBED_CHARS: MiniLM reads ~256 wordpieces, the rest adds nothing
 
 # Outcomes of the strip steps (not machine markers, so not in CLI_SKIP): attachment-only, pasted-only, empty.
@@ -301,13 +311,23 @@ def seen_hash(raw):
     return qs.key_hash(cut) if len(qs.key_text(cut)) >= SEEN_MIN_CHARS else None
 
 
+_ATTACHED = re.compile(r"\[[^\]\n]{0,200}\battach(?:ed|ment|ments)?\b[^\]\n]{0,200}\]", re.IGNORECASE)
+
+
+def strip_attachments(text):
+    """Text without attachment markers ([IMAGE: ...], [FILE: ...], "[... attached ...]")."""
+    return _ATTACHED.sub("", _ATTACH.sub("", text or ""))
+
+
 def machine_row(raw):
     """(hash, embed text) of a machine turn. Reminders, attachment markers and a telegram tag are cut; the hash
     covers the FULL remaining text (two long prompts that differ only late are two refs); the embed text is its
-    redacted head, cut to MACHINE_TEXT_CHARS of normalised text (all MiniLM would read anyway)."""
-    cut = _TELEGRAM.sub("", _ATTACH.sub("", _REMINDER.sub("", raw or ""))).strip()
+    redacted head, cut to MACHINE_TEXT_CHARS of normalised text (all MiniLM would read anyway). A turn with fewer
+    than REF_MIN_CHARS left gets an empty embed text: it is not a reference."""
+    cut = _TELEGRAM.sub("", strip_attachments(_REMINDER.sub("", raw or ""))).strip()
     head = qr.redact(cut[:MACHINE_TEXT_CHARS * 4])[0]
-    return qs.key_hash(cut), qs.key_text(head)[:MACHINE_TEXT_CHARS]
+    text = qs.key_text(head)[:MACHINE_TEXT_CHARS]
+    return qs.key_hash(cut), (text if len(text) >= REF_MIN_CHARS else "")
 
 
 def machine_text(raw):
@@ -358,6 +378,7 @@ class CliReader(_Reader):
         self.cache = cache             # ScanCache: what an unchanged file yielded last time, by file signature
         self.budget = budget
         self.parsed = 0                # files actually parsed (not served from the cache)
+        self.skip_log = []             # (reason, locator) of every turn skipped by a TEXT_RULE_SKIPS rule
         self.seen = []                 # (uuid, seen_hash, ts, skipped) for EVERY user turn read, skipped ones too
         self.machine = []              # (hash, ts, text, locator) of turns skipped for a MACHINE_REASONS reason
 
@@ -411,13 +432,15 @@ class CliReader(_Reader):
                       file=sys.stderr, flush=True)
 
     def _read_and_cache(self, p, key, sig, first):
-        raw0, skips0, seen0, mach0 = self.raw, Counter(self.skips), len(self.seen), len(self.machine)
+        raw0, skips0, seen0, mach0, log0 = (self.raw, Counter(self.skips), len(self.seen), len(self.machine),
+                                            len(self.skip_log))
         turns = list(self._read(p))
         self.parsed += 1
         if self.cache is not None:
             self.cache.put(key, sig, {"first_ts": first, "raw": self.raw - raw0,
                                       "skips": dict(self.skips - skips0), "seen": self.seen[seen0:],
-                                      "machine": self.machine[mach0:], "turns": [asdict(t) for t in turns]})
+                                      "machine": self.machine[mach0:], "skip_log": self.skip_log[log0:],
+                                      "turns": [asdict(t) for t in turns]})
         return turns
 
     def _replay(self, hit):
@@ -425,6 +448,7 @@ class CliReader(_Reader):
         self.skips.update(hit["skips"])
         self.seen.extend(tuple(r) for r in hit["seen"])
         self.machine.extend(tuple(r) for r in hit["machine"])
+        self.skip_log.extend(tuple(r) for r in hit["skip_log"])
         return [Turn(**d) for d in hit["turns"]]
 
     def _field_reason(self, r, tmp):
@@ -480,6 +504,8 @@ class CliReader(_Reader):
                     self.seen.append((uuid, seen_hash(content), ts, bool(reason)))
                 if reason:
                     self._skip(reason)
+                    if reason in TEXT_RULE_SKIPS:
+                        self.skip_log.append((reason, f"{path}#{uuid}" if uuid else f"{path}:{lineno}"))
                     if reason in MACHINE_REASONS:
                         mh, mt = machine_row(content)
                         if mt:
@@ -505,6 +531,7 @@ class CliDayReader(_Reader):
         self.root = Path(root or default_day_root())
         self.reg = reg
         self.horizon = horizon         # keep only rows before the earliest transcript user turn (None: no cut)
+        self.skip_log = []             # (reason, locator) of every row skipped by a TEXT_RULE_SKIPS rule
 
     def __iter__(self):
         if not self.root.is_dir():
@@ -549,6 +576,8 @@ class CliDayReader(_Reader):
                 reason, text, pasted, channel = clean_cli_text(raw_text, operator_re=self._op_re)
                 if reason:
                     self._skip(reason)
+                    if reason in TEXT_RULE_SKIPS:
+                        self.skip_log.append((reason, f"{path}:{lineno}"))
                     continue
                 text, n_red = qr.redact(text)
                 agent = r.get("agent") or "unknown"
@@ -745,7 +774,7 @@ class RecordingReader(_Reader):
 
 # --- the scan cache -----------------------------------------------------------------------------------------
 
-SCAN_CACHE_VERSION = 1         # bump when what the CLI reader yields changes for the same input
+SCAN_CACHE_VERSION = 2         # bump when what the CLI reader yields changes for the same input
 SCAN_PROGRESS_FILES = 500      # a scan progress line on stderr every this many files
 
 
