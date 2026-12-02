@@ -23,6 +23,7 @@ import sqlite3
 import time
 
 from services.arturo import facts_index as fi
+from services.arturo import quotes_budget as qb
 from services.arturo import quotes_sources as src
 from services.arturo import quotes_store as qs
 
@@ -32,7 +33,7 @@ NEAR_SKIP_COS = 0.92
 NEAR_SOFT_COS = 0.80
 NEAR_MIN_CHARS = 40            # k-NN judges only turns this long (normalised); shorter ones go by the rules
 CORPUS_CAP = 40000             # machine turns embedded per build, newest first
-REF_CHARS = src.MACHINE_TEXT_CHARS
+REF_CHARS = qb.EMBED_CHARS        # what the embedder sees of a ref (the hash covers the full text)
 BATCH = 256
 
 MACHINE_REASONS = src.MACHINE_REASONS       # see quotes_sources: which skip reasons are machine wording
@@ -47,6 +48,7 @@ def verdict(cos):
 
 
 machine_text = src.machine_text
+machine_row = src.machine_row
 
 
 def corpus(rows):
@@ -63,13 +65,26 @@ def corpus(rows):
 
 
 class Refs:
-    def __init__(self, hashes, mat, locators):
+    """The reference vectors. `rowids[i]` is the machine_ref rowid of ref i, or None for one embedded in memory
+    only (a reconcile pass); `upto` is the highest stored rowid, which the candidate cache records."""
+
+    def __init__(self, hashes, mat, locators, rowids=None):
         self.hashes = hashes
         self.mat = mat
         self._loc = dict(zip(hashes, locators))
+        self.rowids = rowids if rowids is not None else [None] * len(hashes)
+        self.upto = max((r for r in self.rowids if r is not None), default=0)
+        self._known = set(hashes)
 
     def locator(self, h):
         return self._loc.get(h)
+
+    def after(self, upto):
+        """Indices of refs stored after rowid `upto`, plus every in-memory one."""
+        return [i for i, r in enumerate(self.rowids) if r is None or r > upto]
+
+    def has(self, h):
+        return h in self._known
 
 
 def _open(index_path, write):
@@ -84,51 +99,114 @@ def _open(index_path, write):
         return None
 
 
-def load_refs(index_path, rows, embed, write=True):
-    """machine_ref after adding the corpus `rows` (hash, ts, text, locator) not embedded yet. write=False (the
-    reconcile pass) embeds the missing ones in memory and writes nothing."""
+def load_refs(index_path, rows, embed, write=True, budget=qb.NO_BUDGET):
+    """machine_ref after adding the corpus `rows` (hash, ts, embed text, locator) not embedded yet. Embeds go
+    through quotes_budget.embed_bounded; each BATCH is committed before the budget is checked, so a stopped build
+    resumes where it stopped. write=False (the reconcile pass) embeds the missing ones in memory only."""
     np = fi._np()
     con = _open(index_path, write)
-    hashes, blobs, locs = [], [], []
+    hashes, blobs, locs, rowids = [], [], [], []
     try:
         if con is not None:
-            for h, v, loc in con.execute("SELECT hash, vec, locator FROM machine_ref ORDER BY hash"):
+            for rid, h, v, loc in con.execute("SELECT rowid, hash, vec, locator FROM machine_ref ORDER BY rowid"):
                 hashes.append(h)
                 blobs.append(v)
                 locs.append(loc)
+                rowids.append(rid)
         have = set(hashes)
         new = [r for r in corpus(rows) if r[0] not in have]
         for i in range(0, len(new), BATCH):
+            if i:
+                budget.check("machine-refs")
             chunk = new[i:i + BATCH]
-            vecs = [fi.to_blob(v) for v in embed([r[2] for r in chunk])]
+            vecs = [fi.to_blob(v) for v in qb.embed_bounded(embed, [r[2] for r in chunk], "machine-refs", budget)]
+            ids = [None] * len(chunk)
             if write:
                 with con:
-                    con.executemany("INSERT OR IGNORE INTO machine_ref(hash, vec, ts, locator) VALUES (?, ?, ?, ?)",
-                                    [(r[0], b, r[1], r[3]) for r, b in zip(chunk, vecs)])
+                    for j, (r, b) in enumerate(zip(chunk, vecs)):
+                        ids[j] = con.execute("INSERT OR IGNORE INTO machine_ref(hash, vec, ts, locator) "
+                                             "VALUES (?, ?, ?, ?)", (r[0], b, r[1], r[3])).lastrowid
             hashes.extend(r[0] for r in chunk)
             blobs.extend(vecs)
             locs.extend(r[3] for r in chunk)
+            rowids.extend(ids)
     finally:
         if con is not None:
             con.close()
     mat = fi.from_blobs(blobs) if blobs else np.zeros((0, fi.DIM), dtype=np.float32)
-    return Refs(hashes, mat, locs)
+    return Refs(hashes, mat, locs, rowids)
 
 
-def nearest(refs, texts, embed):
-    """[(max cosine, matched ref hash)] per text; (0.0, None) for a short text or when there are no refs."""
+def _cached(index_path, hashes):
+    if not index_path or not hashes:
+        return {}
+    con = _open(index_path, False)
+    if con is None:
+        return {}
+    out = {}
+    try:
+        hs = list(hashes)
+        for i in range(0, len(hs), 500):
+            chunk = hs[i:i + 500]
+            for h, v, c, r, u in con.execute(f"SELECT hash, vec, max_cos, ref_hash, ref_upto FROM cand_near WHERE "
+                                             f"hash IN ({', '.join('?' * len(chunk))})", chunk):
+                out[h] = (v, c, r, u)
+    except sqlite3.Error:
+        return {}
+    finally:
+        con.close()
+    return out
+
+
+def nearest(refs, texts, embed, index_path=None, write=False, budget=qb.NO_BUDGET):
+    """[(max cosine, matched ref hash)] per text; (0.0, None) for a short text or when there are no refs.
+
+    With `index_path`, candidate vectors and their best match are cached in cand_near (by text hash): a cached
+    candidate is not embedded again and is compared only with the refs stored since (write=True keeps the cache
+    up to date, batch by batch, so a stopped build resumes)."""
     np = fi._np()
     out = [(0.0, None)] * len(texts)
     if not len(refs.hashes):
         return out
     idx = [i for i, t in enumerate(texts) if len(qs.key_text(t)) >= NEAR_MIN_CHARS]
-    for s in range(0, len(idx), BATCH):
-        part = idx[s:s + BATCH]
-        vecs = np.stack([np.frombuffer(fi.to_blob(v), dtype="<f4") for v in embed([texts[i] for i in part])])
-        sims = vecs @ refs.mat.T
-        best = sims.argmax(axis=1)
-        for j, i in enumerate(part):
-            out[i] = (round(float(sims[j, best[j]]), 6), refs.hashes[int(best[j])])
+    keys = {i: qs.key_hash(texts[i]) for i in idx}
+    cache = _cached(index_path, set(keys.values()))
+    con = _open(index_path, True) if (write and index_path) else None
+    try:
+        for s in range(0, len(idx), BATCH):
+            if s:
+                budget.check("candidates")
+            part = idx[s:s + BATCH]
+            todo = [i for i in part if keys[i] not in cache]
+            fresh = dict(zip(todo, qb.embed_bounded(embed, [texts[i] for i in todo], "candidates", budget)))
+            writes = []
+            for i in part:
+                h = keys[i]
+                hit = cache.get(h)
+                if hit is not None and refs.has(hit[2]) and hit[3] <= refs.upto:
+                    vec, best, ref, upto = np.frombuffer(hit[0], dtype="<f4"), hit[1], hit[2], hit[3]
+                    cols = refs.after(upto)
+                else:
+                    vec = np.frombuffer(hit[0] if hit is not None else fi.to_blob(fresh[i]), dtype="<f4")
+                    best, ref, cols = -1.0, None, list(range(len(refs.hashes)))
+                if cols:
+                    sims = refs.mat[cols] @ vec
+                    j = int(sims.argmax())
+                    if float(sims[j]) > best:
+                        best, ref = round(float(sims[j]), 6), refs.hashes[cols[j]]
+                out[i] = (best, ref)
+                if con is not None and (hit is None or hit[1] != best or hit[2] != ref or hit[3] != refs.upto):
+                    writes.append((h, vec.astype("<f4").tobytes(), best, ref, refs.upto))
+                cache[h] = (vec.astype("<f4").tobytes(), best, ref, refs.upto)
+            if con is not None and writes:
+                with con:
+                    con.executemany("INSERT INTO cand_near(hash, vec, max_cos, ref_hash, ref_upto) VALUES "
+                                    "(?, ?, ?, ?, ?) ON CONFLICT(hash) DO UPDATE SET vec = excluded.vec, max_cos = "
+                                    "excluded.max_cos, ref_hash = excluded.ref_hash, ref_upto = excluded.ref_upto",
+                                    writes)
+    finally:
+        if con is not None:
+            con.close()
     return out
 
 

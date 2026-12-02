@@ -171,6 +171,7 @@ SCHEMA = (
     #                 prefix) appeared in: the template rule's corpus-wide counts
     #   conv_text_turns  which turns of one conversation share a long text (template-repeat)
     #   quote_near    a kept quote's max cosine to the machine corpus, when >= the soft threshold (quotes_near)
+    #   scan_cache    what each transcript file yielded, by file signature (quotes_sources.ScanCache)
     #   cli_seen      every transcript user turn seen, skipped ones included: the cli-day horizon and de-dup
     "CREATE TABLE IF NOT EXISTS quote_scores (quote_id TEXT PRIMARY KEY, machine_suspect REAL NOT NULL, "
     "rules TEXT NOT NULL, scored_at TEXT NOT NULL)",
@@ -183,6 +184,8 @@ SCHEMA = (
     "CREATE TABLE IF NOT EXISTS conv_text_turns (conv_id TEXT NOT NULL, text_hash TEXT NOT NULL, "
     "quote_id TEXT NOT NULL, PRIMARY KEY (conv_id, text_hash, quote_id)) WITHOUT ROWID",
     "CREATE TABLE IF NOT EXISTS quote_near (quote_id TEXT PRIMARY KEY, max_cos REAL NOT NULL, ref_hash TEXT)",
+    "CREATE TABLE IF NOT EXISTS scan_cache (path TEXT PRIMARY KEY, sig TEXT NOT NULL, rules_key TEXT NOT NULL, "
+    "payload BLOB NOT NULL)",
     "CREATE TABLE IF NOT EXISTS cli_seen (uuid TEXT PRIMARY KEY, raw_hash TEXT, ts TEXT, skipped INTEGER NOT NULL)",
     "CREATE INDEX IF NOT EXISTS idx_cli_seen_hash ON cli_seen(raw_hash)",
     # C2: provenance is immutable, quotes are never deleted

@@ -280,6 +280,7 @@ def test_cli_entry_points(w, capsys):
     assert json.loads(capsys.readouterr().out)["cli"]["added"] == 6
     assert sync.main(["sync", "--source", "cli-day"]) == 0
     out = json.loads(capsys.readouterr().out)
+    assert isinstance(out.pop("wall_s"), float)
     assert set(out) == {"cli-day"} and out["cli-day"]["added"] == 2
     assert sync.main(["status"]) == 0
     st = json.loads(capsys.readouterr().out)

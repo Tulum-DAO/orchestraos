@@ -20,8 +20,11 @@ import json
 import os
 import re
 import sqlite3
+import sys
+import time
+import zlib
 from collections import Counter, defaultdict
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 from services.arturo import quotes_redact as qr
@@ -124,7 +127,7 @@ _TMP_PREFIX = next(p for r, k, p in CLI_SKIP if k == "project-dir")
 MACHINE_REASONS = frozenset(
     {r for r, k, _ in CLI_SKIP if k in ("prefix", "regex", "search")} - {"relayed"}
 ) | {"sdk-entrypoint", "template", "template-repeat"}
-MACHINE_TEXT_CHARS = 1200      # MiniLM reads ~256 tokens; the rest of a long prompt adds nothing
+MACHINE_TEXT_CHARS = 1000      # = quotes_budget.EMBED_CHARS: MiniLM reads ~256 wordpieces, the rest adds nothing
 
 # Outcomes of the strip steps (not machine markers, so not in CLI_SKIP): attachment-only, pasted-only, empty.
 PASTED_MIN_CHARS = 12          # ruling 2c: under this many characters left after the cut is pasted-only
@@ -298,12 +301,18 @@ def seen_hash(raw):
     return qs.key_hash(cut) if len(qs.key_text(cut)) >= SEEN_MIN_CHARS else None
 
 
+def machine_row(raw):
+    """(hash, embed text) of a machine turn. Reminders, attachment markers and a telegram tag are cut; the hash
+    covers the FULL remaining text (two long prompts that differ only late are two refs); the embed text is its
+    redacted head, cut to MACHINE_TEXT_CHARS of normalised text (all MiniLM would read anyway)."""
+    cut = _TELEGRAM.sub("", _ATTACH.sub("", _REMINDER.sub("", raw or ""))).strip()
+    head = qr.redact(cut[:MACHINE_TEXT_CHARS * 4])[0]
+    return qs.key_hash(cut), qs.key_text(head)[:MACHINE_TEXT_CHARS]
+
+
 def machine_text(raw):
-    """The text a machine turn is embedded by: reminders, attachment markers and a telegram tag cut, bounded,
-    redacted."""
-    t = _ATTACH.sub("", _REMINDER.sub("", raw or ""))
-    t = _TELEGRAM.sub("", t).strip()[:MACHINE_TEXT_CHARS * 2]
-    return qr.redact(t)[0][:MACHINE_TEXT_CHARS].strip()
+    """The text a machine turn is embedded by (machine_row's embed text)."""
+    return machine_row(raw)[1]
 
 
 def _content_text(content):
@@ -342,10 +351,13 @@ class _Reader:
 class CliReader(_Reader):
     source = "cli"
 
-    def __init__(self, root=None, reg=None, checkpoint=None):
+    def __init__(self, root=None, reg=None, checkpoint=None, cache=None, budget=None):
         super().__init__(checkpoint)
         self.root = Path(root or default_cli_root())
         self.reg = reg
+        self.cache = cache             # ScanCache: what an unchanged file yielded last time, by file signature
+        self.budget = budget
+        self.parsed = 0                # files actually parsed (not served from the cache)
         self.seen = []                 # (uuid, seen_hash, ts, skipped) for EVERY user turn read, skipped ones too
         self.machine = []              # (hash, ts, text, locator) of turns skipped for a MACHINE_REASONS reason
 
@@ -379,11 +391,41 @@ class CliReader(_Reader):
             if self.checkpoint.get(str(p)) == sig:
                 self.unchanged += 1
                 continue
-            todo.append((self._first_ts(p), str(p), p, sig))
-        todo.sort()
-        for _, key, p, sig in todo:
-            yield from self._read(p)
+            hit = self.cache.get(str(p), sig) if self.cache is not None else None
+            todo.append((hit["first_ts"] if hit else self._first_ts(p), str(p), p, sig, hit))
+        todo.sort(key=lambda x: x[:2])
+        t0, n = time.monotonic(), 0
+        for first, key, p, sig, hit in todo:
+            if n and self.budget is not None:
+                self.budget.check("scan")
+            n += 1
+            if hit is not None:
+                turns = self._replay(hit)
+            else:
+                turns = self._read_and_cache(p, key, sig, first)
+            yield from turns
             yield FileDone(self.source, key, sig)
+            if n % SCAN_PROGRESS_FILES == 0:
+                print(json.dumps({"phase": "scan", "files": n, "of": len(todo), "parsed": self.parsed,
+                                  "files_per_s": round(n / max(time.monotonic() - t0, 1e-9), 1)}),
+                      file=sys.stderr, flush=True)
+
+    def _read_and_cache(self, p, key, sig, first):
+        raw0, skips0, seen0, mach0 = self.raw, Counter(self.skips), len(self.seen), len(self.machine)
+        turns = list(self._read(p))
+        self.parsed += 1
+        if self.cache is not None:
+            self.cache.put(key, sig, {"first_ts": first, "raw": self.raw - raw0,
+                                      "skips": dict(self.skips - skips0), "seen": self.seen[seen0:],
+                                      "machine": self.machine[mach0:], "turns": [asdict(t) for t in turns]})
+        return turns
+
+    def _replay(self, hit):
+        self.raw += hit["raw"]
+        self.skips.update(hit["skips"])
+        self.seen.extend(tuple(r) for r in hit["seen"])
+        self.machine.extend(tuple(r) for r in hit["machine"])
+        return [Turn(**d) for d in hit["turns"]]
 
     def _field_reason(self, r, tmp):
         if tmp:
@@ -439,9 +481,9 @@ class CliReader(_Reader):
                 if reason:
                     self._skip(reason)
                     if reason in MACHINE_REASONS:
-                        mt = machine_text(content)
+                        mh, mt = machine_row(content)
                         if mt:
-                            self.machine.append((qs.key_hash(mt), ts, mt, f"{path}#{uuid}"))
+                            self.machine.append((mh, ts, mt, f"{path}#{uuid}"))
                     continue
                 text, n_red = qr.redact(text)
                 session = r.get("sessionId") or path.stem
@@ -699,6 +741,49 @@ class RecordingReader(_Reader):
             yield Turn(src, ref, key, "recording", ts, idx, None, label, "unattributed", text,
                        f"recording:{rid}:{idx}:{start:g}-{end:g}", meta=meta,
                        title=title, map_to=map_to, conv_meta=conv_meta)
+
+
+# --- the scan cache -----------------------------------------------------------------------------------------
+
+SCAN_CACHE_VERSION = 1         # bump when what the CLI reader yields changes for the same input
+SCAN_PROGRESS_FILES = 500      # a scan progress line on stderr every this many files
+
+
+class ScanCache:
+    """What the CLI reader got from each transcript file, keyed by the file's signature (size, mtime) and by a
+    key over the rules that shaped it (CLI_SKIP, the machine reasons, the redaction rules, the operator alias set,
+    the cut limits and SCAN_CACHE_VERSION). A full transcript scan measured ~19 min on the host; with this, a
+    resumed or repeated build parses only new or changed files. Lives in quotes.db (scan_cache); dropping the
+    table only costs a rescan. write=False (reconcile) reads it and never writes."""
+
+    def __init__(self, con, reg, write=True):
+        self.con, self.write = con, write
+        parts = [SCAN_CACHE_VERSION, CLI_SKIP, sorted(MACHINE_REASONS), [(r.kind, r.regex.pattern) for r in qr.RULES],
+                 reg.operator if reg else None, sorted(reg.operator_aliases) if reg else None, PASTED_MIN_CHARS,
+                 SEEN_MIN_CHARS, MACHINE_TEXT_CHARS]
+        self.key = qs.norm_hash(json.dumps(parts, default=str))
+        self.pending = 0
+        if write:
+            con.execute("DELETE FROM scan_cache WHERE rules_key IS NOT ?", (self.key,))
+
+    def get(self, path, sig):
+        try:
+            row = self.con.execute("SELECT payload FROM scan_cache WHERE path = ? AND sig = ? AND rules_key = ?",
+                                   (path, sig, self.key)).fetchone()
+        except sqlite3.Error:
+            return None
+        return json.loads(zlib.decompress(row[0])) if row else None
+
+    def put(self, path, sig, payload):
+        if not self.write:
+            return
+        self.con.execute("INSERT INTO scan_cache(path, sig, rules_key, payload) VALUES (?, ?, ?, ?) ON CONFLICT(path) "
+                         "DO UPDATE SET sig = excluded.sig, rules_key = excluded.rules_key, payload = excluded.payload",
+                         (path, sig, self.key, zlib.compress(json.dumps(payload).encode("utf-8"), 6)))
+        self.pending += 1
+        if self.pending >= 50:
+            self.con.commit()
+            self.pending = 0
 
 
 # --- de-duplication -----------------------------------------------------------------------------------------

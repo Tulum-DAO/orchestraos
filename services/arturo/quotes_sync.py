@@ -40,6 +40,7 @@ import time
 from collections import Counter
 
 from services.arturo import facts_index as fi
+from services.arturo import quotes_budget as qb
 from services.arturo import quotes_index
 from services.arturo import quotes_link as ql
 from services.arturo import quotes_near as qn
@@ -147,14 +148,15 @@ class _CliPlan:
         chars gets its max cosine to it. write_refs=False (reconcile) embeds missing refs in memory only."""
 
     def __init__(self, reg, dedup, want_cli, want_day, cp_cli=None, cp_day=None, db_convs=None, db_repeats=None,
-                 embed=None, write_refs=False, index_path=None):
+                 embed=None, write_refs=False, index_path=None, cache=None, budget=qb.NO_BUDGET):
+        self.budget = budget
         self.items = {"cli": [], "cli-day": []}
         self.readers = {}
         self.verdict = {}
         self.error = None
         self.seen = []
         if want_cli:
-            r = src.CliReader(None, reg, cp_cli)
+            r = src.CliReader(None, reg, cp_cli, cache=cache, budget=budget)
             self.items["cli"] = list(r)
             self.readers["cli"] = r
             self.seen = r.seen
@@ -218,13 +220,16 @@ class _CliPlan:
         for t in self._kept():
             if self.is_template(t) or self.is_repeat(t):
                 if t.source == "cli":
-                    mt = src.machine_text(t.text)
-                    machine.append((qs.key_hash(mt), t.ts, mt, t.locator))
+                    mh, mt = src.machine_row(t.text)
+                    machine.append((mh, t.ts, mt, t.locator))
             else:
                 cands.append(t)
         embed = embed or _LazyEmbed()
-        self.refs = qn.load_refs(index_path or quotes_index.default_index_path(), machine, embed, write=write_refs)
-        self.near = dict(zip((id(t) for t in cands), qn.nearest(self.refs, [t.text for t in cands], embed)))
+        index_path = index_path or quotes_index.default_index_path()
+        self.refs = qn.load_refs(index_path, machine, embed, write=write_refs, budget=self.budget)
+        self.near = dict(zip((id(t) for t in cands),
+                             qn.nearest(self.refs, [t.text for t in cands], embed, index_path=index_path,
+                                        write=write_refs, budget=self.budget)))
 
     def is_template(self, t):
         keys = qsc.template_keys(t.text)
@@ -261,7 +266,7 @@ def _db_repeats(con, keys):
     return out
 
 
-def _store(con, source, items, reader, decide, reg, max_rows, budget):
+def _store(con, source, items, reader, decide, reg, max_rows, budget, clock=qb.NO_BUDGET):
     """Items (Turns and FileDone marks) -> the store. `decide(turn)` returns ("merge", kind), ("skip", reason),
     or ("keep", None). Returns (stats, stopped_early)."""
     st = _new_stats()
@@ -281,6 +286,7 @@ def _store(con, source, items, reader, decide, reg, max_rows, budget):
                         (item.source, item.key, item.sig))
             cp_changes += con.total_changes - before
             con.commit()
+            clock.check(f"store-{source}")
             continue
         t = item
         what, why = decide(t)
@@ -339,72 +345,92 @@ def _exists(con, qid):
     return con.execute("SELECT 1 FROM quotes WHERE quote_id = ?", (qid,)).fetchone() is not None
 
 
-def sync(source=None, max_rows=None, db_path=None, embed=None):
-    """Read the sources into quotes.db, then rescore. Returns {source: stats} for each source run."""
+def sync(source=None, max_rows=None, db_path=None, embed=None, max_minutes=None, clock=None):
+    """Read the sources into quotes.db, then rescore. Returns {source: stats} for each source run.
+
+    max_minutes: stop cleanly at the next batch boundary after that long (everything finished is committed: the
+    scan cache, machine refs, candidate vectors, stored files and their checkpoints); the result then carries
+    "stopped": "time-budget" and the phase it stopped in, and the next run resumes from there."""
     reg = ql.Registry.load(qs.orchestra_dir())
     con = qs.open_db(db_path)
+    budget = qb.Budget(max_minutes, clock)
+    out = {}
     try:
-        dedup = src.Dedup.from_db(con)
-        want = [s for s in SOURCE_ORDER if not source or s == source]
-        out, budget, stopped = {}, [0], False
-        if "cli" in want or "cli-day" in want:
-            index_path = quotes_index.default_index_path()
-            plan = _CliPlan(reg, dedup, "cli" in want, "cli-day" in want, _checkpoints(con, "cli"),
-                            _checkpoints(con, "cli-day"), lambda hs: _db_convs(con, hs),
-                            lambda ks: _db_repeats(con, ks), embed, True, index_path)
-            with con:
-                con.executemany("INSERT OR IGNORE INTO cli_seen(uuid, raw_hash, ts, skipped) VALUES (?, ?, ?, ?)",
-                                [(u, h, ts, int(sk)) for u, h, ts, sk in plan.seen])
-                qsc.note_candidates(con, plan.candidates)
-                con.executemany("INSERT OR IGNORE INTO conv_text_turns(conv_id, text_hash, quote_id) VALUES (?, ?, ?)",
-                                plan.repeat_rows)
-            near_skips = []
-
-            def decide(t):
-                kind = plan.verdict.get(id(t))
-                if kind:
-                    return "merge", kind
-                stored = _exists(con, t.quote_id)
-                if plan.is_template(t) and not stored:
-                    return "skip", "template"
-                if plan.is_repeat(t) and not stored:
-                    return "skip", "template-repeat"
-                cos, ref = plan.near_of(t)
-                if qn.verdict(cos) == "skip" and not stored:
-                    near_skips.append((qs.key_hash(t.text), t.locator, ref, plan.refs.locator(ref), cos))
-                    return "skip", "near-machine"
-                if cos >= qn.NEAR_SOFT_COS:
-                    con.execute("INSERT INTO quote_near(quote_id, max_cos, ref_hash) VALUES (?, ?, ?) "
-                                "ON CONFLICT(quote_id) DO UPDATE SET max_cos = excluded.max_cos, ref_hash = "
-                                "excluded.ref_hash WHERE max_cos IS NOT excluded.max_cos OR ref_hash IS NOT "
-                                "excluded.ref_hash", (t.quote_id, cos, ref))
-                return "keep", None
-            for s in ("cli", "cli-day"):
-                if s not in want or stopped:
-                    continue
-                if s == "cli-day" and plan.error:
-                    out[s] = {"error": plan.error}
-                    continue
-                st, stopped = _store(con, s, plan.items[s], plan.readers[s], decide, reg, max_rows, budget)
-                out[s] = _jsonable(st)
-            qn.record_skips(index_path, near_skips)
-        for s in ("voice", "recording"):
-            if s not in want or stopped:
-                continue
-            st, stopped = _store_stream(con, s, reg, dedup, max_rows, budget)
-            out[s] = _jsonable(st)
-        qsc.rescore(con)
-        with con:
-            con.execute("INSERT INTO meta(key, value) VALUES ('synced_at', ?) ON CONFLICT(key) DO UPDATE SET "
-                        "value = excluded.value", (time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),))
+        return _sync(con, reg, source, max_rows, embed, budget, out)
+    except qb.TimeBudget as e:
+        con.commit()
+        out.update(stopped="time-budget", phase=e.phase)
         return out
     finally:
         con.close()
 
 
-def _store_stream(con, source, reg, dedup, max_rows, budget):
+def _sync(con, reg, source, max_rows, embed, budget, out):
+    dedup = src.Dedup.from_db(con)
+    want = [s for s in SOURCE_ORDER if not source or s == source]
+    clock, budget, stopped = budget, [0], False
+    if "cli" in want or "cli-day" in want:
+        index_path = quotes_index.default_index_path()
+        plan = _CliPlan(reg, dedup, "cli" in want, "cli-day" in want, _checkpoints(con, "cli"),
+                        _checkpoints(con, "cli-day"), lambda hs: _db_convs(con, hs),
+                        lambda ks: _db_repeats(con, ks), embed, True, index_path,
+                        cache=src.ScanCache(con, reg), budget=clock)
+        con.commit()
+        with con:
+            con.executemany("INSERT OR IGNORE INTO cli_seen(uuid, raw_hash, ts, skipped) VALUES (?, ?, ?, ?)",
+                            [(u, h, ts, int(sk)) for u, h, ts, sk in plan.seen])
+            qsc.note_candidates(con, plan.candidates)
+            con.executemany("INSERT OR IGNORE INTO conv_text_turns(conv_id, text_hash, quote_id) VALUES (?, ?, ?)",
+                            plan.repeat_rows)
+        near_skips = []
+
+        def decide(t):
+            kind = plan.verdict.get(id(t))
+            if kind:
+                return "merge", kind
+            stored = _exists(con, t.quote_id)
+            if plan.is_template(t) and not stored:
+                return "skip", "template"
+            if plan.is_repeat(t) and not stored:
+                return "skip", "template-repeat"
+            cos, ref = plan.near_of(t)
+            if qn.verdict(cos) == "skip" and not stored:
+                near_skips.append((qs.key_hash(t.text), t.locator, ref, plan.refs.locator(ref), cos))
+                return "skip", "near-machine"
+            if cos >= qn.NEAR_SOFT_COS:
+                con.execute("INSERT INTO quote_near(quote_id, max_cos, ref_hash) VALUES (?, ?, ?) "
+                            "ON CONFLICT(quote_id) DO UPDATE SET max_cos = excluded.max_cos, ref_hash = "
+                            "excluded.ref_hash WHERE max_cos IS NOT excluded.max_cos OR ref_hash IS NOT "
+                            "excluded.ref_hash", (t.quote_id, cos, ref))
+            return "keep", None
+        for s in ("cli", "cli-day"):
+            if s not in want or stopped:
+                continue
+            if s == "cli-day" and plan.error:
+                out[s] = {"error": plan.error}
+                continue
+            try:
+                st, stopped = _store(con, s, plan.items[s], plan.readers[s], decide, reg, max_rows, budget,
+                                     clock)
+                out[s] = _jsonable(st)
+            finally:
+                qn.record_skips(index_path, near_skips)
+                near_skips.clear()
+    for s in ("voice", "recording"):
+        if s not in want or stopped:
+            continue
+        st, stopped = _store_stream(con, s, reg, dedup, max_rows, budget, clock)
+        out[s] = _jsonable(st)
+    qsc.rescore(con)
+    with con:
+        con.execute("INSERT INTO meta(key, value) VALUES ('synced_at', ?) ON CONFLICT(key) DO UPDATE SET "
+                    "value = excluded.value", (time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),))
+    return out
+
+
+def _store_stream(con, source, reg, dedup, max_rows, budget, clock=qb.NO_BUDGET):
     reader = _reader(source, reg, _checkpoints(con, source))
-    return _store(con, source, reader, reader, _stream_decider(dedup), reg, max_rows, budget)
+    return _store(con, source, reader, reader, _stream_decider(dedup), reg, max_rows, budget, clock)
 
 
 def _redaction(turns):
@@ -412,7 +438,7 @@ def _redaction(turns):
     return {"turns": len(n), "secrets": sum(n)}
 
 
-def reconcile(db_path=None, embed=None):
+def reconcile(db_path=None, embed=None, use_cache=True):
     """Re-read every source from scratch (no writes) and check the store against it. See the module doc."""
     db_path = db_path or qs.default_db_path()
     reg = ql.Registry.load(qs.orchestra_dir())
@@ -434,7 +460,13 @@ def reconcile(db_path=None, embed=None):
         finally:
             con.close()
     dedup = src.Dedup()
-    plan = _CliPlan(reg, dedup, True, True, embed=embed, write_refs=False)
+    cache_con = qs.open_ro(db_path) if (use_cache and os.path.exists(db_path)) else None
+    try:
+        plan = _CliPlan(reg, dedup, True, True, embed=embed, write_refs=False,
+                        cache=src.ScanCache(cache_con, reg, write=False) if cache_con is not None else None)
+    finally:
+        if cache_con is not None:
+            cache_con.close()
     near_hist = {">=0.92": 0, "[0.8,0.92)": 0, "<0.8": 0}
     out, ok = {}, plan.error is None
     for s in SOURCE_ORDER:
@@ -544,6 +576,8 @@ def main(argv=None):
     s = sub.add_parser("sync", help="read the sources into quotes.db (run under the heavy-job lock)")
     s.add_argument("--source", choices=SOURCE_ORDER, default=None)
     s.add_argument("--max-rows", type=int, default=None, help="stop after this many new quotes")
+    s.add_argument("--max-minutes", type=float, default=None,
+                   help="stop cleanly at the next batch boundary after this long; the next run resumes")
     i = sub.add_parser("index", help="embed + FTS-index quotes not yet indexed (run under the heavy-job lock)")
     i.add_argument("--max-rows", type=int, default=None)
     i.add_argument("--batch", type=int, default=256)
@@ -563,9 +597,10 @@ def main(argv=None):
     fi._yield_cpu()
     t0 = time.time()
     if a.cmd == "sync":
-        out = sync(a.source, a.max_rows)
+        out = sync(a.source, a.max_rows, max_minutes=a.max_minutes)
+        out["wall_s"] = round(time.time() - t0, 1)
         print(json.dumps(out, sort_keys=True))
-        return 1 if any("error" in v for v in out.values()) else 0
+        return 1 if any(isinstance(v, dict) and "error" in v for v in out.values()) else 0
     elif a.cmd == "index":
         out = quotes_index.sync(max_rows=a.max_rows, batch=a.batch)
         out["wall_s"] = round(time.time() - t0, 1)

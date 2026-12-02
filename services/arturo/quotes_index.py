@@ -21,6 +21,7 @@ import time
 from pathlib import Path
 
 from services.arturo import facts_index as fi
+from services.arturo import quotes_budget as qb
 from services.arturo import quotes_store as qs
 
 log = logging.getLogger("arturo-quotes-index")
@@ -38,6 +39,8 @@ _SCHEMA = (
     "CREATE TABLE IF NOT EXISTS df (term TEXT PRIMARY KEY, n INTEGER NOT NULL) WITHOUT ROWID",
     # near-machine (quotes_near): the machine corpus's vectors, and every k-NN skip with what it matched
     "CREATE TABLE IF NOT EXISTS machine_ref (hash TEXT PRIMARY KEY, vec BLOB NOT NULL, ts TEXT, locator TEXT)",
+    "CREATE TABLE IF NOT EXISTS cand_near (hash TEXT PRIMARY KEY, vec BLOB NOT NULL, max_cos REAL NOT NULL, "
+    "ref_hash TEXT, ref_upto INTEGER NOT NULL)",
     "CREATE TABLE IF NOT EXISTS skipped_near_machine (candidate_hash TEXT NOT NULL, candidate_locator TEXT NOT NULL, "
     "ref_hash TEXT NOT NULL, ref_locator TEXT, cos REAL NOT NULL, decided_at TEXT NOT NULL, "
     "PRIMARY KEY (candidate_hash, candidate_locator))",
@@ -95,7 +98,7 @@ def sync(quotes_path=None, index_path=None, embed=None, batch=256, max_rows=None
                                (mark, n)).fetchall()
             if not rows:
                 break
-            vecs = embed([t or "" for _, _, t in rows])
+            vecs = qb.embed_bounded(embed, [t or "" for _, _, t in rows], "index")
             with con:
                 for (sn, qid, txt), v in zip(rows, vecs):
                     cur = con.execute("INSERT OR REPLACE INTO doc(quote_id, src_n, vec) VALUES (?, ?, ?)",
@@ -206,7 +209,7 @@ def search_ids(text, k=10, index_path=None, embed=None, depth=DEPTH):
                 "ORDER BY bm25(fts) LIMIT ?", (q, depth))]
         finally:
             con.close()
-    qv = np.frombuffer(fi.to_blob(_embedder(embed)([text])[0]), dtype="<f4")
+    qv = np.frombuffer(fi.to_blob(_embedder(embed)([qb.embed_input(text)])[0]), dtype="<f4")
     sims = mat @ qv
     order = np.argsort(-sims)[:depth]
     floor = fi.min_cos()
