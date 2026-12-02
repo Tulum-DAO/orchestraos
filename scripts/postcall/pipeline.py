@@ -273,7 +273,8 @@ def file_register(ledger, adapter, *, now=None):
             continue            # the last one's push is not known to have gone, or went too recently
         seq = max((r["payload"]["seq"] for r in prior), default=0) + 1
         ledger.plan(Effect(f"repush:{row['id']}:s{seq}", "repush", {
-            "request": row["card_id"], "seq": seq, "title": _still_open(row), "obligation": row["id"]}),
+            "request": row["card_id"], "seq": seq, "title": _still_open(row), "obligation": row["id"],
+            "answered_at": adapter.card_answered_at(row["card_id"])}),
             call_id=None)
     _drop_answered_repushes(ledger)
     ledger.run_pending(adapter)

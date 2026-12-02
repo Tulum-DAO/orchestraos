@@ -85,6 +85,19 @@ def test_an_overdue_offered_row_repushes_its_same_card_once(led, world, monkeypa
     assert _promised(world)["last_reminded_at"] == LATER
 
 
+def test_a_repush_payload_carries_the_answered_at_it_read(led, world, monkeypatch):
+    """The stamp read before planning rides on the payload. None means the card had never been answered."""
+    offer, apr = _offered(led, world, monkeypatch)
+    pipeline.file_register(led, world, now=LATER)
+    (rp,) = _repushes(world, offer.payload["obligation"])
+    assert rp.payload["answered_at"] is None
+    stamp = "2026-12-01T18:04:00+00:00"
+    world.card_answered_at = lambda rid, _apr=apr, _stamp=stamp: _stamp if rid == _apr else None
+    pipeline.file_register(led, world, now=LATER + 3 * DAY + 1)
+    second = _repushes(world, offer.payload["obligation"])[-1]
+    assert second.payload["seq"] == 2 and second.payload["answered_at"] == stamp
+
+
 def test_the_next_repush_waits_three_days_and_takes_the_next_seq(led, world, monkeypatch):
     offer, apr = _offered(led, world, monkeypatch)
     oid = offer.payload["obligation"]
@@ -238,6 +251,66 @@ def test_an_owed_rows_later_reminders_repush_its_one_reminder_card(led, world, m
     assert [(e.payload["request"], e.payload["seq"]) for e in owed_rp] == [(world.find(rem), 1)]
     assert owed_rp[0].payload["title"].startswith("still open: Dana Reyes owes you")
     assert [e.kind for e in world.sent].count("remind") == 1
+
+
+# --- compare-and-set on the way out: the stamp we read, and a refusal that means "apply the answer" ---
+
+STAMP = "2026-12-01T18:04:00+00:00"
+
+
+class _Cli:
+    def __init__(self, returncode, stderr=""):
+        self.returncode, self.stdout, self.stderr = returncode, "", stderr
+
+
+def _repush_effect(**extra):
+    payload = {"request": "apr_synthetic", "seq": 1, "title": "still open: send the pricing deck",
+               "obligation": "obl_synthetic", "answered_at": None}
+    payload.update(extra)
+    return Effect("repush:obl_synthetic:s1", "repush", payload)
+
+
+def _capture_repush(monkeypatch, result):
+    from postcall import effects
+    calls = []
+    monkeypatch.setattr(effects._subprocess, "run", lambda argv, *a, **kw: calls.append(list(argv)) or result)
+    return effects, calls
+
+
+def test_repush_passes_if_answered_at_none_and_a_stamp(monkeypatch):
+    effects, calls = _capture_repush(monkeypatch, _Cli(0))
+    live = effects.Live()
+    assert live.send(_repush_effect()).startswith("repush-apr_synthetic-s1")
+    assert live.send(_repush_effect(answered_at=STAMP)).startswith("repush-apr_synthetic-s1")
+    flags = [argv[argv.index("--if-answered-at") + 1] for argv in calls]
+    assert flags == ["none", STAMP]
+
+
+def test_an_answered_since_exit_drops_the_repush_and_does_not_retry(tmp_path, monkeypatch):
+    from postcall import ledger
+    effects, calls = _capture_repush(monkeypatch, _Cli(
+        4, "REFUSED: answered-since: apr_synthetic was answered at 2026-12-01T18:05:00+00:00 ('Yes'), "
+           "after you read it; apply that answer instead\n"))
+    led = ledger.Ledger(str(tmp_path / "ledger.db"))
+    led.plan(_repush_effect(), call_id=None)
+    led.run_pending(effects.Live())
+    row = led.effects()[0]
+    assert row["state"] == "dropped" and row["attempts"] == 0
+    ledger.Ledger(led.path).run_pending(effects.Live())   # the next sweep
+    assert len(calls) == 1
+
+
+def test_any_other_exit_4_fails_the_repush(tmp_path, monkeypatch):
+    from postcall import ledger
+    effects, calls = _capture_repush(monkeypatch, _Cli(
+        4, "REFUSED: apr_synthetic changed under us: not repushed\n"))
+    led = ledger.Ledger(str(tmp_path / "ledger.db"))
+    led.plan(_repush_effect(), call_id=None)
+    led.run_pending(effects.Live())
+    row = led.effects()[0]
+    assert row["state"] == "sent" and row["attempts"] == 1 and "repush failed rc=4" in row["last_error"]
+    ledger.Ledger(led.path).run_pending(effects.Live())   # the next sweep retries a failure
+    assert len(calls) == 2 and ledger.Ledger(led.path).effects()[0]["attempts"] == 2
 
 
 # --- the live adapter, against the fenced scratch approvals DB with the real CLI ------------------

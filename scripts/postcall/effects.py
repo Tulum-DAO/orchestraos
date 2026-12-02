@@ -13,6 +13,10 @@ class Effect:
     payload: dict = field(default_factory=dict, compare=False)
 
 
+class Dropped(Exception):
+    """The write was refused because its reason went away. Complete the effect as dropped; do not retry."""
+
+
 class Recorder:
     """Test adapter: an in-memory outside world. Touches nothing outside the process."""
 
@@ -51,6 +55,10 @@ class Recorder:
                        for e in self.sent)
 
     def card_notified_at(self, rid):
+        return None
+
+    def card_answered_at(self, rid):
+        """The card's answered_at, or None when it has never been answered. Read-only."""
         return None
 
 
@@ -164,6 +172,9 @@ class Shadow:
     def card_notified_at(self, rid):
         return None
 
+    def card_answered_at(self, rid):
+        return None
+
 
 class Live:
     throttled = True        # ledger holds its cards in quiet hours; no daily cap (gm msg_e9abc29d)
@@ -251,14 +262,24 @@ class Live:
 
     def _send_repush(self, effect):
         """An overdue reminder: the SAME card back to pending with a new title (approval.py repush).
-        Exit 0 = pushed (now or before, or answered since), 6 = the card is updated and the backstop
-        delivers the push, 7 = an earlier try may have gone: all three mean the reminder is out. 4 and
-        anything else = refused or broken: raise, so the effect records the failure."""
+
+        When the payload recorded answered_at, that stamp is passed as --if-answered-at (none when the
+        read saw no answer), so an answer that landed since is refused instead of cleared. Exit 0 =
+        pushed (now or before), 6 = the card is updated and the backstop delivers the push, 7 = an
+        earlier try may have gone: all three mean the reminder is out. Exit 4 whose stderr contains
+        answered-since means the card was answered after the read: Dropped, so it is not retried and
+        the next sweep applies the answer. Any other exit 4, and anything else, raises."""
         p = effect.payload
-        r = _run([_sys.executable, self.cli, "repush", "--id", p["request"], "--from", AUTHOR,
-                  "--title", p["title"], "--seq", str(p["seq"])], capture_output=True, text=True, timeout=120)
+        argv = [_sys.executable, self.cli, "repush", "--id", p["request"], "--from", AUTHOR,
+                "--title", p["title"], "--seq", str(p["seq"])]
+        if "answered_at" in p:
+            argv += ["--if-answered-at", p["answered_at"] if p["answered_at"] else "none"]
+        r = _run(argv, capture_output=True, text=True, timeout=120)
+        err = r.stderr or ""
+        if r.returncode == 4 and "answered-since" in err:
+            raise Dropped(err.strip()[-300:])
         if r.returncode not in (0, 6, 7):
-            raise RuntimeError(f"approval.py repush failed rc={r.returncode}: {(r.stderr or '')[-300:]}")
+            raise RuntimeError(f"approval.py repush failed rc={r.returncode}: {err[-300:]}")
         # 6: the push is the backstop's to deliver later; its time is the card's notified_at, read later.
         return f"repush-{p['request']}-s{p['seq']}" + ("-deferred" if r.returncode == 6 else "")
 
@@ -287,6 +308,10 @@ class Live:
             return _parse(at).timestamp()
         except ValueError:
             return None
+
+    def card_answered_at(self, rid):
+        """The card's answered_at stamp, or None when it has never been answered. Read-only."""
+        return self._ro(self._db(), "SELECT answered_at FROM approval_requests WHERE id=?", (rid,))
 
     def _card_seq(self, rid):
         """The card's repush number (0 = never re-pushed), from evidence.repush.seq; read-only."""
