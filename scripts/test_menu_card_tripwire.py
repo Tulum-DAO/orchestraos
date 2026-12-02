@@ -633,3 +633,27 @@ def test_a_corrupt_state_entry_does_not_stop_every_later_tick(box, tmp_path):
     tick(fleet, 1200.0, killswitch=True)
     assert json.loads((tmp_path / "state.json").read_text())[T.KILLSWITCH_SEAT]["last_seen"] == 1200.0
     assert [s for s, _ in sent] == [T.KILLSWITCH_SEAT]
+
+
+def test_with_the_pickup_off_a_new_prompt_on_a_seat_already_summarised_is_news(box):
+    """r6 SF-1: news is seat + prompt, not seat: a later stuck menu on the same seat sends a fresh summary."""
+    db, sent, tick = box
+    a = {"s": {"state": "waiting", "pending_menu": RM_GUARD}}
+    b = {"s": {"state": "waiting", "pending_menu": {**RM_GUARD, "context": "gh pr merge 792"}}}
+    tick(a, 1000.0, killswitch=True)
+    tick(a, 1061.0, killswitch=True)
+    tick(a, 1200.0, killswitch=True)
+    tick(b, 1300.0, killswitch=True)
+    tick(b, 1361.0, killswitch=True)
+    tick(b, 1500.0, killswitch=True)
+    assert [s for s, _ in sent] == [T.KILLSWITCH_SEAT, T.KILLSWITCH_SEAT]
+    assert "gh pr merge 792" in sent[1][1]
+
+
+def test_a_long_page_keeps_the_question_and_options():
+    """r6 LOW 6: the tail runs top to bottom; a cut must drop the top, never the prompt itself."""
+    text = "\n".join(["─" * 160] * 20) + "\n" + RM_SCREEN
+    body = T.page_body("s", text, 90)
+    assert "Do you want to proceed?" in body and "2. No" in body
+    summary = T.page_body(T.KILLSWITCH_SEAT, "s:\n" + T.summary_tail(text), 0)
+    assert "2. No" in summary

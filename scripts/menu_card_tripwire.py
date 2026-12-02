@@ -222,16 +222,26 @@ def send_argv(session: str, age_s: float, body_path: str) -> list[str]:
             "--subject", f"MENU WITH NO CARD on {session} for {int(age_s)} s", "--body-file", body_path]
 
 
-def _send_gm(session: str, text: str, age_s: float) -> bool:
+def summary_tail(text: str) -> str:
+    """A seat's part of the kill-switch summary: the END of its prompt text, where the question and options are."""
+    return text[-300:]
+
+
+def page_body(session: str, text: str, age_s: float) -> str:
+    """The mail text. The screen tail runs top to bottom, so a cut keeps its end: the question and the options
+    (r6 LOW 6)."""
     if session == KILLSWITCH_SEAT:
-        body = ("MENU CARDS ARE SWITCHED OFF: the surface-pickup kill switch is on or the pickup is disabled, so no "
+        return ("MENU CARDS ARE SWITCHED OFF: the surface-pickup kill switch is on or the pickup is disabled, so no "
                 "menu gets a menu card (permission prompts still page one by one when the gateway has no row up). "
-                f"Seats showing a prompt now:\n{text[:1500]}")
-    else:
-        body = (f"MENU WITH NO CARD: {session} has shown this prompt for {int(age_s)} s with no card for it (no pending "
-                f"card, or no sign the gateway has its permission row on the feed). Shaw ruling: every in-agent menu = "
-                f"a menu card.\n\nPrompt on screen:\n"
-                f"{text[:1500]}\n\nAnswer it via /agent-key or the pane; the bridge defect goes to orchestraos-builder.")
+                f"Seats showing a prompt now:\n{text[:1500]}")       # one tail per seat already (summary_tail)
+    return (f"MENU WITH NO CARD: {session} has shown this prompt for {int(age_s)} s with no card for it (no pending "
+            f"card, or no sign the gateway has its permission row on the feed). Shaw ruling: every in-agent menu = "
+            f"a menu card.\n\nPrompt on screen:\n"
+            f"{text[-1500:]}\n\nAnswer it via /agent-key or the pane; the bridge defect goes to orchestraos-builder.")
+
+
+def _send_gm(session: str, text: str, age_s: float) -> bool:
+    body = page_body(session, text, age_s)
     path = None
     try:
         fd, path = tempfile.mkstemp(prefix="tripwire-", suffix=".txt")
@@ -322,7 +332,7 @@ def check(fleet: dict, now: float | None = None, *, db_path=None, state_path=Non
             perm = isinstance(menu, dict) and menu.get("kind") == "permission"
             if killswitch and not perm:
                 if now - ent["first_seen"] >= GRACE_S:
-                    showing[session] = text              # the summary: menus up past their grace (r5 SF-B)
+                    showing[session] = (text, ent["key"])   # the summary: menus up past their grace (r5 SF-B)
                 continue
             if ent["mailed"] or now - ent["first_seen"] < GRACE_S or now < ent.get("retry_at", 0):
                 continue
@@ -361,11 +371,12 @@ def _after_seats(state: dict, showing: dict, now: float, killswitch: bool, send_
     """The kill-switch summary and the prune, after every seat was looked at."""
     if killswitch:
         ks = state.get(KILLSWITCH_SEAT) or {}
-        new = sorted(set(showing) - set(ks.get("seats") or []))   # a seat not in the last summary is news (r4 SF3)
+        shown = {f"{s}|{k}" for s, (_, k) in showing.items()}
+        new = shown - set(ks.get("prompts") or [])        # a seat + prompt not in a summary yet is news (r6 SF-1)
         if new and now >= ks.get("retry_at", 0):
-            summary = "\n\n".join(f"{s}:\n{t[:300]}" for s, t in sorted(showing.items()))
+            summary = "\n\n".join(f"{s}:\n{summary_tail(t)}" for s, (t, _) in sorted(showing.items()))
             if send_fn(KILLSWITCH_SEAT, summary, 0):
-                ks["mailed"], ks["seats"] = True, sorted(set(ks.get("seats") or []) | set(showing))
+                ks["mailed"], ks["prompts"] = True, sorted(set(ks.get("prompts") or []) | shown)
                 mailed.append(KILLSWITCH_SEAT)
             else:
                 ks["retry_at"] = now + RETRY_AFTER_S
