@@ -106,7 +106,7 @@ def test_a_permission_prompt_the_gateway_served_recently_is_its_card_and_stays_s
 
 
 def test_a_permission_prompt_the_gateway_never_served_pages(box):
-    """gm (b): a perm: row counts only with positive evidence that a client got it."""
+    """gm (b): a perm: row counts only with positive evidence that the gateway had it on the feed."""
     db, sent, tick = box
     fleet = {"pm-intentmagic": {"state": "working", "pending_menu": PERM}}
     tick(fleet, 1000.0)
@@ -495,3 +495,76 @@ def test_a_menu_card_the_agent_filed_itself_does_not_answer_a_screen_prompt(box)
     fleet = {"s": {"state": "working", "pending_menu": None}}
     tick(fleet, 1000.0, screen=RM_SCREEN)
     assert tick(fleet, 1100.0, screen=RM_SCREEN) == ["s"]
+
+
+def _wrap(screen: str, cols: int) -> str:
+    """The screen as tmux redraws it in a narrower window: every line hard-wrapped at cols."""
+    return "\n".join(ln[i:i + cols] for ln in screen.splitlines() for i in range(0, max(len(ln), 1), cols))
+
+
+def test_two_commands_that_differ_only_in_a_number_are_two_prompts(box):
+    """r4 SF1: `gh pr merge 791` and `gh pr merge 792` are different prompts; the second one pages too."""
+    db, sent, tick = box
+    one = RM_SCREEN.replace('rm -rf "$OUT_DIR"/*', 'rm -rf "$OUT_DIR/run-1"/*')
+    two = RM_SCREEN.replace('rm -rf "$OUT_DIR"/*', 'rm -rf "$OUT_DIR/run-2"/*')
+    assert T.prompt_block(one) != T.prompt_block(two)
+    fleet = {"s": {"state": "working", "pending_menu": None}}
+    tick(fleet, 1000.0, screen=one)
+    assert tick(fleet, 1061.0, screen=one) == ["s"]
+    tick(fleet, 1100.0, screen=two)
+    assert tick(fleet, 1161.0, screen=two) == ["s"]
+
+
+def test_two_detector_menus_that_differ_only_in_a_number_are_two_prompts(box):
+    """r4 SF1, the detector path: the identity keeps the digits of the command."""
+    db, sent, tick = box
+    a = {**RM_GUARD, "context": "gh pr merge 791"}
+    b = {**RM_GUARD, "context": "gh pr merge 792"}
+    tick({"s": {"state": "waiting", "pending_menu": a}}, 1000.0)
+    assert tick({"s": {"state": "waiting", "pending_menu": a}}, 1061.0) == ["s"]
+    tick({"s": {"state": "waiting", "pending_menu": b}}, 1100.0)
+    assert tick({"s": {"state": "waiting", "pending_menu": b}}, 1161.0) == ["s"]
+
+
+def test_a_narrow_window_is_the_same_prompt(box):
+    """r4 SF2: Shaw attaching from his phone shrinks the window to ~60 columns; the subagent prompt keeps its key."""
+    db, sent, tick = box
+    narrow = _wrap(PM_INTENTMAGIC_SCREEN, 60)
+    assert len(narrow.splitlines()) > len(PM_INTENTMAGIC_SCREEN.splitlines()) + 3
+    assert T.prompt_block(narrow) == T.prompt_block(PM_INTENTMAGIC_SCREEN)
+    fleet = {"s": {"state": "working", "pending_menu": None}}
+    tick(fleet, 1000.0, screen=PM_INTENTMAGIC_SCREEN)
+    assert tick(fleet, 1061.0, screen=PM_INTENTMAGIC_SCREEN) == ["s"]
+    for t, scr in ((1120.0, narrow), (1180.0, _wrap(PM_INTENTMAGIC_SCREEN, 45)), (1240.0, PM_INTENTMAGIC_SCREEN)):
+        assert tick(fleet, t, screen=scr) == []
+    assert len(sent) == 1
+
+
+def test_long_options_that_wrap_apart_are_still_one_option_block(box):
+    """r4 SF2: options more than 3 lines apart (a long label wrapped) still belong to the one prompt."""
+    screen = RM_SCREEN.replace(" ❯ 1. Yes\n", " ❯ 1. Yes\n      first line of a long label\n      second line\n"
+                                             "      third line\n      fourth line\n")
+    block = T.prompt_block(screen)
+    assert block.startswith("Bashcommand") and 'rm-rf"$OUT_DIR"/*' in block and block.endswith("Esctocancel")
+
+
+def test_with_the_pickup_off_a_permission_prompt_with_no_card_still_pages(box):
+    """r4 SF3: perm: cards come from the gateway, not the pickup; a disabled pickup must not hide them."""
+    db, sent, tick = box
+    fleet = {"x": {"state": "working", "pending_menu": PERM}}
+    tick(fleet, 1000.0, killswitch=True, served_fn=lambda s, m, now: None)
+    assert "x" in tick(fleet, 1061.0, killswitch=True, served_fn=lambda s, m, now: None)
+    assert tick(fleet, 1120.0, killswitch=True, served_fn=lambda s, m, now: 5.0) == []
+
+
+def test_with_the_pickup_off_a_new_seat_showing_a_menu_sends_a_new_summary(box):
+    """r4 SF3: one summary per spell hid every later menu; a new seat in the set is news."""
+    db, sent, tick = box
+    one = {"a": {"state": "waiting", "pending_menu": RM_GUARD}}
+    two = {**one, "b": {"state": "waiting", "pending_menu": RM_GUARD}}
+    tick(one, 1000.0, killswitch=True)
+    tick(one, 1100.0, killswitch=True)
+    tick(two, 1200.0, killswitch=True)
+    tick(two, 1300.0, killswitch=True)
+    assert [s for s, _ in sent] == [T.KILLSWITCH_SEAT, T.KILLSWITCH_SEAT]
+    assert "b:" in sent[1][1]

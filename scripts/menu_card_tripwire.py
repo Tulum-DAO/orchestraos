@@ -40,16 +40,19 @@ _FOOTER_RE = re.compile(r"esc to cancel|enter to select|enter to confirm", re.I)
 _SELECTED_RE = re.compile(r"^\s*[❯›>]\s*\d+\.\s+\S")      # the highlighted option of a live menu
 _COMPOSER_RE = re.compile(r"^\s*[❯>]\s*$")                    # an empty input box: the seat is at its prompt
 #: Lines that end the prompt's context going up: a frame rule, the transcript's tool and result lines, a spinner.
-_ABOVE_STOP_RE = re.compile(r"^\s*(?:[─━]{3,}|[●⎿✻✶✳✢✽·*]\s)")
+_ABOVE_STOP_RE = re.compile(r"^\s*(?:[─━]{3,}|[╭╰]|[●⎿✻✶✳✢✽·*]\s)")
 _DASHED_RE = re.compile(r"^\s*[╌]{3,}\s*$")
 _MARK_RE = re.compile(r"^\s*[❯›>]?\s*(\d+)\.\s*(?:\[[ xX✔✓]?\]\s*)?")   # highlight + checkbox state are not identity
+_OPTION_N_RE = re.compile(r"^\s*[❯›>]?\s*(\d+)\.\s+\S")
+#: A ticking counter in brackets, "(12s · 340 tokens)": the only digits that are not identity (r4 SF1).
+_TICK_RE = re.compile(r"\([^()]*\d+(?:\.\d+)?\s*(?:ms|s|m|h|k?\s*tokens)\b[^()]*\)")
 _KEEP_S = 6 * 3600          # forget a prompt this long after it was last seen, whatever else happened
 ABSENT_TICKS = 3            # a prompt missing for fewer ticks than this is a flicker, not gone (bridge GRACE_TICKS)
 FOOTER_WITHIN = 8           # the prompt's footer or last option sits within this many non-blank lines of the bottom
 SEND_BUDGET_S = 10.0        # stop sending for this tick once mail has taken this long
 SEND_TIMEOUT_S = 8
 RETRY_AFTER_S = 300         # a failed send waits this long before it is tried again
-SERVED_WINDOW_S = 180       # a perm: row served to a client this recently counts as the card
+SERVED_WINDOW_S = 180       # a perm: row the gateway had on its feed this recently counts as the card
 KILLSWITCH_SEAT = "*killswitch*"
 _CODE_ROOT = Path(__file__).resolve().parent.parent
 
@@ -107,25 +110,27 @@ def screen_prompt(screen: str) -> str | None:
 
 
 def prompt_block(text: str) -> str:
-    """The prompt's identity out of a screen tail: up to 8 non-blank lines above the question (its command and
-    reason, stopping at a frame rule or a transcript/spinner line), the question, its options and its footer. Digits
-    outside the option numbers are blanked, so a ticking counter never makes it a new prompt."""
+    """The prompt's identity out of a screen tail: every line above the question up to a frame rule or a
+    transcript/spinner line (its command and reason), the question, its options and its footer, with whitespace,
+    highlight and checkbox state dropped, so a re-wrap, a resize or a moved highlight is the same prompt (r4 SF2).
+    Digits are kept (two commands that differ in a number are two prompts, r4 SF1); only a ticking counter in
+    brackets is blanked."""
     lines = text.splitlines()
-    opts = [i for i, ln in enumerate(lines) if _OPTION_LINE_RE.match(ln)]
+    opts = [(i, int(m.group(1))) for i, ln in enumerate(lines) if (m := _OPTION_N_RE.match(ln))]
     if not opts:
-        return re.sub(r"\d", "#", text.strip())
-    last = first = opts[-1]
-    for i in reversed(opts[:-1]):
-        if first - i > 3:
+        return re.sub(r"\s+", "", _TICK_RE.sub("(#)", text))
+    last, want = opts[-1][0], opts[-1][1] - 1
+    first = last
+    for i, n in reversed(opts[:-1]):                     # the option block is 1..N counted back from the last one,
+        if want < 1 or n != want:                        # however far a wrapped label pushes them apart
             break
-        first = i
+        first, want = i, want - 1
     top = first - 1
     while top > 0 and not lines[top].strip():
         top -= 1
-    above, k = 0, top - 1
-    while k >= 0 and above < 8 and not _ABOVE_STOP_RE.match(lines[k]):
+    k = top - 1
+    while k >= 0 and not _ABOVE_STOP_RE.match(lines[k]):
         if lines[k].strip():
-            above += 1
             top = k
         k -= 1
     bottom = last
@@ -135,12 +140,11 @@ def prompt_block(text: str) -> str:
             break
     out = []
     for ln in lines[max(top, 0):bottom + 1]:
-        m = _OPTION_LINE_RE.match(ln)
         if _DASHED_RE.match(ln):
             continue
-        mk = _MARK_RE.match(ln) if m else None
-        line = (mk.group(1) + "." + re.sub(r"\d", "#", ln[mk.end():])) if mk else re.sub(r"\d", "#", ln)
-        out.append(re.sub(r"\s+", "", line))
+        mk = _MARK_RE.match(ln) if _OPTION_LINE_RE.match(ln) else None
+        line = (mk.group(1) + "." + ln[mk.end():]) if mk else ln
+        out.append(re.sub(r"\s+", "", _TICK_RE.sub("(#)", line)))
     return "".join(out)                                  # a re-wrap or resize is the same prompt (menu_identity)
 
 
@@ -161,7 +165,7 @@ def prompt_text(status: dict, capture_fn) -> tuple[str, str] | None:
     menu = status.get("pending_menu")
     if isinstance(menu, dict) and menu:
         text = _menu_text(menu)
-        return text, "menu\n" + re.sub(r"\d", "#", text)
+        return text, "menu\n" + _TICK_RE.sub("(#)", text)
     return None
 
 
@@ -223,13 +227,16 @@ def send_argv(session: str, age_s: float, body_path: str) -> list[str]:
 def _send_gm(session: str, text: str, age_s: float) -> bool:
     if session == KILLSWITCH_SEAT:
         body = ("MENU CARDS ARE SWITCHED OFF: the surface-pickup kill switch is on or the pickup is disabled, so no "
-                f"menu on any seat gets a card. Seats showing a prompt now:\n{text[:1500]}")
+                "menu gets a menu card (permission prompts still page one by one when the gateway has no row up). "
+                f"Seats showing a prompt now:\n{text[:1500]}")
     else:
-        body = (f"MENU WITH NO CARD: {session} has shown this prompt for {int(age_s)} s and has no card a device can "
-                f"answer (Shaw ruling: every in-agent menu = a menu card).\n\nPrompt on screen:\n"
+        body = (f"MENU WITH NO CARD: {session} has shown this prompt for {int(age_s)} s with no card for it (no pending "
+                f"card, or no sign the gateway has its permission row on the feed). Shaw ruling: every in-agent menu = "
+                f"a menu card.\n\nPrompt on screen:\n"
                 f"{text[:1500]}\n\nAnswer it via /agent-key or the pane; the bridge defect goes to orchestraos-builder.")
-    fd, path = tempfile.mkstemp(prefix="tripwire-", suffix=".txt")
+    path = None
     try:
+        fd, path = tempfile.mkstemp(prefix="tripwire-", suffix=".txt")
         with os.fdopen(fd, "w") as fh:
             fh.write(body)
         r = subprocess.run(send_argv(session, age_s, path), capture_output=True, text=True, timeout=SEND_TIMEOUT_S)
@@ -241,7 +248,11 @@ def _send_gm(session: str, text: str, age_s: float) -> bool:
         print(f"[menu-card-tripwire] send failed: {e!r}", file=sys.stderr)
         return False
     finally:
-        os.unlink(path)
+        if path:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
 
 
 def _save(state_path: Path, state: dict) -> None:
@@ -310,7 +321,9 @@ def check(fleet: dict, now: float | None = None, *, db_path=None, state_path=Non
             if isinstance(menu, dict) and menu:
                 ent["menu"] = menu
             menu = menu if isinstance(menu, dict) and menu else ent.get("menu")
-            if killswitch or ent["mailed"] or now - ent["first_seen"] < GRACE_S or now < ent.get("retry_at", 0):
+            # The kill switch stops menu cards, not the gateway's perm: rows: those still page per seat (r4 SF3).
+            perm = isinstance(menu, dict) and menu.get("kind") == "permission"
+            if (killswitch and not perm) or ent["mailed"] or now - ent["first_seen"] < GRACE_S or now < ent.get("retry_at", 0):
                 continue
             card = card_for(db_path, session, menu, now, served_fn)
             if card:
@@ -335,10 +348,11 @@ def check(fleet: dict, now: float | None = None, *, db_path=None, state_path=Non
         log(f"{len(errors)} seat(s) not checked: {'; '.join(errors[:5])}")
     if killswitch:
         ks = state.get(KILLSWITCH_SEAT) or {}
-        if showing and not ks.get("mailed") and now >= ks.get("retry_at", 0):
+        new = sorted(set(showing) - set(ks.get("seats") or []))   # a seat not in the last summary is news (r4 SF3)
+        if new and now >= ks.get("retry_at", 0):
             summary = "\n\n".join(f"{s}:\n{t[:300]}" for s, t in sorted(showing.items()))
             if send_fn(KILLSWITCH_SEAT, summary, 0):
-                ks["mailed"] = True
+                ks["mailed"], ks["seats"] = True, sorted(set(ks.get("seats") or []) | set(showing))
                 mailed.append(KILLSWITCH_SEAT)
             else:
                 ks["retry_at"] = now + RETRY_AFTER_S
