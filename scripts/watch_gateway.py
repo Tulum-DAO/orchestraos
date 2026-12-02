@@ -4083,6 +4083,9 @@ def _away_scan(data: bytes):
     return AF.scan_secrets(data, fleet_token=gateway_token() or "", device_hashes=_agent_file_device_hashes())
 
 
+_AWAY_AGENT_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}")
+
+
 async def handle_away(request):
     """GET /away?anchor=action|screen: the "While you were away" card (RFC 0002, scripts/away.py).
     Read scope. Uses the agents cache, as /briefing does, so it never waits on a fleet scan."""
@@ -4093,11 +4096,15 @@ async def handle_away(request):
     mode = request.query.get("anchor") or "action"
     if mode not in ("action", "screen"):
         return _json({"ok": False, "error": "anchor must be action or screen"}, status=400)
+    # ?agent=<id>: that agent's card (your last action toward it, its own items); absent = the fleet card.
+    agent = request.query.get("agent")
+    if agent is not None and not _AWAY_AGENT_RE.fullmatch(agent):
+        return _json({"ok": False, "error": "agent must be an agent id"}, status=400)
     agents = _agents_cache["data"] or []
 
     def _build():
         store = ApprovalStore(); store.migrate()
-        return AW.build(ORCH_DIR, agents, store.pending_to_notify(), mode=mode, scan=_away_scan)
+        return AW.build(ORCH_DIR, agents, store.pending_to_notify(), mode=mode, scan=_away_scan, agent=agent)
     return _json(await asyncio.get_event_loop().run_in_executor(None, _build))
 
 
@@ -11484,16 +11491,22 @@ def _record_menu_answer(request, session, menu, *, option_n=None, dismissed=Fals
         opt = next((o for o in (menu.get("options") or [])
                     if isinstance(o, dict) and str(o.get("n")) == str(option_n)), None) if option_n else None
         _cls, _name = _parse_actor(request)
+        device = _answer_device(request)
+        # The dashboard's API answers as the fleet bearer and names the person: X-Actor operator:web:<user>. Only
+        # the fleet bearer may say so (a paired device is its own principal), and it is "web", never a device.
+        web = device is None and _cls == "operator" and (_name or "").split(":", 1)[0] == "web"
+        web_user = (_name.split(":", 1)[1].strip()[:48] or None) if web and ":" in _name else None
         from datetime import datetime as _dt, timezone as _tz
         row = {"session": session, "at": _dt.now(_tz.utc).isoformat(),
                "kind": menu.get("kind"), "question": (menu.get("question") or "")[:500],
                "dismissed": bool(dismissed), "option_n": option_n,
                "label": (opt or {}).get("label"), "text": (text or "")[:500] or None,
-               # An agent answering (X-Actor interactive/automation:<name>) is named; a person is not.
-               "by": _name if _cls in ("interactive", "automation") and _name else None,
+               # An agent answering (X-Actor interactive/automation:<name>) is named; so is the person the API names.
+               "by": _name if _cls in ("interactive", "automation") and _name else web_user,
                # Which device answered, from the principal (never the body); None = the fleet bearer (the
                # dashboard through the API, or an agent).
-               "device": _answer_device(request)}
+               "device": device,
+               "surface": "web" if web else None}
         try:
             import answer_telemetry
             answer_telemetry.log_menu_answer(row)

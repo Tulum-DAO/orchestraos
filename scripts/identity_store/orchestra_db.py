@@ -571,7 +571,11 @@ def adopt_identity(conn, ident: dict, now: str = None) -> int:
     than silently reverted (which would orphan the live agent). Reuses the
     same-txn stale-sid take-over (an adopted identity may carry a sid a stale row
     still holds — ob rider). Raises IdentityAdoptionError if a required NOT NULL
-    field is absent (caller then HARD-FAILS). Returns the generation id."""
+    field is absent (caller then HARD-FAILS). Returns the generation id.
+
+    A new generation row records spawned_at (this call's timestamp) and
+    spawned_by (ident["spawned_by"], else NULL). An existing (root, generation)
+    row is not rewritten: those columns stay as they are, including NULL."""
     missing = [k for k in _REQUIRED_ADOPT if not ident.get(k)]
     if missing:
         raise IdentityAdoptionError(
@@ -588,14 +592,16 @@ def adopt_identity(conn, ident: dict, now: str = None) -> int:
             "SELECT id FROM generations WHERE root=? AND generation=?",
             (ident["root"], ident["generation"])).fetchone()
         if existing:
+            # Birth columns are insert-only. A second adopt must not refresh them.
             gid = existing["id"]
         else:
             _clear_sid_holder(conn, ident.get("session_id"))
             gid = conn.execute(
-                "INSERT INTO generations (root, generation, session_id, model) "
-                "VALUES (?, ?, ?, ?)",
+                "INSERT INTO generations "
+                "(root, generation, session_id, model, spawned_at, spawned_by) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
                 (ident["root"], ident["generation"], ident.get("session_id"),
-                 ident["model"])).lastrowid
+                 ident["model"], now, ident.get("spawned_by"))).lastrowid
         conn.execute(
             "INSERT INTO runtime_state (generation_id, status, last_updated) "
             "VALUES (?, 'online', ?) "

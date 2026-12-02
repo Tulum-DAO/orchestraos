@@ -328,6 +328,73 @@ def mark_dropped(oid: str, path: Optional[str] = None) -> None:
     _set(oid, path, status="dropped")
 
 
+_DUE_DATE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
+def _require_due_date(by_when: object) -> str:
+    if not isinstance(by_when, str) or _DUE_DATE.fullmatch(by_when) is None:
+        raise ValueError(f"by_when must be YYYY-MM-DD, not {by_when!r}")
+    try:
+        datetime.strptime(by_when, "%Y-%m-%d")
+    except ValueError:
+        raise ValueError(f"by_when must be YYYY-MM-DD, not {by_when!r}") from None
+    return by_when
+
+
+def _due_source_ref(con: sqlite3.Connection, oid: str, by_when: str, now: int) -> str:
+    base = f"due:{oid}:{by_when}:{now}"
+    ref = base
+    n = 0
+    while con.execute("SELECT 1 FROM evidence WHERE source_ref=?", (ref,)).fetchone():
+        n += 1
+        ref = f"{base}:{n}"
+    return ref
+
+
+def update_due(oid: str, by_when: str, evidence: str = "", now: Optional[int] = None,
+               path: Optional[str] = None) -> bool:
+    """Overwrite by_when on an open row. Returns True when the row changed.
+
+    by_when is YYYY-MM-DD; anything else raises ValueError. A done row, a dropped
+    row, or a missing id returns False and writes nothing. The same date again is
+    a no-op. A later date clears last_reminded_at; an earlier date keeps it.
+    Non-empty evidence is attached the same way record() attaches a follow-up
+    (one evidence row and one attach_log row). No new table.
+    """
+    by_when = _require_due_date(by_when)
+    now_i = int(now if now is not None else time.time())
+    con = connect(path)
+    try:
+        with con:
+            row = con.execute("SELECT * FROM obligations WHERE id=?", (oid,)).fetchone()
+            if row is None or row["status"] not in OPEN_STATUSES:
+                return False
+            if row["by_when"] == by_when:
+                return False
+            later = bool(row["by_when"]) and by_when > row["by_when"]
+            if later:
+                con.execute(
+                    "UPDATE obligations SET by_when=?, updated_at=?, last_reminded_at=NULL WHERE id=?",
+                    (by_when, now_i, oid))
+            else:
+                con.execute(
+                    "UPDATE obligations SET by_when=?, updated_at=? WHERE id=?",
+                    (by_when, now_i, oid))
+            if evidence:
+                ref = _due_source_ref(con, oid, by_when, now_i)
+                con.execute(
+                    "INSERT INTO attach_log (obligation_id, source, source_ref, method, score, at)"
+                    " VALUES (?,?,?,?,?,?)",
+                    (oid, "due", ref, "explicit", None, now_i))
+                con.execute(
+                    "INSERT INTO evidence (obligation_id, source, source_ref, sender, label, ts,"
+                    " excerpt, added_at) VALUES (?,?,?,?,?,?,?,?)",
+                    (oid, "due", ref, row["person"], None, now_i, evidence, now_i))
+        return True
+    finally:
+        con.close()
+
+
 # --------------------------------------------------------------------------- reads
 
 _PUBLIC_COLS = ("id, person, what, direction, kind, by_when, owning_agent, offer, status, card_id,"

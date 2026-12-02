@@ -47,8 +47,13 @@ function proxyTo(base,req,res,timeoutMs){const u=base+req.url;const o=new URL(u)
 // MODEL_PUT_TIMEOUT_MS): wait longer than the API does for it, so the picker hears its answer.
 const MODEL_PUT_PROXY_TIMEOUT_MS=60000;
 function isModelPut(req){return req.method==="PUT"&&/^\/api\/agents\/[^/?]+\/model(\?|$)/.test(req.url||"");}
+// POST /api/agents/:id/menu-submit waits while the gateway replays a multi-part answer key by key (the API waits 60 s,
+// api/src/routes/agents.ts MENU_SUBMIT_PROXY_TIMEOUT_MS): wait longer than the API, so the card hears the API's answer
+// and never a 502 "upstream unreachable" for an answer that is still landing.
+const MENU_SUBMIT_PROXY_TIMEOUT_MS=65000;
+function isMenuSubmit(req){return req.method==="POST"&&/^\/api\/agents\/[^/?]+\/menu-submit(\?|$)/.test(req.url||"");}
 function isStatusStream(req){return req.method==="GET"&&(req.url||"").split("?")[0]==="/api/status/stream";}
-function proxyToLocal(req,res){if(isStatusStream(req))return proxyTo(VPS_API,req,res,0);proxyTo(VPS_API,req,res,isModelPut(req)?MODEL_PUT_PROXY_TIMEOUT_MS:undefined);}
+function proxyToLocal(req,res){if(isStatusStream(req))return proxyTo(VPS_API,req,res,0);proxyTo(VPS_API,req,res,isModelPut(req)?MODEL_PUT_PROXY_TIMEOUT_MS:isMenuSubmit(req)?MENU_SUBMIT_PROXY_TIMEOUT_MS:undefined);}
 
 const server = http.createServer((req,res)=>{
   // Exact only: do not turn the dashboard into a generic unauthenticated gateway proxy.
