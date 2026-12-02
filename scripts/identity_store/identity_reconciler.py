@@ -27,6 +27,7 @@ only (DEC section 4).
 import argparse
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -58,6 +59,10 @@ _LOG_REL = os.path.join("logs", "identity-reconciler.log")
 _HYST_REL = os.path.join("state", "identity-reconciler-hysteresis.json")
 _ALARM_DEDUPE_REL = os.path.join("state", "identity-reconciler-alarm-dedupe.json")
 _ALARM_TTL_S = 24 * 3600   # re-alarm an unchanged (seat, reason, state) after 24h
+# A generation spawned less than this long ago may not have a runtime session yet.
+# Unresolvable then means not yet: logged, not alarmed, retried on the next pass.
+SID_BIRTH_WINDOW_S = 120.0
+_ALIAS_RE = re.compile(r"^(.+)-g(\d+)$")   # a green alias root `{root}-g{N}`
 
 FLEET_GUARD_TESTS = [
     "scripts/identity_store/test_fleet_archive_status_cross_file.py",
@@ -489,9 +494,38 @@ def _foreign_generation_holder(orchestra_dir, root, canonical_gen_id, sid):
     return row is not None and row["id"] != canonical_gen_id
 
 
+def _tmux_session_created(session):
+    """Epoch seconds the tmux session was created, or None."""
+    env = {k: v for k, v in os.environ.items() if k != "TMUX"}
+    try:
+        r = subprocess.run(
+            ["tmux", "display-message", "-p", "-t", f"={session}:", "#{session_created}"],
+            capture_output=True, text=True, timeout=5, env=env)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    v = r.stdout.strip()
+    return float(v) if r.returncode == 0 and v.isdigit() else None
+
+
+def _age_s(spawned_at, now):
+    """Seconds since an ISO-8601 spawned_at, or None when it is missing or unreadable.
+    An unknown age is never young: the caller alarms as before."""
+    from datetime import datetime, timezone
+    if not isinstance(spawned_at, str) or not spawned_at:
+        return None
+    try:
+        t = datetime.fromisoformat(spawned_at.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if t.tzinfo is None:
+        t = t.replace(tzinfo=timezone.utc)
+    return now - t.timestamp()
+
+
 def sid_resolve_pass(orchestra_dir, *, apply, wal_dir=None, live_roots=None,
                      resolve_registry=None, register_sid_fn=None, send_fn=None,
-                     foreign_holder_fn=None, now_fn=None, dedupe_state=None):
+                     foreign_holder_fn=None, now_fn=None, dedupe_state=None,
+                     session_created_fn=None):
     """``live_roots`` are the confirmed-online, non-skipped seats from step 2
     (the ~30-35). ``resolve_registry`` defaults to CID_RESOLVER_REGISTRY.
 
@@ -540,13 +574,25 @@ def sid_resolve_pass(orchestra_dir, *, apply, wal_dir=None, live_roots=None,
     try:
         rows = {r["root"]: dict(r) for r in conn.execute(
             "SELECT c.root AS root, c.generation_id AS generation_id, "
-            "g.session_id AS session_id, l.runtime AS runtime "
+            "g.session_id AS session_id, l.runtime AS runtime, "
+            "c.tmux_session AS tmux_session, g.spawned_at AS spawned_at "
             "FROM canonical c JOIN generations g ON g.id = c.generation_id "
             "LEFT JOIN lineages l ON l.root = c.root WHERE g.retired_at IS NULL")}
+        # A green is resolved under its alias root `{root}-g{N}`, whose own
+        # generation row carries no spawned_at. The spawn time is on the
+        # provisional row (root, generation N). No such row: the age stays unknown.
+        for r in rows.values():
+            m = None if r.get("spawned_at") else _ALIAS_RE.match(r["root"])
+            if m:
+                prov = conn.execute(
+                    "SELECT spawned_at FROM generations WHERE root=? AND generation=?",
+                    (m.group(1), int(m.group(2)))).fetchone()
+                if prov:
+                    r["spawned_at"] = prov["spawned_at"]
     finally:
         conn.close()
 
-    fixed, unresolved, ambiguous_foreign, skipped_unknown_runtime = [], [], [], []
+    fixed, unresolved, ambiguous_foreign, skipped_unknown_runtime, too_young = [], [], [], [], []
     for root in sorted(live_roots or []):
         r = rows.get(root)
         if r is None:
@@ -562,6 +608,27 @@ def sid_resolve_pass(orchestra_dir, *, apply, wal_dir=None, live_roots=None,
             cid = None
             _notice(root, f"error|{e}", f"sid-resolve error for {root}: {e} — no write")
         if not cid:
+            _age = _age_s(r.get("spawned_at"), now)
+            if _age is None and r.get("tmux_session"):
+                # No spawned_at: a fresh seat can be adopted without one. The tmux
+                # session was created when the seat was spawned. Unknown here too
+                # means alarm as before.
+                try:
+                    _created = (session_created_fn or _tmux_session_created)(r["tmux_session"])
+                except Exception:  # noqa: BLE001
+                    _created = None
+                _age = None if _created is None else now - _created
+            if _age is not None and 0 <= _age < SID_BIRTH_WINDOW_S:
+                too_young.append(root)
+                _line = (f"[identity-reconciler] sid-resolve {root}: too young "
+                         f"({int(_age)} s since spawn < {int(SID_BIRTH_WINDOW_S)} s), "
+                         f"next pass — no alarm, no write")
+                print(_line, flush=True)
+                try:
+                    _append_log_line(orchestra_dir, _line)
+                except OSError:
+                    pass
+                continue
             unresolved.append(root)
             _notice(root, "unresolvable",
                    f"sid-resolve UNRESOLVABLE/AMBIGUOUS for {root} (runtime={runtime}) "
@@ -598,6 +665,7 @@ def sid_resolve_pass(orchestra_dir, *, apply, wal_dir=None, live_roots=None,
     return {"applied": bool(apply), "fixed": fixed, "unresolved": unresolved,
             "ambiguous_foreign_generation": ambiguous_foreign,
             "skipped_unknown_runtime": skipped_unknown_runtime,
+            "too_young": too_young,
             "alarms_suppressed": suppressed}
 
 
@@ -774,7 +842,27 @@ def main(argv=None):
         print(format_dry_run_report(report))
     else:
         print(json.dumps(report.get("summary", {}), indent=2))
+        _card_hygiene_step(a.dir)
     return 0
+
+
+def _card_hygiene_step(orchestra_dir):
+    """Run card hygiene after an applied pass.
+
+    The script beside the data dir may be a symlink. Its imports live beside
+    the symlink target, so that directory is placed on sys.path before the
+    import. A failure is logged and never fails the pass."""
+    try:
+        scripts_dir = os.path.join(orchestra_dir, "scripts")
+        target_dir = os.path.dirname(os.path.realpath(
+            os.path.join(scripts_dir, "card_hygiene.py")))
+        for d in (target_dir, scripts_dir):
+            if d not in sys.path:
+                sys.path.insert(0, d)
+        import card_hygiene
+        card_hygiene.run_for_orchestra(orchestra_dir)
+    except Exception as e:  # noqa: BLE001 -- hygiene is advisory; the identity pass already ran
+        print(f"[card-hygiene] step failed (pass unaffected): {e}")
 
 
 if __name__ == "__main__":

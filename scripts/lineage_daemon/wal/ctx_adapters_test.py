@@ -78,6 +78,54 @@ def test_registry_has_exactly_the_wrapped_readers():
     assert set(ca.CTX_ADAPTER_REGISTRY) == {"claude", "codex", "gemini"}
 
 
+def _hide_bare_codex_context(monkeypatch):
+    """Leave scripts.codex_context importable and make a bare import miss."""
+    import os
+    import sys
+    from scripts import codex_context as packaged
+
+    monkeypatch.setattr(
+        packaged, "get_codex_session_context", lambda seat: (40.0, 400, 1000))
+    monkeypatch.delitem(sys.modules, "codex_context", raising=False)
+
+    def hides_bare(p):
+        return os.path.isfile(os.path.join(os.path.abspath(p or os.curdir), "codex_context.py"))
+
+    monkeypatch.setattr(sys, "path", [p for p in sys.path if not hides_bare(p)])
+    return packaged
+
+
+def test_codex_adapter_reads_when_only_the_package_import_works(monkeypatch):
+    """Bare codex_context is missing. The adapter falls back to scripts.codex_context
+    and still returns a normalized reading."""
+    import sys
+    _hide_bare_codex_context(monkeypatch)
+    try:
+        import codex_context  # noqa: F401
+    except ModuleNotFoundError as e:
+        assert getattr(e, "name", None) == "codex_context"
+    else:
+        raise AssertionError("bare codex_context imported; the fallback was not under test")
+    assert "codex_context" not in sys.modules
+    assert ca.read_ctx_codex("seat-a") == (0.4, True)
+
+
+def test_codex_adapter_does_not_fallback_when_a_dependency_is_missing(monkeypatch):
+    """A ModuleNotFoundError whose name is not codex_context is a missing dependency,
+    not a path miss. The package fallback must not run."""
+    import builtins
+    _hide_bare_codex_context(monkeypatch)
+    real = builtins.__import__
+
+    def guarded(name, globals=None, locals=None, fromlist=(), level=0):
+        if name == "codex_context" and not fromlist:
+            raise ModuleNotFoundError("No module named 'inner'", name="inner")
+        return real(name, globals, locals, fromlist, level)
+
+    monkeypatch.setattr(builtins, "__import__", guarded)
+    assert ca.read_ctx_codex("seat-a") == (None, False)
+
+
 # ---- gemini identity resolution (fire finding): resolve by "You are <seat>" ----
 
 def test_resolve_gemini_cid_by_declaration(tmp_path, monkeypatch):

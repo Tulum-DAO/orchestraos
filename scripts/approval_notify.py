@@ -348,8 +348,14 @@ def _save_tg_state(path, state):
 
 def _tg_send(text):
     """One Telegram ping via the operator's verified tg-notify.sh (NEVER raw curl).
-    True only on ok exit(0). Never raises — caller decides retry."""
+    True only on ok exit(0). Never raises — caller decides retry.
+    Refused under pytest: the script carries live credentials, so a test that
+    reaches here would send a real message. A test injects send=."""
     import subprocess
+    import approval_config
+    if approval_config.under_pytest():
+        print("[approval_notify] _tg_send refused under pytest (inject send=)", file=sys.stderr)
+        return False
     here = os.path.dirname(os.path.abspath(__file__))
     r = subprocess.run(["bash", os.path.join(here, "tg-notify.sh"), text],
                        capture_output=True, text=True, timeout=15)

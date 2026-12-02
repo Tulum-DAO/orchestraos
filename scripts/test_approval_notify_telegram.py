@@ -101,3 +101,38 @@ def test_cron_prunes_answered_keys(tmp_path, monkeypatch):
     s.record_answer(rid, "approve", None)
     N.cron_backstop(store=s, qstore=qs, tg_send=lambda t: True, tg_state_path=path)
     assert f"approval:{rid}" not in N._load_tg_state(path)   # pruned when no longer pending
+
+
+def test_default_telegram_send_is_refused_under_pytest(monkeypatch):
+    """The default sender shells out to a script that carries live credentials.
+    Under pytest it must refuse and must not start that script. Tests inject send=."""
+    import subprocess
+    ran = []
+
+    def fake_run(cmd, **kw):
+        ran.append(list(cmd))
+        class R:
+            returncode = 0
+        return R()
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    assert os.environ.get("PYTEST_CURRENT_TEST")
+    assert N._tg_send("ping") is False
+    assert ran == []
+
+
+def test_default_telegram_send_runs_when_not_under_pytest(monkeypatch):
+    import subprocess
+    import approval_config
+    ran = []
+
+    def fake_run(cmd, **kw):
+        ran.append(list(cmd))
+        class R:
+            returncode = 0
+        return R()
+
+    monkeypatch.setattr(approval_config, "under_pytest", lambda: False)
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    assert N._tg_send("ping") is True
+    assert ran and ran[0][-1] == "ping" and any("tg-notify.sh" in p for p in ran[0])
