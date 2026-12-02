@@ -221,3 +221,15 @@ def test_agents_rows_carry_the_last_person_message(box, monkeypatch):
     G._stamp_last_user_message(rows)
     assert rows[0]["last_user_message_at"] == first
     assert "last_user_message_at" not in rows[1]
+
+
+def test_away_passes_since_through_and_refuses_a_bad_one(box, monkeypatch):
+    seen = []
+    import away as AW
+    real = AW.build
+    monkeypatch.setattr(AW, "build", lambda *a, **k: seen.append(k.get("since")) or real(*a, **k))
+    assert _call(box, "GET", "/away", params={"since": "2026-12-02T21:00:00Z"})[0] == 200
+    assert _call(box, "GET", "/away")[0] == 200
+    assert seen == [AW.epoch("2026-12-02T21:00:00Z"), None]
+    for bad in ("yesterday", "2026-13-40T00:00:00Z", "x" * 70):
+        assert _call(box, "GET", "/away", params={"since": bad})[0] == 400, bad

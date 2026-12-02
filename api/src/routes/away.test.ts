@@ -95,3 +95,120 @@ test('GET /api/away refuses an agent that is not an agent id, without calling th
   assert.equal(twice.status, 400, 'two agents');
   assert.equal(deps.calls.length, 0);
 });
+
+// ---- Shaw rule 2 (12-02, gm msg_c42ae0dc): what happened since he last LOOKED -----------------------------
+
+const SINCE = '2026-12-02T21:00:00Z';
+const gmCard = (extra: Record<string, unknown> = {}) => ({
+  ok: true, show: true, away_for_s: 3600, anchor: { at: '2026-12-02T16:42:00Z', said: 'gm, fix it' },
+  moved: [{ kind: 'card', text: 'gm asks: ship it?' }], moved_count: 1,
+  cards: [{ id: 'apr_1', title: 'ship it?', state: 'waiting', at: '2026-12-02T21:30:00Z' }],
+  summary: { text: 'Nothing moved since then.', source: 'rules' }, ...extra,
+});
+
+test('3 gm replies and 1 card after since: the replies are listed and it never says "Nothing moved"', async () => {
+  const asked: any[] = [];
+  const deps = makeDeps({
+    fetchJson: async (url: string) => { asked.push(url); return { status: 200, body: gmCard() }; },
+    replies: async (agent: string, sinceMs: number) => {
+      asked.push([agent, sinceMs]);
+      return { partial: false, replies: [
+        { ts: '2026-12-02T21:10:00Z', text: '**#802 is live.** The strip no longer lists rotations.' },
+        { ts: '2026-12-02T21:20:00Z', text: 'Merged #806. Proof: [PR 806](https://github.com/o/r/pull/806).' },
+        { ts: '2026-12-02T21:40:00Z', text: 'Card filed; see https://example.test/away?x=1.' },
+      ] };
+    },
+  } as any);
+  const r = await req(deps, 'GET', `/api/away?agent=gm&since=${encodeURIComponent(SINCE)}`);
+  assert.equal(r.status, 200);
+  assert.equal(asked[0], `http://gw.test/away?anchor=action&agent=gm&since=${encodeURIComponent(SINCE)}`);
+  assert.deepEqual(asked[1], ['gm', Date.parse(SINCE)]);
+  assert.equal(r.json.replies_count, 3);
+  assert.deepEqual(r.json.replies.map((x: any) => x.one_line), [
+    'Card filed; see https://example.test/away?x=1.', 'Merged #806. Proof: PR 806.', '#802 is live. The strip no longer lists rotations.']);
+  assert.deepEqual(r.json.deliverables, [
+    { title: 'example.test/away?x=1', url: 'https://example.test/away?x=1' },
+    { title: 'PR 806', url: 'https://github.com/o/r/pull/806' }]);
+  assert.equal(r.json.in_short, 'Since you last looked: 3 replies, 1 card waiting on you and 2 links.');
+  assert.equal(r.json.summary.text, r.json.in_short);
+  assert.doesNotMatch(JSON.stringify(r.json), /Nothing moved/);
+});
+
+test('a one-line keeps issue numbers and snake_case; drops heading, quote and list marks', async () => {
+  const { oneLine } = await import('./away.js');
+  assert.equal(oneLine('## Done: #803 adds away_for_s'), 'Done: #803 adds away_for_s');
+  assert.equal(oneLine('> - **Live:** `show` is true'), 'Live: show is true');
+  assert.equal(oneLine('```\ncode\n```'), 'code');
+  assert.equal(oneLine('x'.repeat(200)).length, 140);
+});
+
+test('without since the replies count from the anchor (your last message); a bad since is refused', async () => {
+  const seen: number[] = [];
+  const deps = makeDeps({
+    fetchJson: async () => ({ status: 200, body: gmCard() }),
+    replies: async (_a: string, s: number) => { seen.push(s); return { partial: false, replies: [] }; },
+  } as any);
+  await req(deps, 'GET', '/api/away?agent=gm');
+  assert.deepEqual(seen, [Date.parse('2026-12-02T16:42:00Z')]);
+  for (const bad of ['yesterday', 'x'.repeat(70)]) {
+    const r = await req(deps, 'GET', `/api/away?agent=gm&since=${bad}`);
+    assert.equal(r.status, 400, bad);
+  }
+  const twice = await req(deps, 'GET', `/api/away?agent=gm&since=${SINCE}&since=${SINCE}`);
+  assert.equal(twice.status, 400);
+});
+
+test('nothing landed: "Nothing moved"; held back (show false): no replies read, nothing added', async () => {
+  let calls = 0;
+  const quiet = makeDeps({
+    fetchJson: async () => ({ status: 200, body: gmCard({ moved: [], moved_count: 0, cards: [] }) }),
+    replies: async () => { calls++; return { partial: false, replies: [] }; },
+  } as any);
+  const q = await req(quiet, 'GET', '/api/away?agent=gm');
+  assert.equal(q.json.in_short, 'Nothing moved since then.');
+  assert.equal(q.json.summary.text, 'Nothing moved since then.');
+  const held = makeDeps({
+    fetchJson: async () => ({ status: 200, body: gmCard({ show: false, moved: [], cards: [], summary: null }) }),
+    replies: async () => { calls++; return { partial: false, replies: [{ ts: '2026-12-02T21:10:00Z', text: 'x' }] }; },
+  } as any);
+  const h = await req(held, 'GET', '/api/away?agent=gm');
+  assert.equal(calls, 1);
+  assert.deepEqual([h.json.replies, h.json.deliverables, h.json.in_short, h.json.summary], [[], [], null, null]);
+});
+
+test('the fleet card reads no chat; a gateway error passes through untouched', async () => {
+  let calls = 0;
+  const fleet = makeDeps({
+    fetchJson: async () => ({ status: 200, body: gmCard() }),
+    replies: async () => { calls++; return { partial: false, replies: [] }; },
+  } as any);
+  const f = await req(fleet, 'GET', '/api/away');
+  assert.equal(calls, 0);
+  assert.equal(f.json.in_short, 'Since you last looked: 1 card waiting on you.');
+  const err = makeDeps({ fetchJson: async () => ({ status: 400, body: { ok: false, error: 'since must be an ISO 8601 time' } }) } as any);
+  const e = await req(err, 'GET', '/api/away?agent=gm');
+  assert.deepEqual([e.status, e.json], [400, { ok: false, error: 'since must be an ISO 8601 time' }]);
+});
+
+test('replies are capped at the newest 20 and the count keeps the total', async () => {
+  const many = Array.from({ length: 25 }, (_, i) => ({ ts: `2026-12-02T21:${String(10 + i).padStart(2, '0')}:00Z`, text: `reply ${i}` }));
+  const deps = makeDeps({
+    fetchJson: async () => ({ status: 200, body: gmCard() }),
+    replies: async () => ({ partial: true, replies: many }),
+  } as any);
+  const r = await req(deps, 'GET', '/api/away?agent=gm');
+  assert.equal(r.json.replies.length, 20);
+  assert.equal(r.json.replies[0].one_line, 'reply 24');
+  assert.equal(r.json.replies_count, 25);
+  assert.equal(r.json.replies_partial, true);
+});
+
+test('a secret in a reply never reaches the card, in the line or as a link', async () => {
+  const key = 'sk-ant-api03-' + 'A'.repeat(90);
+  const deps = makeDeps({
+    fetchJson: async () => ({ status: 200, body: gmCard() }),
+    replies: async () => ({ partial: false, replies: [{ ts: '2026-12-02T21:10:00Z', text: `key is ${key} see https://x.test/?k=${key}` }] }),
+  } as any);
+  const r = await req(deps, 'GET', '/api/away?agent=gm');
+  assert.doesNotMatch(JSON.stringify(r.json), /sk-ant-api03-A{20}/);
+});

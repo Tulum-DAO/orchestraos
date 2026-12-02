@@ -3401,6 +3401,33 @@ router.get('/:id/transcript', (req: Request, res: Response) => {
   }
 });
 
+/** The replies a seat's chat drew for its operator after `sinceMs`, oldest first (GET /api/away, Shaw rule 2 12-02):
+ *  the assistant text items the chat shows him (audience 'user'), from the stitched
+ *  chat's newest `limit` items, wake replies dropped as the chat drops them. `partial`: the window ended before `sinceMs`, so older replies may exist.
+ *  Never throws: an unreadable chat is no replies. */
+export function chatRepliesSince(agentId: string, sinceMs: number, limit = 400):
+    { replies: { ts: string; text: string }[]; partial: boolean } {
+  try {
+    const { path, sid } = resolveTranscriptPath(agentId);
+    if (!path) return { replies: [], partial: false };
+    let segs: Segment[];
+    try { segs = chatSegments(agentId, sid, path); } catch { segs = [{ session: sid ?? '', generation: null, promotedAt: null, file: () => path }]; }
+    const win = chatWindow(agentId, segs, limit, null);
+    if (!win) return { replies: [], partial: false };
+    const { items } = finishWindow(win.items, agentId, false);
+    const firstTs = Date.parse(String(items.find((it) => it?.ts)?.ts ?? ''));
+    // Every reply the chat draws for him (Shaw 11-21: every reply in a turn he opened is drawn), as the chat shows them:
+    // collapsing to one per turn loses an answer when mail is handled later in the same turn (measured on gm 12-02).
+    const replies = items
+      .filter((it) => it?.kind === 'text' && it.role === 'assistant' && it.audience === 'user' && typeof it.ts === 'string'
+        && Date.parse(it.ts) > sinceMs && String(it.text ?? '').trim())
+      .map((it) => ({ ts: String(it.ts), text: String(it.text) }));
+    return { replies, partial: win.has_older && Number.isFinite(firstTs) && firstTs > sinceMs };
+  } catch {
+    return { replies: [], partial: false };
+  }
+}
+
 // GET /api/agents/:id/transcript.md?last=<turns>&tools=full -> the conversation as a Markdown file
 // (lib/transcriptMarkdown.ts): turns with times, tool calls one line each, thinking never, every
 // piece through the secret redactor. Same agent-scope check as /transcript (router.param above).

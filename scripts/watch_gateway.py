@@ -4100,11 +4100,17 @@ async def handle_away(request):
     agent = request.query.get("agent")
     if agent is not None and not _AWAY_AGENT_RE.fullmatch(agent):
         return _json({"ok": False, "error": "agent must be an agent id"}, status=400)
+    # ?since=<iso>: count what moved from the client's last-presence time, not your last action (Shaw rule 2).
+    since_q = request.query.get("since")
+    since = AW.epoch(since_q[:64]) if since_q else None
+    if since_q and since is None:
+        return _json({"ok": False, "error": "since must be an ISO 8601 time"}, status=400)
     agents = _agents_cache["data"] or []
 
     def _build():
         store = ApprovalStore(); store.migrate()
-        return AW.build(ORCH_DIR, agents, store.pending_to_notify(), mode=mode, scan=_away_scan, agent=agent)
+        return AW.build(ORCH_DIR, agents, store.pending_to_notify(), mode=mode, scan=_away_scan, agent=agent,
+                        since=since)
     return _json(await asyncio.get_event_loop().run_in_executor(None, _build))
 
 

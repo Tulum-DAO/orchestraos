@@ -356,6 +356,32 @@ def down_now(data_dir, agents):
             and a.get("state") in ("crashed", "stopped")]
 
 
+CARDS_MAX = 10
+
+
+def cards_since(data_dir, at, pending_cards, agent=None):
+    """Cards since `at` (Shaw rule 2, 12-02): every card filed for you that still waits, and every card you
+    answered, newest first, up to CARDS_MAX. With `agent`, that agent's only. Lineage cards never appear."""
+    mine = (lambda name: True) if agent is None else (lambda name: is_seat(name, agent))
+    out = []
+    for c in pending_cards:
+        t = epoch(c.get("created_at"))
+        if mine(c.get("from_agent")) and t is not None and t > at and not is_lineage(c.get("question")):
+            out.append({"id": c["id"], "title": _trim(c.get("question"), 100), "state": "waiting", "at": t})
+    sql = ("SELECT id, from_agent, question, answered_at FROM approval_requests WHERE answered_at IS NOT NULL "
+           "AND answered_by='operator' AND COALESCE(answer_surface,'') != 'agent_cli' AND answered_at > ?")
+    args = (iso(max(at - 1, 0)),)     # text compare across "Z"/"+00:00" and fractions: a second early, re-checked below
+    if agent is not None:
+        where, wargs = _seat_where("from_agent", agent)
+        sql, args = sql + where, args + wargs
+    for r in _rows(_p(data_dir, ("state", "tasks.db")), sql + " ORDER BY answered_at DESC LIMIT 50", args):
+        t = epoch(r.get("answered_at"))
+        if mine(r.get("from_agent")) and t is not None and t > at and not is_lineage(r.get("question")):
+            out.append({"id": r["id"], "title": _trim(r.get("question"), 100), "state": "answered", "at": t})
+    out.sort(key=lambda c: c["at"], reverse=True)
+    return [dict(c, at=iso(c["at"])) for c in out[:CARDS_MAX]]
+
+
 _NOT_DOWN_STATUSES = ("retired", "parked", "archived")
 
 
@@ -570,7 +596,7 @@ def min_away_s():
     return value
 
 
-def build(data_dir, agents, pending_cards, *, mode="action", scan, write_brain=None, agent=None, now=None):
+def build(data_dir, agents, pending_cards, *, mode="action", scan, write_brain=None, agent=None, now=None, since=None):
     """The card. With `agent` (GET /away?agent=<id>): that agent's card: your last action toward it, its own
     items since (up to MOVED_MAX_AGENT; moved_count counts up to 50 per source), its summary, and down_now for it alone,
     and `agent`: the registry id it is for (a client draws a strip only when this names its chat's agent; an API
@@ -579,20 +605,27 @@ def build(data_dir, agents, pending_cards, *, mode="action", scan, write_brain=N
     Every answer carries `away_for_s` (seconds since your last input anywhere; None when there has been none) and
     `show` (away_for_s >= min_away_s(), or no input yet). Shaw 12-02: the card appears only after that long without
     input from you. With show false the card keeps its anchor and moved_count but sends no items, no summary
-    nor down_now; the client draws nothing."""
-    card = _card(data_dir, agents, pending_cards, mode=mode, scan=scan, write_brain=write_brain, agent=agent)
+    nor down_now; the client draws nothing.
+
+    `since` (epoch; GET /away?since=<iso>, the client's last-presence time, Shaw rule 2 12-02): what moved is counted
+    from then, not from your last action, so the card says what happened since you last LOOKED. A `since` in the
+    future, or none, falls back to the anchor (your last action). The card also carries `cards`: cards filed for you
+    that still wait and cards you answered, in that window (cards_since)."""
+    now = time.time() if now is None else now
+    since = since if since is not None and since <= now else None
+    card = _card(data_dir, agents, pending_cards, mode=mode, scan=scan, write_brain=write_brain, agent=agent,
+                 since=since)
     if agent is not None:
         card["agent"] = seat_root(agent)
-    now = time.time() if now is None else now
     last = last_input_at(data_dir, now)
     card["away_for_s"] = None if last is None else max(0, int(now - last))
     card["show"] = last is None or card["away_for_s"] >= min_away_s()
     if not card["show"]:
-        card["moved"], card["summary"], card["down_now"] = [], None, []
+        card["moved"], card["summary"], card["down_now"], card["cards"] = [], None, [], []
     return card
 
 
-def _card(data_dir, agents, pending_cards, *, mode, scan, write_brain, agent):
+def _card(data_dir, agents, pending_cards, *, mode, scan, write_brain, agent, since=None):
     cap = MOVED_MAX if agent is None else MOVED_MAX_AGENT
     if agent is not None:
         agent = seat_root(agent)       # any of the seat's names asks for the seat (send the registry id)
@@ -606,10 +639,14 @@ def _card(data_dir, agents, pending_cards, *, mode, scan, write_brain, agent):
                     "moved": [], "moved_count": 0, "down_now": downs, "summary": None}
         # No action of yours yet (a fresh install, or none toward this agent): "Welcome back" with everything
         # since the install started (RFC 0002 §5.2), i.e. every dated event, newest first.
-        moved = moved_since(data_dir, 0.0, pending_cards, agent)
+        start = 0.0 if since is None else since
+        moved = moved_since(data_dir, start, pending_cards, agent)
         return {"ok": True, "anchor": None, "reason": "no_action_yet", "moved": moved[:cap],
-                "moved_count": len(moved), "down_now": downs, "summary": None}
-    moved = moved_since(data_dir, anchor["at"], pending_cards, agent)
+                "moved_count": len(moved), "down_now": downs, "summary": None,
+                "since": None if since is None else iso(since), "cards": _safe_cards(
+                    cards_since(data_dir, start, pending_cards, agent), scan)}
+    start = anchor["at"] if since is None else since
+    moved = moved_since(data_dir, start, pending_cards, agent)
     if agent is not None:
         anchor = dict(anchor, target=agent)   # a session name in the ledger is the seat: outcome reads the agents list
     aid = anchor_id(anchor, agent)
@@ -630,9 +667,18 @@ def _card(data_dir, agents, pending_cards, *, mode, scan, write_brain, agent):
     shown = moved[:cap]
     for m in shown:
         m["text"] = _safe(m["text"], scan) or "(hidden: looked like a secret)"
+    if since is not None:
+        aid = f"{aid}_s{int(since)}"           # a window from `since` is its own summary, not the anchor's cached one
     return {"ok": True, "anchor": out_anchor, "moved": shown, "moved_count": len(moved),
-            "down_now": downs,
+            "down_now": downs, "since": None if since is None else iso(since),
+            "cards": _safe_cards(cards_since(data_dir, start, pending_cards, agent), scan),
             "summary": summary(data_dir, aid, moved, scan=scan, write_brain=write_brain)}
+
+
+def _safe_cards(cards, scan):
+    for c in cards:
+        c["title"] = _safe(c["title"], scan) or "(hidden: looked like a secret)"
+    return cards
 
 
 # ---- writers the gateway calls ----------------------------------------------------------------------

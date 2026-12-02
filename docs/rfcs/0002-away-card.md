@@ -123,11 +123,29 @@ The operator's rule: the card appears only after a certain time with no input fr
 evidence that a person made it: a message they sent any agent (the whole ledger and its rotated file; never an
 automated send), an answer on any card, a voice call (now, while it is live), a live terminal they attached (now,
 while it is open), or an answer to a live menu that carries a device or came from the web (a bare fleet-bearer
-answer, which an agent can make, never counts). `away_for_s` is `null` when there has been no input yet.
+answer, which an agent can make, never counts; a web answer counts only when it names who answered).
+A call journal left live longer than 4 hours counts from its start. `away_for_s` is `null` when there has been no
+input yet.
 `show` is true when `away_for_s >= min_away_s`, or when there has been no input yet. `min_away_s` comes from
 `orchestra.toml` `[away] min_away_s`: whole seconds, default 1800, re-read when the file changes. With `show`
-false the answer keeps its anchor and `moved_count` but sends `moved: []`, `summary: null` and `down_now: []`, and
-the client draws nothing.
+false the answer keeps its anchor and `moved_count` but sends `moved: []`, `summary: null`, `down_now: []` and
+`cards: []`, and the client draws nothing.
+
+### 5.4b Since you last looked (2026-12-02)
+
+The operator's second rule: the card says what happened since they last LOOKED, not since their last message.
+The client keeps its own last-presence time (the last mouse move, scroll, key, click or visible tab) and sends it
+as `GET /api/away?agent=<id>&since=<iso>`. A missing `since` falls back to the anchor (the last message), and a
+`since` later than now is ignored. The gateway counts `moved` from `since` and adds
+`cards[] {id, title, state: waiting|answered, at}`, listing cards filed for the operator that still wait and
+cards they answered in that window, up to 10, newest first, with lineage cards excluded. For one agent's card the API adds
+`replies[] {ts, one_line}`: every reply that agent's chat drew for the operator since then, as the chat draws them,
+newest first, up to 20, each line at most 140 characters and passed through the secret redactor.
+`replies_count` gives the total and `replies_partial` is true when the read window ended before `since`. The API
+also adds `deliverables[] {title, url}`, the links in those replies (up to 10), and `in_short`, one line counting
+replies, cards waiting, cards answered, links and other items. "Nothing moved since then." is said only when all
+of these are empty: a gateway rules sentence that says it while a reply, card or link landed is replaced by
+`in_short`. While `show` is false these lists are empty and `in_short` is null.
 
 ### 5.5 `/briefing` and `/voice-memory` stay
 

@@ -741,3 +741,39 @@ def test_with_show_false_a_down_agent_is_held_back_too(data, no_config):
 def test_no_input_ever_shows_the_welcome_card(data, no_config):
     out = A.build(data, [], [], scan=no_secrets)
     assert (out["away_for_s"], out["show"]) == (None, True)
+
+
+# ---- Shaw rule 2 (12-02, gm msg_c42ae0dc): the card says what happened since you last LOOKED ---------------
+
+def test_since_counts_from_your_last_look_not_your_last_message(data, no_config):
+    """His last message was hours ago; he last looked an hour ago. Only what moved after the look is news, and the
+    anchor (what you last said) is unchanged."""
+    _ledger(data, NOW - 20000, target="gm", said="gm, fix it")
+    _task(data, "old", "gm", NOW - 10000)                       # before the look: he saw it
+    _task(data, "new", "gm", NOW - 1000)                        # after the look: news
+    full = A.build(data, [], [], scan=no_secrets, agent="gm", now=NOW)
+    assert full["moved_count"] == 2 and full["since"] is None
+    looked = A.build(data, [], [], scan=no_secrets, agent="gm", now=NOW, since=NOW - 3600)
+    assert [m["text"] for m in looked["moved"]] == ["Done: task new (gm)"]
+    assert looked["anchor"]["said"] == "gm, fix it" and looked["since"] == A.iso(NOW - 3600)
+    assert looked["summary"]["anchor_id"] != full["summary"]["anchor_id"]     # its own summary, not the anchor's
+    future = A.build(data, [], [], scan=no_secrets, agent="gm", now=NOW, since=NOW + 60)
+    assert future["moved_count"] == 2 and future["since"] is None              # a since ahead of now: the anchor
+
+
+def test_cards_filed_for_you_and_cards_you_answered_since_are_listed(data, monkeypatch):
+    monkeypatch.setattr(A, "min_away_s", lambda: 0)                   # the window, not the threshold, is under test
+    _ledger(data, NOW - 20000, target="gm")
+    _answer(data, "apr_before", NOW - 9000, agent="gm")               # answered before the look
+    _answer(data, "apr_after", NOW - 500, agent="gm")                 # answered after it
+    _answer(data, "apr_other", NOW - 400, agent="pm-x")               # another agent's
+    _answer(data, "apr_self", NOW - 300, agent="gm", by="gm")         # the agent's own gate: not you
+    pending = [_card(data, "apr_wait", "gm", NOW - 200), _card(data, "apr_old", "gm", NOW - 9000),
+               dict(_card(data, "apr_rot", "gm", NOW - 100), question="gm moved to generation 156")]
+    one = A.build(data, [], pending, scan=no_secrets, agent="gm", now=NOW, since=NOW - 3600)
+    assert [(c["id"], c["state"]) for c in one["cards"]] == [("apr_wait", "waiting"), ("apr_after", "answered")]
+    fleet = A.build(data, [], pending, scan=no_secrets, now=NOW, since=NOW - 3600)
+    assert [c["id"] for c in fleet["cards"]] == ["apr_wait", "apr_other", "apr_after"]
+    monkeypatch.setattr(A, "min_away_s", lambda: 1800)                # input 400 s ago: held back, cards too
+    held = A.build(data, [], pending, scan=no_secrets, agent="gm", now=NOW, since=NOW - 3600)
+    assert held["show"] is False and held["cards"] == []
