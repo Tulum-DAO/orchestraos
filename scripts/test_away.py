@@ -607,71 +607,113 @@ def test_every_one_agent_answer_names_its_agent_and_the_fleet_answer_never_does(
 
 # ---- Shaw 12-02 (gm msg_6270fa09): the card appears only after a while without input from you -------------
 
-def _config(tmp_path, monkeypatch, body):
+@pytest.fixture
+def no_config(tmp_path, monkeypatch):
+    """No [away] section anywhere: neither ORCHESTRA_CONFIG nor <ORCHESTRA_ROOT>/orchestra.toml."""
+    monkeypatch.delenv("ORCHESTRA_CONFIG", raising=False)
+    monkeypatch.setenv("ORCHESTRA_ROOT", str(tmp_path / "no-root"))
+
+
+def _config(tmp_path, monkeypatch, body, *, via_root=False):
     cfg = tmp_path / "orchestra.toml"
     cfg.write_text(body)
-    monkeypatch.setenv("ORCHESTRA_CONFIG", str(cfg))
+    os.utime(cfg, ns=(time.time_ns(), time.time_ns() + len(body) + 7))   # a new mtime each write: re-read
+    if via_root:
+        monkeypatch.delenv("ORCHESTRA_CONFIG", raising=False)
+        monkeypatch.setenv("ORCHESTRA_ROOT", str(tmp_path))
+    else:
+        monkeypatch.setenv("ORCHESTRA_CONFIG", str(cfg))
 
 
-def test_input_five_minutes_ago_does_not_show_the_card_and_sends_no_items(data, monkeypatch):
-    monkeypatch.delenv("ORCHESTRA_CONFIG", raising=False)
-    now = T0 + 10_000
-    _ledger(data, now - 2000, target="gm", said="gm, fix it")
-    _task(data, "t1", "gm", now - 1000)
-    _ledger(data, now - 300, target="pm-x", said="hi")             # your last input anywhere: another agent
-    one = A.build(data, [], [], scan=no_secrets, agent="gm", now=now)
+def _row(d, row, name="operator-actions.jsonl"):
+    with open(d / "state" / name, "a") as f:
+        f.write(json.dumps(row) + "\n")
+
+
+NOW = T0 + 100_000
+
+
+def test_input_five_minutes_ago_does_not_show_the_card_and_sends_no_items(data, no_config):
+    _ledger(data, NOW - 2000, target="gm", said="gm, fix it")
+    _task(data, "t1", "gm", NOW - 1000)
+    _ledger(data, NOW - 300, target="pm-x", said="hi")             # your last input anywhere: another agent
+    one = A.build(data, [], [], scan=no_secrets, agent="gm", now=NOW)
     assert (one["away_for_s"], one["show"]) == (300, False)
-    assert one["moved"] == [] and one["summary"] is None and one["moved_count"] == 1 and one["anchor"]["target"] == "gm"
-    fleet = A.build(data, [], [], scan=no_secrets, now=now)
+    assert one["moved"] == [] and one["summary"] is None and one["down_now"] == []
+    assert one["moved_count"] == 1 and one["anchor"]["target"] == "gm"
+    fleet = A.build(data, [], [], scan=no_secrets, now=NOW)
     assert (fleet["away_for_s"], fleet["show"]) == (300, False)
 
 
-def test_thirty_one_minutes_without_input_shows_the_card(data, monkeypatch):
-    monkeypatch.delenv("ORCHESTRA_CONFIG", raising=False)
-    now = T0 + 10_000
-    _ledger(data, now - 1860, target="gm", said="gm, fix it")
-    _task(data, "t1", "gm", now - 1000)
-    one = A.build(data, [], [], scan=no_secrets, agent="gm", now=now)
+def test_thirty_one_minutes_without_input_shows_the_card(data, no_config):
+    _ledger(data, NOW - 1860, target="gm", said="gm, fix it")
+    _task(data, "t1", "gm", NOW - 1000)
+    one = A.build(data, [], [], scan=no_secrets, agent="gm", now=NOW)
     assert (one["away_for_s"], one["show"]) == (1860, True)
     assert [m["text"] for m in one["moved"]] == ["Done: task t1 (gm)"] and one["summary"]["text"]
 
 
 def test_the_threshold_comes_from_orchestra_toml_and_a_bad_value_keeps_thirty_minutes(data, tmp_path, monkeypatch):
-    now = T0 + 10_000
-    _ledger(data, now - 300, target="gm")
+    _ledger(data, NOW - 300, target="gm")
     _config(tmp_path, monkeypatch, "[away]\nmin_away_s = 60\n")
-    assert A.build(data, [], [], scan=no_secrets, now=now)["show"] is True
-    for bad in ("[away]\nmin_away_s = -5\n", "[away]\nmin_away_s = \"soon\"\n", "[away\n", ""):
+    assert A.build(data, [], [], scan=no_secrets, now=NOW)["show"] is True
+    # no ORCHESTRA_CONFIG: <ORCHESTRA_ROOT>/orchestra.toml, as the other readers of [push] etc. (r1 SHOULD-FIX 5)
+    _config(tmp_path, monkeypatch, "[away]\nmin_away_s = 120\n", via_root=True)
+    assert A.min_away_s() == 120
+    for bad in ("[away]\nmin_away_s = -5\n", "[away]\nmin_away_s = \"soon\"\n", "[away]\nmin_away_s = true\n",
+                "[away]\nmin_away_s = 60.0\n", "[away\n", ""):
         _config(tmp_path, monkeypatch, bad)
-        os.utime(tmp_path / "orchestra.toml", ns=(time.time_ns(), time.time_ns() + len(bad)))   # a new mtime: re-read
         assert A.min_away_s() == 1800, bad
-        assert A.build(data, [], [], scan=no_secrets, now=now)["show"] is False
+        assert A.build(data, [], [], scan=no_secrets, now=NOW)["show"] is False
 
 
-def test_only_your_own_input_counts(data, monkeypatch):
-    """An agent's mail, an automated send, or an agent answering its own menu is not you."""
-    monkeypatch.delenv("ORCHESTRA_CONFIG", raising=False)
-    now = T0 + 10_000
-    _ledger(data, now - 4000, target="gm", said="gm, fix it")
-    with open(data / "state" / "operator-actions.jsonl", "a") as f:
-        auto = {"kind": "message", "at": _iso(now - 60), "target": "gm", "said": "x", "person": False}
-        f.write(json.dumps(auto) + "\n")
-        f.write(json.dumps({"kind": "message", "at": _iso(now - 50), "target": "gm", "said": "x"}) + "\n")  # no mark
-    with open(data / "state" / "menu-answers.jsonl", "w") as f:
-        f.write(json.dumps({"session": "gm", "at": _iso(now - 40), "by": "gm", "surface": None}) + "\n")
-    assert A.build(data, [], [], scan=no_secrets, now=now)["away_for_s"] == 4000
+def test_only_your_own_input_counts(data, no_config):
+    """An automated send, an agent answering its own menu, or a bare fleet-bearer menu answer (which an agent can
+    make: r1 BLOCKER) is not you."""
+    _ledger(data, NOW - 4000, target="gm", said="gm, fix it")
+    _row(data, {"kind": "message", "at": _iso(NOW - 60), "target": "gm", "said": "x", "person": False})
+    _row(data, {"kind": "message", "at": _iso(NOW - 55), "target": "gm", "said": "x"})        # no mark: not you
+    _row(data, {"session": "gm", "at": _iso(NOW - 50), "by": "gm", "surface": None}, "menu-answers.jsonl")
+    _row(data, {"session": "gm", "at": _iso(NOW - 45), "by": None, "device": None, "surface": None},
+         "menu-answers.jsonl")
+    assert A.build(data, [], [], scan=no_secrets, now=NOW)["away_for_s"] == 4000
     # your answer to a live menu from the web, or from a paired device, is you
-    with open(data / "state" / "menu-answers.jsonl", "a") as f:
-        f.write(json.dumps({"session": "gm", "at": _iso(now - 30), "by": "shaw", "surface": "web"}) + "\n")
-    assert A.build(data, [], [], scan=no_secrets, now=now)["away_for_s"] == 30
-    with open(data / "state" / "menu-answers.jsonl", "a") as f:
-        f.write(json.dumps({"session": "gm", "at": _iso(now - 20), "by": None, "device": "dev_7:iPhone"}) + "\n")
-    assert A.build(data, [], [], scan=no_secrets, now=now)["away_for_s"] == 20
-    _answer(data, "apr_a", now - 10, agent="gm")
-    assert A.build(data, [], [], scan=no_secrets, now=now)["away_for_s"] == 10
+    _row(data, {"session": "gm", "at": _iso(NOW - 30), "by": "shaw", "surface": "web"}, "menu-answers.jsonl")
+    assert A.build(data, [], [], scan=no_secrets, now=NOW)["away_for_s"] == 30
+    _row(data, {"session": "gm", "at": _iso(NOW - 20), "by": None, "device": "dev_7:iPhone"}, "menu-answers.jsonl")
+    assert A.build(data, [], [], scan=no_secrets, now=NOW)["away_for_s"] == 20
+    _answer(data, "apr_a", NOW - 10, agent="gm")
+    assert A.build(data, [], [], scan=no_secrets, now=NOW)["away_for_s"] == 10
 
 
-def test_no_input_ever_shows_the_welcome_card(data, monkeypatch):
-    monkeypatch.delenv("ORCHESTRA_CONFIG", raising=False)
+def test_your_send_is_found_behind_many_automated_rows_and_a_ledger_rotation(data, no_config):
+    """r1 SHOULD-FIX 2: 200+ automated rows after your send, and a rotation right after it."""
+    _ledger(data, NOW - 100, target="gm", said="gm, fix it")
+    for i in range(300):
+        _row(data, {"kind": "message", "at": _iso(NOW - 99 + i * 0.1), "target": "gm", "said": "continue",
+                    "person": False})
+    assert A.build(data, [], [], scan=no_secrets, now=NOW)["away_for_s"] == 100
+    os.replace(data / "state" / "operator-actions.jsonl", data / "state" / "operator-actions.jsonl.1")
+    _row(data, {"kind": "message", "at": _iso(NOW - 5), "target": "gm", "said": "continue", "person": False})
+    assert A.build(data, [], [], scan=no_secrets, now=NOW)["away_for_s"] == 100
+
+
+def test_an_open_terminal_or_a_live_call_is_you_right_now(data, no_config):
+    """r1 SHOULD-FIX 3 + 4: typing in a live terminal or talking on a call is input until it ends."""
+    _ledger(data, NOW - 5000, target="gm")
+    term = {"kind": "terminal", "target": "gm", "device": "dev_7:iPhone", "surface": "phone", "person": True}
+    _row(data, dict(term, event="open", at=_iso(NOW - 2400)))
+    assert A.build(data, [], [], scan=no_secrets, now=NOW)["away_for_s"] == 0       # 40 min in a terminal: you
+    _row(data, dict(term, event="close", at=_iso(NOW - 600)))
+    assert A.build(data, [], [], scan=no_secrets, now=NOW)["away_for_s"] == 600
+    _row(data, dict(term, event="open", at=_iso(NOW - 13 * 3600), target="pm-x"))   # a dropped socket, long ago
+    assert A.build(data, [], [], scan=no_secrets, now=NOW)["away_for_s"] == 600
+    _row(data, dict(term, event="open", at=_iso(NOW - 100), person=False, target="ops"))   # automation's terminal
+    assert A.build(data, [], [], scan=no_secrets, now=NOW)["away_for_s"] == 600
+    _call(data, "c1", NOW - 2100, status="live")                                    # 35 min into a call
+    assert A.build(data, [], [], scan=no_secrets, now=NOW)["away_for_s"] == 0
+
+
+def test_no_input_ever_shows_the_welcome_card(data, no_config):
     out = A.build(data, [], [], scan=no_secrets)
     assert (out["away_for_s"], out["show"]) == (None, True)

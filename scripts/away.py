@@ -454,9 +454,11 @@ def store_summary(data_dir, aid, moved_count, text, source, *, scan):
 # ---- the card ---------------------------------------------------------------------------------------
 
 def _tail_json(path, n):
+    """The JSON object rows of a .jsonl file (its last n lines; every line when n is None); [] when unreadable."""
     try:
         with open(path, encoding="utf-8", errors="replace") as f:
-            lines = f.readlines()[-n:]
+            lines = f.readlines()
+            lines = lines if n is None else lines[-n:]
     except OSError:
         return []
     out = []
@@ -470,29 +472,81 @@ def _tail_json(path, n):
     return out
 
 
-def last_input_at(data_dir):
-    """Epoch of your last input ANYWHERE, or None: a message you sent any agent (never automation's), an answer on
-    any card, a voice call, or an answer to a live menu on an agent's screen (never an agent answering itself)."""
-    times = [c["at"] for c in (_answer_candidate(data_dir), _call_candidate(data_dir)) if c]
-    for e in _tail_json(_p(data_dir, LEDGER), _LEDGER_LINES):
-        person = e.get("person")
-        if e.get("kind") == "message" and person is not False and (person or e.get("device") or e.get("surface")):
-            times.append(epoch(e.get("at")))
-    for e in _tail_json(_p(data_dir, MENU_ANSWERS), _LEDGER_LINES):
-        # `by` names an agent that answered for itself; a person's answer has none, or comes from the web
-        if e.get("surface") == "web" or not e.get("by"):
+def _person_row(e):
+    """A ledger row a PERSON made (never automation: person false, or an unmarked row with no device and no surface)."""
+    person = e.get("person")
+    return person is not False and bool(person or e.get("device") or e.get("surface"))
+
+
+_TERMINAL_CACHE: dict = {}
+TERMINAL_OPEN_MAX_S = 12 * 3600   # an open with no close older than this is a dropped socket, not you typing
+
+
+def _terminal_last(data_dir):
+    """{(target, device): (event, epoch)} of the newest person live-terminal row per seat and device, over the ledger
+    and its rotated file; cached on each file's (size, mtime)."""
+    base = _p(data_dir, LEDGER)
+    paths = [base + ".1", base]
+    key = []
+    for path in paths:
+        try:
+            st = os.stat(path)
+            key.append((path, st.st_size, st.st_mtime_ns))
+        except OSError:
+            key.append((path, None, None))
+    key = tuple(key)
+    hit = _TERMINAL_CACHE.get(str(data_dir))
+    if hit and hit[0] == key:
+        return hit[1]
+    out = {}
+    for path in paths:
+        for e in _tail_json(path, None):
+            if e.get("kind") != "terminal" or not _person_row(e):
+                continue
+            t = epoch(e.get("at"))
+            k = (e.get("target"), e.get("device"))
+            if t is not None and (k not in out or t >= out[k][1]):
+                out[k] = (e.get("event"), t)
+    _TERMINAL_CACHE[str(data_dir)] = (key, out)
+    return out
+
+
+def last_input_at(data_dir, now=None):
+    """Epoch of your last input ANYWHERE, or None. Counted only on positive evidence that a person made it:
+      - a message you sent any agent (the whole ledger and its rotated file; never an automated send)
+      - an answer on any card (answered_by operator)
+      - a voice call: its end, or now while it is still live
+      - a live terminal you attached: its close, or now while it is still open (an open older than
+        TERMINAL_OPEN_MAX_S is a dropped socket)
+      - an answer to a live menu that carries a device or came from the web (a bare fleet-bearer answer, which
+        an agent can make, is never counted)"""
+    now = time.time() if now is None else now
+    times = []
+    answer = _answer_candidate(data_dir)
+    if answer:
+        times.append(answer["at"])
+    call = _call_candidate(data_dir)
+    if call:
+        times.append(now if (call.get("journal_outcome") or {}).get("state") == "working" else call["at"])
+    times += [epoch(at) for at in last_person_message_at(data_dir).values()]
+    for event, t in _terminal_last(data_dir).values():
+        times.append(now if event == "open" and now - t <= TERMINAL_OPEN_MAX_S else t)
+    for e in _tail_json(_p(data_dir, MENU_ANSWERS), None):
+        if e.get("device") or e.get("surface") == "web":
             times.append(epoch(e.get("at")))
     times = [t for t in times if t is not None]
-    return max(times) if times else None
+    return min(max(times), now) if times else None
 
 
 _MIN_AWAY_CACHE = {}
 
 
 def min_away_s():
-    """orchestra.toml (ORCHESTRA_CONFIG) [away] min_away_s, a whole number of seconds >= 0; else 1800. Re-read when
-    the file changes, so it can be tuned without a release or a restart."""
-    cfg = os.environ.get("ORCHESTRA_CONFIG") or ""
+    """orchestra.toml [away] min_away_s (ORCHESTRA_CONFIG, else <ORCHESTRA_ROOT or the repo>/orchestra.toml, as
+    push_tokens reads it), a whole number of seconds >= 0; else 1800. Re-read when the file changes, so it can be
+    tuned without a release or a restart."""
+    root = os.environ.get("ORCHESTRA_ROOT") or os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    cfg = os.environ.get("ORCHESTRA_CONFIG") or os.path.join(root, "orchestra.toml")
     try:
         key = (cfg, os.stat(cfg).st_mtime_ns) if cfg else None
     except OSError:
@@ -522,17 +576,17 @@ def build(data_dir, agents, pending_cards, *, mode="action", scan, write_brain=N
 
     Every answer carries `away_for_s` (seconds since your last input anywhere; None when there has been none) and
     `show` (away_for_s >= min_away_s(), or no input yet). Shaw 12-02: the card appears only after that long without
-    input from you. With show false the card keeps its anchor and moved_count but sends no items and no summary;
-    the client draws nothing."""
+    input from you. With show false the card keeps its anchor and moved_count but sends no items, no summary
+    nor down_now; the client draws nothing."""
     card = _card(data_dir, agents, pending_cards, mode=mode, scan=scan, write_brain=write_brain, agent=agent)
     if agent is not None:
         card["agent"] = seat_root(agent)
-    last = last_input_at(data_dir)
     now = time.time() if now is None else now
+    last = last_input_at(data_dir, now)
     card["away_for_s"] = None if last is None else max(0, int(now - last))
     card["show"] = last is None or card["away_for_s"] >= min_away_s()
     if not card["show"]:
-        card["moved"], card["summary"] = [], None
+        card["moved"], card["summary"], card["down_now"] = [], None, []
     return card
 
 

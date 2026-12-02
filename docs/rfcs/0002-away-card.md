@@ -119,13 +119,15 @@ No anchor at all (a fresh install): `anchor: null`, and the card falls back to "
 ### 5.4a Only after a while without input (2026-12-02)
 
 The operator's rule: the card appears only after a certain time with no input from them. Every answer carries
-`away_for_s`, the seconds since the operator's last input anywhere, and `show`. The last input is a message they
-sent any agent (never an automated send), an answer on any card, a voice call, or an answer to a live menu on an
-agent's screen (never an agent answering itself). `away_for_s` is `null` when there has been no input yet.
+`away_for_s`, the seconds since the operator's last input anywhere, and `show`. Input is counted only on positive
+evidence that a person made it: a message they sent any agent (the whole ledger and its rotated file; never an
+automated send), an answer on any card, a voice call (now, while it is live), a live terminal they attached (now,
+while it is open), or an answer to a live menu that carries a device or came from the web (a bare fleet-bearer
+answer, which an agent can make, never counts). `away_for_s` is `null` when there has been no input yet.
 `show` is true when `away_for_s >= min_away_s`, or when there has been no input yet. `min_away_s` comes from
 `orchestra.toml` `[away] min_away_s`: whole seconds, default 1800, re-read when the file changes. With `show`
-false the answer keeps its anchor and `moved_count` but sends `moved: []` and `summary: null`, and the client
-draws nothing.
+false the answer keeps its anchor and `moved_count` but sends `moved: []`, `summary: null` and `down_now: []`, and
+the client draws nothing.
 
 ### 5.5 `/briefing` and `/voice-memory` stay
 
