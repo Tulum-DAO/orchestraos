@@ -20,7 +20,7 @@ import { applyIdentityPrecedence, resolveMachineAndLiveness, discoverUnregistere
 import { loadConfig, dataDir } from '../lib/config.js';
 import { readGatewayToken } from '../lib/gateway-token.js';
 import { resolveSpecialKey } from '../lib/special-keys.js';
-import { actingAgent, principal, installRole, changedBy } from '../lib/principal.js';
+import { actingAgent, principal, installRole, changedBy, tailscaleLogin } from '../lib/principal.js';
 import { agentScopeParam, canPrincipalSeeAgent } from '../lib/agent-scope.js';
 import { CODE_ROOT } from '../lib/codeRoot.js';
 import { decorateIdentity, readSeatNames } from '../lib/agentIdentity.js';
@@ -941,10 +941,12 @@ export function writeInOf(raw: unknown): { n: string; text: string } | null | 'b
 }
 
 /** Who answers a menu from the dashboard, as the gateway records it (by + surface web): this API holds the fleet bearer,
- *  which names no person, so the request says who (X-Actor operator:web:<user>, as deliver-now does). Printable ASCII
- *  only: fetch refuses a header value above U+00FF, and a name it cannot send must never cost the answer. */
+ *  which names no person, so the request says who (X-Actor operator:web:<user>, as deliver-now does). A name that is
+ *  not printable ASCII is left out whole: fetch refuses a header value above U+00FF (a name must never cost the answer),
+ *  and a name with letters cut out would read like evidence of someone else. */
 export function menuAnswerActor(who?: string | null): string {
-  const name = (who || '').replace(/[^\x20-\x7e]/g, '').trim().slice(0, 48);
+  const raw = (who || '').trim();
+  const name = /^[\x20-\x7e]*$/.test(raw) ? raw.slice(0, 48).trim() : '';
   return `operator:web${name ? ':' + name : ''}`;
 }
 
@@ -1267,8 +1269,9 @@ router.post('/:id/agent-key', async (req: Request, res: Response) => {
   }
 
   try {
-    // The Tailscale login when there is one (a tailnet member is not the configured operator), else the principal.
-    const actor = menuAnswerActor(changedBy(req));
+    // The Tailscale login when there is one (a tailnet member is not the configured operator), else the principal;
+    // no name at all is no name (never changedBy's 'unknown').
+    const actor = menuAnswerActor(tailscaleLogin(req) ?? principal(req)?.username);
     const r = writeIn ? await gatewayKey(session, writeIn.n, !!confirm, expect, actor, undefined, writeIn.text)
       : await gatewayKey(session, dismiss ? '' : String(key), !!confirm, expect, actor, dismiss ? 'dismiss' : undefined);
     res.status(r.status).json(r.body);
