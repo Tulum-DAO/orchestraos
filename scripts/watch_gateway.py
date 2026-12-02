@@ -11488,7 +11488,7 @@ def _record_menu_answer(request, session, menu, *, option_n=None, dismissed=Fals
         # The dashboard's API answers as the fleet bearer and names the person: X-Actor operator:web:<user>. Only
         # the fleet bearer may say so (a paired device is its own principal), and it is "web", never a device.
         web = device is None and _cls == "operator" and (_name or "").split(":", 1)[0] == "web"
-        web_user = (_name.split(":", 1)[1].strip()[:64] or None) if web and ":" in _name else None
+        web_user = (_name.split(":", 1)[1].strip()[:48] or None) if web and ":" in _name else None
         from datetime import datetime as _dt, timezone as _tz
         row = {"session": session, "at": _dt.now(_tz.utc).isoformat(),
                "kind": menu.get("kind"), "question": (menu.get("question") or "")[:500],

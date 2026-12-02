@@ -35,6 +35,20 @@ test('menu answers: this session only, newest window, as one-line answered entri
   assert.notEqual(out[0].id, out[1].id);
 });
 
+test('a web answer is the person at the dashboard; an agent that answered stays named', () => {
+  const since = Date.parse('2026-12-02T00:00:00Z');
+  const lines = [
+    JSON.stringify({ session: 's', at: '2026-12-02T10:00:00Z', question: 'Q', option_n: '1', label: 'Yes', by: 'shaw', surface: 'web' }),
+    JSON.stringify({ session: 's', at: '2026-12-02T10:01:00Z', question: 'Q', option_n: '1', label: 'Yes', by: 'gm' }),
+  ];
+  const [web, agent] = menuAnswerDecisions(lines, 's', 's', since);
+  // the dashboard line names `answered_by` as a third party ("shaw · Chose: 1"); the person who tapped is "you"
+  assert.equal(web.answered_by, null);
+  assert.equal(web.answer_surface, 'web');
+  assert.equal(agent.answered_by, 'gm');
+  assert.equal(agent.answer_surface, null);
+});
+
 test('delivery: held while an answer waits for its agent, delivered once it is in the pane', () => {
   assert.equal(decisionDelivery({ status: 'answered', resumed_at: null }), 'held');
   assert.equal(decisionDelivery({ status: 'resumed', resumed_at: '2026-10-27T04:00:02Z' }), 'delivered');

@@ -91,3 +91,10 @@ def test_only_the_fleet_bearer_may_say_web_and_an_agent_stays_named(monkeypatch,
     answers, _ = rows()
     assert [(a["by"], a["surface"], a["device"]) for a in answers[-4:]] == [
         (None, None, "dev_7:iPhone"), (None, "web", None), ("gm", None, None), (None, None, None)]
+
+
+def test_an_empty_web_name_is_no_person(monkeypatch, tmp_path):
+    rows = _answers(tmp_path, monkeypatch)
+    G._record_menu_answer(_Req({"id": "legacy"}, actor="operator:web: "), "pm-x", MENU, option_n="1")
+    answers, _ = rows()
+    assert (answers[-1]["by"], answers[-1]["surface"]) == (None, "web")

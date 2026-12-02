@@ -941,9 +941,10 @@ export function writeInOf(raw: unknown): { n: string; text: string } | null | 'b
 }
 
 /** Who answers a menu from the dashboard, as the gateway records it (by + surface web): this API holds the fleet bearer,
- *  which names no person, so the request says who (X-Actor operator:web:<user>, as deliver-now does). */
+ *  which names no person, so the request says who (X-Actor operator:web:<user>, as deliver-now does). Printable ASCII
+ *  only: fetch refuses a header value above U+00FF, and a name it cannot send must never cost the answer. */
 export function menuAnswerActor(who?: string | null): string {
-  const name = (who || '').trim().slice(0, 48);
+  const name = (who || '').replace(/[^\x20-\x7e]/g, '').trim().slice(0, 48);
   return `operator:web${name ? ':' + name : ''}`;
 }
 
@@ -1266,7 +1267,8 @@ router.post('/:id/agent-key', async (req: Request, res: Response) => {
   }
 
   try {
-    const actor = menuAnswerActor(principal(req)?.username);
+    // The Tailscale login when there is one (a tailnet member is not the configured operator), else the principal.
+    const actor = menuAnswerActor(changedBy(req));
     const r = writeIn ? await gatewayKey(session, writeIn.n, !!confirm, expect, actor, undefined, writeIn.text)
       : await gatewayKey(session, dismiss ? '' : String(key), !!confirm, expect, actor, dismiss ? 'dismiss' : undefined);
     res.status(r.status).json(r.body);
@@ -1434,7 +1436,10 @@ export function menuAnswerDecisions(lines: string[], session: string, agent: str
       menu: r.option_n ? { options: [{ n: String(r.option_n), label: String(r.label || '') }] } : null,
       risk_level: null, reversibility: null, answer: r.dismissed ? 'dismiss' : 'answer',
       answer_text: r.text || null, option_n: r.option_n ? String(r.option_n) : null,
-      answered_by: r.by || null, answer_surface: null, answer_device: null,
+      // A web answer is the person at the dashboard (the line reads "Chose: …", not "<name> · Chose: …"); `by` on any
+      // other record is an agent that answered for itself.
+      answered_by: r.surface === 'web' ? null : (r.by || null), answer_surface: r.surface === 'web' ? 'web' : null,
+      answer_device: null,
       created_at: r.at, answered_at: r.at, expires_at: null,
     });
   });
