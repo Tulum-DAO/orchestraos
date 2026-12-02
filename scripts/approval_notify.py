@@ -884,9 +884,14 @@ def _read_instance_n(ledger, sess, digest):
     budget = the bounded gap the operator ACCEPTED as D-A)."""
     e = ledger.get(f"{sess}|{digest}")
     try:
-        return int(e.get("instance_n", 1)) if isinstance(e, dict) else 1
+        n = int(e.get("instance_n", 1)) if isinstance(e, dict) else 1
     except (TypeError, ValueError):
         return 1
+    # The prompt is on screen now (the scan only asks for present prompts). A ledger entry still "gone" means it was
+    # answered or went away and has been asked again before any gateway read: the gateway's own rule
+    # (watch_gateway._instance_step: gone + present -> instance_n + 1) makes that a new instance, so this row
+    # gets its own push and Telegram budget instead of reusing the answered one's (PR #793 r4).
+    return n + 1 if isinstance(e, dict) and e.get("phase") == "gone" else n
 
 
 def _scan_permission_prompts():

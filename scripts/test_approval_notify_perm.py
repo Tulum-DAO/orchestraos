@@ -286,3 +286,13 @@ def test_only_a_recent_done_push_stands_for_this_sighting(monkeypatch):
     assert N._perm_already_pushed("menu:s:d:1", now=now.timestamp()) is False
     rows["r"] = [{"state": "uncertain", "finished_at": now.isoformat()}]
     assert N._perm_already_pushed("menu:s:d:1", now=now.timestamp()) is False
+
+
+
+def test_an_identical_prompt_asked_again_before_any_gateway_read_is_a_new_row():
+    """r4: answered (gone), asked again while nothing polled -> the next instance, as the gateway will number it."""
+    led = {"s|d": {"instance_n": 1, "phase": "gone", "answered": True}}
+    assert N._read_instance_n(led, "s", "d") == 2
+    led["s|d"]["phase"] = "present"
+    assert N._read_instance_n(led, "s", "d") == 1
+    assert N._read_instance_n({}, "s", "d") == 1
