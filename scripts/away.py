@@ -480,6 +480,7 @@ def _person_row(e):
 
 _TERMINAL_CACHE: dict = {}
 TERMINAL_OPEN_MAX_S = 12 * 3600   # an open with no close older than this is a dropped socket, not you typing
+CALL_LIVE_MAX_S = 4 * 3600        # a call journal still "live" this long after it started was never closed
 
 
 def _terminal_last(data_dir):
@@ -515,11 +516,11 @@ def last_input_at(data_dir, now=None):
     """Epoch of your last input ANYWHERE, or None. Counted only on positive evidence that a person made it:
       - a message you sent any agent (the whole ledger and its rotated file; never an automated send)
       - an answer on any card (answered_by operator)
-      - a voice call: its end, or now while it is still live
+      - a voice call: its end, or now while it is still live (a journal left live past CALL_LIVE_MAX_S: its start)
       - a live terminal you attached: its close, or now while it is still open (an open older than
         TERMINAL_OPEN_MAX_S is a dropped socket)
-      - an answer to a live menu that carries a device or came from the web (a bare fleet-bearer answer, which
-        an agent can make, is never counted)"""
+      - an answer to a live menu that carries a device, or came from the web and names who answered (a bare
+        fleet-bearer answer, which an agent can make, is never counted)"""
     now = time.time() if now is None else now
     times = []
     answer = _answer_candidate(data_dir)
@@ -527,12 +528,13 @@ def last_input_at(data_dir, now=None):
         times.append(answer["at"])
     call = _call_candidate(data_dir)
     if call:
-        times.append(now if (call.get("journal_outcome") or {}).get("state") == "working" else call["at"])
+        live = (call.get("journal_outcome") or {}).get("state") == "working" and now - call["at"] <= CALL_LIVE_MAX_S
+        times.append(now if live else call["at"])
     times += [epoch(at) for at in last_person_message_at(data_dir).values()]
     for event, t in _terminal_last(data_dir).values():
         times.append(now if event == "open" and now - t <= TERMINAL_OPEN_MAX_S else t)
     for e in _tail_json(_p(data_dir, MENU_ANSWERS), None):
-        if e.get("device") or e.get("surface") == "web":
+        if e.get("device") or (e.get("surface") == "web" and str(e.get("by") or "").strip()):
             times.append(epoch(e.get("at")))
     times = [t for t in times if t is not None]
     return min(max(times), now) if times else None

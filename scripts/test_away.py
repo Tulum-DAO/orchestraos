@@ -678,6 +678,10 @@ def test_only_your_own_input_counts(data, no_config):
          "menu-answers.jsonl")
     assert A.build(data, [], [], scan=no_secrets, now=NOW)["away_for_s"] == 4000
     # your answer to a live menu from the web, or from a paired device, is you
+    # a web row that names nobody is not evidence it was you (grok first pass on 05965452)
+    _row(data, {"session": "gm", "at": _iso(NOW - 40), "by": None, "surface": "web"}, "menu-answers.jsonl")
+    _row(data, {"session": "gm", "at": _iso(NOW - 35), "by": "  ", "surface": "web"}, "menu-answers.jsonl")
+    assert A.build(data, [], [], scan=no_secrets, now=NOW)["away_for_s"] == 4000
     _row(data, {"session": "gm", "at": _iso(NOW - 30), "by": "shaw", "surface": "web"}, "menu-answers.jsonl")
     assert A.build(data, [], [], scan=no_secrets, now=NOW)["away_for_s"] == 30
     _row(data, {"session": "gm", "at": _iso(NOW - 20), "by": None, "device": "dev_7:iPhone"}, "menu-answers.jsonl")
@@ -712,6 +716,26 @@ def test_an_open_terminal_or_a_live_call_is_you_right_now(data, no_config):
     assert A.build(data, [], [], scan=no_secrets, now=NOW)["away_for_s"] == 600
     _call(data, "c1", NOW - 2100, status="live")                                    # 35 min into a call
     assert A.build(data, [], [], scan=no_secrets, now=NOW)["away_for_s"] == 0
+
+
+def test_a_call_journal_stuck_live_ages_out(data, no_config):
+    """grok first pass on 05965452: a journal left at status live (the call ended, the journal was never closed)
+    must not hold the card back for ever."""
+    _ledger(data, NOW - 30000, target="gm")
+    _call(data, "c-stuck", NOW - A.CALL_LIVE_MAX_S - 60, status="live")
+    assert A.build(data, [], [], scan=no_secrets, now=NOW)["away_for_s"] == A.CALL_LIVE_MAX_S + 60
+    _call(data, "c-now", NOW - 600, status="live")                                  # a real call in progress
+    assert A.build(data, [], [], scan=no_secrets, now=NOW)["away_for_s"] == 0
+
+
+def test_with_show_false_a_down_agent_is_held_back_too(data, no_config):
+    """grok first pass on 05965452: the clear of down_now is exercised with a seat that IS down."""
+    agents = [{"id": "seat", "state": "crashed"}]
+    _ledger(data, NOW - 300, target="seat")
+    held = A.build(data, agents, [], scan=no_secrets, now=NOW)
+    assert held["show"] is False and held["down_now"] == []
+    shown = A.build(data, agents, [], scan=no_secrets, now=NOW + 1800)
+    assert shown["show"] is True and [d["agent"] for d in shown["down_now"]] == ["seat"]
 
 
 def test_no_input_ever_shows_the_welcome_card(data, no_config):
