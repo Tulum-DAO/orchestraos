@@ -373,8 +373,18 @@ def _menu_batch_digest_body(row, answers):
             + f". Act on it, then run: python3 {APPROVAL_CLI} ack {row['id']} --from {row['from_agent']}")
 
 
+def _menu_open_on(session):
+    """True when `session`'s pane shows a menu now (the gateway's own read, the one the replay uses). A read
+    that fails counts as open: the row waits a beat rather than typing into a pane nobody could read."""
+    try:
+        import watch_gateway
+        return bool(watch_gateway._current_menu(session))
+    except Exception:  # noqa: BLE001
+        return True
+
+
 def fire_menu_batch_resume(row, answers, store=None, msg_send=None,
-                           resolve=None, inject=None, via=None):
+                           resolve=None, inject=None, via=None, menu_open_fn=None):
     """condition-6 DELIVERY fallback for a durable-first multi-part submit: the
     answer batch is ALREADY persisted (record_batch_answer) — this SURFACES it
     for delivery when the live-pane replay could not (menu_gone / dry-run / no
@@ -385,13 +395,19 @@ def fire_menu_batch_resume(row, answers, store=None, msg_send=None,
     never a blind inject, never a lost answer. Seams injectable for tests."""
     rid = row["id"]
     body = _menu_batch_digest_body(row, answers)
-    if not row.get("resumed_at") and not row.get("last_attempt_at"):
-        (msg_send or _default_msg_send)(row, body)        # durable record first
     resolve = resolve or _default_resolve
     inject = inject or _default_inject
     session, reason = resolve(row["from_agent"])
     outcome = {"id": rid, "injected": False, "reason": reason, "session": session}
-    if session:
+    if session and (menu_open_fn or _menu_open_on)(session):
+        # The menu the answer was for (or another) is still up, e.g. a replay that half-landed (gm
+        # msg_d0e51e99). Nothing is written or typed: no inbox row (the router would deliver it once the
+        # menu closes, beside the watchdog's own delivery) and no inject. The row is stamped below; the
+        # watchdog delivers it, once, after the menu is gone. The answer itself is already durable.
+        outcome["reason"] = "menu_open"
+    elif session:
+        if not row.get("resumed_at") and not row.get("last_attempt_at"):
+            (msg_send or _default_msg_send)(row, body)    # durable record first
         ok, info = inject(session, body)
         outcome["injected"] = bool(ok)
         if ok:
@@ -401,6 +417,14 @@ def fire_menu_batch_resume(row, answers, store=None, msg_send=None,
         else:
             outcome["reason"] = (info or {}).get("reason", "inject_refused") \
                 if isinstance(info, dict) else "inject_refused"
+    elif not row.get("resumed_at") and not row.get("last_attempt_at"):
+        (msg_send or _default_msg_send)(row, body)        # no live head: the durable record is the delivery
+    if not outcome["injected"] and store is not None:
+        # Stamp every undelivered try. Unstamped, the watchdog's next beat read the row as a FIRST try and
+        # wrote a second inbox row (12-01: one answer, three deliveries). Nothing entered the pane on a
+        # menu_open / busy / no-head refusal, so it is the cheap stamp; anything else is a real attempt.
+        cheap = outcome["reason"] in ("menu_open", "busy") or not session
+        (store.stamp_retry if cheap else store.mark_resumed_fired)(rid)
     _log_delivery(row, "menu_batch_inject", outcome["injected"],
                   reason=outcome["reason"], via=via)
     return outcome
@@ -730,7 +754,7 @@ def _is_authored_menu(row, live_fn=None):
 
 
 def coalesce_menu_injects(rows, store, *, resolve=None, inject=None,
-                          msg_send=None):
+                          msg_send=None, menu_open_fn=None):
     """COALESCE (DEC-1786664626 Q2/Q3, per-cycle): group AUTHORED menu decisions
     by their resolved live-head session and deliver ONE combined inject per
     session per cycle (not N sequential), marking every row in the group
@@ -741,15 +765,21 @@ def coalesce_menu_injects(rows, store, *, resolve=None, inject=None,
     inject = inject or _default_inject
     msg_send = msg_send or _default_msg_send
 
+    menu_open_fn = menu_open_fn or _menu_open_on
     groups = {}   # session -> list[(row, body)]
     no_head = []
+    held = []     # (row, session): a menu is on the seat's screen
+    open_seen = {}
     for row in rows:
         if _is_gate_card(row):
             continue                       # never injected: the gate lane (fire_resume) owns it
         body = _menu_digest_body(row)
+        session, reason = resolve(row["from_agent"])
+        if session and open_seen.setdefault(session, menu_open_fn(session)):
+            held.append((row, session))    # nothing written or typed while a menu is up (gm msg_d0e51e99)
+            continue
         if not row.get("resumed_at") and not row.get("last_attempt_at"):
             msg_send(row, body)                      # durable record, FIRST try only
-        session, reason = resolve(row["from_agent"])
         if session:
             groups.setdefault(session, []).append((row, body))
         else:
@@ -781,6 +811,11 @@ def coalesce_menu_injects(rows, store, *, resolve=None, inject=None,
                          "reason": "delivered" if ok else
                          ((info or {}).get("reason", "inject_refused")
                           if isinstance(info, dict) else "inject_refused")})
+    for (row, session) in held:
+        store.stamp_retry(row["id"])                 # cheap: nothing entered the pane; retried next beat
+        _log_delivery(row, "coalesce_inject", False, reason="menu_open")
+        outcomes.append({"session": session, "count": 1, "injected": False,
+                         "reason": "menu_open", "id": row["id"]})
     for (row, reason) in no_head:
         store.stamp_retry(row["id"])                 # cheap: no live head
         _log_delivery(row, "coalesce_inject", False, reason=reason or "no-live-head")
