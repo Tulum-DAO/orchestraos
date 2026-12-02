@@ -16,6 +16,14 @@ PROMPT = {"menu:red-team:abc:1": {"agent": "red-team", "question": "Proceed?"}}
 REPEAT = 1800   # 30 min, matches ESCALATE_REPEAT_MINUTES
 
 
+@pytest.fixture(autouse=True)
+def _no_real_push(monkeypatch):
+    """The backstop's default APNs call never runs in a test (r1 LOW): a test that wants it passes apns=."""
+    monkeypatch.setattr(N, "_perm_direct_push", lambda *a: False)
+    monkeypatch.setattr(N, "_perm_already_pushed", lambda op_key: False)
+    monkeypatch.setattr(N.notify_policy, "decision", lambda event, agent, *a, **k: N.notify_policy.OK)
+
+
 @pytest.fixture
 def statef(tmp_path):
     return str(tmp_path / "perm-durable.json")
@@ -119,3 +127,14 @@ def test_escalate_message_wording():
     finally:
         subprocess.run = orig
     assert "STILL NEEDED" in got["text"] and "red-team" in got["text"]
+
+
+def test_the_durable_path_pushes_once_at_push1_too(tmp_path):
+    """r1 SF1: the armed escalator must not leave the watch with no banner and no push."""
+    statef = str(tmp_path / "durable.json")
+    present = {"menu:pm-x:abcd:1": {"agent": "pm-x", "question": "Q"}}
+    apns, sent = [], []
+    for t in (1000.0, 1061.0, 1200.0, 5000.0):
+        N.permission_durable_backstop(now=t, state_path=statef, scan=lambda: present,
+                                      send=lambda *a: sent.append(a), apns=lambda k, s: apns.append(k) or True)
+    assert apns == ["menu:pm-x:abcd:1"] and len(sent) >= 2      # escalations stay Telegram

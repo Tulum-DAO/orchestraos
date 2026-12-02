@@ -1054,7 +1054,10 @@ def _perm_pseudo_row(session, menu):
            "options": [o["label"] for o in opt_objs],
            "menu": {"question": q, "options": opt_objs,
                     "selected_n": menu.get("selected_n"),
-                    "source_session": session, "captured_at": captured},
+                    "source_session": session, "captured_at": captured,
+                    # The command the prompt is about, exactly as the detector read it: a client answering via
+                    # /agent-key sends it back as expect.context, and the gateway's check digests both.
+                    "context": menu.get("context") or ""},
            "selected_n": menu.get("selected_n"),
            "chrome": menu.get("chrome"), "instance_id": f"{_digest}:{_n}",
            "created_at": created_iso, "urgency": 2}
@@ -10948,6 +10951,16 @@ async def handle_voice_calls(request):
 PUSH_DELIVERIES = ("direct", "relay", "none")
 
 
+def _push_ready() -> bool:
+    """Direct delivery with a usable key: what /push/send needs to send anything (cfg.problem() is None)."""
+    try:
+        from scripts.apns_sender import load_config
+        cfg = load_config()
+        return cfg.delivery == "direct" and cfg.problem() is None
+    except Exception:  # noqa: BLE001 -- an unreadable config cannot push
+        return False
+
+
 def _push_delivery() -> str:
     """How this install delivers pushes: "direct" (it holds an APNs key for the app's topics),
     "relay" (it forwards through a push relay) or "none". ORCHESTRA_PUSH_DELIVERY, else `[push] delivery`
@@ -11136,6 +11149,31 @@ def _push_send_blocking(card: dict, cfg) -> dict:
     return got
 
 
+def _perm_push_card(session, perm_key=None):
+    """The push card for the permission prompt on `session` NOW, or None. Read from the screen, never the body: a
+    caller can only make a prompt that is up buzz. None when there is no permission prompt, no device may answer it
+    (_terminal_only), or `perm_key` ("<digest>:<n>") names an instance that is no longer the one up."""
+    import scripts.apns_sender as A
+    try:
+        st = _agent_status().get_agent_status(session)
+    except Exception as e:  # noqa: BLE001 -- an unreadable screen is "nothing up" (409), never a 500
+        log.warning(f"push/send: perm read failed for {session}: {type(e).__name__}")
+        return None
+    menu = st.get("pending_menu") if isinstance(st, dict) else None
+    if not isinstance(menu, dict) or menu.get("kind") != "permission" or _terminal_only(menu):
+        return None
+    # Read-only: a push request is not a sighting. Stamping here bumped the instance number under the notifier,
+    # which then saw a new prompt and sent a second Telegram line (r3 SF-1). The ledger copy gives the id a poll
+    # would serve; the check is on the prompt (digest), not on n.
+    with _INSTANCE_LEDGER_LOCK:
+        led = json.loads(json.dumps(_load_instance_ledger()))
+    n, digest = _stamp_instance(session, menu, ledger=led, persist=False)
+    if perm_key is not None and str(perm_key).split(":")[0] != digest:
+        return None
+    return A.card_from_permission({"id": f"perm:{session}:{digest}:{n}", "from_agent": session,
+                                   "question": menu.get("question") or "", "menu": {"context": menu.get("context")}})
+
+
 async def handle_push_send(request):
     """POST /push/send {card_id} | {qnr_id} -> {ok, sent, failed, coalesced?, results}. APNs for one PENDING card.
 
@@ -11151,13 +11189,15 @@ async def handle_push_send(request):
         data = await request.json()
     except Exception:
         return _json({"ok": False, "error": "bad json"}, status=400)
-    if not isinstance(data, dict) or not (data.get("card_id") or data.get("qnr_id")):
-        return _json({"ok": False, "error": "card_id or qnr_id is required"}, status=400)
+    if not isinstance(data, dict) or not (data.get("card_id") or data.get("qnr_id") or data.get("perm_session")):
+        return _json({"ok": False, "error": "card_id, qnr_id or perm_session is required"}, status=400)
     cfg = A.load_config()
     problem = cfg.problem()
     if problem:
         return _json({"ok": False, "reason": problem}, status=409)
-    if data.get("card_id"):
+    if data.get("perm_session"):
+        card = await asyncio.to_thread(_perm_push_card, str(data["perm_session"]), data.get("perm_key"))
+    elif data.get("card_id"):
         row = ApprovalStore().get(str(data["card_id"]))
         card = A.card_from_approval(row) if row and row.get("status") == "pending" else None
     else:
@@ -11450,7 +11490,15 @@ def _record_menu_answer(request, session, menu, *, option_n=None, dismissed=Fals
                "dismissed": bool(dismissed), "option_n": option_n,
                "label": (opt or {}).get("label"), "text": (text or "")[:500] or None,
                # An agent answering (X-Actor interactive/automation:<name>) is named; a person is not.
-               "by": _name if _cls in ("interactive", "automation") and _name else None}
+               "by": _name if _cls in ("interactive", "automation") and _name else None,
+               # Which device answered, from the principal (never the body); None = the fleet bearer (the
+               # dashboard through the API, or an agent).
+               "device": _answer_device(request)}
+        try:
+            import answer_telemetry
+            answer_telemetry.log_menu_answer(row)
+        except Exception as _te:  # noqa: BLE001
+            print(f"[watch_gateway] answer_telemetry menu answer failed ({session}): {_te}", file=sys.stderr)
         path = _menu_answer_log()
         path.parent.mkdir(parents=True, exist_ok=True)
         if path.exists() and path.stat().st_size > MENU_ANSWER_LOG_MAX_BYTES:
@@ -12372,6 +12420,10 @@ async def handle_gateway_capabilities(request):
     # agent_file: GET /agent-file exists AND the operator has allowlisted at least one [code] root.
     if _code_roots():
         body["features"].append("agent_file")
+    # push_permission: a live permission prompt gets its own APNs push (approval_notify -> POST /push/send
+    # {perm_session}). The watch drops its local permission banner only when this is advertised.
+    if _push_ready():
+        body["features"].append("push_permission")
     body["push"] = {"delivery": _push_delivery(), "bundle_ids": list(_push_bundle_ids())}
     body["menu_submit"] = {"armed": _menu_multipart_armed(),
                            "text_armed": _menu_submit_text_armed()}
