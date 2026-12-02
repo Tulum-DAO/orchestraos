@@ -84,16 +84,15 @@ def test_a_prompt_the_detector_missed_is_read_from_a_waiting_seats_screen(box):
     assert "Do you want to proceed?" in sent[0][1]
 
 
-def test_a_plain_screen_is_never_a_prompt_and_an_idle_seat_is_never_read(box):
+def test_a_plain_screen_is_never_a_prompt_and_every_seat_is_read(box):
     db, sent, tick = box
     reads = []
     fleet = {"a": {"state": "working", "pending_menu": None}, "b": {"state": "waiting", "pending_menu": None}}
     tick(fleet, 1000.0, screen="❯ \n")
     assert tick(fleet, 1100.0, screen="❯ \n") == []
-    T.check({"c": {"state": "idle", "pending_menu": None}, "d": {"state": "stopped", "pending_menu": None}},
-            now=1000.0, db_path=db, state_path=db.parent / "s2.json",
+    T.check({"c": {"state": "idle", "pending_menu": None}}, now=1000.0, db_path=db, state_path=db.parent / "s2.json",
             capture_fn=lambda s: reads.append(s) or RM_SCREEN, send_fn=lambda *a: True)
-    assert reads == []
+    assert reads == ["c"]                       # an "idle" seat is read too: the detector is what is being policed
 
 
 def test_a_subagents_prompt_under_a_thinking_parent_is_read_from_the_screen(box):
