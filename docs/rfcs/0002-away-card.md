@@ -46,8 +46,10 @@ The card reads `GET /briefing` (`scripts/watch_gateway.py`, `handle_briefing`):
    - new cards waiting on you;
    - tasks an agent marked done;
    - real crashes: a seat that is in the registry, not retired, and went `crashed` **after** the anchor;
-   - rotations (seat X moved to a new generation);
    - an agent message addressed to you.
+
+   Never a rotation or any other lineage event (a seat's new generation, a swap, a promotion): an agent's chat is one
+   continuous conversation to you, so the card never lists one or names one in its summary (2026-12-02).
 3. A one-paragraph **summary**, written once per anchor and cached, so the card opens instantly (§5.4).
 
 **Anchor toggle:** "since my last action" (default) or "since I last opened any screen" (§5.3).
@@ -76,7 +78,7 @@ Read scope, the same as `/briefing`. Response:
                 "link": "/agents/gm", "card_id": null}
   },
   "moved": [
-    {"kind": "card | task_done | crash | rotation | message",
+    {"kind": "card | task_done | crash | message",
      "at": "...", "text": "...", "link": "...", "agent": "..."}
   ],
   "moved_count": 7,
@@ -128,7 +130,7 @@ It is marked deprecated in its docstring, in favour of `/away`.
 - Device naming: `X-Device-Label` wins; without it the card gets the channel only (`device: null`, `surface: "phone"` rendered as "on iOS"), never a guess.
 - Anchor selection: each source wins when it is newest; ties break deterministically; the legacy fleet token's answers show `device: null`, not a guess.
 - Outcome rule: each of the four states from a fixture, plus `unknown` when the agent is gone.
-- `moved` holds only DATED events strictly after the anchor: pending cards for you, tasks done, messages to you, rotations. Seat status is not an event: it goes to `down_now`, which lists registered agent seats that are down now and never an unregistered pane, a service seat (runtime "service"), a seat whose registry status is retired, parked or archived, or a long-dead relic. An answer counts as yours only when stamped `answered_by = 'operator'` (agent-authored gates and unstamped older rows do not).
+- `moved` holds only DATED events strictly after the anchor: pending cards for you, tasks done, messages to you; never a rotation or an item that only reports one. Seat status is not an event: it goes to `down_now`, which lists registered agent seats that are down now and never an unregistered pane, a service seat (runtime "service"), a seat whose registry status is retired, parked or archived, or a long-dead relic. An answer counts as yours only when stamped `answered_by = 'operator'` (agent-authored gates and unstamped older rows do not).
 - `anchor=screen` with no presence returns `null` and never uses `last_seen`.
 - The summary is cached per anchor, regenerated when `moved_count` changes, and falls back to rules with `source: "rules"` when the brain raises.
 - `/briefing`: a retired crashed seat is not counted. `/voice-memory` serves Arturo's file when both exist, and the old one only when Arturo's is absent.

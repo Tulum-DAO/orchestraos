@@ -5,7 +5,8 @@ GET /away is a thin wrapper (scripts/watch_gateway.py handle_away).
 
   anchor   your last real action: an answered card, a voice call, or a chat message (anchor="action"),
            or the last time an app of yours was on screen (anchor="screen")
-  moved    what happened after it: new cards for you, tasks done, rotations, messages to you (dated only)
+  moved    what happened after it: new cards for you, tasks done, messages to you (dated only). Never a
+           rotation or any other lineage event: the chat is one continuous conversation to you (Shaw 10-29/11-20)
   down_now registered agent seats that are down now: current state, kept apart from `moved` because the
            fleet scan has no crash time
   summary  one paragraph per anchor, cached; a rules sentence until (or unless) a brain writes one
@@ -296,8 +297,9 @@ def outcome(anchor, agents, pending_cards, same=None):
 
 def moved_since(data_dir, at, pending_cards, agent=None):
     """Dated events after the anchor. Seat STATUS (down, retired, service) is not an event and lives in
-    down_now; these are cards, tasks, messages and rotations, each only when strictly after `at`. With
-    `agent`, only that agent's, filtered in SQL so the LIMITs count its rows, never the fleet's."""
+    down_now; these are cards, tasks and messages, each only when strictly after `at`. With `agent`, only that
+    agent's, filtered in SQL so the LIMITs count its rows, never the fleet's. Rotations are not work and never
+    appear (an agent's chat is one continuous conversation to you), nor does an item that only reports one."""
     out = []
     def where(col):
         return _seat_where(col, agent) if agent is not None else ("", ())
@@ -332,16 +334,8 @@ def moved_since(data_dir, at, pending_cards, agent=None):
         if t is not None and t > at:
             out.append({"kind": "message", "at": t, "agent": r.get("from_agent"),
                         "text": f"{r.get('from_agent')}: {_trim(r.get('subject'), 100)}", "link": "/chat"})
-    for r in _rows(_p(data_dir, ("state", "orchestra-registry.db")),
-                   "SELECT root, generation, promoted_at FROM generations WHERE promoted_at IS NOT NULL"
-                   + (" AND root = ?" if agent is not None else "") + " ORDER BY promoted_at DESC LIMIT 50",
-                   (agent,) if agent is not None else ()):
-        t = epoch(r.get("promoted_at"))
-        if t is not None and t > at:
-            out.append({"kind": "rotation", "at": t, "agent": r.get("root"),
-                        "text": f"{r.get('root')} moved to generation {r.get('generation')}",
-                        "link": f"/agents/{r.get('root')}"})
-    dated = sorted((m for m in out if m["at"] is not None), key=lambda m: m["at"], reverse=True)
+    dated = sorted((m for m in out if m["at"] is not None and not is_lineage(m["text"])),
+                   key=lambda m: m["at"], reverse=True)
     return [dict(m, at=iso(m["at"])) for m in dated]
 
 
@@ -382,6 +376,19 @@ def anchor_id(anchor, agent=None):
     return "a_" + hashlib.sha256(key.encode()).hexdigest()[:12]
 
 
+# Words that only a rotation (blue/green swap) or the machinery around it uses. A card item, task or message whose
+# text reads like one is lineage bookkeeping, not work; a summary that says one is never served (gm 12-02).
+_LINEAGE = re.compile(
+    r"\bgeneration\s*#?\d+|(?<![-\w])gen\s*\d+\b|\bswap\s*#?\d+|\b(?:blue|green)[- ]?(?:green|blue)?\s+swap|\bswap(?:ped)?\s+(?:to|in)\s+(?:the\s+)?green"
+    r"|\bpromoted:|\bpromot(?:ed|ion)\b.*\b(?:canonical|swap|generation|green)\b|\bprewarm|\bhydrat|\bWAL DELTA\b"
+    r"|\breincarnat|\[LINEAGE|\[ROTATION\]|\b(?:predecessor|successor)\s+(?:seat|generation|agent|session)\b"
+    r"|\brotat(?:ed|ion|ing)\s+(?:to|into)\s+(?:a\s+)?(?:new\s+)?(?:generation|gen|seat|session|green)\b", re.I)
+
+
+def is_lineage(text):
+    return bool(_LINEAGE.search(text or ""))
+
+
 def rules_summary(moved):
     if not moved:
         return "Nothing moved since then."
@@ -410,7 +417,8 @@ def summary(data_dir, aid, moved, *, scan, write_brain=None):
         cached = json.loads(open(path).read())
     except (OSError, ValueError):
         cached = None
-    if isinstance(cached, dict) and cached.get("moved_count") == len(moved) and _safe(cached.get("text"), scan):
+    if isinstance(cached, dict) and cached.get("moved_count") == len(moved) and _safe(cached.get("text"), scan) \
+            and not is_lineage(cached.get("text")):
         return {"text": cached["text"], "anchor_id": aid, "generated_at": cached.get("generated_at"),
                 "source": cached.get("source", "rules")}
     text = _safe(rules_summary(moved), scan) or f"{len(moved)} things moved since then."
@@ -422,7 +430,7 @@ def summary(data_dir, aid, moved, *, scan, write_brain=None):
 
 def store_summary(data_dir, aid, moved_count, text, source, *, scan):
     text = _safe(text, scan)
-    if text is None:
+    if text is None or is_lineage(text):        # a brain that writes about a rotation is not stored
         return False
     d = _p(data_dir, SUMMARY_DIR)
     os.makedirs(d, exist_ok=True)
