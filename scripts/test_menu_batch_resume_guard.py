@@ -43,7 +43,7 @@ class Seat:
 
     def seams(self):
         return dict(msg_send=lambda row, body: self.inbox.append(body), resolve=lambda agent: (SESSION, None),
-                    inject=self.inject, menu_open_fn=lambda session: self.menu_open)
+                    inject=self.inject, menu_open_fn=lambda session: "open" if self.menu_open else "")
 
     def deliveries(self):
         return len(self.inbox) + len(self.typed)
@@ -77,7 +77,7 @@ def test_writer_1_a_refused_inject_is_stamped(store):
     assert len(seat.inbox) == 1 and store.get(store.rid)["last_attempt_at"]
 
 
-def test_writer_2_the_watchdog_writes_no_second_inbox_row(store):
+def test_writer_2_after_a_refused_inject_the_watchdog_writes_no_second_inbox_row(store):
     seat = Seat(menu_open=False)
     seams = {**seat.seams(), "inject": lambda session, body: (False, {"reason": "busy"})}
     R.fire_menu_batch_resume(store.get(store.rid), ANSWER, store=store, **seams)
@@ -85,6 +85,7 @@ def test_writer_2_the_watchdog_writes_no_second_inbox_row(store):
     R.coalesce_menu_injects([store.get(store.rid)], store, resolve=s2["resolve"], inject=s2["inject"],
                             msg_send=s2["msg_send"], menu_open_fn=s2["menu_open_fn"])
     assert len(seat.inbox) == 1, seat.inbox                            # 12-01 wrote two
+    assert len(seat.typed) == 1          # this race (menu read clear, inject refused) is inbox + inject: two, not three
 
 
 def test_writer_2_the_watchdog_writes_and_types_nothing_while_the_menu_is_open(store):
@@ -116,7 +117,7 @@ def test_the_12_01_sequence_through_the_real_watchdog_delivers_once(store, monke
     monkeypatch.setattr(R, "_default_resolve", lambda agent: (SESSION, None))
     monkeypatch.setattr(R, "_default_inject", seat.inject)
     monkeypatch.setattr(R, "_default_msg_send", lambda row, body: seat.inbox.append(body))
-    monkeypatch.setattr(R, "_menu_open_on", lambda session: seat.menu_open)
+    monkeypatch.setattr(R, "_menu_open_on", lambda session: "open" if seat.menu_open else "")
     R.fire_menu_batch_resume(store.get(store.rid), ANSWER, store=store)
     for _ in range(3):
         R.watchdog(store, live_fn=lambda: set())
@@ -139,6 +140,28 @@ def test_the_pane_check_defaults_to_the_gateways_menu_read(monkeypatch):
     """No seam passed: the real check reads the seat's pending menu the way the replay does; unknown = open."""
     import watch_gateway as G
     monkeypatch.setattr(G, "_current_menu", lambda session: {"question": "x"} if session == "busy-seat" else None)
-    assert R._menu_open_on("busy-seat") is True and R._menu_open_on("idle-seat") is False
+    assert R._menu_open_on("busy-seat") == "open" and R._menu_open_on("idle-seat") == ""
     monkeypatch.setattr(G, "_current_menu", lambda session: (_ for _ in ()).throw(RuntimeError("tmux down")))
-    assert R._menu_open_on("any") is True
+    assert R._menu_open_on("any") == "read_failed"
+
+
+def test_a_failed_pane_read_holds_the_row_but_says_so(store):
+    """r1 SF2: a read that raised is not reported as a menu."""
+    seat = Seat(menu_open=False)
+    s = {**seat.seams(), "menu_open_fn": lambda session: "read_failed"}
+    out = R.fire_menu_batch_resume(store.get(store.rid), ANSWER, store=store, **s)
+    assert out["reason"] == "menu_read_failed" and seat.deliveries() == 0
+    out = R.coalesce_menu_injects([store.get(store.rid)], store, resolve=s["resolve"], inject=s["inject"],
+                                  msg_send=s["msg_send"], menu_open_fn=s["menu_open_fn"])
+    assert out[0]["reason"] == "menu_read_failed" and seat.deliveries() == 0
+
+
+def test_the_watchdog_reads_each_seat_once_per_beat(store):
+    """r1 LOW 4: one pane read per seat, however many rows it has."""
+    reads = []
+    seat = Seat(menu_open=True)
+    s = seat.seams()
+    rows = [store.get(store.rid)] * 3
+    R.coalesce_menu_injects(rows, store, resolve=s["resolve"], inject=s["inject"], msg_send=s["msg_send"],
+                            menu_open_fn=lambda session: reads.append(session) or "open")
+    assert reads == [SESSION]
