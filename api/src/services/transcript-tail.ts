@@ -394,8 +394,9 @@ export class TranscriptTailer {
   private withOlder(limit: number): any[] {
     if (this.keepSidechain) return this.items.slice(-limit);
     const sizing = this.sized ? firstPageSizingNow() : { openers: 0, cap: limit, bytes: Infinity };
-    // Kept per read (r2 S-1): a re-sent snapshot with nothing new read (Codex's late usage, a store-rule change) does
-    // not walk and stringify up to 2000 items again. `items` is a new array on every read that changed it.
+    // Kept per read: a second subscriber connecting while nothing new was read does not walk and stringify up to 2000
+    // items again. `items` is a new array on every read that changed it, so a re-sent snapshot after a re-read (Codex's
+    // late usage, a store-rule change) is sized afresh: that cost stays, bounded by the item and byte caps (#796 r3).
     const m = this.sizedMemo;
     const { start, short } = m && m.items === this.items && m.limit === limit && m.sizing === sizing
       ? m.out : (this.sizedMemo = { items: this.items, limit, sizing, out: sizedTail(this.items, limit, sizing) }).out;
