@@ -90,6 +90,9 @@ def _store(tmp_path, contacts=False):
                   " source TEXT, updated_at INTEGER)")
         c.execute("INSERT INTO contacts VALUES (?,?,?,?,?,?)",
                   ("5550001111", "+15550001111", "Jordan Reed", json.dumps(["Jordan Read", "Supplement JR"]), "test", NOW))
+        # a NAMED sender that merely ends in the same digits is not that contact (codex)
+        c.execute("INSERT INTO items (id, source, thread, sender, from_me, ts, text, summary) VALUES (?,?,?,?,?,?,?,?)",
+                  ("whatsapp:7", "whatsapp", "Alex 5550001111", "Alex 5550001111", 0, NOW - 100, "hi", "hi"))
     c.commit()
     c.close()
     return p

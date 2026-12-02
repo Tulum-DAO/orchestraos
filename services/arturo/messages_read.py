@@ -119,10 +119,12 @@ def _key(handle):
 
 
 def _key_sql(col):
-    d = f"coalesce(i.{col}, '')"
+    """_key() in SQL: a handle with any letter in it is a name, never a phone number (codex)."""
+    raw = f"coalesce(i.{col}, '')"
+    d = raw
     for ch in "+- ()":
         d = f"replace({d}, '{ch}', '')"
-    return f"substr({d}, -10)"
+    return f"(CASE WHEN {raw} GLOB '*[A-Za-z]*' THEN NULL ELSE substr({d}, -10) END)"
 
 
 def _contacts(conn):
