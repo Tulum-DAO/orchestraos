@@ -2025,7 +2025,7 @@ TOOLS = [
         "type": "function",
         "function": {
             "name": "read_thread",
-            "description": "Open another of the operator's conversations with you (a separate thread: an earlier call, yesterday's chat) when they refer to it: \"what did we decide on this morning's call?\", \"pick up where we left off about the launch\". Find it by what it was about, or by its id. Returns its summary and its latest messages. With neither, it lists the recent conversations with their summaries (to pick from, or when asked what you've talked about).",
+            "description": "Open another of the operator's conversations with you (a separate thread: an earlier call, yesterday's chat) when they refer to it: \"what did we decide on this morning's call?\", \"pick up where we left off about the launch\". Find it by what it was about, or by its id. Returns its summary and its latest messages. With neither, it lists the recent conversations with their summaries (to pick from, or when asked what you've talked about). These are conversations WITH YOU only: a call the operator had with another person is calls_find.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -2130,7 +2130,7 @@ TOOLS = [
         "type": "function",
         "function": {
             "name": "messages_search",
-            "description": "Search the texts the owner RECEIVED (iMessage, WhatsApp): who sent what, newest first, each as a name + one-line gist, never the full text. Use for 'what did Contact One text me', 'did anyone message about the invoice', 'any messages from clients today'. Read-only: it never replies or sends.",
+            "description": "Search the texts the owner RECEIVED (iMessage, WhatsApp): who sent what, newest first, each as a name + one-line gist, never the full text. Use for 'what did Contact One text me', 'did anyone message about the invoice', 'any messages from clients today'. A first name alone can be more than one person: if the result starts with AMBIGUOUS, ask which one (unless the owner's words or page make it certain) and never answer from the first match. Read-only: it never replies or sends.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -2176,6 +2176,37 @@ TOOLS = [
             "parameters": {
                 "type": "object",
                 "properties": {"date": {"type": "string", "description": "'today', 'yesterday' or YYYY-MM-DD (default today, in the owner's time zone)."}},
+            },
+        },
+    },
+    # The owner's past calls, read-only (services/arturo/calls_read.py): calls with Arturo and calls the owner recorded
+    # with other people. The summary is spoken, a transcript only on an explicit ask.
+    {
+        "type": "function",
+        "function": {
+            "name": "calls_find",
+            "description": "Find one of the owner's past calls: a call with YOU ('our call', 'when we talked earlier', 'you said') or a call they RECORDED with someone else ('my call with Contact One', 'the call I had at 3', 'the prospect call'); they never need to say which. Pass their words as said: the store follows them, and when it is unclear both are searched and each hit says which it is. Returns each match's start time, length and summary. Use this, not read_thread, for a call with another person.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "said": {"type": "string", "description": "The owner's words about the call, verbatim."},
+                    "who": {"type": "string", "description": "A name said on or about the call."},
+                    "about": {"type": "string", "description": "What it was about, in a few words."},
+                    "date": {"type": "string", "description": "'today', 'yesterday' or YYYY-MM-DD, in the owner's time zone."},
+                    "around": {"type": "string", "description": "About when that day: '3 PM', '15:30'. Needs date."},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "calls_read",
+            "description": "What was actually said on one past call (its id from calls_find), only when the owner asks for that; the summary from calls_find answers most questions.",
+            "parameters": {
+                "type": "object",
+                "properties": {"id": {"type": "string", "description": "The call id from calls_find."}},
+                "required": ["id"],
             },
         },
     },
@@ -2965,6 +2996,7 @@ def _messages_tool(name, args):
     """The owner's received messages, read-only (messages_read). Never the full text, never a send.
     Not in _NON_FLEET_ALLOWED: only the fleet and the owner's devices reach it."""
     from services.arturo import messages_read as _mr
+    from services.arturo import calls_read as _cr
     # Other people's words come back: like a voice turn after any result (native tools.py G1'), this turn is fenced
     # down to the allowlist for the rest of it, so a received text can never steer an action before the owner speaks.
     turn = _TEAM_TURN.get()
@@ -2972,10 +3004,24 @@ def _messages_tool(name, args):
         turn["fenced"] = True
     try:
         if name == "messages_search":
+            sender = str(args.get("sender") or "").strip()
+            if sender and " " not in sender:
+                people = _cr.people_named(sender, tz=_mr.owner_tz())
+                if len(people) > 1:
+                    return (f"AMBIGUOUS: '{sender}' could be {len(people)} people: " + "; ".join(people)
+                            + ". Ask the owner which one before answering, unless their own words or the page they are on make it"
+                            " certain; never answer from the first match.")
             hours = args.get("hours")
             since = time.time() - float(hours) * 3600 if hours else None
             rows = _mr.search(sender=args.get("sender"), thread=args.get("thread"), text=args.get("text"), since=since)
             return _mr.say_rows(rows, "No received message matches that.")
+        if name == "calls_find":
+            tz = _mr.owner_tz()
+            found = _cr.find(kind=_cr.call_kind(args.get("said")), who=args.get("who"), about=args.get("about"),
+                             date=args.get("date"), around=args.get("around"), tz=tz)
+            return _cr.say_found(found, tz=tz)
+        if name == "calls_read":
+            return _cr.transcript(args.get("id", "")) or "No call with that id; use calls_find first."
         if name == "messages_thread":
             return _mr.say_rows(_mr.thread(args.get("thread", ""), n=args.get("n", 10)), "No chat by that name.")
         if name == "messages_recent":
@@ -5479,7 +5525,8 @@ def _execute_tool_raw(name, args, user_turns=None):
     elif name == "recent_work":
         return _recent_work(args.get("hours", 24))
 
-    elif name in ("messages_search", "messages_thread", "messages_recent", "daily_update"):
+    elif name in ("messages_search", "messages_thread", "messages_recent", "daily_update", "calls_find",
+                  "calls_read"):
         return _messages_tool(name, args)
 
     elif name == "read_agent_conversation":

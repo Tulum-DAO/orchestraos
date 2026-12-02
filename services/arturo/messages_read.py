@@ -11,7 +11,8 @@ writer, never copied. Tables read: items (id, source, thread, sender, from_me, t
 service's precomputed JSON for that day, with its own "tz"). A message body never leaves this module whole: the gist is
 the stored summary, else the first EXCERPT_WORDS words.
 
-Dates ("today", "yesterday") are in ARTURO_TZ, else the zone the newest digest declares, else the host's zone.
+Dates ("today", "yesterday") are in ARTURO_TZ, else the owner's location file (ARTURO_LOCATION_FILE, JSON "tz"), else
+the zone the newest digest declares, else the host's zone.
 """
 import json
 import os
@@ -23,6 +24,7 @@ from zoneinfo import ZoneInfo
 
 STORE_ENV = "ARTURO_MESSAGES_STORE"
 TZ_ENV = "ARTURO_TZ"
+LOCATION_ENV = "ARTURO_LOCATION_FILE"   # JSON with "tz": where the owner is now (default <ORCHESTRA_DIR>/state/owner-location.json)
 EXCERPT_WORDS = 20
 MAX_ROWS = 25
 PERSONAL = "personal"
@@ -44,9 +46,21 @@ def store_path():
     return os.environ.get(STORE_ENV) or default_store()
 
 
+def _location_tz():
+    base = os.environ.get("ORCHESTRA_DIR") or os.path.expanduser("~/.orchestra")
+    path = os.environ.get(LOCATION_ENV) or os.path.join(base, "state", "owner-location.json")
+    try:
+        with open(path) as f:
+            tz = (json.load(f) or {}).get("tz")
+    except (OSError, ValueError, AttributeError):
+        return None
+    return tz if isinstance(tz, str) else None
+
+
 def owner_tz(path=None):
-    """ARTURO_TZ, else the zone the newest digest declares, else the host's zone (None = local time)."""
-    name = os.environ.get(TZ_ENV)
+    """ARTURO_TZ, else the owner's location file, else the zone the newest digest declares, else the host's zone
+    (None = local time)."""
+    name = os.environ.get(TZ_ENV) or _location_tz()
     if not name:
         try:
             with closing(_connect(path)) as conn:
