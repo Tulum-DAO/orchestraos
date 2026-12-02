@@ -95,7 +95,9 @@ export function useOlderPages<T>({ live, keyOf, firstCursor, load, resetKey, ena
   const again = useRef(loadOlder);
   useLayoutEffect(() => { again.current = loadOlder; });
 
-  return { items: joined.items, hasOlder: pages.hasOlder, loading: pages.loading, loadOlder };
+  // Whether loadOlder would read a page now: more is there and a cursor names where (the last page's, or the window's).
+  const canLoad = pages.hasOlder && !!(pages.cursor ?? firstCursor(joined.items));
+  return { items: joined.items, hasOlder: pages.hasOlder, loading: pages.loading, canLoad, loadOlder };
 }
 
 /** Calls `onNear` while `sentinel` (an element above the thread's first row) is within a screen and a half of the
