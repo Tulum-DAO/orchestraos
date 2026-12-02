@@ -15,6 +15,15 @@ import approval_notify as N
 
 ET = ZoneInfo("America/New_York")
 
+
+_REAL_PERM_PUSH = N._perm_direct_push
+
+
+@pytest.fixture(autouse=True)
+def _no_real_push(monkeypatch):
+    """The backstop's default APNs call never runs in a test (r1 LOW): a test that wants it passes apns=."""
+    monkeypatch.setattr(N, "_perm_direct_push", lambda *a: False)
+
 def _epoch(y, m, d, hh, mm, ss=0):
     return datetime(y, m, d, hh, mm, ss, tzinfo=ET).timestamp()
 
@@ -177,6 +186,39 @@ def test_an_apns_fault_never_costs_the_telegram_line(statef):
 def test_the_apns_push_names_the_prompt_instance_for_the_gateway_to_check(monkeypatch):
     got = {}
     monkeypatch.setattr(N, "_direct_push", lambda field, rid, body=None: got.update(field=field, rid=rid, body=body) or True)
-    assert N._perm_direct_push("menu:pm-x:abcd1234abcd1234:3", "pm-x") is True
+    assert _REAL_PERM_PUSH("menu:pm-x:abcd1234abcd1234:3", "pm-x") is True
     assert got == {"field": "perm_session", "rid": "menu:pm-x:abcd1234abcd1234:3",
                    "body": {"perm_session": "pm-x", "perm_key": "abcd1234abcd1234:3"}}
+
+
+def test_a_telegram_failure_or_a_scan_miss_never_pushes_the_same_row_twice(statef):
+    """r1 SF2: push1 retries while Telegram fails, and a one-beat miss drops the backstop state; APNs stays once."""
+    t0 = _epoch(2026, 12, 1, 18, 16)
+    present = {"menu:pm-x:abcd:1": {"agent": "pm-x", "question": "Q"}}
+    apns = []
+
+    def tg_down(*a):
+        raise RuntimeError("tg-notify timed out")
+
+    beat = lambda t, p, send=tg_down: N.permission_backstop(now=t, state_path=statef, scan=lambda: p,  # noqa: E731
+                                                             send=send, apns=lambda k, s: apns.append(k) or True)
+    beat(t0, present)
+    for i in range(1, 5):
+        beat(t0 + 60 * i + 1, present)                           # push1 keeps retrying: Telegram is down
+    beat(t0 + 400, {})                                           # one beat the scan misses it
+    beat(t0 + 460, present)
+    beat(t0 + 530, present, send=lambda *a: None)
+    assert apns == ["menu:pm-x:abcd:1"]
+
+
+def test_a_row_gone_for_three_beats_may_push_again_when_asked_again(statef):
+    t0 = _epoch(2026, 12, 1, 18, 16)
+    present = {"menu:pm-x:abcd:1": {"agent": "pm-x", "question": "Q"}}
+    apns = []
+    beat = lambda t, p: N.permission_backstop(now=t, state_path=statef, scan=lambda: p, send=lambda *a: None,  # noqa: E731
+                                              apns=lambda k, s: apns.append(k) or True)
+    beat(t0, present); beat(t0 + 61, present)
+    for i in range(3):
+        beat(t0 + 120 + 60 * i, {})
+    beat(t0 + 400, present); beat(t0 + 461, present)
+    assert apns == ["menu:pm-x:abcd:1", "menu:pm-x:abcd:1"]

@@ -10792,6 +10792,16 @@ async def handle_voice_calls(request):
 PUSH_DELIVERIES = ("direct", "relay", "none")
 
 
+def _push_ready() -> bool:
+    """Direct delivery with a usable key: what /push/send needs to send anything (cfg.problem() is None)."""
+    try:
+        from scripts.apns_sender import load_config
+        cfg = load_config()
+        return cfg.delivery == "direct" and cfg.problem() is None
+    except Exception:  # noqa: BLE001 -- an unreadable config cannot push
+        return False
+
+
 def _push_delivery() -> str:
     """How this install delivers pushes: "direct" (it holds an APNs key for the app's topics),
     "relay" (it forwards through a push relay) or "none". ORCHESTRA_PUSH_DELIVERY, else `[push] delivery`
@@ -12231,7 +12241,7 @@ async def handle_gateway_capabilities(request):
         body["features"].append("agent_file")
     # push_permission: a live permission prompt gets its own APNs push (approval_notify -> POST /push/send
     # {perm_session}). The watch drops its local permission banner only when this is advertised.
-    if _push_delivery() == "direct":
+    if _push_ready():
         body["features"].append("push_permission")
     body["push"] = {"delivery": _push_delivery(), "bundle_ids": list(_push_bundle_ids())}
     body["menu_submit"] = {"armed": _menu_multipart_armed(),

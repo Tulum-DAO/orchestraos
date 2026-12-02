@@ -970,6 +970,38 @@ def _perm_direct_push(op_key, session):
     return _direct_push("perm_session", op_key, body={"perm_session": session, "perm_key": perm_key})
 
 
+APNS_FORGET_AFTER_BEATS = 3   # a row's push is forgotten only after this many beats without the prompt
+
+
+def _perm_apns_beat(state_path, present, now, apns, actions):
+    """APNs for each stuck permission prompt, ONCE per row (op_key). Its own sidecar (<state>.apns) remembers what was
+    pushed, so neither a Telegram failure (which leaves push1 unset and retries) nor a one-beat scan miss (which drops
+    the prompt's backstop state) pushes the same row again. A row is forgotten after APNS_FORGET_AFTER_BEATS beats
+    without it, so the same instance asked again later can push. Never raises; never delays the Telegram line on a
+    fault."""
+    path = state_path + ".apns"
+    sent = _load_perm_state(path)
+    for k in list(sent):
+        if k in present:
+            sent[k]["absent"] = 0
+        else:
+            sent[k]["absent"] = sent[k].get("absent", 0) + 1
+            if sent[k]["absent"] >= APNS_FORGET_AFTER_BEATS:
+                del sent[k]
+    for op_key, meta in present.items():
+        if op_key in sent or not meta.get("_due"):
+            continue
+        try:
+            pushed = apns(op_key, meta["agent"])
+        except Exception as e:  # noqa: BLE001 -- an APNs fault never costs the Telegram line
+            print(f"[approval_notify] perm apns {op_key} failed: {type(e).__name__}", file=sys.stderr)
+            continue
+        if pushed and pushed != STOP:
+            sent[op_key] = {"at": now, "absent": 0}
+            actions.append((op_key, "apns"))
+    _save_perm_state(path, sent)
+
+
 def permission_backstop(now=None, state_path=None, scan=None, send=None, apns=None):
     """One cron beat of the D2 permission backstop. Pure-ish: now/scan/send/state
     are injectable for tests. Returns the list of (op_key, "push1"|"push2") fired
@@ -1007,12 +1039,6 @@ def permission_backstop(now=None, state_path=None, scan=None, send=None, apns=No
         if st.get("push1_at") is None:
             if (now - st["first_seen"]) >= PERM_PUSH1_DELAY_S:
                 try:
-                    pushed = apns(op_key, meta["agent"])
-                    if pushed and pushed != STOP:
-                        actions.append((op_key, "apns"))
-                except Exception as e:  # noqa: BLE001 -- an APNs fault never costs the Telegram line
-                    print(f"[approval_notify] perm apns {op_key} failed: {type(e).__name__}", file=sys.stderr)
-                try:
                     send(meta["agent"], meta["question"], "stuck")
                     st["push1_at"] = now; actions.append((op_key, "push1"))
                 except Exception as e:  # noqa: BLE001
@@ -1028,6 +1054,8 @@ def permission_backstop(now=None, state_path=None, scan=None, send=None, apns=No
                 except Exception as e:  # noqa: BLE001
                     print(f"[approval_notify] perm push2 {op_key} failed: {e}", file=sys.stderr)
 
+    _perm_apns_beat(state_path, {k: {**m, "_due": k in state and (now - state[k]["first_seen"]) >= PERM_PUSH1_DELAY_S}
+                                 for k, m in present.items()}, now, apns, actions)   # after Telegram: a slow gateway never delays it
     _save_perm_state(state_path, state)
     return actions
 
@@ -1079,7 +1107,6 @@ def permission_durable_backstop(now=None, state_path=None, scan=None, send=None,
     scan = scan or _scan_permission_prompts
     send = send or _send_perm_push
     apns = apns or _perm_direct_push
-    apns = apns or _perm_direct_push
     escalate_repeat_s = (PERM_ESCALATE_REPEAT_S if escalate_repeat_s is None
                          else escalate_repeat_s)
 
@@ -1125,6 +1152,8 @@ def permission_durable_backstop(now=None, state_path=None, scan=None, send=None,
             except Exception as e:  # noqa: BLE001
                 print(f"[approval_notify] perm durable escalate {op_key} failed: {e}", file=sys.stderr)
 
+    _perm_apns_beat(state_path, {k: {**m, "_due": k in state and (now - state[k]["first_seen"]) >= push1_delay_s}
+                                 for k, m in present.items()}, now, apns, fired)   # after Telegram: a slow gateway never delays it
     _save_perm_state(state_path, state)
     return fired
 

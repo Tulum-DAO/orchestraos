@@ -202,7 +202,8 @@ def test_permission_push_state_stamps_the_agent_on_a_new_prompt(home, tmp_path):
     import approval_notify as N
     path = str(tmp_path / "perm-notify-state.json")
     present = {"menu:pm-demo-pane:abc:1": {"agent": "pm-demo-pane", "question": "Run rm?"}}
-    N.permission_backstop(now=1000.0, state_path=path, scan=lambda: present, send=lambda *a: None)
+    N.permission_backstop(now=1000.0, state_path=path, scan=lambda: present, send=lambda *a: None,
+                          apns=lambda *a: False)
     st = json.load(open(path))["menu:pm-demo-pane:abc:1"]
     assert (st["seat_id"], st["provider"], st["provider_session_id"]) == ("pm-demo", "claude", "sid-pm-demo-2")
     assert st["first_seen"] == 1000.0
