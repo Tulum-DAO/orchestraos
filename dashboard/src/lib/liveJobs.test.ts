@@ -39,7 +39,7 @@ test('no tray or pill above the composer; the jobs live in the slideout History,
   assert.ok(existsSync(new URL('../components/arturo/JobTray.tsx', import.meta.url)), "Arturo's tray stays");
   const page = src('pages/AgentPage.tsx');
   assert.doesNotMatch(page, /AgentJobTray|JobsPill/);
-  assert.match(page, /usePollAgentJobs\(agentId\)/);
+  assert.match(page, /usePollAgentJobs\(agentId, seatReady\)/);
   assert.match(page, /subagents: Math\.max\([^\n]*runningBg\.length\) \|\| undefined/);
   const history = src('components/arturo/DrawerHistory.tsx');
   assert.match(history, /<AgentRunningJobs agentId=\{agentId\} onClose=\{onClose\} fallback=\{<AgentRunning subagents=\{subagents\} name=\{name\} \/>\} \/>/);
