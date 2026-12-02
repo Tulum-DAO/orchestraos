@@ -456,17 +456,37 @@ def _session_is_live(session, live_fn=None):
         return False
 
 
-def _fire_menu_inject(row, store, msg_send=None, resolve=None, inject=None, via=None):
+def _fire_menu_inject(row, store, msg_send=None, resolve=None, inject=None, via=None, menu_open_fn=None):
     """Authored/dead-source menu decision (source_session null or NOT a live
     pane): deliver the operator's answer by resolving from_agent -> live head and
     verified-injecting the answer DIGEST, plus the durable msg_store row.
     Mirrors _fire_pane_resume's dual delivery. Terminal on inject = 'resumed'
     (no agent ack will come for an authored decision); no live head / busy ->
     keep the row (backstop), status stays 'answered' so history still shows it
-    and the watchdog can re-attempt. Seams injectable for hermetic tests."""
+    and the watchdog can re-attempt. The seat's pane is read FIRST, as in
+    fire_menu_batch_resume (gm msg_933f3226): while a menu is up (or the read
+    fails) no inbox row is written and nothing is typed; the row stays
+    'answered' and the watchdog (coalesce_menu_injects, pane-first too) delivers
+    it once the menu is gone. Seams injectable for hermetic tests."""
     _set_active_store(store)
     rid = row["id"]
     body = _menu_digest_body(row)
+    resolve = resolve or _default_resolve
+    inject = inject or _default_inject
+    session, reason = resolve(row["from_agent"])
+    outcome = {"id": rid, "injected": False, "reason": reason, "session": session}
+    held = (menu_open_fn or _menu_open_on)(session) if session else ""
+    if held:
+        # A menu is on the seat's screen: an inbox row now would be delivered by the router once the menu
+        # closes, beside the watchdog's own delivery (12-01: one answer, several deliveries). The approval row
+        # is the durable answer; a row held past ESCALATE_STUCK_MINUTES still raises the alert.
+        outcome["reason"] = _held_reason(held)
+        # Nothing entered the pane: the caller's attempt stamp (_fire_menu_resume stamps before it tries) is taken
+        # back as cheap, so the watchdog retries next beat, not after the 5-min ack window, and it never counts
+        # toward the "not acking" escalation. `row` still holds the prior resumed_at (see the NOTE there).
+        store.unfire_cheap(rid, row.get("resumed_at"))
+        _log_delivery(row, "authored_menu_inject", False, reason=outcome["reason"], via=via)
+        return outcome
     # DURABLE record FIRST try only (SLA spec: cheap per-beat retries must not
     # spam the inbox). Mirrors _fire_pane_resume / coalesce. On the first
     # synchronous delivery the in-memory row has no resumed_at/last_attempt_at;
@@ -475,10 +495,6 @@ def _fire_menu_inject(row, store, msg_send=None, resolve=None, inject=None, via=
     # path every watchdog beat until the pane acks.
     if not row.get("resumed_at") and not row.get("last_attempt_at"):
         (msg_send or _default_msg_send)(row, body)    # durable record first
-    resolve = resolve or _default_resolve
-    inject = inject or _default_inject
-    session, reason = resolve(row["from_agent"])
-    outcome = {"id": rid, "injected": False, "reason": reason, "session": session}
     if session:
         ok, info = inject(session, body)
         outcome["injected"] = bool(ok)
