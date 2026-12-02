@@ -8,16 +8,16 @@
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { mkdirSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import express from 'express';
 import http from 'node:http';
 import Database from 'better-sqlite3';
+import { testTmpDir } from '../lib/testTmp.js';
 
 const repoRoot = join(dirname(fileURLToPath(import.meta.url)), '..', '..', '..');
-const dataDir = mkdtempSync(join(tmpdir(), 'people-api-'));
+const dataDir = testTmpDir('people-api-');
 process.env.ORCHESTRA_DIR = dataDir;
 process.env.ORCHESTRA_CONFIG = process.env.ORCHESTRA_CONFIG || join(repoRoot, 'orchestra.example.toml');
 
