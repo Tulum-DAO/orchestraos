@@ -963,6 +963,17 @@ spawn_agent() {
         fi
         [[ -n "$_trust_out" ]] && log "  ${_trust_out}"
     fi
+    # Grok asks the same kind of directory-trust question, and the launch flags do not
+    # answer it. An untrusted grok seat never starts, so a refusal stops the spawn here,
+    # before any pane exists, with grok_trust.py's one-line reason.
+    if [[ "$runtime" == "grok" ]]; then
+        local _grok_trust_out
+        if ! _grok_trust_out="$(python3 "$SCRIPT_DIR/scripts/grok_trust.py" "$cwd" 2>&1)"; then
+            err "$agent_id: spawn REFUSED — ${_grok_trust_out}"
+            exit 3
+        fi
+        [[ -n "$_grok_trust_out" ]] && log "  ${_grok_trust_out}"
+    fi
 
     tmux new-session -d -s "$tmux_name" -c "$cwd"
     orch_tmux_session_defaults "$tmux_name"
