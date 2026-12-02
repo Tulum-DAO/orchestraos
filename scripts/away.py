@@ -596,7 +596,90 @@ def min_away_s():
     return value
 
 
-def build(data_dir, agents, pending_cards, *, mode="action", scan, write_brain=None, agent=None, now=None, since=None):
+REPLIES_MAX = 20            # newest first; replies_count keeps the total
+DELIVERABLES_MAX = 10
+ONE_LINE = 140
+_MD_LINK = re.compile(r"\[([^\]]{1,200})\]\((https?://[^\s)]+)\)")
+_BARE_URL = re.compile(r"https?://[^\s<>()`]+")
+
+
+def one_line(text):
+    """A reply's first line of words: heading, quote and list marks, bold and code marks and link syntax dropped (an
+    issue number or a snake_case word is kept), cut at ONE_LINE."""
+    first = next((l.strip() for l in str(text or "").split("\n") if l.strip() and not l.strip().startswith("```")), "")
+    plain = re.sub(r"^(?:#{1,6}\s+|>\s*|[-*]\s+)+", "", first)
+    plain = re.sub(r"\s+", " ", re.sub(r"\*\*|__|`", "", _MD_LINK.sub(r"\1", plain))).strip()
+    plain = re.sub(r"\[([^\]]+)\]\([^)]*\)", r"\1", plain)
+    return plain if len(plain) <= ONE_LINE else plain[:ONE_LINE - 1].rstrip() + "…"
+
+
+def deliverables(replies):
+    """The links in the replies (oldest first in), newest reply first out, each once: a markdown link keeps its text as
+    the title, a bare URL is titled by its host and path."""
+    out, seen = [], set()
+
+    def add(title, url):
+        u = re.sub(r"[.,;:!?)\]'\"]+$", "", url)[:300]
+        if not re.match(r"^https?://[^\s/]+", u) or u in seen or len(out) >= DELIVERABLES_MAX:
+            return
+        seen.add(u)
+        out.append({"title": (title.strip() or re.sub(r"^https?://", "", u))[:80], "url": u})
+    for r in reversed(replies):
+        text = str(r.get("text") or "")
+        for m in _MD_LINK.finditer(text):
+            add(m.group(1), m.group(2))
+        for m in _BARE_URL.finditer(_MD_LINK.sub(" ", text)):
+            add("", m.group(0))
+    return out
+
+
+def in_short(replies=0, waiting=0, answered=0, links=0, other=0):
+    """One line counting what landed. "Nothing moved since then." only when nothing did."""
+    bits = []
+    for k, one, many in ((replies, "reply", "replies"), (waiting, "card waiting on you", "cards waiting on you"),
+                         (answered, "card you answered", "cards you answered"), (links, "link", "links"),
+                         (other, "other update", "other updates")):
+        if k > 0:
+            bits.append(f"{k} {one if k == 1 else many}")
+    if not bits:
+        return "Nothing moved since then."
+    return "Since you last looked: " + (bits[0] if len(bits) == 1 else ", ".join(bits[:-1]) + " and " + bits[-1]) + "."
+
+
+def _add_replies(card, agent, since, replies_fn):
+    """Shaw rule 2: one agent's replies since `since` (else since the anchor: your last action toward it), their links,
+    and in_short; a rules summary that says "Nothing moved" while anything landed says in_short instead.
+    replies_fn(agent, start_epoch) -> {"replies": [{ts, text}] oldest first (redacted), "count", "partial"}, or None
+    when they could not be read (then in_short says so rather than "Nothing moved")."""
+    got, unread = {"replies": [], "count": 0, "partial": False}, False
+    if agent is not None and replies_fn is not None:
+        start = since if since is not None else (epoch((card.get("anchor") or {}).get("at")) or 0.0)
+        try:
+            got = replies_fn(agent, start)
+        except Exception:   # noqa: BLE001 -- the card never fails on its replies
+            got = None
+        if not isinstance(got, dict) or not isinstance(got.get("replies"), list):
+            got, unread = {"replies": [], "count": 0, "partial": False}, True
+    replies = [r for r in got["replies"] if isinstance(r, dict)]
+    count = got.get("count") if isinstance(got.get("count"), int) else len(replies)
+    links = deliverables(replies)
+    cards = card.get("cards") or []
+    moved = card.get("moved") or []
+    other = max(0, (card.get("moved_count") or 0) - sum(1 for m in moved if m.get("kind") == "card"))
+    card["replies"] = [{"ts": r.get("ts"), "one_line": one_line(r.get("text"))} for r in replies[-REPLIES_MAX:]][::-1]
+    card["replies_count"], card["replies_partial"], card["deliverables"] = count, bool(got.get("partial")), links
+    card["in_short"] = in_short(count, sum(1 for c in cards if c.get("state") == "waiting"),
+                                sum(1 for c in cards if c.get("state") == "answered"), len(links), other)
+    if unread and card["in_short"].startswith("Nothing moved"):
+        card["in_short"] = "Couldn't read this chat's replies just now."
+    text = (card.get("summary") or {}).get("text")
+    if (not text or text.startswith("Nothing moved")) and (count or cards or links or unread):
+        card["summary"] = dict(card.get("summary") or {}, text=card["in_short"], source="rules")
+    return card
+
+
+def build(data_dir, agents, pending_cards, *, mode="action", scan, write_brain=None, agent=None, now=None, since=None,
+          replies_fn=None):
     """The card. With `agent` (GET /away?agent=<id>): that agent's card: your last action toward it, its own
     items since (up to MOVED_MAX_AGENT; moved_count counts up to 50 per source), its summary, and down_now for it alone,
     and `agent`: the registry id it is for (a client draws a strip only when this names its chat's agent; an API
@@ -610,7 +693,9 @@ def build(data_dir, agents, pending_cards, *, mode="action", scan, write_brain=N
     `since` (epoch; GET /away?since=<iso>, the client's last-presence time, Shaw rule 2 12-02): what moved is counted
     from then, not from your last action, so the card says what happened since you last LOOKED. A `since` in the
     future, or none, falls back to the anchor (your last action). The card also carries `cards`: cards filed for you
-    that still wait and cards you answered, in that window (cards_since)."""
+    that still wait and cards you answered, in that window (cards_since), and, for one agent's card, every reply its
+    chat drew for you since then (`replies_fn`, the API's GET /api/agents/<id>/replies), their links (`deliverables`)
+    and `in_short`, the one line counting them. One builder for the web (/api/away forwards here) and the apps."""
     now = time.time() if now is None else now
     since = since if since is not None and since <= now else None
     card = _card(data_dir, agents, pending_cards, mode=mode, scan=scan, write_brain=write_brain, agent=agent,
@@ -622,7 +707,9 @@ def build(data_dir, agents, pending_cards, *, mode="action", scan, write_brain=N
     card["show"] = last is None or card["away_for_s"] >= min_away_s()
     if not card["show"]:
         card["moved"], card["summary"], card["down_now"], card["cards"] = [], None, [], []
-    return card
+        card.update(replies=[], replies_count=0, replies_partial=False, deliverables=[], in_short=None)
+        return card
+    return _add_replies(card, None if agent is None else seat_root(agent), since, replies_fn)
 
 
 def _card(data_dir, agents, pending_cards, *, mode, scan, write_brain, agent, since=None):

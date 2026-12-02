@@ -134,18 +134,27 @@ false the answer keeps its anchor and `moved_count` but sends `moved: []`, `summ
 ### 5.4b Since you last looked (2026-12-02)
 
 The operator's second rule: the card says what happened since they last LOOKED, not since their last message.
-The client keeps its own last-presence time (the last mouse move, scroll, key, click or visible tab) and sends it
-as `GET /api/away?agent=<id>&since=<iso>`. A missing `since` falls back to the anchor (the last message), and a
-`since` later than now is ignored. The gateway counts `moved` from `since` and adds
-`cards[] {id, title, state: waiting|answered, at}`, listing cards filed for the operator that still wait and
-cards they answered in that window, up to 10, newest first, with lineage cards excluded. For one agent's card the API adds
-`replies[] {ts, one_line}`: every reply that agent's chat drew for the operator since then, as the chat draws them,
-newest first, up to 20, each line at most 140 characters and passed through the secret redactor.
-`replies_count` gives the total and `replies_partial` is true when the read window ended before `since`. The API
-also adds `deliverables[] {title, url}`, the links in those replies (up to 10), and `in_short`, one line counting
-replies, cards waiting, cards answered, links and other items. "Nothing moved since then." is said only when all
-of these are empty: a gateway rules sentence that says it while a reply, card or link landed is replaced by
-`in_short`. While `show` is false these lists are empty and `in_short` is null.
+The client keeps its own last-presence time (the last mouse move, scroll, key, click or visible tab, or the app
+coming to the foreground) and sends it: the web calls `GET /api/away?agent=<id>&since=<iso>`, and the apps call the
+gateway's `GET /away?agent=<id>&since=<iso>` directly. Both get the same body, because the gateway builds the whole
+card (`scripts/away.py` `build`) and `/api/away` only forwards to it. A missing `since` falls back to the anchor
+(the last message), a `since` later than now is ignored, and a malformed one gets a 400.
+
+- `moved` is counted from `since`.
+- `cards[] {id, title, state: waiting|answered, at}` lists cards filed for the operator that still wait and cards
+  they answered in that window, up to 10, newest first. Lineage cards never appear.
+- `replies[] {ts, one_line}`, on one agent's card only, lists every reply that agent's chat drew for the operator
+  since then, newest first, up to 20. Each line is at most 140 characters. The gateway reads them from the API's
+  `GET /api/agents/<id>/replies?since=<iso>`, which uses the chat's own reading of the conversation (stitched across
+  generations, only what the chat shows the operator, wake replies dropped) and passes every reply through the
+  secret redactor. `replies_count` gives the total and `replies_partial` is true when the read window ended before
+  `since`.
+- `deliverables[] {title, url}` are the links in those replies, up to 10.
+- `in_short` is one line counting replies, cards waiting, cards answered, links and other items. "Nothing moved
+  since then." is said only when all of these are empty. When the replies could not be read, it says so instead.
+  A rules summary that says "Nothing moved" while anything landed is replaced by `in_short`.
+
+While `show` is false these lists are empty, `in_short` is null and no chat is read.
 
 ### 5.5 `/briefing` and `/voice-memory` stay
 

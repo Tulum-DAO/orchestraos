@@ -4086,6 +4086,26 @@ def _away_scan(data: bytes):
 _AWAY_AGENT_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}")
 
 
+AWAY_REPLIES_TIMEOUT_S = 6
+
+
+def _away_replies(agent, start):
+    """One agent's replies since `start` (epoch) from the API's chat reader (GET /api/agents/<id>/replies, loopback,
+    redacted there): the away card's replies come from the same pipeline the chat draws with. None when unreadable.
+    Runs on the executor thread with the rest of the card."""
+    import urllib.parse
+    import urllib.request
+    import away as AW
+    url = (f"{API_URL}/api/agents/{urllib.parse.quote(agent, safe='')}/replies"
+           f"?since={urllib.parse.quote(AW.iso(start))}")
+    try:
+        with urllib.request.urlopen(url, timeout=AWAY_REPLIES_TIMEOUT_S) as r:
+            body = json.loads(r.read().decode("utf-8", "replace"))
+    except Exception:  # noqa: BLE001 -- the card says it could not read them
+        return None
+    return body if isinstance(body, dict) and body.get("ok") else None
+
+
 async def handle_away(request):
     """GET /away?anchor=action|screen: the "While you were away" card (RFC 0002, scripts/away.py).
     Read scope. Uses the agents cache, as /briefing does, so it never waits on a fleet scan."""
@@ -4110,7 +4130,7 @@ async def handle_away(request):
     def _build():
         store = ApprovalStore(); store.migrate()
         return AW.build(ORCH_DIR, agents, store.pending_to_notify(), mode=mode, scan=_away_scan, agent=agent,
-                        since=since)
+                        since=since, replies_fn=_away_replies)
     return _json(await asyncio.get_event_loop().run_in_executor(None, _build))
 
 

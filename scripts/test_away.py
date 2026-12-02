@@ -777,3 +777,80 @@ def test_cards_filed_for_you_and_cards_you_answered_since_are_listed(data, monke
     monkeypatch.setattr(A, "min_away_s", lambda: 1800)                # input 400 s ago: held back, cards too
     held = A.build(data, [], pending, scan=no_secrets, agent="gm", now=NOW, since=NOW - 3600)
     assert held["show"] is False and held["cards"] == []
+
+
+# ---- rule 2: one builder for the web and the apps -- replies, links, in_short (ios-watch-dev msg_e8c2a0b3) --------
+
+REPLIES3 = [{"ts": "2026-12-02T21:10:00Z", "text": "**#802 is live.** The strip no longer lists rotations."},
+            {"ts": "2026-12-02T21:20:00Z", "text": "Merged #806. Proof: [PR 806](https://github.com/o/r/pull/806)."},
+            {"ts": "2026-12-02T21:40:00Z", "text": "Card filed; see https://example.test/away?x=1."}]
+
+
+def test_three_replies_and_a_card_after_since_are_listed_and_never_nothing_moved(data, monkeypatch):
+    """gm's red test: 3 gm replies + 1 card after `since` -> 3 replies listed, not "Nothing moved"."""
+    monkeypatch.setattr(A, "min_away_s", lambda: 0)
+    _ledger(data, NOW - 20000, target="gm", said="gm, fix it")
+    asked = []
+    fn = lambda agent, start: asked.append((agent, start)) or {"ok": True, "replies": REPLIES3, "count": 3,
+                                                                 "partial": False}
+    out = A.build(data, [], [_card(data, "apr_1", "gm", NOW - 100)], scan=no_secrets, agent="gm-g7", now=NOW,
+                  since=NOW - 3600, replies_fn=fn)
+    assert asked == [("gm", NOW - 3600)]                                 # the seat, from the look
+    assert [r["one_line"] for r in out["replies"]] == [
+        "Card filed; see https://example.test/away?x=1.", "Merged #806. Proof: PR 806.",
+        "#802 is live. The strip no longer lists rotations."]
+    assert out["deliverables"] == [{"title": "example.test/away?x=1", "url": "https://example.test/away?x=1"},
+                                   {"title": "PR 806", "url": "https://github.com/o/r/pull/806"}]
+    assert out["in_short"] == "Since you last looked: 3 replies, 1 card waiting on you and 2 links."
+    assert out["summary"]["text"] == "gm asks: gm needs you."      # the rules sentence names what moved: kept
+    assert "Nothing moved" not in json.dumps(out)
+    # with no card in the window, the rules sentence would say "Nothing moved": in_short replaces it
+    alone = A.build(data, [], [], scan=no_secrets, agent="gm", now=NOW, since=NOW - 3600, replies_fn=fn)
+    assert alone["summary"]["text"] == alone["in_short"] == "Since you last looked: 3 replies and 2 links."
+
+
+def test_without_since_replies_count_from_your_last_message_and_the_fleet_card_reads_no_chat(data, monkeypatch):
+    monkeypatch.setattr(A, "min_away_s", lambda: 0)
+    _ledger(data, NOW - 20000, target="gm")
+    asked = []
+    fn = lambda agent, start: asked.append(start) or {"ok": True, "replies": [], "count": 0, "partial": False}
+    quiet = A.build(data, [], [], scan=no_secrets, agent="gm", now=NOW, replies_fn=fn)
+    assert asked == [NOW - 20000]
+    assert quiet["in_short"] == "Nothing moved since then." and quiet["summary"]["text"] == "Nothing moved since then."
+    fleet = A.build(data, [], [], scan=no_secrets, now=NOW, replies_fn=fn)
+    assert asked == [NOW - 20000] and fleet["replies"] == []
+
+
+def test_replies_it_could_not_read_never_read_as_nothing_moved(data, monkeypatch):
+    monkeypatch.setattr(A, "min_away_s", lambda: 0)
+    _ledger(data, NOW - 20000, target="gm")
+    for broken in (lambda a, s: None, lambda a, s: 1 / 0, lambda a, s: {"ok": True, "replies": "x"}):
+        out = A.build(data, [], [], scan=no_secrets, agent="gm", now=NOW, replies_fn=broken)
+        assert out["replies"] == [] and out["in_short"] == "Couldn't read this chat's replies just now."
+        assert out["summary"]["text"] == out["in_short"]
+
+
+def test_held_back_reads_no_chat_and_carries_no_replies(data, no_config):
+    _ledger(data, NOW - 60, target="gm")
+    calls = []
+    out = A.build(data, [], [], scan=no_secrets, agent="gm", now=NOW,
+                  replies_fn=lambda a, s: calls.append(a) or {"ok": True, "replies": REPLIES3, "count": 3})
+    assert out["show"] is False and calls == []
+    assert (out["replies"], out["deliverables"], out["in_short"], out["replies_count"]) == ([], [], None, 0)
+
+
+def test_replies_cap_at_twenty_newest_and_the_count_keeps_the_total(data, monkeypatch):
+    monkeypatch.setattr(A, "min_away_s", lambda: 0)
+    _ledger(data, NOW - 20000, target="gm")
+    many = [{"ts": f"2026-12-02T21:{10 + i:02d}:00Z", "text": f"reply {i}"} for i in range(25)]
+    out = A.build(data, [], [], scan=no_secrets, agent="gm", now=NOW,
+                  replies_fn=lambda a, s: {"ok": True, "replies": many, "count": 60, "partial": True})
+    assert len(out["replies"]) == 20 and out["replies"][0]["one_line"] == "reply 24"
+    assert (out["replies_count"], out["replies_partial"]) == (60, True)
+
+
+def test_one_line_keeps_issue_numbers_and_snake_case():
+    assert A.one_line("## Done: #803 adds away_for_s") == "Done: #803 adds away_for_s"
+    assert A.one_line("> - **Live:** `show` is true") == "Live: show is true"
+    assert A.one_line("```\ncode\n```") == "code"
+    assert len(A.one_line("x" * 200)) == 140

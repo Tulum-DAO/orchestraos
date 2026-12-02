@@ -233,3 +233,36 @@ def test_away_passes_since_through_and_refuses_a_bad_one(box, monkeypatch):
     assert seen == [AW.epoch("2026-12-02T21:00:00Z"), None]
     for bad in ("yesterday", "2026-13-40T00:00:00Z", "x" * 70):
         assert _call(box, "GET", "/away", params={"since": bad})[0] == 400, bad
+
+
+def test_away_reads_one_agents_replies_from_the_api_for_the_apps_too(box, monkeypatch):
+    """ios-watch-dev msg_e8c2a0b3: the apps reach only this gateway, so GET /away carries the same replies the web
+    gets (one builder). The replies come from the API's chat reader."""
+    import away as AW
+    monkeypatch.setattr(AW, "min_away_s", lambda: 0)
+    asked = []
+    monkeypatch.setattr(G, "_away_replies", lambda agent, start: asked.append((agent, start)) or {
+        "ok": True, "count": 1, "partial": False,
+        "replies": [{"ts": "2026-12-02T21:10:00Z", "text": "Live: https://example.test/x"}]})
+    status, body = _call(box, "GET", "/away", params={"agent": "gm", "since": "2026-12-02T21:00:00Z"})
+    assert status == 200 and asked == [("gm", AW.epoch("2026-12-02T21:00:00Z"))]
+    assert body["replies"] == [{"ts": "2026-12-02T21:10:00Z", "one_line": "Live: https://example.test/x"}]
+    assert body["deliverables"] == [{"title": "example.test/x", "url": "https://example.test/x"}]
+    assert body["in_short"] == "Since you last looked: 1 reply and 1 link."
+
+
+def test_the_replies_fetch_asks_the_api_on_loopback_and_survives_it_being_down(monkeypatch):
+    seen = []
+
+    class _R:
+        def __init__(self, b): self.b = b
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+        def read(self): return self.b
+    import urllib.request
+    monkeypatch.setattr(urllib.request, "urlopen", lambda url, timeout: seen.append((url, timeout)) or _R(
+        b'{"ok": true, "replies": [], "count": 0, "partial": false}'))
+    assert G._away_replies("gm", 0.0)["ok"] is True
+    assert seen == [(f"{G.API_URL}/api/agents/gm/replies?since=1970-01-01T00%3A00%3A00Z", G.AWAY_REPLIES_TIMEOUT_S)]
+    monkeypatch.setattr(urllib.request, "urlopen", lambda url, timeout: (_ for _ in ()).throw(OSError("down")))
+    assert G._away_replies("gm", 0.0) is None

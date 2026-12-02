@@ -3428,6 +3428,23 @@ export function chatRepliesSince(agentId: string, sinceMs: number, limit = 400):
   }
 }
 
+export const REPLIES_ROUTE_MAX = 50;   // newest kept; `count` says how many there were
+const REPLY_TEXT_MAX = 4000;
+
+// GET /api/agents/:id/replies?since=<iso> -> {replies: [{ts, text}], count, partial}: the replies the chat drew for the
+// operator since then (chatRepliesSince), newest REPLIES_ROUTE_MAX, each through the secret redactor. The gateway's
+// away card (scripts/away.py) reads it, so the web and the apps get one card. Same agent-scope check (router.param).
+router.get('/:id/replies', (req: Request, res: Response) => {
+  const since = typeof req.query.since === 'string' ? req.query.since : '';
+  const sinceMs = Date.parse(since);
+  if (!since || since.length > 64 || !Number.isFinite(sinceMs)) {
+    res.status(400).json({ ok: false, error: 'since must be an ISO 8601 time' }); return;
+  }
+  const { replies, partial } = chatRepliesSince(String(req.params.id), sinceMs);
+  res.json({ ok: true, count: replies.length, partial,
+    replies: replies.slice(-REPLIES_ROUTE_MAX).map((r) => ({ ts: r.ts, text: redactSecrets(r.text.slice(0, REPLY_TEXT_MAX)).text })) });
+});
+
 // GET /api/agents/:id/transcript.md?last=<turns>&tools=full -> the conversation as a Markdown file
 // (lib/transcriptMarkdown.ts): turns with times, tool calls one line each, thinking never, every
 // piece through the secret redactor. Same agent-scope check as /transcript (router.param above).
