@@ -19,7 +19,7 @@ import { useAgentSteps } from '../../stores/agentSteps';
 import { CallAgentContext } from './callAgentContext';
 import { useAgentRecord } from '../avatar/agentState';
 import { buildRenderList, fetchOlderTranscript, fetchTranscript, type ChatItem } from '../../lib/transcript';
-import { useNearTop, useOlderPages } from '../../lib/threadKit/useOlderPages';
+import { pageWatch, useNearTop, useOlderPages } from '../../lib/threadKit/useOlderPages';
 import { firstCursor, transcriptKey } from '../../lib/threadKit/paging';
 import { catchUpLine, needsOlder, newestReplyTs, readSeen, unreadTarget, writeSeen, type CatchUpNode } from '../../lib/threadKit/catchUp';
 import OlderPagesNote from '../kit/OlderPagesNote';
@@ -121,6 +121,11 @@ export default function TranscriptChatView({ agentId, fixtureItems, state = 'unk
   const [loading, setLoading] = useState(() => !fixtureItems && !cachedWindow(agentId));
   // The seat's other reads (cards, menus, calls, reactions) wait for its chat's first answer (stores/seatReady).
   const seatReady = useSeatReady(fixtureItems ? undefined : agentId);
+  // The seat whose rows this visit has had fresh from the server (a read the route answered with no error, or the
+  // stream's first rows): catching up waits for this, never for seatReady, which a failed read or READY_FALLBACK_MS
+  // also sets. On a slow revisit the open would otherwise run on the cached window alone, find nothing, and the fresh
+  // replies would then be marked seen without the jump or the line.
+  const [freshFor, setFreshFor] = useState<string | null>(null);
   useEffect(() => { if (!fixtureItems) rememberWindow(agentId, streamItems); }, [agentId, streamItems, fixtureItems]);
   const [err, setErr] = useState<string | null>(null);
   // Compaction notices the stream sent (lib/compaction.ts), by id, kept with the agent they came from: the stream's
@@ -184,6 +189,7 @@ export default function TranscriptChatView({ agentId, fixtureItems, state = 'unk
         answered();
         if (cancelled || streamLive) return true;
         setItems((prev) => mergeWindow(prev, pollItems(prev, r)));
+        if (!r.error) setFreshFor(agentId);
         setErr(r.error || null);
         setLoading(false);
         return true;                      // the route answered (its "no transcript" too): the poll keeps its cadence
@@ -220,6 +226,7 @@ export default function TranscriptChatView({ agentId, fixtureItems, state = 'unk
         answered();
         streamLive = true;
         setItems((prev) => mergeWindow(prev, its));
+        if (its.length) setFreshFor(agentId);   // an empty snapshot (an API restart) keeps the cached rows: not fresh
         setErr(null);
         setLoading(false);
       },
@@ -269,7 +276,9 @@ export default function TranscriptChatView({ agentId, fixtureItems, state = 'unk
   }, [firstFrame]);
   // Not while the light first frame's empty column puts the sentinel in range, and not before the seat's first answer
   // (an older page is a non-critical read; a warm switch read one on every visit before this).
-  useNearTop(scrollRef, sentinelRef, () => { void paged.loadOlder(); }, paged.items.length,
+  // Watched by the first row too, not its count alone: a list held at its cap (lib/transcriptStream MAX_CLIENT_ITEMS)
+  // keeps its length while its top row moves on, and a page dropped for that (landOlderPage) is read again.
+  useNearTop(scrollRef, sentinelRef, () => { void paged.loadOlder(); }, pageWatch(paged.items, transcriptKey),
     !fixtureItems && !loading && !firstFrame && seatReady && paged.hasOlder);
   const shownItems = firstFrame ? NO_ITEMS : paged.items;
   const flat = useMemo(() => buildRenderList(shownItems), [shownItems]);
@@ -357,8 +366,9 @@ export default function TranscriptChatView({ agentId, fixtureItems, state = 'unk
   // when the reader scrolls. So on open, and whenever the first page moves on, older pages are read without a scroll
   // until the operator's last message is in the chat (at most CATCH_UP_PAGES a visit); then, once a visit, the chat
   // opens on the first reply not seen yet, with a line saying how many follow. Not if the reader scrolled meanwhile.
+  // Not before this visit's fresh rows (freshFor above): the cached window alone is where the reader left off.
   const catchNodes = flat as unknown as CatchUpNode[];
-  const catchingUp = !fixtureItems && !compact && !loading && !firstFrame && seatReady;
+  const catchingUp = !fixtureItems && !compact && !loading && !firstFrame && freshFor === agentId;
   const caught = useRef<{ agentId: string; pages: number; seen: string | null; phase: 'open' | 'jumping' | 'done' } | null>(null);
   const [catchUp, setCatchUp] = useState<{ agentId: string; replies: number } | null>(null);
   const [openDone, setOpenDone] = useState<string | null>(null);   // the seat whose open is done: seen marks may start
@@ -398,12 +408,12 @@ export default function TranscriptChatView({ agentId, fixtureItems, state = 'unk
   const newestReply = useMemo(() => newestReplyTs(catchNodes), [catchNodes]);
   const markSeen = useCallback(() => {
     const sc = scrollRef.current;
-    if (caught.current?.agentId !== agentId || caught.current.phase !== 'done' || !sc) return;
+    if (freshFor !== agentId || caught.current?.agentId !== agentId || caught.current.phase !== 'done' || !sc) return;
     if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
     if (!isAtBottom(sc)) return;
     writeSeen(agentId, newestReply);
     setCatchUp((v) => (v ? null : v));
-  }, [agentId, newestReply]);
+  }, [agentId, newestReply, freshFor]);
   useEffect(() => { markSeen(); }, [markSeen, catchUp, openDone]);
   useEffect(() => {
     document.addEventListener('visibilitychange', markSeen);

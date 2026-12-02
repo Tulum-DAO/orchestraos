@@ -100,6 +100,13 @@ export function useOlderPages<T>({ live, keyOf, firstCursor, load, resetKey, ena
   return { items: joined.items, hasOlder: pages.hasOlder, loading: pages.loading, canLoad, loadOlder };
 }
 
+/** What useNearTop watches for a list: its length and its first item. A list held at a cap keeps its length while its
+ *  top moves on (a row in, the oldest out), and the page read from the old top is dropped (landOlderPage): the next
+ *  read must still fire (r74; the length alone stalled at 1500 rows until the reader scrolled away and back). */
+export function pageWatch<T>(items: readonly T[], keyOf: KeyOf<T>): string {
+  return items.length ? `${items.length}\u0000${keyOf(items[0])}` : '0';
+}
+
 /** Calls `onNear` while `sentinel` (an element above the thread's first row) is within a screen and a half of the
  *  scroller's top edge, so the next page is read before the reader reaches it; checked again whenever `watch`
  *  changes (a page landed and the sentinel may still be in range). */

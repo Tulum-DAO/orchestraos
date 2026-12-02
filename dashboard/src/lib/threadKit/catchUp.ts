@@ -70,8 +70,8 @@ const timeOf = (ts?: string | null) => { const t = ts ? Date.parse(ts) : NaN; re
  *  his last message and newer than `seenTs` (the newest reply already seen here), `fallbackKey` his message itself (a
  *  reply folded into a tool strip has no row of its own), and `replies` how many such replies are unseen. Only turns HE
  *  started count (gm msg_ea1619b5): agents' mail, a hook, a cron or a reaction starting one is not a reply to him, nor is
- *  a turn mail started that he steered mid-way. Null when none is unseen, or it is the newest row (the chat's usual
- *  place, the bottom, already shows it). */
+ *  a turn mail started that he steered mid-way. Null when none is unseen, or it is the newest row, tool work aside (the
+ *  chat's usual place, the bottom, already shows it). */
 export function unreadTarget(nodes: readonly CatchUpNode[], seenTs: string | null):
     { key: string; fallbackKey: string | null; replies: number } | null {
   const op = lastOperatorIndex(nodes);
@@ -86,9 +86,13 @@ export function unreadTarget(nodes: readonly CatchUpNode[], seenTs: string | nul
     if (first < 0) first = i;
     replies++;
   }
-  if (first < 0 || first === nodes.length - 1) return null;
+  if (first < 0 || nodes.slice(first + 1).every(belowNewest)) return null;
   return { key: nodes[first].key, fallbackKey: nodes[op].key, replies };
 }
+
+/** What may follow the newest row and still leave it the bottom's: tool work, thinking, folded narration (a reply
+ *  with only these after it is what the chat already opens on; r74: jumping to it flashed the line). */
+const belowNewest = (n: CatchUpNode) => n.kind === 'tool' || n.kind === 'thinking' || (n.kind === 'assistant' && !!n.interim);
 
 /** The line over the chat when it opens on unread replies. */
 export function catchUpLine(replies: number): string {

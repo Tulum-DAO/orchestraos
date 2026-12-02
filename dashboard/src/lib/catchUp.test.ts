@@ -128,7 +128,7 @@ test('a reply is his when his own message opened its turn: mid-turn lines, hidde
   assert.equal(t.replies, 1, 'the steer is his and opens nothing; "b" ends his (second, mid-turn) message\'s turn');
   // mail that lands mid-turn (steered in) does not end his turn: his turn's reply after it is still his
   const steered = nodes([shaw(0, 'go'), say(1, 'Working.'), shaw(2, '[MSG from pm-infra] fyi', { machine: 'relay', mid_turn: true }),
-    ...tool(3), say(4, 'Done for you.'), ...tool(5)]);
+    ...tool(3), say(4, 'Done for you.'), ...tool(5), relay(9)]);   // a row after it, so it is not the bottom's
   const st = unreadTarget(steered, null);
   assert.equal(st?.key, steered.find((x) => x.kind === 'assistant' && x.ts === at(1))?.key, 'his turn\'s first row (main: narration is a row)');
   assert.equal(st?.replies, 2, 'his turn runs on through a mid-turn line: "Done for you." is his too');
@@ -159,7 +159,7 @@ test('a reply is his when his own message opened its turn: mid-turn lines, hidde
 });
 
 test('codex r70b r2: a first page that starts inside his turn reads on until the turn\'s opener is in', () => {
-  const first = [shaw(5, 'and use staging', { mid_turn: true }), ...tool(6), say(7, 'Deployed to staging.'), ...tool(8)];
+  const first = [shaw(5, 'and use staging', { mid_turn: true }), ...tool(6), say(7, 'Deployed to staging.'), ...tool(8), relay(9)];
   const older = [relay(-5), say(-4, 'mail done'), shaw(0, 'deploy r71 please'), ...tool(1)];
   assert.equal(needsOlder({ nodes: nodes(first), hasOlder: true, loading: false, pagesRead: 0 }), true, 'his steer alone: the opener is older');
   const { loaded, read } = open([first, older]);
@@ -173,7 +173,7 @@ test('codex r70b r2: a first page that starts inside his turn reads on until the
 });
 
 test('a newer seen mark moves the target on; all seen, or the reply is the newest row, opens at the bottom', () => {
-  const items = [shaw(10, 'are we good?'), say(13, 'Yes.'), ...tool(14), say(401, 'Morning: done.'), ...tool(402)];
+  const items = [shaw(10, 'are we good?'), say(13, 'Yes.'), ...tool(14), say(401, 'Morning: done.'), ...tool(402), relay(900)];
   const ns = nodes(items);
   const t = unreadTarget(ns, at(13));
   assert.ok(t);
