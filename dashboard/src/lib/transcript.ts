@@ -20,6 +20,7 @@ import { transcriptUrl } from './transcriptUrl';
 import type { ResultNode } from './threadKit/results';
 import { compactionText, isCompaction, type CompactionItem } from './compaction';
 import { isTranscriptLine } from './threadKit/paging';
+import { stripAckMarker } from './ackMarker';
 
 // The compaction notice (lib/compaction.ts) is a transcript item the generated contract types do not name yet; it
 // joins the union here until they do.
@@ -110,7 +111,8 @@ export function buildRenderList(items: ChatItem[]): RenderNode[] {
     if (it.kind === 'tool_result') continue; // consumed via pairing
     if (it.kind === 'text') {
       if (it.role === 'user' && (it as { reaction_wake?: boolean }).reaction_wake === true) { afterWake.push(nodes.length); continue; }
-      const text = it.text?.trim();
+      // A reply's closing ack marker is never drawn (lib/ackMarker.ts); a reply that is only the marker draws no row.
+      const text = it.role === 'assistant' ? stripAckMarker(it.text ?? '').trim() : it.text?.trim();
       if (!text) continue;
       if (it.role === 'user') {
         // Said on a voice call and handed to the agent (api chat-transcript voice_said): the call's card holds it.
