@@ -58,7 +58,12 @@ addNotice.run(SEAT, 'compacted', at(5), at(9), 150000, 40000);
 addNotice.run(SEAT, 'compacting', at(25), null, 160000, null);
 store.close();
 
-const { sanitizeClaudeUserText, default: router } = await import('./chat-transcript.js');
+const { sanitizeClaudeUserText, default: router, firstPageSizingForTests } = await import('./chat-transcript.js');
+// These tests drive the window's mechanics with small ?limit= values on a short fixture; every first page is now
+// sized by conversation (PR #796), which would make each of them the whole chat. Run them with the sizing off (the
+// raw limit); the sizing has its own tests (chat-transcript.firstpage-conversation.test.ts).
+firstPageSizingForTests({ openers: 0 });
+
 const { forgetStoreCache } = await import('../services/conversation-store.js');
 
 async function serve(fn: (base: string) => Promise<void>, ...routers: any[]) {

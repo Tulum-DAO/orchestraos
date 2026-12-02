@@ -1011,6 +1011,8 @@ const isDrainedOpener = (it: any): boolean => isPersonOpener(it) && !it.queued &
  *  tags to be the whole log's. Read from the tag, not the text: a wake's line is emptied after tagging (hideWakes), and
  *  an emptied queue digest would read as a person's words. */
 const anchorsExchange = (it: any): boolean => isTurnOpener(it) && !!it.uuid && it.exchange === String(it.uuid);
+/** An item's size as the page sends it (its JSON), for the first page's byte cap. */
+const itemBytes = (it: any): number => { try { return Buffer.byteLength(JSON.stringify(it) ?? ''); } catch { return 0; } };
 
 function segmentView(agentId: string, seg: Segment, range: Range = 'whole'): SegmentView | null {
   const path = seg.file();
@@ -1258,7 +1260,7 @@ function readableLog(path: string): void {
  *  positions just older than `before`. A page never starts inside one log line's items, so the
  *  next page, read from its `oldest_id`, neither repeats nor skips any. Read tail-first: see TAIL_WANT0. */
 export function chatWindow(agentId: string, segs: Segment[], limit: number, before: string | null,
-                           opts: { dividers?: boolean; openers?: number; cap?: number } = {}):
+                           opts: { dividers?: boolean } & Partial<Sizing> = {}):
     { items: any[]; has_older: boolean; oldest_id: string | null; cursor_ts: string | null } | null {
   const views = new Views(agentId, segs, { want: TAIL_WANT0 });
   const last = segs.length - 1;
@@ -1293,19 +1295,23 @@ export function chatWindow(agentId: string, segs: Segment[], limit: number, befo
     const walk = olderThan(views, from.seg, from.at, opts.dividers === true);
     const units: Unit[] = [];
     let done = false;
-    // Sized by CONVERSATION on a first page (gm msg_cbb8a68a): past `limit`, keep reading until the window holds
-    // `openers` person messages, up to `cap` items. 40 raw items of a tool-heavy seat were ~25 minutes of tool
-    // calls, and every reply before them sat behind a "load older" the client never asked for.
-    const wantOpeners = before === null ? Math.max(0, opts.openers ?? 0) : 0;
+    // Sized by CONVERSATION (gm msg_cbb8a68a; the route asks it of every first page): past `limit`, keep reading
+    // until the window holds `openers` person messages, up to `cap` items or `bytes` of item JSON, whichever comes
+    // first (gm msg_1873f692). 40 raw items of a tool-heavy seat were ~25 minutes of tool calls, and every reply
+    // before them sat behind a "load older" the client never asked for. `limit` is always the minimum.
+    const wantOpeners = Math.max(0, opts.openers ?? 0);
     const cap = Math.max(limit, opts.cap ?? limit);
+    const byteCap = opts.bytes ?? Infinity;
     let openers = 0;
-    // Never one step past `limit` (or past the openers wanted, within `cap`) without a cursor: a window the
+    let bytes = 0;
+    // Never one step past `limit` (or past the openers wanted, within the caps) without a cursor: a window the
     // current log fills must not look for, or read, an older generation's file.
-    while (units.length < limit || (openers < wantOpeners && units.length < cap)) {
+    while (units.length < limit || (openers < wantOpeners && units.length < cap && bytes < byteCap)) {
       const got = walk.next();
       if (got.done) { done = true; break; }
       units.push(got.value);
       if (anchorsExchange(got.value.item)) openers += 1;
+      if (wantOpeners > 0) bytes += itemBytes(got.value.item);
     }
     const target = units.length < limit ? limit : cap;
     const stopSeg = units.length ? units[units.length - 1].seg : from.seg;
@@ -1313,7 +1319,10 @@ export function chatWindow(agentId: string, segs: Segment[], limit: number, befo
       // The chunk ran out before the page was full: what is older is in the same file, below it. Sized from the
       // lines read so far: the rest of the page, one more line, and a quarter over.
       const r = views.ranges[stopSeg];
-      const need = bytesFor(r, views.get(stopSeg)?.items.length ?? 0, Math.max(target - units.length, 1) + 2);
+      // Past `limit` (sizing by conversation) the rest is unknown, so it grows by about what it holds (doubling), never
+      // by the whole cap at once: a log with few person messages would otherwise be read to its start in one step.
+      const rest = units.length < limit ? target - units.length : Math.min(target - units.length, units.length);
+      const need = bytesFor(r, views.get(stopSeg)?.items.length ?? 0, Math.max(rest, 1) + 2);
       views.reset(stopSeg, widened(r, need));
       continue;
     }
@@ -3206,12 +3215,12 @@ function withCalls(agentId: string, win: { items: any[]; has_older: boolean; cur
  *  its own yet (just after a promotion). Empty when there is no earlier generation, the cursor is not in the chat, or
  *  anything fails (the stream then sends the current log alone, as before). */
 export function stitchedOlder(agentId: string, sid: string | null, current: string, limit: number,
-                              before: string | null): any[] {
+                              before: string | null, sizing?: Sizing): any[] {
   try {
     if (limit <= 0) return [];
     const segs = chatSegments(agentId, sid, current);
     if (segs.length < 2) return [];
-    const win = chatWindow(agentId, segs, limit, before);
+    const win = chatWindow(agentId, segs, limit, before, sizing ?? {});
     if (!win) return [];
     const cursorMs = win.cursor_ts ? Date.parse(String(win.cursor_ts)) : NaN;
     return withCalls(agentId, win, limit, before,
@@ -3261,10 +3270,39 @@ export function pageItemsFor(agentId: string, limit = 300): any[] {
 // tell the client where the rest is. A cursor page still defaults to PAGE_LIMIT.
 const PAGE_LIMIT = 100;
 export const FIRST_PAGE_LIMIT = 40;
-/** A first page with no explicit ?limit= reads past FIRST_PAGE_LIMIT until it holds this many person messages
- *  (gm msg_cbb8a68a: N=10), but never more than FIRST_PAGE_CAP raw items. */
+/** Every first page (the poll route with no cursor, and the stream's snapshot) reads past its limit until it holds
+ *  this many person messages (gm msg_cbb8a68a: N=10), but never past FIRST_PAGE_CAP raw items or FIRST_PAGE_BYTES of
+ *  item JSON (gm msg_1873f692), whichever comes first. The client's ?limit= is the minimum. */
 export const FIRST_PAGE_OPENERS = 10;
 export const FIRST_PAGE_CAP = 2000;
+export const FIRST_PAGE_BYTES = 1_000_000;
+/** How far a first page reads past its limit: person messages wanted, most items, most bytes of item JSON. */
+export interface Sizing { openers: number; cap: number; bytes: number }
+let firstPageSizing: Sizing = { openers: FIRST_PAGE_OPENERS, cap: FIRST_PAGE_CAP, bytes: FIRST_PAGE_BYTES };
+export function firstPageSizingForTests(s: Partial<Sizing> | null): void {
+  firstPageSizing = { openers: FIRST_PAGE_OPENERS, cap: FIRST_PAGE_CAP, bytes: FIRST_PAGE_BYTES, ...(s ?? {}) };
+}
+export function firstPageSizingNow(): Sizing { return firstPageSizing; }
+/** Where a first page that is already a list of items (the stream's snapshot) starts: the newest `limit`, then on
+ *  back while it holds fewer than `sizing.openers` person messages, within its caps. `short`: the list ran out first
+ *  (what is older is in an earlier generation, if anywhere), with what is still wanted from there. */
+export function sizedTail(items: readonly any[], limit: number, sizing: Sizing):
+    { start: number; short: Sizing | null } {
+  let openers = 0;
+  let bytes = 0;
+  let n = 0;
+  const cap = Math.max(limit, sizing.cap);
+  while (n < items.length && (n < limit || (openers < sizing.openers && n < cap && bytes < sizing.bytes))) {
+    const it = items[items.length - 1 - n];
+    n += 1;
+    if (anchorsExchange(it)) openers += 1;
+    bytes += itemBytes(it);
+  }
+  const start = items.length - n;
+  const wants = n < limit || (openers < sizing.openers && n < cap && bytes < sizing.bytes);
+  return { start, short: start === 0 && wants
+    ? { openers: Math.max(0, sizing.openers - openers), cap: cap - n, bytes: sizing.bytes - bytes } : null };
+}
 
 /** `size:mtime` of a file, '' when it is not there. */
 function fileSig(p: string): string {
@@ -3331,8 +3369,10 @@ router.get('/:id/transcript', (req: Request, res: Response) => {
   const agentId = String(req.params.id);
   const before = typeof req.query.before === 'string' && req.query.before ? req.query.before.slice(0, 300) : null;
   const limit = Math.min(parseInt(String(req.query.limit)) || (before === null ? FIRST_PAGE_LIMIT : PAGE_LIMIT), 500);
-  // An explicit ?limit= keeps its raw-item meaning; only the default first page is sized by conversation.
-  const sizedByConversation = before === null && !(parseInt(String(req.query.limit)) > 0);
+  // Every first page is sized by conversation, the client's ?limit= its minimum (r1 B1: the dashboard asks 150, the
+  // iOS proxy 120, Arturo 40; none of them ever got the sizing while an explicit limit opted out). A cursor page
+  // keeps the raw-item limit.
+  const sizing = firstPageSizing;
   const paged = (body: Record<string, unknown>) => before === null ? body : { has_older: false, oldest_id: null, ...body };
   // Resolution is INSIDE the try (gm ruling on DEC-1790239929422621): it touches the filesystem,
   // tmux and now a sqlite index, and this route is reachable on a PUBLIC ingress — an
@@ -3373,7 +3413,7 @@ router.get('/:id/transcript', (req: Request, res: Response) => {
       let segs: Segment[];
       try { segs = chatSegments(agentId, sid, current); } catch { segs = [{ session: sid ?? '', generation: null, promotedAt: null, file: () => current }]; }
       segs = segs.map((s) => ({ ...s, file: () => { const f = s.file(); if (f && f !== current) read.add(f); else if (!f && s.refind) missing.push(s); return f; } }));
-      const win = chatWindow(agentId, segs, limit, before, { dividers, ...(sizedByConversation ? { openers: FIRST_PAGE_OPENERS, cap: FIRST_PAGE_CAP } : {}) });
+      const win = chatWindow(agentId, segs, limit, before, { dividers, ...(before === null ? sizing : {}) });
       if (!win) return null;
       const cursorMs = win.cursor_ts ? Date.parse(String(win.cursor_ts)) : NaN;
       const body = withCalls(agentId, win, limit, before,
@@ -3394,7 +3434,9 @@ router.get('/:id/transcript', (req: Request, res: Response) => {
     // so a seat switch that loads every visible seat's page again costs a stat and a send each.
     // A cursor page is not kept: it is read once, scrolling back.
     let built = false;
-    const page = firstPage(agentId, limit, `${firstPageValidity(agentId, sid, current)}|dividers=${dividers}`, () => {
+    // The sizing is part of the kept page's validity (r1 B2): a page built under other openers/caps is not this one.
+    const sized = `sized=${sizing.openers}/${sizing.cap}/${sizing.bytes}`;
+    const page = firstPage(agentId, limit, `${firstPageValidity(agentId, sid, current)}|dividers=${dividers}|${sized}`, () => {
       built = true;
       const body = build() ?? {};
       return { body, deps: [...read], probes: missing.map((s) => () => s.refind?.() ?? '') };

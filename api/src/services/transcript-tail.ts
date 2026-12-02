@@ -37,6 +37,7 @@ import { statSync } from 'fs';
 import {
   normalizeTranscript, normalizeTranscriptFile, buildRenderItems, dropWakeReplies, GRAMMAR_VERSION,
   mergeInterruptedTurns, readInterruptedTurns, interruptedTurnsSig, stitchedOlder, type InterruptedTurn,
+  firstPageSizingNow, sizedTail,
 } from '../routes/chat-transcript.js';
 import { storeRules } from './conversation-store.js';
 import { finalReplyUuids, turnScan } from './live-step.js';
@@ -154,14 +155,17 @@ export class TranscriptTailer {
   /** A subagent's own log (the agent-tree drill-in): every row is sidechain, and the seat's cut turns and
    *  store rules are the seat's, not its. */
   private keepSidechain: boolean;
+  /** Snapshots are first pages sized by conversation (the chat's stream route); otherwise the raw `limit`. */
+  private sized: boolean;
 
   constructor(opts: { agentId: string; resolve: Resolver; limit?: number; interrupted?: Interrupted;
-    windowGone?: () => boolean; keepSidechain?: boolean }) {
+    windowGone?: () => boolean; keepSidechain?: boolean; sized?: boolean }) {
     this.agentId = opts.agentId;
     this.resolve = opts.resolve;
     this.limit = opts.limit ?? 150;
     this.windowGone = opts.windowGone ?? (() => false);
     this.keepSidechain = opts.keepSidechain ?? false;
+    this.sized = (opts.sized ?? false) && !this.keepSidechain;
     this.interrupted = opts.interrupted ?? (this.keepSidechain ? { read: () => [], sig: () => '' } : {
       read: () => readInterruptedTurns(opts.agentId),
       sig: () => interruptedTurnsSig(opts.agentId),
@@ -363,7 +367,7 @@ export class TranscriptTailer {
     const key = `${limit}:${reset ? 1 : 0}`;
     const kept = memo?.get(key);
     if (kept) return kept;
-    const windowed = this.withOlder(this.items.slice(-limit), limit);
+    const windowed = this.withOlder(limit);
     const ev: TailEvent = {
       type: 'snapshot',
       id: this.eventId(),
@@ -382,18 +386,27 @@ export class TranscriptTailer {
    *  stitched window is: a page opened (or a swap seen) soon after a rotation is one chat on both lanes, never the new
    *  generation alone (whose snapshot replaced the poll's window under an older page read for it: gm's reply hidden
    *  across swap 645). Deltas still carry only the current log's new items. A subagent's own log is never stitched. */
-  private withOlder(windowed: any[], limit: number): any[] {
-    if (this.keepSidechain || !this.path || windowed.length >= limit) return windowed;
+  /** The snapshot is a first page, sized by conversation as the poll route's is (r1 B1: its window replaced the poll's
+   *  first page on connect): the newest `limit` items, then on back until it holds the wanted person messages within
+   *  the caps (chat-transcript sizedTail). Unsized (a subagent's own log, a tailer not made by the chat's stream
+   *  route): the raw newest `limit`, topped up from earlier generations only below `limit`, as before. */
+  private withOlder(limit: number): any[] {
+    if (this.keepSidechain) return this.items.slice(-limit);
+    const sizing = this.sized ? firstPageSizingNow() : { openers: 0, cap: limit, bytes: Infinity };
+    const { start, short } = sizedTail(this.items, limit, sizing);
+    const windowed = this.items.slice(start);
+    // A read the item cap cut: what is older is in this same log, not an earlier generation's.
+    if (!this.path || !short || this.items.length >= tailItemCap) return windowed;
     const first = windowed.find((it) => typeof it?.uuid === 'string' && it.uuid && !/^(cmp-|rot:)/.test(it.uuid)
       && it.kind !== 'compaction' && it.kind !== 'rotation')?.uuid;
     // No line of the current log to read above (just promoted: nothing written yet, or only a compaction/rotation
     // marker): the window is the poll's first page itself, every generation's newest, so both lanes start as one
     // chat. Nothing there (no earlier generation, or a failure): the current log alone, as before.
     if (!first) {
-      const whole = stitchedOlder(this.agentId, this.sid, this.path, limit, null);
+      const whole = stitchedOlder(this.agentId, this.sid, this.path, limit, null, sizing);
       return whole.length ? whole : windowed;
     }
-    const older = stitchedOlder(this.agentId, this.sid, this.path, limit - windowed.length, first);
+    const older = stitchedOlder(this.agentId, this.sid, this.path, Math.max(1, limit - windowed.length), first, short);
     if (!older.length) return windowed;
     // The page ends just before the cursor's log line; an item of that line it also holds is the window's copy.
     const have = new Set(windowed.map(itemKey));
@@ -415,9 +428,10 @@ export class TranscriptTailer {
   /**
    * Subscribe with a window of `limit` items (the tailer's default when not given). With a valid `lastEventId`
    * (`<tag>:<sequence>`) the subscriber resumes: it immediately receives a delta of anything it missed (nothing if
-   * caught up). Otherwise it receives a snapshot of its window. A subscriber is never sent more items at once than
+   * caught up). Otherwise it receives a snapshot of its window. A subscriber is never sent a DELTA of more items than
    * its window: a resume that missed more than `limit` items (an API restart under a busy seat drew a 1500-row
-   * delta) gets its snapshot instead, which holds the newest `limit` and says nothing older is missing. So does one
+   * delta) gets its snapshot instead, which holds the newest `limit` (on a sized tailer, the conversation-sized first
+   * page: more, within its item and byte caps) and says nothing older is missing. So does one
    * whose last item slid out of the kept window, or a sequence this numbering has not reached.
    */
   subscribe(cb: Subscriber, lastEventId?: string, limit?: number): () => void {

@@ -68,7 +68,12 @@ const write = (sid: string, lines: string[]) => writeFileSync(join(projects, `${
 write(G1, L1); write(G2, L2); write(G3, L3);
 writeFileSync(join(orch, 'state', 'agents', `${SEAT}.json`), JSON.stringify({ session_id: G3, cwd: '/repo' }));
 
-const { default: router, normalizeTranscript, forgetPastFiles } = await import('./chat-transcript.js');
+const { default: router, normalizeTranscript, forgetPastFiles, firstPageSizingForTests } = await import('./chat-transcript.js');
+// These tests drive the window's mechanics with small ?limit= values on a short fixture; every first page is now
+// sized by conversation (PR #796), which would make each of them the whole chat. Run them with the sizing off (the
+// raw limit); the sizing has its own tests (chat-transcript.firstpage-conversation.test.ts).
+firstPageSizingForTests({ openers: 0 });
+
 const { logCacheParses, clearLogCache } = await import('../services/transcript-log-cache.js');
 const { clearFirstPageCache } = await import('../services/transcript-first-page-cache.js');
 const { lineageChainOf } = await import('../services/identity-store-reader.js');

@@ -232,6 +232,8 @@ function getTailer(agentId: string, limit: number): Live {
     resolve: cachedResolve(() => resolveTranscriptPath(agentId)),
     limit,
     windowGone: () => !tmux || paneGone(tmux),
+    // Its snapshot replaces the poll route's first page on connect, so it is sized the same way (PR #796 r1 B1).
+    sized: true,
   });
   // Every seat gets the follower (cheap: a missing log reads as nothing), so a seat switched on
   // while its page is open starts streaming at the next beat; it only ever speaks while headless.

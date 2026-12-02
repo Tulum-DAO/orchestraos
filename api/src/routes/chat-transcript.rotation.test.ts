@@ -73,7 +73,12 @@ writeFileSync(join(projects, `${CUR}.jsonl`), CUR_LINES.join('\n') + '\n');
 writeFileSync(join(orch, 'state', 'agents', `${SEAT}.json`), JSON.stringify({ session_id: CUR, cwd: '/repo' }));
 
 // imported after HOME / ORCHESTRA_DIR point at the fixture
-const { normalizeTranscript, resolvePreviousTranscript, claudeProjectScans, default: router } = await import('./chat-transcript.js');
+const { normalizeTranscript, resolvePreviousTranscript, claudeProjectScans, default: router, firstPageSizingForTests } = await import('./chat-transcript.js');
+// These tests drive the window's mechanics with small ?limit= values on a short fixture; every first page is now
+// sized by conversation (PR #796), which would make each of them the whole chat. Run them with the sizing off (the
+// raw limit); the sizing has its own tests (chat-transcript.firstpage-conversation.test.ts).
+firstPageSizingForTests({ openers: 0 });
+
 const { predecessorOf } = await import('../services/identity-store-reader.js');
 const { tagSynthetics } = await import('../lib/audience.js');
 

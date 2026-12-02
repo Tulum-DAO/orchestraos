@@ -114,7 +114,7 @@ writeFileSync(join(projects, `${BLUE}.jsonl`), BLUE_LINES.join('\n') + '\n');
 writeFileSync(greenFile, GREEN_LINES.join('\n') + '\n');
 writeFileSync(join(orch, 'state', 'agents', `${SEAT}.json`), JSON.stringify({ session_id: GREEN, cwd: '/repo' }));
 
-const { default: router, normalizeTranscript, liveFrom, hideWakes, dropWakeBatchEntries } = await import('./chat-transcript.js');
+const { default: router, normalizeTranscript, liveFrom, hideWakes, dropWakeBatchEntries, firstPageSizingForTests } = await import('./chat-transcript.js');
 const { wakeKind } = await import('../lib/audience.js');
 const { TranscriptTailer } = await import('../services/transcript-tail.js');
 
@@ -228,7 +228,7 @@ test('the stream snapshot and the poll window are the same items at every window
     for (const limit of [1, 2, 3, 5, 8, 10, 11, 14, 150]) {
       const tailer = new TranscriptTailer({
         agentId: SEAT, resolve: () => ({ path: greenFile, sid: GREEN }), limit,
-        interrupted: { read: () => [], sig: () => '' }, windowGone: () => false,
+        interrupted: { read: () => [], sig: () => '' }, windowGone: () => false, sized: true,
       });
       const events: any[] = [];
       const off = tailer.subscribe((ev) => events.push(ev));
@@ -252,7 +252,7 @@ test('just promoted, the green has no line of its own yet: the stream is still t
         for (const limit of [1, 3, 8, 150]) {
           const tailer = new TranscriptTailer({
             agentId: SEAT, resolve: () => ({ path: greenFile, sid: GREEN }), limit,
-            interrupted: { read: () => [], sig: () => '' }, windowGone: () => false,
+            interrupted: { read: () => [], sig: () => '' }, windowGone: () => false, sized: true,
           });
           const events: any[] = [];
           const off = tailer.subscribe((ev) => events.push(ev));
@@ -272,10 +272,16 @@ test('just promoted, the green has no line of its own yet: the stream is still t
 test('the one-log builder (stream, export) cuts where the poll route does', async () => {
   const env = normalizeTranscript(GREEN_LINES, SEAT, GREEN, 500);
   assert.deepEqual(lines(env.items), GREEN_SHOWN);
-  await withServer(async (get) => {
-    const two = await get('?limit=3');
-    assert.deepEqual(two.items.map(({ ref: _r, ...it }: any) => it), normalizeTranscript(GREEN_LINES, SEAT, GREEN, 3, false, true).items);
-  });
+  // The cut, at a raw limit of 3 (the sizing off: every first page is otherwise sized by conversation, PR #796).
+  firstPageSizingForTests({ openers: 0 });
+  try {
+    await withServer(async (get) => {
+      const two = await get('?limit=3');
+      assert.deepEqual(two.items.map(({ ref: _r, ...it }: any) => it), normalizeTranscript(GREEN_LINES, SEAT, GREEN, 3, false, true).items);
+    });
+  } finally {
+    firstPageSizingForTests(null);
+  }
   // Another seat reading the same file never gets this seat's promotion (and so no cut).
   assert.deepEqual(lines(normalizeTranscript(GREEN_LINES, 'zz-other-seat', GREEN, 500).items)[0], 'g1');
 });

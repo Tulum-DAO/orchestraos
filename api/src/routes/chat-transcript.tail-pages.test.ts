@@ -205,7 +205,9 @@ test('the first page of a 3 MB log reads under 1 MB and parses nothing in full; 
     const read0 = logCacheBytesRead();
     const full0 = logCacheFullParses();
     const first = await get('?limit=40');
-    assert.equal(first.items.length, 40);
+    // Sized by conversation (PR #796): 40 is the minimum; it reads on toward the wanted person messages within the
+    // item and byte caps, and the read stays bounded by them, never the file.
+    assert.ok(first.items.length >= 40, `at least the limit: ${first.items.length}`);
     assert.equal(first.has_older, true);
     const firstRead = logCacheBytesRead() - read0;
     assert.ok(firstRead < 1024 * 1024, `first page read ${firstRead} bytes of ${SIZE2}`);
