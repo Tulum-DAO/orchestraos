@@ -22,12 +22,14 @@ import json
 import os
 import re
 import time
+import urllib.request
 from contextlib import closing
 from datetime import datetime, timezone
 
 from services.arturo import messages_read as mr
 
 REC_ENV = "ARTURO_RECORDINGS_DIR"
+PEOPLE_ENV = "ARTURO_PEOPLE_URL"      # the people table (one row per person: channels + recordings), read-only
 VC_ENV = "ARTURO_VOICE_CALLS_DIR"
 WITH_YOU, OTHERS, BOTH = "with_you", "others", "both"
 LABEL = {WITH_YOU: "[your call with me]", OTHERS: "[recorded call]"}
@@ -219,12 +221,69 @@ def transcript(call_id, rec_root=None, vc_root=None):
     return body[:TRANSCRIPT_MAX_CHARS] + (" [...cut]" if len(body) > TRANSCRIPT_MAX_CHARS else "")
 
 
-def people_named(name, store=None, rec_root=None, tz=None, now=None):
+def load_people(url=None, timeout=2.0):
+    """The people table's rows (name, aliases JSON, context with a [people_sync] block); [] when it can't be read."""
+    url = url or os.environ.get(PEOPLE_ENV) or "http://127.0.0.1:8888/api/people"
+    try:
+        with urllib.request.urlopen(url, timeout=timeout) as r:
+            data = json.loads(r.read().decode("utf-8"))
+    except Exception:  # noqa: BLE001 — no table means the check falls back to the stores alone
+        return []
+    rows = data.get("people") if isinstance(data, dict) else data
+    return [p for p in rows or [] if isinstance(p, dict) and p.get("name")]
+
+
+def _names(person):
+    try:
+        aliases = json.loads(person.get("aliases") or "[]")
+    except (ValueError, TypeError):
+        aliases = []
+    return [str(person["name"])] + [a for a in aliases if isinstance(a, str)] if isinstance(aliases, list) \
+        else [str(person["name"])]
+
+
+def _sync(person):
+    """(channels, recording ids, last_contact) from the row's owned [people_sync] block."""
+    m = re.search(r"\[people_sync\](.*?)\[/people_sync\]", str(person.get("context") or ""), re.S)
+    block = m.group(1) if m else ""
+    field = lambda k: (re.search(rf"^{k}:\s*(.*)$", block, re.M) or [None, ""])[1].strip()     # noqa: E731
+    try:
+        recs = [r for r in json.loads(field("recordings") or "[]") if isinstance(r, str)]
+    except (ValueError, TypeError):
+        recs = []
+    return [c.strip() for c in field("channels").split(",") if c.strip()], recs, field("last_contact")
+
+
+def _describe(person, recs, tz):
+    channels, ids, _ = _sync(person)
+    parts = []
+    chans = [CHANNELS[c] for c in channels if c in CHANNELS]
+    if chans:
+        parts.append(" and ".join(chans) + " messages")
+    known = sorted((recs[i] for i in ids if i in recs), key=lambda r: r["created_at"], reverse=True)
+    if known:
+        latest = f"'{known[0]['title']}' {_at(known[0]['created_at'], tz)}"
+        parts.append(f"recorded call {latest}" if len(known) == 1 else f"recorded calls, latest {latest}")
+    return f"{person['name']} ({'; '.join(parts)})" if parts else str(person["name"])
+
+
+def people_named(name, store=None, rec_root=None, tz=None, now=None, people=None):
     """Everyone a bare first name could mean: every received-message sender the search would match (one per sender and
     channel, number-only senders by the name the intake service gave them), and the recent recordings that mention the
     name but none of those people's full names or aliases."""
     now = now if now is not None else time.time()
-    people, full = [], []
+    table = load_people() if people is None else people
+    all_recs = _all(OTHERS, rec_root or default_rec_root(), None)
+    by_id = {r["id"]: r for r in all_recs}
+    v = name.lower()
+    matched = [p for p in table if any(v in n.lower() for n in _names(p))]
+    matched.sort(key=lambda p: _sync(p)[2], reverse=True)               # most recently in touch first
+    people, full, covered, covered_recs = [], [], set(), set()
+    for p in matched:                                # the people table: one candidate per PERSON, calls included
+        people.append(_describe(p, by_id, tz))
+        full += _names(p)
+        covered |= {n.lower() for n in _names(p)}
+        covered_recs |= set(_sync(p)[1])
     try:
         with closing(mr._connect(store)) as conn:
             rows = conn.execute(
@@ -239,16 +298,20 @@ def people_named(name, store=None, rec_root=None, tz=None, now=None):
                 named.append((contacts[key][0], src["source"] if src else "", contacts[key][1]))
     except mr.StoreUnavailable:
         rows, named = [], []
-    for r in rows:
+    for r in rows:                                   # senders the table does not know yet
         full.append(r["sender"])
-        people.append(f"{r['sender']} ({CHANNELS.get(r['source'], r['source'])} messages)")
+        if r["sender"].lower() not in covered:
+            people.append(f"{r['sender']} ({CHANNELS.get(r['source'], r['source'])} messages)")
     for contact, source, aliases in named:
         full += [contact] + aliases
-        people.append(f"{contact} ({CHANNELS.get(source, source or 'unknown')} messages)")
+        if not {n.lower() for n in [contact] + aliases} & covered:
+            people.append(f"{contact} ({CHANNELS.get(source, source or 'unknown')} messages)")
     spoken = name[:1].upper() + name[1:]
-    for rec in _all(OTHERS, rec_root or default_rec_root(), None):
+    for rec in all_recs:                             # recent calls no known person accounts for
         if rec["created_at"] < now - PEOPLE_DAYS * 86400:
             break
+        if rec["id"] in covered_recs:
+            continue
         if _word(name, rec["_text"]) and not any(_word(f, rec["_text"]) for f in full):
             people.append(f"the {spoken} from the recorded call '{rec['title']}' ({_at(rec['created_at'], tz)}; "
                           f"no surname on record)")

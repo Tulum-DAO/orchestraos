@@ -26,6 +26,12 @@ SUMMARY = ("Jordan and a participant held a first intro call about running ads f
            "Jordan wants intent audiences; follow-up Thursday 3:30 PM.")
 
 
+@pytest.fixture(autouse=True)
+def _no_real_people_table(monkeypatch):
+    """Never the real people table: a test that wants one passes people= (or patches load_people)."""
+    monkeypatch.setenv(cr.PEOPLE_ENV, "http://127.0.0.1:9/no-people-table-in-tests")
+
+
 def _recording(root, slug, title, created_at, duration, summary, body="Speaker 1: hello\nSpeaker 2: hi"):
     d = root / slug
     d.mkdir(parents=True)
@@ -268,6 +274,49 @@ def test_a_store_without_contacts_still_works(tmp_path):
     assert mr.search(sender="Jordan Reed", path=str(_store(tmp_path))) == []
 
 
+# ---- the people table: one row per person, with their channels and recorded calls ------------------------------
+
+def _person(name, channels, recordings=(), aliases=None, last="2026-12-01T00:00Z"):
+    sync = (f"[people_sync]\nchannels: {', '.join(channels)}\nlast_contact: {last}\n"
+            f"recordings: {json.dumps(list(recordings))}\n[/people_sync]")
+    return {"name": name, "aliases": json.dumps(aliases) if aliases else None, "context": "notes by hand\n" + sync}
+
+
+PEOPLE = [
+    _person("Jordan Pool", ["whatsapp"], last="2026-12-02T03:40Z"),
+    _person("Jordan Reed", ["imessage", "recording"], ["2026-12-01-supplement-ads-discussion", "2026-11-20-old-call"],
+            aliases=["Jordan Read"], last="2026-12-02T01:00Z"),
+    _person("Jordan Vale", ["recording"], ["2026-12-01-homepage-review"], last="2026-11-30T00:00Z"),
+    _person("Casey Two", ["imessage"]),
+]
+
+
+def test_the_people_table_makes_one_candidate_per_person_with_their_calls(tmp_path):
+    roots = _roots(tmp_path)
+    people = cr.people_named("Jordan", store=str(_store(tmp_path, contacts=True)), rec_root=roots["rec_root"],
+                             tz=roots["tz"], now=NOW, people=PEOPLE)
+    assert people == [
+        "Jordan Pool (WhatsApp messages)",
+        "Jordan Reed (iMessage messages; recorded calls, latest 'Supplement Ads Discussion' Tue 3:52 PM)",
+        "Jordan Vale (recorded call 'Homepage Review' Tue 10:52 AM)",
+    ], people
+
+
+def test_a_person_known_only_by_an_alias_is_still_one_candidate(tmp_path):
+    roots = _roots(tmp_path)
+    people = cr.people_named("Read", store=str(_store(tmp_path, contacts=True)), rec_root=roots["rec_root"],
+                             tz=roots["tz"], now=NOW, people=PEOPLE)
+    assert people == ["Jordan Reed (iMessage messages; recorded calls, latest 'Supplement Ads Discussion' Tue 3:52 PM)"]
+
+
+def test_without_the_people_table_the_check_still_works(tmp_path, monkeypatch):
+    monkeypatch.setenv(cr.PEOPLE_ENV, "http://127.0.0.1:9/nothing-listens-here")
+    assert cr.load_people() == []
+    roots = _roots(tmp_path)
+    assert len(cr.people_named("Jordan", store=str(_store(tmp_path)), rec_root=roots["rec_root"], tz=roots["tz"],
+                               now=NOW, people=[])) == 2
+
+
 # ---- the replays through Arturo's tools --------------------------------------------------------------------------
 from services.arturo.test_text_turn_brain import P  # noqa: E402,F401 — the shared proxy fixture
 
@@ -278,6 +327,7 @@ def _env(monkeypatch, tmp_path):
     monkeypatch.setenv(cr.VC_ENV, str(_voice_calls(tmp_path)))
     monkeypatch.setenv(mr.TZ_ENV, TZ)
     monkeypatch.setattr(cr.time, "time", lambda: NOW)
+    monkeypatch.setattr(cr, "load_people", lambda *a, **k: [])        # replays below: no people table
 
 
 def test_replay_a_first_name_with_two_people_gets_a_which_one_question(P, tmp_path, monkeypatch):
@@ -288,6 +338,13 @@ def test_replay_a_first_name_with_two_people_gets_a_which_one_question(P, tmp_pa
     assert "Jordan Pool (WhatsApp messages)" in out and "recorded call 'Supplement Ads Discussion'" in out
     assert "no surname on record" in out and "which one" in out.lower()
     assert "pump" not in out                       # no answer from the first match
+
+
+def test_replay_with_the_people_table_asks_between_people_not_entries(P, tmp_path, monkeypatch):
+    _env(monkeypatch, tmp_path)
+    monkeypatch.setattr(cr, "load_people", lambda *a, **k: PEOPLE)
+    out = P._as_turn({"principal": "fleet"}, P.execute_tool, "messages_search", {"sender": "Jordan"})
+    assert out.startswith("AMBIGUOUS: 'Jordan' could be 3 people: Jordan Pool (WhatsApp messages); Jordan Reed"), out
 
 
 def test_replay_a_full_name_still_searches(P, tmp_path, monkeypatch):
