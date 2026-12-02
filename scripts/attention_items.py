@@ -368,6 +368,8 @@ def from_history(row, ctx):
         "answer": row.get("answer"), "answer_label": _answer_label(row), "answer_text": row.get("answer_text"),
         "answer_device": _device_label(row.get("answer_device")), "on_behalf": ctx.on_behalf.get(row["id"]),
     }
+    if is_qnr:
+        it["questions"] = row.get("questions") or []    # each question with the answer it ended with
     return it
 
 
