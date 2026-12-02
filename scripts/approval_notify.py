@@ -1,6 +1,7 @@
-"""Turn a pending approval row into a self-hosted ntfy push with 3 id-bound action buttons.
+"""Turn a pending approval row into a push: the gateway's APNs sender when `[push] delivery = "direct"` and a device
+is registered (apns_sender.py, POST /push/send), else a self-hosted ntfy push with 3 id-bound action buttons.
 Primary trigger: called inline by approval.py request (instant). Backstop: cron re-notify."""
-import json, os, sys, urllib.request
+import json, os, sys, urllib.error, urllib.request
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from approval_config import (NTFY_BASE, NTFY_APPROVALS_TOPIC, NTFY_ANSWERS_TOPIC,
                              ntfy_token, ESCALATE_REPEAT_MINUTES,
@@ -120,12 +121,17 @@ def _ledger():
 def _ledger_claim(action, key):
     """A ledger claim for one send, or None when the ledger refuses it (already running, or the
     one allowed resend is spent): then nothing is sent and the caller logs one line."""
+    return _ledger_claim_state(action, key)[0]
+
+
+def _ledger_claim_state(action, key):
+    """(claim, None) when the send may go, else (None, the refusing row's state)."""
     L = _ledger()
     try:
-        return L.claim_direct(action, {"card_id": key}, actor="approval_notify", policy="at_least_once")
+        return L.claim_direct(action, {"card_id": key}, actor="approval_notify", policy="at_least_once"), None
     except L.LedgerRefused as e:
         print(f"[approval_notify] {action} for {key} not sent: {e.reason} (state: {e.state})", file=sys.stderr)
-        return None
+        return None, e.state
 
 
 def _ledger_finish(claim, state, reason):
@@ -135,12 +141,81 @@ def _ledger_finish(claim, state, reason):
         print(f"[approval_notify] ledger finish {claim['action_hash'][:12]} {state} failed: {e}", file=sys.stderr)
 
 
+def _gateway():
+    """(gateway url, bearer) as every caller outside the gateway finds them (gateway_deliver.py)."""
+    import gateway_deliver
+    return gateway_deliver.gateway_url(), gateway_deliver.gateway_token()
+
+
+STOP = "stop"   # _direct_push: another notifier owns this card's push; send nothing, stamp nothing
+
+
+def _direct_push(field, rid, body=None):
+    """With `[push] delivery = "direct"`, ask the gateway's APNs sender (POST /push/send) to push this card. True when
+    it sent a push, or the burst summary that stands for it: the card is notified and ntfy is not used. False (not
+    direct, no device registered, nothing reached a device, the gateway unreachable or refusing) leaves today's ntfy
+    path to run. Claimed in
+    the outward ledger as notify.apns, like the ntfy push."""
+    try:
+        import apns_sender
+        if apns_sender.load_config().delivery != "direct":
+            return False
+    except Exception:  # noqa: BLE001 — an unreadable config is "not direct"
+        return False
+    claim, state = _ledger_claim_state("notify.apns", rid)
+    if claim is None and state == "executing":
+        # The holder may be dead (a notifier killed mid-send, e.g. by a gateway restart): the ledger's sweep marks a
+        # lost claim uncertain, which allows its one resend. Without this a dead holder's card got no push at all
+        # until some approval.py verb happened to sweep.
+        try:
+            _ledger().sweep()
+        except Exception as e:  # noqa: BLE001 — a sweep fault leaves the claim as it was
+            print(f"[approval_notify] ledger sweep failed: {type(e).__name__}", file=sys.stderr)
+        claim, state = _ledger_claim_state("notify.apns", rid)
+    if claim is None:
+        # Another notifier holds this card's push right now (executing): it stamps the card, or falls back to ntfy
+        # itself if nothing reached a device. Sending ntfy here too would buzz the card twice (codex
+        # BLOCK at 1e6942d3). Any other refusal (the one resend after an uncertain try is spent) keeps the ntfy
+        # backup: a card is never left with no push at all.
+        return STOP if state in ("executing", "approved", "asked") else False
+    stage = "before"
+    try:
+        url, bearer = _gateway()
+        req = urllib.request.Request(f"{url}/push/send", data=json.dumps(body or {field: rid}).encode(), method="POST",
+                                     headers={"Authorization": f"Bearer {bearer}", "Content-Type": "application/json"})
+        stage = "during"
+        try:
+            with urllib.request.urlopen(req, timeout=20) as r:
+                got = json.loads(r.read() or b"{}")
+        except urllib.error.HTTPError as e:        # the gateway answered: it refused, nothing went out
+            try:
+                got = json.loads(e.read() or b"{}")
+            except ValueError:                     # a non-JSON refusal (an aiohttp 500) is still "nothing went out"
+                got = {"ok": False, "reason": f"http_{e.code}"}
+    except Exception as e:  # noqa: BLE001 — an APNs fault must never cost the card its ntfy push
+        _ledger_finish(claim, "not_run" if stage == "before" else "uncertain", f"{type(e).__name__}: {stage} send")
+        print(f"[approval_notify] direct push for {rid} not sent: {type(e).__name__}", file=sys.stderr)
+        return False
+    # Sent means a device got a push: the card's own, or the burst summary standing for it (the gateway marks a
+    # summary `coalesced` only when it reached a device). A summary that failed is not the card's push.
+    sent = bool(isinstance(got, dict) and got.get("ok") and got.get("sent", 0) >= 1)
+    reason = "sent" if sent else str((got or {}).get("reason") or (got or {}).get("error") or "not sent")
+    _ledger_finish(claim, "done" if sent else "not_run", reason)
+    return sent
+
+
 def notify(rid, store=None):
     store = store or ApprovalStore()
     row = store.get(rid)
     if not row or row["status"] != "pending":
         return
     if _policy_gate("approval", row, store) != notify_policy.OK:
+        return
+    pushed = _direct_push("card_id", rid)
+    if pushed == STOP:
+        return
+    if pushed:
+        store.set_notified(rid)
         return
     claim = _ledger_claim("notify.ntfy", rid)
     if claim is None:
@@ -161,6 +236,54 @@ def notify(rid, store=None):
     _ledger_finish(claim, "done", "sent")
     store.set_notified(rid)
 
+def repush_notify(rid, seq, store=None):
+    """The push for one `approval.py repush` (gm msg_ac992165): at most once per (card, seq), so a caller retrying
+    the same reminder never buzzes twice. The push itself is the normal notify() path (policy gate, direct APNs
+    with the card id as collapse id, ntfy fallback). Returns:
+      sent         notify() stamped the card notified
+      already      this reminder is already out: a done row for (card, seq), or the card is stamped notified (repush
+                   clears notified_at, so a stamp means the new title went out: by an earlier try, the backstop
+                   after quiet hours, or another notifier)
+      not_pending  the card was answered or closed since: nothing to push
+      held         another repush of this (card, seq) is running now
+      uncertain    an earlier try of this (card, seq) died mid-send: it may have gone; this seq is never resent (the
+                   backstop owns the card's one allowed resend)
+      not_sent     nothing went out (policy held it, no device, ntfy failed): retry the same seq, or let the
+                   backstop deliver a held push
+    A done row does not block a new ledger claim, so 'already' is checked first; the claim covers two retries
+    racing each other."""
+    store = store or ApprovalStore()
+    L = _ledger()
+    args = {"card_id": rid, "seq": int(seq)}
+    h = L.canonical_hash("notify.repush", args)
+    if any(r.get("state") == "done" for r in L.show(action_hash=h)):
+        return "already"
+    row = store.get(rid) or {}
+    if row.get("status") != "pending":
+        return "not_pending"
+    if row.get("notified_at"):
+        return "already"
+    try:
+        claim = L.claim_direct("notify.repush", args, actor="approval_notify", policy="once")
+    except L.LedgerRefused as e:
+        print(f"[approval_notify] repush {rid} #{seq} not sent: {e.reason} (state: {e.state})", file=sys.stderr)
+        if e.state == "done":
+            return "already"
+        return "uncertain" if e.state == "uncertain" else "held"
+    try:
+        notify(rid, store=store)
+    except Exception as e:  # noqa: BLE001 — notify's own claims settled that push; this seq stays retryable
+        _ledger_finish(claim, "not_run", f"notify raised {type(e).__name__}")
+        print(f"[approval_notify] repush {rid} #{seq} not sent: {type(e).__name__}: {e}", file=sys.stderr)
+        return "not_sent"
+    row = store.get(rid) or {}
+    if row.get("notified_at"):
+        _ledger_finish(claim, "done", "sent")
+        return "sent"
+    _ledger_finish(claim, "not_run", "notify sent nothing (policy, no device or not pending)")
+    return "not_sent"
+
+
 def build_qnr_payload(row):
     """Questionnaire push (spec §5): title + 'N questions', NO per-question
     actions — the container answers via the app's paged flow, so the default
@@ -178,6 +301,12 @@ def notify_questionnaire(qid, store=None):
     if not row or row["status"] != "pending":
         return
     if _policy_gate("qnr", row, store) != notify_policy.OK:
+        return
+    pushed = _direct_push("qnr_id", qid)
+    if pushed == STOP:
+        return
+    if pushed:
+        store.set_notified(qid)
         return
     token = ntfy_token()
     if not token:                                   # never silently push without auth
@@ -755,9 +884,14 @@ def _read_instance_n(ledger, sess, digest):
     budget = the bounded gap the operator ACCEPTED as D-A)."""
     e = ledger.get(f"{sess}|{digest}")
     try:
-        return int(e.get("instance_n", 1)) if isinstance(e, dict) else 1
+        n = int(e.get("instance_n", 1)) if isinstance(e, dict) else 1
     except (TypeError, ValueError):
         return 1
+    # The prompt is on screen now (the scan only asks for present prompts). A ledger entry still "gone" means it was
+    # answered or went away and has been asked again before any gateway read: the gateway's own rule
+    # (watch_gateway._instance_step: gone + present -> instance_n + 1) makes that a new instance, so this row
+    # gets its own push and Telegram budget instead of reusing the answered one's (PR #793 r4).
+    return n + 1 if isinstance(e, dict) and e.get("phase") == "gone" else n
 
 
 def _scan_permission_prompts():
@@ -836,7 +970,87 @@ def _send_perm_push(agent, question, kind):
                    capture_output=True, text=True, timeout=15)
 
 
-def permission_backstop(now=None, state_path=None, scan=None, send=None):
+def _perm_direct_push(op_key, session):
+    """APNs for a live permission prompt (ITEM 0 d). The claim notify.apns is keyed on op_key
+    (menu:<session>:<digest>:<n>) and covers two senders racing; once-per-row is _perm_apns_beat's sidecar plus the
+    done ledger row. The gateway re-reads the screen and refuses when that instance is no longer the one up."""
+    perm_key = ":".join(op_key.rsplit(":", 2)[1:])
+    return _direct_push("perm_session", op_key, body={"perm_session": session, "perm_key": perm_key})
+
+
+APNS_FORGET_AFTER_BEATS = 3   # a row's push is forgotten only after this many beats without the prompt
+
+
+PERM_PUSHED_RECENT_S = 600   # a done push this recent stands for this sighting; older = a re-asked prompt
+
+
+def _perm_already_pushed(op_key, now=None):
+    """A RECENT done notify.apns ledger row for this row: pushed by an overlapping beat (a done row does not block a
+    new claim, so it is checked first, as repush_notify does). Only within PERM_PUSHED_RECENT_S: the same instance
+    asked again later is a new prompt to the person and may push again."""
+    import time as _time
+    from datetime import datetime, timezone
+    now = _time.time() if now is None else now
+    try:
+        L = _ledger()
+        h = L.canonical_hash("notify.apns", {"card_id": op_key})
+        for r in L.show(action_hash=h):
+            if r.get("state") != "done":
+                continue
+            ts = datetime.fromisoformat(str(r.get("finished_at") or r.get("updated_at")))
+            if ts.tzinfo is None:
+                ts = ts.replace(tzinfo=timezone.utc)
+            if now - ts.timestamp() <= PERM_PUSHED_RECENT_S:
+                return True
+        return False
+    except Exception:  # noqa: BLE001 -- an unreadable ledger falls back to the sidecar alone
+        return False
+
+
+def _perm_apns_beat(state_path, present, now, apns, actions, decide=None, pushed_before=None):
+    """APNs for each stuck permission prompt, ONCE per row (op_key). A sidecar (<state>.apns), saved after every push,
+    plus the done notify.apns ledger row remember what was pushed, so neither a Telegram failure (push1 retries), a
+    one-beat scan miss (backstop state dropped) nor an overlapping beat pushes the same row again. A row is forgotten
+    after APNS_FORGET_AFTER_BEATS beats without it, so the same instance asked again later can push.
+    Settings > Notifications applies as for every card push (notify_policy "needs_me"): suppressed = handled, never
+    pushed; quiet = not now, pushed once quiet hours end if it is still up. Never raises."""
+    decide = decide or (lambda agent: notify_policy.decision("needs_me", agent))
+    pushed_before = pushed_before or _perm_already_pushed
+    path = state_path + ".apns"
+    try:
+        sent = {k: v for k, v in _load_perm_state(path).items() if isinstance(v, dict)}
+        for k in list(sent):
+            if k in present:
+                sent[k]["absent"] = 0
+            else:
+                sent[k]["absent"] = int(sent[k].get("absent", 0)) + 1
+                if sent[k]["absent"] >= APNS_FORGET_AFTER_BEATS:
+                    del sent[k]
+        _save_perm_state(path, sent)
+        for op_key, meta in present.items():
+            if op_key in sent or not meta.get("_due"):
+                continue
+            d = decide(meta["agent"])
+            if d == notify_policy.QUIET:
+                continue
+            if d == notify_policy.SUPPRESSED or pushed_before(op_key):
+                sent[op_key] = {"at": now, "absent": 0, "why": "suppressed" if d == notify_policy.SUPPRESSED else "done"}
+                _save_perm_state(path, sent)
+                continue
+            try:
+                pushed = apns(op_key, meta["agent"])
+            except Exception as e:  # noqa: BLE001 -- an APNs fault never costs the Telegram line
+                print(f"[approval_notify] perm apns {op_key} failed: {type(e).__name__}", file=sys.stderr)
+                continue
+            if pushed and pushed != STOP:
+                sent[op_key] = {"at": now, "absent": 0}
+                _save_perm_state(path, sent)
+                actions.append((op_key, "apns"))
+    except Exception as e:  # noqa: BLE001 -- the backstop's own state is saved after this, whatever happens here
+        print(f"[approval_notify] perm apns beat failed: {type(e).__name__}", file=sys.stderr)
+
+
+def permission_backstop(now=None, state_path=None, scan=None, send=None, apns=None):
     """One cron beat of the D2 permission backstop. Pure-ish: now/scan/send/state
     are injectable for tests. Returns the list of (op_key, "push1"|"push2") fired
     this beat. See module header for the 2-push cap + reset semantics."""
@@ -845,6 +1059,7 @@ def permission_backstop(now=None, state_path=None, scan=None, send=None):
     state_path = state_path or _PERM_STATE_DEFAULT
     scan = scan or _scan_permission_prompts
     send = send or _send_perm_push
+    apns = apns or _perm_direct_push
 
     try:
         present = scan()
@@ -888,6 +1103,8 @@ def permission_backstop(now=None, state_path=None, scan=None, send=None):
                     print(f"[approval_notify] perm push2 {op_key} failed: {e}", file=sys.stderr)
 
     _save_perm_state(state_path, state)
+    _perm_apns_beat(state_path, {k: {**m, "_due": k in state and (now - state[k]["first_seen"]) >= PERM_PUSH1_DELAY_S}
+                                 for k, m in present.items()}, now, apns, actions)   # after Telegram and the save: a slow gateway delays neither
     return actions
 
 
@@ -925,7 +1142,7 @@ def _perm_durable_enabled(path=None):
 
 def permission_durable_backstop(now=None, state_path=None, scan=None, send=None,
                                 push1_delay_s=PERM_PUSH1_DELAY_S,
-                                escalate_repeat_s=None):
+                                escalate_repeat_s=None, apns=None):
     """One beat of the SLA-based permission escalator. Push #1 once the prompt has
     persisted past push1_delay_s, then re-escalate every escalate_repeat_s while
     it is still present (UNCAPPED — the differentiator from the 2-push cap). Guard
@@ -937,6 +1154,7 @@ def permission_durable_backstop(now=None, state_path=None, scan=None, send=None,
     state_path = state_path or PERM_DURABLE_STATE_DEFAULT
     scan = scan or _scan_permission_prompts
     send = send or _send_perm_push
+    apns = apns or _perm_direct_push
     escalate_repeat_s = (PERM_ESCALATE_REPEAT_S if escalate_repeat_s is None
                          else escalate_repeat_s)
 
@@ -983,6 +1201,8 @@ def permission_durable_backstop(now=None, state_path=None, scan=None, send=None,
                 print(f"[approval_notify] perm durable escalate {op_key} failed: {e}", file=sys.stderr)
 
     _save_perm_state(state_path, state)
+    _perm_apns_beat(state_path, {k: {**m, "_due": k in state and (now - state[k]["first_seen"]) >= push1_delay_s}
+                                 for k, m in present.items()}, now, apns, fired)   # after Telegram and the save: a slow gateway delays neither
     return fired
 
 

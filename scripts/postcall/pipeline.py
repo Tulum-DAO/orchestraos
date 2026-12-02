@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import re
+import time
 
 from . import calendar_ics, card, deadlines, dedupe, extract, participants, seats, sources
 from .effects import Effect
@@ -14,6 +15,19 @@ from .ledger import _parse as ledger_parse
 # A timeframe that means "before our next meeting" (design §3 rule 3).
 _NEXT_CALL = re.compile(r"\bnext\s+(?:call|meeting|sync)\b|\bbefore\s+we\s+talk\b|\bnext\s+time\s+we\s+talk\b",
                         re.I)
+# Meeting logistics (an invite or call link; scheduling, moving, duplicating or booking a meeting) is
+# recorded but never offered. Narrow on purpose: the logistics must LEAD the phrase ("draft a calendar
+# invite", "reschedule the call with X"), and the meeting word must end its noun phrase, so "set up a
+# demo database", "booking links" or "a brief explaining how to schedule a call" stay real work.
+_MEETING_WORD = r"(?:meeting|call|sync|follow-?up|demo|session|time|slot)s?"
+_MEETING_END = r"(?=\s*(?:$|[.,;:!?)]|(?:with|for|to|on|at|by|in|from|between|before|after|and|or|next|this|"\
+               r"tomorrow|today|tonight)\b))"
+_LOGISTICS = re.compile(
+    r"^\s*(?:(?:draft|send|prepare|create|write|make|get|put|add)\s+(?:\S+\s+){0,2}?)?(?:"
+    r"(?:calendar|meeting|zoom|meet|teams|call)\s+(?:invite|invitation|hold|link)s?(?:\s+(?:details|info))?" + _MEETING_END
+    + r"|(?:(?:re)?schedul(?:e|es|ed|ing)|mov(?:e|es|ed|ing)|duplicat(?:e|es|ed|ing)|book(?:s|ed|ing)?"
+    r"|set(?:ting)?\s+up)\s+(?:(?:a|an|the|our|their|his|her|my|your|next|this|that|new|another|follow-?up"
+    r"|\w+'s|\w+day)\s+){0,3}" + _MEETING_WORD + _MEETING_END + r")", re.I)
 
 
 @dataclass
@@ -24,7 +38,13 @@ class Result:
     dupes: dict = field(default_factory=dict)
 
 
-_DONE = ("carded", "no_card", "no_card_dupes", "skipped_floor")
+_DONE = ("carded", "recorded", "no_card", "no_card_dupes", "skipped_floor")
+
+
+def register_mode():
+    """POSTCALL_CARDS=register: cards come only from the obligations register
+    (DESIGN_postcall-register-switch.md). Anything else keeps the per-call card."""
+    return (os.environ.get("POSTCALL_CARDS") or "call").strip().lower() == "register"
 
 
 def process(call, *, ledger, extractor, effects):
@@ -74,6 +94,8 @@ def process(call, *, ledger, extractor, effects):
     items, new_items = [it for it, _ in fresh], [ci for _, ci in fresh]
     revision = ledger.card_revision(call.call_id, call.content_hash)
     card_items, meta, dupes = dedupe.link(ledger, call, items, new_items)
+    if register_mode():
+        return _record(call, ledger, effects, items, new_items, card_items, meta, dupes)
     if not card_items:
         ledger.set_call_status(call.call_id, "no_card_dupes", content_hash=call.content_hash)
         ledger.run_pending(effects)
@@ -91,6 +113,342 @@ def process(call, *, ledger, extractor, effects):
     ledger.set_call_status(call.call_id, "carded", content_hash=call.content_hash)
     ledger.run_pending(effects)
     return Result("carded", items=items, dupes=dupes)
+
+
+# --- the obligations register (DESIGN_postcall-register-switch.md) ------------------------------------
+
+def _record(call, ledger, effects, items, new_items, card_items, meta, dupes):
+    """One register row per new item (promised: Shaw's own; owed: a participant's promise to him),
+    and an evidence line on the existing row for an occurrence auto-linked to an earlier call."""
+    tz, _, _ = deadlines.zone_at_call(call.created_at, sources.shaw_location())
+    planned = []
+    for ci in card_items:
+        match_key, offer_ok = None, True
+        same = ledger._commitment_by_cmt(ci.uncertain_match["cmt"]) if ci.uncertain_match else None
+        if same and same.get("first_call") == call.call_id:
+            # A re-transcribed call restating its own earlier occurrence: the same row (flagged, so
+            # no offer either way).
+            match_key, offer_ok = _link_target(ledger, effects, same["key"])
+            if match_key is _SETTLED:
+                continue
+        p = _obligation_payload(call, ci, tz, match_key=match_key, offer_ok=offer_ok)
+        if p:
+            planned.append((Effect(f"obl:{ci.key}", "obligation", p), ci.key))
+    kept = {ci.key for ci in card_items}
+    for ci in new_items:
+        if ci.key in kept:
+            continue
+        row = ledger._commitment(ci.key) or {}
+        target = ledger._commitment_by_cmt(row.get("linked_cmt")) if row.get("linked_cmt") else None
+        if target and not target.get("closed_at"):
+            match_key, offer_ok = _link_target(ledger, effects, target["key"])
+            if match_key is _SETTLED:
+                continue
+            p = _obligation_payload(call, ci, tz, match_key=match_key, offer_ok=offer_ok)
+            if p:
+                planned.append((Effect(f"obl:{ci.key}", "obligation", p), None))
+    if not planned and not card_items:
+        ledger.set_call_status(call.call_id, "no_card_dupes", content_hash=call.content_hash)
+        ledger.run_pending(effects)
+        return Result("no_card_dupes", items=items, dupes=dupes)
+    ledger.plan_obligations(planned, call_id=call.call_id, meta=meta, content_hash=call.content_hash)
+    ledger.set_call_status(call.call_id, "recorded", content_hash=call.content_hash)
+    ledger.run_pending(effects)
+    return Result("recorded", items=items, dupes=dupes)
+
+
+_SETTLED = object()
+
+
+def _link_target(ledger, effects, key):
+    """(match_key, offer allowed) for an occurrence that restates commitment `key`.
+    - its `obl:` intent is still planned / sent: attach once it lands (recording waits);
+    - its row is open work: attach, offer allowed;
+    - its row is finished (done / dropped / delivered): (_SETTLED, False) = record nothing; a settled
+      obligation never comes back as a new row or a second card (owed rows included);
+    - no `obl:` intent, or it failed for good (a commitment from before the switch, or a register
+      error): a new row with no offer."""
+    from accountability import ledger as acct
+    eff = ledger.obligation_effect(key=key, any_state=True)
+    if eff is None or eff["state"] not in ("confirmed", "planned", "sent"):
+        return None, False
+    if eff["state"] != "confirmed":
+        return key, True
+    row = acct.get(eff["external_id"], path=effects.register_path)
+    if row is None:
+        return None, False
+    if row["status"] not in acct.MATCHABLE_STATUSES:
+        return _SETTLED, False
+    return key, True
+
+
+def _epoch(iso):
+    return dt.datetime.fromisoformat(iso.replace("Z", "+00:00")).timestamp()
+
+
+def _owner_names():
+    return [n.strip() for n in (os.environ.get("POSTCALL_SHAW_NAMES") or "").split(",") if n.strip()]
+
+
+def _obligation_payload(call, ci, tz, match_key=None, offer_ok=True):
+    from zoneinfo import ZoneInfo
+
+    from accountability import card_shape
+    if ci.owner not in ("shaw", "participant"):
+        return None                                    # promises between two other people: context only
+    # An unidentified counterpart is never the recording's title; nor offered (no one to act for).
+    unknown = not ci.counterpart or ci.counterpart == "unidentified"
+    person = "someone you mentioned" if unknown else ci.counterpart
+    due = _epoch(ci.due.due_ts) if ci.due.due_ts else None
+    by_when = dt.datetime.fromtimestamp(due, ZoneInfo(tz)).strftime("%Y-%m-%d %H:%M") if due else None
+    offer = None
+    # An offer only when an agent can really act and nothing on the item needs Shaw's own check (⚠).
+    if (offer_ok and not unknown and ci.owner == "shaw" and ci.agent_work and ci.seat and not card._flagged(ci)
+            and not any(_LOGISTICS.search(t or "") for t in (ci.agent_work, ci.text))):
+        who = "an agent" if ci.route else ci.seat
+        work = card_shape.short_offer(ci.agent_work, _owner_names())
+        offer = f"want {who} to {work[:1].lower() + work[1:]} {card_shape.back_by(due, now=time.time(), tz=tz)}?"
+    return {"person": person, "what": ci.text, "direction": "promised" if ci.owner == "shaw" else "owed",
+            "source": "postcall", "source_ref": f"{call.call_id}#{ci.key}", "ts": int(_epoch(call.created_at)),
+            "excerpt": f'"{ci.quote}" ({ci.citation})', "sender": "You" if ci.owner == "shaw" else person,
+            "label": f"Call: {call.title}", "by_when": by_when, "offer": offer,
+            "owning_agent": ci.seat if offer else None, "match_key": match_key,
+            **({"any_person": True} if unknown else {}),
+            "dispatch": {"key": ci.key, "seat": ci.seat, "agent_work": ci.agent_work, "route": ci.route,
+                         "item": {"text": ci.text, "counterpart": ci.counterpart, "due_ts": ci.due.due_ts,
+                                  "due_source": ci.due.due_source, "quote": ci.quote, "citation": ci.citation,
+                                  "call_title": call.title}}}
+
+
+def _owner_tz():
+    try:
+        return sources.shaw_location().get("tz") or "America/Cancun"
+    except (OSError, ValueError):
+        return "America/Cancun"
+
+
+def _decide_by(row, now, tz):
+    """24 h out, or the row's own deadline when that is sooner (and still ahead)."""
+    from accountability import card_shape
+    from accountability import ledger as acct
+    at = now + 86400
+    try:
+        from zoneinfo import ZoneInfo
+        due = dt.datetime.fromisoformat(row.get("by_when") or "").replace(tzinfo=ZoneInfo(tz)).timestamp()
+    except ValueError:
+        due = None
+    if due and now < due < at:
+        at = due
+    return card_shape.when_label(at, tz)
+
+
+def file_register(ledger, adapter, *, now=None):
+    """Offers for rows a call found first that an agent can act on, and the first overdue reminder of
+    an owed row (its one card); each through the effect log (op_key = effect id), then marked on the
+    register once confirmed. A crash between confirm and mark re-marks on the next sweep."""
+    from accountability import card_shape
+    from accountability import ledger as acct
+    now = time.time() if now is None else now
+    reg, tz = adapter.register_path, _owner_tz()
+    for row in acct.needing_card(path=reg, source_prefix="postcall"):
+        c = card_shape.offer_card(row, acct.evidence(row["id"], path=reg), decide_by=_decide_by(row, now, tz), tz=tz)
+        ledger.plan(Effect(f"offer:{row['id']}", "offer", {**c, "obligation": row["id"]}), call_id=None)
+    _mark_repushes(ledger, adapter, acct, reg)
+    repushed, racks_open = _repushes_by_card(ledger, adapter), _open_racks(ledger)
+    for row in acct.reminders_due(now, tz, path=reg, source_prefix="postcall"):
+        if row["card_id"] is None:
+            # An owed row's first overdue reminder IS its one card (register rule 4c).
+            c = card_shape.reminder_card(row, acct.evidence(row["id"], path=reg),
+                                         decide_by=_decide_by(row, now, tz), tz=tz)
+            ledger.plan(Effect(f"remind:{row['id']}", "remind", {**c, "obligation": row["id"]}), call_id=None)
+            continue
+        # A carded row re-pushes its SAME card (rule 4a, approval.py repush): at overdue, then at most
+        # every REMINDER_EVERY_S from the last one that went OUT. Nothing new while a repush is still
+        # on its way (held by quiet hours, retrying) or an answer on this card is still being acked.
+        prior = repushed.get(row["card_id"], [])
+        if row["card_id"] in racks_open or any(r["state"] in _OPEN_STATES for r in prior):
+            continue
+        out = [r["delivered"] for r in prior if r["state"] == "confirmed"]
+        if None in out or (out and max(out) > now - acct.REMINDER_EVERY_S):
+            continue            # the last one's push is not known to have gone, or went too recently
+        seq = max((r["payload"]["seq"] for r in prior), default=0) + 1
+        ledger.plan(Effect(f"repush:{row['id']}:s{seq}", "repush", {
+            "request": row["card_id"], "seq": seq, "title": _still_open(row), "obligation": row["id"]}),
+            call_id=None)
+    _drop_answered_repushes(ledger)
+    ledger.run_pending(adapter)
+    _mark_repushes(ledger, adapter, acct, reg)
+    for e in ledger.effects():
+        if e["kind"] not in ("offer", "remind") or e["state"] != "confirmed":
+            continue
+        oid = json.loads(e["payload_json"])["obligation"]
+        row = acct.get(oid, path=reg)
+        if row is None:
+            continue
+        if e["kind"] == "offer" and row["card_id"] is None and row["status"] == "open":
+            acct.mark_offered(oid, e["external_id"], path=reg)
+        elif e["kind"] == "remind" and row["card_id"] is None and row["status"] == "open":
+            acct.mark_offered(oid, e["external_id"], path=reg)     # the reminder is the owed row's card
+            acct.mark_reminded(oid, now=now, path=reg)
+
+
+_OPEN_STATES = ("planned", "sent")
+
+
+def _repushes_by_card(ledger, adapter=None):
+    """{card id: [{"payload", "state", "delivered"}, ...]} for this ledger's repush effects. `delivered`
+    is when a confirmed one's push went out (epoch seconds). A deferred push (the backstop delivers it)
+    or one found after a crash counts from the card's notified_at, read through the adapter; None while
+    that is unknown, which holds the next repush."""
+    from .ledger import _parse
+    out = {}
+    for e in ledger.effects():
+        if e["kind"] == "repush":
+            p = json.loads(e["payload_json"])
+            at = None
+            if e["state"] == "confirmed" and e["confirmed_at"]:
+                at = _parse(e["confirmed_at"]).timestamp()
+                if str(e["external_id"] or "").endswith("-deferred"):
+                    sent = adapter.card_notified_at(p["request"]) if adapter is not None else None
+                    at = max(at, sent) if sent is not None else None
+            out.setdefault(p["request"], []).append({"payload": p, "state": e["state"], "delivered": at})
+    return out
+
+
+def _open_racks(ledger):
+    """Cards with an ack still on its way."""
+    return {json.loads(e["payload_json"])["request"] for e in ledger.effects()
+            if e["kind"] == "rack" and e["state"] in _OPEN_STATES}
+
+
+def _card_seq(repushed, rid):
+    """The card's current generation: the highest repush seq that went out (0 = never re-pushed)."""
+    return max((r["payload"]["seq"] for r in repushed.get(rid, []) if r["state"] == "confirmed"), default=0)
+
+
+def _drop_answered_repushes(ledger):
+    """A repush still held (planned) when its card got answered is dropped: sending it would clear that
+    answer. The answer's ack was planned after the repush, in the same generation, so rowid order tells."""
+    rows = ledger.effects()
+    held = {}
+    for n, e in enumerate(rows):
+        if e["kind"] == "repush" and e["state"] == "planned":
+            held[e["effect_id"]] = (n, json.loads(e["payload_json"])["request"])
+    for eid, (n, rid) in held.items():
+        if any(e["kind"] == "rack" and json.loads(e["payload_json"])["request"] == rid for e in rows[n + 1:]):
+            ledger.obsolete(eid)
+
+
+def _mark_repushes(ledger, adapter, acct, reg):
+    """The register's last_reminded_at follows the last repush that went out. Re-made every pass, so a
+    lost mark heals and never lets a second repush through early."""
+    for rid, prior in _repushes_by_card(ledger, adapter).items():
+        out = [r for r in prior if r["state"] == "confirmed" and r["delivered"]]
+        if not out:
+            continue
+        last = max(out, key=lambda r: r["delivered"])
+        row = acct.get(last["payload"]["obligation"], path=reg)
+        if row and (row["last_reminded_at"] or 0) < int(last["delivered"]):
+            acct.mark_reminded(row["id"], now=int(last["delivered"]), path=reg)
+
+
+def _still_open(row):
+    """The re-pushed card's new title: what is still open, in the register's own words."""
+    what = " ".join(str(row.get("what") or "").split())
+    if row.get("direction") == "owed":
+        what = f"{row.get('person') or 'someone'} owes you {what[:1].lower() + what[1:]}"
+    title = f"still open: {what}"
+    return title if len(title) <= 120 else title[:119].rstrip() + "…"
+
+
+def apply_register_answers(ledger, adapter):
+    """Shaw's answers on offer / reminder cards, each applied once: Yes hands the work to the seat
+    (one dispatch carrying the obligation id), Not now declines; a reminder's Done / Drop it closes
+    the row. A write-in changes nothing here (the card stays answered for a person to read). An
+    answer that cannot be applied is returned as an error and never stops the others."""
+    from accountability import ledger as acct
+    reg = adapter.register_path
+    # One ack per answer: a re-pushed card is a new generation whose answer is applied (and acked) anew.
+    acked = {e["effect_id"] for e in ledger.effects() if e["kind"] == "rack"}
+    repushed = _repushes_by_card(ledger)
+    errors = []
+    for e in ledger.effects():
+        if e["kind"] not in ("offer", "remind") or e["state"] != "confirmed":
+            continue
+        rid = e["external_id"]
+        seq = _card_seq(repushed, rid)
+        if adapter.card_seq(rid) != seq:
+            continue            # the card and this ledger disagree on its generation: settle first
+        rack_id = f"rack:{rid}" + (f":s{seq}" if seq else "")
+        if rack_id in acked:
+            continue
+        try:
+            _apply_one(ledger, adapter, acct, reg, e, rack_id, seq)
+        except Exception as err:
+            errors.append(f"{e['effect_id']}: {err}")
+    ledger.run_pending(adapter)
+    return errors
+
+
+def _apply_one(ledger, adapter, acct, reg, e, rack_id, seq):
+    _, opt = adapter.request_answer(e["external_id"])
+    if opt is None:
+        return
+    oid, rid = json.loads(e["payload_json"])["obligation"], e["external_id"]
+    if e["kind"] == "offer":
+        row = acct.get(oid, path=reg) or {}
+        key, action, item = _offer_dispatch(ledger, oid, row, rid)
+        if opt == 1:
+            if key is None:
+                raise RuntimeError(f"offer {rid}: no undecided recorded item for {oid}; nothing dispatched")
+            # A Yes on a re-pushed card that was "Not now" before: this card's own earlier no gives way.
+            ledger._reopen_not_now(key, rid)
+            if not (ledger._decide(key, {**action, "obligation": oid}, rid, item)
+                    or (ledger._commitment(key) or {}).get("decision_src") == rid):
+                raise RuntimeError(f"offer {rid}: {key} already decided elsewhere; nothing dispatched")
+            acct.mark_handed(oid, path=reg)
+        elif opt == 2:
+            if key:
+                ledger._decide(key, {"action": "not_now"}, rid)
+            acct.mark_declined(oid, path=reg)
+        else:
+            return
+    else:
+        if opt == 1:
+            acct.mark_done(oid, path=reg)
+        elif opt == 3:
+            acct.mark_dropped(oid, path=reg)
+        elif opt != 2:
+            return
+    ledger.plan(Effect(rack_id, "rack", {"request": rid, **({"seq": seq} if seq else {})}), call_id=None)
+
+
+def _offer_dispatch(ledger, oid, row, rid):
+    """(commitment key, assign action, item) for the offer Shaw answered: the recorded item whose
+    offer IS the row's offer; else the row's own offer (one another source added) to its owning
+    agent, on the row's first undecided item from this ledger."""
+    effs = [e for e in ledger.effects() if e["kind"] == "obligation" and e["state"] == "confirmed"
+            and e["external_id"] == oid]
+    payloads = [json.loads(e["payload_json"]) for e in effs]
+    def undecided(key):
+        c = ledger._commitment(key) or {}
+        return c.get("decision") is None or c.get("decision_src") == rid
+
+    # The work Shaw said yes to: the recorded item whose offer IS the row's offer.
+    work = next(((p["dispatch"]["seat"], p["dispatch"]["agent_work"], p["dispatch"].get("route"))
+                 for p in payloads if p.get("offer") and p["offer"] == row.get("offer")
+                 and (p.get("dispatch") or {}).get("seat") and p["dispatch"].get("agent_work")), None)
+    if work is None:            # another source added the offer: its own words, to its owning agent
+        seat = row.get("owning_agent") or "gm"
+        work = (seat, row.get("offer") or row.get("what"), seat == "gm")
+    # ...decided on the first item of this row that is still undecided (a linked restatement is not).
+    matched = [p for p in payloads if p.get("offer") and p["offer"] == row.get("offer")]
+    for p in matched + [p for p in payloads if p not in matched]:
+        d = p.get("dispatch") or {}
+        if d.get("key") and undecided(d["key"]):
+            return d["key"], {"action": "assign", "seat": work[0], "agent_work": work[1],
+                              "route": work[2]}, d.get("item")
+    return None, None, None
 
 
 def results_due(ledger, now):

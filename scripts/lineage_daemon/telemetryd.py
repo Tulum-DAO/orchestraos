@@ -45,6 +45,17 @@ from .realtime.token_extractor import disposition_for_stream
 from .wal import bg_state
 from .wal.multiplexer import LivenessLock
 
+
+def _make_ack_fleet():
+    """The ack-continue fleet layer (ack_fleet.py), or None: inert unless ACK_FLEET_ARMED=1, and an
+    import failure never stops telemetryd."""
+    try:
+        from . import ack_fleet
+        return ack_fleet.AckFleet() if ack_fleet.armed() else None
+    except Exception as e:  # noqa: BLE001
+        _LOG.warning("ack fleet layer unavailable (%s); continuing without it", type(e).__name__)
+        return None
+
 FAST_POLL_S = 0.5           # sub-second FAST lane (the operator-ordered): status transitions
                             # (streaming/idle/offline) land <1s. Cheap pipe-pane
                             # drains + B1 novelty only — no subprocess, no /proc.
@@ -145,6 +156,7 @@ class TelemetryDaemon:
         self._degraded = {}               # session -> closed-code reason (runtime failures)
         self._last_slow = None            # None => the first tick forces a slow pass
         self._last_written_sig = None     # last status.json signature (skip no-op fast writes)
+        self._ack_fleet = _make_ack_fleet()   # None unless ACK_FLEET_ARMED=1 (tests inject a fake)
 
     # --- helpers -------------------------------------------------------------
     def _telemetry_disabled(self):
@@ -450,6 +462,8 @@ class TelemetryDaemon:
                 if verdict in _OUTPUT_DEPENDENT and self._pipe_unbound(seat.session):
                     verdict = UNKNOWN                    # no output signal: never guess idle
                 self._status[seat.session] = self._record(seat, verdict)
+                if self._ack_fleet is not None:       # busy -> idle with the ack marker -> one "continue"
+                    self._ack_fleet.observe(seat.session, seat.runtime, verdict)
                 self._degraded.pop(seat.session, None)   # recovered -> clear runtime degrade
             except Exception as e:
                 self._degraded[seat.session] = "sample-error"

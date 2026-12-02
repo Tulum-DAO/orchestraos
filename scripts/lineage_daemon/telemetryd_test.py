@@ -640,3 +640,26 @@ def test_a_renamed_away_alias_is_trimmed_and_its_sink_not_drained(tmp_path):
     d.tick(now=SLOW_POLL_S + 1.0)
     assert set(read_status_snapshot(str(tmp_path))["seats"]) == {"gm"}
     assert alias_ring.read_all() == b"the root's output"   # left for the root's ring
+
+
+class _FakeAckFleet:
+    def __init__(self):
+        self.calls = []
+
+    def observe(self, session, runtime, status):
+        self.calls.append((session, runtime, status))
+
+
+def test_ack_fleet_is_inert_unless_armed(tmp_path, monkeypatch):
+    monkeypatch.delenv("ACK_FLEET_ARMED", raising=False)
+    assert _mk(tmp_path, [], FakeSampler({}))._ack_fleet is None
+    monkeypatch.setenv("ACK_FLEET_ARMED", "1")
+    assert _mk(tmp_path, [], FakeSampler({}))._ack_fleet is not None
+
+
+def test_slow_tick_feeds_each_seat_verdict_to_the_ack_fleet(tmp_path):
+    seats = [_seat("gm", 100), _seat("codex-dev-1", 200, runtime="codex")]
+    d = _mk(tmp_path, seats, FakeSampler({100: IDLE_PROC, 200: IDLE_PROC}), clock=lambda: 0.0)
+    d._ack_fleet = fake = _FakeAckFleet()
+    d.tick(now=0.0)
+    assert sorted(fake.calls) == [("codex-dev-1", "codex", "idle"), ("gm", "claude", "idle")]

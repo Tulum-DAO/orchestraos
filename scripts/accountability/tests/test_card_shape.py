@@ -1,0 +1,72 @@
+"""Offer-first card shape shared by every source (gm contract v2 #5)."""
+from accountability import card_shape
+
+TZ = "America/Cancun"
+
+ROW = {"id": "obl_1", "person": "Osman Khan", "what": "draft the API documentation",
+       "direction": "promised", "by_when": "2026-12-02", "owning_agent": "gm",
+       "offer": "want an agent to draft the API docs by Tue?"}
+EVIDENCE = [
+    {"source": "postcall", "ts": 1764532800, "excerpt": "I'll work on the API documentation",
+     "sender": "Osman Khan", "label": "Call"},
+    {"source": "intake:whatsapp", "ts": 1764540000, "excerpt": "any update on the API docs?",
+     "sender": "Osman Khan", "label": "Client message"},
+]
+
+
+def test_push_title_is_the_offer():
+    c = card_shape.offer_card(ROW, EVIDENCE, decide_by="tomorrow 12:00", tz=TZ)
+    assert c["question"] == "Osman Khan: want an agent to draft the API docs by Tue?"
+
+
+def test_summary_starts_with_mandated_line_then_obligation_then_evidence():
+    s = card_shape.offer_card(ROW, EVIDENCE, decide_by="tomorrow 12:00", tz=TZ)["summary"]
+    assert s.startswith("Decide by: tomorrow 12:00 · If no answer:")
+    assert "You promised: draft the API documentation (by 2026-12-02)" in s
+    assert "I'll work on the API documentation" in s
+    assert "any update on the API docs?" in s
+    assert s.index("You promised") < s.index("I'll work on the API documentation")
+    assert "WhatsApp" in s and "Call" in s
+
+
+def test_yes_no_options():
+    c = card_shape.offer_card(ROW, EVIDENCE, decide_by="x", tz=TZ)
+    assert c["options"] == ["Yes", "Not now"]
+    assert not any("," in o for o in c["options"])  # approval.py splits --options on commas
+
+
+def test_asked_direction_wording():
+    row = dict(ROW, direction="asked")
+    s = card_shape.offer_card(row, EVIDENCE, decide_by="x", tz=TZ)["summary"]
+    assert "You were asked: draft the API documentation" in s
+
+
+def test_conversation_block_caps_text():
+    item = {"sender": "A", "source": "intake:imessage", "ts": 1764532800, "label": "Work",
+            "text": "word " * 400}
+    b = card_shape.conversation_block(item, tz=TZ)
+    assert "iMessage" in b and b.count("word") < 120 and b.rstrip().endswith("”")
+
+
+def test_result_card_carries_work_and_reply_offer():
+    c = card_shape.result_card(ROW, summary="Draft API docs: 6 endpoints, auth section",
+                               link="docs/api.md", reply_text="Sent you the API docs draft.",
+                               reply_channel="WhatsApp", decide_by="x")
+    assert c["question"].startswith("Done: draft the API documentation")
+    assert "docs/api.md" in c["summary"]
+    assert "Reply to Osman Khan on WhatsApp" in c["summary"]
+    assert "Sent you the API docs draft." in c["summary"]
+
+
+def test_result_card_options_follow_the_send_path():
+    manual = card_shape.result_card(ROW, summary="s", reply_text="hi", reply_channel="WhatsApp",
+                                    decide_by="x")
+    assert manual["options"] == ["Got it", "Edit", "Not now"]
+    assert "copy it and send it yourself" in manual["summary"]
+    armed = card_shape.result_card(ROW, summary="s", reply_text="hi", reply_channel="WhatsApp",
+                                   decide_by="x", send_armed=True)
+    assert armed["options"] == ["Send this reply", "Edit", "Not now"]
+    no_reply = card_shape.result_card(ROW, summary="s", decide_by="x")
+    assert no_reply["options"] == ["Looks good", "Needs changes"]
+    for c in (manual, armed, no_reply):
+        assert not any("," in o for o in c["options"])

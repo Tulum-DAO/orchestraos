@@ -92,23 +92,59 @@ export function getAgentState(id: string): Record<string, unknown> {
   return { ...(base || {}), ...(overlay || {}) };
 }
 
+/** Parsed state files, kept while a file is unchanged. The agent list reads every json in state/ (2,000+ files, one
+ *  over 1 MB) on each request; re-parsing them all synchronously was seconds of event loop under load (2026-12-01).
+ *  A stat per file is what each read costs now. Entries for files no longer listed are dropped.
+ *  Unchanged = same mtime, ctime, size and inode, AND the entry was read more than RACY_MS after the file's mtime: a
+ *  rewrite of the same size inside one timestamp tick can leave every stat field equal, so an entry read that close
+ *  to a write is not trusted and the file is parsed again next time (git's racy-clean rule).
+ *  Cached data is deep-frozen: callers get a fresh top-level object, and a write into a nested value throws
+ *  instead of changing what the next request sees. (A per-request deep copy measured 2.3 s for the live set.) */
+const RACY_MS = 2_000;
+type CacheEntry = { mtimeMs: number; ctimeMs: number; size: number; ino: number; trusted: boolean; data: Record<string, unknown> | null };
+const stateCache = new Map<string, CacheEntry>();
+
+function deepFreeze<T>(v: T): T {
+  if (v && typeof v === 'object' && !Object.isFrozen(v)) {
+    Object.freeze(v);
+    for (const x of Object.values(v as object)) deepFreeze(x);
+  }
+  return v;
+}
+
+function readStateCached(filePath: string, seen: Set<string>): Record<string, unknown> | null {
+  seen.add(filePath);
+  const now = Date.now();
+  let st: fs.Stats;
+  try { st = fs.statSync(filePath); } catch { stateCache.delete(filePath); return null; }
+  const hit = stateCache.get(filePath);
+  if (hit && hit.trusted && hit.mtimeMs === st.mtimeMs && hit.ctimeMs === st.ctimeMs
+      && hit.size === st.size && hit.ino === st.ino) return hit.data;
+  const data = deepFreeze(readJsonSafe<Record<string, unknown>>(filePath));
+  const trusted = now - Math.max(st.mtimeMs, st.ctimeMs) > RACY_MS;
+  stateCache.set(filePath, { mtimeMs: st.mtimeMs, ctimeMs: st.ctimeMs, size: st.size, ino: st.ino, trusted, data });
+  return data;
+}
+
 export function getAllAgentStates(): Record<string, Record<string, unknown>> {
+  const seen = new Set<string>();
   const dir = path.join(ORCHESTRA_DIR, 'state');
   const files = listJsonFiles(dir).filter((f) => !STATE_EXCLUDES.has(f));
   const states: Record<string, Record<string, unknown>> = {};
   for (const f of files) {
     const id = f.replace('.json', '');
-    const data = readJsonSafe<Record<string, unknown>>(path.join(dir, f));
-    if (data) states[id] = data;
+    const data = readStateCached(path.join(dir, f), seen);
+    if (data) states[id] = { ...data };          // a fresh top level: a caller's own keys never reach the cache
   }
   // Overlay state/agents/*.json (authoritative per-agent state)
   const agentsDir = path.join(ORCHESTRA_DIR, 'state', 'agents');
   const agentFiles = listJsonFiles(agentsDir);
   for (const f of agentFiles) {
     const id = f.replace('.json', '');
-    const data = readJsonSafe<Record<string, unknown>>(path.join(agentsDir, f));
+    const data = readStateCached(path.join(agentsDir, f), seen);
     if (data) states[id] = { ...(states[id] || {}), ...data };
   }
+  for (const k of stateCache.keys()) if (!seen.has(k)) stateCache.delete(k);
   return states;
 }
 

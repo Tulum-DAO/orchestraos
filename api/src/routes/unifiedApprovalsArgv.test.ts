@@ -59,6 +59,7 @@ test('every answer route passes its peer, and a gate refusal is a 403', () => {
   assert.equal((LEGACY.match(/= canonicalAnswer\(/g) || []).length, (LEGACY.match(/peer: answerPeer\(req\)/g) || []).length);
   assert.ok(!/res\.status\(400\)\.json\(\{ error: result\.error/.test(SRC + LEGACY), 'a refused answer must map its status');
   assert.equal(answerRefusalStatus({ ok: false, id: 'x', error: 'agent_cannot_answer_gate_card' }), 403);
+  assert.equal(answerRefusalStatus({ ok: false, id: 'x', error: 'agent_cannot_send' }), 403);   // a reply card's Send
   assert.equal(answerRefusalStatus({ ok: false, id: 'x', error: 'bad option' }), 400);
 });
 
