@@ -1267,9 +1267,10 @@ router.post('/:id/agent-key', async (req: Request, res: Response) => {
   }
 });
 
-// Helper: a POST to the gateway as the operator (the dashboard); its status comes back as is.
+/** How long /menu-submit waits for the gateway (dashboard-proxy.js waits a little longer: MENU_SUBMIT_PROXY_TIMEOUT_MS). */
 export const MENU_SUBMIT_PROXY_TIMEOUT_MS = 60000;
 
+// Helper: a POST to the gateway as the operator (the dashboard); its status comes back as is.
 async function gatewayPost(path: string, body: Record<string, unknown>, timeoutMs: number): Promise<{ status: number; body: any }> {
   const token = readGatewayToken();
   if (!token) throw new Error('gateway token unavailable');

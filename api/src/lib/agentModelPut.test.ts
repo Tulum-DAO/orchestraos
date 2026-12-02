@@ -23,7 +23,7 @@ test('a switch with an effort waits long enough for both, and the dashboard prox
   const proxy = readFileSync(new URL('../../../dashboard-proxy.js', import.meta.url), 'utf8');
   const m = proxy.match(/MODEL_PUT_PROXY_TIMEOUT_MS=(\d+)/);
   assert.ok(m && Number(m[1]) > MODEL_PUT_TIMEOUT_MS, 'the proxy must not drop it first');
-  assert.match(proxy, /proxyTo\(VPS_API,req,res,isModelPut\(req\)\?MODEL_PUT_PROXY_TIMEOUT_MS:undefined\)/);
+  assert.match(proxy, /proxyTo\(VPS_API,req,res,isModelPut\(req\)\?MODEL_PUT_PROXY_TIMEOUT_MS:/);
 });
 
 test('forgetAgentEffort hands the name to scripts/agent_effort.py forget, which writes under its lock', async () => {
