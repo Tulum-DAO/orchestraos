@@ -2,8 +2,8 @@
 in-agent menu, we need a fucking menu card").
 
 Run by menu_bridge.py --cron each tick, after the bridge itself. A seat counts as showing a prompt when the detector
-reports a pending menu, or its state is waiting/waiting_permission and its screen shows a numbered prompt ("Do you want
-to proceed", "Esc to cancel"). If that seat has no PENDING card for longer than GRACE_S, gm gets ONE high-priority mail
+reports a pending menu, or its screen (any state but idle and stopped) shows a numbered prompt ("Do you want to proceed",
+"Esc to cancel"). If that seat has no PENDING card for longer than GRACE_S, gm gets ONE high-priority mail
 naming the seat and the prompt text. One mail per seat per prompt: a new prompt on the same seat mails again, the same
 prompt never does. Nothing here creates, changes or answers a card.
 """
@@ -21,7 +21,10 @@ from pathlib import Path
 
 GRACE_S = 60
 STATE_NAME = "menu-card-tripwire.json"
-WAITING_STATES = ("waiting", "waiting_permission")
+#: States whose screen is never read: an idle seat shows its composer, a stopped one has no agent. Every other state is
+#: read, because a SUBAGENT's built-in permission prompt leaves its parent "thinking" or "working" with no pending menu
+#: (pm-intentmagic 2026-12-01). About 5 seats a minute, measured 2026-12-02.
+NO_SCREEN_STATES = ("idle", "stopped")
 _PROMPT_RE = re.compile(r"do you want to proceed|esc to cancel", re.I)
 _NUMBERED_RE = re.compile(r"^\s*[❯›>]?\s*\d+\.\s+\S", re.M)
 _KEEP_S = 6 * 3600          # forget a prompt this long after it was last seen
@@ -37,7 +40,7 @@ def prompt_text(status: dict, capture_fn) -> str | None:
     if isinstance(menu, dict) and menu:
         opts = [f"{o.get('n')}. {o.get('label')}" for o in (menu.get("options") or []) if isinstance(o, dict)]
         return "\n".join([str(menu.get("question") or "").strip()] + opts).strip() or "(menu with no text)"
-    if status.get("state") in WAITING_STATES:
+    if status.get("state") not in NO_SCREEN_STATES:
         screen = capture_fn() or ""
         tail = "\n".join(screen.rstrip().splitlines()[-30:])
         if _PROMPT_RE.search(tail) and _NUMBERED_RE.search(tail):

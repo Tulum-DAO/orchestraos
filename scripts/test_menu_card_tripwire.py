@@ -84,12 +84,24 @@ def test_a_prompt_the_detector_missed_is_read_from_a_waiting_seats_screen(box):
     assert "Do you want to proceed?" in sent[0][1]
 
 
-def test_a_working_seat_or_a_plain_waiting_screen_is_never_a_prompt(box):
+def test_a_plain_screen_is_never_a_prompt_and_an_idle_seat_is_never_read(box):
     db, sent, tick = box
-    tick({"a": {"state": "working", "pending_menu": None}, "b": {"state": "waiting", "pending_menu": None}},
-         1000.0, screen="❯ \n")
-    assert tick({"a": {"state": "working", "pending_menu": None}, "b": {"state": "waiting", "pending_menu": None}},
-                1100.0, screen="❯ \n") == []
+    reads = []
+    fleet = {"a": {"state": "working", "pending_menu": None}, "b": {"state": "waiting", "pending_menu": None}}
+    tick(fleet, 1000.0, screen="❯ \n")
+    assert tick(fleet, 1100.0, screen="❯ \n") == []
+    T.check({"c": {"state": "idle", "pending_menu": None}, "d": {"state": "stopped", "pending_menu": None}},
+            now=1000.0, db_path=db, state_path=db.parent / "s2.json",
+            capture_fn=lambda s: reads.append(s) or RM_SCREEN, send_fn=lambda *a: True)
+    assert reads == []
+
+
+def test_a_subagents_prompt_under_a_thinking_parent_is_read_from_the_screen(box):
+    """pm-intentmagic 2026-12-01: the subagent's rm-guard left its parent busy with no pending menu."""
+    db, sent, tick = box
+    fleet = {"pm-intentmagic": {"state": "thinking", "pending_menu": None}}
+    tick(fleet, 1000.0, screen=RM_SCREEN)
+    assert tick(fleet, 1100.0, screen=RM_SCREEN) == ["pm-intentmagic"]
 
 
 def test_a_new_prompt_on_the_same_seat_mails_again_and_a_cleared_one_resets(box):
