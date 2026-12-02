@@ -11484,16 +11484,22 @@ def _record_menu_answer(request, session, menu, *, option_n=None, dismissed=Fals
         opt = next((o for o in (menu.get("options") or [])
                     if isinstance(o, dict) and str(o.get("n")) == str(option_n)), None) if option_n else None
         _cls, _name = _parse_actor(request)
+        device = _answer_device(request)
+        # The dashboard's API answers as the fleet bearer and names the person: X-Actor operator:web:<user>. Only
+        # the fleet bearer may say so (a paired device is its own principal), and it is "web", never a device.
+        web = device is None and _cls == "operator" and (_name or "").split(":", 1)[0] == "web"
+        web_user = (_name.split(":", 1)[1].strip()[:64] or None) if web and ":" in _name else None
         from datetime import datetime as _dt, timezone as _tz
         row = {"session": session, "at": _dt.now(_tz.utc).isoformat(),
                "kind": menu.get("kind"), "question": (menu.get("question") or "")[:500],
                "dismissed": bool(dismissed), "option_n": option_n,
                "label": (opt or {}).get("label"), "text": (text or "")[:500] or None,
-               # An agent answering (X-Actor interactive/automation:<name>) is named; a person is not.
-               "by": _name if _cls in ("interactive", "automation") and _name else None,
+               # An agent answering (X-Actor interactive/automation:<name>) is named; so is the person the API names.
+               "by": _name if _cls in ("interactive", "automation") and _name else web_user,
                # Which device answered, from the principal (never the body); None = the fleet bearer (the
                # dashboard through the API, or an agent).
-               "device": _answer_device(request)}
+               "device": device,
+               "surface": "web" if web else None}
         try:
             import answer_telemetry
             answer_telemetry.log_menu_answer(row)

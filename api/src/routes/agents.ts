@@ -940,13 +940,20 @@ export function writeInOf(raw: unknown): { n: string; text: string } | null | 'b
   return { n: num, text };
 }
 
-async function gatewayKey(session: string, key: string, confirm: boolean, expect: MenuExpect | null,
+/** Who answers a menu from the dashboard, as the gateway records it (by + surface web): this API holds the fleet bearer,
+ *  which names no person, so the request says who (X-Actor operator:web:<user>, as deliver-now does). */
+export function menuAnswerActor(who?: string | null): string {
+  const name = (who || '').trim().slice(0, 48);
+  return `operator:web${name ? ':' + name : ''}`;
+}
+
+async function gatewayKey(session: string, key: string, confirm: boolean, expect: MenuExpect | null, actor: string,
                           answer?: 'dismiss', text?: string): Promise<{ status: number; body: any }> {
   const token = readGatewayToken();
   if (!token) throw new Error('gateway token unavailable');
   const resp = await fetch(`${GATEWAY_URL}/agent-key`, {
     method: 'POST',
-    headers: { 'Authorization': `Bearer ${token}`, 'Content-Type': 'application/json' },
+    headers: { 'Authorization': `Bearer ${token}`, 'Content-Type': 'application/json', 'X-Actor': actor },
     body: JSON.stringify({ session, key, confirm, ...(expect ? { expect } : {}), ...(answer ? { answer } : {}), ...(text ? { text } : {}) }),
     signal: AbortSignal.timeout(10000),
   });
@@ -1259,8 +1266,9 @@ router.post('/:id/agent-key', async (req: Request, res: Response) => {
   }
 
   try {
-    const r = writeIn ? await gatewayKey(session, writeIn.n, !!confirm, expect, undefined, writeIn.text)
-      : await gatewayKey(session, dismiss ? '' : String(key), !!confirm, expect, dismiss ? 'dismiss' : undefined);
+    const actor = menuAnswerActor(principal(req)?.username);
+    const r = writeIn ? await gatewayKey(session, writeIn.n, !!confirm, expect, actor, undefined, writeIn.text)
+      : await gatewayKey(session, dismiss ? '' : String(key), !!confirm, expect, actor, dismiss ? 'dismiss' : undefined);
     res.status(r.status).json(r.body);
   } catch (err: any) {
     res.status(502).json({ ok: false, error: 'gateway unreachable', detail: err.message });

@@ -95,6 +95,7 @@ def log_menu_answer(rec):
            "option_n": rec.get("option_n"),
            "dismissed": bool(rec.get("dismissed")),
            "device": rec.get("device"),
+           "surface": rec.get("surface"),
            "by": rec.get("by"),
            "answered_at": rec.get("at")})
 
