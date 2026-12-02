@@ -521,3 +521,19 @@ def test_the_fleet_anchor_id_is_unchanged():
     import hashlib
     a = {"kind": "message", "ref": "gm@2026-01-01T00:00:00Z"}
     assert A.anchor_id(a) == "a_" + hashlib.sha256(b"message|gm@2026-01-01T00:00:00Z").hexdigest()[:12]
+
+
+# ---- avatar-dev 12-02 (msg_4d099c6f): the answer names the agent it is for ------------------------------------
+
+def test_every_one_agent_answer_names_its_agent_and_the_fleet_answer_never_does(data):
+    """The client draws a strip only when the answer names its chat's agent: an API that ignores ?agent= answers the
+    fleet card, which may be anchored on that very agent, and must not read as its card."""
+    no_action = A.build(data, [], [], scan=no_secrets, agent="gm-g5")
+    assert (no_action["anchor"], no_action["reason"], no_action["agent"]) == (None, "no_action_yet", "gm")
+    no_presence = A.build(data, [], [], mode="screen", scan=no_secrets, agent="gm")
+    assert (no_presence["reason"], no_presence["agent"]) == ("no_presence_yet", "gm")
+    _ledger(data, T0, target="gm-g5", said="gm, fix it")
+    one = A.build(data, [], [], scan=no_secrets, agent="gm")
+    assert (one["anchor"]["target"], one["agent"]) == ("gm", "gm")
+    fleet = A.build(data, [], [], scan=no_secrets)
+    assert fleet["anchor"]["target"] == "gm-g5" and "agent" not in fleet
