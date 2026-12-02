@@ -48,7 +48,13 @@ _OPTION_N_RE = re.compile(r"^\s*[❯›>]?\s*(\d+)\.\s+\S")
 #: Redrawn per row and per width, never identity (r5 SF-A): whitespace, box borders and rules.
 _LAYOUT_RE = re.compile(r"[\s│┃─━╌╭╮╰╯┌┐└┘├┤]+")
 _TICK_RE = re.compile(r"\([^()]*\d+(?:\.\d+)?\s*(?:ms|s|m|h|k?\s*tokens)\b[^()]*\)")
-_KEEP_S = 6 * 3600          # forget a prompt this long after it was last seen, whatever else happened
+#: Grok Build's directory-trust prompt (grok 1.0.98, fixtures/grok/trust_prompt_1.0.98.pane.txt): a centred question,
+#: the directory, and two choices drawn as "Yes, proceed  y" / "No, quit  n". No number, no footer: the numbered-prompt
+#: test never sees it, and grok seats report no detector menu ("menus: unsupported (grok)").
+_GROK_TRUST_Q_RE = re.compile(r"do you trust the contents of this directory\?", re.I)
+_GROK_CHOICE_RE = re.compile(r"^\s*(?:yes, proceed\s+y|no, (?:quit|cancel)\s+n)\s*$", re.I)
+_GROK_Q_ABOVE = 8           # the question sits within this many lines above the first choice
+_KEEP_S = 6 * 3600         # forget a prompt this long after it was last seen, whatever else happened
 ABSENT_TICKS = 3            # a prompt missing for fewer ticks than this is a flicker, not gone (bridge GRACE_TICKS)
 FOOTER_WITHIN = 8           # the prompt's footer or last option sits within this many non-blank lines of the bottom
 SEND_BUDGET_S = 10.0        # stop sending for this tick once mail has taken this long
@@ -98,6 +104,9 @@ def screen_prompt(screen: str) -> str | None:
     (an agent's reply can say both): the menu's footer or its highlighted option must be among the last FOOTER_WITHIN
     non-blank lines, where a menu that replaced the composer sits, and no empty composer may be there."""
     lines = [ln for ln in (screen or "").rstrip().splitlines()]
+    grok = _grok_trust_prompt(lines)
+    if grok:
+        return grok
     tail = "\n".join(lines[-30:])
     if not _PROMPT_RE.search(tail):
         return None
@@ -109,6 +118,23 @@ def screen_prompt(screen: str) -> str | None:
     if not any(_OPTION_LINE_RE.match(ln) for ln in lines[-30:]):
         return None
     return tail.strip()
+
+
+def _grok_trust_prompt(lines: list[str]) -> str | None:
+    """Grok's trust prompt at the bottom of a pane: the question down to its last choice, or None. Both choices must be
+    among the last FOOTER_WITHIN non-blank lines (below them only grok's version line), with the question just above:
+    a reply that quotes the prompt, or a prompt already answered and scrolled up, is not one."""
+    bottom = [ln for ln in lines if ln.strip()][-FOOTER_WITHIN:]
+    if any(_COMPOSER_RE.match(ln) for ln in bottom):
+        return None
+    choices = [i for i, ln in enumerate(lines) if _GROK_CHOICE_RE.match(ln)]
+    if len(choices) < 2 or sum(1 for ln in bottom if _GROK_CHOICE_RE.match(ln)) < 2:
+        return None
+    first, last = choices[-2], choices[-1]
+    for q in range(first - 1, max(first - 1 - _GROK_Q_ABOVE, -1), -1):
+        if _GROK_TRUST_Q_RE.search(lines[q]):
+            return "\n".join(lines[q:last + 1]).strip()
+    return None
 
 
 def prompt_block(text: str) -> str:
