@@ -1268,6 +1268,8 @@ router.post('/:id/agent-key', async (req: Request, res: Response) => {
 });
 
 // Helper: a POST to the gateway as the operator (the dashboard); its status comes back as is.
+export const MENU_SUBMIT_PROXY_TIMEOUT_MS = 60000;
+
 async function gatewayPost(path: string, body: Record<string, unknown>, timeoutMs: number): Promise<{ status: number; body: any }> {
   const token = readGatewayToken();
   if (!token) throw new Error('gateway token unavailable');
@@ -1302,7 +1304,11 @@ router.post('/:id/menu-submit', async (req: Request, res: Response) => {
   const session = modelSession(req, res);
   if (!session) return;
   try {
-    const r = await gatewayPost('/menu-submit', { session, answers, card_id, confirm: confirm === true }, 25000);
+    // 60 s, this route only (gm msg_933f3226): the gateway replays a multi-part answer key by key with a read-back
+    // per tick (PR #794); a 4-part menu with own words on every part can pass 25 s while the gateway is still
+    // working, and a proxy timeout then shows the person a false error.
+    const r = await gatewayPost('/menu-submit', { session, answers, card_id, confirm: confirm === true },
+      MENU_SUBMIT_PROXY_TIMEOUT_MS);
     res.status(r.status).json(r.body);
   } catch (err: any) {
     res.status(502).json({ ok: false, error: 'gateway unreachable', detail: err.message });
