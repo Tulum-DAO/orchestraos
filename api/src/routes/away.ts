@@ -60,7 +60,8 @@ export function createAwayRouter(deps: AwayDeps = defaultAwayDeps()): Router {
   router.get('/away', async (req, res) => {
     const anchor = String(req.query.anchor || 'action');
     if (!ANCHORS.has(anchor)) { res.status(400).json({ ok: false, error: 'anchor must be action or screen' }); return; }
-    // ?agent=<id>: that agent's card (your last action toward it, its own items); absent = the fleet card.
+    // ?agent=<id>: that agent's card (your last action toward it, its own items); absent = the fleet card. Send the
+    // registry id (the /agents row id); any of its generations' session names (<id>-gN) asks for the same seat.
     const agent = req.query.agent;
     if (agent !== undefined && (typeof agent !== 'string' || !AGENT_ID.test(agent))) {
       res.status(400).json({ ok: false, error: 'agent must be an agent id' }); return;

@@ -464,3 +464,57 @@ def test_the_same_action_anchoring_the_fleet_and_one_agent_keeps_two_summary_cac
     assert fleet["anchor"]["at"] == one["anchor"]["at"]           # the same action
     assert fleet["anchor"]["id"] != one["anchor"]["id"]
     assert fleet["summary"]["text"] != one["summary"]["text"]     # each card's own moved list
+
+
+# ---- r1: a rotated seat's names, the message and rotation filters, the fleet cache key ---------------
+
+def test_a_rotated_seat_is_found_under_its_session_names(data):
+    """The ledger records the tmux session (gm-g5), a green may file cards as gm-g5; the dashboard asks ?agent=gm."""
+    _ledger(data, T0, target="gm-g5", said="gm, fix it")
+    _ledger(data, T0 + 1, target="gmx", said="not gm")             # a different seat whose name starts with gm
+    _task(data, "t1", "gm-gen6", T0 + 10)
+    cards = [_card(data, "apr_g", "gm-g5", T0 + 20), _card(data, "apr_x", "gm-gx", T0 + 21)]
+    agents = [{"id": "gm", "state": "working"}]
+    one = A.build(data, agents, cards, scan=no_secrets, agent="gm")
+    assert (one["anchor"]["kind"], one["anchor"]["said"], one["anchor"]["target"]) == ("message", "gm, fix it", "gm")
+    assert one["anchor"]["outcome"]["state"] in ("working", "waiting_on_you")   # read from the agents list row "gm"
+    assert sorted(m["text"][:8] for m in one["moved"]) == sorted(["Done: ta", "gm-g5 as"])
+    assert A.build(data, agents, cards, scan=no_secrets, agent="gm-g5")["anchor"]["id"] == one["anchor"]["id"]
+
+
+def test_an_answer_on_a_card_a_green_filed_anchors_the_seat(data):
+    _answer(data, "apr_g", T0, agent="gm-g7")
+    _answer(data, "apr_o", T0 + 5, agent="gmail-bot")
+    assert A.build(data, [], [], scan=no_secrets, agent="gm")["anchor"]["kind"] == "answer"
+    assert A.build(data, [], [], scan=no_secrets, agent="gm")["anchor"]["said"] == "yes"
+
+
+def test_one_agent_card_messages_and_rotations_are_its_own(data):
+    _ledger(data, T0, target="alpha")
+    con = sqlite3.connect(data / "state" / "tasks.db")
+    for i, who in enumerate(["alpha", "beta"] * 30):                # 60 rows: beta's would fill a fleet LIMIT 50
+        con.execute("INSERT INTO messages VALUES (?,?,?,?,?)", (f"m{i}", who, "operator", f"from {who}", _iso(T0 + 10 + i)))
+    con.commit(); con.close()
+    reg = sqlite3.connect(data / "state" / "orchestra-registry.db")
+    reg.execute("CREATE TABLE generations (root TEXT, generation INTEGER, promoted_at TEXT)")
+    reg.executemany("INSERT INTO generations VALUES (?,?,?)", [("alpha", 2, _iso(T0 + 5)), ("beta", 9, _iso(T0 + 6))])
+    reg.commit(); reg.close()
+    one = A.build(data, [], [], scan=no_secrets, agent="alpha")
+    assert {m["agent"] for m in one["moved"]} == {"alpha"}
+    # 30 of alpha's messages + alpha's rotation; beta's 30 messages or its rotation leaking in would change it
+    assert one["moved_count"] == 31
+
+
+def test_one_agents_last_message_survives_a_ledger_rotation(data):
+    led = data / "state" / "operator-actions.jsonl"
+    _ledger(data, T0, target="alpha", said="before the rotation")
+    os.replace(led, str(led) + ".1")
+    _ledger(data, T0 + 10, target="beta")
+    assert A.build(data, [], [], scan=no_secrets, agent="alpha")["anchor"]["said"] == "before the rotation"
+
+
+def test_the_fleet_anchor_id_is_unchanged():
+    """The fleet summary cache key must not move (every cached summary would miss once)."""
+    import hashlib
+    a = {"kind": "message", "ref": "gm@2026-01-01T00:00:00Z"}
+    assert A.anchor_id(a) == "a_" + hashlib.sha256(b"message|gm@2026-01-01T00:00:00Z").hexdigest()[:12]

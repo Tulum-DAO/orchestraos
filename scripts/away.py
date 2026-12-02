@@ -19,6 +19,7 @@ import glob
 import hashlib
 import json
 import os
+import re
 import sqlite3
 import tempfile
 import time
@@ -67,6 +68,28 @@ def _trim(text, n=SAID_MAX):
     return t if len(t) <= n else t[: n - 1].rstrip() + "…"
 
 
+# A seat's names: its registry id (the root) and the tmux session of each generation, `<root>-gN` / `<root>-genN`
+# (seat_identity._GEN). The chat ledger records the session, a card's from_agent can be either, the agents list and
+# generations.root use the root (PR #799 r1).
+_GEN = re.compile(r"^(?P<root>.+)-g(?:en)?(?P<n>\d+)$")
+
+
+def seat_root(name):
+    """The seat's registry id for any of its names."""
+    m = _GEN.match(name or "")
+    return m.group("root") if m else name
+
+
+def is_seat(name, agent):
+    """True when `name` is one of the seat `agent`'s names (agent = the root)."""
+    return isinstance(name, str) and (name == agent or seat_root(name) == agent)
+
+
+def _seat_where(col, agent):
+    """A SQL condition matching every name of the seat (rows are re-checked with is_seat: GLOB is looser)."""
+    return f" AND ({col} = ? OR {col} GLOB ? OR {col} GLOB ?)", (agent, f"{agent}-g[0-9]*", f"{agent}-gen[0-9]*")
+
+
 def _rows(db, sql, args=()):
     """Read-only rows, [] when the DB or table is absent: a fresh install has neither."""
     if not os.path.exists(db):
@@ -110,9 +133,11 @@ def _answer_candidate(data_dir, agent=None):
            "AND answered_by='operator' AND COALESCE(answer_surface,'') != 'agent_cli'")
     args = ()
     if agent is not None:
-        sql += " AND from_agent=?"
-        args = (agent,)
+        where, args = _seat_where("from_agent", agent)
+        sql += where
     rows = _rows(_p(data_dir, ("state", "tasks.db")), sql + " ORDER BY answered_at DESC LIMIT 20", args)
+    if agent is not None:
+        rows = [r for r in rows if is_seat(r.get("from_agent"), agent)]
     for r in rows:
         # The operator's answers only: a self-authored gate (answered_by=<agent>) or a CLI answer is not you.
         # Only rows stamped answered_by='operator' (RFC 0002 §5.2). Older rows carry NULL, and so did agents'
@@ -165,15 +190,23 @@ def _message_candidate(data_dir, agent=None):
     path = _p(data_dir, LEDGER)
     try:
         with open(path) as f:
-            lines = f.readlines()[-(_LEDGER_LINES if agent is None else _LEDGER_LINES_AGENT):]
+            lines = f.readlines()
     except OSError:
         return None
+    if agent is not None and len(lines) < _LEDGER_LINES_AGENT:
+        # One agent's last message can predate the ledger's last rotation (record_operator_message keeps .1).
+        try:
+            with open(path + ".1") as f:
+                lines = f.readlines() + lines
+        except OSError:
+            pass
+    lines = lines[-(_LEDGER_LINES if agent is None else _LEDGER_LINES_AGENT):]
     for line in reversed(lines):
         try:
             e = json.loads(line)
         except ValueError:
             continue
-        if e.get("kind") != "message" or (agent is not None and e.get("target") != agent):
+        if e.get("kind") != "message" or (agent is not None and not is_seat(e.get("target"), agent)):
             continue
         at = epoch(e.get("at"))
         if at is None:
@@ -263,10 +296,11 @@ def moved_since(data_dir, at, pending_cards, agent=None):
     down_now; these are cards, tasks, messages and rotations, each only when strictly after `at`. With
     `agent`, only that agent's, filtered in SQL so the LIMITs count its rows, never the fleet's."""
     out = []
-    one = " AND {col}=?" if agent is not None else ""
-    args = (agent,) if agent is not None else ()
+    def where(col):
+        return _seat_where(col, agent) if agent is not None else ("", ())
+    mine = (lambda name: True) if agent is None else (lambda name: is_seat(name, agent))
     for c in pending_cards:
-        if agent is not None and c.get("from_agent") != agent:
+        if not mine(c.get("from_agent")):
             continue
         t = epoch(c.get("created_at"))
         if t is not None and t > at:
@@ -274,24 +308,31 @@ def moved_since(data_dir, at, pending_cards, agent=None):
                         "text": f"{c.get('from_agent')} asks: {_trim(c.get('question'), 100)}",
                         "link": f"/approvals/{c['id']}"})
     db = _p(data_dir, ("state", "tasks.db"))
+    w, a = where("assigned_to")
     for r in _rows(db, "SELECT id, title, assigned_to, completed_at FROM tasks "
                        "WHERE status IN ('done','completed') AND completed_at IS NOT NULL"
-                       + one.format(col="assigned_to") + " ORDER BY completed_at DESC LIMIT 50", args):
+                       + w + " ORDER BY completed_at DESC LIMIT 50", a):
+        if not mine(r.get("assigned_to")):
+            continue
         t = epoch(r.get("completed_at"))
         if t is not None and t > at:
             who = r.get("assigned_to")
             out.append({"kind": "task_done", "at": t, "agent": who,
                         "text": f"Done: {_trim(r.get('title'), 100)}" + (f" ({who})" if who else ""),
                         "link": f"/tasks/{r['id']}"})
+    w, a = where("from_agent")
     for r in _rows(db, "SELECT id, from_agent, subject, created_at FROM messages WHERE to_agent='operator'"
-                       + one.format(col="from_agent") + " ORDER BY created_at DESC LIMIT 50", args):
+                       + w + " ORDER BY created_at DESC LIMIT 50", a):
+        if not mine(r.get("from_agent")):
+            continue
         t = epoch(r.get("created_at"))
         if t is not None and t > at:
             out.append({"kind": "message", "at": t, "agent": r.get("from_agent"),
                         "text": f"{r.get('from_agent')}: {_trim(r.get('subject'), 100)}", "link": "/chat"})
     for r in _rows(_p(data_dir, ("state", "orchestra-registry.db")),
                    "SELECT root, generation, promoted_at FROM generations WHERE promoted_at IS NOT NULL"
-                   + one.format(col="root") + " ORDER BY promoted_at DESC LIMIT 50", args):
+                   + (" AND root = ?" if agent is not None else "") + " ORDER BY promoted_at DESC LIMIT 50",
+                   (agent,) if agent is not None else ()):
         t = epoch(r.get("promoted_at"))
         if t is not None and t > at:
             out.append({"kind": "rotation", "at": t, "agent": r.get("root"),
@@ -397,6 +438,8 @@ def build(data_dir, agents, pending_cards, *, mode="action", scan, write_brain=N
     items since (up to MOVED_MAX_AGENT, moved_count the full count), its summary, and down_now for it alone.
     Without: the fleet card, unchanged."""
     cap = MOVED_MAX if agent is None else MOVED_MAX_AGENT
+    if agent is not None:
+        agent = seat_root(agent)       # any of the seat's names asks for the seat (send the registry id)
     downs = down_now(data_dir, agents)
     if agent is not None:
         downs = [d for d in downs if d.get("agent") == agent]
@@ -411,6 +454,8 @@ def build(data_dir, agents, pending_cards, *, mode="action", scan, write_brain=N
         return {"ok": True, "anchor": None, "reason": "no_action_yet", "moved": moved[:cap],
                 "moved_count": len(moved), "down_now": downs, "summary": None}
     moved = moved_since(data_dir, anchor["at"], pending_cards, agent)
+    if agent is not None:
+        anchor = dict(anchor, target=agent)   # a session name in the ledger is the seat: outcome reads the agents list
     aid = anchor_id(anchor, agent)
     out_anchor = {k: anchor.get(k) for k in ("kind", "surface", "device", "device_source", "said", "target")}
     out_anchor["surface"] = norm_surface(out_anchor.get("surface"))
