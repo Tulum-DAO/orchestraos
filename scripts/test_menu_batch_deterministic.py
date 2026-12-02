@@ -36,6 +36,8 @@ QUESTION = "LAB which fruits?"
 class ClaudeAUQ:
     """One multi-select question, as Claude Code 2.1.284 draws and drives it."""
 
+    WIDTH = 160
+
     def __init__(self, drop=()):
         self.checked = set()
         self.cursor = 1
@@ -60,8 +62,8 @@ class ClaudeAUQ:
         if self.review:
             picked = [lab for n, lab, _ in OPTIONS if n in self.checked]
             if "4" in self.checked and self.text:
-                picked.append(self.text)
-            return head + ["Review your answers", "", f" ● {QUESTION}", f"   → {', '.join(picked)}", "",
+                picked.append(f'"{self.text}"' if "," in self.text else self.text)
+            return head + ["Review your answers", "", f" ● {QUESTION}"] + self._wrap("   → ", ", ".join(picked)) + ["",
                            "Ready to submit your answers?", "", "❯ 1. Submit answers", "  2. Cancel", "",
                            "Enter to select · ↑/↓ to navigate · Esc to cancel"]
         body = [QUESTION, ""]
@@ -70,6 +72,16 @@ class ClaudeAUQ:
         body += self._row("4", self.text or "Type something")
         body += ["     Submit", RULE, "  5. Chat about this", "", "Enter to select · ↑/↓ to navigate · Esc to cancel"]
         return head + body
+
+    def _wrap(self, lead, text):
+        """2.1.284 wraps a long review line at a word, continuation indented under the text (no "…")."""
+        out, cur = [], lead
+        for w in text.split(" "):
+            if len(cur) + len(w) + 1 > self.WIDTH and cur.strip() not in ("→", ""):
+                out.append(cur.rstrip())
+                cur = "   "
+            cur += ("" if cur.endswith(" ") else " ") + w
+        return out + [cur.rstrip()]
 
     def read(self):
         if self.submitted is not None:
@@ -210,3 +222,215 @@ def test_the_audit_line_says_whether_the_answer_was_delivered(monkeypatch, tmp_p
     assert line["replay_reason"] == "toggle_not_landed" and line["replay_phase"] == "toggle0"
     json.dumps(line)
     del asyncio
+
+
+LONG = ("and a mango, then a very long note so the review line has to wrap or be cut: lorem ipsum dolor sit amet "
+        "consectetur adipiscing elit sed do eiusmod tempor incididunt ut labore et dolore magna aliqua end")
+
+
+def test_long_own_words_with_a_comma_wrap_on_review_and_still_submit():
+    """r1 B1, the shape captured on 2.1.284: quoted (it has a comma) and wrapped onto a second line, no "…"."""
+    pane = ClaudeAUQ()
+    ok, info = _replay(pane, [{"part": 0, "ns": ["1", "2"], "text": LONG}])
+    assert ok and pane.submitted == {"ns": ["1", "2"], "text": LONG}, info
+
+
+def test_the_real_2_1_284_review_screens_parse_to_the_answer():
+    """The captured screens themselves (fixtures/claude-2.1.284), through the real parser."""
+    fx = os.path.join(_HERE, "fixtures", "claude-2.1.284")
+    short = _AS.parse_pending_menu(open(os.path.join(fx, "auq_review.pane.txt")).read().splitlines())
+    assert G._review_mismatch(short, {0: {"question": QUESTION, "labels": ["Apple", "Banana"],
+                                          "text": "and a mango"}}) is None
+    long_ = _AS.parse_pending_menu(open(os.path.join(fx, "auq_review_long.pane.txt")).read().splitlines())
+    text = open(os.path.join(fx, "auq_review_long.text")).read().strip()
+    assert G._review_mismatch(long_, {0: {"question": QUESTION, "labels": ["Apple", "Banana"],
+                                          "text": text}}) is None
+    assert G._review_mismatch(long_, {0: {"question": QUESTION, "labels": ["Apple"], "text": text}}) is not None
+    menu = _AS.parse_pending_menu(open(os.path.join(fx, "auq_multi_select.pane.txt")).read().splitlines())
+    assert G._part_is_multi(menu) and G._part_free_text_n(menu) == "4"
+
+
+@pytest.mark.parametrize("line,items,ok", [
+    ("Apple, Banana, and a mango", ["Apple", "Banana", "and a mango"], True),
+    ("Banana, Apple", ["Apple", "Banana"], True),                                   # order is not identity
+    ('Apple, "mango, and kiwi"', ["Apple", "mango, and kiwi"], True),              # a quoted item keeps its comma
+    ("Apple, Banana", ["Apple"], False),
+    ("Apple", ["Apple", "Banana"], False),
+    ("Apple, Banana, and a man…", ["Apple", "Banana", "and a mango"], True),       # a cut line starts the answer
+    ("Apple, Cherry, and a man…", ["Apple", "Banana", "and a mango"], False),
+])
+def test_the_review_line_rules(line, items, ok):
+    assert G._review_line_matches(line, items) is ok
+
+
+def test_an_unwanted_tick_already_on_screen_is_removed_and_checked():
+    pane = ClaudeAUQ()
+    pane.checked = {"3"}
+    ok, info = _replay(pane)
+    assert ok and pane.submitted == {"ns": ["1", "2"], "text": "and a mango"}, info
+    assert pane.sent.count("3") == 1
+
+
+def test_a_tick_lost_while_the_words_go_in_stops_before_review():
+    """The whole-part check: a box that changed during the own-words step is caught before Right."""
+    pane = ClaudeAUQ()
+    real = pane.key
+
+    def key(k):
+        if k == "Up" and pane.editing:
+            pane.checked.discard("1")
+        return real(k)
+    ok, info = G.menu_batch_submit("lab-seat", answers=ANSWER, armed=True, read_fn=pane.read, key_fn=key,
+                                   type_fn=pane.type, settle_s=0)
+    assert not ok and info["reason"] == "answer_not_on_screen" and "Right" not in pane.sent, info
+
+
+def test_own_words_lost_on_commit_stop_before_review():
+    pane = ClaudeAUQ()
+    real = pane.key
+    calls = {"n": 0}
+
+    def key(k):
+        r = real(k)
+        if k == "Up":
+            calls["n"] += 1
+            pane.checked.discard("4")      # the own-words row unticked after its close proof was read
+        return r
+    real_read = pane.read
+    reads = {"n": 0}
+
+    def read():
+        reads["n"] += 1
+        return real_read()
+    ok, info = G.menu_batch_submit("lab-seat", answers=ANSWER, armed=True, read_fn=read, key_fn=key,
+                                   type_fn=pane.type, settle_s=0)
+    assert not ok and pane.submitted is None and "Right" not in pane.sent, info
+
+
+def test_own_words_asked_for_but_the_row_already_filled_is_refused_before_any_key():
+    """r1 L1: a filled own-words row is not recognised as one; it must not read as an unwanted tick."""
+    pane = ClaudeAUQ()
+    pane.checked, pane.text = {"4"}, "words typed at the terminal"
+    ok, info = _replay(pane)
+    assert not ok and info["reason"] == "no_free_text_option" and pane.sent == [], info
+
+
+def test_the_notice_says_the_menu_is_still_open_when_the_replay_stopped_on_it():
+    """r1 S1: "the live menu had already closed" only when it had."""
+    import json
+    from approval_schema import ApprovalStore
+    import tempfile
+    d = tempfile.mkdtemp()
+    st = ApprovalStore(db_path=os.path.join(d, "t.db")); st.migrate()
+    menu = {"question": QUESTION, "part_count": 1, "walk_complete": True,
+            "parts": [{"index": 0, "question": QUESTION, "select": "multi",
+                       "options": [{"n": "1", "label": "Apple"}, {"n": "2", "label": "Banana"},
+                                   {"n": "3", "label": "Cherry"}, {"n": "4", "label": "Type something"}]}]}
+    st.create(from_agent="lab-seat", question=QUESTION, worker_kind="pane", kind="menu", menu=menu,
+              op_key="menu:lab-seat:x", options=["Apple", "Banana", "Cherry"])
+    for reason, closed in (("toggle_not_landed", False), ("menu_gone", True)):
+        st2 = ApprovalStore(db_path=os.path.join(d, f"{reason}.db")); st2.migrate()
+        st2.create(from_agent="lab-seat", question=QUESTION, worker_kind="pane", kind="menu", menu=menu,
+                   op_key="menu:lab-seat:x", options=["Apple", "Banana", "Cherry"])
+        ok, info = G.durable_first_batch_submit("lab-seat", ANSWER, store=st2, armed=True,
+                                                submit_fn=lambda s, **kw: (False, {"reason": reason}),
+                                                resume_fn=lambda row, a: None)
+        assert ok and info["delivered"] is False and info["delivery"] == reason, info
+        assert ("already closed" in info["notice"]) is closed, info["notice"]
+    json.dumps(info)
+
+
+class TwoPart:
+    """r1 S3: a single-select part (a digit answers it and moves on) then a multi-select part with own words, as
+    2.1.284 drove it on 2026-12-02 (real run: "Green" / "Apple, Cherry, and a kiwi" in 9.5 s)."""
+
+    def __init__(self, drop=()):
+        self.pi, self.colour, self.ticks, self.text = 0, None, set(), ""
+        self.cursor, self.editing, self.submitted, self.drop, self.sent = 1, False, None, list(drop), []
+
+    def _review(self):
+        f = [lab for n, lab in (("1", "Apple"), ("2", "Banana"), ("3", "Cherry")) if n in self.ticks]
+        if "4" in self.ticks and self.text:
+            f.append(self.text)
+        ctx = "Review your answers\n● Q colour?\n→ " + {"1": "Blue", "2": "Green"}.get(self.colour, "") + \
+              "\n● Q fruits?\n→ " + ", ".join(f)
+        opts = [{"n": "1", "label": "Submit answers"}, {"n": "2", "label": "Cancel"}]
+        return {"question": "Ready to submit your answers?", "options": opts, "context": ctx, "part_index": 2,
+                "part_count": 2, "tabs": ["Colour", "Fruits", "Submit"], "submit_tab_index": 2,
+                "tab_state": [{"label": "Colour", "answered": self.colour is not None},
+                              {"label": "Fruits", "answered": bool(self.ticks)}]}
+
+    def read(self):
+        if self.submitted is not None:
+            return None
+        base = {"part_count": 2, "tabs": ["Colour", "Fruits", "Submit"], "submit_tab_index": 2}
+        if self.pi >= 2:
+            return self._review()
+        if self.pi == 0:
+            opts = [{"n": "1", "label": "Blue"}, {"n": "2", "label": "Green"}, {"n": "3", "label": "Type something."}]
+            return {**base, "question": "Q colour?", "part_index": 0, "selected_n": str(self.cursor),
+                    "parts": [{"index": 0, "question": "Q colour?", "select": "single", "options": opts}],
+                    "options": opts}
+        opts = [{"n": "1", "label": "Apple", "checked": "1" in self.ticks},
+                {"n": "2", "label": "Banana", "checked": "2" in self.ticks},
+                {"n": "3", "label": "Cherry", "checked": "3" in self.ticks},
+                {"n": "4", "label": self.text or "Type something", "checked": "4" in self.ticks}]
+        return {**base, "question": "Q fruits?", "part_index": 1, "selected_n": str(self.cursor), "checkbox": True,
+                "parts": [{"index": 1, "question": "Q fruits?", "select": "multi", "options": opts}], "options": opts}
+
+    def key(self, k):
+        self.sent.append(k)
+        if k in self.drop:
+            self.drop.remove(k)
+            return True
+        if self.editing:
+            if k in ("Up", "Down"):
+                self.editing, self.cursor = False, self.cursor + (-1 if k == "Up" else 1)
+            return True
+        if self.pi >= 2:
+            if k == "Enter":
+                self.submitted = (self.colour, sorted(self.ticks - {"4"}), self.text or None)
+            elif k == "Left":
+                self.pi = 1
+        elif k == "Right":
+            self.pi, self.cursor = self.pi + 1, 1
+        elif k == "Left":
+            self.pi, self.cursor = max(0, self.pi - 1), 1
+        elif self.pi == 0 and k in ("1", "2"):
+            self.colour, self.pi, self.cursor = k, 1, 1          # single-select: answers and moves on
+        elif self.pi == 1 and k in ("1", "2", "3"):
+            self.ticks ^= {k}
+        elif k == "Down":
+            self.cursor = min(4, self.cursor + 1)
+        elif k == "Up":
+            self.cursor = max(1, self.cursor - 1)
+        elif k == "Enter" and self.pi == 1 and self.cursor == 4:
+            self.ticks.add("4")
+            self.editing = True
+        return True
+
+    def type(self, t):
+        self.sent.append(("type", t))
+        if self.editing:
+            self.text += t
+        return True
+
+
+TWO = [{"part": 0, "ns": ["2"]}, {"part": 1, "ns": ["1", "3"], "text": "and a kiwi"}]
+
+
+def _two(pane):
+    return G.menu_batch_submit("lab-seat", answers=TWO, armed=True, read_fn=pane.read, key_fn=pane.key,
+                               type_fn=pane.type, settle_s=0, expect_questions={0: "Q colour?", 1: "Q fruits?"})
+
+
+def test_a_single_then_multi_menu_lands_whole():
+    pane = TwoPart()
+    ok, info = _two(pane)
+    assert ok and pane.submitted == ("2", ["1", "3"], "and a kiwi"), info
+
+
+def test_a_lost_tick_on_the_multi_part_of_a_two_part_menu_submits_nothing():
+    pane = TwoPart(drop=("3",))
+    ok, info = _two(pane)
+    assert not ok and pane.submitted is None and info["reason"] == "toggle_not_landed" and info["part"] == 1, info

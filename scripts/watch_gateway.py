@@ -5859,29 +5859,54 @@ def _toggle_verified(n, want_on, *, read_fn, key_fn, settle_s, polls=3):
 
 
 def _review_answers(menu):
-    """[(question, answer line)] from Claude Code's "Review your answers" screen, which the parser keeps in
-    `context` as "● <question>" / "→ <answers>" pairs. Empty when the screen has no such list."""
-    out, q = [], None
+    """[(question, answers)] from Claude Code's "Review your answers" screen, which the parser keeps in `context`
+    as "● <question>" then "→ <answers>". Either may wrap onto following lines (2.1.284 wraps a long answer, no
+    "…"; captured 2026-12-02): a line that starts with neither marker continues the one before it. Empty when the
+    screen has no such list."""
+    out, q, a = [], None, None
     for ln in str((menu or {}).get("context") or "").splitlines():
         t = ln.strip()
+        if not t:
+            continue
         if t.startswith("●"):
-            q = t[1:].strip()
+            if q is not None and a is not None:
+                out.append((q, a))
+            q, a = t[1:].strip(), None
         elif t.startswith("→") and q is not None:
-            out.append((q, t[1:].strip()))
-            q = None
+            a = t[1:].strip()
+        elif a is not None:
+            a = f"{a} {t}"
+        elif q is not None:
+            q = f"{q} {t}"
+    if q is not None and a is not None:
+        out.append((q, a))
     return out
 
 
+def _review_items(line):
+    """The review line's answers: comma-separated, an item with a comma in it double-quoted (2.1.284 shows
+    own words "and a mango, then ..." in quotes)."""
+    items, cur, quoted = [], [], False
+    for ch in str(line):
+        if ch == '"':
+            quoted = not quoted
+        elif ch == "," and not quoted:
+            items.append("".join(cur))
+            cur = []
+        else:
+            cur.append(ch)
+    items.append("".join(cur))
+    return [" ".join(i.split()) for i in items if i.strip()]
+
+
 def _review_line_matches(line, items):
-    """The review's answer line shows exactly `items` (the ticked labels, then the own words)."""
+    """The review's answer line shows exactly `items` (the ticked labels, then the own words), in any order."""
     got = " ".join(str(line).split())
     want = [" ".join(str(i).split()) for i in items if str(i).strip()]
-    if not any("," in w for w in want) and not got.endswith("…"):
-        return sorted(x.strip() for x in got.split(",") if x.strip()) == sorted(want)
-    exp = ", ".join(want)
-    if got.endswith("…"):                          # the CLI cut a long line: what it shows must start the answer
-        return exp.startswith(got[:-1].rstrip())
-    return got == exp
+    if got.endswith("…"):                          # a CLI that cuts a long line: what it shows must start the answer
+        return ", ".join(want).startswith(got[:-1].rstrip()) or \
+            ", ".join(f'"{w}"' if "," in w else w for w in want).startswith(got[:-1].rstrip())
+    return sorted(_review_items(got)) == sorted(want)
 
 
 def _review_mismatch(menu, expected):
@@ -5893,7 +5918,7 @@ def _review_mismatch(menu, expected):
         return None
     for pi, exp in sorted(expected.items()):
         qn = _q_norm(exp.get("question"))
-        hit = next((a for q, a in review if qn and (_q_norm(q) in qn or qn in _q_norm(q))), None)
+        hit = next((a for q, a in review if qn and _q_norm(q) and (_q_norm(q) in qn or qn in _q_norm(q))), None)
         if hit is None:
             continue
         items = list(exp.get("labels") or []) + ([exp["text"]] if exp.get("text") else [])
@@ -6529,6 +6554,10 @@ def menu_batch_submit(session, *, answers, armed=False, read_fn=None, key_fn=Non
             _labels = {o.get("n"): o.get("label") for o in _part_options(menu)}
             expected[pi] = {"question": menu.get("question"), "text": text,
                             "labels": [_labels.get(n) for n in _part_option_ns(menu) if n in want]}
+            if text and ft_n is None:
+                # Refused before any key for this part: a filled or unrecognised own-words row would
+                # otherwise read as an unwanted tick and be toggled off first.
+                return False, {"reason": "no_free_text_option", "phase": f"text{pi}"}
             if _part_is_multi(menu):
                 # MULTI-SELECT, DETERMINISTIC (gm msg_d0e51e99, the 12-01 lab): (1) every tick FIRST, each
                 # read back before the next, while no field is open, so a digit can never be typed into
@@ -7014,8 +7043,15 @@ def durable_first_batch_submit(session, answers, *, store, armed=False,
         # fallback delivery hiccups; the watchdog re-fires an 'answered' row.
         print(f"[watch_gateway] durable_first: fallback delivery failed "
               f"({row['id']}): {e}", file=sys.stderr)
-    notice = ("Answer recorded \u2014 the live menu had already closed, so the "
-              "agent will process your answer from the durable record.")
+    if delivery == "menu_gone":
+        notice = ("Answer recorded \u2014 the live menu had already closed, so the "
+                  "agent will process your answer from the durable record.")
+    else:
+        # The replay stopped with the menu still on the agent's screen (a tick that did not land, a review
+        # that did not match): say so, instead of claiming it closed (PR #794 r1 S1).
+        notice = ("Answer recorded, but it did not land on the agent's screen "
+                  f"({delivery}); the menu is still open there. It is delivered once that menu "
+                  "closes, or answer it at the terminal.")
     return True, {"durable": True, "delivered": False, "delivery": delivery,
                   "notice": notice, "id": row["id"], "replay": sinfo}
 
