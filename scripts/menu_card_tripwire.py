@@ -51,9 +51,10 @@ _TICK_RE = re.compile(r"\([^()]*\d+(?:\.\d+)?\s*(?:ms|s|m|h|k?\s*tokens)\b[^()]*
 #: Grok Build's directory-trust prompt (grok 1.0.98, fixtures/grok/trust_prompt_1.0.98.pane.txt): a centred question,
 #: the directory, and two choices drawn as "Yes, proceed  y" / "No, quit  n". No number, no footer: the numbered-prompt
 #: test never sees it, and grok seats report no detector menu ("menus: unsupported (grok)").
-_GROK_TRUST_Q_RE = re.compile(r"do you trust the contents of this directory\?", re.I)
-_GROK_CHOICE_RE = re.compile(r"^\s*(?:yes, proceed\s+y|no, (?:quit|cancel)\s+n)\s*$", re.I)
-_GROK_Q_ABOVE = 8           # the question sits within this many lines above the first choice
+_GROK_TRUST_Q = "do you trust the contents of this directory?"
+_GROK_YES_RE = re.compile(r"^(\s*)Yes, proceed\s+y\s*$")
+_GROK_NO_RE = re.compile(r"^(\s*)No, quit\s+n\s*$")
+_GROK_Q_ABOVE = 8           # the question sits within this many NON-BLANK lines above the choices (the path can wrap)
 _KEEP_S = 6 * 3600         # forget a prompt this long after it was last seen, whatever else happened
 ABSENT_TICKS = 3            # a prompt missing for fewer ticks than this is a flicker, not gone (bridge GRACE_TICKS)
 FOOTER_WITHIN = 8           # the prompt's footer or last option sits within this many non-blank lines of the bottom
@@ -121,19 +122,29 @@ def screen_prompt(screen: str) -> str | None:
 
 
 def _grok_trust_prompt(lines: list[str]) -> str | None:
-    """Grok's trust prompt at the bottom of a pane: the question down to its last choice, or None. Both choices must be
-    among the last FOOTER_WITHIN non-blank lines (below them only grok's version line), with the question just above:
-    a reply that quotes the prompt, or a prompt already answered and scrolled up, is not one."""
-    bottom = [ln for ln in lines if ln.strip()][-FOOTER_WITHIN:]
-    if any(_COMPOSER_RE.match(ln) for ln in bottom):
+    """Grok's trust prompt at the bottom of a pane: the question down to its last choice, or None.
+    The choices are exactly "Yes, proceed  y" then "No, quit  n" on consecutive lines at one indent, both among the
+    last FOOTER_WITHIN non-blank lines (below them only grok's version line), with no empty composer there. The
+    question is a line of its own (or one wrapped onto two lines) within _GROK_Q_ABOVE non-blank lines above them.
+    So a reply that quotes the prompt inside other text, a prompt already answered and scrolled up, or another
+    grok dialog ("No, cancel") is not one."""
+    bottom = [i for i, ln in enumerate(lines) if ln.strip()][-FOOTER_WITHIN:]
+    if any(_COMPOSER_RE.match(lines[i]) for i in bottom):
         return None
-    choices = [i for i, ln in enumerate(lines) if _GROK_CHOICE_RE.match(ln)]
-    if len(choices) < 2 or sum(1 for ln in bottom if _GROK_CHOICE_RE.match(ln)) < 2:
+    nos = [i for i, ln in enumerate(lines) if _GROK_NO_RE.match(ln)]
+    if not nos or nos[-1] < 1:
         return None
-    first, last = choices[-2], choices[-1]
-    for q in range(first - 1, max(first - 1 - _GROK_Q_ABOVE, -1), -1):
-        if _GROK_TRUST_Q_RE.search(lines[q]):
-            return "\n".join(lines[q:last + 1]).strip()
+    last = nos[-1]
+    yes, no = _GROK_YES_RE.match(lines[last - 1]), _GROK_NO_RE.match(lines[last])
+    if not yes or yes.group(1) != no.group(1) or last - 1 not in bottom:
+        return None
+    above = [k for k in range(last - 2, -1, -1) if lines[k].strip()][:_GROK_Q_ABOVE]
+    for n, k in enumerate(above):
+        text = lines[k].strip().lower()
+        if text == _GROK_TRUST_Q:
+            return "\n".join(lines[k:last + 1]).strip()
+        if n + 1 < len(above) and f"{lines[above[n + 1]].strip()} {lines[k].strip()}".lower() == _GROK_TRUST_Q:
+            return "\n".join(lines[above[n + 1]:last + 1]).strip()     # the question wrapped onto two lines
     return None
 
 
