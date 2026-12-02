@@ -258,6 +258,12 @@ def test_the_real_2_1_284_review_screens_parse_to_the_answer():
     ("Apple", ["Apple", "Banana"], False),
     ("Apple, Banana, and a man…", ["Apple", "Banana", "and a mango"], True),       # a cut line starts the answer
     ("Apple, Cherry, and a man…", ["Apple", "Banana", "and a mango"], False),
+    ('Apple, "he said \\"hi\\" twice"', ["Apple", 'he said "hi" twice'], True),       # r2 B1: a quote in the words
+    ('Apple, he said "hi"', ["Apple", 'he said "hi"'], True),
+    ("Red, white, Blue", ["Red, white", "Blue"], True),                              # r2 S2: a comma in a label
+    ("blue, but darker", ["blue, but darker"], True),                                # single-select words, unquoted
+    ("Apple, Banana", ["Apple", "Banana", "Cherry"], False),
+    ("Apple, Banana, Cherry", ["Apple", "Banana"], False),
 ])
 def test_the_review_line_rules(line, items, ok):
     assert G._review_line_matches(line, items) is ok
@@ -337,6 +343,7 @@ def test_the_notice_says_the_menu_is_still_open_when_the_replay_stopped_on_it():
                                                 resume_fn=lambda row, a: None)
         assert ok and info["delivered"] is False and info["delivery"] == reason, info
         assert ("already closed" in info["notice"]) is closed, info["notice"]
+        assert closed or reason in info["notice"]
     json.dumps(info)
 
 
@@ -434,3 +441,20 @@ def test_a_lost_tick_on_the_multi_part_of_a_two_part_menu_submits_nothing():
     pane = TwoPart(drop=("3",))
     ok, info = _two(pane)
     assert not ok and pane.submitted is None and info["reason"] == "toggle_not_landed" and info["part"] == 1, info
+
+
+def test_two_questions_where_one_contains_the_other_are_matched_by_position():
+    """r2 S1: "Which fruits?" and "Which fruits? (pick one)"; the second part is checked against its own line."""
+    menu = {"part_count": 2, "context": "Review your answers\n● Which fruits?\n→ Apple\n"
+                                        "● Which fruits? (pick one)\n→ Banana"}
+    exp = {0: {"question": "Which fruits?", "labels": ["Apple"]},
+           1: {"question": "Which fruits? (pick one)", "labels": ["Banana"]}}
+    assert G._review_mismatch(menu, exp) is None
+    exp[1]["labels"] = ["Apple"]
+    assert G._review_mismatch(menu, exp)["part"] == 1
+
+
+def test_an_empty_expected_question_never_matches_another_part():
+    """r1 L3, pinned (r2 L1)."""
+    menu = {"part_count": 2, "context": "Review your answers\n● Q one?\n→ Apple\n● Q two?\n→ Banana"}
+    assert G._review_mismatch(menu, {1: {"question": "", "labels": ["Cherry"]}}) is None

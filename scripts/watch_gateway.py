@@ -5883,30 +5883,26 @@ def _review_answers(menu):
     return out
 
 
-def _review_items(line):
-    """The review line's answers: comma-separated, an item with a comma in it double-quoted (2.1.284 shows
-    own words "and a mango, then ..." in quotes)."""
-    items, cur, quoted = [], [], False
-    for ch in str(line):
-        if ch == '"':
-            quoted = not quoted
-        elif ch == "," and not quoted:
-            items.append("".join(cur))
-            cur = []
-        else:
-            cur.append(ch)
-    items.append("".join(cur))
-    return [" ".join(i.split()) for i in items if i.strip()]
-
-
 def _review_line_matches(line, items):
-    """The review's answer line shows exactly `items` (the ticked labels, then the own words), in any order."""
-    got = " ".join(str(line).split())
+    """The review's answer line shows exactly `items` (the ticked labels, then the own words), in any order.
+
+    Not split on commas (PR #794 r2): a label or own words may hold a comma or a double quote, and 2.1.284 quotes
+    some of them ("and a mango, then ..."). Instead every expected item is taken out of the line, longest first;
+    what is left must be separators only (commas, quotes, spaces). A line the CLI cut with "…" must start the
+    answer."""
+    got = " ".join(str(line).replace('\\"', '"').split())
     want = [" ".join(str(i).split()) for i in items if str(i).strip()]
-    if got.endswith("…"):                          # a CLI that cuts a long line: what it shows must start the answer
-        return ", ".join(want).startswith(got[:-1].rstrip()) or \
-            ", ".join(f'"{w}"' if "," in w else w for w in want).startswith(got[:-1].rstrip())
-    return sorted(_review_items(got)) == sorted(want)
+    if got.endswith("…"):
+        head = got[:-1].rstrip()
+        return any(", ".join(f.format(w) if "," in w or '"' in w else w for w in want).startswith(head)
+                   for f in ("{}", '"{}"'))
+    rest = got
+    for w in sorted(want, key=len, reverse=True):
+        i = rest.find(w)
+        if i < 0:
+            return False
+        rest = rest[:i] + " " + rest[i + len(w):]
+    return not re.sub(r'[\s,"]', "", rest)
 
 
 def _review_mismatch(menu, expected):
@@ -5916,9 +5912,17 @@ def _review_mismatch(menu, expected):
     review = _review_answers(menu)
     if not review:
         return None
+    by_pos = len(review) == ((menu or {}).get("part_count") or len(review))   # the list is in part order
     for pi, exp in sorted(expected.items()):
         qn = _q_norm(exp.get("question"))
-        hit = next((a for q, a in review if qn and _q_norm(q) and (_q_norm(q) in qn or qn in _q_norm(q))), None)
+        hit = None
+        if by_pos and pi < len(review) and qn and _q_norm(review[pi][0]) and \
+                (_q_norm(review[pi][0]) in qn or qn in _q_norm(review[pi][0])):
+            hit = review[pi][1]
+        if hit is None:                                  # else: an exact question first, then containment
+            hit = next((a for q, a in review if qn and _q_norm(q) == qn), None)
+        if hit is None:
+            hit = next((a for q, a in review if qn and _q_norm(q) and (_q_norm(q) in qn or qn in _q_norm(q))), None)
         if hit is None:
             continue
         items = list(exp.get("labels") or []) + ([exp["text"]] if exp.get("text") else [])
@@ -7050,8 +7054,8 @@ def durable_first_batch_submit(session, answers, *, store, armed=False,
         # The replay stopped with the menu still on the agent's screen (a tick that did not land, a review
         # that did not match): say so, instead of claiming it closed (PR #794 r1 S1).
         notice = ("Answer recorded, but it did not land on the agent's screen "
-                  f"({delivery}); the menu is still open there. It is delivered once that menu "
-                  "closes, or answer it at the terminal.")
+                  f"({delivery}). It is delivered from the durable record once no menu is open "
+                  "there; or answer it at the terminal.")
     return True, {"durable": True, "delivered": False, "delivery": delivery,
                   "notice": notice, "id": row["id"], "replay": sinfo}
 
