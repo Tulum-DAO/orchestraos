@@ -22,6 +22,7 @@ import type { ChatItem, LiveTextEvent } from './transcript.gen';
 import type { LiveText } from './threadKit/view';
 import { answeringWake, couldBeQuiet } from './wakeQuiet';
 import { transcriptUrl } from './transcriptUrl';
+import { joinTail, transcriptKey } from './threadKit/paging';
 
 export interface TranscriptStreamEvent {
   type: 'snapshot' | 'delta';
@@ -34,8 +35,29 @@ export interface TranscriptStreamEvent {
   reset?: boolean;
 }
 
-/** Bound on the client-held item list (snapshot window is 150; deltas accrue). */
-export const MAX_CLIENT_ITEMS = 500;
+/** Bound on the client-held item list (windows merge into it, deltas accrue; older pages are held apart). */
+export const MAX_CLIENT_ITEMS = 1500;
+
+/** A window read (a stream snapshot, a poll answer) merged into the thread already drawn, never replacing it (a chat
+ *  fell to one bubble while its route took 11-20 s): an empty window keeps the thread; one that
+ *  meets the thread keeps every row above it, and its own copies win from where they meet (a reply grew, a result
+ *  arrived, a held message was delivered: lib/threadKit/paging.ts joinTail); one that does not meet it at all is
+ *  another conversation, or a jump past it, and is drawn alone (scrolling up reads the rest back,
+ *  lib/threadKit/useOlderPages.ts). */
+export function mergeWindow<T extends object>(prev: T[], next: T[]): T[] {
+  const out = joinTail(prev, next, transcriptKey).items;
+  return out.length > MAX_CLIENT_ITEMS ? out.slice(-MAX_CLIENT_ITEMS) : out;
+}
+
+/** The poll lane's cadence, and its ceiling while the route keeps failing. */
+export const POLL_MS = 3000;
+export const POLL_MAX_MS = 30_000;
+
+/** The wait before the next poll read: the cadence after an answer, twice the last wait (up to the ceiling) after a
+ *  failure. The poll reads one at a time, so a slow route never has reads piling up and landing out of order. */
+export function nextPollDelay(lastMs: number, ok: boolean): number {
+  return ok ? POLL_MS : Math.min(POLL_MAX_MS, Math.max(POLL_MS, lastMs) * 2);
+}
 
 /** Consecutive onerror count (without an intervening open) that triggers poll fallback. */
 const FALLBACK_AFTER_ERRORS = 3;
@@ -44,10 +66,33 @@ export function shouldFallback(consecutiveErrors: number): boolean {
   return consecutiveErrors >= FALLBACK_AFTER_ERRORS;
 }
 
-/** Pure stream reducer: snapshot replaces, delta appends, list stays bounded. */
+/** The stream's list, and whether its last snapshot was empty. */
+export interface StreamState { items: ChatItem[]; afterEmpty: boolean }
+
+/** Pure stream reducer: a snapshot merges (mergeWindow), a delta appends, the list stays bounded. An empty snapshot,
+ *  with or without a session (a reset too), is never an empty chat: the thread stays (during an API
+ *  restart a chat redrew as its cards alone; a slow route's reconnect left one bubble). After one,
+ *  the server's tail has started from nothing, so its next delta is the whole transcript from offset 0 (api
+ *  services/transcript-tail.ts): that delta merges too, so the same chat is drawn once and a new one (a /clear, a new
+ *  session) takes over. */
+export function reduceStream(s: StreamState, ev: TranscriptStreamEvent): StreamState {
+  if (ev.type === 'snapshot') return { items: mergeWindow(s.items, ev.items), afterEmpty: !ev.items.length };
+  if (!ev.items.length) return s;
+  if (s.afterEmpty) return { items: mergeWindow(s.items, ev.items), afterEmpty: false };
+  const next = [...s.items, ...ev.items];
+  return { items: next.length > MAX_CLIENT_ITEMS ? next.slice(-MAX_CLIENT_ITEMS) : next, afterEmpty: false };
+}
+
+/** reduceStream for one event on a list (no empty snapshot before it). */
 export function applyStreamEvent(items: ChatItem[], ev: TranscriptStreamEvent): ChatItem[] {
-  const next = ev.type === 'snapshot' ? [...ev.items] : [...items, ...ev.items];
-  return next.length > MAX_CLIENT_ITEMS ? next.slice(-MAX_CLIENT_ITEMS) : next;
+  return reduceStream({ items, afterEmpty: false }, ev).items;
+}
+
+/** The poll's answer as the thread: an answer with an error and no items (the route's 200 "no transcript resolved"
+ *  while the API restarts) keeps the thread on screen; anything else replaces it. */
+export function pollItems<T>(prev: T[], r: { items?: T[]; error?: string | null }): T[] {
+  const items = r.items || [];
+  return !items.length && r.error ? prev : items;
 }
 
 /** The live words to draw after the thread: the blocks whose finished line is not among `items` yet (the server
@@ -99,15 +144,15 @@ export function subscribeTranscriptStream(
 
   const url = transcriptUrl(agentId, { limit, stream: true, subagentId: opts.subagentId });
   const es = new EventSource(url);
-  let items: ChatItem[] = [];
+  let state: StreamState = { items: [], afterEmpty: false };
   let consecutiveErrors = 0;
   let disposed = false;
 
   const handle = (raw: MessageEvent) => {
     try {
       const ev = JSON.parse(raw.data) as TranscriptStreamEvent;
-      items = applyStreamEvent(items, ev);
-      handlers.onItems(items);
+      state = reduceStream(state, ev);
+      handlers.onItems(state.items);
     } catch { /* malformed frame — ignore; next snapshot heals */ }
   };
 

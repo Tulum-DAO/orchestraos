@@ -5,8 +5,8 @@
  *
  *   joinTail  the list so far, with the live window laid over its end: the live window overlaps the end of what is
  *             already known (it moves down a few items at a time), and from that overlap on, the live copy wins (an
- *             item there may have changed: a reply grew, a result arrived). No overlap at all means a different
- *             conversation: the live window alone.
+ *             item there may have changed: a reply grew, a result arrived, a held message was delivered). None of
+ *             the window's first items in the list at all means a different conversation: the live window alone.
  *   joinHead  an older page added above: the page ends where the list begins, or just before; any item the list
  *             already begins with (the top of the live window can start partway through one log line's items, which
  *             the older page then holds whole) is the page's copy, once.
@@ -24,26 +24,71 @@
 
 export type KeyOf<T> = (item: T) => string;
 
+/** An item's time, where it has one (a transcript item's `ts`). Keys repeat (a codex seat's next generation numbers
+ *  its lines from 0 again), so two items are the same item only when their times agree too. A held batch keeps ONE
+ *  identity while its time moves on as it drains (api services/queued-merge.ts): its key alone names it. */
+const stampOf = (x: unknown) => {
+  const it = x as { ts?: unknown; kind?: unknown } | null;
+  return it?.kind === 'queued_batch' ? null : it?.ts ?? null;
+};
+/** Key and time: what names one item across reads. */
+const identityOf = <T>(keyOf: KeyOf<T>) => (x: T) => `${keyOf(x)}\u0000${String(stampOf(x))}`;
+
 /** Where the live window starts within the list: the last position from which the list's items run on as the live
- *  window's do (as far as both go). -1 when they do not meet. */
+ *  window's do (as far as both go; the same key and time). -1 when they do not meet. */
 export function findOverlap<T>(list: T[], live: T[], keyOf: KeyOf<T>): number {
   if (!live.length) return -1;
-  const first = keyOf(live[0]);
+  const same = (a: T, b: T) => keyOf(a) === keyOf(b) && stampOf(a) === stampOf(b);
   for (let j = list.length - 1; j >= 0; j--) {
-    if (keyOf(list[j]) !== first) continue;
+    if (!same(list[j], live[0])) continue;
     const n = Math.min(list.length - j, live.length);
     let ok = true;
-    for (let t = 1; t < n && ok; t++) ok = keyOf(list[j + t]) === keyOf(live[t]);
+    for (let t = 1; t < n && ok; t++) ok = same(list[j + t], live[t]);
     if (ok) return j;
   }
   return -1;
+}
+
+/** How many of the live window's first NAMED items are looked for in the list when the two do not run on exactly. */
+const MEET_PROBE = 5;
+
+/** A key that names one item: not every item has an identity of its own (a call card is "|text|"). */
+const named = (key: string) => !/^\|[^|]*\|$/.test(key);
+
+/** Where the live window is laid over the list: where they run on exactly (findOverlap); else, when something inside
+ *  the overlap changed (a held message become the delivered one, an interrupted line put in before the tail), where
+ *  one of the window's first few named items is in the list as the SAME item (its key and its time: keys repeat, a
+ *  codex seat's next generation numbers its lines from 0 again, two blocks of one line share one) and the two run on
+ *  furthest from there, moved up over the window's items before it that the list holds just above (a call card, a
+ *  line's earlier block). -1 when they do not meet. Nothing above the meeting point is dropped. */
+export function meetPoint<T>(list: T[], live: T[], keyOf: KeyOf<T>): number {
+  const j = findOverlap(list, live, keyOf);
+  if (j >= 0) return j;
+  const same = (a: T, b: T) => keyOf(a) === keyOf(b) && stampOf(a) === stampOf(b);
+  const where = new Map<string, number[]>();
+  list.forEach((x, n) => { const k = keyOf(x); if (named(k)) { const ps = where.get(k); if (ps) ps.push(n); else where.set(k, [n]); } });
+  let best = -1, bestRun = 0;
+  for (let i = 0, probed = 0; i < live.length && probed < MEET_PROBE && best < 0; i++) {
+    const k = keyOf(live[i]);
+    if (!named(k)) continue;
+    probed++;
+    for (const p of where.get(k) ?? []) {
+      if (!same(list[p], live[i])) continue;
+      let run = 0;
+      while (p + run < list.length && i + run < live.length && same(list[p + run], live[i + run])) run++;
+      let q = p;
+      for (let b = i - 1; b >= 0 && q > 0 && same(list[q - 1], live[b]); b--) q--;
+      if (run + (p - q) >= bestRun) { bestRun = run + (p - q); best = q; }
+    }
+  }
+  return best;
 }
 
 /** The list with the live window laid over its end; `reset` when they did not meet (the live window alone). */
 export function joinTail<T>(list: T[], live: T[], keyOf: KeyOf<T>): { items: T[]; reset: boolean } {
   if (!list.length) return { items: live, reset: false };
   if (!live.length) return { items: list, reset: false };
-  const j = findOverlap(list, live, keyOf);
+  const j = meetPoint(list, live, keyOf);
   if (j >= 0) return { items: [...list.slice(0, j), ...live], reset: false };
   // The live window may also run on from the list's very end (nothing shared, nothing missing): one step past it.
   return { items: live, reset: true };
@@ -52,12 +97,13 @@ export function joinTail<T>(list: T[], live: T[], keyOf: KeyOf<T>): { items: T[]
 /** An older page added above the list, every item once. */
 export function joinHead<T>(page: T[], list: T[], keyOf: KeyOf<T>): T[] {
   if (!page.length) return list;
-  const inPage = new Set(page.map(keyOf));
+  const id = identityOf(keyOf);
+  const inPage = new Set(page.map(id));
   let i = 0;
-  while (i < list.length && inPage.has(keyOf(list[i]))) i++;
+  while (i < list.length && inPage.has(id(list[i]))) i++;
   // Past the shared start, anything the page also holds is the page's copy too: a notice placed by time can sit in
   // both (the window's range and the page's meet at the cut line), and the list must hold it once.
-  return [...page, ...list.slice(i).filter((x) => !inPage.has(keyOf(x)))];
+  return [...page, ...list.slice(i).filter((x) => !inPage.has(id(x)))];
 }
 
 /** An older page, read from cursor `from`, landing on `list` (the list as it is NOW, the live window laid over the
