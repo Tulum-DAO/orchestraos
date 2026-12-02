@@ -75,7 +75,8 @@ _GEN = re.compile(r"^(?P<root>.+)-g(?:en)?(?P<n>\d+)$")
 
 
 def seat_root(name):
-    """The seat's registry id for any of its names."""
+    """The seat's registry id for any of its names. Looser than seat_identity on purpose (no registry check): a
+    display read, and every live `-gN` / `-genN` id is an older generation of the same seat."""
     m = _GEN.match(name or "")
     return m.group("root") if m else name
 
@@ -263,7 +264,7 @@ def pick_anchor(data_dir, mode="action", agent=None):
 
 # ---- outcome ----------------------------------------------------------------------------------------
 
-def outcome(anchor, agents, pending_cards):
+def outcome(anchor, agents, pending_cards, same=None):
     """done / working / waiting_on_you / unknown, deterministic (RFC 0002 section 5.2)."""
     if anchor["kind"] == "call":
         return dict(anchor.get("journal_outcome") or {"state": "unknown"}, link="/arturo")
@@ -271,7 +272,9 @@ def outcome(anchor, agents, pending_cards):
     if not target:
         return {"state": "unknown", "link": None}
     link = f"/agents/{target}"
-    mine = [c for c in pending_cards if c.get("from_agent") == target and (epoch(c.get("created_at")) or 0) > anchor["at"]]
+    # `same`: one agent's card passes a matcher for every name of the seat (a green files cards as <root>-gN).
+    same = same or (lambda name: name == target)
+    mine = [c for c in pending_cards if same(c.get("from_agent")) and (epoch(c.get("created_at")) or 0) > anchor["at"]]
     if mine:
         return {"state": "waiting_on_you", "link": f"/approvals/{mine[0]['id']}", "card_id": mine[0]["id"]}
     row = next((a for a in agents if a.get("id") == target), None)
@@ -462,7 +465,8 @@ def build(data_dir, agents, pending_cards, *, mode="action", scan, write_brain=N
     out_anchor["said"] = _safe(out_anchor.get("said"), scan)
     out_anchor.update(id=aid, at=iso(anchor["at"]))
     if anchor["kind"] != "screen":
-        out_anchor["outcome"] = outcome(anchor, agents, pending_cards)
+        out_anchor["outcome"] = outcome(anchor, agents, pending_cards,
+                                        None if agent is None else (lambda name: is_seat(name, agent)))
         if out_anchor["outcome"].get("summary") is not None:
             out_anchor["outcome"]["summary"] = _safe(out_anchor["outcome"]["summary"], scan)
     shown = moved[:cap]

@@ -477,7 +477,9 @@ def test_a_rotated_seat_is_found_under_its_session_names(data):
     agents = [{"id": "gm", "state": "working"}]
     one = A.build(data, agents, cards, scan=no_secrets, agent="gm")
     assert (one["anchor"]["kind"], one["anchor"]["said"], one["anchor"]["target"]) == ("message", "gm, fix it", "gm")
-    assert one["anchor"]["outcome"]["state"] in ("working", "waiting_on_you")   # read from the agents list row "gm"
+    # a card the green filed as gm-g5 after your message: waiting on you, linked to that card (r2 BLOCKER)
+    assert one["anchor"]["outcome"]["state"] == "waiting_on_you"
+    assert one["anchor"]["outcome"]["link"] == "/approvals/apr_g"
     assert sorted(m["text"][:8] for m in one["moved"]) == sorted(["Done: ta", "gm-g5 as"])
     assert A.build(data, agents, cards, scan=no_secrets, agent="gm-g5")["anchor"]["id"] == one["anchor"]["id"]
 
