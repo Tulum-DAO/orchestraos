@@ -137,7 +137,7 @@ def test_with_no_live_head_the_durable_record_is_still_written(store):
 
 
 def test_the_pane_check_defaults_to_the_gateways_menu_read(monkeypatch):
-    """No seam passed: the real check reads the seat's pending menu the way the replay does; unknown = open."""
+    """No seam passed: the real check reads the seat's pending menu the way the replay does; a failed read is read_failed (held, reported apart)."""
     import watch_gateway as G
     monkeypatch.setattr(G, "_current_menu", lambda session: {"question": "x"} if session == "busy-seat" else None)
     assert R._menu_open_on("busy-seat") == "open" and R._menu_open_on("idle-seat") == ""

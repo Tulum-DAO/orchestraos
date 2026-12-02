@@ -395,11 +395,12 @@ def fire_menu_batch_resume(row, answers, store=None, msg_send=None,
     """condition-6 DELIVERY fallback for a durable-first multi-part submit: the
     answer batch is ALREADY persisted (record_batch_answer) — this SURFACES it
     for delivery when the live-pane replay could not (menu_gone / dry-run / no
-    arm). Mirrors _fire_menu_inject: a durable msg_store row FIRST (first-try
-    only), then resolve from_agent -> live head + verified-inject the per-part
-    digest. Inject success acks the row (answered -> resumed); no live head /
-    refusal keeps it 'answered' so the durable row + watchdog is the backstop —
-    never a blind inject, never a lost answer. Seams injectable for tests."""
+    arm). The seat's pane is read FIRST: while a menu is up (or the read fails) nothing is written or typed
+    and the row is stamped; the watchdog delivers it once the menu is gone, and the approval row itself is the
+    durable answer (a held row gets no inbox row; gm msg_933f3226). Otherwise: a durable msg_store row (first
+    try only), then resolve from_agent -> live head + verified-inject the per-part digest. Inject success acks
+    the row (answered -> resumed); no live head / refusal keeps it 'answered' and stamped, so the watchdog is
+    the backstop — never a blind inject, never a lost answer. Seams injectable for tests."""
     rid = row["id"]
     body = _menu_batch_digest_body(row, answers)
     resolve = resolve or _default_resolve
@@ -740,7 +741,7 @@ def escalate(row, store, cheap=False):
                "Priority": "high"}
     if cheap:
         data = (f"Answer for '{row['question']}' undeliverable to {row['from_agent']} "
-                f"for {ESCALATE_STUCK_MINUTES}+ min (target busy or no live head). "
+                f"for {ESCALATE_STUCK_MINUTES}+ min (target busy, a menu open on its screen, or no live head). "
                 f"Still retrying every beat.").encode()
     else:
         data = (f"Resume to {row['from_agent']} for '{row['question']}' fired "
@@ -767,7 +768,8 @@ def coalesce_menu_injects(rows, store, *, resolve=None, inject=None,
     """COALESCE (DEC-1786664626 Q2/Q3, per-cycle): group AUTHORED menu decisions
     by their resolved live-head session and deliver ONE combined inject per
     session per cycle (not N sequential), marking every row in the group
-    'resumed'. The durable msg_store row is STILL written per row (audit). No
+    'resumed'. A seat whose pane shows a menu (or cannot be read) is held: no inbox row, nothing typed, rows
+    stamped, retried next cycle. Otherwise the durable msg_store row is written per row on its first try. No
     live head -> keep the rows (backstop); busy pane -> keep (retry next cycle).
     Returns a list of per-session outcome dicts."""
     resolve = resolve or _default_resolve
