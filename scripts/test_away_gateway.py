@@ -231,7 +231,7 @@ def test_away_passes_since_through_and_refuses_a_bad_one(box, monkeypatch):
     assert _call(box, "GET", "/away", params={"since": "2026-12-02T21:00:00Z"})[0] == 200
     assert _call(box, "GET", "/away")[0] == 200
     assert seen == [AW.epoch("2026-12-02T21:00:00Z"), None]
-    for bad in ("yesterday", "2026-13-40T00:00:00Z", "x" * 70):
+    for bad in ("yesterday", "2026-13-40T00:00:00Z", "x" * 70, "2026-12-02T21:00:00"):   # unzoned: refused
         assert _call(box, "GET", "/away", params={"since": bad})[0] == 400, bad
 
 
@@ -248,7 +248,7 @@ def test_away_reads_one_agents_replies_from_the_api_for_the_apps_too(box, monkey
     assert status == 200 and asked == [("gm", AW.epoch("2026-12-02T21:00:00Z"))]
     assert body["replies"] == [{"ts": "2026-12-02T21:10:00Z", "one_line": "Live: https://example.test/x"}]
     assert body["deliverables"] == [{"title": "example.test/x", "url": "https://example.test/x"}]
-    assert body["in_short"] == "Since you last looked: 1 reply and 1 link."
+    assert body["in_short"] == "Since you last looked: 1 answer and 1 link."
 
 
 def test_the_replies_fetch_asks_the_api_on_loopback_and_survives_it_being_down(monkeypatch):
@@ -263,6 +263,6 @@ def test_the_replies_fetch_asks_the_api_on_loopback_and_survives_it_being_down(m
     monkeypatch.setattr(urllib.request, "urlopen", lambda url, timeout: seen.append((url, timeout)) or _R(
         b'{"ok": true, "replies": [], "count": 0, "partial": false}'))
     assert G._away_replies("gm", 0.0)["ok"] is True
-    assert seen == [(f"{G.API_URL}/api/agents/gm/replies?since=1970-01-01T00%3A00%3A00Z", G.AWAY_REPLIES_TIMEOUT_S)]
+    assert seen == [(f"{G.API_URL}/api/agents/gm/replies?since=1970-01-01T00%3A00%3A00Z", 2)]
     monkeypatch.setattr(urllib.request, "urlopen", lambda url, timeout: (_ for _ in ()).throw(OSError("down")))
     assert G._away_replies("gm", 0.0) is None

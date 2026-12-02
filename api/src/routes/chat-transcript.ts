@@ -3406,7 +3406,7 @@ router.get('/:id/transcript', (req: Request, res: Response) => {
  *  chat's newest `limit` items, wake replies dropped as the chat drops them. `partial`: the window ended before `sinceMs`, so older replies may exist.
  *  Never throws: an unreadable chat is no replies. */
 export function chatRepliesSince(agentId: string, sinceMs: number, limit = 400):
-    { replies: { ts: string; text: string }[]; partial: boolean } {
+    { replies: { ts: string; text: string; turn: number }[]; partial: boolean } {
   try {
     const { path, sid } = resolveTranscriptPath(agentId);
     if (!path) return { replies: [], partial: false };
@@ -3418,10 +3418,14 @@ export function chatRepliesSince(agentId: string, sinceMs: number, limit = 400):
     const firstTs = Date.parse(String(items.find((it) => it?.ts)?.ts ?? ''));
     // Every reply the chat draws for him (Shaw 11-21: every reply in a turn he opened is drawn), as the chat shows them:
     // collapsing to one per turn loses an answer when mail is handled later in the same turn (measured on gm 12-02).
-    const replies = items
-      .filter((it) => it?.kind === 'text' && it.role === 'assistant' && it.audience === 'user' && typeof it.ts === 'string'
-        && Date.parse(it.ts) > sinceMs && String(it.text ?? '').trim())
-      .map((it) => ({ ts: String(it.ts), text: String(it.text) }));
+    // `turn`: which turn each came in (a turn starts at each opening user text, as tagAudience counts them).
+    const replies: { ts: string; text: string; turn: number }[] = [];
+    let turn = 0;
+    for (const it of items) {
+      if (it?.kind === 'text' && it.role === 'user' && !it.mid_turn) turn++;
+      if (it?.kind === 'text' && it.role === 'assistant' && it.audience === 'user' && typeof it.ts === 'string'
+          && Date.parse(it.ts) > sinceMs && String(it.text ?? '').trim()) replies.push({ ts: String(it.ts), text: String(it.text), turn });
+    }
     return { replies, partial: win.has_older && Number.isFinite(firstTs) && firstTs > sinceMs };
   } catch {
     return { replies: [], partial: false };
@@ -3437,11 +3441,12 @@ const REPLY_TEXT_MAX = 4000;
 router.get('/:id/replies', (req: Request, res: Response) => {
   const since = typeof req.query.since === 'string' ? req.query.since : '';
   const sinceMs = Date.parse(since);
-  if (!since || since.length > 64 || !Number.isFinite(sinceMs)) {
-    res.status(400).json({ ok: false, error: 'since must be an ISO 8601 time' }); return;
+  if (!since || since.length > 64 || !/(?:Z|[+-]\d{2}:?\d{2})$/.test(since) || !Number.isFinite(sinceMs)) {
+    res.status(400).json({ ok: false, error: 'since must be an ISO 8601 time with a zone' }); return;
   }
   const { replies, partial } = chatRepliesSince(String(req.params.id), sinceMs);
-  res.json({ ok: true, count: replies.length, partial,
+  // `answers`: the turns those replies came in (gm 12-02: the headline counts answers, the rows stay complete).
+  res.json({ ok: true, count: replies.length, answers: new Set(replies.map((r) => r.turn)).size, partial,
     replies: replies.slice(-REPLIES_ROUTE_MAX).map((r) => ({ ts: r.ts, text: redactSecrets(r.text.slice(0, REPLY_TEXT_MAX)).text })) });
 });
 

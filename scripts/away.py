@@ -368,8 +368,10 @@ def cards_since(data_dir, at, pending_cards, agent=None):
         t = epoch(c.get("created_at"))
         if mine(c.get("from_agent")) and t is not None and t > at and not is_lineage(c.get("question")):
             out.append({"id": c["id"], "title": _trim(c.get("question"), 100), "state": "waiting", "at": t})
+    # A dismissed card (status discarded: mark_discarded stamps answered_at and answered_by too) is not an answer.
     sql = ("SELECT id, from_agent, question, answered_at FROM approval_requests WHERE answered_at IS NOT NULL "
-           "AND answered_by='operator' AND COALESCE(answer_surface,'') != 'agent_cli' AND answered_at > ?")
+           "AND answered_by='operator' AND COALESCE(answer_surface,'') != 'agent_cli' "
+           "AND COALESCE(status,'') != 'discarded' AND answered_at > ?")
     args = (iso(max(at - 1, 0)),)     # text compare across "Z"/"+00:00" and fractions: a second early, re-checked below
     if agent is not None:
         where, wargs = _seat_where("from_agent", agent)
@@ -636,7 +638,7 @@ def deliverables(replies):
 def in_short(replies=0, waiting=0, answered=0, links=0, other=0):
     """One line counting what landed. "Nothing moved since then." only when nothing did."""
     bits = []
-    for k, one, many in ((replies, "reply", "replies"), (waiting, "card waiting on you", "cards waiting on you"),
+    for k, one, many in ((replies, "answer", "answers"), (waiting, "card waiting on you", "cards waiting on you"),
                          (answered, "card you answered", "cards you answered"), (links, "link", "links"),
                          (other, "other update", "other updates")):
         if k > 0:
@@ -646,7 +648,7 @@ def in_short(replies=0, waiting=0, answered=0, links=0, other=0):
     return "Since you last looked: " + (bits[0] if len(bits) == 1 else ", ".join(bits[:-1]) + " and " + bits[-1]) + "."
 
 
-def _add_replies(card, agent, since, replies_fn):
+def _add_replies(card, agent, since, replies_fn, moved_cards=0):
     """Shaw rule 2: one agent's replies since `since` (else since the anchor: your last action toward it), their links,
     and in_short; a rules summary that says "Nothing moved" while anything landed says in_short instead.
     replies_fn(agent, start_epoch) -> {"replies": [{ts, text}] oldest first (redacted), "count", "partial"}, or None
@@ -659,16 +661,18 @@ def _add_replies(card, agent, since, replies_fn):
         except Exception:   # noqa: BLE001 -- the card never fails on its replies
             got = None
         if not isinstance(got, dict) or not isinstance(got.get("replies"), list):
-            got, unread = {"replies": [], "count": 0, "partial": False}, True
+            got, unread = {"replies": [], "count": 0, "partial": True}, True
     replies = [r for r in got["replies"] if isinstance(r, dict)]
     count = got.get("count") if isinstance(got.get("count"), int) else len(replies)
+    # gm 12-02: the headline counts ANSWERS (turns), the rows stay complete (every reply the chat drew).
+    answers = got.get("answers") if isinstance(got.get("answers"), int) else count
     links = deliverables(replies)
     cards = card.get("cards") or []
-    moved = card.get("moved") or []
-    other = max(0, (card.get("moved_count") or 0) - sum(1 for m in moved if m.get("kind") == "card"))
+    other = max(0, (card.get("moved_count") or 0) - moved_cards)
     card["replies"] = [{"ts": r.get("ts"), "one_line": one_line(r.get("text"))} for r in replies[-REPLIES_MAX:]][::-1]
-    card["replies_count"], card["replies_partial"], card["deliverables"] = count, bool(got.get("partial")), links
-    card["in_short"] = in_short(count, sum(1 for c in cards if c.get("state") == "waiting"),
+    card["replies_count"], card["replies_answers"] = count, answers
+    card["replies_partial"], card["deliverables"] = bool(got.get("partial")), links
+    card["in_short"] = in_short(answers, sum(1 for c in cards if c.get("state") == "waiting"),
                                 sum(1 for c in cards if c.get("state") == "answered"), len(links), other)
     if unread and card["in_short"].startswith("Nothing moved"):
         card["in_short"] = "Couldn't read this chat's replies just now."
@@ -698,21 +702,25 @@ def build(data_dir, agents, pending_cards, *, mode="action", scan, write_brain=N
     and `in_short`, the one line counting them. One builder for the web (/api/away forwards here) and the apps."""
     now = time.time() if now is None else now
     since = since if since is not None and since <= now else None
+    last = last_input_at(data_dir, now)
+    away_for_s = None if last is None else max(0, int(now - last))
+    show = last is None or away_for_s >= min_away_s()
+    # A held card writes nothing (no summary cache, no brain): it is computed for its anchor and count only.
     card = _card(data_dir, agents, pending_cards, mode=mode, scan=scan, write_brain=write_brain, agent=agent,
-                 since=since)
+                 since=since, held=not show, now=now)
+    moved_cards = card.pop("_moved_cards", 0)
     if agent is not None:
         card["agent"] = seat_root(agent)
-    last = last_input_at(data_dir, now)
-    card["away_for_s"] = None if last is None else max(0, int(now - last))
-    card["show"] = last is None or card["away_for_s"] >= min_away_s()
-    if not card["show"]:
+    card["away_for_s"], card["show"] = away_for_s, show
+    if not show:
         card["moved"], card["summary"], card["down_now"], card["cards"] = [], None, [], []
-        card.update(replies=[], replies_count=0, replies_partial=False, deliverables=[], in_short=None)
+        card.update(replies=[], replies_count=0, replies_answers=0, replies_partial=False, deliverables=[],
+                    in_short=None)
         return card
-    return _add_replies(card, None if agent is None else seat_root(agent), since, replies_fn)
+    return _add_replies(card, None if agent is None else seat_root(agent), since, replies_fn, moved_cards)
 
 
-def _card(data_dir, agents, pending_cards, *, mode, scan, write_brain, agent, since=None):
+def _card(data_dir, agents, pending_cards, *, mode, scan, write_brain, agent, since=None, held=False, now=None):
     cap = MOVED_MAX if agent is None else MOVED_MAX_AGENT
     if agent is not None:
         agent = seat_root(agent)       # any of the seat's names asks for the seat (send the registry id)
@@ -731,7 +739,8 @@ def _card(data_dir, agents, pending_cards, *, mode, scan, write_brain, agent, si
         return {"ok": True, "anchor": None, "reason": "no_action_yet", "moved": moved[:cap],
                 "moved_count": len(moved), "down_now": downs, "summary": None,
                 "since": None if since is None else iso(since), "cards": _safe_cards(
-                    cards_since(data_dir, start, pending_cards, agent), scan)}
+                    cards_since(data_dir, start, pending_cards, agent), scan),
+                "_moved_cards": sum(1 for m in moved if m.get("kind") == "card")}
     start = anchor["at"] if since is None else since
     moved = moved_since(data_dir, start, pending_cards, agent)
     if agent is not None:
@@ -754,12 +763,19 @@ def _card(data_dir, agents, pending_cards, *, mode, scan, write_brain, agent, si
     shown = moved[:cap]
     for m in shown:
         m["text"] = _safe(m["text"], scan) or "(hidden: looked like a secret)"
-    if since is not None:
-        aid = f"{aid}_s{int(since)}"           # a window from `since` is its own summary, not the anchor's cached one
+    if held:
+        said = None                            # held back: nothing is written, nothing is sent
+    elif since is not None:
+        # A window from `since` is its own, and a since moves with every look: the rules sentence, never cached nor
+        # handed to the brain (one file per look would grow without end).
+        said = {"text": _safe(rules_summary(moved), scan) or f"{len(moved)} things moved since then.",
+                "anchor_id": aid, "generated_at": iso(time.time() if now is None else now), "source": "rules"}
+    else:
+        said = summary(data_dir, aid, moved, scan=scan, write_brain=write_brain)
     return {"ok": True, "anchor": out_anchor, "moved": shown, "moved_count": len(moved),
             "down_now": downs, "since": None if since is None else iso(since),
             "cards": _safe_cards(cards_since(data_dir, start, pending_cards, agent), scan),
-            "summary": summary(data_dir, aid, moved, scan=scan, write_brain=write_brain)}
+            "summary": said, "_moved_cards": sum(1 for m in moved if m.get("kind") == "card")}
 
 
 def _safe_cards(cards, scan):

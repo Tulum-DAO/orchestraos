@@ -4086,7 +4086,8 @@ def _away_scan(data: bytes):
 _AWAY_AGENT_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}")
 
 
-AWAY_REPLIES_TIMEOUT_S = 6
+_AWAY_ZONED_RE = re.compile(r"(?:Z|[+-]\d{2}:?\d{2})$")
+AWAY_REPLIES_TIMEOUT_S = 2           # gm 12-02: past it the card says the replies could not be read
 
 
 def _away_replies(agent, start):
@@ -4122,9 +4123,10 @@ async def handle_away(request):
         return _json({"ok": False, "error": "agent must be an agent id"}, status=400)
     # ?since=<iso>: count what moved from the client's last-presence time, not your last action (Shaw rule 2).
     since_q = request.query.get("since")
-    since = AW.epoch(since_q[:64]) if since_q else None
+    # With a zone ("Z" or an offset): an unzoned time would be UTC here and local time in a browser's parser.
+    since = AW.epoch(since_q) if since_q and len(since_q) <= 64 and _AWAY_ZONED_RE.search(since_q) else None
     if since_q and since is None:
-        return _json({"ok": False, "error": "since must be an ISO 8601 time"}, status=400)
+        return _json({"ok": False, "error": "since must be an ISO 8601 time with a zone"}, status=400)
     agents = _agents_cache["data"] or []
 
     def _build():

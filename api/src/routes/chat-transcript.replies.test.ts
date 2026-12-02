@@ -64,6 +64,11 @@ write(G1, [
 write(G2, [
   user('c1', 'ship it', '2026-12-02T20:10:00Z'), said('c2', 'Checking CI first.', '2026-12-02T20:10:03Z'),
   tool('c3', '2026-12-02T20:10:04Z'), said('c4', `Shipped. The key was ${KEY}, now rotated.`, '2026-12-02T20:12:00Z'),
+  // a turn agent mail opened: the chat folds it away from him, so it is no reply to him
+  user('d1', '[MSG from gm | high] (sent 0m ago) status? Read /tmp/x.md and act on it.', '2026-12-02T20:20:00Z'),
+  said('d2', 'Working on the mail.', '2026-12-02T20:20:05Z'), tool('d3', '2026-12-02T20:20:06Z'),
+  // and he asks again after it
+  user('e1', 'and now?', '2026-12-02T20:30:00Z'), said('e2', 'All done.', '2026-12-02T20:30:05Z'),
 ]);
 writeFileSync(join(orch, 'state', 'agents', `${SEAT}.json`), JSON.stringify({ session_id: G2, cwd: '/repo' }));
 
@@ -86,21 +91,37 @@ test('replies since a time: across the rotation, the operator\'s replies only, o
   const { status, body } = await get(`?since=${encodeURIComponent('2026-12-02T19:00:00Z')}`);
   assert.equal(status, 200);
   assert.deepEqual(body.replies.map((r: any) => r.ts),
-    ['2026-12-02T19:30:09Z', '2026-12-02T20:10:03Z', '2026-12-02T20:12:00Z']);
-  assert.equal(body.count, 3);
+    ['2026-12-02T19:30:09Z', '2026-12-02T20:10:03Z', '2026-12-02T20:12:00Z', '2026-12-02T20:30:05Z']);
+  assert.equal(body.count, 4);
+  assert.equal(body.answers, 3, 'three turns he opened: the headline counts answers');
+  assert.ok(!body.replies.some((r: any) => r.text === 'Working on the mail.'), 'a mail turn is not a reply to him');
   assert.equal(body.replies[0].text, 'Deployed: https://example.test/site');
   assert.ok(!body.replies.some((r: any) => /ship it|Old answer/.test(r.text)), 'no user text, nothing before since');
 });
 
 test('a secret in a reply is redacted before it leaves', async () => {
   const { body } = await get(`?since=${encodeURIComponent('2026-12-02T20:11:00Z')}`);
-  assert.equal(body.replies.length, 1);
+  assert.equal(body.replies.length, 2);
   assert.match(body.replies[0].text, /^Shipped\. The key was /);
   assert.doesNotMatch(JSON.stringify(body), /sk-ant-api03-B{20}/);
 });
 
-test('since is required and must be a time', async () => {
-  for (const q of ['', '?since=yesterday', `?since=${'x'.repeat(70)}`]) {
+test('since is required and must be a time with a zone', async () => {
+  for (const q of ['', '?since=yesterday', `?since=${'x'.repeat(70)}`, '?since=2026-12-02T19:00:00']) {
     assert.equal((await get(q)).status, 400, q);
   }
+});
+
+test('the route keeps the newest REPLIES_ROUTE_MAX and the count keeps the total', async () => {
+  const { REPLIES_ROUTE_MAX } = await import('./chat-transcript.js');
+  const lines: string[] = [];
+  for (let i = 0; i < REPLIES_ROUTE_MAX + 10; i++) {
+    const t = new Date(Date.parse('2026-12-02T21:00:00Z') + i * 60_000).toISOString();
+    lines.push(user(`m${i}`, `q${i}`, t), said(`r${i}`, `answer ${i}`, t));
+  }
+  write(G2, lines);
+  const { body } = await get(`?since=${encodeURIComponent('2026-12-02T20:59:00Z')}`);
+  assert.equal(body.count, REPLIES_ROUTE_MAX + 10);
+  assert.equal(body.replies.length, REPLIES_ROUTE_MAX);
+  assert.equal(body.replies[body.replies.length - 1].text, `answer ${REPLIES_ROUTE_MAX + 9}`);
 });

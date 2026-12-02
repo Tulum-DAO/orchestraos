@@ -36,6 +36,8 @@ export function defaultAwayDeps(): AwayDeps {
 const ANCHORS = new Set(['action', 'screen']);
 /** An agent id, as the gateway's handle_away accepts it. */
 const AGENT_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/;
+/** An ISO time that names its zone. */
+const ZONED = /(?:Z|[+-]\d{2}:?\d{2})$/;
 
 function cut(v: unknown, n: number): string | undefined {
   if (typeof v !== 'string') return undefined;
@@ -70,8 +72,10 @@ export function createAwayRouter(deps: AwayDeps = defaultAwayDeps()): Router {
     }
     // ?since=<iso>: the client's last-presence time (Shaw rule 2); the gateway counts what happened from then.
     const since = req.query.since;
-    if (since !== undefined && (typeof since !== 'string' || since.length > 64 || !Number.isFinite(Date.parse(since)))) {
-      res.status(400).json({ ok: false, error: 'since must be an ISO 8601 time' }); return;
+    // With a zone: an unzoned time is UTC to the gateway and local time to Date.parse.
+    if (since !== undefined && (typeof since !== 'string' || since.length > 64 || !ZONED.test(since)
+        || !Number.isFinite(Date.parse(since)))) {
+      res.status(400).json({ ok: false, error: 'since must be an ISO 8601 time with a zone' }); return;
     }
     const one = typeof agent === 'string' ? `&agent=${encodeURIComponent(agent)}` : '';
     const from = typeof since === 'string' ? `&since=${encodeURIComponent(since)}` : '';

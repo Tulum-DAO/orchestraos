@@ -1,4 +1,5 @@
 """scripts/away.py: the "While you were away" card's data (RFC 0002, gm msg_8a661e3c conditions)."""
+import datetime as _dt
 import json
 import os
 import re
@@ -756,7 +757,7 @@ def test_since_counts_from_your_last_look_not_your_last_message(data, no_config)
     looked = A.build(data, [], [], scan=no_secrets, agent="gm", now=NOW, since=NOW - 3600)
     assert [m["text"] for m in looked["moved"]] == ["Done: task new (gm)"]
     assert looked["anchor"]["said"] == "gm, fix it" and looked["since"] == A.iso(NOW - 3600)
-    assert looked["summary"]["anchor_id"] != full["summary"]["anchor_id"]     # its own summary, not the anchor's
+    assert looked["summary"]["text"] == "Done: task new (gm)."                # its own window, never the anchor's cache
     future = A.build(data, [], [], scan=no_secrets, agent="gm", now=NOW, since=NOW + 60)
     assert future["moved_count"] == 2 and future["since"] is None              # a since ahead of now: the anchor
 
@@ -801,12 +802,12 @@ def test_three_replies_and_a_card_after_since_are_listed_and_never_nothing_moved
         "#802 is live. The strip no longer lists rotations."]
     assert out["deliverables"] == [{"title": "example.test/away?x=1", "url": "https://example.test/away?x=1"},
                                    {"title": "PR 806", "url": "https://github.com/o/r/pull/806"}]
-    assert out["in_short"] == "Since you last looked: 3 replies, 1 card waiting on you and 2 links."
+    assert out["in_short"] == "Since you last looked: 3 answers, 1 card waiting on you and 2 links."
     assert out["summary"]["text"] == "gm asks: gm needs you."      # the rules sentence names what moved: kept
     assert "Nothing moved" not in json.dumps(out)
     # with no card in the window, the rules sentence would say "Nothing moved": in_short replaces it
     alone = A.build(data, [], [], scan=no_secrets, agent="gm", now=NOW, since=NOW - 3600, replies_fn=fn)
-    assert alone["summary"]["text"] == alone["in_short"] == "Since you last looked: 3 replies and 2 links."
+    assert alone["summary"]["text"] == alone["in_short"] == "Since you last looked: 3 answers and 2 links."
 
 
 def test_without_since_replies_count_from_your_last_message_and_the_fleet_card_reads_no_chat(data, monkeypatch):
@@ -827,6 +828,7 @@ def test_replies_it_could_not_read_never_read_as_nothing_moved(data, monkeypatch
     for broken in (lambda a, s: None, lambda a, s: 1 / 0, lambda a, s: {"ok": True, "replies": "x"}):
         out = A.build(data, [], [], scan=no_secrets, agent="gm", now=NOW, replies_fn=broken)
         assert out["replies"] == [] and out["in_short"] == "Couldn't read this chat's replies just now."
+        assert out["replies_partial"] is True
         assert out["summary"]["text"] == out["in_short"]
 
 
@@ -854,3 +856,58 @@ def test_one_line_keeps_issue_numbers_and_snake_case():
     assert A.one_line("> - **Live:** `show` is true") == "Live: show is true"
     assert A.one_line("```\ncode\n```") == "code"
     assert len(A.one_line("x" * 200)) == 140
+
+
+# ---- grok delta on 00e90552 + gm trims (12-02) ---------------------------------------------------------------
+
+def test_the_headline_counts_answers_and_the_rows_stay_complete(data, monkeypatch):
+    monkeypatch.setattr(A, "min_away_s", lambda: 0)
+    _ledger(data, NOW - 20000, target="gm")
+    nine = [{"ts": f"2026-12-02T21:{10 + i:02d}:00Z", "text": f"line {i}"} for i in range(9)]
+    out = A.build(data, [], [], scan=no_secrets, agent="gm", now=NOW,
+                  replies_fn=lambda a, s: {"ok": True, "replies": nine, "count": 9, "answers": 3, "partial": False})
+    assert len(out["replies"]) == 9 and (out["replies_count"], out["replies_answers"]) == (9, 3)
+    assert out["in_short"] == "Since you last looked: 3 answers."
+
+
+def test_a_since_window_or_a_held_card_writes_no_summary_file(data, monkeypatch):
+    summaries = data / "state" / "away-summary"
+    _ledger(data, NOW - 20000, target="gm")
+    _task(data, "t1", "gm", NOW - 100)
+    monkeypatch.setattr(A, "min_away_s", lambda: 0)
+    brain = []
+    for i in range(5):                                             # five looks, five different since values
+        A.build(data, [], [], scan=no_secrets, agent="gm", now=NOW, since=NOW - 3600 - i, write_brain=lambda *a: brain.append(a))
+    assert not summaries.exists() or list(summaries.iterdir()) == []
+    assert brain == []
+    monkeypatch.setattr(A, "min_away_s", lambda: 10 ** 9)          # held back
+    A.build(data, [], [], scan=no_secrets, agent="gm", now=NOW, write_brain=lambda *a: brain.append(a))
+    assert not summaries.exists() or list(summaries.iterdir()) == []
+    assert brain == []
+    monkeypatch.setattr(A, "min_away_s", lambda: 0)                # shown, no since: the anchor's cache, as before
+    A.build(data, [], [], scan=no_secrets, agent="gm", now=NOW, write_brain=lambda *a: brain.append(a))
+    assert len(list(summaries.iterdir())) == 1 and len(brain) == 1
+
+
+def test_a_dismissed_card_is_not_listed_as_answered_and_both_time_formats_count(data, monkeypatch):
+    monkeypatch.setattr(A, "min_away_s", lambda: 0)
+    _ledger(data, NOW - 20000, target="gm")
+    con = sqlite3.connect(data / "state" / "tasks.db")
+    row = "INSERT INTO approval_requests VALUES (?,?,?,?,?,?,?,?,?,?)"
+    plus = lambda t: _dt.datetime.fromtimestamp(t, _dt.timezone.utc).isoformat()          # "+00:00", fractions
+    con.execute(row, ("apr_dis", "gm", "drop it?", None, "discarded", plus(NOW - 900), plus(NOW - 500), "web", "operator", None))
+    con.execute(row, ("apr_plus", "gm", "ok?", "yes", "answered", plus(NOW - 900), plus(NOW - 3600 + 0.4), "web", "operator", None))
+    con.execute(row, ("apr_edge", "gm", "edge?", "yes", "answered", plus(NOW - 900), plus(NOW - 3600 - 0.4), "web", "operator", None))
+    con.commit(); con.close()
+    out = A.build(data, [], [], scan=no_secrets, agent="gm", now=NOW, since=NOW - 3600)
+    assert [c["id"] for c in out["cards"]] == ["apr_plus"]            # 0.4 s after the look counts; 0.4 s before not
+
+
+def test_cards_past_the_moved_cap_are_not_counted_again_as_other_updates(data, monkeypatch):
+    monkeypatch.setattr(A, "min_away_s", lambda: 0)
+    _ledger(data, NOW - 20000, target="gm")
+    pending = [_card(data, f"apr_{i}", "gm", NOW - 100 - i) for i in range(30)]
+    out = A.build(data, [], pending, scan=no_secrets, agent="gm", now=NOW,
+                  replies_fn=lambda a, s: {"ok": True, "replies": [], "count": 0, "partial": False})
+    assert out["moved_count"] == 30 and len(out["moved"]) == A.MOVED_MAX_AGENT
+    assert "other update" not in out["in_short"]

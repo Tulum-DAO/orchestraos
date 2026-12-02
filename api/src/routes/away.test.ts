@@ -103,7 +103,7 @@ test('GET /api/away forwards since; a malformed or repeated since is refused wit
   const since = '2026-12-02T21:00:00Z';
   await req(deps, 'GET', `/api/away?agent=gm&since=${encodeURIComponent(since)}`);
   assert.equal(deps.calls[0].url, `http://gw.test/away?anchor=action&agent=gm&since=${encodeURIComponent(since)}`);
-  for (const bad of ['yesterday', 'x'.repeat(70)]) {
+  for (const bad of ['yesterday', 'x'.repeat(70), '2026-12-02T21:00:00']) {   // unzoned: refused
     assert.equal((await req(deps, 'GET', `/api/away?agent=gm&since=${bad}`)).status, 400, bad);
   }
   assert.equal((await req(deps, 'GET', `/api/away?since=${since}&since=${since}`)).status, 400);

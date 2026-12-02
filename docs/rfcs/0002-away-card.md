@@ -138,23 +138,26 @@ The client keeps its own last-presence time (the last mouse move, scroll, key, c
 coming to the foreground) and sends it: the web calls `GET /api/away?agent=<id>&since=<iso>`, and the apps call the
 gateway's `GET /away?agent=<id>&since=<iso>` directly. Both get the same body, because the gateway builds the whole
 card (`scripts/away.py` `build`) and `/api/away` only forwards to it. A missing `since` falls back to the anchor
-(the last message), a `since` later than now is ignored, and a malformed one gets a 400.
+(the last message), a `since` later than now is ignored, and a malformed one, or one without a zone (`Z` or an
+offset), gets a 400.
 
-- `moved` is counted from `since`.
+- `moved` is counted from `since`. Its summary is the rules sentence, never cached nor handed to the brain (a
+  `since` moves with every look).
 - `cards[] {id, title, state: waiting|answered, at}` lists cards filed for the operator that still wait and cards
-  they answered in that window, up to 10, newest first. Lineage cards never appear.
+  they answered in that window, up to 10, newest first. A dismissed card is not an answer. Lineage cards never
+  appear.
 - `replies[] {ts, one_line}`, on one agent's card only, lists every reply that agent's chat drew for the operator
   since then, newest first, up to 20. Each line is at most 140 characters. The gateway reads them from the API's
   `GET /api/agents/<id>/replies?since=<iso>`, which uses the chat's own reading of the conversation (stitched across
   generations, only what the chat shows the operator, wake replies dropped) and passes every reply through the
-  secret redactor. `replies_count` gives the total and `replies_partial` is true when the read window ended before
-  `since`.
+  secret redactor. `replies_count` gives the total, `replies_answers` the turns they came in, and `replies_partial` is true when the
+  read window ended before `since` or the replies could not be read (2 s timeout).
 - `deliverables[] {title, url}` are the links in those replies, up to 10.
-- `in_short` is one line counting replies, cards waiting, cards answered, links and other items. "Nothing moved
+- `in_short` is one line counting answers (turns, not lines), cards waiting, cards answered, links and other items. "Nothing moved
   since then." is said only when all of these are empty. When the replies could not be read, it says so instead.
   A rules summary that says "Nothing moved" while anything landed is replaced by `in_short`.
 
-While `show` is false these lists are empty, `in_short` is null and no chat is read.
+While `show` is false these lists are empty, `in_short` is null, no chat is read and nothing is written.
 
 ### 5.5 `/briefing` and `/voice-memory` stay
 
