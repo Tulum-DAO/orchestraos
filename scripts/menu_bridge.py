@@ -980,6 +980,15 @@ def main(argv=None, store=None, seen_state=None, now=None):
         res = run_pickup_cron(store, fleet, now=now, shadow=would_surface,
                               instance_fn=None if would_surface else make_instance_fn())
         print(f"[surface-pickup] {json.dumps(res)}")
+        if cron and only is None:
+            # A prompt on a seat's screen with no card for it pages gm (Shaw ruling 2026-12-01). Never fails the tick.
+            try:
+                import menu_card_tripwire
+                mailed = menu_card_tripwire.check(fleet, now=now)
+                if mailed:
+                    print(f"[menu-card-tripwire] mailed gm about {mailed}")
+            except Exception as e:  # noqa: BLE001
+                print(f"[menu-card-tripwire] error {e!r}")
         return 0
 
     # Canary scope: --only <session> restricts the cycle to ONE agent's menu, so
