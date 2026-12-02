@@ -359,9 +359,10 @@ def down_now(data_dir, agents):
 CARDS_MAX = 10
 
 
-def cards_since(data_dir, at, pending_cards, agent=None):
+def cards_since(data_dir, at, pending_cards, agent=None, cap=CARDS_MAX):
     """Cards since `at` (Shaw rule 2, 12-02): every card filed for you that still waits, and every card you
-    answered, newest first, up to CARDS_MAX. With `agent`, that agent's only. Lineage cards never appear."""
+    answered, newest first, up to `cap` (None: all of them, for counting). With `agent`, that agent's only.
+    Lineage cards never appear."""
     mine = (lambda name: True) if agent is None else (lambda name: is_seat(name, agent))
     out = []
     for c in pending_cards:
@@ -381,7 +382,7 @@ def cards_since(data_dir, at, pending_cards, agent=None):
         if mine(r.get("from_agent")) and t is not None and t > at and not is_lineage(r.get("question")):
             out.append({"id": r["id"], "title": _trim(r.get("question"), 100), "state": "answered", "at": t})
     out.sort(key=lambda c: c["at"], reverse=True)
-    return [dict(c, at=iso(c["at"])) for c in out[:CARDS_MAX]]
+    return [dict(c, at=iso(c["at"])) for c in (out if cap is None else out[:cap])]
 
 
 _NOT_DOWN_STATUSES = ("retired", "parked", "archived")
@@ -648,7 +649,7 @@ def in_short(replies=0, waiting=0, answered=0, links=0, other=0):
     return "Since you last looked: " + (bits[0] if len(bits) == 1 else ", ".join(bits[:-1]) + " and " + bits[-1]) + "."
 
 
-def _add_replies(card, agent, since, replies_fn, moved_cards=0):
+def _add_replies(card, agent, since, replies_fn, moved_cards=0, card_totals=None):
     """Shaw rule 2: one agent's replies since `since` (else since the anchor: your last action toward it), their links,
     and in_short; a rules summary that says "Nothing moved" while anything landed says in_short instead.
     replies_fn(agent, start_epoch) -> {"replies": [{ts, text}] oldest first (redacted), "count", "partial"}, or None
@@ -672,12 +673,17 @@ def _add_replies(card, agent, since, replies_fn, moved_cards=0):
     card["replies"] = [{"ts": r.get("ts"), "one_line": one_line(r.get("text"))} for r in replies[-REPLIES_MAX:]][::-1]
     card["replies_count"], card["replies_answers"] = count, answers
     card["replies_partial"], card["deliverables"] = bool(got.get("partial")), links
-    card["in_short"] = in_short(answers, sum(1 for c in cards if c.get("state") == "waiting"),
-                                sum(1 for c in cards if c.get("state") == "answered"), len(links), other)
+    if card_totals is None:
+        card_totals = (sum(1 for c in cards if c.get("state") == "waiting"),
+                       sum(1 for c in cards if c.get("state") == "answered"))
+    card["in_short"] = in_short(answers, card_totals[0], card_totals[1], len(links), other)
     if unread and card["in_short"].startswith("Nothing moved"):
         card["in_short"] = "Couldn't read this chat's replies just now."
+    elif got.get("partial") and card["in_short"].startswith("Nothing moved"):
+        # Only part of the chat could be read: what was read moved nothing, the rest is unknown.
+        card["in_short"] = "Couldn't read all of this chat's replies just now."
     text = (card.get("summary") or {}).get("text")
-    if (not text or text.startswith("Nothing moved")) and (count or cards or links or unread):
+    if (not text or text.startswith("Nothing moved")) and (count or cards or links or unread or got.get("partial")):
         card["summary"] = dict(card.get("summary") or {}, text=card["in_short"], source="rules")
     return card
 
@@ -710,6 +716,7 @@ def build(data_dir, agents, pending_cards, *, mode="action", scan, write_brain=N
     card = _card(data_dir, agents, pending_cards, mode=mode, scan=scan, write_brain=write_brain, agent=agent,
                  since=since, held=not show, now=now)
     moved_cards = card.pop("_moved_cards", 0)
+    card_totals = (card.pop("_cards_waiting", 0), card.pop("_cards_answered", 0))
     if agent is not None:
         card["agent"] = seat_root(agent)
     # min_away_s rides every answer: an app decides on foreground whether to ask at all (ios-watch-dev 12-02).
@@ -719,7 +726,7 @@ def build(data_dir, agents, pending_cards, *, mode="action", scan, write_brain=N
         card.update(replies=[], replies_count=0, replies_answers=0, replies_partial=False, deliverables=[],
                     in_short=None)
         return card
-    return _add_replies(card, None if agent is None else seat_root(agent), since, replies_fn, moved_cards)
+    return _add_replies(card, None if agent is None else seat_root(agent), since, replies_fn, moved_cards, card_totals)
 
 
 def _card(data_dir, agents, pending_cards, *, mode, scan, write_brain, agent, since=None, held=False, now=None):
@@ -732,16 +739,19 @@ def _card(data_dir, agents, pending_cards, *, mode, scan, write_brain, agent, si
     anchor = pick_anchor(data_dir, mode, agent)
     if anchor is None:
         if mode == "screen":
+            # No presence row: nothing to count moved items from, but a look (`since`) still lists its cards.
             return {"ok": True, "anchor": None, "reason": "no_presence_yet",
-                    "moved": [], "moved_count": 0, "down_now": downs, "summary": None}
+                    "moved": [], "moved_count": 0, "down_now": downs, "summary": None,
+                    "since": None if since is None else iso(since),
+                    **_cards_part(data_dir, 0.0 if since is None else since, pending_cards, agent, scan)}
         # No action of yours yet (a fresh install, or none toward this agent): "Welcome back" with everything
         # since the install started (RFC 0002 §5.2), i.e. every dated event, newest first.
         start = 0.0 if since is None else since
         moved = moved_since(data_dir, start, pending_cards, agent)
         return {"ok": True, "anchor": None, "reason": "no_action_yet", "moved": moved[:cap],
                 "moved_count": len(moved), "down_now": downs, "summary": None,
-                "since": None if since is None else iso(since), "cards": _safe_cards(
-                    cards_since(data_dir, start, pending_cards, agent), scan),
+                "since": None if since is None else iso(since),
+                **_cards_part(data_dir, start, pending_cards, agent, scan),
                 "_moved_cards": sum(1 for m in moved if m.get("kind") == "card")}
     start = anchor["at"] if since is None else since
     moved = moved_since(data_dir, start, pending_cards, agent)
@@ -776,8 +786,16 @@ def _card(data_dir, agents, pending_cards, *, mode, scan, write_brain, agent, si
         said = summary(data_dir, aid, moved, scan=scan, write_brain=write_brain)
     return {"ok": True, "anchor": out_anchor, "moved": shown, "moved_count": len(moved),
             "down_now": downs, "since": None if since is None else iso(since),
-            "cards": _safe_cards(cards_since(data_dir, start, pending_cards, agent), scan),
+            **_cards_part(data_dir, start, pending_cards, agent, scan),
             "summary": said, "_moved_cards": sum(1 for m in moved if m.get("kind") == "card")}
+
+
+def _cards_part(data_dir, start, pending_cards, agent, scan):
+    """`cards` (up to CARDS_MAX) plus the window's totals: in_short counts every card, not just the ones listed."""
+    every = cards_since(data_dir, start, pending_cards, agent, cap=None)
+    return {"cards": _safe_cards(every[:CARDS_MAX], scan),
+            "_cards_waiting": sum(1 for c in every if c["state"] == "waiting"),
+            "_cards_answered": sum(1 for c in every if c["state"] == "answered")}
 
 
 def _safe_cards(cards, scan):

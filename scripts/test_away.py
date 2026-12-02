@@ -920,3 +920,35 @@ def test_every_answer_carries_the_threshold_shown_or_held(data, tmp_path, monkey
     shown = A.build(data, [], [], scan=no_secrets, agent="gm", now=NOW + 400)
     assert (held["show"], held["min_away_s"]) == (False, 600) and (shown["show"], shown["min_away_s"]) == (True, 600)
     assert A.build(data, [], [], scan=no_secrets, now=NOW)["min_away_s"] == 600          # the fleet form too
+
+
+# ---- grok delta on b63d8f42 (12-02) ----------------------------------------------------------------------
+
+def test_cards_past_the_list_cap_still_count_in_the_short_line(data, monkeypatch):
+    monkeypatch.setattr(A, "min_away_s", lambda: 0)
+    _ledger(data, NOW - 20000, target="gm")
+    pending = [_card(data, f"apr_{i}", "gm", NOW - 100 - i) for i in range(A.CARDS_MAX + 5)]
+    out = A.build(data, [], pending, scan=no_secrets, agent="gm", now=NOW, since=NOW - 3600,
+                  replies_fn=lambda a, s: {"ok": True, "replies": [], "count": 0, "partial": False})
+    assert len(out["cards"]) == A.CARDS_MAX
+    assert out["in_short"] == f"Since you last looked: {A.CARDS_MAX + 5} cards waiting on you."
+    assert not any(k.startswith("_") for k in out)
+
+
+def test_a_partial_read_that_found_nothing_never_says_nothing_moved(data, monkeypatch):
+    monkeypatch.setattr(A, "min_away_s", lambda: 0)
+    _ledger(data, NOW - 20000, target="gm")
+    out = A.build(data, [], [], scan=no_secrets, agent="gm", now=NOW,
+                  replies_fn=lambda a, s: {"ok": True, "replies": [], "count": 0, "partial": True})
+    assert out["in_short"] == "Couldn't read all of this chat's replies just now."
+    assert out["summary"]["text"] == out["in_short"] and out["replies_partial"] is True
+
+
+def test_a_screen_card_with_no_presence_row_still_lists_the_cards_since_the_look(data, monkeypatch):
+    monkeypatch.setattr(A, "min_away_s", lambda: 0)
+    out = A.build(data, [], [_card(data, "apr_s", "gm", NOW - 100)], mode="screen", scan=no_secrets, agent="gm",
+                  now=NOW, since=NOW - 3600,
+                  replies_fn=lambda a, s: {"ok": True, "replies": [], "count": 0, "partial": False})
+    assert out["reason"] == "no_presence_yet"
+    assert [c["id"] for c in out["cards"]] == ["apr_s"]
+    assert out["in_short"] == "Since you last looked: 1 card waiting on you."
