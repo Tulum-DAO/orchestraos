@@ -473,7 +473,8 @@ def test_a_rotated_seat_is_found_under_its_session_names(data):
     _ledger(data, T0, target="gm-g5", said="gm, fix it")
     _ledger(data, T0 + 1, target="gmx", said="not gm")             # a different seat whose name starts with gm
     _task(data, "t1", "gm-gen6", T0 + 10)
-    cards = [_card(data, "apr_g", "gm-g5", T0 + 20), _card(data, "apr_x", "gm-gx", T0 + 21)]
+    # gm-gx first: a matcher loose enough to take it would link /approvals/apr_x (r3 LOW)
+    cards = [_card(data, "apr_x", "gm-gx", T0 + 21), _card(data, "apr_g", "gm-g5", T0 + 20)]
     agents = [{"id": "gm", "state": "working"}]
     one = A.build(data, agents, cards, scan=no_secrets, agent="gm")
     assert (one["anchor"]["kind"], one["anchor"]["said"], one["anchor"]["target"]) == ("message", "gm, fix it", "gm")
@@ -485,10 +486,10 @@ def test_a_rotated_seat_is_found_under_its_session_names(data):
 
 
 def test_an_answer_on_a_card_a_green_filed_anchors_the_seat(data):
-    _answer(data, "apr_g", T0, agent="gm-g7")
-    _answer(data, "apr_o", T0 + 5, agent="gmail-bot")
+    _answer(data, "apr_g", T0, agent="gm-g7", answer="yes, gm")
+    _answer(data, "apr_o", T0 + 5, agent="gmail-bot", answer="yes, mail")   # newer, another seat: never gm's anchor
     assert A.build(data, [], [], scan=no_secrets, agent="gm")["anchor"]["kind"] == "answer"
-    assert A.build(data, [], [], scan=no_secrets, agent="gm")["anchor"]["said"] == "yes"
+    assert A.build(data, [], [], scan=no_secrets, agent="gm")["anchor"]["said"] == "yes, gm"
 
 
 def test_one_agent_card_messages_and_rotations_are_its_own(data):

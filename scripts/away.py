@@ -438,7 +438,7 @@ def store_summary(data_dir, aid, moved_count, text, source, *, scan):
 
 def build(data_dir, agents, pending_cards, *, mode="action", scan, write_brain=None, agent=None):
     """The card. With `agent` (GET /away?agent=<id>): that agent's card: your last action toward it, its own
-    items since (up to MOVED_MAX_AGENT, moved_count the full count), its summary, and down_now for it alone.
+    items since (up to MOVED_MAX_AGENT; moved_count counts up to 50 per source), its summary, and down_now for it alone.
     Without: the fleet card, unchanged."""
     cap = MOVED_MAX if agent is None else MOVED_MAX_AGENT
     if agent is not None:
