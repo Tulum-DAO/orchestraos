@@ -911,3 +911,12 @@ def test_cards_past_the_moved_cap_are_not_counted_again_as_other_updates(data, m
                   replies_fn=lambda a, s: {"ok": True, "replies": [], "count": 0, "partial": False})
     assert out["moved_count"] == 30 and len(out["moved"]) == A.MOVED_MAX_AGENT
     assert "other update" not in out["in_short"]
+
+
+def test_every_answer_carries_the_threshold_shown_or_held(data, tmp_path, monkeypatch):
+    _ledger(data, NOW - 300, target="gm")
+    _config(tmp_path, monkeypatch, "[away]\nmin_away_s = 600\n")
+    held = A.build(data, [], [], scan=no_secrets, agent="gm", now=NOW)
+    shown = A.build(data, [], [], scan=no_secrets, agent="gm", now=NOW + 400)
+    assert (held["show"], held["min_away_s"]) == (False, 600) and (shown["show"], shown["min_away_s"]) == (True, 600)
+    assert A.build(data, [], [], scan=no_secrets, now=NOW)["min_away_s"] == 600          # the fleet form too

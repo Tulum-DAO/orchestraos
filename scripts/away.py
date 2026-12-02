@@ -704,14 +704,16 @@ def build(data_dir, agents, pending_cards, *, mode="action", scan, write_brain=N
     since = since if since is not None and since <= now else None
     last = last_input_at(data_dir, now)
     away_for_s = None if last is None else max(0, int(now - last))
-    show = last is None or away_for_s >= min_away_s()
+    threshold = min_away_s()
+    show = last is None or away_for_s >= threshold
     # A held card writes nothing (no summary cache, no brain): it is computed for its anchor and count only.
     card = _card(data_dir, agents, pending_cards, mode=mode, scan=scan, write_brain=write_brain, agent=agent,
                  since=since, held=not show, now=now)
     moved_cards = card.pop("_moved_cards", 0)
     if agent is not None:
         card["agent"] = seat_root(agent)
-    card["away_for_s"], card["show"] = away_for_s, show
+    # min_away_s rides every answer: an app decides on foreground whether to ask at all (ios-watch-dev 12-02).
+    card["away_for_s"], card["show"], card["min_away_s"] = away_for_s, show, threshold
     if not show:
         card["moved"], card["summary"], card["down_now"], card["cards"] = [], None, [], []
         card.update(replies=[], replies_count=0, replies_answers=0, replies_partial=False, deliverables=[],

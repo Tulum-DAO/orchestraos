@@ -126,7 +126,8 @@ while it is open), or an answer to a live menu that carries a device or came fro
 answer, which an agent can make, never counts; a web answer counts only when it names who answered).
 A call journal left live longer than 4 hours counts from its start. `away_for_s` is `null` when there has been no
 input yet.
-`show` is true when `away_for_s >= min_away_s`, or when there has been no input yet. `min_away_s` comes from
+`show` is true when `away_for_s >= min_away_s`, or when there has been no input yet. Every answer carries `min_away_s` itself,
+so an app can decide on foreground whether to ask at all. `min_away_s` comes from
 `orchestra.toml` `[away] min_away_s`: whole seconds, default 1800, re-read when the file changes. With `show`
 false the answer keeps its anchor and `moved_count` but sends `moved: []`, `summary: null`, `down_now: []` and
 `cards: []`, and the client draws nothing.
