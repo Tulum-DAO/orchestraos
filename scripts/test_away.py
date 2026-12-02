@@ -380,3 +380,87 @@ def test_last_person_message_finds_an_old_one_and_the_rotated_file(tmp_path):
     A.record_message(tmp_path, "old-agent", "again", scan=no_secrets, now=T0 + 9999, person=True)
     assert A.last_person_message_at(tmp_path)["old-agent"] == A.iso(T0 + 9999)     # the cache follows a send
     assert A.last_person_message_at(tmp_path / "nowhere") == {}
+
+
+# ---- one agent's card (GET /away?agent=<id>) ---------------------------------------------------------
+
+def _card(d, rid, agent, at):
+    return {"id": rid, "from_agent": agent, "question": f"{agent} needs you", "created_at": _iso(at)}
+
+
+def _task(d, tid, agent, at):
+    con = sqlite3.connect(d / "state" / "tasks.db")
+    con.execute("INSERT INTO tasks VALUES (?,?,?,?,?)", (tid, f"task {tid}", "done", agent, _iso(at)))
+    con.commit(); con.close()
+
+
+def test_one_agent_card_anchors_on_your_last_action_toward_that_agent(data):
+    _ledger(data, T0, target="alpha", said="alpha, fix it")
+    _answer(data, "apr_beta", T0 + 100, agent="beta")          # newer, but toward another agent
+    _ledger(data, T0 + 200, target="beta", said="beta, ship it")
+    fleet = A.build(data, [], [], scan=no_secrets)
+    one = A.build(data, [], [], scan=no_secrets, agent="alpha")
+    assert fleet["anchor"]["target"] == "beta"
+    assert one["anchor"]["target"] == "alpha" and one["anchor"]["said"] == "alpha, fix it"
+    assert one["anchor"]["id"] != A.build(data, [], [], scan=no_secrets, agent="beta")["anchor"]["id"]
+
+
+def test_one_agent_card_answer_anchor_is_found_past_twenty_newer_answers_to_others(data):
+    _answer(data, "apr_alpha", T0, agent="alpha")
+    for i in range(25):
+        _answer(data, f"apr_o{i}", T0 + 10 + i, agent="other")
+    one = A.build(data, [], [], scan=no_secrets, agent="alpha")
+    assert one["anchor"]["kind"] == "answer" and one["anchor"]["target"] == "alpha"
+
+
+def test_one_agent_card_message_anchor_is_found_past_the_fleet_ledger_window(data):
+    _ledger(data, T0, target="alpha", said="alpha, fix it")
+    for i in range(300):                                        # more than the fleet's 200-line tail
+        _ledger(data, T0 + 10 + i, target="other", said=f"other {i}")
+    assert A.build(data, [], [], scan=no_secrets, agent="alpha")["anchor"]["said"] == "alpha, fix it"
+
+
+def test_one_agent_card_lists_only_its_items_up_to_twenty_with_the_full_count(data):
+    _ledger(data, T0, target="alpha")
+    for i in range(60):                                         # the fleet's LIMIT 50 would cut alpha's out
+        _task(data, f"o{i}", "other", T0 + 1000 + i)
+    for i in range(25):
+        _task(data, f"a{i}", "alpha", T0 + 10 + i)
+    cards = [_card(data, "apr_a1", "alpha", T0 + 5), _card(data, "apr_o1", "other", T0 + 6)]
+    one = A.build(data, [], cards, scan=no_secrets, agent="alpha")
+    assert one["moved_count"] == 26 and len(one["moved"]) == 20
+    assert {m["agent"] for m in one["moved"]} == {"alpha"}
+    fleet = A.build(data, [], cards, scan=no_secrets)
+    assert len(fleet["moved"]) == A.MOVED_MAX                  # the fleet card is unchanged
+
+
+def test_one_agent_card_down_now_is_that_agent_alone(data):
+    _ledger(data, T0, target="alpha")
+    agents = [{"id": "alpha", "state": "crashed"}, {"id": "beta", "state": "crashed"}]
+    assert [d["agent"] for d in A.build(data, agents, [], scan=no_secrets, agent="alpha")["down_now"]] == ["alpha"]
+    assert len(A.build(data, agents, [], scan=no_secrets)["down_now"]) == 2
+
+
+def test_no_action_toward_this_agent_is_a_null_anchor_with_its_items(data):
+    _ledger(data, T0, target="beta")
+    _task(data, "a1", "alpha", T0 + 5)
+    one = A.build(data, [], [], scan=no_secrets, agent="alpha")
+    assert one["anchor"] is None and one["reason"] == "no_action_yet"
+    assert [m["agent"] for m in one["moved"]] == ["alpha"]
+
+
+def test_a_voice_call_anchors_only_the_voice_assistants_card(data):
+    _call(data, "c1", T0, ended=T0 + 30)
+    assert A.build(data, [], [], scan=no_secrets, agent="arturo")["anchor"]["kind"] == "call"
+    assert A.build(data, [], [], scan=no_secrets, agent="alpha")["anchor"] is None
+
+
+def test_the_same_action_anchoring_the_fleet_and_one_agent_keeps_two_summary_caches(data):
+    """One action can anchor both cards with different moved lists; one cache key would rewrite each time."""
+    _ledger(data, T0, target="alpha")
+    _task(data, "o1", "other", T0 + 5)
+    fleet = A.build(data, [], [], scan=no_secrets)
+    one = A.build(data, [], [], scan=no_secrets, agent="alpha")
+    assert fleet["anchor"]["at"] == one["anchor"]["at"]           # the same action
+    assert fleet["anchor"]["id"] != one["anchor"]["id"]
+    assert fleet["summary"]["text"] != one["summary"]["text"]     # each card's own moved list

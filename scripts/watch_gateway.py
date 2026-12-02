@@ -4083,6 +4083,9 @@ def _away_scan(data: bytes):
     return AF.scan_secrets(data, fleet_token=gateway_token() or "", device_hashes=_agent_file_device_hashes())
 
 
+_AWAY_AGENT_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}")
+
+
 async def handle_away(request):
     """GET /away?anchor=action|screen: the "While you were away" card (RFC 0002, scripts/away.py).
     Read scope. Uses the agents cache, as /briefing does, so it never waits on a fleet scan."""
@@ -4093,11 +4096,15 @@ async def handle_away(request):
     mode = request.query.get("anchor") or "action"
     if mode not in ("action", "screen"):
         return _json({"ok": False, "error": "anchor must be action or screen"}, status=400)
+    # ?agent=<id>: that agent's card (your last action toward it, its own items); absent = the fleet card.
+    agent = request.query.get("agent")
+    if agent is not None and not _AWAY_AGENT_RE.fullmatch(agent):
+        return _json({"ok": False, "error": "agent must be an agent id"}, status=400)
     agents = _agents_cache["data"] or []
 
     def _build():
         store = ApprovalStore(); store.migrate()
-        return AW.build(ORCH_DIR, agents, store.pending_to_notify(), mode=mode, scan=_away_scan)
+        return AW.build(ORCH_DIR, agents, store.pending_to_notify(), mode=mode, scan=_away_scan, agent=agent)
     return _json(await asyncio.get_event_loop().run_in_executor(None, _build))
 
 

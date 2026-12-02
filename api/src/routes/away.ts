@@ -1,7 +1,7 @@
 /**
  * The "While you were away" card for the web dashboard (RFC 0002, docs/rfcs/0002-away-card.md).
  *
- *   GET  /api/away?anchor=action|screen  -> gateway GET /away
+ *   GET  /api/away?anchor=action|screen[&agent=<id>]  -> gateway GET /away (with agent: that agent's card)
  *   POST /api/presence {client_id, label}  -> gateway POST /presence {"foreground": true, "surface": "web", ...}
  *
  * Thin bearer-holding forwarders: the browser never sees the gateway token, and the web dashboard carries no
@@ -32,6 +32,8 @@ export function defaultAwayDeps(): AwayDeps {
 }
 
 const ANCHORS = new Set(['action', 'screen']);
+/** An agent id, as the gateway's handle_away accepts it. */
+const AGENT_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/;
 
 function cut(v: unknown, n: number): string | undefined {
   if (typeof v !== 'string') return undefined;
@@ -58,7 +60,13 @@ export function createAwayRouter(deps: AwayDeps = defaultAwayDeps()): Router {
   router.get('/away', async (req, res) => {
     const anchor = String(req.query.anchor || 'action');
     if (!ANCHORS.has(anchor)) { res.status(400).json({ ok: false, error: 'anchor must be action or screen' }); return; }
-    await forward(res, `/away?anchor=${anchor}`, { method: 'GET' });
+    // ?agent=<id>: that agent's card (your last action toward it, its own items); absent = the fleet card.
+    const agent = req.query.agent;
+    if (agent !== undefined && (typeof agent !== 'string' || !AGENT_ID.test(agent))) {
+      res.status(400).json({ ok: false, error: 'agent must be an agent id' }); return;
+    }
+    const one = typeof agent === 'string' ? `&agent=${encodeURIComponent(agent)}` : '';
+    await forward(res, `/away?anchor=${anchor}${one}`, { method: 'GET' });
   });
 
   router.post('/presence', async (req, res) => {
