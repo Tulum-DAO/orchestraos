@@ -6,6 +6,10 @@
 const API_BASE = '/api';
 export const SAFE_SUBAGENT_ID = /^[a-f0-9]{6,40}$/;
 
+/** How many items a seat's chat asks for when it opens (and on its stream and poll): the newest window only; scrolling
+ *  up reads the rest a page at a time. A surface that cannot page keeps its own larger number. */
+export const CHAT_WINDOW = 40;
+
 export interface TranscriptUrlOpts { limit: number; stream?: boolean; subagentId?: string }
 
 export function transcriptUrl(agentId: string, { limit, stream, subagentId }: TranscriptUrlOpts): string {
