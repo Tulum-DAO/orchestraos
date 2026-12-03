@@ -56,6 +56,62 @@ const MENU_FETCH_MAX = 12;
 const MENU_SHARE_TTL_MS = 10_000;
 const menuShare = new Map<string, { at: number; menu: unknown }>();
 
+// A menu answered here leaves the feed at once, not when the gateway's next sweep (~6 s, served up to 15 s old) stops
+// flagging it: the card a client drew from pending_menu stayed answerable for ~6 s after the answer landed (gm
+// msg_1c44be46, recording 12-03 10:21). session -> when its menu was answered (ms). A read that STARTED before that
+// read the old screen.
+const answeredAt = new Map<string, number>();
+const ANSWERED_KEEP_MS = 60_000;
+// The gateway stamps /agents with as_of, when its sweep FINISHED; the sweep read the screens up to this long before.
+const GW_SWEEP_SPAN_MS = 10_000;
+
+/**
+ * Drop the menu a read took before it was answered. Pure, for tests: mutates `data` for every session in `answered`
+ * whose answer came after `readStartedAt`; the menu and the gateway's has_pending_menu flag both go, and a seat held on
+ * that menu (waiting_permission) reads as working, since the answer was typed into it. Returns the sessions it changed.
+ */
+export function stripAnsweredMenus(data: Map<string, DetectorStatus>, answered: Map<string, number>,
+  readStartedAt: number): string[] {
+  const changed: string[] = [];
+  for (const [session, at] of answered) {
+    const d = data.get(session);
+    if (!d || !(d.pending_menu || d.has_pending_menu) || at < readStartedAt) continue;
+    delete d.pending_menu;
+    delete d.has_pending_menu;
+    if (d.state === 'waiting_permission') { d.state = 'working'; d.activity = 'Answer received'; }
+    changed.push(session);
+  }
+  return changed;
+}
+
+/** What a seat in 'waiting_permission' waits on: 'permission' for a permission prompt on screen, 'question' for any
+ *  other menu (an AskUserQuestion, a plan choice), null when no menu is read or the seat is not waiting. */
+export function waitingFor(d: { state?: string; pending_menu?: unknown }): 'question' | 'permission' | null {
+  if (d.state !== 'waiting_permission') return null;
+  const menu = d.pending_menu as { kind?: string } | null | undefined;
+  if (!menu || typeof menu !== 'object') return null;
+  return menu.kind === 'permission' ? 'permission' : 'question';
+}
+
+function liveAnswers(now: number): Map<string, number> {
+  for (const [s, at] of answeredAt) if (now - at > ANSWERED_KEEP_MS) answeredAt.delete(s);
+  return answeredAt;
+}
+
+/** When the menu on `session` was answered here, within the last minute; undefined otherwise. */
+export function menuAnsweredAt(session: string, now = statusDeps.now()): number | undefined {
+  return liveAnswers(now).get(session);
+}
+
+/** The menu on `session` was just answered (the gateway took the key): drop it from the snapshot and the shared
+ *  reads now, and refresh on the next read. */
+export function noteMenuAnswered(session: string, now = statusDeps.now()): void {
+  liveAnswers(now).set(session, now);
+  menuShare.delete(session);
+  stripAnsweredMenus(cache.data, new Map([[session, now]]), -Infinity);
+  cache = { ...cache, at: 0 };
+}
+
 // Kept so agent-status.lag.test.ts still typechecks after this overlay. The live
 // path no longer event-busts into a full-fleet scan; the gateway is the source.
 const CACHE_TTL_MS = Number(process.env.AGENT_STATUS_TTL_MS) || 3_000;
@@ -143,6 +199,9 @@ async function fromGateway(includeMenus = true): Promise<Map<string, DetectorSta
     const rows: any[] = Array.isArray(body?.agents) ? body.agents : [];
     const map = new Map<string, DetectorStatus>();
     for (const row of rows) { const st = gatewayRowToStatus(row); if (st) map.set(st.session, st); }
+    // A sweep with no as_of is taken as older than any answer: its flag is never trusted over one.
+    const sweptAt = typeof body?.as_of === 'number' ? body.as_of * 1000 : -Infinity;
+    stripAnsweredMenus(map, liveAnswers(statusDeps.now()), sweptAt - GW_SWEEP_SPAN_MS);
     if (includeMenus) {
       const menus = [...map.values()].filter((st) => st.has_pending_menu).slice(0, MENU_FETCH_MAX);
       await Promise.all(menus.map(async (st) => {
@@ -169,6 +228,7 @@ export async function fetchGatewayMenus(sessions: string[]): Promise<Map<string,
   const out = new Map<string, unknown>();
   if (!token || !sessions.length) return out;
   const headers = { Authorization: `Bearer ${token}` };
+  const started = statusDeps.now();
   await Promise.all(sessions.slice(0, MENU_FETCH_MAX).map(async (session) => {
     try {
       const s = await statusDeps.fetch(
@@ -178,6 +238,8 @@ export async function fetchGatewayMenus(sessions: string[]): Promise<Map<string,
       out.set(session, (j && j.pending_menu) ? j.pending_menu : null);
     } catch { /* uncomputed: caller keeps its last value */ }
   }));
+  // A read that started before the seat's menu was answered may show the answered menu: never hand it on.
+  for (const [session, at] of liveAnswers(statusDeps.now())) if (at >= started && out.get(session)) out.set(session, null);
   const at = statusDeps.now();
   for (const [session, menu] of out) menuShare.set(session, { at, menu });
   return out;
@@ -243,6 +305,7 @@ export function _resetStatusCache(): void {
   refreshing = null;
   lastScanAt = 0;
   menuShare.clear();
+  answeredAt.clear();
 }
 
 export function detectorCacheAgeMs(): number {

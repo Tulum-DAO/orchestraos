@@ -32,7 +32,7 @@ import os from 'os';
 import chokidar from 'chokidar';
 import type { Response } from 'express';
 import { dataDir } from '../lib/config.js';
-import { fetchGatewayStates, fetchGatewayMenus, type DetectorStatus } from './agent-status.js';
+import { fetchGatewayStates, fetchGatewayMenus, menuAnsweredAt, waitingFor, type DetectorStatus } from './agent-status.js';
 import { gatewayChips } from '../lib/gatewayChips.js';
 import {
   buildNeedsYou, countPendingApprovalsByAgent, countPendingQuestionsByAgent, countInboxByAgent,
@@ -72,6 +72,7 @@ type LiveEvent = {
   activity?: string;
   has_pending_menu?: boolean;
   pending_menu?: unknown;
+  waiting_for?: 'question' | 'permission' | null;
   needs_you?: NeedsYouCounts;
   tool?: string;
   context_pct?: string;
@@ -152,6 +153,7 @@ export function fingerprint(ev: LiveEvent): string {
     has_pending_menu: ev.has_pending_menu,
     tool: ev.tool || '',
     pending: menuIdentity(ev.pending_menu),
+    waiting_for: ev.waiting_for ?? null,
     needs_you: ev.needs_you,
     context_pct: ev.context_pct || '',
     context_left_pct: ev.context_left_pct ?? null,
@@ -167,6 +169,11 @@ const menuCache = new Map<string, MenuCacheEntry>();
 /** A screen read as cached: `flagged` is the gateway's has_pending_menu on the tick it was read. */
 export function menuRead(at: number, menu: unknown, flagged: boolean): MenuCacheEntry {
   return { at, computed: true, has: !!menu || flagged, menu: menu ?? null, flagged };
+}
+
+/** A screen read taken at or before the seat's menu was answered shows the answered menu: the poller forgets it. */
+export function readBeforeAnswer(cached: MenuCacheEntry | undefined, answeredAt: number | undefined): boolean {
+  return !!cached && answeredAt !== undefined && cached.at <= answeredAt;
 }
 
 /** A gateway row is a real computation both ways: it carries has_pending_menu only when the detector's sweep saw a
@@ -234,6 +241,7 @@ async function pollGatewayOnce(): Promise<void> {
     const toRefresh: string[] = [];
     for (const [session, st] of map) {
       if (!st || !session) continue;
+      if (readBeforeAnswer(menuCache.get(session), menuAnsweredAt(session, now))) menuCache.delete(session);
       const prev = lastGatewayEvents.find((e) => e.seat === session);
       const statusChanged = !!prev && prev.status !== st.state;
       const flagged = !!(st.has_pending_menu || detectorNeedsYou(st.state));
@@ -265,6 +273,7 @@ async function pollGatewayOnce(): Promise<void> {
       const prev = lastGatewayEvents.find((e) => e.seat === session);
       const ev = eventFromDetector(session, st);
       attachCachedMenu(ev, st, prev, menuCache.get(session), now);
+      ev.waiting_for = waitingFor({ state: st.state, pending_menu: ev.pending_menu });
       const chip = (ev.id && gatewayChips.current().get(ev.id)) || gatewayChips.current().get(session);
       const left = chip?.context_left_pct;
       if (typeof left === 'number' && Number.isFinite(left) && left >= 0 && left < 100) {
