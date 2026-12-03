@@ -51,11 +51,19 @@ ORPHAN_DISARM_AFTER = 3
 # and g15's pred4 green OOM-died at boot under swap thrash. This caps how many greens may be booting
 # CONCURRENTLY (complements spawn_green's per-spawn RAM floor: that bounds ONE spawn, this bounds N).
 MAX_CONCURRENT_GREENS = 2
+# The cap bounds the EXPENSIVE phase (spawn + hydrate) only, so it counts PREWARMING greens. A READY
+# green (waiting for a work boundary or a lull) releases its slot: otherwise a few long-held READY
+# greens pin every slot for hours while every other seat past the prewarm line is deferred each beat.
+# RAM is bounded separately: past MAX_READY_GREENS resident greens (READY or SWAPPING) fleet-wide,
+# no new PREWARMING. Worst case resident = MAX_READY_GREENS + the cap.
+MAX_READY_GREENS = 6
 # A green is "in-flight" (resident RAM, not yet promoted-or-reaped) while its seat is in one of these
 # states. Counting by STATE is provider-agnostic (no runtime literal). DRAINED = reaped/complete;
 # DEGRADED (effects-incomplete) is reaped by the same-beat completion phase or handled by the orphan
 # path, so it is not counted here.
 _INFLIGHT_STATES = ("PREWARMING", "READY", "SWAPPING")
+_PREWARM_STATES = ("PREWARMING",)            # counted against the fan-out cap
+_READY_STATES = ("READY", "SWAPPING")        # counted against the READY ceiling
 
 
 def _effective_max_concurrent_greens():
@@ -71,6 +79,38 @@ def _effective_max_concurrent_greens():
     except (TypeError, ValueError):
         return MAX_CONCURRENT_GREENS
     return v if v >= 1 else MAX_CONCURRENT_GREENS
+
+
+def _effective_max_ready_greens():
+    """The READY ceiling = MAX_READY_GREENS unless BG_MAX_READY_GREENS overrides it. Same fail-SAFE
+    parse as _effective_max_concurrent_greens: malformed/absent/<1 falls back to the constant."""
+    raw = os.environ.get("BG_MAX_READY_GREENS")
+    if raw is None:
+        return MAX_READY_GREENS
+    try:
+        v = int(raw)
+    except (TypeError, ValueError):
+        return MAX_READY_GREENS
+    return v if v >= 1 else MAX_READY_GREENS
+
+
+def _fleet_ready_count(wal_dir, roots, read_state):
+    """READY/SWAPPING greens FLEET-WIDE, for the READY ceiling: every lineage with a bg state file,
+    not only this beat's drive candidates. An armed-but-unobservable or excluded root can still hold
+    a resident READY green. An unreadable state counts as none."""
+    names = set(roots)
+    try:
+        names |= {f[:-len(".bg.json")] for f in os.listdir(wal_dir) if f.endswith(".bg.json")}
+    except OSError:
+        pass
+    n = 0
+    for r in names:
+        try:
+            if read_state(r) in _READY_STATES:
+                n += 1
+        except Exception:  # noqa: BLE001 -- one bad state file never breaks the beat
+            pass
+    return n
 
 
 def _append_fleet_beat_log(orchestra_dir, line):
@@ -1088,9 +1128,10 @@ def bg_supervise_fleet(agents, *, orchestra_dir, wal_dir, now,
     arm-card precondition), plus ``green_ingested_seq_fn`` / ``blue_wal_event_count_fn``
     (None => BgArm's seams / real-WAL-reader fallback, unchanged). Plus the MAX_CONCURRENT_GREENS
     fan-out cap: a SOLO seat that would boot a NEW green is DEFERRED (fail-SAFE, ``reason=fanout:cap``)
-    when in-flight greens >= cap; forced (supervised/death) drives NEVER hit the cap."""
+    when PREWARMING greens >= cap, or (``reason=fanout:ready-ceiling``) when READY/SWAPPING greens >=
+    the READY ceiling; forced (supervised/death) drives NEVER hit either bound."""
     summary = {"armed": 0, "acted": 0, "failed": 0, "disarmed": 0, "alarms": 0,
-               "deferred_fanout": 0}
+               "deferred_fanout": 0, "deferred_ready_ceiling": 0}
 
     # inv 3 + inv 5: one is_armed stat/agent, then short-circuit. This is the whole
     # unarmed-beat cost — no arm, no seams, no state write when nothing is armed.
@@ -1118,7 +1159,9 @@ def bg_supervise_fleet(agents, *, orchestra_dir, wal_dir, now,
            else _effective_max_concurrent_greens())
     read_state = inflight_state_fn or (
         lambda r: BgStateStore(wal_dir, r).read().get("state"))
-    inflight = sum(1 for r in roots if read_state(r) in _INFLIGHT_STATES)
+    ready_cap = _effective_max_ready_greens()
+    inflight = sum(1 for r in roots if read_state(r) in _PREWARM_STATES)  # booting greens (cap)
+    ready = _fleet_ready_count(wal_dir, roots, read_state)                # resident greens (ceiling)
     # B3 hook adoption: bind the LIVE provider-agnostic green waker PER-ROOT unless a caller
     # injected one (tests). None does NOT mean legacy at the beat (see docstring).
     if green_wake_fn is None:
@@ -1135,16 +1178,20 @@ def bg_supervise_fleet(agents, *, orchestra_dir, wal_dir, now,
             # NOT a failure (acting blind would be worse than waiting; and a false
             # failure here would wrongly march an idle seat toward disarm).
             continue
-        # B3 FAN-OUT CAP: a SOLO seat that would boot a NEW green is DEFERRED when in-flight
-        # greens >= cap (fail-SAFE — the seat stays SOLO, a freed slot admits it a later tick).
+        # B3 FAN-OUT CAP: a SOLO seat that would boot a NEW green is DEFERRED when PREWARMING
+        # greens >= cap or resident READY greens >= the READY ceiling (fail-SAFE — the seat stays
+        # SOLO, a freed slot admits it a later tick).
         # Forced roots (supervised / death-safety drives) BYPASS the cap — it NEVER blocks the
         # safety path. An already-in-flight seat (PREWARMING/READY/SWAPPING) is always driven to
         # completion (it already holds its slot).
         state_before = read_state(root)
-        if root not in force and state_before == "SOLO" and inflight >= cap:
-            log_fn(f"reason=fanout:cap root={root} inflight={inflight} cap={cap} "
-                   f"(deferring SOLO->PREWARMING; freed slot admits it later)")
+        if root not in force and state_before == "SOLO" and (inflight >= cap or ready >= ready_cap):
+            _why = "fanout:cap" if inflight >= cap else "fanout:ready-ceiling"
+            log_fn(f"reason={_why} root={root} prewarming={inflight} cap={cap} ready={ready} "
+                   f"ready_cap={ready_cap} (deferring SOLO->PREWARMING; freed slot admits it later)")
             summary["deferred_fanout"] += 1
+            if _why == "fanout:ready-ceiling":
+                summary["deferred_ready_ceiling"] += 1
             continue
         # (d) PRUNE-ON-FAIL: track the provisional green this beat MIGHT register so the
         # firewall can prune it on a fail-closed raise (None until obs resolves the gen).
@@ -1207,10 +1254,6 @@ def bg_supervise_fleet(agents, *, orchestra_dir, wal_dir, now,
             log_fn(f"decision root={root} ctx={_ctx if _ctx is None else round(_ctx, 4)} "
                    f"ctx_source={obs.get('ctx_source')} {state_before}->{_state_after} "
                    f"reason={_reason} decide={_decide}")
-            # B3 within-beat fan-out accounting: a seat that just went SOLO -> in-flight
-            # (booted a green this beat) consumes a slot for the seats still to come this tick.
-            if state_before == "SOLO" and _state_after in _INFLIGHT_STATES:
-                inflight += 1
             # v2-1 COMPLETION PHASE (gm bar #5): a swap via the async effects-
             # incomplete seam leaves DEGRADED without reaping Blue. Drive the
             # completion pass (reap as a bounded effect -> DRAINED) INSIDE this
@@ -1255,4 +1298,15 @@ def bg_supervise_fleet(agents, *, orchestra_dir, wal_dir, now,
                 disarm_fn(root)
                 _reset_failures(wal_dir, root)
                 summary["disarmed"] += 1
+        finally:
+            # B3 within-beat fan-out accounting, ONCE per root on EVERY exit (driven or failed +
+            # pruned), by the seat's state move this beat: SOLO -> PREWARMING takes a cap slot for
+            # the seats still to come this tick; PREWARMING -> READY frees it and takes a
+            # READY-ceiling place; a swap, drain or prune frees its place.
+            try:
+                _end = read_state(root)
+            except Exception:  # noqa: BLE001 -- unreadable: assume no move (fail-safe)
+                _end = state_before
+            inflight += (_end in _PREWARM_STATES) - (state_before in _PREWARM_STATES)
+            ready += (_end in _READY_STATES) - (state_before in _READY_STATES)
     return summary
