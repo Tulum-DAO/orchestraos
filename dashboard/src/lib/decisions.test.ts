@@ -161,8 +161,8 @@ test('the outcome row: choice · who · where · when · delivery speed', () => 
 });
 
 test('the same answer to the same menu twice in one turn folds to one row; another turn, answer or menu does not', () => {
-  const Q = "When a superpartner overrides a partner's setting for one of that partner's clients, can it go HIGHER than what the partner set?";
-  const menu = { options: [{ n: '1', label: 'Yes, override replaces' }] };
+  const Q = 'Keep the old setting, or replace it?';
+  const menu = { options: [{ n: '1', label: 'Replace it' }] };
   const ans = (id: string, at: string, over: Partial<Decision> = {}) => d({ id, kind: 'menu_answer', state: 'answered', question: Q,
     menu, answer: 'answer', option_n: '1', created_at: at, answered_at: at, ...over });
   const a1 = ans('menu-answer-1796084753454-29', '2026-12-01T00:25:53.454Z');

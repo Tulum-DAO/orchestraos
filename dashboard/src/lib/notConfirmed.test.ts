@@ -43,4 +43,6 @@ test('wiring: the multi-part card answers through submitOutcome (it stays open o
   assert.match(src, /if \(!err\) \{ setS\(\{ \.\.\.state, at: 0 \}\); setPhase\('done'\); return; \}\n\s+sent\.current = false;\n\s+setProblem\(err\); setPhase\('answer'\);/);
   const lib = readFileSync(new URL('./menuSubmit.ts', import.meta.url), 'utf8');
   assert.match(lib, /return submitOutcome\(status, reply\);/, 'the tick-box card too');
+  const card = readFileSync(new URL('../components/chat/OptionsMenuCard.tsx', import.meta.url), 'utf8');
+  assert.match(card, /multi: true/, 'a tick-box menu takes several ticks');
 });

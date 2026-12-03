@@ -85,6 +85,8 @@ export default function OptionsMenuCard({ agentId, menu, status }: { agentId: st
   const words = !isPermission && canSendWords(options);
   const lean = menu.selected_n && menu.options.some((o) => o.n === menu.selected_n) ? menu.selected_n : null;
   const parts = onePart(menu.question || 'The agent is asking', options, { words, lean });
+  // A tick-box menu takes several ticks. Words are not armed on that route.
+  const tickParts = onePart(menu.question || 'The agent is asking', options, { words: false, multi: true, lean });
 
   const submit = async (answers: PartAnswer[]): Promise<string | null> => {
     const statusAtPick = atPick.current;
@@ -101,7 +103,11 @@ export default function OptionsMenuCard({ agentId, menu, status }: { agentId: st
       }
       const r = await sendAgentKey(agentId, body.option_n!, true, expect);
       if (r.status === 200 && r.ok) { setDone(true); answered(statusAtPick); return null; }
-      if (r.status === 409) return r.reason === 'instance_mismatch' ? REPLACED : GONE;
+      if (r.status === 409) {
+        if (r.reason === 'instance_mismatch') return REPLACED;
+        answered(statusAtPick);
+        return GONE;
+      }
       if (r.status === 403) return r.error || 'That key is not enabled yet.';
       if (r.status === 428) return r.confirm_text || 'Confirmation required — send again.';
       return r.error || 'Could not send — try again.';
@@ -115,7 +121,11 @@ export default function OptionsMenuCard({ agentId, menu, status }: { agentId: st
     try {
       const r = await dismissAgentMenu(agentId, expect);
       if (r.status === 200 && r.ok) { setDismissed(true); answered(statusAtPick); return null; }
-      if (r.status === 409) return r.reason === 'instance_mismatch' ? REPLACED : GONE;
+      if (r.status === 409) {
+        if (r.reason === 'instance_mismatch') return REPLACED;
+        answered(statusAtPick);
+        return GONE;
+      }
       return r.error || 'Could not dismiss — try again.';
     } catch {
       return 'Network error — try again.';
@@ -134,7 +144,9 @@ export default function OptionsMenuCard({ agentId, menu, status }: { agentId: st
   if (menu.checkbox) {
     return (
       <div className="mt-1">
-        <CheckboxMenuAnswer agentId={agentId} cardId={card?.id ?? null} parts={parts} onDismiss={dismiss} dismissed={dismissed} beginAnswer={beginAnswer} />
+        <CheckboxMenuAnswer key={menuKey} agentId={agentId} cardId={card?.id ?? null} parts={tickParts} title={menu.question || 'The agent is asking'}
+          context={menu.context ? <div className="text-px13 font-mono break-words text-card-foreground/85">{menu.context}</div> : null}
+          onDismiss={dismiss} dismissed={dismissed} onAnswered={() => setDone(true)} beginAnswer={beginAnswer} />
       </div>
     );
   }

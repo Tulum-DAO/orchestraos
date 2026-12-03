@@ -600,10 +600,12 @@ export function MultiPartAnswer({ agentId, agentName, cardId, onDismiss, dismiss
 }
 
 /** A tick-box menu: posts every tick at once. Same outcome rule as the multi-part card. */
-export function CheckboxMenuAnswer({ agentId, cardId, parts, onDismiss, dismissed, onAnswered, beginAnswer }: {
+export function CheckboxMenuAnswer({ agentId, cardId, parts, title, context, onDismiss, dismissed, onAnswered, beginAnswer }: {
   agentId: string;
   cardId: string | null;
   parts: MenuPart[];
+  title?: string;
+  context?: ReactNode;
   onDismiss?: () => Promise<string | null>;
   dismissed?: boolean;
   onAnswered?: () => void;
@@ -619,7 +621,11 @@ export function CheckboxMenuAnswer({ agentId, cardId, parts, onDismiss, dismisse
     return <Frame title={agentId} dimmed><div className="px-3.5 pb-3 pt-1 text-xs text-muted-foreground">Dismissed</div></Frame>;
   }
   return (
-    <QuestionCard title={agentId} parts={parts} onSubmit={submit} onDismiss={onDismiss}
+    <QuestionCard title={title || agentId} context={context} parts={parts} onSubmit={async (answers) => {
+      const problem = await submit(answers);
+      if (!problem) onAnswered?.();
+      return problem;
+    }} onDismiss={onDismiss}
       waiting={cardId ? null : 'You can answer in a moment, once this question reaches the server.'} />
   );
 }

@@ -6,11 +6,9 @@
  * readings and the page never showed "working", or showed it after the reply had landed. The
  * stream re-broadcasts telemetryd's realtime/status.json within a second of a change.
  *
- * It decides ONE thing, working vs idle. Its words are telemetryd's, not the detector's
- * (streaming / computing / idle / stalled / waiting_permission / offline_crashed), so they are
- * mapped here. Everything else keeps coming from the poll, which carries what the stream does not:
- * a pending menu, unsent text in the agent's box, a stopped or retired seat. So the overlay only
- * replaces a detector reading that is itself working or idle, never a menu, a draft or a stop.
+ * It lays working/idle over a detector reading that is itself working or idle, and a newer held
+ * prompt over that same replaceable set. A stopped, retired, stranded or queued row is never
+ * replaced. A held reading older than the list read is not laid over either.
  */
 
 /** telemetryd word -> the dashboard's; anything else is not the stream's call. */
@@ -63,7 +61,8 @@ export function overlayLiveStatus<T extends AgentLike>(agents: readonly T[], liv
       const status = word === 'working' && a.status === 'thinking' ? a.status : word;
       if (status !== a.status) next = { ...a, status };
     }
-    if (holds(seat.status, seat.pending_menu, seat.has_pending_menu) && !holds(next.status, next.pending_menu, next.has_pending_menu)) {
+    // Only a replaceable row (working, thinking, idle). A stop, a draft or a retired seat keeps the list.
+    if (REPLACEABLE.has(next.status ?? '') && holds(seat.status, seat.pending_menu, seat.has_pending_menu) && !holds(next.status, next.pending_menu, next.has_pending_menu)) {
       return {
         ...next,
         status: seat.status,

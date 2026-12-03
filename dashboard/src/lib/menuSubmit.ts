@@ -52,7 +52,7 @@ export async function answerCheckboxMenu(agentId: string, cardId: string | null,
   post: typeof postJson = postJson): Promise<string | null> {
   if (!cardId) return 'You can answer in a moment, once this question reaches the server.';
   const body = checkboxSubmit(answers, cardId);
-  if (!body) return 'Tick at least one choice, or type your own words.';
+  if (!body) return 'Tick at least one choice.';
   const { status, body: reply } = await post(`/api/agents/${encodeURIComponent(agentId)}/menu-submit`, body);
   return submitOutcome(status, reply);
 }

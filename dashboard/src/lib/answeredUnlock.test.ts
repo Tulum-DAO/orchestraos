@@ -7,7 +7,7 @@ import { ANSWER_HOLD_MS, answeredHolds, menuKey } from './answeredMenu.ts';
 import { composerGate } from './composerGate.ts';
 
 const src = (p: string) => readFileSync(new URL(p, import.meta.url), 'utf8');
-const MENU = { question: 'Which should I build for D17?', context: '', options: [{ n: '1', label: 'Drafts only on expiry' }, { n: '2', label: 'Keep working' }] };
+const MENU = { question: 'Which option?', context: '', options: [{ n: '1', label: 'First' }, { n: '2', label: 'Second' }] };
 const OTHER = { question: 'Push the audience now?', context: '', options: [{ n: '1', label: 'Yes' }, { n: '2', label: 'No' }] };
 
 test('the server still reports the answered menu (and waiting): the composer is free, a send waits', () => {
@@ -130,5 +130,5 @@ test('wiring: the list read records when it started; a confirmed dismiss frees t
   assert.match(hook, /\}, \[q\.data, q\.dataUpdatedAt, live\]\);/);
   const card = src('../components/chat/OptionsMenuCard.tsx');
   assert.match(card, /if \(r\.status === 200 && r\.ok\) \{ setDismissed\(true\); answered\(statusAtPick\); return null; \}/);
-  assert.match(card, /if \(r\.status === 409\) return r\.reason === 'instance_mismatch' \? REPLACED : GONE;/);
+  assert.match(card, /if \(r\.reason === 'instance_mismatch'\) return REPLACED;\s*answered\(statusAtPick\);\s*return GONE;/);
 });

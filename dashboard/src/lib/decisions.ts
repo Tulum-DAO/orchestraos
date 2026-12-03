@@ -175,10 +175,6 @@ export function anchorIndex(nodes: GroupedNode[], d: Decision): number {
   return i;
 }
 
-/** The conversation with each decision placed at its anchor (anchorIndex), in filing order.
- *  `cutAbove`: the nodes start partway through the thread (older pages not read yet). A card filed before the first
- *  of them that none of them names belongs up there, so it waits above everything (not at the end of the first turn shown, from where it
- *  would jump up past what the reader is looking at when its page lands). */
 /** One in-agent menu answer's identity for folding: what was asked (with its options), what was chosen, by whom. */
 function menuAnswerKey(d: Decision): string | null {
   if (d.kind !== 'menu_answer') return null;
@@ -188,6 +184,10 @@ function menuAnswerKey(d: Decision): string | null {
   return JSON.stringify([(d.question || '').trim(), menu, d.answer ?? '', d.option_n ?? '', (d.answer_text || '').trim(), d.answered_by ?? '']);
 }
 
+/** The conversation with each decision placed at its anchor (anchorIndex), in filing order.
+ *  `cutAbove`: the nodes start partway through the thread (older pages not read yet). A card filed before the first
+ *  of them that none of them names belongs up there, so it waits above everything (not at the end of the first turn shown, from where it
+ *  would jump up past what the reader is looking at when its page lands). */
 export function interleave(nodes: GroupedNode[], decisions: Decision[], { cutAbove = false } = {}): FeedEntry[] {
   const after = new Map<number, Decision[]>();
   const ds = [...decisions].sort((a, b) => Date.parse(a.created_at) - Date.parse(b.created_at));
