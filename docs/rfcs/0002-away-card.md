@@ -116,6 +116,50 @@ No anchor at all (a fresh install): `anchor: null`, and the card falls back to "
 - **Rules path** (no brain configured, or the call failed): the first three `moved` items joined as a sentence. `source` says which one ran, so a client can show it honestly.
 - Cost: at most one brain call per new anchor, so a handful a day.
 
+### 5.4a Only after a while without input (2026-12-02)
+
+The operator's rule: the card appears only after a certain time with no input from them. Every answer carries
+`away_for_s`, the seconds since the operator's last input anywhere, and `show`. Input is counted only on positive
+evidence that a person made it: a message they sent any agent (the whole ledger and its rotated file; never an
+automated send), an answer on any card, a voice call (now, while it is live), a live terminal they attached (now,
+while it is open), or an answer to a live menu that carries a device or came from the web (a bare fleet-bearer
+answer, which an agent can make, never counts; a web answer counts only when it names who answered).
+A call journal left live longer than 4 hours counts from its start. `away_for_s` is `null` when there has been no
+input yet.
+`show` is true when `away_for_s >= min_away_s`, or when there has been no input yet. Every answer carries `min_away_s` itself,
+so an app can decide on foreground whether to ask at all. `min_away_s` comes from
+`orchestra.toml` `[away] min_away_s`: whole seconds, default 1800, re-read when the file changes. With `show`
+false the answer keeps its anchor and `moved_count` but sends `moved: []`, `summary: null`, `down_now: []` and
+`cards: []`, and the client draws nothing.
+
+### 5.4b Since you last looked (2026-12-02)
+
+The operator's second rule: the card says what happened since they last LOOKED, not since their last message.
+The client keeps its own last-presence time (the last mouse move, scroll, key, click or visible tab, or the app
+coming to the foreground) and sends it: the web calls `GET /api/away?agent=<id>&since=<iso>`, and the apps call the
+gateway's `GET /away?agent=<id>&since=<iso>` directly. Both get the same body, because the gateway builds the whole
+card (`scripts/away.py` `build`) and `/api/away` only forwards to it. A missing `since` falls back to the anchor
+(the last message), a `since` later than now is ignored, and a malformed one, or one without a zone (`Z` or an
+offset), gets a 400.
+
+- `moved` is counted from `since`. Its summary is the rules sentence, never cached nor handed to the brain (a
+  `since` moves with every look).
+- `cards[] {id, title, state: waiting|answered, at}` lists cards filed for the operator that still wait and cards
+  they answered in that window, up to 10, newest first. A dismissed card is not an answer. Lineage cards never
+  appear.
+- `replies[] {ts, one_line}`, on one agent's card only, lists every reply that agent's chat drew for the operator
+  since then, newest first, up to 20. Each line is at most 140 characters. The gateway reads them from the API's
+  `GET /api/agents/<id>/replies?since=<iso>`, which uses the chat's own reading of the conversation (stitched across
+  generations, only what the chat shows the operator, wake replies dropped) and passes every reply through the
+  secret redactor. `replies_count` gives the total, `replies_answers` the turns they came in, and `replies_partial` is true when the
+  read window ended before `since` or the replies could not be read (2 s timeout).
+- `deliverables[] {title, url}` are the links in those replies, up to 10.
+- `in_short` is one line counting answers (turns, not lines), cards waiting, cards answered, links and other items. "Nothing moved
+  since then." is said only when all of these are empty. When the replies could not be read, it says so instead.
+  A rules summary that says "Nothing moved" while anything landed is replaced by `in_short`.
+
+While `show` is false these lists are empty, `in_short` is null, no chat is read and nothing is written.
+
 ### 5.5 `/briefing` and `/voice-memory` stay
 
 Shipped apps read it. It keeps its shape and gets two honesty fixes in the same PR:

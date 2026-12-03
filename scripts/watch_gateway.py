@@ -4086,6 +4086,27 @@ def _away_scan(data: bytes):
 _AWAY_AGENT_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}")
 
 
+_AWAY_ZONED_RE = re.compile(r"(?:Z|[+-]\d{2}:?\d{2})$")
+AWAY_REPLIES_TIMEOUT_S = 2           # gm 12-02: past it the card says the replies could not be read
+
+
+def _away_replies(agent, start):
+    """One agent's replies since `start` (epoch) from the API's chat reader (GET /api/agents/<id>/replies, loopback,
+    redacted there): the away card's replies come from the same pipeline the chat draws with. None when unreadable.
+    Runs on the executor thread with the rest of the card."""
+    import urllib.parse
+    import urllib.request
+    import away as AW
+    url = (f"{API_URL}/api/agents/{urllib.parse.quote(agent, safe='')}/replies"
+           f"?since={urllib.parse.quote(AW.iso(start))}")
+    try:
+        with urllib.request.urlopen(url, timeout=AWAY_REPLIES_TIMEOUT_S) as r:
+            body = json.loads(r.read().decode("utf-8", "replace"))
+    except Exception:  # noqa: BLE001 -- the card says it could not read them
+        return None
+    return body if isinstance(body, dict) and body.get("ok") else None
+
+
 async def handle_away(request):
     """GET /away?anchor=action|screen: the "While you were away" card (RFC 0002, scripts/away.py).
     Read scope. Uses the agents cache, as /briefing does, so it never waits on a fleet scan."""
@@ -4100,11 +4121,18 @@ async def handle_away(request):
     agent = request.query.get("agent")
     if agent is not None and not _AWAY_AGENT_RE.fullmatch(agent):
         return _json({"ok": False, "error": "agent must be an agent id"}, status=400)
+    # ?since=<iso>: count what moved from the client's last-presence time, not your last action (Shaw rule 2).
+    since_q = request.query.get("since")
+    # With a zone ("Z" or an offset): an unzoned time would be UTC here and local time in a browser's parser.
+    since = AW.epoch(since_q) if since_q and len(since_q) <= 64 and _AWAY_ZONED_RE.search(since_q) else None
+    if since_q and since is None:
+        return _json({"ok": False, "error": "since must be an ISO 8601 time with a zone"}, status=400)
     agents = _agents_cache["data"] or []
 
     def _build():
         store = ApprovalStore(); store.migrate()
-        return AW.build(ORCH_DIR, agents, store.pending_to_notify(), mode=mode, scan=_away_scan, agent=agent)
+        return AW.build(ORCH_DIR, agents, store.pending_to_notify(), mode=mode, scan=_away_scan, agent=agent,
+                        since=since, replies_fn=_away_replies)
     return _json(await asyncio.get_event_loop().run_in_executor(None, _build))
 
 

@@ -29,6 +29,9 @@ LEDGER = ("state", "operator-actions.jsonl")
 PRESENCE = ("state", "away-presence.json")
 SURFACE = ("state", "arturo", "active-surface.json")
 SUMMARY_DIR = ("state", "away-summary")
+MENU_ANSWERS = ("state", "menu-answers.jsonl")   # the gateway's record of each live-menu answer (_record_menu_answer)
+# Shaw 12-02: the card appears only after this long without any input from you. orchestra.toml [away] min_away_s.
+AWAY_MIN_S_DEFAULT = 1800
 VOICE_CALLS = ("state", "voice-calls")
 PRESENCE_DEBOUNCE_S = 60
 SAID_MAX = 140
@@ -353,6 +356,35 @@ def down_now(data_dir, agents):
             and a.get("state") in ("crashed", "stopped")]
 
 
+CARDS_MAX = 10
+
+
+def cards_since(data_dir, at, pending_cards, agent=None, cap=CARDS_MAX):
+    """Cards since `at` (Shaw rule 2, 12-02): every card filed for you that still waits, and every card you
+    answered, newest first, up to `cap` (None: all of them, for counting). With `agent`, that agent's only.
+    Lineage cards never appear."""
+    mine = (lambda name: True) if agent is None else (lambda name: is_seat(name, agent))
+    out = []
+    for c in pending_cards:
+        t = epoch(c.get("created_at"))
+        if mine(c.get("from_agent")) and t is not None and t > at and not is_lineage(c.get("question")):
+            out.append({"id": c["id"], "title": _trim(c.get("question"), 100), "state": "waiting", "at": t})
+    # A dismissed card (status discarded: mark_discarded stamps answered_at and answered_by too) is not an answer.
+    sql = ("SELECT id, from_agent, question, answered_at FROM approval_requests WHERE answered_at IS NOT NULL "
+           "AND answered_by='operator' AND COALESCE(answer_surface,'') != 'agent_cli' "
+           "AND COALESCE(status,'') != 'discarded' AND answered_at > ?")
+    args = (iso(max(at - 1, 0)),)     # text compare across "Z"/"+00:00" and fractions: a second early, re-checked below
+    if agent is not None:
+        where, wargs = _seat_where("from_agent", agent)
+        sql, args = sql + where, args + wargs
+    for r in _rows(_p(data_dir, ("state", "tasks.db")), sql + " ORDER BY answered_at DESC LIMIT 50", args):
+        t = epoch(r.get("answered_at"))
+        if mine(r.get("from_agent")) and t is not None and t > at and not is_lineage(r.get("question")):
+            out.append({"id": r["id"], "title": _trim(r.get("question"), 100), "state": "answered", "at": t})
+    out.sort(key=lambda c: c["at"], reverse=True)
+    return [dict(c, at=iso(c["at"])) for c in (out if cap is None else out[:cap])]
+
+
 _NOT_DOWN_STATUSES = ("retired", "parked", "archived")
 
 
@@ -450,18 +482,254 @@ def store_summary(data_dir, aid, moved_count, text, source, *, scan):
 
 # ---- the card ---------------------------------------------------------------------------------------
 
-def build(data_dir, agents, pending_cards, *, mode="action", scan, write_brain=None, agent=None):
-    """The card. With `agent` (GET /away?agent=<id>): that agent's card: your last action toward it, its own
-    items since (up to MOVED_MAX_AGENT; moved_count counts up to 50 per source), its summary, and down_now for it alone,
-    and `agent`: the registry id it is for (a client draws a strip only when this names its chat's agent; an API
-    without ?agent= support answers the fleet card, which never carries it). Without: the fleet card, unchanged."""
-    card = _card(data_dir, agents, pending_cards, mode=mode, scan=scan, write_brain=write_brain, agent=agent)
-    if agent is not None:
-        card["agent"] = seat_root(agent)
+def _tail_json(path, n):
+    """The JSON object rows of a .jsonl file (its last n lines; every line when n is None); [] when unreadable."""
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            lines = f.readlines()
+            lines = lines if n is None else lines[-n:]
+    except OSError:
+        return []
+    out = []
+    for line in lines:
+        try:
+            e = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(e, dict):
+            out.append(e)
+    return out
+
+
+def _person_row(e):
+    """A ledger row a PERSON made (never automation: person false, or an unmarked row with no device and no surface)."""
+    person = e.get("person")
+    return person is not False and bool(person or e.get("device") or e.get("surface"))
+
+
+_TERMINAL_CACHE: dict = {}
+TERMINAL_OPEN_MAX_S = 12 * 3600   # an open with no close older than this is a dropped socket, not you typing
+CALL_LIVE_MAX_S = 4 * 3600        # a call journal still "live" this long after it started was never closed
+
+
+def _terminal_last(data_dir):
+    """{(target, device): (event, epoch)} of the newest person live-terminal row per seat and device, over the ledger
+    and its rotated file; cached on each file's (size, mtime)."""
+    base = _p(data_dir, LEDGER)
+    paths = [base + ".1", base]
+    key = []
+    for path in paths:
+        try:
+            st = os.stat(path)
+            key.append((path, st.st_size, st.st_mtime_ns))
+        except OSError:
+            key.append((path, None, None))
+    key = tuple(key)
+    hit = _TERMINAL_CACHE.get(str(data_dir))
+    if hit and hit[0] == key:
+        return hit[1]
+    out = {}
+    for path in paths:
+        for e in _tail_json(path, None):
+            if e.get("kind") != "terminal" or not _person_row(e):
+                continue
+            t = epoch(e.get("at"))
+            k = (e.get("target"), e.get("device"))
+            if t is not None and (k not in out or t >= out[k][1]):
+                out[k] = (e.get("event"), t)
+    _TERMINAL_CACHE[str(data_dir)] = (key, out)
+    return out
+
+
+def last_input_at(data_dir, now=None):
+    """Epoch of your last input ANYWHERE, or None. Counted only on positive evidence that a person made it:
+      - a message you sent any agent (the whole ledger and its rotated file; never an automated send)
+      - an answer on any card (answered_by operator)
+      - a voice call: its end, or now while it is still live (a journal left live past CALL_LIVE_MAX_S: its start)
+      - a live terminal you attached: its close, or now while it is still open (an open older than
+        TERMINAL_OPEN_MAX_S is a dropped socket)
+      - an answer to a live menu that carries a device, or came from the web and names who answered (a bare
+        fleet-bearer answer, which an agent can make, is never counted)"""
+    now = time.time() if now is None else now
+    times = []
+    answer = _answer_candidate(data_dir)
+    if answer:
+        times.append(answer["at"])
+    call = _call_candidate(data_dir)
+    if call:
+        live = (call.get("journal_outcome") or {}).get("state") == "working" and now - call["at"] <= CALL_LIVE_MAX_S
+        times.append(now if live else call["at"])
+    times += [epoch(at) for at in last_person_message_at(data_dir).values()]
+    for event, t in _terminal_last(data_dir).values():
+        times.append(now if event == "open" and now - t <= TERMINAL_OPEN_MAX_S else t)
+    for e in _tail_json(_p(data_dir, MENU_ANSWERS), None):
+        if e.get("device") or (e.get("surface") == "web" and str(e.get("by") or "").strip()):
+            times.append(epoch(e.get("at")))
+    times = [t for t in times if t is not None]
+    return min(max(times), now) if times else None
+
+
+_MIN_AWAY_CACHE = {}
+
+
+def min_away_s():
+    """orchestra.toml [away] min_away_s (ORCHESTRA_CONFIG, else <ORCHESTRA_ROOT or the repo>/orchestra.toml, as
+    push_tokens reads it), a whole number of seconds >= 0; else 1800. Re-read when the file changes, so it can be
+    tuned without a release or a restart."""
+    root = os.environ.get("ORCHESTRA_ROOT") or os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    cfg = os.environ.get("ORCHESTRA_CONFIG") or os.path.join(root, "orchestra.toml")
+    try:
+        key = (cfg, os.stat(cfg).st_mtime_ns) if cfg else None
+    except OSError:
+        key = None
+    if key is None:
+        return AWAY_MIN_S_DEFAULT
+    if _MIN_AWAY_CACHE.get("key") == key:
+        return _MIN_AWAY_CACHE["value"]
+    value = AWAY_MIN_S_DEFAULT
+    try:
+        import tomllib
+        with open(cfg, "rb") as fh:
+            raw = (tomllib.load(fh).get("away") or {}).get("min_away_s")
+        if isinstance(raw, int) and not isinstance(raw, bool) and raw >= 0:
+            value = raw
+    except Exception:   # noqa: BLE001 -- an unreadable config keeps the default, never a crash
+        pass
+    _MIN_AWAY_CACHE.update(key=key, value=value)
+    return value
+
+
+REPLIES_MAX = 20            # newest first; replies_count keeps the total
+DELIVERABLES_MAX = 10
+ONE_LINE = 140
+_MD_LINK = re.compile(r"\[([^\]]{1,200})\]\((https?://[^\s)]+)\)")
+_BARE_URL = re.compile(r"https?://[^\s<>()`]+")
+
+
+def one_line(text):
+    """A reply's first line of words: heading, quote and list marks, bold and code marks and link syntax dropped (an
+    issue number or a snake_case word is kept), cut at ONE_LINE."""
+    first = next((l.strip() for l in str(text or "").split("\n") if l.strip() and not l.strip().startswith("```")), "")
+    plain = re.sub(r"^(?:#{1,6}\s+|>\s*|[-*]\s+)+", "", first)
+    plain = re.sub(r"\s+", " ", re.sub(r"\*\*|__|`", "", _MD_LINK.sub(r"\1", plain))).strip()
+    plain = re.sub(r"\[([^\]]+)\]\([^)]*\)", r"\1", plain)
+    return plain if len(plain) <= ONE_LINE else plain[:ONE_LINE - 1].rstrip() + "…"
+
+
+def deliverables(replies):
+    """The links in the replies (oldest first in), newest reply first out, each once: a markdown link keeps its text as
+    the title, a bare URL is titled by its host and path."""
+    out, seen = [], set()
+
+    def add(title, url):
+        u = re.sub(r"[.,;:!?)\]'\"]+$", "", url)[:300]
+        if not re.match(r"^https?://[^\s/]+", u) or u in seen or len(out) >= DELIVERABLES_MAX:
+            return
+        seen.add(u)
+        out.append({"title": (title.strip() or re.sub(r"^https?://", "", u))[:80], "url": u})
+    for r in reversed(replies):
+        text = str(r.get("text") or "")
+        for m in _MD_LINK.finditer(text):
+            add(m.group(1), m.group(2))
+        for m in _BARE_URL.finditer(_MD_LINK.sub(" ", text)):
+            add("", m.group(0))
+    return out
+
+
+def in_short(replies=0, waiting=0, answered=0, links=0, other=0):
+    """One line counting what landed. "Nothing moved since then." only when nothing did."""
+    bits = []
+    for k, one, many in ((replies, "answer", "answers"), (waiting, "card waiting on you", "cards waiting on you"),
+                         (answered, "card you answered", "cards you answered"), (links, "link", "links"),
+                         (other, "other update", "other updates")):
+        if k > 0:
+            bits.append(f"{k} {one if k == 1 else many}")
+    if not bits:
+        return "Nothing moved since then."
+    return "Since you last looked: " + (bits[0] if len(bits) == 1 else ", ".join(bits[:-1]) + " and " + bits[-1]) + "."
+
+
+def _add_replies(card, agent, since, replies_fn, moved_cards=0, card_totals=None):
+    """Shaw rule 2: one agent's replies since `since` (else since the anchor: your last action toward it), their links,
+    and in_short; a rules summary that says "Nothing moved" while anything landed says in_short instead.
+    replies_fn(agent, start_epoch) -> {"replies": [{ts, text}] oldest first (redacted), "count", "partial"}, or None
+    when they could not be read (then in_short says so rather than "Nothing moved")."""
+    got, unread = {"replies": [], "count": 0, "partial": False}, False
+    if agent is not None and replies_fn is not None:
+        start = since if since is not None else (epoch((card.get("anchor") or {}).get("at")) or 0.0)
+        try:
+            got = replies_fn(agent, start)
+        except Exception:   # noqa: BLE001 -- the card never fails on its replies
+            got = None
+        if not isinstance(got, dict) or not isinstance(got.get("replies"), list):
+            got, unread = {"replies": [], "count": 0, "partial": True}, True
+    replies = [r for r in got["replies"] if isinstance(r, dict)]
+    count = got.get("count") if isinstance(got.get("count"), int) else len(replies)
+    # gm 12-02: the headline counts ANSWERS (turns), the rows stay complete (every reply the chat drew).
+    answers = got.get("answers") if isinstance(got.get("answers"), int) else count
+    links = deliverables(replies)
+    cards = card.get("cards") or []
+    other = max(0, (card.get("moved_count") or 0) - moved_cards)
+    card["replies"] = [{"ts": r.get("ts"), "one_line": one_line(r.get("text"))} for r in replies[-REPLIES_MAX:]][::-1]
+    card["replies_count"], card["replies_answers"] = count, answers
+    card["replies_partial"], card["deliverables"] = bool(got.get("partial")), links
+    if card_totals is None:
+        card_totals = (sum(1 for c in cards if c.get("state") == "waiting"),
+                       sum(1 for c in cards if c.get("state") == "answered"))
+    card["in_short"] = in_short(answers, card_totals[0], card_totals[1], len(links), other)
+    if unread and card["in_short"].startswith("Nothing moved"):
+        card["in_short"] = "Couldn't read this chat's replies just now."
+    elif got.get("partial") and card["in_short"].startswith("Nothing moved"):
+        # Only part of the chat could be read: what was read moved nothing, the rest is unknown.
+        card["in_short"] = "Couldn't read all of this chat's replies just now."
+    text = (card.get("summary") or {}).get("text")
+    if (not text or text.startswith("Nothing moved")) and (count or cards or links or unread or got.get("partial")):
+        card["summary"] = dict(card.get("summary") or {}, text=card["in_short"], source="rules")
     return card
 
 
-def _card(data_dir, agents, pending_cards, *, mode, scan, write_brain, agent):
+def build(data_dir, agents, pending_cards, *, mode="action", scan, write_brain=None, agent=None, now=None, since=None,
+          replies_fn=None):
+    """The card. With `agent` (GET /away?agent=<id>): that agent's card: your last action toward it, its own
+    items since (up to MOVED_MAX_AGENT; moved_count counts up to 50 per source), its summary, and down_now for it alone,
+    and `agent`: the registry id it is for (a client draws a strip only when this names its chat's agent; an API
+    without ?agent= support answers the fleet card, which never carries it). Without: the fleet card, unchanged.
+
+    Every answer carries `away_for_s` (seconds since your last input anywhere; None when there has been none) and
+    `show` (away_for_s >= min_away_s(), or no input yet). Shaw 12-02: the card appears only after that long without
+    input from you. With show false the card keeps its anchor and moved_count but sends no items, no summary
+    nor down_now; the client draws nothing.
+
+    `since` (epoch; GET /away?since=<iso>, the client's last-presence time, Shaw rule 2 12-02): what moved is counted
+    from then, not from your last action, so the card says what happened since you last LOOKED. A `since` in the
+    future, or none, falls back to the anchor (your last action). The card also carries `cards`: cards filed for you
+    that still wait and cards you answered, in that window (cards_since), and, for one agent's card, every reply its
+    chat drew for you since then (`replies_fn`, the API's GET /api/agents/<id>/replies), their links (`deliverables`)
+    and `in_short`, the one line counting them. One builder for the web (/api/away forwards here) and the apps."""
+    now = time.time() if now is None else now
+    since = since if since is not None and since <= now else None
+    last = last_input_at(data_dir, now)
+    away_for_s = None if last is None else max(0, int(now - last))
+    threshold = min_away_s()
+    show = last is None or away_for_s >= threshold
+    # A held card writes nothing (no summary cache, no brain): it is computed for its anchor and count only.
+    card = _card(data_dir, agents, pending_cards, mode=mode, scan=scan, write_brain=write_brain, agent=agent,
+                 since=since, held=not show, now=now)
+    moved_cards = card.pop("_moved_cards", 0)
+    card_totals = (card.pop("_cards_waiting", 0), card.pop("_cards_answered", 0))
+    if agent is not None:
+        card["agent"] = seat_root(agent)
+    # min_away_s rides every answer: an app decides on foreground whether to ask at all (ios-watch-dev 12-02).
+    card["away_for_s"], card["show"], card["min_away_s"] = away_for_s, show, threshold
+    if not show:
+        card["moved"], card["summary"], card["down_now"], card["cards"] = [], None, [], []
+        card.update(replies=[], replies_count=0, replies_answers=0, replies_partial=False, deliverables=[],
+                    in_short=None)
+        return card
+    return _add_replies(card, None if agent is None else seat_root(agent), since, replies_fn, moved_cards, card_totals)
+
+
+def _card(data_dir, agents, pending_cards, *, mode, scan, write_brain, agent, since=None, held=False, now=None):
     cap = MOVED_MAX if agent is None else MOVED_MAX_AGENT
     if agent is not None:
         agent = seat_root(agent)       # any of the seat's names asks for the seat (send the registry id)
@@ -471,14 +739,22 @@ def _card(data_dir, agents, pending_cards, *, mode, scan, write_brain, agent):
     anchor = pick_anchor(data_dir, mode, agent)
     if anchor is None:
         if mode == "screen":
+            # No presence row: nothing to count moved items from, but a look (`since`) still lists its cards.
             return {"ok": True, "anchor": None, "reason": "no_presence_yet",
-                    "moved": [], "moved_count": 0, "down_now": downs, "summary": None}
+                    "moved": [], "moved_count": 0, "down_now": downs, "summary": None,
+                    "since": None if since is None else iso(since),
+                    **_cards_part(data_dir, 0.0 if since is None else since, pending_cards, agent, scan)}
         # No action of yours yet (a fresh install, or none toward this agent): "Welcome back" with everything
         # since the install started (RFC 0002 §5.2), i.e. every dated event, newest first.
-        moved = moved_since(data_dir, 0.0, pending_cards, agent)
+        start = 0.0 if since is None else since
+        moved = moved_since(data_dir, start, pending_cards, agent)
         return {"ok": True, "anchor": None, "reason": "no_action_yet", "moved": moved[:cap],
-                "moved_count": len(moved), "down_now": downs, "summary": None}
-    moved = moved_since(data_dir, anchor["at"], pending_cards, agent)
+                "moved_count": len(moved), "down_now": downs, "summary": None,
+                "since": None if since is None else iso(since),
+                **_cards_part(data_dir, start, pending_cards, agent, scan),
+                "_moved_cards": sum(1 for m in moved if m.get("kind") == "card")}
+    start = anchor["at"] if since is None else since
+    moved = moved_since(data_dir, start, pending_cards, agent)
     if agent is not None:
         anchor = dict(anchor, target=agent)   # a session name in the ledger is the seat: outcome reads the agents list
     aid = anchor_id(anchor, agent)
@@ -499,9 +775,33 @@ def _card(data_dir, agents, pending_cards, *, mode, scan, write_brain, agent):
     shown = moved[:cap]
     for m in shown:
         m["text"] = _safe(m["text"], scan) or "(hidden: looked like a secret)"
+    if held:
+        said = None                            # held back: nothing is written, nothing is sent
+    elif since is not None:
+        # A window from `since` is its own, and a since moves with every look: the rules sentence, never cached nor
+        # handed to the brain (one file per look would grow without end).
+        said = {"text": _safe(rules_summary(moved), scan) or f"{len(moved)} things moved since then.",
+                "anchor_id": aid, "generated_at": iso(time.time() if now is None else now), "source": "rules"}
+    else:
+        said = summary(data_dir, aid, moved, scan=scan, write_brain=write_brain)
     return {"ok": True, "anchor": out_anchor, "moved": shown, "moved_count": len(moved),
-            "down_now": downs,
-            "summary": summary(data_dir, aid, moved, scan=scan, write_brain=write_brain)}
+            "down_now": downs, "since": None if since is None else iso(since),
+            **_cards_part(data_dir, start, pending_cards, agent, scan),
+            "summary": said, "_moved_cards": sum(1 for m in moved if m.get("kind") == "card")}
+
+
+def _cards_part(data_dir, start, pending_cards, agent, scan):
+    """`cards` (up to CARDS_MAX) plus the window's totals: in_short counts every card, not just the ones listed."""
+    every = cards_since(data_dir, start, pending_cards, agent, cap=None)
+    return {"cards": _safe_cards(every[:CARDS_MAX], scan),
+            "_cards_waiting": sum(1 for c in every if c["state"] == "waiting"),
+            "_cards_answered": sum(1 for c in every if c["state"] == "answered")}
+
+
+def _safe_cards(cards, scan):
+    for c in cards:
+        c["title"] = _safe(c["title"], scan) or "(hidden: looked like a secret)"
+    return cards
 
 
 # ---- writers the gateway calls ----------------------------------------------------------------------

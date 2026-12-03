@@ -3401,6 +3401,55 @@ router.get('/:id/transcript', (req: Request, res: Response) => {
   }
 });
 
+/** The replies a seat's chat drew for its operator after `sinceMs`, oldest first (GET /api/away, Shaw rule 2 12-02):
+ *  the assistant text items the chat shows him (audience 'user'), from the stitched
+ *  chat's newest `limit` items, wake replies dropped as the chat drops them. `partial`: the window ended before `sinceMs`, so older replies may exist.
+ *  Never throws: an unreadable chat is no replies. */
+export function chatRepliesSince(agentId: string, sinceMs: number, limit = 400):
+    { replies: { ts: string; text: string; turn: number }[]; partial: boolean } {
+  try {
+    const { path, sid } = resolveTranscriptPath(agentId);
+    if (!path) return { replies: [], partial: false };
+    let segs: Segment[];
+    try { segs = chatSegments(agentId, sid, path); } catch { segs = [{ session: sid ?? '', generation: null, promotedAt: null, file: () => path }]; }
+    const win = chatWindow(agentId, segs, limit, null);
+    if (!win) return { replies: [], partial: false };
+    const { items } = finishWindow(win.items, agentId, false);
+    const firstTs = Date.parse(String(items.find((it) => it?.ts)?.ts ?? ''));
+    // Every reply the chat draws for him (Shaw 11-21: every reply in a turn he opened is drawn), as the chat shows them:
+    // collapsing to one per turn loses an answer when mail is handled later in the same turn (measured on gm 12-02).
+    // `turn`: which turn each came in (a turn starts at each opening user text, as tagAudience counts them).
+    const replies: { ts: string; text: string; turn: number }[] = [];
+    let turn = 0;
+    for (const it of items) {
+      if (it?.kind === 'text' && it.role === 'user' && !it.mid_turn) turn++;
+      if (it?.kind === 'text' && it.role === 'assistant' && it.audience === 'user' && typeof it.ts === 'string'
+          && Date.parse(it.ts) > sinceMs && String(it.text ?? '').trim()) replies.push({ ts: String(it.ts), text: String(it.text), turn });
+    }
+    return { replies, partial: win.has_older && Number.isFinite(firstTs) && firstTs > sinceMs };
+  } catch {
+    return { replies: [], partial: false };
+  }
+}
+
+export const REPLIES_ROUTE_MAX = 50;   // newest kept; `count` says how many there were
+const REPLY_TEXT_MAX = 4000;
+
+// GET /api/agents/:id/replies?since=<iso> -> {replies: [{ts, text}], count, partial}: the replies the chat drew for the
+// operator since then (chatRepliesSince), newest REPLIES_ROUTE_MAX, each through the secret redactor. The gateway's
+// away card (scripts/away.py) reads it, so the web and the apps get one card. Same agent-scope check (router.param).
+router.get('/:id/replies', (req: Request, res: Response) => {
+  const since = typeof req.query.since === 'string' ? req.query.since : '';
+  const sinceMs = Date.parse(since);
+  if (!since || since.length > 64 || !/(?:Z|[+-]\d{2}:?\d{2})$/.test(since) || !Number.isFinite(sinceMs)) {
+    res.status(400).json({ ok: false, error: 'since must be an ISO 8601 time with a zone' }); return;
+  }
+  const { replies, partial } = chatRepliesSince(String(req.params.id), sinceMs);
+  // `answers`: the turns those replies came in (gm 12-02: the headline counts answers, the rows stay complete).
+  res.json({ ok: true, count: replies.length, answers: new Set(replies.map((r) => r.turn)).size, partial,
+    replies: replies.slice(-REPLIES_ROUTE_MAX).map((r) => ({ ts: r.ts, text: redactSecrets(r.text.slice(0, REPLY_TEXT_MAX)).text })) });
+});
+
 // GET /api/agents/:id/transcript.md?last=<turns>&tools=full -> the conversation as a Markdown file
 // (lib/transcriptMarkdown.ts): turns with times, tool calls one line each, thinking never, every
 // piece through the secret redactor. Same agent-scope check as /transcript (router.param above).

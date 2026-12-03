@@ -95,3 +95,17 @@ test('GET /api/away refuses an agent that is not an agent id, without calling th
   assert.equal(twice.status, 400, 'two agents');
   assert.equal(deps.calls.length, 0);
 });
+
+// ---- Shaw rule 2 (12-02, gm msg_c42ae0dc): since= rides through to the gateway, which builds the card ----------
+
+test('GET /api/away forwards since; a malformed or repeated since is refused without calling the gateway', async () => {
+  const deps = makeDeps();
+  const since = '2026-12-02T21:00:00Z';
+  await req(deps, 'GET', `/api/away?agent=gm&since=${encodeURIComponent(since)}`);
+  assert.equal(deps.calls[0].url, `http://gw.test/away?anchor=action&agent=gm&since=${encodeURIComponent(since)}`);
+  for (const bad of ['yesterday', 'x'.repeat(70), '2026-12-02T21:00:00']) {   // unzoned: refused
+    assert.equal((await req(deps, 'GET', `/api/away?agent=gm&since=${bad}`)).status, 400, bad);
+  }
+  assert.equal((await req(deps, 'GET', `/api/away?since=${since}&since=${since}`)).status, 400);
+  assert.equal(deps.calls.length, 1);
+});
