@@ -3389,8 +3389,10 @@ def compute_agents():
     out, seen = [], set()
     perm_present = set()
     agent_start = {}
+    read_at = {}
     for sess in _tmux_session_names():
         seen.add(sess)
+        read_at[sess] = _time_now()
         st = ast.get_agent_status(sess)
         agent_start[sess] = _proc_start_epoch(((st.get("process") or {}) if isinstance(st, dict) else {}).get("pid"))
         _pm = st.get("pending_menu") if isinstance(st, dict) else None
@@ -3417,6 +3419,8 @@ def compute_agents():
             "provider": _str_or_none((st.get("process") or {}).get("runtime")),
             "tmux_session": sess,
             "unregistered": sess not in sess_meta,
+            # When this seat's status was read (epoch s): a hook event after it is newer (overlay_hook_events).
+            "state_read_at": read_at[sess],
             # v2 detector additive fields (agent-state-truth 2026-08-09)
             "confidence": st.get("confidence"),
             "state_age_s": st.get("state_age_s"),
@@ -3465,6 +3469,7 @@ def compute_agents():
         })
 
     get_pane = getattr(ast, "get_pane_id", None)
+    panes = {}
 
     def _pane_event(sess):
         if not callable(get_pane):
@@ -3472,10 +3477,13 @@ def compute_agents():
         pane = (get_pane(sess) or "").lstrip("%")
         if not pane:
             return None
+        panes[sess] = pane
         ev = _load_json(ORCH_DIR / "state" / "agent-events" / "panes" / f"{pane}.json")
         return ev if _hook_event_is_current(ev, agent_start.get(sess), sess in agent_start) else None
 
     _stamp_recency_and_subagents(out, _pane_event)
+    _AGENT_PANES.clear()
+    _AGENT_PANES.update(panes)
     _stamp_last_user_message(out)
     _stamp_lineage(out, reg_agents)
     _stamp_chips(out, {name: meta for name, meta in sess_meta.values()})
@@ -3873,6 +3881,83 @@ async def handle_usage(request):
     return _json({"ok": True, "usage": rows, "as_of": _usage_cache["at"]})
 
 
+def _time_now():
+    import time as _time
+    return _time.time()
+
+
+# session -> pane id (no '%') from the last sweep, so a served row can find its seat's hook-event file.
+_AGENT_PANES: dict = {}
+# Hook states a served row takes over from the sweep. Only these two: a Notification's 'waiting_permission'
+# carries no menu, and SessionEnd's 'stopped' is the sweep's to judge.
+_HOOK_OVERLAY_STATES = {"working": "working", "idle": "idle"}
+
+
+def overlay_hook_events(rows, read_event, pending_cards=None, now=None):
+    """The /agents rows with each seat's NEWEST hook event laid over a sweep that read it earlier.
+
+    /agents serves the last sweep while the next one (~6 s for the fleet) runs, so a seat that went idle
+    -> working read 'idle' for that long (recording 12-03 10:21, gm msg_2b8e4a45: Shaw's message landed,
+    the rail dropped gm out of WORKING for 2.5 s). The hook event is the push truth the next sweep will
+    agree with: UserPromptSubmit/PreToolUse/PostToolUse/PreCompact -> working, Stop/SessionStart -> idle.
+    Only an event written AFTER the row's own read (state_read_at) wins; an older one is already in it.
+    read_event(session, after) returns that event dict or None. Rows are copied, never changed in place
+    (the cache keeps the sweep's). Fail-open: a row that cannot be judged is served as swept."""
+    now = _time_now() if now is None else now
+    out = []
+    for r in rows:
+        try:
+            read_at = r.get("state_read_at")
+            if "confidence" not in r or not isinstance(read_at, (int, float)):
+                out.append(r)
+                continue
+            ev = read_event(r.get("tmux_session"), read_at)
+            new = _HOOK_OVERLAY_STATES.get(ev.get("state")) if isinstance(ev, dict) else None
+            ts = float(ev.get("ts") or 0) if new else 0.0
+            # Agreeing with the sweep changes nothing: its activity text is richer than the hook's.
+            if not new or ts <= read_at or r.get("state") == new:
+                out.append(r)
+                continue
+            tool = str(ev.get("tool") or "") if new == "working" else ""
+            o = dict(r)
+            o.update({
+                "state": new,
+                "activity": (f"Active turn ({tool})" if tool else "Active turn") if new == "working" else "",
+                "tool": tool,
+                "confidence": "hook",
+                "state_age_s": max(0, int(now - ts)),
+                "state_source": "hook",
+                "stranded_text": None,
+                "stranded_age_s": None,
+            })
+            # A menu or composer text the sweep saw is older than this event: the turn moved past it.
+            o.pop("has_pending_menu", None)
+            chip = o.get("chip")
+            if isinstance(chip, dict) and chip.get("status") is not None:
+                from scripts.agent_chip import chip_status
+                cards = (pending_cards or {}).get(o.get("id"), 0)
+                o["chip"] = {**chip, "status": chip_status(new, False, cards)}
+            out.append(o)
+        except Exception:  # noqa: BLE001 — never break /agents over one row
+            out.append(r)
+    return out
+
+
+def _read_newer_hook_event(session, after):
+    """The seat's hook-event file when it was written after `after` (one stat; a read only then)."""
+    pane = _AGENT_PANES.get(session)
+    if not pane:
+        return None
+    path = ORCH_DIR / "state" / "agent-events" / "panes" / f"{pane}.json"
+    try:
+        if path.stat().st_mtime <= after:
+            return None
+    except OSError:
+        return None
+    ev = _load_json(path)
+    return ev if isinstance(ev, dict) else None
+
+
 async def handle_agents(request):
     """Stale-while-revalidate: never block a request on the ~6s fleet scan.
     Revalidation fires on the TTL OR when registry.json mtime changes (a
@@ -3892,7 +3977,13 @@ async def handle_agents(request):
             await asyncio.get_event_loop().run_in_executor(None, _refresh_agents_cache)
         else:
             asyncio.get_event_loop().run_in_executor(None, _refresh_agents_cache)
-    body = {"ok": True, "agents": _agents_cache["data"] or [], "as_of": _agents_cache["at"]}
+    rows = _agents_cache["data"] or []
+    try:
+        # The sweep's card counts as cached (never a card-store query on the event loop).
+        rows = overlay_hook_events(rows, _read_newer_hook_event, _pending_cards_cache.get("counts") or {})
+    except Exception:  # noqa: BLE001 — serve the sweep as it is
+        pass
+    body = {"ok": True, "agents": rows, "as_of": _agents_cache["at"]}
     # The same rows as GET /usage, for a caller that holds the usage verb: /agents itself is a
     # read route, and read alone does not show plan usage.
     if _may_see_usage(request):
