@@ -14,6 +14,8 @@ import { useFeedHealth } from '../hooks/useFeedHealth';
 import { useAgentSettings } from '../stores/agentSettings';
 import { reviveAgent } from '../lib/api';
 import { composerGate, canStopTurn } from '../lib/composerGate';
+import { answeredHolds, menuKey, type MenuLike } from '../lib/answeredMenu';
+import { useAnsweredMenus } from '../stores/answeredMenus';
 import { useAgents } from '../hooks/useAgents';
 import WebTerminal from '../components/WebTerminal';
 import ActionBar from '../components/ActionBar';
@@ -84,6 +86,13 @@ export default function AgentPage() {
   const seatStatus = (seatRow as { status?: string } | undefined)?.status;
   const seatMenu = (seatRow as { pending_menu?: unknown } | undefined)?.pending_menu;
   const canStop = canStopTurn({ state: seatStatus, pendingMenu: seatMenu });
+  // A menu answered from this tab: the composer is free the moment its answer is taken, while the server
+  // still reports that menu or the status it had then. A different menu locks again.
+  const answeredMenu = useAnsweredMenus((st) => st.byAgent[agentId]);
+  const reportedKey = menuKey(seatMenu as MenuLike | null | undefined);
+  const justAnswered = answeredHolds(answeredMenu, reportedKey, seatStatus);
+  const sawReading = useAnsweredMenus((st) => st.saw);
+  useEffect(() => { if (answeredMenu) sawReading(agentId, reportedKey, seatStatus); }, [answeredMenu, agentId, reportedKey, seatStatus, sawReading]);
   // A headless seat's Dev switches its terminal on and off: the terminal shows once it is open (a tmux seat's view
   // is the chosen style, unchanged).
   // Back to chat: the button, or the terminal left from inside it while it is shown (the same result either way).
@@ -277,6 +286,7 @@ export default function AgentPage() {
                 state: seatStatus,
                 pendingMenu: seatMenu,
                 subagents: (seatRow as { subagents?: number } | undefined)?.subagents,
+                answered: justAnswered,
               })}
               subagents={(seatRow as { subagents?: number } | undefined)?.subagents}
               canStop={canStop}

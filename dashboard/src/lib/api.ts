@@ -238,8 +238,10 @@ export interface AgentKeyResult {
   confirm_text?: string;
   state?: string;
   error?: string;
-  /** 409 reason: instance_mismatch (a different menu is up now) | instance_unknown */
+  /** 409 reason: instance_mismatch | answer_in_terminal | busy | menu_gone */
   reason?: string;
+  /** Set when reason is busy: another sender is typing. */
+  activity?: string;
 }
 /** The menu a card rendered: the gateway answers only while that same menu is on screen. */
 export interface MenuExpect { question: string; context?: string | null }

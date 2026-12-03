@@ -107,8 +107,15 @@ export function composerGate(args: {
   pendingMenu?: unknown;
   /** Delegated agents in flight. Informational only — it must NOT gate the send. */
   subagents?: number;
+  /** The menu on screen was just answered from this tab (lib/answeredMenu.ts). The server's menu and
+   *  'waiting' are its lag, never a lock. The agent is taking the answer in, so a send waits. */
+  answered?: boolean;
 }): ComposerGate {
   const st = normalizeAgentState(args.state);
+
+  if (args.answered && (args.pendingMenu || st === 'waiting') && st !== 'retired' && !NOT_RUNNING.has(st)) {
+    return { send: 'enabled', queued: true, reason: 'Will be queued — the agent is taking in your answer.' };
+  }
 
   // A keypress answers the menu. This is the one case where sending is actively harmful.
   if (args.pendingMenu) {

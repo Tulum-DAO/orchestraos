@@ -586,7 +586,7 @@ export default function TranscriptChatView({ agentId, fixtureItems, state = 'unk
             delivered anyway. Staleness outranks a pending menu here exactly as it does in
             chipStateFor. */}
         {live && pendingMenu && pendingMenu.options?.length > 0 && (
-          <AgentSide><OptionsMenuCard agentId={agentId} menu={pendingMenu} /></AgentSide>
+          <AgentSide><OptionsMenuCard agentId={agentId} menu={pendingMenu} status={state} /></AgentSide>
         )}
 
         {/* In-flight indicator when the agent is mid-turn (transcript not flushed yet).

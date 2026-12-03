@@ -9,16 +9,19 @@
  *    live menu through the card the server keeps for it, which appears a few seconds after the menu does
  *    (lib/decisionCard linkedMenuCard); until then the card says so. A permission prompt takes an option only.
  *  - The ✕ refuses the menu (the gateway presses Escape on the checked menu), in two clicks.
- *  - 409 (menu vanished or replaced) and 403 come back as a notice on the card.
+ *  - A gone reply frees the composer: a 409, or a dismiss that comes back 404. A newer menu, a prompt
+ *    that can only be answered in the terminal, and a busy pane keep the lock. 403 stays a notice.
  *
  * The menu object arrives as a prop from the agents poll (≤10s stale), but the
  * gateway re-checks the LIVE detector on confirm, so a stale render can only
  * fail closed (409), never mis-send.
  */
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { post, sendAgentKey, dismissAgentMenu } from '../../lib/api';
-import { MultiPartAnswer, QuestionCard } from './MultiPartCard';
+import { menuKey as answeredMenuKey, menuReplyFrees } from '../../lib/answeredMenu';
+import { useAnsweredMenus } from '../../stores/answeredMenus';
+import { CheckboxMenuAnswer, MultiPartAnswer, QuestionCard } from './MultiPartCard';
 import { canSendWords, linkedMenuCard, withInputKinds, type MenuCardRow } from '../../lib/decisionCard';
 import { onePart, singleBody, type PartAnswer } from '../../lib/multiPart';
 
@@ -35,15 +38,26 @@ export interface PendingMenu {
   /** Several questions on one screen (the detector sees only the first): answered part by part (MultiPartAnswer). */
   multipart?: boolean;
   part_count?: number;
+  /** Tick-boxes: one tap only ticks. The card posts every tick at once. */
+  checkbox?: boolean;
 }
 
 const GONE = 'Menu is gone — answered elsewhere.';
 const REPLACED = 'This prompt was replaced by a newer one. Check the screen before answering.';
+const TERMINAL_ONLY = 'Answer this in the terminal. The menu is still up.';
+const BUSY_PANE = 'Another sender is typing. Nothing was sent.';
 
-export default function OptionsMenuCard({ agentId, menu }: { agentId: string; menu: PendingMenu }) {
+export default function OptionsMenuCard({ agentId, menu, status }: { agentId: string; menu: PendingMenu; status?: string }) {
   const queryClient = useQueryClient();
   const [done, setDone] = useState(false);
   const [dismissed, setDismissed] = useState(false);
+  // The seat's status as the answer is sent, not after the await (a new prompt may already be up).
+  const atPick = useRef(status ?? '');
+  atPick.current = status ?? '';
+  const markAnswered = useAnsweredMenus((s) => s.answered);
+  const thisMenu = answeredMenuKey(menu);
+  const refreshAgents = () => { void queryClient.invalidateQueries({ queryKey: ['agents'] }); };
+  const answered = (statusAtPick: string | undefined) => { markAnswered(agentId, thisMenu, statusAtPick ?? ''); refreshAgents(); };
 
   // A new menu (different question / capture) starts clean.
   const menuKey = useMemo(() => `${menu.question}|${menu.options.map((o) => o.n + o.label).join('|')}`, [menu]);
@@ -74,8 +88,11 @@ export default function OptionsMenuCard({ agentId, menu }: { agentId: string; me
   const words = !isPermission && canSendWords(options);
   const lean = menu.selected_n && menu.options.some((o) => o.n === menu.selected_n) ? menu.selected_n : null;
   const parts = onePart(menu.question || 'The agent is asking', options, { words, lean });
+  // A tick-box menu takes several ticks. Words are not armed on that route.
+  const tickParts = onePart(menu.question || 'The agent is asking', options, { words: false, multi: true, lean });
 
   const submit = async (answers: PartAnswer[]): Promise<string | null> => {
+    const statusAtPick = atPick.current;
     const body = singleBody(answers[0]);
     if (!body) return 'Pick an option, or type your answer.';
     try {
@@ -84,11 +101,15 @@ export default function OptionsMenuCard({ agentId, menu }: { agentId: string; me
         await post(`/approvals/unified/${encodeURIComponent(card.id)}/answer`, body);
         void queryClient.invalidateQueries({ queryKey: ['unified-approvals'] });
         setDone(true);
+        answered(statusAtPick);
         return null;
       }
       const r = await sendAgentKey(agentId, body.option_n!, true, expect);
-      if (r.status === 200 && r.ok) { setDone(true); return null; }
-      if (r.status === 409) return r.reason === 'instance_mismatch' ? REPLACED : GONE;
+      if (r.status === 200 && r.ok) { setDone(true); answered(statusAtPick); return null; }
+      if (r.reason === 'instance_mismatch') return REPLACED;
+      if (r.reason === 'answer_in_terminal') return r.error || TERMINAL_ONLY;
+      if (r.reason === 'busy') return r.activity || BUSY_PANE;
+      if (menuReplyFrees(r, 'pick')) { answered(statusAtPick); return GONE; }
       if (r.status === 403) return r.error || 'That key is not enabled yet.';
       if (r.status === 428) return r.confirm_text || 'Confirmation required — send again.';
       return r.error || 'Could not send — try again.';
@@ -98,20 +119,35 @@ export default function OptionsMenuCard({ agentId, menu }: { agentId: string; me
   };
 
   const dismiss = async (): Promise<string | null> => {
+    const statusAtPick = atPick.current;
     try {
       const r = await dismissAgentMenu(agentId, expect);
-      if (r.status === 200 && r.ok) { setDismissed(true); return null; }
-      if (r.status === 409) return r.reason === 'instance_mismatch' ? REPLACED : GONE;
+      if (r.status === 200 && r.ok) { setDismissed(true); answered(statusAtPick); return null; }
+      if (r.reason === 'instance_mismatch') return REPLACED;
+      if (r.reason === 'answer_in_terminal') return r.error || TERMINAL_ONLY;
+      if (r.reason === 'busy') return r.activity || BUSY_PANE;
+      if (menuReplyFrees(r, 'dismiss')) { answered(statusAtPick); return GONE; }
       return r.error || 'Could not dismiss — try again.';
     } catch {
       return 'Network error — try again.';
     }
   };
 
+  const beginAnswer = () => { const at = atPick.current; return () => answered(at); };
+
   if (menu.multipart) {
     return (
       <div className="mt-1">
-        <MultiPartAnswer agentId={agentId} cardId={card?.id ?? null} onDismiss={dismiss} dismissed={dismissed} />
+        <MultiPartAnswer agentId={agentId} cardId={card?.id ?? null} onDismiss={dismiss} dismissed={dismissed} beginAnswer={beginAnswer} />
+      </div>
+    );
+  }
+  if (menu.checkbox) {
+    return (
+      <div className="mt-1">
+        <CheckboxMenuAnswer key={menuKey} agentId={agentId} cardId={card?.id ?? null} parts={tickParts} title="The agent is asking"
+          context={menu.context ? <div className="text-px13 font-mono break-words text-card-foreground/85">{menu.context}</div> : null}
+          onDismiss={dismiss} dismissed={dismissed} onAnswered={() => setDone(true)} beginAnswer={beginAnswer} />
       </div>
     );
   }
