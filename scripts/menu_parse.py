@@ -35,3 +35,19 @@ def parse_menu(r):
             m["options"] = cleaned
         return m
     return None
+
+
+def q_norm(s):
+    """A menu question for identity: whitespace collapsed, the visible truncation ellipsis dropped. The one
+    normaliser behind watch_gateway's containment checks (_menu_matches) and the bridge's fill guard."""
+    return " ".join((s or "").replace("\u2026", " ").split())
+
+
+def pane_question(menu):
+    """The question a stored menu (or one of its parts) showed ON THE PANE, for checking the pane before an answer:
+    `question_visible` when the bridge filled the full question from the agent's log (menu_bridge._fill_full_question),
+    else `question`. The pane checks match by containment, so the full text would let a stale card's tap land on a
+    shorter later question its words happen to contain."""
+    if not isinstance(menu, dict):
+        return None
+    return menu.get("question_visible") or menu.get("question")
