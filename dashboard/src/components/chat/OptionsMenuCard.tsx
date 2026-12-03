@@ -82,13 +82,15 @@ export default function OptionsMenuCard({ agentId, menu, status }: { agentId: st
   const found = isPermission ? undefined : linkedMenuCard(cardsQ.data?.items ?? [], agentId, menu.question, menu.op_key);
   // The server's card for this menu, kept once seen: a send marks it answered before its reply comes back, and the
   // next refresh then no longer lists it as pending; the card being answered must not lose it mid-send.
-  // Only for a send of ITS OWN: a kept card the list now shows answered while this card sent nothing was answered
-  // elsewhere, and a same-words menu re-asked on that row is not this card's to answer.
+  // Only for a send of ITS OWN: a kept card the list now shows answered, or no longer lists at all (an answered bridged
+  // card drops out of the pending list), while this card sent nothing was answered elsewhere, and a same-words menu
+  // re-asked on that row is not this card's to answer.
   const [seen, setSeen] = useState<{ key: string; card: MenuCardRow } | null>(null);
   const [sent, setSent] = useState(false);
   if (found && (seen?.key !== menuKey || seen.card.id !== found.id)) { setSeen({ key: menuKey, card: found }); setSent(false); }
   const keptNow = seen ? cardsQ.data?.items.find((i) => i.id === seen.card.id) : undefined;
-  const card = found ?? keptMenuCard(seen, menuKey, menu.op_key, !sent && !!keptNow && (keptNow.status ?? 'pending') !== 'pending');
+  const card = found ?? keptMenuCard(seen, menuKey, menu.op_key,
+    !sent && !!cardsQ.data && (!keptNow || (keptNow.status ?? 'pending') !== 'pending'));
   const expect = { question: menu.question, context: menu.context ?? '' };
   const options = withInputKinds<PendingMenuOption>(menu.options);
   // A permission prompt takes an option only; words go only where the menu has a write-in.

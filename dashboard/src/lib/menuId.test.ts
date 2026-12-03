@@ -131,7 +131,7 @@ test('a kept card is reused only for its own menu: a same-words menu with anothe
 });
 
 test('the live menu card reuses its kept card through keptMenuCard (with the live id)', () => {
-  assert.match(src('../components/chat/OptionsMenuCard.tsx'), /const card = found \?\? keptMenuCard\(seen, menuKey, menu\.op_key, /);
+  assert.match(src('../components/chat/OptionsMenuCard.tsx'), /const card = found \?\? keptMenuCard\(seen, menuKey, menu\.op_key,\s/);
 });
 
 test('only a PENDING card is linked: an answered row reusing the id (or the words) is never the live menu\'s card', () => {
@@ -151,7 +151,8 @@ test('a kept card answered elsewhere is dropped; one this card is sending to is 
 
 test('the live menu card counts a resolved kept card as answered elsewhere only when it sent nothing itself', () => {
   const s = src('../components/chat/OptionsMenuCard.tsx');
-  assert.match(s, /keptMenuCard\(seen, menuKey, menu\.op_key, !sent && !!keptNow && \(keptNow\.status \?\? 'pending'\) !== 'pending'\)/);
+  // Answered elsewhere = listed non-pending OR missing from a read (an answered bridged card drops out of the list).
+  assert.match(s, /keptMenuCard\(seen, menuKey, menu\.op_key,\s*!sent && !!cardsQ\.data && \(!keptNow \|\| \(keptNow\.status \?\? 'pending'\) !== 'pending'\)\)/);
   assert.match(s, /const beginAnswer = \(\) => \{ setSent\(true\);/);
   assert.match(s, /const submitCard = async \(answers: PartAnswer\[\]\): Promise<string \| null> => \{\n\s+setSent\(true\);\n\s+const problem = await submit\(answers\);\n\s+if \(problem !== null\) setSent\(false\);/);
   assert.match(s, /parts=\{parts\} onSubmit=\{submitCard\}/);
