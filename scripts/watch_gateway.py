@@ -964,6 +964,22 @@ def _perm_digest(session, question, context=""):
     return hashlib.sha256((session + "|" + menu_identity(question, context)).encode()).hexdigest()[:16]
 
 
+def _menu_card_key(session, capture):
+    """The op_key menu_bridge files this menu's card under, so a client can tie the live menu to its card by id,
+    not by question text (gm msg_a03c24a8). Keyed on the detector's own capture, as the bridge keys it. None for a
+    menu kind the bridge never files (a permission prompt: its id is instance_id; a codex or answer-in-terminal
+    menu) and for part 2+ of a multi-part question, whose question is not the one its card was keyed on. A key can
+    still match no pending row (the bridge skipped that seat, or re-uses an answered row inside its re-card guard):
+    a client links only to a PENDING card with this op_key."""
+    if not isinstance(capture, dict) or not capture.get("question"):
+        return None
+    if capture.get("kind") == "permission" or capture.get("menu_family") == "codex" \
+            or capture.get("answer_in_terminal") is True or (capture.get("part_index") or 0) > 0:
+        return None
+    from menu_bridge_core import menu_op_key
+    return menu_op_key(session, capture["question"], capture.get("context") or "")
+
+
 def _mark_instance_answered(session, question, context=""):
     """Record that the current (session,question) permission prompt was ANSWERED.
     An answer is a CONFIRMED dismissal, so we flip phase->gone IMMEDIATELY (not
@@ -9628,6 +9644,9 @@ async def handle_agent_screen(request):
             _note_served(request, session, f"{_digest}:{_n}")
         else:
             _note_served(request, session, _SERVED_OTHER)
+        _key = _menu_card_key(session, st["pending_menu"])
+        if _key:
+            pm["op_key"] = _key             # the same op_key as this menu's card row (/api/approvals/unified)
         out["pending_menu"] = pm
     elif isinstance(st, dict):
         await loop.run_in_executor(None, _menu_hook_instance, session, None)   # no menu: reset the memo
