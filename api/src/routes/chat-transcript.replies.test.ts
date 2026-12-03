@@ -64,9 +64,11 @@ write(G1, [
 write(G2, [
   user('c1', 'ship it', '2026-12-02T20:10:00Z'), said('c2', 'Checking CI first.', '2026-12-02T20:10:03Z'),
   tool('c3', '2026-12-02T20:10:04Z'), said('c4', `Shipped. The key was ${KEY}, now rotated.`, '2026-12-02T20:12:00Z'),
-  // a turn agent mail opened: the chat folds it away from him, so it is no reply to him
+  // a turn agent mail opened: its closing reply is drawn under the message, so it counts (gm msg_3107f8dc 12-03:
+  // every reply the chat drew, mail and hook turns too); its narration between steps folds, so it does not
   user('d1', '[MSG from gm | high] (sent 0m ago) status? Read /tmp/x.md and act on it.', '2026-12-02T20:20:00Z'),
   said('d2', 'Working on the mail.', '2026-12-02T20:20:05Z'), tool('d3', '2026-12-02T20:20:06Z'),
+  said('d4', 'Mail answered: the deploy is green.', '2026-12-02T20:20:30Z'),
   // and he asks again after it
   user('e1', 'and now?', '2026-12-02T20:30:00Z'), said('e2', 'All done.', '2026-12-02T20:30:05Z'),
 ]);
@@ -87,21 +89,22 @@ async function get(q: string): Promise<{ status: number; body: any }> {
   }
 }
 
-test('replies since a time: across the rotation, the operator\'s replies only, oldest first', async () => {
+test('replies since a time: across the rotation, oldest first, a mail turn\'s closing reply included', async () => {
   const { status, body } = await get(`?since=${encodeURIComponent('2026-12-02T19:00:00Z')}`);
   assert.equal(status, 200);
   assert.deepEqual(body.replies.map((r: any) => r.ts),
-    ['2026-12-02T19:30:09Z', '2026-12-02T20:10:03Z', '2026-12-02T20:12:00Z', '2026-12-02T20:30:05Z']);
-  assert.equal(body.count, 4);
-  assert.equal(body.answers, 3, 'three turns he opened: the headline counts answers');
-  assert.ok(!body.replies.some((r: any) => r.text === 'Working on the mail.'), 'a mail turn is not a reply to him');
+    ['2026-12-02T19:30:09Z', '2026-12-02T20:10:03Z', '2026-12-02T20:12:00Z', '2026-12-02T20:20:30Z', '2026-12-02T20:30:05Z']);
+  assert.equal(body.count, 5);
+  assert.equal(body.answers, 4, 'four turns answered: the headline counts answers');
+  assert.ok(body.replies.some((r: any) => r.text === 'Mail answered: the deploy is green.'), 'a mail turn\'s closing reply is drawn');
+  assert.ok(!body.replies.some((r: any) => r.text === 'Working on the mail.'), 'its narration between steps folds');
   assert.equal(body.replies[0].text, 'Deployed: https://example.test/site');
   assert.ok(!body.replies.some((r: any) => /ship it|Old answer/.test(r.text)), 'no user text, nothing before since');
 });
 
 test('a secret in a reply is redacted before it leaves', async () => {
   const { body } = await get(`?since=${encodeURIComponent('2026-12-02T20:11:00Z')}`);
-  assert.equal(body.replies.length, 2);
+  assert.equal(body.replies.length, 3);
   assert.match(body.replies[0].text, /^Shipped\. The key was /);
   assert.doesNotMatch(JSON.stringify(body), /sk-ant-api03-B{20}/);
 });

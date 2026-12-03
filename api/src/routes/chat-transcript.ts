@@ -3402,7 +3402,7 @@ router.get('/:id/transcript', (req: Request, res: Response) => {
 });
 
 /** The replies a seat's chat drew for its operator after `sinceMs`, oldest first (GET /api/away, Shaw rule 2 12-02):
- *  the assistant text items the chat shows him (audience 'user'), from the stitched
+ *  the assistant text items the chat shows him (audience 'user', and the closing reply of a mail or hook turn), from the stitched
  *  chat's newest `limit` items, wake replies dropped as the chat drops them. `partial`: the window ended before `sinceMs`, so older replies may exist.
  *  Never throws: an unreadable chat is no replies. */
 export function chatRepliesSince(agentId: string, sinceMs: number, limit = 400):
@@ -3419,12 +3419,23 @@ export function chatRepliesSince(agentId: string, sinceMs: number, limit = 400):
     // Every reply the chat draws for him (Shaw 11-21: every reply in a turn he opened is drawn), as the chat shows them:
     // collapsing to one per turn loses an answer when mail is handled later in the same turn (measured on gm 12-02).
     // `turn`: which turn each came in (a turn starts at each opening user text, as tagAudience counts them).
+    // A turn mail or a hook opened counts too (gm msg_3107f8dc 12-03: every reply the chat drew; measured on gm, all 27
+    // replies after 03:00Z were in relay-opened turns, tagged 'agent', and the card said "Nothing new"): its CLOSING
+    // reply, the one the chat draws under the message. Its narration between steps folds, so it does not count.
+    const isReply = (it: any) => it?.kind === 'text' && it.role === 'assistant' && String(it.text ?? '').trim();
+    const closing = new Set<any>();
+    let last: any = null;
+    for (const it of items) {
+      if (it?.kind === 'text' && it.role === 'user' && !it.mid_turn) { if (last) closing.add(last); last = null; }
+      if (isReply(it)) last = it;
+    }
+    if (last) closing.add(last);
     const replies: { ts: string; text: string; turn: number }[] = [];
     let turn = 0;
     for (const it of items) {
       if (it?.kind === 'text' && it.role === 'user' && !it.mid_turn) turn++;
-      if (it?.kind === 'text' && it.role === 'assistant' && it.audience === 'user' && typeof it.ts === 'string'
-          && Date.parse(it.ts) > sinceMs && String(it.text ?? '').trim()) replies.push({ ts: String(it.ts), text: String(it.text), turn });
+      if (isReply(it) && (it.audience === 'user' || closing.has(it)) && typeof it.ts === 'string'
+          && Date.parse(it.ts) > sinceMs) replies.push({ ts: String(it.ts), text: String(it.text), turn });
     }
     return { replies, partial: win.has_older && Number.isFinite(firstTs) && firstTs > sinceMs };
   } catch {
