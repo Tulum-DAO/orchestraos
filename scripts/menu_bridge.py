@@ -182,6 +182,78 @@ def _live_reread(source_session):
     return st.get("pending_menu") if isinstance(st, dict) else None
 
 
+# The gateway's own normaliser (watch_gateway._q_norm is this function), so the fill guard cannot drift from it.
+from menu_parse import q_norm as _q_norm  # noqa: E402
+
+
+def _question_is_partial(capture):
+    """The capture holds only part of its question: the detector says so (question_partial: the walk or the pane top
+    cut its head, or a length cap cut it), or, from a detector that predates the flag, it ends in the ellipsis the
+    detector appends when it truncates. The ellipsis alone is only a hint: it costs one log read, and a fill still
+    needs the log's question to contain the slice and its options to be the menu's."""
+    q = str(capture.get("question") or "")
+    return bool(capture.get("question_partial")) or q.rstrip().endswith("\u2026")
+
+
+def _has_pending_card(store, op_key):
+    """True when a pending card already holds this op_key: store.create() will hand that card back unchanged, so
+    reading the log for a fill would be wasted (there is no store verb that rewrites a menu card's question, so a
+    first-tick miss is not retried onto an existing card). A store without the lookup, or any error: False."""
+    try:
+        return any(r.get("status") == "pending" for r in store.find_by_op_key(op_key, origin="menu_bridge"))
+    except Exception:  # noqa: BLE001 -- unknown means "no card yet": the fill runs, create() dedups as ever
+        return False
+
+
+def _fill_full_question(source_session, capture, payload):
+    """A long AskUserQuestion's card gets its FULL question, not the slice the pane showed.
+
+    The slice matches nothing: the dashboard pairs a card with the transcript's ask by question (a slice made a
+    second "The agent is asking" card) and the answered-in-the-pane evidence (_answered_in_log) matches by question
+    too (a slice waited out the grace). The full text comes from the agent's own log: the newest AskUserQuestion still
+    waiting for its answer whose question contains the slice and whose options are the menu's
+    (menu_answer_evidence.pending_question), for the session the registry says this seat is on (card_provenance, the
+    same identity store.create stamps on the row). Mutates `payload` only; the capture, and so the card's identity
+    (op_key) and the instance lookup, keep the visible text, so every tick still dedups to the same card.
+
+    No match, not a Claude Code menu, or any error: the payload keeps the visible text, marked question_partial (a
+    real menu is never suppressed)."""
+    if not _question_is_partial(capture):
+        return
+    payload["question_partial"] = True
+    if capture.get("menu_family") in ("agy", "codex") or capture.get("kind") == "permission":
+        return
+    try:
+        import card_provenance
+        import menu_answer_evidence
+        # Only a Claude Code session has a log there (session_log finds none for another runtime's id).
+        ident = card_provenance.source_identity(source_session)
+        visible = capture["question"]
+        full = menu_answer_evidence.pending_question(
+            ident.get("provider_session_id"), visible, [o.get("label") for o in capture.get("options") or []])
+        if not isinstance(full, str) or not full.strip():
+            return
+        # The answer path checks the stored question against the menu on screen by containment
+        # (watch_gateway._menu_matches: whitespace collapsed, the ellipsis dropped). pending_question
+        # ignores whitespace altogether (a long token hard-broken across rows reads "ab cd" on screen),
+        # so fill only when the gateway will still see the slice inside the full text; else an answer
+        # from the card would be refused as menu_gone.
+        if _q_norm(visible) not in _q_norm(full):
+            return
+        payload["question"] = full
+        # What the pane showed: every check of the live pane before an answer reads this
+        # (menu_parse.pane_question), never the full text, which a shorter later question could sit inside.
+        payload["question_visible"] = visible
+        if isinstance(payload.get("parts"), list):
+            # a copy: build_menu_payload shares the capture's parts list
+            payload["parts"] = [dict(p, question=full, question_visible=visible)
+                                if isinstance(p, dict) and p.get("question") == visible
+                                else p for p in payload["parts"]]
+        payload.pop("question_partial", None)
+    except Exception:  # noqa: BLE001 -- the fill is optional; the visible text stays
+        return
+
+
 def bridge_one(store, source_session, capture, first_seen_ts, now, state,
                debounce_s=DEBOUNCE_S, walk_fn=None, reread_fn=None,
                store_but_mark=False, instance_fn=None):
@@ -257,6 +329,8 @@ def bridge_one(store, source_session, capture, first_seen_ts, now, state,
     from watch_gateway import stamp_input_kinds
     stamp_input_kinds(payload)
     op_key = core.menu_op_key(source_session, capture["question"], capture.get("context") or "")
+    if not _has_pending_card(store, op_key):
+        _fill_full_question(source_session, capture, payload)
     # Stamp instance onto the menu payload only when the gateway proves it for
     # THIS capture; otherwise omitted. create() dedups exactly as before.
     if instance_fn is not None:
@@ -268,7 +342,7 @@ def bridge_one(store, source_session, capture, first_seen_ts, now, state,
             payload["instance"] = inst
     rid = store.create(
         from_agent=source_session,
-        question=capture["question"],
+        question=payload["question"],
         worker_kind="pane",
         kind="menu",
         menu=payload,
