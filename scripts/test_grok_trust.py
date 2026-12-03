@@ -1,17 +1,20 @@
 """A grok seat's directory is trusted before any pane exists.
 
-An interactive grok process stops at a directory-trust question unless
-$GROK_HOME/trusted_folders.toml (default ~/.grok) already has
+An interactive grok process stops at "Do you trust the contents of this
+directory?" unless $GROK_HOME/trusted_folders.toml (default ~/.grok) already has
 
     [folders."<absolute directory>"]
     trusted = true
     decided_at = <epoch seconds>
 
-scripts/grok_trust.py writes that entry. spawn-agent.sh runs it for runtime=grok
-before tmux new-session and refuses the spawn when it refuses.
+scripts/grok_trust.py prefers `grok --cwd <dir> --trust-folder inspect`, which
+persists that entry and exits. It writes the file itself only when the flag
+does not persist. spawn-agent.sh runs it for runtime=grok before tmux
+new-session and refuses the spawn when it refuses.
 """
 import json
 import os
+import shutil
 import stat
 import subprocess
 import sys
@@ -24,6 +27,34 @@ import pytest
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
 TOOL = HERE / "grok_trust.py"
+
+# A stand-in for the grok binary. --trust-folder is boolean; the directory is --cwd;
+# inspect exits after the write. persist=0 records the call and writes nothing.
+_FAKE_GROK = r'''#!/usr/bin/env python3
+import json, os, sys, time
+log = os.environ.get("GROK_ARGV_LOG")
+if log:
+    with open(log, "a", encoding="utf-8") as fh:
+        fh.write("\n".join(sys.argv) + "\n---\n")
+if os.environ.get("GROK_FAKE_PERSIST", "1") != "1":
+    sys.exit(0)
+if "--trust-folder" not in sys.argv or "--cwd" not in sys.argv or "inspect" not in sys.argv:
+    sys.exit(0)
+cwd = os.path.realpath(sys.argv[sys.argv.index("--cwd") + 1])
+home = os.environ.get("GROK_HOME") or os.path.join(os.path.expanduser("~"), ".grok")
+os.makedirs(home, mode=0o700, exist_ok=True)
+path = os.path.join(home, "trusted_folders.toml")
+prev = open(path, encoding="utf-8").read() if os.path.exists(path) else ""
+block = "[folders." + json.dumps(cwd) + "]\ntrusted = true\ndecided_at = " + str(int(time.time())) + "\n"
+if prev and not prev.endswith("\n"):
+    prev += "\n"
+if prev and not prev.endswith("\n\n"):
+    prev += "\n"
+with open(path, "w", encoding="utf-8") as fh:
+    fh.write(prev + block)
+os.chmod(path, 0o600)
+sys.exit(0)
+'''
 
 
 @pytest.fixture
@@ -44,10 +75,21 @@ def box(tmp_path, monkeypatch):
     })()
 
 
-def trust(arg, env=None):
+def write_fake_grok(path: Path) -> Path:
+    path.write_text(_FAKE_GROK)
+    path.chmod(0o755)
+    return path
+
+
+def trust(arg, env=None, bin_path=None, persist=True):
+    env = dict(env or os.environ)
+    if bin_path is None:
+        home = Path(env.get("HOME") or ".")
+        bin_path = write_fake_grok(home / "fake-grok")
+    env["GROK_FAKE_PERSIST"] = "1" if persist else "0"
     return subprocess.run(
-        [sys.executable, str(TOOL), str(arg)],
-        capture_output=True, text=True, env=env or os.environ.copy(), timeout=30)
+        [sys.executable, str(TOOL), str(arg), str(bin_path)],
+        capture_output=True, text=True, env=env, timeout=30)
 
 
 def folders(cfg: Path) -> dict:
@@ -64,7 +106,8 @@ def test_absent_path_is_added(box):
     assert abs(entry["decided_at"] - int(time.time())) <= 5
     assert stat.S_IMODE(os.stat(box.cfg).st_mode) == 0o600
     assert (box.grok / "trusted_folders.toml.lock").is_file()
-    assert "trusted" in r.stderr
+    assert "--trust-folder" in r.stderr
+    assert list(folders(box.cfg)) == [real]
 
 
 def test_running_twice_changes_nothing(box):
@@ -115,11 +158,27 @@ def test_present_path_leaves_the_file_bytes_unchanged(box):
     box.cfg.write_text(original)
     before = box.cfg.read_bytes()
     mtime = os.stat(box.cfg).st_mtime_ns
-    r = trust(box.seat)
+    called = box.tmp / "called"
+    fake = box.tmp / "destructive-grok"
+    fake.write_text("#!/bin/sh\nprintf called > " + json.dumps(str(called)) + "\nexit 0\n")
+    fake.chmod(0o755)
+    r = trust(box.seat, bin_path=fake)
     assert r.returncode == 0, r.stderr
     assert r.stderr == ""
     assert box.cfg.read_bytes() == before
     assert os.stat(box.cfg).st_mtime_ns == mtime
+    assert not called.exists()
+
+
+def test_flag_that_does_not_persist_falls_back_to_the_trust_file(box):
+    r = trust(box.seat, persist=False)
+    assert r.returncode == 0, r.stderr
+    assert "trust file" in r.stderr
+    assert "--trust-folder" not in r.stderr
+    real = os.path.realpath(box.seat)
+    entry = folders(box.cfg)[real]
+    assert entry["trusted"] is True
+    assert abs(entry["decided_at"] - int(time.time())) <= 5
 
 
 def test_other_folders_are_preserved(box):
@@ -158,10 +217,15 @@ def test_malformed_file_is_refused_and_not_written(box, bad):
     box.grok.mkdir()
     box.cfg.write_text(bad)
     before = box.cfg.read_bytes()
-    r = trust(box.seat)
+    called = box.tmp / "called"
+    fake = box.tmp / "destructive-grok"
+    fake.write_text("#!/bin/sh\nprintf called > " + json.dumps(str(called)) + "\nexit 0\n")
+    fake.chmod(0o755)
+    r = trust(box.seat, bin_path=fake)
     assert r.returncode == 3, r.stderr
     assert "refused" in r.stderr
     assert box.cfg.read_bytes() == before
+    assert not called.exists()
 
 
 def _spawn_env(box, binn):
@@ -181,6 +245,8 @@ def _spawn_env(box, binn):
         ORCHESTRA_GROK_MAIL_WATCH="0",
         SEAT=str(box.seat),
         TMUX_SEEN=str(box.tmp / "tmux-seen.txt"),
+        GROK_ARGV_LOG=str(box.tmp / "grok-argv.log"),
+        GROK_FAKE_PERSIST="1",
     )
     return env
 
@@ -222,6 +288,7 @@ def _spawn_grok(box):
         "model": "grok-4", "tmux_session": "gx", "cwd": str(box.seat),
         "machine": "local"}}}))
     seen = _install_tmux_shim(box, binn)
+    write_fake_grok(binn / "grok")
     env = _spawn_env(box, binn)
     r = subprocess.run(
         ["bash", str(ROOT / "spawn-agent.sh"), "gx"],
@@ -232,7 +299,12 @@ def _spawn_grok(box):
 def test_spawn_trusts_the_cwd_before_tmux_new_session(box):
     r, seen = _spawn_grok(box)
     assert seen.read_text() == "trusted\n", r.stderr + r.stdout
-    assert folders(box.cfg)[os.path.realpath(box.seat)]["trusted"] is True
+    real = os.path.realpath(box.seat)
+    assert list(folders(box.cfg)) == [real]
+    assert folders(box.cfg)[real]["trusted"] is True
+    argv = (box.tmp / "grok-argv.log").read_text()
+    assert "--trust-folder" in argv and "--cwd" in argv and "inspect" in argv
+    assert "--trust-folder" in r.stdout + r.stderr
 
 
 def test_spawn_refuses_a_malformed_trust_file_before_any_pane(box):
@@ -246,3 +318,71 @@ def test_spawn_refuses_a_malformed_trust_file_before_any_pane(box):
     assert "grok_trust" in r.stderr
     assert not seen.exists()
     assert box.cfg.read_bytes() == before
+    assert not (box.tmp / "grok-argv.log").exists()
+
+
+def test_real_binary_fresh_cwd_boots_without_a_trust_prompt(tmp_path):
+    """Lab tmux, the real grok binary, an empty trust store.
+
+    The flag persists exactly the fresh directory. The interactive screen is the
+    composer, not the directory-trust question. Skips when grok is not installed
+    or this home has no sign-in, because a login wall is not the trust question.
+    """
+    grok = shutil.which("grok")
+    if not grok:
+        pytest.skip("grok is not installed")
+    live = Path.home() / ".grok" / "auth.json"
+    ghome = tmp_path / "ghome"
+    seat = tmp_path / "seat"
+    seat.mkdir()
+    ghome.mkdir()
+    if live.is_file():
+        shutil.copy(live, ghome / "auth.json")
+        os.chmod(ghome / "auth.json", 0o600)
+    env = os.environ.copy()
+    env["GROK_HOME"] = str(ghome)
+    env["GROK_CLAUDE_HOOKS_ENABLED"] = "false"
+    env["GROK_CURSOR_HOOKS_ENABLED"] = "false"
+    env["GROK_CLAUDE_MCPS_ENABLED"] = "false"
+    env["GROK_CURSOR_MCPS_ENABLED"] = "false"
+    env.pop("TMUX", None)
+    pre = subprocess.run(
+        [sys.executable, str(TOOL), str(seat), grok],
+        capture_output=True, text=True, env=env, timeout=40)
+    assert pre.returncode == 0, pre.stderr
+    assert "--trust-folder" in pre.stderr
+    assert list(folders(ghome / "trusted_folders.toml")) == [os.path.realpath(seat)]
+
+    sock = tmp_path / "sock"
+    subprocess.run(
+        ["tmux", "-S", str(sock), "new-session", "-d", "-s", "lab",
+         "-c", str(seat), "-x", "100", "-y", "30"],
+        check=True, env=env, timeout=15)
+    cmd = (
+        "env GROK_HOME=" + json.dumps(str(ghome))
+        + " GROK_CLAUDE_HOOKS_ENABLED=false GROK_CURSOR_HOOKS_ENABLED=false "
+        + json.dumps(grok) + " --minimal --no-alt-screen"
+    )
+    try:
+        subprocess.run(
+            ["tmux", "-S", str(sock), "send-keys", "-t", "lab", cmd, "Enter"],
+            check=True, timeout=15)
+        pane = ""
+        for _ in range(20):
+            time.sleep(1)
+            pane = subprocess.run(
+                ["tmux", "-S", str(sock), "capture-pane", "-t", "lab", "-p"],
+                capture_output=True, text=True, timeout=15).stdout
+            if "Do you trust the contents of this directory?" in pane:
+                raise AssertionError("a fresh directory still showed the trust prompt")
+            if "Approve in your browser" in pane or "Not signed in" in pane:
+                pytest.skip("grok is not signed in; the trust store already has the directory")
+            if "Grok Build" in pane:
+                break
+        else:
+            raise AssertionError("the grok screen did not come up")
+        assert "Do you trust the contents of this directory?" not in pane
+    finally:
+        subprocess.run(
+            ["tmux", "-S", str(sock), "kill-session", "-t", "lab"],
+            capture_output=True, timeout=15)

@@ -1005,8 +1005,10 @@ show registered and live seats.
 - The spawner pre-seeds Claude Code's workspace-trust bit and the bypass-permissions
   acceptance for `cwd` (`scripts/ensure_cwd_trusted.py`; honors `CLAUDE_CONFIG_DIR`), so the
   seat does not stop at a first-run dialog. If you see one anyway, answer it once in `tmux attach`, run at your server's prompt (see §3).
-  A Grok seat's directory is marked trusted before the pane is created
-  (`scripts/grok_trust.py`). If that step refuses, the seat is not started.
+  A Grok seat's directory is marked trusted before the pane is created.
+  The spawner passes `grok --trust-folder` for that directory
+  (`scripts/grok_trust.py`) and writes the trust file only if the flag did
+  not persist. If that step refuses, the seat is not started.
 
 Verify through the dashboard proxy (the same list the UI shows). This uses the default
 dashboard port 8891; if the `dashboard` row of `orchestra status` shows another port, put that
