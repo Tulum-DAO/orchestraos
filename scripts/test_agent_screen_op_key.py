@@ -94,7 +94,9 @@ def test_one_question_about_two_things_gets_two_ids(screen):
     assert _served(screen, b)["op_key"] == _card_key(b)
 
 
-@pytest.mark.parametrize("menu", [_perm("echo safe"), dict(QUESTION, menu_family="codex")], ids=["permission", "codex"])
+@pytest.mark.parametrize("menu", [_perm("echo safe"), dict(QUESTION, menu_family="codex"),
+                                  dict(QUESTION, answer_in_terminal=True)],
+                         ids=["permission", "codex", "answer-in-terminal"])
 def test_a_menu_the_bridge_never_files_has_no_id(screen, menu):
     assert mb.bridge_one(_FakeStore(), SESSION, dict(menu), 0, 100, "working") is None
     assert "op_key" not in _served(screen, menu)
