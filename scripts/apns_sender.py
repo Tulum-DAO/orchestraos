@@ -166,13 +166,15 @@ def card_payload(card: dict) -> dict:
         body["aps"]["alert"]["body"] = f"{plain}\n{options_line(body['options'])}" if plain else options_line(body["options"])
     if body["aps"]["category"] in (CATEGORY_OPTIONS, CATEGORY_WORDS):
         body["free_text"] = bool(card.get("free_text"))
-    # Sized as sent (UTF-8, not ASCII-escaped): buttons that do not fit are dropped (the card opens instead), then the
-    # body is shortened, so a card never loses its push to its own buttons or words.
+    # Sized as sent (UTF-8, not ASCII-escaped): the numbered line goes first (the buttons still name themselves), then
+    # buttons that do not fit (the card opens instead), then the body is shortened, so a card never loses its push to
+    # its own buttons or words.
+    if payload_bytes(body) > MAX_PAYLOAD_BYTES:
+        body["aps"]["alert"]["body"] = plain
     if payload_bytes(body) > MAX_PAYLOAD_BYTES:
         body.pop("options", None)
         body.pop("free_text", None)
         body["aps"]["category"] = CATEGORY_OPEN
-        body["aps"]["alert"]["body"] = plain          # no buttons, so no line naming them
     alert = body["aps"]["alert"]
     while payload_bytes(body) > MAX_PAYLOAD_BYTES and (len(alert["body"]) > 40 or len(alert["title"]) > 40):
         key = "body" if len(alert["body"]) >= len(alert["title"]) else "title"

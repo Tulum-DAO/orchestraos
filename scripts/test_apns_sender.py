@@ -449,3 +449,15 @@ def test_options_that_do_not_fit_take_their_line_with_them(monkeypatch):
     p = A.card_payload(dict(OPTIONS_CARD, body="x" * 200))
     assert p["aps"]["category"] == "card.open" and "1 Ship" not in p["aps"]["alert"]["body"]
     assert A.payload_bytes(p) <= 300
+
+
+def test_the_options_line_goes_before_the_buttons_do(monkeypatch):
+    # grok first pass #816 (msg_f2e7fa8e): the line alone must never cost a card the buttons that fit without it
+    card = dict(OPTIONS_CARD, body="x" * 200)
+    monkeypatch.setattr(A, "MAX_PAYLOAD_BYTES", 10 ** 6)
+    with_line = A.card_payload(card)
+    without_line = dict(with_line, aps=dict(with_line["aps"], alert=dict(with_line["aps"]["alert"], body="x" * 200)))
+    monkeypatch.setattr(A, "MAX_PAYLOAD_BYTES", A.payload_bytes(without_line))
+    p = A.card_payload(card)
+    assert p["aps"]["category"] == "card.options" and len(p["options"]) == 3 and p["free_text"] is True
+    assert p["aps"]["alert"]["body"] == "x" * 200 and A.payload_bytes(p) <= A.MAX_PAYLOAD_BYTES
