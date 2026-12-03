@@ -1823,13 +1823,45 @@ async def handle_history(request):
     return _json({"ok": True, "history": out})
 
 
+# A card id as agents write it in chat: its prefix + the 8-hex head of the full id (apr_539091a7 for
+# apr_539091a7_93834637). A card chip opens the card by that short form (Shaw order 2026-12-03, gm msg_d2959ffb).
+_SHORT_CARD_ID = re.compile(r"^(apr|qnr)_[0-9a-f]{8}$")
+_SHORT_ID_MAX_IDS = 5   # at most this many ids in a short id's 409; "more": true says the list is cut
+
+
+def _resolve_card_id(db_path, table, cid):
+    """The full id a card reference names: (full_id, None) for a full id (passed through; the store's get() decides)
+    or a short id with exactly one card; (None, None) when no card has that head; (None, [ids]) when more than one
+    does. `table` is a fixed table name from the caller, never request text."""
+    if not _SHORT_CARD_ID.match(cid or ""):
+        return cid, None
+    import sqlite3
+    c = sqlite3.connect(db_path, timeout=30)
+    try:
+        # GLOB on a literal prefix walks the id index; the head is hex, so it holds no GLOB metacharacters.
+        ids = [r[0] for r in c.execute(f"SELECT id FROM {table} WHERE id GLOB ? ORDER BY id LIMIT ?",
+                                         (cid + "_*", _SHORT_ID_MAX_IDS + 1))]
+    finally:
+        c.close()
+    if len(ids) > 1:
+        return None, ids
+    return (ids[0] if ids else None), None
+
+
+def _many_ids(ids):
+    """A short id's 409 body: the first ids, and whether there were more."""
+    return {"ids": ids[:_SHORT_ID_MAX_IDS], "more": len(ids) > _SHORT_ID_MAX_IDS}
+
+
 async def handle_approval_detail(request):
-    """One full ledger row, any status — the iOS detail screen (pending or past)."""
+    """One full ledger row, any status — the iOS detail screen (pending or past). Takes a short id too."""
     if not _authorized(request):
         return _json({"ok": False, "error": "unauthorized"}, status=401)
-    rid = request.match_info.get("id", "")
     store = ApprovalStore(); store.migrate()
-    row = store.get(rid)
+    rid, many = _resolve_card_id(store.db_path, "approval_requests", request.match_info.get("id", ""))
+    if many:
+        return _json({"ok": False, "error": "more than one card has that id", **_many_ids(many)}, status=409)
+    row = store.get(rid) if rid else None
     if not row:
         return _json({"ok": False, "error": "not found"}, status=404)
     if isinstance(row.get("options"), str):
@@ -13151,7 +13183,10 @@ async def handle_questionnaire_detail(request):
     if not _authorized(request):
         return _json({"ok": False, "error": "unauthorized"}, status=401)
     store = QuestionnaireStore(); store.migrate()
-    d = store.get(request.match_info["id"])
+    qid, many = _resolve_card_id(store.db_path, "questionnaires", request.match_info["id"])
+    if many:
+        return _json({"ok": False, "error": "more than one questionnaire has that id", **_many_ids(many)}, status=409)
+    d = store.get(qid) if qid else None
     if not d:
         return _json({"ok": False, "error": "not found"}, status=404)
     return _json({"ok": True, "questionnaire": d})

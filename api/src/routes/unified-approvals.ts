@@ -42,10 +42,22 @@ import {
 
 const router = Router();
 
-/** The asking agent of a pending canonical card, for the /:id scope check (lib/approval-scope). */
-function pendingCardAgent(id: string): string | null {
-  return readCanonicalPending().find((r) => r.id === id)?.from_agent ?? null;
+/** A card id as agents write it in chat: apr_ + the 8-hex head of the full id (apr_539091a7 for
+ *  apr_539091a7_93834637). A card chip opens the card by it (Shaw order 2026-12-03, gm msg_d2959ffb). */
+export const SHORT_CARD_ID = /^apr_[0-9a-f]{8}$/;
+/** At most this many ids in a short id's 409; `more: true` says the list is cut. */
+const SHORT_ID_MAX_IDS = 5;
+
+/** The asking agent of a pending canonical card, for the /:id scope check (lib/approval-scope). A short id counts only
+ *  when exactly one pending card has that head, so a scoped caller sees by short id exactly what it sees by full id. */
+export function pendingAgentOf(rows: { id: string; from_agent?: string | null }[], id: string): string | null {
+  if (SHORT_CARD_ID.test(id)) {
+    const hits = rows.filter((r) => r.id.startsWith(`${id}_`));
+    return hits.length === 1 ? hits[0].from_agent ?? null : null;
+  }
+  return rows.find((r) => r.id === id)?.from_agent ?? null;
 }
+const pendingCardAgent = (id: string): string | null => pendingAgentOf(readCanonicalPending(), id);
 
 // Every /:id route (approve, deny, answer, and any added later) is scoped before its handler
 // runs: no identity is a 401, and a card outside the caller's scope is the route's own 404.
@@ -742,7 +754,8 @@ router.post('/:id/deny', (req: Request, res: Response) => {
 // ---------------------------------------------------------------------------
 // GET /api/approvals/unified/:id/card — one canonical card in ANY state (waiting, answered, dismissed…), for a
 // reference to it in a message: the dashboard draws a chip for the id and opens the card from this. Read-only;
-// scoped like every /:id route (an agent caller sees only its own pending cards).
+// scoped like every /:id route (an agent caller sees only its own pending cards). Takes the short id too
+// (SHORT_CARD_ID): the body is the same, card.id is the FULL id; 409 { error, ids } when more than one card has that head.
 // ---------------------------------------------------------------------------
 
 router.get('/:id/card', async (req: Request, res: Response) => {
@@ -753,12 +766,23 @@ router.get('/:id/card', async (req: Request, res: Response) => {
     const { cardLookup, snoozedUntilSelect } = await import('./agents.js');
     // A snoozed task opened from a reference must say so (and offer no second Snooze), as in the chat.
     const snoozed = snoozedUntilSelect(tasksDb);
-    const rows = tasksDb(
+    // A short id: GLOB on its literal head walks the id index; the head is hex, so it holds no GLOB metacharacters.
+    const short = SHORT_CARD_ID.test(id);
+    let rows = tasksDb(
       `SELECT id, from_agent, kind, status, question, summary, options, menu, risk_level, reversibility, answer,
               answer_text, option_n, answered_by, answer_surface, answer_device, created_at, answered_at,
               expires_at, retired_at, superseded_by, resumed_at, op_key, origin${snoozed}
-         FROM approval_requests WHERE id = ? LIMIT 1`, [id]) as any[];
+         FROM approval_requests WHERE ${short ? `id GLOB ? ORDER BY id LIMIT ${SHORT_ID_MAX_IDS + 1}` : 'id = ? LIMIT 1'}`,
+      [short ? `${id}_*` : id]) as any[];
+    // A scoped caller passed the scope check on the ONE pending card in its scope with this head (pendingAgentOf);
+    // any other card with the head is outside what it may see by full id, so it is not counted and never named.
+    if (short && !isUnscopedAdmin(principal(req))) rows = rows.filter((r) => r.status === 'pending');
     if (!rows.length) { res.status(404).json({ error: `Approval item '${id}' not found in the canonical store` }); return; }
+    if (rows.length > 1) {
+      res.status(409).json({ error: `More than one card has the id '${id}'`,
+        ids: rows.slice(0, SHORT_ID_MAX_IDS).map((r) => r.id), more: rows.length > SHORT_ID_MAX_IDS });
+      return;
+    }
     res.json({ card: cardLookup(rows[0]) });
   } catch (err: any) {
     res.status(500).json({ error: 'Failed to read the card', detail: String(err?.message || err) });
