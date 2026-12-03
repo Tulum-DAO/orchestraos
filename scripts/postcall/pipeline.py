@@ -194,11 +194,12 @@ def _obligation_payload(call, ci, tz, match_key=None, offer_ok=True):
     from zoneinfo import ZoneInfo
 
     from accountability import card_shape
+    from accountability import ledger as acct
     if ci.owner not in ("shaw", "participant"):
         return None                                    # promises between two other people: context only
     # An unidentified counterpart is never the recording's title; nor offered (no one to act for).
     unknown = not ci.counterpart or ci.counterpart == "unidentified"
-    person = "someone you mentioned" if unknown else ci.counterpart
+    person = acct.UNKNOWN_PERSON if unknown else ci.counterpart
     due = _epoch(ci.due.due_ts) if ci.due.due_ts else None
     by_when = dt.datetime.fromtimestamp(due, ZoneInfo(tz)).strftime("%Y-%m-%d %H:%M") if due else None
     offer = None

@@ -62,6 +62,45 @@ def test_explicit_match_id_attaches(db):
     assert second["attached"] is True and second["id"] == first["id"]
 
 
+def _stored_person_key(oid):
+    import sqlite3
+    con = sqlite3.connect(ledger.db_path())
+    try:
+        return con.execute("SELECT person_key FROM obligations WHERE id=?", (oid,)).fetchone()[0]
+    finally:
+        con.close()
+
+
+def test_a_placeholder_row_takes_the_real_name_on_attach(db):
+    first = _rec(person="someone you mentioned", source_ref="call-ph", what="send the pricing deck",
+                 offer=None, owning_agent=None)
+    second = _rec(person="Dana Reyes", source="intake:whatsapp", source_ref="wa:ph",
+                  what="send the pricing deck", match_id=first["id"], offer=None, owning_agent=None)
+    assert second["attached"] is True and second["id"] == first["id"]
+    assert ledger.get(first["id"])["person"] == "Dana Reyes"
+    assert _stored_person_key(first["id"]) == ledger.person_key("Dana Reyes")
+
+
+def test_a_real_name_stays_when_another_source_attaches(db):
+    first = _rec(person="Dana Reyes", source_ref="call-keep", what="send the pricing deck")
+    _rec(person="Alex Kim", source="intake:whatsapp", source_ref="wa:keep",
+         what="the pricing deck", match_id=first["id"])
+    row = ledger.get(first["id"])
+    assert row["person"] == "Dana Reyes"
+    assert _stored_person_key(first["id"]) == ledger.person_key("Dana Reyes")
+
+
+def test_a_named_row_does_not_flip_to_a_later_source(db):
+    first = _rec(person="someone you mentioned", source_ref="call-flip", what="send the pricing deck",
+                 offer=None, owning_agent=None)
+    _rec(person="Dana Reyes", source="intake:whatsapp", source_ref="wa:flip",
+         what="send the pricing deck", match_id=first["id"], offer=None, owning_agent=None)
+    _rec(person="Alex Kim", source="intake:imessage", source_ref="im:flip",
+         what="pricing deck", match_id=first["id"], offer=None, owning_agent=None)
+    assert ledger.get(first["id"])["person"] == "Dana Reyes"
+    assert _stored_person_key(first["id"]) == ledger.person_key("Dana Reyes")
+
+
 def test_unrelated_work_for_same_person_is_a_new_row(db):
     _rec()
     other = _rec(source_ref="call-3", what="book flights to Denver")
