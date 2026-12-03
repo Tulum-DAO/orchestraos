@@ -114,7 +114,9 @@ test('the transcript follows the tail only while the reader is at the bottom, an
   const view = src('components/chat/TranscriptChatView.tsx');
   // the shared thread scroller (lib/useStickToBottom.ts), its rows the column's children
   assert.match(view, /useStickToBottom\(scrollRef, \{ rows: columnRef \}\)/);
-  assert.match(view, /onScroll=\{stick\.onScroll\}/);
+  // (r70: the scroll handler also marks the newest reply seen at the bottom, lib/threadKit/catchUp.ts)
+  assert.match(view, /onScroll=\{onThreadScroll\}/);
+  assert.match(view, /const onThreadScroll = useCallback\(\(\) => \{ stick\.onScroll\(\); markSeen\(\); \}/);
   assert.match(view, /<div ref=\{columnRef\}/);
   // the rule itself: only the bottom (rounding aside) follows; a reader up a line or more is left alone
   assert.equal(isFollowing({ scrollTop: 1000, scrollHeight: 2000, clientHeight: 1000 }), true);

@@ -165,5 +165,9 @@ export function useStickToBottom(ref: RefObject<HTMLElement | null>, opts: { row
     return () => { ro.disconnect(); mo?.disconnect(); };
   }, [follow]); // eslint-disable-line react-hooks/exhaustive-deps -- the refs are read once the elements exist; `follow` already changes with them
 
-  return { onScroll, follow, toBottom, hold };
+  /** Whether it is following the bottom: the reader's place, not the geometry (a reply being revealed or a glide keeps
+   *  the scroller above the real bottom on purpose while it still follows). */
+  const following = useCallback(() => atBottom.current, []);
+
+  return { onScroll, follow, toBottom, hold, following };
 }

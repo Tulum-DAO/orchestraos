@@ -9,7 +9,7 @@
  * (ConversationView). Send transport reuses the existing gateway injection.
  */
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { useStickToBottom } from '../../lib/useStickToBottom';
+import { isAtBottom, useStickToBottom } from '../../lib/useStickToBottom';
 import { addNotice, latestNotice, withNotices, type CompactionItem } from '../../lib/compaction';
 import { fetchCallCards, withCallCards, type AgentCallRow } from '../../lib/callCards';
 import { useCallStore } from '../../stores/callStore';
@@ -19,8 +19,9 @@ import { useAgentSteps } from '../../stores/agentSteps';
 import { CallAgentContext } from './callAgentContext';
 import { useAgentRecord } from '../avatar/agentState';
 import { buildRenderList, fetchOlderTranscript, fetchTranscript, type ChatItem } from '../../lib/transcript';
-import { useNearTop, useOlderPages } from '../../lib/threadKit/useOlderPages';
+import { pageWatch, useNearTop, useOlderPages } from '../../lib/threadKit/useOlderPages';
 import { firstCursor, transcriptKey } from '../../lib/threadKit/paging';
+import { catchUpLine, needsOlder, newestReplyTs, readSeen, unreadTarget, writeSeen, type CatchUpNode } from '../../lib/threadKit/catchUp';
 import OlderPagesNote from '../kit/OlderPagesNote';
 import { liveTextOf, mergeWindow, nextPollDelay, pollItems, POLL_MS, subscribeTranscriptStream } from '../../lib/transcriptStream';
 import { CHAT_WINDOW } from '../../lib/transcriptUrl';
@@ -120,6 +121,11 @@ export default function TranscriptChatView({ agentId, fixtureItems, state = 'unk
   const [loading, setLoading] = useState(() => !fixtureItems && !cachedWindow(agentId));
   // The seat's other reads (cards, menus, calls, reactions) wait for its chat's first answer (stores/seatReady).
   const seatReady = useSeatReady(fixtureItems ? undefined : agentId);
+  // The seat whose rows this visit has had fresh from the server (a read the route answered with no error, or the
+  // stream's first rows): catching up waits for this, never for seatReady, which a failed read or READY_FALLBACK_MS
+  // also sets. On a slow revisit the open would otherwise run on the cached window alone, find nothing, and the fresh
+  // replies would then be marked seen without the jump or the line.
+  const [freshFor, setFreshFor] = useState<string | null>(null);
   useEffect(() => { if (!fixtureItems) rememberWindow(agentId, streamItems); }, [agentId, streamItems, fixtureItems]);
   const [err, setErr] = useState<string | null>(null);
   // Compaction notices the stream sent (lib/compaction.ts), by id, kept with the agent they came from: the stream's
@@ -183,6 +189,7 @@ export default function TranscriptChatView({ agentId, fixtureItems, state = 'unk
         answered();
         if (cancelled || streamLive) return true;
         setItems((prev) => mergeWindow(prev, pollItems(prev, r)));
+        if (!r.error) setFreshFor(agentId);
         setErr(r.error || null);
         setLoading(false);
         return true;                      // the route answered (its "no transcript" too): the poll keeps its cadence
@@ -219,6 +226,7 @@ export default function TranscriptChatView({ agentId, fixtureItems, state = 'unk
         answered();
         streamLive = true;
         setItems((prev) => mergeWindow(prev, its));
+        if (its.length) setFreshFor(agentId);   // an empty snapshot (an API restart) keeps the cached rows: not fresh
         setErr(null);
         setLoading(false);
       },
@@ -268,7 +276,9 @@ export default function TranscriptChatView({ agentId, fixtureItems, state = 'unk
   }, [firstFrame]);
   // Not while the light first frame's empty column puts the sentinel in range, and not before the seat's first answer
   // (an older page is a non-critical read; a warm switch read one on every visit before this).
-  useNearTop(scrollRef, sentinelRef, () => { void paged.loadOlder(); }, paged.items.length,
+  // Watched by the first row too, not its count alone: a list held at its cap (lib/transcriptStream MAX_CLIENT_ITEMS)
+  // keeps its length while its top row moves on, and a page dropped for that (landOlderPage) is read again.
+  useNearTop(scrollRef, sentinelRef, () => { void paged.loadOlder(); }, pageWatch(paged.items, transcriptKey),
     !fixtureItems && !loading && !firstFrame && seatReady && paged.hasOlder);
   const shownItems = firstFrame ? NO_ITEMS : paged.items;
   const flat = useMemo(() => buildRenderList(shownItems), [shownItems]);
@@ -351,6 +361,70 @@ export default function TranscriptChatView({ agentId, fixtureItems, state = 'unk
     window.addEventListener(FOCUS_DECISION_EVENT, onFocusReq);
     return () => window.removeEventListener(FOCUS_DECISION_EVENT, onFocusReq);
   }, [agentId, decisionsQ.data, stick.hold]); // eslint-disable-line react-hooks/exhaustive-deps
+  // Catching up (lib/threadKit/catchUp.ts, gm msg_b387d7bd, Shaw 12-02 "I haven't seen ANYTHING since" 23:49): the first
+  // read is the newest 40 items, on a busy seat a few minutes of tool work, and the near-top sentinel reads more only
+  // when the reader scrolls. So on open, and whenever the first page moves on, older pages are read without a scroll
+  // until the operator's last message is in the chat (at most CATCH_UP_PAGES a visit); then, once a visit, the chat
+  // opens on the first reply not seen yet, with a line saying how many follow. Not if the reader scrolled meanwhile.
+  // Not before this visit's fresh rows (freshFor above): the cached window alone is where the reader left off.
+  const catchNodes = flat as unknown as CatchUpNode[];
+  const catchingUp = !fixtureItems && !compact && !loading && !firstFrame && freshFor === agentId;
+  const caught = useRef<{ agentId: string; pages: number; seen: string | null; phase: 'open' | 'jumping' | 'done' } | null>(null);
+  const [catchUp, setCatchUp] = useState<{ agentId: string; replies: number } | null>(null);
+  const [openDone, setOpenDone] = useState<string | null>(null);   // the seat whose open is done: seen marks may start
+  useEffect(() => {
+    if (caught.current?.agentId !== agentId) caught.current = { agentId, pages: 0, seen: readSeen(agentId), phase: 'open' };
+    const c = caught.current;
+    if (!catchingUp) return undefined;
+    // No page can be read now (nothing a cursor can name: only turns not stored, or the window moved under the last
+    // read): none is counted or waited for, and the open goes on to where it lands.
+    if (paged.canLoad && needsOlder({ nodes: catchNodes, hasOlder: paged.hasOlder, loading: paged.loading, pagesRead: c.pages })) {
+      c.pages += 1;
+      void paged.loadOlder();
+      return undefined;
+    }
+    if (c.phase !== 'open' || paged.loading) return undefined;
+    const target = unreadTarget(catchNodes, c.seen);
+    c.phase = 'jumping';
+    // In the next frame, when the page that brought the target is laid out.
+    const frame = requestAnimationFrame(() => {
+      c.phase = 'done';
+      setOpenDone(agentId);
+      const sc = scrollRef.current;
+      // Not if the reader scrolled meanwhile: the hook's own flag, since a reveal or a glide in progress keeps the
+      // scroller a little above the real bottom while the reader is still there (review: busy seats lost the jump).
+      if (!target || !sc || !stick.following()) return;
+      const rowMark = (k: string) => columnRef.current?.querySelector(`[data-row-key="${CSS.escape(k)}"]`) ?? null;
+      const mark = rowMark(target.key) ?? (target.fallbackKey ? rowMark(target.fallbackKey) : null);
+      const el = mark?.nextElementSibling as HTMLElement | null;
+      if (!el) return;
+      el.style.scrollMarginTop = '48px';   // below the line that says how many follow
+      const before = sc.scrollTop;
+      el.scrollIntoView({ block: 'start' });
+      // Everything from it down fits on screen: nothing moved, so the chat keeps following and no line is needed.
+      if (Math.abs(sc.scrollTop - before) < 1) return;
+      stick.hold();
+      setCatchUp({ agentId, replies: target.replies });
+    });
+    return () => { cancelAnimationFrame(frame); if (c.phase === 'jumping') c.phase = 'open'; };
+  }, [agentId, catchingUp, flat, paged.hasOlder, paged.loading, paged.canLoad]); // eslint-disable-line react-hooks/exhaustive-deps
+  // Seen: the newest reply, while the page is visible and the chat is at its bottom (after the open's jump, so a
+  // chat opened at the bottom does not mark what it is about to open on as seen). There, the line goes.
+  const newestReply = useMemo(() => newestReplyTs(catchNodes), [catchNodes]);
+  const markSeen = useCallback(() => {
+    const sc = scrollRef.current;
+    if (freshFor !== agentId || caught.current?.agentId !== agentId || caught.current.phase !== 'done' || !sc) return;
+    if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
+    if (!isAtBottom(sc)) return;
+    writeSeen(agentId, newestReply);
+    setCatchUp((v) => (v ? null : v));
+  }, [agentId, newestReply, freshFor]);
+  useEffect(() => { markSeen(); }, [markSeen, catchUp, openDone]);
+  useEffect(() => {
+    document.addEventListener('visibilitychange', markSeen);
+    return () => document.removeEventListener('visibilitychange', markSeen);
+  }, [markSeen]);
+  const onThreadScroll = useCallback(() => { stick.onScroll(); markSeen(); }, [stick.onScroll, markSeen]); // eslint-disable-line react-hooks/exhaustive-deps
   const st = normalizeAgentState(state);
   // The thread as the kit's thread view draws it: the feed's nodes and cards, then the sends still waiting for their rows.
   // How you see this agent (lib/agentPrefs.ts): Bubbles, its own look, or Modern, Arturo's. A switch only re-draws the
@@ -439,7 +513,7 @@ export default function TranscriptChatView({ agentId, fixtureItems, state = 'unk
     <div className={compact ? 'space-y-2' : 'flex flex-col flex-1 min-h-0'} style={bubbleColour}>
       <div
         ref={scrollRef}
-        onScroll={stick.onScroll}
+        onScroll={onThreadScroll}
         data-testid="transcript-scroll"
         className={
           compact
@@ -467,6 +541,16 @@ export default function TranscriptChatView({ agentId, fixtureItems, state = 'unk
             and outside the rows, so neither it nor its "loading" line ever moves what the reader is looking at. */}
         {!compact && <div ref={sentinelRef} data-anchor-skip data-older-sentinel aria-hidden className="h-0 shrink-0" />}
         {!compact && <OlderPagesNote show={paged.loading} />}
+        {/* Opened on replies not seen yet (catchUp above): how many, and the way to the newest. Above the rows and of no
+            height, so it sticks to the top wherever the reader is and never moves a row. */}
+        {catchUp?.agentId === agentId && (
+          <div className="sticky z-[5] top-2 h-0 shrink-0 flex justify-center overflow-visible">
+            <button type="button" data-testid="catch-up-line" onClick={() => { setCatchUp(null); stick.toBottom(); }}
+              className="h-fit w-fit max-w-[92%] text-px11 text-tone-300 px-3 py-1 rounded-full border border-tone-700 bg-tone-900/95 shadow">
+              {catchUpLine(catchUp.replies)} · Newest ↓
+            </button>
+          </div>
+        )}
         <div ref={columnRef}
           className={compact ? undefined : ["mt-auto w-full max-w-[calc(860px+var(--ui-col-extra,0px))] mx-auto px-4 pt-4 ui-feed-gap", modern ? 'kit-modern' : ''].join(' ').trim()}
           style={compact ? undefined : { paddingBottom: 'calc(var(--composer-h, 0px) + 1rem)' }}
