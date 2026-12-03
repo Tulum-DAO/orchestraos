@@ -165,6 +165,13 @@ export type SubmitAnswer = { part: number; ns: string[]; text?: string } | { par
 /** The submit body's answers: every part, in order. A part left unanswered goes as an explicit skip, which the
  *  gateway records as skipped and steps past on the agent's screen (the card moves past a part by answering it, or
  *  by Next / Submit without an answer, which skips it). */
+/** A tick-box menu's /menu-submit body. Null when nothing is ticked. */
+export function checkboxSubmit(answers: PartAnswer[], cardId: string):
+  { answers: { part: number; ns: string[] }[]; card_id: string; confirm: true } | null {
+  const ns = answers[0]?.ns ?? [];
+  return ns.length ? { answers: [{ part: 0, ns }], card_id: cardId, confirm: true } : null;
+}
+
 export function submitAnswers(parts: MenuPart[], answers: PartAnswer[]): SubmitAnswer[] {
   return parts.map((p, i) => {
     const a = answers[i];
