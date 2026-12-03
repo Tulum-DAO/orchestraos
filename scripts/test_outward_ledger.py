@@ -455,13 +455,14 @@ def test_T4_direct_claim_killed_before_send_is_uncertain_and_once_never_reruns(e
 
 
 def test_V6a_at_least_once_allows_exactly_one_resend(env, capsys):
+    # a Shaw-facing push: an uncertain ntfy push logs instead of filing the card (LOG_ONLY_UNCERTAIN)
     args = {"card_id": "apr_y"}
-    p = _spawn_claim(CHILD_DIRECT.format(here=HERE, action="notify.ntfy", args=args, policy="at_least_once"))
+    p = _spawn_claim(CHILD_DIRECT.format(here=HERE, action="notify.telegram", args=args, policy="at_least_once"))
     os.kill(p.pid, signal.SIGKILL); p.wait(timeout=10)
-    h = L.canonical_hash("notify.ntfy", args)
+    h = L.canonical_hash("notify.telegram", args)
     assert L.sweep()["uncertain"] == [h]
     assert _uncertain_cards(env, h) == []                    # attempt 1: the resend surfaces it
-    row = L.claim_direct("notify.ntfy", args, actor="approval_notify", policy="at_least_once")
+    row = L.claim_direct("notify.telegram", args, actor="approval_notify", policy="at_least_once")
     assert row["attempt"] == 2 and row["state"] == "executing"
     assert "resend after uncertain" in capsys.readouterr().err
     rows = _rows(h)
@@ -469,7 +470,7 @@ def test_V6a_at_least_once_allows_exactly_one_resend(env, capsys):
     assert rows[0]["release_reason"] == "resend after uncertain"
     L.finish(h, "uncertain", "RuntimeError: during send")   # attempt 2 also goes uncertain
     with pytest.raises(L.LedgerRefused) as e:
-        L.claim_direct("notify.ntfy", args, actor="approval_notify", policy="at_least_once")
+        L.claim_direct("notify.telegram", args, actor="approval_notify", policy="at_least_once")
     assert e.value.state == "uncertain"
     assert len(_rows(h)) == 2
     assert len(_uncertain_cards(env, h)) == 1               # one D7 card for the hash
@@ -522,7 +523,7 @@ def test_V6_exception_before_the_network_call_is_not_run(notify_env, env, monkey
     assert [r["state"] for r in _rows(h)] == ["not_run", "done"]
 
 
-def test_V6_exception_during_the_send_is_uncertain_then_one_resend_then_refused(notify_env, env, monkeypatch):
+def test_V6_exception_during_the_send_is_uncertain_then_one_resend_then_refused(notify_env, env, monkeypatch, capsys):
     N = notify_env
     def boom(*a):
         raise OSError("socket reset")
@@ -537,28 +538,25 @@ def test_V6_exception_during_the_send_is_uncertain_then_one_resend_then_refused(
     with pytest.raises(OSError):
         N.notify(rid, store=env)
     assert [r["attempt"] for r in _rows(h)] == [1, 2]
-    assert len(_uncertain_cards(env, h)) == 1                # attempt 2 uncertain -> the D7 card (V6a)
-    # the D7 card's own push also failed here: it files no further card (no chain)
-    d7 = _uncertain_cards(env, h)[0]
-    h_d7 = L.canonical_hash("notify.ntfy", {"card_id": d7["id"]})
-    assert _rows(h_d7) and _rows(h_d7)[-1]["state"] == "uncertain"
-    assert _uncertain_cards(env, h_d7) == []
-    assert len(env.pending_to_notify()) == 2                 # the card + ONE check card
-    # ...and when the backstop's resend of the check card is uncertain too (attempt 2), still no chain
-    monkeypatch.setattr(N, "_http_post", boom)
-    with pytest.raises(OSError):
-        N.notify(d7["id"], store=env)
-    assert [r["attempt"] for r in _rows(h_d7)] == [1, 2] and _rows(h_d7)[-1]["state"] == "uncertain"
-    assert _uncertain_cards(env, h_d7) == []
-    assert len(env.pending_to_notify()) == 2
+    # attempt 2 uncertain on ntfy: one log line, NO card (gm msg_101f1c1e: an ntfy self-check is noise on his page)
+    assert _uncertain_cards(env, h) == []
+    assert len(env.pending_to_notify()) == 1                 # only the card it was pushing for
+    assert "notify.ntfy" in capsys.readouterr().err.split("uncertain after its resend: logged, no card")[0]
     # attempt 3: refused, nothing sent, no exception to the caller
     sent = []
     monkeypatch.setattr(N, "_http_post", lambda *a: sent.append(1) or 200)
     N.notify(rid, store=env)
     assert sent == [] and len(_rows(h)) == 2
     assert env.get(rid)["notified_at"] is None
-    assert len(_uncertain_cards(env, h)) == 1
 
+
+def test_a_shaw_facing_push_uncertain_twice_still_files_its_card(monkeypatch):
+    filed = []
+    monkeypatch.setattr(L, "_mirror", lambda row: None)
+    monkeypatch.setattr(L, "_file_uncertain_card", lambda row: filed.append(row["action"]))
+    for action in ("notify.apns", "notify.telegram", "notify.ntfy"):
+        L._after_uncertain({"action": action, "action_hash": "h" * 16, "policy": "at_least_once", "attempt": 2})
+    assert filed == ["notify.apns", "notify.telegram"]
 
 def test_V6_killed_notifier_after_claim_before_send(notify_env, env, monkeypatch):
     """T4 for the notifier: the real process dies between claim_direct and the push."""
