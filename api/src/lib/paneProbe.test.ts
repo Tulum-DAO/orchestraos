@@ -9,7 +9,7 @@
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { paneInfo, liveGeminiSid, childPids, setPaneProbeDeps, TTL_MS, MISS_TTL_MS, type PaneDeps } from './paneProbe.js';
+import { paneInfo, paneGone, liveGeminiSid, childPids, setPaneProbeDeps, TTL_MS, MISS_TTL_MS, SNAPSHOT_FORMAT, type PaneDeps } from './paneProbe.js';
 
 const CID = 'aaaaaaaa-0000-4000-8000-00000000000a';
 
@@ -20,7 +20,13 @@ function host(rows: string, fixture: Record<string, { tasks: Record<string, stri
   const calls = { tmux: 0, children: 0 };
   let t = 1_000_000;
   const d: PaneDeps = {
-    tmux: (args) => { calls.tmux++; assert.equal(args[0], 'list-panes'); if (rows === 'ERR') throw new Error('no session'); return rows; },
+    tmux: (args) => {
+      calls.tmux++;
+      assert.deepEqual(args.slice(0, 3), ['list-panes', '-a', '-F']);
+      if (rows === 'ERR') throw new Error('no server');
+      // `rows` are one session's panes ("pid %id active"); a full row says its window and session too
+      return rows.split('\n').filter(Boolean).map((r) => (r.split(' ').length === 3 ? `1 ${r} seat` : r)).join('\n') + '\n';
+    },
     readText: (p) => {
       const m = p.match(/^\/proc\/(\d+)\/task\/(\d+)\/children$/);
       if (!m || procs[m[1]]?.tasks[m[2]] === undefined) throw new Error('ENOENT ' + p);
@@ -108,7 +114,7 @@ test('CACHE: a dead pane process is asked of tmux again at once, inside the TTL'
   assert.equal(h.calls.tmux, 2);
 });
 
-test('CACHE: a miss (no such session) is cached for MISS_TTL_MS, then asked again', () => {
+test('CACHE: no tmux server is cached for MISS_TTL_MS, then asked again', () => {
   const h = host('ERR', GEMINI_HOST);
   for (let i = 0; i < 3; i++) assert.deepEqual(paneInfo('gone'), { panePid: null, paneId: null });
   assert.equal(h.calls.tmux, 1);
@@ -121,4 +127,38 @@ test('CONTROL (cache off = old cost): 20 polls at TTL+1 apart = 20 tmux calls', 
   const h = host(TWO_PANES, GEMINI_HOST);
   for (let i = 0; i < 20; i++) { liveGeminiSid('seat'); h.advance(TTL_MS + 1); }
   assert.equal(h.calls.tmux, 20);
+});
+
+// ---- API forks (gm 2026-12-03): one `list-panes -a` per pass, not one `list-panes -t` per registry seat ----
+test('FORKS: a pass over 835 registry seats (most with no session) costs ONE tmux call', () => {
+  const h = host('1 100 %7 1 live-seat\n', GEMINI_HOST);
+  for (let i = 0; i < 835; i++) paneInfo(`retired-seat-g${i}`);
+  assert.deepEqual(paneInfo('live-seat'), { panePid: '100', paneId: '7' });
+  assert.equal(h.calls.tmux, 1);
+});
+
+test('FORKS: many dead panes in one pass force ONE new snapshot, not one each', () => {
+  const rows = Array.from({ length: 50 }, (_, i) => `1 ${9000 + i} %${i} 1 dead-${i}`).join('\n');
+  const h = host(rows, GEMINI_HOST);                          // no /proc entry for any 90xx pid: all dead
+  for (let i = 0; i < 50; i++) paneInfo(`dead-${i}`);
+  assert.equal(h.calls.tmux, 2);                               // the pass's snapshot + one forced by the dead panes
+  h.advance(MISS_TTL_MS + 1);
+  for (let i = 0; i < 50; i++) paneInfo(`dead-${i}`);
+  assert.equal(h.calls.tmux, 4);                               // aged out: the same again, never 50
+});
+
+test('SNAPSHOT: exact session names (no -t prefix match), current window only, names with spaces', () => {
+  host([
+    '1 100 %7 1 orchestraos-builder-g84',
+    '0 200 %8 1 seat two',                                     // a window that is not current: ignored
+    '1 300 %9 0 seat two',
+    '1 301 %10 1 seat two',
+  ].join('\n'), { '100': { tasks: { '100': '' } }, '200': { tasks: { '200': '' } }, '300': { tasks: { '300': '' } } });
+  assert.equal(paneGone('orchestraos-builder'), true);
+  assert.deepEqual(paneInfo('orchestraos-builder-g84'), { panePid: '100', paneId: '7' });
+  assert.deepEqual(paneInfo('seat two'), { panePid: '300', paneId: '10' });
+});
+
+test('SNAPSHOT: the session name is the last field of the format', () => {
+  assert.match(SNAPSHOT_FORMAT, /^#\{window_active\} #\{pane_pid\} #\{pane_id\} #\{pane_active\} #\{session_name\}$/);
 });

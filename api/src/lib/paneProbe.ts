@@ -5,10 +5,10 @@
  * seconds, per seat) forked `tmux list-panes` + `pgrep -P` (liveGeminiSid) and `tmux display-message`
  * (hookEventSid). Now:
  *  - ONE tmux call gives both answers (first pane's pid, active pane's id: the same panes the two old
- *    calls picked), cached per tmux session for TTL_MS. A cached pane whose process is gone (/proc/<pid>
- *    missing: a respawned or killed pane) is asked of tmux again at once.
+ *    calls picked), from one snapshot of every session (below). A cached pane whose process is gone
+ *    (/proc/<pid> missing: a respawned or killed pane) is asked of tmux again at once.
  *  - a MISS (no such window: an agent with no tmux session, like the assistant, or a retired seat whose page
- *    is still open) is cached for MISS_TTL_MS, so an open page asks tmux at most once per MISS_TTL_MS, and
+ *    is still open) is answered from the snapshot, so an open page asks tmux at most once per MISS_TTL_MS, and
  *    tmux's own "can't find window" line is never let through to the API's log (stderr ignored).
  *    A missing hook-event file is NOT staleness: codex/gemini panes never write one.
  *  - the pane's children come from /proc/<pid>/task/<tid>/children (every thread, as pgrep -P saw them),
@@ -18,10 +18,16 @@
  *  - what the cache does NOT notice inside TTL_MS: the active pane switching while the old pane's
  *    process lives on, or a tmux session name reused while its old first pane is still alive. Either
  *    shows at most TTL_MS late; the pane's process dying is noticed at once.
+ * API forks (gm 2026-12-03): the library index resolves every registry seat (835 names, most retired) once a
+ * minute, so a per-session `list-panes -t` forked ~230 times a minute (a 1.3 GB node process each time). Now ONE
+ * `list-panes -a` snapshot answers every session for MISS_TTL_MS: a seat with no session costs nothing more, and a
+ * session is matched by its exact name (tmux's -t also took a unique prefix). A dead cached pane forces one new
+ * snapshot; a snapshot taken that way is not forced again until it ages out, so many dead panes in one pass cost
+ * one fork, not one each. /usr/bin/tmux is called directly (the ~/bin wrapper is a bash exec on top).
  * `deps` is swappable so tests count tmux calls; production uses the real ones.
  */
 import { execFileSync } from 'child_process';
-import { readFileSync, readdirSync, readlinkSync } from 'fs';
+import { existsSync, readFileSync, readdirSync, readlinkSync } from 'fs';
 
 export const TTL_MS = 10_000;
 export const MISS_TTL_MS = 5_000;
@@ -36,8 +42,12 @@ export interface PaneDeps {
   now(): number;
 }
 
+const TMUX_BIN = existsSync('/usr/bin/tmux') ? '/usr/bin/tmux' : 'tmux';
+/** One row per pane of every session's current window; the session name last (it may hold spaces). */
+export const SNAPSHOT_FORMAT = '#{window_active} #{pane_pid} #{pane_id} #{pane_active} #{session_name}';
+
 const REAL: PaneDeps = {
-  tmux: (args) => execFileSync('tmux', args, TMUX_EXEC).toString(),
+  tmux: (args) => execFileSync(TMUX_BIN, args, TMUX_EXEC).toString(),
   readText: (p) => readFileSync(p, 'utf-8'),
   readDir: (p) => readdirSync(p),
   readLink: (p) => readlinkSync(p),
@@ -45,49 +55,54 @@ const REAL: PaneDeps = {
 };
 
 let deps: PaneDeps = REAL;
-const panes = new Map<string, { at: number; panePid: string | null; paneId: string | null }>();
+type Pane = { panePid: string; paneId: string | null };
+/** The last `list-panes -a`: session -> its current window's first pane pid + active pane id. */
+let snap: { at: number; forced: boolean; bySession: Map<string, Pane> } | null = null;
+let forceNext = false;                           // forgetPane dropped the snapshot: the next one counts as forced
 const geminiSids = new Map<string, { at: number; sid: string; pid: string }>();
-const misses = new Map<string, number>();       // tmux session -> when it was last found missing
 
 /** Tests only: swap the deps (null = real) and start from empty caches. */
 export function setPaneProbeDeps(d: PaneDeps | null): void {
   deps = d ?? REAL;
-  panes.clear();
+  snap = null;
+  forceNext = false;
   geminiSids.clear();
-  misses.clear();
 }
 
-/** First pane's pid + active pane's id (without the %) for a tmux session target, or nulls. */
-export function paneInfo(tmuxSession: string): { panePid: string | null; paneId: string | null } {
-  const hit = panes.get(tmuxSession);
-  if (hit && deps.now() - hit.at < TTL_MS && hit.panePid && alive(hit.panePid)) {
-    return { panePid: hit.panePid, paneId: hit.paneId };
-  }
-  panes.delete(tmuxSession);
-  const missedAt = misses.get(tmuxSession);
-  if (missedAt !== undefined && deps.now() - missedAt < MISS_TTL_MS) return { panePid: null, paneId: null };
+function takeSnapshot(forced: boolean): Map<string, Pane> {
+  const bySession = new Map<string, Pane & { activeSeen: boolean }>();
   let out = '';
-  try { out = deps.tmux(['list-panes', '-t', tmuxSession, '-F', '#{pane_pid} #{pane_id} #{pane_active}']); }
-  catch { misses.set(tmuxSession, deps.now()); return { panePid: null, paneId: null }; }
-  const rows = out.trim().split('\n').map((l) => l.trim().split(' ')).filter((r) => r.length >= 3 && r[0]);
-  if (!rows.length) { misses.set(tmuxSession, deps.now()); return { panePid: null, paneId: null }; }
-  misses.delete(tmuxSession);
-  const panePid = rows[0][0];
-  const active = rows.find((r) => r[2] === '1') ?? rows[0];
-  const paneId = active[1].replace('%', '') || null;
-  panes.set(tmuxSession, { at: deps.now(), panePid, paneId });
-  return { panePid, paneId };
+  try { out = deps.tmux(['list-panes', '-a', '-F', SNAPSHOT_FORMAT]); }
+  catch { /* no tmux server: every session is missing until the snapshot ages out */ }
+  for (const line of out.split('\n')) {
+    const m = line.match(/^(\d) (\d+) %?(\S*) (\d) (.+)$/);
+    if (!m || m[1] !== '1') continue;                // only the current window, as `list-panes -t <session>` lists
+    const [, , pid, id, isActive, session] = m;
+    const had = bySession.get(session);
+    if (!had) bySession.set(session, { panePid: pid, paneId: id || null, activeSeen: isActive === '1' });
+    else if (isActive === '1' && !had.activeSeen) Object.assign(had, { paneId: id || null, activeSeen: true });
+  }
+  snap = { at: deps.now(), forced, bySession };
+  forceNext = false;
+  return bySession;
+}
+
+/** First pane's pid + active pane's id (without the %) for a tmux session name, or nulls. */
+export function paneInfo(tmuxSession: string): { panePid: string | null; paneId: string | null } {
+  const bySession = snap && deps.now() - snap.at < MISS_TTL_MS ? snap.bySession : takeSnapshot(forceNext);
+  let hit = bySession.get(tmuxSession);
+  if (hit && !alive(hit.panePid) && !snap!.forced) hit = takeSnapshot(true).get(tmuxSession);
+  return hit ? { panePid: hit.panePid, paneId: hit.paneId } : { panePid: null, paneId: null };
 }
 
 function alive(pid: string): boolean {
   try { deps.readDir(`/proc/${pid}/task`); return true; } catch { return false; }
 }
 
-/** The cached pane turned out stale: ask tmux again on the next poll. */
+/** The cached pane turned out stale: ask tmux again on the next poll (once per snapshot: see the header). */
 export function forgetPane(tmuxSession: string): void {
-  panes.delete(tmuxSession);
   geminiSids.delete(tmuxSession);
-  misses.delete(tmuxSession);
+  if (snap && !snap.forced) { snap = null; forceNext = true; }
 }
 
 /** No tmux window by that name (from the same cache: at most one tmux call per MISS_TTL_MS for a missing one). */
