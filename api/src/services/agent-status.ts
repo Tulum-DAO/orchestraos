@@ -89,6 +89,47 @@ let cache: { at: number; eventMtime: number; data: Map<string, DetectorStatus> }
   { at: 0, eventMtime: -1, data: new Map() };
 let refreshing = false;
 
+// A menu answered here leaves the feed at once, not when the next scan (3.8-8.4 s) finishes: the card a client drew
+// from pending_menu stayed answerable for ~6 s after the answer landed (gm msg_1c44be46, recording 12-03 10:21).
+// session -> when its menu was answered (ms). A snapshot whose scan STARTED before that read the old screen.
+const answeredAt = new Map<string, number>();
+const ANSWERED_KEEP_MS = 60_000;
+
+/**
+ * Drop the menu a scan read before it was answered. Pure, for tests: mutates `data` for every session in `answered`
+ * whose answer came after `scanStartedAt`; a seat held on that menu (waiting_permission) reads as working, since the
+ * answer was typed into it. Returns the sessions it changed.
+ */
+export function stripAnsweredMenus(data: Map<string, DetectorStatus>, answered: Map<string, number>,
+  scanStartedAt: number): string[] {
+  const changed: string[] = [];
+  for (const [session, at] of answered) {
+    const d = data.get(session);
+    if (!d || !d.pending_menu || at < scanStartedAt) continue;
+    delete d.pending_menu;
+    if (d.state === 'waiting_permission') { d.state = 'working'; d.activity = 'Answer received'; }
+    changed.push(session);
+  }
+  return changed;
+}
+
+/** What a seat in 'waiting_permission' waits on: 'permission' for a permission prompt on screen, 'question' for any
+ *  other menu (an AskUserQuestion, a plan choice), null when no menu is read or the seat is not waiting. */
+export function waitingFor(d: Pick<DetectorStatus, 'state'> & { pending_menu?: unknown }): 'question' | 'permission' | null {
+  if (d.state !== 'waiting_permission') return null;
+  const menu = d.pending_menu as { kind?: string } | null | undefined;
+  if (!menu || typeof menu !== 'object') return null;
+  return menu.kind === 'permission' ? 'permission' : 'question';
+}
+
+/** The menu on `session` was just answered (the gateway took the key): drop it from the snapshot now and scan again. */
+export function noteMenuAnswered(session: string, now = Date.now()): void {
+  answeredAt.set(session, now);
+  for (const [s, at] of answeredAt) if (now - at > ANSWERED_KEEP_MS) answeredAt.delete(s);
+  stripAnsweredMenus(cache.data, new Map([[session, now]]), -Infinity);
+  cache = { ...cache, eventMtime: -2 };   // stale: the next read starts a fresh scan
+}
+
 /** Exported for tests: is the snapshot stale at `now` given the newest event mtime? */
 export function isStale(c: { at: number; eventMtime: number }, now: number, newestEvent: number): boolean {
   return (now - c.at > CACHE_TTL_MS) || newestEvent !== c.eventMtime;
@@ -98,6 +139,7 @@ function refresh(): Promise<void> {
   if (refreshing) return Promise.resolve();
   refreshing = true;
   const eventsBefore = newestEventMtimeMs();
+  const startedAt = Date.now();
   return new Promise((resolve) => {
     execFile('python3', [DETECTOR, '--all'], { timeout: SCAN_TIMEOUT_MS, maxBuffer: 8 * 1024 * 1024 },
       (err, stdout) => {
@@ -107,6 +149,7 @@ function refresh(): Promise<void> {
             const list = Array.isArray(arr) ? arr : [arr];
             const map = new Map<string, DetectorStatus>();
             for (const s of list) if (s && s.session) map.set(s.session, s);
+            stripAnsweredMenus(map, answeredAt, startedAt);
             cache = { at: Date.now(), eventMtime: eventsBefore, data: map };
           }
         } catch { /* keep previous snapshot */ }

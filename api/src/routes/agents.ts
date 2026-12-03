@@ -12,7 +12,7 @@ import { getTmuxSessionNames, paneCommand } from '../services/tmux-monitor.js';
 import { getUnifiedAgentStatus, spawnAgent, killAgent, getMacStatus, getMacSessionsCache, isThisHost } from '../services/cross-machine.js';
 import { logInteraction } from '../services/learning.js';
 import { isTranscriptActive } from '../services/transcript-activity.js';
-import { getDetectorStates, detectorCacheAgeMs, classifyNoSession, type DetectorStatus } from '../services/agent-status.js';
+import { getDetectorStates, detectorCacheAgeMs, classifyNoSession, noteMenuAnswered, waitingFor, type DetectorStatus } from '../services/agent-status.js';
 import { isCutoverActive, getCanonicalAgents, canonicalTmuxSession, getGenerationCounts, getGenerations } from '../services/identity-store-reader.js';
 import { buildCanonicalIndex, supersededBy, rootHasAnotherHead, type CanonicalIndex } from '../services/rotation-leftovers.js';
 import { hierarchyFieldsFor } from './agentHierarchy.js';
@@ -76,6 +76,9 @@ function mergeDetector(agent: AgentEntry, d: DetectorStatus | undefined): void {
   // badges (full menu object still rides for the detail fetch / OptionsCard).
   agent.pending_menu = (d.pending_menu as any) ?? null;
   agent.has_pending_menu = !!d.pending_menu;
+  // 'waiting_permission' is the detector's state for ANY dialog held on screen, a question menu included; this says
+  // which, so no client reads a question as a permission prompt (recording 12-03 10:21, gm msg_1c44be46).
+  agent.waiting_for = waitingFor(d);
   agent.cpu = (d.process as any)?.cpu;
   agent.tmux_alive = true;
   agent.alive = true;
@@ -1274,6 +1277,8 @@ router.post('/:id/agent-key', async (req: Request, res: Response) => {
     const actor = menuAnswerActor(tailscaleLogin(req) ?? principal(req)?.username);
     const r = writeIn ? await gatewayKey(session, writeIn.n, !!confirm, expect, actor, undefined, writeIn.text)
       : await gatewayKey(session, dismiss ? '' : String(key), !!confirm, expect, actor, dismiss ? 'dismiss' : undefined);
+    // The gateway took the answer: the menu leaves the feed now, not after the next screen scan.
+    if (r.status === 200 && r.body?.ok !== false) noteMenuAnswered(session);
     res.status(r.status).json(r.body);
   } catch (err: any) {
     res.status(502).json({ ok: false, error: 'gateway unreachable', detail: err.message });
