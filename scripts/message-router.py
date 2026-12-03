@@ -41,6 +41,19 @@ CODE_ROOT = Path(os.environ.get("ORCHESTRA_ROOT") or Path(__file__).resolve().pa
 sys.path.insert(0, str(CODE_ROOT))   # msg_store.py + scripts.identity_store are code, not data
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from msg_store import MessageStore  # noqa: E402
+
+
+def _msg_store_cli() -> Path:
+    """The msg_store.py a send runs and a "To reply:" line names: CODE_ROOT's, else this file's own checkout's.
+    Send-time delivery and the down-page run this file inside the SENDER's process, and a sender started by an
+    overlay cron carries ORCHESTRA_ROOT=<overlay>, a tree with no msg_store.py (gm msg_ccce6b41, 12-03)."""
+    for root in (CODE_ROOT, Path(__file__).resolve().parent.parent):
+        if (root / "msg_store.py").is_file():
+            return root / "msg_store.py"
+    return CODE_ROOT / "msg_store.py"
+
+
+MSG_STORE_CLI = _msg_store_cli()
 # G1/G3 charter predicate lives in ONE importable home (lane_charter) so the
 # send side (gm's G3 leg-1) and this receipt side share the SAME rule — a
 # hyphenated module name is why a second copy was the only alternative.
@@ -303,7 +316,7 @@ def _send_page(to: str, subject: str, body: str) -> None:
     if to == OWNER_CHANNEL:
         telegram(f"{subject}\n{body}")
         return
-    r = subprocess.run([sys.executable, str(CODE_ROOT / "msg_store.py"), "send",
+    r = subprocess.run([sys.executable, str(MSG_STORE_CLI), "send",
                         "--from", "message-router", "--to", to,
                         "--subject", subject, "--body", body],
                        capture_output=True, text=True, timeout=30)
@@ -2200,7 +2213,7 @@ def format_injection(msg, store) -> str:
     return (
         f"[MSG from {msg['from_agent']} | {msg['priority']}]{prefix_str} "
         f"{(msg.get('subject') or 'message')[:80]} — Read {msg_file} and act on it. "
-        f"To reply: python3 {CODE_ROOT / 'msg_store.py'} send "
+        f"To reply: python3 {MSG_STORE_CLI} send "
         f"--from YOUR_AGENT_ID --to {msg['from_agent']} --type reply "
         f"--subject 're: {(msg.get('subject') or '')[:40]}' --body 'your reply'"
     )
@@ -2426,6 +2439,26 @@ def _identity_note(seat: str, agent: str | None) -> str:
             f"'{agent}'. The probe measures the pane, the count is the agent's mail.\n")
 
 
+def _session_generation_retired(session: str, db_path=None) -> bool:
+    """True when `session` is a '<root>-gN' / '-genN' generation session whose generations row is retired: a blue
+    the swap retired and renamed, whose agent exits on purpose. Its outage is the swap, never a page (gm msg_71f8f4d6,
+    12-03: every swap paged gm and the owner [DOWN] for the old generation). Fails OPEN to False (page as before) on
+    any read error or a name that is no generation's."""
+    m = re.match(r"^(.+)-g(?:en)?(\d+)$", session or "")
+    if not m:
+        return False
+    try:
+        c = sqlite3.connect(f"file:{db_path or _registry_db_path()}?mode=ro", uri=True, timeout=3)
+        try:
+            row = c.execute("SELECT retired_at FROM generations WHERE root=? AND generation=? "
+                            "ORDER BY id DESC LIMIT 1", [m.group(1), int(m.group(2))]).fetchone()
+        finally:
+            c.close()
+        return bool(row and row[0])
+    except Exception:  # noqa: BLE001 - unreadable DB = no signal: page as before
+        return False
+
+
 def page_seat_down(down_state: dict, seat: str, held: int, now: float,
                    first_seen_down: float, agent: str | None = None) -> bool:
     """PAGE that `seat` is down, to its escalation — never to itself. Carries the facts so the
@@ -2438,6 +2471,11 @@ def page_seat_down(down_state: dict, seat: str, held: int, now: float,
         if not rec.get("test_quiet_logged"):
             rec["test_quiet_logged"] = True
             log(f"[down-page] {seat} is a test seat: not paged")
+        return False
+    if _session_generation_retired(seat):
+        if not rec.get("retired_quiet_logged"):
+            rec["retired_quiet_logged"] = True
+            log(f"[down-page] {seat} is a retired generation (the swap ended it): not paged")
         return False
     if now - rec.get("paged_at", 0) < DOWN_PAGE_REPEAT_S:
         return False
