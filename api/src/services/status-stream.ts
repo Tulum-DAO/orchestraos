@@ -162,6 +162,8 @@ export function fingerprint(ev: LiveEvent): string {
 }
 
 const MENU_TTL_MS = 8_000;
+// How long after an answer the stream does not re-read that seat's screen (see pollGatewayOnce).
+const ANSWER_SETTLE_MS = 1_500;
 const MENU_FETCH_CONCURRENCY = 8;
 // flagged: the gateway's own has_pending_menu on the tick the screen was read.
 type MenuCacheEntry = { at: number; computed: boolean; has: boolean; menu: unknown; flagged?: boolean };
@@ -228,8 +230,9 @@ export function needsMenuRefresh(o: { flagged: boolean; statusChanged: boolean; 
 }
 
 // An answered menu goes out on the next event now, not on the next tick (agent-status.ts noteMenuAnswered). A tick
-// already in flight needs no second one: the answer strips the very rows it is reading (cache.data), and a read
-// still on the wire is stripped when it lands (fetchGatewayStates).
+// already in flight is not run again: the answer strips the rows it is reading (cache.data), and a read still on the
+// wire is stripped when it lands (fetchGatewayStates). A screen read that tick cached before the answer can still
+// show the menu for that one tick; the next tick (1 s) drops it, as before this kick.
 function kickGatewayPoll(): void {
   if (gatewayPollTimer) void pollGatewayOnce();  // no stream running: nothing to send to
 }
@@ -250,7 +253,11 @@ async function pollGatewayOnce(): Promise<void> {
     const toRefresh: string[] = [];
     for (const [session, st] of map) {
       if (!st || !session) continue;
-      if (readBeforeAnswer(menuCache.get(session), menuAnsweredAt(session, now))) menuCache.delete(session);
+      const answeredAt = menuAnsweredAt(session, now);
+      if (readBeforeAnswer(menuCache.get(session), answeredAt)) menuCache.delete(session);
+      // Just answered: the screen may not have redrawn yet, so a read now still shows the answered prompt and would
+      // be cached as the seat's menu (Claude gate on 6e107c4d). A new menu shows once the gateway's sweep flags it.
+      if (answeredAt !== undefined && now - answeredAt < ANSWER_SETTLE_MS) continue;
       const prev = lastGatewayEvents.find((e) => e.seat === session);
       const statusChanged = !!prev && prev.status !== st.state;
       const flagged = !!(st.has_pending_menu || detectorNeedsYou(st.state));

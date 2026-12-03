@@ -96,6 +96,36 @@ test('an answer while a tick is reading the screen goes out on that same tick', 
   }
 });
 
+test('a screen that has not redrawn yet right after the answer does not bring the menu back', async () => {
+  // Claude Code redraws a few tens of ms after the key; the kick reads the screen in that gap (Claude gate on
+  // 6e107c4d). That read still shows the answered prompt: it must not be cached as the seat's menu.
+  const real = status.statusDeps.fetch;
+  status.statusDeps.fetch = async (url: string) => {
+    if (url.endsWith('/agents')) {
+      return { ok: true, json: async () => ({ agents: [
+        { tmux_session: 's4', id: 's4', state: 'waiting', confidence: 1, has_pending_menu: true }] }) };
+    }
+    return { ok: true, json: async () => ({ ok: true, pending_menu: MENU }) };   // never redrawn in this test
+  };
+  try {
+    await new Promise((r) => setTimeout(r, 100));
+    status.noteMenuAnswered('zz');               // a kick to list s4 with its menu
+    assert.ok(await until(() => statusFrames().some((e) => e.seat === 's4' && e.has_pending_menu === true), 2000));
+    await new Promise((r) => setTimeout(r, 100));
+    const before = statusFrames().length;
+    status.noteMenuAnswered('s4');
+    assert.ok(await until(() => statusFrames().slice(before).some((e) => e.seat === 's4' && e.has_pending_menu === false), 500),
+      'the answer went out');
+    await new Promise((r) => setTimeout(r, 100));
+    status.noteMenuAnswered('zz');               // another tick soon after: the stale read must not return
+    await new Promise((r) => setTimeout(r, 200));
+    const s4 = statusFrames().slice(before).filter((e) => e.seat === 's4');
+    assert.equal(s4[s4.length - 1].has_pending_menu, false, 'the answered menu stays gone');
+  } finally {
+    status.statusDeps.fetch = real;
+  }
+});
+
 test('no stream running: an answer polls nothing', async () => {
   stream.stopStatusStream();
   let calls = 0;
