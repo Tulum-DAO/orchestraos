@@ -170,6 +170,53 @@ def test_present_path_leaves_the_file_bytes_unchanged(box):
     assert not called.exists()
 
 
+def test_a_false_entry_becomes_trusted(box):
+    """Exit 0 means the directory is trusted. trusted=false is not done."""
+    box.grok.mkdir()
+    real = os.path.realpath(box.seat)
+    original = (
+        '[folders."/keep/this"]\n'
+        "trusted = true\n"
+        "decided_at = 10\n"
+        "\n"
+        f"[folders.{json.dumps(real)}]\n"
+        "trusted = false  # was asked\n"
+        "decided_at = 4\n"
+    )
+    box.cfg.write_text(original)
+    r = trust(box.seat, persist=False)
+    assert r.returncode == 0, r.stderr
+    data = tomllib.loads(box.cfg.read_text())
+    assert data["folders"][real]["trusted"] is True
+    assert data["folders"][real]["decided_at"] == 4
+    assert data["folders"]["/keep/this"] == {"trusted": True, "decided_at": 10}
+    assert "was asked" in box.cfg.read_text()
+
+
+def test_the_flag_runs_with_stdin_closed(box):
+    log = box.tmp / "stdin-kind"
+    fake = box.tmp / "stdin-grok"
+    fake.write_text(
+        "#!/usr/bin/env python3\n"
+        "import os, stat, sys\n"
+        "st = os.fstat(0)\n"
+        "null = os.stat('/dev/null')\n"
+        "kind = 'devnull' if stat.S_ISCHR(st.st_mode) and st.st_rdev == null.st_rdev else 'open'\n"
+        f"open({str(log)!r}, 'w').write(kind)\n"
+        "sys.exit(0)\n"
+    )
+    fake.chmod(0o755)
+    env = os.environ.copy()
+    env["HOME"] = str(box.home)
+    env.pop("GROK_HOME", None)
+    r = subprocess.run(
+        [sys.executable, str(TOOL), str(box.seat), str(fake)],
+        capture_output=True, text=True, env=env, timeout=30,
+        stdin=subprocess.PIPE)
+    assert r.returncode == 0, r.stderr
+    assert log.read_text() == "devnull"
+
+
 def test_flag_that_does_not_persist_falls_back_to_the_trust_file(box):
     r = trust(box.seat, persist=False)
     assert r.returncode == 0, r.stderr

@@ -35,6 +35,7 @@ instead of opening a pane that will sit on the question.
 import fcntl
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -48,6 +49,9 @@ except ImportError:  # pragma: no cover — 3.11+ is required
 
 PREFIX = "grok_trust"
 _GLOB = set("*?[]{}")
+_HEADER = re.compile(r"""^\s*\[\s*folders\s*\.\s*("(?:[^"\\]|\\.)*"|'[^']*')\s*\]\s*(?:#.*)?$""")
+_ANY_HEADER = re.compile(r"^\s*\[")
+_TRUSTED_LINE = re.compile(r"^(\s*trusted\s*=\s*)(true|false)(\s*(?:#.*)?)$")
 
 
 class Refused(Exception):
@@ -170,6 +174,7 @@ def _flag_persists(target: str, bin_path: str) -> bool:
             [bin_path, "--cwd", target, "--trust-folder", "inspect"],
             cwd=target,
             env=os.environ.copy(),
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             timeout=30,
@@ -191,15 +196,47 @@ def _flag_persists(target: str, bin_path: str) -> bool:
         return False
 
 
+def _quoted_key(quoted: str):
+    try:
+        return tomllib.loads(f"k = {quoted}\n")["k"]
+    except Exception:  # noqa: BLE001 — an unparseable header is not this directory
+        return None
+
+
+def _correct_untrusted(text: str, target: str) -> str:
+    """Flip trusted=false to true inside target's table. Every other line stays."""
+    lines = text.splitlines(keepends=True)
+    for i, line in enumerate(lines):
+        header = _HEADER.match(line.rstrip("\n"))
+        if not header or _quoted_key(header.group(1)) != target:
+            continue
+        j = i + 1
+        while j < len(lines) and not _ANY_HEADER.match(lines[j]):
+            found = _TRUSTED_LINE.match(lines[j].rstrip("\n"))
+            if found and found.group(2) == "false":
+                nl = "\n" if lines[j].endswith("\n") else ""
+                lines[j] = f"{found.group(1)}true{found.group(3)}{nl}"
+                return "".join(lines)
+            j += 1
+        raise Refused(
+            f"{target} is listed as not trusted and that line could not be corrected; "
+            "fix trusted_folders.toml, then spawn again")
+    raise Refused(
+        f"{target} is listed as not trusted and its table was not found; "
+        "fix trusted_folders.toml, then spawn again")
+
+
 def _write_store(target: str) -> str:
-    """Insert target. Return "already" or "written". Raise Refused. Leave a bad file."""
+    """Insert target, or correct a trusted=false entry. Raise Refused. Leave a bad file."""
     def write():
         text, mode, _exists = _read_store()
         folders = _folders(_parsed(text))
-        if target in folders:
+        if _is_trusted(folders, target):
             return "already"
-        epoch = int(time.time())
-        new = _append(text, target, epoch)
+        if target in folders:
+            new = _correct_untrusted(text, target)
+        else:
+            new = _append(text, target, int(time.time()))
         try:
             checked = _folders(_parsed(new))
         except Refused as e:
@@ -207,6 +244,8 @@ def _write_store(target: str) -> str:
         if not _is_trusted(checked, target) or not isinstance(checked[target].get("decided_at"), int):
             raise Refused("could not add the trust entry without changing other settings")
         for key, value in folders.items():
+            if key == target:
+                continue
             if checked.get(key) != value:
                 raise Refused("could not add the trust entry without changing other settings")
         home, cfg, _lock = _store_paths()
@@ -236,7 +275,8 @@ def ensure_trusted(arg: str, bin_path: str = "") -> str:
     def look():
         text, _mode, _exists = _read_store()
         folders = _folders(_parsed(text))
-        return target in folders
+        # Listed but trusted=false is not done: the pane would still ask.
+        return _is_trusted(folders, target)
 
     # A file that does not parse is refused here, before the flag can rewrite it.
     if _locked(look):
