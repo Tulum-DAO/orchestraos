@@ -38,17 +38,22 @@ def test_a_prompt_after_the_read_serves_working_not_the_stale_idle():
     assert rows[0]["state"] == "idle", "the cached sweep row is never changed in place"
 
 
-def test_a_stop_after_the_read_serves_idle_and_drops_the_menu():
-    rows = [_row("waiting", 100.0, has_pending_menu=True)]
+def test_a_stop_after_the_read_serves_idle():
+    rows = [_row("working", 100.0)]
     o = wg.overlay_hook_events(rows, lambda s, after: _ev("idle", 101.0), {}, now=103.0)[0]
-    assert o["state"] == "idle" and "has_pending_menu" not in o and o["chip"]["status"] == "idle"
+    assert o["state"] == "idle" and o["chip"]["status"] == "idle"
 
 
-def test_a_working_event_never_hides_a_menu_the_sweep_read():
-    """grok-gm on 104d9b94: another PreToolUse (or PreCompact) can fire while a permission dialog is still up."""
-    for row in (_row("waiting", 100.0, has_pending_menu=True), _row("waiting", 100.0)):
-        out = wg.overlay_hook_events([row], lambda s, after: _ev("working", 101.0, "Bash"), {}, now=101.0)
-        assert out[0] is row
+def test_no_hook_event_takes_down_a_menu_the_sweep_read():
+    """grok-gm on 104d9b94: another PreToolUse (or PreCompact) can fire while a permission dialog is still up.
+    Claude review on 18802c12: an idle event is no proof either. SessionStart maps to idle too, and the hook file is
+    per pane, so a child `claude -p` in the same pane can write Stop or SessionStart while the seat's question is up.
+    Only the next sweep, which reads the screen, takes a menu down."""
+    for row in (_row("waiting", 100.0, has_pending_menu=True), _row("waiting", 100.0),
+                _row("working", 100.0, has_pending_menu=True)):
+        for ev in (_ev("working", 101.0, "Bash"), _ev("idle", 101.0)):
+            out = wg.overlay_hook_events([row], lambda s, after, ev=ev: ev, {}, now=101.0)
+            assert out[0] is row
 
 
 def test_a_tool_call_on_a_stalled_seat_serves_working_with_its_tool():

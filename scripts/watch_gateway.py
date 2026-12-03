@@ -3900,7 +3900,8 @@ def overlay_hook_events(rows, read_event, pending_cards=None, now=None):
     -> working read 'idle' for that long (recording 12-03 10:21, gm msg_2b8e4a45: Shaw's message landed,
     the rail dropped gm out of WORKING for 2.5 s). The hook event is the push truth the next sweep will
     agree with: UserPromptSubmit/PreToolUse/PostToolUse/PreCompact -> working, Stop/SessionStart -> idle.
-    Only an event written AFTER the row's own read (state_read_at) wins; an older one is already in it.
+    Only an event written AFTER the row's own read (state_read_at) wins; an older one is already in it. A row the
+    sweep read as waiting, or with a menu, is served as swept: only a screen read takes a menu down.
     read_event(session, after) returns that event dict or None. Rows are copied, never changed in place
     (the cache keeps the sweep's). Fail-open: a row that cannot be judged is served as swept."""
     now = _time_now() if now is None else now
@@ -3914,11 +3915,13 @@ def overlay_hook_events(rows, read_event, pending_cards=None, now=None):
             ev = read_event(r.get("tmux_session"), read_at)
             new = _HOOK_OVERLAY_STATES.get(ev.get("state")) if isinstance(ev, dict) else None
             ts = float(ev.get("ts") or 0) if new else 0.0
-            # Agreeing with the sweep changes nothing: its activity text is richer than the hook's. And a working
-            # event never hides a menu the sweep read: PreToolUse/PreCompact can fire with a dialog still on screen
-            # (grok-gm on 104d9b94). Only a Stop ends a menu here; an answer clears it through the API.
+            # Agreeing with the sweep changes nothing: its activity text is richer than the hook's. And no event hides
+            # a menu the sweep read: PreToolUse/PreCompact can fire with a dialog still on screen (grok-gm on
+            # 104d9b94), SessionStart maps to idle too, and the file is per pane, so a child `claude -p` there can
+            # write Stop or SessionStart while the seat's question is up. Only the next sweep, which reads the
+            # screen, takes a menu down (this event already started it); an answer clears it through the API.
             if not new or ts <= read_at or r.get("state") == new or \
-                    (new == "working" and (r.get("has_pending_menu") or r.get("state") == "waiting")):
+                    r.get("has_pending_menu") or r.get("state") == "waiting":
                 out.append(r)
                 continue
             tool = str(ev.get("tool") or "") if new == "working" else ""
@@ -3933,8 +3936,6 @@ def overlay_hook_events(rows, read_event, pending_cards=None, now=None):
                 "stranded_text": None,
                 "stranded_age_s": None,
             })
-            # A menu or composer text the sweep saw is older than this event: the turn moved past it.
-            o.pop("has_pending_menu", None)
             chip = o.get("chip")
             if isinstance(chip, dict) and chip.get("status") is not None:
                 from scripts.agent_chip import chip_status
