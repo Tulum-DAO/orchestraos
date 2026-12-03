@@ -796,7 +796,8 @@ def test_three_replies_and_a_card_after_since_are_listed_and_never_nothing_moved
                                                                  "partial": False}
     out = A.build(data, [], [_card(data, "apr_1", "gm", NOW - 100)], scan=no_secrets, agent="gm-g7", now=NOW,
                   since=NOW - 3600, replies_fn=fn)
-    assert asked == [("gm", NOW - 3600)]                                 # the seat, from the look
+    # the seat, from the look; then from your action, for the anchor's outcome (the look came after it)
+    assert asked == [("gm", NOW - 3600), ("gm", NOW - 20000)]
     assert [r["one_line"] for r in out["replies"]] == [
         "Card filed; see https://example.test/away?x=1.", "Merged #806. Proof: PR 806.",
         "#802 is live. The strip no longer lists rotations."]
@@ -952,3 +953,115 @@ def test_a_screen_card_with_no_presence_row_still_lists_the_cards_since_the_look
     assert out["reason"] == "no_presence_yet"
     assert [c["id"] for c in out["cards"]] == ["apr_s"]
     assert out["in_short"] == "Since you last looked: 1 card waiting on you."
+
+
+# ---- the anchor's outcome comes from what the chat answered (gm msg_178a190d 12-03, Shaw: "a lie") ----------------
+
+ACK = ("Got it: checking prod for the onboarding flow and turning sign-ups on if it is ready.\n\n⤷ continuing")
+FINAL = "Yes: onboarding is live on prod. Sign-ups are on and /signup answers 200; I texted you the link."
+
+
+def _from(replies):
+    """A replies_fn over a fixed chat: the replies after `start`, as the API's GET /api/agents/<id>/replies does."""
+    def fn(agent, start):
+        got = [r for r in replies if A.epoch(r["ts"]) > start]
+        return {"ok": True, "replies": got, "count": len(got), "partial": False}
+    return fn
+
+
+def test_an_ack_then_the_final_reply_reads_done_with_the_answer_never_still_working(data, monkeypatch):
+    """The 12-03 case: the turn's first reply was the ack, the same turn answered later, and the seat is busy with
+    later work when you look. The outcome is the answer, not the pane state."""
+    monkeypatch.setattr(A, "min_away_s", lambda: 0)
+    _ledger(data, NOW - 7200, target="pm-x", said="Is the onboarding flow fully deployed to prod?")
+    chat = [{"ts": _iso(NOW - 7190), "text": ACK}, {"ts": _iso(NOW - 6900), "text": FINAL}]
+    out = A.build(data, [{"id": "pm-x", "state": "working"}], [], scan=no_secrets, agent="pm-x", now=NOW,
+                  replies_fn=_from(chat))
+    o = out["anchor"]["outcome"]
+    assert o["state"] == "done" and o["answer"].startswith("Yes: onboarding is live on prod.")
+    assert o["answered_at"] == _iso(NOW - 6900)
+    assert not out["in_short"].startswith("Nothing moved")
+
+
+def test_the_answer_from_a_later_generation_after_a_swap_counts(data, monkeypatch):
+    """A swap mid-thread: the ack came from the blue, the answer from the green. The replies are the root's stitched
+    chat (asked for the seat root), so the green's answer is the outcome. Asked from your action even though you
+    looked after it."""
+    monkeypatch.setattr(A, "min_away_s", lambda: 0)
+    _ledger(data, NOW - 7200, target="pm-x-g6", said="Is the onboarding flow fully deployed to prod?")
+    asked = []
+    chat = [{"ts": _iso(NOW - 7190), "text": ACK}, {"ts": _iso(NOW - 3000), "text": FINAL}]
+    fn = _from(chat)
+    out = A.build(data, [{"id": "pm-x", "state": "working"}], [], scan=no_secrets, agent="pm-x-g7", now=NOW,
+                  since=NOW - 1000, replies_fn=lambda a, s: asked.append((a, s)) or fn(a, s))
+    assert [a for a, _s in asked] == ["pm-x", "pm-x"]                   # the root, never a generation's session
+    assert out["anchor"]["outcome"]["state"] == "done"
+    assert out["replies"] == [] and out["in_short"] == "Nothing new since you last looked."
+
+
+def test_ack_only_replies_leave_a_busy_seat_working_and_a_waiting_card_wins(data, monkeypatch):
+    monkeypatch.setattr(A, "min_away_s", lambda: 0)
+    _ledger(data, NOW - 7200, target="pm-x")
+    ack_only = _from([{"ts": _iso(NOW - 7190), "text": ACK}])
+    out = A.build(data, [{"id": "pm-x", "state": "working"}], [], scan=no_secrets, agent="pm-x", now=NOW,
+                  replies_fn=ack_only)
+    assert out["anchor"]["outcome"]["state"] == "working" and "answer" not in out["anchor"]["outcome"]
+    unknown = A.build(data, [], [], scan=no_secrets, agent="pm-x", now=NOW, replies_fn=ack_only)
+    assert unknown["anchor"]["outcome"]["state"] == "working"         # an ack says it started
+    card = _card(data, "apr_w", "pm-x", NOW - 100)
+    waiting = A.build(data, [{"id": "pm-x", "state": "working"}], [card], scan=no_secrets, agent="pm-x", now=NOW,
+                      replies_fn=_from([{"ts": _iso(NOW - 6900), "text": FINAL}]))
+    assert waiting["anchor"]["outcome"]["state"] == "waiting_on_you"
+
+
+def test_unreadable_replies_leave_the_outcome_as_the_pane_says(data, monkeypatch):
+    monkeypatch.setattr(A, "min_away_s", lambda: 0)
+    _ledger(data, NOW - 7200, target="pm-x")
+    out = A.build(data, [{"id": "pm-x", "state": "working"}], [], scan=no_secrets, agent="pm-x", now=NOW,
+                  replies_fn=lambda a, s: None)
+    assert out["anchor"]["outcome"]["state"] == "working"
+
+
+def test_is_ack_reads_only_the_last_line():
+    assert A.is_ack(ACK) and A.is_ack("ok\n⤷ continuing\n\n")
+    assert not A.is_ack(FINAL) and not A.is_ack("⤷ continuing was the marker; here is the answer.") and not A.is_ack("")
+
+
+# ---- grok first pass on f4493225 (12-03) --------------------------------------------------------------------------
+
+def test_a_look_before_the_action_never_takes_an_earlier_reply_as_its_answer(data, monkeypatch):
+    monkeypatch.setattr(A, "min_away_s", lambda: 0)
+    _ledger(data, NOW - 7200, target="pm-x")
+    chat = [{"ts": _iso(NOW - 7500), "text": "An answer to something you asked before."}]
+    out = A.build(data, [{"id": "pm-x", "state": "working"}], [], scan=no_secrets, agent="pm-x", now=NOW,
+                  since=NOW - 8000, replies_fn=_from(chat))
+    assert out["anchor"]["outcome"]["state"] == "working" and "answer" not in out["anchor"]["outcome"]
+
+
+def test_an_empty_window_from_a_look_never_says_nothing_moved_anywhere(data, monkeypatch):
+    monkeypatch.setattr(A, "min_away_s", lambda: 0)
+    _ledger(data, NOW - 7200, target="pm-x")
+    out = A.build(data, [], [], scan=no_secrets, agent="pm-x", now=NOW, since=NOW - 1000, replies_fn=_from([]))
+    assert out["in_short"] == out["summary"]["text"] == "Nothing new since you last looked."
+    assert "Nothing moved" not in json.dumps(out)
+
+
+def test_a_failed_or_partial_read_from_a_look_still_says_so(data, monkeypatch):
+    monkeypatch.setattr(A, "min_away_s", lambda: 0)
+    _ledger(data, NOW - 7200, target="pm-x")
+    failed = A.build(data, [], [], scan=no_secrets, agent="pm-x", now=NOW, since=NOW - 1000, replies_fn=lambda a, s: None)
+    assert failed["in_short"] == failed["summary"]["text"] == "Couldn't read this chat's replies just now."
+    partial = A.build(data, [], [], scan=no_secrets, agent="pm-x", now=NOW, since=NOW - 1000,
+                      replies_fn=lambda a, s: {"ok": True, "replies": [], "count": 0, "partial": True})
+    assert partial["in_short"] == "Couldn't read all of this chat's replies just now."
+
+
+def test_a_progress_reply_rides_a_working_outcome_and_ack_only_overrides_a_done_pane(data, monkeypatch):
+    monkeypatch.setattr(A, "min_away_s", lambda: 0)
+    _ledger(data, NOW - 7200, target="pm-x")
+    progress = "Sign-ups are on; now checking /signup on prod.\n\n⤷ continuing"
+    done_pane = [{"id": "pm-x", "state": "idle", "last_used_ts": NOW - 100}]          # the pane alone would say done
+    out = A.build(data, done_pane, [], scan=no_secrets, agent="pm-x", now=NOW,
+                  replies_fn=_from([{"ts": _iso(NOW - 7190), "text": ACK}, {"ts": _iso(NOW - 7000), "text": progress}]))
+    o = out["anchor"]["outcome"]
+    assert o["state"] == "working" and o["progress"] == "Sign-ups are on; now checking /signup on prod."
