@@ -12,7 +12,7 @@ import { getTmuxSessionNamesAsync, paneCommandAsync } from '../services/tmux-mon
 import { getUnifiedAgentStatus, spawnAgent, killAgent, getMacStatus, getMacSessionsCache, isThisHost } from '../services/cross-machine.js';
 import { logInteraction } from '../services/learning.js';
 import { isTranscriptActive } from '../services/transcript-activity.js';
-import { getDetectorStates, detectorCacheAgeMs, classifyNoSession, noteMenuAnswered, waitingFor, type DetectorStatus } from '../services/agent-status.js';
+import { getDetectorStates, detectorCacheAgeMs, detectorSnapshotAt, classifyNoSession, noteMenuAnswered, waitingFor, type DetectorStatus } from '../services/agent-status.js';
 import { isCutoverActive, getCanonicalAgents, canonicalTmuxSession, getGenerationCounts, getGenerations } from '../services/identity-store-reader.js';
 import { buildCanonicalIndex, supersededBy, rootHasAnotherHead, type CanonicalIndex } from '../services/rotation-leftovers.js';
 import { hierarchyFieldsFor } from './agentHierarchy.js';
@@ -71,6 +71,7 @@ function mergeDetector(agent: AgentEntry, d: DetectorStatus | undefined): void {
   applyContextPct(agent, d.context_pct);
   agent.confidence = d.confidence;
   agent.state_age_s = d.state_age_s;
+  if (d.state_source) agent.state_source = d.state_source;
   if (d.stranded) agent.stranded = d.stranded;
   // pending_menu (spec 2026-08-10-interleaving-and-decision-options §2): the ONE
   // detector truth for "a real decision is waiting" — replaces the client-side
@@ -134,7 +135,14 @@ const router = Router();
 // this cache stops overlapping polls from repeating the same work. Keyed by principal so
 // a scoped user can never be served another person's list.
 const AGENTS_LIST_TTL_MS = 2500;
-const agentsListCache = new Map<string, { at: number; body: unknown }>();
+const agentsListCache = new Map<string, ListCacheHit>();
+type ListCacheHit = { at: number; snapshotAt: number; body: unknown };
+/** A cached list serves only inside its TTL AND while the gateway snapshot it was built from is still the current
+ *  one: the stream poller reads the gateway every second, and a list from the older read showed a seat idle for
+ *  seconds after its turn began (rail gap, gm msg_725d0287). */
+export function listCacheServes(hit: ListCacheHit, now: number, snapshotAt: number): boolean {
+  return now - hit.at <= AGENTS_LIST_TTL_MS && hit.snapshotAt === snapshotAt;
+}
 function agentsListCacheKey(req: Request): string {
   const p = principal(req);
   if (!p) return 'anon';
@@ -144,11 +152,12 @@ function agentsListCacheKey(req: Request): string {
 function peekAgentsList(req: Request): unknown | null {
   const hit = agentsListCache.get(agentsListCacheKey(req));
   if (!hit) return null;
-  if (Date.now() - hit.at > AGENTS_LIST_TTL_MS) { agentsListCache.delete(agentsListCacheKey(req)); return null; }
+  if (!listCacheServes(hit, Date.now(), detectorSnapshotAt())) { agentsListCache.delete(agentsListCacheKey(req)); return null; }
   return hit.body;
 }
-function rememberAgentsList(req: Request, body: unknown): void {
-  agentsListCache.set(agentsListCacheKey(req), { at: Date.now(), body });
+/** snapshotAt: the gateway snapshot stamp taken BEFORE the list was built, so a read that lands mid-build is newer. */
+function rememberAgentsList(req: Request, body: unknown, snapshotAt: number): void {
+  agentsListCache.set(agentsListCacheKey(req), { at: Date.now(), snapshotAt, body });
 }
 
 // Last known context % per id/session, so a later detector row that omits it cannot wipe the figure.
@@ -237,6 +246,7 @@ router.get('/', async (_req: Request, res: Response) => {
   try {
     const cached = peekAgentsList(_req);
     if (cached) { res.json(cached); return; }
+    const snapshotAt = detectorSnapshotAt();
     const registry = getRegistry() as Record<string, unknown> | null;
     const agentDefs = (registry?.agents ?? {}) as Record<string, Record<string, unknown>>;
     // DB-first under cutover (DEC-1788554471): registry.json flaps on foreign-branch
@@ -605,7 +615,7 @@ router.get('/', async (_req: Request, res: Response) => {
       non_tmux_count: nonTmuxInstances.length,
       detector_age_ms: detectorCacheAgeMs(),
     };
-    rememberAgentsList(_req, body);
+    rememberAgentsList(_req, body, snapshotAt);
     res.json(body);
   } catch (err) {
     res.status(500).json({ error: 'Failed to load agents', detail: String(err) });
