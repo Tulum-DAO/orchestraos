@@ -3914,8 +3914,11 @@ def overlay_hook_events(rows, read_event, pending_cards=None, now=None):
             ev = read_event(r.get("tmux_session"), read_at)
             new = _HOOK_OVERLAY_STATES.get(ev.get("state")) if isinstance(ev, dict) else None
             ts = float(ev.get("ts") or 0) if new else 0.0
-            # Agreeing with the sweep changes nothing: its activity text is richer than the hook's.
-            if not new or ts <= read_at or r.get("state") == new:
+            # Agreeing with the sweep changes nothing: its activity text is richer than the hook's. And a working
+            # event never hides a menu the sweep read: PreToolUse/PreCompact can fire with a dialog still on screen
+            # (grok-gm on 104d9b94). Only a Stop ends a menu here; an answer clears it through the API.
+            if not new or ts <= read_at or r.get("state") == new or \
+                    (new == "working" and (r.get("has_pending_menu") or r.get("state") == "waiting")):
                 out.append(r)
                 continue
             tool = str(ev.get("tool") or "") if new == "working" else ""

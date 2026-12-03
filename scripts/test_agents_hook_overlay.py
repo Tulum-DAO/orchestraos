@@ -44,11 +44,17 @@ def test_a_stop_after_the_read_serves_idle_and_drops_the_menu():
     assert o["state"] == "idle" and "has_pending_menu" not in o and o["chip"]["status"] == "idle"
 
 
-def test_a_tool_call_after_an_answered_menu_serves_working_with_its_tool():
-    rows = [_row("waiting", 100.0, has_pending_menu=True)]
+def test_a_working_event_never_hides_a_menu_the_sweep_read():
+    """grok-gm on 104d9b94: another PreToolUse (or PreCompact) can fire while a permission dialog is still up."""
+    for row in (_row("waiting", 100.0, has_pending_menu=True), _row("waiting", 100.0)):
+        out = wg.overlay_hook_events([row], lambda s, after: _ev("working", 101.0, "Bash"), {}, now=101.0)
+        assert out[0] is row
+
+
+def test_a_tool_call_on_a_stalled_seat_serves_working_with_its_tool():
+    rows = [_row("stalled", 100.0)]
     o = wg.overlay_hook_events(rows, lambda s, after: _ev("working", 101.0, "Bash"), {}, now=101.0)[0]
     assert o["state"] == "working" and o["tool"] == "Bash" and o["activity"] == "Active turn (Bash)"
-    assert "has_pending_menu" not in o
 
 
 def test_an_event_from_before_the_read_is_already_in_the_row():
