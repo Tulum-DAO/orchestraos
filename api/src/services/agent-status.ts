@@ -29,6 +29,8 @@ export interface DetectorStatus {
   context_pct?: string;
   confidence?: string;      // hook|screen|screen+hook|process
   state_age_s?: number;
+  /** Where the gateway took the state from: 'hook' when a hook event newer than its sweep set it. */
+  state_source?: string;
   stranded?: { text: string; age_s: number };
   process?: { pid: number | null; cpu: number; rss_mb: number; uptime: string };
   [key: string]: unknown;
@@ -146,6 +148,7 @@ export function gatewayRowToStatus(row: any): DetectorStatus | null {
   if (row.id) st.agent_id = String(row.id);
   if (row.stranded_text) st.stranded = { text: String(row.stranded_text), age_s: Number(row.stranded_age_s) || 0 };
   if (row.has_pending_menu) st.has_pending_menu = true;
+  if (row.state_source) st.state_source = String(row.state_source);
   return st;
 }
 
@@ -312,6 +315,9 @@ export function _resetStatusCache(): void {
   menuShare.clear();
   answeredAt.clear();
 }
+
+/** When the current snapshot was read (0 before the first read): a list built from it is stale once this moves. */
+export function detectorSnapshotAt(): number { return cache.at; }
 
 export function detectorCacheAgeMs(): number {
   return cache.at ? Date.now() - cache.at : -1;

@@ -218,7 +218,7 @@ export default function Inbox() {
             const a = item.data;
             const isMenu = a.kind === 'menu';
             const dismiss = async () => {
-              const err = await dismissMenuCard(a.id, a.agent_id, shownQuestion(a.menu, a.title));
+              const err = await dismissMenuCard(a.id, a.agent_id, shownQuestion(a.menu, a.title), a.op_key);
               if (!err) void queryClient.invalidateQueries({ queryKey: ['unified-approvals'] });
               return err;
             };

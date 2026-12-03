@@ -64,7 +64,7 @@ export default function PendingApprovalCard({ item, highlighted, onChanged, id, 
   const domId = id ?? `approval-${item.id}`;
   const extra = <ApprovalExtras item={item} expanded={expanded} onToggle={onToggle ?? (() => setExpanded((v) => !v))} />;
   const dismiss = async () => {
-    const err = await dismissMenuCard(item.id, item.agent_id, shownQuestion(item.menu, item.title));
+    const err = await dismissMenuCard(item.id, item.agent_id, shownQuestion(item.menu, item.title), item.op_key);
     if (!err) onChanged();
     return err;
   };
