@@ -160,7 +160,7 @@ test('the chat asks for the newest window, merges every answer into what it drew
   assert.match(v, /subscribeTranscriptStream\(agentId, CHAT_WINDOW,/);
   assert.doesNotMatch(v, /fetchTranscript\(agentId, 150\)|subscribeTranscriptStream\(agentId, 150/);
   const send = readFileSync(new URL('./agentSendFlow.ts', import.meta.url), 'utf8');
-  assert.match(send, /fetchTranscript\(agentId, PROBE_WINDOW\)/, 'the send probe reads wider than the chat window');
+  assert.match(send, /fetchTranscript\(agentId, PROBE_WINDOW(, \{ signal: ctl\.signal \})?\)/, 'the send probe reads wider than the chat window');
   assert.match(send, /export const PROBE_WINDOW = 150;/);
   const rail = readFileSync(new URL('../components/workbench/AgentRail.tsx', import.meta.url), 'utf8');
   assert.match(rail, /fetchTranscript\(id, CHAT_WINDOW\)/);

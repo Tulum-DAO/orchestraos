@@ -20,6 +20,7 @@ import { agentCallBlock, callPartyId, useAgentCallsOn } from '../../lib/agentCal
 import { useSeatReady } from '../../stores/seatReady';
 import ChatInput from '../chat/ChatInput';
 import { sendFromComposer } from '../../lib/agentSendFlow';
+import type { PendingAnswer } from '../../lib/pendingSends';
 import { handOffCall, refreshTranscript } from '../../lib/agentCalls';
 
 interface ComposerProps {
@@ -117,7 +118,7 @@ export function Composer({ agentId = 'gm', seatName, gate, subagents, canStop, o
   // lib/agentSendFlow.ts, shared with the floating agent pane so the two behave the same.
   const handleSend = (
     payload: { text: string; attachments: File[] },
-    opts: { force: boolean; priorRowIds?: ReadonlySet<string>; clientSendId?: string; onAccepted?: (pending: import('../../lib/pendingSends').PendingAnswer) => void },
+    opts: { force: boolean; priorRowIds?: ReadonlySet<string>; clientSendId?: string; onAccepted?: (pending: PendingAnswer) => void },
   ) => sendFromComposer(agentId, payload, opts);
 
   return (

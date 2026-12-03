@@ -11,7 +11,7 @@
  */
 import type { AgentSendResult } from './agentSend';
 
-/** The ledger's states for a named send (#766 contract item 3). */
+/** The ledger's states for a named send. */
 export type SendRowState = 'accepted' | 'delivered' | 'queued' | 'held' | 'unknown' | 'composer_hold' | 'refused' | 'failed'
   | 'unconfirmed';
 

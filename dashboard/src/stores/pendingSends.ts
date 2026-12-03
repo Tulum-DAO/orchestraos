@@ -36,7 +36,7 @@ export const usePendingSends = create<PendingSendsState>((set) => ({
     const cur = s.byAgent[agentId];
     if (!cur?.some((p) => p.id === id)) return {};
     const next = cur.map((p) => (p.id !== id ? p
-      : (p.accepted && 'accepted' in patch && !patch.accepted)
+      : ((p.kind === 'sending' && patch.kind && patch.kind !== 'sending') || (p.accepted && 'accepted' in patch && !patch.accepted))
         ? { ...p, ...patch, sawBusy: false, createdAt: Date.now() }
         : { ...p, ...patch }));
     return { byAgent: { ...s.byAgent, [agentId]: next } };

@@ -38,7 +38,7 @@ async function send(seconds: number) {
   mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1_000_000 });
   const accepted: PendingAnswer[] = [];
   let done: Awaited<ReturnType<typeof sendFromComposer>> | undefined;
-  void sendFromComposer('pm-intentmagic', { text: 'Update', attachments: [] },
+  void sendFromComposer('pm-demo', { text: 'Update', attachments: [] },
     { force: false, clientSendId: ID, onAccepted: (p) => accepted.push(p) }).then((r) => { done = r; });
   for (let s = 0; s < seconds * 10 && !done; s++) { await turn(); mock.timers.tick(100); await turn(); }
   return { done, accepted };
@@ -52,12 +52,12 @@ test('a named send declares send-accepted (body and header), with send-states', 
     seen = { body: JSON.parse(String(init?.body)), caps: new Headers(init?.headers).get('X-Client-Capabilities') };
     return json({ state: 'delivered' });
   }) as typeof fetch;
-  await sendToAgent('pm-intentmagic', { text: 'hi' }, { clientSendId: ID });
+  await sendToAgent('pm-demo', { text: 'hi' }, { clientSendId: ID });
   assert.deepEqual(seen.body.client_caps, ['send-states', 'send-accepted']);
   assert.equal(seen.caps, 'send-states,send-accepted');
   assert.equal(seen.body.client_send_id, ID);
   // an unnamed send (a /compact, the detail panel) has no id to read back: it never asks for a 202
-  await sendToAgent('pm-intentmagic', { text: '/compact' });
+  await sendToAgent('pm-demo', { text: '/compact' });
   assert.deepEqual(seen.body.client_caps, ['send-states']);
   assert.equal(seen.caps, 'send-states');
 });
@@ -71,7 +71,7 @@ test('202 accepted: Queued at once, then delivered from the status read (not red
   assert.equal(done.ok, true);
   assert.equal(done.pending?.kind, 'sent');
   assert.equal(done.pending?.tooltip, undefined);
-  assert.ok(calls.some((c) => c === `GET /api/agents/pm-intentmagic/send/${ID}`), 'the status was read by its id');
+  assert.ok(calls.some((c) => c === `GET /api/agents/pm-demo/send/${ID}`), 'the status was read by its id');
 });
 
 test('202 then the status says refused: red, the words go back (never Queued)', async () => {
@@ -133,7 +133,7 @@ test('a 202 with no id to read by is unconfirmed, never "Not sent."', async () =
     : json({ state: 'accepted' }, 202)) as typeof fetch;
   mock.timers.enable({ apis: ['setTimeout'] });
   let done: Awaited<ReturnType<typeof sendFromComposer>> | undefined;
-  void sendFromComposer('pm-intentmagic', { text: 'Update', attachments: [] }, { force: false }).then((r) => { done = r; });
+  void sendFromComposer('pm-demo', { text: 'Update', attachments: [] }, { force: false }).then((r) => { done = r; });
   for (let s = 0; s < 100 && !done; s++) { await turn(); mock.timers.tick(100); await turn(); }
   assert.equal(done?.ok, true);
   assert.equal(done?.pending?.tooltip, UNCONFIRMED_TIP);
@@ -185,30 +185,30 @@ test('wiring: a settled answer clears the accepted tip and hold (both settle bra
 test('an accepted bubble answered starts the backstop count again', () => {
   const st = usePendingSends.getState();
   const old = Date.now() - 70_000;
-  st.add({ id: 'acc-1', agentId: 'r65-a', display: 'Update', text: 'Update', kind: 'sent', tooltip: ACCEPTED_TIP, accepted: true,
+  st.add({ id: 'acc-1', agentId: 'seat-a', display: 'Update', text: 'Update', kind: 'sent', tooltip: ACCEPTED_TIP, accepted: true,
     createdAt: old, sawBusy: true } as PendingSend);
-  st.update('r65-a', 'acc-1', { tooltip: undefined, accepted: undefined, kind: 'sent' });
-  const p = usePendingSends.getState().byAgent['r65-a']?.find((x) => x.id === 'acc-1');
+  st.update('seat-a', 'acc-1', { tooltip: undefined, accepted: undefined, kind: 'sent' });
+  const p = usePendingSends.getState().byAgent['seat-a']?.find((x) => x.id === 'acc-1');
   assert.ok(p, 'still there');
   assert.equal(p.accepted, undefined);
   assert.ok(p.createdAt > old + 60_000, 'counted from the answer');
   assert.equal(p.sawBusy, false);
   // a plain update of an unaccepted sent bubble keeps its age (unchanged behaviour)
-  st.update('r65-a', 'acc-1', { tooltip: 'x' });
-  assert.equal(usePendingSends.getState().byAgent['r65-a']?.find((x) => x.id === 'acc-1')?.createdAt, p.createdAt);
-  st.remove('r65-a', 'acc-1');
+  st.update('seat-a', 'acc-1', { tooltip: 'x' });
+  assert.equal(usePendingSends.getState().byAgent['seat-a']?.find((x) => x.id === 'acc-1')?.createdAt, p.createdAt);
+  st.remove('seat-a', 'acc-1');
 });
 
 // The transcript probe had no limit, so a stalled read could hold the send past the bubble's 2-min hold.
-test('a stalled transcript probe gives up: the send still settles (Queued, unconfirmed)', async () => {
+test('a stalled transcript probe gives up: the words stay, the send is not called Queued', async () => {
   assert.equal(PROBE_READ_MS, 15_000);
   globalThis.fetch = (async (url: string) => String(url).includes('/transcript') ? new Promise<Response>(() => {})
     : json({ state: 'unknown', reason: 'unverified_submit', sent_text: 'Update' }, 502)) as typeof fetch;
   mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1_000_000 });
   let done: Awaited<ReturnType<typeof sendFromComposer>> | undefined;
-  void sendFromComposer('pm-intentmagic', { text: 'Update', attachments: [] }, { force: false, clientSendId: ID }).then((r) => { done = r; });
+  void sendFromComposer('pm-demo', { text: 'Update', attachments: [] }, { force: false, clientSendId: ID }).then((r) => { done = r; });
   for (let s = 0; s < 400 && !done; s++) { await turn(); mock.timers.tick(100); await turn(); }
   assert.ok(done, 'settled within 40 s');
-  assert.equal(done.ok, true);
-  assert.equal(done.pending?.tooltip, UNCONFIRMED_TIP);
+  assert.equal(done.ok, false);
+  assert.equal(done.pending, undefined);
 });

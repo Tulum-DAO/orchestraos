@@ -135,7 +135,9 @@ export async function sendFromComposer(
   }
 
   // Saved and being typed: Queued now, then the server's own status for this id is the answer.
+  let fromAccepted = false;
   if (isAccepted(result)) {
+    fromAccepted = true;
     onAccepted?.({ text: result.sent_text || text, kind: 'sent', tooltip: ACCEPTED_TIP, accepted: true });
     const id = result.client_send_id || clientSendId;
     result = id ? await awaitSendStatus(agentId, id, startedAt + CONFIRM_TIMEOUT_MS) : { ...STILL_TYPING };
@@ -167,8 +169,9 @@ export async function sendFromComposer(
     if (classify(result.reason, probe) === 'delivered') {
       return { ok: true, pending: { text: sent, kind: 'sent', pointer } };
     }
-    // Typed but not confirmed: the server did not say it failed, so the message stays in the chat as Queued.
-    if (isUnknown(result) && requiresProbe(result.reason)) {
+    // Only a send the server already saved (202) stays Queued when its status never becomes a delivery.
+    // A lost POST answer, with no 202, keeps the words in the box.
+    if (fromAccepted && isUnknown(result) && requiresProbe(result.reason)) {
       return { ok: true, pending: { text: sent, kind: 'sent', pointer, tooltip: UNCONFIRMED_TIP } };
     }
     if (network && probe === null) {

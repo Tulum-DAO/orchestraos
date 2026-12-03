@@ -16,9 +16,8 @@ test('RED: the forced send passes onAccepted, and it draws the Queued bubble at 
   // The row arriving, and the forced id kept for a resend, read the agent's draft too.
   assert.match(forced, /landedEarly = true;\n\s+if \(boxNow\(\) === boxAtSend\) \{ draftNow\.setText\(''\); draftNow\.setPastes\(\[\]\); \}/);
   assert.match(forced, /!landedEarly && boxNow\(\) === boxAtSend && keptNow\?\.box !== boxAtSend\)/);
-  assert.doesNotMatch(forced, /getTextRef\.current\(\)/, 'never this box\'s last render');
-  // The agent's draft in the store, not this box. An answer after Dev-and-back finds a new box.
-  assert.match(forced, /const boxNow = \(\) => readDraft\(agentId\)\.text;\n\s+const draftNow = draftSetters\(agentId\);/);
+  // A controlled box (the agent panel) reads its own text. The page's box reads the draft store.
+  assert.match(forced, /const boxNow = \(\) => \(controlled \? getTextRef\.current\(\) : readDraft\(agentId\)\.text\);\n\s+const draftNow = draftSetters\(agentId\);/);
   assert.ok(forced.indexOf('const boxNow') < forced.indexOf('const onRows'), 'defined before the row watcher');
   assert.match(forced, /if \(landedEarly\) return;/, 'a row already on screen needs no bubble');
   assert.match(forced, /if \(acceptedId\) \{ usePendingSends\.getState\(\)\.update\(agentId, acceptedId, pendingFields\(p\)\); return; \}/, 'one bubble, never two');
@@ -26,7 +25,8 @@ test('RED: the forced send passes onAccepted, and it draws the Queued bubble at 
 
 test('a forced send that did not go after all: bubble removed, words and pastes back (unless new words were typed)', () => {
   assert.match(forced, /const pastesAtSend = stored\.pastes;/);
-  assert.match(forced, /if \(acceptedId && !landedEarly && instantOutcome\(res\) !== 'settle'\) \{\n[^\n]*\n[^\n]*\n\s+usePendingSends\.getState\(\)\.remove\(agentId, acceptedId\);\n\s+acceptedId = null;\n\s+if \(!boxNow\(\)\.trim\(\)\) \{ draftNow\.setText\(boxAtSend\); draftNow\.setPastes\(pastesAtSend\); \}/);
+  assert.match(forced, /if \(acceptedId && !landedEarly && instantOutcome\(res\) !== 'settle'\) \{\n[^\n]*\n[^\n]*\n\s+usePendingSends\.getState\(\)\.remove\(agentId, acceptedId\);\n\s+acceptedId = null;/);
+  assert.match(forced, /if \(controlled\) setTextAll\(boxAtSend\);\n\s+else \{ draftNow\.setText\(boxAtSend\); draftNow\.setPastes\(pastesAtSend\); \}/);
 });
 
 test('the answer settles the same bubble: its interim tip and hold go (SETTLED), never a second bubble', () => {
@@ -37,7 +37,6 @@ test('the answer settles the same bubble: its interim tip and hold go (SETTLED),
 test('delivered words never come back; words typed after the accept are never cleared by the answer', () => {
   assert.match(forced, /if \(acceptedId && !landedEarly && instantOutcome\(res\) !== 'settle'\)/, 'its row came: never restored');
   assert.match(forced, /if \(!acceptedId\) \{ setText\(''\); setPastes\(\[\]\); \} else if \(boxNow\(\) === boxAtSend\) \{ draftNow\.setText\(''\); draftNow\.setPastes\(\[\]\); \}/);
-  // both final clears go through it (delivered, and queued/held)
-  assert.equal((forced.match(/clearBox\(\);/g) || []).length, 2);
+  assert.doesNotMatch(forced, /clearBox\(\)/, 'a settle must not wipe words typed after the accept');
   assert.doesNotMatch(forced, /setBusy\(null\);\n\s+setText\(''\);\n\s+setPastes\(\[\]\);/);
 });

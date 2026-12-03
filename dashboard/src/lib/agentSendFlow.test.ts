@@ -56,21 +56,20 @@ test('unknown + the transcript has it (a NEW row): treated as delivered', async 
   assert.equal(r.pending?.kind, 'sent');
 });
 
-test('unknown + only an OLDER identical row: not evidence -> Queued, not confirmed, never "not sent"', async () => {
+test('unknown + only an OLDER identical row: not evidence -> could not confirm, text kept', async () => {
   serve({ status: 502, body: { state: 'unknown', reason: 'unverified_submit' } },
     { status: 200, body: { items: [{ kind: 'text', role: 'user', uuid: 'u1', text: 'hello there' }] } });
   const r = await go(new Set(['u1']));
-  assert.equal(r.ok, true);
-  assert.equal(r.pending?.kind, 'sent');
-  assert.equal(r.pending?.tooltip, 'Not confirmed yet: it stays here until the chat shows it.');
-  assert.doesNotMatch(r.note || '', /not sent/i);
+  assert.equal(r.ok, false);
+  assert.equal(r.pending, undefined);
+  assert.match(r.note || '', /couldn.t confirm/i);
 });
 
-test('unknown + the transcript cannot be read: Queued, not confirmed, never "not sent"', async () => {
+test('unknown + the transcript cannot be read: could not confirm, never "not sent"', async () => {
   serve({ status: 502, body: { state: 'unknown', reason: 'unverified_submit' } }, { status: 500, body: {} });
   const r = await go();
-  assert.equal(r.ok, true);
-  assert.equal(r.pending?.tooltip, 'Not confirmed yet: it stays here until the chat shows it.');
+  assert.equal(r.ok, false);
+  assert.match(r.note || '', /couldn.t confirm/i);
   assert.doesNotMatch(r.note || '', /not sent/i);
 });
 

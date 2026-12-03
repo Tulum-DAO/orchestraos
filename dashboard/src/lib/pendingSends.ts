@@ -16,7 +16,7 @@ import { unconfirmed, type Echo, type Row } from './heldEchoReconcile.ts';
  *  queuedInTurn delivered while the agent was mid-turn (its CLI queues it): faded + "queued" chip.
  *  held         the server holds it for the agent's next turn boundary: amber.
  *  queued       /send stored it for later delivery (agent unreachable or stopped): amber. */
-export type PendingKind = 'sent' | 'queuedInTurn' | 'held' | 'queued';
+export type PendingKind = 'sending' | 'sent' | 'queuedInTurn' | 'held' | 'queued';
 
 export interface PendingSend extends Echo {
   id: string;
@@ -102,7 +102,9 @@ export function afterIdle(pending: readonly PendingSend[], agentIdle: boolean, n
   if (!agentIdle) return pending.map((p) => (p.sawBusy ? p : { ...p, sawBusy: true }));
   return pending.filter((p) => {
     // Saved and still being typed: kept until the send gives up (2 min), not the 20 s idle backstop.
-    if (p.accepted) return now - p.createdAt < 2 * 60_000 || readAt === Number.NaN;
+    // In flight, saved and still being typed, or not confirmed after a 202: kept until the send gives up.
+    if (p.kind === 'sending' || p.accepted || (p.tooltip ?? '').startsWith('Not confirmed')) return now - p.createdAt < 2 * 60_000;
+    void readAt;
     if (p.kind === 'held' || p.kind === 'queued') return now - p.createdAt < 10 * 60_000;
     return !(p.sawBusy || now - p.createdAt >= IDLE_BACKSTOP_MS);
   });
