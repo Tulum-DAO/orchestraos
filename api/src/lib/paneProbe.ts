@@ -75,7 +75,7 @@ function takeSnapshot(forced: boolean): Map<string, Pane> {
   try { out = deps.tmux(['list-panes', '-a', '-F', SNAPSHOT_FORMAT]); }
   catch { /* no tmux server: every session is missing until the snapshot ages out */ }
   for (const line of out.split('\n')) {
-    const m = line.match(/^(\d) (\d+) %?(\S*) (\d) (.+)$/);
+    const m = line.match(/^(\d) (-?\d+) %?(\S*) (\d) (.+)$/);
     if (!m || m[1] !== '1') continue;                // only the current window, as `list-panes -t <session>` lists
     const [, , pid, id, isActive, session] = m;
     const had = bySession.get(session);

@@ -162,3 +162,12 @@ test('SNAPSHOT: exact session names (no -t prefix match), current window only, n
 test('SNAPSHOT: the session name is the last field of the format', () => {
   assert.match(SNAPSHOT_FORMAT, /^#\{window_active\} #\{pane_pid\} #\{pane_id\} #\{pane_active\} #\{session_name\}$/);
 });
+
+test('SNAPSHOT: a dead pane (tmux prints pid -1) is kept, as `list-panes -t` kept it', () => {
+  // grok first pass #817 (msg_a54ba113): a digits-only pid dropped the row, so a window whose only pane was dead read
+  // as gone, and a dead ACTIVE pane next to a live one never gave its id
+  host(['1 -1 %3 1 only-dead', '1 100 %4 0 mixed', '1 -1 %5 1 mixed'].join('\n'), { '100': { tasks: { '100': '' } } });
+  assert.equal(paneGone('only-dead'), false);
+  assert.deepEqual(paneInfo('only-dead'), { panePid: '-1', paneId: '3' });
+  assert.deepEqual(paneInfo('mixed'), { panePid: '100', paneId: '5' });
+});
