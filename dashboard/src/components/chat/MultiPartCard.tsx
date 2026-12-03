@@ -538,7 +538,7 @@ export function MultiPartAnswer({ agentId, agentName, cardId, onDismiss, dismiss
   /** After a send went through (a chip's popover closes). */
   onAnswered?: () => void;
   /** Read the seat's status as this send starts; call the returned function only if the send went through. */
-  beginAnswer?: () => () => void;
+  beginAnswer?: () => ((ok?: boolean) => void);
   agentName?: string | null;
   /** The server's card for this question: the answers are bound to it. Null until it arrives. */
   cardId: string | null;
@@ -573,7 +573,8 @@ export function MultiPartAnswer({ agentId, agentName, cardId, onDismiss, dismiss
       { answers: submitAnswers(parts!, answers), card_id: cardId, confirm: true });
     // Answered only when it reached the agent. A 200 that did not deliver stays open.
     const problem = submitOutcome(status, body);
-    if (!problem) { finish?.(); onAnswered?.(); }
+    finish?.(!problem);
+    if (!problem) onAnswered?.();
     return problem;
   };
 
@@ -609,12 +610,13 @@ export function CheckboxMenuAnswer({ agentId, cardId, parts, title, context, onD
   onDismiss?: () => Promise<string | null>;
   dismissed?: boolean;
   onAnswered?: () => void;
-  beginAnswer?: () => () => void;
+  beginAnswer?: () => ((ok?: boolean) => void);
 }) {
   const submit = async (answers: PartAnswer[]): Promise<string | null> => {
     const finish = beginAnswer?.();
     const problem = await answerCheckboxMenu(agentId, cardId, answers);
-    if (!problem) { finish?.(); onAnswered?.(); }
+    finish?.(!problem);
+    if (!problem) onAnswered?.();
     return problem;
   };
   if (dismissed) {

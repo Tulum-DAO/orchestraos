@@ -38,7 +38,7 @@ test('wiring: the multi-part card answers through submitOutcome (it stays open o
   const src = readFileSync(new URL('../components/chat/MultiPartCard.tsx', import.meta.url), 'utf8');
   const at = src.indexOf('export function MultiPartAnswer');
   const fn = src.slice(at, src.indexOf('export function CheckboxMenuAnswer'));
-  assert.match(fn, /const problem = submitOutcome\(status, body\);\n\s+if \(!problem\) \{ finish\?\.\(\); onAnswered\?\.\(\); \}\n\s+return problem;/);
+  assert.match(fn, /const problem = submitOutcome\(status, body\);\n\s+finish\?\.\(!problem\);\n\s+if \(!problem\) onAnswered\?\.\(\);\n\s+return problem;/);
   assert.doesNotMatch(fn, /body\.ok !== false\) \{ finish/, 'never "not refused" = answered');
   assert.match(src, /if \(!err\) \{ setS\(\{ \.\.\.state, at: 0 \}\); setPhase\('done'\); return; \}\n\s+sent\.current = false;\n\s+setProblem\(err\); setPhase\('answer'\);/);
   const lib = readFileSync(new URL('./menuSubmit.ts', import.meta.url), 'utf8');

@@ -66,6 +66,10 @@ export interface MenuCardRow {
   kind?: string | null;
   agent_id?: string | null;
   title?: string | null;
+  /** A bridged menu's id (`menu:<session>:<digest>`), the same value as the live menu's pending_menu.op_key (#836). */
+  op_key?: string | null;
+  /** pending | approved | rejected: the unified list carries resolved cards too when it is read without ?status. */
+  status?: string | null;
   menu?: { question?: string; question_visible?: string; read_only?: boolean } | null;
 }
 
@@ -81,11 +85,50 @@ export function shownQuestion(menu: { question?: string; question_visible?: stri
  *  the only way words reach a live menu. Matched by agent and question; none while it doesn't exist yet. The question
  *  is what the pane showed (a live menu) or the full text (the transcript's own AskUserQuestion when no live menu is
  *  reported), so a card matches on either. */
-export function linkedMenuCard<T extends MenuCardRow>(items: T[], agentId: string, question: string): T | undefined {
+export function linkedMenuCard<T extends MenuCardRow>(items: T[], agentId: string, question: string,
+                                                   menuId?: string | null): T | undefined {
+  // A pending card only: inside the bridge's 15-minute re-card guard the same question + context reuses the answered
+  // row, so its op_key (and its words) can belong to a card that is no longer pending (orchestraos-builder, #836 review).
+  const open = (i: T) => i.kind === 'menu' && !i.menu?.read_only && baseId(i.agent_id) === baseId(agentId)
+    && (i.status ?? 'pending') === 'pending';
+  // The live menu names its card (op_key, #836): only that card, never an older one with the same words; none until
+  // it appears. Without an id (a permission prompt, a codex or answer-in-terminal menu, part 2+ of a multi-part
+  // question, a gateway before #836) the question words are all there is.
+  const id = menuIdOf({ op_key: menuId });
+  if (id) return items.find((i) => open(i) && i.op_key === id);
   const q = norm(question);
   if (!q) return undefined;
-  return items.find((i) => i.kind === 'menu' && !i.menu?.read_only && baseId(i.agent_id) === baseId(agentId)
+  return items.find((i) => open(i)
     && (norm(shownQuestion(i.menu, i.title)) === q || norm(i.menu?.question || i.title) === q));
+}
+
+/** The id one bridged terminal menu carries on its card row and on the live menu (`menu:<session>:<16-hex>`, #836),
+ *  or null: any other op_key (an agent's own decision, a red alert) names no live menu. */
+export function menuIdOf(row: { op_key?: string | null } | null | undefined): string | null {
+  const k = String(row?.op_key || '');
+  return /^menu:/.test(k) ? k : null;
+}
+
+/** The card a live menu card kept from an earlier read (a send marks it answered and the next read drops it), for this
+ *  same menu only: a newer menu with the same words and options keeps the key, so when the live menu names its card
+ *  (op_key) the kept card must carry that id; another menu's card is never reused (codex r86 r1 MAJOR). Never a card
+ *  answered elsewhere (the list shows it resolved and this card sent nothing: codex r86 r2 MAJOR). */
+export function keptMenuCard<T extends MenuCardRow>(seen: { key: string; card: T } | null, menuKey: string,
+                                                    menuId?: string | null, answeredElsewhere = false): T | undefined {
+  if (!seen || seen.key !== menuKey || answeredElsewhere) return undefined;
+  const id = menuIdOf({ op_key: menuId });
+  return !id || seen.card.op_key === id ? seen.card : undefined;
+}
+
+/** Is this live menu the one this card was bridged from? By id when both carry one (the words can repeat across
+ *  menus: a slice of one question can equal another's whole text); by the words the pane showed otherwise. */
+export function cardIsLiveMenu(cardOpKey: string | null | undefined, question: string,
+                               live: { question?: string; op_key?: string | null }): boolean {
+  const cardId = menuIdOf({ op_key: cardOpKey });
+  const liveId = menuIdOf(live);
+  if (cardId && liveId) return cardId === liveId;
+  const q = norm(question);
+  return !!q && norm(live.question) === q;
 }
 
 /** A decision row bridged from an agent's terminal menu (menu_bridge mints `menu:<session>:<digest>` op_keys): the
