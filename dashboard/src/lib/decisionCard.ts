@@ -66,16 +66,26 @@ export interface MenuCardRow {
   kind?: string | null;
   agent_id?: string | null;
   title?: string | null;
-  menu?: { question?: string; read_only?: boolean } | null;
+  menu?: { question?: string; question_visible?: string; read_only?: boolean } | null;
+}
+
+/** The question a stored menu card showed ON THE AGENT'S PANE, for matching it with the live menu: a long question
+ *  the pane showed only a slice of has its full text filled in from the agent's log (menu.question), with the slice
+ *  kept as menu.question_visible. The live menu carries the slice, so a match on the full text never finds it. */
+export function shownQuestion(menu: { question?: string; question_visible?: string } | null | undefined,
+                              fallback?: string | null): string {
+  return menu?.question_visible || menu?.question || fallback || '';
 }
 
 /** The card the server keeps for an agent's live menu (it appears a few seconds after the menu does), which is
- *  the only way words reach a live menu. Matched by agent and question; none while it doesn't exist yet. */
+ *  the only way words reach a live menu. Matched by agent and question; none while it doesn't exist yet. The question
+ *  is what the pane showed (a live menu) or the full text (the transcript's own AskUserQuestion when no live menu is
+ *  reported), so a card matches on either. */
 export function linkedMenuCard<T extends MenuCardRow>(items: T[], agentId: string, question: string): T | undefined {
   const q = norm(question);
   if (!q) return undefined;
   return items.find((i) => i.kind === 'menu' && !i.menu?.read_only && baseId(i.agent_id) === baseId(agentId)
-    && norm(i.menu?.question || i.title) === q);
+    && (norm(shownQuestion(i.menu, i.title)) === q || norm(i.menu?.question || i.title) === q));
 }
 
 /** A decision row bridged from an agent's terminal menu (menu_bridge mints `menu:<session>:<digest>` op_keys): the
