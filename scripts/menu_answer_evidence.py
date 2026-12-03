@@ -7,6 +7,9 @@ the AskUserQuestion tool_use that asked this question, followed by its tool_resu
 tool_result's timestamp is when. That card is cleared at once, with that time as answered_at (gm msg_eb96fe79: a
 card answered in the pane stayed pending ~95 s after its answer, with no answered_at).
 
+The same log also gives a card its FULL question (pending_question): a long question the pane showed only a slice of
+is filled from the AskUserQuestion still waiting for its answer (menu_bridge._fill_full_question).
+
 Claude Code only (its log is ~/.claude/projects/<slug>/<session id>.jsonl; CLAUDE_PROJECTS_DIR overrides). Reads at
 most the last TAIL_BYTES of the log. Fail-open: anything missing or unreadable is "no evidence" (None), and the
 grace decides as before.
@@ -18,6 +21,7 @@ import re
 
 CLAUDE_PROJECTS = os.environ.get("CLAUDE_PROJECTS_DIR", os.path.expanduser("~/.claude/projects"))
 TAIL_BYTES = 4 * 1024 * 1024
+MIN_SLICE = 20          # pending_question: fewer non-space characters than this cannot pin one question
 _SID = re.compile(r"\A[0-9A-Za-z][0-9A-Za-z_-]{7,80}\Z")
 
 
@@ -85,4 +89,61 @@ def answered_at(session_id, question, projects=None):
         newest = max(asked, key=asked.get)
         return answered.get(newest) or None
     except (OSError, ValueError, TypeError):
+        return None
+
+
+def _label(text):
+    return _norm(re.sub(r"[☐☑☒✔✓]", "", str(text or "")).rstrip("…"))
+
+
+def _labels_match(asked, shown):
+    """The ask's option labels are the menu's first options, in order (the menu adds its own "Type something." and
+    "Chat about this" after them). A shown label may be the head of the asked one: a narrow pane cuts a long label."""
+    asked = [_label(o.get("label") if isinstance(o, dict) else o) for o in asked or []]
+    shown = [_label(s) for s in shown or []]
+    if not asked or len(asked) > len(shown):
+        return False
+    return all(s and (a == s or a.startswith(s)) for a, s in zip(asked, shown))
+
+
+def pending_question(session_id, visible, labels, projects=None):
+    """The full question of the newest AskUserQuestion in the log still waiting for its answer (no tool_result) whose
+    question CONTAINS `visible` and whose option labels are `labels`, or None.
+
+    `visible` is what the pane showed of a question too long for it: a slice from its middle (the detector's walk
+    reaches seven rows up; the pane top can cut it too), maybe ending in the detector's "…". Compared with whitespace
+    and case ignored, like answered_at, so a re-wrap at another pane width still matches. Fail-open: anything missing
+    or unreadable is None, and the card keeps the visible text."""
+    want = _norm(re.sub(r"…\s*\Z", "", str(visible or "").strip()))
+    if len(want) < MIN_SLICE:
+        return None
+    try:
+        path = session_log(session_id, projects)
+        if not path:
+            return None
+        found = []                               # (tool_use id, full question), in the order asked
+        answered = set()
+        for raw in _tail_lines(path):
+            if b"AskUserQuestion" not in raw and b"tool_result" not in raw:
+                continue
+            try:
+                rec = json.loads(raw)
+            except ValueError:
+                continue
+            content = (rec.get("message") or {}).get("content") if isinstance(rec, dict) else None
+            if not isinstance(content, list):
+                continue
+            for part in content:
+                if not isinstance(part, dict):
+                    continue
+                if part.get("type") == "tool_use" and part.get("name") == "AskUserQuestion":
+                    for q in (part.get("input") or {}).get("questions") or []:
+                        if isinstance(q, dict) and isinstance(q.get("question"), str) \
+                                and want in _norm(q["question"]) and _labels_match(q.get("options"), labels):
+                            found.append((part.get("id"), q["question"]))
+                elif part.get("type") == "tool_result":
+                    answered.add(part.get("tool_use_id"))
+        waiting = [q for tid, q in found if tid not in answered]
+        return waiting[-1] if waiting else None
+    except (OSError, ValueError, TypeError, AttributeError):
         return None
