@@ -1,4 +1,4 @@
-// Catching up on open (gm msg_b387d7bd, Shaw 2026-12-02 10:32 Tulum: "I haven't seen ANYTHING since" his 23:49 message):
+// Catching up on open (gm msg_b387d7bd, Shaw 2026-12-02: "I haven't seen ANYTHING since" his 23:49 message):
 // gm's first page was 40 items of tool work with no operator row, and older pages were read only on a scroll he never
 // made. The chat now reads older pages until his last message is in, and opens on the first reply he has not seen.
 // MAIN PORT NOTE: main's chat draws a turn's narration (words before a tool call) as its own row (the live dashboard folds it
