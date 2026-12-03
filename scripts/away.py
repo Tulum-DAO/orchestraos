@@ -636,14 +636,15 @@ def deliverables(replies):
     return out
 
 
-def in_short(replies=0, waiting=0, answered=0, links=0, other=0):
-    """One line counting what landed. "Nothing moved since then." only when nothing did."""
+def in_short(replies=0, waiting=0, answered=0, links=0, other=0, partial=False):
+    """One line counting what landed. "Nothing moved since then." only when nothing did. `partial`: only part of the
+    chat could be read, so the answer count is a floor ("at least 3 answers"), never read as the count."""
     bits = []
     for k, one, many in ((replies, "answer", "answers"), (waiting, "card waiting on you", "cards waiting on you"),
                          (answered, "card you answered", "cards you answered"), (links, "link", "links"),
                          (other, "other update", "other updates")):
         if k > 0:
-            bits.append(f"{k} {one if k == 1 else many}")
+            bits.append(f"{'at least ' if partial and one == 'answer' else ''}{k} {one if k == 1 else many}")
     if not bits:
         return "Nothing moved since then."
     return "Since you last looked: " + (bits[0] if len(bits) == 1 else ", ".join(bits[:-1]) + " and " + bits[-1]) + "."
@@ -725,7 +726,7 @@ def _add_replies(card, agent, since, replies_fn, moved_cards=0, card_totals=None
     if card_totals is None:
         card_totals = (sum(1 for c in cards if c.get("state") == "waiting"),
                        sum(1 for c in cards if c.get("state") == "answered"))
-    card["in_short"] = in_short(answers, card_totals[0], card_totals[1], len(links), other)
+    card["in_short"] = in_short(answers, card_totals[0], card_totals[1], len(links), other, partial=bool(got.get("partial")))
     if unread and card["in_short"].startswith("Nothing moved"):
         card["in_short"] = "Couldn't read this chat's replies just now."
     elif got.get("partial") and card["in_short"].startswith("Nothing moved"):

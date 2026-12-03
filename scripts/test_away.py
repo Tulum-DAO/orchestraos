@@ -1065,3 +1065,21 @@ def test_a_progress_reply_rides_a_working_outcome_and_ack_only_overrides_a_done_
                   replies_fn=_from([{"ts": _iso(NOW - 7190), "text": ACK}, {"ts": _iso(NOW - 7000), "text": progress}]))
     o = out["anchor"]["outcome"]
     assert o["state"] == "working" and o["progress"] == "Sign-ups are on; now checking /signup on prod."
+
+
+def test_a_partial_read_never_reads_as_a_count(data, monkeypatch):
+    # ios-watch-dev via gm msg_e6c71d1d (12-03): live bodies had replies_partial true while in_short said "N answers";
+    # older replies may exist, so the number is a floor
+    monkeypatch.setattr(A, "min_away_s", lambda: 0)
+    _ledger(data, NOW - 20000, target="gm")
+    three = [{"ts": f"2026-12-02T21:{10 + i:02d}:00Z", "text": f"reply {i}"} for i in range(3)]
+    part = A.build(data, [], [], scan=no_secrets, agent="gm", now=NOW,
+                   replies_fn=lambda a, s: {"ok": True, "replies": three, "count": 3, "answers": 3, "partial": True})
+    assert part["in_short"] == "Since you last looked: at least 3 answers."
+    one = A.build(data, [], [], scan=no_secrets, agent="gm", now=NOW,
+                  replies_fn=lambda a, s: {"ok": True, "replies": three[:1], "count": 1, "answers": 1, "partial": True})
+    assert one["in_short"] == "Since you last looked: at least 1 answer."
+    whole = A.build(data, [], [], scan=no_secrets, agent="gm", now=NOW,
+                    replies_fn=lambda a, s: {"ok": True, "replies": three, "count": 3, "answers": 3, "partial": False})
+    assert whole["in_short"] == "Since you last looked: 3 answers."
+    assert A.in_short(3) == "Since you last looked: 3 answers."
