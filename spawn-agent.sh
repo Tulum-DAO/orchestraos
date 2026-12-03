@@ -963,6 +963,19 @@ spawn_agent() {
         fi
         [[ -n "$_trust_out" ]] && log "  ${_trust_out}"
     fi
+    # Grok asks "Do you trust the contents of this directory?" and the launch flags do
+    # not answer it. grok_trust.py passes `grok --cwd <dir> --trust-folder inspect`
+    # (the flag persists the decision and inspect exits). If that did not persist,
+    # it writes the trust file itself. A refusal stops the spawn here, before any
+    # pane exists, with grok_trust.py's one-line reason.
+    if [[ "$runtime" == "grok" ]]; then
+        local _grok_trust_out
+        if ! _grok_trust_out="$(python3 "$SCRIPT_DIR/scripts/grok_trust.py" "$cwd" "$agent_bin" 2>&1)"; then
+            err "$agent_id: spawn REFUSED — ${_grok_trust_out}"
+            exit 3
+        fi
+        [[ -n "$_grok_trust_out" ]] && log "  ${_grok_trust_out}"
+    fi
 
     tmux new-session -d -s "$tmux_name" -c "$cwd"
     orch_tmux_session_defaults "$tmux_name"
