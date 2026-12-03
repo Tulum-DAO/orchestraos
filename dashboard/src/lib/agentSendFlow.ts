@@ -16,8 +16,9 @@ import {
 } from './agentSend';
 import { STATE_COPY } from './stateCopy';
 import { classify, requiresProbe, rowEvidences } from './sendOutcome';
-import { kindFor, userRows, type PendingKind } from './pendingSends';
+import { kindFor, userRows, type PendingAnswer, type PendingKind } from './pendingSends';
 import { fetchTranscript } from './transcript';
+import { isAccepted, awaitSendStatus, ACCEPTED_TIP, STILL_TYPING } from './sendAccepted';
 
 export interface ComposerSendResult {
   ok: boolean;
@@ -25,18 +26,47 @@ export interface ComposerSendResult {
   queued?: boolean;
   held?: boolean;
   refused?: boolean;
+  /** The same id was used for different words: the next send must take a new one. */
+  forgetSendId?: boolean;
   composer_text?: string;
   stranded?: { text?: string; age_s?: number };
   /** Present when the server accepted it: the bubble to show in place of the box's text. */
-  pending?: { text: string; kind: PendingKind; pointer?: string };
+  pending?: { text: string; kind: PendingKind; pointer?: string; tooltip?: string; unconfirmed?: boolean };
 }
 
-async function uploadAttachment(file: File): Promise<SendAttachment> {
+/** How long a named send may stay "accepted" before the bubble says it is not confirmed yet. */
+export const CONFIRM_TIMEOUT_MS = 60_000;
+
+/** A saved send whose status never became a delivery or a refusal. */
+export const UNCONFIRMED_TIP = 'Not confirmed yet: it stays here until the chat shows it.';
+
+/** How long each transcript probe read may take. The send still settles inside the bubble's hold. */
+export const PROBE_READ_MS = 15_000;
+
+/** Each file's upload, by the File itself: a resend of the same file carries the same upload id. */
+const uploads = new WeakMap<File, Promise<SendAttachment>>();
+
+function forgetUpload(file: File): void {
+  uploads.delete(file);
+}
+
+function uploadAttachment(file: File): Promise<SendAttachment> {
+  let up = uploads.get(file);
+  if (!up) {
+    up = uploadOnce(file);
+    uploads.set(file, up);
+    up.catch(() => {});
+  }
+  return up;
+}
+
+async function uploadOnce(file: File): Promise<SendAttachment> {
   const formData = new FormData();
   formData.append('file', file);
   const res = await fetch('/api/uploads', { method: 'POST', body: formData });
   if (!res.ok) throw new Error(`Upload failed: ${res.status}`);
   const data = await res.json();
+  if (!data?.filename) throw new Error('Upload failed: no file name');
   return { upload_id: data.filename };
 }
 
@@ -57,7 +87,9 @@ export async function transcriptShows(
   for (let attempt = 0; attempt < 2; attempt++) {
     if (attempt) await sleep(1500);
     try {
-      const r = await fetchTranscript(agentId, PROBE_WINDOW);
+      const ctl = new AbortController();
+      const r = await withTimeout(fetchTranscript(agentId, PROBE_WINDOW, { signal: ctl.signal }), PROBE_READ_MS)
+        .finally(() => ctl.abort());
       const rows = userRows(r.items || []).filter((row) => !priorRowIds?.has(row.id));
       if (rows.some((row) => rowEvidences(sent, row.text, pointer))) return true;
     } catch {
@@ -70,26 +102,45 @@ export async function transcriptShows(
 export async function sendFromComposer(
   agentId: string,
   { text, attachments }: { text: string; attachments: File[] },
-  { force, priorRowIds }: { force: boolean; priorRowIds?: ReadonlySet<string> },
+  { force, priorRowIds, clientSendId, onAccepted }: {
+    force: boolean;
+    priorRowIds?: ReadonlySet<string>;
+    /** Sent as client_send_id so a resend of the same words is one message, and a slow type can answer 202. */
+    clientSendId?: string;
+    /** The server saved it and is typing it: the Queued bubble to show while its status is read. */
+    onAccepted?: (pending: PendingAnswer) => void;
+  },
 ): Promise<ComposerSendResult> {
   let uploaded: SendAttachment[] | undefined;
   try {
     uploaded = attachments.length ? await withTimeout(Promise.all(attachments.map(uploadAttachment))) : undefined;
   } catch {
-    // Nothing was sent yet: the upload is before the send.
+    // Nothing was sent yet: the upload is before the send. A failed upload is tried again next time.
+    for (const f of attachments) forgetUpload(f);
     return { ok: false, note: "Couldn't upload the file — nothing was sent. Your message and file are still here." };
   }
 
   // Just back from Dev: wait (at most 3 s) for the switch's answer, so the message reaches the booted CLI.
   await waitForChatCli(agentId);
 
+  const startedAt = Date.now();
   let result: AgentSendResult;
   try {
-    result = await withTimeout(sendToAgent(agentId, { text, attachments: uploaded }, { force }));
+    result = await withTimeout(sendToAgent(agentId, { text, attachments: uploaded }, { force, ...(clientSendId ? { clientSendId } : {}) }),
+      CONFIRM_TIMEOUT_MS);
   } catch (err) {
     // No answer in time: the request may still land. Look before saying anything.
     if (!(err instanceof SendTimeout)) throw err;
     result = { httpStatus: 0, state: 'unknown', reason: 'client_timeout' };
+  }
+
+  // Saved and being typed: Queued now, then the server's own status for this id is the answer.
+  let fromAccepted = false;
+  if (isAccepted(result)) {
+    fromAccepted = true;
+    onAccepted?.({ text: result.sent_text || text, kind: 'sent', tooltip: ACCEPTED_TIP, accepted: true });
+    const id = result.client_send_id || clientSendId;
+    result = id ? await awaitSendStatus(agentId, id, startedAt + CONFIRM_TIMEOUT_MS) : { ...STILL_TYPING };
   }
 
   const sent = result.sent_text || text;
@@ -118,12 +169,18 @@ export async function sendFromComposer(
     if (classify(result.reason, probe) === 'delivered') {
       return { ok: true, pending: { text: sent, kind: 'sent', pointer } };
     }
+    // Only a send the server already saved (202) stays Queued when its status never becomes a delivery.
+    // A lost POST answer, with no 202, keeps the words in the box.
+    if (fromAccepted && isUnknown(result) && requiresProbe(result.reason)) {
+      return { ok: true, pending: { text: sent, kind: 'sent', pointer, tooltip: UNCONFIRMED_TIP, unconfirmed: true } };
+    }
     if (network && probe === null) {
       return { ok: false, note: "Can't reach the server — your message is still here. Check the conversation before sending again." };
     }
     return { ok: false, note: COULDNT_CONFIRM };
   }
 
-  // A definite refusal or failure from the server: nothing was delivered.
-  return { ok: false, note: describeSendState(result) || 'Not sent.' };
+  // A definite failure: nothing was delivered. The next send of these words takes a new id, so Send
+  // again does not replay this answer. Unknown, a dropped connection, and a refusal keep theirs.
+  return { ok: false, note: describeSendState(result) || 'Not sent.', forgetSendId: true };
 }

@@ -33,7 +33,7 @@ import AgentMessage from './AgentMessage';
 import { hasVoiceCallMarker, parseVoiceSegments } from '../../lib/threadKit/calls';
 import CallCard from '../kit/CallCard';
 import CompactionRow from '../kit/CompactionRow';
-import { pendingLabel } from '../../lib/pendingSends';
+import { pendingLabel, type PendingKind } from '../../lib/pendingSends';
 import { type ToolDensity } from '../../lib/toolCardDetail';
 import { ImageStrip } from '../kit/ChatImages';
 import { stampedImages } from '../../lib/imageRefs';
@@ -247,7 +247,7 @@ export function SystemMessageCard({ msg, raw }: { msg: SystemMessage; raw: strin
  *  logged it (.is-sent); a "queued" chip when it landed mid-turn and waits in the agent's input queue; fainter still
  *  when the server holds or stores it for later delivery (.is-held). Only the background fades: the words keep AA
  *  contrast (lib/bubbleColour.ts). */
-export function PendingBubble({ text, kind }: { text: string; kind: 'sent' | 'queuedInTurn' | 'held' | 'queued' }) {
+export function PendingBubble({ text, kind }: { text: string; kind: PendingKind }) {
   const waiting = kind === 'held' || kind === 'queued';
   return (
     <div className="flex flex-col items-end" data-testid="pending-bubble" data-pending-kind={kind}>
