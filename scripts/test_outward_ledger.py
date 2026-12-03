@@ -541,7 +541,8 @@ def test_V6_exception_during_the_send_is_uncertain_then_one_resend_then_refused(
     # attempt 2 uncertain on ntfy: one log line, NO card (gm msg_101f1c1e: an ntfy self-check is noise on his page)
     assert _uncertain_cards(env, h) == []
     assert len(env.pending_to_notify()) == 1                 # only the card it was pushing for
-    assert "notify.ntfy" in capsys.readouterr().err.split("uncertain after its resend: logged, no card")[0]
+    err = capsys.readouterr().err
+    assert f"notify.ntfy {h[:12]} uncertain after its resend: logged, no card" in err     # the log line itself
     # attempt 3: refused, nothing sent, no exception to the caller
     sent = []
     monkeypatch.setattr(N, "_http_post", lambda *a: sent.append(1) or 200)
