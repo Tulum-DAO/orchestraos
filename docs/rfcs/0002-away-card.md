@@ -75,7 +75,8 @@ Read scope, the same as `/briefing`. Response:
     "said": "make the away card start from my last action",
     "target": "gm",
     "outcome": {"state": "done | working | waiting_on_you | unknown",
-                "link": "/agents/gm", "card_id": null}
+                "link": "/agents/gm", "card_id": null,
+                "answer": "first line of the answer (done only)", "answered_at": "..."}
   },
   "moved": [
     {"kind": "card | task_done | crash | message",
@@ -157,6 +158,14 @@ offset), gets a 400.
 - `in_short` is one line counting answers (turns, not lines), cards waiting, cards answered, links and other items. "Nothing moved
   since then." is said only when all of these are empty. When the replies could not be read, it says so instead.
   A rules summary that says "Nothing moved" while anything landed is replaced by `in_short`.
+  When the window starts at the operator's last look (`since`), the empty line is "Nothing new since you last looked."
+- The anchor's `outcome` on one agent's card comes from what the chat answered after the action, not from the
+  seat's pane state when the operator looks (2026-12-03: a seat busy with later work read "still working" on a
+  question it had answered). Any reply after the action that is not an acknowledgement (its last line is the ack
+  marker `⤷ continuing`) makes it `done`, with `answer` (that reply's first line) and `answered_at`. Ack-only
+  replies leave it `working`. A card the seat filed that still waits keeps `waiting_on_you`. The replies are read from
+  the action even when the operator looked later, and they are the root's stitched chat, so an answer from a later
+  generation counts.
 
 While `show` is false these lists are empty, `in_short` is null, no chat is read and nothing is written.
 

@@ -649,21 +649,67 @@ def in_short(replies=0, waiting=0, answered=0, links=0, other=0):
     return "Since you last looked: " + (bits[0] if len(bits) == 1 else ", ".join(bits[:-1]) + " and " + bits[-1]) + "."
 
 
+ACK_MARK = "⤷ continuing"   # the last line of a seat's first short reply to a request that needs work (FOUNDATION §1)
+
+
+def is_ack(text):
+    """True for an acknowledgement reply: its last non-blank line is the ack marker. It says the work started, never
+    how the request ended."""
+    lines = [l.strip() for l in str(text or "").split("\n") if l.strip()]
+    return bool(lines) and lines[-1] == ACK_MARK
+
+
+def _read_replies(replies_fn, agent, start):
+    """replies_fn's answer as {"replies": [dict], "count", "partial", ...}, or None when it could not be read."""
+    try:
+        got = replies_fn(agent, start)
+    except Exception:   # noqa: BLE001 -- the card never fails on its replies
+        return None
+    if not isinstance(got, dict) or not isinstance(got.get("replies"), list):
+        return None
+    return dict(got, replies=[r for r in got["replies"] if isinstance(r, dict)])
+
+
+def _outcome_from_replies(card, anchor_replies):
+    """gm 12-03 (Shaw: "a lie"): the anchor's outcome comes from what the chat ANSWERED after it, not from the seat's
+    pane state now (a seat busy with later work read as "still working" on a question it had answered). A reply after
+    your action that is not an ack-only reply makes it "done", with that answer's first line; ack-only replies leave
+    a busy seat "working". A card of the seat's still waiting on you keeps "waiting_on_you". The replies come from the
+    stitched chat, so an answer a later generation gave (a swap mid-thread) counts."""
+    anchor = card.get("anchor") or {}
+    out = anchor.get("outcome")
+    if not isinstance(out, dict) or anchor.get("kind") not in ("message", "answer") or anchor_replies is None:
+        return
+    if out.get("card_id"):
+        return
+    final = [r for r in anchor_replies if not is_ack(r.get("text"))]
+    if final:
+        anchor["outcome"] = dict(out, state="done", answer=one_line(final[-1].get("text")), answered_at=final[-1].get("ts"))
+    elif anchor_replies and out.get("state") == "unknown":
+        anchor["outcome"] = dict(out, state="working")
+
+
 def _add_replies(card, agent, since, replies_fn, moved_cards=0, card_totals=None):
     """Shaw rule 2: one agent's replies since `since` (else since the anchor: your last action toward it), their links,
     and in_short; a rules summary that says "Nothing moved" while anything landed says in_short instead.
     replies_fn(agent, start_epoch) -> {"replies": [{ts, text}] oldest first (redacted), "count", "partial"}, or None
     when they could not be read (then in_short says so rather than "Nothing moved")."""
     got, unread = {"replies": [], "count": 0, "partial": False}, False
+    anchor_at = epoch((card.get("anchor") or {}).get("at"))
+    anchor_replies = None
     if agent is not None and replies_fn is not None:
-        start = since if since is not None else (epoch((card.get("anchor") or {}).get("at")) or 0.0)
-        try:
-            got = replies_fn(agent, start)
-        except Exception:   # noqa: BLE001 -- the card never fails on its replies
-            got = None
-        if not isinstance(got, dict) or not isinstance(got.get("replies"), list):
+        start = since if since is not None else (anchor_at or 0.0)
+        got = _read_replies(replies_fn, agent, start)
+        if got is None:
             got, unread = {"replies": [], "count": 0, "partial": True}, True
-    replies = [r for r in got["replies"] if isinstance(r, dict)]
+        elif anchor_at is not None and start <= anchor_at:
+            anchor_replies = got["replies"]
+        if anchor_at is not None and anchor_replies is None:
+            # The look came after your action: the answer to it may predate the look, so read from the action too.
+            wide = _read_replies(replies_fn, agent, anchor_at)
+            anchor_replies = None if wide is None else wide["replies"]
+    _outcome_from_replies(card, anchor_replies)
+    replies = got["replies"]
     count = got.get("count") if isinstance(got.get("count"), int) else len(replies)
     # gm 12-02: the headline counts ANSWERS (turns), the rows stay complete (every reply the chat drew).
     answers = got.get("answers") if isinstance(got.get("answers"), int) else count
@@ -677,6 +723,9 @@ def _add_replies(card, agent, since, replies_fn, moved_cards=0, card_totals=None
         card_totals = (sum(1 for c in cards if c.get("state") == "waiting"),
                        sum(1 for c in cards if c.get("state") == "answered"))
     card["in_short"] = in_short(answers, card_totals[0], card_totals[1], len(links), other)
+    if since is not None and card["in_short"].startswith("Nothing moved"):
+        # The window starts at your last LOOK: say so, so it never reads as "nothing happened since you asked".
+        card["in_short"] = "Nothing new since you last looked."
     if unread and card["in_short"].startswith("Nothing moved"):
         card["in_short"] = "Couldn't read this chat's replies just now."
     elif got.get("partial") and card["in_short"].startswith("Nothing moved"):
