@@ -73,7 +73,7 @@ function assertStringArray(v: unknown, label: string) {
   for (const item of v as unknown[]) assert.equal(typeof item, 'string', label);
 }
 
-async function req(method: string, path: string, body?: unknown): Promise<{ status: number; json: any }> {
+async function req(method: string, path: string, body?: unknown, headers: Record<string, string> = {}): Promise<{ status: number; json: any }> {
   const app = express();
   app.use(express.json());
   app.use('/api/people', peopleRouter);
@@ -85,7 +85,10 @@ async function req(method: string, path: string, body?: unknown): Promise<{ stat
       const data = body === undefined ? undefined : JSON.stringify(body);
       const r = http.request({
         host: '127.0.0.1', port, path, method,
-        headers: data ? { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(data) } : {},
+        headers: {
+          ...headers,
+          ...(data ? { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(data) } : {}),
+        },
       }, (res) => {
         let out = '';
         res.on('data', (c) => (out += c));
@@ -266,4 +269,119 @@ test('POST /merge unions arrays, moves related rows, and tombstones the dropped 
   assert.equal(gone.status, 404);
   const half = await req('POST', '/api/people/merge', { keep: keepId, drop: 'missing-b' });
   assert.equal(half.status, 404);
+});
+
+test('PATCH of only the phone or email scalar keeps the other numbers', async () => {
+  const created = await req('POST', '/api/people', {
+    name: 'Scalar',
+    phones: ['+1 555 010 1001', '+1 555 010 1002'],
+    emails: ['one@example.com', 'two@example.com'],
+  });
+  const id = created.json.id as string;
+  const patched = await req('PATCH', `/api/people/${id}`, { phone: '+1 555 010 1003' });
+  assert.equal(patched.status, 200);
+  const got = await req('GET', `/api/people/${id}`);
+  assert.deepEqual(got.json.phones, ['+1 555 010 1003', '+1 555 010 1001', '+1 555 010 1002']);
+  assert.equal(got.json.phone, '+1 555 010 1003');
+
+  const mailed = await req('PATCH', `/api/people/${id}`, { email: 'three@example.com' });
+  assert.equal(mailed.status, 200);
+  const afterMail = await req('GET', `/api/people/${id}`);
+  assert.deepEqual(afterMail.json.emails, ['three@example.com', 'one@example.com', 'two@example.com']);
+  assert.equal(afterMail.json.email, 'three@example.com');
+
+  const cleared = await req('PATCH', `/api/people/${id}`, { phone: '' });
+  assert.equal(cleared.status, 200);
+  const afterClear = await req('GET', `/api/people/${id}`);
+  assert.deepEqual(afterClear.json.phones, ['+1 555 010 1001', '+1 555 010 1002']);
+  assert.equal(afterClear.json.phone, '+1 555 010 1001');
+});
+
+test('merge refuses a cross-tenant pair and a caller outside the rows tenant', async () => {
+  const a = await req('POST', '/api/people', { name: 'Tenant A', tenant_id: 'tenant-a', phones: ['+1 555 010 2001'] });
+  const b = await req('POST', '/api/people', { name: 'Tenant B', tenant_id: 'tenant-b', phones: ['+1 555 010 2002'] });
+  const cross = await req('POST', '/api/people/merge', { keep: a.json.id, drop: b.json.id });
+  assert.equal(cross.status, 403);
+  assert.equal((await req('GET', `/api/people/${b.json.id}`)).json.merged_into ?? null, null);
+  assert.deepEqual((await req('GET', `/api/people/${a.json.id}`)).json.phones, ['+1 555 010 2001']);
+
+  const left = await req('POST', '/api/people', { name: 'Out left', tenant_id: 'tenant-b' });
+  const right = await req('POST', '/api/people', { name: 'Out right', tenant_id: 'tenant-b' });
+  const prev = process.env.ORCHESTRA_API_TRUST_IDENTITY_HEADERS;
+  process.env.ORCHESTRA_API_TRUST_IDENTITY_HEADERS = '1';
+  try {
+    const scoped = await req('POST', '/api/people/merge', { keep: left.json.id, drop: right.json.id }, {
+      'x-orchestra-user': 'member-1',
+      'x-orchestra-role': 'member',
+      'x-orchestra-client': 'tenant-a',
+    });
+    assert.equal(scoped.status, 403);
+  } finally {
+    if (prev === undefined) delete process.env.ORCHESTRA_API_TRUST_IDENTITY_HEADERS;
+    else process.env.ORCHESTRA_API_TRUST_IDENTITY_HEADERS = prev;
+  }
+  assert.equal((await req('GET', `/api/people/${right.json.id}`)).json.merged_into ?? null, null);
+});
+
+test('a merge that fails partway leaves both rows unchanged', async () => {
+  const keep = await req('POST', '/api/people', { name: 'Atomic keep', phones: ['+1 555 010 3001'], aliases: ['Keep'] });
+  const drop = await req('POST', '/api/people', { name: 'Atomic drop', phones: ['+1 555 010 3002'], aliases: ['Drop'] });
+  assert.equal((await req('POST', `/api/people/${drop.json.id}/activity`, { type: 'note', summary: 'still here' })).status, 200);
+  dbMod.execDb(`CREATE TRIGGER people_merged_into_abort BEFORE UPDATE OF merged_into ON people
+    BEGIN SELECT RAISE(ABORT, 'merge-abort'); END`);
+  try {
+    const merged = await req('POST', '/api/people/merge', { keep: keep.json.id, drop: drop.json.id });
+    assert.equal(merged.status, 500);
+    const keepRow = await req('GET', `/api/people/${keep.json.id}`);
+    const dropRow = await req('GET', `/api/people/${drop.json.id}`);
+    assert.deepEqual(keepRow.json.phones, ['+1 555 010 3001']);
+    assert.deepEqual(keepRow.json.aliases, ['Keep']);
+    assert.equal(dropRow.json.merged_into ?? null, null);
+    const dropNotes = (dropRow.json.activity || []).map((a: any) => a.summary);
+    const keepNotes = (keepRow.json.activity || []).map((a: any) => a.summary);
+    assert.ok(dropNotes.includes('still here'), JSON.stringify(dropNotes));
+    assert.ok(!keepNotes.includes('still here'), JSON.stringify(keepNotes));
+  } finally {
+    dbMod.execDb('DROP TRIGGER IF EXISTS people_merged_into_abort');
+  }
+});
+
+test('lists hide a tombstone unless include_merged=1, and PATCH cannot set merged_into', async () => {
+  const pipe = await req('POST', '/api/people/pipelines/create', { name: 'Board', stages: ['Open'] });
+  const stageId = `${pipe.json.id}_s0`;
+  const keep = await req('POST', '/api/people', { name: 'Shown' });
+  const drop = await req('POST', '/api/people', { name: 'Hidden' });
+  const loose = await req('POST', '/api/people', { name: 'Loose' });
+  assert.equal((await req('PATCH', `/api/people/${drop.json.id}`, { pipeline_id: pipe.json.id, stage_id: stageId })).status, 200);
+  assert.equal((await req('PATCH', `/api/people/${loose.json.id}`, { pipeline_id: pipe.json.id, stage_id: '' })).status, 200);
+  assert.equal((await req('POST', '/api/people/merge', { keep: keep.json.id, drop: drop.json.id })).status, 200);
+  assert.equal((await req('POST', '/api/people/merge', { keep: keep.json.id, drop: loose.json.id })).status, 200);
+
+  const list = await req('GET', '/api/people');
+  const ids = (list.json.people || []).map((p: any) => p.id);
+  assert.ok(!ids.includes(drop.json.id));
+  assert.ok(!ids.includes(loose.json.id));
+  assert.ok(ids.includes(keep.json.id));
+  const withMerged = await req('GET', '/api/people?include_merged=1');
+  const shown = (withMerged.json.people || []).map((p: any) => p.id);
+  assert.ok(shown.includes(drop.json.id));
+  assert.ok(shown.includes(loose.json.id));
+
+  const board = await req('GET', `/api/people/pipelines/${pipe.json.id}/people`);
+  const staged = (board.json.columns || []).flatMap((c: any) => (c.people || []).map((p: any) => p.id));
+  const unassigned = (board.json.unassigned || []).map((p: any) => p.id);
+  assert.ok(!staged.includes(drop.json.id));
+  assert.ok(!unassigned.includes(loose.json.id));
+  const boardAll = await req('GET', `/api/people/pipelines/${pipe.json.id}/people?include_merged=1`);
+  const stagedAll = (boardAll.json.columns || []).flatMap((c: any) => (c.people || []).map((p: any) => p.id));
+  const unassignedAll = (boardAll.json.unassigned || []).map((p: any) => p.id);
+  assert.ok(stagedAll.includes(drop.json.id));
+  assert.ok(unassignedAll.includes(loose.json.id));
+
+  const fresh = await req('POST', '/api/people', { name: 'No tombstone' });
+  const blocked = await req('PATCH', `/api/people/${fresh.json.id}`, { merged_into: keep.json.id, name: 'Still here' });
+  assert.equal(blocked.status, 200);
+  const after = await req('GET', `/api/people/${fresh.json.id}`);
+  assert.equal(after.json.merged_into ?? null, null);
+  assert.equal(after.json.name, 'Still here');
 });

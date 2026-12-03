@@ -3,7 +3,7 @@
  */
 
 import { Router, type Request, type Response } from 'express';
-import { queryDb, execDb } from '../lib/db.js';
+import { queryDb, execDb, execDbStrict, inTransaction } from '../lib/db.js';
 import { goalsOpenForPerson, openGoalsForPerson } from '../services/goals-ledger.js';
 import { loadConfig } from '../lib/config.js';
 import { actingAgent, tenantScope } from '../lib/principal.js';
@@ -100,18 +100,37 @@ function laterIso(a: unknown, b: unknown): string | null {
   return left >= right ? left : right;
 }
 
-/** Keep the scalar phone/email equal to the first array entry whenever either side is written. */
-function mirrorHandles(body: any): any {
+/**
+ * A scalar write replaces only the first slot. The rest of the stored array stays,
+ * deduped on the normalised value. An empty scalar removes just that first slot.
+ * An array write replaces the whole list.
+ */
+function placeScalarFirst(existing: unknown, scalar: unknown, kind: 'phone' | 'email'): string[] {
+  const norm = kind === 'phone' ? normPhone : normEmail;
+  const dedupeKind = kind === 'phone' ? dedupePhones : dedupeEmails;
+  const rest = dedupeKind(jsonArray(existing));
+  if (scalar == null || String(scalar).trim() === '') return rest.slice(1);
+  const raw = String(scalar).trim();
+  const key = norm(raw);
+  if (!key) return rest;
+  return [raw, ...rest.filter((value) => norm(value) !== key)];
+}
+
+function mirrorHandles(body: any, existing?: any): any {
   const next = { ...body };
-  if ('phones' in next || 'phone' in next) {
-    const phones = 'phones' in next ? dedupePhones(next.phones) : dedupePhones(next.phone ? [next.phone] : []);
-    next.phones = phones;
-    next.phone = phones[0] ?? null;
+  if ('phones' in body) {
+    next.phones = dedupePhones(body.phones);
+    next.phone = next.phones[0] ?? null;
+  } else if ('phone' in body) {
+    next.phones = placeScalarFirst(existing?.phones, body.phone, 'phone');
+    next.phone = next.phones[0] ?? null;
   }
-  if ('emails' in next || 'email' in next) {
-    const emails = 'emails' in next ? dedupeEmails(next.emails) : dedupeEmails(next.email ? [next.email] : []);
-    next.emails = emails;
-    next.email = emails[0] ?? null;
+  if ('emails' in body) {
+    next.emails = dedupeEmails(body.emails);
+    next.email = next.emails[0] ?? null;
+  } else if ('email' in body) {
+    next.emails = placeScalarFirst(existing?.emails, body.email, 'email');
+    next.email = next.emails[0] ?? null;
   }
   return next;
 }
@@ -142,6 +161,7 @@ router.get('/', (req: Request, res: Response) => {
     const s = `%${req.query.search}%`;
     params.push(s, s, s, s);
   }
+  if (req.query.include_merged !== '1') conds.push('p.merged_into IS NULL');
 
   const sort = sortColumn(req.query.sort, PEOPLE_SORTABLE, 'name');
   if (!sort) { res.status(400).json({ error: 'unknown sort column' }); return; }
@@ -293,9 +313,9 @@ router.patch('/:id', (req: Request, res: Response) => {
 
   const allowed = ['name','aliases','title','company','email','phone','linkedin','facebook','instagram',
     'website','relationship','context','goals','beliefs','environment','situation','last_contact','source',
-    'pipeline_id','stage_id','channels','recording_ids','thread_ids','phones','emails','first_contact','merged_into'];
+    'pipeline_id','stage_id','channels','recording_ids','thread_ids','phones','emails','first_contact'];
   const arrays = new Set(['aliases','channels','recording_ids','thread_ids','phones','emails']);
-  const body = mirrorHandles(req.body);
+  const body = mirrorHandles(req.body, existing[0]);
   const sets: string[] = [];
   const params: any[] = [];
 
@@ -346,6 +366,18 @@ router.post('/merge', (req: Request, res: Response) => {
     res.status(400).json({ error: 'cannot merge a tombstoned row' });
     return;
   }
+  if (String(keepRow.tenant_id) !== String(dropRow.tenant_id)) {
+    res.status(403).json({ error: 'cross-tenant merge' });
+    return;
+  }
+  const scope = getTenantScope(req);
+  if (!scope.isAdmin) {
+    const allowedTenant = String(scope.clientScope || scope.username);
+    if (String(keepRow.tenant_id) !== allowedTenant || String(dropRow.tenant_id) !== allowedTenant) {
+      res.status(403).json({ error: 'outside tenant scope' });
+      return;
+    }
+  }
 
   const phones = dedupePhones([
     ...jsonArray(keepRow.phones), ...(keepRow.phone ? [keepRow.phone] : []),
@@ -356,29 +388,37 @@ router.post('/merge', (req: Request, res: Response) => {
     ...jsonArray(dropRow.emails), ...(dropRow.email ? [dropRow.email] : []),
   ]);
   const now = new Date().toISOString();
-  execDb(`UPDATE people SET aliases = ?, channels = ?, recording_ids = ?, thread_ids = ?, phones = ?, emails = ?, phone = ?, email = ?, first_contact = ?, last_contact = ?, updated_at = ? WHERE id = ?`,
-    [JSON.stringify(dedupeExact([...jsonArray(keepRow.aliases), ...jsonArray(dropRow.aliases)])),
-     JSON.stringify(dedupeExact([...jsonArray(keepRow.channels), ...jsonArray(dropRow.channels)])),
-     JSON.stringify(dedupeExact([...jsonArray(keepRow.recording_ids), ...jsonArray(dropRow.recording_ids)])),
-     JSON.stringify(dedupeExact([...jsonArray(keepRow.thread_ids), ...jsonArray(dropRow.thread_ids)])),
-     JSON.stringify(phones), JSON.stringify(emails), phones[0] ?? null, emails[0] ?? null,
-     earlierIso(keepRow.first_contact, dropRow.first_contact),
-     laterIso(keepRow.last_contact, dropRow.last_contact),
-     now, keep]);
+  try {
+    inTransaction(() => {
+      execDbStrict(`UPDATE people SET aliases = ?, channels = ?, recording_ids = ?, thread_ids = ?, phones = ?, emails = ?, phone = ?, email = ?, first_contact = ?, last_contact = ?, updated_at = ? WHERE id = ?`,
+        [JSON.stringify(dedupeExact([...jsonArray(keepRow.aliases), ...jsonArray(dropRow.aliases)])),
+         JSON.stringify(dedupeExact([...jsonArray(keepRow.channels), ...jsonArray(dropRow.channels)])),
+         JSON.stringify(dedupeExact([...jsonArray(keepRow.recording_ids), ...jsonArray(dropRow.recording_ids)])),
+         JSON.stringify(dedupeExact([...jsonArray(keepRow.thread_ids), ...jsonArray(dropRow.thread_ids)])),
+         JSON.stringify(phones), JSON.stringify(emails), phones[0] ?? null, emails[0] ?? null,
+         earlierIso(keepRow.first_contact, dropRow.first_contact),
+         laterIso(keepRow.last_contact, dropRow.last_contact),
+         now, keep]);
 
-  execDb('UPDATE person_connections SET person_a = ? WHERE person_a = ?', [keep, drop]);
-  execDb('UPDATE person_connections SET person_b = ? WHERE person_b = ?', [keep, drop]);
-  execDb('DELETE FROM person_connections WHERE person_a = ? AND person_b = ?', [keep, keep]);
+      execDbStrict('UPDATE person_connections SET person_a = ? WHERE person_a = ?', [keep, drop]);
+      execDbStrict('UPDATE person_connections SET person_b = ? WHERE person_b = ?', [keep, drop]);
+      execDbStrict('DELETE FROM person_connections WHERE person_a = ? AND person_b = ?', [keep, keep]);
 
-  const keepProjects = new Set(queryDb('SELECT project_id FROM person_projects WHERE person_id = ?', [keep]).map((r: any) => r.project_id));
-  for (const project of queryDb('SELECT project_id, role FROM person_projects WHERE person_id = ?', [drop])) {
-    if (!keepProjects.has(project.project_id)) {
-      execDb('INSERT OR IGNORE INTO person_projects (person_id, project_id, role) VALUES (?,?,?)', [keep, project.project_id, project.role]);
-    }
+      const keepProjects = new Set(queryDb('SELECT project_id FROM person_projects WHERE person_id = ?', [keep]).map((r: any) => r.project_id));
+      for (const project of queryDb('SELECT project_id, role FROM person_projects WHERE person_id = ?', [drop])) {
+        if (!keepProjects.has(project.project_id)) {
+          execDbStrict('INSERT OR IGNORE INTO person_projects (person_id, project_id, role) VALUES (?,?,?)', [keep, project.project_id, project.role]);
+        }
+      }
+      execDbStrict('DELETE FROM person_projects WHERE person_id = ?', [drop]);
+      execDbStrict('UPDATE person_activity SET person_id = ? WHERE person_id = ?', [keep, drop]);
+      execDbStrict('UPDATE people SET merged_into = ?, updated_at = ? WHERE id = ?', [keep, now, drop]);
+    });
+  } catch (e: any) {
+    console.error(`[people] merge failed: ${e?.message || e}`);
+    res.status(500).json({ error: 'merge failed' });
+    return;
   }
-  execDb('DELETE FROM person_projects WHERE person_id = ?', [drop]);
-  execDb('UPDATE person_activity SET person_id = ? WHERE person_id = ?', [keep, drop]);
-  execDb('UPDATE people SET merged_into = ?, updated_at = ? WHERE id = ?', [keep, now, drop]);
 
   const updated = queryDb('SELECT * FROM people WHERE id = ?', [keep]);
   res.json(shapePerson(updated[0]) || { id: keep, merged: true });
@@ -451,12 +491,13 @@ router.get('/pipelines/all', (req: Request, res: Response) => {
 // GET /api/people/pipelines/:id/people — people in a pipeline, grouped by stage
 router.get('/pipelines/:id/people', (req: Request, res: Response) => {
   const pipelineId = String(req.params.id);
+  const mergedSql = req.query.include_merged === '1' ? '' : ' AND merged_into IS NULL';
   const stages = queryDb('SELECT * FROM pipeline_stages WHERE pipeline_id = ? ORDER BY sort_order', [pipelineId]);
 
   const columns: any[] = [];
   for (const stage of stages) {
     const people = queryDb(
-      'SELECT * FROM people WHERE pipeline_id = ? AND stage_id = ? ORDER BY name',
+      `SELECT * FROM people WHERE pipeline_id = ? AND stage_id = ?${mergedSql} ORDER BY name`,
       [pipelineId, stage.id]
     );
     // Attach minimal project info
@@ -469,7 +510,7 @@ router.get('/pipelines/:id/people', (req: Request, res: Response) => {
 
   // Also get unassigned (in pipeline but no stage)
   const unassigned = queryDb(
-    'SELECT * FROM people WHERE pipeline_id = ? AND (stage_id IS NULL OR stage_id = ?)',
+    `SELECT * FROM people WHERE pipeline_id = ? AND (stage_id IS NULL OR stage_id = ?)${mergedSql}`,
     [pipelineId, '']
   );
   for (const p of unassigned) shapePerson(p);

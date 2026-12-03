@@ -604,10 +604,20 @@ export function queryDb<T = any>(sql: string, params: any[] = []): T[] {
 
 export function execDb(sql: string, params: any[] = []): { changes: number; lastInsertRowid: number | bigint } {
   try {
-    const info = db.prepare(sql).run(...params);
-    return { changes: info.changes, lastInsertRowid: info.lastInsertRowid };
+    return execDbStrict(sql, params);
   } catch (e: any) {
     console.error(`[db] execDb error: ${e.message} sql=${sql.slice(0, 120)}`);
     return { changes: 0, lastInsertRowid: 0 };
   }
+}
+
+/** Runs the statement and lets the error propagate, so a transaction can roll back. */
+export function execDbStrict(sql: string, params: any[] = []): { changes: number; lastInsertRowid: number | bigint } {
+  const info = db.prepare(sql).run(...params);
+  return { changes: info.changes, lastInsertRowid: info.lastInsertRowid };
+}
+
+/** One commit for every write in `fn`. A throw rolls the whole function back. */
+export function inTransaction<T>(fn: () => T): T {
+  return db.transaction(fn)();
 }
