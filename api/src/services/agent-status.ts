@@ -112,7 +112,12 @@ export function noteMenuAnswered(session: string, now = statusDeps.now()): void 
   menuShare.delete(session);
   stripAnsweredMenus(cache.data, new Map([[session, now]]), -Infinity);
   cache = { ...cache, at: 0 };
+  for (const fn of menuAnsweredListeners) { try { fn(session); } catch { /* a listener never fails the answer */ } }
 }
+
+// Who wants to know a menu was answered: the status stream, to send it on its next event now (status-stream.ts).
+const menuAnsweredListeners = new Set<(session: string) => void>();
+export function onMenuAnswered(fn: (session: string) => void): void { menuAnsweredListeners.add(fn); }
 
 // Kept so agent-status.lag.test.ts still typechecks after this overlay. The live
 // path no longer event-busts into a full-fleet scan; the gateway is the source.

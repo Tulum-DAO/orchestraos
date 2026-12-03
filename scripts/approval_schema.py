@@ -1303,6 +1303,7 @@ class ApprovalStore:
         if not isinstance(walked, dict) or not walked.get("walk_complete") \
                 or not walked.get("parts"):
             return 0                                       # STRICT: complete-only
+        from menu_parse import q_norm
         parts = walked["parts"]
         part_count = walked.get("part_count", len(parts))
         like = session.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
@@ -1321,14 +1322,26 @@ class ApprovalStore:
                     menu = {}
                 if not isinstance(menu, dict):
                     menu = {}
-                menu["parts"] = parts
+                row_parts = list(parts)
+                menu["parts"] = row_parts
                 menu["part_count"] = part_count
                 menu["walk_complete"] = True
                 menu.pop("needs_hydration", None)
                 # legacy flat mirror = part-0 (the walk restores the pane to part 0)
                 p0 = parts[0] if isinstance(parts[0], dict) else {}
-                if p0.get("question"):
+                full = menu.get("question") if menu.get("question_visible") else None
+                walked_q, shown_q = q_norm(p0.get("question")), q_norm(menu.get("question_visible"))
+                if full and walked_q and shown_q and (walked_q in shown_q or shown_q in walked_q):
+                    # The bridge filled this card's full question from the agent's log
+                    # (menu_bridge._fill_full_question); the walk read the slice the pane showed
+                    # (checked against that slice, never the full text: a later short question
+                    # whose words sit in the full one's head is another menu). Keep the full text,
+                    # with the walked slice as what the pane showed.
+                    menu["question_visible"] = p0["question"]
+                    row_parts[0] = dict(p0, question=full, question_visible=p0["question"])
+                elif p0.get("question"):
                     menu["question"] = p0["question"]
+                    menu.pop("question_visible", None)     # the walked text IS what the pane shows
                 if p0.get("options") is not None:
                     menu["options"] = p0["options"]
                     opt_col = json.dumps([o.get("label", "") for o in p0["options"]

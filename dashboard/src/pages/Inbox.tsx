@@ -12,7 +12,7 @@ import { dismissMenuCard } from '../lib/api';
 import type { MenuOption } from '../lib/menuAnswer';
 import { MultiPartAnswer } from '../components/chat/MultiPartCard';
 import DecisionQuestion from '../components/chat/DecisionQuestion';
-import { isTerminalMenu } from '../lib/decisionCard';
+import { isTerminalMenu, shownQuestion } from '../lib/decisionCard';
 import DecisionCard, { CardVerbsAnswer } from '../components/chat/DecisionCard';
 import ApprovalExtras from '../components/chat/ApprovalExtras';
 import SandboxedHtml from '../components/kit/SandboxedHtml';
@@ -48,7 +48,7 @@ interface UnifiedApproval {
   initiated_by?: string;
   // gm-mine-menu-card seam 2: additive — undefined/null on every non-menu row.
   kind?: string | null;
-  menu?: { options?: MenuOption[]; question?: string; read_only?: boolean; notice?: string; multipart?: boolean; fail_safe?: boolean } | null;
+  menu?: { options?: MenuOption[]; question?: string; question_visible?: string; read_only?: boolean; notice?: string; multipart?: boolean; fail_safe?: boolean } | null;
   options?: string[] | null;
   agent_id?: string | null;
   /** The row's dedup key: a terminal menu's is `menu:<session>:…` (lib/decisionCard isTerminalMenu). */
@@ -218,7 +218,7 @@ export default function Inbox() {
             const a = item.data;
             const isMenu = a.kind === 'menu';
             const dismiss = async () => {
-              const err = await dismissMenuCard(a.id, a.agent_id, a.menu?.question || a.title);
+              const err = await dismissMenuCard(a.id, a.agent_id, shownQuestion(a.menu, a.title));
               if (!err) void queryClient.invalidateQueries({ queryKey: ['unified-approvals'] });
               return err;
             };
