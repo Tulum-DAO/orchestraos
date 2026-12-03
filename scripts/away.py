@@ -682,11 +682,13 @@ def _outcome_from_replies(card, anchor_replies):
         return
     if out.get("card_id"):
         return
+    # An answer never ends on the ack marker (FOUNDATION §1: a progress reply may, the answer never does), so a reply
+    # that does is progress: its first line rides a working outcome, never a "done".
     final = [r for r in anchor_replies if not is_ack(r.get("text"))]
     if final:
         anchor["outcome"] = dict(out, state="done", answer=one_line(final[-1].get("text")), answered_at=final[-1].get("ts"))
-    elif anchor_replies and out.get("state") == "unknown":
-        anchor["outcome"] = dict(out, state="working")
+    elif anchor_replies:
+        anchor["outcome"] = dict(out, state="working", progress=one_line(anchor_replies[-1].get("text")))
 
 
 def _add_replies(card, agent, since, replies_fn, moved_cards=0, card_totals=None):
@@ -703,7 +705,8 @@ def _add_replies(card, agent, since, replies_fn, moved_cards=0, card_totals=None
         if got is None:
             got, unread = {"replies": [], "count": 0, "partial": True}, True
         elif anchor_at is not None and start <= anchor_at:
-            anchor_replies = got["replies"]
+            # A look before your action: only the replies AFTER the action answer it.
+            anchor_replies = [r for r in got["replies"] if (epoch(r.get("ts")) or 0) > anchor_at]
         if anchor_at is not None and anchor_replies is None:
             # The look came after your action: the answer to it may predate the look, so read from the action too.
             wide = _read_replies(replies_fn, agent, anchor_at)
@@ -723,16 +726,17 @@ def _add_replies(card, agent, since, replies_fn, moved_cards=0, card_totals=None
         card_totals = (sum(1 for c in cards if c.get("state") == "waiting"),
                        sum(1 for c in cards if c.get("state") == "answered"))
     card["in_short"] = in_short(answers, card_totals[0], card_totals[1], len(links), other)
-    if since is not None and card["in_short"].startswith("Nothing moved"):
-        # The window starts at your last LOOK: say so, so it never reads as "nothing happened since you asked".
-        card["in_short"] = "Nothing new since you last looked."
     if unread and card["in_short"].startswith("Nothing moved"):
         card["in_short"] = "Couldn't read this chat's replies just now."
     elif got.get("partial") and card["in_short"].startswith("Nothing moved"):
         # Only part of the chat could be read: what was read moved nothing, the rest is unknown.
         card["in_short"] = "Couldn't read all of this chat's replies just now."
+    elif since is not None and card["in_short"].startswith("Nothing moved"):
+        # The window starts at your last LOOK: say so, so it never reads as "nothing happened since you asked".
+        card["in_short"] = "Nothing new since you last looked."
     text = (card.get("summary") or {}).get("text")
-    if (not text or text.startswith("Nothing moved")) and (count or cards or links or unread or got.get("partial")):
+    if (not text or text.startswith("Nothing moved")) and (count or cards or links or unread or got.get("partial")
+                                                           or not card["in_short"].startswith("Nothing moved")):
         card["summary"] = dict(card.get("summary") or {}, text=card["in_short"], source="rules")
     return card
 

@@ -163,7 +163,9 @@ offset), gets a 400.
   seat's pane state when the operator looks (2026-12-03: a seat busy with later work read "still working" on a
   question it had answered). Any reply after the action that is not an acknowledgement (its last line is the ack
   marker `⤷ continuing`) makes it `done`, with `answer` (that reply's first line) and `answered_at`. Ack-only
-  replies leave it `working`. A card the seat filed that still waits keeps `waiting_on_you`. The replies are read from
+  replies (a progress reply ends on the marker too; an answer never does) make it `working`, whatever the pane says,
+  with `progress`: the latest such reply's first line. Only replies after the action count, even when the look
+  came before it. A card the seat filed that still waits keeps `waiting_on_you`. The replies are read from
   the action even when the operator looked later, and they are the root's stitched chat, so an answer from a later
   generation counts.
 
