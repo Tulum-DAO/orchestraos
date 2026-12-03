@@ -367,8 +367,21 @@ def send_payload(payload: dict, collapse_id: str, targets: list[dict], *, provid
     return out
 
 
+def sent_shape(card: dict, payload: dict) -> dict:
+    """What a card's push carried, for the log (gm 12-03: a push that showed only Open could not be traced): the aps
+    category, the option-button count, whether it took own words, and `fallback` when the payload had to drop the
+    card's buttons for size (card_payload's card.open fallback); None otherwise."""
+    sent = payload["aps"].get("category")
+    wanted = card.get("category") or CATEGORY_OPEN
+    return {"category": sent, "options": len(payload.get("options") or []), "free_text": payload.get("free_text"),
+            "fallback": "payload_too_large" if sent != wanted else None}
+
+
 def send_card(card: dict, targets: list[dict], *, provider, post, unregister) -> dict:
-    return send_payload(card_payload(card), card["id"], targets, provider=provider, post=post, unregister=unregister)
+    payload = card_payload(card)
+    got = send_payload(payload, card["id"], targets, provider=provider, post=post, unregister=unregister)
+    got.update(sent_shape(card, payload))
+    return got
 
 
 class BurstCap:

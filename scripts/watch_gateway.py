@@ -11179,7 +11179,11 @@ def _push_send_blocking(card: dict, cfg) -> dict:
             with _APNS_LOCK:
                 cap.summary_failed()      # nothing arrived: the next summary sounds, and this card falls to ntfy
     got["ok"] = True
+    # What the push carried rides the line (gm 12-03); a burst summary carries no category (null).
     log.info("push/send " + json.dumps({"card": card["id"], "kind": card["kind"], "verdict": verdict,
+                                        "category": got.get("category"),
+                                        "options": got.get("options", 0), "free_text": got.get("free_text"),
+                                        "fallback": got.get("fallback"),
                                         "sent": got["sent"], "failed": got["failed"], "results": got["results"]}))
     return got
 

@@ -414,3 +414,23 @@ def test_buttons_that_do_not_fit_are_dropped_before_the_push_is():
     assert posted == [A.payload_body(body)] and len(posted[0].encode("utf-8")) <= A.MAX_PAYLOAD_BYTES
     titled = A.card_payload({**A.card_from_approval(FILED), "title": "😀" * 1000, "body": "😀" * 1000})
     assert A.payload_bytes(titled) <= A.MAX_PAYLOAD_BYTES                                # a long title is shortened too
+
+
+# ---------------- what a push carried is reported, so a log can prove it (gm msg_ae048a6e, 12-03) ----------------
+OPTIONS_CARD = dict(CARD, category=A.CATEGORY_OPTIONS, free_text=True,
+                    options=[{"n": "1", "label": "Ship"}, {"n": "2", "label": "Hold"}, {"n": "3", "label": "Later"}])
+
+
+def test_send_card_reports_the_category_buttons_and_words_it_sent():
+    res, _ = _send([PHONE], FakeApns(), card=OPTIONS_CARD)
+    assert (res["category"], res["options"], res["free_text"], res["fallback"]) == ("card.options", 3, True, None)
+    plain, _ = _send([PHONE], FakeApns())
+    assert (plain["category"], plain["options"], plain["fallback"]) == ("card.open", 0, None)
+
+
+def test_a_card_whose_buttons_did_not_fit_reports_the_fallback(monkeypatch):
+    monkeypatch.setattr(A, "MAX_PAYLOAD_BYTES", 300)
+    fake = FakeApns()
+    res, _ = _send([PHONE], fake, card=dict(OPTIONS_CARD, body="x" * 200))
+    assert fake.posts[0]["body"]["aps"]["category"] == "card.open"
+    assert (res["category"], res["options"], res["fallback"]) == ("card.open", 0, "payload_too_large")
