@@ -54,6 +54,8 @@ from runtime_signatures import DEFAULT_RUNTIME, PROMPT_SIGNATURES  # noqa: E402
 
 ORCHESTRA_DIR = os.environ.get("ORCHESTRA_DIR", os.path.dirname(_HERE))
 BOOT_GRACE_S = 300          # a canonical session younger than this is being booted, not working
+LATE_LANDING_POLLS = 16      # before any second paste: re-read the composer up to 16 times ...
+LATE_LANDING_EVERY_S = 0.5   # ... 0.5 s apart (8 s): a fresh TUI on a loaded box renders a paste late
 FIRST_ENTERS = 3            # router-identical stage 2: Enter, 2 s, verify
 FIRST_ENTER_GAP_S = 2.0
 POLL_EVERY_S = 10.0         # gm Q3: then poll every 10 s ...
@@ -202,6 +204,17 @@ def _boot_inject_unlocked(session, text, runtime=DEFAULT_RUNTIME, *, allow_canon
             return [], "", False
         return split_capture(out, prompt_char, runtime)
 
+    def _input_typed():
+        """Ghost-aware: True when the input line holds real typed text (composer_state.classify_input_line)."""
+        rc_t, ansi_t = tmux_fn("capture-pane", "-p", "-e", "-t", _target(session))
+        if rc_t != 0:
+            return False
+        rows = [l for l in (ansi_t or "").split("\n") if prompt_char in l]
+        if not rows:
+            return False
+        from composer_state import classify_input_line
+        return classify_input_line(rows[-1], sig)[0] == "typed"
+
     def enter():
         tmux_fn("send-keys", "-t", _target(session), "Enter")
 
@@ -281,14 +294,32 @@ def _boot_inject_unlocked(session, text, runtime=DEFAULT_RUNTIME, *, allow_canon
         landed = False
         chips_first = None
         for attempt in (1, 2):
+            if attempt == 2:
+                # A slow host: attempt 1 can reach the composer well after its receipt read. Pasting again is
+                # how the boot line sat in the composer TWICE (intentmagic-draft-lock-g3 12-01, gm msg_b7c7051d;
+                # one re-read was not enough: gm-context-writer-g7 + avatar-dev-g28 12-03, gm msg_795e8881). Poll for
+                # the late landing before a second paste is ever made.
+                occupied = False
+                for _poll in range(LATE_LANDING_POLLS):
+                    _, before, okb = split()
+                    if okb and paste_receipt_ok(before, probe, chips_first):
+                        break
+                    # Paste again only if the composer stays FULLY EMPTY the whole time (gm msg_0ea871e4): any typed
+                    # text (part of ours still drawing, or anyone's) means no second paste.
+                    if not occupied:
+                        occupied = _input_typed()
+                    sleep_fn(LATE_LANDING_EVERY_S)
+                else:
+                    okb = False
+                if okb:
+                    log(f"paste attempt 1 landed late (read {_poll + 1}): not pasting again")
+                    landed = True
+                    _mark_typed(session)
+                    break
+                if occupied:
+                    log("the composer held text after paste 1 but never our receipt: not pasting again")
+                    return "stuck", "occupied-after-paste"
             _, before, okb = split()
-            if attempt == 2 and okb and paste_receipt_ok(before, probe, chips_first):
-                # A slow host: attempt 1 reached the composer after its receipt read. Pasting again is
-                # how the boot line sat in the composer TWICE (intentmagic-draft-lock-g3, gm msg_b7c7051d).
-                log("paste attempt 1 landed late: not pasting again")
-                landed = True
-                _mark_typed(session)
-                break
             chips_before = count_paste_chips(before if okb else "")
             if chips_first is None:
                 chips_first = chips_before
