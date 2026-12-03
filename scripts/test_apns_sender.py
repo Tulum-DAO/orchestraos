@@ -434,3 +434,18 @@ def test_a_card_whose_buttons_did_not_fit_reports_the_fallback(monkeypatch):
     res, _ = _send([PHONE], fake, card=dict(OPTIONS_CARD, body="x" * 200))
     assert fake.posts[0]["body"]["aps"]["category"] == "card.open"
     assert (res["category"], res["options"], res["fallback"]) == ("card.open", 0, "payload_too_large")
+
+
+# ---------------- the numbered options close a card.options alert body (gm msg_6c165f4f, 12-03) ----------------
+def test_a_card_options_alert_body_ends_with_its_numbered_options():
+    p = A.card_payload(dict(OPTIONS_CARD, body="Ship the release?"))
+    assert p["aps"]["alert"]["body"] == "Ship the release?\n1 Ship - 2 Hold - 3 Later"
+    assert A.options_line(p["options"]) == "1 Ship - 2 Hold - 3 Later"
+    assert A.card_payload(CARD)["aps"]["alert"]["body"] == "Merge PR #12?"            # other categories unchanged
+
+
+def test_options_that_do_not_fit_take_their_line_with_them(monkeypatch):
+    monkeypatch.setattr(A, "MAX_PAYLOAD_BYTES", 300)
+    p = A.card_payload(dict(OPTIONS_CARD, body="x" * 200))
+    assert p["aps"]["category"] == "card.open" and "1 Ship" not in p["aps"]["alert"]["body"]
+    assert A.payload_bytes(p) <= 300

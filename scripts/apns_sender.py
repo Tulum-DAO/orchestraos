@@ -158,8 +158,12 @@ def card_payload(card: dict) -> dict:
                 "sound": "default"},
         "card_id": card["id"], "kind": card["kind"], "deep_link": f"orchestra://card/{card['id']}",
     }
+    plain = body["aps"]["alert"]["body"]
     if body["aps"]["category"] == CATEGORY_OPTIONS:
         body["options"] = [{"n": o["n"], "label": _cut(o["label"], LABEL_MAX)} for o in card.get("options") or []]
+        # The numbered options close the alert body on their own line (gm 12-03): when the app's extension does not
+        # run, iOS draws generic buttons, and this line says which is which. The app strips it (options_line).
+        body["aps"]["alert"]["body"] = f"{plain}\n{options_line(body['options'])}" if plain else options_line(body["options"])
     if body["aps"]["category"] in (CATEGORY_OPTIONS, CATEGORY_WORDS):
         body["free_text"] = bool(card.get("free_text"))
     # Sized as sent (UTF-8, not ASCII-escaped): buttons that do not fit are dropped (the card opens instead), then the
@@ -168,11 +172,17 @@ def card_payload(card: dict) -> dict:
         body.pop("options", None)
         body.pop("free_text", None)
         body["aps"]["category"] = CATEGORY_OPEN
+        body["aps"]["alert"]["body"] = plain          # no buttons, so no line naming them
     alert = body["aps"]["alert"]
     while payload_bytes(body) > MAX_PAYLOAD_BYTES and (len(alert["body"]) > 40 or len(alert["title"]) > 40):
         key = "body" if len(alert["body"]) >= len(alert["title"]) else "title"
         alert[key] = _cut(alert[key], max(40, len(alert[key]) // 2))
     return body
+
+
+def options_line(options: list[dict]) -> str:
+    """The numbered options as one line, e.g. "1 Yes - 2 No - 3 Later": the last line of a card.options alert body."""
+    return " - ".join(f"{o['n']} {o['label']}" for o in options)
 
 
 def payload_body(payload: dict) -> str:
