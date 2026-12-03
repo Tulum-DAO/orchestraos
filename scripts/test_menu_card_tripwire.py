@@ -657,3 +657,74 @@ def test_a_long_page_keeps_the_question_and_options():
     assert "Do you want to proceed?" in body and "2. No" in body
     summary = T.page_body(T.KILLSWITCH_SEAT, "s:\n" + T.summary_tail(text), 0)
     assert "2. No" in summary
+
+
+# --- Grok Build's directory-trust prompt (gm 2026-12-02: four grok workers sat on it unseen) ------------------------
+# Real capture: grok 1.0.98 started in an untrusted directory on a lab tmux server, prompt not answered
+# (fixtures/grok/trust_prompt_1.0.98.pane.txt, path scrubbed). Its choices are "Yes, proceed  y" / "No, quit  n":
+# no numbered option, no footer, so the numbered-prompt test never saw it.
+GROK_TRUST = (_HERE / "fixtures" / "grok" / "trust_prompt_1.0.98.pane.txt").read_text()
+
+
+def test_a_grok_seat_stuck_on_its_trust_prompt_pages_gm_once(box):
+    db, sent, tick = box
+    fleet = {"grok-worker": {"state": "unknown", "runtime": "grok", "pending_menu": None}}
+    assert tick(fleet, 1000.0, screen=GROK_TRUST) == []
+    assert tick(fleet, 1061.0, screen=GROK_TRUST) == ["grok-worker"]
+    assert tick(fleet, 1200.0, screen=GROK_TRUST) == []
+    text = sent[0][1]
+    assert "Do you trust the contents of this directory?" in text and "/home/orchestra/work/grok-seat" in text
+    assert "Yes, proceed" in text and "No, quit" in text
+    assert "Grok Build  1.0.98" not in text and "⣀" not in text     # the prompt, not the logo or the version line
+
+
+def test_a_grok_trust_prompt_redrawn_at_another_width_is_the_same_prompt(box):
+    db, sent, tick = box
+    recentred = "\n".join(ln.strip() for ln in GROK_TRUST.splitlines())
+    assert T.prompt_block(T.screen_prompt(recentred)) == T.prompt_block(T.screen_prompt(GROK_TRUST))
+    fleet = {"g": {"state": "unknown", "pending_menu": None}}
+    tick(fleet, 1000.0, screen=GROK_TRUST)
+    assert tick(fleet, 1061.0, screen=recentred) == ["g"] and tick(fleet, 1200.0, screen=GROK_TRUST) == []
+
+
+def test_grok_trust_prompts_for_two_directories_are_two_prompts():
+    other = GROK_TRUST.replace("/home/orchestra/work/grok-seat", "/home/orchestra/work/other-seat")
+    assert T.prompt_block(T.screen_prompt(other)) != T.prompt_block(T.screen_prompt(GROK_TRUST))
+
+
+def test_the_grok_trust_question_in_prose_is_not_a_prompt():
+    said = ("● Grok asks \"Do you trust the contents of this directory?\" on first start;\n"
+            "  answer Yes, proceed  y   or   No, quit  n\n\n❯ \n")
+    assert T.screen_prompt(said) is None
+    scrolled = GROK_TRUST + "\n" + "\n".join(f"● line {i}" for i in range(12))  # answered, the seat moved on
+    assert T.screen_prompt(scrolled) is None
+    no_choices = "\n".join(ln for ln in GROK_TRUST.splitlines() if "Yes, proceed" not in ln)
+    assert T.screen_prompt(no_choices) is None
+
+
+
+def test_a_reply_quoting_the_trust_prompt_without_a_composer_is_not_a_prompt():
+    """grok first pass on 2b20fd79: the question inside other text, then both choice lines, no composer below."""
+    quoted = ("● Grok showed: Do you trust the contents of this directory?\n\n"
+              "  Yes, proceed   y\n  No, quit   n\n")
+    assert T.screen_prompt(quoted) is None
+    apart = GROK_TRUST.replace("No, quit", "\nNo, quit")                 # the two choices not on adjacent lines
+    assert T.screen_prompt(apart) is None
+
+
+def test_another_grok_dialog_with_no_cancel_is_not_the_trust_prompt():
+    other = GROK_TRUST.replace("No, quit                     n", "No, cancel                   n")
+    assert T.screen_prompt(other) is None
+
+
+def test_a_trust_question_wrapped_onto_two_lines_is_still_the_prompt():
+    wrapped = GROK_TRUST.replace("Do you trust the contents of this directory?",
+                                 "Do you trust the contents\n   of this directory?")
+    found = T.screen_prompt(wrapped)
+    assert found and found.startswith("Do you trust the contents") and found.endswith("No, quit                     n")
+
+
+def test_blank_lines_between_the_question_and_the_choices_do_not_hide_it():
+    """The lookback counts lines with text: blank rows a taller pane adds between them do not push the question out."""
+    tall = GROK_TRUST.replace("posing security risks.", "posing security risks." + "\n" * 12)
+    assert T.screen_prompt(tall) and "Do you trust" in T.screen_prompt(tall)
