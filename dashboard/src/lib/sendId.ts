@@ -1,12 +1,11 @@
 /**
- * sendId.ts — the composer's client_send_id for POST /api/agents/:id/send (r56, resend dedupe; server contract in
- * orchestraos-builder msg_7a6d71e8). One id per pending bubble, kept with its words when they come back to the box
- * (putBack): a resend of the unchanged words reuses it, so a send that reached the agent though its answer was lost
- * ("Failed to fetch") is answered as a replay of its first answer, never typed twice. Any edit, another file, a force
- * retry or another agent gets a new one. The kept id lives only as long as its words sit in the box unchanged: edited,
- * cleared, it is forgotten (review r56 M2: a later message with the same words is a new message), and after the
- * server's own window (KEEP_MS) it is not used. Taken by the resend that uses it, so two bubbles never share one (review
- * m1), and only its own id is ever forgotten (another bubble's settling never drops it: review r2). In memory only.
+ * sendId.ts — the composer's client_send_id for POST /api/agents/:id/send. One id per pending bubble, kept with its
+ * words when they come back to the box (putBack): a resend of the unchanged words reuses it, so a send that reached
+ * the agent though its answer was lost is answered as a replay of its first answer, never typed twice. Any edit,
+ * another file, a force retry or another agent gets a new one. The kept id lives only as long as its words sit in the
+ * box unchanged: edited or cleared, it is forgotten, so a later message with the same words is a new message. After
+ * the server's own window (KEEP_MS) it is not used. Taken by the resend that uses it, so two bubbles never share one,
+ * and only its own id is ever forgotten. In memory only.
  */
 
 /** The server's shape: anything else it ignores. */
@@ -23,7 +22,7 @@ export function newSendId(): string {
 }
 
 /** Each file by the File itself, as its upload is (lib/agentSendFlow): a file picked again is a new upload, so a new
- *  message to the server (review r3 MINOR 5: name and size said "same" where the server's upload ids differ). */
+ *  message to the server. Name and size are not enough: the server's upload ids differ when the file is picked again. */
 const fileIds = new WeakMap<object, number>();
 let fileSeq = 0;
 function fileId(f: object): number {
@@ -38,11 +37,11 @@ export function sendKey(text: string, files: readonly object[]): string {
 }
 
 /** A send whose words went back to the box: its id, what it was keyed on, the box text it came back as, and the rows
- *  that were on screen when it first went (its resend must not count its own row as an older one: review m2). */
+ *  that were on screen when it first went. Its resend must not count its own row as an older one. */
 export interface KeptSend { id: string; key: string; box: string; priorRowIds?: ReadonlySet<string>; at?: number }
 
-/** How long the server keeps an id's first answer (orchestraos-builder sendDedupe TTL_MS): after it, a resend is a new
- *  send there anyway, and the first send's rows must not stand in for the rows on screen now (review r2 MINOR 2). */
+/** How long the server keeps an id's first answer: after it, a resend is a new send there anyway, and the first
+ *  send's rows must not stand in for the rows on screen now. */
 export const KEEP_MS = 10 * 60_000;
 
 const kept = new Map<string, KeptSend>();

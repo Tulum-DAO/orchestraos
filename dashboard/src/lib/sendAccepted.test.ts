@@ -1,4 +1,4 @@
-// r65 send-accepted (orchestraos-builder PR #766, contract msg_f6484c17 + msg_ea275fde + msg_d590e37e; gm carry msg_159e8962):
+// A named send declares client_caps 'send-accepted'.
 // the composer declares client_caps 'send-accepted'; a 202 {state:'accepted'} means the server saved the send and is
 // typing it. The bubble shows Queued at once and is resolved from the server's status (GET /send/:client_send_id),
 // never from a guess: red only when that status says the send failed or was refused.
@@ -161,7 +161,7 @@ test('wiring: the chat box turns its sending bubble Queued on accepted; both com
   assert.match(src('components/AgentCard.tsx'), /return sendFromComposer\(agent\.id, payload, opts\);/);
 });
 
-// codex r1 MAJOR: an accepted bubble is kind 'sent', which the idle backstop drops 20 s after a fresh read with the agent
+// An accepted bubble is kind 'sent', which the idle backstop drops 20 s after a fresh read with the agent
 // idle; the server may still be typing it, and nothing could bring it back. It is held like a send in flight.
 test('the idle backstop keeps an accepted bubble (up to 2 min), drops it once answered', () => {
   const t0 = 5_000_000;
@@ -180,7 +180,7 @@ test('wiring: a settled answer clears the accepted tip and hold (both settle bra
   assert.equal(box.match(/\{ \.\.\.SETTLED, \.\.\.\(res\.pending \? pendingFields\(res\.pending\) : \{ kind: 'sent' \}\) \}/g)?.length, 2);
 });
 
-// codex r2 MAJOR 1: an accepted bubble settled as unconfirmed after the 60 s wait was already 60 s old, so the next idle
+// An accepted bubble settled as unconfirmed after the 60 s wait was already 60 s old, so the next idle
 // tick dropped it at once. Its answer starts its life as a sent bubble, as a "sending" bubble's does.
 test('an accepted bubble answered starts the backstop count again', () => {
   const st = usePendingSends.getState();
@@ -199,7 +199,7 @@ test('an accepted bubble answered starts the backstop count again', () => {
   st.remove('r65-a', 'acc-1');
 });
 
-// codex r2 MAJOR 2: the transcript probe had no limit, so a stalled read could hold the send past the bubble's 2-min hold.
+// The transcript probe had no limit, so a stalled read could hold the send past the bubble's 2-min hold.
 test('a stalled transcript probe gives up: the send still settles (Queued, unconfirmed)', async () => {
   assert.equal(PROBE_READ_MS, 15_000);
   globalThis.fetch = (async (url: string) => String(url).includes('/transcript') ? new Promise<Response>(() => {})

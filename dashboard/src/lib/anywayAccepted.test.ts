@@ -1,4 +1,4 @@
-// r65 residual (codex r65 r1 MINOR, gm carry list): a forced "Send anyway" passed no onAccepted, so when the server
+// A forced "Send anyway" passed no onAccepted, so when the server
 // answered 202 (saved, being typed) the words stayed in the box and Send spun for up to 60 s with no Queued bubble.
 // Now the forced send shows its bubble at once like a normal send, the box clears, and a send that then did not go puts
 // the words back (with their held pastes) and takes the bubble away; the answer replaces the bubble's interim tip.
@@ -13,11 +13,11 @@ test('RED: the forced send passes onAccepted, and it draws the Queued bubble at 
   assert.match(forced, /res = await onSend\(\{ text: messageText, attachments \}, \{ force, priorRowIds, clientSendId: forcedId, onAccepted, \.\.\.replyOpt \}\);/);
   assert.match(forced, /acceptedId = newPendingId\(\);\n\s+usePendingSends\.getState\(\)\.add\(\{ id: acceptedId, agentId, display, \.\.\.pendingFields\(p\), priorRowIds, createdAt: Date\.now\(\) \}\);/);
   assert.match(forced, /createdAt: Date\.now\(\) \}\);\n\s+if \(boxNow\(\) === boxAtSend\) \{ draftNow\.setText\(''\); draftNow\.setPastes\(\[\]\); \}\n\s+\};/, 'the words leave the box at the accept, only if they are still the ones sent');
-  // codex r65b r3: the row arriving, and the forced id kept for a resend, read the agent's draft too
+  // The row arriving, and the forced id kept for a resend, read the agent's draft too.
   assert.match(forced, /landedEarly = true;\n\s+if \(boxNow\(\) === boxAtSend\) \{ draftNow\.setText\(''\); draftNow\.setPastes\(\[\]\); \}/);
   assert.match(forced, /!landedEarly && boxNow\(\) === boxAtSend && keptNow\?\.box !== boxAtSend\)/);
   assert.doesNotMatch(forced, /getTextRef\.current\(\)/, 'never this box\'s last render');
-  // codex r65b r2: the agent's draft in the store, not this box (an answer after Dev-and-back finds a new box)
+  // The agent's draft in the store, not this box. An answer after Dev-and-back finds a new box.
   assert.match(forced, /const boxNow = \(\) => readDraft\(agentId\)\.text;\n\s+const draftNow = draftSetters\(agentId\);/);
   assert.ok(forced.indexOf('const boxNow') < forced.indexOf('const onRows'), 'defined before the row watcher');
   assert.match(forced, /if \(landedEarly\) return;/, 'a row already on screen needs no bubble');
@@ -34,7 +34,7 @@ test('the answer settles the same bubble: its interim tip and hold go (SETTLED),
   assert.ok(forced.indexOf('if (acceptedId) {') < forced.indexOf('if (!res.pending) return;'), 'before the add');
 });
 
-test('codex r65b r1: delivered words never come back; words typed after the accept are never cleared by the answer', () => {
+test('delivered words never come back; words typed after the accept are never cleared by the answer', () => {
   assert.match(forced, /if \(acceptedId && !landedEarly && instantOutcome\(res\) !== 'settle'\)/, 'its row came: never restored');
   assert.match(forced, /if \(!acceptedId\) \{ setText\(''\); setPastes\(\[\]\); \} else if \(boxNow\(\) === boxAtSend\) \{ draftNow\.setText\(''\); draftNow\.setPastes\(\[\]\); \}/);
   // both final clears go through it (delivered, and queued/held)

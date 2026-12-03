@@ -1,5 +1,5 @@
 /**
- * sendAccepted.ts — r65, the client half of orchestraos-builder PR #766 (contract msg_f6484c17, msg_ea275fde, msg_d590e37e).
+ * sendAccepted.ts — a named send the server has saved and is still typing.
  *
  * The composer declares client_caps 'send-accepted' (lib/agentSend). A send the server cannot finish typing within
  * 1.5 s is answered 202 {state:'accepted', client_send_id}: it is SAVED (nothing is lost if the page closes) and being
