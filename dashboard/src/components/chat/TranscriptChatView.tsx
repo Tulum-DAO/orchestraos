@@ -391,13 +391,18 @@ export default function TranscriptChatView({ agentId, fixtureItems, state = 'unk
       c.phase = 'done';
       setOpenDone(agentId);
       const sc = scrollRef.current;
-      if (!target || !sc || !isAtBottom(sc)) return;
+      // Not if the reader scrolled meanwhile: the hook's own flag, since a reveal or a glide in progress keeps the
+      // scroller a little above the real bottom while the reader is still there (review: busy seats lost the jump).
+      if (!target || !sc || !stick.following()) return;
       const rowMark = (k: string) => columnRef.current?.querySelector(`[data-row-key="${CSS.escape(k)}"]`) ?? null;
       const mark = rowMark(target.key) ?? (target.fallbackKey ? rowMark(target.fallbackKey) : null);
       const el = mark?.nextElementSibling as HTMLElement | null;
       if (!el) return;
       el.style.scrollMarginTop = '48px';   // below the line that says how many follow
+      const before = sc.scrollTop;
       el.scrollIntoView({ block: 'start' });
+      // Everything from it down fits on screen: nothing moved, so the chat keeps following and no line is needed.
+      if (Math.abs(sc.scrollTop - before) < 1) return;
       stick.hold();
       setCatchUp({ agentId, replies: target.replies });
     });

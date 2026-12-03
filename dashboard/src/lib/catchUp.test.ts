@@ -210,8 +210,16 @@ test('wiring: the chat catches up without a scroll and opens on the target (Tran
   const src = readFileSync(new URL('../components/chat/TranscriptChatView.tsx', import.meta.url), 'utf8');
   assert.match(src, /if \(paged\.canLoad && needsOlder\(\{ nodes: catchNodes, hasOlder: paged\.hasOlder, loading: paged\.loading, pagesRead: c\.pages \}\)\) \{\n\s+c\.pages \+= 1;\n\s+void paged\.loadOlder\(\);/);
   assert.match(src, /const target = unreadTarget\(catchNodes, c\.seen\);/);
-  assert.match(src, /el\.scrollIntoView\(\{ block: 'start' \}\);\n\s+stick\.hold\(\);\n\s+setCatchUp\(/);
-  assert.match(src, /if \(!target \|\| !sc \|\| !isAtBottom\(sc\)\) return;/, 'never pulls a reader who scrolled meanwhile');
+  assert.match(src, /el\.scrollIntoView\(\{ block: 'start' \}\);\n[\s\S]{0,240}?stick\.hold\(\);\n\s+setCatchUp\(/);
+  assert.match(src, /if \(!target \|\| !sc \|\| !stick\.following\(\)\) return;/, 'never pulls a reader who scrolled meanwhile');
+  // Review (busy seats): the reader's place is the hook's flag, not the geometry a reveal or glide keeps above the bottom.
+  assert.doesNotMatch(src.slice(src.indexOf('const frame = requestAnimationFrame'), src.indexOf('setCatchUp({ agentId, replies: target.replies })')),
+    /isAtBottom\(/, 'the jump never asks the geometry');
+  const stickSrc = readFileSync(new URL('./useStickToBottom.ts', import.meta.url), 'utf8');
+  assert.match(stickSrc, /const following = useCallback\(\(\) => atBottom\.current, \[\]\);/);
+  assert.match(stickSrc, /return \{ onScroll, follow, toBottom, hold, following \};/);
+  // A jump that cannot move holds nothing: the chat goes on following.
+  assert.match(src, /const before = sc\.scrollTop;\n\s+el\.scrollIntoView\(\{ block: 'start' \}\);\n(?:\s+\/\/[^\n]*\n)*\s+if \(Math\.abs\(sc\.scrollTop - before\) < 1\) return;\n\s+stick\.hold\(\);/);
   assert.match(src, /if \(caught\.current\?\.agentId !== agentId\) caught\.current = \{ agentId, pages: 0, seen: readSeen\(agentId\), phase: 'open' \}/,
     'each seat\'s visit starts its own count and reads the mark first');
   assert.match(src, /caught\.current\.phase !== 'done'/, 'nothing is marked seen before the open\'s jump');
