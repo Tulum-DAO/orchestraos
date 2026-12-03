@@ -1781,6 +1781,9 @@ async def handle_history(request):
     store = ApprovalStore(); store.migrate()
     rows = store.history(limit)
     out = [{"id": r["id"], "from_agent": r["from_agent"], "question": r["question"],
+            # A menu card whose question was filled from the agent's log (menu_bridge._fill_full_question): the slice
+            # the pane showed, which is what a live menu carries. None otherwise. Additive.
+            "question_visible": (_menu(r) or {}).get("question_visible"),
             "options": json.loads(r["options"]) if isinstance(r["options"], str) else r["options"],
             "created_at": r["created_at"], "answered_at": r.get("answered_at"),
             "answer": r.get("answer"), "answer_text": r.get("answer_text"),

@@ -388,3 +388,21 @@ def test_an_existing_card_skips_the_log_read(store, tmp_path, monkeypatch):
     rid = _bridge(store, cap)
     assert _bridge(store, dict(cap)) == rid
     assert len(calls) == 1
+
+
+def test_history_names_the_slice_a_filled_card_showed(store, tmp_path, pane, monkeypatch):
+    """The phone pairs a live menu with its card by question text and guards twins against GET /history (ios-watch-dev
+    msg_e679dcc9). After a fill, /history's question is the full text; question_visible is what the pane showed."""
+    import asyncio
+    rid, cap = _filled_card(store, tmp_path)
+    pane["menu"] = _live(cap["question"])
+    _answer(store, rid)
+    monkeypatch.setattr(G, "ApprovalStore", lambda: store)
+    monkeypatch.setattr(G, "gateway_token", lambda: "tok")
+
+    class R:
+        headers = {"Authorization": "Bearer tok"}; query = {}; match_info = {}
+        method = "GET"; path = "/history"; remote = "127.0.0.1"
+    hist = {h["id"]: h for h in json.loads(asyncio.run(G.handle_history(R())).text)["history"]}
+    assert hist[rid]["question"] == FULL_Q
+    assert hist[rid]["question_visible"] == cap["question"]
