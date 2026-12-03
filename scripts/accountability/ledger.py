@@ -47,6 +47,9 @@ MATCH_JACCARD = 0.5     # content-token overlap on `what`
 REMINDER_EVERY_S = 3 * 86400   # overdue: re-push the SAME card at overdue, then at most every 3 days
 REMIND_STATUSES = ("offered", "declined")  # the owner's move; a handed row is the agent's
 DIRECTIONS = ("promised", "asked", "owed")
+# No counterpart was known. record() will replace this on attach when a sighting names
+# someone. A real name is never replaced by a different source.
+UNKNOWN_PERSON = "someone you mentioned"
 # A promised deliverable leads the filing order (the owner's example: API docs promised on a call).
 DELIVERABLE_VERBS = {"draft", "send", "write", "review", "share", "deliver", "finish", "email"}
 
@@ -215,6 +218,22 @@ def find_match(con: sqlite3.Connection, person: str, what: str,
 
 # --------------------------------------------------------------------------- writes
 
+def _named_person(name: str) -> bool:
+    """A real counterpart: not blank, and not the neutral placeholder."""
+    s = (name or "").strip()
+    return bool(s) and person_key(s) != person_key(UNKNOWN_PERSON)
+
+
+def _take_person(stored: str, sighted: str, replace_person: bool) -> bool:
+    """The placeholder yields to a real name. A real name changes only when the caller
+    says this sighting is the authority for the counterpart."""
+    if not _named_person(sighted) or person_key(stored or "") == person_key(sighted):
+        return False
+    if person_key(stored or "") == person_key(UNKNOWN_PERSON):
+        return True
+    return bool(replace_person)
+
+
 def _new_id(person: str, what: str, source_ref: str) -> str:
     h = hashlib.sha256(f"{person_key(person)}|{_norm_what(what)}|{source_ref}".encode()).hexdigest()
     return "obl_" + h[:12]
@@ -225,13 +244,16 @@ def record(*, person: str, what: str, direction: str, source: str, source_ref: s
            label: Optional[str] = None, by_when: Optional[str] = None, kind: str = "work",
            owning_agent: Optional[str] = None, offer: Optional[str] = None,
            match_id: Optional[str] = None, now: Optional[int] = None,
-           path: Optional[str] = None, similar: bool = True) -> Dict[str, Any]:
+           path: Optional[str] = None, similar: bool = True,
+           replace_person: bool = False) -> Dict[str, Any]:
     """Record one sighting of an obligation. Returns {"id", "attached", "new_evidence"}.
 
     The same `source_ref` twice is a no-op. A sighting that matches an open row (explicit
     `match_id`, else same person + similar `what`) ATTACHES its evidence to that row and is
     logged in attach_log; otherwise it becomes a new row. `similar=False` skips the same-person
-    fallback: the caller already chose (`match_id` or a new row)."""
+    fallback: the caller already chose (`match_id` or a new row). Attaching replaces
+    `UNKNOWN_PERSON` when this sighting names someone, and `person_key` follows. A real name
+    stays unless `replace_person` (the caller is the authority for that counterpart)."""
     if direction not in DIRECTIONS:
         raise ValueError(f"direction must be one of {DIRECTIONS}, not {direction!r}")
     if direction == "owed":
@@ -268,7 +290,11 @@ def record(*, person: str, what: str, direction: str, source: str, source_ref: s
             else:
                 oid = target["id"]
                 # Fill gaps only; an existing card's offer is never rewritten.
+                # The placeholder takes a real name. Another source never replaces one.
                 sets, vals = ["updated_at=?"], [now]
+                if _take_person(target.get("person") or "", person, replace_person):
+                    sets += ["person=?", "person_key=?"]
+                    vals += [person, person_key(person)]
                 if not target.get("by_when") and by_when:
                     sets.append("by_when=?"); vals.append(by_when)
                 if not target.get("card_id") and not target.get("offer") and offer:
