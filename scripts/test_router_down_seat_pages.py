@@ -149,3 +149,35 @@ def test_loop_pages_down_before_holding_and_persists():
     assert idle < down < hold
     assert src.index("note_detector_health(") < src.index("save_downs(down_state)")
     assert "down_state = load_downs()" in src
+
+
+# ---- a retired generation is not DOWN: the swap ended it (gm msg_71f8f4d6, 12-03) -----------------------------
+
+def _registry(tmp_path, rows):
+    import sqlite3
+    db = tmp_path / "orchestra-registry.db"
+    c = sqlite3.connect(db)
+    c.execute("CREATE TABLE generations (id INTEGER PRIMARY KEY, root TEXT, generation INTEGER, retired_at TEXT)")
+    c.executemany("INSERT INTO generations (root, generation, retired_at) VALUES (?,?,?)", rows)
+    c.commit(); c.close()
+    return str(db)
+
+
+def test_a_retired_generation_session_is_never_paged(sent, monkeypatch, tmp_path):
+    db = _registry(tmp_path, [("seat-x", 81, "2026-12-02T23:24:21Z"), ("seat-x", 82, None),
+                              ("grok-canary-rotation-20261203", 2, "2026-12-03T00:51:40Z")])
+    monkeypatch.setattr(mr, "_registry_db_path", lambda: db)
+    for retired in ("seat-x-g81", "grok-canary-rotation-20261203-g2", "seat-x-gen81"):
+        assert mr.page_seat_down({}, retired, 3, T, T - 600) is False
+    assert sent == []
+    # the live generation, a bare root and a name the DB does not know still page, to the lead and the owner
+    for live in ("seat-x-g82", "seat-x", "seat-x-g99"):
+        sent.clear()
+        assert mr.page_seat_down({}, live, 3, T, T - 600) is True
+        assert [to for to, _s, _b in sent] == ["lead-a", OWNER]
+
+
+def test_an_unreadable_registry_pages_as_before(sent, monkeypatch, tmp_path):
+    monkeypatch.setattr(mr, "_registry_db_path", lambda: str(tmp_path / "missing" / "orchestra-registry.db"))
+    assert mr.page_seat_down({}, "seat-x-g81", 3, T, T - 600) is True
+    assert [to for to, _s, _b in sent] == ["lead-a", OWNER]
