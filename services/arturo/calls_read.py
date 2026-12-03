@@ -29,7 +29,7 @@ from datetime import datetime, timezone
 from services.arturo import messages_read as mr
 
 REC_ENV = "ARTURO_RECORDINGS_DIR"
-PEOPLE_ENV = "ARTURO_PEOPLE_URL"      # the people table (one row per person: channels + recordings), read-only
+PEOPLE_ENV = "ARTURO_PEOPLE_URL"      # the people table (one row per person: channels, recording_ids), read-only
 VC_ENV = "ARTURO_VOICE_CALLS_DIR"
 WITH_YOU, OTHERS, BOTH = "with_you", "others", "both"
 LABEL = {WITH_YOU: "[your call with me]", OTHERS: "[recorded call]"}
@@ -234,16 +234,23 @@ def load_people(url=None, timeout=2.0):
 
 
 def _names(person):
-    try:
-        aliases = json.loads(person.get("aliases") or "[]")
-    except (ValueError, TypeError):
-        aliases = []
+    """The row's name and aliases (a list, or the earlier JSON string)."""
+    aliases = person.get("aliases")
+    if isinstance(aliases, str):
+        try:
+            aliases = json.loads(aliases or "[]")
+        except ValueError:
+            aliases = []
     return [str(person["name"])] + [a for a in aliases if isinstance(a, str)] if isinstance(aliases, list) \
         else [str(person["name"])]
 
 
 def _sync(person):
-    """(channels, recording ids, last_contact) from the row's owned [people_sync] block."""
+    """(channels, recording ids, last_contact): the row's columns, else the earlier [people_sync] block keys."""
+    if isinstance(person.get("channels"), list) or isinstance(person.get("recording_ids"), list):
+        return ([c for c in person.get("channels") or [] if isinstance(c, str)],
+                [r for r in person.get("recording_ids") or [] if isinstance(r, str)],
+                str(person.get("last_contact") or ""))
     m = re.search(r"\[people_sync\](.*?)\[/people_sync\]", str(person.get("context") or ""), re.S)
     block = m.group(1) if m else ""
     field = lambda k: (re.search(rf"^{k}:\s*(.*)$", block, re.M) or [None, ""])[1].strip()     # noqa: E731

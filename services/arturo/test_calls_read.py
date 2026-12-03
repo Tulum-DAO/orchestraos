@@ -277,6 +277,14 @@ def test_a_store_without_contacts_still_works(tmp_path):
 # ---- the people table: one row per person, with their channels and recorded calls ------------------------------
 
 def _person(name, channels, recordings=(), aliases=None, last="2026-12-01T00:00Z"):
+    """A people-table row as the API serves it: contact data in columns, aliases a list."""
+    return {"name": name, "aliases": list(aliases or []), "channels": list(channels),
+            "recording_ids": list(recordings), "last_contact": last,
+            "context": "notes by hand\n\n[people_sync]\nmet: 2026-12-01 a call\n[/people_sync]"}
+
+
+def _person_old_block(name, channels, recordings=(), aliases=None, last="2026-12-01T00:00Z"):
+    """The earlier shape: aliases a JSON string, contact data inside the context block."""
     sync = (f"[people_sync]\nchannels: {', '.join(channels)}\nlast_contact: {last}\n"
             f"recordings: {json.dumps(list(recordings))}\n[/people_sync]")
     return {"name": name, "aliases": json.dumps(aliases) if aliases else None, "context": "notes by hand\n" + sync}
@@ -300,6 +308,15 @@ def test_the_people_table_makes_one_candidate_per_person_with_their_calls(tmp_pa
         "Jordan Reed (iMessage messages; recorded calls, latest 'Supplement Ads Discussion' Tue 3:52 PM)",
         "Jordan Vale (recorded call 'Homepage Review' Tue 10:52 AM)",
     ], people
+
+
+def test_the_earlier_people_shape_still_reads(tmp_path):
+    roots = _roots(tmp_path)
+    old = [_person_old_block("Jordan Reed", ["imessage", "recording"], ["2026-12-01-supplement-ads-discussion"],
+                             aliases=["Jordan Read"])]
+    people = cr.people_named("Read", store=str(_store(tmp_path, contacts=True)), rec_root=roots["rec_root"],
+                             tz=roots["tz"], now=NOW, people=old)
+    assert people == ["Jordan Reed (iMessage messages; recorded call 'Supplement Ads Discussion' Tue 3:52 PM)"], people
 
 
 def test_a_person_known_only_by_an_alias_is_still_one_candidate(tmp_path):
