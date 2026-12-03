@@ -171,3 +171,13 @@ def test_chip_answer_path_questionnaire_by_full_id_submits_once(G, db, monkeypat
     s2, b2 = submit()
     assert not b2.get("applied"), b2
     assert delivered == [q], "the asking agent is resumed once"
+
+
+def test_a_409_names_at_most_five_ids_and_says_when_there_are_more(G, db):
+    for n in range(6):
+        rename(db, "approval_requests", card(db), f"apr_abcdef01_{n}")
+    status, body = call(G.handle_approval_detail, "apr_abcdef01")
+    assert status == 409 and len(body["ids"]) == 5 and body["more"] is True, body
+    rename(db, "approval_requests", "apr_abcdef01_5", "apr_99999999_5")
+    status, body = call(G.handle_approval_detail, "apr_abcdef01")
+    assert status == 409 and len(body["ids"]) == 5 and body["more"] is False, body

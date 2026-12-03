@@ -85,6 +85,7 @@ test('two cards with one head: 409 naming both', async () => {
     assert.equal(r.status, 409, JSON.stringify(r.body));
     assert.deepEqual(r.body.ids, ['apr_abcdef01_1', 'apr_abcdef01_2']);
     assert.ok(r.body.error);
+    assert.equal(r.body.more, false);
   });
 });
 

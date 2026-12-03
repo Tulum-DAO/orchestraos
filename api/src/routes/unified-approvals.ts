@@ -45,6 +45,8 @@ const router = Router();
 /** A card id as agents write it in chat: apr_ + the 8-hex head of the full id (apr_539091a7 for
  *  apr_539091a7_93834637). A card chip opens the card by it (Shaw order 2026-12-03, gm msg_d2959ffb). */
 export const SHORT_CARD_ID = /^apr_[0-9a-f]{8}$/;
+/** At most this many ids in a short id's 409; `more: true` says the list is cut. */
+const SHORT_ID_MAX_IDS = 5;
 
 /** The asking agent of a pending canonical card, for the /:id scope check (lib/approval-scope). A short id counts only
  *  when exactly one pending card has that head, so a scoped caller sees by short id exactly what it sees by full id. */
@@ -766,15 +768,19 @@ router.get('/:id/card', async (req: Request, res: Response) => {
     const snoozed = snoozedUntilSelect(tasksDb);
     // A short id: GLOB on its literal head walks the id index; the head is hex, so it holds no GLOB metacharacters.
     const short = SHORT_CARD_ID.test(id);
-    const rows = tasksDb(
+    let rows = tasksDb(
       `SELECT id, from_agent, kind, status, question, summary, options, menu, risk_level, reversibility, answer,
               answer_text, option_n, answered_by, answer_surface, answer_device, created_at, answered_at,
               expires_at, retired_at, superseded_by, resumed_at, op_key, origin${snoozed}
-         FROM approval_requests WHERE ${short ? 'id GLOB ? ORDER BY id LIMIT 5' : 'id = ? LIMIT 1'}`,
+         FROM approval_requests WHERE ${short ? `id GLOB ? ORDER BY id LIMIT ${SHORT_ID_MAX_IDS + 1}` : 'id = ? LIMIT 1'}`,
       [short ? `${id}_*` : id]) as any[];
+    // A scoped caller passed the scope check on the ONE pending card in its scope with this head (pendingAgentOf);
+    // any other card with the head is outside what it may see by full id, so it is not counted and never named.
+    if (short && !isUnscopedAdmin(principal(req))) rows = rows.filter((r) => r.status === 'pending');
     if (!rows.length) { res.status(404).json({ error: `Approval item '${id}' not found in the canonical store` }); return; }
     if (rows.length > 1) {
-      res.status(409).json({ error: `More than one card has the id '${id}'`, ids: rows.map((r) => r.id) });
+      res.status(409).json({ error: `More than one card has the id '${id}'`,
+        ids: rows.slice(0, SHORT_ID_MAX_IDS).map((r) => r.id), more: rows.length > SHORT_ID_MAX_IDS });
       return;
     }
     res.json({ card: cardLookup(rows[0]) });
