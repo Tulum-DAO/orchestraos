@@ -12,7 +12,7 @@ import { cardVerbs, verbOptionLines } from '../../lib/cardVerbs';
 import type { MenuOption } from '../../lib/menuAnswer';
 import { MultiPartAnswer } from './MultiPartCard';
 import DecisionQuestion from './DecisionQuestion';
-import { isTerminalMenu } from '../../lib/decisionCard';
+import { isTerminalMenu, shownQuestion } from '../../lib/decisionCard';
 import DecisionCard, { CardVerbsAnswer, FooterDismiss } from './DecisionCard';
 import ApprovalExtras from './ApprovalExtras';
 import CreateIssueButton from '../red-alert/CreateIssueButton';
@@ -39,7 +39,7 @@ export interface UnifiedApproval {
   initiated_by?: string;
   // gm-mine-menu-card seam 2: additive — undefined/null on every non-menu row.
   kind?: string | null;
-  menu?: { options?: MenuOption[]; question?: string; read_only?: boolean; notice?: string; multipart?: boolean; fail_safe?: boolean } | null;
+  menu?: { options?: MenuOption[]; question?: string; question_visible?: string; read_only?: boolean; notice?: string; multipart?: boolean; fail_safe?: boolean } | null;
   options?: string[] | null;
   agent_id?: string | null;
   /** The row's dedup key: a terminal menu's is `menu:<session>:…` (lib/decisionCard isTerminalMenu). */
@@ -64,7 +64,7 @@ export default function PendingApprovalCard({ item, highlighted, onChanged, id, 
   const domId = id ?? `approval-${item.id}`;
   const extra = <ApprovalExtras item={item} expanded={expanded} onToggle={onToggle ?? (() => setExpanded((v) => !v))} />;
   const dismiss = async () => {
-    const err = await dismissMenuCard(item.id, item.agent_id, item.menu?.question || item.title);
+    const err = await dismissMenuCard(item.id, item.agent_id, shownQuestion(item.menu, item.title));
     if (!err) onChanged();
     return err;
   };
