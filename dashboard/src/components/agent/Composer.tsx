@@ -117,7 +117,7 @@ export function Composer({ agentId = 'gm', seatName, gate, subagents, canStop, o
   // lib/agentSendFlow.ts, shared with the floating agent pane so the two behave the same.
   const handleSend = (
     payload: { text: string; attachments: File[] },
-    opts: { force: boolean; priorRowIds?: ReadonlySet<string> },
+    opts: { force: boolean; priorRowIds?: ReadonlySet<string>; clientSendId?: string; onAccepted?: (pending: import('../../lib/pendingSends').PendingAnswer) => void },
   ) => sendFromComposer(agentId, payload, opts);
 
   return (

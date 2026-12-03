@@ -2,7 +2,6 @@
 import { test, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { sendFromComposer } from './agentSendFlow.ts';
-import { COULDNT_CONFIRM } from './agentSend.ts';
 
 const realFetch = globalThis.fetch;
 afterEach(() => { globalThis.fetch = realFetch; });
@@ -57,19 +56,21 @@ test('unknown + the transcript has it (a NEW row): treated as delivered', async 
   assert.equal(r.pending?.kind, 'sent');
 });
 
-test('unknown + only an OLDER identical row: not evidence -> "couldn\'t confirm", text kept', async () => {
+test('unknown + only an OLDER identical row: not evidence -> Queued, not confirmed, never "not sent"', async () => {
   serve({ status: 502, body: { state: 'unknown', reason: 'unverified_submit' } },
     { status: 200, body: { items: [{ kind: 'text', role: 'user', uuid: 'u1', text: 'hello there' }] } });
   const r = await go(new Set(['u1']));
-  assert.equal(r.ok, false);
-  assert.equal(r.note, COULDNT_CONFIRM);
-  assert.equal(r.pending, undefined);
+  assert.equal(r.ok, true);
+  assert.equal(r.pending?.kind, 'sent');
+  assert.equal(r.pending?.tooltip, 'Not confirmed yet: it stays here until the chat shows it.');
+  assert.doesNotMatch(r.note || '', /not sent/i);
 });
 
-test('unknown + the transcript cannot be read: "couldn\'t confirm", never "not sent"', async () => {
+test('unknown + the transcript cannot be read: Queued, not confirmed, never "not sent"', async () => {
   serve({ status: 502, body: { state: 'unknown', reason: 'unverified_submit' } }, { status: 500, body: {} });
   const r = await go();
-  assert.equal(r.note, COULDNT_CONFIRM);
+  assert.equal(r.ok, true);
+  assert.equal(r.pending?.tooltip, 'Not confirmed yet: it stays here until the chat shows it.');
   assert.doesNotMatch(r.note || '', /not sent/i);
 });
 

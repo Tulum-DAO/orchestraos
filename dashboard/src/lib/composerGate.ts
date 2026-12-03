@@ -80,6 +80,13 @@ export function clearsComposer(r: { ok?: boolean; queued?: boolean; held?: boole
   return !!(r.ok || r.queued || r.held);
 }
 
+/** Delivered, held and store-queued settle the bubble. A refusal or a failure puts the words back. */
+export function instantOutcome(r: { ok?: boolean; queued?: boolean; held?: boolean; refused?: boolean }): 'settle' | 'refused' | 'failed' {
+  if (r.refused) return 'refused';
+  if (r.ok || r.queued || r.held) return 'settle';
+  return 'failed';
+}
+
 /** The text a send carries. A forced retry prefers the box's CURRENT text (the operator may have
  *  edited it after the refusal) and falls back to the refused attempt only when the box is empty. */
 export function retryText(force: boolean, boxText: string, attemptText?: string): string {
