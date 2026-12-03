@@ -618,14 +618,10 @@ export function CheckboxMenuAnswer({ agentId, cardId, parts, title, context, onD
     return problem;
   };
   if (dismissed) {
-    return <Frame title={agentId} dimmed><div className="px-3.5 pb-3 pt-1 text-xs text-muted-foreground">Dismissed</div></Frame>;
+    return <Frame title={title || agentId} dimmed><div className="px-3.5 pb-3 pt-1 text-xs text-muted-foreground">Dismissed</div></Frame>;
   }
   return (
-    <QuestionCard title={title || agentId} context={context} parts={parts} onSubmit={async (answers) => {
-      const problem = await submit(answers);
-      if (!problem) onAnswered?.();
-      return problem;
-    }} onDismiss={onDismiss}
+    <QuestionCard title={title || agentId} context={context} parts={parts} onSubmit={submit} onDismiss={onDismiss}
       waiting={cardId ? null : 'You can answer in a moment, once this question reaches the server.'} />
   );
 }

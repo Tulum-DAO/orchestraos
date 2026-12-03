@@ -9,7 +9,8 @@
  *    live menu through the card the server keeps for it, which appears a few seconds after the menu does
  *    (lib/decisionCard linkedMenuCard); until then the card says so. A permission prompt takes an option only.
  *  - The ✕ refuses the menu (the gateway presses Escape on the checked menu), in two clicks.
- *  - 409 or 404 (the menu is gone) frees the composer. A newer menu keeps the lock. 403 stays a notice.
+ *  - A gone reply frees the composer: a 409, or a dismiss that comes back 404. A newer menu, a prompt
+ *    that can only be answered in the terminal, and a busy pane keep the lock. 403 stays a notice.
  *
  * The menu object arrives as a prop from the agents poll (≤10s stale), but the
  * gateway re-checks the LIVE detector on confirm, so a stale render can only
@@ -43,6 +44,8 @@ export interface PendingMenu {
 
 const GONE = 'Menu is gone — answered elsewhere.';
 const REPLACED = 'This prompt was replaced by a newer one. Check the screen before answering.';
+const TERMINAL_ONLY = 'Answer this in the terminal. The menu is still up.';
+const BUSY_PANE = 'Another sender is typing. Nothing was sent.';
 
 export default function OptionsMenuCard({ agentId, menu, status }: { agentId: string; menu: PendingMenu; status?: string }) {
   const queryClient = useQueryClient();
@@ -104,7 +107,9 @@ export default function OptionsMenuCard({ agentId, menu, status }: { agentId: st
       const r = await sendAgentKey(agentId, body.option_n!, true, expect);
       if (r.status === 200 && r.ok) { setDone(true); answered(statusAtPick); return null; }
       if (r.reason === 'instance_mismatch') return REPLACED;
-      if (menuReplyFrees(r)) { answered(statusAtPick); return GONE; }
+      if (r.reason === 'answer_in_terminal') return r.error || TERMINAL_ONLY;
+      if (r.reason === 'busy') return r.activity || BUSY_PANE;
+      if (menuReplyFrees(r, 'pick')) { answered(statusAtPick); return GONE; }
       if (r.status === 403) return r.error || 'That key is not enabled yet.';
       if (r.status === 428) return r.confirm_text || 'Confirmation required — send again.';
       return r.error || 'Could not send — try again.';
@@ -119,7 +124,9 @@ export default function OptionsMenuCard({ agentId, menu, status }: { agentId: st
       const r = await dismissAgentMenu(agentId, expect);
       if (r.status === 200 && r.ok) { setDismissed(true); answered(statusAtPick); return null; }
       if (r.reason === 'instance_mismatch') return REPLACED;
-      if (menuReplyFrees(r)) { answered(statusAtPick); return GONE; }
+      if (r.reason === 'answer_in_terminal') return r.error || TERMINAL_ONLY;
+      if (r.reason === 'busy') return r.activity || BUSY_PANE;
+      if (menuReplyFrees(r, 'dismiss')) { answered(statusAtPick); return GONE; }
       return r.error || 'Could not dismiss — try again.';
     } catch {
       return 'Network error — try again.';
@@ -138,7 +145,7 @@ export default function OptionsMenuCard({ agentId, menu, status }: { agentId: st
   if (menu.checkbox) {
     return (
       <div className="mt-1">
-        <CheckboxMenuAnswer key={menuKey} agentId={agentId} cardId={card?.id ?? null} parts={tickParts} title={menu.question || 'The agent is asking'}
+        <CheckboxMenuAnswer key={menuKey} agentId={agentId} cardId={card?.id ?? null} parts={tickParts} title="The agent is asking"
           context={menu.context ? <div className="text-px13 font-mono break-words text-card-foreground/85">{menu.context}</div> : null}
           onDismiss={dismiss} dismissed={dismissed} onAnswered={() => setDone(true)} beginAnswer={beginAnswer} />
       </div>

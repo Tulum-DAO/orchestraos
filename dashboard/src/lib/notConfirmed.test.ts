@@ -44,5 +44,8 @@ test('wiring: the multi-part card answers through submitOutcome (it stays open o
   const lib = readFileSync(new URL('./menuSubmit.ts', import.meta.url), 'utf8');
   assert.match(lib, /return submitOutcome\(status, reply\);/, 'the tick-box card too');
   const card = readFileSync(new URL('../components/chat/OptionsMenuCard.tsx', import.meta.url), 'utf8');
-  assert.match(card, /multi: true/, 'a tick-box menu takes several ticks');
+  assert.match(card, /parts=\{tickParts\}/, 'the tick-box card is the one that takes several ticks');
+  assert.match(card, /key=\{menuKey\}/);
+  assert.match(card, /title="The agent is asking"/);
+  assert.match(card, /onAnswered=\{\(\) => setDone\(true\)\}/);
 });

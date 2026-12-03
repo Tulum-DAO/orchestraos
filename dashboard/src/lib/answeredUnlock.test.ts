@@ -130,19 +130,25 @@ test('wiring: the list read records when it started; a confirmed dismiss frees t
   assert.match(hook, /\}, \[q\.data, q\.dataUpdatedAt, live\]\);/);
   const card = src('../components/chat/OptionsMenuCard.tsx');
   assert.match(card, /if \(r\.status === 200 && r\.ok\) \{ setDismissed\(true\); answered\(statusAtPick\); return null; \}/);
-  const frees = /if \(r\.reason === 'instance_mismatch'\) return REPLACED;\s*if \(menuReplyFrees\(r\)\) \{ answered\(statusAtPick\); return GONE; \}/g;
-  assert.equal(card.match(frees)?.length, 2, 'a pick and a dismiss both free the lock on a gone reply, never on a newer menu');
+  assert.match(card, /if \(r\.reason === 'answer_in_terminal'\) return r\.error \|\| TERMINAL_ONLY;/);
+  assert.match(card, /if \(r\.reason === 'busy'\) return r\.activity \|\| BUSY_PANE;/);
+  assert.match(card, /if \(menuReplyFrees\(r, 'pick'\)\) \{ answered\(statusAtPick\); return GONE; \}/);
+  assert.match(card, /if \(menuReplyFrees\(r, 'dismiss'\)\) \{ answered\(statusAtPick\); return GONE; \}/);
 });
 
-test('a gone reply frees the composer: 404 and 409 do, a newer menu does not', () => {
-  assert.equal(menuReplyFrees({ status: 404 }), true);
-  assert.equal(menuReplyFrees({ status: 409 }), true);
-  assert.equal(menuReplyFrees({ status: 409, reason: 'menu_gone' }), true);
-  assert.equal(menuReplyFrees({ status: 409, reason: 'instance_mismatch' }), false);
-  assert.equal(menuReplyFrees({ status: 404, reason: 'instance_mismatch' }), false);
-  assert.equal(menuReplyFrees({ status: 403 }), false);
-  assert.equal(menuReplyFrees({ status: 428 }), false);
-  assert.equal(menuReplyFrees({ status: 500 }), false);
-  assert.equal(menuReplyFrees({ status: 200 }), false);
-  assert.equal(menuReplyFrees(null), false);
+test('a gone reply frees the composer; a menu that is still up does not', () => {
+  assert.equal(menuReplyFrees({ status: 409 }, 'pick'), true);
+  assert.equal(menuReplyFrees({ status: 409, reason: 'menu_gone' }, 'dismiss'), true);
+  assert.equal(menuReplyFrees({ status: 404 }, 'dismiss'), true, 'a dismiss of a missing menu frees the lock');
+  assert.equal(menuReplyFrees({ status: 404 }, 'pick'), false, 'a pick that misses does not free a menu that may still be up');
+  assert.equal(menuReplyFrees({ status: 409, reason: 'instance_mismatch' }, 'pick'), false);
+  assert.equal(menuReplyFrees({ status: 409, reason: 'answer_in_terminal' }, 'pick'), false);
+  assert.equal(menuReplyFrees({ status: 409, reason: 'answer_in_terminal' }, 'dismiss'), false);
+  assert.equal(menuReplyFrees({ status: 409, reason: 'busy' }, 'pick'), false);
+  assert.equal(menuReplyFrees({ status: 409, reason: 'busy' }, 'dismiss'), false);
+  assert.equal(menuReplyFrees({ status: 403 }, 'pick'), false);
+  assert.equal(menuReplyFrees({ status: 428 }, 'dismiss'), false);
+  assert.equal(menuReplyFrees({ status: 500 }, 'pick'), false);
+  assert.equal(menuReplyFrees({ status: 200 }, 'dismiss'), false);
+  assert.equal(menuReplyFrees(null, 'pick'), false);
 });

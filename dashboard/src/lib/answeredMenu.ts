@@ -28,13 +28,21 @@ export interface AnsweredMenu { key: string | null; seq: number; status: string 
 
 const norm = (s: string | null | undefined) => (s ?? '').trim().toLowerCase();
 
+/** A 409 whose menu is still on screen. Those keep the lock. */
+const STILL_UP = new Set(['instance_mismatch', 'answer_in_terminal', 'busy']);
+
 /**
- * A gone reply frees the composer. 409 (the menu vanished) and 404 (nothing there to answer)
- * both do. A newer menu (instance_mismatch) is on screen and keeps the lock.
+ * A gone reply frees the composer. A 409 does, unless the menu is still up (a newer menu, a prompt
+ * that can only be answered in the terminal, or another sender typing). A 404 frees only a dismiss:
+ * a pick that misses may be a menu that is still there.
  */
-export function menuReplyFrees(r: { status?: number; reason?: string } | null | undefined): boolean {
-  if (!r || r.reason === 'instance_mismatch') return false;
-  return r.status === 409 || r.status === 404;
+export function menuReplyFrees(
+  r: { status?: number; reason?: string } | null | undefined,
+  where: 'pick' | 'dismiss',
+): boolean {
+  if (!r || (r.reason != null && STILL_UP.has(r.reason))) return false;
+  if (r.status === 409) return true;
+  return r.status === 404 && where === 'dismiss';
 }
 
 /** Whether the composer ignores the server's menu and 'waiting' now. */
