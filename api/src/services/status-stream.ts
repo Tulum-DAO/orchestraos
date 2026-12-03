@@ -33,7 +33,7 @@ import os from 'os';
 import chokidar from 'chokidar';
 import type { Response } from 'express';
 import { dataDir } from '../lib/config.js';
-import { fetchGatewayStates, fetchGatewayMenus, menuAnsweredAt, waitingFor, type DetectorStatus } from './agent-status.js';
+import { fetchGatewayStates, fetchGatewayMenus, menuAnsweredAt, onMenuAnswered, waitingFor, type DetectorStatus } from './agent-status.js';
 import { gatewayChips } from '../lib/gatewayChips.js';
 import {
   buildNeedsYou, countPendingApprovalsByAgent, countPendingQuestionsByAgent, countInboxByAgent,
@@ -226,6 +226,14 @@ export function menuCountFor(ev: LiveEvent, prev: LiveEvent | undefined): number
 export function needsMenuRefresh(o: { flagged: boolean; statusChanged: boolean; hadMenu: boolean; stale: boolean }): boolean {
   return (o.flagged || o.statusChanged || o.hadMenu) && (o.stale || o.statusChanged);
 }
+
+// An answered menu goes out on the next event now, not on the next tick (agent-status.ts noteMenuAnswered). A tick
+// already in flight needs no second one: the answer strips the very rows it is reading (cache.data), and a read
+// still on the wire is stripped when it lands (fetchGatewayStates).
+function kickGatewayPoll(): void {
+  if (gatewayPollTimer) void pollGatewayOnce();  // no stream running: nothing to send to
+}
+onMenuAnswered(kickGatewayPoll);
 
 async function pollGatewayOnce(): Promise<void> {
   if (gatewayPolling) return;
