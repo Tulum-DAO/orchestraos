@@ -30,16 +30,23 @@ const MSG_ID = /^[A-Za-z0-9_]{1,80}$/;
 /** A seat's generations share its messages ("dev-demo-g2" reads what "dev-demo" was sent). */
 const base = (id: string) => id.replace(/-(?:gen|g)\d+$/, '');
 
+let msgDb: { path: string; db: Database.Database } | null = null;
+function openMsgDb(dbPath: string): Database.Database {
+  if (msgDb && msgDb.path === dbPath) return msgDb.db;
+  try { msgDb?.db.close(); } catch { /* previous handle */ }
+  const db = new Database(dbPath, { readonly: true, fileMustExist: true });
+  msgDb = { path: dbPath, db };
+  return db;
+}
+
 export function readAgentMessage(dbPath: string, agentId: string, msgId: string): AgentMessage | null {
   if (!MSG_ID.test(msgId) || !existsSync(dbPath)) return null;
   try {
-    const db = new Database(dbPath, { readonly: true, fileMustExist: true });
-    try {
-      const row = db.prepare(
-        `select id, from_agent, to_agent, priority, subject, body, created_at, type from messages where id = ?`,
-      ).get(msgId) as AgentMessage | undefined;
-      return row && base(String(row.to_agent || '')) === base(agentId) ? row : null;
-    } finally { db.close(); }
+    const db = openMsgDb(dbPath);
+    const row = db.prepare(
+      `select id, from_agent, to_agent, priority, subject, body, created_at, type from messages where id = ?`,
+    ).get(msgId) as AgentMessage | undefined;
+    return row && base(String(row.to_agent || '')) === base(agentId) ? row : null;
   } catch { return null; }
 }
 

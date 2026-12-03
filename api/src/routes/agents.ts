@@ -12,7 +12,7 @@ import { getTmuxSessionNames, paneCommand } from '../services/tmux-monitor.js';
 import { getUnifiedAgentStatus, spawnAgent, killAgent, getMacStatus, getMacSessionsCache, isThisHost } from '../services/cross-machine.js';
 import { logInteraction } from '../services/learning.js';
 import { isTranscriptActive } from '../services/transcript-activity.js';
-import { getDetectorStates, detectorCacheAgeMs, classifyNoSession, type DetectorStatus } from '../services/agent-status.js';
+import { getDetectorStates, detectorCacheAgeMs, classifyNoSession, noteMenuAnswered, waitingFor, type DetectorStatus } from '../services/agent-status.js';
 import { isCutoverActive, getCanonicalAgents, canonicalTmuxSession, getGenerationCounts, getGenerations } from '../services/identity-store-reader.js';
 import { buildCanonicalIndex, supersededBy, rootHasAnotherHead, type CanonicalIndex } from '../services/rotation-leftovers.js';
 import { hierarchyFieldsFor } from './agentHierarchy.js';
@@ -76,6 +76,9 @@ function mergeDetector(agent: AgentEntry, d: DetectorStatus | undefined): void {
   // badges (full menu object still rides for the detail fetch / OptionsCard).
   agent.pending_menu = (d.pending_menu as any) ?? null;
   agent.has_pending_menu = !!d.pending_menu;
+  // 'waiting_permission' is the detector's state for ANY dialog held on screen, a question menu included; this says
+  // which, so no client reads a question as a permission prompt (recording 12-03 10:21, gm msg_1c44be46).
+  agent.waiting_for = waitingFor(d);
   agent.cpu = (d.process as any)?.cpu;
   agent.tmux_alive = true;
   agent.alive = true;
@@ -950,6 +953,11 @@ export function menuAnswerActor(who?: string | null): string {
   return `operator:web${name ? ':' + name : ''}`;
 }
 
+/** Whether a gateway answer reply means the menu was answered on screen: 200, not ok:false, not a dry run. */
+export function menuWasAnswered(r: { status: number; body: any }): boolean {
+  return r.status === 200 && r.body?.ok !== false && r.body?.armed !== false;
+}
+
 async function gatewayKey(session: string, key: string, confirm: boolean, expect: MenuExpect | null, actor: string,
                           answer?: 'dismiss', text?: string): Promise<{ status: number; body: any }> {
   const token = readGatewayToken();
@@ -1274,6 +1282,9 @@ router.post('/:id/agent-key', async (req: Request, res: Response) => {
     const actor = menuAnswerActor(tailscaleLogin(req) ?? principal(req)?.username);
     const r = writeIn ? await gatewayKey(session, writeIn.n, !!confirm, expect, actor, undefined, writeIn.text)
       : await gatewayKey(session, dismiss ? '' : String(key), !!confirm, expect, actor, dismiss ? 'dismiss' : undefined);
+    // The gateway took the answer: the menu leaves the feed now, not after the gateway's next sweep. A dry run (a
+    // respond with armed:false) typed nothing, so its menu stays.
+    if (menuWasAnswered(r)) noteMenuAnswered(session);
     res.status(r.status).json(r.body);
   } catch (err: any) {
     res.status(502).json({ ok: false, error: 'gateway unreachable', detail: err.message });
@@ -1323,6 +1334,7 @@ router.post('/:id/menu-submit', async (req: Request, res: Response) => {
     // working, and a proxy timeout then shows the person a false error.
     const r = await gatewayPost('/menu-submit', { session, answers, card_id, confirm: confirm === true },
       MENU_SUBMIT_PROXY_TIMEOUT_MS);
+    if (menuWasAnswered(r)) noteMenuAnswered(session);
     res.status(r.status).json(r.body);
   } catch (err: any) {
     res.status(502).json({ ok: false, error: 'gateway unreachable', detail: err.message });

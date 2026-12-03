@@ -28,6 +28,7 @@ import { homedir } from 'node:os';
 import { dirname, join, resolve as resolvePath } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { probeModelCatalog, type CatalogResult, type ModelProbeConfig } from './model-catalog.js';
+import { createEffortDefaults, defaultEffortCacheIO, type DefaultEffort, type EffortDefaults } from '../lib/effortDefault.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 // api/src/routes -> repo root is three levels up.
@@ -45,6 +46,8 @@ const TTL_S = 300;
  */
 export const DISK_CACHE_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 const DEFAULT_RESPONSE_CACHE_PATH = resolvePath(__dirname, '../../../state/runtimes-available-cache.json');
+/** The CLI's own answers to "what effort do you run when none is passed" (lib/effortDefault.ts), kept across a restart. */
+const DEFAULT_EFFORT_CACHE_PATH = resolvePath(__dirname, '../../../state/effort-defaults-cache.json');
 // The proxy validates an explicitly picked model against this file (union'd with
 // providers.json static ids). Offering a model in the picker and then refusing it is
 // the bug this closes, so a PROBED catalog is published where validation can see it.
@@ -114,6 +117,11 @@ export interface ModelInfo {
    *  picker shows when it dims it. Absent on every other row. */
   seat_only?: true;
   seat_only_reason?: string;
+  /** The CLI's own default effort for this model, from its catalog (probe.default_effort_key), when it lists one. */
+  served_effort?: string;
+  /** The effort this model runs when no level is passed, and where it comes from (lib/effortDefault.ts); level null:
+   *  not known. Only on a runtime with effort levels. Added when the response is served, never stored in its cache. */
+  default_effort?: DefaultEffort;
 }
 
 export interface ProviderResult {
@@ -231,6 +239,22 @@ export async function withVersions(resp: RuntimesAvailableResponse, configs: Pro
   if (!clis.length) return resp;
   const versions = await cache.get(clis);
   return { ...resp, providers: resp.providers.map((p) => (p.installed && versions[p.id] ? { ...p, version: versions[p.id] } : p)) };
+}
+
+/** The response with each model's default effort added (lib/effortDefault.ts). Never waits on a CLI. */
+export function withDefaultEfforts(resp: RuntimesAvailableResponse, efforts: EffortDefaults | null): RuntimesAvailableResponse {
+  if (!efforts) return resp;
+  return {
+    ...resp,
+    providers: resp.providers.map((p) => {
+      if (!p.installed || !p.models.length) return p;
+      let d: Record<string, DefaultEffort> | null = null;
+      try { d = efforts.get(p.id, p.models.map((m) => ({ id: m.id, served: m.served_effort ?? null }))); } catch { d = null; }
+      if (!d) return p;
+      const byId = d;
+      return { ...p, models: p.models.map((m) => (byId[m.id] ? { ...m, default_effort: byId[m.id] } : m)) };
+    }),
+  };
 }
 
 export function defaultIsInstalled(provider: ProviderConfig): boolean {
@@ -561,6 +585,8 @@ export function createRuntimesAvailableRouter(
   io: CacheIO = defaultCacheIO(),
   /** Adds each CLI's version to what is served. Null (tests' default): no versions, no CLI runs. */
   versions: VersionCache | null = null,
+  /** Adds each model's default effort to what is served. Null (tests' default): none, no CLI runs. */
+  efforts: EffortDefaults | null = null,
 ): {
   router: Router;
   invalidate: () => void;
@@ -632,7 +658,7 @@ export function createRuntimesAvailableRouter(
 
   const configs = (): ProviderConfig[] => { try { return deps.loadProviders(); } catch { return []; } };
   const serve = async (res: Response, value: RuntimesAvailableResponse) => {
-    res.json(await withVersions(value, versions ? configs() : [], versions));
+    res.json(withDefaultEfforts(await withVersions(value, versions ? configs() : [], versions), efforts));
   };
 
   router.get('/available', (_req: Request, res: Response, next: NextFunction) => {
@@ -656,7 +682,8 @@ export function createRuntimesAvailableRouter(
   return { router, invalidate, getCached: getCachedOrFresh, forceRefresh, peek };
 }
 
-const production = createRuntimesAvailableRouter(makeDefaultDeps(), defaultCacheIO(), createVersionCache());
+const production = createRuntimesAvailableRouter(makeDefaultDeps(), defaultCacheIO(), createVersionCache(),
+  createEffortDefaults({ io: defaultEffortCacheIO(DEFAULT_EFFORT_CACHE_PATH) }));
 
 /**
  * The same probe the route serves, through the SAME cache.
