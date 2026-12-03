@@ -9,7 +9,7 @@
  *    live menu through the card the server keeps for it, which appears a few seconds after the menu does
  *    (lib/decisionCard linkedMenuCard); until then the card says so. A permission prompt takes an option only.
  *  - The ✕ refuses the menu (the gateway presses Escape on the checked menu), in two clicks.
- *  - 409 (menu vanished or replaced) and 403 come back as a notice on the card.
+ *  - 409 or 404 (the menu is gone) frees the composer. A newer menu keeps the lock. 403 stays a notice.
  *
  * The menu object arrives as a prop from the agents poll (≤10s stale), but the
  * gateway re-checks the LIVE detector on confirm, so a stale render can only
@@ -18,7 +18,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { post, sendAgentKey, dismissAgentMenu } from '../../lib/api';
-import { menuKey as answeredMenuKey } from '../../lib/answeredMenu';
+import { menuKey as answeredMenuKey, menuReplyFrees } from '../../lib/answeredMenu';
 import { useAnsweredMenus } from '../../stores/answeredMenus';
 import { CheckboxMenuAnswer, MultiPartAnswer, QuestionCard } from './MultiPartCard';
 import { canSendWords, linkedMenuCard, withInputKinds, type MenuCardRow } from '../../lib/decisionCard';
@@ -103,11 +103,8 @@ export default function OptionsMenuCard({ agentId, menu, status }: { agentId: st
       }
       const r = await sendAgentKey(agentId, body.option_n!, true, expect);
       if (r.status === 200 && r.ok) { setDone(true); answered(statusAtPick); return null; }
-      if (r.status === 409) {
-        if (r.reason === 'instance_mismatch') return REPLACED;
-        answered(statusAtPick);
-        return GONE;
-      }
+      if (r.reason === 'instance_mismatch') return REPLACED;
+      if (menuReplyFrees(r)) { answered(statusAtPick); return GONE; }
       if (r.status === 403) return r.error || 'That key is not enabled yet.';
       if (r.status === 428) return r.confirm_text || 'Confirmation required — send again.';
       return r.error || 'Could not send — try again.';
@@ -121,11 +118,8 @@ export default function OptionsMenuCard({ agentId, menu, status }: { agentId: st
     try {
       const r = await dismissAgentMenu(agentId, expect);
       if (r.status === 200 && r.ok) { setDismissed(true); answered(statusAtPick); return null; }
-      if (r.status === 409) {
-        if (r.reason === 'instance_mismatch') return REPLACED;
-        answered(statusAtPick);
-        return GONE;
-      }
+      if (r.reason === 'instance_mismatch') return REPLACED;
+      if (menuReplyFrees(r)) { answered(statusAtPick); return GONE; }
       return r.error || 'Could not dismiss — try again.';
     } catch {
       return 'Network error — try again.';

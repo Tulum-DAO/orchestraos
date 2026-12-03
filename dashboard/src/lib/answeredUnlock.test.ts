@@ -3,7 +3,7 @@
 import { test, mock } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { ANSWER_HOLD_MS, answeredHolds, menuKey } from './answeredMenu.ts';
+import { ANSWER_HOLD_MS, answeredHolds, menuKey, menuReplyFrees } from './answeredMenu.ts';
 import { composerGate } from './composerGate.ts';
 
 const src = (p: string) => readFileSync(new URL(p, import.meta.url), 'utf8');
@@ -130,5 +130,19 @@ test('wiring: the list read records when it started; a confirmed dismiss frees t
   assert.match(hook, /\}, \[q\.data, q\.dataUpdatedAt, live\]\);/);
   const card = src('../components/chat/OptionsMenuCard.tsx');
   assert.match(card, /if \(r\.status === 200 && r\.ok\) \{ setDismissed\(true\); answered\(statusAtPick\); return null; \}/);
-  assert.match(card, /if \(r\.reason === 'instance_mismatch'\) return REPLACED;\s*answered\(statusAtPick\);\s*return GONE;/);
+  const frees = /if \(r\.reason === 'instance_mismatch'\) return REPLACED;\s*if \(menuReplyFrees\(r\)\) \{ answered\(statusAtPick\); return GONE; \}/g;
+  assert.equal(card.match(frees)?.length, 2, 'a pick and a dismiss both free the lock on a gone reply, never on a newer menu');
+});
+
+test('a gone reply frees the composer: 404 and 409 do, a newer menu does not', () => {
+  assert.equal(menuReplyFrees({ status: 404 }), true);
+  assert.equal(menuReplyFrees({ status: 409 }), true);
+  assert.equal(menuReplyFrees({ status: 409, reason: 'menu_gone' }), true);
+  assert.equal(menuReplyFrees({ status: 409, reason: 'instance_mismatch' }), false);
+  assert.equal(menuReplyFrees({ status: 404, reason: 'instance_mismatch' }), false);
+  assert.equal(menuReplyFrees({ status: 403 }), false);
+  assert.equal(menuReplyFrees({ status: 428 }), false);
+  assert.equal(menuReplyFrees({ status: 500 }), false);
+  assert.equal(menuReplyFrees({ status: 200 }), false);
+  assert.equal(menuReplyFrees(null), false);
 });
