@@ -248,12 +248,26 @@ build_codex_launch_tail() {
 # servers orchestra installs for its Claude seats, and those expect Claude's payloads.
 GROK_SEAT_ENV="GROK_CLAUDE_HOOKS_ENABLED=false GROK_CLAUDE_MCPS_ENABLED=false GROK_CURSOR_HOOKS_ENABLED=false GROK_CURSOR_MCPS_ENABLED=false"
 
-# The grok seat's mail wake (scripts/grok_mail_watch.py): detached, niced, one per seat (a
-# second copy exits on its lock), and it exits by itself once the seat's session is gone.
+# The grok seat's mail wake (scripts/grok_mail_watch.py): one per seat (a second copy exits on
+# its lock). Where the user unit template grok-mail-watch@.service is installed, start that unit:
+# the fleet beat keeps and stops grok watchers by that unit, so a bare process is invisible to it.
+# systemctl --user needs the user bus, which a tmux/cron shell may not carry. With no unit
+# installed, a detached niced process that exits by itself once the seat's session is gone.
 # ORCHESTRA_GROK_MAIL_WATCH=0 opts out. Fail-soft: never blocks the spawn.
 start_grok_mail_watch() {
     local agent_id="$1" session="$2"
     [[ "${ORCHESTRA_GROK_MAIL_WATCH:-1}" == "0" ]] && { log "  grok: mail watcher off (ORCHESTRA_GROK_MAIL_WATCH=0)"; return 0; }
+    local uid; uid="$(id -u)"
+    local user_bus=(XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$uid}"
+                    DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-unix:path=/run/user/$uid/bus}")
+    if env "${user_bus[@]}" systemctl --user cat grok-mail-watch@.service >/dev/null 2>&1; then
+        if env "${user_bus[@]}" systemctl --user start "grok-mail-watch@${agent_id}.service" >/dev/null 2>&1; then
+            log "  grok: mail watcher started (unit grok-mail-watch@${agent_id})"
+        else
+            warn "  grok: mail watcher not started for $agent_id (unit grok-mail-watch@${agent_id} failed to start)"
+        fi
+        return 0
+    fi
     mkdir -p "$ORCHESTRA_DIR/logs" 2>/dev/null || true
     ( ORCHESTRA_DIR="$ORCHESTRA_DIR" setsid nohup nice -n 19 python3 "$SCRIPT_DIR/scripts/grok_mail_watch.py" \
           --agent "$agent_id" --session "$session" \
