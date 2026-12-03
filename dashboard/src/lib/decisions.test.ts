@@ -165,11 +165,11 @@ test('the same answer to the same menu twice in one turn folds to one row; anoth
   const menu = { options: [{ n: '1', label: 'Replace it' }] };
   const ans = (id: string, at: string, over: Partial<Decision> = {}) => d({ id, kind: 'menu_answer', state: 'answered', question: Q,
     menu, answer: 'answer', option_n: '1', created_at: at, answered_at: at, ...over });
-  const a1 = ans('menu-answer-1796084753454-29', '2026-12-01T00:25:53.000Z');
-  const a2 = ans('menu-answer-1796085084843-30', '2026-12-01T00:31:24.000Z');
+  const a1 = ans('menu-answer-1-29', '2026-12-01T00:25:53.000Z');
+  const a2 = ans('menu-answer-2-30', '2026-12-01T00:31:24.000Z');
   const nodes = [tools('ask', '2026-12-01T00:25:12Z'), node('reply', '2026-12-01T00:35:40Z')];
   const out = keys(interleave(nodes, [a1, a2]));
-  assert.deepEqual(out.filter((k) => k.startsWith('menu-answer')), ['menu-answer-1796084753454-29'], 'one Chose row, the first');
+  assert.deepEqual(out.filter((k) => k.startsWith('menu-answer')), ['menu-answer-1-29'], 'one Chose row, the first');
   assert.equal(out.length, 3);
   assert.equal(keys(interleave(nodes, [a1, ans('b', '2026-12-01T00:31:24Z', { option_n: '2' })])).length, 4);
   assert.equal(keys(interleave(nodes, [a1, ans('c', '2026-12-01T00:31:24Z', { answer_text: 'only for enterprise' })])).length, 4);
