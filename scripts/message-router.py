@@ -2459,6 +2459,37 @@ def _session_generation_retired(session: str, db_path=None) -> bool:
         return False
 
 
+#: A boot alias is not paged DOWN this long after its generation was promoted: the swap renames its pane to the root
+#: moments after the promotion, so a probe in between reads the alias as gone (gm msg_1121ecc1, 12-03).
+PROMOTED_ALIAS_GRACE_S = 300
+
+
+def _promoted_alias_head(session: str, now: float, db_path=None):
+    """(live_session, seconds_since_promotion or None) when `session` is a '<root>-gN' / '-genN' boot alias whose
+    generation is its root's CANONICAL head: a promoted green, whose pane the swap renames to the root. The canonical
+    row names the session the seat lives in now. None for any other name, and on any read error (page as before)."""
+    m = re.match(r"^(.+)-g(?:en)?(\d+)$", session or "")
+    if not m:
+        return None
+    try:
+        c = sqlite3.connect(f"file:{db_path or _registry_db_path()}?mode=ro", uri=True, timeout=3)
+        try:
+            row = c.execute("SELECT c.tmux_session, g.promoted_at FROM canonical c "
+                            "JOIN generations g ON g.id = c.generation_id WHERE c.root = ? AND g.generation = ?",
+                            [m.group(1), int(m.group(2))]).fetchone()
+        finally:
+            c.close()
+    except Exception:  # noqa: BLE001 - unreadable DB = no signal: page as before
+        return None
+    if not row:
+        return None
+    try:
+        ago = now - datetime.fromisoformat(str(row[1]).replace("Z", "+00:00")).timestamp()
+    except (TypeError, ValueError):
+        ago = None
+    return (row[0] or session), ago
+
+
 def page_seat_down(down_state: dict, seat: str, held: int, now: float,
                    first_seen_down: float, agent: str | None = None) -> bool:
     """PAGE that `seat` is down, to its escalation — never to itself. Carries the facts so the
@@ -2477,6 +2508,21 @@ def page_seat_down(down_state: dict, seat: str, held: int, now: float,
             rec["retired_quiet_logged"] = True
             log(f"[down-page] {seat} is a retired generation (the swap ended it): not paged")
         return False
+    # A promoted green's boot alias: the probe reads the pane the swap is renaming. Never paged in the first minutes
+    # after the promotion; after that, only when the session the canonical row names is down too.
+    head = _promoted_alias_head(seat, now)
+    if head:
+        live, ago = head
+        if ago is not None and ago < PROMOTED_ALIAS_GRACE_S:
+            if not rec.get("promoted_quiet_logged"):
+                rec["promoted_quiet_logged"] = True
+                log(f"[down-page] {seat} was promoted {int(ago)}s ago (its pane moves to {live}): not paged")
+            return False
+        if live != seat and not seat_is_down(live):
+            if not rec.get("promoted_quiet_logged"):
+                rec["promoted_quiet_logged"] = True
+                log(f"[down-page] {seat} is a promoted alias; the seat answers as {live}: not paged")
+            return False
     if now - rec.get("paged_at", 0) < DOWN_PAGE_REPEAT_S:
         return False
     rec["paged_at"] = now
