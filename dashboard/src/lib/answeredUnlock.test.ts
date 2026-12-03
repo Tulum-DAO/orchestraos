@@ -91,7 +91,8 @@ test('wiring: every answer path on the chat card frees the lock; the page passes
   assert.match(card, /const dismiss = async \(\): Promise<string \| null> => \{\s*const statusAtPick = atPick\.current;/);
   assert.match(card, /if \(r\.status === 200 && r\.ok\) \{ setDone\(true\); answered\(statusAtPick\); return null; \}/);
   assert.match(card, /\/answer`, body\);[\s\S]{0,240}setDone\(true\);\s*answered\(statusAtPick\);\s*return null;/);
-  assert.match(card, /const beginAnswer = \(\) => \{ const at = atPick\.current; return \(\) => answered\(at\); \};/);
+  // The finisher says whether the send went through; only one that did is recorded (a failed one frees `sent`).
+  assert.match(card, /const beginAnswer = \(\) => \{ setSent\(true\); const at = atPick\.current; return \(ok = true\) => \{ if \(ok\) answered\(at\); else setSent\(false\); \}; \};/);
   assert.match(card, /<MultiPartAnswer [^>]*beginAnswer=\{beginAnswer\} \/>/);
   assert.match(card, /<CheckboxMenuAnswer [\s\S]*?beginAnswer=\{beginAnswer\} \/>/);
   assert.match(src('../components/chat/TranscriptChatView.tsx'), /<OptionsMenuCard [^>]*menu=\{pendingMenu\} status=\{state\} \/>/);

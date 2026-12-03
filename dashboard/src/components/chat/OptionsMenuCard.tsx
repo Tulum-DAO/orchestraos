@@ -22,7 +22,7 @@ import { post, sendAgentKey, dismissAgentMenu } from '../../lib/api';
 import { menuKey as answeredMenuKey, menuReplyFrees } from '../../lib/answeredMenu';
 import { useAnsweredMenus } from '../../stores/answeredMenus';
 import { CheckboxMenuAnswer, MultiPartAnswer, QuestionCard } from './MultiPartCard';
-import { canSendWords, linkedMenuCard, withInputKinds, type MenuCardRow } from '../../lib/decisionCard';
+import { canSendWords, keptMenuCard, linkedMenuCard, withInputKinds, type MenuCardRow } from '../../lib/decisionCard';
 import { onePart, singleBody, type PartAnswer } from '../../lib/multiPart';
 
 export interface PendingMenuOption { n: string; label: string; detail?: string; input_kind?: string }
@@ -40,6 +40,9 @@ export interface PendingMenu {
   part_count?: number;
   /** Tick-boxes: one tap only ticks. The card posts every tick at once. */
   checkbox?: boolean;
+  /** The bridged menu's id, the same value as its card row's op_key (#836): the card is found by it, never by words
+   *  another menu also shows. Absent on a permission prompt, a codex or answer-in-terminal menu and part 2+. */
+  op_key?: string | null;
 }
 
 const GONE = 'Menu is gone — answered elsewhere.';
@@ -76,12 +79,18 @@ export default function OptionsMenuCard({ agentId, menu, status }: { agentId: st
     refetchInterval: 5000,
     enabled: !isPermission && !done && !dismissed,
   });
-  const found = isPermission ? undefined : linkedMenuCard(cardsQ.data?.items ?? [], agentId, menu.question);
+  const found = isPermission ? undefined : linkedMenuCard(cardsQ.data?.items ?? [], agentId, menu.question, menu.op_key);
   // The server's card for this menu, kept once seen: a send marks it answered before its reply comes back, and the
   // next refresh then no longer lists it as pending; the card being answered must not lose it mid-send.
+  // Only for a send of ITS OWN: a kept card the list now shows answered, or no longer lists at all (an answered bridged
+  // card drops out of the pending list), while this card sent nothing was answered elsewhere, and a same-words menu
+  // re-asked on that row is not this card's to answer.
   const [seen, setSeen] = useState<{ key: string; card: MenuCardRow } | null>(null);
-  if (found && (seen?.key !== menuKey || seen.card.id !== found.id)) setSeen({ key: menuKey, card: found });
-  const card = found ?? (seen?.key === menuKey ? seen.card : undefined);
+  const [sent, setSent] = useState(false);
+  if (found && (seen?.key !== menuKey || seen.card.id !== found.id)) { setSeen({ key: menuKey, card: found }); setSent(false); }
+  const keptNow = seen ? cardsQ.data?.items.find((i) => i.id === seen.card.id) : undefined;
+  const card = found ?? keptMenuCard(seen, menuKey, menu.op_key,
+    !sent && !!cardsQ.data && (!keptNow || (keptNow.status ?? 'pending') !== 'pending'));
   const expect = { question: menu.question, context: menu.context ?? '' };
   const options = withInputKinds<PendingMenuOption>(menu.options);
   // A permission prompt takes an option only; words go only where the menu has a write-in.
@@ -133,7 +142,16 @@ export default function OptionsMenuCard({ agentId, menu, status }: { agentId: st
     }
   };
 
-  const beginAnswer = () => { const at = atPick.current; return () => answered(at); };
+  // A send holds the kept card while it goes; one that did not go through lets it go.
+  const submitCard = async (answers: PartAnswer[]): Promise<string | null> => {
+    setSent(true);
+    const problem = await submit(answers);
+    if (problem !== null) setSent(false);
+    return problem;
+  };
+
+  // `sent` holds the kept card for this send; a send that did not go through lets it go.
+  const beginAnswer = () => { setSent(true); const at = atPick.current; return (ok = true) => { if (ok) answered(at); else setSent(false); }; };
 
   if (menu.multipart) {
     return (
@@ -156,7 +174,7 @@ export default function OptionsMenuCard({ agentId, menu, status }: { agentId: st
     <div className="mt-1">
       <QuestionCard key={menuKey} title={isPermission ? 'Permission' : 'The agent is asking'}
         context={menu.context ? <div className="text-px13 font-mono break-words text-card-foreground/85">{menu.context}</div> : null}
-        parts={parts} onSubmit={submit} onDismiss={dismiss} dismissed={dismissed}
+        parts={parts} onSubmit={submitCard} onDismiss={dismiss} dismissed={dismissed}
         report={{ id: card?.id ?? `menu:${agentId}`, kind: isPermission ? 'permission' : 'menu', from: agentId,
           summary: menu.context ?? null }} />
     </div>
