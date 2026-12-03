@@ -8,7 +8,7 @@ import { registeredAgent, promptPathFor, inboxDirFor, isSafeAgentId } from '../l
 // The prompt routes' own root, unchanged from before (they never used state-reader's data dir).
 // Seat prompts are CODE (prompts/<id>.md in the checkout, read by spawn-agent.sh and seats.py), not data.
 const PROMPT_ORCH = () => process.env.ORCHESTRA_ROOT || CODE_ROOT;   // read per call: tests point it at a temp tree
-import { getTmuxSessionNames, paneCommand } from '../services/tmux-monitor.js';
+import { getTmuxSessionNamesAsync, paneCommandAsync } from '../services/tmux-monitor.js';
 import { getUnifiedAgentStatus, spawnAgent, killAgent, getMacStatus, getMacSessionsCache, isThisHost } from '../services/cross-machine.js';
 import { logInteraction } from '../services/learning.js';
 import { isTranscriptActive } from '../services/transcript-activity.js';
@@ -19,6 +19,8 @@ import { hierarchyFieldsFor } from './agentHierarchy.js';
 import { applyIdentityPrecedence, resolveMachineAndLiveness, discoverUnregistered, baseAgentId } from './agents-identity.js';
 import { loadConfig, dataDir } from '../lib/config.js';
 import { readGatewayToken } from '../lib/gateway-token.js';
+import { injectRefusalReply, wantsHeld, type GatewayInjectReply } from '../lib/injectReply.js';
+import { createPaneNotes } from '../lib/stoppedPaneNote.js';
 import { resolveSpecialKey } from '../lib/special-keys.js';
 import { actingAgent, principal, installRole, changedBy, tailscaleLogin } from '../lib/principal.js';
 import { agentScopeParam, canPrincipalSeeAgent } from '../lib/agent-scope.js';
@@ -30,6 +32,7 @@ import { readSeatSettings, writeSeatSettings, cleanSettingsChange, seatHistory, 
 import { getProjectsKnowledge } from '../services/state-reader.js';
 import { gatewayUrl } from '../lib/gateway-url.js';
 import { gatewayChips } from '../lib/gatewayChips.js';
+import { getNeedsYou, needsYouActionable, buildNeedsYou, detectorNeedsYou, countPendingApprovalsByAgent, countInboxByAgent, peekPendingQuestionsByAgent, lookupCount } from '../services/needs-you-store.js';
 import { sessionFor, held, deliverNow, defaultDeliverNowDeps } from '../lib/deliverNow.js';
 import { MODEL_PUT_TIMEOUT_MS, parseModelPut } from '../lib/agentModelPut.js';
 import { headlessSeats } from '../services/status-stream.js';
@@ -65,7 +68,7 @@ function mergeDetector(agent: AgentEntry, d: DetectorStatus | undefined): void {
     agent.activity = 'Working (transcript active; detector reported idle)';
   }
   agent.tool = d.tool || '';
-  agent.context_pct = d.context_pct || '';
+  applyContextPct(agent, d.context_pct);
   agent.confidence = d.confidence;
   agent.state_age_s = d.state_age_s;
   if (d.stranded) agent.stranded = d.stranded;
@@ -75,7 +78,8 @@ function mergeDetector(agent: AgentEntry, d: DetectorStatus | undefined): void {
   // Additive + nullable; list rows also get a boolean has_pending_menu for chips/
   // badges (full menu object still rides for the detail fetch / OptionsCard).
   agent.pending_menu = (d.pending_menu as any) ?? null;
-  agent.has_pending_menu = !!d.pending_menu;
+  // Agree with the stream / store: the gateway's boolean counts even when the screen was not fetched.
+  agent.has_pending_menu = !!(d.pending_menu || d.has_pending_menu);
   // 'waiting_permission' is the detector's state for ANY dialog held on screen, a question menu included; this says
   // which, so no client reads a question as a permission prompt (recording 12-03 10:21, gm msg_1c44be46).
   agent.waiting_for = waitingFor(d);
@@ -124,6 +128,76 @@ export function hiddenFromListing(args: {
 }
 
 const router = Router();
+
+// Short in-memory cache for GET / — the list is expensive (registry + state files + identity),
+// and the dashboard used to poll it every 3s. Live status now arrives on /api/status/stream;
+// this cache stops overlapping polls from repeating the same work. Keyed by principal so
+// a scoped user can never be served another person's list.
+const AGENTS_LIST_TTL_MS = 2500;
+const agentsListCache = new Map<string, { at: number; body: unknown }>();
+function agentsListCacheKey(req: Request): string {
+  const p = principal(req);
+  if (!p) return 'anon';
+  const scope = Array.isArray(p.allowedAgents) ? p.allowedAgents.slice().sort().join(',') : String(p.allowedAgents);
+  return `${p.username}|${p.role}|${scope}|${p.clientScope || ''}`;
+}
+function peekAgentsList(req: Request): unknown | null {
+  const hit = agentsListCache.get(agentsListCacheKey(req));
+  if (!hit) return null;
+  if (Date.now() - hit.at > AGENTS_LIST_TTL_MS) { agentsListCache.delete(agentsListCacheKey(req)); return null; }
+  return hit.body;
+}
+function rememberAgentsList(req: Request, body: unknown): void {
+  agentsListCache.set(agentsListCacheKey(req), { at: Date.now(), body });
+}
+
+// Last known context % per id/session, so a later detector row that omits it cannot wipe the figure.
+const lastContextPct = new Map<string, string>();
+function applyContextPct(agent: AgentEntry, incoming?: string): void {
+  const keys = [agent.tmux_session, agent.id].filter((k): k is string => !!k);
+  const next = incoming && String(incoming).trim() ? String(incoming) : '';
+  if (next) {
+    for (const k of keys) lastContextPct.set(k, next);
+    agent.context_pct = next;
+    return;
+  }
+  const kept = keys.map((k) => lastContextPct.get(k)).find((v) => !!v);
+  if (kept) agent.context_pct = kept;
+}
+
+// Last-message times for identity decoration: never run sync sqlite on the request path once warm.
+async function readLastMessages(): Promise<Map<string, string>> {
+  const { queryDb } = await import('../lib/db.js');
+  const last = queryDb<{ a: string; t: string }>(
+    'SELECT a, MAX(t) AS t FROM (SELECT from_agent AS a, created_at AS t FROM messages '
+    + 'UNION ALL SELECT to_agent AS a, created_at AS t FROM messages) GROUP BY a');
+  return new Map(last.map((r) => [r.a, r.t]));
+}
+let lastMessageCache: Map<string, string> | null = null;
+let lastMessageRefresh: Promise<void> | null = null;
+function scheduleLastMessageRefresh(): void {
+  if (lastMessageRefresh) return;
+  lastMessageRefresh = (async () => {
+    try {
+      await new Promise<void>((r) => setImmediate(r));
+      lastMessageCache = await readLastMessages();
+    } catch { /* keep last */ }
+    finally { lastMessageRefresh = null; }
+  })();
+}
+// The first list after a start reads in the route (cold cache): an empty map would sort every project group as silent.
+async function lastMessages(): Promise<Map<string, string>> {
+  if (!lastMessageCache) {
+    try { lastMessageCache = await readLastMessages(); } catch { return new Map(); }
+    return lastMessageCache;
+  }
+  scheduleLastMessageRefresh();
+  return lastMessageCache;
+}
+
+// What a stopped seat's pane is running, from a short cache refreshed in the background (lib/stoppedPaneNote.ts).
+const paneNotes = createPaneNotes(paneCommandAsync);
+
 // Every /:id route on this router is scoped to the caller's principal — the same rule GET /
 // applies (lib/agent-scope.ts). Registered as a param handler so a /:id route added later is
 // scoped without anyone remembering to; an out-of-scope id gets the same 404 as an unknown one.
@@ -161,6 +235,8 @@ function getAgentDescriptions(): Record<string, string> {
 
 router.get('/', async (_req: Request, res: Response) => {
   try {
+    const cached = peekAgentsList(_req);
+    if (cached) { res.json(cached); return; }
     const registry = getRegistry() as Record<string, unknown> | null;
     const agentDefs = (registry?.agents ?? {}) as Record<string, Record<string, unknown>>;
     // DB-first under cutover (DEC-1788554471): registry.json flaps on foreign-branch
@@ -202,7 +278,7 @@ router.get('/', async (_req: Request, res: Response) => {
     const inboxCounts = getInboxCounts();
 
     // Fast path: get local VPS tmux sessions (instant, no SSH)
-    const localSessions = getTmuxSessionNames();
+    const localSessions = await getTmuxSessionNamesAsync();
 
     // Start unified status in background (may include Mac SSH probe)
     // Don't await — use cached data for immediate response
@@ -387,7 +463,7 @@ router.get('/', async (_req: Request, res: Response) => {
     // Unify on the canonical v2 detector (VPS sessions). Served from a 15s
     // stale-while-revalidate cache — never blocks the request on the ~9s scan.
     try {
-      const detector = await getDetectorStates();
+      const detector = await getDetectorStates(0);
       // Cold start (no scan yet): apply NOTHING — legacy fields stand, and the
       // no-session reclassification below must not fire off an empty snapshot.
       if (detector.size > 0) {
@@ -413,18 +489,20 @@ router.get('/', async (_req: Request, res: Response) => {
           } else {
             // Session exists but holds no claude process (service pane or
             // shell) — same semantics as the detector/gateway: stopped.
+            // Say what IS true: the session is up (so never Spawn a second one; open it). Never await
+            // tmux here: a sequential 3s timeout per unmatched session blocked GET /api/agents (and the
+            // event loop), so the pane's command comes from a cache refreshed in the background.
             agent.status = 'stopped';
-            // Say what IS true: the session is up (so never Spawn a second one; open it). An
-            // operator read "red dot + Spawn" as a dead gm while `tmux ls` showed it attached.
-            const cmd = paneCommand(agent.tmux_session);
-            agent.pane_command = cmd;
-            agent.activity = cmd
-              ? `Session up, but its screen is running ${cmd}, not the agent CLI`
-              : 'Session up, CLI not detected';
+            const note = paneNotes.note(agent.tmux_session);
+            agent.pane_command = note.pane_command;
+            agent.activity = note.activity;
           }
         }
       }
     } catch { /* detector unavailable -> legacy fields stand */ }
+    for (const agent of allAgents) {
+      if (!agent.context_pct) applyContextPct(agent, '');
+    }
 
     // The live step (services/live-step.ts), for the cards' line: a headless seat from its supervisor log, a tmux seat
     // from its open chat stream's step when one is open (its transcript: the call's own description), else the pane
@@ -477,29 +555,48 @@ router.get('/', async (_req: Request, res: Response) => {
       }
     }
 
-    // The one status chip every surface draws, computed by the gateway (lib/gatewayChips.ts).
+    // The one status chip every surface draws, computed by the gateway (lib/gatewayChips.ts),
+    // then lifted to needs_you when the shared store says this seat still needs the operator.
     const chips = gatewayChips.current();
+    const approvals = countPendingApprovalsByAgent();
+    const inbox = countInboxByAgent();
+    const questions = peekPendingQuestionsByAgent();
     for (const a of visibleAgents) {
+      const ids = [baseAgentId(a.id), a.id, (a as any).tmux_session].filter((x): x is string => !!x);
+      const stored = ids.map((id) => getNeedsYou(id)).find((c) => !!c);
+      // Approvals / inbox / questions come from the same cached sources the poller writes into
+      // the store, so /api/agents stays accurate even when no SSE client is driving the poller.
+      // Menus stay on the last computed store value (or the current flag if the store is cold).
+      const menus = stored?.menus ?? (a.has_pending_menu ? 1 : 0);
+      const needs = buildNeedsYou({
+        approvals: lookupCount(approvals, ...ids),
+        menus,
+        questions: lookupCount(questions, ...ids),
+        inbox: lookupCount(inbox, ...ids) || a.inbox_count || 0,
+        other: detectorNeedsYou(a.status) && menus === 0 ? 1 : 0,
+      });
+      (a as any).needs_you = needs;
+      if (needs.menus > 0) a.has_pending_menu = true;
       const c = chips.get(baseAgentId(a.id)) || chips.get(a.id);
-      if (c) (a as any).chip = c;
+      if (needsYouActionable(needs) && c && c.kind !== 'external') {
+        (a as any).chip = { ...c, status: 'needs_you' };
+      } else if (c) {
+        (a as any).chip = c;
+      }
     }
 
     // Each agent's project (projects.json, inherited up reports_to), its name and full name ("Demo · dev"), and when
     // it last sent or got a message, for the sidebar's project groups and their order (lib/agentIdentity.ts).
     try {
-      const { queryDb } = await import('../lib/db.js');
-      const last = queryDb<{ a: string; t: string }>(
-        'SELECT a, MAX(t) AS t FROM (SELECT from_agent AS a, created_at AS t FROM messages '
-        + 'UNION ALL SELECT to_agent AS a, created_at AS t FROM messages) GROUP BY a');
       decorateIdentity(visibleAgents as any, {
         knowledge: getProjectsKnowledge(), names: readSeatNames(dataDir()),
-        lastMessage: new Map(last.map((r) => [r.a, r.t])), registry: agentDefs as any,
+        lastMessage: await lastMessages(), registry: agentDefs as any,
       });
     } catch (e) { console.error(`[agents] identity decoration skipped: ${e}`); }
 
     const visibleOnline = visibleAgents.filter((a) => a.tmux_alive).length;
 
-    res.json({
+    const body = {
       agents: visibleAgents,
       total: visibleAgents.length,
       online: visibleOnline,
@@ -507,7 +604,9 @@ router.get('/', async (_req: Request, res: Response) => {
       non_tmux_claude: nonTmuxInstances,
       non_tmux_count: nonTmuxInstances.length,
       detector_age_ms: detectorCacheAgeMs(),
-    });
+    };
+    rememberAgentsList(_req, body);
+    res.json(body);
   } catch (err) {
     res.status(500).json({ error: 'Failed to load agents', detail: String(err) });
   }
@@ -702,18 +801,19 @@ router.get('/:id', async (req: Request, res: Response) => {
     const state = states[id] || {};
     const inboxCounts = getInboxCounts();
     const tmuxSession = (def.tmux_session as string) || id;
+    const localSessions = await getTmuxSessionNamesAsync();
 
     const agent = {
       id,
       ...def,
       ...state,
-      tmux_alive: getTmuxSessionNames().has(tmuxSession),
+      tmux_alive: localSessions.has(tmuxSession),
       inbox_count: inboxCounts[id] || 0,
     } as unknown as AgentEntry;
 
     // Same canonical detector truth as the fleet list (cached; non-blocking).
     try {
-      if (isThisHost(def.machine as string | undefined) || getTmuxSessionNames().has(tmuxSession)) {
+      if (isThisHost(def.machine as string | undefined) || localSessions.has(tmuxSession)) {
         const detector = await getDetectorStates();
         mergeDetector(agent, detector.get(tmuxSession));
       }
@@ -878,8 +978,8 @@ function captureTmux(session: string, machine: string, lines: number = 50): stri
 // ~/.config/jarvis path only as a fallback. A fresh install has no ~/.config/jarvis at all.
 const GATEWAY_URL = gatewayUrl();  // #84 class: env, then [gateway] in orchestra.toml
 
-async function gatewayInject(session: string, text: string, force: boolean):
-    Promise<{ delivered: boolean; busy?: boolean; reason?: string; state?: string; activity?: string }> {
+async function gatewayInject(session: string, text: string, force: boolean, hold = false):
+    Promise<GatewayInjectReply> {
   const token = readGatewayToken();
   if (!token) throw new Error('gateway token unavailable');
   const resp = await fetch(`${GATEWAY_URL}/agent-message`, {
@@ -887,12 +987,16 @@ async function gatewayInject(session: string, text: string, force: boolean):
     headers: { 'Authorization': `Bearer ${token}`, 'Content-Type': 'application/json',
       // A person typed this (the dashboard terminal): the gateway counts it as the operator's.
       'X-Actor': 'operator:web' },
-    body: JSON.stringify({ session, text, force }),
+    // hold: the dashboard asked for held answers (accepts:['held']); the gateway then keeps what it cannot type now.
+    body: JSON.stringify({ session, text, force, ...(hold ? { accepts: ['held'] } : {}) }),
     signal: AbortSignal.timeout(25000),
   });
   const body: any = await resp.json().catch(() => ({}));
   return {
     delivered: !!body.delivered,
+    held: !!body.held,
+    hold_failed: resp.status === 503 && !!body.hold_failed,
+    message_id: typeof body.message_id === 'string' ? body.message_id : undefined,
     busy: !!body.busy,
     reason: body.reason,
     state: body.state,
@@ -1059,12 +1163,11 @@ router.post('/:id/inject', async (req: Request, res: Response) => {
       // VPS: the ONE verified transport (same as iOS). It gates on agent
       // state, never pastes over typed input, and verifies the submit —
       // the raw-send "extra Enter" hack is obsolete on this path.
-      const r = await gatewayInject(session, text, !!req.body.force);
+      const r = await gatewayInject(session, text, !!req.body.force, wantsHeld(req.body));
       if (!r.delivered) {
-        res.status(r.busy ? 409 : 502).json({
-          injected: false, busy: !!r.busy, reason: r.reason,
-          state: r.state, activity: r.activity,
-        });
+        // Held (a 200 that says so), or the old 409 busy / 502 refusal: lib/injectReply.ts.
+        const reply = injectRefusalReply(r);
+        res.status(reply.status).json(reply.body);
         return;
       }
     } else {
