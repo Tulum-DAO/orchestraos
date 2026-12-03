@@ -68,6 +68,20 @@ test('only a real answer clears the menu: 200, not ok:false, not a dry run', () 
   assert.equal(menuWasAnswered({ status: 428, body: { ok: false, needs_confirm: true } }), false);
 });
 
+test('a 200 that says the answer did not land leaves the menu up', () => {
+  // The armed multi-part replay stopped with the menu still on screen: the answer is only on record.
+  assert.equal(menuWasAnswered({ status: 200, body: { ok: true, armed: true, durable: true, delivered: false,
+    delivery: 'unverified_submit' } }), false);
+  assert.equal(menuWasAnswered({ status: 200, body: { ok: true, armed: true, durable: true, delivered: false,
+    delivery: 'send_failed' } }), false);
+  // A retry of an answer already on record typed nothing now.
+  assert.equal(menuWasAnswered({ status: 200, body: { ok: true, durable: true, already: true, delivered: false } }), false);
+  // The menu had already left the screen: nothing is waiting there any more.
+  assert.equal(menuWasAnswered({ status: 200, body: { ok: true, armed: true, durable: true, delivered: false,
+    delivery: 'menu_gone' } }), true);
+  assert.equal(menuWasAnswered({ status: 200, body: { ok: true, armed: true, durable: true, delivered: true } }), true);
+});
+
 // ---- the live module against a fake gateway ----
 const MENU = menu('options');
 let now = 5_000_000;

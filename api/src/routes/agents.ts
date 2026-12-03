@@ -1057,9 +1057,12 @@ export function menuAnswerActor(who?: string | null): string {
   return `operator:web${name ? ':' + name : ''}`;
 }
 
-/** Whether a gateway answer reply means the menu was answered on screen: 200, not ok:false, not a dry run. */
+/** Whether a gateway answer reply means the menu was answered on screen: 200, not ok:false, not a dry run, and not
+ *  a 200 that says it did not land (delivered:false: the replay stopped with the menu still up, or a retry of an
+ *  answer already on record), unless the menu had already left the screen (delivery menu_gone). */
 export function menuWasAnswered(r: { status: number; body: any }): boolean {
-  return r.status === 200 && r.body?.ok !== false && r.body?.armed !== false;
+  if (r.status !== 200 || r.body?.ok === false || r.body?.armed === false) return false;
+  return r.body?.delivered !== false || r.body?.delivery === 'menu_gone';
 }
 
 async function gatewayKey(session: string, key: string, confirm: boolean, expect: MenuExpect | null, actor: string,
