@@ -11,7 +11,7 @@ interface PendingSendsState {
   rows: Record<string, Row[]>;
   add: (p: PendingSend) => void;
   /** The server answered a bubble. Clearing `accepted` starts its idle-backstop life from now. */
-  update: (agentId: string, id: string, patch: Partial<Pick<PendingSend, 'kind' | 'text' | 'pointer' | 'reason' | 'tooltip' | 'accepted'>>) => void;
+  update: (agentId: string, id: string, patch: Partial<Pick<PendingSend, 'kind' | 'text' | 'pointer' | 'reason' | 'tooltip' | 'accepted' | 'unconfirmed'>>) => void;
   /** Nothing was sent: the bubble goes. */
   remove: (agentId: string, id: string) => void;
   /** The conversation's rows changed: remember them, and retire the bubbles they confirm. */

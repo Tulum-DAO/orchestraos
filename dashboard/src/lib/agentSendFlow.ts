@@ -31,7 +31,7 @@ export interface ComposerSendResult {
   composer_text?: string;
   stranded?: { text?: string; age_s?: number };
   /** Present when the server accepted it: the bubble to show in place of the box's text. */
-  pending?: { text: string; kind: PendingKind; pointer?: string; tooltip?: string };
+  pending?: { text: string; kind: PendingKind; pointer?: string; tooltip?: string; unconfirmed?: boolean };
 }
 
 /** How long a named send may stay "accepted" before the bubble says it is not confirmed yet. */
@@ -172,7 +172,7 @@ export async function sendFromComposer(
     // Only a send the server already saved (202) stays Queued when its status never becomes a delivery.
     // A lost POST answer, with no 202, keeps the words in the box.
     if (fromAccepted && isUnknown(result) && requiresProbe(result.reason)) {
-      return { ok: true, pending: { text: sent, kind: 'sent', pointer, tooltip: UNCONFIRMED_TIP } };
+      return { ok: true, pending: { text: sent, kind: 'sent', pointer, tooltip: UNCONFIRMED_TIP, unconfirmed: true } };
     }
     if (network && probe === null) {
       return { ok: false, note: "Can't reach the server — your message is still here. Check the conversation before sending again." };
@@ -180,7 +180,7 @@ export async function sendFromComposer(
     return { ok: false, note: COULDNT_CONFIRM };
   }
 
-  // A definite refusal or failure from the server: nothing was delivered.
-  // The same id with other words: the server's sentence, and the next send gets a new id.
-  return { ok: false, note: describeSendState(result) || 'Not sent.', ...(result.reason === 'send_id_reused' ? { forgetSendId: true } : {}) };
+  // A definite failure: nothing was delivered. The next send of these words takes a new id, so Send
+  // again does not replay this answer. Unknown, a dropped connection, and a refusal keep theirs.
+  return { ok: false, note: describeSendState(result) || 'Not sent.', forgetSendId: true };
 }

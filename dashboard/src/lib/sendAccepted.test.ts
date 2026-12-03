@@ -153,6 +153,17 @@ test('rowAnswer: the stored POST answer with its status; accepted is not an answ
   assert.equal(rowAnswer({ client_send_id: ID, state: 'refused' })?.httpStatus, 400);
 });
 
+test('wiring: a normal send shows its bubble before the request, and a failure does not keep the id', () => {
+  const box = src('components/chat/ChatInput.tsx');
+  const normal = box.slice(box.indexOf('if (!force) {'), box.indexOf('const forcedId'));
+  assert.ok(normal.indexOf("kind: 'sending'") >= 0 && normal.indexOf("kind: 'sending'") < normal.indexOf('res = await onSend'), 'the bubble exists before the request');
+  assert.match(normal, /putBack\(!res\.forgetSendId\)/);
+  assert.match(normal, /const live = controlled \? getTextRef\.current\(\) : readDraft\(agentId\)\.text;/);
+  assert.match(box, /useEffect\(\(\) => \{ forgetIfEdited\(agentId, text\); \}, \[agentId, text\]\);/);
+  assert.match(src('stores/pendingSends.ts'), /p\.kind === 'sending' && patch\.kind && patch\.kind !== 'sending'/);
+  assert.match(src('lib/pendingSends.ts'), /p\.kind === 'sending' \|\| p\.accepted \|\| p\.unconfirmed/);
+});
+
 test('wiring: the chat box turns its sending bubble Queued on accepted; both composers pass it through', () => {
   const box = src('components/chat/ChatInput.tsx');
   assert.match(box, /const onAccepted = \(p: PendingAnswer\) => \{ if \(!hasLanded\(pendingId\)\) usePendingSends\.getState\(\)\.update\(sendAgent, pendingId, pendingFields\(p\)\); \};/);
@@ -168,15 +179,19 @@ test('the idle backstop keeps an accepted bubble (up to 2 min), drops it once an
   const acc: PendingSend = { id: 'p1', agentId: 'a', display: 'Update', text: 'Update', createdAt: t0,
     ...pendingFields({ text: 'Update', kind: 'sent', tooltip: ACCEPTED_TIP, accepted: true }) } as PendingSend;
   const later = t0 + IDLE_BACKSTOP_MS + 10_000;
-  assert.equal(afterIdle([acc], true, later, later - 1000).length, 1, 'still being typed: kept');
-  assert.equal(afterIdle([acc], true, t0 + 2 * 60_000 + 1, t0 + 2 * 60_000).length, 0, 'gives up with the send');
+  assert.equal(afterIdle([acc], true, later).length, 1, 'still being typed: kept');
+  assert.equal(afterIdle([acc], true, t0 + 2 * 60_000 + 1).length, 0, 'gives up with the send');
   const answered = { ...acc, tooltip: undefined, accepted: undefined };
-  assert.equal(afterIdle([answered], true, later, later - 1000).length, 0, 'answered, unmatched, idle: the old backstop');
+  assert.equal(afterIdle([answered], true, later).length, 0, 'answered, unmatched, idle: the old backstop');
+  const flagged = { ...acc, accepted: undefined, tooltip: 'still here', unconfirmed: true };
+  assert.equal(afterIdle([flagged], true, later).length, 1, 'kept by the flag, whatever the tip says');
+  const byCopy = { ...acc, accepted: undefined, tooltip: 'Not confirmed yet: leftover', unconfirmed: undefined };
+  assert.equal(afterIdle([byCopy], true, later).length, 0, 'the tip words alone do not hold it');
 });
 
 test('wiring: a settled answer clears the accepted tip and hold (both settle branches)', () => {
   const box = src('components/chat/ChatInput.tsx');
-  assert.match(box, /const SETTLED = \{ tooltip: undefined, accepted: undefined \} as const;/);
+  assert.match(box, /const SETTLED = \{ tooltip: undefined, accepted: undefined, unconfirmed: undefined \} as const;/);
   assert.equal(box.match(/\{ \.\.\.SETTLED, \.\.\.\(res\.pending \? pendingFields\(res\.pending\) : \{ kind: 'sent' \}\) \}/g)?.length, 2);
 });
 

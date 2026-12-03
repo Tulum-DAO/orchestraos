@@ -28,6 +28,8 @@ export interface PendingSend extends Echo {
   tooltip?: string;
   /** Saved by the server and still being typed: the idle backstop keeps it like a send in flight. */
   accepted?: boolean;
+  /** A saved send whose status never became a delivery. Held like an in-flight send, apart from the tip words. */
+  unconfirmed?: boolean;
   reason?: string;
   createdAt: number;
   /** The agent has been seen not idle since this was sent, so its next idle means the turn that
@@ -46,15 +48,16 @@ export function pendingLabel(kind: PendingKind): string | null {
   return null;
 }
 
-export interface PendingAnswer { text: string; kind: PendingKind; pointer?: string; reason?: string; tooltip?: string; accepted?: boolean; messageId?: string }
+export interface PendingAnswer { text: string; kind: PendingKind; pointer?: string; reason?: string; tooltip?: string; accepted?: boolean; unconfirmed?: boolean; messageId?: string }
 
 /** The fields a bubble takes from its answer. */
-export function pendingFields(a: PendingAnswer): Pick<PendingSend, 'kind' | 'text' | 'pointer' | 'reason' | 'tooltip' | 'accepted'> {
+export function pendingFields(a: PendingAnswer): Pick<PendingSend, 'kind' | 'text' | 'pointer' | 'reason' | 'tooltip' | 'accepted' | 'unconfirmed'> {
   return {
     kind: a.kind, text: a.text, pointer: a.pointer,
     ...(a.reason ? { reason: a.reason } : {}),
     ...(a.tooltip ? { tooltip: a.tooltip } : {}),
     ...(a.accepted ? { accepted: true } : {}),
+    ...(a.unconfirmed ? { unconfirmed: true } : {}),
   };
 }
 
@@ -98,13 +101,11 @@ export const IDLE_BACKSTOP_MS = 20_000;
  * row could not match (a long message arrives as a shorter banner) is dropped, so nothing strands.
  * Held/queued bubbles wait for their own row: the server delivers them at the boundary, after idle.
  */
-export function afterIdle(pending: readonly PendingSend[], agentIdle: boolean, now: number, readAt?: number): PendingSend[] {
+export function afterIdle(pending: readonly PendingSend[], agentIdle: boolean, now: number): PendingSend[] {
   if (!agentIdle) return pending.map((p) => (p.sawBusy ? p : { ...p, sawBusy: true }));
   return pending.filter((p) => {
-    // Saved and still being typed: kept until the send gives up (2 min), not the 20 s idle backstop.
     // In flight, saved and still being typed, or not confirmed after a 202: kept until the send gives up.
-    if (p.kind === 'sending' || p.accepted || (p.tooltip ?? '').startsWith('Not confirmed')) return now - p.createdAt < 2 * 60_000;
-    void readAt;
+    if (p.kind === 'sending' || p.accepted || p.unconfirmed) return now - p.createdAt < 2 * 60_000;
     if (p.kind === 'held' || p.kind === 'queued') return now - p.createdAt < 10 * 60_000;
     return !(p.sawBusy || now - p.createdAt >= IDLE_BACKSTOP_MS);
   });

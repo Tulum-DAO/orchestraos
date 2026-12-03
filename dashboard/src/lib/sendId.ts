@@ -40,7 +40,7 @@ export function sendKey(text: string, files: readonly object[]): string {
  *  that were on screen when it first went. Its resend must not count its own row as an older one. */
 export interface KeptSend { id: string; key: string; box: string; priorRowIds?: ReadonlySet<string>; at?: number }
 
-/** How long the server keeps an id's first answer: after it, a resend is a new send there anyway, and the first
+/** How long this tab keeps an id with its words. After that, a resend takes a new id, and the first
  *  send's rows must not stand in for the rows on screen now. */
 export const KEEP_MS = 10 * 60_000;
 

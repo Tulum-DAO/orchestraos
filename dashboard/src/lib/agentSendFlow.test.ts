@@ -46,6 +46,7 @@ test('composer hold (409): refused, the text stays, no bubble', async () => {
   const r = await go();
   assert.equal(r.refused, true);
   assert.equal(r.pending, undefined);
+  assert.equal(r.forgetSendId, undefined, 'a refusal keeps its id for the retry');
 });
 
 test('unknown + the transcript has it (a NEW row): treated as delivered', async () => {
@@ -62,6 +63,7 @@ test('unknown + only an OLDER identical row: not evidence -> could not confirm, 
   const r = await go(new Set(['u1']));
   assert.equal(r.ok, false);
   assert.equal(r.pending, undefined);
+  assert.equal(r.forgetSendId, undefined, 'an unknown answer keeps its id');
   assert.match(r.note || '', /couldn.t confirm/i);
 });
 
@@ -84,10 +86,11 @@ test('the connection drops mid-request but the transcript shows it: delivered', 
   assert.equal(r.ok, true);
 });
 
-test('a definite server failure (durable write failed): not delivered, no bubble', async () => {
+test('a definite server failure (durable write failed): not delivered, no bubble, the id is not kept', async () => {
   serve({ status: 502, body: { state: 'held', reason: 'durable_write_failed', error: 'Could not store the message — it was not delivered.' } });
   const r = await go();
   assert.equal(r.ok, false);
   assert.equal(r.pending, undefined);
+  assert.equal(r.forgetSendId, true, 'Send again must not replay this failure');
   assert.match(r.note || '', /not delivered/);
 });

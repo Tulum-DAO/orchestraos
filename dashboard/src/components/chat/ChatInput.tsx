@@ -29,7 +29,7 @@ type PendingFile = DraftFile;
 const pasteToken = (p: HeldPaste) => `〖paste ${p.id} · ${p.lines} lines〗`;
 const TOKEN_RE = /〖paste (\d+) · \d+ lines〗/g;
 /** A settled answer clears what an accepted bubble said while its status was read: its tip and its backstop hold. */
-const SETTLED = { tooltip: undefined, accepted: undefined } as const;
+const SETTLED = { tooltip: undefined, accepted: undefined, unconfirmed: undefined } as const;
 
 interface Props {
   agentId: string;
@@ -66,7 +66,7 @@ interface Props {
     forgetSendId?: boolean;
     composer_text?: string; stranded?: { text?: string; age_s?: number };
     /** The server accepted it: the bubble that replaces the box's text (lib/pendingSends). */
-    pending?: { text: string; kind: PendingKind; pointer?: string; tooltip?: string } }>;
+    pending?: { text: string; kind: PendingKind; pointer?: string; tooltip?: string; unconfirmed?: boolean } }>;
   /** Rendered INSIDE the pill's right cluster, after the delivery mode and before `trailing`
       (the agent page puts the model chip here). Secondary controls belong on this baseline
       rather than stacked underneath it — a second row of controls under Send reads as a
@@ -276,11 +276,9 @@ export default function ChatInput({ agentId, disabled, placeholder, attachSuppor
         // an hour and every send failed; clearing here threw the attachment away on the way to a
         // failure, so the operator lost it and had to re-pick it). Nothing is destroyed before
         // the thing that could fail has not failed.
-        // ACK-GATED: the text stays in the box (Send spins) until the server answers. Then, if it
-        // accepted the message, the box clears and the pending bubble appears in the SAME
-        // synchronous block, so React paints them together: the message is never in the box and
-        // the chat at once, and never in neither. The row ids on screen now are the ones that can
-        // never confirm this send (an older identical message).
+        // A normal send clears the box and shows a sending bubble before the answer, so the words
+        // are in the chat while the server types them. They come back only if that send did not go.
+        // The row ids on screen now are the ones that can never confirm this send.
         const display = text.trim() ? messageText : (attachments.length ? '(attachments)' : messageText);
         const replyOpt = {};
         if (!force) {
@@ -308,7 +306,10 @@ export default function ChatInput({ agentId, disabled, placeholder, attachSuppor
           const putBack = (keep: boolean) => {
             usePendingSends.getState().remove(sendAgent, pendingId);
             if (keep) keepSendId(sendAgent, { id: clientSendId, key: sendKeyNow, box: boxText, priorRowIds: rowsAtSend, at: taken.at });
-            if (!getTextRef.current().trim()) { setTextAll(boxText); setPastes(boxPastes); }
+            // The store, not the box this render closed over: after Dev and back that ref is a stale empty string
+            // and would overwrite words typed in the new box. A controlled panel still reads its own text.
+            const live = controlled ? getTextRef.current() : readDraft(agentId).text;
+            if (!live.trim()) { setTextAll(boxText); setPastes(boxPastes); }
           };
           let res: Awaited<ReturnType<NonNullable<typeof onSend>>>;
           try {
@@ -360,6 +361,9 @@ export default function ChatInput({ agentId, disabled, placeholder, attachSuppor
         const pastesAtSend = stored.pastes;
         const boxNow = () => (controlled ? getTextRef.current() : readDraft(agentId).text);
         const draftNow = draftSetters(agentId);
+        // A controlled panel clears its own box. The store is the full page's draft, so clearing it here
+        // would wipe words the page still holds and leave the panel full.
+        const clearNow = () => { if (controlled) setTextAll(''); else { draftNow.setText(''); draftNow.setPastes([]); } };
         let landedEarly = false;
         let acceptedId: string | null = null;
         const onRows = (st: { rows: Record<string, { id: string; text: string }[]> }) => {
@@ -367,7 +371,7 @@ export default function ChatInput({ agentId, disabled, placeholder, attachSuppor
           if (landedEarly || !rows || !messageText.trim()) return;
           if (unconfirmed([{ text: messageText, priorRowIds }], rows).length === 0) {
             landedEarly = true;
-            if (boxNow() === boxAtSend) { draftNow.setText(''); draftNow.setPastes([]); }
+            if (boxNow() === boxAtSend) clearNow();
             clearSent();
           }
         };
@@ -380,14 +384,13 @@ export default function ChatInput({ agentId, disabled, placeholder, attachSuppor
             if (acceptedId) { usePendingSends.getState().update(agentId, acceptedId, pendingFields(p)); return; }
             acceptedId = newPendingId();
             usePendingSends.getState().add({ id: acceptedId, agentId, display, ...pendingFields(p), priorRowIds, createdAt: Date.now() });
-            if (boxNow() === boxAtSend) { draftNow.setText(''); draftNow.setPastes([]); }
+            if (boxNow() === boxAtSend) clearNow();
           };
           res = await onSend({ text: messageText, attachments }, { force, priorRowIds, clientSendId: forcedId, onAccepted, ...replyOpt });
         } finally {
           unsubscribe();
         }
-        if (landedEarly) { setBusy(null); setResultOk(true); }
-        if (landedEarly) return;
+        if (landedEarly) { setBusy(null); setResultOk(true); setResult(res.ok ? res.note || null : null); return; }
         if (acceptedId && !landedEarly && instantOutcome(res) !== 'settle') {
           if (!res.forgetSendId && !landedEarly && boxNow() === boxAtSend && keptNow?.box !== boxAtSend) keepSendId(agentId, { id: forcedId, key: sendKey(messageText, attachments), box: boxAtSend, priorRowIds });
           // The bubble goes. Words return only when the box was not typed over.
@@ -411,12 +414,18 @@ export default function ChatInput({ agentId, disabled, placeholder, attachSuppor
           usePendingSends.getState().update(agentId, acceptedId, { ...SETTLED, ...(res.pending ? pendingFields(res.pending) : { kind: 'sent' }) });
           return;
         }
+        if (!res.pending && instantOutcome(res) === 'failed') {
+          setBusy(null);
+          setResultOk(false);
+          setResult(res.note || 'Failed');
+          failed = true;
+        }
         if (!res.pending) return;
         if (instantOutcome(res) === 'settle') {
           if (keptNow?.box === boxAtSend) forgetSendId(agentId, keptNow.id);
           clearSent();
           setBusy(null);
-          if (!acceptedId) { setText(''); setPastes([]); } else if (boxNow() === boxAtSend) { draftNow.setText(''); draftNow.setPastes([]); }
+          if (!acceptedId) { setText(''); setPastes([]); } else if (boxNow() === boxAtSend) clearNow();
           if (res.pending && !acceptedId) {
             usePendingSends.getState().add({
               id: newPendingId(), agentId, display, text: res.pending.text, kind: res.pending.kind,

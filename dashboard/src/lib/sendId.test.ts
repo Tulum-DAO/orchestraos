@@ -1,6 +1,6 @@
 // One client_send_id per pending bubble, kept with its words through putBack: a resend of the unchanged restored
 // words reuses it (the server replays its first answer instead of typing it twice when the answer was lost
-// after delivery). Any edit, or a force retry, makes a new one. Same id with other words: the server's 409 send_id_reused
+// after delivery). Any edit, or a force retry, makes a new one. Same id with other words: a 409 send_id_reused
 // sentence, the words kept, never "already answered".
 import { test, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
@@ -55,28 +55,28 @@ test('kept through putBack: the same words reuse the id; an edit, a file, a forc
 test('one bubble per id: the resend takes it, so the same words sent again while it is out get a new one', async () => {
   const { takeSendId, keepSendId, sendKey } = await import('./sendId.ts');
   const k = sendKey('yes', []);
-  keepSendId('pm-m1', { id: 'r56-kept-0001', key: k, box: 'yes' });
-  assert.equal(takeSendId('pm-m1', k, false).id, 'r56-kept-0001');
-  assert.notEqual(takeSendId('pm-m1', k, false).id, 'r56-kept-0001', 'a deliberate repeat while the resend is out is a new message');
+  keepSendId('pm-m1', { id: 'id-kept-0001', key: k, box: 'yes' });
+  assert.equal(takeSendId('pm-m1', k, false).id, 'id-kept-0001');
+  assert.notEqual(takeSendId('pm-m1', k, false).id, 'id-kept-0001', 'a deliberate repeat while the resend is out is a new message');
 });
 
 test('the kept id lives only while its words sit in the box as they came back; the same words typed again later are new', async () => {
   const { takeSendId, keepSendId, forgetIfEdited, sendKey } = await import('./sendId.ts');
   const k = sendKey('continue', []);
-  keepSendId('pm-m2', { id: 'r56-kept-0002', key: k, box: 'continue' });
+  keepSendId('pm-m2', { id: 'id-kept-0002', key: k, box: 'continue' });
   forgetIfEdited('pm-m2', 'continue');                            // untouched: still kept
-  assert.equal(takeSendId('pm-m2', k, false).id, 'r56-kept-0002');
-  keepSendId('pm-m2', { id: 'r56-kept-0002', key: k, box: 'continue' });
+  assert.equal(takeSendId('pm-m2', k, false).id, 'id-kept-0002');
+  keepSendId('pm-m2', { id: 'id-kept-0002', key: k, box: 'continue' });
   forgetIfEdited('pm-m2', '');                                    // cleared (the person saw it had landed)
   forgetIfEdited('pm-m2', 'continue');                            // and typed the same words again later
-  assert.notEqual(takeSendId('pm-m2', k, false).id, 'r56-kept-0002');
+  assert.notEqual(takeSendId('pm-m2', k, false).id, 'id-kept-0002');
 });
 
 test('the resend carries the rows its first send saw, so its own row landed since is not an older one', async () => {
   const { takeSendId, keepSendId, sendKey } = await import('./sendId.ts');
   const k = sendKey('go', []);
   const rows = new Set(['u1', 'u2']);
-  keepSendId('pm-rows', { id: 'r56-kept-0003', key: k, box: 'go', priorRowIds: rows });
+  keepSendId('pm-rows', { id: 'id-kept-0003', key: k, box: 'go', priorRowIds: rows });
   assert.equal(takeSendId('pm-rows', k, false).priorRowIds, rows);
   assert.equal(takeSendId('pm-rows', k, false).priorRowIds, undefined, 'a new send takes the rows on screen now');
 });
@@ -92,7 +92,7 @@ test('a resend of the same file carries the same upload_id, so the server key of
     return new Response(JSON.stringify({ state: 'delivered', agent_state: 'idle', replayed: true }), { status: 200 });
   }) as typeof fetch;
   const shot = new File([new Uint8Array([1, 2, 3])], 'shot.png', { type: 'image/png' });
-  const opts = { force: false, clientSendId: 'r56-withfile1' } as never;
+  const opts = { force: false, clientSendId: 'id-withfile1' } as never;
   await sendFromComposer('pm-demo', { text: 'look at this', attachments: [shot] }, opts);
   await sendFromComposer('pm-demo', { text: 'look at this', attachments: [shot] }, opts);
   assert.equal(ups, 1, 'uploaded once');
@@ -105,9 +105,9 @@ test('a resend of the same file carries the same upload_id, so the server key of
 test('sendToAgent sends client_send_id in the JSON body (and nothing when there is none)', async () => {
   const { sendToAgent } = await import('./agentSend.ts');
   const bodies = serve({ status: 200, body: { state: 'delivered', agent_state: 'idle' } });
-  await sendToAgent('pm-demo', { text: 'hi' }, { clientSendId: 'r56-abcdefgh' } as never);
+  await sendToAgent('pm-demo', { text: 'hi' }, { clientSendId: 'id-abcdefgh' } as never);
   await sendToAgent('pm-demo', { text: 'hi' });
-  assert.equal(bodies[0].client_send_id, 'r56-abcdefgh');
+  assert.equal(bodies[0].client_send_id, 'id-abcdefgh');
   assert.equal('client_send_id' in bodies[1], false);
 });
 
@@ -115,22 +115,22 @@ test('the resend case: "Failed to fetch" though delivered, then the same words w
   const { sendFromComposer } = await import('./agentSendFlow.ts');
   const first = { status: 200, body: { state: 'delivered', outcome: 'delivered-steer', agent_state: 'working', sent_text: 'fix the build', message_id: 'stq_1' } };
   const bodies = serve('throw', { ...first, body: { ...first.body, replayed: true }, headers: { 'X-Orchestra-Replayed': '1' } });
-  const opts = { force: false, clientSendId: 'r56-sameid01' } as never;
+  const opts = { force: false, clientSendId: 'id-sameid01' } as never;
   const a = await sendFromComposer('pm-demo', { text: 'fix the build', attachments: [] }, opts);
   assert.equal(a.ok, false, 'no answer: the words go back in the box');
   const b = await sendFromComposer('pm-demo', { text: 'fix the build', attachments: [] }, opts);
-  assert.deepEqual(bodies.map((x) => x.client_send_id), ['r56-sameid01', 'r56-sameid01']);
+  assert.deepEqual(bodies.map((x) => x.client_send_id), ['id-sameid01', 'id-sameid01']);
   // a replay settles exactly as the first answer would have: one bubble, its chip, its note
   serve(first);
   const fresh = await sendFromComposer('pm-demo', { text: 'fix the build', attachments: [] }, { force: false } as never);
   assert.deepEqual(b, fresh);
 });
 
-test('same id, other words: the server\'s sentence, the words kept, the id dropped; never "already answered"', async () => {
+test('same id, other words: the 409 sentence, the words kept, the id dropped; never "already answered"', async () => {
   const { sendFromComposer } = await import('./agentSendFlow.ts');
   const ERR = 'This message id was already used for different words. Nothing was sent.';
   serve({ status: 409, body: { reason: 'send_id_reused', error: ERR } });
-  const r = await sendFromComposer('pm-demo', { text: 'other words', attachments: [] }, { force: false, clientSendId: 'r56-sameid01' } as never);
+  const r = await sendFromComposer('pm-demo', { text: 'other words', attachments: [] }, { force: false, clientSendId: 'id-sameid01' } as never);
   assert.equal(r.ok, false);
   assert.equal(r.refused, undefined, 'not the composer-hold overwrite');
   assert.equal(r.pending, undefined, 'no bubble');
