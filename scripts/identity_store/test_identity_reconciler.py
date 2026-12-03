@@ -576,6 +576,15 @@ def test_an_alias_shaped_root_without_a_provisional_row_keeps_the_alarm(od):
 
 def test_card_hygiene_step_finds_modules_beside_the_symlink_target(tmp_path, monkeypatch, capsys):
     import sys
+    scripts_dir = os.path.dirname(os.path.dirname(os.path.abspath(identity_reconciler.__file__)))
+    link = os.path.join(scripts_dir, "card_hygiene.py")
+    od = tmp_path / "od"
+    monkeypatch.setattr(sys, "path", list(sys.path))
+    for m in ("card_hygiene", "seat_identity_probe_dep"):
+        monkeypatch.delitem(sys.modules, m, raising=False)
+    identity_reconciler._card_hygiene_step(str(od))
+    assert capsys.readouterr().out == ""
+
     tree = tmp_path / "tree"
     tree.mkdir()
     (tree / "seat_identity_probe_dep.py").write_text("VALUE = 1\n")
@@ -583,15 +592,15 @@ def test_card_hygiene_step_finds_modules_beside_the_symlink_target(tmp_path, mon
         "import seat_identity_probe_dep\n"
         "RAN = []\n"
         "def run_for_orchestra(d):\n    RAN.append(d)\n")
-    od = tmp_path / "od"
-    (od / "scripts").mkdir(parents=True)
-    (od / "scripts" / "card_hygiene.py").symlink_to(tree / "card_hygiene.py")
-    monkeypatch.setattr(sys, "path", list(sys.path))
-    for m in ("card_hygiene", "seat_identity_probe_dep"):
-        monkeypatch.delitem(sys.modules, m, raising=False)
-    identity_reconciler._card_hygiene_step(str(od))
-    assert "step failed" not in capsys.readouterr().out
-    assert sys.modules["card_hygiene"].RAN == [str(od)]
+    os.symlink(tree / "card_hygiene.py", link)
+    try:
+        for m in ("card_hygiene", "seat_identity_probe_dep"):
+            monkeypatch.delitem(sys.modules, m, raising=False)
+        identity_reconciler._card_hygiene_step(str(od))
+        assert "step failed" not in capsys.readouterr().out
+        assert sys.modules["card_hygiene"].RAN == [str(od)]
+    finally:
+        os.unlink(link)
 
 
 def _seed_fresh(od, root):

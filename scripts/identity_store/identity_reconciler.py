@@ -849,13 +849,16 @@ def main(argv=None):
 def _card_hygiene_step(orchestra_dir):
     """Run card hygiene after an applied pass.
 
-    The script beside the data dir may be a symlink. Its imports live beside
-    the symlink target, so that directory is placed on sys.path before the
-    import. A failure is logged and never fails the pass."""
+    The module is resolved from this checkout. If card_hygiene.py is absent,
+    return without printing. A symlink's imports live beside its target, so
+    that directory is placed on sys.path before the import. A failure is
+    logged and never fails the pass."""
+    scripts_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    script = os.path.join(scripts_dir, "card_hygiene.py")
+    if not os.path.lexists(script):
+        return
     try:
-        scripts_dir = os.path.join(orchestra_dir, "scripts")
-        target_dir = os.path.dirname(os.path.realpath(
-            os.path.join(scripts_dir, "card_hygiene.py")))
+        target_dir = os.path.dirname(os.path.realpath(script))
         for d in (target_dir, scripts_dir):
             if d not in sys.path:
                 sys.path.insert(0, d)
