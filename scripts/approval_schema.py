@@ -1061,7 +1061,8 @@ class ApprovalStore:
         finally:
             c.close()
     def record_answer(self, rid, answer, answer_text, option_n=None,
-                      surface=None, answered_by=None, device=None, gate_checked=False):
+                      surface=None, answered_by=None, device=None, gate_checked=False,
+                      secret_stored=False):
         """Id-bound + answer-once: only a still-'pending' row accepts an answer.
         option_n (menu rows, answer=='option'): the captured option index the
         resume path will inject as a keypress.
@@ -1084,6 +1085,12 @@ class ApprovalStore:
                     c.execute("PRAGMA table_info(approval_requests)").fetchall()}
             if not gate_checked and _gate_row_locked(c, rid, cols):
                 return False
+            # A secure-form card (kind 'secret_form') is answered only by secret_store.submit, after the value is
+            # on disk: any other writer (an Approve tap, the ntfy listener, a script) would close it with no value.
+            if not secret_stored:
+                k = c.execute("SELECT kind FROM approval_requests WHERE id=?", [rid]).fetchone()
+                if k is not None and k[0] == "secret_form":
+                    return False
             # Each provenance column rides its own arming gate, so compose the SET clause
             # from what actually exists rather than branching on every combination. Same
             # fail-open rule as before: a column that is not armed yet never blocks an

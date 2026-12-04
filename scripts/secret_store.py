@@ -1,0 +1,555 @@
+#!/usr/bin/env python3
+"""The in-chat secure form: an agent asks for a secret, the operator types it into a form on the dashboard, and
+the value lands in a file the agent reads BY REFERENCE. It never travels through the chat, mail, a card row, a
+log line, argv or an error message.
+
+  request   secret_request.py files a card of kind 'secret_form' (the spec rides in its `menu` JSON)
+  submit    the API pipes {"fields": {...}} on STDIN to `secret_store.py submit --card <id>` (never argv)
+  read      secret_read.py / read() hands the value to the agent, in-process or on a pipe
+  sweep     retires expired forms and deletes stale one-time codes
+
+Layout under <data_dir>/secrets/ (dirs 0700, files 0600):
+  <seat>/<NAME>             one value; a multi-field form writes <NAME>_<FIELD> per field
+  <seat>/<NAME>.prev        the value it replaced (MOVED, never copied)
+  audit.jsonl               append-only: who stored or read what, when, a fingerprint; never a value
+  .fp_key                   per-install random key: fingerprint = HMAC-SHA256(key, value)[:12]. A plain hash
+                            prefix of a short code or password could be reversed by trying every value.
+At rest the protection is the file mode (as for the account vault); encryption at rest is a later step.
+"""
+from __future__ import annotations
+
+import argparse
+import errno
+import fcntl
+import hashlib
+import hmac
+import json
+import os
+import re
+import secrets as _secrets
+import signal
+import stat as _stat
+import sys
+import time
+from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+KIND = "secret_form"
+SECRET_KINDS = ("password", "token", "api_key", "otp", "other")
+NAME_RE = re.compile(r"^[A-Z][A-Z0-9_]{1,63}$")
+FIELD_RE = re.compile(r"^[a-z][a-z0-9_]{0,31}$")
+SEAT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+MAX_FIELDS = 4
+MAX_VALUE_BYTES = 16384
+FORM_TTL = timedelta(hours=24)
+OTP_TTL_S = 600
+# A submit waits this long for the store lock, then refuses (nothing written): with the card read and the answer
+# (each up to a 30 s sqlite busy wait) the API's 75 s timeout (secrets.ts SECRET_STORE_TIMEOUT_MS) always sees a verdict.
+SUBMIT_LOCK_WAIT_S = 10
+
+
+class SecretError(Exception):
+    """A refusal with an HTTP-shaped status and a code. Its message never carries a value."""
+
+    def __init__(self, status: int, code: str, detail: str = ""):
+        super().__init__(code)
+        self.status, self.code, self.detail = status, code, detail
+
+
+def _now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def secrets_root() -> Path:
+    """<data_dir>/state/secrets: beside the approvals db (<data_dir>/state/tasks.db)."""
+    from orchestra_cli.settings import data_dir
+    return Path(data_dir()) / "state" / "secrets"
+
+
+def _mkdir_private(p: Path) -> None:
+    """A real 0700 directory owned by this user, or a refusal. A symlink at any level of the secrets tree (the root
+    or a seat dir) is never followed: it could point the value into a synced or shared folder."""
+    p.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.mkdir(p, 0o700)
+    except FileExistsError:
+        pass
+    st = os.lstat(p)
+    if not _stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
+        raise SecretError(500, "store_failed", "secrets dir is not a real directory of this user")
+    os.chmod(p, 0o700)
+
+
+def _real_dir(p: Path) -> bool:
+    """A real directory of this user (lstat: a symlink to one is not)."""
+    try:
+        st = os.lstat(p)
+    except FileNotFoundError:
+        return False
+    return _stat.S_ISDIR(st.st_mode) and st.st_uid == os.getuid()
+
+
+def seat_dir(seat: str) -> Path:
+    if not SEAT_RE.match(seat or ""):
+        raise SecretError(400, "bad_seat")
+    root = secrets_root()
+    _mkdir_private(root)
+    d = root / seat
+    _mkdir_private(d)
+    return d
+
+
+def field_file(name: str, field: str, fields: list[str]) -> str:
+    """The file a field lands in: NAME for a one-field form, NAME_FIELD for each field of a multi-field one."""
+    return name if fields == ["value"] else f"{name}_{field.upper()}"
+
+
+def _fp_key() -> bytes:
+    root = secrets_root()
+    _mkdir_private(root)
+    p = root / ".fp_key"
+    try:
+        fd = os.open(p, os.O_RDONLY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        _write_private(p, _secrets.token_bytes(32))
+        fd = os.open(p, os.O_RDONLY | os.O_NOFOLLOW)
+    with os.fdopen(fd, "rb") as f:
+        return f.read()
+
+
+def fingerprint(value: bytes) -> str:
+    return hmac.new(_fp_key(), value, hashlib.sha256).hexdigest()[:12]
+
+
+def _write_private(path: Path, data: bytes) -> None:
+    """temp (O_EXCL|O_NOFOLLOW, 0600) + fsync + rename. A symlink AT the target is refused, never followed."""
+    if path.is_symlink():
+        raise SecretError(500, "store_failed", "target is a symlink")
+    tmp = path.with_name(f".{path.name}.tmp-{os.getpid()}-{_secrets.token_hex(4)}")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    try:
+        try:
+            os.write(fd, data)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)          # never leave part of a value behind (disk full, a failed rename)
+        raise
+
+
+def audit(event: dict) -> None:
+    root = secrets_root()
+    _mkdir_private(root)
+    p = root / "audit.jsonl"
+    fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "a") as f:
+        f.write(json.dumps({"ts": _now().isoformat(), **event}, sort_keys=True) + "\n")
+    os.chmod(p, 0o600)
+
+
+@contextmanager
+def _lock(wait_s: float | None = None):
+    """The store's lock. wait_s bounds the wait (a submit: the API answers within its timeout); None waits."""
+    root = secrets_root()
+    _mkdir_private(root)
+    fd = os.open(root / ".lock", os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    try:
+        if wait_s is None:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        else:
+            deadline = time.monotonic() + wait_s
+            while True:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= deadline:
+                        raise SecretError(500, "busy", "another store is running: try again")
+                    time.sleep(0.05)
+        yield
+    finally:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+
+
+# A submit run by the API is killed with SIGTERM on its timeout. SIGTERM is held for the whole locked store (files,
+# audit line, answer, or the full rollback of all three), so a kill never lands between two of its steps. Delivered
+# after the store, it is ignored once the card is answered; anywhere else nothing has been written, so it exits.
+_TERM = {"armed": False, "committed": False}
+
+
+def _on_term(_signum, _frame):
+    if _TERM["armed"] and not _TERM["committed"]:
+        raise SystemExit(143)
+
+
+def _store():
+    from approval_schema import ApprovalStore
+    return ApprovalStore(db_path=os.environ.get("APPROVAL_DB_PATH") or None)
+
+
+def spec_of(row: dict | None) -> dict | None:
+    """The form spec of a secret_form card, or None for any other card."""
+    if not row or row.get("kind") != KIND:
+        return None
+    try:
+        menu = json.loads(row.get("menu") or "{}")
+    except (TypeError, ValueError):
+        return None
+    spec = menu.get("secret") if isinstance(menu, dict) else None
+    return spec if isinstance(spec, dict) else None
+
+
+# ---------------------------------------------------------------------------------------------------- request
+
+def request(seat: str, name: str, kind: str, label: str, purpose: str, fields: list[str] | None = None,
+            store=None, now: datetime | None = None) -> str:
+    fields = fields or ["value"]
+    if not SEAT_RE.match(seat or ""):
+        raise SecretError(400, "bad_seat")
+    if not NAME_RE.match(name or ""):
+        raise SecretError(400, "bad_name", "NAME is UPPER_SNAKE, 2-64 characters")
+    if kind not in SECRET_KINDS:
+        raise SecretError(400, "bad_kind", "one of " + "|".join(SECRET_KINDS))
+    if not (1 <= len(fields) <= MAX_FIELDS) or len(set(fields)) != len(fields) \
+            or not all(FIELD_RE.match(f) for f in fields):
+        raise SecretError(400, "bad_fields", f"1-{MAX_FIELDS} distinct lower_snake field names")
+    label, purpose = (label or "").strip(), (purpose or "").strip()
+    if not label:
+        raise SecretError(400, "bad_label")
+    expires = (now or _now()) + FORM_TTL
+    spec = {"name": name, "kind": kind, "fields": fields, "purpose": purpose, "seat": seat,
+            "expires_at": expires.isoformat()}
+    store = store or _store()
+    # One open form per seat and NAME: asking again while one is pending gives that card. Once it is stored or
+    # cancelled, a new ask is a new form (a rotation), so each card's op_key carries its own stamp: the store's
+    # re-card guard would otherwise hand back the answered card for 15 minutes.
+    base = f"secret:{seat}:{name}"
+    esc = base.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    c = store._conn()
+    try:
+        rows = [dict(r) for r in c.execute(
+            "SELECT * FROM approval_requests WHERE kind=? AND status='pending' AND from_agent=? "
+            "AND op_key LIKE ? ESCAPE '\\' ORDER BY created_at DESC", [KIND, seat, esc + ":%"]).fetchall()]
+    finally:
+        c.close()
+    for old in rows:
+        was = spec_of(old) or {}
+        try:
+            live = (now or _now()) <= datetime.fromisoformat(was["expires_at"])
+        except (KeyError, ValueError):
+            live = False
+        if live and was.get("kind") == kind and list(was.get("fields") or []) == fields:
+            return old["id"]
+        # An expired form, or one for another kind or other fields, is withdrawn and a new one asked.
+        store.retire(old["id"], seat, "expired after 24 h without a value" if not live
+                     else "replaced by a new ask for the same name")
+    rid = store.create(
+        from_agent=seat, question=f"Secure form: {label}", worker_kind="pane",
+        op_key=f"{base}:{_secrets.token_hex(4)}", options=["Enter it in the secure form"],
+        summary=(f"{purpose}\n\n" if purpose else "") + f"Stored as {name}. Type it in the secure form on the "
+                f"dashboard; it never goes into the chat. Open until {expires.strftime('%Y-%m-%d %H:%M')} UTC.",
+        kind=KIND, menu={"secret": spec}, feature="secure form")
+    return rid
+
+
+# ---------------------------------------------------------------------------------------------------- submit
+
+def _resume(card_id: str, store) -> None:
+    """Tell the asking seat (the standard card resume). The value is stored and the card answered whatever happens."""
+    try:
+        import approval_resume
+        approval_resume.fire_resume(store.get(card_id), store)
+    except Exception as e:  # noqa: BLE001 - the value is stored and the card answered; the resume retries
+        print(f"[secret_store] resume deferred for {card_id}: {type(e).__name__}", file=sys.stderr)
+
+
+def _store_locked(store, card_id: str, seat: str, name: str, want: list[str], values: dict, spec: dict, otp: bool,
+                  submitted_by: str) -> str:
+    """Files, audit line and answer under the lock, or the full rollback of all three. Returns the fingerprint."""
+    d = seat_dir(seat)
+    written, moved, parked, audited = [], [], [], False
+    attempt = _secrets.token_hex(8)            # the rollback cancels THIS attempt's line, not a later resubmit's
+    kinds = _file_kinds()
+    try:
+        for f in want:
+            target = d / field_file(name, f, want)
+            prev = target.with_name(target.name + ".prev")
+            if target.is_symlink() or prev.is_symlink():
+                raise SecretError(500, "store_failed", "target is a symlink")
+            if prev.exists():              # the older .prev waits aside until this store succeeds
+                aside = prev.with_name(f".{prev.name}.aside-{_secrets.token_hex(4)}")
+                os.replace(prev, aside)
+                parked.append((aside, prev))
+            if target.exists():
+                os.replace(target, prev)
+                moved.append((prev, target))
+            _write_private(target, values[f])
+            written.append(target)
+        fp = fingerprint(b"\0".join(values[f] for f in want))
+        # Audited BEFORE the card is answered and inside the rollback: no audit line, no stored value. A one-time
+        # code's kind is read back from this line, so a value without it would outlive its 10 minutes. Marked first:
+        # a rolled_back line for an attempt whose stored line never landed cancels nothing.
+        audited = True
+        audit({"event": "stored", "seat": seat, "name": name, "kind": spec.get("kind"), "card_id": card_id,
+               "attempt": attempt, "fields": want, "bytes": [len(values[f]) for f in want], "fp": fp,
+               "submitted_by": submitted_by, "surface": "web"})
+        text = (f"stored as {name} (fp {fp}): read it with scripts/secret_read.py {name}"
+                f"{' --field <f>' if want != ['value'] else ''}; never echo, commit or mail it")
+        applied = store.record_answer(card_id, "secret_stored", text, surface="web",
+                                      answered_by="operator", secret_stored=True)
+        if not applied:
+            raise SecretError(409, "not_pending")
+        _TERM["committed"] = True
+    except BaseException:
+        if audited:                        # the "stored" line no longer holds: the kind lookups skip it
+            try:
+                audit({"event": "rolled_back", "seat": seat, "name": name, "card_id": card_id, "attempt": attempt})
+            except Exception:  # noqa: BLE001 - the files still roll back
+                pass
+        for t in written:
+            try:
+                t.unlink()
+            except OSError:
+                pass
+        for prev, target in moved:
+            try:
+                os.replace(prev, target)
+            except OSError:
+                pass
+        for aside, prev in parked:
+            try:
+                os.replace(aside, prev)
+            except OSError:
+                pass
+        raise
+    for aside, _prev in parked:
+        aside.unlink(missing_ok=True)
+    for prev, target in moved:             # a one-time code is worth nothing once replaced: keep no copy of it
+        if otp or kinds.get((seat, target.name)) == "otp":
+            prev.unlink(missing_ok=True)
+    return fp
+
+
+def submit(card_id: str, fields: dict, submitted_by: str = "operator", store=None, now: datetime | None = None,
+           resume=True) -> dict:
+    """Store the values of one secret_form card and mark it answered. Returns {name, stored, bytes, fp}.
+    Raises SecretError; no error message ever carries a value."""
+    store = store or _store()
+    row = store.get(card_id)
+    spec = spec_of(row)
+    if spec is None:
+        raise SecretError(404, "not_found")
+    if row.get("status") != "pending":
+        raise SecretError(409, "not_pending")
+    try:
+        if (now or _now()) > datetime.fromisoformat(spec["expires_at"]):
+            raise SecretError(410, "expired")
+    except (KeyError, ValueError):
+        raise SecretError(410, "expired")
+    want = list(spec.get("fields") or ["value"])
+    if not isinstance(fields, dict) or sorted(fields) != sorted(want):
+        raise SecretError(400, "bad_fields", "send exactly: " + ",".join(want))
+    values = {}
+    for f in want:
+        v = fields[f]
+        if not isinstance(v, str):
+            raise SecretError(400, "bad_fields", f"{f}: a string")
+        b = v.encode("utf-8")
+        if not (1 <= len(b) <= MAX_VALUE_BYTES):
+            raise SecretError(400, "bad_fields", f"{f}: 1..{MAX_VALUE_BYTES} bytes")
+        values[f] = b
+    seat, name = spec.get("seat"), spec.get("name")
+    # The spec is read back from the card: re-check it, so a hand-written row can never aim a value at another path.
+    if not (isinstance(name, str) and NAME_RE.match(name) and isinstance(seat, str) and SEAT_RE.match(seat)
+            and seat == row.get("from_agent") and all(isinstance(f, str) and FIELD_RE.match(f) for f in want)
+            and 1 <= len(want) <= MAX_FIELDS and len(set(want)) == len(want)):
+        raise SecretError(404, "not_found")
+    otp = spec.get("kind") == "otp"
+    held = _TERM["armed"]
+    with _lock(SUBMIT_LOCK_WAIT_S):
+        if held:
+            signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM})
+        try:
+            fp = _store_locked(store, card_id, seat, name, want, values, spec, otp, submitted_by)
+        finally:
+            if held:                       # a SIGTERM held during the store is delivered here
+                signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGTERM})
+    if resume:
+        _resume(card_id, store)
+    return {"name": name, "stored": [field_file(name, f, want) for f in want],
+            "bytes": [len(values[f]) for f in want], "fp": fp}
+
+
+# ---------------------------------------------------------------------------------------------------- read
+
+def _stored_events() -> list[dict]:
+    """The audit's "stored" lines, oldest first, less any store that was rolled back after it was audited."""
+    stored, rolled = [], set()
+    try:
+        with open(secrets_root() / "audit.jsonl", encoding="utf-8") as f:
+            for line in f:
+                try:
+                    e = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(e, dict):
+                    continue
+                if e.get("event") == "stored":
+                    stored.append(e)
+                elif e.get("event") == "rolled_back" and e.get("attempt"):
+                    rolled.add(e["attempt"])
+    except FileNotFoundError:
+        pass
+    return [e for e in stored if e.get("attempt") not in rolled]
+
+
+def _file_kinds() -> dict:
+    """(seat, file name) -> the kind of the LATEST store that wrote that file. Keyed by file, not form NAME: a
+    multi-field form GHL with field code writes the same file as a one-field form named GHL_CODE."""
+    kinds = {}
+    for e in _stored_events():
+        fields = e.get("fields") or ["value"]
+        if not (isinstance(e.get("seat"), str) and isinstance(e.get("name"), str) and isinstance(fields, list)):
+            continue
+        for fn in fields:
+            if isinstance(fn, str):
+                kinds[(e["seat"], field_file(e["name"], fn, fields))] = e.get("kind")
+    return kinds
+
+
+def read(seat: str, name: str, field: str | None = None, once: bool | None = None,
+         now: float | None = None) -> str:
+    """The value for an agent, in-process. A one-time code (kind otp) is deleted on its first read and refused
+    (and deleted) once it is older than 10 minutes. Audited without the value."""
+    if not NAME_RE.match(name or "") or (field is not None and not FIELD_RE.match(field)):
+        raise SecretError(400, "bad_name")
+    if not SEAT_RE.match(seat or ""):
+        raise SecretError(400, "bad_seat")
+    d = secrets_root() / seat
+    for level in (secrets_root(), d):
+        try:
+            st = os.lstat(level)
+        except FileNotFoundError:
+            raise SecretError(404, "not_found")
+        if not _stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
+            raise SecretError(500, "symlink_refused")
+    fname = name if field is None else f"{name}_{field.upper()}"
+    p = d / fname
+    with _lock():                          # the kind and the file are read together: no store can land between
+        otp = _file_kinds().get((seat, fname)) == "otp"
+        once = otp if once is None else once
+        try:
+            fd = os.open(p, os.O_RDONLY | os.O_NOFOLLOW)
+        except FileNotFoundError:
+            raise SecretError(404, "not_found")
+        except OSError as e:
+            if e.errno == errno.ELOOP:
+                raise SecretError(500, "symlink_refused")
+            raise
+        with os.fdopen(fd, "rb") as f:
+            st = os.fstat(f.fileno())
+            data = f.read()
+        if otp and (now or time.time()) - st.st_mtime > OTP_TTL_S:
+            p.unlink(missing_ok=True)
+            audit({"event": "expired_otp", "seat": seat, "name": fname})
+            raise SecretError(410, "expired")
+        if once:
+            p.unlink(missing_ok=True)
+        audit({"event": "read", "seat": seat, "name": fname, "fp": fingerprint(data), "once": bool(once)})
+    return data.decode("utf-8")
+
+
+# ---------------------------------------------------------------------------------------------------- sweep
+
+def sweep(store=None, now: datetime | None = None) -> dict:
+    """Retire pending forms past their expiry; delete one-time codes older than 10 minutes."""
+    store = store or _store()
+    now = now or _now()
+    retired, deleted = [], []
+    c = store._conn()
+    try:
+        rows = [dict(r) for r in c.execute(
+            "SELECT * FROM approval_requests WHERE kind=? AND status='pending'", [KIND]).fetchall()]
+    finally:
+        c.close()
+    for row in rows:
+        spec = spec_of(row)
+        if spec is None:
+            continue
+        try:
+            past = now > datetime.fromisoformat(spec["expires_at"])
+        except (KeyError, ValueError):
+            past = True
+        if past:
+            ok, _ = store.retire(row["id"], spec.get("seat") or row.get("from_agent"),
+                                 "expired after 24 h without a value: ask again if it is still needed")
+            if ok:
+                retired.append(row["id"])
+    root = secrets_root()
+    if not _real_dir(root):                # a symlinked root is never followed, not even to delete
+        return {"retired": retired, "deleted": deleted}
+    with _lock():                          # under the store's lock: a new value never lands between check and unlink
+        otp_names = [k for k, kind in _file_kinds().items() if kind == "otp"]
+        for seat, fname in sorted(otp_names):
+            p = root / seat / fname
+            if not (SEAT_RE.match(seat or "") and _real_dir(root / seat)):
+                continue                   # nor a symlinked seat dir
+            try:
+                if not p.is_symlink() and time.time() - p.stat().st_mtime > OTP_TTL_S:
+                    p.unlink()
+                    deleted.append(f"{seat}/{fname}")
+                    audit({"event": "expired_otp", "seat": seat, "name": fname})
+            except FileNotFoundError:
+                pass
+    return {"retired": retired, "deleted": deleted}
+
+
+# ---------------------------------------------------------------------------------------------------- CLI
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(prog="secret_store.py")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    s = sub.add_parser("submit", help="store a form's values: JSON {\"fields\": {...}} on STDIN")
+    s.add_argument("--card", required=True)
+    s.add_argument("--by", default="operator")
+    sub.add_parser("sweep")
+    args = ap.parse_args(argv)
+    if args.cmd == "sweep":
+        print(json.dumps(sweep()))
+        return 0
+    _TERM["armed"], _TERM["committed"] = True, False
+    signal.signal(signal.SIGTERM, _on_term)
+    try:
+        raw = sys.stdin.read(4 * MAX_FIELDS * MAX_VALUE_BYTES + 4096)
+        try:
+            body = json.loads(raw)
+        except ValueError:
+            raise SecretError(400, "bad_body")
+        fields = body.get("fields") if isinstance(body, dict) else None
+        store = _store()
+        out = submit(args.card, fields, submitted_by=args.by, store=store, resume=False)
+    except SecretError as e:
+        print(json.dumps({"ok": False, "status": e.status, "error": e.code, "id": args.card,
+                          **({"detail": e.detail} if e.detail else {})}))
+        return 2
+    except Exception as e:  # noqa: BLE001 - never echo an exception text: it could quote input
+        print(json.dumps({"ok": False, "status": 500, "error": "store_failed", "id": args.card,
+                          "detail": type(e).__name__}))
+        return 2
+    # The API answers the form on this line; the resume (a db write, maybe a pane inject) runs after it, so a slow
+    # resume never turns a stored value into a timeout.
+    print(json.dumps({"ok": True, "status": 200, "id": args.card, **out}), flush=True)
+    _resume(args.card, store)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
