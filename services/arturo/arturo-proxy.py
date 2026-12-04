@@ -2223,11 +2223,13 @@ TOOLS = [
         "type": "function",
         "function": {
             "name": "client_briefing",
-            "description": "Get a briefing on a client or project. Use before calls, meetings, or when the operator asks 'brief me on X'. Returns recent activity, deliverables, team, blockers.",
+            "description": "Get a briefing on a client or project. Use before calls, meetings, or when the operator asks 'brief me on X'. Returns the brief, who is on their side, what is open with them (promised / owed), recent messages, roadmap. For an ACCESS question ('they added us to their Meta / Google / Stripe account but I don't see it'), call with topic='access' and the platform: it returns what we know about the invite plus the three checks in order. Say what we know and the checks; never answer an access question with a tip alone.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "client": {"type": "string", "description": "Client or project name (e.g., 'acme', 'northwind', 'globex')."},
+                    "topic": {"type": "string", "enum": ["all", "access"], "description": "'access' for an access/invite question; default 'all'."},
+                    "platform": {"type": "string", "description": "For topic='access': meta, google, stripe or another platform name."},
                 },
                 "required": ["client"],
             },
@@ -5384,33 +5386,28 @@ def _execute_tool_raw(name, args, user_turns=None):
         })
 
     elif name == "client_briefing":
-        client = args.get("client", "").lower()
+        client = (args.get("client") or "").strip()
         if not client:
             return "No client specified."
+        # The client's records (services/arturo/client_brief.py: folder, people, obligations, messages; read-only).
+        # It used to load a context module from <data dir>/lib, which the install never has: every run failed.
+        from services.arturo import client_brief as _client_brief
+        topic = "access" if args.get("topic") == "access" else "all"
         try:
-            import sys as _sys_brief
-            _sys_brief.path.insert(0, str(ORCHESTRA_DIR / "lib"))
-            from context_engine import ContextEngine
-            engine = ContextEngine()
-            parts = []
-            # Project info from knowledge
-            k = _knowledge_lookup(client)
-            if k and "No knowledge found" not in k:
-                parts.append(k)
-            # Recent messages
-            result = engine.query(f"messages {client}")
-            msgs = result.get("messages", [])
-            if msgs:
-                parts.append(f"\nRecent messages ({len(msgs)}):")
-                for m in msgs[:5]:
-                    parts.append(f"  {m.get('from_agent','')} → {m.get('to_agent','')}: {m.get('subject','')}")
-            # Roadmap status
-            roadmap = execute_tool("query_roadmap", {"project": client, "filter": "all"})
-            if roadmap and "No roadmap" not in roadmap:
-                parts.append(f"\nRoadmap:{roadmap}")
-            return "\n".join(parts) if parts else f"No data found for client '{client}'."
-        except Exception as e:
-            return f"Briefing error: {e}"
+            text = _client_brief.briefing(client, topic=topic, platform=args.get("platform"))
+        except Exception as e:  # noqa: BLE001 — a broken store is a sentence, the other parts still answer
+            log.warning(f"client_briefing: records unreadable: {e!r}")
+            text = "The client records could not be read just now."
+        if topic == "access":
+            return text
+        parts = [text]
+        k = _knowledge_lookup(client)
+        if k and "No knowledge found" not in k:
+            parts.append(k)
+        roadmap = execute_tool("query_roadmap", {"project": client.lower(), "filter": "all"})
+        if roadmap and "No roadmap" not in roadmap:
+            parts.append(f"Roadmap:{roadmap}")
+        return "\n".join(parts)
 
     elif name == "async_task":
         tool_name = args.get("tool_name", "")
