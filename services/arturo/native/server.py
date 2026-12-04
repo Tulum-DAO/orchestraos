@@ -410,6 +410,7 @@ class NativeCall:
         # must never strand a MAX_CALLS entry or skip the call report.
         self._close_task = None
         self.arturo_text = self.user_text = ""
+        self.last_ask = self.said_after_ask = ""      # the miss ledger: the last ask, and what Arturo said after it
         self._arturo_row_done = self._user_row_done = True
         self._was_speaking = False
         self._uplink_speech_s = 0.0
@@ -629,6 +630,7 @@ class NativeCall:
                 self.emit({"type": "transcript", "who": "arturo", "text": "", "new": False, "withdrawn": True})
             if not self.gate.blocked:
                 self._mark("first_transcript_s")
+                self.said_after_ask += frame.get("delta") or ""
                 self.arturo_text += frame.get("delta") or ""
                 self.emit({"type": "transcript", "who": "arturo", "text": self.arturo_text.strip(), "new": fresh})
         elif t == "session.input_transcript.delta":
@@ -641,6 +643,7 @@ class NativeCall:
                 self.user_text = ""
             self._user_row_done = False
             self.user_text += frame.get("delta") or ""
+            self.last_ask, self.said_after_ask = self.user_text, ""
             self.spend.activity()
             self.emit({"type": "transcript", "who": "user", "text": self.user_text.strip(), "new": fresh})
         elif t == "error":
@@ -1409,8 +1412,86 @@ class NativeCall:
                  f"out_gaps>150ms={rep['cadence']['phone_out']['over_150ms']} "
                  f"opening_tokens={self.opening_tokens} chat_feed_sent={self.feed_sent} "
                  f"voice_to_sent_s={[t.get('voice_to_sent_s') for t in self._turn_lat]}")
+        try:
+            ran = [t["name"] for t in rep.get("tool_timeline") or []]
+            late = getattr(self, "_late_raw", {})
+            running = [h["name"] for h in rep.get("handed_over") or [] if h["call_id"] not in late]
+            row = miss_row(self.binding.conversation_id, getattr(self, "last_ask", ""),
+                           getattr(self, "said_after_ask", ""), ran, running, len(self.gate.blocks))
+            if row:
+                await asyncio.get_running_loop().run_in_executor(self.server.connect_pool, record_miss, row)
+                log.info(f"native {self.binding.conversation_id}: MISS {row['why']}")
+        except Exception as e:  # noqa: BLE001 — the ledger never holds the teardown
+            log.warning(f"native {self.binding.conversation_id}: miss row not written: {e!r}")
         self.emit({"type": "stopped", "reason": reason, "report": {
             k: rep[k] for k in ("tool_calls", "duplicate_call_events", "spent_usd", "claims_blocked")}})
+
+
+# ---- the miss ledger: a call that ends with the caller's ask unanswered leaves a row ---------------------------------
+_FILLER = re.compile(
+    r"^(good question|sure|okay|ok|yeah|yep|right|got it|hmm+|mm+|ah|one (sec|second|moment)|give me a (sec|second|moment)"
+    r"|on it|checking( (that|now|on that))?|i'?ll (check|look)( (into )?(that|it|this))?( for you)?( now)?"
+    r"|let me (check|look|see)( (into )?(that|it|this))?( for you)?( now)?)$")
+MISSES_ENV = "ARTURO_MISSES_FILE"     # default <ORCHESTRA_DIR>/state/arturo-misses.jsonl
+MISS_MAIL_TO_ENV = "ARTURO_MISS_MAIL_TO"   # who gets one line per miss; unset = the row only (run.sh sets it)
+
+
+def only_fillers(said):
+    """True when nothing in what Arturo said answers anything: every sentence is a filler or a promise to look."""
+    parts = [re.sub(r"[^a-z' ]", "", p.lower().replace("\u2019", "'")).strip() for p in re.split(r"[.!?:;\n]+", said or "")]
+    return all(_FILLER.match(p) for p in parts if p)
+
+
+def miss_row(call_id, ask, said_after, tools, still_running, claims_withdrawn, now=None):
+    """The ledger row for a call that ended with its ask unanswered, a tool still running, or a reply withdrawn by the
+    claim gate; None when the call did what was asked."""
+    why = []
+    unanswered = bool((ask or "").strip()) and only_fillers(said_after)
+    if unanswered:
+        why.append("the caller's last ask got no answer before the hang-up")
+    if still_running:
+        why.append("a tool was still running at hang-up: " + ", ".join(still_running))
+    if claims_withdrawn:
+        why.append(f"{claims_withdrawn} repl{'y' if claims_withdrawn == 1 else 'ies'} withdrawn by the claim gate")
+    if not why:
+        return None
+    last = (said_after or "").strip().splitlines()[-1].strip() if (said_after or "").strip() else ""
+    last = re.split(r"(?<=[.!?])\s+", last)[-1] if last else ""
+    outcome = (f"no answer before the call ended; final line {last!r}" if unanswered and last
+               else "no answer before the call ended" if unanswered else "answered, with the misses below")
+    ts = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() if now is None else now))
+    ran = [f"{t} (still running at hang-up)" if t in still_running else t for t in tools]
+    return {"ts": ts, "call_id": call_id, "ask": " ".join((ask or "").split())[:300], "what_ran": ran,
+            "outcome": outcome, "why": "; ".join(why), "fix_owner": None, "filed_by": "native"}
+
+
+def _misses_path():
+    base = Path(os.environ.get("ORCHESTRA_DIR") or ORCHESTRA_DIR)
+    return Path(os.environ.get(MISSES_ENV) or base / "state" / "arturo-misses.jsonl")
+
+
+def _mail_miss(row):
+    """One line to the fleet's manager (ARTURO_MISS_MAIL_TO) so the improvement gets filed."""
+    root = str(Path(__file__).resolve().parents[3])
+    import sys
+    if root not in sys.path:
+        sys.path.insert(0, root)
+    from msg_store import MessageStore
+    MessageStore().send(from_agent="arturo", to_agent=os.environ[MISS_MAIL_TO_ENV], type="status",
+                        subject=f"ARTURO MISS {row['call_id']}: {row['ask'][:80]}", body=json.dumps(row))
+
+
+def record_miss(row):
+    path = _misses_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "a") as f:
+        f.write(json.dumps(row) + "\n")
+    if not os.environ.get(MISS_MAIL_TO_ENV):          # opt-in (run.sh sets it): a test never mails the fleet
+        return
+    try:
+        _mail_miss(row)
+    except Exception as e:  # noqa: BLE001 — the row is the record; the mail is a nudge
+        log.warning(f"native {row['call_id']}: miss mail not sent: {e!r}")
 
 
 AFTER_CALL_LINE_MAX = 240     # a late result in the call's thread: its gist, never the raw output (a 12-04 call got 52 KB)
