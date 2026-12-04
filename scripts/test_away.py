@@ -1083,3 +1083,76 @@ def test_a_partial_read_never_reads_as_a_count(data, monkeypatch):
                     replies_fn=lambda a, s: {"ok": True, "replies": three, "count": 3, "answers": 3, "partial": False})
     assert whole["in_short"] == "Since you last looked: 3 answers."
     assert A.in_short(3) == "Since you last looked: 3 answers."
+
+
+# ---- gm msg_440adb90 (12-04, Shaw on pm-intentmagic: "is still wrong") ---------------------------------------------
+# His look came after his question (since 20:07:46Z > anchor 20:07:24Z). The read from his look timed out (a cold chat
+# parse on a busy API), the read from his question then hit the cache that parse left and returned the answer: the
+# strip said "Couldn't read this chat's replies just now." over an outcome of "done", with 2 answers since his look.
+
+def _cold_then_warm(chat, cold_start):
+    """The API as measured 20:54:22Z: the first read from `cold_start` fails (timeout), every later read answers."""
+    calls, fn = [], _from(chat)
+
+    def replies(agent, start):
+        calls.append(start)
+        if start == cold_start and calls.count(start) == 1:
+            return None
+        return fn(agent, start)
+    return replies, calls
+
+
+def test_a_look_after_the_question_whose_first_read_timed_out_reads_again_and_counts_the_answers(data, monkeypatch):
+    monkeypatch.setattr(A, "min_away_s", lambda: 0)
+    _ledger(data, NOW - 7200, target="pm-x", said="Also, remember the role based permissions issue?")
+    chat = [{"ts": _iso(NOW - 7170), "text": "Yes. On Oct 30 you ruled that client / partner roles split."},
+            {"ts": _iso(NOW - 5550), "text": "The Plus server deploy is 230 of 357 functions done."}]
+    since = NOW - 7180
+    fn, calls = _cold_then_warm(chat, since)
+    out = A.build(data, [{"id": "pm-x", "state": "working"}], [], scan=no_secrets, agent="pm-x", now=NOW,
+                  since=since, replies_fn=fn)
+    assert out["anchor"]["outcome"]["state"] == "done"
+    assert out["replies_unread"] is False and out["replies_partial"] is False
+    assert out["replies_count"] == 2 and out["in_short"] == "Since you last looked: 2 answers."
+    assert "Couldn't read" not in json.dumps(out)
+    assert calls == [since, NOW - 7200, since]                      # look, question, look again (the cache is warm)
+
+
+def test_when_only_the_question_read_answers_the_look_counts_from_it_as_a_floor(data, monkeypatch):
+    monkeypatch.setattr(A, "min_away_s", lambda: 0)
+    _ledger(data, NOW - 7200, target="pm-x")
+    chat = [{"ts": _iso(NOW - 7170), "text": "Yes: the roles split per account."},
+            {"ts": _iso(NOW - 5550), "text": "The deploy is half done."}]
+    since = NOW - 7180
+    wide = _from(chat)
+    out = A.build(data, [], [], scan=no_secrets, agent="pm-x", now=NOW, since=since,
+                  replies_fn=lambda a, s: None if s == since else wide(a, s))
+    assert out["anchor"]["outcome"]["state"] == "done"
+    assert out["replies_unread"] is False and out["replies_partial"] is True
+    assert [r["one_line"] for r in out["replies"]] == ["The deploy is half done.", "Yes: the roles split per account."]
+    assert out["in_short"] == "Since you last looked: at least 1 answer."        # turns unknown: a floor, never 0
+    assert "Nothing" not in out["in_short"]
+
+
+def test_a_read_that_never_answers_says_unread_and_never_nothing(data, monkeypatch):
+    monkeypatch.setattr(A, "min_away_s", lambda: 0)
+    _ledger(data, NOW - 7200, target="pm-x")
+    out = A.build(data, [{"id": "pm-x", "state": "working"}], [], scan=no_secrets, agent="pm-x", now=NOW,
+                  since=NOW - 7180, replies_fn=lambda a, s: None)
+    assert out["replies_unread"] is True and out["replies_partial"] is True
+    assert out["in_short"] == "Couldn't read this chat's replies just now."
+    assert out["anchor"]["outcome"]["state"] == "working"            # no "done" from a read nobody got
+    ok = A.build(data, [], [], scan=no_secrets, agent="pm-x", now=NOW, since=NOW - 7180, replies_fn=_from([]))
+    assert ok["replies_unread"] is False
+    monkeypatch.setattr(A, "min_away_s", lambda: 10 ** 9)
+    held = A.build(data, [], [], scan=no_secrets, agent="pm-x", now=NOW, replies_fn=_from([]))
+    assert held["show"] is False and held["replies_unread"] is False
+
+
+def test_without_a_look_a_failed_first_read_is_answered_by_the_second_and_not_asked_a_third_time(data, monkeypatch):
+    monkeypatch.setattr(A, "min_away_s", lambda: 0)
+    _ledger(data, NOW - 7200, target="pm-x")
+    fn, calls = _cold_then_warm([{"ts": _iso(NOW - 7170), "text": FINAL}], NOW - 7200)
+    out = A.build(data, [], [], scan=no_secrets, agent="pm-x", now=NOW, replies_fn=fn)
+    assert calls == [NOW - 7200, NOW - 7200]
+    assert out["replies_unread"] is False and out["replies_count"] == 1 and out["anchor"]["outcome"]["state"] == "done"

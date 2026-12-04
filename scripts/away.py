@@ -712,6 +712,16 @@ def _add_replies(card, agent, since, replies_fn, moved_cards=0, card_totals=None
             # The look came after your action: the answer to it may predate the look, so read from the action too.
             wide = _read_replies(replies_fn, agent, anchor_at)
             anchor_replies = None if wide is None else wide["replies"]
+            if unread and wide is not None:
+                # gm msg_440adb90 (12-04): the read from the look timed out on a cold chat parse that the API finished
+                # anyway, so the read from the action answered from its cache. Read the look again (now warm); failing
+                # that, count the look from the action's rows: a floor (turns unknown), never "could not read".
+                again = wide if start == anchor_at else _read_replies(replies_fn, agent, start)
+                if again is not None:
+                    got, unread = again, False
+                else:
+                    rows = [r for r in wide["replies"] if (epoch(r.get("ts")) or 0) > start]
+                    got, unread = {"replies": rows, "count": len(rows), "answers": 1 if rows else 0, "partial": True}, False
     _outcome_from_replies(card, anchor_replies)
     replies = got["replies"]
     count = got.get("count") if isinstance(got.get("count"), int) else len(replies)
@@ -723,6 +733,8 @@ def _add_replies(card, agent, since, replies_fn, moved_cards=0, card_totals=None
     card["replies"] = [{"ts": r.get("ts"), "one_line": one_line(r.get("text"))} for r in replies[-REPLIES_MAX:]][::-1]
     card["replies_count"], card["replies_answers"] = count, answers
     card["replies_partial"], card["deliverables"] = bool(got.get("partial")), links
+    # replies_unread: no read answered, so what moved in this chat is unknown (a client never draws "nothing moved").
+    card["replies_unread"] = unread
     if card_totals is None:
         card_totals = (sum(1 for c in cards if c.get("state") == "waiting"),
                        sum(1 for c in cards if c.get("state") == "answered"))
@@ -777,8 +789,8 @@ def build(data_dir, agents, pending_cards, *, mode="action", scan, write_brain=N
     card["away_for_s"], card["show"], card["min_away_s"] = away_for_s, show, threshold
     if not show:
         card["moved"], card["summary"], card["down_now"], card["cards"] = [], None, [], []
-        card.update(replies=[], replies_count=0, replies_answers=0, replies_partial=False, deliverables=[],
-                    in_short=None)
+        card.update(replies=[], replies_count=0, replies_answers=0, replies_partial=False, replies_unread=False,
+                    deliverables=[], in_short=None)
         return card
     return _add_replies(card, None if agent is None else seat_root(agent), since, replies_fn, moved_cards, card_totals)
 
