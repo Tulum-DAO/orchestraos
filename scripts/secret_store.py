@@ -252,7 +252,7 @@ def request(seat: str, name: str, kind: str, label: str, purpose: str, fields: l
         store.retire(old["id"], seat, "expired after 24 h without a value" if not live
                      else "replaced by a new ask for the same name")
     rid = store.create(
-        from_agent=seat, question=f"Secure form: {label}", worker_kind="pane",
+        from_agent=seat, question=label, worker_kind="pane",
         op_key=f"{base}:{_secrets.token_hex(4)}", options=["Enter it in the secure form"],
         summary=(f"{purpose}\n\n" if purpose else "") + f"Stored as {name}. Type it in the secure form on the "
                 f"dashboard; it never goes into the chat. Open until {expires.strftime('%Y-%m-%d %H:%M')} UTC.",

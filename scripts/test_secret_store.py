@@ -620,3 +620,15 @@ def signal_default():
     import signal
     signal.signal(signal.SIGTERM, signal.SIG_DFL)
     ss._TERM["armed"] = False
+
+
+def test_the_card_question_is_the_label_and_the_push_says_secure_form(env):
+    """The card already draws "Secure form" from its kind: the stored question is the label alone. The push (no
+    card chrome around it) says what it is, and carries no quick-action button: only the form can answer it."""
+    import approval_notify
+    rid = _card(env)
+    row = env["store"].get(rid)
+    assert row["question"] == "Sign in to GoHighLevel"
+    payload = approval_notify.build_payload(row, "token")
+    assert payload["message"] == "Secure form: Sign in to GoHighLevel"
+    assert "actions" not in payload, "a tap on an action would post an answer the gateway refuses"

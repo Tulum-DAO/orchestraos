@@ -88,6 +88,10 @@ def build_payload(row, token):
     # recorded as a mis-answer by approval_listener. Tap opens the app.
     if row.get("kind") == "menu":
         return base
+    # kind=secret_form (the secure form): the card draws "Secure form" from its kind, the push has no card around it,
+    # so it says so. NO action buttons: only the form can answer it (apply_answer refuses every verb on this kind).
+    if row.get("kind") == "secret_form":
+        return {**base, "message": f"Secure form: {row['question']}"}
     opts = json.loads(row["options"])
     labels = {"approve": "Approve", "deny": "Deny", "hold": "Hold"}
     actions = []
