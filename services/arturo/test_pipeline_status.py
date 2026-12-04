@@ -186,3 +186,16 @@ def test_a_garbled_log_time_is_not_a_crash(tmp_path):
     _log(tmp_path / "wa.log", ["2026-99-04T19:00:00Z rc=0 items"], NOW - 60)
     out = ps.status("whatsapp", cfg=cfg, store=_store(tmp_path), tz=TZ, now=NOW, tailscale=_tailscale())
     assert out.startswith("WhatsApp intake is running: last pull 2:49 PM"), out     # the file's own time instead
+
+
+def test_a_slow_store_query_is_cut_off(tmp_path, monkeypatch):
+    # codex r2: the lock timeout does not bound the query itself; a query deadline does
+    store = _store(tmp_path)
+    c = sqlite3.connect(store)
+    c.executemany("INSERT INTO items (id, source, ts) VALUES (?,?,?)",
+                  ((f"bulk:{i}", "whatsapp", NOW - i) for i in range(60000)))
+    c.commit()
+    c.close()
+    monkeypatch.setattr(ps, "STORE_QUERY_S", 0.0)
+    out = ps.status("whatsapp", cfg=_cfg(tmp_path), store=store, tz=TZ, now=NOW, tailscale=_tailscale())
+    assert out.startswith("WhatsApp intake is running: last pull 2:09 PM (ok); Mac online."), out

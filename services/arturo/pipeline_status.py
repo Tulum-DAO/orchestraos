@@ -31,6 +31,7 @@ DEFAULT_EVERY_S = {"whatsapp": 3600, "imessage": 900, "postcall": 300, "calendar
 RECENT_S = 3 * 3600
 TAILSCALE_TIMEOUT_S = 1.5
 STORE_TIMEOUT_S = 0.3         # a locked store answers "unknown" for that source fast (its own reader waits 5 s)
+STORE_QUERY_S = 0.3           # ...and so does a query that runs long (codex r2): SQLite is interrupted past it
 
 
 def _str(cfg, key):
@@ -136,6 +137,8 @@ def _store_counts(source, store, now):
     try:
         with closing(sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=STORE_TIMEOUT_S)) as conn:
             conn.execute("PRAGMA query_only=1")
+            deadline = time.monotonic() + STORE_QUERY_S
+            conn.set_progress_handler(lambda: time.monotonic() > deadline, 1000)   # non-zero = interrupt
             r = conn.execute("SELECT max(ts), sum(ts >= ?) FROM items WHERE source = ?",
                              (now - RECENT_S, source)).fetchone()
         return r[0], int(r[1] or 0)
