@@ -164,15 +164,14 @@ def _lock():
         os.close(fd)
 
 
-# A submit run by the API is killed with SIGTERM on its timeout. Until the card is answered that is an exception
-# (the rollback runs); while the answer is being written SIGTERM is held, and once it is written SIGTERM is ignored,
-# so a killed submit never leaves a value without its answer or an answer without its value.
+# A submit run by the API is killed with SIGTERM on its timeout. SIGTERM is held for the whole locked store (files,
+# audit line, answer, or the full rollback of all three), so a kill never lands between two of its steps. Delivered
+# after the store, it is ignored once the card is answered; anywhere else nothing has been written, so it exits.
 _TERM = {"armed": False, "committed": False}
 
 
 def _on_term(_signum, _frame):
     if _TERM["armed"] and not _TERM["committed"]:
-        _TERM["armed"] = False                 # once: a second SIGTERM must not break the rollback itself
         raise SystemExit(143)
 
 
@@ -248,6 +247,73 @@ def request(seat: str, name: str, kind: str, label: str, purpose: str, fields: l
 
 # ---------------------------------------------------------------------------------------------------- submit
 
+def _store_locked(store, card_id: str, seat: str, name: str, want: list[str], values: dict, spec: dict, otp: bool,
+                  submitted_by: str) -> str:
+    """Files, audit line and answer under the lock, or the full rollback of all three. Returns the fingerprint."""
+    d = seat_dir(seat)
+    written, moved, parked, audited = [], [], [], False
+    attempt = _secrets.token_hex(8)            # the rollback cancels THIS attempt's line, not a later resubmit's
+    kinds = _file_kinds()
+    try:
+        for f in want:
+            target = d / field_file(name, f, want)
+            prev = target.with_name(target.name + ".prev")
+            if target.is_symlink() or prev.is_symlink():
+                raise SecretError(500, "store_failed", "target is a symlink")
+            if prev.exists():              # the older .prev waits aside until this store succeeds
+                aside = prev.with_name(f".{prev.name}.aside-{_secrets.token_hex(4)}")
+                os.replace(prev, aside)
+                parked.append((aside, prev))
+            if target.exists():
+                os.replace(target, prev)
+                moved.append((prev, target))
+            _write_private(target, values[f])
+            written.append(target)
+        fp = fingerprint(b"\0".join(values[f] for f in want))
+        # Audited BEFORE the card is answered and inside the rollback: no audit line, no stored value. A one-time
+        # code's kind is read back from this line, so a value without it would outlive its 10 minutes. Marked first:
+        # a rolled_back line for an attempt whose stored line never landed cancels nothing.
+        audited = True
+        audit({"event": "stored", "seat": seat, "name": name, "kind": spec.get("kind"), "card_id": card_id,
+               "attempt": attempt, "fields": want, "bytes": [len(values[f]) for f in want], "fp": fp,
+               "submitted_by": submitted_by, "surface": "web"})
+        text = (f"stored as {name} (fp {fp}): read it with scripts/secret_read.py {name}"
+                f"{' --field <f>' if want != ['value'] else ''}; never echo, commit or mail it")
+        applied = store.record_answer(card_id, "secret_stored", text, surface="web",
+                                      answered_by="operator", secret_stored=True)
+        if not applied:
+            raise SecretError(409, "not_pending")
+        _TERM["committed"] = True
+    except BaseException:
+        if audited:                        # the "stored" line no longer holds: the kind lookups skip it
+            try:
+                audit({"event": "rolled_back", "seat": seat, "name": name, "card_id": card_id, "attempt": attempt})
+            except Exception:  # noqa: BLE001 - the files still roll back
+                pass
+        for t in written:
+            try:
+                t.unlink()
+            except OSError:
+                pass
+        for prev, target in moved:
+            try:
+                os.replace(prev, target)
+            except OSError:
+                pass
+        for aside, prev in parked:
+            try:
+                os.replace(aside, prev)
+            except OSError:
+                pass
+        raise
+    for aside, _prev in parked:
+        aside.unlink(missing_ok=True)
+    for prev, target in moved:             # a one-time code is worth nothing once replaced: keep no copy of it
+        if otp or kinds.get((seat, target.name)) == "otp":
+            prev.unlink(missing_ok=True)
+    return fp
+
+
 def submit(card_id: str, fields: dict, submitted_by: str = "operator", store=None, now: datetime | None = None,
            resume=True) -> dict:
     """Store the values of one secret_form card and mark it answered. Returns {name, stored, bytes, fp}.
@@ -283,76 +349,15 @@ def submit(card_id: str, fields: dict, submitted_by: str = "operator", store=Non
             and 1 <= len(want) <= MAX_FIELDS and len(set(want)) == len(want)):
         raise SecretError(404, "not_found")
     otp = spec.get("kind") == "otp"
+    held = _TERM["armed"]
     with _lock():
-        d = seat_dir(seat)
-        written, moved, parked, audited = [], [], [], False
-        attempt = _secrets.token_hex(8)        # the rollback cancels THIS attempt's line, not a later resubmit's
-        was_otp = _spec_kind(seat, name) == "otp"
+        if held:
+            signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM})
         try:
-            for f in want:
-                target = d / field_file(name, f, want)
-                prev = target.with_name(target.name + ".prev")
-                if target.is_symlink() or prev.is_symlink():
-                    raise SecretError(500, "store_failed", "target is a symlink")
-                if prev.exists():          # the older .prev waits aside until this store succeeds
-                    aside = prev.with_name(f".{prev.name}.aside-{_secrets.token_hex(4)}")
-                    os.replace(prev, aside)
-                    parked.append((aside, prev))
-                if target.exists():
-                    os.replace(target, prev)
-                    moved.append((prev, target))
-                _write_private(target, values[f])
-                written.append(target)
-            fp = fingerprint(b"\0".join(values[f] for f in want))
-            # Audited BEFORE the card is answered and inside the rollback: no audit line, no stored value. A
-            # one-time code's kind is read back from this line, so a value without it would outlive its 10 minutes.
-            audit({"event": "stored", "seat": seat, "name": name, "kind": spec.get("kind"), "card_id": card_id,
-                   "attempt": attempt, "fields": want, "bytes": [len(values[f]) for f in want], "fp": fp,
-                   "submitted_by": submitted_by, "surface": "web"})
-            audited = True
-            text = (f"stored as {name} (fp {fp}): read it with scripts/secret_read.py {name}"
-                    f"{' --field <f>' if want != ['value'] else ''}; never echo, commit or mail it")
-            held = _TERM["armed"]
-            if held:
-                signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM})
-            try:
-                applied = store.record_answer(card_id, "secret_stored", text, surface="web",
-                                              answered_by="operator", secret_stored=True)
-                if applied and held:
-                    _TERM["committed"] = True
-            finally:
-                if held:
-                    signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGTERM})
-            if not applied:
-                raise SecretError(409, "not_pending")
-        except BaseException:
-            if audited:                    # the "stored" line above no longer holds: the kind lookups skip it
-                try:
-                    audit({"event": "rolled_back", "seat": seat, "name": name, "card_id": card_id,
-                           "attempt": attempt})
-                except Exception:  # noqa: BLE001 - the files still roll back
-                    pass
-            for t in written:
-                try:
-                    t.unlink()
-                except OSError:
-                    pass
-            for prev, target in moved:
-                try:
-                    os.replace(prev, target)
-                except OSError:
-                    pass
-            for aside, prev in parked:
-                try:
-                    os.replace(aside, prev)
-                except OSError:
-                    pass
-            raise
-        for aside, _prev in parked:
-            aside.unlink(missing_ok=True)
-        if otp or was_otp:                 # a one-time code is worth nothing once replaced: keep no copy of it
-            for prev, _t in moved:
-                prev.unlink(missing_ok=True)
+            fp = _store_locked(store, card_id, seat, name, want, values, spec, otp, submitted_by)
+        finally:
+            if held:                       # a SIGTERM held during the store is delivered here
+                signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGTERM})
     if resume:
         try:
             import approval_resume
@@ -386,12 +391,18 @@ def _stored_events() -> list[dict]:
     return [e for e in stored if e.get("attempt") not in rolled]
 
 
-def _spec_kind(seat: str, name: str) -> str | None:
-    kind = None
+def _file_kinds() -> dict:
+    """(seat, file name) -> the kind of the LATEST store that wrote that file. Keyed by file, not form NAME: a
+    multi-field form GHL with field code writes the same file as a one-field form named GHL_CODE."""
+    kinds = {}
     for e in _stored_events():
-        if e.get("seat") == seat and e.get("name") == name:
-            kind = e.get("kind")
-    return kind
+        fields = e.get("fields") or ["value"]
+        if not (isinstance(e.get("seat"), str) and isinstance(e.get("name"), str) and isinstance(fields, list)):
+            continue
+        for fn in fields:
+            if isinstance(fn, str):
+                kinds[(e["seat"], field_file(e["name"], fn, fields))] = e.get("kind")
+    return kinds
 
 
 def read(seat: str, name: str, field: str | None = None, once: bool | None = None,
@@ -412,7 +423,7 @@ def read(seat: str, name: str, field: str | None = None, once: bool | None = Non
             raise SecretError(500, "symlink_refused")
     fname = name if field is None else f"{name}_{field.upper()}"
     p = d / fname
-    otp = _spec_kind(seat, name) == "otp"
+    otp = _file_kinds().get((seat, fname)) == "otp"
     once = otp if once is None else once
     with _lock():
         try:
@@ -463,11 +474,7 @@ def sweep(store=None, now: datetime | None = None) -> dict:
             if ok:
                 retired.append(row["id"])
     root = secrets_root()
-    otp_names = set()
-    for e in _stored_events():
-        if e.get("kind") == "otp":
-            for fn in e.get("fields") or ["value"]:
-                otp_names.add((e["seat"], field_file(e["name"], fn, e.get("fields") or ["value"])))
+    otp_names = [k for k, kind in _file_kinds().items() if kind == "otp"]
     for seat, fname in sorted(otp_names):
         p = root / seat / fname
         if not (SEAT_RE.match(seat or "") and _real_dir(root) and _real_dir(root / seat)):

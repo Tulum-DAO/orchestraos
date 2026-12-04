@@ -407,15 +407,39 @@ def test_a_code_replaced_by_another_kind_keeps_no_copy(env):
     assert sorted(p.name for p in (env["root"] / SEAT).iterdir()) == ["CODE"]
 
 
-def test_sweep_does_not_follow_a_symlinked_seat_dir(env):
+@pytest.mark.parametrize("level", ["root", "seat"])
+def test_sweep_does_not_follow_a_symlinked_dir(env, level):
     ss.submit(_card(env, name="CODE", kind="otp"), {"value": "111111"}, store=env["store"], resume=False)
+    real = env["root"] if level == "root" else env["root"] / SEAT
     elsewhere = env["tmp"] / "elsewhere"
-    (env["root"] / SEAT).rename(elsewhere)
-    (env["root"] / SEAT).symlink_to(elsewhere)
+    real.rename(elsewhere)
+    real.symlink_to(elsewhere)
+    code = elsewhere / "CODE" if level == "seat" else elsewhere / SEAT / "CODE"
     t = time.time() - ss.OTP_TTL_S - 5
-    os.utime(elsewhere / "CODE", (t, t))
+    os.utime(code, (t, t))
     out = ss.sweep(store=env["store"])
-    assert out["deleted"] == [] and (elsewhere / "CODE").exists()
+    assert out["deleted"] == [] and code.exists()
+
+
+def test_sweep_keeps_a_password_that_replaced_a_code(env):
+    ss.submit(_card(env, name="CODE", kind="otp"), {"value": "111111"}, store=env["store"], resume=False)
+    ss.submit(_card(env, name="CODE", kind="password"), {"value": SENTINEL}, store=env["store"], resume=False)
+    p = env["root"] / SEAT / "CODE"
+    t = time.time() - ss.OTP_TTL_S - 5
+    os.utime(p, (t, t))
+    assert ss.sweep(store=env["store"])["deleted"] == []
+    assert ss.read(SEAT, "CODE") == SENTINEL and ss.read(SEAT, "CODE") == SENTINEL
+
+
+def test_a_password_sharing_a_codes_file_name_is_not_a_code(env):
+    ss.submit(_card(env, name="GHL", kind="otp", fields=["code"]), {"code": "111111"}, store=env["store"],
+              resume=False)                                     # writes GHL_CODE
+    ss.submit(_card(env, name="GHL_CODE", kind="password"), {"value": SENTINEL}, store=env["store"], resume=False)
+    p = env["root"] / SEAT / "GHL_CODE"
+    t = time.time() - ss.OTP_TTL_S - 5
+    os.utime(p, (t, t))
+    assert ss.sweep(store=env["store"])["deleted"] == []
+    assert ss.read(SEAT, "GHL_CODE") == SENTINEL and p.exists()
 
 
 _CHILD = r'''
@@ -424,26 +448,38 @@ sys.path.insert(0, sys.argv[1])
 import secret_store as ss
 from approval_schema import ApprovalStore
 mode, rid, ready = sys.argv[2], sys.argv[3], sys.argv[4]
-if mode == "before_answer":                    # killed while the store is still undoable
+if mode == "waiting_for_lock":                 # killed before anything is written: nothing changes
+    real_lock = ss._lock
+    def lock():
+        open(ready, "w").close(); time.sleep(20)
+        return real_lock()
+    ss._lock = lock
+elif mode == "after_stored_line":              # killed mid-store, after its audit line: the store finishes
     real = ss.audit
     def slow(e):
+        out = real(e)
         if e.get("event") == "stored":
-            open(ready, "w").close(); time.sleep(20)
-        return real(e)
+            open(ready, "w").close(); time.sleep(2)
+        return out
     ss.audit = slow
-else:                                          # killed while the answer is being written: it must finish
+elif mode == "during_answer":                  # killed while the answer is being written: it finishes
     real = ApprovalStore.record_answer
     def slow(self, *a, **k):
         open(ready, "w").close(); time.sleep(2)
         return real(self, *a, **k)
     ApprovalStore.record_answer = slow
+else:                                          # killed while a refused answer rolls back: the rollback finishes
+    def refused(self, *a, **k):
+        open(ready, "w").close(); time.sleep(2)
+        return False
+    ApprovalStore.record_answer = refused
 sys.stdin = __import__("io").StringIO(json.dumps({"fields": {"value": "new-value"}}))
 sys.exit(ss.main(["submit", "--card", rid]))
 '''
 
 
-@pytest.mark.parametrize("mode", ["before_answer", "during_answer"])
-def test_a_terminated_submit_rolls_back_only_before_the_answer(env, mode):
+@pytest.mark.parametrize("mode", ["waiting_for_lock", "after_stored_line", "during_answer", "refused_answer"])
+def test_a_terminated_submit_either_finishes_or_changes_nothing(env, mode):
     import signal
     import subprocess
     ss.submit(_card(env), {"value": "older-value"}, store=env["store"], resume=False)
@@ -461,9 +497,10 @@ def test_a_terminated_submit_rolls_back_only_before_the_answer(env, mode):
     child.send_signal(signal.SIGTERM)
     out, _err = child.communicate(timeout=30)
     after = {p.name: p.read_text() for p in d.iterdir()}
-    if mode == "before_answer":
-        assert after == before, "a store killed before the answer is undone, older value included"
+    if mode in ("waiting_for_lock", "refused_answer"):
+        assert after == before, "nothing written, or all of it undone, older value included"
         assert env["store"].get(rid)["status"] == "pending"
+        assert child.returncode == 143
     else:
         assert after["GHL_PASSWORD"] == "new-value" and after["GHL_PASSWORD.prev"] == "current-value"  # pragma: allowlist secret
         assert env["store"].get(rid)["status"] == "answered" and json.loads(out)["status"] == 200
