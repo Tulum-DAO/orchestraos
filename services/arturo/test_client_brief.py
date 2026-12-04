@@ -158,3 +158,50 @@ def test_messages_are_searched_by_the_whole_name(monkeypatch):
 
 def test_a_locked_store_is_waited_on_for_at_most_a_second():
     assert cb.LOCK_WAIT_S <= 1.0
+
+
+# ---- final gate --------------------------------------------------------------------------------------------------
+
+def test_each_register_direction_is_read_out_as_what_it_means():
+    row = {"person": "Dana", "what": "send the audit", "status": "open", "by_when": None}
+    assert cb._ob_line({**row, "direction": "asked"}) == "- Dana: they asked us: send the audit (open)"
+    assert cb._ob_line({**row, "direction": "owed"}) == "- Dana: they owe: send the audit (open)"
+    assert cb._ob_line({**row, "direction": "promised"}) == "- Dana: we promised: send the audit (open)"
+
+
+def test_an_access_answer_never_depends_on_the_message_store(data, monkeypatch):
+    def boom(**k):
+        raise sqlite3.OperationalError("database is locked")
+    monkeypatch.setattr(cb.messages_read, "search", boom)
+    assert "Business settings > Requests" in cb.briefing("Acme Rx", topic="access", platform="meta")
+    assert "Their side" in cb.briefing("Acme Rx")                 # a locked message store drops only the messages
+
+
+def test_a_brief_that_is_a_folder_or_unreadable_is_skipped(data):
+    (data / "state" / "clients" / "northwind" / "ODD.md").mkdir()
+    assert cb.brief("northwind") == ""
+
+
+def test_the_proxy_still_gives_the_checks_when_the_records_fail(data, monkeypatch):
+    P = _proxy(monkeypatch, data)
+    monkeypatch.setattr(cb, "briefing", lambda *a, **k: 1 / 0)
+    out = P.execute_tool("client_briefing", {"client": "Acme Rx", "topic": "access", "platform": "meta"})
+    assert "could not be read" in out and "Business settings > Requests" in out
+
+
+def test_an_affiliation_never_reaches_across_a_sentence_and_never_hangs():
+    import time
+    assert not cb._named("met at the expo. acme rx is a competitor", "acmerx", "Acme Rx", affiliated=True)
+    assert cb._named("the team behind acme rx", "acmerx", "Acme Rx", affiliated=True)
+    t = time.time()
+    cb._named("with " + "'" * 300 + " x", "acmerx", "Acme Rx", affiliated=True)
+    assert time.time() - t < 0.5
+
+
+def test_personal_register_rows_never_reach_a_client_briefing(data):
+    o = sqlite3.connect(data / "state" / "accountability" / "obligations.db")
+    o.execute("ALTER TABLE obligations ADD COLUMN kind TEXT NOT NULL DEFAULT 'work'")
+    o.execute("INSERT INTO obligations VALUES ('7', 'Dana', 'Dinner on Sunday', 'promised', 'open', NULL, 9, 'personal')")
+    o.commit()
+    out = cb.briefing("Acme Rx")
+    assert "Dinner on Sunday" not in out and "retargeting" in out

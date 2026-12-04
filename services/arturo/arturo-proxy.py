@@ -5398,6 +5398,8 @@ def _execute_tool_raw(name, args, user_turns=None):
         except Exception as e:  # noqa: BLE001 — a broken store is a sentence, the other parts still answer
             log.warning(f"client_briefing: records unreadable: {e!r}")
             text = "The client records could not be read just now."
+            if topic == "access":
+                text += "\n" + _client_brief.access_checks(args.get("platform"))
         if topic == "access":
             return text
         parts = [text]

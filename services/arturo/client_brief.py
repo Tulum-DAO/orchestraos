@@ -90,13 +90,14 @@ def brief(slug, base=None):
     """The opening of the newest brief in the client's folder ('' when there is none)."""
     d = os.path.join(base or clients_dir(), slug)
     try:
-        mds = sorted((os.path.getmtime(os.path.join(d, f)), f) for f in os.listdir(d) if f.endswith(".md"))
+        mds = sorted((os.path.getmtime(os.path.join(d, f)), f) for f in os.listdir(d)
+                     if f.endswith(".md") and os.path.isfile(os.path.join(d, f)))
+        if not mds:
+            return ""
+        with open(os.path.join(d, mds[-1][1]), encoding="utf-8", errors="replace") as f:
+            text = f.read()
     except OSError:
         return ""
-    if not mds:
-        return ""
-    with open(os.path.join(d, mds[-1][1]), encoding="utf-8", errors="replace") as f:
-        text = f.read()
     m = re.search(r"read this first\s*\n(.*?)(\n## |\Z)", text, re.I | re.S)
     body = m.group(1) if m else re.sub(r"\A#[^\n]*\n", "", text)
     body = " ".join(body.split())
@@ -120,7 +121,10 @@ def _named(text, *names, affiliated=False):
     low = (text or "").lower()
     for n in names:
         pat = _name_re(n)
-        if pat and re.search((r"\b" + AFFILIATION + r"\W+(?:[a-z0-9']+\W+){0,2}" if affiliated else "") + pat, low):
+        # the gap never crosses a sentence ("met at the expo. Acme Rx is a competitor" is no affiliation)
+        gap = r"[^\w.;\n]+"
+        lead = (r"\b" + AFFILIATION + gap + r"(?:[a-z0-9]+(?:'[a-z]+)?" + gap + r"){0,2}") if affiliated else ""
+        if pat and re.search(lead + pat, low):
             return True
     return False
 
@@ -186,8 +190,10 @@ def obligations(known, slug, name, path=None):
         if conn is None:
             return []
         with closing(conn):
+            work = ("kind" in {c[1] for c in conn.execute("PRAGMA table_info(obligations)")})
             rows = conn.execute(f"SELECT person, what, direction, status, by_when FROM obligations WHERE status IN "
-                                f"({','.join('?' * len(OPEN))}) ORDER BY updated_at DESC", OPEN).fetchall()
+                                f"({','.join('?' * len(OPEN))})" + (" AND kind = 'work'" if work else "")
+                                + " ORDER BY updated_at DESC", OPEN).fetchall()
     except sqlite3.Error:
         return []
     out = []
@@ -197,8 +203,11 @@ def obligations(known, slug, name, path=None):
     return out[:MAX_OBLIGATIONS]
 
 
+SIDES = {"promised": "we promised", "asked": "they asked us", "owed": "they owe"}   # the register's directions
+
+
 def _ob_line(r):
-    side = "we promised" if r["direction"] == "promised" else "they owe"
+    side = SIDES.get(r["direction"], r["direction"] or "open")
     due = f", due {r['by_when']}" if r.get("by_when") else ""
     return f"- {r['person']}: {side}: {r['what']} ({r['status']}{due})"
 
@@ -208,9 +217,16 @@ def _messages(names):
     for n in names:
         try:
             out += messages_read.search(sender=n, limit=3)        # the whole name: "Robert Hale", not every Robert
-        except messages_read.StoreUnavailable:
+        except (messages_read.StoreUnavailable, sqlite3.Error):
             return []
-    return sorted(out, key=lambda r: r["ts"], reverse=True)[:5]
+    return sorted(out, key=lambda r: r.get("ts") or 0, reverse=True)[:5]
+
+
+def access_checks(platform=None):
+    """The three checks alone (what an access answer still says when the records cannot be read)."""
+    plat = (platform or "").lower()
+    plat = plat if plat in ACCESS_CHECKS else ("meta" if plat in ("facebook", "instagram") else "other")
+    return "Check, in this order:\n" + "\n".join(f"{i}. {c}" for i, c in enumerate(ACCESS_CHECKS[plat], 1))
 
 
 def briefing(client, topic="all", platform=None):
@@ -220,11 +236,9 @@ def briefing(client, topic="all", platform=None):
     side = people(slug or name, name)
     names = [n for n, _ in side]
     obs = obligations(names + [a for _, al in side for a in al], slug or name, name)
-    msgs = _messages(names)
+    msgs = _messages(names) if topic != "access" else []
     parts = []
     if topic == "access":
-        plat = (platform or "").lower()
-        plat = plat if plat in ACCESS_CHECKS else ("meta" if plat in ("facebook", "instagram") else "other")
         about = [r for r in obs if any(w in r["what"].lower() for w in ACCESS_WORDS)]
         parts.append(f"Access check: {name}" + (f" on {platform}" if platform else "") + ".")
         if about:
@@ -233,7 +247,7 @@ def briefing(client, topic="all", platform=None):
             parts.append("What we know: nothing in our records says when the invite was sent or to which email.")
         if names:
             parts.append("Their side: " + ", ".join(names) + ".")
-        parts.append("Check, in this order:\n" + "\n".join(f"{i}. {c}" for i, c in enumerate(ACCESS_CHECKS[plat], 1)))
+        parts.append(access_checks(platform))
         return "\n".join(parts)
     if slug:
         b = brief(slug)
