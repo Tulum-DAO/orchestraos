@@ -612,10 +612,15 @@ def _tg_digest_text(items):
     for kind, row in items:
         lines.append(_digest_entry(kind, row))
         lines.append("")
-    lines.append("To answer: reconnect Tailscale and open OrchestraOS (all are still pending), "
-                 "or reply to this message with '<card id>: <option>' per card and the GM will relay it.")
-    if any(kind != "qnr" and row.get("kind") == "secret_form" for kind, row in items):
-        lines.append("A reply here is only for a card that is not a secure form. " + SECRET_FORM_ANSWER)
+    secret = [kind != "qnr" and row.get("kind") == "secret_form" for kind, row in items]
+    if all(secret):                        # nothing here can be answered by a reply
+        lines.append("To answer: reconnect Tailscale. " + SECRET_FORM_ANSWER)
+    else:
+        lines.append("To answer: reconnect Tailscale and open OrchestraOS (all are still pending), "
+                     "or reply to this message with '<card id>: <option>' per card and the GM will relay it.")
+        if any(secret):
+            lines.append("That reply is only for a card that is not a secure form. A secure form is answered only "
+                         "in its form on the OrchestraOS dashboard. Never send the secret in a message.")
     return "\n".join(lines)
 
 
