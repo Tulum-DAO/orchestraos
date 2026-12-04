@@ -155,3 +155,34 @@ def test_replay_the_status_question_is_answered_by_the_status_tool(P, tmp_path, 
     assert time.monotonic() - t0 < 2.0
     assert out.startswith("WhatsApp intake is running:"), out
     assert "pipeline_status" not in P._NON_FLEET_ALLOWED
+
+
+def test_a_locked_store_never_holds_the_answer(tmp_path):
+    # codex: the store's 5 s busy timeout would hold a voice answer; a lock costs at most STORE_TIMEOUT_S per source
+    store = _store(tmp_path)
+    writer = sqlite3.connect(store)
+    writer.execute("BEGIN EXCLUSIVE")
+    try:
+        t0 = time.monotonic()
+        out = ps.status("all", cfg=_cfg(tmp_path), store=store, tz=TZ, now=NOW, tailscale=_tailscale())
+        assert time.monotonic() - t0 < 2.0
+    finally:
+        writer.rollback()
+        writer.close()
+    assert out.startswith("WhatsApp intake is running: last pull 2:09 PM (ok)"), out
+
+
+@pytest.mark.parametrize("cfg", [
+    {"pull_logs": ["bad"]}, {"pull_logs": {"whatsapp": 7}}, {"expect_every_s": "hourly"}, {"calendar_dir": 3},
+    {"postcall_log": ["x"]}, {"mac_host": {"a": 1}},
+])
+def test_a_garbled_config_answers_every_pipeline_it_can(tmp_path, cfg):
+    out = ps.status("all", cfg=cfg, store=_store(tmp_path), tz=TZ, now=NOW, tailscale=_tailscale())
+    assert len(out.splitlines()) == 4, out
+
+
+def test_a_garbled_log_time_is_not_a_crash(tmp_path):
+    cfg = _cfg(tmp_path)
+    _log(tmp_path / "wa.log", ["2026-99-04T19:00:00Z rc=0 items"], NOW - 60)
+    out = ps.status("whatsapp", cfg=cfg, store=_store(tmp_path), tz=TZ, now=NOW, tailscale=_tailscale())
+    assert out.startswith("WhatsApp intake is running: last pull 2:49 PM"), out     # the file's own time instead

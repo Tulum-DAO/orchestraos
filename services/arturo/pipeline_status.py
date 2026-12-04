@@ -16,6 +16,7 @@ plus the message-intake store (messages_read: newest row and rows in the last 3 
 import json
 import os
 import re
+import sqlite3
 import subprocess
 import time
 from contextlib import closing
@@ -29,6 +30,22 @@ WHAT = ("whatsapp", "imessage", "postcall", "calendar")
 DEFAULT_EVERY_S = {"whatsapp": 3600, "imessage": 900, "postcall": 300, "calendar": 3600}
 RECENT_S = 3 * 3600
 TAILSCALE_TIMEOUT_S = 1.5
+STORE_TIMEOUT_S = 0.3         # a locked store answers "unknown" for that source fast (its own reader waits 5 s)
+
+
+def _str(cfg, key):
+    v = cfg.get(key)
+    return v if isinstance(v, str) and v else None
+
+
+def _dict(cfg, key):
+    v = cfg.get(key)
+    return v if isinstance(v, dict) else {}
+
+
+def _every(cfg, what):
+    v = _dict(cfg, "expect_every_s").get(what)
+    return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0 else DEFAULT_EVERY_S[what]
 
 
 def load_config(path=None):
@@ -52,7 +69,7 @@ def _tailscale_json():
 
 
 def _mac(cfg, tailscale):
-    host = cfg.get("mac_host")
+    host = _str(cfg, "mac_host")
     if not host:
         return None
     try:
@@ -101,7 +118,10 @@ def _pull(path, source):
         return None, None, None
     line = lines[-1] if lines else ""
     m = re.match(r"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})Z", line)
-    ts = datetime.strptime(m.group(1), "%Y-%m-%dT%H:%M:%S").replace(tzinfo=timezone.utc).timestamp() if m else mtime
+    try:
+        ts = datetime.strptime(m.group(1), "%Y-%m-%dT%H:%M:%S").replace(tzinfo=timezone.utc).timestamp() if m else mtime
+    except ValueError:                               # a garbled time: the file's own time instead
+        ts = mtime
     rc = re.search(r"\brc=(\d+)", line)
     lag = next((m for m in (re.search(rf"ingest-lag\b[^|]*?\b{source} (\d+)s", l) for l in reversed(lines)) if m),
                None)                                 # the newest line that reports a lag, not only the last line
@@ -109,19 +129,25 @@ def _pull(path, source):
 
 
 def _store_counts(source, store, now):
+    """(newest ts, rows in the last RECENT_S) for a source; (None, None) when the store can't be read fast."""
+    path = store or mr.store_path()
+    if not os.path.exists(path):
+        return None, None
     try:
-        with closing(mr._connect(store)) as conn:
-            r = conn.execute("SELECT max(ts) AS newest, sum(ts >= ?) AS recent FROM items WHERE source = ?",
+        with closing(sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=STORE_TIMEOUT_S)) as conn:
+            conn.execute("PRAGMA query_only=1")
+            r = conn.execute("SELECT max(ts), sum(ts >= ?) FROM items WHERE source = ?",
                              (now - RECENT_S, source)).fetchone()
-        return r["newest"], int(r["recent"] or 0)
-    except (mr.StoreUnavailable, Exception):  # noqa: BLE001 — a status answer never breaks on the store
+        return r[0], int(r[1] or 0)
+    except sqlite3.Error:
         return None, None
 
 
 def _intake(source, cfg, store, tz, now, tailscale):
     name = f"{SOURCES[source]} intake"
-    every = (cfg.get("expect_every_s") or {}).get(source, DEFAULT_EVERY_S[source])
-    ts, rc, lag = _pull((cfg.get("pull_logs") or {}).get(source), source)
+    every = _every(cfg, source)
+    log_path = _dict(cfg, "pull_logs").get(source)
+    ts, rc, lag = _pull(log_path if isinstance(log_path, str) else None, source)
     newest, recent = _store_counts(source, store, now)
     if ts is None and newest is None:
         return f"I can't tell whether {name} is running: I have no pull log or store for it."
@@ -139,10 +165,10 @@ def _intake(source, cfg, store, tz, now, tailscale):
 
 
 def _postcall(cfg, tz, now):
-    line, mtime = _last_line(cfg.get("postcall_log")) if cfg.get("postcall_log") else (None, None)
+    line, mtime = _last_line(_str(cfg, "postcall_log")) if _str(cfg, "postcall_log") else (None, None)
     if line is None:
         return "I can't tell whether the post-call sweep is running: I have no log for it."
-    every = (cfg.get("expect_every_s") or {}).get("postcall", DEFAULT_EVERY_S["postcall"])
+    every = _every(cfg, "postcall")
     try:
         run = json.loads(line)
     except ValueError:
@@ -157,14 +183,14 @@ def _postcall(cfg, tz, now):
 
 
 def _calendar(cfg, tz, now):
-    d = cfg.get("calendar_dir")
+    d = _str(cfg, "calendar_dir")                    # a path, never an int (os.scandir would take it as an fd)
     try:
         newest = max((e.stat().st_mtime for e in os.scandir(d) if e.is_file()), default=None) if d else None
     except OSError:
         newest = None
     if newest is None:
         return "I can't tell whether the calendar is fresh: I have no calendar folder for it."
-    every = (cfg.get("expect_every_s") or {}).get("calendar", DEFAULT_EVERY_S["calendar"])
+    every = _every(cfg, "calendar")
     fresh = now - newest <= 2 * every
     return (f"The calendar is {'fresh' if fresh else 'stale'}: last refreshed {_at(newest, tz)}"
             + ("" if fresh else f", {_ago(now - newest)}") + ".")
@@ -173,6 +199,7 @@ def _calendar(cfg, tz, now):
 def status(what="all", cfg=None, store=None, tz=None, now=None, tailscale=None):
     """One sentence per pipeline asked about ('whatsapp', 'imessage', 'postcall', 'calendar' or 'all')."""
     cfg = load_config() if cfg is None else cfg
+    cfg = cfg if isinstance(cfg, dict) else {}
     now = time.time() if now is None else now
     tailscale = tailscale or _tailscale_json
     mac = {}
@@ -186,11 +213,16 @@ def status(what="all", cfg=None, store=None, tz=None, now=None, tailscale=None):
         return mac["v"]
     picks = WHAT if what in (None, "", "all") else [w for w in WHAT if w == what] or WHAT
     out = []
+    names = {"postcall": "the post-call sweep", "calendar": "the calendar refresh"}
     for w in picks:
-        if w in SOURCES:
-            out.append(_intake(w, cfg, store, tz, now, ts_once))
-        elif w == "postcall":
-            out.append(_postcall(cfg, tz, now))
-        else:
-            out.append(_calendar(cfg, tz, now))
+        try:
+            if w in SOURCES:
+                out.append(_intake(w, cfg, store, tz, now, ts_once))
+            elif w == "postcall":
+                out.append(_postcall(cfg, tz, now))
+            else:
+                out.append(_calendar(cfg, tz, now))
+        except Exception:  # noqa: BLE001 — one unreadable pipeline never costs the others their answer
+            out.append(f"I can't tell whether {names.get(w, SOURCES.get(w, w) + ' intake')} is running: "
+                       f"its status could not be read.")
     return "\n".join(out)
