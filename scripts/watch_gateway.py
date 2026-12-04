@@ -7551,8 +7551,14 @@ def _pending_for_session(session, message_id):
     name, _meta = _resolve_sess_meta(reg.get("agents", {}) if isinstance(reg, dict) else {}) \
         .get(session, (session, {}))
     with _held_store()._conn() as conn:
-        return conn.execute("SELECT 1 FROM messages WHERE id=? AND status='pending' AND to_agent IN (?, ?)",
-                            [message_id, session, name]).fetchone() is not None
+        row = conn.execute("SELECT to_agent FROM messages WHERE id=? AND status='pending'", [message_id]).fetchone()
+    if row is None:
+        return False
+    # Any of the seat's names: a row parked under an earlier generation's name is forwarded to this session by the
+    # router (Claude gate + grok on #848), so its chip must not 404.
+    import away as AW
+    to = str(row[0] or "")
+    return to in (session, name) or AW.seat_root(to) in (AW.seat_root(session), AW.seat_root(name))
 
 
 _DELIVER_NOW_ID_RE = re.compile(r"^msg_[A-Za-z0-9_]{1,76}$")
@@ -7575,6 +7581,10 @@ async def handle_held(request):
         waiver = deliver_now.active_waiver(ORCH_DIR, session)
     except ValueError:
         return _json({"ok": False, "error": "bad session"}, status=400)
+    # `waiver` stays the session-wide press (the banner reads any waiver as "delivering all"); chip presses are
+    # listed by id in `waiver_messages` (Claude gate on #848).
+    if waiver is not None and not deliver_now.session_wide(waiver):
+        return _json({"ok": True, **out, "waiver": None, "waiver_messages": list(waiver.get("message_ids") or [])})
     return _json({"ok": True, **out, "waiver": waiver})
 
 

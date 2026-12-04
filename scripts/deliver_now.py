@@ -41,9 +41,14 @@ def _path(data_dir, session: str) -> Path:
     return waiver_dir(data_dir) / f"{session}.json"
 
 
+MESSAGE_IDS_MAX = 50
+
+
 def write_waiver(data_dir, session: str, by: str, now: float | None = None, message_id: str | None = None) -> dict:
     """Record that `by` pressed Deliver now for `session`. Only the gateway route calls this. With `message_id` (a
-    chip's press, gm msg_23eb0458): the waiver covers that one message only, never another held one."""
+    chip's press, gm msg_23eb0458): the waiver covers the messages in its `message_ids` only, never another held one.
+    Presses merge (Claude gate on #848): a chip press adds its id to a running chip waiver and never narrows a running
+    session-wide one; a session press widens any waiver to the whole session."""
     import tempfile
     now = time.time() if now is None else now
     path = _path(data_dir, session)
@@ -51,7 +56,10 @@ def write_waiver(data_dir, session: str, by: str, now: float | None = None, mess
     rec = {"session": session, "by": str(by or "unknown")[:64], "at": int(now),
            "expires_at": int(now + WAIVER_S)}
     if message_id:
-        rec["message_id"] = str(message_id)
+        running = active_waiver(data_dir, session, now=now)
+        if running is None or isinstance(running.get("message_ids"), list):
+            ids = [i for i in (running or {}).get("message_ids", []) if isinstance(i, str) and i != message_id]
+            rec["message_ids"] = (ids + [str(message_id)])[-MESSAGE_IDS_MAX:]
     fd, tmp = tempfile.mkstemp(prefix=f".{session}.", dir=str(path.parent))
     try:
         with os.fdopen(fd, "w") as fh:
@@ -82,8 +90,16 @@ def active_waiver(data_dir, session: str, now: float | None = None) -> dict | No
 
 
 def waives(rec, message_id) -> bool:
-    """A waiver in force covers this message: a session-wide press covers every row, a chip's press only its own."""
-    return isinstance(rec, dict) and rec.get("message_id") in (None, message_id)
+    """A waiver in force covers this message: a session-wide press covers every row, chip presses only their own."""
+    if not isinstance(rec, dict):
+        return False
+    ids = rec.get("message_ids")
+    return ids is None or (isinstance(ids, list) and message_id in ids)
+
+
+def session_wide(rec) -> bool:
+    """A waiver that covers the whole session (the banner's press), not only chosen messages."""
+    return isinstance(rec, dict) and rec.get("message_ids") is None
 
 
 def hold_reason(holds: dict, session: str) -> str | None:
