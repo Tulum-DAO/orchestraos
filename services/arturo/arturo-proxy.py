@@ -1343,15 +1343,23 @@ def _mac_online():
     return _ps._mac({"mac_host": MAC_IP}, _ps._tailscale_json)
 
 
+_mac_refresh_lock = _threading.Lock()
+
+
 def _mac_refresh(now=None):
-    """Re-read the Mac's state when the cache is older than MAC_RECHECK_S. Unknown is not offline: ssh decides."""
+    """Re-read the Mac's state when the cache is older than MAC_RECHECK_S. Unknown is not offline: ssh decides.
+    One lookup at a time: a request that finds another already refreshing uses the cached state, never waits."""
     now = now or time.time()
-    if now - _mac_reachable_cache.get("checked", 0) > MAC_RECHECK_S:
+    if now - _mac_reachable_cache.get("checked", 0) > MAC_RECHECK_S and _mac_refresh_lock.acquire(blocking=False):
         try:
-            online = _mac_online() if MAC_IP else False
-        except Exception:  # noqa: BLE001 — a broken lookup is "can't tell", never a crash in a tool
-            online = None
-        _mac_reachable_cache.update(online=online, ok=online is not False, checked=now)
+            if now - _mac_reachable_cache.get("checked", 0) > MAC_RECHECK_S:
+                try:
+                    online = _mac_online() if MAC_IP else False
+                except Exception:  # noqa: BLE001 — a broken lookup is "can't tell", never a crash in a tool
+                    online = None
+                _mac_reachable_cache.update(online=online, ok=online is not False, checked=now)
+        finally:
+            _mac_refresh_lock.release()
     return _mac_reachable_cache["ok"]
 
 

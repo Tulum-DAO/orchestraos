@@ -73,3 +73,33 @@ def test_the_knowledge_line_says_what_tailscale_says(monkeypatch, tmp_path):
     mod.MAC_IP = ""
     mod._mac_reachable_cache["checked"] = 0
     assert mod._mac_status_word() == "not configured"
+
+
+def test_a_peer_with_no_online_field_is_unknown_not_offline(monkeypatch, tmp_path):
+    # codex r1: a matching peer without "Online" read as offline, so ssh was refused
+    mod = _load_proxy(monkeypatch, tmp_path)
+    monkeypatch.setattr(ps, "_tailscale_json", lambda: json.dumps({"Peer": {"k": {"TailscaleIPs": [MAC]}}}))
+    ran = _ssh_recorder(monkeypatch, mod)
+    assert mod._mac_status_word() == "status unknown"
+    assert mod.ssh_mac("echo ok") == (True, "ok") and ran
+
+
+def test_concurrent_requests_run_one_lookup(monkeypatch, tmp_path):
+    # codex r1: the threaded server launched one tailscale per request on an expired cache
+    import threading
+    import time
+    mod = _load_proxy(monkeypatch, tmp_path)
+    calls = []
+
+    def slow():
+        calls.append(1)
+        time.sleep(0.3)
+        return _tailscale(True)()
+    monkeypatch.setattr(ps, "_tailscale_json", slow)
+    threads = [threading.Thread(target=mod._mac_refresh) for _ in range(5)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert len(calls) == 1
+    assert mod._mac_status_word() == "ONLINE"

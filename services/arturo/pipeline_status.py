@@ -79,7 +79,8 @@ def _mac(cfg, tailscale):
         return None
     for p in peers.values():
         if isinstance(p, dict) and (p.get("HostName") == host or host in (p.get("TailscaleIPs") or [])):
-            return bool(p.get("Online"))
+            online = p.get("Online")
+            return online if isinstance(online, bool) else None    # no state reported: unknown, never "offline"
     return None
 
 
