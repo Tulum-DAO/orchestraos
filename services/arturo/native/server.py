@@ -626,6 +626,9 @@ class NativeCall:
             was_blocked = self.gate.blocked
             self.gate.feed_transcript(frame.get("delta") or "")
             if self.gate.blocked and not was_blocked:
+                # the withdrawn utterance's earlier words are no answer either (the miss ledger, the after-call answer)
+                self.said_after_ask = unsay(self.said_after_ask,
+                                            self.gate.text[:len(self.gate.text) - len(frame.get("delta") or "")])
                 log.warning(f"native {self.binding.conversation_id}: CLAIM-UNBACKED {self.gate.blocked_text[-120:]!r}")
                 self.emit({"type": "transcript", "who": "arturo", "text": "", "new": False, "withdrawn": True})
             if not self.gate.blocked:
@@ -1472,10 +1475,13 @@ class NativeCall:
             if row:
                 await asyncio.get_running_loop().run_in_executor(self.server.connect_pool, record_miss, row)
                 log.info(f"native {self.binding.conversation_id}: MISS {row['why']}")
-            if getattr(self, "_answer_owns_ask", False):
-                self.server.connect_pool.submit(self._answer_after_call, self.last_ask)   # never holds the teardown
         except Exception as e:  # noqa: BLE001 — the ledger never holds the teardown
             log.warning(f"native {self.binding.conversation_id}: miss row not written: {e!r}")
+        if getattr(self, "_answer_owns_ask", False):          # late results were already superseded: it must run
+            try:
+                self.server.connect_pool.submit(self._answer_after_call, self.last_ask)   # never holds the teardown
+            except Exception as e:  # noqa: BLE001
+                log.warning(f"native {self.binding.conversation_id}: AFTER-CALL-ANSWER not started: {e!r}")
         self.emit({"type": "stopped", "reason": reason, "report": {
             k: rep[k] for k in ("tool_calls", "duplicate_call_events", "spent_usd", "claims_blocked")}})
 
@@ -1487,6 +1493,16 @@ _FILLER = re.compile(
     r"|let me (check|look|see)( (into )?(that|it|this))?( for you)?( now)?)$")
 MISSES_ENV = "ARTURO_MISSES_FILE"     # default <ORCHESTRA_DIR>/state/arturo-misses.jsonl
 MISS_MAIL_TO_ENV = "ARTURO_MISS_MAIL_TO"   # who gets one line per miss; unset = the row only (run.sh sets it)
+
+
+def unsay(said, withdrawn):
+    """What Arturo said after the ask, without the start of an utterance the claim gate just withdrew (`withdrawn`:
+    its words before the delta that tripped the gate; those after it were never added)."""
+    if not withdrawn:
+        return said
+    if said.endswith(withdrawn):
+        return said[:len(said) - len(withdrawn)]
+    return "" if withdrawn.endswith(said) else said      # the ask came mid-utterance: all of it was withdrawn
 
 
 def only_fillers(said):
@@ -1558,7 +1574,7 @@ def _text_arturo_answer(ask, thread_id, principal):
     if "mod" not in _PROXY:
         from .tools import _load_proxy
         _PROXY["mod"] = _load_proxy()
-    status, body = _PROXY["mod"].text_turn(ask, thread_id, principal=principal)
+    status, body = _PROXY["mod"].text_turn(ask, thread_id, principal=principal, record=False)   # posted once, here
     body = body or {}
     if status != 200 or body.get("ok") is False or body.get("error"):
         return ""                                   # a failed turn's apology is never posted as an answer

@@ -7818,10 +7818,13 @@ def _onboarding_progress_ctx():
     return out
 
 
-def text_turn(text, conversation_id, brain=None, context=None, principal=None, turn_id=None, card_answer=None):
+def text_turn(text, conversation_id, brain=None, context=None, principal=None, turn_id=None, card_answer=None,
+              record=True):
     """Returns (http_status, {ok, reply_text, conversation_id, brain, tools_called}).
     `brain` = {provider, model} names this turn's brain (None = the default); `context` = the
-    web client's ArturoContext {route, entityKind?, entityId?, hint?} (None = none)."""
+    web client's ArturoContext {route, entityKind?, entityId?, hint?} (None = none).
+    `record=False` (the native after-call answer, which posts the one line itself): nothing is saved to the thread,
+    and a failed or empty turn of ANY brain is an error, never its apology as a reply."""
     # The parameter names are the wire names; inside, they are renamed at once so neither can be
     # confused with the module-global `brain` or with the directive `context` built further down.
     brain_req, page_ctx = brain, context
@@ -7943,7 +7946,7 @@ def text_turn(text, conversation_id, brain=None, context=None, principal=None, t
             _BRAIN_THIS_TURN.reset(brain_tok)
         if team_tok is not None:
             _TEAM_TURN.reset(team_tok)
-    if chosen is not None:
+    if chosen is not None or not record:
         if failure is None and not (reply or "").strip():
             failure = {"code": "empty_response"}
         if failure is not None:
@@ -7952,10 +7955,12 @@ def text_turn(text, conversation_id, brain=None, context=None, principal=None, t
             # already ran, so a retry is never presented as side-effect free.
             return 502, {"ok": False, "error": failure.get("code", "brain_failed"),
                          **({"reason": failure["reason"]} if failure.get("reason") else {}),
-                         "provider": chosen_id["provider"], "model": chosen_id["model"],
+                         **({"provider": chosen_id["provider"], "model": chosen_id["model"]} if chosen_id else {}),
                          "tools_called": tools_called, "spawned": spawned,
                          "conversation_id": conversation_id}
-    if returning:
+    if not record:
+        pass                                 # the caller posts the reply itself, once
+    elif returning:
         # Never stored: a reload must not grow the thread (or the brain's history window). Held for
         # the operator's next turn instead (above).
         _hold_returning_reply(conversation_id, reply)

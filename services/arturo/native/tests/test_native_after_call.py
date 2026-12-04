@@ -264,3 +264,32 @@ def _notify_of(tmp_path, monkeypatch, flag):
     else:
         monkeypatch.setenv(srv.AFTER_CALL_ANSWER_ENV, flag)
     return srv.NativeServer(tmp_path / "native").after_call_notify
+
+
+# ---- review round 1 ------------------------------------------------------------------------------------------------
+
+def test_a_withdrawn_utterance_is_no_answer_even_its_first_words():
+    assert srv.unsay("I have ", "I have ") == ""
+    assert srv.unsay("Sure. I have ", "I have ") == "Sure. "
+    assert srv.unsay("have ", "I have ") == ""                   # the ask came mid-utterance
+    assert srv.unsay("Yes, it's running.", "") == "Yes, it's running."
+
+
+def test_a_call_whose_only_reply_was_withdrawn_mid_stream_is_answered_after(tmp_path, monkeypatch):
+    asked = _on_it_call(tmp_path, monkeypatch, "Not yet: nothing was sent.", thread="web_withdrawn",
+                        prefix="I have ", said="sent it to them.")
+    assert asked and asked[0][0] == "are we still running intake on WhatsApp messages", asked
+    assert [r[1] for r in _thread_rows(tmp_path, "web_withdrawn")] == ["After the call: Not yet: nothing was sent."]
+
+
+def test_a_ledger_that_cannot_be_written_still_lets_the_answer_run(tmp_path, monkeypatch):
+    def full(row):
+        raise OSError("disk full")
+    monkeypatch.setattr(srv, "record_miss", full)
+    asked = _on_it_call(tmp_path, monkeypatch, "Yes, it's running.", thread="web_diskfull")
+    assert asked and [r[1] for r in _thread_rows(tmp_path, "web_diskfull")] == ["After the call: Yes, it's running."]
+
+
+def test_no_native_test_inherits_the_live_opt_ins():
+    import os
+    assert not {"ARTURO_NATIVE_AFTER_CALL_ANSWER", "ARTURO_MISS_MAIL_TO"} & set(os.environ)
