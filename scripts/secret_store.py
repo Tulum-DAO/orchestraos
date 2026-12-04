@@ -27,6 +27,7 @@ import json
 import os
 import re
 import secrets as _secrets
+import signal
 import stat as _stat
 import sys
 import time
@@ -78,6 +79,15 @@ def _mkdir_private(p: Path) -> None:
     if not _stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
         raise SecretError(500, "store_failed", "secrets dir is not a real directory of this user")
     os.chmod(p, 0o700)
+
+
+def _real_dir(p: Path) -> bool:
+    """A real directory of this user (lstat: a symlink to one is not)."""
+    try:
+        st = os.lstat(p)
+    except FileNotFoundError:
+        return False
+    return _stat.S_ISDIR(st.st_mode) and st.st_uid == os.getuid()
 
 
 def seat_dir(seat: str) -> Path:
@@ -152,6 +162,18 @@ def _lock():
     finally:
         fcntl.flock(fd, fcntl.LOCK_UN)
         os.close(fd)
+
+
+# A submit run by the API is killed with SIGTERM on its timeout. Until the card is answered that is an exception
+# (the rollback runs); while the answer is being written SIGTERM is held, and once it is written SIGTERM is ignored,
+# so a killed submit never leaves a value without its answer or an answer without its value.
+_TERM = {"armed": False, "committed": False}
+
+
+def _on_term(_signum, _frame):
+    if _TERM["armed"] and not _TERM["committed"]:
+        _TERM["armed"] = False                 # once: a second SIGTERM must not break the rollback itself
+        raise SystemExit(143)
 
 
 def _store():
@@ -264,6 +286,8 @@ def submit(card_id: str, fields: dict, submitted_by: str = "operator", store=Non
     with _lock():
         d = seat_dir(seat)
         written, moved, parked, audited = [], [], [], False
+        attempt = _secrets.token_hex(8)        # the rollback cancels THIS attempt's line, not a later resubmit's
+        was_otp = _spec_kind(seat, name) == "otp"
         try:
             for f in want:
                 target = d / field_file(name, f, want)
@@ -283,19 +307,29 @@ def submit(card_id: str, fields: dict, submitted_by: str = "operator", store=Non
             # Audited BEFORE the card is answered and inside the rollback: no audit line, no stored value. A
             # one-time code's kind is read back from this line, so a value without it would outlive its 10 minutes.
             audit({"event": "stored", "seat": seat, "name": name, "kind": spec.get("kind"), "card_id": card_id,
-                   "fields": want, "bytes": [len(values[f]) for f in want], "fp": fp,
+                   "attempt": attempt, "fields": want, "bytes": [len(values[f]) for f in want], "fp": fp,
                    "submitted_by": submitted_by, "surface": "web"})
             audited = True
             text = (f"stored as {name} (fp {fp}): read it with scripts/secret_read.py {name}"
                     f"{' --field <f>' if want != ['value'] else ''}; never echo, commit or mail it")
-            applied = store.record_answer(card_id, "secret_stored", text, surface="web",
-                                          answered_by="operator", secret_stored=True)
+            held = _TERM["armed"]
+            if held:
+                signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM})
+            try:
+                applied = store.record_answer(card_id, "secret_stored", text, surface="web",
+                                              answered_by="operator", secret_stored=True)
+                if applied and held:
+                    _TERM["committed"] = True
+            finally:
+                if held:
+                    signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGTERM})
             if not applied:
                 raise SecretError(409, "not_pending")
         except BaseException:
             if audited:                    # the "stored" line above no longer holds: the kind lookups skip it
                 try:
-                    audit({"event": "rolled_back", "seat": seat, "name": name, "card_id": card_id})
+                    audit({"event": "rolled_back", "seat": seat, "name": name, "card_id": card_id,
+                           "attempt": attempt})
                 except Exception:  # noqa: BLE001 - the files still roll back
                     pass
             for t in written:
@@ -316,7 +350,7 @@ def submit(card_id: str, fields: dict, submitted_by: str = "operator", store=Non
             raise
         for aside, _prev in parked:
             aside.unlink(missing_ok=True)
-        if otp:                            # a used one-time code is worth nothing: keep no copy of the old one
+        if otp or was_otp:                 # a one-time code is worth nothing once replaced: keep no copy of it
             for prev, _t in moved:
                 prev.unlink(missing_ok=True)
     if resume:
@@ -345,11 +379,11 @@ def _stored_events() -> list[dict]:
                     continue
                 if e.get("event") == "stored":
                     stored.append(e)
-                elif e.get("event") == "rolled_back":
-                    rolled.add(e.get("card_id"))
+                elif e.get("event") == "rolled_back" and e.get("attempt"):
+                    rolled.add(e["attempt"])
     except FileNotFoundError:
         pass
-    return [e for e in stored if e.get("card_id") not in rolled]
+    return [e for e in stored if e.get("attempt") not in rolled]
 
 
 def _spec_kind(seat: str, name: str) -> str | None:
@@ -436,6 +470,8 @@ def sweep(store=None, now: datetime | None = None) -> dict:
                 otp_names.add((e["seat"], field_file(e["name"], fn, e.get("fields") or ["value"])))
     for seat, fname in sorted(otp_names):
         p = root / seat / fname
+        if not (SEAT_RE.match(seat or "") and _real_dir(root) and _real_dir(root / seat)):
+            continue                       # a symlinked root or seat dir is never followed, not even to delete
         try:
             if not p.is_symlink() and time.time() - p.stat().st_mtime > OTP_TTL_S:
                 p.unlink()
@@ -459,6 +495,8 @@ def main(argv=None) -> int:
     if args.cmd == "sweep":
         print(json.dumps(sweep()))
         return 0
+    _TERM["armed"], _TERM["committed"] = True, False
+    signal.signal(signal.SIGTERM, _on_term)
     try:
         raw = sys.stdin.read(4 * MAX_FIELDS * MAX_VALUE_BYTES + 4096)
         try:

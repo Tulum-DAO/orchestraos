@@ -381,3 +381,90 @@ def test_a_rolled_back_store_does_not_change_a_codes_kind(env, monkeypatch):
             ss.submit(rid, {"value": SENTINEL}, store=env["store"], resume=False)
     assert ss.read(SEAT, "CODE") == "111111"
     assert not (env["root"] / SEAT / "CODE").exists(), "still a one-time code: deleted on its first read"
+
+
+def test_a_resubmit_after_a_failed_answer_is_still_a_one_time_code(env, monkeypatch):
+    rid = _card(env, name="CODE", kind="otp")
+    real = env["store"].record_answer
+    calls = []
+
+    def locked_once(*a, **k):                 # the first try hits a locked db; the operator submits again
+        calls.append(1)
+        if len(calls) == 1:
+            raise sqlite3.OperationalError("database is locked")
+        return real(*a, **k)
+    monkeypatch.setattr(env["store"], "record_answer", locked_once)
+    with pytest.raises(sqlite3.OperationalError):
+        ss.submit(rid, {"value": "111111"}, store=env["store"], resume=False)
+    ss.submit(rid, {"value": "222222"}, store=env["store"], resume=False)
+    assert ss.read(SEAT, "CODE") == "222222"
+    assert not (env["root"] / SEAT / "CODE").exists(), "the second store's line counts: deleted on its first read"
+
+
+def test_a_code_replaced_by_another_kind_keeps_no_copy(env):
+    ss.submit(_card(env, name="CODE", kind="otp"), {"value": "111111"}, store=env["store"], resume=False)
+    ss.submit(_card(env, name="CODE", kind="password"), {"value": "pw"}, store=env["store"], resume=False)
+    assert sorted(p.name for p in (env["root"] / SEAT).iterdir()) == ["CODE"]
+
+
+def test_sweep_does_not_follow_a_symlinked_seat_dir(env):
+    ss.submit(_card(env, name="CODE", kind="otp"), {"value": "111111"}, store=env["store"], resume=False)
+    elsewhere = env["tmp"] / "elsewhere"
+    (env["root"] / SEAT).rename(elsewhere)
+    (env["root"] / SEAT).symlink_to(elsewhere)
+    t = time.time() - ss.OTP_TTL_S - 5
+    os.utime(elsewhere / "CODE", (t, t))
+    out = ss.sweep(store=env["store"])
+    assert out["deleted"] == [] and (elsewhere / "CODE").exists()
+
+
+_CHILD = r'''
+import json, os, sys, time
+sys.path.insert(0, sys.argv[1])
+import secret_store as ss
+from approval_schema import ApprovalStore
+mode, rid, ready = sys.argv[2], sys.argv[3], sys.argv[4]
+if mode == "before_answer":                    # killed while the store is still undoable
+    real = ss.audit
+    def slow(e):
+        if e.get("event") == "stored":
+            open(ready, "w").close(); time.sleep(20)
+        return real(e)
+    ss.audit = slow
+else:                                          # killed while the answer is being written: it must finish
+    real = ApprovalStore.record_answer
+    def slow(self, *a, **k):
+        open(ready, "w").close(); time.sleep(2)
+        return real(self, *a, **k)
+    ApprovalStore.record_answer = slow
+sys.stdin = __import__("io").StringIO(json.dumps({"fields": {"value": "new-value"}}))
+sys.exit(ss.main(["submit", "--card", rid]))
+'''
+
+
+@pytest.mark.parametrize("mode", ["before_answer", "during_answer"])
+def test_a_terminated_submit_rolls_back_only_before_the_answer(env, mode):
+    import signal
+    import subprocess
+    ss.submit(_card(env), {"value": "older-value"}, store=env["store"], resume=False)
+    ss.submit(_card(env), {"value": "current-value"}, store=env["store"], resume=False)   # older -> .prev
+    d = env["root"] / SEAT
+    before = {p.name: p.read_text() for p in d.iterdir()}
+    rid = _card(env)
+    ready = env["tmp"] / "ready"
+    child = subprocess.Popen([sys.executable, "-c", _CHILD, os.path.dirname(__file__), mode, rid, str(ready)],
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=os.environ.copy())
+    deadline = time.time() + 30
+    while not ready.exists() and time.time() < deadline and child.poll() is None:
+        time.sleep(0.05)
+    assert ready.exists(), child.communicate(timeout=5)
+    child.send_signal(signal.SIGTERM)
+    out, _err = child.communicate(timeout=30)
+    after = {p.name: p.read_text() for p in d.iterdir()}
+    if mode == "before_answer":
+        assert after == before, "a store killed before the answer is undone, older value included"
+        assert env["store"].get(rid)["status"] == "pending"
+    else:
+        assert after["GHL_PASSWORD"] == "new-value" and after["GHL_PASSWORD.prev"] == "current-value"  # pragma: allowlist secret
+        assert env["store"].get(rid)["status"] == "answered" and json.loads(out)["status"] == 200
+    assert not [n for n in after if ".aside-" in n or ".tmp-" in n]
