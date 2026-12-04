@@ -4241,9 +4241,24 @@ _AWAY_AGENT_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}")
 
 _AWAY_ZONED_RE = re.compile(r"(?:Z|[+-]\d{2}:?\d{2})$")
 AWAY_REPLIES_TIMEOUT_S = 2           # gm 12-02: past it the card says the replies could not be read
+# gm msg_440adb90 (12-04): one cold chat parse on a busy API took ~4 s, so a 2 s cap per read said "couldn't read" on
+# a chat that had 2 answers. Every replies read of one /away shares this budget instead (the API forwards /away with
+# 10 s, the rest of the card needs the remainder); a read starts only with AWAY_REPLIES_MIN_S left.
+AWAY_REPLIES_BUDGET_S = 7.0
+AWAY_REPLIES_MIN_S = 0.5
 
 
-def _away_replies(agent, start):
+def _away_replies_within(deadline):
+    """A replies_fn for one /away: each read gets what is left of the shared budget, None once too little is."""
+    import time as _time
+
+    def replies(agent, start):
+        left = deadline - _time.monotonic()
+        return None if left < AWAY_REPLIES_MIN_S else _away_replies(agent, start, timeout=left)
+    return replies
+
+
+def _away_replies(agent, start, timeout=AWAY_REPLIES_TIMEOUT_S):
     """One agent's replies since `start` (epoch) from the API's chat reader (GET /api/agents/<id>/replies, loopback,
     redacted there): the away card's replies come from the same pipeline the chat draws with. None when unreadable.
     Runs on the executor thread with the rest of the card."""
@@ -4253,7 +4268,7 @@ def _away_replies(agent, start):
     url = (f"{API_URL}/api/agents/{urllib.parse.quote(agent, safe='')}/replies"
            f"?since={urllib.parse.quote(AW.iso(start))}")
     try:
-        with urllib.request.urlopen(url, timeout=AWAY_REPLIES_TIMEOUT_S) as r:
+        with urllib.request.urlopen(url, timeout=timeout) as r:
             body = json.loads(r.read().decode("utf-8", "replace"))
     except Exception:  # noqa: BLE001 -- the card says it could not read them
         return None
@@ -4281,11 +4296,13 @@ async def handle_away(request):
     if since_q and since is None:
         return _json({"ok": False, "error": "since must be an ISO 8601 time with a zone"}, status=400)
     agents = _agents_cache["data"] or []
+    import time as _time
+    replies_fn = _away_replies_within(_time.monotonic() + AWAY_REPLIES_BUDGET_S)
 
     def _build():
         store = ApprovalStore(); store.migrate()
         return AW.build(ORCH_DIR, agents, store.pending_to_notify(), mode=mode, scan=_away_scan, agent=agent,
-                        since=since, replies_fn=_away_replies)
+                        since=since, replies_fn=replies_fn)
     return _json(await asyncio.get_event_loop().run_in_executor(None, _build))
 
 

@@ -241,7 +241,7 @@ def test_away_reads_one_agents_replies_from_the_api_for_the_apps_too(box, monkey
     import away as AW
     monkeypatch.setattr(AW, "min_away_s", lambda: 0)
     asked = []
-    monkeypatch.setattr(G, "_away_replies", lambda agent, start: asked.append((agent, start)) or {
+    monkeypatch.setattr(G, "_away_replies", lambda agent, start, **_k: asked.append((agent, start)) or {
         "ok": True, "count": 1, "partial": False,
         "replies": [{"ts": "2026-12-02T21:10:00Z", "text": "Live: https://example.test/x"}]})
     status, body = _call(box, "GET", "/away", params={"agent": "gm", "since": "2026-12-02T21:00:00Z"})
@@ -266,3 +266,16 @@ def test_the_replies_fetch_asks_the_api_on_loopback_and_survives_it_being_down(m
     assert seen == [(f"{G.API_URL}/api/agents/gm/replies?since=1970-01-01T00%3A00%3A00Z", 2)]
     monkeypatch.setattr(urllib.request, "urlopen", lambda url, timeout: (_ for _ in ()).throw(OSError("down")))
     assert G._away_replies("gm", 0.0) is None
+
+
+def test_the_replies_reads_of_one_away_share_a_budget_not_two_seconds_each(monkeypatch):
+    """gm msg_440adb90 (12-04): a cold chat parse took ~4 s on a busy API; a 2 s cap per read said "couldn't read".
+    Each read gets what is left of one budget, and none starts with too little left."""
+    import time as _time
+    seen = []
+    monkeypatch.setattr(G, "_away_replies", lambda agent, start, timeout: seen.append(round(timeout)) or {"ok": True})
+    fn = G._away_replies_within(_time.monotonic() + G.AWAY_REPLIES_BUDGET_S)
+    assert fn("gm", 0.0) == {"ok": True} and seen == [7]
+    assert G.AWAY_REPLIES_BUDGET_S > 4 > G.AWAY_REPLIES_TIMEOUT_S
+    spent = G._away_replies_within(_time.monotonic() + G.AWAY_REPLIES_MIN_S / 2)
+    assert spent("gm", 0.0) is None and seen == [7]
