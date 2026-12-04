@@ -1128,6 +1128,24 @@ class NativeCall:
                 principal=self.binding.principal, require_owner=True)
         log.info(f"native {conv}: AFTER-CALL-ANSWER {'posted' if seq is not None else 'post_failed'} "
                  f"(thread {target[:24]})")
+        if seq is not None:
+            self._notify_after_call("After the call: " + call_context.thread_context._redact(reply))
+
+    def _notify_after_call(self, line):
+        """A posted after-call answer also reaches the operator's phone. A thread line has no push of its own (the
+        install's pushes are for cards), so it goes by the operator's Telegram, and only for the operator's own call
+        (principal 'fleet'): that chat is theirs, never another caller's. A failed send leaves the thread line."""
+        notify = self.server.after_call_notify
+        if notify is None:
+            path = "off"
+        elif self.binding.principal != "fleet":
+            path = "not_operator"
+        else:
+            try:
+                path = "telegram" if notify(line) else "telegram_failed"
+            except Exception as e:  # noqa: BLE001 — the thread line stands
+                path = f"telegram_failed ({type(e).__name__})"
+        log.info(f"native {self.binding.conversation_id}: AFTER-CALL-NOTIFY {path}")
 
     def _flush_chat_feed(self):
         """From _tick, after session.started: poll the chat every CHAT_POLL_S off the loop; send at most one stamped
@@ -1547,6 +1565,19 @@ def _text_arturo_answer(ask, thread_id, principal):
     return body.get("reply_text") or ""
 
 
+TG_NOTIFY = Path(__file__).resolve().parents[3] / "scripts" / "tg-notify.sh"   # reads <ORCHESTRA_DIR>/.env.telegram
+
+
+def _telegram_after_call(text, run=None):
+    """One Telegram message to the operator by the repo's verified sender (never a raw request: the token stays in its
+    env file). True only when tg-notify.sh says it was delivered."""
+    if run is None:
+        import subprocess
+        run = subprocess.run
+    return run(["bash", str(TG_NOTIFY), "--from", "arturo", text], capture_output=True, text=True,
+               timeout=60).returncode == 0
+
+
 AFTER_CALL_LINE_MAX = 240     # a late result in the call's thread: its gist, never the raw output (a 12-04 call got 52 KB)
 
 
@@ -1590,6 +1621,8 @@ class NativeServer:
         self.page_feed_factory = call_context.ThreadFeed            # (thread id, principal=) -> .poll() -> [notes]
         # (ask, thread id, principal) -> answer text; opt-in (run.sh): a test never runs a real brain
         self.after_call_answer = _text_arturo_answer if os.environ.get(AFTER_CALL_ANSWER_ENV) == "1" else None
+        # (line) -> sent?; the posted answer to the operator's Telegram, on the same opt-in
+        self.after_call_notify = _telegram_after_call if os.environ.get(AFTER_CALL_ANSWER_ENV) == "1" else None
         self.starts = 0                                             # calls started since process start (cold|warm)
         self.chat_feed_factory = call_context.ChatFeed              # (agent) -> .poll() -> [stamped notes]
         self._thread_store = None

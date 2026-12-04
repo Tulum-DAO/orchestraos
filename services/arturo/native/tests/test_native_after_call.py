@@ -129,7 +129,7 @@ def test_the_miss_mail_is_opt_in_so_a_test_never_mails_the_fleet(tmp_path, monke
 # ---- the ask is answered after the hang-up, in the call's thread -------------------------------------------------
 
 def _on_it_call(tmp_path, monkeypatch, answer, thread="web_answer1", tool=None, ex=None, said=" On it:",
-                prefix="Good question. I'll check that."):
+                prefix="Good question. I'll check that.", notify=None):
     asked = []
 
     async def script(ws, p):
@@ -148,6 +148,7 @@ def _on_it_call(tmp_path, monkeypatch, answer, thread="web_answer1", tool=None, 
         s.page_thread_loader = lambda tid, principal: ""
         s.page_feed_factory = lambda tid, principal=None: None
         s.after_call_answer = lambda ask, thread_id, principal: (asked.append((ask, thread_id, principal)), answer)[1]
+        s.after_call_notify = notify
         c = await _client(s)
         try:
             await _call(c, script, start={"type": "start", "thread": thread})
@@ -204,3 +205,62 @@ def test_no_answer_and_no_line_when_the_answerer_fails(tmp_path, monkeypatch):
             await c.close()
     _run(go())                                          # no crash, no half line; the ledger row stands
     assert not (tmp_path / "orch" / "state" / "arturo" / "threads.db").exists() or not _thread_rows(tmp_path, "web_answer3")
+
+
+# ---- the posted answer reaches the operator's phone: a thread line has no push, so Telegram carries it ------------
+
+def test_the_posted_answer_is_sent_to_the_operator_once(tmp_path, monkeypatch, caplog):
+    sent = []
+    caplog.set_level("INFO")
+    _on_it_call(tmp_path, monkeypatch, "Yes, it's running.", thread="web_notify1",
+                notify=lambda text: (sent.append(text), True)[1])
+    assert sent == ["After the call: Yes, it's running."], sent
+    assert "AFTER-CALL-NOTIFY telegram" in caplog.text
+
+
+def test_a_failed_send_keeps_the_thread_line_and_says_so(tmp_path, monkeypatch, caplog):
+    def down(text):
+        raise OSError("no network")
+    caplog.set_level("INFO")
+    _on_it_call(tmp_path, monkeypatch, "Yes, it's running.", thread="web_notify2", notify=down)
+    assert [r[1] for r in _thread_rows(tmp_path, "web_notify2")] == ["After the call: Yes, it's running."]
+    assert "AFTER-CALL-NOTIFY telegram_failed" in caplog.text
+
+
+def test_nothing_is_sent_when_nothing_was_posted(tmp_path, monkeypatch):
+    sent = []
+    _on_it_call(tmp_path, monkeypatch, "", thread="web_notify3", notify=lambda text: (sent.append(text), True)[1])
+    assert sent == []
+
+
+def test_another_callers_answer_never_goes_to_the_operators_telegram(tmp_path, monkeypatch, caplog):
+    from services.arturo.native.tests import test_native as tn
+    monkeypatch.setitem(tn.HDRS, "X-Arturo-Principal", "owner:guest1")
+    sent = []
+    caplog.set_level("INFO")
+    _on_it_call(tmp_path, monkeypatch, "Yes, it's running.", thread="web_notify4",
+                notify=lambda text: (sent.append(text), True)[1])
+    assert [r[1] for r in _thread_rows(tmp_path, "web_notify4")] == ["After the call: Yes, it's running."]
+    assert sent == [] and "AFTER-CALL-NOTIFY not_operator" in caplog.text
+
+
+def test_the_live_service_sends_by_tg_notify_and_a_test_server_sends_nothing(tmp_path, monkeypatch):
+    assert _notify_of(tmp_path, monkeypatch, None) is None
+    assert _notify_of(tmp_path, monkeypatch, "1") is srv._telegram_after_call
+    ran = []
+
+    class Done:
+        returncode = 0
+    assert srv._telegram_after_call("After the call: yes.", run=lambda argv, **k: (ran.append(argv), Done())[1])
+    assert ran[0][:2] == ["bash", str(srv.TG_NOTIFY)] and ran[0][-1] == "After the call: yes."
+    assert srv.TG_NOTIFY.name == "tg-notify.sh" and srv.TG_NOTIFY.exists()
+    Done.returncode = 1
+    assert not srv._telegram_after_call("x", run=lambda argv, **k: Done())
+
+
+def _notify_of(tmp_path, monkeypatch, flag):
+    if flag is None:
+        monkeypatch.delenv(srv.AFTER_CALL_ANSWER_ENV, raising=False)
+    else:
+        monkeypatch.setenv(srv.AFTER_CALL_ANSWER_ENV, flag)
+    return srv.NativeServer(tmp_path / "native").after_call_notify
