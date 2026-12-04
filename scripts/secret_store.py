@@ -27,6 +27,7 @@ import json
 import os
 import re
 import secrets as _secrets
+import stat as _stat
 import sys
 import time
 from contextlib import contextmanager
@@ -60,12 +61,22 @@ def _now() -> datetime:
 
 
 def secrets_root() -> Path:
+    """<data_dir>/state/secrets: beside the approvals db (<data_dir>/state/tasks.db)."""
     from orchestra_cli.settings import data_dir
-    return Path(data_dir()) / "secrets"
+    return Path(data_dir()) / "state" / "secrets"
 
 
 def _mkdir_private(p: Path) -> None:
-    p.mkdir(mode=0o700, parents=True, exist_ok=True)
+    """A real 0700 directory owned by this user, or a refusal. A symlink at any level of the secrets tree (the root
+    or a seat dir) is never followed: it could point the value into a synced or shared folder."""
+    p.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.mkdir(p, 0o700)
+    except FileExistsError:
+        pass
+    st = os.lstat(p)
+    if not _stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
+        raise SecretError(500, "store_failed", "secrets dir is not a real directory of this user")
     os.chmod(p, 0o700)
 
 
@@ -108,12 +119,16 @@ def _write_private(path: Path, data: bytes) -> None:
     tmp = path.with_name(f".{path.name}.tmp-{os.getpid()}-{_secrets.token_hex(4)}")
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
     try:
-        os.write(fd, data)
-        os.fsync(fd)
-    finally:
-        os.close(fd)
-    os.chmod(tmp, 0o600)
-    os.replace(tmp, path)
+        try:
+            os.write(fd, data)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)          # never leave part of a value behind (disk full, a failed rename)
+        raise
 
 
 def audit(event: dict) -> None:
@@ -181,15 +196,25 @@ def request(seat: str, name: str, kind: str, label: str, purpose: str, fields: l
     # cancelled, a new ask is a new form (a rotation), so each card's op_key carries its own stamp: the store's
     # re-card guard would otherwise hand back the answered card for 15 minutes.
     base = f"secret:{seat}:{name}"
+    esc = base.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
     c = store._conn()
     try:
-        row = c.execute("SELECT id FROM approval_requests WHERE kind=? AND status='pending' AND from_agent=? "
-                        "AND (op_key=? OR op_key LIKE ?) ORDER BY created_at DESC LIMIT 1",
-                        [KIND, seat, base, base + ":%"]).fetchone()
+        rows = [dict(r) for r in c.execute(
+            "SELECT * FROM approval_requests WHERE kind=? AND status='pending' AND from_agent=? "
+            "AND op_key LIKE ? ESCAPE '\\' ORDER BY created_at DESC", [KIND, seat, esc + ":%"]).fetchall()]
     finally:
         c.close()
-    if row:
-        return row[0]
+    for old in rows:
+        was = spec_of(old) or {}
+        try:
+            live = (now or _now()) <= datetime.fromisoformat(was["expires_at"])
+        except (KeyError, ValueError):
+            live = False
+        if live and was.get("kind") == kind and list(was.get("fields") or []) == fields:
+            return old["id"]
+        # An expired form, or one for another kind or other fields, is withdrawn and a new one asked.
+        store.retire(old["id"], seat, "expired after 24 h without a value" if not live
+                     else "replaced by a new ask for the same name")
     rid = store.create(
         from_agent=seat, question=f"Secure form: {label}", worker_kind="pane",
         op_key=f"{base}:{_secrets.token_hex(4)}", options=["Enter it in the secure form"],
@@ -229,17 +254,27 @@ def submit(card_id: str, fields: dict, submitted_by: str = "operator", store=Non
         if not (1 <= len(b) <= MAX_VALUE_BYTES):
             raise SecretError(400, "bad_fields", f"{f}: 1..{MAX_VALUE_BYTES} bytes")
         values[f] = b
-    seat, name = spec["seat"], spec["name"]
+    seat, name = spec.get("seat"), spec.get("name")
+    # The spec is read back from the card: re-check it, so a hand-written row can never aim a value at another path.
+    if not (isinstance(name, str) and NAME_RE.match(name) and isinstance(seat, str) and SEAT_RE.match(seat)
+            and seat == row.get("from_agent") and all(isinstance(f, str) and FIELD_RE.match(f) for f in want)
+            and 1 <= len(want) <= MAX_FIELDS and len(set(want)) == len(want)):
+        raise SecretError(404, "not_found")
+    otp = spec.get("kind") == "otp"
     with _lock():
         d = seat_dir(seat)
-        written, moved = [], []
+        written, moved, parked = [], [], []
         try:
             for f in want:
                 target = d / field_file(name, f, want)
-                if target.is_symlink():
+                prev = target.with_name(target.name + ".prev")
+                if target.is_symlink() or prev.is_symlink():
                     raise SecretError(500, "store_failed", "target is a symlink")
+                if prev.exists():          # the older .prev waits aside until this store succeeds
+                    aside = prev.with_name(f".{prev.name}.aside-{_secrets.token_hex(4)}")
+                    os.replace(prev, aside)
+                    parked.append((aside, prev))
                 if target.exists():
-                    prev = target.with_name(target.name + ".prev")
                     os.replace(target, prev)
                     moved.append((prev, target))
                 _write_private(target, values[f])
@@ -262,7 +297,17 @@ def submit(card_id: str, fields: dict, submitted_by: str = "operator", store=Non
                     os.replace(prev, target)
                 except OSError:
                     pass
+            for aside, prev in parked:
+                try:
+                    os.replace(aside, prev)
+                except OSError:
+                    pass
             raise
+        for aside, _prev in parked:
+            aside.unlink(missing_ok=True)
+        if otp:                            # a used one-time code is worth nothing: keep no copy of the old one
+            for prev, _t in moved:
+                prev.unlink(missing_ok=True)
         audit({"event": "stored", "seat": seat, "name": name, "kind": spec.get("kind"), "card_id": card_id,
                "fields": want, "bytes": [len(values[f]) for f in want], "fp": fp,
                "submitted_by": submitted_by, "surface": "web"})
@@ -301,7 +346,16 @@ def read(seat: str, name: str, field: str | None = None, once: bool | None = Non
     (and deleted) once it is older than 10 minutes. Audited without the value."""
     if not NAME_RE.match(name or "") or (field is not None and not FIELD_RE.match(field)):
         raise SecretError(400, "bad_name")
+    if not SEAT_RE.match(seat or ""):
+        raise SecretError(400, "bad_seat")
     d = secrets_root() / seat
+    for level in (secrets_root(), d):
+        try:
+            st = os.lstat(level)
+        except FileNotFoundError:
+            raise SecretError(404, "not_found")
+        if not _stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
+            raise SecretError(500, "symlink_refused")
     fname = name if field is None else f"{name}_{field.upper()}"
     p = d / fname
     otp = _spec_kind(seat, name) == "otp"

@@ -176,10 +176,10 @@ test('end to end with the real store: 0600 file, answered card, no value in the 
       });
     });
   } finally { process.env = saved; }
-  const f = join(dir, 'secrets', 'seat-a', 'GHL_PASSWORD');
+  const f = join(dir, 'state', 'secrets', 'seat-a', 'GHL_PASSWORD');
   assert.equal(readFileSync(f, 'utf8'), SENTINEL);
   assert.equal(statSync(f).mode & 0o777, 0o600);
-  assert.equal(statSync(join(dir, 'secrets', 'seat-a')).mode & 0o777, 0o700);
+  assert.equal(statSync(join(dir, 'state', 'secrets', 'seat-a')).mode & 0o777, 0o700);
   const con = new Database(db, { readonly: true });
   const row = con.prepare('SELECT * FROM approval_requests WHERE id = ?').get(rid) as any;
   assert.equal(row.status, 'answered');
@@ -190,9 +190,9 @@ test('end to end with the real store: 0600 file, answered card, no value in the 
     }
   }
   con.close();
-  assert.ok(!readFileSync(join(dir, 'secrets', 'audit.jsonl'), 'utf8').includes(SENTINEL));
+  assert.ok(!readFileSync(join(dir, 'state', 'secrets', 'audit.jsonl'), 'utf8').includes(SENTINEL));
   assert.ok(!log.includes(SENTINEL), 'log carries the value');
-  assert.deepEqual(readdirSync(join(dir, 'secrets', 'seat-a')), ['GHL_PASSWORD']);
+  assert.deepEqual(readdirSync(join(dir, 'state', 'secrets', 'seat-a')), ['GHL_PASSWORD']);
 });
 
 test('server.ts mounts the secure form route BEFORE the global JSON parser', () => {

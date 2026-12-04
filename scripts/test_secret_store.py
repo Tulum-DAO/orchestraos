@@ -32,7 +32,7 @@ def env(monkeypatch, tmp_path):
     monkeypatch.setenv("NTFY_TOKEN_FILE", str(tmp_path / "no-such-token"))   # nothing can push
     store = ApprovalStore(db_path=str(db))
     store.migrate()
-    return {"store": store, "db": db, "root": tmp_path / "data" / "secrets", "tmp": tmp_path}
+    return {"store": store, "db": db, "root": tmp_path / "data" / "state" / "secrets", "tmp": tmp_path}
 
 
 def _no_sentinel_anywhere(env, extra=""):
@@ -269,3 +269,89 @@ def test_secret_request_files_the_card_as_the_caller(env, monkeypatch, capsys):
     assert secret_request.main(["--from", SEAT, "--name", "API_TOKEN", "--kind", "token", "--label", "x"]) == 0
     rid = capsys.readouterr().out.strip().splitlines()[-1]
     assert env["store"].get(rid)["kind"] == "secret_form"
+
+
+def test_an_expired_or_reshaped_form_is_withdrawn_and_asked_again(env):
+    old = _card(env, now=datetime.now(timezone.utc) - timedelta(hours=25))
+    new = _card(env)
+    assert new != old and env["store"].get(old)["status"] == "retired"
+    otp = _card(env, kind="otp")
+    assert otp != new and env["store"].get(new)["status"] == "retired", "another kind is a new form"
+    assert _card(env, kind="otp") == otp
+
+
+def test_dedup_does_not_treat_underscore_as_a_wildcard(env):
+    b = _card(env, name="ABXC")
+    a = _card(env, name="AB_C")             # the pattern for AB_C would match ABXC's op_key if _ were a wildcard
+    assert a != b and env["store"].get(b)["status"] == "pending"
+
+
+@pytest.mark.parametrize("level", ["root", "seat"])
+def test_a_symlinked_secrets_dir_is_refused_not_followed(env, level):
+    rid = _card(env)
+    outside = env["tmp"] / "synced"
+    outside.mkdir()
+    if level == "root":
+        env["root"].parent.mkdir(parents=True, exist_ok=True)
+        env["root"].symlink_to(outside)
+    else:
+        ss.seat_dir("other-seat")
+        (env["root"] / SEAT).symlink_to(outside)
+    with pytest.raises(ss.SecretError):
+        ss.submit(rid, {"value": SENTINEL}, store=env["store"], resume=False)
+    assert list(outside.iterdir()) == []
+    assert env["store"].get(rid)["status"] == "pending"
+
+
+def test_a_tampered_spec_cannot_aim_the_value_elsewhere(env):
+    for spec in [dict(name="../../X", seat=SEAT, fields=["value"]), dict(name="OK_NAME", seat="other-seat", fields=["value"]),
+                 dict(name="OK_NAME", seat=SEAT, fields=["../x"])]:
+        rid = env["store"].create(from_agent=SEAT, question="q", worker_kind="pane", kind="secret_form",
+                                  menu={"secret": dict(spec, kind="password",
+                                                       expires_at=(datetime.now(timezone.utc) + timedelta(hours=1)).isoformat())})
+        with pytest.raises(ss.SecretError) as e:
+            ss.submit(rid, {f: SENTINEL for f in spec["fields"]}, store=env["store"], resume=False)
+        assert e.value.status in (400, 404)
+    assert not any(SENTINEL in p.read_text() for p in env["tmp"].rglob("*") if p.is_file() and p.suffix != ".db"
+                   and "secrets" in str(p) and p.name != "audit.jsonl")
+
+
+def test_a_failed_store_restores_the_value_and_the_older_prev(env, monkeypatch):
+    ss.submit(_card(env, name="LOGIN", fields=["email", "password"]), {"email": "v1", "password": "p1"},
+              store=env["store"], resume=False)
+    ss.submit(_card(env, name="LOGIN", fields=["email", "password"]), {"email": "v2", "password": "p2"},
+              store=env["store"], resume=False)
+    d = env["root"] / SEAT
+    before = {p.name: p.read_text() for p in d.iterdir()}
+    rid = _card(env, name="LOGIN", fields=["email", "password"])
+    monkeypatch.setattr(env["store"], "record_answer", lambda *a, **k: False)   # the card was dismissed meanwhile
+    with pytest.raises(ss.SecretError) as e:
+        ss.submit(rid, {"email": SENTINEL, "password": SENTINEL}, store=env["store"], resume=False)
+    assert e.value.status == 409
+    assert {p.name: p.read_text() for p in d.iterdir()} == before
+
+
+def test_a_failed_write_leaves_no_temp_file(env, monkeypatch):
+    rid = _card(env)
+    real = os.replace
+
+    def boom(a, b):
+        if ".tmp-" in str(a):
+            raise OSError("disk full")
+        return real(a, b)
+    monkeypatch.setattr(ss.os, "replace", boom)
+    with pytest.raises(OSError):
+        ss.submit(rid, {"value": SENTINEL}, store=env["store"], resume=False)
+    assert [p.name for p in (env["root"] / SEAT).iterdir()] == []
+
+
+def test_a_new_one_time_code_keeps_no_copy_of_the_old(env):
+    ss.submit(_card(env, name="CODE", kind="otp"), {"value": "111111"}, store=env["store"], resume=False)
+    ss.submit(_card(env, name="CODE", kind="otp"), {"value": "222222"}, store=env["store"], resume=False)
+    assert sorted(p.name for p in (env["root"] / SEAT).iterdir()) == ["CODE"]
+
+
+def test_a_new_form_carries_its_own_spec_not_the_withdrawn_one(env):
+    _card(env)
+    rid = _card(env, kind="otp", name="GHL_PASSWORD")
+    assert ss.spec_of(env["store"].get(rid))["kind"] == "otp"
