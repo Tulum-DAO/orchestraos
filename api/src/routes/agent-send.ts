@@ -884,8 +884,14 @@ export function handleSendStatus(ld: SendLedgerDeps, req: Request, res: Response
   const e = ld.ledger().get(agent, id);
   if (!e) { res.status(404).json({ error: 'unknown send', client_send_id: id }); return; }
   const deliveredAt = deliveredSince(ld, agent, e);
-  // The result says it too: a client that spreads result over state (dashboard sendAccepted.ts rowAnswer) reads it there.
-  const result = deliveredAt ? { ...e.result, state: 'delivered', delivered_at: deliveredAt } : e.result;
+  // The result says it too: a client that spreads result over state (dashboard sendAccepted.ts rowAnswer) reads it
+  // there, and keys its chip on outcome before state (pendingSends.ts kindFor: "held" is the Queued chip), so the
+  // parked "held" goes. Which pane state the mail met is not on the row, so no new outcome is claimed for it.
+  let result = e.result;
+  if (deliveredAt) {
+    const { outcome: _parked, ...rest } = (e.result ?? {}) as Record<string, unknown>;
+    result = { ...rest, state: 'delivered', delivered_at: deliveredAt };
+  }
   res.status(200).json({ client_send_id: e.client_send_id, state: deliveredAt ? 'delivered' : e.state,
                          ...(deliveredAt ? { delivered_at: deliveredAt } : {}), http_status: e.http_status, result,
                          created_at: e.created_at, updated_at: e.updated_at });

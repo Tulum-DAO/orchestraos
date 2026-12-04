@@ -349,6 +349,9 @@ test('a parked send reads as delivered once its mail row was delivered, never "q
   // grok on 76c4a503: the dashboard (sendAccepted.ts rowAnswer) spreads result after state, so result.state wins.
   assert.equal(after.calls.json.result.state, 'delivered');
   assert.equal(after.calls.json.result.delivered_at, '2026-12-04T21:34:48.343674+00:00');
+  // grok on a1133430: the live chip keys on outcome first (kindFor: outcome "held" = the Queued chip).
+  assert.equal(after.calls.json.result.outcome, undefined);
+  assert.equal(before.calls.json.result.outcome, 'held');
   assert.equal(ledger.get('gm', ID)?.result?.state, 'queued');          // the ledger row itself is unchanged
   assert.deepEqual(seen, ['gm/msg_q1', 'gm/msg_q1']);
 });
