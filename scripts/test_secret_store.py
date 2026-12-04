@@ -317,9 +317,9 @@ def test_a_tampered_spec_cannot_aim_the_value_elsewhere(env):
 
 
 def test_a_failed_store_restores_the_value_and_the_older_prev(env, monkeypatch):
-    ss.submit(_card(env, name="LOGIN", fields=["email", "password"]), {"email": "v1", "password": "p1"},
+    ss.submit(_card(env, name="LOGIN", fields=["email", "password"]), {"email": "v1", "password": "p1"},  # pragma: allowlist secret
               store=env["store"], resume=False)
-    ss.submit(_card(env, name="LOGIN", fields=["email", "password"]), {"email": "v2", "password": "p2"},
+    ss.submit(_card(env, name="LOGIN", fields=["email", "password"]), {"email": "v2", "password": "p2"},  # pragma: allowlist secret
               store=env["store"], resume=False)
     d = env["root"] / SEAT
     before = {p.name: p.read_text() for p in d.iterdir()}
