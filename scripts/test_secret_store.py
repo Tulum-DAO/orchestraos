@@ -632,3 +632,17 @@ def test_the_card_question_is_the_label_and_the_push_says_secure_form(env):
     payload = approval_notify.build_payload(row, "token")
     assert payload["message"] == "Secure form: Sign in to GoHighLevel"
     assert "actions" not in payload, "a tap on an action would post an answer the gateway refuses"
+
+
+def test_every_push_path_says_secure_form(env):
+    """ntfy, the direct APNs banner and both Telegram texts have no card around them: each says what it is."""
+    import apns_sender
+    import approval_notify
+    row = env["store"].get(_card(env))
+    want = "Secure form: Sign in to GoHighLevel"
+    assert approval_notify.push_text(row) == want
+    assert apns_sender.card_from_approval(row)["body"] == want
+    assert want in approval_notify._tg_text_for_approval(row)
+    assert want in approval_notify._tg_full_card_text(row)
+    plain = dict(row, kind="approval", question="Deploy now?")
+    assert approval_notify.push_text(plain) == "Deploy now?" == apns_sender.card_from_approval(plain)["body"]

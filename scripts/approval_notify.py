@@ -70,6 +70,14 @@ def _http_post(url, headers, data):
     with urllib.request.urlopen(req, timeout=10) as r:
         return r.status
 
+def push_text(row):
+    """A card's question as a push or a text message shows it: no card chrome around it, so a secure form
+    (kind secret_form, whose card draws "Secure form" from its kind) says what it is. apns_sender.card_from_approval
+    builds the same text for the direct banner."""
+    q = str(row.get("question") or "")
+    return f"Secure form: {q}" if row.get("kind") == "secret_form" else q
+
+
 def build_payload(row, token):
     """Build the JSON publish payload for ntfy's root endpoint.
     Action bodies are JSON strings embedded inside the JSON document — comma-safe,
@@ -88,10 +96,10 @@ def build_payload(row, token):
     # recorded as a mis-answer by approval_listener. Tap opens the app.
     if row.get("kind") == "menu":
         return base
-    # kind=secret_form (the secure form): the card draws "Secure form" from its kind, the push has no card around it,
-    # so it says so. NO action buttons: only the form can answer it (apply_answer refuses every verb on this kind).
+    # kind=secret_form (the secure form): the push says so (push_text). NO action buttons: only the form can answer
+    # it (apply_answer refuses every verb on this kind).
     if row.get("kind") == "secret_form":
-        return {**base, "message": f"Secure form: {row['question']}"}
+        return {**base, "message": push_text(row)}
     opts = json.loads(row["options"])
     labels = {"approve": "Approve", "deny": "Deny", "hold": "Hold"}
     actions = []
@@ -367,7 +375,7 @@ def _tg_send(text):
 
 
 def _tg_text_for_approval(row):
-    return (f"APPROVAL — {row['from_agent']}: {row['question']} "
+    return (f"APPROVAL — {row['from_agent']}: {push_text(row)} "
             f"— open OrchestraOS to answer.")
 
 
@@ -533,7 +541,7 @@ def _tg_full_card_text(row):
         f"ESCALATION — your phone has been off Tailscale, so the OrchestraOS push could not reach you.",
         f"Card {row['id']} from {row['from_agent']}:",
         "",
-        str(row.get("question") or ""),
+        push_text(row),
         "",
         "Options:",
         *labels,
