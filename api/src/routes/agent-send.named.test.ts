@@ -345,7 +345,8 @@ test('a parked send reads as delivered once its mail row was delivered, never "q
   assert.equal(after.calls.status, 200);
   assert.equal(after.calls.json.state, 'delivered');
   assert.equal(after.calls.json.delivered_at, '2026-12-04T21:34:48.343674+00:00');
-  assert.equal(after.calls.json.result.message_id, 'msg_q1');          // the route's answer, as it was, but:
+  assert.equal(before.calls.json.result.message_id, 'msg_q1');         // the route's answer, as it was, but:
+  assert.equal(after.calls.json.result.message_id, undefined);           // no Send now on a delivered msg_ bubble
   // grok on 76c4a503: the dashboard (sendAccepted.ts rowAnswer) spreads result after state, so result.state wins.
   assert.equal(after.calls.json.result.state, 'delivered');
   assert.equal(after.calls.json.result.delivered_at, '2026-12-04T21:34:48.343674+00:00');

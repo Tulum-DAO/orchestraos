@@ -886,10 +886,12 @@ export function handleSendStatus(ld: SendLedgerDeps, req: Request, res: Response
   const deliveredAt = deliveredSince(ld, agent, e);
   // The result says it too: a client that spreads result over state (dashboard sendAccepted.ts rowAnswer) reads it
   // there, and keys its chip on outcome before state (pendingSends.ts kindFor: "held" is the Queued chip), so the
-  // parked "held" goes. Which pane state the mail met is not on the row, so no new outcome is claimed for it.
+  // parked "held" goes. Which pane state the mail met is not on the row, so no new outcome is claimed for it. Its
+  // msg_ id goes too: a delivered bubble's chip offers Send now for any message_id, and /send-now takes only a steer
+  // id (Claude gate on e468d80a); the ledger row keeps it.
   let result = e.result;
   if (deliveredAt) {
-    const { outcome: _parked, ...rest } = (e.result ?? {}) as Record<string, unknown>;
+    const { outcome: _parked, message_id: _mail, ...rest } = (e.result ?? {}) as Record<string, unknown>;
     result = { ...rest, state: 'delivered', delivered_at: deliveredAt };
   }
   res.status(200).json({ client_send_id: e.client_send_id, state: deliveredAt ? 'delivered' : e.state,
