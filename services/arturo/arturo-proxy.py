@@ -1906,8 +1906,20 @@ TOOLS = [
         "type": "function",
         "function": {
             "name": "list_agents",
-            "description": "List all running tmux sessions (agents) across Mac and VPS.",
+            "description": "Who is working on what: the agent seats running now (live sessions only, capped). NOT for whether a pipeline or service is running (message intake, the post-call sweep, the calendar): that is pipeline_status.",
             "parameters": {"type": "object", "properties": {}},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "pipeline_status",
+            "description": "Is one of the owner's pipelines running right now, in one sentence each: message intake (WhatsApp, iMessage), the post-call sweep, the calendar refresh. Use it FIRST for status questions: 'are we still running intake on WhatsApp', 'is iMessage intake working', 'did the post-call sweep run', 'is my calendar up to date'. Fast and read-only; answer from it, don't look further.",
+            "parameters": {
+                "type": "object",
+                "properties": {"what": {"type": "string", "enum": ["whatsapp", "imessage", "postcall", "calendar", "all"],
+                                        "description": "Which pipeline (default all)."}},
+            },
         },
     },
     {
@@ -2611,25 +2623,40 @@ def _registry_hierarchy(registry=None):
     return sorted(rows, key=lambda h: (h["tier"], h["agent_id"]))
 
 
+LIST_AGENTS_MAX_LINES = 25    # a spoken answer, not a registry dump (a 12-04 call got 912 lines)
+LIST_AGENTS_BUDGET_S = 4.0    # the status detector's whole budget; a seat it has not answered for is "could not tell"
+LIST_AGENTS_WORKERS = 8      # the detector is contention-bound: 32 at a time checked fewer seats than 8 (12-04)
+
+
 def _list_agents_text(hierarchy_agents, live_sessions, infra, detect=None, names=None):
     """list_agents' answer. RUNNING only when the status detector sees an agent CLI on the seat's
     pane (the dashboard's truth); a session holding a shell or a nested tmux client is "session up,
-    no agent running in it", and a detector that could not answer is "could not tell". The detector
-    runs only for seats with a session, in parallel. `names` ({id: name}, _seat_names()): a renamed
-    seat shows its name beside its id, so the name the operator uses is in the list."""
-    from concurrent.futures import ThreadPoolExecutor
+    no agent running in it", and a detector that could not answer (or not within LIST_AGENTS_BUDGET_S)
+    is "could not tell". Only seats with a live session are listed, running ones first, at most
+    LIST_AGENTS_MAX_LINES; seats with no session (retired generations, stopped seats) are counted,
+    never listed. `names` ({id: name}, _seat_names()): a renamed seat shows its name beside its id."""
+    from concurrent.futures import ThreadPoolExecutor, wait
     detect = detect or _detector_state
     names = names or {}
     live_ids = [h.get("agent_id", "") for h in hierarchy_agents if h.get("agent_id", "") in live_sessions]
-    with ThreadPoolExecutor(max_workers=8) as ex:
-        states = dict(zip(live_ids, ex.map(lambda n: detect(n) or "unknown", live_ids)))
-    parts, running = [], 0
+    ex = ThreadPoolExecutor(max_workers=LIST_AGENTS_WORKERS)
+    futures = {aid: ex.submit(detect, aid) for aid in live_ids}
+    wait(list(futures.values()), timeout=LIST_AGENTS_BUDGET_S)
+    ex.shutdown(wait=False, cancel_futures=True)
+    states, unchecked = {}, sum(1 for f in futures.values() if not f.done())
+    for aid, f in futures.items():
+        try:
+            states[aid] = (f.result(timeout=0) if f.done() else None) or "unknown"
+        except Exception:  # noqa: BLE001 — a detector error is "could not tell"
+            states[aid] = "unknown"
+    running_lines, other_lines, running, no_session = [], [], 0, 0
     for h in hierarchy_agents:
         aid = h.get("agent_id", "")
         state = states.get(aid)
         if state is None:
-            status = "stopped (no session)"
-        elif state in _RUNNING_STATES:
+            no_session += 1
+            continue
+        if state in _RUNNING_STATES:
             status = f"RUNNING ({state})"
             running += 1
         elif state == "stopped":
@@ -2640,14 +2667,26 @@ def _list_agents_text(hierarchy_agents, live_sessions, infra, detect=None, names
         shown = f"{aid} ({names[aid]})" if names.get(aid) else aid
         if h.get("tier"):
             under = f", reports to {h['reports_to']}" if h.get("reports_to") else ""
-            parts.append(f"  {shown}: {h['tier']} {h.get('role') or 'agent'}{under} — {status}{always_on}")
+            line = f"  {shown}: {h['tier']} {h.get('role') or 'agent'}{under} — {status}{always_on}"
         else:
-            parts.append(f"  {shown}: {h.get('role', '?')} for {h.get('project', '')} — {status}{always_on}")
+            line = f"  {shown}: {h.get('role', '?')} for {h.get('project', '')} — {status}{always_on}"
+        (running_lines if state in _RUNNING_STATES else other_lines).append(line)
+    lines = running_lines + other_lines
+    parts = lines[:LIST_AGENTS_MAX_LINES]
+    if len(lines) > LIST_AGENTS_MAX_LINES:
+        more_running = max(0, len(running_lines) - LIST_AGENTS_MAX_LINES)
+        more = len(lines) - LIST_AGENTS_MAX_LINES
+        parts.append(f"  ...and {more_running} more running" if more == more_running
+                     else f"  ...and {more} more ({more_running} running)")
+    if no_session:
+        parts.append(f"  {no_session} more registered with no session (not listed)")
     hierarchy_ids = {h.get("agent_id") for h in hierarchy_agents}
     orphans = sorted(s for s in live_sessions - infra if s not in hierarchy_ids)
     if orphans:
-        parts.append(f"\n  Unregistered sessions: {', '.join(orphans)}")
-    return f"Agents ({len(hierarchy_agents)} registered, {running} running):\n" + "\n".join(parts)
+        parts.append(f"\n  Unregistered sessions: {', '.join(orphans[:10])}"
+                     + (f" (+{len(orphans) - 10} more)" if len(orphans) > 10 else ""))
+    late = f", {unchecked} not checked in time" if unchecked else ""
+    return f"Agents ({len(hierarchy_agents)} registered, {running} running{late}):\n" + "\n".join(parts)
 
 
 def starter_team_state(seen=None):
@@ -4926,6 +4965,15 @@ def _execute_tool_raw(name, args, user_turns=None):
                     cleaned = "...(truncated)...\n" + cleaned[first_nl+1:]
             return f"Output from '{session}' ({machine}):\n{cleaned}"
         return f"Session '{session}' not found on {machine}: {out}"
+
+    elif name == "pipeline_status":
+        from services.arturo import messages_read as _mr
+        from services.arturo import pipeline_status as _ps
+        try:
+            return _ps.status(args.get("what") or "all", tz=_mr.owner_tz())
+        except Exception as e:  # noqa: BLE001 — a status answer never breaks the turn
+            log.warning(f"pipeline_status failed: {e!r}")
+            return "I couldn't read the pipeline status just now."
 
     elif name == "list_agents":
         # Get live tmux sessions
