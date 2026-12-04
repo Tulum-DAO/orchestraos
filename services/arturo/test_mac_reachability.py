@@ -117,3 +117,30 @@ def test_a_late_ssh_never_moves_the_tailscale_clock_back(monkeypatch, tmp_path):
     mod._mac_reachable_cache["ts_checked"] = 1121                       # (the ssh's refresh check saw a fresh cache)
     mod.ssh_mac("echo ok")
     assert mod._mac_reachable_cache["ts_checked"] == 1121
+
+
+def test_a_command_that_fails_on_the_mac_does_not_mark_it_offline(monkeypatch, tmp_path):
+    # final gate: a reachable Mac whose command exits non-zero (a tmux miss) read "Mac: OFFLINE" and was refused 60 s
+    mod = _load_proxy(monkeypatch, tmp_path)
+    monkeypatch.setattr(ps, "_tailscale_json", _tailscale(True))
+    codes = [1, 0]
+    ran = []
+
+    def run(argv, **k):
+        ran.append(argv)
+        return subprocess.CompletedProcess(argv, codes.pop(0), "", "no session")
+    monkeypatch.setattr(mod.subprocess, "run", run)
+    assert mod.ssh_mac("tmux has-session -t x")[0] is False
+    assert mod._mac_status_word() == "ONLINE"
+    assert mod.ssh_mac("echo ok")[0] is True and len(ran) == 2
+
+
+def test_ssh_that_cannot_connect_marks_the_mac_offline(monkeypatch, tmp_path):
+    mod = _load_proxy(monkeypatch, tmp_path)
+    monkeypatch.setattr(ps, "_tailscale_json", _tailscale(True))
+    ran = []
+    monkeypatch.setattr(mod.subprocess, "run",
+                        lambda argv, **k: ran.append(argv) or subprocess.CompletedProcess(argv, 255, "", "refused"))
+    assert mod.ssh_mac("echo ok")[0] is False
+    assert mod._mac_status_word() == "OFFLINE"
+    assert mod.ssh_mac("echo ok") == (False, "MAC_UNREACHABLE (cached)") and len(ran) == 1

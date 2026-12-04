@@ -1386,7 +1386,8 @@ def ssh_mac(cmd, timeout=10, force=False):
             capture_output=True, text=True, timeout=timeout,
         )
         success = r.returncode == 0
-        _mac_reachable_cache.update(ok=success, online=success, checked=now)
+        reached = r.returncode != 255          # ssh's own exit code for "could not connect"; a failed command still reached it
+        _mac_reachable_cache.update(ok=reached, online=reached, checked=now)
         return success, r.stdout.strip() or r.stderr.strip()
     except subprocess.TimeoutExpired:
         _mac_reachable_cache.update(ok=False, online=False, checked=now)
