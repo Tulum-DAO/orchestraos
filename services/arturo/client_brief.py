@@ -20,6 +20,7 @@ from . import messages_read
 PEOPLE_ENV = "ARTURO_PEOPLE_DB"
 OBLIGATIONS_ENV = "ACCOUNTABILITY_DB"
 OPEN = ("open", "offered", "handed", "delivered", "reply_offered")   # what is still moving (declined is not)
+LOCK_WAIT_S = 1.0          # a store busy longer than this is left out of the answer, never a held call
 MAX_PEOPLE = 6
 MAX_OBLIGATIONS = 8
 BRIEF_CHARS = 500
@@ -62,7 +63,7 @@ def clients_dir():
 def _ro(path):
     if not path or not os.path.exists(path):
         return None
-    conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=5)
+    conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=LOCK_WAIT_S)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA query_only=1")
     return conn
@@ -165,12 +166,13 @@ def _key(name):
 
 
 def same_person(person, known):
-    """A register row's person is one of ours: the full name or an alias matches, or one side is a lone first name
-    that equals the other's first name ("Dana" in the register, "Dana" in the people records)."""
+    """A register row's person is one of ours: the full name or an alias matches, or the REGISTER has only a first name
+    and it is one of ours ("Dana" in the register, "Dana Hale" on our side). Never the other way: our "Dana" is not
+    the register's "Dana Whitfield", who may be someone else's."""
     p = _key(person)
     for n in known:
         k = _key(n)
-        if p and k and (p == k or ((len(p.split()) == 1 or len(k.split()) == 1) and p.split()[0] == k.split()[0])):
+        if p and k and (p == k or (len(p.split()) == 1 and p == k.split()[0])):
             return True
     return False
 
@@ -205,7 +207,7 @@ def _messages(names):
     out = []
     for n in names:
         try:
-            out += messages_read.search(sender=n.split()[0], limit=3)
+            out += messages_read.search(sender=n, limit=3)        # the whole name: "Robert Hale", not every Robert
         except messages_read.StoreUnavailable:
             return []
     return sorted(out, key=lambda r: r["ts"], reverse=True)[:5]

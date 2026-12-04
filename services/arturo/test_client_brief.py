@@ -141,3 +141,20 @@ def test_a_mere_mention_is_not_a_side_even_when_the_company_has_no_folder_or_an_
     side = [n for n, _ in cb.people("acmerx", "Acme Rx")]
     assert "Nora Nofolder" not in side and "Ida Ambig" not in side
     assert "Cal Company" in side and "Fay Founder" in side
+
+
+def test_our_lone_first_name_never_takes_a_fuller_name_from_the_register():
+    assert cb.same_person("Dana", ["Dana Hale"])                    # the register only had the first name
+    assert not cb.same_person("Dana Whitfield", ["Dana"])           # someone else's Dana
+    assert cb.same_person("Bob Hale", ["Robert Hale", "Bob Hale"])  # an alias
+
+
+def test_messages_are_searched_by_the_whole_name(monkeypatch):
+    asked = []
+    monkeypatch.setattr(cb.messages_read, "search", lambda sender=None, limit=3, **k: asked.append(sender) or [])
+    cb._messages(["Robert Hale", "Dana"])
+    assert asked == ["Robert Hale", "Dana"]
+
+
+def test_a_locked_store_is_waited_on_for_at_most_a_second():
+    assert cb.LOCK_WAIT_S <= 1.0
