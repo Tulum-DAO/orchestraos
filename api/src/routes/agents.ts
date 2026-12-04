@@ -1675,8 +1675,9 @@ export function cardLookup(row: any, now = Date.now()): any {
   try { menu = row.menu ? JSON.parse(row.menu) : null; } catch { menu = null; }
   const batch = row.answer === 'batch' ? menuBatchRecords([row])[0] ?? null : null;
   const { op_key: opKey, origin, ...rest } = row;
+  // op_key is the id the live pending_menu carries too (gateway /agent-screen), so a chip's card pairs with it by id.
   return {
-    ...rest, options, menu, state: decisionStatus(row, now), delivery: decisionDelivery(row),
+    ...rest, op_key: opKey ?? null, options, menu, state: decisionStatus(row, now), delivery: decisionDelivery(row),
     terminal: /^menu:/.test(String(opKey || '')) || origin === 'menu_bridge', batch,
   };
 }
