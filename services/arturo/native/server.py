@@ -1078,9 +1078,8 @@ class NativeCall:
             elif gm_answers._may_write(self.server.thread_store(), target, self.binding.principal):
                 state = "not_owner"                                 # #687's rule: fleet, the thread's starter, or new
             else:
-                line = (f"After the call, {name} finished.\n\n" if ok else f"After the call, {name} didn't finish.\n\n")
                 seq = self.server.thread_store().append_message(
-                    target, "assistant", line + tc._redact(text or ""),
+                    target, "assistant", _after_call_line(name, ok, tc._redact(text or "")),
                     meta={"kind": "after_call", "tool": name, "call_id": cid, "conversation_id": conv},
                     principal=self.binding.principal, require_owner=True)
                 state = "posted" if seq is not None else "post_failed"
@@ -1412,6 +1411,23 @@ class NativeCall:
                  f"voice_to_sent_s={[t.get('voice_to_sent_s') for t in self._turn_lat]}")
         self.emit({"type": "stopped", "reason": reason, "report": {
             k: rep[k] for k in ("tool_calls", "duplicate_call_events", "spent_usd", "claims_blocked")}})
+
+
+AFTER_CALL_LINE_MAX = 240     # a late result in the call's thread: its gist, never the raw output (a 12-04 call got 52 KB)
+
+
+def _after_call_line(name, ok, text):
+    """One short line for a result that came back after the hang-up: the tool, finished or not, and the start of the
+    result (its first line when it has lines), the whole line at most AFTER_CALL_LINE_MAX characters."""
+    head = f"After the call, {name} finished" if ok else f"After the call, {name} didn't finish"
+    body = " ".join((text or "").split())
+    if not body:
+        return head + "."
+    room = AFTER_CALL_LINE_MAX - len(head) - 2
+    if len(body) <= room:
+        return f"{head}: {body}"
+    cut = body[:room - 30].rsplit(" ", 1)[0]
+    return f"{head}: {cut} ... (more in the full result)"
 
 
 # ---- the service -------------------------------------------------------------------------------------------------
