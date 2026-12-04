@@ -423,9 +423,9 @@ def read(seat: str, name: str, field: str | None = None, once: bool | None = Non
             raise SecretError(500, "symlink_refused")
     fname = name if field is None else f"{name}_{field.upper()}"
     p = d / fname
-    otp = _file_kinds().get((seat, fname)) == "otp"
-    once = otp if once is None else once
-    with _lock():
+    with _lock():                          # the kind and the file are read together: no store can land between
+        otp = _file_kinds().get((seat, fname)) == "otp"
+        once = otp if once is None else once
         try:
             fd = os.open(p, os.O_RDONLY | os.O_NOFOLLOW)
         except FileNotFoundError:
@@ -474,18 +474,21 @@ def sweep(store=None, now: datetime | None = None) -> dict:
             if ok:
                 retired.append(row["id"])
     root = secrets_root()
-    otp_names = [k for k, kind in _file_kinds().items() if kind == "otp"]
-    for seat, fname in sorted(otp_names):
-        p = root / seat / fname
-        if not (SEAT_RE.match(seat or "") and _real_dir(root) and _real_dir(root / seat)):
-            continue                       # a symlinked root or seat dir is never followed, not even to delete
-        try:
-            if not p.is_symlink() and time.time() - p.stat().st_mtime > OTP_TTL_S:
-                p.unlink()
-                deleted.append(f"{seat}/{fname}")
-                audit({"event": "expired_otp", "seat": seat, "name": fname})
-        except FileNotFoundError:
-            pass
+    if not _real_dir(root):                # a symlinked root is never followed, not even to delete
+        return {"retired": retired, "deleted": deleted}
+    with _lock():                          # under the store's lock: a new value never lands between check and unlink
+        otp_names = [k for k, kind in _file_kinds().items() if kind == "otp"]
+        for seat, fname in sorted(otp_names):
+            p = root / seat / fname
+            if not (SEAT_RE.match(seat or "") and _real_dir(root / seat)):
+                continue                   # nor a symlinked seat dir
+            try:
+                if not p.is_symlink() and time.time() - p.stat().st_mtime > OTP_TTL_S:
+                    p.unlink()
+                    deleted.append(f"{seat}/{fname}")
+                    audit({"event": "expired_otp", "seat": seat, "name": fname})
+            except FileNotFoundError:
+                pass
     return {"retired": retired, "deleted": deleted}
 
 

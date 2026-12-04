@@ -41,7 +41,7 @@ export function runSecretStore(cardId: string, by: string, input: string): Promi
   return new Promise((resolve) => {
     const child = execFile('python3', [join(SCRIPTS, 'secret_store.py'), 'submit', '--card', cardId, '--by', by],
       // Above the store's 30 s sqlite busy wait, so a locked db finishes rather than being killed. A kill (SIGTERM)
-      // before the card is answered rolls the store back; once the answer is being written the script finishes it.
+      // before the store takes its lock changes nothing; once it has the lock the store finishes (or fully rolls back).
       { timeout: 45000, maxBuffer: 64 * 1024 }, (_err, stdout) => {
         // The script prints exactly one JSON verdict line, never a value; anything else is a generic failure.
         try {

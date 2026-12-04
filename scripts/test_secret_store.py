@@ -442,6 +442,32 @@ def test_a_password_sharing_a_codes_file_name_is_not_a_code(env):
     assert ss.read(SEAT, "GHL_CODE") == SENTINEL and p.exists()
 
 
+def test_a_code_sharing_a_passwords_file_name_is_read_once(env):
+    ss.submit(_card(env, name="GHL_CODE", kind="password"), {"value": "pw"}, store=env["store"], resume=False)  # pragma: allowlist secret
+    ss.submit(_card(env, name="GHL", kind="otp", fields=["code"]), {"code": "111111"}, store=env["store"],
+              resume=False)                                     # the same file, now a one-time code
+    assert ss.read(SEAT, "GHL_CODE") == "111111"
+    assert not (env["root"] / SEAT / "GHL_CODE").exists()
+
+
+def test_sweep_and_read_take_the_store_lock(env, monkeypatch):
+    ss.submit(_card(env, name="CODE", kind="otp"), {"value": "111111"}, store=env["store"], resume=False)
+    held = []
+    real = ss._lock
+
+    def tracking():
+        held.append("lock")
+        return real()
+    monkeypatch.setattr(ss, "_lock", tracking)
+    real_kinds = ss._file_kinds
+    monkeypatch.setattr(ss, "_file_kinds", lambda: (held.append("kinds"), real_kinds())[1])
+    ss.sweep(store=env["store"])
+    assert held[:2] == ["lock", "kinds"], "sweep reads the kinds and deletes under the lock"
+    held.clear()
+    ss.read(SEAT, "CODE")
+    assert held[:2] == ["lock", "kinds"], "read takes the kind under the lock"
+
+
 _CHILD = r'''
 import json, os, sys, time
 sys.path.insert(0, sys.argv[1])
@@ -454,6 +480,13 @@ if mode == "waiting_for_lock":                 # killed before anything is writt
         open(ready, "w").close(); time.sleep(20)
         return real_lock()
     ss._lock = lock
+elif mode == "during_write":                   # killed between two field files: the store finishes
+    real_w = ss._write_private
+    def slow_w(path, data):
+        real_w(path, data)
+        if path.name == "GHL_PASSWORD":
+            open(ready, "w").close(); time.sleep(2)
+    ss._write_private = slow_w
 elif mode == "after_stored_line":              # killed mid-store, after its audit line: the store finishes
     real = ss.audit
     def slow(e):
@@ -478,7 +511,7 @@ sys.exit(ss.main(["submit", "--card", rid]))
 '''
 
 
-@pytest.mark.parametrize("mode", ["waiting_for_lock", "after_stored_line", "during_answer", "refused_answer"])
+@pytest.mark.parametrize("mode", ["waiting_for_lock", "during_write", "after_stored_line", "during_answer", "refused_answer"])
 def test_a_terminated_submit_either_finishes_or_changes_nothing(env, mode):
     import signal
     import subprocess
