@@ -7564,8 +7564,16 @@ def _pending_for_session(session, message_id):
 _DELIVER_NOW_ID_RE = re.compile(r"^msg_[A-Za-z0-9_]{1,76}$")
 
 
+def _waiver_view(deliver_now, waiver):
+    """A waiver as /held and /deliver-now show it: `waiver` is the session-wide press only (the banner reads any
+    waiver as "delivering all" and hides its button); chip presses are listed by id in `waiver_messages`."""
+    if waiver is not None and not deliver_now.session_wide(waiver):
+        return {"waiver": None, "waiver_messages": list(waiver.get("message_ids") or [])}
+    return {"waiver": waiver}
+
+
 async def handle_held(request):
-    """GET /held?session=<s> -> {ok, count, messages, reason, waiver}."""
+    """GET /held?session=<s> -> {ok, count, messages, reason, waiver, waiver_messages?} (_waiver_view)."""
     if not _authorized(request):
         return _json({"ok": False, "error": "unauthorized"}, status=401)
     session = str(request.query.get("session", "")).strip()
@@ -7581,11 +7589,7 @@ async def handle_held(request):
         waiver = deliver_now.active_waiver(ORCH_DIR, session)
     except ValueError:
         return _json({"ok": False, "error": "bad session"}, status=400)
-    # `waiver` stays the session-wide press (the banner reads any waiver as "delivering all"); chip presses are
-    # listed by id in `waiver_messages` (Claude gate on #848).
-    if waiver is not None and not deliver_now.session_wide(waiver):
-        return _json({"ok": True, **out, "waiver": None, "waiver_messages": list(waiver.get("message_ids") or [])})
-    return _json({"ok": True, **out, "waiver": waiver})
+    return _json({"ok": True, **out, **_waiver_view(deliver_now, waiver)})
 
 
 def _kick_router():
@@ -7667,7 +7671,7 @@ async def handle_deliver_now(request):
     import asyncio
     kicked = _kick_router_debounced()
     out = await asyncio.get_event_loop().run_in_executor(None, _waiting_for, session)
-    return _json({"ok": True, "waiver": waiver, "router_started": kicked, **out})
+    return _json({"ok": True, **_waiver_view(deliver_now, waiver), "router_started": kicked, **out})
 
 
 def _caller_desc(request) -> str:

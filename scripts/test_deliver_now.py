@@ -202,7 +202,8 @@ def test_deliver_now_with_a_message_id_waives_that_pending_row_only(monkeypatch,
     monkeypatch.setattr(G, "_pending_for_session", lambda s, mid: (s, mid) in pending)
     who = {"id": "d1", "label": "Shaw iPhone", "scopes": ["message"]}
     resp = _run(G.handle_deliver_now(_Req({"session": "gm", "message_id": "msg_held_1"}, principal=who)))
-    assert resp.status == 200 and json.loads(resp.body)["waiver"]["message_ids"] == ["msg_held_1"]
+    body = json.loads(resp.body)
+    assert resp.status == 200 and body["waiver"] is None and body["waiver_messages"] == ["msg_held_1"]
     assert D.active_waiver(tmp_path, "gm")["message_ids"] == ["msg_held_1"]
 
 
@@ -250,8 +251,9 @@ def test_presses_merge_a_chip_never_narrows_a_session_press_and_two_chips_both_h
     assert D.waives(D.active_waiver(tmp_path, "gm", now=NOW + 11), "msg_a_1")      # A keeps its waiver after B
     wide = D.write_waiver(tmp_path, "gm", "web", now=NOW + 20)
     assert D.session_wide(wide)
-    still = D.write_waiver(tmp_path, "gm", "web", now=NOW + 30, message_id="msg_c_3")
+    still = D.write_waiver(tmp_path, "gm", "chip", now=NOW + 30, message_id="msg_c_3")
     assert D.session_wide(still) and D.waives(still, "msg_z_9")                    # a chip never narrows the banner
+    assert still["by"] == "web" and still["expires_at"] == wide["expires_at"]       # ... nor renews it
     gone = D.write_waiver(tmp_path, "ops", "web", now=NOW, message_id="msg_a_1")
     assert D.write_waiver(tmp_path, "ops", "web", now=NOW + D.WAIVER_S + 1, message_id="msg_b_2")["message_ids"] == ["msg_b_2"]
     assert gone["message_ids"] == ["msg_a_1"]                                     # an expired waiver merges nothing

@@ -57,6 +57,8 @@ def write_waiver(data_dir, session: str, by: str, now: float | None = None, mess
            "expires_at": int(now + WAIVER_S)}
     if message_id:
         running = active_waiver(data_dir, session, now=now)
+        if running is not None and session_wide(running):
+            return running      # the banner's press stands as written: a chip neither narrows nor renews it
         if running is None or isinstance(running.get("message_ids"), list):
             ids = [i for i in (running or {}).get("message_ids", []) if isinstance(i, str) and i != message_id]
             rec["message_ids"] = (ids + [str(message_id)])[-MESSAGE_IDS_MAX:]
