@@ -476,9 +476,9 @@ from approval_schema import ApprovalStore
 mode, rid, ready = sys.argv[2], sys.argv[3], sys.argv[4]
 if mode == "waiting_for_lock":                 # killed before anything is written: nothing changes
     real_lock = ss._lock
-    def lock():
+    def lock(*a, **k):
         open(ready, "w").close(); time.sleep(20)
-        return real_lock()
+        return real_lock(*a, **k)
     ss._lock = lock
 elif mode == "during_write":                   # killed between two field files: the store finishes
     real_w = ss._write_private
@@ -551,10 +551,69 @@ def test_the_cli_answers_before_the_resume_runs(env, monkeypatch, capsys):
     monkeypatch.setattr(approval_resume, "fire_resume", resume)
     monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps({"fields": {"value": SENTINEL}})))
     monkeypatch.setattr(ss, "_store", lambda: env["store"])
-    assert ss.main(["submit", "--card", rid]) == 0
+    try:
+        assert ss.main(["submit", "--card", rid]) == 0
+    finally:
+        signal_default()
     assert len(seen) == 1 and json.loads(seen[0].strip().splitlines()[-1])["status"] == 200, \
         "the verdict line is out before the resume starts"
-    signal_default()
+
+
+_SLOW_RESUME = r'''
+import io, json, sys, time
+sys.path.insert(0, sys.argv[1])
+import approval_resume
+import secret_store as ss
+approval_resume.fire_resume = lambda row, store: time.sleep(8)
+sys.stdin = io.StringIO(json.dumps({"fields": {"value": "v"}}))
+sys.exit(ss.main(["submit", "--card", sys.argv[2]]))
+'''
+
+
+def test_the_verdict_reaches_a_pipe_before_a_slow_resume(env):
+    """stdout to the API is a pipe (block-buffered): the verdict must be flushed, not left for process exit."""
+    import select
+    import subprocess
+    rid = _card(env)
+    child = subprocess.Popen([sys.executable, "-c", _SLOW_RESUME, os.path.dirname(__file__), rid],
+                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=os.environ.copy())
+    try:
+        ready, _, _ = select.select([child.stdout], [], [], 5)
+        assert ready, "no verdict within 5 s: it waited for the resume"
+        assert json.loads(child.stdout.readline())["status"] == 200
+        assert child.poll() is None, "the resume is still running after the verdict"
+    finally:
+        child.kill()
+        child.wait()
+
+
+def test_a_submit_waits_for_the_store_lock_only_so_long(env, monkeypatch):
+    import fcntl
+    rid = _card(env)
+    ss.seat_dir(SEAT)
+    fd = os.open(env["root"] / ".lock", os.O_WRONLY | os.O_CREAT, 0o600)
+    fcntl.flock(fd, fcntl.LOCK_EX)                    # another store holds it
+    monkeypatch.setattr(ss, "SUBMIT_LOCK_WAIT_S", 0.3)
+    import threading
+    got = []
+
+    def run():
+        try:
+            ss.submit(rid, {"value": SENTINEL}, store=env["store"], resume=False)
+            got.append(None)
+        except ss.SecretError as err:
+            got.append(err)
+    t = threading.Thread(target=run, daemon=True)
+    try:
+        t.start()
+        t.join(5)
+        assert got, "the submit still waits for the lock after 5 s"
+    finally:
+        os.close(fd)                                  # release it (an unbounded wait then goes on and stores)
+        t.join(30)
+    assert got[0] is not None and (got[0].status, got[0].code) == (500, "busy")
+    assert env["store"].get(rid)["status"] == "pending"
+    assert [p.name for p in (env["root"] / SEAT).iterdir()] == []
 
 
 def signal_default():

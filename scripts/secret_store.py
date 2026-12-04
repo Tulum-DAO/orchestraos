@@ -47,6 +47,9 @@ MAX_FIELDS = 4
 MAX_VALUE_BYTES = 16384
 FORM_TTL = timedelta(hours=24)
 OTP_TTL_S = 600
+# A submit waits this long for the store lock, then refuses (nothing written): with the card read and the answer
+# (each up to a 30 s sqlite busy wait) the API's 75 s timeout (secrets.ts SECRET_STORE_TIMEOUT_MS) always sees a verdict.
+SUBMIT_LOCK_WAIT_S = 10
 
 
 class SecretError(Exception):
@@ -152,12 +155,24 @@ def audit(event: dict) -> None:
 
 
 @contextmanager
-def _lock():
+def _lock(wait_s: float | None = None):
+    """The store's lock. wait_s bounds the wait (a submit: the API answers within its timeout); None waits."""
     root = secrets_root()
     _mkdir_private(root)
     fd = os.open(root / ".lock", os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
+        if wait_s is None:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        else:
+            deadline = time.monotonic() + wait_s
+            while True:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= deadline:
+                        raise SecretError(500, "busy", "another store is running: try again")
+                    time.sleep(0.05)
         yield
     finally:
         fcntl.flock(fd, fcntl.LOCK_UN)
@@ -359,7 +374,7 @@ def submit(card_id: str, fields: dict, submitted_by: str = "operator", store=Non
         raise SecretError(404, "not_found")
     otp = spec.get("kind") == "otp"
     held = _TERM["armed"]
-    with _lock():
+    with _lock(SUBMIT_LOCK_WAIT_S):
         if held:
             signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM})
         try:
