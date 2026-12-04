@@ -260,3 +260,26 @@ def test_with_no_brain_chosen_the_identity_is_still_the_default(P):
     P.brain = P._brain.RuntimeBrain("claude", "claude", runner=default_runner)
     P.text_turn("which model are you", "c-id2")
     assert "thinking with Claude" in got["sys"]
+
+
+# ---- record=False (the native after-call answer posts the reply itself): ANY brain's failure is an error -----------
+
+def test_record_false_a_default_brain_that_raises_is_a_502_not_its_snag_apology(P):
+    def raises(**kw):
+        raise RuntimeError("upstream 500")
+    P.brain.complete = raises
+    code, body = P.text_turn("hello", "c20", record=False)
+    assert code == 502 and body["error"] == "brain_failed" and "snag" not in json.dumps(body)
+    assert _rows(P, "c20") == 0
+    code, body = P.text_turn("hello", "c21")                   # an ordinary turn: today's prose, recorded
+    assert code == 200 and "snag" in body["reply_text"] and _rows(P, "c21") == 2
+
+
+def test_record_false_a_default_cli_brain_that_fails_is_a_502(P):
+    def boom(spec, timeout):
+        raise RuntimeError("cli exploded")
+    P.brain = P._brain.RuntimeBrain("claude", "claude", model="", runner=boom)     # the default: not strict
+    code, body = P.text_turn("hello", "c22", record=False)
+    assert code == 502 and body["error"] == "brain_failed" and _rows(P, "c22") == 0
+    code, body = P.text_turn("hello", "c23")
+    assert code == 200 and _rows(P, "c23") == 2

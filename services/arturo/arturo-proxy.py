@@ -6715,7 +6715,7 @@ def chat_completions():
                     # Final fallback — just acknowledge
                     if not choice.message.tool_calls and not (choice.message.content or "").strip():
                         choice.message.content = "I'm having trouble processing that. Could you try again?"
-                        if _BRAIN_THIS_TURN.get() is not None:
+                        if _BRAIN_THIS_TURN.get() is not None or _brain.STRICT_TURN.get():
                             _brain.TURN_FAILURE.set({"code": "empty_response"})
                         log.warning("Using fallback response after empty retry")
 
@@ -7142,7 +7142,7 @@ def chat_completions():
         except Exception as e:
             import traceback as _tb
             log.error(f"generate() EXCEPTION after {time.time() - _gen_t0:.2f}s: {e}\n{_tb.format_exc()[:600]}")
-            if _BRAIN_THIS_TURN.get() is not None:
+            if _BRAIN_THIS_TURN.get() is not None or _brain.STRICT_TURN.get():
                 # A chosen brain's failure is an error for the turn, not "I hit a snag" saved as a reply.
                 _brain.TURN_FAILURE.set({"code": "brain_failed"})
             yield make_sse_chunk(f"I hit a snag. {str(e)[:100]}")
@@ -7924,6 +7924,7 @@ def text_turn(text, conversation_id, brain=None, context=None, principal=None, t
     messages = _ptt.build_messages(context, history, text, current_brain=effective)
     brain_tok = _BRAIN_THIS_TURN.set(chosen) if chosen is not None else None
     fail_tok = _brain.TURN_FAILURE.set(None)
+    strict_tok = _brain.STRICT_TURN.set(not record)
     # The offer, as code: a stream that fell back here already took the offer off the book,
     # so its record is inherited, never taken twice.
     team_turn = _TEAM_TURN.get()
@@ -7942,6 +7943,7 @@ def text_turn(text, conversation_id, brain=None, context=None, principal=None, t
         return 502, {"ok": False, "error": f"brain_http_{e.status}", "detail": e.body}
     finally:
         _brain.TURN_FAILURE.reset(fail_tok)
+        _brain.STRICT_TURN.reset(strict_tok)
         if brain_tok is not None:
             _BRAIN_THIS_TURN.reset(brain_tok)
         if team_tok is not None:
