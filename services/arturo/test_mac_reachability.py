@@ -67,11 +67,11 @@ def test_the_knowledge_line_says_what_tailscale_says(monkeypatch, tmp_path):
     mod = _load_proxy(monkeypatch, tmp_path)
     monkeypatch.setattr(ps, "_tailscale_json", _tailscale(True))
     assert mod._mac_status_word() == "ONLINE"
-    mod._mac_reachable_cache["checked"] = 0
+    mod._mac_reachable_cache["ts_checked"] = 0
     monkeypatch.setattr(ps, "_tailscale_json", lambda: None)
     assert mod._mac_status_word() == "status unknown"                  # never a guessed OFFLINE
     mod.MAC_IP = ""
-    mod._mac_reachable_cache["checked"] = 0
+    mod._mac_reachable_cache["ts_checked"] = 0
     assert mod._mac_status_word() == "not configured"
 
 
@@ -103,3 +103,17 @@ def test_concurrent_requests_run_one_lookup(monkeypatch, tmp_path):
         t.join()
     assert len(calls) == 1
     assert mod._mac_status_word() == "ONLINE"
+
+
+def test_a_late_ssh_never_moves_the_tailscale_clock_back(monkeypatch, tmp_path):
+    # codex r2: an ssh started at 1110 and finishing after a 1121 refresh reset the clock to 1110, so the
+    # next tailscale lookup came 110 s later instead of 120
+    mod = _load_proxy(monkeypatch, tmp_path)
+    monkeypatch.setattr(ps, "_tailscale_json", _tailscale(True))
+    mod._mac_refresh(now=1121)
+
+    monkeypatch.setattr(mod.subprocess, "run", lambda argv, **k: subprocess.CompletedProcess(argv, 0, "ok", ""))
+    monkeypatch.setattr(mod.time, "time", lambda: 1110)                 # the ssh's own start time
+    mod._mac_reachable_cache["ts_checked"] = 1121                       # (the ssh's refresh check saw a fresh cache)
+    mod.ssh_mac("echo ok")
+    assert mod._mac_reachable_cache["ts_checked"] == 1121

@@ -1331,7 +1331,7 @@ def check_auth():
 
 # --- SSH + Tool Execution ---
 
-_mac_reachable_cache = {"ok": False, "online": None, "checked": 0, "sessions": []}
+_mac_reachable_cache = {"ok": False, "online": None, "checked": 0, "ts_checked": 0, "sessions": []}
 MAC_RECHECK_S = 120   # tailscale's view of the Mac is re-read at most this often
 
 
@@ -1350,14 +1350,15 @@ def _mac_refresh(now=None):
     """Re-read the Mac's state when the cache is older than MAC_RECHECK_S. Unknown is not offline: ssh decides.
     One lookup at a time: a request that finds another already refreshing uses the cached state, never waits."""
     now = now or time.time()
-    if now - _mac_reachable_cache.get("checked", 0) > MAC_RECHECK_S and _mac_refresh_lock.acquire(blocking=False):
+    # "ts_checked" is tailscale's own clock: an ssh that finishes late writes "checked" (its 60 s refusal), never this
+    if now - _mac_reachable_cache.get("ts_checked", 0) > MAC_RECHECK_S and _mac_refresh_lock.acquire(blocking=False):
         try:
-            if now - _mac_reachable_cache.get("checked", 0) > MAC_RECHECK_S:
+            if now - _mac_reachable_cache.get("ts_checked", 0) > MAC_RECHECK_S:
                 try:
                     online = _mac_online() if MAC_IP else False
                 except Exception:  # noqa: BLE001 — a broken lookup is "can't tell", never a crash in a tool
                     online = None
-                _mac_reachable_cache.update(online=online, ok=online is not False, checked=now)
+                _mac_reachable_cache.update(online=online, ok=online is not False, checked=now, ts_checked=now)
         finally:
             _mac_refresh_lock.release()
     return _mac_reachable_cache["ok"]
