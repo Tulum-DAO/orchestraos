@@ -620,3 +620,41 @@ def signal_default():
     import signal
     signal.signal(signal.SIGTERM, signal.SIG_DFL)
     ss._TERM["armed"] = False
+
+
+def test_the_card_question_is_the_label_and_the_push_says_secure_form(env):
+    """The card already draws "Secure form" from its kind: the stored question is the label alone. The push (no
+    card chrome around it) says what it is, and carries no quick-action button: only the form can answer it."""
+    import approval_notify
+    rid = _card(env)
+    row = env["store"].get(rid)
+    assert row["question"] == "Sign in to GoHighLevel"
+    payload = approval_notify.build_payload(row, "token")
+    assert payload["message"] == "Secure form: Sign in to GoHighLevel"
+    assert "actions" not in payload, "a tap on an action would post an answer the gateway refuses"
+
+
+def test_every_push_path_says_secure_form(env):
+    """ntfy, the direct APNs banner and both Telegram texts have no card around them: each says what it is."""
+    import apns_sender
+    import approval_notify
+    row = env["store"].get(_card(env))
+    want = "Secure form: Sign in to GoHighLevel"
+    assert approval_notify.push_text(row) == want
+    assert apns_sender.card_from_approval(row)["body"] == want
+    assert want in approval_notify._tg_text_for_approval(row)
+    full = approval_notify._tg_full_card_text(row)
+    digest = approval_notify._tg_digest_text([("approval", row)])
+    for text in (full, digest):
+        assert want in text
+        assert "secure form on the OrchestraOS dashboard" in text and "never send" in text.lower()
+        assert "Enter it in the secure form" not in text, "no option to pick: a reply with it is refused"
+    for text in (full, digest):
+        assert "reply to this message" not in text, "a reply here would put the secret in a chat"
+    plain = dict(row, kind="approval", question="Deploy now?")
+    assert approval_notify.push_text(plain) == "Deploy now?" == apns_sender.card_from_approval(plain)["body"]
+    plain_digest = approval_notify._tg_digest_text([("approval", plain)])
+    assert "not a secure form" not in plain_digest and "reply to this message" in plain_digest
+    mixed = approval_notify._tg_digest_text([("approval", plain), ("approval", row)])
+    assert "reply to this message" in mixed, "the plain card can still be answered by reply"
+    assert "A secure form is answered only in its form on the OrchestraOS dashboard" in mixed

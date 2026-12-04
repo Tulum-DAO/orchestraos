@@ -294,7 +294,10 @@ def card_from_approval(row: dict) -> dict:
     kind = "human_task" if row.get("kind") == "human_task" else "decision"
     agent = str(row.get("from_agent") or "")
     category, options, words = banner_category(row)
-    return {"id": row["id"], "kind": kind, "agent": agent, "title": agent, "body": str(row.get("question") or ""),
+    body = str(row.get("question") or "")
+    if row.get("kind") == "secret_form":     # the banner has no card around it: same text as approval_notify.push_text
+        body = f"Secure form: {body}"
+    return {"id": row["id"], "kind": kind, "agent": agent, "title": agent, "body": body,
             "category": category, "options": options, "free_text": words}
 
 
