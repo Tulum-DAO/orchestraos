@@ -773,13 +773,17 @@ export const defaultSendLedgerDeps: SendLedgerDeps = {
 /** A parked send (queued/held, answered with a msg_store id) whose mail row was delivered since: gm msg_40aa99c8
  *  (12-04), a send parked during a gateway restart was delivered 3.5 s later by the send-time path and still read
  *  "queued" here. Only the reported state moves; the ledger row keeps the route's answer. */
+const DELIVERED_MAIL = new Set(['delivered', 'acknowledged']);
+
 function deliveredSince(ld: SendLedgerDeps, agent: string, e: SendLedgerEntry): string | null {
   const id = (e.result as any)?.message_id;
   if ((e.state !== 'queued' && e.state !== 'held') || typeof id !== 'string' || !/^msg_[A-Za-z0-9_]{1,76}$/.test(id)
       || !ld.messageDelivery) return null;
   try {
     const row = ld.messageDelivery(agent, id);
-    return row && row.delivered_at && row.status !== 'pending' ? row.delivered_at : null;
+    // An allowlist: a stuck inject is requeued with its delivered_at left set, and the row may then go processing,
+    // failed, dead_letter or expired (Claude gate on bd530128); only a row still delivered (or read) was received.
+    return row && row.delivered_at && DELIVERED_MAIL.has(row.status) ? row.delivered_at : null;
   } catch { return null; }
 }
 

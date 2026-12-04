@@ -331,6 +331,14 @@ test('a parked send reads as delivered once its mail row was delivered, never "q
   handleSendStatus(withMail, req({}, { params: { id: 'gm', sendId: ID } }), before.res);
   assert.equal(before.calls.json.state, 'queued');
   assert.equal(before.calls.json.delivered_at, undefined);
+  // A stuck inject requeued keeps its delivered_at: in flight or given up on, it was never received.
+  for (const status of ['pending', 'processing', 'failed', 'dead_letter', 'expired']) {
+    rows.msg_q1 = { status, delivered_at: '2026-12-04T21:34:48.343674+00:00' };
+    const stale = fakeRes();
+    handleSendStatus(withMail, req({}, { params: { id: 'gm', sendId: ID } }), stale.res);
+    assert.equal(stale.calls.json.state, 'queued', status);
+  }
+  seen.length = 1;
   rows.msg_q1 = { status: 'acknowledged', delivered_at: '2026-12-04T21:34:48.343674+00:00' };
   const after = fakeRes();
   handleSendStatus(withMail, req({}, { params: { id: 'gm', sendId: ID } }), after.res);
