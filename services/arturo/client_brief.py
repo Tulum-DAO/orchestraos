@@ -102,13 +102,24 @@ def brief(slug, base=None):
     return body[:BRIEF_CHARS].rsplit(" ", 1)[0] + " ..." if len(body) > BRIEF_CHARS else body
 
 
-def _named(text, *names):
+# A person's notes put them on the client's side only with one of these right before the name ("the team behind
+# Acme Rx", "works with AcmeRX", "founder of acme-rx"); "a comparison against Acme Rx" is a mention, not a side.
+AFFILIATION = (r"(?:behind|with|for|at|from|of|runs?|owns?|founded|founder|owner|ceo|cmo|cto|coo|client|partner"
+               r"|agency|joined|represents?)")
+
+
+def _name_re(n):
+    toks = re.findall(r"[a-z0-9]+", (n or "").lower())
+    return r"(?<![a-z0-9])" + r"[\s\-_.]*".join(map(re.escape, toks)) + r"(?![a-z0-9])" if toks else None
+
+
+def _named(text, *names, affiliated=False):
     """True when the text names the client as whole words ("Acme Rx", "AcmeRX", "acme-rx"; never "cinema" for
-    "Ema")."""
+    "Ema"); affiliated=True also needs an AFFILIATION word at most two words before it."""
     low = (text or "").lower()
     for n in names:
-        toks = re.findall(r"[a-z0-9]+", (n or "").lower())
-        if toks and re.search(r"(?<![a-z0-9])" + r"[\s\-_.]*".join(map(re.escape, toks)) + r"(?![a-z0-9])", low):
+        pat = _name_re(n)
+        if pat and re.search((r"\b" + AFFILIATION + r"\W+(?:[a-z0-9']+\W+){0,2}" if affiliated else "") + pat, low):
             return True
     return False
 
@@ -133,9 +144,10 @@ def people(slug, name, path=None):
         return []
     out = []
     for r in rows:
-        hay = " ".join(str(r[c] or "") for c in ("company", "company_slugs", "context"))
-        if (_named(hay, slug, name) and not _other_client(r["company"], slug) and r["name"]
-                and r["name"] not in [n for n, _ in out]):
+        own = " ".join(str(r[c] or "") for c in ("company", "company_slugs"))
+        side = _named(own, slug, name) or (_named(r["context"], slug, name, affiliated=True)
+                                           and not _other_client(r["company"], slug))
+        if side and r["name"] and r["name"] not in [n for n, _ in out]:
             out.append((r["name"], _aliases(r["aliases"])))
     return out[:MAX_PEOPLE]
 

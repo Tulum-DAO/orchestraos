@@ -125,3 +125,19 @@ def test_a_contact_of_another_client_who_mentions_this_one_is_not_on_its_side(da
 def test_two_folders_with_the_same_name_are_ambiguous(data):
     (data / "state" / "clients" / "acme-rx").mkdir()
     assert cb.resolve("Acme Rx") is None
+
+
+def test_a_mere_mention_is_not_a_side_even_when_the_company_has_no_folder_or_an_ambiguous_one(data):
+    import sqlite3 as _s
+    (data / "state" / "clients" / "initech").mkdir()
+    (data / "state" / "clients" / "ini-tech").mkdir()
+    db = _s.connect(data / "state" / "tasks.db")
+    db.executemany("INSERT INTO people VALUES (?, NULL, ?, NULL, ?, NULL, '9', '9')", [
+        ("Nora Nofolder", "Hooli", "competitor comparison against Acme Rx"),
+        ("Ida Ambig", "Initech", "pricing notes vs Acme Rx and others"),
+        ("Cal Company", "AcmeRX", "billing contact"),
+        ("Fay Founder", None, "founder of Acme Rx")])
+    db.commit()
+    side = [n for n, _ in cb.people("acmerx", "Acme Rx")]
+    assert "Nora Nofolder" not in side and "Ida Ambig" not in side
+    assert "Cal Company" in side and "Fay Founder" in side
