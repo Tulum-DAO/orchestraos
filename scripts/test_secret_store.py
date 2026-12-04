@@ -643,6 +643,12 @@ def test_every_push_path_says_secure_form(env):
     assert approval_notify.push_text(row) == want
     assert apns_sender.card_from_approval(row)["body"] == want
     assert want in approval_notify._tg_text_for_approval(row)
-    assert want in approval_notify._tg_full_card_text(row)
+    full = approval_notify._tg_full_card_text(row)
+    digest = approval_notify._tg_digest_text([("approval", row)])
+    for text in (full, digest):
+        assert want in text
+        assert "secure form on the OrchestraOS dashboard" in text and "never send" in text.lower()
+        assert "Enter it in the secure form" not in text, "no option to pick: a reply with it is refused"
+    assert "reply to this message" not in full, "a reply here would put the secret in a chat"
     plain = dict(row, kind="approval", question="Deploy now?")
     assert approval_notify.push_text(plain) == "Deploy now?" == apns_sender.card_from_approval(plain)["body"]

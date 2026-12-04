@@ -78,6 +78,12 @@ def push_text(row):
     return f"Secure form: {q}" if row.get("kind") == "secret_form" else q
 
 
+# A secure form is answered ONLY in its dashboard form: a text never offers an option to reply with, so the secret
+# is never typed into a chat.
+SECRET_FORM_ANSWER = ("Answer it only in the secure form on the OrchestraOS dashboard. "
+                      "Never send the secret in a message.")
+
+
 def build_payload(row, token):
     """Build the JSON publish payload for ntfy's root endpoint.
     Action bodies are JSON strings embedded inside the JSON document — comma-safe,
@@ -536,13 +542,18 @@ def phone_tailnet_status(now=None, run=None, host=None, threshold_s=None, timeou
 def _tg_full_card_text(row):
     """The FULL card for Telegram: what the app would show, plus how to answer
     without the app. Not the ~159-char stub the operator missed on apr_321ad47b."""
-    labels = _card_option_labels(row)
-    lines = [
+    head = [
         f"ESCALATION — your phone has been off Tailscale, so the OrchestraOS push could not reach you.",
         f"Card {row['id']} from {row['from_agent']}:",
         "",
         push_text(row),
         "",
+    ]
+    if row.get("kind") == "secret_form":
+        return "\n".join(head + ["To answer: reconnect Tailscale. " + SECRET_FORM_ANSWER])
+    labels = _card_option_labels(row)
+    lines = [
+        *head,
         "Options:",
         *labels,
         "",
@@ -583,6 +594,8 @@ def _digest_entry(kind, row):
     if kind == "qnr":
         return (f"- Questionnaire {row['id']} from {row['from_agent']}: {row['title']} "
                 f"({row['question_count']} questions)")
+    if row.get("kind") == "secret_form":
+        return f"- {row['id']} from {row['from_agent']}: {push_text(row)}\n    {SECRET_FORM_ANSWER}"
     labels = _card_option_labels(row)
     opts = "; ".join(labels) if labels else "(no options)"
     return (f"- {row['id']} from {row['from_agent']}: {row.get('question') or ''}\n"
