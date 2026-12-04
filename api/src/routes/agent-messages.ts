@@ -50,6 +50,18 @@ export function readAgentMessage(dbPath: string, agentId: string, msgId: string)
   } catch { return null; }
 }
 
+/** A message's delivery, by id alone: {status, delivered_at}, or null when it is unknown or the store can't be read.
+ *  For a send the API parked as mail (GET /api/agents/:id/send/:client_send_id): the id comes from that agent's own
+ *  ledger row, already scoped, and the parked row's to_agent is the tmux session, which need not be the agent id. */
+export function readMessageDelivery(dbPath: string, msgId: string): { status: string; delivered_at: string | null } | null {
+  if (!MSG_ID.test(msgId) || !existsSync(dbPath)) return null;
+  try {
+    const row = openMsgDb(dbPath).prepare(`select status, delivered_at from messages where id = ?`).get(msgId) as
+      { status: string; delivered_at: string | null } | undefined;
+    return row ?? null;
+  } catch { return null; }
+}
+
 router.get('/:id/messages/:msgId', (req: Request, res: Response) => {
   const dataDir = process.env.ORCHESTRA_DIR || loadConfig().dataDir;
   const msg = readAgentMessage(join(dataDir, 'state', 'tasks.db'), String(req.params.id), String(req.params.msgId));

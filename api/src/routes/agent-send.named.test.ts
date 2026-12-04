@@ -315,3 +315,48 @@ test('today\'s client (send-states, no send-accepted): written first and never r
   assert.equal(first.calls.json.state, 'delivered');
   assert.equal(typed, 1);
 });
+
+// gm msg_40aa99c8 (12-04): Shaw's send landed in a gateway restart window, was parked as mail (msg_...) and delivered
+// 3.5 s later by the send-time path, but GET /send/<client_send_id> said "queued" for ever: the ledger is never told.
+test('a parked send reads as delivered once its mail row was delivered, never "queued" for ever', async () => {
+  const { ledger, ld } = setup();
+  const unreachable: GatewayInjectResult = { httpStatus: 0, ok: false, unreachable: true, error: 'fetch failed' };
+  await handleNamedSend(deps(async () => unreachable), ld, req(body()), fakeRes().res);
+  assert.equal(ledger.get('gm', ID)?.state, 'queued');
+  const rows: Record<string, { status: string; delivered_at: string | null }> = {
+    msg_q1: { status: 'pending', delivered_at: null } };
+  const seen: string[] = [];
+  const withMail: SendLedgerDeps = { ...ld, messageDelivery: (agent, id) => { seen.push(`${agent}/${id}`); return rows[id] ?? null; } };
+  const before = fakeRes();
+  handleSendStatus(withMail, req({}, { params: { id: 'gm', sendId: ID } }), before.res);
+  assert.equal(before.calls.json.state, 'queued');
+  assert.equal(before.calls.json.delivered_at, undefined);
+  rows.msg_q1 = { status: 'acknowledged', delivered_at: '2026-12-04T21:34:48.343674+00:00' };
+  const after = fakeRes();
+  handleSendStatus(withMail, req({}, { params: { id: 'gm', sendId: ID } }), after.res);
+  assert.equal(after.calls.status, 200);
+  assert.equal(after.calls.json.state, 'delivered');
+  assert.equal(after.calls.json.delivered_at, '2026-12-04T21:34:48.343674+00:00');
+  assert.equal(after.calls.json.result.message_id, 'msg_q1');          // the route's answer stays as it was
+  assert.deepEqual(seen, ['gm/msg_q1', 'gm/msg_q1']);
+});
+
+test('only a parked mail id is looked up: a delivered send, a steer id or an unreadable store keep their state', async () => {
+  const { ledger, ld } = setup();
+  await handleNamedSend(deps(async () => DELIVERED), ld, req(body()), fakeRes().res);
+  const asked: string[] = [];
+  const throws: SendLedgerDeps = { ...ld, messageDelivery: (_a, id) => { asked.push(id); throw new Error('db locked'); } };
+  const done = fakeRes();
+  handleSendStatus(throws, req({}, { params: { id: 'gm', sendId: ID } }), done.res);
+  assert.equal(done.calls.json.state, 'delivered');
+  assert.deepEqual(asked, []);
+  const other = '00000000-0000-4000-8000-000000000043';
+  const unreachable: GatewayInjectResult = { httpStatus: 0, ok: false, unreachable: true, error: 'fetch failed' };
+  await handleNamedSend(deps(async () => unreachable), ld, req(body({ client_send_id: other })), fakeRes().res);
+  const broken = fakeRes();
+  handleSendStatus(throws, req({}, { params: { id: 'gm', sendId: other } }), broken.res);
+  assert.equal(broken.calls.status, 200);
+  assert.equal(broken.calls.json.state, 'queued');
+  assert.deepEqual(asked, ['msg_q1']);
+  assert.equal(ledger.get('gm', other)?.state, 'queued');
+});
