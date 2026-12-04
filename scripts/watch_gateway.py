@@ -1275,7 +1275,9 @@ def _pending_rows(request):
     unchanged) and the attention detector. `request` None (the detector): no client capability gate and no
     served-instance bookkeeping, since no client is being served."""
     store = ApprovalStore(); store.migrate()
-    rows = store.pending_to_notify()
+    # A secure form (kind 'secret_form') is filled in on the web dashboard only: the native apps cannot take a value
+    # yet, and a card they cannot answer would only show buttons that are refused.
+    rows = [r for r in store.pending_to_notify() if r.get("kind") != "secret_form"]
     out = [{"id": r["id"], "from_agent": r["from_agent"], "question": r["question"],
             "options": _options_n_str(
                 json.loads(r["options"]) if isinstance(r["options"], str) else r["options"]),
@@ -1492,6 +1494,11 @@ def apply_answer(store, rid, answer, *, text=None, option_n=None,
             except Exception as e:  # noqa: BLE001 — answer durable even if resume hiccups
                 print(f"[watch_gateway] human_task resume failed for {rid}: {e}", file=sys.stderr)
         return {"ok": True, "status": 200, "applied": applied, "id": rid}
+    # A secure form takes its value only through the form (POST /api/secrets/<id>/submit -> secret_store.py), never
+    # an answer: an Approve, a pick or words here would close it with nothing stored. The card's X still cancels it.
+    if _r0 is not None and _r0.get("kind") == "secret_form":
+        return {"ok": False, "status": 400, "error": "secret_form_needs_the_form",
+                "why": "Enter it in the secure form on the dashboard, or dismiss the card.", "id": rid}
     if _r0 is not None and answer in ("done", "cant", "snooze"):
         return {"ok": False, "status": 400,
                 "error": "done|cant|snooze are human_task-only verbs", "id": rid}

@@ -1,0 +1,271 @@
+"""The secure form's store: a value lands in a 0600 file by reference and nowhere else.
+
+Every test runs against a scratch data dir and a scratch approvals db, and the SENTINEL value is grepped for in
+everything the flow writes: the approvals db (every column of every row), the audit log, stdout/stderr.
+"""
+import hashlib
+import io
+import json
+import os
+import sqlite3
+import stat
+import sys
+import time
+from datetime import datetime, timedelta, timezone
+
+import pytest
+
+sys.path.insert(0, os.path.dirname(__file__))
+import secret_store as ss  # noqa: E402
+from approval_schema import ApprovalStore  # noqa: E402
+
+SENTINEL = "SENTINEL-7f3a9c-do-not-log"
+SEAT = "seat-a"
+
+
+@pytest.fixture
+def env(monkeypatch, tmp_path):
+    monkeypatch.setenv("ORCHESTRA_DIR", str(tmp_path / "data"))
+    db = tmp_path / "tasks.db"
+    monkeypatch.setenv("APPROVAL_DB_PATH", str(db))
+    monkeypatch.setenv("APPROVAL_DDL_ARMED", "all")          # the retire columns, as on the live install
+    monkeypatch.setenv("NTFY_TOKEN_FILE", str(tmp_path / "no-such-token"))   # nothing can push
+    store = ApprovalStore(db_path=str(db))
+    store.migrate()
+    return {"store": store, "db": db, "root": tmp_path / "data" / "secrets", "tmp": tmp_path}
+
+
+def _no_sentinel_anywhere(env, extra=""):
+    hits = []
+    con = sqlite3.connect(env["db"])
+    for (t,) in con.execute("SELECT name FROM sqlite_master WHERE type='table'"):
+        for row in con.execute(f"SELECT * FROM {t}"):
+            if any(SENTINEL in str(v) for v in row):
+                hits.append(t)
+    for p in env["root"].rglob("audit.jsonl"):
+        if SENTINEL in p.read_text():
+            hits.append(str(p))
+    if SENTINEL in extra:
+        hits.append("output")
+    assert hits == [], f"sentinel leaked into {hits}"
+
+
+def _card(env, **kw):
+    args = dict(seat=SEAT, name="GHL_PASSWORD", kind="password", label="Sign in to GoHighLevel", purpose="login",
+                store=env["store"])
+    args.update(kw)
+    return ss.request(**args)
+
+
+def test_a_request_is_a_secret_form_card_with_its_spec(env):
+    rid = _card(env)
+    row = env["store"].get(rid)
+    assert row["kind"] == "secret_form" and row["status"] == "pending"
+    assert row["op_key"].startswith(f"secret:{SEAT}:GHL_PASSWORD:")
+    spec = ss.spec_of(row)
+    assert spec["name"] == "GHL_PASSWORD" and spec["fields"] == ["value"] and spec["seat"] == SEAT
+    assert _card(env) == rid, "asking again while one is pending gives the same card"
+
+
+@pytest.mark.parametrize("kw", [dict(name="lower"), dict(kind="pin"), dict(fields=["Bad"]),
+                                dict(fields=["a", "a"]), dict(label=" "), dict(seat="../x")])
+def test_a_bad_request_is_refused(env, kw):
+    with pytest.raises(ss.SecretError):
+        _card(env, **kw)
+
+
+def test_submit_stores_0600_in_a_0700_dir_audits_and_answers_without_the_value(env):
+    rid = _card(env)
+    out = ss.submit(rid, {"value": SENTINEL}, store=env["store"], resume=False)
+    f = env["root"] / SEAT / "GHL_PASSWORD"
+    assert f.read_text() == SENTINEL
+    assert stat.S_IMODE(f.stat().st_mode) == 0o600
+    assert stat.S_IMODE((env["root"] / SEAT).stat().st_mode) == 0o700
+    assert stat.S_IMODE(env["root"].stat().st_mode) == 0o700
+    row = env["store"].get(rid)
+    assert row["status"] == "answered" and row["answer"] == "secret_stored"
+    assert row["answer_text"].startswith("stored as GHL_PASSWORD (fp ")
+    audit = [json.loads(l) for l in (env["root"] / "audit.jsonl").read_text().splitlines()]
+    assert audit[-1]["event"] == "stored" and audit[-1]["card_id"] == rid and audit[-1]["bytes"] == [len(SENTINEL)]
+    assert audit[-1]["fp"] == out["fp"]
+    assert out["fp"] != hashlib.sha256(SENTINEL.encode()).hexdigest()[:12], "a keyed HMAC, not a plain hash"
+    assert stat.S_IMODE((env["root"] / "audit.jsonl").stat().st_mode) == 0o600
+    assert stat.S_IMODE((env["root"] / ".fp_key").stat().st_mode) == 0o600
+    _no_sentinel_anywhere(env, json.dumps(out))
+
+
+def test_a_multi_field_form_writes_one_file_per_field(env):
+    rid = _card(env, name="GHL_LOGIN", fields=["email", "password"])
+    ss.submit(rid, {"email": "a@example.com", "password": SENTINEL}, store=env["store"], resume=False)
+    assert (env["root"] / SEAT / "GHL_LOGIN_EMAIL").read_text() == "a@example.com"
+    assert (env["root"] / SEAT / "GHL_LOGIN_PASSWORD").read_text() == SENTINEL
+    assert ss.read(SEAT, "GHL_LOGIN", field="password") == SENTINEL
+
+
+def test_an_overwrite_moves_the_old_value_to_prev(env):
+    ss.submit(_card(env), {"value": "old-value"}, store=env["store"], resume=False)
+    ss.submit(_card(env), {"value": SENTINEL}, store=env["store"], resume=False)
+    assert (env["root"] / SEAT / "GHL_PASSWORD").read_text() == SENTINEL
+    assert (env["root"] / SEAT / "GHL_PASSWORD.prev").read_text() == "old-value"
+
+
+def test_a_symlink_at_the_target_is_refused_and_not_followed(env):
+    rid = _card(env)
+    elsewhere = env["tmp"] / "elsewhere"
+    elsewhere.write_text("untouched")
+    d = ss.seat_dir(SEAT)
+    (d / "GHL_PASSWORD").symlink_to(elsewhere)
+    with pytest.raises(ss.SecretError) as e:
+        ss.submit(rid, {"value": SENTINEL}, store=env["store"], resume=False)
+    assert e.value.status == 500
+    assert elsewhere.read_text() == "untouched"
+    assert env["store"].get(rid)["status"] == "pending"
+
+
+def test_refusals_carry_no_value(env):
+    rid = _card(env)
+    for fields, status in [({"value": SENTINEL, "extra": SENTINEL}, 400), ({}, 400), ({"value": 5}, 400),
+                           ({"value": ""}, 400), ({"value": "x" * (ss.MAX_VALUE_BYTES + 1)}, 400)]:
+        with pytest.raises(ss.SecretError) as e:
+            ss.submit(rid, fields, store=env["store"], resume=False)
+        assert e.value.status == status and SENTINEL not in (e.value.code + e.value.detail)
+    with pytest.raises(ss.SecretError) as e:
+        ss.submit("apr_nope", {"value": SENTINEL}, store=env["store"], resume=False)
+    assert e.value.status == 404
+    ss.submit(rid, {"value": SENTINEL}, store=env["store"], resume=False)
+    with pytest.raises(ss.SecretError) as e:
+        ss.submit(rid, {"value": "again"}, store=env["store"], resume=False)
+    assert e.value.status == 409
+    assert (env["root"] / SEAT / "GHL_PASSWORD").read_text() == SENTINEL, "a refused resubmit changes nothing"
+
+
+def test_an_expired_form_is_refused(env):
+    rid = _card(env, now=datetime.now(timezone.utc) - timedelta(hours=25))
+    with pytest.raises(ss.SecretError) as e:
+        ss.submit(rid, {"value": SENTINEL}, store=env["store"], resume=False)
+    assert e.value.status == 410
+    assert not (env["root"] / SEAT / "GHL_PASSWORD").exists()
+
+
+def test_a_plain_card_is_not_a_form(env):
+    rid = env["store"].create(from_agent=SEAT, question="ok?", worker_kind="pane")
+    with pytest.raises(ss.SecretError) as e:
+        ss.submit(rid, {"value": SENTINEL}, store=env["store"], resume=False)
+    assert e.value.status == 404
+
+
+def test_only_the_form_can_answer_the_card(env):
+    """An Approve tap, a pick, words or any other writer cannot close a secure form with no value."""
+    import watch_gateway as G
+    rid = _card(env)
+    for verb, extra in [("approve", {}), ("deny", {"text": "no"}), ("option", {"option_n": "1"}),
+                        ("option", {"answer_text": "words"}), ("done", {}), ("respond", {"text": "x"})]:
+        r = G.apply_answer(env["store"], rid, verb, fire=False, **extra)
+        assert r["ok"] is False and r["status"] == 400, (verb, r)
+    assert env["store"].record_answer(rid, "approve", None) is False
+    assert env["store"].get(rid)["status"] == "pending"
+
+
+def test_the_native_feed_leaves_secure_forms_out(env, monkeypatch):
+    import watch_gateway as G
+    rid = _card(env)
+    other = env["store"].create(from_agent=SEAT, question="ok?", worker_kind="pane")
+    monkeypatch.setattr(G, "ApprovalStore", lambda: env["store"])
+    monkeypatch.setattr(G, "_perm_pseudo_rows", lambda: [])
+    ids = [r["id"] for r in G._pending_rows(None)]
+    assert other in ids and rid not in ids
+
+
+def test_a_dismissed_card_rolls_the_files_back(env, monkeypatch):
+    rid = _card(env)
+    ss.submit(_card(env, name="KEEP_ME"), {"value": "kept"}, store=env["store"], resume=False)
+    env["store"].discard(rid, surface="web", reason="test")
+    real = env["store"].get
+
+    def pending_view(r):                  # the card read pending, then the dismiss landed before the answer
+        row = real(r)
+        return dict(row, status="pending") if r == rid else row
+    monkeypatch.setattr(env["store"], "get", pending_view)
+    with pytest.raises(ss.SecretError) as e:
+        ss.submit(rid, {"value": SENTINEL}, store=env["store"], resume=False)
+    assert e.value.status == 409
+    assert not (env["root"] / SEAT / "GHL_PASSWORD").exists()
+    assert (env["root"] / SEAT / "KEEP_ME").read_text() == "kept"
+
+
+def test_an_otp_is_read_once_and_dies_after_ten_minutes(env):
+    ss.submit(_card(env, name="LOGIN_CODE", kind="otp"), {"value": "123456"}, store=env["store"], resume=False)
+    assert ss.read(SEAT, "LOGIN_CODE") == "123456"
+    assert not (env["root"] / SEAT / "LOGIN_CODE").exists()
+    with pytest.raises(ss.SecretError):
+        ss.read(SEAT, "LOGIN_CODE")
+    ss.submit(_card(env, name="LOGIN_CODE2", kind="otp"), {"value": "654321"}, store=env["store"], resume=False)
+    with pytest.raises(ss.SecretError) as e:
+        ss.read(SEAT, "LOGIN_CODE2", now=time.time() + ss.OTP_TTL_S + 5)
+    assert e.value.status == 410 and not (env["root"] / SEAT / "LOGIN_CODE2").exists()
+
+
+def test_a_password_stays_after_a_read(env):
+    ss.submit(_card(env), {"value": SENTINEL}, store=env["store"], resume=False)
+    assert ss.read(SEAT, "GHL_PASSWORD") == SENTINEL
+    assert ss.read(SEAT, "GHL_PASSWORD") == SENTINEL
+    assert SENTINEL not in (env["root"] / "audit.jsonl").read_text()
+
+
+def test_sweep_retires_expired_forms_and_deletes_stale_codes(env):
+    old = _card(env, name="OLD_FORM", now=datetime.now(timezone.utc) - timedelta(hours=25))
+    live = _card(env, name="LIVE_FORM")
+    ss.submit(_card(env, name="STALE_CODE", kind="otp"), {"value": "111111"}, store=env["store"], resume=False)
+    p = env["root"] / SEAT / "STALE_CODE"
+    t = time.time() - ss.OTP_TTL_S - 5
+    os.utime(p, (t, t))
+    out = ss.sweep(store=env["store"])
+    assert out["retired"] == [old] and env["store"].get(live)["status"] == "pending"
+    assert out["deleted"] == [f"{SEAT}/STALE_CODE"] and not p.exists()
+
+
+def test_the_cli_takes_the_value_on_stdin_and_never_prints_it(env, monkeypatch, capsys):
+    rid = _card(env)
+    for raw in ['{"fields": {"value": ' + SENTINEL + '}}', SENTINEL, '{"fields": {"value": "' + SENTINEL + '", "x": 1}}']:
+        monkeypatch.setattr(sys, "stdin", io.StringIO(raw))
+        assert ss.main(["submit", "--card", rid]) == 2
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps({"fields": {"value": SENTINEL}})))
+    assert ss.main(["submit", "--card", rid]) == 0
+    out = capsys.readouterr()
+    assert json.loads(out.out.strip().splitlines()[-1])["name"] == "GHL_PASSWORD"
+    _no_sentinel_anywhere(env, out.out + out.err)
+
+
+def test_the_fingerprint_key_is_per_install(env, monkeypatch):
+    a = ss.fingerprint(SENTINEL.encode())
+    assert a == ss.fingerprint(SENTINEL.encode()), "stable on one install"
+    monkeypatch.setenv("ORCHESTRA_DIR", str(env["tmp"] / "other-install"))
+    assert ss.fingerprint(SENTINEL.encode()) != a, "another install's key gives another fingerprint"
+
+
+def test_secret_read_refuses_a_terminal_and_another_seat(env, monkeypatch, capsys):
+    import secret_read
+    import approval
+    ss.submit(_card(env), {"value": SENTINEL}, store=env["store"], resume=False)
+    monkeypatch.setattr(approval, "_caller_identities", lambda: None)
+    monkeypatch.setattr(sys.stdout, "isatty", lambda: True)
+    assert secret_read.main(["GHL_PASSWORD", "--seat", SEAT]) == 3
+    monkeypatch.setattr(sys.stdout, "isatty", lambda: False)
+    monkeypatch.setattr(approval, "_caller_identities", lambda: {"another-seat"})
+    assert secret_read.main(["GHL_PASSWORD", "--seat", SEAT]) == 4
+    monkeypatch.setattr(approval, "_caller_identities", lambda: {SEAT})
+    assert secret_read.main(["GHL_PASSWORD", "--seat", SEAT]) == 0
+    out = capsys.readouterr()
+    assert out.out == SENTINEL and SENTINEL not in out.err
+
+
+def test_secret_request_files_the_card_as_the_caller(env, monkeypatch, capsys):
+    import secret_request
+    import approval
+    monkeypatch.setattr(approval, "_caller_identities", lambda: {"someone-else"})
+    assert secret_request.main(["--from", SEAT, "--name", "API_TOKEN", "--kind", "token", "--label", "x"]) == 4
+    monkeypatch.setattr(approval, "_caller_identities", lambda: {SEAT})
+    monkeypatch.setattr("approval_notify.notify", lambda rid, store=None: None)
+    assert secret_request.main(["--from", SEAT, "--name", "API_TOKEN", "--kind", "token", "--label", "x"]) == 0
+    rid = capsys.readouterr().out.strip().splitlines()[-1]
+    assert env["store"].get(rid)["kind"] == "secret_form"
