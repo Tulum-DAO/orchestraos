@@ -770,11 +770,11 @@ export const defaultSendLedgerDeps: SendLedgerDeps = {
     readMessageDelivery(join(process.env.ORCHESTRA_DIR || loadConfig().dataDir, 'state', 'tasks.db'), messageId),
 };
 
+const DELIVERED_MAIL = new Set(['delivered', 'acknowledged']);
+
 /** A parked send (queued/held, answered with a msg_store id) whose mail row was delivered since: gm msg_40aa99c8
  *  (12-04), a send parked during a gateway restart was delivered 3.5 s later by the send-time path and still read
  *  "queued" here. Only the reported state moves; the ledger row keeps the route's answer. */
-const DELIVERED_MAIL = new Set(['delivered', 'acknowledged']);
-
 function deliveredSince(ld: SendLedgerDeps, agent: string, e: SendLedgerEntry): string | null {
   const id = (e.result as any)?.message_id;
   if ((e.state !== 'queued' && e.state !== 'held') || typeof id !== 'string' || !/^msg_[A-Za-z0-9_]{1,76}$/.test(id)
@@ -884,8 +884,10 @@ export function handleSendStatus(ld: SendLedgerDeps, req: Request, res: Response
   const e = ld.ledger().get(agent, id);
   if (!e) { res.status(404).json({ error: 'unknown send', client_send_id: id }); return; }
   const deliveredAt = deliveredSince(ld, agent, e);
+  // The result says it too: a client that spreads result over state (dashboard sendAccepted.ts rowAnswer) reads it there.
+  const result = deliveredAt ? { ...e.result, state: 'delivered', delivered_at: deliveredAt } : e.result;
   res.status(200).json({ client_send_id: e.client_send_id, state: deliveredAt ? 'delivered' : e.state,
-                         ...(deliveredAt ? { delivered_at: deliveredAt } : {}), http_status: e.http_status, result: e.result,
+                         ...(deliveredAt ? { delivered_at: deliveredAt } : {}), http_status: e.http_status, result,
                          created_at: e.created_at, updated_at: e.updated_at });
 }
 
