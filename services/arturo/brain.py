@@ -792,10 +792,13 @@ class RuntimeBrain(Brain):
                         f"exited unexpectedly. Try that again, and run `orchestra doctor` if it "
                         f"keeps happening.")
             tools = None
-        if stream:
-            return (make_chunk(c) for c in _chunked(without_envelope(text.strip())))
-        if not tools:
-            return make_response(without_envelope(text.strip()), None, "stop")
+        if stream or not tools:
+            clean = without_envelope(text.strip())
+            if clean == NATIVE_MARKUP_FALLBACK and STRICT_TURN.get():     # only a tool call, none offered
+                TURN_FAILURE.set({"code": "brain_failed", "provider": self.runtime, "model": self._model_flag})
+            if stream:
+                return (make_chunk(c) for c in _chunked(clean))
+            return make_response(clean, None, "stop")
         out = parse_cli_reply(text)
         if out.choices[0].message.content == NATIVE_MARKUP_FALLBACK and not _asked_again:
             # A reply that is neither a readable tool call nor prose: once, say so and ask again, rather than
