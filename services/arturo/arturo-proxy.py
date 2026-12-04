@@ -7016,6 +7016,8 @@ def chat_completions():
                         except Exception as _rre:
                             log.error(f"EMPTY-AFTER-TOOLS retry failed: {_rre}")
                         if not final_text:
+                            if _BRAIN_THIS_TURN.get() is not None or _brain.STRICT_TURN.get():
+                                _brain.TURN_FAILURE.set({"code": "empty_response"})
                             final_text = "Sorry, I lost that one. Can you say it again?"
                     if final_text:
                         words = final_text.split(" ")
@@ -7924,7 +7926,6 @@ def text_turn(text, conversation_id, brain=None, context=None, principal=None, t
     messages = _ptt.build_messages(context, history, text, current_brain=effective)
     brain_tok = _BRAIN_THIS_TURN.set(chosen) if chosen is not None else None
     fail_tok = _brain.TURN_FAILURE.set(None)
-    strict_tok = _brain.STRICT_TURN.set(not record)
     # The offer, as code: a stream that fell back here already took the offer off the book,
     # so its record is inherited, never taken twice.
     team_turn = _TEAM_TURN.get()
@@ -7933,6 +7934,7 @@ def text_turn(text, conversation_id, brain=None, context=None, principal=None, t
         team_turn = _begin_team_turn(conversation_id, step, principal, operator_text)
         team_tok = _TEAM_TURN.set(team_turn)
     team_turn["screen_refs"] = _screen_cards.refs(screen)
+    strict_tok = _brain.STRICT_TURN.set(not record)      # right before the try: its finally always resets it
     try:
         _res = _brain_reply(messages, conversation_id)
         # Tolerant unpack: a stub (and any older caller) may still return the 2-tuple.

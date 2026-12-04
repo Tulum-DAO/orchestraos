@@ -283,3 +283,31 @@ def test_record_false_a_default_cli_brain_that_fails_is_a_502(P):
     assert code == 502 and body["error"] == "brain_failed" and _rows(P, "c22") == 0
     code, body = P.text_turn("hello", "c23")
     assert code == 200 and _rows(P, "c23") == 2
+
+
+def test_record_false_an_empty_reply_after_a_tool_is_a_502_not_sorry_i_lost_that(P, monkeypatch):
+    n = {"i": 0}
+
+    def complete(**kw):
+        n["i"] += 1
+        if n["i"] == 1:
+            return P._brain.make_response(None, [P._brain._tool_call("knowledge", {"query": "x"}, "c1")])
+        return P._brain.make_response("", None, "stop")              # the follow-up AND its retry: empty
+    P.brain.complete = complete
+    monkeypatch.setattr(P, "execute_tool", lambda *a, **k: "a result")
+    code, body = P.text_turn("hello", "c24", record=False)
+    assert code == 502 and body["error"] == "empty_response" and "lost that" not in json.dumps(body), body
+    assert _rows(P, "c24") == 0
+
+
+def test_record_false_no_brain_configured_is_a_502(P):
+    P.brain = P._brain.NullBrain()
+    code, body = P.text_turn("hello", "c25", record=False)
+    assert code == 502 and body["error"] == "no_brain" and "think yet" not in json.dumps(body)
+    assert P.text_turn("hello", "c26")[0] == 200                     # an ordinary turn: today's prose
+
+
+def test_record_false_a_cli_brain_that_garbles_twice_is_a_502(P):
+    P.brain = P._brain.RuntimeBrain("claude", "claude", model="", runner=lambda spec, timeout: "<function_calls><invoke name=\"\">")
+    code, body = P.text_turn("hello", "c27", record=False)
+    assert code == 502 and body["error"] == "brain_failed" and "garbled" not in json.dumps(body), body

@@ -804,6 +804,8 @@ class RuntimeBrain(Brain):
             again = list(messages) + [{"role": "user", "content": UNREADABLE_RETRY}]
             return self.complete(again, tools=tools, tool_choice=tool_choice, max_tokens=max_tokens,
                                  temperature=temperature, timeout=timeout, model=model, _asked_again=True)
+        if out.choices[0].message.content == NATIVE_MARKUP_FALLBACK and STRICT_TURN.get():
+            TURN_FAILURE.set({"code": "brain_failed", "provider": self.runtime, "model": self._model_flag})
         return out
 
     def describe(self):
@@ -820,6 +822,8 @@ class NullBrain(Brain):
     def complete(self, messages, tools=None, tool_choice=None, max_tokens=1024, temperature=0.7,
                  stream=False, timeout=None, model=None):
         text = f"I can't think yet. {self.reason}"
+        if STRICT_TURN.get():
+            TURN_FAILURE.set({"code": "no_brain"})
         if stream:
             return (make_chunk(c) for c in _chunked(text))
         return make_response(text, None, "stop")
