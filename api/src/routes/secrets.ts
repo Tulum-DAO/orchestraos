@@ -15,7 +15,7 @@
  * is refused before the body is read.
  */
 import express, { Router, type NextFunction, type Request, type Response } from 'express';
-import { execFile } from 'child_process';
+import { spawn } from 'child_process';
 import { join } from 'path';
 import { CODE_ROOT } from '../lib/codeRoot.js';
 import { principal as defaultPrincipal, installRole as defaultInstallRole, type Principal } from '../lib/principal.js';
@@ -37,26 +37,42 @@ export interface SecretsDeps {
   log: (line: string) => void;
 }
 
-/** How long the API waits for the store: above its 30 s sqlite busy wait, so a locked db finishes rather than being
- * killed (dashboard-proxy.js waits longer still: SECRET_SUBMIT_PROXY_TIMEOUT_MS). A kill (SIGTERM) before the store
- * takes its lock changes nothing; once it has the lock the store finishes (or fully rolls back). */
-export const SECRET_STORE_TIMEOUT_MS = 45000;
+/** How long the API waits for the store's verdict line. The store can wait on a locked approvals db twice (the card
+ * read before its lock, then the answer), up to 30 s each, so this is above 60 s (dashboard-proxy.js waits longer
+ * still: SECRET_SUBMIT_PROXY_TIMEOUT_MS). The verdict is printed before the seat is resumed, and the answer goes back
+ * on that line, not at process exit. A kill (SIGTERM) before the store takes its lock changes nothing; once it has
+ * the lock the store finishes (or fully rolls back), and after the verdict SIGTERM is ignored. */
+export const SECRET_STORE_TIMEOUT_MS = 75000;
 
-export function runSecretStore(cardId: string, by: string, input: string): Promise<StoreResult> {
+const STORE_SCRIPT = join(SCRIPTS, 'secret_store.py');
+
+/** Run the store with `input` on stdin; resolves on its first verdict line (one JSON object, never a value). */
+export function runSecretStore(cardId: string, by: string, input: string, script = STORE_SCRIPT): Promise<StoreResult> {
   return new Promise((resolve) => {
-    const child = execFile('python3', [join(SCRIPTS, 'secret_store.py'), 'submit', '--card', cardId, '--by', by],
-      { timeout: SECRET_STORE_TIMEOUT_MS, maxBuffer: 64 * 1024 }, (_err, stdout) => {
-        // The script prints exactly one JSON verdict line, never a value; anything else is a generic failure.
-        try {
-          const v = JSON.parse(String(stdout || '').trim().split('\n').pop() || '');
-          const status = STATUSES.has(Number(v?.status)) ? Number(v.status) : 500;
-          resolve({ status, body: v });
-        } catch {
-          resolve({ status: 500, body: { ok: false, error: 'store_failed' } });
-        }
-      });
-    child.stdin?.on('error', () => { /* the child exited early: its verdict (or none) decides */ });
-    child.stdin?.end(input);
+    const child = spawn('python3', [script, 'submit', '--card', cardId, '--by', by], { stdio: ['pipe', 'pipe', 'ignore'] });
+    let buf = '';
+    let done = false;
+    const finish = (r: StoreResult) => { if (!done) { done = true; clearTimeout(timer); resolve(r); } };
+    const failed: StoreResult = { status: 500, body: { ok: false, error: 'store_failed' } };
+    const timer = setTimeout(() => { child.kill('SIGTERM'); finish(failed); }, SECRET_STORE_TIMEOUT_MS);
+    child.stdout.on('data', (chunk: Buffer) => {
+      if (done) return;                    // the resume after the verdict prints nothing we read
+      buf += chunk.toString('utf8');
+      if (buf.length > 64 * 1024) { finish(failed); return; }
+      const nl = buf.indexOf('\n');
+      if (nl < 0) return;
+      try {
+        const v = JSON.parse(buf.slice(0, nl));
+        const status = STATUSES.has(Number(v?.status)) ? Number(v.status) : 500;
+        finish({ status, body: v });
+      } catch {
+        finish(failed);
+      }
+    });
+    child.on('error', () => finish(failed));
+    child.on('close', () => finish(failed)); // exited with no verdict line (killed, crashed)
+    child.stdin.on('error', () => { /* the child exited early: its verdict (or none) decides */ });
+    child.stdin.end(input);
   });
 }
 

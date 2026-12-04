@@ -10,7 +10,7 @@ import assert from 'node:assert/strict';
 import express from 'express';
 import type { AddressInfo } from 'node:net';
 import { execFileSync } from 'node:child_process';
-import { readFileSync, statSync, mkdirSync, readdirSync } from 'node:fs';
+import { readFileSync, statSync, mkdirSync, readdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import Database from 'better-sqlite3';
 import { createSecretsRouter, runSecretStore, parseSubmitBody, SECRET_STORE_TIMEOUT_MS, type SecretsDeps } from './secrets.js';
@@ -203,7 +203,7 @@ test('server.ts mounts the secure form route BEFORE the global JSON parser', () 
 });
 
 test('the store outlasts its 30 s db wait, and the dashboard proxy in front outlasts the store, for this route only', () => {
-  assert.ok(SECRET_STORE_TIMEOUT_MS > 30000, 'the store waits up to 30 s on a locked approvals db');
+  assert.ok(SECRET_STORE_TIMEOUT_MS > 60000, 'the store can wait 30 s for the card read and 30 s more for the answer');
   const proxy = readFileSync(new URL('../../../dashboard-proxy.js', import.meta.url), 'utf8');
   const m = proxy.match(/SECRET_SUBMIT_PROXY_TIMEOUT_MS=(\d+)/);
   assert.ok(m, 'dashboard-proxy.js has its own secure-form submit timeout');
@@ -218,4 +218,17 @@ test('the store outlasts its 30 s db wait, and the dashboard proxy in front outl
   assert.equal(isSecretSubmit({ method: 'GET', url: '/api/secrets/apr_1/submit' }), false);
   assert.equal(isSecretSubmit({ method: 'POST', url: '/api/secrets/apr_1/submit-x' }), false);
   assert.equal(isSecretSubmit({ method: 'POST', url: '/api/secrets/a/b/submit' }), false);
+});
+
+test('the API answers on the store\'s verdict line, not when the process exits (the resume runs after it)', async () => {
+  const dir = testTmpDir('secret-verdict');
+  mkdirSync(dir, { recursive: true });
+  const stub = join(dir, 'store_stub.py');
+  writeFileSync(stub, 'import json, sys, time\nsys.stdin.read()\n' +
+    'print(json.dumps({"ok": True, "status": 200, "id": "apr_x", "name": "N", "stored": ["N"], "bytes": [1]}), flush=True)\n' +
+    'time.sleep(8)\n');
+  const t0 = Date.now();
+  const out = await runSecretStore('apr_x', 'operator', '{"fields":{"value":"v"}}', stub);
+  assert.equal(out.status, 200);
+  assert.ok(Date.now() - t0 < 4000, `answered after ${Date.now() - t0} ms: it waited for the process to exit`);
 });

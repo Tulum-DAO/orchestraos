@@ -247,6 +247,15 @@ def request(seat: str, name: str, kind: str, label: str, purpose: str, fields: l
 
 # ---------------------------------------------------------------------------------------------------- submit
 
+def _resume(card_id: str, store) -> None:
+    """Tell the asking seat (the standard card resume). The value is stored and the card answered whatever happens."""
+    try:
+        import approval_resume
+        approval_resume.fire_resume(store.get(card_id), store)
+    except Exception as e:  # noqa: BLE001 - the value is stored and the card answered; the resume retries
+        print(f"[secret_store] resume deferred for {card_id}: {type(e).__name__}", file=sys.stderr)
+
+
 def _store_locked(store, card_id: str, seat: str, name: str, want: list[str], values: dict, spec: dict, otp: bool,
                   submitted_by: str) -> str:
     """Files, audit line and answer under the lock, or the full rollback of all three. Returns the fingerprint."""
@@ -359,11 +368,7 @@ def submit(card_id: str, fields: dict, submitted_by: str = "operator", store=Non
             if held:                       # a SIGTERM held during the store is delivered here
                 signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGTERM})
     if resume:
-        try:
-            import approval_resume
-            approval_resume.fire_resume(store.get(card_id), store)
-        except Exception as e:  # noqa: BLE001 - the value is stored and the card answered; the resume retries
-            print(f"[secret_store] resume deferred for {card_id}: {type(e).__name__}", file=sys.stderr)
+        _resume(card_id, store)
     return {"name": name, "stored": [field_file(name, f, want) for f in want],
             "bytes": [len(values[f]) for f in want], "fp": fp}
 
@@ -514,9 +519,8 @@ def main(argv=None) -> int:
         except ValueError:
             raise SecretError(400, "bad_body")
         fields = body.get("fields") if isinstance(body, dict) else None
-        out = submit(args.card, fields, submitted_by=args.by)
-        print(json.dumps({"ok": True, "status": 200, "id": args.card, **out}))
-        return 0
+        store = _store()
+        out = submit(args.card, fields, submitted_by=args.by, store=store, resume=False)
     except SecretError as e:
         print(json.dumps({"ok": False, "status": e.status, "error": e.code, "id": args.card,
                           **({"detail": e.detail} if e.detail else {})}))
@@ -525,6 +529,11 @@ def main(argv=None) -> int:
         print(json.dumps({"ok": False, "status": 500, "error": "store_failed", "id": args.card,
                           "detail": type(e).__name__}))
         return 2
+    # The API answers the form on this line; the resume (a db write, maybe a pane inject) runs after it, so a slow
+    # resume never turns a stored value into a timeout.
+    print(json.dumps({"ok": True, "status": 200, "id": args.card, **out}), flush=True)
+    _resume(args.card, store)
+    return 0
 
 
 if __name__ == "__main__":

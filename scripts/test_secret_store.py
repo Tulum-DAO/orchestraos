@@ -538,3 +538,26 @@ def test_a_terminated_submit_either_finishes_or_changes_nothing(env, mode):
         assert after["GHL_PASSWORD"] == "new-value" and after["GHL_PASSWORD.prev"] == "current-value"  # pragma: allowlist secret
         assert env["store"].get(rid)["status"] == "answered" and json.loads(out)["status"] == 200
     assert not [n for n in after if ".aside-" in n or ".tmp-" in n]
+
+
+def test_the_cli_answers_before_the_resume_runs(env, monkeypatch, capsys):
+    """The API answers the form on the verdict line: a slow resume (a busy db, a pane inject) must come after it."""
+    import approval_resume
+    rid = _card(env)
+    seen = []
+
+    def resume(row, store):
+        seen.append(capsys.readouterr().out)
+    monkeypatch.setattr(approval_resume, "fire_resume", resume)
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps({"fields": {"value": SENTINEL}})))
+    monkeypatch.setattr(ss, "_store", lambda: env["store"])
+    assert ss.main(["submit", "--card", rid]) == 0
+    assert len(seen) == 1 and json.loads(seen[0].strip().splitlines()[-1])["status"] == 200, \
+        "the verdict line is out before the resume starts"
+    signal_default()
+
+
+def signal_default():
+    import signal
+    signal.signal(signal.SIGTERM, signal.SIG_DFL)
+    ss._TERM["armed"] = False
