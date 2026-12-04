@@ -124,3 +124,83 @@ def test_the_miss_mail_is_opt_in_so_a_test_never_mails_the_fleet(tmp_path, monke
     srv.record_miss({"call_id": "c2", "ask": "x", "why": "y"})
     assert [r["call_id"] for r in sent] == ["c2"]
     assert "ARTURO_MISS_MAIL_TO" in (srv.Path(srv.__file__).parent / "run.sh").read_text()   # the live service mails
+
+
+# ---- the ask is answered after the hang-up, in the call's thread -------------------------------------------------
+
+def _on_it_call(tmp_path, monkeypatch, answer, thread="web_answer1", tool=None, ex=None, said=" On it:",
+                prefix="Good question. I'll check that."):
+    asked = []
+
+    async def script(ws, p):
+        p.push({"type": "session.started"})
+        await asyncio.sleep(0.2)
+        p.push({"type": "session.input_transcript.delta", "delta": "are we still running intake on WhatsApp messages"})
+        await asyncio.sleep(0.2)
+        if tool:
+            _tool_request(p, "call_T", tool)
+            await asyncio.sleep(srv.DETACH_AFTER_S + 0.4)
+        p.push({"type": "session.output_transcript.delta", "delta": prefix + said})
+        await asyncio.sleep(0.3)
+
+    async def go():
+        s = _server(tmp_path, monkeypatch, executor=ex)
+        s.page_thread_loader = lambda tid, principal: ""
+        s.page_feed_factory = lambda tid, principal=None: None
+        s.after_call_answer = lambda ask, thread_id, principal: (asked.append((ask, thread_id, principal)), answer)[1]
+        c = await _client(s)
+        try:
+            await _call(c, script, start={"type": "start", "thread": thread})
+            await asyncio.sleep(3.0)
+        finally:
+            await c.close()
+    _run(go())
+    return asked
+
+
+def test_an_ask_left_on_on_it_is_answered_in_the_calls_thread(tmp_path, monkeypatch):
+    asked = _on_it_call(tmp_path, monkeypatch, "Yes: WhatsApp intake is running, last pull 2:09 PM.")
+    assert asked == [("are we still running intake on WhatsApp messages", "web_answer1", "fleet")], asked
+    rows = _thread_rows(tmp_path, "web_answer1")
+    assert [r[1] for r in rows] == ["After the call: Yes: WhatsApp intake is running, last pull 2:09 PM."], rows
+    assert json.loads(rows[0][2])["kind"] == "after_call_answer"
+
+
+def test_an_answered_call_is_not_answered_again(tmp_path, monkeypatch):
+    asked = _on_it_call(tmp_path, monkeypatch, "unused", prefix="", said="The last WhatsApp pull was at 2:09.")
+    db = tmp_path / "orch" / "state" / "arturo" / "threads.db"
+    assert asked == [] and (not db.exists() or not _thread_rows(tmp_path, "web_answer1"))
+
+
+def test_a_late_result_after_the_answer_is_superseded_not_posted(tmp_path, monkeypatch):
+    ex = FakeExecutor(reply=lambda name, args: BIG, delay=4.0)
+    _on_it_call(tmp_path, monkeypatch, "Yes, it's running.", thread="web_answer2", tool="remember_note", ex=ex)
+    rows = _thread_rows(tmp_path, "web_answer2")
+    assert [r[1] for r in rows] == ["After the call: Yes, it's running."], rows
+
+
+def test_no_answer_and_no_line_when_the_answerer_fails(tmp_path, monkeypatch):
+    def boom(ask, thread_id, principal):
+        raise RuntimeError("brain down")
+    asked = []
+
+    async def script(ws, p):
+        p.push({"type": "session.started"})
+        await asyncio.sleep(0.2)
+        p.push({"type": "session.input_transcript.delta", "delta": "is it running"})
+        p.push({"type": "session.output_transcript.delta", "delta": "On it:"})
+        await asyncio.sleep(0.3)
+
+    async def go():
+        s = _server(tmp_path, monkeypatch)
+        s.page_thread_loader = lambda tid, principal: ""
+        s.page_feed_factory = lambda tid, principal=None: None
+        s.after_call_answer = boom
+        c = await _client(s)
+        try:
+            await _call(c, script, start={"type": "start", "thread": "web_answer3"})
+            await asyncio.sleep(1.0)
+        finally:
+            await c.close()
+    _run(go())                                          # no crash, no half line; the ledger row stands
+    assert not (tmp_path / "orch" / "state" / "arturo" / "threads.db").exists() or not _thread_rows(tmp_path, "web_answer3")

@@ -1074,6 +1074,8 @@ class NativeCall:
             name, ok, text, _at = self._late_raw.get(cid, (None, False, "", 0.0))
             if name is None:
                 state = "lost"
+            elif getattr(self, "_answer_owns_ask", False):
+                state = "superseded"                                # the after-call answer covers the ask
             elif name in DETACH_TOOLS:
                 state = "gm_chat"                                   # gm's answer is gm's to post (#674)
             elif not target:
@@ -1099,6 +1101,33 @@ class NativeCall:
                 self._post_after_call(sent_since=sent_since)
         except Exception as e:  # noqa: BLE001 — never block the teardown on the archive
             log.warning(f"native {self.binding.conversation_id}: late results not posted: {e!r}")
+
+    def _answer_after_call(self, ask):
+        """On the connect pool, after the hang-up: the ask the call left on a filler ("On it:") is answered once by the
+        text Arturo and posted as ONE line in the call's page thread, under the same rule as any after-call line."""
+        conv, target = self.binding.conversation_id, self.page_thread
+        if not target:
+            log.info(f"native {conv}: AFTER-CALL-ANSWER skipped: no thread")
+            return
+        try:
+            reply = " ".join((self.server.after_call_answer(ask, target, self.binding.principal) or "").split())
+        except Exception as e:  # noqa: BLE001 — the ledger row stands; no half line
+            log.warning(f"native {conv}: AFTER-CALL-ANSWER failed: {e!r}")
+            return
+        if not reply:
+            return
+        if len(reply) > AFTER_CALL_ANSWER_MAX:
+            reply = reply[:AFTER_CALL_ANSWER_MAX].rsplit(" ", 1)[0] + " ..."
+        with self._late_lock:
+            if gm_answers._may_write(self.server.thread_store(), target, self.binding.principal):
+                log.info(f"native {conv}: AFTER-CALL-ANSWER not posted: not_owner")
+                return
+            seq = self.server.thread_store().append_message(
+                target, "assistant", "After the call: " + call_context.thread_context._redact(reply),
+                meta={"kind": "after_call_answer", "conversation_id": conv},
+                principal=self.binding.principal, require_owner=True)
+        log.info(f"native {conv}: AFTER-CALL-ANSWER {'posted' if seq is not None else 'post_failed'} "
+                 f"(thread {target[:24]})")
 
     def _flush_chat_feed(self):
         """From _tick, after session.started: poll the chat every CHAT_POLL_S off the loop; send at most one stamped
@@ -1333,6 +1362,10 @@ class NativeCall:
         if self._close_task is None:
             self.closed, self.close_reason = True, reason
             self.session.deliveries_open = False               # nobody hears a note now: late results go to the thread
+            # An ask left on a filler ("On it:") is answered after the call (_answer_after_call): that answer owns it,
+            # so a tool result for it that lands after the hang-up is superseded, never a second line.
+            self._answer_owns_ask = bool(self.server.after_call_answer and (self.last_ask or "").strip()
+                                         and only_fillers(self.said_after_ask))
             sent_since = time.time() - LATE_NOTE_VOICE_S
             try:                                                   # sqlite + threads.db: off the event loop
                 self._end_late_fut = self.server.connect_pool.submit(self._end_late, sent_since)
@@ -1421,6 +1454,8 @@ class NativeCall:
             if row:
                 await asyncio.get_running_loop().run_in_executor(self.server.connect_pool, record_miss, row)
                 log.info(f"native {self.binding.conversation_id}: MISS {row['why']}")
+            if getattr(self, "_answer_owns_ask", False):
+                self.server.connect_pool.submit(self._answer_after_call, self.last_ask)   # never holds the teardown
         except Exception as e:  # noqa: BLE001 — the ledger never holds the teardown
             log.warning(f"native {self.binding.conversation_id}: miss row not written: {e!r}")
         self.emit({"type": "stopped", "reason": reason, "report": {
@@ -1494,6 +1529,24 @@ def record_miss(row):
         log.warning(f"native {row['call_id']}: miss mail not sent: {e!r}")
 
 
+AFTER_CALL_ANSWER_ENV = "ARTURO_NATIVE_AFTER_CALL_ANSWER"
+AFTER_CALL_ANSWER_MAX = 600   # "After the call: <answer>": a short spoken-style answer, not a document
+_PROXY = {}
+
+
+def _text_arturo_answer(ask, thread_id, principal):
+    """The caller's ask, run once through the text Arturo (the proxy's text turn: same tools, same principal, fenced as
+    any turn), for an ask the call left unanswered. Returns the reply text ('' when it has none)."""
+    if "mod" not in _PROXY:
+        from .tools import _load_proxy
+        _PROXY["mod"] = _load_proxy()
+    status, body = _PROXY["mod"].text_turn(ask, thread_id, principal=principal)
+    body = body or {}
+    if status != 200 or body.get("ok") is False or body.get("error"):
+        return ""                                   # a failed turn's apology is never posted as an answer
+    return body.get("reply_text") or ""
+
+
 AFTER_CALL_LINE_MAX = 240     # a late result in the call's thread: its gist, never the raw output (a 12-04 call got 52 KB)
 
 
@@ -1535,6 +1588,8 @@ class NativeServer:
         self.page_thread_loader = lambda tid, principal: call_context.opening_thread(tid, principal=principal)
         self.calls_loader = call_context.opening_calls              # () -> Arturo's own calls, no chat
         self.page_feed_factory = call_context.ThreadFeed            # (thread id, principal=) -> .poll() -> [notes]
+        # (ask, thread id, principal) -> answer text; opt-in (run.sh): a test never runs a real brain
+        self.after_call_answer = _text_arturo_answer if os.environ.get(AFTER_CALL_ANSWER_ENV) == "1" else None
         self.starts = 0                                             # calls started since process start (cold|warm)
         self.chat_feed_factory = call_context.ChatFeed              # (agent) -> .poll() -> [stamped notes]
         self._thread_store = None
