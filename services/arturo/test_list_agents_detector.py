@@ -81,3 +81,23 @@ def test_the_description_sends_status_questions_elsewhere():
     mod = _load_proxy()
     spec = next(t["function"] for t in mod.TOOLS if t["function"]["name"] == "list_agents")
     assert "who is working on what" in spec["description"].lower() and "pipeline_status" in spec["description"]
+
+
+def test_no_registry_still_answers_in_a_capped_line(monkeypatch):
+    # follow-up review of the bounded list (12-04): with an empty hierarchy AND an empty registry the raw
+    # fallback joined every live session into one line, uncapped
+    import sys
+    import types
+    mod = _load_proxy()
+    sessions = "\n".join(f"seat-{i}" for i in range(80))
+    monkeypatch.setattr(mod, "run_local", lambda cmd, timeout=15, **k: (True, sessions))
+    monkeypatch.setattr(mod, "_registry_hierarchy", lambda registry=None: [])
+    fake = types.ModuleType("msg_store")
+    fake.MessageStore = lambda: types.SimpleNamespace(hierarchy_list=lambda tenant_id=None: [])
+    monkeypatch.setitem(sys.modules, "msg_store", fake)
+    out = mod.execute_tool("list_agents", {})
+    named = [s for s in out.replace(",", " ").split() if s.startswith("seat-")]
+    assert len(named) <= mod.LIST_AGENTS_MAX_LINES, len(named)
+    assert out.startswith("No registered agents found. 80 tmux sessions"), out
+    assert f"+{80 - mod.LIST_AGENTS_MAX_LINES} more" in out
+    assert "RUNNING" not in out and "not checked for a running agent" in out

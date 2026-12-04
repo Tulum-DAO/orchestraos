@@ -44,12 +44,17 @@ def store_path():
     return os.environ.get(STORE_ENV) or default_store()
 
 
-def owner_tz(path=None):
-    """ARTURO_TZ, else the zone the newest digest declares, else the host's zone (None = local time)."""
+def owner_tz(path=None, timeout=None):
+    """ARTURO_TZ, else the zone the newest digest declares, else the host's zone (None = local time).
+    `timeout` (seconds) bounds the store lookup, lock wait and query both, for a caller that is speaking:
+    past it the host's zone, never a held answer."""
     name = os.environ.get(TZ_ENV)
     if not name:
         try:
-            with closing(_connect(path)) as conn:
+            with closing(_connect(path) if timeout is None else _connect(path, timeout=timeout)) as conn:
+                if timeout is not None:
+                    deadline = time.monotonic() + timeout
+                    conn.set_progress_handler(lambda: time.monotonic() > deadline, 1000)   # non-zero = interrupt
                 if _has_table(conn, "daily_digest"):
                     r = conn.execute("SELECT payload FROM daily_digest ORDER BY date DESC LIMIT 1").fetchone()
                     name = (json.loads(r["payload"]) or {}).get("tz") if r else None
@@ -63,11 +68,11 @@ def owner_tz(path=None):
         return None
 
 
-def _connect(path=None):
+def _connect(path=None, timeout=5):
     path = path or store_path()
     if not os.path.exists(path):
         raise StoreUnavailable("the message store is not there")
-    conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=5)
+    conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=timeout)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA query_only=1")
     return conn

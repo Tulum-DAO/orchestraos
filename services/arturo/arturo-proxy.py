@@ -4970,7 +4970,7 @@ def _execute_tool_raw(name, args, user_turns=None):
         from services.arturo import messages_read as _mr
         from services.arturo import pipeline_status as _ps
         try:
-            return _ps.status(args.get("what") or "all", tz=_mr.owner_tz())
+            return _ps.status(args.get("what") or "all", tz=_mr.owner_tz(timeout=_ps.STORE_TIMEOUT_S))
         except Exception as e:  # noqa: BLE001 — a status answer never breaks the turn
             log.warning(f"pipeline_status failed: {e!r}")
             return "I couldn't read the pipeline status just now."
@@ -5002,8 +5002,10 @@ def _execute_tool_raw(name, args, user_turns=None):
         else:
             # Fallback: raw tmux list if hierarchy is empty
             agent_sessions = sorted(live_sessions - infra)
+            more = len(agent_sessions) - LIST_AGENTS_MAX_LINES
             return (f"No registered agents found. {len(agent_sessions)} tmux sessions on this host "
-                    f"(not checked for a running agent): {', '.join(agent_sessions)}")
+                    f"(not checked for a running agent): {', '.join(agent_sessions[:LIST_AGENTS_MAX_LINES])}"
+                    + (f" (+{more} more)" if more > 0 else ""))
 
     elif name == "kill_agent":
         session = args.get("session_name", "")
