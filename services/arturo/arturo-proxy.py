@@ -102,13 +102,16 @@ SECRETS_FILE = ORCHESTRA_DIR / ".env.secrets"
 
 
 def _configured_machines() -> dict:
-    """[machines] from orchestra.toml (ORCHESTRA_CONFIG, else the repo's). `orchestra up` starts this relay with
-    child_env, which does not export the Mac's address (only scripts/orchestra-env.sh does), so the env alone left
-    a live install with no ssh target (gm msg_32162d36). Unreadable or missing = {}."""
+    """[machines] from the install's orchestra.toml ($ORCHESTRA_CONFIG only: a checkout's own toml is never read, so
+    a test run in a configured tree never picks up a real Mac). `orchestra up` starts this relay with child_env,
+    which does not export the Mac's address (only scripts/orchestra-env.sh does), so the env alone left a live
+    install with no ssh target. Unset, unreadable or missing = {}."""
+    path = os.environ.get("ORCHESTRA_CONFIG")
+    if not path:
+        return {}
     try:
         import tomllib
-        path = Path(os.environ.get("ORCHESTRA_CONFIG") or (_REPO_ROOT / "orchestra.toml"))
-        with path.open("rb") as f:
+        with Path(path).open("rb") as f:
             machines = tomllib.load(f).get("machines")
         return machines if isinstance(machines, dict) else {}
     except Exception:  # noqa: BLE001 — no config is "not configured", never a crash at import
