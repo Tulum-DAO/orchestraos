@@ -189,10 +189,16 @@ def test_a_locked_store_never_holds_the_spoken_answer(P, tmp_path, monkeypatch):
         t0 = time.monotonic()
         out = P._as_turn({"principal": "fleet"}, P.execute_tool, "pipeline_status", {"what": "whatsapp"})
         assert time.monotonic() - t0 < 2.0, out
+        t0 = time.monotonic()
+        everything = P._as_turn({"principal": "fleet"}, P.execute_tool, "pipeline_status", {})
+        took = time.monotonic() - t0
     finally:
         writer.rollback()
         writer.close()
     assert out.startswith("WhatsApp intake is running:"), out
+    # the zone lookup adds one STORE_TIMEOUT_S to status()'s own one-per-source wait, never the reader's 5 s
+    assert took < 3 * ps.STORE_TIMEOUT_S + 0.3, took                  # measured 0.91 s; was ~5.9 s
+    assert len(everything.splitlines()) == 4, everything
 
 
 @pytest.mark.parametrize("cfg", [
