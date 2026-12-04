@@ -279,3 +279,18 @@ def test_the_replies_reads_of_one_away_share_a_budget_not_two_seconds_each(monke
     assert G.AWAY_REPLIES_BUDGET_S > 4 > G.AWAY_REPLIES_TIMEOUT_S
     spent = G._away_replies_within(_time.monotonic() + G.AWAY_REPLIES_MIN_S / 2)
     assert spent("gm", 0.0) is None and seen == [7]
+
+
+def test_an_unread_or_partial_replies_read_logs_one_line_that_names_itself(monkeypatch, caplog):
+    """gm msg_0f4d1e76: agent, since, which read, elapsed; a whole read logs nothing."""
+    import logging
+    import time as _time
+    answers = iter([None, {"ok": True, "partial": True}, {"ok": True, "partial": False}])
+    monkeypatch.setattr(G, "_away_replies", lambda agent, start, timeout: next(answers))
+    fn = G._away_replies_within(_time.monotonic() + G.AWAY_REPLIES_BUDGET_S, since=100.0)
+    with caplog.at_level(logging.WARNING, logger="watch_gateway"):
+        fn("pm-x", 100.0); fn("pm-x", 50.0); fn("pm-x", 100.0)
+    lines = [r.getMessage() for r in caplog.records if r.name == "watch_gateway"]
+    assert len(lines) == 2
+    assert lines[0].startswith("away replies unread: agent=pm-x since=1970-01-01T00:01:40Z read=1(look) elapsed=")
+    assert lines[1].startswith("away replies partial: agent=pm-x since=1970-01-01T00:00:50Z read=2(action) elapsed=")

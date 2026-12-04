@@ -4248,13 +4248,24 @@ AWAY_REPLIES_BUDGET_S = 7.0
 AWAY_REPLIES_MIN_S = 0.5
 
 
-def _away_replies_within(deadline):
-    """A replies_fn for one /away: each read gets what is left of the shared budget, None once too little is."""
+def _away_replies_within(deadline, since=None):
+    """A replies_fn for one /away: each read gets what is left of the shared budget, None once too little is.
+    gm msg_0f4d1e76: an unread or partial read logs one line (agent, since, which read, elapsed) so the next one
+    names itself; "look" reads from your last look (since), "action" from your last action."""
     import time as _time
+    n = [0]
 
     def replies(agent, start):
-        left = deadline - _time.monotonic()
-        return None if left < AWAY_REPLIES_MIN_S else _away_replies(agent, start, timeout=left)
+        n[0] += 1
+        t0 = _time.monotonic()
+        left = deadline - t0
+        got = None if left < AWAY_REPLIES_MIN_S else _away_replies(agent, start, timeout=left)
+        if got is None or got.get("partial"):
+            import away as AW
+            log.warning("away replies %s: agent=%s since=%s read=%d(%s) elapsed=%.2fs budget_left=%.2fs",
+                        "unread" if got is None else "partial", agent, AW.iso(start), n[0],
+                        "look" if since is not None and start == since else "action", _time.monotonic() - t0, left)
+        return got
     return replies
 
 
@@ -4297,7 +4308,7 @@ async def handle_away(request):
         return _json({"ok": False, "error": "since must be an ISO 8601 time with a zone"}, status=400)
     agents = _agents_cache["data"] or []
     import time as _time
-    replies_fn = _away_replies_within(_time.monotonic() + AWAY_REPLIES_BUDGET_S)
+    replies_fn = _away_replies_within(_time.monotonic() + AWAY_REPLIES_BUDGET_S, since)
 
     def _build():
         store = ApprovalStore(); store.migrate()
