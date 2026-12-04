@@ -355,3 +355,29 @@ def test_a_new_form_carries_its_own_spec_not_the_withdrawn_one(env):
     _card(env)
     rid = _card(env, kind="otp", name="GHL_PASSWORD")
     assert ss.spec_of(env["store"].get(rid))["kind"] == "otp"
+
+
+def test_an_audit_failure_stores_nothing_and_leaves_the_card_pending(env, monkeypatch):
+    rid = _card(env, name="LOGIN_CODE", kind="otp")
+    real = ss.audit
+
+    def no_disk(event):
+        if event.get("event") == "stored":
+            raise OSError("disk full")
+        return real(event)
+    monkeypatch.setattr(ss, "audit", no_disk)
+    with pytest.raises(OSError):
+        ss.submit(rid, {"value": SENTINEL}, store=env["store"], resume=False)
+    assert env["store"].get(rid)["status"] == "pending"
+    assert [p.name for p in (env["root"] / SEAT).iterdir()] == []
+
+
+def test_a_rolled_back_store_does_not_change_a_codes_kind(env, monkeypatch):
+    ss.submit(_card(env, name="CODE", kind="otp"), {"value": "111111"}, store=env["store"], resume=False)
+    rid = _card(env, name="CODE", kind="password")
+    with monkeypatch.context() as m:
+        m.setattr(env["store"], "record_answer", lambda *a, **k: False)   # the card was dismissed meanwhile
+        with pytest.raises(ss.SecretError):
+            ss.submit(rid, {"value": SENTINEL}, store=env["store"], resume=False)
+    assert ss.read(SEAT, "CODE") == "111111"
+    assert not (env["root"] / SEAT / "CODE").exists(), "still a one-time code: deleted on its first read"

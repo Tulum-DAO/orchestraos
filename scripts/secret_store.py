@@ -263,7 +263,7 @@ def submit(card_id: str, fields: dict, submitted_by: str = "operator", store=Non
     otp = spec.get("kind") == "otp"
     with _lock():
         d = seat_dir(seat)
-        written, moved, parked = [], [], []
+        written, moved, parked, audited = [], [], [], False
         try:
             for f in want:
                 target = d / field_file(name, f, want)
@@ -280,6 +280,12 @@ def submit(card_id: str, fields: dict, submitted_by: str = "operator", store=Non
                 _write_private(target, values[f])
                 written.append(target)
             fp = fingerprint(b"\0".join(values[f] for f in want))
+            # Audited BEFORE the card is answered and inside the rollback: no audit line, no stored value. A
+            # one-time code's kind is read back from this line, so a value without it would outlive its 10 minutes.
+            audit({"event": "stored", "seat": seat, "name": name, "kind": spec.get("kind"), "card_id": card_id,
+                   "fields": want, "bytes": [len(values[f]) for f in want], "fp": fp,
+                   "submitted_by": submitted_by, "surface": "web"})
+            audited = True
             text = (f"stored as {name} (fp {fp}): read it with scripts/secret_read.py {name}"
                     f"{' --field <f>' if want != ['value'] else ''}; never echo, commit or mail it")
             applied = store.record_answer(card_id, "secret_stored", text, surface="web",
@@ -287,6 +293,11 @@ def submit(card_id: str, fields: dict, submitted_by: str = "operator", store=Non
             if not applied:
                 raise SecretError(409, "not_pending")
         except BaseException:
+            if audited:                    # the "stored" line above no longer holds: the kind lookups skip it
+                try:
+                    audit({"event": "rolled_back", "seat": seat, "name": name, "card_id": card_id})
+                except Exception:  # noqa: BLE001 - the files still roll back
+                    pass
             for t in written:
                 try:
                     t.unlink()
@@ -308,9 +319,6 @@ def submit(card_id: str, fields: dict, submitted_by: str = "operator", store=Non
         if otp:                            # a used one-time code is worth nothing: keep no copy of the old one
             for prev, _t in moved:
                 prev.unlink(missing_ok=True)
-        audit({"event": "stored", "seat": seat, "name": name, "kind": spec.get("kind"), "card_id": card_id,
-               "fields": want, "bytes": [len(values[f]) for f in want], "fp": fp,
-               "submitted_by": submitted_by, "surface": "web"})
     if resume:
         try:
             import approval_resume
@@ -323,20 +331,32 @@ def submit(card_id: str, fields: dict, submitted_by: str = "operator", store=Non
 
 # ---------------------------------------------------------------------------------------------------- read
 
-def _spec_kind(seat: str, name: str) -> str | None:
-    root = secrets_root() / "audit.jsonl"
-    kind = None
+def _stored_events() -> list[dict]:
+    """The audit's "stored" lines, oldest first, less any store that was rolled back after it was audited."""
+    stored, rolled = [], set()
     try:
-        with open(root, encoding="utf-8") as f:
+        with open(secrets_root() / "audit.jsonl", encoding="utf-8") as f:
             for line in f:
                 try:
                     e = json.loads(line)
                 except ValueError:
                     continue
-                if e.get("event") == "stored" and e.get("seat") == seat and e.get("name") == name:
-                    kind = e.get("kind")
+                if not isinstance(e, dict):
+                    continue
+                if e.get("event") == "stored":
+                    stored.append(e)
+                elif e.get("event") == "rolled_back":
+                    rolled.add(e.get("card_id"))
     except FileNotFoundError:
         pass
+    return [e for e in stored if e.get("card_id") not in rolled]
+
+
+def _spec_kind(seat: str, name: str) -> str | None:
+    kind = None
+    for e in _stored_events():
+        if e.get("seat") == seat and e.get("name") == name:
+            kind = e.get("kind")
     return kind
 
 
@@ -410,18 +430,10 @@ def sweep(store=None, now: datetime | None = None) -> dict:
                 retired.append(row["id"])
     root = secrets_root()
     otp_names = set()
-    try:
-        with open(root / "audit.jsonl", encoding="utf-8") as f:
-            for line in f:
-                try:
-                    e = json.loads(line)
-                except ValueError:
-                    continue
-                if e.get("event") == "stored" and e.get("kind") == "otp":
-                    for fn in e.get("fields") or ["value"]:
-                        otp_names.add((e["seat"], field_file(e["name"], fn, e.get("fields") or ["value"])))
-    except FileNotFoundError:
-        pass
+    for e in _stored_events():
+        if e.get("kind") == "otp":
+            for fn in e.get("fields") or ["value"]:
+                otp_names.add((e["seat"], field_file(e["name"], fn, e.get("fields") or ["value"])))
     for seat, fname in sorted(otp_names):
         p = root / seat / fname
         try:
