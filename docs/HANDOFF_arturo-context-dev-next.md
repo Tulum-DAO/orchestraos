@@ -1,10 +1,14 @@
-# Handoff: arturo-context-dev (gen row 2172) -> next
-- **Lineage:** arturo-context-dev (gen row 2172 -> next)
-- **Timestamp:** 2026-12-01T01:2xZ (20:2x Tulum 11-30)
+# Handoff: arturo-context-dev (gen row 2205) -> next
+- **Lineage:** arturo-context-dev (gen row 2205 -> next)
+- **Timestamp:** 2026-12-04T21:1xZ (16:1x Tulum Fri 12-04), bg-beat rotation notice
 - **Working Directory:** /home/shaw/wt/arturo-context-dev/program (branch fix/arturo-call-context; baton only)
 - **Last Commit SHA:** `git log -1` on fix/arturo-call-context (this file).
 
 ## HAZARD (read first)
+- **LIVE NOW:** native pid 204296 at ~/wt/arturo-context-dev/native-29c6371 (main 29c6371 = #749 + #752 + #751). Rollback native-db03344. Next native restart MUST be under an approved card; card text says one quiet voice restart (~/deploy/orchestraos-live does NOT exist yet; restart from a fresh ~/wt worktree and say so in the card NOTE after). Pane cmd: keep ORCHESTRA_CONFIG, change only the cd. New run.sh env (ARTURO_MISS_MAIL_TO, ARTURO_NATIVE_AFTER_CALL_ANSWER) defaults live in run.sh, so the pane cmd is unchanged.
+- **CARDS PENDING ON SHAW:** #790 apr_fbf11672_92970740 (head 55e618e after people-columns fix, card noted; calls by context + which-Michael); #841 apr_091bfa83_16576264 (head 3d093bf; pipeline_status + bounded list_agents; decide 2026-12-05 12:00 Tulum). gm wants the FULL card id the moment one exists, BEFORE+AFTER mails with pids on any restart, live proof = replay through the LIVE native.
+- **gm sequencing rule (msg_3ca6a79a):** the after-call answer (F) uses pipeline_status, so #841 must be live first or in the same deploy.
+- **Heavy lock:** under /tmp/heavy-job.lock run only touched test files (<=5 min); full services/arturo ONCE per PR right before its card; never edit a worktree under a running suite.
 - **NEXT NATIVE CARD (gm msg_c03fc70b):** text must say 'respawn from ~/deploy/orchestraos-live' (checkout of main, ff only at the approved respawn step, tag live-<sha>, rollback = previous tag; run.sh + ORCHESTRA_CONFIG unchanged). Not built yet; orchestraos-builder owns the convention doc; one line to gm when it exists.
 - **#749 MERGED 29c6371 (card apr_a14358f6 acked).** Relay side: orchestraos-builder, next :5071 restart (none scheduled, msg_e85f8487). Native side LIVE 03:45:41Z pid 204296 (447 passed; store read-back ok).
 - **LIVE NOW (03:45:41Z 12-01, #749 card apr_a14358f6):** native pid 204296 at ~/wt/arturo-context-dev/native-29c6371 (main 29c6371 = #749 + #752 + #751). Rollback = cd native-db03344. gm told msg_1513a654. Text side of #749 waits on orchestraos-builder's next relay restart.
@@ -92,13 +96,13 @@
 `cd ~/wt/arturo-context-dev/timing2 && git log --oneline -1 && gh pr checks 749 | awk -F'\t' '{print $2}' | sort | uniq -c`
 
 ## 5. Next 3 Immediate Actions
-1. Native suite on timing2 (B) then usertext (C), one at a time; push both; open PRs with name-free bodies; close + scrub #741.
-2. CI green on #749/B/C -> card drafts to gm (C as one card; B as gm worded; #749 merge card), file on gm OK, decide by Tue 12-01 12:00 Tulum.
-3. On approvals: merge, merge main between, native suite, quiet restart (recipe in HAZARD), mail gm DONE; ask orchestraos-builder for the relay restart for #749's text side.
+1. F (miss #1 server half, branch fix/native-after-call, worktree ~/wt/arturo-context-dev/aftercall, head 0da1267, NOT pushed): read the native suite result (scratchpad aftercall-native.log of session 47451c5e); build gm's ruling: after-call answer = thread line + its existing push; Telegram (tg_shaw.py) ONLY as fallback when the push fails or no device token, log which path fired (find how a thread append pushes). Then codex review, full services/arturo once, push, PR, card draft to gm. Shape by Sat 10:00 Tulum: A+B+C together (D = measure on next real call via #751 stamps).
+2. On #790 / #841 approvals: merge at carded head (--match-head-commit), cut a fresh native worktree from main, quiet check, ONE restart carrying both (#841 first or together with F), mail gm BEFORE/AFTER with pids, replay the 13:49 question through LIVE native (pipeline_status one sentence <1 s) + real list_agents <5 s; mail orchestraos-builder the shas for the relay. Then rebase the collapse follow-up (feat/arturo-collapse-call-names in worktree people, 5df6417 on 55e618e) onto main, PR, card draft.
+3. G claim gate bug (gm msg_a97730ff): cause line + ETA to gm when taken. Also small follow-ups: #841 Grok findings (owner_tz on a locked store; uncapped empty-registry fallback), LOW mac-heartbeat.json stale -> tailscale.
 
 ## 6. Grounding Canary Questions
-1. **Q1:** What did Shaw write on the #740/#741 card and what did gm decide about the greeting? (msg_62d6ef1c_85821301)
-2. **Q2:** What did Shaw require of #736 before it could merge, and which PR replaced it? (msg_a5e5fa60_85865646)
-3. **Q3:** What native mechanism made the caller's live transcript lag seconds behind? (msg_a422c494_86645613)
-4. **Q4:** Under what exact conditions may native drop queued Arturo audio on a barge, and why not always? (msg_693f7322_86840747)
-5. **Q5:** Which native pid and worktree are live, and what is the rollback? (msg_8efc15ab_73692841)
+1. **Q1:** Why did "are we still running intake on WhatsApp?" go unanswered on 12-04? (msg_377deb31)
+2. **Q2:** Who owns "arturo-native" orders, and why? (msg_cc314279)
+3. **Q3:** Why did #790's head move after its card was filed? (msg_7e5f76b8)
+4. **Q4:** What is the Telegram rule for after-call answers? (msg_3ca6a79a)
+5. **Q5:** What must happen before running the full services/arturo suite? (msg_b7b7d16c)
