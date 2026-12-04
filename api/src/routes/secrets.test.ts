@@ -13,7 +13,7 @@ import { execFileSync } from 'node:child_process';
 import { readFileSync, statSync, mkdirSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import Database from 'better-sqlite3';
-import { createSecretsRouter, runSecretStore, parseSubmitBody, type SecretsDeps } from './secrets.js';
+import { createSecretsRouter, runSecretStore, parseSubmitBody, SECRET_STORE_TIMEOUT_MS, type SecretsDeps } from './secrets.js';
 
 const SENTINEL = 'SENTINEL-7f3a9c-do-not-log';
 const ADMIN = { username: 'operator', role: 'admin', allowedAgents: '*', clientScope: null, trusted: true } as any;
@@ -200,4 +200,22 @@ test('server.ts mounts the secure form route BEFORE the global JSON parser', () 
   const route = src.indexOf("app.use('/api/secrets', createSecretsRouter())");
   const json = src.indexOf('app.use(express.json(');
   assert.ok(route > 0 && json > 0 && route < json, 'the route must come first, or a malformed body reaches the default handler');
+});
+
+test('the store outlasts its 30 s db wait, and the dashboard proxy in front outlasts the store, for this route only', () => {
+  assert.ok(SECRET_STORE_TIMEOUT_MS > 30000, 'the store waits up to 30 s on a locked approvals db');
+  const proxy = readFileSync(new URL('../../../dashboard-proxy.js', import.meta.url), 'utf8');
+  const m = proxy.match(/SECRET_SUBMIT_PROXY_TIMEOUT_MS=(\d+)/);
+  assert.ok(m, 'dashboard-proxy.js has its own secure-form submit timeout');
+  assert.ok(Number(m![1]) > SECRET_STORE_TIMEOUT_MS,
+    `proxy ${m![1]} ms must outlast the store's ${SECRET_STORE_TIMEOUT_MS} ms, or the browser gets a 502 for a value still landing`);
+  assert.match(proxy, /isSecretSubmit\(req\)\?SECRET_SUBMIT_PROXY_TIMEOUT_MS:/);
+  const fn = proxy.match(/function isSecretSubmit\(req\)\{return (.*?);\}/);
+  assert.ok(fn);
+  const isSecretSubmit = new Function('req', `return ${fn![1]};`) as (r: { method: string; url: string }) => boolean;
+  assert.equal(isSecretSubmit({ method: 'POST', url: '/api/secrets/apr_1/submit' }), true);
+  assert.equal(isSecretSubmit({ method: 'POST', url: '/api/secrets/apr_1/submit?x=1' }), true);
+  assert.equal(isSecretSubmit({ method: 'GET', url: '/api/secrets/apr_1/submit' }), false);
+  assert.equal(isSecretSubmit({ method: 'POST', url: '/api/secrets/apr_1/submit-x' }), false);
+  assert.equal(isSecretSubmit({ method: 'POST', url: '/api/secrets/a/b/submit' }), false);
 });
