@@ -175,3 +175,105 @@ def test_presses_start_at_most_one_router_pass_per_30_s(monkeypatch, tmp_path):
     for _ in range(5):
         _run(G.handle_deliver_now(_Req({"session": "gm"}, principal={"id": "d1", "label": "phone", "scopes": ["message"]})))
     assert kicks == [1]
+
+
+# ---- gm msg_23eb0458 (12-04): a press on one chip delivers THAT message, never another held one ------------------
+
+def test_a_waiver_for_one_message_waives_only_that_message(tmp_path, monkeypatch):
+    rec = D.write_waiver(tmp_path, "gm", "web", now=NOW, message_id="msg_abc_1")
+    assert rec["message_ids"] == ["msg_abc_1"]
+    assert "message_ids" not in D.write_waiver(tmp_path, "ops", "web", now=NOW)   # a session press names none
+    monkeypatch.setattr(mr, "ORCHESTRA_DIR", tmp_path)
+    monkeypatch.setattr(D.time, "time", lambda: NOW + 1)
+    assert mr.deliver_now_waiver_for("gm", "msg_abc_1")["by"] == "web"
+    assert mr.deliver_now_waiver_for("gm", "msg_other_2") is None       # another held message is not waived
+    assert mr.deliver_now_waiver_for("ops", "msg_any_3")["by"] == "web"  # a session-wide press waives every row
+
+
+def test_the_router_asks_for_the_waiver_of_the_row_it_is_delivering():
+    src = open(os.path.join(os.path.dirname(__file__), "message-router.py")).read()
+    assert '_dn = deliver_now_waiver_for(session, msg["id"])' in src
+    assert "_dn = deliver_now_waiver(session)\n" not in src
+
+
+def test_deliver_now_with_a_message_id_waives_that_pending_row_only(monkeypatch, tmp_path):
+    _gw(monkeypatch, tmp_path)
+    pending = {("gm", "msg_held_1")}
+    monkeypatch.setattr(G, "_pending_for_session", lambda s, mid: (s, mid) in pending)
+    who = {"id": "d1", "label": "Shaw iPhone", "scopes": ["message"]}
+    resp = _run(G.handle_deliver_now(_Req({"session": "gm", "message_id": "msg_held_1"}, principal=who)))
+    body = json.loads(resp.body)
+    assert resp.status == 200 and body["waiver"] is None and body["waiver_messages"] == ["msg_held_1"]
+    assert D.active_waiver(tmp_path, "gm")["message_ids"] == ["msg_held_1"]
+
+
+def test_deliver_now_refuses_a_message_that_is_not_pending_here(monkeypatch, tmp_path):
+    _gw(monkeypatch, tmp_path)
+    monkeypatch.setattr(G, "_pending_for_session", lambda s, mid: False)
+    who = {"id": "d1", "label": "phone", "scopes": ["message"]}
+    gone = _run(G.handle_deliver_now(_Req({"session": "gm", "message_id": "msg_done_1"}, principal=who)))
+    assert gone.status == 404 and json.loads(gone.body)["error"] == "message not pending"
+    for bad in ("../x", "stq_0123456789abcdef", 7, "msg_" + "x" * 90):
+        r = _run(G.handle_deliver_now(_Req({"session": "gm", "message_id": bad}, principal=who)))
+        assert r.status == 400, bad
+    assert D.active_waiver(tmp_path, "gm") is None                       # nothing waived on a refusal
+
+
+def test_pending_for_session_reads_the_store(monkeypatch, tmp_path):
+    import sqlite3
+    db = tmp_path / "tasks.db"
+    c = sqlite3.connect(db)
+    c.execute("create table messages (id text, to_agent text, status text)")
+    c.executemany("insert into messages values (?,?,?)", [("msg_a_1", "gm", "pending"), ("msg_b_2", "gm", "delivered"),
+                                                          ("msg_c_3", "ops", "pending"), ("msg_d_4", "gm-agent", "pending"),
+                                                          ("msg_e_5", "gm-agent-g7", "pending")])
+    c.commit(); c.close()
+
+    class _S:
+        def _conn(self):
+            return sqlite3.connect(db)
+    monkeypatch.setattr(G, "_held_store", lambda: _S())
+    monkeypatch.setattr(G, "ORCH_DIR", tmp_path)
+    monkeypatch.setattr(G, "_load_json", lambda p: {"agents": {"gm-agent": {"tmux_session": "gm"}}})
+    assert G._pending_for_session("gm", "msg_a_1") is True
+    assert G._pending_for_session("gm", "msg_d_4") is True              # addressed to the agent on that session
+    assert G._pending_for_session("gm", "msg_b_2") is False             # delivered already
+    assert G._pending_for_session("gm", "msg_c_3") is False             # another seat's mail
+    assert G._pending_for_session("gm", "msg_e_5") is True              # parked under an earlier generation's name
+
+
+# ---- Claude gate on 6c0eb2b7 ---------------------------------------------------------------------------------------
+
+def test_presses_merge_a_chip_never_narrows_a_session_press_and_two_chips_both_hold(tmp_path):
+    D.write_waiver(tmp_path, "gm", "web", now=NOW, message_id="msg_a_1")
+    both = D.write_waiver(tmp_path, "gm", "web", now=NOW + 10, message_id="msg_b_2")
+    assert both["message_ids"] == ["msg_a_1", "msg_b_2"]
+    assert D.waives(D.active_waiver(tmp_path, "gm", now=NOW + 11), "msg_a_1")      # A keeps its waiver after B
+    wide = D.write_waiver(tmp_path, "gm", "web", now=NOW + 20)
+    assert D.session_wide(wide)
+    still = D.write_waiver(tmp_path, "gm", "chip", now=NOW + 30, message_id="msg_c_3")
+    assert D.session_wide(still) and D.waives(still, "msg_z_9")                    # a chip never narrows the banner
+    assert still["by"] == "web" and still["expires_at"] == wide["expires_at"]       # ... nor renews it
+    gone = D.write_waiver(tmp_path, "ops", "web", now=NOW, message_id="msg_a_1")
+    assert D.write_waiver(tmp_path, "ops", "web", now=NOW + D.WAIVER_S + 1, message_id="msg_b_2")["message_ids"] == ["msg_b_2"]
+    assert gone["message_ids"] == ["msg_a_1"]                                     # an expired waiver merges nothing
+
+
+def test_a_chip_waiver_never_opens_the_stale_digest():
+    src = open(os.path.join(os.path.dirname(__file__), "message-router.py")).read()
+    i = src.index("and is_digest_session(session):")
+    assert "and not (_dn_waived and not deliver_now_session_wide(_dn))" in src[i - 400:i]
+    assert mr.deliver_now_session_wide({"session": "gm"}) is True
+    assert mr.deliver_now_session_wide({"session": "gm", "message_ids": ["msg_a_1"]}) is False
+    assert mr.deliver_now_session_wide(None) is False
+
+
+def test_held_lists_chip_presses_apart_from_the_session_press(monkeypatch, tmp_path):
+    _gw(monkeypatch, tmp_path)
+    req = _Req(query={"session": "gm"}, principal={"id": "d", "scopes": ["read"]})
+    D.write_waiver(tmp_path, "gm", "web", message_id="msg_a_1")
+    body = json.loads(_run(G.handle_held(req)).body)
+    assert body["waiver"] is None and body["waiver_messages"] == ["msg_a_1"]     # the banner keeps its button
+    D.write_waiver(tmp_path, "gm", "web")
+    body = json.loads(_run(G.handle_held(req)).body)
+    assert body["waiver"]["by"] == "web" and "waiver_messages" not in body

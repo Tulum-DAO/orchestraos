@@ -39,13 +39,21 @@ export async function held(deps: DeliverNowDeps, session: string) {
     { method: 'GET', headers: { Authorization: `Bearer ${token}` } }, 10000);
 }
 
-export async function deliverNow(deps: DeliverNowDeps, session: string, by?: string) {
+/** A chip's message id: msg_store mail only (a steer id goes to /send-now). */
+export const DELIVER_NOW_ID = /^msg_[A-Za-z0-9_]{1,76}$/;
+
+/** With `messageId` (a chip's press, gm msg_23eb0458): the gateway waives that one pending message, never another
+ *  held one; it answers 404 when the message is no longer pending. Without: the session-wide press. */
+export async function deliverNow(deps: DeliverNowDeps, session: string, by?: string, messageId?: string) {
+  if (messageId !== undefined && (typeof messageId !== 'string' || !DELIVER_NOW_ID.test(messageId))) {
+    return { status: 400, body: { ok: false, error: 'message_id must be a msg_ id' } };
+  }
   const token = deps.token();
   if (!token) return { status: 502, body: { ok: false, error: 'gateway token unavailable' } };
   return deps.fetchJson(`${deps.gatewayUrl()}/deliver-now`, {
     method: 'POST',
     // The gateway accepts a press only from a person's surface; this is the dashboard's.
     headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json', 'X-Actor': `operator:web${by ? ':' + by : ''}` },
-    body: JSON.stringify({ session }),
+    body: JSON.stringify(messageId ? { session, message_id: messageId } : { session }),
   }, 10000);
 }
