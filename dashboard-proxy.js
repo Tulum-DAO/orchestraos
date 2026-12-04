@@ -58,7 +58,7 @@ function isMenuSubmit(req){return req.method==="POST"&&/^\/api\/agents\/[^/?]+\/
 const SECRET_SUBMIT_PROXY_TIMEOUT_MS=90000;
 function isSecretSubmit(req){return req.method==="POST"&&/^\/api\/secrets\/[^/?]+\/submit(\?|$)/.test(req.url||"");}
 function isStatusStream(req){return req.method==="GET"&&(req.url||"").split("?")[0]==="/api/status/stream";}
-function proxyToLocal(req,res){if(isStatusStream(req))return proxyTo(VPS_API,req,res,0);proxyTo(VPS_API,req,res,isSecretSubmit(req)?SECRET_SUBMIT_PROXY_TIMEOUT_MS:isModelPut(req)?MODEL_PUT_PROXY_TIMEOUT_MS:isMenuSubmit(req)?MENU_SUBMIT_PROXY_TIMEOUT_MS:undefined);}
+function proxyToLocal(req,res){if(isStatusStream(req))return proxyTo(VPS_API,req,res,0);proxyTo(VPS_API,req,res,isModelPut(req)?MODEL_PUT_PROXY_TIMEOUT_MS:isSecretSubmit(req)?SECRET_SUBMIT_PROXY_TIMEOUT_MS:isMenuSubmit(req)?MENU_SUBMIT_PROXY_TIMEOUT_MS:undefined);}
 
 const server = http.createServer((req,res)=>{
   // Exact only: do not turn the dashboard into a generic unauthenticated gateway proxy.
