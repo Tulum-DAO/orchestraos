@@ -974,6 +974,16 @@ def deliver_now_waiver(session: str):
         return None
 
 
+def deliver_now_waiver_for(session: str, msg_id: str):
+    """The waiver in force for this session if it covers this row (a chip's press names one message), else None."""
+    rec = deliver_now_waiver(session)
+    try:
+        import deliver_now
+        return rec if deliver_now.waives(rec, msg_id) else None
+    except Exception:  # noqa: BLE001 — no waiver is the safe answer
+        return None
+
+
 def claude_mid_turn_safe(session: str) -> bool:
     """A Claude pane mid-turn may take a typed message (it queues it) only when its composer is on
     screen, empty, and holds no stranded chip, and no hook says it is waiting on a permission.
@@ -3418,7 +3428,7 @@ def main():
             # cycle (second lands mid-render of the first). (spec round-1 fix)
             if session in delivered_to:
                 continue  # one message per session per cycle
-            _dn = deliver_now_waiver(session)
+            _dn = deliver_now_waiver_for(session, msg["id"])
             _dn_waived = []
             if now - cooldowns.get(session, 0) < COOLDOWN_SECONDS:
                 if not _dn:

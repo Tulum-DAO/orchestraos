@@ -7544,6 +7544,20 @@ def _waiting_for(session):
     return deliver_now.waiting_summary(rows, holds if isinstance(holds, dict) else {}, session)
 
 
+def _pending_for_session(session, message_id):
+    """True when `message_id` is mail still pending for this session (addressed to the session or to the agent
+    registered on it), the only row a chip's Deliver now may waive."""
+    reg = _load_json(ORCH_DIR / "registry.json") or {}
+    name, _meta = _resolve_sess_meta(reg.get("agents", {}) if isinstance(reg, dict) else {}) \
+        .get(session, (session, {}))
+    with _held_store()._conn() as conn:
+        return conn.execute("SELECT 1 FROM messages WHERE id=? AND status='pending' AND to_agent IN (?, ?)",
+                            [message_id, session, name]).fetchone() is not None
+
+
+_DELIVER_NOW_ID_RE = re.compile(r"^msg_[A-Za-z0-9_]{1,76}$")
+
+
 async def handle_held(request):
     """GET /held?session=<s> -> {ok, count, messages, reason, waiver}."""
     if not _authorized(request):
@@ -7598,8 +7612,8 @@ def _kick_router_debounced():
 
 
 async def handle_deliver_now(request):
-    """POST /deliver-now {session} -> waive the soft delivery gates for that session for five
-    minutes (scripts/deliver_now.py) and run a router pass. Hard gates still hold; the reply
+    """POST /deliver-now {session, message_id?} -> waive the soft delivery gates for that session (or, with a
+    message_id, for that one pending message) for five minutes (scripts/deliver_now.py) and run a router pass. Hard gates still hold; the reply
     says what is still waiting and why."""
     if not _authorized(request):
         return _json({"ok": False, "error": "unauthorized"}, status=401)
@@ -7627,8 +7641,17 @@ async def handle_deliver_now(request):
                       "operator|interactive|app, or use a paired device"}, status=403)
     by = (principal or {}).get("label") if is_device else None
     by = by or (f"{_cls}:{_name}" if _name else _cls) or "unknown"
+    # gm msg_23eb0458: a chip's press names its message; the waiver then covers that pending row only, so a press
+    # never delivers another held message the person did not choose. No id = the session-wide press.
+    message_id = (data or {}).get("message_id")
+    if message_id is not None:
+        if not isinstance(message_id, str) or not _DELIVER_NOW_ID_RE.fullmatch(message_id):
+            return _json({"ok": False, "error": "message_id must be a msg_ id"}, status=400)
+        import asyncio
+        if not await asyncio.get_event_loop().run_in_executor(None, _pending_for_session, session, message_id):
+            return _json({"ok": False, "error": "message not pending"}, status=404)
     try:
-        waiver = deliver_now.write_waiver(ORCH_DIR, session, by)
+        waiver = deliver_now.write_waiver(ORCH_DIR, session, by, message_id=message_id)
     except ValueError:
         return _json({"ok": False, "error": "bad session"}, status=400)
     import asyncio

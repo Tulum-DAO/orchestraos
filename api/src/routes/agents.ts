@@ -1142,7 +1142,10 @@ router.post('/:id/deliver-now', async (req: Request, res: Response) => {
   if (!session) { res.status(404).json({ error: 'Agent not found' }); return; }
   try {
     const who = principal(req)?.username;
-    const { status, body } = await deliverNow(defaultDeliverNowDeps(), session, who ? String(who).slice(0, 48) : undefined);
+    // A chip's press names its message (gm msg_23eb0458); absent = the session-wide press.
+    const messageId = (req.body || {}).message_id;
+    const { status, body } = await deliverNow(defaultDeliverNowDeps(), session, who ? String(who).slice(0, 48) : undefined,
+      messageId === undefined || messageId === null ? undefined : messageId);
     res.status(status).json(body);
   } catch (err: any) {
     res.status(502).json({ ok: false, error: 'gateway unreachable', detail: err?.message });

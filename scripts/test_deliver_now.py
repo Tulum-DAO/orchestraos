@@ -175,3 +175,65 @@ def test_presses_start_at_most_one_router_pass_per_30_s(monkeypatch, tmp_path):
     for _ in range(5):
         _run(G.handle_deliver_now(_Req({"session": "gm"}, principal={"id": "d1", "label": "phone", "scopes": ["message"]})))
     assert kicks == [1]
+
+
+# ---- gm msg_23eb0458 (12-04): a press on one chip delivers THAT message, never another held one ------------------
+
+def test_a_waiver_for_one_message_waives_only_that_message(tmp_path, monkeypatch):
+    rec = D.write_waiver(tmp_path, "gm", "web", now=NOW, message_id="msg_abc_1")
+    assert rec["message_id"] == "msg_abc_1"
+    assert D.write_waiver(tmp_path, "ops", "web", now=NOW).get("message_id") is None   # a session press names none
+    monkeypatch.setattr(mr, "ORCHESTRA_DIR", tmp_path)
+    monkeypatch.setattr(D.time, "time", lambda: NOW + 1)
+    assert mr.deliver_now_waiver_for("gm", "msg_abc_1")["by"] == "web"
+    assert mr.deliver_now_waiver_for("gm", "msg_other_2") is None       # another held message is not waived
+    assert mr.deliver_now_waiver_for("ops", "msg_any_3")["by"] == "web"  # a session-wide press waives every row
+
+
+def test_the_router_asks_for_the_waiver_of_the_row_it_is_delivering():
+    src = open(os.path.join(os.path.dirname(__file__), "message-router.py")).read()
+    assert '_dn = deliver_now_waiver_for(session, msg["id"])' in src
+    assert "_dn = deliver_now_waiver(session)\n" not in src
+
+
+def test_deliver_now_with_a_message_id_waives_that_pending_row_only(monkeypatch, tmp_path):
+    _gw(monkeypatch, tmp_path)
+    pending = {("gm", "msg_held_1")}
+    monkeypatch.setattr(G, "_pending_for_session", lambda s, mid: (s, mid) in pending)
+    who = {"id": "d1", "label": "Shaw iPhone", "scopes": ["message"]}
+    resp = _run(G.handle_deliver_now(_Req({"session": "gm", "message_id": "msg_held_1"}, principal=who)))
+    assert resp.status == 200 and json.loads(resp.body)["waiver"]["message_id"] == "msg_held_1"
+    assert D.active_waiver(tmp_path, "gm")["message_id"] == "msg_held_1"
+
+
+def test_deliver_now_refuses_a_message_that_is_not_pending_here(monkeypatch, tmp_path):
+    _gw(monkeypatch, tmp_path)
+    monkeypatch.setattr(G, "_pending_for_session", lambda s, mid: False)
+    who = {"id": "d1", "label": "phone", "scopes": ["message"]}
+    gone = _run(G.handle_deliver_now(_Req({"session": "gm", "message_id": "msg_done_1"}, principal=who)))
+    assert gone.status == 404 and json.loads(gone.body)["error"] == "message not pending"
+    for bad in ("../x", "stq_0123456789abcdef", 7, "msg_" + "x" * 90):
+        r = _run(G.handle_deliver_now(_Req({"session": "gm", "message_id": bad}, principal=who)))
+        assert r.status == 400, bad
+    assert D.active_waiver(tmp_path, "gm") is None                       # nothing waived on a refusal
+
+
+def test_pending_for_session_reads_the_store(monkeypatch, tmp_path):
+    import sqlite3
+    db = tmp_path / "tasks.db"
+    c = sqlite3.connect(db)
+    c.execute("create table messages (id text, to_agent text, status text)")
+    c.executemany("insert into messages values (?,?,?)", [("msg_a_1", "gm", "pending"), ("msg_b_2", "gm", "delivered"),
+                                                          ("msg_c_3", "ops", "pending"), ("msg_d_4", "gm-agent", "pending")])
+    c.commit(); c.close()
+
+    class _S:
+        def _conn(self):
+            return sqlite3.connect(db)
+    monkeypatch.setattr(G, "_held_store", lambda: _S())
+    monkeypatch.setattr(G, "ORCH_DIR", tmp_path)
+    monkeypatch.setattr(G, "_load_json", lambda p: {"agents": {"gm-agent": {"tmux_session": "gm"}}})
+    assert G._pending_for_session("gm", "msg_a_1") is True
+    assert G._pending_for_session("gm", "msg_d_4") is True              # addressed to the agent on that session
+    assert G._pending_for_session("gm", "msg_b_2") is False             # delivered already
+    assert G._pending_for_session("gm", "msg_c_3") is False             # another seat's mail
