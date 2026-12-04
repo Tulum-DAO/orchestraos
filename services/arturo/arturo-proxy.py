@@ -1331,38 +1331,42 @@ def check_auth():
 
 # --- SSH + Tool Execution ---
 
-_mac_reachable_cache = {"ok": False, "checked": 0, "sessions": []}
+_mac_reachable_cache = {"ok": False, "online": None, "checked": 0, "sessions": []}
+MAC_RECHECK_S = 120   # tailscale's view of the Mac is re-read at most this often
 
-def _read_mac_heartbeat():
-    """Read mac-heartbeat.json to determine Mac status without SSH."""
-    try:
-        hb_file = ORCHESTRA_DIR / "state" / "mac-heartbeat.json"
-        if not hb_file.exists():
-            return False
-        hb = json.loads(hb_file.read_text())
-        status = hb.get("status", "offline")
-        last_check = hb.get("last_check", "")
-        if not last_check:
-            return False
-        from datetime import datetime, timezone
-        age = (datetime.now(timezone.utc) - datetime.fromisoformat(last_check.replace("Z", "+00:00"))).total_seconds()
-        return status == "online" and age < 300  # online and checked within 5 min
-    except Exception:
-        return False
 
-# Seed cache from heartbeat file on startup
-_mac_reachable_cache["ok"] = _read_mac_heartbeat()
-_mac_reachable_cache["checked"] = time.time()
-log.info(f"Mac reachability from heartbeat: {'ONLINE' if _mac_reachable_cache['ok'] else 'OFFLINE'}")
+def _mac_online():
+    """The Mac as tailscale sees it (`tailscale status --json`, the peer at MAC_IP): True/False, or None when
+    it can't tell (tailscale missing or hung). It replaced mac-heartbeat.json, which nothing has written
+    since 2026-09-21, so every Mac command was refused as unreachable while the Mac was up."""
+    from services.arturo import pipeline_status as _ps
+    return _ps._mac({"mac_host": MAC_IP}, _ps._tailscale_json)
+
+
+def _mac_refresh(now=None):
+    """Re-read the Mac's state when the cache is older than MAC_RECHECK_S. Unknown is not offline: ssh decides."""
+    now = now or time.time()
+    if now - _mac_reachable_cache.get("checked", 0) > MAC_RECHECK_S:
+        try:
+            online = _mac_online() if MAC_IP else False
+        except Exception:  # noqa: BLE001 — a broken lookup is "can't tell", never a crash in a tool
+            online = None
+        _mac_reachable_cache.update(online=online, ok=online is not False, checked=now)
+    return _mac_reachable_cache["ok"]
+
+
+def _mac_status_word():
+    if not MAC_IP:
+        return "not configured"
+    _mac_refresh()
+    return {True: "ONLINE", False: "OFFLINE"}.get(_mac_reachable_cache.get("online"), "status unknown")
+
 
 def ssh_mac(cmd, timeout=10, force=False):
     """Run a command on Mac via SSH. Returns (success, output).
     Skips if Mac was unreachable in the last 60 seconds, unless force=True."""
     now = time.time()
-    # Refresh from heartbeat every 120s (no SSH needed)
-    if now - _mac_reachable_cache.get("checked", 0) > 120:
-        _mac_reachable_cache["ok"] = _read_mac_heartbeat()
-        _mac_reachable_cache["checked"] = now
+    _mac_refresh(now)
     if not force and not _mac_reachable_cache["ok"] and (now - _mac_reachable_cache.get("checked", 0)) < 60:
         return False, "MAC_UNREACHABLE (cached)"
     try:
@@ -1373,16 +1377,13 @@ def ssh_mac(cmd, timeout=10, force=False):
             capture_output=True, text=True, timeout=timeout,
         )
         success = r.returncode == 0
-        _mac_reachable_cache["ok"] = success
-        _mac_reachable_cache["checked"] = now
+        _mac_reachable_cache.update(ok=success, online=success, checked=now)
         return success, r.stdout.strip() or r.stderr.strip()
     except subprocess.TimeoutExpired:
-        _mac_reachable_cache["ok"] = False
-        _mac_reachable_cache["checked"] = now
+        _mac_reachable_cache.update(ok=False, online=False, checked=now)
         return False, "MAC_UNREACHABLE"
     except Exception as e:
-        _mac_reachable_cache["ok"] = False
-        _mac_reachable_cache["checked"] = now
+        _mac_reachable_cache.update(ok=False, online=False, checked=now)
         return False, "MAC_UNREACHABLE"
 
 
@@ -1605,7 +1606,7 @@ def _knowledge_lookup(query, category=None):
                     sessions = [s.strip() for s in r.stdout.strip().split("\n") if s.strip()]
                     infra = {"cf-tunnel", "restarter", "custom-llm"}
                     interesting = [s for s in sessions if s not in infra][:5]
-                    mac_status = "ONLINE" if _mac_reachable_cache.get("ok") else "OFFLINE"
+                    mac_status = _mac_status_word()
                     mac_count = len(_mac_reachable_cache.get("sessions", []))
                     results.append(f"[AGENTS] {len(sessions)} on VPS including {', '.join(interesting)}. Mac: {mac_status}" +
                                    (f" with {mac_count} sessions" if mac_count else ""))
