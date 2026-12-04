@@ -614,6 +614,8 @@ def _tg_digest_text(items):
         lines.append("")
     lines.append("To answer: reconnect Tailscale and open OrchestraOS (all are still pending), "
                  "or reply to this message with '<card id>: <option>' per card and the GM will relay it.")
+    if any(kind != "qnr" and row.get("kind") == "secret_form" for kind, row in items):
+        lines.append("A reply here is only for a card that is not a secure form. " + SECRET_FORM_ANSWER)
     return "\n".join(lines)
 
 

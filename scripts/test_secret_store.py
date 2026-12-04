@@ -650,5 +650,8 @@ def test_every_push_path_says_secure_form(env):
         assert "secure form on the OrchestraOS dashboard" in text and "never send" in text.lower()
         assert "Enter it in the secure form" not in text, "no option to pick: a reply with it is refused"
     assert "reply to this message" not in full, "a reply here would put the secret in a chat"
+    assert "not a secure form" in digest, "the digest's reply line must not cover a secure form"
     plain = dict(row, kind="approval", question="Deploy now?")
     assert approval_notify.push_text(plain) == "Deploy now?" == apns_sender.card_from_approval(plain)["body"]
+    plain_digest = approval_notify._tg_digest_text([("approval", plain)])
+    assert "not a secure form" not in plain_digest and "reply to this message" in plain_digest
