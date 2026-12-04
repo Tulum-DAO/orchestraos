@@ -1147,3 +1147,12 @@ def test_a_read_that_never_answers_says_unread_and_never_nothing(data, monkeypat
     monkeypatch.setattr(A, "min_away_s", lambda: 10 ** 9)
     held = A.build(data, [], [], scan=no_secrets, agent="pm-x", now=NOW, replies_fn=_from([]))
     assert held["show"] is False and held["replies_unread"] is False
+
+
+def test_without_a_look_a_failed_first_read_is_answered_by_the_second_and_not_asked_a_third_time(data, monkeypatch):
+    monkeypatch.setattr(A, "min_away_s", lambda: 0)
+    _ledger(data, NOW - 7200, target="pm-x")
+    fn, calls = _cold_then_warm([{"ts": _iso(NOW - 7170), "text": FINAL}], NOW - 7200)
+    out = A.build(data, [], [], scan=no_secrets, agent="pm-x", now=NOW, replies_fn=fn)
+    assert calls == [NOW - 7200, NOW - 7200]
+    assert out["replies_unread"] is False and out["replies_count"] == 1 and out["anchor"]["outcome"]["state"] == "done"

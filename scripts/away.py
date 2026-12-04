@@ -716,7 +716,7 @@ def _add_replies(card, agent, since, replies_fn, moved_cards=0, card_totals=None
                 # gm msg_440adb90 (12-04): the read from the look timed out on a cold chat parse that the API finished
                 # anyway, so the read from the action answered from its cache. Read the look again (now warm); failing
                 # that, count the look from the action's rows: a floor (turns unknown), never "could not read".
-                again = _read_replies(replies_fn, agent, start)
+                again = wide if start == anchor_at else _read_replies(replies_fn, agent, start)
                 if again is not None:
                     got, unread = again, False
                 else:
