@@ -104,3 +104,24 @@ def test_the_tool_never_imports_the_missing_module_and_answers(data, monkeypatch
     assert "never answer an access question with a tip alone" in spec["description"]
     src = pathlib.Path(P.__file__).read_text()
     assert "import context_engine" not in src and "from context_engine" not in src
+
+
+# ---- review round 1 ------------------------------------------------------------------------------------------------
+
+def test_a_name_is_matched_as_whole_words_never_inside_another_word():
+    assert cb._named("Give AcmeRX access", "acmerx", "Acme Rx") and cb._named("the team behind acme-rx", "x", "Acme Rx")
+    assert not cb._named("renew the cinema subscription", "ema", "Ema")
+
+
+def test_a_contact_of_another_client_who_mentions_this_one_is_not_on_its_side(data):
+    import sqlite3 as _s
+    db = _s.connect(data / "state" / "tasks.db")
+    db.execute("INSERT INTO people VALUES ('Gil Rivals', NULL, 'Northwind', NULL, 'competitor comparison against Acme Rx',"
+               " NULL, '9', '9')")
+    db.commit()
+    assert "Gil Rivals" not in [n for n, _ in cb.people("acmerx", "Acme Rx")]
+
+
+def test_two_folders_with_the_same_name_are_ambiguous(data):
+    (data / "state" / "clients" / "acme-rx").mkdir()
+    assert cb.resolve("Acme Rx") is None

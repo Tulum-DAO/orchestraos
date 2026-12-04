@@ -80,7 +80,7 @@ def resolve(client, base=None):
         return None
     exact = [n for n in names if norm(n) == want]
     if exact:
-        return exact[0]
+        return exact[0] if len(exact) == 1 else None          # acme-rx and acmerx both there: ambiguous, never a guess
     starts = [n for n in names if norm(n).startswith(want) and not re.search(r"-(g|gen)\d+$", n)]
     return starts[0] if len(starts) == 1 else None
 
@@ -102,10 +102,26 @@ def brief(slug, base=None):
     return body[:BRIEF_CHARS].rsplit(" ", 1)[0] + " ..." if len(body) > BRIEF_CHARS else body
 
 
+def _named(text, *names):
+    """True when the text names the client as whole words ("Acme Rx", "AcmeRX", "acme-rx"; never "cinema" for
+    "Ema")."""
+    low = (text or "").lower()
+    for n in names:
+        toks = re.findall(r"[a-z0-9]+", (n or "").lower())
+        if toks and re.search(r"(?<![a-z0-9])" + r"[\s\-_.]*".join(map(re.escape, toks)) + r"(?![a-z0-9])", low):
+            return True
+    return False
+
+
+def _other_client(company, slug, base=None):
+    """The person's company is ANOTHER client's folder (a Globex contact who mentions Acme is not on Acme's side)."""
+    other = resolve(company, base) if company else None
+    return bool(other) and norm(other) != norm(slug)
+
+
 def people(slug, name, path=None):
     """The people on the client's side, from the people records: [(name, [aliases])]."""
     path = path or os.environ.get(PEOPLE_ENV) or os.path.join(_data_dir(), "state", "tasks.db")
-    keys = {k for k in (norm(slug), norm(name)) if k}
     try:
         conn = _ro(path)
         if conn is None:
@@ -117,8 +133,9 @@ def people(slug, name, path=None):
         return []
     out = []
     for r in rows:
-        hay = norm(" ".join(str(r[c] or "") for c in ("company", "company_slugs", "context")))
-        if any(k in hay for k in keys) and r["name"] and r["name"] not in [n for n, _ in out]:
+        hay = " ".join(str(r[c] or "") for c in ("company", "company_slugs", "context"))
+        if (_named(hay, slug, name) and not _other_client(r["company"], slug) and r["name"]
+                and r["name"] not in [n for n, _ in out]):
             out.append((r["name"], _aliases(r["aliases"])))
     return out[:MAX_PEOPLE]
 
@@ -150,7 +167,6 @@ def obligations(known, slug, name, path=None):
     """Open register rows with one of those people (names and aliases), or that name the client."""
     path = path or os.path.expanduser(os.environ.get(OBLIGATIONS_ENV) or
                                       os.path.join(_data_dir(), "state", "accountability", "obligations.db"))
-    keys = {k for k in (norm(slug), norm(name)) if k}
     try:
         conn = _ro(path)
         if conn is None:
@@ -162,7 +178,7 @@ def obligations(known, slug, name, path=None):
         return []
     out = []
     for r in rows:
-        if same_person(r["person"], known) or any(k in norm(r["what"]) for k in keys):
+        if same_person(r["person"], known) or _named(r["what"], slug, name):
             out.append(dict(r))
     return out[:MAX_OBLIGATIONS]
 
