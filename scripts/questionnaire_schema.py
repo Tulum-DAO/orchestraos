@@ -603,10 +603,14 @@ class QuestionnaireStore:
         finally:
             c.close()
 
-    def history(self, limit=50, agents=None):
+    def history(self, limit=50, agents=None, before=None, since=None, before_id=None):
         """R8 everything-to-history: containers that reached a the operator-visible end
         (submitted/resumed, discarded, and retired by author/gm), newest-ended-first.
-        `agents` (attention list, a scoped member): only those authors, filtered before the limit."""
+        `agents` (attention list, a scoped member): only those authors, filtered before the limit.
+        `before` (exclusive) / `since` (inclusive), ISO strings: on the ended stamp the ORDER BY uses, before the
+        limit (approval.py history, the web's paging). `before_id` (with `before` only): the keyset (ended, id)
+        cursor, so rows ending on one stamp are never skipped at a page boundary; ties order by id DESC.
+        None = no bound, as before."""
         c = self._conn()
         try:
             out = []
@@ -618,10 +622,22 @@ class QuestionnaireStore:
                 agents = list(agents)
                 only = f" AND from_agent IN ({','.join('?' for _ in agents)})" if agents else " AND 0"
                 args = agents
+            if before_id is not None and before is None:
+                raise ValueError("before_id names a place only together with before")
+            if before is not None and before_id is not None:
+                # keyset (ended, id): the rest of the page's last stamp, then everything older
+                only += f" AND (COALESCE({ended}) < ? OR (COALESCE({ended}) = ? AND id < ?))"
+                args = list(args) + [before, before, before_id]
+            elif before is not None:
+                only += f" AND COALESCE({ended}) < ?"
+                args = list(args) + [before]
+            if since is not None:
+                only += f" AND COALESCE({ended}) >= ?"
+                args = list(args) + [since]
             for q in c.execute(
                     "SELECT * FROM questionnaires "
                     "WHERE status IN ('submitted','resumed','discarded','retired')" + only +
-                    f" ORDER BY COALESCE({ended}) DESC LIMIT ?",
+                    f" ORDER BY COALESCE({ended}) DESC, id DESC LIMIT ?",
                     args + [int(limit)]).fetchall():
                 d = dict(q)
                 arows = c.execute(

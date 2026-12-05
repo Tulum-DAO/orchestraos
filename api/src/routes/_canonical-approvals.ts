@@ -234,6 +234,70 @@ export function readCanonicalPendingAsync(): Promise<CanonicalRow[] | null> {
   });
 }
 
+/** One ended card as `approval.py history --json` prints it: the pending row's shape plus how it ended. A
+ *  questionnaire joins as kind 'questionnaire' (options [], no answer fields) with its `questionnaire` counts. */
+export interface CanonicalHistoryRow extends CanonicalRow {
+  answered_at: string | null;
+  discarded_at: string | null;
+  retired_at?: string | null;
+  answer: string | null;
+  answer_text: string | null;
+  option_n: string | null;
+  answer_surface: string | null;
+  answered_by: string | null;
+  /** The answering device's LABEL only (never its paired-device id), or null. */
+  answer_device: string | null;
+  retired?: { by: string | null; reason: string | null; superseded_by: string | null; at: string | null };
+  questionnaire?: { question_count: number; answered_count: number; draft_rev: number };
+  questions?: unknown[];
+}
+
+export interface HistoryQuery {
+  limit: number;
+  before?: string | null;
+  /** With `before` only: the keyset cursor (ended, id) of a page's last row, so rows ending on one stamp are not
+   *  skipped at a page boundary. */
+  before_id?: string | null;
+  since?: string | null;
+  agent?: string | null;
+}
+
+/** The approval.py argv for one history read. Values go in the --flag=value form (a value starting with "-" is
+ *  never read as a flag of its own). */
+export function canonicalHistoryArgv(q: HistoryQuery): string[] {
+  const args = [APPROVAL_CLI, 'history', '--json', `--limit=${q.limit}`];
+  if (q.before) args.push(`--before=${q.before}`);
+  if (q.before && q.before_id) args.push(`--before-id=${q.before_id}`);
+  if (q.since) args.push(`--since=${q.since}`);
+  if (q.agent) args.push(`--agent=${q.agent}`);
+  return args;
+}
+
+/**
+ * The answered-card history (newest-ended first), from the ONE canonical service: `approval.py history --json`,
+ * the same ended rows the gateway's GET /history serves the phone. Not cached: a history page is read on demand,
+ * not polled. Throws when it cannot be read (a timeout, a crash, bad JSON), so the route answers 503 rather than an
+ * empty history that reads as "nothing was ever answered".
+ */
+export function readCanonicalHistory(q: HistoryQuery): Promise<CanonicalHistoryRow[]> {
+  return new Promise((resolve, reject) => {
+    execFile('python3', canonicalHistoryArgv(q), {
+      timeout: 10000,
+      encoding: 'utf-8',
+      maxBuffer: 32 * 1024 * 1024,
+    }, (err, out) => {
+      if (err) { reject(new Error(`approval.py history failed: ${err.message.split('\n')[0]}`)); return; }
+      try {
+        const rows = JSON.parse(String(out).trim());
+        if (!Array.isArray(rows)) throw new Error('not a list');
+        resolve(rows);
+      } catch (e: any) {
+        reject(new Error(`approval.py history printed no JSON list: ${e?.message || e}`));
+      }
+    });
+  });
+}
+
 /** The pending rows, or null when they could not be read (a timeout, a crash, bad JSON). An authorization
  *  check uses this one, so "could not read" is never mistaken for "no such card" (fail closed). */
 export function readCanonicalPendingOrNull(): CanonicalRow[] | null {

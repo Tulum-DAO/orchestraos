@@ -18,6 +18,7 @@
 
 import { Router, type Request, type Response } from 'express';
 import { execFileSync } from 'child_process';
+import { createHash } from 'crypto';
 import { join } from 'path';
 import { existsSync, readFileSync, readdirSync } from 'fs';
 import { loadConfig } from '../lib/config.js';
@@ -28,9 +29,13 @@ import {
   canonicalAnswer,
   answerPeer,
   answerRefusalStatus,
+  readCanonicalHistory,
   type CanonicalRow,
+  type CanonicalHistoryRow,
+  type HistoryQuery,
   type AnswerResult,
 } from './_canonical-approvals.js';
+import { decideByText, decideByAt } from '../lib/decide-by.js';
 import { principal, installRole, type InstallRole, type Principal } from '../lib/principal.js';
 import { dismissCard, defaultDismissDeps, type DismissFields } from '../lib/approval-dismiss.js';
 import {
@@ -201,6 +206,18 @@ export interface UnifiedApproval {
    *  carries `evidence.action` = {hash, action, state, reason, updated_at}: the same truth the phone
    *  and watch read from the gateway poll. Absent when the row has no (or invalid) evidence. */
   evidence?: Record<string, unknown>;
+  /** The "Decide by:" opener of the card's description (lib/decide-by): the text up to the first " · ", and the
+   *  instant it names when that is unambiguous (ISO with the zone's offset). Null when there is none. */
+  decide_by?: string | null;
+  decide_by_at?: string | null;
+}
+
+/** decide_by / decide_by_at of a description written at `createdAt`. */
+function decideBy(description: string, createdAt: string): { decide_by: string | null; decide_by_at: string | null } {
+  const text = decideByText(description);
+  const cfg = loadConfig();
+  return { decide_by: text,
+    decide_by_at: text ? decideByAt(text, createdAt, { zone: cfg.operatorTimezone, labels: cfg.zoneLabels }) : null };
 }
 
 function normalizeProposal(p: any): UnifiedApproval {
@@ -279,6 +296,7 @@ function normalizeProposal(p: any): UnifiedApproval {
     rule_text: p.change_content || '',
     pattern_type: patternType || p.type || '',
     initiated_by: patternType === 'correction' ? 'operator' : 'system',
+    ...decideBy(p.description || '', p.created_at || ''),
   } as any;
 }
 
@@ -335,6 +353,7 @@ export function normalizeCanonical(r: CanonicalRow): UnifiedApproval {
     // A snoozed task for you: when it comes back, so the dashboard can say so and draw it last (as the phone does).
     snoozed_until: r.snoozed_until ?? null,
     ...(evidence !== undefined ? { evidence } : {}),
+    ...decideBy(r.summary || r.question || '', r.created_at || ''),
   };
 }
 
@@ -372,6 +391,7 @@ function normalizeAgentApproval(a: any, filename: string): UnifiedApproval {
     updated_at: a.resolved_at || a.updated_at || a.created || '',
     source: a.type === 'deployment' ? 'deployment_gate' : 'agent_request',
     agent_id: a.agent_id || a.from_agent || null,
+    ...decideBy(a.description || a.action || a.reason || '', a.created || a.created_at || a.timestamp || ''),
   };
 }
 
@@ -382,8 +402,217 @@ function normalizeAgentApproval(a: any, filename: string): UnifiedApproval {
 router.get('/', async (req: Request, res: Response) => {
   const who = principal(req);
   if (!who) { res.status(401).json({ error: 'unauthenticated' }); return; }
+  if (req.query.status === 'answered') { await sendHistory(req, res, who); return; }
   res.json(scopeItems(await listItems(req), who));
 });
+
+// ---------------------------------------------------------------------------
+// GET /api/approvals/unified?status=answered — the answered-card history
+// ---------------------------------------------------------------------------
+// The web's copy of the phone's history (watch_gateway GET /history), read through the ONE canonical service
+// (`approval.py history --json`, _canonical-approvals.readCanonicalHistory). Newest-ended first, paged by
+// (`next_before`, `next_before_id`): pass them back as ?before= & ?before_id=, a keyset cursor on (ended, id), so
+// rows that end on the same stamp are never skipped at a page boundary. ?before alone is a plain "ended before".
+// Other query values: ?limit (1..200, default 50), ?since, ?agent.
+
+/** One ended card on the web. `status` is the ledger's own word (answered, resumed, discarded, retired, submitted,
+ *  ...); `outcome` is the one a UI draws. */
+export interface HistoryApproval extends Omit<UnifiedApproval, 'status'> {
+  status: string;
+  /** When it ended: answered_at || discarded_at || retired_at. */
+  answered_at: string | null;
+  answer: string | null;
+  /** The answer in words: Approve / Deny, or the picked option's label; null otherwise. */
+  answer_label: string | null;
+  answer_text: string | null;
+  /** Where it was answered and on which device (its label only, never its paired-device id). */
+  answered_by: { surface: string | null; label: string | null };
+  outcome: 'approved' | 'denied' | 'answered' | 'retired' | 'expired';
+  retired?: CanonicalHistoryRow['retired'];
+  questionnaire?: CanonicalHistoryRow['questionnaire'];
+  questions?: unknown[];
+}
+
+export const HISTORY_LIMIT_MAX = 200;
+const HISTORY_LIMIT_DEFAULT = 50;
+/** A scoped caller's page is filled from at most this many 200-row reads; past it, next_before carries on. */
+const HISTORY_SCAN_PAGES = 5;
+const ISO_STAMP = /^(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.\d{1,9})?)?)?(?:Z|[+-]\d{2}:?\d{2})?$/i;
+
+/** A next_before put into a URL unencoded: its "+00:00" offset arrives as " 00:00". */
+const PLUS_AS_SPACE = /^(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?) (\d{2}:?\d{2})$/;
+
+/** A query instant: ISO 8601 that is a real date and time (what approval.py's fromisoformat reads), else null. */
+export function isoStamp(raw: string): string | null {
+  const v = raw.trim().replace(PLUS_AS_SPACE, '$1+$2');
+  const m = ISO_STAMP.exec(v);
+  if (!m || Number.isNaN(Date.parse(v))) return null;
+  const [y, mo, d, h = '0', mi = '0', sec = '0'] = m.slice(1);
+  const day = new Date(Date.UTC(+y, +mo - 1, +d));
+  if (day.getUTCMonth() !== +mo - 1 || day.getUTCDate() !== +d) return null;
+  if (+h > 23 || +mi > 59 || +sec > 59) return null;
+  return v;
+}
+
+/** A card id as a cursor: printable, no spaces, bounded. */
+const CURSOR_ID = /^[\x21-\x7e]{1,200}$/;
+
+/** ?limit / ?before / ?before_id / ?since / ?agent of a history request, or the 400's words. */
+export function parseHistoryQuery(query: Request['query']): { q: HistoryQuery } | { error: string } {
+  const one = (k: string): string | undefined | null => {
+    const v = query[k];
+    if (v === undefined) return undefined;
+    return typeof v === 'string' ? v : null;           // a repeated or nested value is never a guess
+  };
+  const limitS = one('limit');
+  let limit = HISTORY_LIMIT_DEFAULT;
+  if (limitS !== undefined) {
+    if (limitS === null || !/^\d+$/.test(limitS) || +limitS < 1 || +limitS > HISTORY_LIMIT_MAX) {
+      return { error: `limit must be a whole number from 1 to ${HISTORY_LIMIT_MAX}` };
+    }
+    limit = +limitS;
+  }
+  const q: HistoryQuery = { limit };
+  for (const k of ['before', 'since'] as const) {
+    const v = one(k);
+    if (v === undefined) continue;
+    const stamp = v === null ? null : isoStamp(v);
+    if (!stamp) return { error: `${k} must be an ISO 8601 date-time (e.g. 2026-12-04T15:00:00Z)` };
+    q[k] = stamp;
+  }
+  const beforeId = one('before_id');
+  if (beforeId !== undefined) {
+    if (beforeId === null || !CURSOR_ID.test(beforeId)) return { error: 'before_id must be one card id' };
+    if (!q.before) return { error: 'before_id names a place only together with before (pass next_before and next_before_id)' };
+    q.before_id = beforeId;
+  }
+  const agent = one('agent');
+  if (agent === null) return { error: 'agent must be one agent id' };
+  if (agent) q.agent = agent;
+  return { q };
+}
+
+/** The stamp a row is ordered and paged by: the SAME COALESCE approval.py history filters ?before on. */
+function endedAt(r: CanonicalHistoryRow): string | null {
+  return r.answered_at || r.discarded_at || r.retired_at || r.created_at || null;
+}
+
+/**
+ * The picked answer in words. option_n is the menu option's `n` (a string digit), matched exactly as the
+ * gateway validates it (watch_gateway._validate_option_answer) and the resume digest names it
+ * (approval_resume._option_label); menu_parse numbers an option without an `n` from 1, so a row with no menu
+ * reads option_n as 1-based into its flat options.
+ */
+export function answerLabel(r: Pick<CanonicalHistoryRow, 'answer' | 'option_n' | 'menu' | 'options'>): string | null {
+  if (r.answer === 'approve') return 'Approve';
+  if (r.answer === 'deny') return 'Deny';
+  if (r.answer !== 'option' || r.option_n == null) return null;
+  const key = String(r.option_n);
+  const opt = (r.menu?.options || []).find((o: any) => o && typeof o === 'object' && String(o.n) === key) as any;
+  if (opt) return opt.label || opt.text || null;
+  if (!/^\d+$/.test(key)) return null;
+  const flat = Array.isArray(r.options) ? (r.options as unknown[])[Number(key) - 1] : undefined;
+  if (typeof flat === 'string') return flat || null;
+  return flat && typeof flat === 'object' ? ((flat as any).label ?? null) : null;
+}
+
+export function outcomeOf(r: Pick<CanonicalHistoryRow, 'answer' | 'status'>): HistoryApproval['outcome'] {
+  if (r.answer === 'approve') return 'approved';
+  if (r.answer === 'deny') return 'denied';
+  if (['retired', 'discarded', 'cancelled', 'stale_target'].includes(r.status)) return 'retired';
+  if (r.status === 'expired') return 'expired';
+  return 'answered';
+}
+
+/** One history row -> the web item: the pending card's shape (normalizeCanonical, behind the W5 gate) plus how it
+ *  ended. The label is read from the raw row, before the gate can blank a multi-part menu's options. */
+export function normalizeHistory(r: CanonicalHistoryRow, capable: boolean): HistoryApproval {
+  const base = normalizeCanonical(failsafeUnhydratedMultipart(r, capable));
+  return {
+    ...base,
+    status: r.status,
+    answered_at: r.answered_at || r.discarded_at || r.retired_at || null,
+    answer: r.answer ?? null,
+    answer_label: answerLabel(r),
+    answer_text: r.answer_text ?? null,
+    answered_by: { surface: r.answer_surface ?? null, label: r.answer_device ?? null },
+    outcome: outcomeOf(r),
+    ...(r.retired ? { retired: r.retired } : {}),
+    ...(r.questionnaire ? { questionnaire: r.questionnaire, questions: r.questions ?? [] } : {}),
+  };
+}
+
+export interface HistoryPage { rows: CanonicalHistoryRow[]; next_before: string | null; next_before_id: string | null }
+
+/**
+ * A page of history the caller may see. The operator: one read of `limit`. Anyone else: the rows whose asking
+ * agent is in scope (canPrincipalSeeCard, the list's rule), filled from 200-row reads so a page is never short
+ * because other agents' rows came first. Every read after the first continues from the last row read, by the
+ * keyset cursor (ended, id), so rows ending on one stamp are never skipped. The returned cursor is the last row's
+ * (ended, id) when the page is full, where the scan stopped after HISTORY_SCAN_PAGES reads, else both null.
+ */
+export async function readVisibleHistory(
+  read: (q: HistoryQuery) => Promise<CanonicalHistoryRow[]>,
+  q: HistoryQuery,
+  visible: ((r: CanonicalHistoryRow) => boolean) | null,
+): Promise<HistoryPage> {
+  const pageSize = visible ? HISTORY_LIMIT_MAX : q.limit;
+  const rows: CanonicalHistoryRow[] = [];
+  const none = { next_before: null, next_before_id: null };
+  let before = q.before ?? null;
+  let beforeId = q.before ? (q.before_id ?? null) : null;
+  for (let page = 0; page < HISTORY_SCAN_PAGES; page += 1) {
+    const batch = await read({ ...q, limit: pageSize, before, before_id: beforeId });
+    for (const r of batch) {
+      if (visible && !visible(r)) continue;
+      rows.push(r);
+      if (rows.length === q.limit) return { rows, next_before: endedAt(r), next_before_id: endedAt(r) ? r.id : null };
+    }
+    if (batch.length < pageSize) return { rows, ...none };
+    const last = batch[batch.length - 1];
+    before = endedAt(last);
+    beforeId = last.id;
+    if (!before) return { rows, ...none };
+  }
+  return { rows, next_before: before, next_before_id: beforeId };
+}
+
+function weakEtag(json: string): string {
+  const hash = createHash('sha1').update(json, 'utf8').digest('base64url').slice(0, 27);
+  return `W/"${Buffer.byteLength(json).toString(16)}-${hash}"`;
+}
+
+/** If-None-Match names this tag (weak comparison, RFC 9110 §13.1.2), or is "*". */
+function notModified(req: Request, etag: string): boolean {
+  const inm = req.headers['if-none-match'];
+  if (!inm) return false;
+  const bare = (t: string) => t.trim().replace(/^W\//, '');
+  return String(inm).split(',').some((t) => t.trim() === '*' || bare(t) === bare(etag));
+}
+
+async function sendHistory(req: Request, res: Response, who: Principal): Promise<void> {
+  const parsed = parseHistoryQuery(req.query);
+  if ('error' in parsed) { res.status(400).json({ error: parsed.error }); return; }
+  const visible = isUnscopedAdmin(who) ? null : (r: CanonicalHistoryRow) => canPrincipalSeeCard(who, r.from_agent);
+  let page: HistoryPage;
+  try {
+    page = await readVisibleHistory(readCanonicalHistory, parsed.q, visible);
+  } catch (err: any) {
+    console.error(`[approvals] history read failed: ${err?.message || err}`);
+    res.status(503).json({ error: 'the answered history could not be read; try again' });
+    return;
+  }
+  const capable = clientHydratesMultipart(req);
+  const items = page.rows.map((r) => normalizeHistory(r, capable));
+  const json = JSON.stringify({
+    items, total: items.length, next_before: page.next_before, next_before_id: page.next_before_id,
+  });
+  const etag = weakEtag(json);
+  res.set('ETag', etag);
+  res.set('Cache-Control', 'private, no-cache');
+  if (notModified(req, etag)) { res.status(304).end(); return; }
+  res.type('application/json').send(json);
+}
 
 /** A list, plus the ids of its canonical cards (the only ones an answer route can act on). */
 export interface ApprovalList { items: UnifiedApproval[]; total: number; canonicalIds: Set<string> }

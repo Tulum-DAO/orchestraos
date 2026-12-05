@@ -4,6 +4,7 @@
   approval.py get <id>
   approval.py ack <id> --from <agent>
   approval.py pending [--json] [--grep WORD] [--mine AGENT]
+  approval.py history --json [--limit N] [--before ISO [--before-id ID]] [--since ISO] [--agent ID]
   approval.py note --id <id> --from <agent> --text "<correction>"
   approval.py retire --id <id> --from <agent> --reason "<why>" [--superseded-by <id>]
   approval.py reopen --id <id> --from gm --reason "<why the retire was wrong>"
@@ -221,6 +222,116 @@ def _qstore():
     # SURFACE (leak found by gm 2026-08-26: test qnr rows reached the operator's feed).
     from questionnaire_schema import QuestionnaireStore
     return QuestionnaireStore(db_path=os.environ.get("APPROVAL_DB_PATH") or None)
+
+def _feed_row(r):
+    """One approval_requests row as the web feed carries it (`pending --json`; `history --json` adds the answer).
+    Options decoded, `menu` through the SAME parser the gateway's /pending-approvals uses (menu_parse, never
+    `import watch_gateway`: see the `pending` branch)."""
+    from menu_parse import parse_menu
+    return {"id": r["id"], "from_agent": r["from_agent"], "question": r["question"],
+            "op_key": r.get("op_key"),
+            "options": json.loads(r["options"]) if isinstance(r.get("options"), str) else r.get("options"),
+            "status": r.get("status"), "created_at": r.get("created_at"),
+            "kind": r.get("kind"), "summary": r.get("summary"),
+            "menu": parse_menu(r),
+            "risk_level": r.get("risk_level"), "reversibility": r.get("reversibility"),
+            "feature": r.get("feature"), "provider": r.get("provider"),
+            # §6.1 human_task feed export (additive; None on legacy/unarmed rows).
+            "block_task": r.get("block_task"), "blocks_what": r.get("blocks_what"),
+            "snoozed_until": r.get("snoozed_until"),
+            # The evidence JSON as stored (additive): the web reads evidence.action (the outward-action
+            # state) from the same column the phone and watch already decode.
+            "evidence": r.get("evidence")}
+
+
+HISTORY_LIMIT_MAX = 200   # the gateway's /history cap
+
+
+def _history_limit(v):
+    try:
+        n = int(v)
+    except (TypeError, ValueError):
+        raise argparse.ArgumentTypeError(f"--limit must be a whole number 1..{HISTORY_LIMIT_MAX}")
+    if not 1 <= n <= HISTORY_LIMIT_MAX:
+        raise argparse.ArgumentTypeError(f"--limit must be a whole number 1..{HISTORY_LIMIT_MAX}")
+    return n
+
+
+def _history_stamp(v):
+    """An ISO instant as the ledger writes its stamps (UTC isoformat, approval_schema._now), so the SQL string
+    compare in history() orders it against them. Z and any offset are accepted; a naive stamp is UTC."""
+    from datetime import datetime, timezone
+    try:
+        d = datetime.fromisoformat(str(v).strip().replace("Z", "+00:00").replace("z", "+00:00"))
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"not an ISO timestamp: {v!r}")
+    if d.tzinfo is None:
+        d = d.replace(tzinfo=timezone.utc)
+    return d.astimezone(timezone.utc).isoformat()
+
+
+def _history_cursor_stamp(v):
+    """A keyset cursor's stamp (--before with --before-id): a page's last ended stamp exactly as the ledger wrote
+    it, so the equality arm of the cursor matches it. Checked as ISO, never reformatted."""
+    from datetime import datetime
+    try:
+        datetime.fromisoformat(str(v).strip().replace("Z", "+00:00").replace("z", "+00:00"))
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"not an ISO timestamp: {v!r}")
+    return str(v).strip()
+
+
+def _history_rows(store, limit, before=None, since=None, agent=None, before_id=None):
+    """The answered-card history, newest-ended first (ties by id, descending): the ledger's ended cards
+    (ApprovalStore.history) plus the ended questionnaires as kind 'questionnaire' pseudo-rows, merged the way
+    watch_gateway.handle_history merges them, then cut to `limit`. Both stores are bounded by before/since/agent
+    in SQL before their limit, so a page is never short; paging by the last row's (ended, id) as
+    --before/--before-id walks every row once, rows that end on one stamp included. Read-only."""
+    import attention_items
+    from approval_schema import export_retired
+    agents = [agent] if agent else None
+    out = []
+    for r in store.history(limit, agents=agents, before=before, since=since, before_id=before_id):
+        e = _feed_row(r)
+        e.update({"answered_at": r.get("answered_at"), "discarded_at": r.get("discarded_at"),
+                  "answer": r.get("answer"), "answer_text": r.get("answer_text"), "option_n": r.get("option_n"),
+                  "answer_surface": r.get("answer_surface"), "answered_by": r.get("answered_by"),
+                  # The device's label only, never its paired-device id (the gateway's /history does the same).
+                  "answer_device": attention_items._device_label(r.get("answer_device"))})
+        if "retired_at" in r:
+            e["retired_at"] = r.get("retired_at")
+        if r.get("status") == "retired":            # the gateway's _safe_retired: real status + who/why/when
+            x = export_retired(dict(r))
+            e["retired"], e["answered_at"] = x["retired"], x["answered_at"]
+        e["_ended"] = r.get("answered_at") or r.get("discarded_at") or r.get("retired_at") or r.get("created_at")
+        out.append(e)
+    # R8 everything-to-history: submitted/discarded/retired questionnaires, as the gateway's /history shows them.
+    try:
+        for q in _qstore().history(limit, agents=agents, before=before, since=since, before_id=before_id):
+            e = dict.fromkeys(_feed_row({"id": None, "from_agent": None, "question": None}))
+            e.update({"id": q["id"], "kind": "questionnaire", "from_agent": q["from_agent"], "question": q["title"],
+                      "op_key": q.get("op_key"), "options": [], "status": q["status"],
+                      "created_at": q["created_at"], "summary": q.get("summary"), "feature": q.get("feature"),
+                      "answered_at": q.get("submitted_at") or q.get("discarded_at"),
+                      "discarded_at": q.get("discarded_at"), "retired_at": q.get("retired_at"),
+                      "answer": None, "answer_text": None, "option_n": None, "answer_surface": None,
+                      "answered_by": None, "answer_device": None,
+                      "questionnaire": {"question_count": q["question_count"],
+                                        "answered_count": q.get("answered_count", 0),
+                                        "draft_rev": q["draft_rev"]},
+                      "questions": q.get("questions") or []})
+            if q.get("status") == "retired":
+                x = export_retired(dict(q))
+                e["retired"], e["answered_at"] = x["retired"], e["answered_at"] or x["retired"]["at"]
+            e["_ended"] = q.get("submitted_at") or q.get("discarded_at") or q.get("retired_at")
+            out.append(e)
+    except Exception as ex:  # noqa: BLE001 — never let questionnaires break the history feed (as the gateway)
+        print(f"[approval] questionnaire history merge failed: {ex}", file=sys.stderr)
+    out.sort(key=lambda e: (e["_ended"] or "", e["id"] or ""), reverse=True)   # the stores' (ended, id) DESC
+    for e in out:
+        e.pop("_ended", None)
+    return out[:limit]
+
 
 def _expiry_notice(row):
     """One durable msg_store row to the card's AUTHOR when its pending decision expired
@@ -571,6 +682,18 @@ def main(argv=None):
     pp.add_argument("--mine", metavar="AGENT",
                     help="only cards authored by AGENT (rotation-alias tolerant: -gN/-genN "
                          "collapse, so --mine gm matches gm-gen27). One line per hit.")
+    #   history --json : the answered-card history (newest-ended first) the web dashboard reads
+    ph2 = sub.add_parser("history",
+                         help="the ended cards (answered, discarded, retired) and ended questionnaires, newest "
+                              "first, as a JSON list in the pending --json shape plus the answer. Read-only.")
+    ph2.add_argument("--json", action="store_true", help="JSON list (the only output; explicit for symmetry)")
+    ph2.add_argument("--limit", type=_history_limit, default=50, help="1..200, default 50")
+    ph2.add_argument("--before", help="only cards that ended before this ISO instant")
+    ph2.add_argument("--before-id", dest="before_id",
+                     help="with --before: the keyset cursor (ended, id) of a page's last row; also the cards that "
+                          "ended ON that stamp with a smaller id")
+    ph2.add_argument("--since", type=_history_stamp, help="only cards that ended at or after this ISO instant")
+    ph2.add_argument("--agent", help="only cards asked by this agent id (exact)")
     pan = sub.add_parser("answer")
     pan.add_argument("--id", dest="rid", required=True)
     pan.add_argument("--answer", required=True,
@@ -628,6 +751,14 @@ def main(argv=None):
     nt.add_argument("--from", dest="from_agent", required=True)
     nt.add_argument("--text", required=True)
     args = p.parse_args(argv)
+    if args.cmd == "history":
+        if args.before_id and not args.before:
+            p.error("--before-id names a place only together with --before")
+        try:
+            if args.before is not None:     # a cursor keeps the stamp as written; a bare bound is normalized to UTC
+                args.before = (_history_cursor_stamp if args.before_id else _history_stamp)(args.before)
+        except argparse.ArgumentTypeError as e:
+            p.error(f"--before: {e}")
     try:
         # Outward-action ledger backstop: a lost claim becomes uncertain and an unreconciled asked row
         # meets its card's answer on ANY later invocation. Never a reason to block the verb.
@@ -1160,22 +1291,8 @@ def main(argv=None):
         # runs on every dashboard notifications poll, and that import loaded the
         # whole gateway, the voice bridge and Arturo each time (and printed
         # Arturo's start-up lines into the API's log).
-        from menu_parse import parse_menu
         rows = store.pending_to_notify()
-        out = [{"id": r["id"], "from_agent": r["from_agent"], "question": r["question"],
-                "op_key": r.get("op_key"),
-                "options": json.loads(r["options"]) if isinstance(r.get("options"), str) else r.get("options"),
-                "status": r.get("status"), "created_at": r.get("created_at"),
-                "kind": r.get("kind"), "summary": r.get("summary"),
-                "menu": parse_menu(r),
-                "risk_level": r.get("risk_level"), "reversibility": r.get("reversibility"),
-                "feature": r.get("feature"), "provider": r.get("provider"),
-                # §6.1 human_task feed export (additive; None on legacy/unarmed rows).
-                "block_task": r.get("block_task"), "blocks_what": r.get("blocks_what"),
-                "snoozed_until": r.get("snoozed_until"),
-                # The evidence JSON as stored (additive): the web reads evidence.action (the outward-action
-                # state) from the same column the phone and watch already decode.
-                "evidence": r.get("evidence")} for r in rows]
+        out = [_feed_row(r) for r in rows]
         # --grep / --mine: the "has the operator already been asked" check. The default feed is a
         # large JSON blob; a seat that free-text-greps it can miss the card it wants among many
         # hits, conclude there is none, and ask the operator AGAIN. One line per hit is the point:
@@ -1220,6 +1337,12 @@ def main(argv=None):
                       file=sys.stderr)
             return 0
         print(json.dumps(out, default=str))
+        return 0
+    if args.cmd == "history":
+        # The answered-card history the web dashboard reads (api/src/routes/_canonical-approvals.ts
+        # readCanonicalHistory): the same ended rows the gateway's GET /history serves the phone. Read-only.
+        print(json.dumps(_history_rows(store, args.limit, before=args.before, since=args.since,
+                                       agent=args.agent, before_id=args.before_id), default=str))
         return 0
     if args.cmd == "answer" and args.on_behalf_of:
         return _answer_on_behalf(args, store)
