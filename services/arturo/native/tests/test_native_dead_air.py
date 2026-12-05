@@ -161,3 +161,51 @@ def test_a_live_call_gets_the_nudge_from_the_tick(tmp_path, monkeypatch):
         notes = [f for f in p.sent if f["type"] == "session.thinking.append" and "said nothing" in f["content"]]
         assert len(notes) == 1 and ASK in notes[0]["content"], [f["type"] for f in p.sent]
     _run(go())
+
+
+# ---- review round 1 -------------------------------------------------------------------------------------------
+def test_a_dropped_provider_socket_ends_the_call_and_never_kills_the_tick():
+    import asyncio
+    from services.arturo.native.session import TransportDown
+    closed = []
+
+    class _Down:
+        disconnected = False
+
+        def send(self, frame):
+            raise TransportDown("closed")
+
+    async def go():
+        c = _call()
+        c.driver = _Down()
+
+        async def close(reason):
+            closed.append(reason)
+        c.close = close
+        srv.NativeCall._check_dead_air(c, 10.0 + srv.DEAD_AIR_S + 1)    # must not raise
+        await asyncio.sleep(0)
+        return c
+    c = asyncio.run(go())
+    assert closed == ["connection lost"] and c.dead_air == []
+
+
+def test_a_known_disconnect_sends_nothing():
+    c = _call()
+    c.driver.disconnected = True
+    assert _check(c, 10.0 + srv.DEAD_AIR_S + 5) == []
+
+
+def test_a_pause_the_caller_asked_for_is_not_dead_air():
+    for ask in ("hold on, let me find it", "Okay, thanks.", "give me a minute", "That's all, bye"):
+        c = _call(said="Sure.")
+        c.last_ask = ask
+        assert _check(c, 10.0 + srv.DEAD_AIR_S + 5) == [], ask
+    c = _call(said="Sure.", busy=True)                                   # work still out: still nudged
+    c.last_ask = "hold on"
+    assert len(_check(c, 10.0 + srv.DEAD_AIR_S + 5)) == 1
+
+
+def test_a_quiet_callers_transcript_restarts_the_clock():
+    c = _call()
+    c.session._last_user_t = 25.0                                        # words heard, voice too soft for _voiced_end
+    assert _check(c, 25.0 + srv.DEAD_AIR_S - 1) == []

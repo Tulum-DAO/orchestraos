@@ -79,6 +79,11 @@ BACKEND_REJECTED_LINE = ("The connection to your tools was lost in this call. Sa
 # nothing made GPT-Live voice, then 65 s of silence): this long with Arturo silent while the caller's ask is unanswered
 # or work is still out, the model is told once to answer or say what it is waiting on.
 DEAD_AIR_S = float(os.environ.get("ARTURO_NATIVE_DEAD_AIR_S", "20"))
+# the caller asked for the pause, or closed: their silence is not Arturo's dead air ("hold on, let me find it")
+_PAUSE_ASKED = re.compile(r"\b(?:hold on|hang on|one sec(?:ond)?|give me a (?:sec(?:ond)?|minute|moment)|wait a "
+                          r"(?:sec(?:ond)?|minute)|let me (?:find|look|check|grab|think)|that'?s (?:all|it)|bye)\b|"
+                          r"^\W*(?:ok(?:ay)?|thanks|thank you|got it|cool|great|perfect)\W*(?:thanks|thank you)?\W*$",
+                          re.I)
 DEAD_AIR_MAX = 3            # nudges (and idle-clock extensions) per call; then the normal idle hang-up runs: no loop
 DEAD_AIR_LINE = ("You have said nothing for {s:.0f} seconds{ask}. Answer now from what you have, or say in one short "
                  "sentence what you are still waiting on.")
@@ -1373,16 +1378,19 @@ class NativeCall:
         idle hang-up never ends a call Arturo is still working on."""
         if self.mode != "live" or self.driver is None or self.t0 is None or not self.session.started:
             return
+        if getattr(self.driver, "disconnected", False):
+            return
         if self.session.assistant_speaking or self.session.user_speaking:
             return
         if len(self.dead_air) >= DEAD_AIR_MAX:
             return
-        since = max(self._out_speech_t, self._out_play_end, self._voiced_end or 0.0, self.t0)
+        since = max(self._out_speech_t, self._out_play_end, self._voiced_end or 0.0,
+                    getattr(self.session, "_last_user_t", None) or 0.0, self.t0)
         if now - since < DEAD_AIR_S or self._dead_air_from == since:
             return
         ask = " ".join((self.last_ask or "").split())
         what = []
-        if ask and only_fillers(self.said_after_ask):
+        if ask and only_fillers(self.said_after_ask) and not _PAUSE_ASKED.search(ask):
             what.append("unanswered ask")
         if self.session._busy(self.session.clock() + 1):
             what.append("delegation out")
@@ -1393,8 +1401,12 @@ class NativeCall:
             return
         self._dead_air_from = since
         waited = now - since
-        self.driver.send(protocol.thinking_append(DEAD_AIR_LINE.format(
-            s=waited, ask=f". The caller asked: {ask[:200]!r}" if ask else "")))
+        try:
+            self.driver.send(protocol.thinking_append(DEAD_AIR_LINE.format(
+                s=waited, ask=f". The caller asked: {ask[:200]!r}" if ask else "")))
+        except TransportDown:                       # the provider socket dropped: end the call, never kill the tick
+            asyncio.ensure_future(self.close("connection lost"))
+            return
         self.spend.activity()
         self.dead_air.append({"waited_s": round(waited, 1), "what": what})
         log.warning(f"native {self.binding.conversation_id}: DEAD-AIR nudge_n={len(self.dead_air)} "
