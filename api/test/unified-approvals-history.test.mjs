@@ -278,3 +278,49 @@ test('the pending list: items carry decide_by / decide_by_at and are otherwise u
   assert.equal(p.decide_by_at, null);
   assert.ok(!body.items.some((i) => i.id === ids.approve), 'answered cards stay out of the pending list');
 });
+
+// Keyset paging by (ended, id): rows that END ON THE SAME STAMP must not be lost at a page boundary. Seeded last
+// (agent 'gamma') so the lists above are unchanged: three approvals and a questionnaire, all ended at one instant.
+test('a page boundary between rows with the same ended stamp loses none (next_before + next_before_id)', async () => {
+  const TIE = '2026-12-08T10:00:00+00:00';
+  const tied = JSON.parse(py(`
+import os, sys, json, sqlite3
+sys.path.insert(0, ${JSON.stringify(SCRIPTS)})
+from approval_schema import ApprovalStore
+from questionnaire_schema import QuestionnaireStore
+db = os.environ['APPROVAL_DB_PATH']
+s = ApprovalStore(db); q = QuestionnaireStore(db_path=db)
+ids = [s.create(from_agent='gamma', question=f'tie {n}?', worker_kind='node', op_key=f'k-tie-{n}') for n in range(3)]
+ids.append(q.create(from_agent='gamma', title='tie survey', op_key='q-tie', questions=[{'prompt': 'x?', 'kind': 'free_text'}]))
+c = sqlite3.connect(db)
+for rid in ids[:3]:
+    c.execute("UPDATE approval_requests SET status='answered', answer='approve', answered_at=? WHERE id=?", [${JSON.stringify(TIE)}, rid])
+c.execute("UPDATE questionnaires SET status='submitted', submitted_at=? WHERE id=?", [${JSON.stringify(TIE)}, ids[3]])
+c.commit(); c.close()
+print(json.dumps(ids))`).split('\n').pop());
+  const want = [...tied].sort().reverse();                 // one stamp: ordered by id, descending
+  const GAMMA = { 'x-orchestra-user': 'member2', 'x-orchestra-role': 'member', 'x-orchestra-allowed-agents': 'gamma' };
+  for (const [who, extra] of [[ADMIN, '&agent=gamma'], [GAMMA, '']]) {
+    const seen = [];
+    let cur = null;
+    for (let i = 0; i < 10; i += 1) {
+      const c = cur ? `&before=${encodeURIComponent(cur[0])}&before_id=${encodeURIComponent(cur[1])}` : '';
+      const { resp, body } = await get(`/api/approvals/unified?status=answered&limit=1${extra}${c}`, who);
+      assert.equal(resp.status, 200);
+      seen.push(...body.items.map((x) => x.id));
+      if (body.items.length) {
+        assert.equal(body.next_before, TIE);
+        assert.equal(body.next_before_id, body.items[0].id);
+        cur = [body.next_before, body.next_before_id];
+      } else {
+        assert.equal(body.next_before, null);
+        assert.equal(body.next_before_id, null);
+        break;
+      }
+    }
+    assert.deepEqual(seen, want);
+  }
+  const { resp, body } = await get(`/api/approvals/unified?status=answered&before_id=${encodeURIComponent(tied[0])}`);
+  assert.equal(resp.status, 400, 'before_id names a place only together with before');
+  assert.ok(body.error);
+});

@@ -4,7 +4,7 @@
   approval.py get <id>
   approval.py ack <id> --from <agent>
   approval.py pending [--json] [--grep WORD] [--mine AGENT]
-  approval.py history --json [--limit N] [--before ISO] [--since ISO] [--agent ID]
+  approval.py history --json [--limit N] [--before ISO [--before-id ID]] [--since ISO] [--agent ID]
   approval.py note --id <id> --from <agent> --text "<correction>"
   approval.py retire --id <id> --from <agent> --reason "<why>" [--superseded-by <id>]
   approval.py reopen --id <id> --from gm --reason "<why the retire was wrong>"
@@ -270,16 +270,28 @@ def _history_stamp(v):
     return d.astimezone(timezone.utc).isoformat()
 
 
-def _history_rows(store, limit, before=None, since=None, agent=None):
-    """The answered-card history, newest-ended first: the ledger's ended cards (ApprovalStore.history) plus the
-    ended questionnaires as kind 'questionnaire' pseudo-rows, merged the way watch_gateway.handle_history merges
-    them, then cut to `limit`. Both stores are bounded by before/since/agent in SQL before their limit, so a page
-    is never short and paging by the last row's stamp walks every row once. Read-only."""
+def _history_cursor_stamp(v):
+    """A keyset cursor's stamp (--before with --before-id): a page's last ended stamp exactly as the ledger wrote
+    it, so the equality arm of the cursor matches it. Checked as ISO, never reformatted."""
+    from datetime import datetime
+    try:
+        datetime.fromisoformat(str(v).strip().replace("Z", "+00:00").replace("z", "+00:00"))
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"not an ISO timestamp: {v!r}")
+    return str(v).strip()
+
+
+def _history_rows(store, limit, before=None, since=None, agent=None, before_id=None):
+    """The answered-card history, newest-ended first (ties by id, descending): the ledger's ended cards
+    (ApprovalStore.history) plus the ended questionnaires as kind 'questionnaire' pseudo-rows, merged the way
+    watch_gateway.handle_history merges them, then cut to `limit`. Both stores are bounded by before/since/agent
+    in SQL before their limit, so a page is never short; paging by the last row's (ended, id) as
+    --before/--before-id walks every row once, rows that end on one stamp included. Read-only."""
     import attention_items
     from approval_schema import export_retired
     agents = [agent] if agent else None
     out = []
-    for r in store.history(limit, agents=agents, before=before, since=since):
+    for r in store.history(limit, agents=agents, before=before, since=since, before_id=before_id):
         e = _feed_row(r)
         e.update({"answered_at": r.get("answered_at"), "discarded_at": r.get("discarded_at"),
                   "answer": r.get("answer"), "answer_text": r.get("answer_text"), "option_n": r.get("option_n"),
@@ -295,7 +307,7 @@ def _history_rows(store, limit, before=None, since=None, agent=None):
         out.append(e)
     # R8 everything-to-history: submitted/discarded/retired questionnaires, as the gateway's /history shows them.
     try:
-        for q in _qstore().history(limit, agents=agents, before=before, since=since):
+        for q in _qstore().history(limit, agents=agents, before=before, since=since, before_id=before_id):
             e = dict.fromkeys(_feed_row({"id": None, "from_agent": None, "question": None}))
             e.update({"id": q["id"], "kind": "questionnaire", "from_agent": q["from_agent"], "question": q["title"],
                       "op_key": q.get("op_key"), "options": [], "status": q["status"],
@@ -315,7 +327,7 @@ def _history_rows(store, limit, before=None, since=None, agent=None):
             out.append(e)
     except Exception as ex:  # noqa: BLE001 — never let questionnaires break the history feed (as the gateway)
         print(f"[approval] questionnaire history merge failed: {ex}", file=sys.stderr)
-    out.sort(key=lambda e: e["_ended"] or "", reverse=True)
+    out.sort(key=lambda e: (e["_ended"] or "", e["id"] or ""), reverse=True)   # the stores' (ended, id) DESC
     for e in out:
         e.pop("_ended", None)
     return out[:limit]
@@ -676,7 +688,10 @@ def main(argv=None):
                               "first, as a JSON list in the pending --json shape plus the answer. Read-only.")
     ph2.add_argument("--json", action="store_true", help="JSON list (the only output; explicit for symmetry)")
     ph2.add_argument("--limit", type=_history_limit, default=50, help="1..200, default 50")
-    ph2.add_argument("--before", type=_history_stamp, help="only cards that ended before this ISO instant")
+    ph2.add_argument("--before", help="only cards that ended before this ISO instant")
+    ph2.add_argument("--before-id", dest="before_id",
+                     help="with --before: the keyset cursor (ended, id) of a page's last row; also the cards that "
+                          "ended ON that stamp with a smaller id")
     ph2.add_argument("--since", type=_history_stamp, help="only cards that ended at or after this ISO instant")
     ph2.add_argument("--agent", help="only cards asked by this agent id (exact)")
     pan = sub.add_parser("answer")
@@ -732,6 +747,14 @@ def main(argv=None):
     nt.add_argument("--from", dest="from_agent", required=True)
     nt.add_argument("--text", required=True)
     args = p.parse_args(argv)
+    if args.cmd == "history":
+        if args.before_id and not args.before:
+            p.error("--before-id names a place only together with --before")
+        try:
+            if args.before is not None:     # a cursor keeps the stamp as written; a bare bound is normalized to UTC
+                args.before = (_history_cursor_stamp if args.before_id else _history_stamp)(args.before)
+        except argparse.ArgumentTypeError as e:
+            p.error(f"--before: {e}")
     try:
         # Outward-action ledger backstop: a lost claim becomes uncertain and an unreconciled asked row
         # meets its card's answer on ANY later invocation. Never a reason to block the verb.
@@ -1315,7 +1338,7 @@ def main(argv=None):
         # The answered-card history the web dashboard reads (api/src/routes/_canonical-approvals.ts
         # readCanonicalHistory): the same ended rows the gateway's GET /history serves the phone. Read-only.
         print(json.dumps(_history_rows(store, args.limit, before=args.before, since=args.since,
-                                       agent=args.agent), default=str))
+                                       agent=args.agent, before_id=args.before_id), default=str))
         return 0
     if args.cmd == "answer" and args.on_behalf_of:
         return _answer_on_behalf(args, store)

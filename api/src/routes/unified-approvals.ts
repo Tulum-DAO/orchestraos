@@ -411,7 +411,9 @@ router.get('/', async (req: Request, res: Response) => {
 // ---------------------------------------------------------------------------
 // The web's copy of the phone's history (watch_gateway GET /history), read through the ONE canonical service
 // (`approval.py history --json`, _canonical-approvals.readCanonicalHistory). Newest-ended first, paged by
-// `next_before` (pass it back as ?before=). Other query values: ?limit (1..200, default 50), ?since, ?agent.
+// (`next_before`, `next_before_id`): pass them back as ?before= & ?before_id=, a keyset cursor on (ended, id), so
+// rows that end on the same stamp are never skipped at a page boundary. ?before alone is a plain "ended before".
+// Other query values: ?limit (1..200, default 50), ?since, ?agent.
 
 /** One ended card on the web. `status` is the ledger's own word (answered, resumed, discarded, retired, submitted,
  *  ...); `outcome` is the one a UI draws. */
@@ -452,7 +454,10 @@ export function isoStamp(raw: string): string | null {
   return v;
 }
 
-/** ?limit / ?before / ?since / ?agent of a history request, or the 400's words. */
+/** A card id as a cursor: printable, no spaces, bounded. */
+const CURSOR_ID = /^[\x21-\x7e]{1,200}$/;
+
+/** ?limit / ?before / ?before_id / ?since / ?agent of a history request, or the 400's words. */
 export function parseHistoryQuery(query: Request['query']): { q: HistoryQuery } | { error: string } {
   const one = (k: string): string | undefined | null => {
     const v = query[k];
@@ -474,6 +479,12 @@ export function parseHistoryQuery(query: Request['query']): { q: HistoryQuery } 
     const stamp = v === null ? null : isoStamp(v);
     if (!stamp) return { error: `${k} must be an ISO 8601 date-time (e.g. 2026-12-04T15:00:00Z)` };
     q[k] = stamp;
+  }
+  const beforeId = one('before_id');
+  if (beforeId !== undefined) {
+    if (beforeId === null || !CURSOR_ID.test(beforeId)) return { error: 'before_id must be one card id' };
+    if (!q.before) return { error: 'before_id names a place only together with before (pass next_before and next_before_id)' };
+    q.before_id = beforeId;
   }
   const agent = one('agent');
   if (agent === null) return { error: 'agent must be one agent id' };
@@ -531,32 +542,39 @@ export function normalizeHistory(r: CanonicalHistoryRow, capable: boolean): Hist
   };
 }
 
+export interface HistoryPage { rows: CanonicalHistoryRow[]; next_before: string | null; next_before_id: string | null }
+
 /**
  * A page of history the caller may see. The operator: one read of `limit`. Anyone else: the rows whose asking
  * agent is in scope (canPrincipalSeeCard, the list's rule), filled from 200-row reads so a page is never short
- * because other agents' rows came first; after HISTORY_SCAN_PAGES reads, next_before is where the scan stopped.
- * next_before is the last row's ended stamp when the page is full, else null.
+ * because other agents' rows came first. Every read after the first continues from the last row read, by the
+ * keyset cursor (ended, id), so rows ending on one stamp are never skipped. The returned cursor is the last row's
+ * (ended, id) when the page is full, where the scan stopped after HISTORY_SCAN_PAGES reads, else both null.
  */
 export async function readVisibleHistory(
   read: (q: HistoryQuery) => Promise<CanonicalHistoryRow[]>,
   q: HistoryQuery,
   visible: ((r: CanonicalHistoryRow) => boolean) | null,
-): Promise<{ rows: CanonicalHistoryRow[]; next_before: string | null }> {
+): Promise<HistoryPage> {
   const pageSize = visible ? HISTORY_LIMIT_MAX : q.limit;
   const rows: CanonicalHistoryRow[] = [];
+  const none = { next_before: null, next_before_id: null };
   let before = q.before ?? null;
+  let beforeId = q.before ? (q.before_id ?? null) : null;
   for (let page = 0; page < HISTORY_SCAN_PAGES; page += 1) {
-    const batch = await read({ ...q, limit: pageSize, before });
+    const batch = await read({ ...q, limit: pageSize, before, before_id: beforeId });
     for (const r of batch) {
       if (visible && !visible(r)) continue;
       rows.push(r);
-      if (rows.length === q.limit) return { rows, next_before: endedAt(r) };
+      if (rows.length === q.limit) return { rows, next_before: endedAt(r), next_before_id: endedAt(r) ? r.id : null };
     }
-    if (batch.length < pageSize) return { rows, next_before: null };
-    before = endedAt(batch[batch.length - 1]);
-    if (!before) return { rows, next_before: null };
+    if (batch.length < pageSize) return { rows, ...none };
+    const last = batch[batch.length - 1];
+    before = endedAt(last);
+    beforeId = last.id;
+    if (!before) return { rows, ...none };
   }
-  return { rows, next_before: before };
+  return { rows, next_before: before, next_before_id: beforeId };
 }
 
 function weakEtag(json: string): string {
@@ -576,7 +594,7 @@ async function sendHistory(req: Request, res: Response, who: Principal): Promise
   const parsed = parseHistoryQuery(req.query);
   if ('error' in parsed) { res.status(400).json({ error: parsed.error }); return; }
   const visible = isUnscopedAdmin(who) ? null : (r: CanonicalHistoryRow) => canPrincipalSeeCard(who, r.from_agent);
-  let page: { rows: CanonicalHistoryRow[]; next_before: string | null };
+  let page: HistoryPage;
   try {
     page = await readVisibleHistory(readCanonicalHistory, parsed.q, visible);
   } catch (err: any) {
@@ -586,7 +604,9 @@ async function sendHistory(req: Request, res: Response, who: Principal): Promise
   }
   const capable = clientHydratesMultipart(req);
   const items = page.rows.map((r) => normalizeHistory(r, capable));
-  const json = JSON.stringify({ items, total: items.length, next_before: page.next_before });
+  const json = JSON.stringify({
+    items, total: items.length, next_before: page.next_before, next_before_id: page.next_before_id,
+  });
   const etag = weakEtag(json);
   res.set('ETag', etag);
   res.set('Cache-Control', 'private, no-cache');

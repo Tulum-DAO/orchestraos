@@ -255,6 +255,9 @@ export interface CanonicalHistoryRow extends CanonicalRow {
 export interface HistoryQuery {
   limit: number;
   before?: string | null;
+  /** With `before` only: the keyset cursor (ended, id) of a page's last row, so rows ending on one stamp are not
+   *  skipped at a page boundary. */
+  before_id?: string | null;
   since?: string | null;
   agent?: string | null;
 }
@@ -264,6 +267,7 @@ export interface HistoryQuery {
 export function canonicalHistoryArgv(q: HistoryQuery): string[] {
   const args = [APPROVAL_CLI, 'history', '--json', `--limit=${q.limit}`];
   if (q.before) args.push(`--before=${q.before}`);
+  if (q.before && q.before_id) args.push(`--before-id=${q.before_id}`);
   if (q.since) args.push(`--since=${q.since}`);
   if (q.agent) args.push(`--agent=${q.agent}`);
   return args;

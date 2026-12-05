@@ -221,3 +221,73 @@ def test_store_history_default_is_unchanged_for_the_gateway(env, ledger):
     # the keywords filter on the same ended stamp the ORDER BY uses, before the LIMIT
     assert [r["id"] for r in s.history(1, before=T4)] == [ledger["menu"]]
     assert [r["id"] for r in s.history(50, since=T4)] == [ledger["retired"], ledger["disc"]]
+
+
+# --- keyset paging by (ended, id) ---------------------------------------------------------------------------------
+TIE = "2026-12-08T10:00:00+00:00"
+
+
+@pytest.fixture()
+def ties(env):
+    """Three approvals and two questionnaires that all ended on ONE stamp, plus one earlier approval."""
+    from approval_schema import ApprovalStore
+    from questionnaire_schema import QuestionnaireStore
+    db = env["APPROVAL_DB_PATH"]
+    s = ApprovalStore(db); s.migrate()
+    q = QuestionnaireStore(db_path=db); q.migrate()
+    apr = [s.create(from_agent="gamma", question=f"tie {n}?", worker_kind="node", op_key=f"k-t{n}") for n in range(3)]
+    early = s.create(from_agent="gamma", question="earlier?", worker_kind="node", op_key="k-early")
+    qnr = [q.create(from_agent="gamma", title=f"tie survey {n}", op_key=f"q-t{n}",
+                    questions=[{"prompt": "x?", "kind": "free_text"}]) for n in range(2)]
+    for rid in apr:
+        _sql(db, "UPDATE approval_requests SET status='answered', answer='approve', answered_at=? WHERE id=?", [TIE, rid])
+    _sql(db, "UPDATE approval_requests SET status='answered', answer='deny', answered_at=? WHERE id=?", [T1, early])
+    for qid in qnr:
+        _sql(db, "UPDATE questionnaires SET status='submitted', submitted_at=? WHERE id=?", [TIE, qid])
+    return {"apr": apr, "qnr": qnr, "early": early}
+
+
+def _walk(fetch, n):
+    seen, cur = [], None
+    for _ in range(20):
+        page = fetch(n, cur)
+        seen += [r["id"] for r in page]
+        if len(page) < n:
+            return seen
+        cur = (_ended(page[-1]), page[-1]["id"])
+    raise AssertionError("did not finish")
+
+
+def test_cli_pages_split_inside_a_tie_lose_nothing(env, ties):
+    want = sorted(ties["apr"] + ties["qnr"], reverse=True) + [ties["early"]]   # one stamp: by id, descending
+    assert [r["id"] for r in _history(env)] == want
+    for n in (1, 2, 4):
+        got = _walk(lambda k, cur: _history(env, "--limit", str(k),
+                                            *(["--before", cur[0], "--before-id", cur[1]] if cur else [])), n)
+        assert got == want, n
+
+
+def test_store_cursor_inside_a_tie_for_approvals_and_questionnaires(env, ties):
+    from approval_schema import ApprovalStore
+    from questionnaire_schema import QuestionnaireStore
+    s = ApprovalStore(env["APPROVAL_DB_PATH"])
+    q = QuestionnaireStore(db_path=env["APPROVAL_DB_PATH"])
+    apr = sorted(ties["apr"], reverse=True) + [ties["early"]]
+    assert [r["id"] for r in s.history(50)] == apr
+    got = _walk(lambda k, cur: s.history(k, **({"before": cur[0], "before_id": cur[1]} if cur else {})), 1)
+    assert got == apr
+    qnr = sorted(ties["qnr"], reverse=True)
+    assert [r["id"] for r in q.history(50)] == qnr
+    first = q.history(1)
+    assert [r["id"] for r in first] == qnr[:1]
+    assert [r["id"] for r in q.history(1, before=TIE, before_id=first[0]["id"])] == qnr[1:]
+    # `before` alone keeps today's strict < : the whole tie is behind it
+    assert [r["id"] for r in s.history(50, before=TIE)] == [ties["early"]]
+    assert q.history(50, before=TIE) == []
+
+
+def test_before_id_needs_before(env, ties):
+    assert _cli(env, "history", "--json", "--before-id", ties["apr"][0], ok=False).returncode != 0
+    from approval_schema import ApprovalStore
+    with pytest.raises(ValueError):
+        ApprovalStore(env["APPROVAL_DB_PATH"]).history(5, before_id=ties["apr"][0])

@@ -1546,7 +1546,7 @@ class ApprovalStore:
                 "SELECT * FROM approval_requests WHERE status='pending' ORDER BY created_at ASC").fetchall()]
         finally:
             c.close()
-    def history(self, limit=50, agents=None, before=None, since=None):
+    def history(self, limit=50, agents=None, before=None, since=None, before_id=None):
         """Every decision the user actually acted on, newest-first (DEC-1786664626
         Q3/Q5 + the operator F2 'nothing expires; completed OR discarded'). Widened from
         answered/resumed only — a GM-authored menu answer that ended
@@ -1575,9 +1575,17 @@ class ApprovalStore:
                 only = f" AND from_agent IN ({','.join('?' for _ in agents)})" if agents else " AND 0"
                 args = agents
             # `before` / `since` (ISO strings, the web history's paging; approval.py history): on the SAME ended
-            # stamp the ORDER BY uses, before the LIMIT. `before` is exclusive (a page's last stamp starts the next
-            # page), `since` inclusive. None = no bound, so the gateway's history(limit) is unchanged.
-            if before is not None:
+            # stamp the ORDER BY uses, before the LIMIT. `before` is exclusive, `since` inclusive. `before_id`
+            # (with `before` only) makes the cursor the keyset (ended, id): rows that END ON THE SAME STAMP as a
+            # page's last row are not skipped. Ties order by id DESC everywhere, so a page cut inside a tie is
+            # well defined. None = no bound, so the gateway's history(limit) is unchanged but for that tiebreak.
+            if before_id is not None and before is None:
+                raise ValueError("before_id names a place only together with before")
+            if before is not None and before_id is not None:
+                # keyset (ended, id): the rest of the page's last stamp, then everything older
+                only += f" AND (COALESCE({ended}) < ? OR (COALESCE({ended}) = ? AND id < ?))"
+                args = list(args) + [before, before, before_id]
+            elif before is not None:
                 only += f" AND COALESCE({ended}) < ?"
                 args = list(args) + [before]
             if since is not None:
@@ -1587,7 +1595,7 @@ class ApprovalStore:
                 "SELECT * FROM approval_requests WHERE "
                 "(status IN ('answered','resumed','resolved_elsewhere','discarded','retired') "
                 "OR (status='resume_failed' AND answer IS NOT NULL))" + only +
-                f" ORDER BY COALESCE({ended}) DESC LIMIT ?",
+                f" ORDER BY COALESCE({ended}) DESC, id DESC LIMIT ?",
                 args + [int(limit)]).fetchall()]
         finally:
             c.close()
