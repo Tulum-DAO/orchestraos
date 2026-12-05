@@ -41,7 +41,10 @@ DEFAULT_DB = "~/.orchestra/state/accountability/obligations.db"
 QUIET_START_MIN = 22 * 60
 QUIET_END_MIN = 7 * 60 + 30
 OPEN_STATUSES = ("open", "offered", "declined", "handed", "delivered", "reply_offered")
-MATCHABLE_STATUSES = ("open", "offered", "declined", "handed")  # a delivered row is finished work
+MATCHABLE_STATUSES = ("open", "offered", "declined", "handed")  # card and link readers: delivered work is finished
+# A restated sighting still belongs on a delivered row (the outside act is not done yet).
+# done and dropped stay out: that obligation coming up again is new work.
+ATTACHABLE_STATUSES = MATCHABLE_STATUSES + ("delivered",)
 MATCH_RATIO = 0.72      # difflib ratio on normalised `what`
 MATCH_JACCARD = 0.5     # content-token overlap on `what`
 REMINDER_EVERY_S = 3 * 86400   # overdue: re-push the SAME card at overdue, then at most every 3 days
@@ -206,8 +209,8 @@ def find_match(con: sqlite3.Connection, person: str, what: str,
                direction: str = "promised") -> Optional[Dict[str, Any]]:
     pk = person_key(person)
     best, best_score = None, 0.0
-    marks = ",".join("?" * len(MATCHABLE_STATUSES))
-    for r in con.execute(f"SELECT * FROM obligations WHERE status IN ({marks})", MATCHABLE_STATUSES):
+    marks = ",".join("?" * len(ATTACHABLE_STATUSES))
+    for r in con.execute(f"SELECT * FROM obligations WHERE status IN ({marks})", ATTACHABLE_STATUSES):
         if not _same_person(pk, r["person_key"]) or not _same_side(direction, r["direction"]):
             continue
         s = similarity(what, r["what"])
@@ -248,9 +251,11 @@ def record(*, person: str, what: str, direction: str, source: str, source_ref: s
            replace_person: bool = False) -> Dict[str, Any]:
     """Record one sighting of an obligation. Returns {"id", "attached", "new_evidence"}.
 
-    The same `source_ref` twice is a no-op. A sighting that matches an open row (explicit
-    `match_id`, else same person + similar `what`) ATTACHES its evidence to that row and is
-    logged in attach_log; otherwise it becomes a new row. `similar=False` skips the same-person
+    The same `source_ref` twice is a no-op. A sighting that matches an open or delivered row
+    (explicit `match_id`, else same person + similar `what`) ATTACHES its evidence to that row
+    and is logged in attach_log; otherwise it becomes a new row. A delivered row stays
+    delivered: the attach does not reopen it, and does not set or replace its offer or owner.
+    A done or dropped row is not a match. `similar=False` skips the same-person
     fallback: the caller already chose (`match_id` or a new row). Attaching replaces
     `UNKNOWN_PERSON` when this sighting names someone, and `person_key` follows. A real name
     stays unless `replace_person` (the caller is the authority for that counterpart)."""
@@ -271,7 +276,7 @@ def record(*, person: str, what: str, direction: str, source: str, source_ref: s
             target, method, score = None, None, None
             if match_id:
                 r = con.execute("SELECT * FROM obligations WHERE id=?", (match_id,)).fetchone()
-                if (r is not None and r["status"] in MATCHABLE_STATUSES
+                if (r is not None and r["status"] in ATTACHABLE_STATUSES
                         and _same_side(direction, r["direction"])):
                     target, method, score = dict(r), "explicit", None
             if target is None and similar:
@@ -297,7 +302,10 @@ def record(*, person: str, what: str, direction: str, source: str, source_ref: s
                     vals += [person, person_key(person)]
                 if not target.get("by_when") and by_when:
                     sets.append("by_when=?"); vals.append(by_when)
-                if not target.get("card_id") and not target.get("offer") and offer:
+                # A delivered row keeps its offer and owner, even when both are empty.
+                # Filling them from the new sighting would be a second offer on finished work.
+                if (target.get("status") != "delivered" and not target.get("card_id")
+                        and not target.get("offer") and offer):
                     sets += ["offer=?", "owning_agent=?"]; vals += [offer, owning_agent]
                 con.execute(f"UPDATE obligations SET {', '.join(sets)} WHERE id=?", (*vals, oid))
                 con.execute("INSERT INTO attach_log (obligation_id, source, source_ref, method, score, at)"

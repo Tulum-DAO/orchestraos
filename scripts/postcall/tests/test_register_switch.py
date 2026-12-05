@@ -259,6 +259,27 @@ def test_a_restatement_of_finished_work_is_never_offered_again(led, world, monke
     assert [e.kind for e in world.sent].count("dispatch") == 1
 
 
+def test_a_second_call_restating_a_delivered_promise_adds_no_row_and_no_offer(led, world, monkeypatch):
+    # Same person, a similar promise, a different deliverable: the call linker does not
+    # treat it as the same commitment, so the register matcher is what must attach it.
+    _process(led, world, _two_items()[:1], monkeypatch)
+    (row,) = _rows(world)
+    offer = row["offer"]
+    acct.mark_delivered(row["id"], "apr_result_1", path=world.register_path)
+    again = [_calls.item("I'll get Dana the pricing deck today.", deliverable="deck notes",
+                         text="Get Dana the pricing deck today",
+                         agent_takeable=True, agent_work="send the pricing deck")]
+    assert acct.similarity(row["what"], again[0]["commitment_text"]) >= acct.MATCH_RATIO
+    _process(led, world, again, monkeypatch, call_id="pocket:c2", when="2026-12-04T19:00:00Z")
+    rows = _rows(world)
+    assert [r["id"] for r in rows] == [row["id"]]
+    got = acct.get(row["id"], path=world.register_path)
+    assert got["status"] == "delivered" and got["offer"] == offer
+    assert len(acct.evidence(row["id"], path=world.register_path)) == 2
+    pipeline.file_register(led, world, now=NOW)
+    assert [e for e in world.sent if e.kind == "offer"] == []
+
+
 def test_yes_dispatches_the_offer_on_the_row_not_an_older_items_work(led, world, monkeypatch):
     # A plain promise (no agent work) makes the row; a later message adds the offer to it.
     first = _calls.item(DECK)

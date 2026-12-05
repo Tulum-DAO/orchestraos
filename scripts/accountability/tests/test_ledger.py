@@ -175,6 +175,63 @@ def test_lifecycle_handed_delivered_done(db):
     assert ledger.open_obligations() == []
 
 
+def test_a_similar_sighting_attaches_to_a_delivered_row(db):
+    first = _rec(person="Dana Reyes", what="send the API notes to Dana Reyes", source_ref="call-del",
+                 offer="want an agent to send the API notes?", owning_agent="gm")
+    ledger.mark_offered(first["id"], "apr_card_del")
+    ledger.mark_handed(first["id"])
+    ledger.mark_delivered(first["id"], "apr_result_del", result_ref="notes/api.md")
+    before = ledger.get(first["id"])
+    restated = "get Dana Reyes the API notes and the built endpoint"
+    assert ledger.similarity(before["what"], restated) >= ledger.MATCH_RATIO
+    second = _rec(person="Dana Reyes", what=restated, source="intake:whatsapp", source_ref="wa:del",
+                  offer="want an agent to send them again?", owning_agent="other", by_when="2026-12-10")
+    assert second["attached"] is True and second["id"] == first["id"]
+    row = ledger.get(first["id"])
+    assert row["status"] == "delivered"
+    assert row["offer"] == before["offer"] and row["owning_agent"] == before["owning_agent"]
+    assert row["result_card_id"] == before["result_card_id"]
+    assert row["by_when"] == "2026-12-10"  # a blank due date may be filled; nothing else moves
+    assert ledger.needing_card() == []
+    assert len(ledger.open_obligations()) == 1
+    assert [e["source"] for e in ledger.evidence(first["id"])] == ["postcall", "intake:whatsapp"]
+    assert ledger.attach_log(first["id"])[-1]["method"] == "similarity"
+
+
+def test_an_explicit_match_attaches_to_a_delivered_row_without_an_offer(db):
+    first = _rec(person="Dana Reyes", source_ref="call-mid", what="send the pricing deck",
+                 offer=None, owning_agent=None)
+    ledger.mark_delivered(first["id"], "apr_result_mid")
+    second = _rec(source="intake:imessage", source_ref="im:mid", what="phrased as different work entirely",
+                  match_id=first["id"], offer="want an agent to send the pricing deck?", owning_agent="gm")
+    assert second["attached"] is True and second["id"] == first["id"]
+    row = ledger.get(first["id"])
+    assert row["status"] == "delivered"
+    assert row["offer"] is None and row["owning_agent"] is None
+    assert ledger.needing_card() == []
+    assert ledger.attach_log(first["id"])[-1]["method"] == "explicit"
+
+
+def test_a_done_row_is_new_work(db):
+    first = _rec(person="Dana Reyes", source_ref="call-done", what="send the pricing deck")
+    ledger.mark_done(first["id"])
+    second = _rec(person="Dana Reyes", source="intake:whatsapp", source_ref="wa:done",
+                  what="send the pricing deck")
+    assert second["attached"] is False and second["id"] != first["id"]
+    assert ledger.get(second["id"])["status"] == "open"
+    assert ledger.get(first["id"])["status"] == "done"
+
+
+def test_a_dropped_row_is_new_work_even_with_an_explicit_match(db):
+    first = _rec(person="Dana Reyes", source_ref="call-drop", what="send the pricing deck")
+    ledger.mark_dropped(first["id"])
+    second = _rec(person="Dana Reyes", source="intake:imessage", source_ref="im:drop",
+                  what="send the pricing deck", match_id=first["id"])
+    assert second["attached"] is False and second["id"] != first["id"]
+    assert ledger.get(second["id"])["status"] == "open"
+    assert ledger.get(first["id"])["status"] == "dropped"
+
+
 def test_db_file_is_private(db):
     import os
     import stat
