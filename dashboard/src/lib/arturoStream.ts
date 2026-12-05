@@ -240,7 +240,7 @@ export async function arturoTurn(
   ctx?: ArturoContext | null,
   opts: {
     onSent?: () => void;
-    brain?: { provider: string; model: string };
+    brain?: { provider: string; model: string } | null;
     onDelta?: (text: string) => void;
     onToolCall?: (call: ToolCallEvent) => void;
     onToolResult?: (result: ToolResultEvent) => void;
@@ -396,10 +396,14 @@ async function settleTurn(conversationId: string, turnId: string, signal: AbortS
  * does not pay for the process start (~0.6-1.2s, measured). Fire-and-forget: a prewarm that
  * fails only means the first turn starts the process itself, exactly as it did before.
  */
-export function arturoPrewarm(conversationId: string, brain?: { provider: string; model: string }): void {
+/** `savePick`: the picker changed; the server keeps `brain` (null = the default) as this principal's pick, so it
+ *  survives a browser that drops its storage before the next typed turn. */
+export function arturoPrewarm(conversationId: string, brain?: { provider: string; model: string } | null,
+                              savePick = false): void {
   if (!conversationId) return;
   const body: Record<string, unknown> = { conversation_id: conversationId };
   if (brain) body.brain = brain;
+  if (savePick) { body.save_pick = true; if (brain === null) body.brain = null; }
   try {
     void fetch('/api/arturo/text/prewarm', {
       method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),

@@ -17,7 +17,7 @@
  *     tell Arturo to stop focusing on this page, and it can be put back.
  */
 import { hydrateTurns, isBusy } from '../../lib/arturoResume';
-import { arturoTurn } from '../../lib/arturoStream';
+import { arturoTurn, arturoPrewarm } from '../../lib/arturoStream';
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { applyScreenAnswer, focusOf, getScreen, screenLabel, screenPayload, subscribeScreen } from '../../lib/screenCards';
 import JobTray from './JobTray';
@@ -55,7 +55,7 @@ import SpawnedAgentCard from './SpawnedAgentCard';
 import ModelPicker from '../kit/ModelPicker';
 import { useArturoBrain } from '../../stores/arturoBrain';
 import { useArturoUi } from '../../stores/arturoUi';
-import { brainFromThread, describeTurnError, toWireBrain } from '../../lib/arturoBrain';
+import { defaultTextBrain, describeTurnError, resumeBrain, turnWireBrain, VOICE_BRAIN_NOTE, type ArturoBrainChoice } from '../../lib/arturoBrain';
 import { choiceTitle } from '../../lib/modelTitle';
 import { brainProviderId, type HealthBrain } from '../../lib/brainLogo';
 import { arturoComposerText, arturoShownText } from '../../lib/arturoComposer';
@@ -131,6 +131,8 @@ export function ArturoPill() {
   // Which brain answers the next turn: the same Arturo-scoped choice the home uses.
   const brainChoice = useArturoBrain((s) => s.choice);
   const chooseBrain = useArturoBrain((s) => s.choose);
+  // A pick in the picker is saved on the server at once (save_pick), not only at the next typed turn.
+  const pickBrain = (c: ArturoBrainChoice | null) => { chooseBrain(c); arturoPrewarm(convId, turnWireBrain(c), true); };
   const [modelOpen, setModelOpen] = useState(false);
   // The brain chip in the composer: the model picker floats directly above it (as it does over an agent's pill).
   const brainChipRef = useRef<HTMLButtonElement>(null);
@@ -185,9 +187,11 @@ export function ArturoPill() {
     }).catch(() => {});
     return () => { alive = false; };
   }, []);
-  const brainProvider = brainProviderId(brainChoice, (health?.brain ?? null) as HealthBrain | null);
+  const textDefault = defaultTextBrain(health);
+  const brainProvider = brainProviderId(brainChoice ?? textDefault, (health?.brain ?? null) as HealthBrain | null);
   const brainLogo = brainProvider ? logos[brainProvider] : undefined;
-  const brainName = brainChoice ? choiceTitle(brainChoice) : brainLogo ? `${brainLogo.label} (default)` : 'the default brain';
+  const brainName = brainChoice ? choiceTitle(brainChoice) : textDefault ? `${choiceTitle(textDefault)} (default)`
+    : brainLogo ? `${brainLogo.label} (default)` : 'the default brain';
 
   // ── Live voice mode, IN THIS PANE ──────────────────────────────────
   // The shared call (hooks/useHandsFreeCall → lib/handsFree → lib/voiceSession → /api/voice/live →
@@ -249,9 +253,13 @@ export function ArturoPill() {
     const mine = ++resumeGen.current;
     const t = (await loadThreadPage(id))?.thread ?? null;   // its newest page; older ones load on scrolling up
     if (mine !== resumeGen.current) return;          // superseded by a send or a newer reload
-    // A thread the server knows answers on the brain it last used. A fresh thread (null) leaves
-    // the current choice alone: resume runs on every open, and must not undo a pick just made.
-    if (t) chooseBrain(brainFromThread(t, {}));
+    // A thread the server knows answers on the brain it last RECORDED. One with none (a voice call started it, or it
+    // ran on the default) leaves the current choice alone: resume runs on every open, and must not undo a pick.
+    if (t) {
+      const current = useArturoBrain.getState().choice;
+      const next = resumeBrain(current, t, {});
+      if (next !== current) chooseBrain(next);
+    }
     setTurns(hydratePane(t?.turns || []));
   }, [chooseBrain]);
 
@@ -318,7 +326,7 @@ export function ArturoPill() {
     setAttachments([]);
     // The card is the switch: present → this turn carries the page context; deleted → it does not.
     const body = pre ? `${pre}\n\n${text}` : text;
-    const turnBrain = toWireBrain(brainChoice);
+    const turnBrain = turnWireBrain(brainChoice);
     // The home's send path, streamed: one id for this send, so a busy conversation, a hop still starting, a dropped
     // stream or a 504 is resolved by asking the server what became of THIS send, never by sending it blind a second
     // time (DEC-1791518421640932).
@@ -580,8 +588,8 @@ export function ArturoPill() {
           above the brain chip (anchorRef), never mid-screen. */}
       <ModelPicker chooser="arturo" trigger={false} anchorRef={brainChipRef} placement="above" open={open && modelOpen} onOpenChange={setModelOpen}
         value={brainChoice ? { providerId: brainChoice.provider, modelId: brainChoice.model } : null}
-        onValueChange={(p) => chooseBrain({ provider: p.providerId, model: p.modelId, label: p.modelLabel })}
-        onPickDefault={() => chooseBrain(null)} />
+        onValueChange={(p) => pickBrain({ provider: p.providerId, model: p.modelId, label: p.modelLabel })}
+        onPickDefault={() => pickBrain(null)} note={VOICE_BRAIN_NOTE} />
     </>
   );
 }

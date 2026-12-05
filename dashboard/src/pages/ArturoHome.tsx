@@ -26,7 +26,7 @@ import { ArturoPanel } from '../components/arturo/ArturoPanel';
 import ModelPicker from '../components/kit/ModelPicker';
 import { useArturoBrain } from '../stores/arturoBrain';
 import { arturoTurn, arturoPrewarm } from '../lib/arturoStream';
-import { describeTurnError, toWireBrain } from '../lib/arturoBrain';
+import { defaultTextBrain, describeTurnError, toWireBrain, turnWireBrain, VOICE_BRAIN_NOTE, type ArturoBrainChoice } from '../lib/arturoBrain';
 import { choiceTitle } from '../lib/modelTitle';
 import { arturoHealth, runtimesAvailable, brainLabel, greeting, newConversationId,
   isStarting, isArturoDisabled, waitForArturo, STARTING_TEXT, ARTURO_DISABLED_TEXT, sendOutcomeText, firstStep, onboardingTurn, onboardingDone,
@@ -144,6 +144,8 @@ export default function ArturoHome() {
   const brainChipRef = useRef<HTMLButtonElement>(null);
   const brainChoice = useArturoBrain((s) => s.choice);
   const chooseBrain = useArturoBrain((s) => s.choose);
+  // A pick in the picker is saved on the server at once (save_pick), not only at the next typed turn.
+  const pickBrain = (c: ArturoBrainChoice | null) => { chooseBrain(c); arturoPrewarm(convId.current, turnWireBrain(c), true); };
   // The onboarding terminal. A first-time installer has NO CLI yet, so this is where they
   // install one. POST /api/agents/login-shell works with nothing installed, so it is
   // reachable BEFORE there is a brain to talk to — no chicken-and-egg.
@@ -444,7 +446,7 @@ export default function ArturoHome() {
     const sent = isOnboarding ? onboardingTurn('onboarding', withFiles) : withFiles;
     setAttachments([]);
     const onSent = () => patch(uid, { state: 'sent' });
-    const turnBrain = toWireBrain(brainChoice);
+    const turnBrain = turnWireBrain(brainChoice);
     // Stream the reply into the pending bubble as it is written. `streamed` is what the
     // operator has already read, so a failure can clear it rather than leave half a sentence.
     let streamed = '';
@@ -540,9 +542,12 @@ export default function ArturoHome() {
 
   const brain = health?.brain;
   const arturoDisabled = isArturoDisabled(health);
-  // The chip shows the CHOSEN brain when there is one; otherwise what the install defaults to.
-  const model = arturoDisabled ? 'turned off' : starting ? 'starting…' : brainChoice ? choiceTitle(brainChoice) : brainLabel(brain);
-  const eff = brainChoice ? 'CLI' : brain?.kind === 'runtime' ? 'CLI' : brain?.kind === 'api' ? 'API' : '';
+  // The chip shows the CHOSEN brain when there is one; otherwise what a typed turn defaults to (the install's
+  // typed-turn default when it has one, else its brain).
+  const textDefault = defaultTextBrain(health);
+  const model = arturoDisabled ? 'turned off' : starting ? 'starting…' : brainChoice ? choiceTitle(brainChoice)
+    : textDefault ? choiceTitle(textDefault) : brainLabel(brain);
+  const eff = brainChoice || textDefault ? 'CLI' : brain?.kind === 'runtime' ? 'CLI' : brain?.kind === 'api' ? 'API' : '';
   // Arturo's avatar works while a turn is in flight here or a call is live (agentState.ts adds its steps).
   useEffect(() => { setArturoActivity({ busy, inCall: call.inCall }); }, [busy, call.inCall]);
   useEffect(() => { if (brain) setArturoProvider(arturoProvider(brain, brainChoice)); }, [brain, brainChoice]);
@@ -749,8 +754,8 @@ export default function ArturoHome() {
           above the brain chip (anchorRef), never mid-screen. */}
       <ModelPicker chooser="arturo" trigger={false} anchorRef={brainChipRef} placement="above" open={modelOpen} onOpenChange={setModelOpen}
         value={brainChoice ? { providerId: brainChoice.provider, modelId: brainChoice.model } : null}
-        onValueChange={(p) => chooseBrain({ provider: p.providerId, model: p.modelId, label: p.modelLabel })}
-        onPickDefault={() => chooseBrain(null)} />
+        onValueChange={(p) => pickBrain({ provider: p.providerId, model: p.modelId, label: p.modelLabel })}
+        onPickDefault={() => pickBrain(null)} note={VOICE_BRAIN_NOTE} />
     </div>
   );
 }

@@ -13,7 +13,7 @@ import { assistantName } from './assistantName.ts';
 
 export interface ArturoBrain { kind: 'api' | 'runtime' | 'none'; runtime?: string; cli?: string; model: string; reason?: string; provider?: string }
 export interface ArturoStt { server: boolean; backend: 'local-whisper' | 'none'; state: 'ready' | 'warming' | 'not-installed' | 'off' | 'error'; reason?: string; install?: string; model?: string }
-export interface ArturoHealth { assistant_name?: string; live?: boolean; live_engine?: 'gemini' | 'relay' | null; onboarded?: boolean; onboarding_conversation?: string | null; operator?: OperatorFacts; ok: boolean; status?: number; brain?: ArturoBrain; brain_mode?: string; mode?: 'voice' | 'text-only'; voice?: boolean; stt?: ArturoStt; disabled?: boolean; error?: string }
+export interface ArturoHealth { assistant_name?: string; live?: boolean; live_engine?: 'gemini' | 'relay' | null; onboarded?: boolean; onboarding_conversation?: string | null; operator?: OperatorFacts; ok: boolean; status?: number; brain?: ArturoBrain; brain_mode?: string; text_default?: { provider: string; model: string } | null; mode?: 'voice' | 'text-only'; voice?: boolean; stt?: ArturoStt; disabled?: boolean; error?: string }
 /** A tap-to-pick card the BRAIN wrote with ask_choices: its options, and whether several may be picked.
  *  `note` is the server's own line (the starter team's cost), never the model's. */
 export type ChoiceCard = { options: string[]; multi: boolean; purpose: 'starter_team' | 'devices' | 'other'; note?: string; exclusive?: string;
@@ -60,7 +60,7 @@ export interface ArturoTextOptions {
    *  the honest "Sent" edge, before the reply (which can take a minute) comes back. */
   onSent?: () => void;
   /** This turn's brain, when the operator chose one (null/undefined = the default brain). */
-  brain?: { provider: string; model: string };
+  brain?: { provider: string; model: string } | null;
   /** This send's id (newTurnId), the SAME on every attempt of it: the server replays a send it has seen. */
   turnId?: string;
   /** Leaving the page abandons the request (the server's turn, if it started, still finishes and is kept). */
@@ -98,12 +98,12 @@ export function sendOutcomeText(r: { ok: boolean; error?: string }): string | nu
 
 /** The /api/arturo/text body. Context is a FIELD now; the proxy renders the same line
  *  contextLine() produced, after the onboarding marker, so model input is unchanged.
- *  `brain` is sent only when the operator chose one (DEC-1790669162399904 §1.5-1.6). */
+ *  `brain` = the operator's pick, null for an explicit default; left out, the server keeps the thread's brain. */
 export function buildTextBody(text: string, conversationId: string, ctx?: ArturoContext | null,
-                              brain?: { provider: string; model: string }, turnId?: string, cardAnswer?: CardAnswer): Record<string, unknown> {
+                              brain?: { provider: string; model: string } | null, turnId?: string, cardAnswer?: CardAnswer): Record<string, unknown> {
   const body: Record<string, unknown> = { text, conversation_id: conversationId };
   if (ctx) body.context = ctx;
-  if (brain) body.brain = brain;
+  if (brain !== undefined) body.brain = brain;   // null = an explicit default pick
   if (turnId) body.turn_id = turnId;
   if (cardAnswer) body.card_answer = cardAnswer;
   return body;

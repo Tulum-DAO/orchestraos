@@ -185,3 +185,16 @@ test('a choice card answer rides with the turn, rebuilt from known fields; a mal
     assert.equal(s2.length, 0);
   }
 });
+
+test('an explicit null brain (a default pick) is forwarded as null, so the thread forgets its brain', async () => {
+  const { deps, sent } = makeDeps();
+  await post(deps, { text: 'hi', conversation_id: 'c', brain: null });
+  assert.ok('brain' in sent[0].body);
+  assert.equal(sent[0].body.brain, null);
+});
+
+test('no brain field stays absent, so the thread keeps the brain it remembers', async () => {
+  const { deps, sent } = makeDeps();
+  await post(deps, { text: 'hi', conversation_id: 'c' });
+  assert.ok(!('brain' in sent[0].body));
+});

@@ -54,6 +54,16 @@ export async function listThreads(limit = 50, offset = 0): Promise<ThreadSummary
   } catch { return []; }
 }
 
+/** This principal's brain pick as the server keeps it (GET /threads brain_pick); null = none, or unreachable. */
+export async function loadServerBrainPick(): Promise<{ provider: string; model: string } | null> {
+  try {
+    const res = await fetch('/api/arturo/threads?limit=1');
+    if (!res.ok) return null;
+    const p = (await res.json())?.brain_pick;
+    return p && typeof p.provider === 'string' && p.provider ? { provider: p.provider, model: typeof p.model === 'string' ? p.model : '' } : null;
+  } catch { return null; }
+}
+
 /** One thread with its turns, for resuming it. null when it is gone or unreachable. */
 export async function loadThread(id: string): Promise<LoadedThread | null> {
   try {
