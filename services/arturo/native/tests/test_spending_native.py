@@ -493,7 +493,11 @@ def test_no_dollar_amount_from_a_result_reaches_any_log_line_or_ledger_row(track
     forms = _amount_forms(w["say"], r["say"])
     assert {"$1,500.00", "1500.00", "1500", "3187.45", "$5,200.00"} <= forms
     logged = "\n".join(all_logs.lines)
-    stored = json.dumps(t.ledger.calls())
+    # `created` is the ledger's wall clock, not text from a result: its digits (1796320063.3218002) held "1800" on CI.
+    # It must be a bare number, so no amount can ride in it; every other field is searched.
+    rows = t.ledger.calls()
+    assert all(type(r.pop("created")) is float for r in rows)
+    stored = json.dumps(rows)
     assert "[spending spending_add_transaction write] arg_keys=['amount', 'date', 'merchant', 'note'] outcome=ok" in logged
     for f in sorted(forms) + ["Zanzibar", "anniversary", "2026-11-18"]:
         assert f not in logged, f"{f!r} reached a log line"

@@ -20,7 +20,7 @@ import { testTmpDir } from '../lib/testTmp.js';
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'child_process';
-import { rmSync } from 'fs';
+import { existsSync, readFileSync, rmSync } from 'fs';
 
 const sock = testTmpDir('thishost-tmux-');
 const data = testTmpDir('thishost-data-');
@@ -34,6 +34,14 @@ let cm: typeof import('./cross-machine.js');
 
 before(async () => {
   tmux('new-session', '-d', '-s', 'gm', 'sleep 300');
+  // new-session returns once the pane's child is FORKED, not once it has exec'd `sleep`: until the exec the pane's
+  // foreground process is a copy of the tmux server, and #{pane_current_command} says "tmux" (CI, 12-03, three runs:
+  // 'tmux' !== 'sleep'). Wait for the exec, read from /proc, not through the code under test. Bounded: a shell that
+  // never execs its last command (dash as $SHELL) stays "sh", and the paneCommand test then names what it saw.
+  const pid = tmux('display-message', '-p', '-t', '=gm:', '#{pane_pid}').trim();
+  const comm = () => { try { return readFileSync(`/proc/${pid}/comm`, 'utf-8').trim(); } catch { return null; } };
+  const deadline = Date.now() + 10_000;
+  while (existsSync('/proc/self') && comm() !== 'sleep' && Date.now() < deadline) await new Promise((r) => setTimeout(r, 10));
   cm = await import('./cross-machine.js');
 });
 
