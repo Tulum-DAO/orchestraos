@@ -25,7 +25,7 @@ RARE_DF = 3            # a word in at most this many seat titles is distinctive
 MIN_HITS = 2
 # Words too common in fleet titles or obligations to say anything about ownership.
 _GENERIC = {"build", "page", "user", "users", "setting", "account", "test", "plan", "review",
-            "answer", "deliver", "create", "intent", "audience", "shaw", "personal", "business",
+            "answer", "deliver", "create", "intent", "audience", "owner", "personal", "business",
             "whether", "decide", "take", "look", "make", "with", "from", "into", "next", "days",
             "public", "app", "site", "tool", "fix", "issue", "flow", "data", "list", "new", "open",
             "run", "task", "work", "seat", "agent", "dev", "lead", "call", "email", "text", "turn"}
@@ -77,7 +77,8 @@ def _seat_titles() -> List[Dict[str, Any]]:
 
 
 def _content(tokens: set) -> set:
-    return {t for t in tokens if (len(t) >= 4 or t in _SHORT_OK) and t not in _GENERIC}
+    owner = {w.lower() for n in (os.environ.get("OWNER_NAMES") or "").split(",") for w in n.split()}
+    return {t for t in tokens if (len(t) >= 4 or t in _SHORT_OK) and t not in _GENERIC and t not in owner}
 
 
 def _hits(what_tokens: set, title_tokens: set) -> List[str]:

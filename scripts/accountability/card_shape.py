@@ -183,5 +183,7 @@ def result_card(row: Dict[str, Any], *, summary: str, link: str = "", reply_text
         options = [o.format(first=first_name(row.get("person"))) for o in REPLY_OPTIONS_MANUAL]
     if given:
         options = list(given)
+        if reply_text and send_armed and REPLY_OPTIONS_ARMED[0] not in options:
+            options = [REPLY_OPTIONS_ARMED[0]] + options   # an armed card always offers the send first
     return {"question": f"Done: {row['what']} \u2014 review?", "summary": "\n".join(parts),
             "options": clean_options(options)}

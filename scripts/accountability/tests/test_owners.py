@@ -22,7 +22,7 @@ def fleet(tmp_path, monkeypatch):
             "# intentmagic-topics-api: the intent-topics endpoint for partners"),
         "intentmagic-branding": ("pm-intentmagic", "online", "# intentmagic-branding: logo and brand colors"),
         "old-trial-seat": ("pm-intentmagic", "retired", "# old-trial-seat: trial signup flow v0"),
-        "pm-conviction": ("gm", "online", "# pm-conviction: Glenn's lead batches and SMS outreach"),
+        "pm-conviction": ("gm", "online", "# pm-conviction: a client's lead batches and SMS outreach"),
     }
     reg = {"agents": {}}
     for name, (parent, status, title) in seats.items():
@@ -38,13 +38,13 @@ def fleet(tmp_path, monkeypatch):
 
 def test_work_a_live_seat_already_owns_goes_to_its_pm(fleet):
     hit = owners.owner_of("launch-readiness checklist and QA test plan for the trial signup",
-                          "Ivonne Cruz")
+                          "Lee Park")
     assert hit["seat"] == "pm-intentmagic"
     assert "intentmagic-self-serve-trial" in hit["evidence"]
 
 
 def test_unrelated_work_has_no_owner(fleet):
-    assert owners.owner_of("research January events in Tulum", "Sanjay Bhatia") is None
+    assert owners.owner_of("research January events in Lisbon", "Dana Reyes") is None
 
 
 def test_one_shared_word_is_not_ownership(fleet):
@@ -65,7 +65,7 @@ def test_register_row_already_handed_names_its_owner(fleet):
 
 
 def test_route_marks_the_row_handed_to_the_owner_and_cards_nothing(fleet):
-    r = ledger.record(person="Ivonne Cruz", what="QA test plan for the trial signup launch",
+    r = ledger.record(person="Lee Park", what="QA test plan for the trial signup launch",
                       direction="asked", source="intake:whatsapp", source_ref="wa:1",
                       offer="want an agent to write the QA plan?", owning_agent="gm")
     row = ledger.needing_card()[0]

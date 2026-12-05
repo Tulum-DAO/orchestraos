@@ -119,3 +119,9 @@ def test_result_card_hides_server_paths_shaw_cannot_open():
     assert "/srv/agent" not in local["summary"]
     web = card_shape.result_card(ROW, summary="s", link="https://example.netlify.app", decide_by="x")
     assert "Where: https://example.netlify.app" in web["summary"]
+
+
+def test_armed_card_keeps_send_first_with_caller_options():
+    c = card_shape.result_card(ROW, summary="s", reply_text="hi", decide_by="x", send_armed=True,
+                               options=["Make the reply shorter", "Not now"])
+    assert c["options"][0] == "Send this reply"

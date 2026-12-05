@@ -43,8 +43,8 @@ QUIET_END_MIN = 7 * 60 + 30
 OPEN_STATUSES = ("open", "offered", "declined", "handed", "delivered", "reply_offered")
 MATCHABLE_STATUSES = ("open", "offered", "declined", "handed")
 # Finished work still absorbs a follow-up about the SAME thing for a while (Shaw 2026-12-01: a
-# second Sanjay message re-carded work already delivered). Older than the window = a new ask.
-FINISHED_STATUSES = ("delivered", "reply_offered", "done")
+# second message from a contact re-carded work already delivered). Older than the window = a new ask.
+FINISHED_STATUSES = ("delivered", "reply_offered")  # done = the outside act happened: a new sighting is new work
 FOLLOW_UP_WINDOW_S = 14 * 86400
 MATCH_RATIO = 0.72      # difflib ratio on normalised `what`
 MATCH_JACCARD = 0.5     # content-token overlap on `what`
@@ -210,7 +210,11 @@ def similarity(a: str, b: str) -> float:
 
 
 def _last_seen(con: sqlite3.Connection, oid: str) -> int:
-    r = con.execute("SELECT MAX(ts) FROM evidence WHERE obligation_id=?", (oid,)).fetchone()
+    """Newest REAL evidence: follow-ups absorbed by a finished row never extend its window (else
+    a weekly ask restarts the 14 days forever and every repeat is lost)."""
+    r = con.execute("SELECT MAX(ts) FROM evidence e WHERE obligation_id=? AND NOT EXISTS ("
+                    " SELECT 1 FROM attach_log a WHERE a.obligation_id=e.obligation_id"
+                    " AND a.source_ref=e.source_ref AND a.method='follow_up')", (oid,)).fetchone()
     return int(r[0] or 0)
 
 
@@ -292,15 +296,18 @@ def record(*, person: str, what: str, direction: str, source: str, source_ref: s
             if hit:
                 return {"id": hit[0], "attached": False, "new_evidence": False}
             target, method, score = None, None, None
+            seen = ts if ts is not None else now   # no sighting time: it is being seen now
             if match_id:
                 r = con.execute("SELECT * FROM obligations WHERE id=?", (match_id,)).fetchone()
-                if (r is not None and _can_absorb(con, r, ts)
+                if (r is not None and _can_absorb(con, r, seen)
                         and _same_side(direction, r["direction"])):
                     target, method, score = dict(r), "explicit", None
             if target is None and similar:
-                m = find_match(con, person, what, direction, ts=ts)
+                m = find_match(con, person, what, direction, ts=seen)
                 if m:
                     target, method, score = m["row"], "similarity", m["score"]
+            if target is not None and target["status"] in FINISHED_STATUSES:
+                method = "follow_up"   # never extends the finished row's window (_last_seen)
             if target is None:
                 oid = _new_id(person, what, source_ref)
                 con.execute(
