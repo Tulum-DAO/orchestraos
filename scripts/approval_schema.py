@@ -1546,7 +1546,7 @@ class ApprovalStore:
                 "SELECT * FROM approval_requests WHERE status='pending' ORDER BY created_at ASC").fetchall()]
         finally:
             c.close()
-    def history(self, limit=50, agents=None):
+    def history(self, limit=50, agents=None, before=None, since=None):
         """Every decision the user actually acted on, newest-first (DEC-1786664626
         Q3/Q5 + the operator F2 'nothing expires; completed OR discarded'). Widened from
         answered/resumed only — a GM-authored menu answer that ended
@@ -1574,6 +1574,15 @@ class ApprovalStore:
                 agents = list(agents)
                 only = f" AND from_agent IN ({','.join('?' for _ in agents)})" if agents else " AND 0"
                 args = agents
+            # `before` / `since` (ISO strings, the web history's paging; approval.py history): on the SAME ended
+            # stamp the ORDER BY uses, before the LIMIT. `before` is exclusive (a page's last stamp starts the next
+            # page), `since` inclusive. None = no bound, so the gateway's history(limit) is unchanged.
+            if before is not None:
+                only += f" AND COALESCE({ended}) < ?"
+                args = list(args) + [before]
+            if since is not None:
+                only += f" AND COALESCE({ended}) >= ?"
+                args = list(args) + [since]
             return [dict(r) for r in c.execute(
                 "SELECT * FROM approval_requests WHERE "
                 "(status IN ('answered','resumed','resolved_elsewhere','discarded','retired') "

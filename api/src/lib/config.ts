@@ -34,6 +34,10 @@ export interface OrchestraConfig {
   vpsHostname: string;
   remoteAuthHost: string;
   operatorId: string;
+  /** `[operator] timezone` (IANA), '' when unset. */
+  operatorTimezone: string;
+  /** `[operator.zone_labels]`: the zone words your cards write after a time (e.g. a city), each to an IANA zone. */
+  zoneLabels: Record<string, string>;
   runtimesEnabled: string[];
   rotationBeatEnabled: boolean;
   rotationBusBeatIntervalSeconds: number;
@@ -176,6 +180,11 @@ export function loadConfig(): OrchestraConfig {
     vpsHostname: (raw.machines && raw.machines.vps_hostname) || '',
     remoteAuthHost: (raw.machines && raw.machines.remote_auth_host) || '',
     operatorId: (raw.operator && raw.operator.id) || 'operator',
+    operatorTimezone: (raw.operator && typeof raw.operator.timezone === 'string' && raw.operator.timezone) || '',
+    zoneLabels: (raw.operator && raw.operator.zone_labels && typeof raw.operator.zone_labels === 'object')
+      ? Object.fromEntries(Object.entries(raw.operator.zone_labels as Record<string, unknown>)
+        .filter(([, v]) => typeof v === 'string' && v) as [string, string][])
+      : {},
     showUnregisteredSessions: Boolean(raw.dashboard && raw.dashboard.show_unregistered_sessions),
     runtimesEnabled: requireKey(raw, ['runtimes', 'enabled'], 'runtimes') as string[],
     rotationBeatEnabled: rotation.beat_enabled ?? true,

@@ -603,10 +603,12 @@ class QuestionnaireStore:
         finally:
             c.close()
 
-    def history(self, limit=50, agents=None):
+    def history(self, limit=50, agents=None, before=None, since=None):
         """R8 everything-to-history: containers that reached a the operator-visible end
         (submitted/resumed, discarded, and retired by author/gm), newest-ended-first.
-        `agents` (attention list, a scoped member): only those authors, filtered before the limit."""
+        `agents` (attention list, a scoped member): only those authors, filtered before the limit.
+        `before` (exclusive) / `since` (inclusive), ISO strings: on the ended stamp the ORDER BY uses, before the
+        limit (approval.py history, the web's paging). None = no bound, as before."""
         c = self._conn()
         try:
             out = []
@@ -618,6 +620,12 @@ class QuestionnaireStore:
                 agents = list(agents)
                 only = f" AND from_agent IN ({','.join('?' for _ in agents)})" if agents else " AND 0"
                 args = agents
+            if before is not None:
+                only += f" AND COALESCE({ended}) < ?"
+                args = list(args) + [before]
+            if since is not None:
+                only += f" AND COALESCE({ended}) >= ?"
+                args = list(args) + [since]
             for q in c.execute(
                     "SELECT * FROM questionnaires "
                     "WHERE status IN ('submitted','resumed','discarded','retired')" + only +

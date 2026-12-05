@@ -127,6 +127,11 @@ id = "operator"
 # every time they show you to it. Empty = they show UTC and label it "UTC". Not detected
 # from the server on purpose: a cloud server usually runs in UTC, not where you are.
 timezone = ""
+# The zone words your decision cards write after a time ("Decide by: Fri 18:00 <word>"), each to an IANA zone,
+# so the dashboard can count down to it. ET, CT, MT, PT and UTC are built in; a time with no word uses
+# `timezone` above. Uncomment and name your own, e.g. a city:
+# [operator.zone_labels]
+# Home = "America/Cancun"
 
 [messages]
 # The ONE tenant every message is written under (msg_store send, the Grok mail watcher, Arturo).
