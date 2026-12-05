@@ -91,6 +91,18 @@ function agentsWithOwnVoice(dataDir: string, vendor: string): number {
 }
 
 const configText = (ctx: SettingsCtx) => fs.readFileSync(ctx.configPath, 'utf-8');
+/** `[operator.zone_labels]`: the zone words cards write after a time (e.g. a city), each to an IANA zone. Read from the
+ *  file on every call (not the API's cached config), so the row shows what is on disk; an entry that is not a word to a
+ *  real zone is left out. */
+function zoneLabels(ctx: SettingsCtx): Record<string, string> {
+  try {
+    const z = (toml.parse(configText(ctx)) as any)?.operator?.zone_labels;
+    if (!z || typeof z !== 'object' || Array.isArray(z)) return {};
+    return Object.fromEntries(Object.entries(z as Record<string, unknown>)
+      .filter(([k, v]) => k.trim() !== '' && typeof v === 'string' && v !== '' && isTimeZone(v)) as [string, string][]);
+  } catch { return {}; }
+}
+
 function contextCeilingPct(ctx: SettingsCtx): number {
   try {
     const v = (toml.parse(configText(ctx)) as any)?.rotation?.ctx_ceiling_pct;
@@ -164,6 +176,16 @@ export const SETTINGS: readonly SettingEntry[] = [
     },
     // Checked: a shape the line editor can't handle is refused with a reason (502) and the file is left as it was.
     write: async (c, v) => writeFileKeepingMode(c.configPath, setTomlStringChecked(configText(c), 'operator', 'timezone', v as string)),
+  },
+  {
+    // Read-only: lets the dashboard name the install zone with the word cards use (a city) rather than the IANA name.
+    key: 'general.zoneLabels', section: 'general', scope: 'everyone', admin: false, readOnly: true,
+    store: 'orchestra.toml [operator.zone_labels]',
+    validate: () => 'This setting is read-only',
+    read: async (c) => {
+      const v = zoneLabels(c);
+      return { value: v, source: Object.keys(v).length ? 'store' : 'builtin' };
+    },
   },
   {
     key: 'voice.provider', section: 'voice', scope: 'everyone', admin: true,
