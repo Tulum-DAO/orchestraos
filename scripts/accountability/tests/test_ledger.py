@@ -210,6 +210,33 @@ def test_overdue_reminder_same_card_every_three_days(db):
     assert "OVERDUE" in u
 
 
+def test_overdue_reply_offered_repushes_the_result_card(db):
+    # Finished work with a reply waiting on the owner to send it is still the owner's move: an
+    # overdue row re-pushes its RESULT card (the one holding the reply), same 3-day cadence.
+    r = _rec(by_when="2026-12-02")
+    ledger.mark_offered(r["id"], "apr_offer_1")
+    ledger.mark_handed(r["id"])
+    ledger.mark_delivered(r["id"], "apr_result_1")
+    assert ledger.reminders_due(now=_ts(2026, 12, 3, 9), tz=TZ, include_results=True) == []  # no reply yet
+    ledger.mark_reply_offered(r["id"])
+    assert ledger.reminders_due(now=_ts(2026, 12, 3, 9), tz=TZ) == []  # opt-in: only the result card's author
+    due = ledger.reminders_due(now=_ts(2026, 12, 3, 9), tz=TZ, include_results=True)
+    assert [(d["id"], d["remind_card"]) for d in due] == [(r["id"], "apr_result_1")]
+    assert due[0]["card_id"] == "apr_offer_1"                         # the row itself is unchanged
+    ledger.mark_reminded(r["id"], now=_ts(2026, 12, 3, 9))
+    assert ledger.reminders_due(now=_ts(2026, 12, 5, 9), tz=TZ, include_results=True) == []  # < 3 days
+    assert ledger.reminders_due(now=_ts(2026, 12, 6, 9), tz=TZ, include_results=True)        # 3 days later
+    ledger.mark_done(r["id"])
+    assert ledger.reminders_due(now=_ts(2026, 12, 9, 9), tz=TZ, include_results=True) == []  # sent
+
+
+def test_offered_row_reminds_its_offer_card(db):
+    r = _rec(by_when="2026-12-02")
+    ledger.mark_offered(r["id"], "apr_offer_1")
+    due = ledger.reminders_due(now=_ts(2026, 12, 3, 9), tz=TZ)
+    assert [d["remind_card"] for d in due] == ["apr_offer_1"]
+
+
 def test_later_due_clears_last_reminded_and_leaves_reminders(db):
     r = _rec(by_when="2026-12-02")
     ledger.mark_offered(r["id"], "apr_card_1")
