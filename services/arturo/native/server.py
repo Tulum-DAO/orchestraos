@@ -75,6 +75,18 @@ BACKEND_FALLBACK_WINDOW_S = 15.0   # a fresh session only at the start: later it
 BACKEND_REJECTED_REASON = "Arturo lost his connection to his tools: please call back"
 BACKEND_REJECTED_LINE = ("The connection to your tools was lost in this call. Say exactly this, once, and nothing else: "
                          "\"I've lost my connection to my tools; please call back.\"")
+# DEAD AIR (call native-bfc662708a87, 2026-12-04: both tools done at 16:35:55, a late result went in as a note that
+# nothing made GPT-Live voice, then 65 s of silence): this long with Arturo silent while the caller's ask is unanswered
+# or work is still out, the model is told once to answer or say what it is waiting on.
+DEAD_AIR_S = float(os.environ.get("ARTURO_NATIVE_DEAD_AIR_S", "20"))
+# the caller asked for the pause, or closed: their silence is not Arturo's dead air ("hold on, let me find it")
+_PAUSE_ASKED = re.compile(r"\b(?:hold on|hang on|one sec(?:ond)?|give me a (?:sec(?:ond)?|minute|moment)|wait a "
+                          r"(?:sec(?:ond)?|minute)|let me (?:find|look|check|grab|think)|that'?s (?:all|it)|bye)\b|"
+                          r"^\W*(?:ok(?:ay)?|thanks|thank you|got it|cool|great|perfect)\W*(?:thanks|thank you)?\W*$",
+                          re.I)
+DEAD_AIR_MAX = 3            # nudges (and idle-clock extensions) per call; then the normal idle hang-up runs: no loop
+DEAD_AIR_LINE = ("You have said nothing for {s:.0f} seconds{ask}. Answer now from what you have, or say in one short "
+                 "sentence what you are still waiting on.")
 NO_INPUT_S = 6.0           # gm msg_5b124db0: a live call this old with no input tells the client why it is silent
 _WAKE = object()                 # sender-queue token: the caller's words are waiting in NativeCall._fast
 DOWNLINK_WARN_S = float(os.environ.get("ARTURO_NATIVE_DOWNLINK_WARN_S", "2.0"))
@@ -423,6 +435,9 @@ class NativeCall:
         self.forced_barges = 0
         self.barge_dropped_s = 0.0
         self._out_speech_t = 0.0
+        self.dead_air = []                              # one row per nudge: {"waited_s", "what"}
+        self._dead_air_from = None                      # the silent stretch already nudged (its start, monotonic)
+        self._out_play_end = 0.0                        # when Arturo's last speech frame finishes playing on the phone
         # 10-16 call native-c2e8af2f7a10: OpenAI billed 0.0 s and nothing here could say where the audio stopped.
         self.up_frames = self.up_bytes = self.up_pre_start = 0
         self.up_speech_s = 0.0
@@ -524,6 +539,11 @@ class NativeCall:
             return
         if isinstance(msg, (bytes, bytearray)):
             self.downlink.enqueue(msg)
+            from services.arturo import openai_live
+            if openai_live.is_speech(msg):                      # the paced backlog plays on after the model stops
+                now = time.monotonic()
+                ahead = max(0.0, (self.downlink.next_due or now) - now)
+                self._out_play_end = now + ahead + self.downlink.queued_s
             if self._turn_open is not None and self._turn_frame is None:
                 self._turn_frame = msg                            # this utterance's first frame to the phone
         self.out.put_nowait(msg)
@@ -1313,6 +1333,8 @@ class NativeCall:
                 self.emit(pcm)
             self._check_barge()
             self._check_no_input()
+            if n % 20 == 0:
+                self._check_dead_air(time.monotonic())
             if await self._check_backend_rejected(time.monotonic()):
                 break
             self._flush_context()
@@ -1358,6 +1380,47 @@ class NativeCall:
                 "first_frame_s": self.up_first_s, "provider_started": st.get("started"),
                 "appends_sent": st.get("appends_sent"), "pending_s": st.get("pending_s"),
                 "pump_alive": st.get("pump_alive")}
+
+    def _check_dead_air(self, now):
+        """Once per silent stretch: DEAD_AIR_S with neither side speaking while the caller's last ask has only fillers
+        after it, or a delegation / handed-over tool is still out -> one thinking note (the append kind GPT-Live was
+        measured to voice) telling Arturo to answer or say what he is waiting on. It also counts as activity, so the
+        idle hang-up never ends a call Arturo is still working on."""
+        if self.mode != "live" or self.driver is None or self.t0 is None or not self.session.started:
+            return
+        if getattr(self.driver, "disconnected", False):
+            return
+        if self.session.assistant_speaking or self.session.user_speaking:
+            return
+        if len(self.dead_air) >= DEAD_AIR_MAX:
+            return
+        since = max(self._out_speech_t, self._out_play_end, self._voiced_end or 0.0,
+                    getattr(self.session, "_last_user_t", None) or 0.0, self.t0)
+        if now - since < DEAD_AIR_S or self._dead_air_from == since:
+            return
+        ask = " ".join((self.last_ask or "").split())
+        what = []
+        if ask and only_fillers(self.said_after_ask) and not _PAUSE_ASKED.search(ask):
+            what.append("unanswered ask")
+        if self.session._busy(self.session.clock() + 1):
+            what.append("delegation out")
+        running = getattr(self.session.orchestra, "accepted_running", None)
+        if running is not None and running():
+            what.append("tool running")
+        if not what:
+            return
+        self._dead_air_from = since
+        waited = now - since
+        try:
+            self.driver.send(protocol.thinking_append(DEAD_AIR_LINE.format(
+                s=waited, ask=f". The caller asked: {ask[:200]!r}" if ask else "")))
+        except TransportDown:                       # the provider socket dropped: end the call, never kill the tick
+            asyncio.ensure_future(self.close("connection lost"))
+            return
+        self.spend.activity()
+        self.dead_air.append({"waited_s": round(waited, 1), "what": what})
+        log.warning(f"native {self.binding.conversation_id}: DEAD-AIR nudge_n={len(self.dead_air)} "
+                    f"waited_s={waited:.1f} what={','.join(what)} ask={ask[:120]!r}")
 
     def _check_no_input(self):
         """Once, NO_INPUT_S into a live call: no audio from the client, or audio the provider never got."""
@@ -1465,7 +1528,7 @@ class NativeCall:
             self.server.calls.pop(self.binding.conversation_id, None)
         log.info(f"native {self.binding.conversation_id}: END reason={reason!r} billed_s={billed} "
                  f"usd={self.spend.usd(billed)} tools={len(rep['tool_calls'])} CLAIM-UNBACKED={len(self.gate.blocks)} "
-                 f"CLAIM-GATE-LATE={self.gate.late} hold_s={self.gate.hold_s} forced_barges={self.forced_barges} "
+                 f"CLAIM-GATE-LATE={self.gate.late} DEAD-AIR={len(self.dead_air)} hold_s={self.gate.hold_s} forced_barges={self.forced_barges} "
                  f"uplink_frames={rep['uplink']['frames']} uplink_s={rep['uplink']['audio_s']} "
                  f"speech_s={rep['uplink']['speech_s']} pre_start={rep['uplink']['pre_start_frames']} "
                  f"appends_sent={rep['uplink']['appends_sent']} pending_s={rep['uplink']['pending_s']} "
@@ -1482,7 +1545,7 @@ class NativeCall:
             running = [h["name"] for h in rep.get("handed_over") or [] if h["call_id"] not in late]
             row = miss_row(self.binding.conversation_id, getattr(self, "last_ask", ""),
                            getattr(self, "said_after_ask", ""), ran, running, len(self.gate.blocks),
-                           claims_late_kept=self.gate.late_kept)
+                           claims_late_kept=self.gate.late_kept, dead_air=len(getattr(self, "dead_air", [])))
             if row:
                 await asyncio.get_running_loop().run_in_executor(self.server.connect_pool, record_miss, row)
                 log.info(f"native {self.binding.conversation_id}: MISS {row['why']}")
@@ -1522,7 +1585,8 @@ def only_fillers(said):
     return all(_FILLER.match(p) for p in parts if p)
 
 
-def miss_row(call_id, ask, said_after, tools, still_running, claims_withdrawn, now=None, claims_late_kept=0):
+def miss_row(call_id, ask, said_after, tools, still_running, claims_withdrawn, now=None, claims_late_kept=0,
+             dead_air=0):
     """The ledger row for a call that ended with its ask unanswered, a tool still running, or a reply withdrawn by the
     claim gate; None when the call did what was asked."""
     why = []
@@ -1534,6 +1598,8 @@ def miss_row(call_id, ask, said_after, tools, still_running, claims_withdrawn, n
     if claims_withdrawn:
         why.append(f"{claims_withdrawn} repl{'y' if claims_withdrawn == 1 else 'ies'} withdrawn by the claim gate"
                    + (f" ({claims_late_kept} after part was spoken: the spoken words kept)" if claims_late_kept else ""))
+    if dead_air:
+        why.append(f"Arturo went silent {DEAD_AIR_S:.0f} s+ while working, {dead_air} time{'s' if dead_air > 1 else ''}")
     if not why:
         return None
     last = (said_after or "").strip().splitlines()[-1].strip() if (said_after or "").strip() else ""
@@ -1544,7 +1610,7 @@ def miss_row(call_id, ask, said_after, tools, still_running, claims_withdrawn, n
     ran = [f"{t} (still running at hang-up)" if t in still_running else t for t in tools]
     return {"ts": ts, "call_id": call_id, "ask": " ".join((ask or "").split())[:300], "what_ran": ran,
             "outcome": outcome, "why": "; ".join(why), "claims_withdrawn": claims_withdrawn,
-            "claims_late_kept": claims_late_kept, "fix_owner": None, "filed_by": "native"}
+            "claims_late_kept": claims_late_kept, "dead_air": dead_air, "fix_owner": None, "filed_by": "native"}
 
 
 def _misses_path():
