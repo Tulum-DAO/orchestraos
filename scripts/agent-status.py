@@ -115,6 +115,21 @@ def deriver_status_disabled() -> bool:
     return os.path.exists(deriver_status_kill_file())
 
 
+# Kept in step with scripts/agent_model.py (switching_marker_path, SWITCHING_MARKER_MAX_S); this module stays
+# import-light, so it reads the file itself.
+SWITCHING_MARKER_MAX_S = 60.0
+
+
+def _gateway_switching(session, now) -> bool:
+    """True while the gateway's model switch holds this seat (a fresh state/model-switching/<session>.json)."""
+    try:
+        with open(os.path.join(ORCH_DIR, "state", "model-switching", f"{session}.json")) as f:
+            ts = float(json.load(f).get("ts"))
+    except (OSError, ValueError, TypeError, AttributeError):
+        return False
+    return 0 <= now - ts <= SWITCHING_MARKER_MAX_S
+
+
 def _deriver_lookup(session, now):
     """Return (mapped_state, deriver_state, age_s) if a FRESH deriver status
     exists for this session, else None (=> TTL fallback). Does NOT look at the kill
@@ -2051,6 +2066,12 @@ def get_agent_status(session: str, deriver: bool = True) -> dict:
         }
 
     screen = parse_status(raw, runtime=proc.get('runtime'))
+    if screen.get('state') == 'waiting_permission' and _gateway_switching(session, now):
+        # The gateway's own /model switch opened this confirm dialog and answers it itself (scripts/agent_model.py
+        # switch_live): nobody needs to answer it, so the seat reads as busy switching, not as needing you.
+        # Its menu is the switch's too: no bridge card, no "On screen" prompt for a dialog that closes in a second.
+        screen = {**screen, 'state': 'working', 'activity': 'Switching model', 'switching_model': True,
+                  'pending_menu': None}
     hook = _read_hook_event(session)
     prev = _load_prev(session)
 
