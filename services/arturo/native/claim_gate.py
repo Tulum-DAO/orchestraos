@@ -99,11 +99,40 @@ _ASK_RE = re.compile(rf"\b{_SUBJ}\s+{_ADV}(?:got (?:it|that) )?(?:told(?!\s+you)
                      re.I)
 # any send verb anywhere, with or without its subject ("I asked gm and sent you the link"): no ask tag
 _SEND_RE = re.compile(r"\b(?:sent|messaged|pinged|texted|emailed|forwarded|submitted|delivered)\b", re.I)
+# The hand-over backs only an ask that NAMES gm: "I asked gm", "I've asked the GM", "passed it on to
+# gm". "I've asked the iOS seat" / "my deep brain" (real call lines, no such tool ran) name someone else; "I've asked."
+# names no one. Words still streaming in ("I asked", "I asked the") are held open until the recipient arrives.
+_GM_NAMED_RE = re.compile(r"(?:to\s+)?(?:(?:the|our|my)\s+)?(?:gm|g\.\s?m\.?|general manager)(?![\w-]|['\u2019]s?\b)",
+                          re.I)
+_GM_FORMS = tuple(f"{to}{the}{gm}" for to in ("to ", "") for the in ("the ", "our ", "my ", "")
+                  for gm in ("gm", "g.m.", "g. m.", "general manager"))
+# EVERY ask/tell verb in the utterance must name gm, unless someone else is plainly its subject ("as you asked", "what
+# they told me"). Matching only Arturo-subject verbs leaked carried-over ones ("I asked gm but told the designer", "and
+# have since told", "and later asked"): a joiner list never closes. Unsure means untagged, which only withholds backing.
+# NOT covered: a second recipient joined to gm ("I asked gm and the designer"); a rule for it would also cut "I asked gm
+# and the answer comes to your chat".
+_ASK_VERB_RE = re.compile(r"\b(?:told(?!\s+you)|asked(?!\s+you)|passed (?:it|that) on)\b", re.I)
+_OTHER_SUBJ_RE = re.compile(r"\b(?:you|he|she|they|it|we|who|someone|somebody|gm|g\.\s?m\.?)"
+                            r"(?:\s+(?:have|has|had|also|just|already))?\s+$", re.I)
+# Only a pronoun owns the verb. A Name or a passive ("the card Sam asked for", "what was asked") is not recognised:
+# taking a capitalised word or "was" as the subject let Arturo's own verbs through ("and on Monday told the designer",
+# "and the designer was told"). Those verbs count as Arturo's, so the claim loses backing. Fail closed.
+
+
+def _names_gm(rest):
+    """True: the words after an ask verb name gm, or are still on their way to it (a prefix of a gm form)."""
+    rest = re.sub(r"\s+", " ", rest.lstrip()).lower()
+    if not rest.strip() or _GM_NAMED_RE.match(rest):
+        return True
+    return any(form.startswith(rest) for form in _GM_FORMS)
 
 
 def tag_ask(kinds, text):
-    """`kinds` with a message claim made only of ask/tell verbs tagged ("action", "message", "ask")."""
-    if ("action", "message") in kinds and _ASK_RE.search(text or "") and not _SEND_RE.search(text or ""):
+    """`kinds` with a message claim made only of ask/tell verbs, each naming gm, tagged ("action", "message", "ask")."""
+    text = text or ""
+    if (("action", "message") in kinds and _ASK_RE.search(text) and not _SEND_RE.search(text)
+            and all(_names_gm(text[m.end():]) for m in _ASK_VERB_RE.finditer(text)
+                    if not _OTHER_SUBJ_RE.search(text[:m.start()]))):
         return [("action", "message", "ask") if k == ("action", "message") else k for k in kinds]
     return kinds
 
