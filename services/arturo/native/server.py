@@ -411,6 +411,7 @@ class NativeCall:
         # per reply: the caller's last voiced uplink chunk -> model audio -> first frame sent
         self._voiced_end = None
         self._voiced_start = self._heard_first = None   # this turn's first voiced chunk / first input transcript delta
+        self._heard_last = None                  # the last input transcript delta: the SAME clock read as _heard_first
         self._turn_lat, self._turn_open, self._turn_frame = [], None, None
         self.legs = {}                                             # leg -> seconds since accept (first time only)
         self.closed = False
@@ -515,7 +516,9 @@ class NativeCall:
         voiced = self._voiced_end
         if voiced is None or (self._turn_lat and voiced - self._accepted <= self._turn_lat[-1]["voiced_end_s"]):
             return
-        heard = getattr(self.session, "_last_user_t", None)
+        # this call's own read of the last delta, not session._last_user_t: the session reads the clock again for the
+        # same frame, after on_frame, so a one-delta turn split first != end by a rounding ms on a loaded runner
+        heard = self._heard_last
         rel = lambda t: round(t - self._accepted, 3)
         first_heard, self._heard_first = self._heard_first, None
         first_voiced, self._voiced_start = self._voiced_start, None
@@ -667,6 +670,7 @@ class NativeCall:
                 self.arturo_text += frame.get("delta") or ""
                 self.emit({"type": "transcript", "who": "arturo", "text": self.arturo_text.strip(), "new": fresh})
         elif t == "session.input_transcript.delta":
+            self._heard_last = now               # one read per frame: a one-delta turn has first == end exactly
             if self._heard_first is None:
                 self._heard_first = now
             self.arturo_text = ""
