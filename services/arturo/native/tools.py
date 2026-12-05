@@ -29,6 +29,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from . import protocol
+from .. import call_tool_lines
 from .tool_ledger import ToolLedger
 
 PRINCIPAL_KEYS = frozenset({"principal", "user", "user_id", "tenant", "tenant_id", "device", "device_id",
@@ -334,8 +335,21 @@ class ArturoTools:
         if kind and kind[0] == "action":
             if kind[1] in SPENDING_BACKS and self.spending is not None and any(self.spending.is_write(n) for n in ok):
                 return True
+            if kind[1:] == ("message", "ask") and self._gm_reached(conversation_id, since):
+                return True
             return bool(ok & CLAIM_BACKERS.get(kind[1], frozenset()))
         return bool(ok)
+
+    def _gm_reached(self, conversation_id, since):
+        """A gm_command that reached gm ("gm has it" hand-over, "gm says: ...") in the same window as any receipt (this
+        turn, or the last RECENT_RECEIPT_S) backs "I asked / told gm": the hand-over this utterance is about, never an
+        earlier turn's. Its row is ok:false until gm answers (no success: it never backs "fixed / saved / done"), so
+        the ok rows never counted it: call native-ad3d59941eb6 (2026-12-02) withdrew three true "I asked gm" replies
+        mid-speech. A gm_command that did not reach gm backs nothing."""
+        with self.ledger._connect() as c:
+            rows = c.execute("SELECT result_json FROM tool_calls WHERE conversation_id = ? AND name = 'gm_command'"
+                             " AND created >= ?", (conversation_id, since)).fetchall()
+        return any(call_tool_lines.outcome("gm_command", json.loads(r["result_json"]))[0] for r in rows)
 
 
 RECENT_RECEIPT_S = 60.0     # a receipt this fresh backs a claim across a turn boundary ("did you save it?" "I did")

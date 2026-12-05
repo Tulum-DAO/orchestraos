@@ -92,6 +92,22 @@ _PROGRESS = re.compile(r"^(?:running|queued|on its way|under ?way)$", re.I)
 # posted", codex round 7).
 
 
+# A MESSAGE claim said only with ask/tell verbs ("I asked", "I've told gm", "I passed it on") is tagged ("action",
+# "message", "ask"): a gm_command that handed the question to gm this turn backs that one, never "I sent / texted /
+# emailed it" (call native-ad3d59941eb6: "I asked" is withdrawn the moment it is said, before "gm" arrives).
+_ASK_RE = re.compile(rf"\b{_SUBJ}\s+{_ADV}(?:got (?:it|that) )?(?:told(?!\s+you)|asked(?!\s+you)|passed (?:it|that) on)",
+                     re.I)
+# any send verb anywhere, with or without its subject ("I asked gm and sent you the link"): no ask tag
+_SEND_RE = re.compile(r"\b(?:sent|messaged|pinged|texted|emailed|forwarded|submitted|delivered)\b", re.I)
+
+
+def tag_ask(kinds, text):
+    """`kinds` with a message claim made only of ask/tell verbs tagged ("action", "message", "ask")."""
+    if ("action", "message") in kinds and _ASK_RE.search(text or "") and not _SEND_RE.search(text or ""):
+        return [("action", "message", "ask") if k == ("action", "message") else k for k in kinds]
+    return kinds
+
+
 def claim_kinds(text):
     """EVERY claim in the utterance, each of which must be backed on its own (codex round 3 on #698: "I've started it
     and it's done" was checked only as a start). Kinds: ("action", class), ("state", "progress"), ("state", None)."""
@@ -136,13 +152,24 @@ class ClaimGate:
         self.late = 0                           # utterances whose audio played before any of their words
         self._released_wordless = False
         self._late_counted = False
+        self.spoke = False                      # some of this utterance's audio already played
+        self.late_kept = 0                      # blocks that kept the words already heard (CLAIM-UNBACKED-LATE)
+
+    def kept_text(self, prior):
+        """A block that lands after part of the utterance played keeps what came before the claim's sentence: those
+        words were already heard (call native-ad3d59941eb6 blanked a long spoken reply over its last two words).
+        `prior` is the utterance before the delta that blocked it, so the cut is always before the claim, even one
+        that needed its closing punctuation ("Sent" + ". Anything else?"). '' when the claim is in the first sentence."""
+        text = (prior or "").rstrip() + " "                   # a prior that ends its sentence is kept whole
+        cut = max(text.rfind(p) for p in (". ", "! ", "? ", "\n"))
+        return text[:cut + 1].strip() if cut >= 0 else ""
 
     def feed_transcript(self, delta):
         self.text += delta or ""
         if self._released_wordless and not self._late_counted and self.text.strip():
             self.late += 1
             self._late_counted = True
-        kinds = claim_kinds(self.text) if self.enabled and not self.blocked else []
+        kinds = tag_ask(claim_kinds(self.text), self.text) if self.enabled and not self.blocked else []
         if any(not self.is_backed(k) for k in kinds):        # every claim in it needs its own backing
             self.blocked, self.blocked_text = True, self.text.strip()
             self.blocks.append(self.blocked_text[-200:])
@@ -163,15 +190,17 @@ class ClaimGate:
             return out
         while self._q and (flush or not self.enabled or now - self._q[0][0] >= self.hold_s):
             out.append(self._q.popleft()[1])
-        if out and not self.text.strip():
-            self._released_wordless = True
+        if out:
+            self.spoke = True
+            if not self.text.strip():
+                self._released_wordless = True
         return out
 
     def end_utterance(self, now):
         """Arturo's span ended: release what is held (unless blocked), start a fresh utterance. Returns frames."""
         out = self.release(now, flush=True)
         self.text, self.blocked, self.blocked_text = "", False, None
-        self._released_wordless = self._late_counted = False
+        self._released_wordless = self._late_counted = self.spoke = False
         return out
 
     def take_correction(self):
@@ -182,7 +211,7 @@ class ClaimGate:
         """Shaw cut in: whatever is held is never played."""
         self._drop_queued()
         self.text, self.blocked, self.blocked_text = "", False, None
-        self._released_wordless = self._late_counted = False
+        self._released_wordless = self._late_counted = self.spoke = False
 
     def _drop_queued(self):
         while self._q:
