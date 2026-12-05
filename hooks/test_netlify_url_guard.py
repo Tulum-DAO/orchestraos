@@ -23,7 +23,7 @@ def run(cmd, tmp_path, tool="Bash"):
     "cd site && npx netlify deploy --branch staging --dir dist",
     "npx netlify-cli deploy --branch=staging",
     "ntl deploy -b staging --dir dist",
-    "/home/shaw/node_modules/.bin/netlify deploy --prod --alias x --dir .",
+    "/opt/tools/node_modules/.bin/netlify deploy --prod --alias x --dir .",
     "npm run build; netlify deploy --alias x",
     "nice -n 19 taskset -c 6,7 timeout 600 npx netlify deploy --alias x",
     "true || netlify deploy --alias x",
