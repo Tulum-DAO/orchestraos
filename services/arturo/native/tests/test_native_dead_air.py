@@ -31,7 +31,7 @@ def _call(said="Let me check.", busy=False, running=False, speaking=False, user_
         _busy=lambda before: ["d1"] if busy else [],
         orchestra=types.SimpleNamespace(accepted_running=lambda names=None: running))
     return types.SimpleNamespace(
-        mode="live", driver=_Driver(), t0=0.0, session=session, _out_speech_t=10.0, _voiced_end=8.0,
+        mode="live", driver=_Driver(), t0=0.0, session=session, _out_speech_t=10.0, _out_play_end=0.0, _voiced_end=8.0,
         last_ask=ASK, said_after_ask=said, spend=_Spend(), dead_air=[], _dead_air_from=None,
         binding=types.SimpleNamespace(conversation_id="native-test"))
 
@@ -84,6 +84,56 @@ def test_the_miss_row_counts_the_nudges():
     row = srv.miss_row("c1", "", "Sure.", [], [], 0, now=1, dead_air=2)
     assert row["dead_air"] == 2 and "went silent" in row["why"] and "2 times" in row["why"]
     assert srv.miss_row("c1", "", "Sure.", [], [], 0, now=1) is None
+
+
+def test_at_most_three_nudges_and_three_idle_extensions_per_call():
+    c = _call()
+    t = 10.0
+    for _ in range(5):                                                   # five silent stretches
+        _check(c, t + srv.DEAD_AIR_S + 1)
+        t += 100.0
+        c._out_speech_t = t
+    assert len([f for f in c.driver.sent if f["type"] == "session.thinking.append"]) == srv.DEAD_AIR_MAX == 3
+    assert c.spend.activity_calls == 3
+
+
+def test_silence_counts_from_the_end_of_the_audio_still_playing():
+    c = _call()
+    c._out_play_end = 40.0                                               # paced backlog plays until 40 s
+    assert _check(c, 10.0 + srv.DEAD_AIR_S + 1) == []
+    assert _check(c, 40.0 + srv.DEAD_AIR_S - 1) == []
+    assert len(_check(c, 40.0 + srv.DEAD_AIR_S + 1)) == 1
+
+
+def test_a_speech_frame_sets_its_play_end_behind_the_backlog():
+    import numpy as np
+    pacer = srv.DownlinkPacer("c")
+    pacer.queued_s = 3.0                                                 # 3 s already waiting for the phone
+    out = []
+    fake = types.SimpleNamespace(downlink=pacer, _turn_open=None, _turn_frame=None, _out_play_end=0.0,
+                                 out=types.SimpleNamespace(put_nowait=out.append))
+    pcm = (np.sin(np.arange(3200) / 5.0) * 8000).astype("<i2").tobytes()          # 0.1 s of speech
+    t0 = srv.time.monotonic()
+    srv.NativeCall.emit(fake, pcm)
+    assert fake._out_play_end >= t0 + 3.0 + 0.1 - 0.01 and out == [pcm]
+    after_speech = fake._out_play_end
+    srv.NativeCall.emit(fake, b"\0" * 3200)                              # digital silence never moves it
+    assert fake._out_play_end == after_speech
+
+
+def test_the_log_line_names_the_call_the_wait_the_ask_and_the_count(caplog):
+    import logging
+    c = _call()
+    with caplog.at_level(logging.WARNING):
+        _check(c, 10.0 + srv.DEAD_AIR_S + 2)
+    line = [r.getMessage() for r in caplog.records if "DEAD-AIR" in r.getMessage()][0]
+    assert "native-test" in line and "nudge_n=1" in line and "waited_s=22.0" in line and "ad account" in line
+
+
+def test_the_nudge_is_a_thinking_note_only():
+    c = _call()
+    _check(c, 10.0 + srv.DEAD_AIR_S + 1)
+    assert [f["type"] for f in c.driver.sent] == ["session.thinking.append"]
 
 
 def test_a_live_call_gets_the_nudge_from_the_tick(tmp_path, monkeypatch):

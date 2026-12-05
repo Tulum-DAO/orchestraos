@@ -79,6 +79,7 @@ BACKEND_REJECTED_LINE = ("The connection to your tools was lost in this call. Sa
 # nothing made GPT-Live voice, then 65 s of silence): this long with Arturo silent while the caller's ask is unanswered
 # or work is still out, the model is told once to answer or say what it is waiting on.
 DEAD_AIR_S = float(os.environ.get("ARTURO_NATIVE_DEAD_AIR_S", "20"))
+DEAD_AIR_MAX = 3            # nudges (and idle-clock extensions) per call; then the normal idle hang-up runs: no loop
 DEAD_AIR_LINE = ("You have said nothing for {s:.0f} seconds{ask}. Answer now from what you have, or say in one short "
                  "sentence what you are still waiting on.")
 NO_INPUT_S = 6.0           # gm msg_5b124db0: a live call this old with no input tells the client why it is silent
@@ -431,6 +432,7 @@ class NativeCall:
         self._out_speech_t = 0.0
         self.dead_air = []                              # one row per nudge: {"waited_s", "what"}
         self._dead_air_from = None                      # the silent stretch already nudged (its start, monotonic)
+        self._out_play_end = 0.0                        # when Arturo's last speech frame finishes playing on the phone
         # 10-16 call native-c2e8af2f7a10: OpenAI billed 0.0 s and nothing here could say where the audio stopped.
         self.up_frames = self.up_bytes = self.up_pre_start = 0
         self.up_speech_s = 0.0
@@ -532,6 +534,11 @@ class NativeCall:
             return
         if isinstance(msg, (bytes, bytearray)):
             self.downlink.enqueue(msg)
+            from services.arturo import openai_live
+            if openai_live.is_speech(msg):                      # the paced backlog plays on after the model stops
+                now = time.monotonic()
+                ahead = max(0.0, (self.downlink.next_due or now) - now)
+                self._out_play_end = now + ahead + self.downlink.queued_s
             if self._turn_open is not None and self._turn_frame is None:
                 self._turn_frame = msg                            # this utterance's first frame to the phone
         self.out.put_nowait(msg)
@@ -1368,7 +1375,9 @@ class NativeCall:
             return
         if self.session.assistant_speaking or self.session.user_speaking:
             return
-        since = max(self._out_speech_t, self._voiced_end or 0.0, self.t0)
+        if len(self.dead_air) >= DEAD_AIR_MAX:
+            return
+        since = max(self._out_speech_t, self._out_play_end, self._voiced_end or 0.0, self.t0)
         if now - since < DEAD_AIR_S or self._dead_air_from == since:
             return
         ask = " ".join((self.last_ask or "").split())
@@ -1388,7 +1397,8 @@ class NativeCall:
             s=waited, ask=f". The caller asked: {ask[:200]!r}" if ask else "")))
         self.spend.activity()
         self.dead_air.append({"waited_s": round(waited, 1), "what": what})
-        log.warning(f"native {self.binding.conversation_id}: DEAD-AIR {waited:.1f}s ({', '.join(what)}): nudged")
+        log.warning(f"native {self.binding.conversation_id}: DEAD-AIR nudge_n={len(self.dead_air)} "
+                    f"waited_s={waited:.1f} what={','.join(what)} ask={ask[:120]!r}")
 
     def _check_no_input(self):
         """Once, NO_INPUT_S into a live call: no audio from the client, or audio the provider never got."""
