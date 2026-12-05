@@ -83,8 +83,13 @@ export interface ArturoDeps {
 // 400 with the proxy's own error names. The proxy is authoritative: it alone holds the model
 // catalog, so a well-shaped but unlisted model is refused there. Only known fields are forwarded.
 const MODEL_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:/@-]{0,99}$/;
-const CTX_FIELDS = ['route', 'entityKind', 'entityId', 'hint'] as const;
+const CTX_FIELDS = ['route', 'entityKind', 'entityId', 'hint', 'widgetRoute'] as const;
 const CTX_MAX = 300;
+// Arturo used from inside another app (the finance tracker's Arturo button; dashboard/src/lib/arturoHost.ts): `app` names
+// it, `page` is what its open page shows. Bounded here, and again by the proxy (services/arturo/host_page.py).
+const APP_RE = /^[a-z0-9][a-z0-9-]{0,39}$/;
+export const PAGE_TITLE_MAX = 120;
+export const PAGE_SUMMARY_MAX = 1500;
 
 type Refusal = { error: string; field: string };
 type Picked<T> = { ok: true; value: T } | { ok: false; refusal: Refusal };
@@ -114,7 +119,34 @@ export function pickContext(raw: unknown): Picked<Record<string, unknown>> {
     if (!cards) return { ok: false, refusal: { error: 'bad_context', field: 'context.cards' } };
     out.cards = cards;
   }
+  if (src.app !== undefined && src.app !== null) {
+    if (typeof src.app !== 'string' || !APP_RE.test(src.app)) return { ok: false, refusal: { error: 'bad_context', field: 'context.app' } };
+    out.app = src.app;
+  }
+  if (src.page !== undefined && src.page !== null) {
+    const page = pickPage(src.page);
+    if (!page) return { ok: false, refusal: { error: 'bad_context', field: 'context.page' } };
+    if (Object.keys(page).length) out.page = page;
+  }
   return { ok: true, value: out };
+}
+
+/** The host app's page: {title?, summary?}, each clipped (the summary keeps its line breaks, at most 40 lines). null:
+ *  not an object, or a field that is not a string. */
+export function pickPage(raw: unknown): { title?: string; summary?: string } | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const { title, summary } = raw as Record<string, unknown>;
+  if ((title !== undefined && title !== null && typeof title !== 'string') ||
+      (summary !== undefined && summary !== null && typeof summary !== 'string')) return null;
+  const out: { title?: string; summary?: string } = {};
+  const t = clip(title, PAGE_TITLE_MAX);
+  if (t) out.title = t;
+  if (typeof summary === 'string') {
+    const lines = summary.replace(/[\u0000-\u0008\u000b-\u001f\u007f]/g, ' ').split('\n')
+      .map((l) => l.replace(/[ \t]+/g, ' ').trim()).filter(Boolean).slice(0, 40).join('\n');
+    if (lines) out.summary = lines.length > PAGE_SUMMARY_MAX ? `${lines.slice(0, PAGE_SUMMARY_MAX - 1).trimEnd()}…` : lines;
+  }
+  return out;
 }
 
 // The cards on the person's screen (contract/notes/arturo-screen-context.md): rebuilt from known fields only, every
