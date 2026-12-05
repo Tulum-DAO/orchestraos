@@ -3305,10 +3305,20 @@ def _with_spending(tools, turn):
     return list(tools) + extra if extra else tools
 
 
+def _spending_target(name, args):
+    """(spending tool, its args) a call reaches: the tool itself, or the one an async_task names; else (None, None)."""
+    if _SPENDING.owns(name):
+        return name, args
+    if name == "async_task" and isinstance(args, dict) and _SPENDING.owns(args.get("tool_name")):
+        return args.get("tool_name"), args.get("tool_args")
+    return None, None
+
+
 def _log_args(name, args):
-    """What a log line may show of a tool's arguments: spending_* -> name, class and arg KEYS only (no amount,
-    merchant, note or date); any other tool exactly as before (the caller's own rendering)."""
-    return _SPENDING.log_args(name, args) if _SPENDING.owns(name) else None
+    """What a log line may show of a tool's arguments: spending_* (direct, or named by an async_task) -> name, class
+    and arg KEYS only (no amount, merchant, note or date, nor the task's summary); any other tool exactly as before."""
+    target, target_args = _spending_target(name, args)
+    return _SPENDING.log_args(target, target_args) if target else None
 
 
 def _log_result(name, result):
@@ -4726,7 +4736,8 @@ def _execute_tool_raw(name, args, user_turns=None):
     _bucket = _TOOLS_THIS_TURN.get()
     if _bucket is not None:
         try:
-            _bucket.append({"tool": name, "args": _SPENDING.ledger_args(args) if _SPENDING.owns(name) else args})
+            _target, _target_args = _spending_target(name, args)
+            _bucket.append({"tool": name, "args": _SPENDING.ledger_args(_target_args) if _target else args})
         except Exception:
             pass
 
@@ -5513,6 +5524,9 @@ def _execute_tool_raw(name, args, user_turns=None):
         summary = args.get("summary", tool_name)
         if not tool_name:
             return "No tool_name provided."
+        if _SPENDING.owns(tool_name):
+            # never background work: a spending write runs only through its own guard, on the operator's words
+            return f"NOT RUN: {tool_name} is never background work. Call {tool_name} itself."
         if _current_thread() and _JOBS is not None and not _is_deep(_TEAM_TURN.get()):
             # In an Arturo conversation, background work is a job in the drawer: its step shows live, and its
             # result comes back into this conversation (spoken on a live call), not out by Telegram.

@@ -90,7 +90,9 @@ def digest_is_grounded(digest, turns, wrapper_words=()):
         if t.get("role") in ("user", "arturo"))))
     allowed = {str(w).lower() for w in wrapper_words}
     words = re.findall(r"[a-z0-9]+", sanitize_summary(digest).lower())
-    return bool(words) and all(len(w) < 3 or w in source or w in allowed for w in words)
+    # a short token is exempt ("a", "to", "it") unless it carries a digit: a number must come from the call
+    return bool(words) and all((len(w) < 3 and not any(c.isdigit() for c in w)) or w in source or w in allowed
+                               for w in words)
 
 
 def build_marker(call_id: str, abs_path: str) -> str:

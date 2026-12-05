@@ -178,3 +178,14 @@ def test_frame_words_do_not_ground_a_fabrication():
     assert not endcall.digest_is_grounded(
         "FYI, handled by Arturo: the operator confirmed tomorrow's vendor meeting. Nothing left open.",
         turns, wrapper_words=endcall.DIGEST_FRAME_WORDS + ("Arturo",))
+
+
+def test_a_number_the_call_never_said_is_not_grounded():
+    # review of the port: tokens under three characters were exempt, so an invented "99" passed in the frame
+    turns = [{"role": "user", "text": "hello there"}, {"role": "arturo", "text": "hi"},
+             {"role": "user", "text": "bye"}]
+    assert not endcall.digest_is_grounded("FYI, handled by Arturo: the operator wanted 99. Nothing left open.",
+                                          turns, wrapper_words=endcall.DIGEST_FRAME_WORDS + ("Arturo",))
+    said = turns + [{"role": "user", "text": "move it to 9"}]
+    assert endcall.digest_is_grounded("FYI, handled by Arturo: the operator said move it to 9. Nothing left open.",
+                                      said, wrapper_words=endcall.DIGEST_FRAME_WORDS + ("Arturo",))

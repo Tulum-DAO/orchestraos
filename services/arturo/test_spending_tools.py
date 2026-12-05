@@ -398,3 +398,21 @@ def test_month_and_search_summaries_say_they_may_include_pending_charges(SP, tra
     for n in ("spending_month_summary", "spending_search_transactions"):
         out = _call(SP, n, {}, ["how much"])
         assert "These figures may include pending charges." in out.split(" Numbers:")[0]
+
+
+def test_a_spending_tool_wrapped_in_async_task_never_runs_and_leaks_nothing(SP, tracker, all_logs):
+    # review of the port: async_task(tool_name="spending_...") logged and journaled the nested amount, merchant,
+    # note and date, and would have run a write outside the spending guard
+    bucket = []
+    tok = SP._TOOLS_THIS_TURN.set(bucket)
+    try:
+        out = _call(SP, "async_task", {"tool_name": "spending_add_transaction", "summary": "log $1,500 at Zanzibar Bistro",
+                                       "tool_args": {"amount": 1500, "merchant": "Zanzibar Bistro",
+                                                     "note": "anniversary dinner", "date": "2026-11-18"}}, ["log it"])
+    finally:
+        SP._TOOLS_THIS_TURN.reset(tok)
+    assert out.startswith("NOT RUN:") and "spending_add_transaction" in out
+    assert tracker.saved == []                                   # nothing was written
+    logged = "\n".join(all_logs.lines) + json.dumps(bucket)
+    for f in ("1500", "1,500", "Zanzibar", "anniversary", "2026-11-18"):
+        assert f not in logged, f"{f!r} reached a log line or the call journal"
