@@ -50,6 +50,8 @@ MATCH_RATIO = 0.72      # difflib ratio on normalised `what`
 MATCH_JACCARD = 0.5     # content-token overlap on `what`
 REMINDER_EVERY_S = 3 * 86400   # overdue: re-push the SAME card at overdue, then at most every 3 days
 REMIND_STATUSES = ("offered", "declined")  # the owner's move; a handed row is the agent's
+# A meeting ends when its time passes, card or not. A handed row stays: an agent is already on it.
+EVENT_CLOSE_STATUSES = ("open", "offered", "declined")
 # Finished work whose reply waits on the owner to send it is his move too; it re-pushes the
 # RESULT card (the one holding the reply), not the answered offer card.
 REMIND_RESULT_STATUSES = ("reply_offered",)
@@ -330,6 +332,11 @@ def record(*, person: str, what: str, direction: str, source: str, source_ref: s
                     vals += [person, person_key(person)]
                 if not target.get("by_when") and by_when:
                     sets.append("by_when=?"); vals.append(by_when)
+                # A later sighting can be the first time the row has a deadline. Flag it then.
+                # An event flag already set is never cleared.
+                stored_when = target.get("by_when") or by_when
+                if not target.get("event") and is_event(target.get("what") or "", stored_when):
+                    sets.append("event=?"); vals.append(1)
                 if not target.get("card_id") and not target.get("offer") and offer:
                     sets += ["offer=?", "owning_agent=?"]; vals += [offer, owning_agent]
                 con.execute(f"UPDATE obligations SET {', '.join(sets)} WHERE id=?", (*vals, oid))
@@ -431,13 +438,16 @@ def update_due(oid: str, by_when: str, evidence: str = "", now: Optional[int] = 
             if row["by_when"] == by_when:
                 return False
             later = bool(row["by_when"]) and by_when > row["by_when"]
+            flag = (not row["event"] and is_event(row["what"], by_when))
             if later:
                 con.execute(
-                    "UPDATE obligations SET by_when=?, updated_at=?, last_reminded_at=NULL WHERE id=?",
+                    "UPDATE obligations SET by_when=?, updated_at=?, last_reminded_at=NULL"
+                    + (", event=1" if flag else "") + " WHERE id=?",
                     (by_when, now_i, oid))
             else:
                 con.execute(
-                    "UPDATE obligations SET by_when=?, updated_at=? WHERE id=?",
+                    "UPDATE obligations SET by_when=?, updated_at=?"
+                    + (", event=1" if flag else "") + " WHERE id=?",
                     (by_when, now_i, oid))
             if evidence:
                 ref = _due_source_ref(con, oid, by_when, now_i)
@@ -526,7 +536,8 @@ def open_obligations(path: Optional[str] = None) -> List[Dict[str, Any]]:
 
 
 def needing_card(path: Optional[str] = None, *,
-                 source_prefix: Optional[str] = None) -> List[Dict[str, Any]]:
+                 source_prefix: Optional[str] = None,
+                 now: Optional[float] = None, tz: Optional[str] = None) -> List[Dict[str, Any]]:
     """Rows an agent can act on that have never had a card. With `source_prefix`, only rows
     FIRST seen by that source: each source's filing loop files its own rows, so two loops
     never card the same obligation."""
@@ -539,10 +550,14 @@ def needing_card(path: Optional[str] = None, *,
             sql += (" AND (SELECT source FROM evidence e WHERE e.obligation_id=o.id"
                     " ORDER BY e.id LIMIT 1) LIKE ?")
             args = (source_prefix + "%",)
-        rows = con.execute(sql + " ORDER BY created_at", args)
-        return sorted((dict(r) for r in rows), key=_card_rank)
+        rows = [dict(r) for r in con.execute(sql + " ORDER BY created_at", args)]
     finally:
         con.close()
+    # A meeting that is already over must not get its first card.
+    clock = time.time() if now is None else float(now)
+    rows = [r for r in rows
+            if not (r.get("event") and r.get("by_when") and _event_passed(r["by_when"], clock, tz))]
+    return sorted(rows, key=_card_rank)
 
 
 def _card_rank(row: Dict[str, Any]):
@@ -597,6 +612,9 @@ def _leading_action(text: str) -> str:
     for phrase in _EVENT_PHRASES + _WORK_PHRASES:
         if low == phrase or low.startswith(phrase + " "):
             return phrase
+    if re.match(r"^meet\s+(?:(?:the|a|an|our|this|that)\s+)?(?:[a-z0-9'-]+\s+){0,2}?"
+                r"(?:deadline|target|goal|quota|requirements?|expectations)\b", low):
+        return ""
     word = low.split(" ", 1)[0].strip(".,;:!?") if low else ""
     if word in _EVENT_VERBS or word in _WORK_VERBS:
         return word
@@ -615,7 +633,8 @@ def is_event(what: Optional[str], by_when: Optional[str]) -> bool:
     """
     if by_when is None or not str(by_when).strip():
         return False
-    return _leading_action(what or "") in _EVENT_VERBS or _leading_action(what or "") in _EVENT_PHRASES
+    action = _leading_action(what or "")
+    return action in _EVENT_VERBS or action in _EVENT_PHRASES
 
 
 def reminders_due(now: Optional[float] = None, tz: Optional[str] = None,
@@ -682,10 +701,10 @@ def close_passed_events(now: Optional[float] = None, tz: Optional[str] = None,
     now = float(now if now is not None else time.time())
     con = connect(path)
     try:
-        marks = ",".join("?" * len(REMIND_STATUSES))
+        marks = ",".join("?" * len(EVENT_CLOSE_STATUSES))
         sql = (f"SELECT {_PUBLIC_COLS} FROM obligations o WHERE event=1"
                f" AND status IN ({marks}) AND by_when IS NOT NULL")
-        args: tuple = REMIND_STATUSES
+        args: tuple = EVENT_CLOSE_STATUSES
         if source_prefix:
             sql += (" AND (SELECT source FROM evidence e WHERE e.obligation_id=o.id"
                     " ORDER BY e.id LIMIT 1) LIKE ?")

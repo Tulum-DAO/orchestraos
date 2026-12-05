@@ -23,6 +23,8 @@ WORK = [
     "Confirm the postponed call time with Dana",
     "Dana to book a group call with Lee and Shaw",
     "Reply about meeting on the product, even briefly",
+    "Meet the Friday deadline for the proposal",
+    "Meet the quota by month end",
 ]
 
 
@@ -53,6 +55,30 @@ def test_a_passed_event_is_not_reminded_and_the_same_work_row_is(tmp_path):
     due = {r["id"] for r in ledger.reminders_due(path=path)}
     assert event not in due
     assert work in due
+
+
+def test_an_open_event_with_no_card_closes_when_its_time_passes(tmp_path):
+    path = str(tmp_path / "obligations.db")
+    open_id = ledger.record(person="Dana Reyes", what="Attend the review with Dana", direction="promised",
+                            source="postcall", source_ref="open-e", by_when="2020-01-01", event=True,
+                            path=path)["id"]
+    handed = ledger.record(person="Dana Reyes", what="Join Dana on the call", direction="promised",
+                           source="postcall", source_ref="hand-e", by_when="2020-01-01", event=True,
+                           path=path)["id"]
+    ledger.mark_handed(handed, path=path)
+    closed = {r["id"] for r in ledger.close_passed_events(path=path)}
+    assert closed == {open_id}
+    assert ledger.get(open_id, path=path)["status"] == "done"
+    assert ledger.get(handed, path=path)["status"] == "handed"
+
+
+def test_a_deadline_added_later_flags_the_row(tmp_path):
+    path = str(tmp_path / "obligations.db")
+    row = ledger.record(person="Dana Reyes", what="Attend the review with Dana", direction="promised",
+                        source="postcall", source_ref="late-1", path=path)
+    assert ledger.get(row["id"], path=path)["event"] == 0
+    assert ledger.update_due(row["id"], "2026-12-20", path=path)
+    assert ledger.get(row["id"], path=path)["event"] == 1
 
 
 def test_close_passed_events_marks_only_a_passed_event(tmp_path):
