@@ -36,6 +36,8 @@ def test_another_recipient_is_not_backed_by_a_gm_hand_over(tmp_path):
                  "I asked them to look.", "I told the designer.", "I passed it on to the team.", "I asked gm and told the designer.",
                  "I asked gm but told the designer to wait.", "I asked gm and have told the designer.",
                  "I asked gm, asked the designer, and asked the team.", "I asked gm; told the team.",
+                 "I asked gm and have since told the designer.", "I asked gm and later asked the designer.",
+                 "I asked gm's assistant to investigate.", "I asked gm\u2019s assistant to investigate.",
                  "I've asked my deeper reasoning to explain it."):
         blocked, _ = _streamed(t, b, since, line)
         assert blocked, line
@@ -52,6 +54,14 @@ def test_the_recipient_still_to_come_is_held_open_not_withdrawn(tmp_path):
     t, b, since = _gm(tmp_path, HANDED)
     blocked, first = _streamed(t, b, since, "I've asked the iOS seat.")
     assert first == "I've asked the iOS"                   # not at "I've asked" nor at "the": only once iOS is said
+
+
+def test_someone_elses_ask_does_not_untag_it(tmp_path):
+    t, b, since = _gm(tmp_path, HANDED)
+    for line in ("I asked gm, as you asked.", "I've asked the GM what they told me about it.",
+                 "I asked gm about the card he asked for."):
+        blocked, first = _streamed(t, b, since, line)
+        assert not blocked, (line, first)
 
 
 def test_tags():

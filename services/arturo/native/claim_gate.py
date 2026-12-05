@@ -102,14 +102,15 @@ _SEND_RE = re.compile(r"\b(?:sent|messaged|pinged|texted|emailed|forwarded|submi
 # The hand-over backs only an ask that NAMES gm: "I asked gm", "I've asked the GM", "passed it on to
 # gm". "I've asked the iOS seat" / "my deep brain" (real call lines, no such tool ran) name someone else; "I've asked."
 # names no one. Words still streaming in ("I asked", "I asked the") are held open until the recipient arrives.
-_GM_NAMED_RE = re.compile(r"(?:to\s+)?(?:the\s+)?(?:gm|g\.\s?m\.?|general manager)(?!\w)", re.I)
-# every ask/tell verb whose subject is Arturo, said or carried over after a joiner ("I asked gm and told the designer",
-# "... but told", "..., and have told", "...; asked the team"): each must name gm
-_CARRY = r"(?:\b(?:and|but|then|or|so|plus)\b|[,;])\s+(?:(?:i\s+)?(?:have|'ve|had|also|then|just|already|now)\s+)*"
-_ASK_EACH_RE = re.compile(rf"(?:\b{_SUBJ}\s+{_ADV}(?:got (?:it|that) )?|{_CARRY})"
-                          r"(?:told(?!\s+you)|asked(?!\s+you)|passed (?:it|that) on)", re.I)
+_GM_NAMED_RE = re.compile(r"(?:to\s+)?(?:the\s+)?(?:gm|g\.\s?m\.?|general manager)(?!\w|['\u2019]s?\b)", re.I)
 _GM_FORMS = tuple(f"{to}{the}{gm}" for to in ("to ", "") for the in ("the ", "")
                   for gm in ("gm", "g.m.", "g. m.", "general manager"))
+# EVERY ask/tell verb in the utterance must name gm, unless someone else is plainly its subject ("as you asked", "what
+# they told me"). Matching only Arturo-subject verbs leaked carried-over ones ("I asked gm but told the designer", "and
+# have since told", "and later asked"): a joiner list never closes. Unsure means untagged, which only withholds backing.
+_ASK_VERB_RE = re.compile(r"\b(?:told(?!\s+you)|asked(?!\s+you)|passed (?:it|that) on)\b", re.I)
+_OTHER_SUBJ_RE = re.compile(r"\b(?:you|he|she|they|it|who|someone|somebody|gm|g\.\s?m\.?)(?:\s+(?:have|has|had|"
+                            r"also|just|already))?\s+$", re.I)
 
 
 def _names_gm(rest):
@@ -124,7 +125,8 @@ def tag_ask(kinds, text):
     """`kinds` with a message claim made only of ask/tell verbs, each naming gm, tagged ("action", "message", "ask")."""
     text = text or ""
     if (("action", "message") in kinds and _ASK_RE.search(text) and not _SEND_RE.search(text)
-            and all(_names_gm(text[m.end():]) for m in _ASK_EACH_RE.finditer(text))):
+            and all(_names_gm(text[m.end():]) for m in _ASK_VERB_RE.finditer(text)
+                    if not _OTHER_SUBJ_RE.search(text[:m.start()]))):
         return [("action", "message", "ask") if k == ("action", "message") else k for k in kinds]
     return kinds
 
