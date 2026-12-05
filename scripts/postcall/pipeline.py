@@ -256,6 +256,15 @@ def file_register(ledger, adapter, *, now=None):
         ledger.plan(Effect(f"offer:{row['id']}", "offer", {**c, "obligation": row["id"]}), call_id=None)
     _mark_repushes(ledger, adapter, acct, reg)
     repushed, racks_open = _repushes_by_card(ledger, adapter), _open_racks(ledger)
+    # A meeting row ends when its time passes. Retire the card still waiting; do not re-push it.
+    for row in acct.close_passed_events(now, tz, path=reg, source_prefix="postcall"):
+        cid = row.get("card_id")
+        if not cid or adapter.card_answers(cid)[0] != "pending":
+            continue
+        ledger.plan(Effect(f"retire-event:{row['id']}", "retire", {
+            "questionnaire": cid,
+            "reason": "The meeting time has passed; anything from the meeting comes from its recording.",
+        }), call_id=None)
     for row in acct.reminders_due(now, tz, path=reg, source_prefix="postcall"):
         if row["card_id"] is None:
             # An owed row's first overdue reminder IS its one card (register rule 4c).
