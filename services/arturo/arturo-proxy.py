@@ -3636,6 +3636,19 @@ def _fence_history(messages):
     return out
 
 
+def _tool_call_msg(tc, name=None, arguments=None):
+    """One tool call as the assistant message sends it back on the next round. A provider's extra_content on the
+    call goes back unchanged: Gemini (OpenAI-compatible API) puts the call's thought_signature there and refuses
+    the follow-up round without it (HTTP 400). A call with none is sent exactly as before."""
+    msg = {"id": tc.id, "type": "function",
+           "function": {"name": name or tc.function.name,
+                        "arguments": tc.function.arguments if arguments is None else arguments}}
+    extra = getattr(tc, "extra_content", None) or (getattr(tc, "model_extra", None) or {}).get("extra_content")
+    if extra:
+        msg["extra_content"] = extra
+    return msg
+
+
 def _fence_after_tool_result(turn):
     """After any tool result in a full-tool voice turn, only the allowlist stays for the turn."""
     if turn is not None and turn.get("voice") and _is_fleet(turn):
@@ -6972,8 +6985,7 @@ def chat_completions():
                     if is_status_q and calling_channel == "voice":
                         log.warning(f"GUARDRAIL: Blocked gm_command for status question on voice: {gm_prompt[:100]}")
                         retry_msgs = final_messages + [{"role": "assistant", "content": None, "tool_calls": [
-                            {"id": tool_calls[0].id, "type": "function",
-                             "function": {"name": "gm_command", "arguments": tool_calls[0].function.arguments}}
+                            _tool_call_msg(tool_calls[0], name="gm_command")
                         ]}, {"role": "tool", "tool_call_id": tool_calls[0].id,
                               "content": "You already have the PROJECT STATUS in your context — answer the operator's question directly and naturally from it, concise (2-3 sentences). SILENT: do NOT mention this redirect, your tools, your 'deep brain', or any reason for how you're answering — no apology, no 'let me rephrase', no 'I'm not meant to'. Just give the answer as if you always knew it."}]
                         try:
@@ -7156,11 +7168,7 @@ def chat_completions():
                     assistant_msg = {
                         "role": "assistant",
                         "content": None,
-                        "tool_calls": [
-                            {"id": tc.id, "type": "function",
-                             "function": {"name": tc.function.name, "arguments": tc.function.arguments}}
-                            for tc in tool_calls
-                        ],
+                        "tool_calls": [_tool_call_msg(tc) for tc in tool_calls],
                     }
 
                     # Add this round to conversation
