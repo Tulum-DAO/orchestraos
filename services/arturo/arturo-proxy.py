@@ -8060,12 +8060,13 @@ def _onboarding_progress_ctx():
 
 
 def text_turn(text, conversation_id, brain=None, context=None, principal=None, turn_id=None, card_answer=None,
-              record=True):
+              record=True, brain_said=True):
     """Returns (http_status, {ok, reply_text, conversation_id, brain, tools_called}).
     `brain` = {provider, model} names this turn's brain (None = the default); `context` = the
     web client's ArturoContext {route, entityKind?, entityId?, hint?} (None = none).
     `record=False` (the native after-call answer, which posts the one line itself): nothing is saved to the thread,
-    and a failed or empty turn of ANY brain is an error, never its apology as a reply."""
+    and a failed or empty turn of ANY brain is an error, never its apology as a reply. `brain_said=False` = the
+    request had no `brain` field at all (not even null): the thread keeps the brain it remembers."""
     # The parameter names are the wire names; inside, they are renamed at once so neither can be
     # confused with the module-global `brain` or with the directive `context` built further down.
     brain_req, page_ctx = brain, context
@@ -8215,7 +8216,7 @@ def text_turn(text, conversation_id, brain=None, context=None, principal=None, t
     else:
         _record_text_turn(conversation_id=conversation_id, text=text, reply=reply, brain=chosen_id,
                           effective=effective, turn_id=turn_id, principal=principal, card=team_turn.get("choices"),
-                          card_answer=card_answer)
+                          card_answer=card_answer, keep_last_brain=not brain_said)
     from services.arturo import operator_store as _ops
     body = {"ok": True, "reply_text": reply, "conversation_id": conversation_id,
             "brain": (chosen or _turn_brain()).describe(), "tools_called": tools_called,
@@ -8473,7 +8474,7 @@ def _card_refusal(conversation_id, card_answer):
 
 
 def _record_text_turn(conversation_id, text, reply, brain=None, effective=None, turn_id=None, principal=None, card=None,
-                      card_answer=None):
+                      card_answer=None, keep_last_brain=False):
     """The ONE place a text turn is persisted. /text and /text/stream both come through here,
     so a streamed turn and a whole one leave the same history and the same thread row.
     `brain` = what the operator chose (None = default); `effective` = what actually wrote the
@@ -8487,7 +8488,7 @@ def _record_text_turn(conversation_id, text, reply, brain=None, effective=None, 
     _TEXT_HISTORY.append(conversation_id, "assistant", reply, brain=effective)
     meta = {"kind": "card", "card_id": card.get("card_id"), "choices": card} if isinstance(card, dict) and card.get("card_id") else None
     stored = _THREADS.record_turn(conversation_id, text, reply, brain=brain, effective=effective,
-                                  principal=_thread_key(principal), **({"turn_id": turn_id} if turn_id else {}),
+                                  keep_last_brain=keep_last_brain, principal=_thread_key(principal), **({"turn_id": turn_id} if turn_id else {}),
                                   **({"assistant_meta": meta} if meta else {}),
                                   **({"card_answer": {"card_id": card_answer["card_id"],
                                                       "answer": _card_answers.stored(card_answer, time.time())}}
@@ -8914,7 +8915,7 @@ def text_stream_endpoint():
             try:
                 return text_turn(text_in, conversation_id, brain=brain_req, context=page_ctx,
                                  principal=_team_turn.get("principal"), **({"turn_id": tid} if tid else {}),
-                                 card_answer=data.get("card_answer"))
+                                 card_answer=data.get("card_answer"), brain_said="brain" in data)
             finally:
                 _TEAM_TURN.reset(team_tok)
                 _TURN_DEDUP.reset(ledger_tok)
@@ -8980,7 +8981,7 @@ def text_stream_endpoint():
 
         def _record(**kw):
             _record_text_turn(**kw, effective=effective, turn_id=tid, principal=principal, card=_team_turn.get("choices"),
-                              card_answer=card_answer)
+                              card_answer=card_answer, keep_last_brain="brain" not in data)
             _WARM_POOL.sync(warm_key, _THREADS.turn_count(conversation_id))
 
         from services.arturo import onboarding as _onb
@@ -9122,7 +9123,7 @@ def text_endpoint():
             code, result = text_turn(data.get("text"), data.get("conversation_id"),
                                      brain=data.get("brain"), context=data.get("context"),
                                      principal=principal, **({"turn_id": tid} if tid else {}),
-                                     card_answer=data.get("card_answer"))
+                                     card_answer=data.get("card_answer"), brain_said="brain" in data)
         finally:
             if turn is not None:
                 _TURN_DEDUP.reset(ledger_tok)

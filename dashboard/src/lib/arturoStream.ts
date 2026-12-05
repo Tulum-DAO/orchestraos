@@ -240,7 +240,7 @@ export async function arturoTurn(
   ctx?: ArturoContext | null,
   opts: {
     onSent?: () => void;
-    brain?: { provider: string; model: string };
+    brain?: { provider: string; model: string } | null;
     onDelta?: (text: string) => void;
     onToolCall?: (call: ToolCallEvent) => void;
     onToolResult?: (result: ToolResultEvent) => void;

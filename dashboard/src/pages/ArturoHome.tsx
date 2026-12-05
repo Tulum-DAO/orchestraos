@@ -26,7 +26,7 @@ import { ArturoPanel } from '../components/arturo/ArturoPanel';
 import ModelPicker from '../components/kit/ModelPicker';
 import { useArturoBrain } from '../stores/arturoBrain';
 import { arturoTurn, arturoPrewarm } from '../lib/arturoStream';
-import { describeTurnError, toWireBrain } from '../lib/arturoBrain';
+import { describeTurnError, toWireBrain, turnWireBrain, VOICE_BRAIN_NOTE } from '../lib/arturoBrain';
 import { choiceTitle } from '../lib/modelTitle';
 import { arturoHealth, runtimesAvailable, brainLabel, greeting, newConversationId,
   isStarting, isArturoDisabled, waitForArturo, STARTING_TEXT, ARTURO_DISABLED_TEXT, sendOutcomeText, firstStep, onboardingTurn, onboardingDone,
@@ -444,7 +444,7 @@ export default function ArturoHome() {
     const sent = isOnboarding ? onboardingTurn('onboarding', withFiles) : withFiles;
     setAttachments([]);
     const onSent = () => patch(uid, { state: 'sent' });
-    const turnBrain = toWireBrain(brainChoice);
+    const turnBrain = turnWireBrain(brainChoice);
     // Stream the reply into the pending bubble as it is written. `streamed` is what the
     // operator has already read, so a failure can clear it rather than leave half a sentence.
     let streamed = '';
@@ -750,7 +750,7 @@ export default function ArturoHome() {
       <ModelPicker chooser="arturo" trigger={false} anchorRef={brainChipRef} placement="above" open={modelOpen} onOpenChange={setModelOpen}
         value={brainChoice ? { providerId: brainChoice.provider, modelId: brainChoice.model } : null}
         onValueChange={(p) => chooseBrain({ provider: p.providerId, model: p.modelId, label: p.modelLabel })}
-        onPickDefault={() => chooseBrain(null)} />
+        onPickDefault={() => chooseBrain(null)} note={VOICE_BRAIN_NOTE} />
     </div>
   );
 }

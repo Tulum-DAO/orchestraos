@@ -34,18 +34,38 @@ export function saveArturoBrain(storage: Storage, choice: ArturoBrainChoice | nu
   }
 }
 
-/** What goes on the wire: {provider, model}, or nothing at all for the default brain. */
+/** Said in the brain picker, in words: calls do not use the brain picked here (they always run on GPT-Live). */
+export const VOICE_BRAIN_NOTE = 'Calls always talk through GPT-Live, whatever you pick here. This picks the brain for typed messages.';
+
+/** A turn's brain on the wire: {provider, model}, or null for the default. null is an explicit default pick, so
+ *  the server clears the thread's remembered brain; a client that sends no field at all leaves it as it was. */
+export function turnWireBrain(choice: ArturoBrainChoice | null): { provider: string; model: string } | null {
+  return choice ? { provider: choice.provider, model: choice.model } : null;
+}
+
+/** What goes on the wire for a prewarm: {provider, model}, or nothing at all for the default brain. */
 export function toWireBrain(choice: ArturoBrainChoice | null): { provider: string; model: string } | undefined {
   return choice ? { provider: choice.provider, model: choice.model } : undefined;
 }
 
-/** Reopening a thread restores the brain it last used; a thread on the default brain clears it.
+/** The brain a thread last recorded, or null when it recorded none (see resumeBrain: null never resets a pick).
  *  `labels` maps `${provider}:${model}` to a display label (from the runtime catalog). */
 export function brainFromThread(thread: { last_brain?: { provider: string; model: string } | null } | null,
                                 labels: Record<string, string>): ArturoBrainChoice | null {
   const b = thread?.last_brain;
   if (!b || !b.provider) return null;
   return { provider: b.provider, model: b.model || '', label: labels[`${b.provider}:${b.model || ''}`] || b.model || b.provider };
+}
+
+/** The pick to hold after the pill reopens `thread`: the brain the thread last recorded, else the CURRENT pick. A
+ *  thread with no recorded brain (a voice call started it, or it ran on the default) never resets the pick: the pill
+ *  resumes on every open, and resetting there wiped an Opus pick each time. Same brain again = the same object. */
+export function resumeBrain(current: ArturoBrainChoice | null,
+                            thread: { last_brain?: { provider: string; model: string } | null } | null,
+                            labels: Record<string, string>): ArturoBrainChoice | null {
+  const b = brainFromThread(thread, labels);
+  if (!b) return current;
+  return current && current.provider === b.provider && current.model === b.model ? current : b;
 }
 
 const PRETTY: Record<string, string> = { claude: 'Claude', gemini: 'Gemini', codex: 'Codex', api: 'The API brain' };

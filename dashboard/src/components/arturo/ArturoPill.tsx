@@ -55,7 +55,7 @@ import SpawnedAgentCard from './SpawnedAgentCard';
 import ModelPicker from '../kit/ModelPicker';
 import { useArturoBrain } from '../../stores/arturoBrain';
 import { useArturoUi } from '../../stores/arturoUi';
-import { brainFromThread, describeTurnError, toWireBrain } from '../../lib/arturoBrain';
+import { describeTurnError, resumeBrain, turnWireBrain, VOICE_BRAIN_NOTE } from '../../lib/arturoBrain';
 import { choiceTitle } from '../../lib/modelTitle';
 import { brainProviderId, type HealthBrain } from '../../lib/brainLogo';
 import { arturoComposerText, arturoShownText } from '../../lib/arturoComposer';
@@ -249,9 +249,13 @@ export function ArturoPill() {
     const mine = ++resumeGen.current;
     const t = (await loadThreadPage(id))?.thread ?? null;   // its newest page; older ones load on scrolling up
     if (mine !== resumeGen.current) return;          // superseded by a send or a newer reload
-    // A thread the server knows answers on the brain it last used. A fresh thread (null) leaves
-    // the current choice alone: resume runs on every open, and must not undo a pick just made.
-    if (t) chooseBrain(brainFromThread(t, {}));
+    // A thread the server knows answers on the brain it last RECORDED. One with none (a voice call started it, or it
+    // ran on the default) leaves the current choice alone: resume runs on every open, and must not undo a pick.
+    if (t) {
+      const current = useArturoBrain.getState().choice;
+      const next = resumeBrain(current, t, {});
+      if (next !== current) chooseBrain(next);
+    }
     setTurns(hydratePane(t?.turns || []));
   }, [chooseBrain]);
 
@@ -318,7 +322,7 @@ export function ArturoPill() {
     setAttachments([]);
     // The card is the switch: present → this turn carries the page context; deleted → it does not.
     const body = pre ? `${pre}\n\n${text}` : text;
-    const turnBrain = toWireBrain(brainChoice);
+    const turnBrain = turnWireBrain(brainChoice);
     // The home's send path, streamed: one id for this send, so a busy conversation, a hop still starting, a dropped
     // stream or a 504 is resolved by asking the server what became of THIS send, never by sending it blind a second
     // time (DEC-1791518421640932).
@@ -581,7 +585,7 @@ export function ArturoPill() {
       <ModelPicker chooser="arturo" trigger={false} anchorRef={brainChipRef} placement="above" open={open && modelOpen} onOpenChange={setModelOpen}
         value={brainChoice ? { providerId: brainChoice.provider, modelId: brainChoice.model } : null}
         onValueChange={(p) => chooseBrain({ provider: p.providerId, model: p.modelId, label: p.modelLabel })}
-        onPickDefault={() => chooseBrain(null)} />
+        onPickDefault={() => chooseBrain(null)} note={VOICE_BRAIN_NOTE} />
     </>
   );
 }

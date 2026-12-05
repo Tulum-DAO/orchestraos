@@ -268,6 +268,9 @@ export function createArturoRouter(deps: ArturoDeps = defaultArturoDeps()): Rout
     // The client's id for this send (DEC-1791518421640932): the proxy validates it and replays a send it has seen.
     const turnId = (req.body || {}).turn_id;
     if (typeof turnId === 'string' && turnId) upstream.turn_id = turnId.slice(0, 64);
+    // An explicit `brain: null` is a default pick and is forwarded as null: the proxy then clears the thread's
+    // remembered brain. No field at all (a client that does not pick) leaves that brain as it was.
+    if ((req.body || {}).brain === null) upstream.brain = null;
     for (const [key, pick] of [['brain', pickBrain], ['context', pickContext], ['card_answer', pickCardAnswer]] as const) {
       const raw = (req.body || {})[key];
       if (raw === undefined || raw === null) continue;
@@ -327,6 +330,9 @@ export function createArturoRouter(deps: ArturoDeps = defaultArturoDeps()): Rout
     // The client's id for this send (DEC-1791518421640932): the proxy validates it and replays a send it has seen.
     const turnId = (req.body || {}).turn_id;
     if (typeof turnId === 'string' && turnId) upstream.turn_id = turnId.slice(0, 64);
+    // An explicit `brain: null` is a default pick and is forwarded as null: the proxy then clears the thread's
+    // remembered brain. No field at all (a client that does not pick) leaves that brain as it was.
+    if ((req.body || {}).brain === null) upstream.brain = null;
     for (const [key, pick] of [['brain', pickBrain], ['context', pickContext], ['card_answer', pickCardAnswer]] as const) {
       const raw = (req.body || {})[key];
       if (raw === undefined || raw === null) continue;

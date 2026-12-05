@@ -263,14 +263,17 @@ class ThreadStore:
     # --- write ---------------------------------------------------------------------
 
     def record_turn(self, conversation_id, user_text, assistant_text, ts=None, brain=None,
-                    effective=None, turn_id=None, principal=None, assistant_meta=None, card_answer=None):
+                    effective=None, turn_id=None, principal=None, assistant_meta=None, card_answer=None,
+                    keep_last_brain=False):
         """Archive one completed turn (the user's message and Arturo's reply). Called AFTER
         the brain answers, so a failed turn leaves no half-thread. Never raises.
         `brain` = {provider, model} when the operator chose one for this turn, None = default —
         that is what `last_brain` keeps, and what the picker restores. `effective` = the brain
         that actually WROTE the reply (a default turn names its model): that is what the turn
         row keeps, so a later turn on another model can be told which replies were not its own.
-        Omitted, the turn row keeps `brain`, as before. `principal` = who sent the turn; the first
+        Omitted, the turn row keeps `brain`, as before. `keep_last_brain` = the turn named no brain at
+        all (the phone app, any surface that does not pick): `last_brain` stays as it was, so the
+        operator's pick is never erased by a client that said nothing. `principal` = who sent the turn; the first
         turn's is kept as the thread's `started_by` (see started_by()). `assistant_meta` = what the reply
         carried besides its words (a choice card), kept on its row so the thread shows it again. `card_answer` =
         {card_id, answer}: this turn's message answers that choice card, and the answer is kept on the card's row in
@@ -307,10 +310,14 @@ class ThreadStore:
                     " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                     [(conversation_id, seq, "user", user_text or "", now, "", "", ""),
                      (conversation_id, seq + 1, "assistant", assistant_text or "", now, tp, tm, ameta)])
-                conn.execute(
-                    "UPDATE threads SET updated = ?, turns = ?, snippet = ?,"
-                    " last_brain_provider = ?, last_brain_model = ? WHERE id = ?",
-                    (now, seq + 2, (assistant_text or "")[:SNIPPET_MAX], bp, bm, conversation_id))
+                if keep_last_brain:
+                    conn.execute("UPDATE threads SET updated = ?, turns = ?, snippet = ? WHERE id = ?",
+                                 (now, seq + 2, (assistant_text or "")[:SNIPPET_MAX], conversation_id))
+                else:
+                    conn.execute(
+                        "UPDATE threads SET updated = ?, turns = ?, snippet = ?,"
+                        " last_brain_provider = ?, last_brain_model = ? WHERE id = ?",
+                        (now, seq + 2, (assistant_text or "")[:SNIPPET_MAX], bp, bm, conversation_id))
                 if card_answer:
                     self._answer_card(conn, conversation_id, card_answer["card_id"], card_answer["answer"], before=seq)
                 if turn_id:
