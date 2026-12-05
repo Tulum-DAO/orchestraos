@@ -112,12 +112,11 @@ _GM_FORMS = tuple(f"{to}{the}{gm}" for to in ("to ", "") for the in ("the ", "ou
 # NOT covered: a second recipient joined to gm ("I asked gm and the designer"); a rule for it would also cut "I asked gm
 # and the answer comes to your chat".
 _ASK_VERB_RE = re.compile(r"\b(?:told(?!\s+you)|asked(?!\s+you)|passed (?:it|that) on)\b", re.I)
-_NOT_NAMES = r"(?:I|And|But|Then|Or|So|Plus|Also|Just|Already|Later|Since|Now)"
-_OTHER_SUBJ_RE = re.compile(r"(?:\b(?i:you|he|she|they|it|we|who|someone|somebody|gm|g\.\s?m\.?|was|were|been|being|is|"
-                            r"are|be|get|got)|(?<![.!?]\s)(?<!^)\b(?!" + _NOT_NAMES + r"\b)[A-Z][a-z]+)"
-                            r"(?i:\s+(?:have|has|had|also|just|already))?\s+$")
-# (pronouns, a passive "was asked", or a Name mid-sentence: "the card Sam asked for". A plain noun subject ("what the
-# designer told us") is not recognised: that verb counts as Arturo's, so the claim loses backing. Fail closed.)
+_OTHER_SUBJ_RE = re.compile(r"\b(?:you|he|she|they|it|we|who|someone|somebody|gm|g\.\s?m\.?)"
+                            r"(?:\s+(?:have|has|had|also|just|already))?\s+$", re.I)
+# Only a pronoun owns the verb. A Name or a passive ("the card Sam asked for", "what was asked") is not recognised:
+# taking a capitalised word or "was" as the subject let Arturo's own verbs through ("and on Monday told the designer",
+# "and the designer was told"). Those verbs count as Arturo's, so the claim loses backing. Fail closed.
 
 
 def _names_gm(rest):
