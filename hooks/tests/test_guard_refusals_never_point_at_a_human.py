@@ -26,6 +26,7 @@ CASES = [
     ("git_state_guard.py", "git commit " + "-F-", "/"),
     ("worktree_path_guard.py", f"git worktree add {HOOKS.parent}/.workspace/x -b x", str(HOOKS.parent)),
     ("delete_guard.py", "rm " + "-rf /", "/"),
+    ("netlify_url_guard.py", "netlify deploy " + "--alias x --dir .", "/"),
 ]
 
 HUMAN = re.compile(r"\b(ask|tell|check with|confirm with) (the )?(operator|owner|user|human|admin)\b", re.I)

@@ -42,6 +42,7 @@ HOOKS = [
     ("PreToolUse", "Bash", "hooks/delete-guard.sh", "bash"),
     ("PreToolUse", "Bash", "hooks/send_shape_guard.py", "py"),
     ("PreToolUse", "Bash", "hooks/body_backtick_guard.py", "py"),
+    ("PreToolUse", "Bash", "hooks/netlify_url_guard.py", "py"),   # no "--" Netlify URLs (alias/branch deploys)
     ("PostToolUse", "", "hooks/state-event-hook.py", "py"),
     ("PostToolUseFailure", "", "hooks/state-event-hook.py", "py"),   # closes the open call too
     ("PermissionDenied", "", "hooks/state-event-hook.py", "py"),
