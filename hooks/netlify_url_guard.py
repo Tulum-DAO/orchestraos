@@ -144,12 +144,24 @@ def refusal_for(cmd: str):
     return None
 
 
+# File tools carry no shell command; anything else with a command is a shell call, whatever the runtime names it
+# (Claude "Bash", Codex and Grok their own names, and Codex may pass the command as an argv list).
+NON_SHELL_TOOLS = {"Write", "Edit", "MultiEdit", "NotebookEdit", "Read", "Glob", "Grep"}
+
+
+def shell_command(data: dict) -> str:
+    if data.get("tool_name") in NON_SHELL_TOOLS:
+        return ""
+    cmd = (data.get("tool_input") or {}).get("command") or data.get("command") or ""
+    if isinstance(cmd, list):
+        cmd = cmd[2] if len(cmd) >= 3 and cmd[1] in ("-c", "-lc") else " ".join(shlex.quote(str(c)) for c in cmd)
+    return cmd if isinstance(cmd, str) else ""
+
+
 def main() -> int:
     try:
         data = json.load(sys.stdin)
-        if data.get("tool_name") != "Bash":
-            return 0
-        cmd = (data.get("tool_input") or {}).get("command") or ""
+        cmd = shell_command(data)
         flag = refusal_for(cmd)
     except Exception:  # noqa: BLE001 - fail open
         return 0

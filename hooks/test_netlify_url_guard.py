@@ -56,6 +56,27 @@ def test_other_commands_pass(cmd, tmp_path):
     assert rc == 0, (cmd, err)
 
 
+def _raw(payload, tmp_path):
+    env = dict(os.environ, NETLIFY_URL_GUARD_LOG=str(tmp_path / "g.log"))
+    return subprocess.run([sys.executable, GUARD], input=json.dumps(payload), capture_output=True, text=True,
+                          env=env, timeout=20).returncode
+
+
+@pytest.mark.parametrize("payload", [
+    {"tool_name": "shell", "tool_input": {"command": ["bash", "-lc", "netlify deploy --alias x"]}},   # codex argv list
+    {"tool_name": "exec_command", "tool_input": {"command": "npx netlify deploy --branch x"}},
+    {"hook_event_name": "PreToolUse", "command": "netlify deploy --alias x"},                      # top-level command
+    {"tool_name": "run_terminal_cmd", "tool_input": {"command": "ntl deploy -b x"}},               # grok-style name
+])
+def test_other_runtimes_shell_shapes_are_refused(payload, tmp_path):
+    assert _raw(payload, tmp_path) == 2
+
+
+def test_other_runtimes_safe_shapes_pass(tmp_path):
+    assert _raw({"tool_name": "shell", "tool_input": {"command": ["bash", "-lc", "netlify deploy --prod"]}}, tmp_path) == 0
+    assert _raw({"tool_name": "Edit", "tool_input": {"command": "netlify deploy --alias x"}}, tmp_path) == 0
+
+
 def test_non_bash_tools_and_garbage_fail_open(tmp_path):
     assert run("netlify deploy --alias x", tmp_path, tool="Write")[0] == 0
     r = subprocess.run([sys.executable, GUARD], input="not json", capture_output=True, text=True, timeout=20)
