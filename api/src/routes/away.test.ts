@@ -76,3 +76,36 @@ test('upstream status passes through; no token is a 502', async () => {
   assert.equal((await req(noTok, 'GET', '/api/away')).status, 502);
   assert.equal(noTok.calls.length, 0);
 });
+
+test('GET /api/away?agent= forwards one agent\'s card; without it the fleet card is asked exactly as before', async () => {
+  const deps = makeDeps();
+  await req(deps, 'GET', '/api/away?agent=pm-intentmagic');
+  assert.equal(deps.calls[0].url, 'http://gw.test/away?anchor=action&agent=pm-intentmagic');
+  await req(deps, 'GET', '/api/away');
+  assert.equal(deps.calls[1].url, 'http://gw.test/away?anchor=action');
+});
+
+test('GET /api/away refuses an agent that is not an agent id, without calling the gateway', async () => {
+  const deps = makeDeps();
+  for (const bad of ['../x', 'a%26anchor%3Dscreen', '', '-lead']) {
+    const r = await req(deps, 'GET', `/api/away?agent=${bad}`);
+    assert.equal(r.status, 400, bad);
+  }
+  const twice = await req(deps, 'GET', '/api/away?agent=a&agent=b');
+  assert.equal(twice.status, 400, 'two agents');
+  assert.equal(deps.calls.length, 0);
+});
+
+// ---- Shaw rule 2 (12-02, gm msg_c42ae0dc): since= rides through to the gateway, which builds the card ----------
+
+test('GET /api/away forwards since; a malformed or repeated since is refused without calling the gateway', async () => {
+  const deps = makeDeps();
+  const since = '2026-12-02T21:00:00Z';
+  await req(deps, 'GET', `/api/away?agent=gm&since=${encodeURIComponent(since)}`);
+  assert.equal(deps.calls[0].url, `http://gw.test/away?anchor=action&agent=gm&since=${encodeURIComponent(since)}`);
+  for (const bad of ['yesterday', 'x'.repeat(70), '2026-12-02T21:00:00']) {   // unzoned: refused
+    assert.equal((await req(deps, 'GET', `/api/away?agent=gm&since=${bad}`)).status, 400, bad);
+  }
+  assert.equal((await req(deps, 'GET', `/api/away?since=${since}&since=${since}`)).status, 400);
+  assert.equal(deps.calls.length, 1);
+});

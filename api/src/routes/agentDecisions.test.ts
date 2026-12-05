@@ -35,6 +35,20 @@ test('menu answers: this session only, newest window, as one-line answered entri
   assert.notEqual(out[0].id, out[1].id);
 });
 
+test('a web answer is the person at the dashboard; an agent that answered stays named', () => {
+  const since = Date.parse('2026-12-02T00:00:00Z');
+  const lines = [
+    JSON.stringify({ session: 's', at: '2026-12-02T10:00:00Z', question: 'Q', option_n: '1', label: 'Yes', by: 'shaw', surface: 'web' }),
+    JSON.stringify({ session: 's', at: '2026-12-02T10:01:00Z', question: 'Q', option_n: '1', label: 'Yes', by: 'gm' }),
+  ];
+  const [web, agent] = menuAnswerDecisions(lines, 's', 's', since);
+  // the dashboard line names `answered_by` as a third party ("shaw · Chose: 1"); the person who tapped is "you"
+  assert.equal(web.answered_by, null);
+  assert.equal(web.answer_surface, 'web');
+  assert.equal(agent.answered_by, 'gm');
+  assert.equal(agent.answer_surface, null);
+});
+
 test('delivery: held while an answer waits for its agent, delivered once it is in the pane', () => {
   assert.equal(decisionDelivery({ status: 'answered', resumed_at: null }), 'held');
   assert.equal(decisionDelivery({ status: 'resumed', resumed_at: '2026-10-27T04:00:02Z' }), 'delivered');
@@ -55,7 +69,7 @@ test('a multi-part answer record carries its parts and the batch as sent, skips 
     answers: [{ part: 0, ns: ['1'] }, { part: 1, skipped: true }] }]);
 });
 
-test('a card looked up by its id, in any state: the feed shape, whether it mirrors a terminal menu, and its multi-part record', async () => {
+test('a card looked up by its id, in any state: the feed shape with its op_key, whether it mirrors a terminal menu, and its multi-part record', async () => {
   const { cardLookup } = await import('./agents.js');
   const parts = [{ index: 0, question: 'Which colour?', options: [{ n: '1', label: 'Blue' }] }];
   const answered = cardLookup({ id: 'apr_x', status: 'resumed', answer: 'batch', op_key: 'menu:dev-demo:abc', origin: 'menu_bridge',
@@ -64,7 +78,8 @@ test('a card looked up by its id, in any state: the feed shape, whether it mirro
   assert.equal(answered.state, 'answered');
   assert.equal(answered.delivery, 'delivered');
   assert.equal(answered.terminal, true);
-  assert.equal(answered.op_key, undefined);
+  // the same op_key the feed and the live pending_menu carry, so a chip's card pairs with the live menu by id (gm msg_5beba5cf)
+  assert.equal(answered.op_key, 'menu:dev-demo:abc');
   assert.deepEqual(answered.batch, { id: 'apr_x', answered_at: '2026-10-29T10:00:00Z', parts, answers: [{ part: 0, ns: ['1'] }] });
   const waiting = cardLookup({ id: 'apr_y', status: 'pending', kind: 'menu', options: '["Yes","No"]', menu: 'not json' });
   assert.equal(waiting.state, 'pending');
@@ -72,4 +87,5 @@ test('a card looked up by its id, in any state: the feed shape, whether it mirro
   assert.equal(waiting.menu, null);
   assert.equal(waiting.terminal, false);
   assert.equal(waiting.batch, null);
+  assert.equal(waiting.op_key, null);
 });

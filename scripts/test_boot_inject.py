@@ -419,3 +419,33 @@ def test_a_paste_that_lands_late_is_never_pasted_a_second_time():
     assert out == "submitted"
     assert sum(l.count("You are pm-x.") for l in p.scroll) == 1     # one copy reached the seat
     assert p.composer == ""                                           # and the composer is empty
+
+
+def test_a_paste_that_lands_several_reads_late_is_still_pasted_once():
+    """gm-context-writer-g7 + avatar-dev-g28, 12-03 (gm msg_795e8881): with #770 live the boot line still landed twice.
+    #770 re-read the composer ONCE before pasting again (~1.7 s); a fresh TUI on this box renders a paste later than that.
+    boot_inject now polls for the late landing (LATE_LANDING_POLLS reads) before it ever pastes a second time."""
+    for late in (2, 4, 6, B.LATE_LANDING_POLLS - 1):     # 6 reads x 0.5 s = a late render at 3 s (gm msg_0ea871e4)
+        p = LatePane(late=late)
+        out, _stage = run(p)
+        assert p.pastes == 1, (late, p.pastes)
+        assert out == "submitted", late
+        assert sum(l.count("You are pm-x.") for l in p.scroll) == 1, late
+
+
+class DrawingPane(LatePane):
+    """Paste 1 never gives a receipt, but OTHER typed text appears in the composer meanwhile."""
+
+    def __call__(self, *args, timeout=10):
+        r = super().__call__(*args, timeout=timeout)
+        if args[0] == "paste-buffer":
+            self._pending.clear()
+            self.composer = "someone else's draft"
+        return r
+
+
+def test_no_second_paste_when_the_composer_is_not_empty_after_paste_1():
+    p = DrawingPane(late=1)
+    out = run(p)
+    assert p.pastes == 1, p.pastes
+    assert out == ("stuck", "occupied-after-paste")

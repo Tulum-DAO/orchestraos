@@ -32,6 +32,7 @@
  * AskUserQuestion in the transcript, so the card is still in the thread after the live question is gone.
  */
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
+import { answerCheckboxMenu, postJson, submitOutcome } from '../../lib/menuSubmit';
 import { clsx } from 'clsx';
 import { Check, ListChecks, Loader2, PenLine } from 'lucide-react';
 import { DismissButton } from './DecisionCard';
@@ -531,34 +532,13 @@ export function AnsweredMultiPart({ agentName, parts, answers }: { agentName: st
   return <AnsweredQuestionCard title={agentName} parts={parts} answers={answers} />;
 }
 
-/** What the gateway answers a walk or a submit with (the fields this card reads). */
-interface GatewayReply {
-  ok?: boolean; reason?: string; error?: string; detail?: string; walk_complete?: boolean; parts?: MenuPart[];
-}
-
-async function postJson(url: string, body: unknown): Promise<{ status: number; body: GatewayReply }> {
-  try {
-    const r = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
-    return { status: r.status, body: await r.json().catch(() => ({})) };
-  } catch {
-    return { status: 0, body: {} };
-  }
-}
-
-function submitProblem(status: number, body: GatewayReply): string {
-  if (status === 0) return 'Couldn’t reach OrchestraOS. Nothing was sent.';
-  const r = body?.reason;
-  if (r === 'card_mismatch' || r === 'instance_mismatch') return 'This question was replaced by a newer one. Check the agent’s screen.';
-  if (r === 'no_durable_row') return 'The question isn’t on the server yet. Try again in a moment.';
-  if (r === 'free_text_not_armed') return 'Typing your own words is switched off on this server.';
-  return `Couldn’t send: ${body?.error || body?.detail || r || `error ${status}`}.`;
-}
-
 /** An agent's multi-part menu: reads every part, then the shared card takes the answers. */
-export function MultiPartAnswer({ agentId, agentName, cardId, onDismiss, dismissed, id, highlighted, onAnswered }: {
+export function MultiPartAnswer({ agentId, agentName, cardId, onDismiss, dismissed, id, highlighted, onAnswered, beginAnswer }: {
   agentId: string;
   /** After a send went through (a chip's popover closes). */
   onAnswered?: () => void;
+  /** Read the seat's status as this send starts; call the returned function only if the send went through. */
+  beginAnswer?: () => ((ok?: boolean) => void);
   agentName?: string | null;
   /** The server's card for this question: the answers are bound to it. Null until it arrives. */
   cardId: string | null;
@@ -588,10 +568,14 @@ export function MultiPartAnswer({ agentId, agentName, cardId, onDismiss, dismiss
   // DECISION: no confirm step. The person's last pick (or Next/Send on the last part) IS the confirmation, so the
   // card always sends `confirm: true`; the gateway's 428 two-step stays for clients that want it.
   const submit = async (answers: PartAnswer[]): Promise<string | null> => {
+    const finish = beginAnswer?.();
     const { status, body } = await postJson(`/api/agents/${encodeURIComponent(agentId)}/menu-submit`,
       { answers: submitAnswers(parts!, answers), card_id: cardId, confirm: true });
-    if (status === 200 && body.ok !== false) { onAnswered?.(); return null; }
-    return submitProblem(status, body);
+    // Answered only when it reached the agent. A 200 that did not deliver stays open.
+    const problem = submitOutcome(status, body);
+    finish?.(!problem);
+    if (!problem) onAnswered?.();
+    return problem;
   };
 
   if (!parts || dismissed) {
@@ -613,6 +597,34 @@ export function MultiPartAnswer({ agentId, agentName, cardId, onDismiss, dismiss
     <QuestionCard key={tries} title={agent} parts={parts} onSubmit={submit} onDismiss={onDismiss} id={id} highlighted={highlighted}
       waiting={cardId ? null : 'You can answer in a moment, once this question reaches the server.'}
       report={{ id: cardId ?? `menu:${agentId}`, kind: 'multipart', from: agent }} />
+  );
+}
+
+/** A tick-box menu: posts every tick at once. Same outcome rule as the multi-part card. */
+export function CheckboxMenuAnswer({ agentId, cardId, parts, title, context, onDismiss, dismissed, onAnswered, beginAnswer }: {
+  agentId: string;
+  cardId: string | null;
+  parts: MenuPart[];
+  title?: string;
+  context?: ReactNode;
+  onDismiss?: () => Promise<string | null>;
+  dismissed?: boolean;
+  onAnswered?: () => void;
+  beginAnswer?: () => ((ok?: boolean) => void);
+}) {
+  const submit = async (answers: PartAnswer[]): Promise<string | null> => {
+    const finish = beginAnswer?.();
+    const problem = await answerCheckboxMenu(agentId, cardId, answers);
+    finish?.(!problem);
+    if (!problem) onAnswered?.();
+    return problem;
+  };
+  if (dismissed) {
+    return <Frame title={title || agentId} dimmed><div className="px-3.5 pb-3 pt-1 text-xs text-muted-foreground">Dismissed</div></Frame>;
+  }
+  return (
+    <QuestionCard title={title || agentId} context={context} parts={parts} onSubmit={submit} onDismiss={onDismiss}
+      waiting={cardId ? null : 'You can answer in a moment, once this question reaches the server.'} />
   );
 }
 

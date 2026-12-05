@@ -17,8 +17,10 @@ import { useVoiceReady } from '../../hooks/useVoiceReady';
 import { useCallStore } from '../../stores/callStore';
 import { ARTURO_ID, useAgentRecord } from '../avatar/agentState';
 import { agentCallBlock, callPartyId, useAgentCallsOn } from '../../lib/agentCallsOn';
+import { useSeatReady } from '../../stores/seatReady';
 import ChatInput from '../chat/ChatInput';
 import { sendFromComposer } from '../../lib/agentSendFlow';
+import type { PendingAnswer } from '../../lib/pendingSends';
 import { handOffCall, refreshTranscript } from '../../lib/agentCalls';
 
 interface ComposerProps {
@@ -51,7 +53,9 @@ export function Composer({ agentId = 'gm', seatName, gate, subagents, canStop, o
   const serverModel = modelOf?.id === agentId ? modelOf.info : null;
   const refreshModel = useCallback(
     () => fetchAgentModel(agentId).then((info) => { setModelOf({ id: agentId, info }); return info; }), [agentId]);
-  useEffect(() => { void refreshModel(); }, [refreshModel]);
+  // Read once the seat's chat has answered (stores/seatReady): a switch's one critical read goes first.
+  const seatReady = useSeatReady(agentId);
+  useEffect(() => { if (seatReady) void refreshModel(); }, [refreshModel, seatReady]);
   // Every pick (a model row, a size, an effort) goes through the agent's live-switch sequencer (hooks/useLiveSwitch.ts),
   // shared with any other picker open on it: one request out per agent, the latest pick waiting behind it (a model
   // change and an effort sent one after the other, never in one request), the newest pick shown at once and only the
@@ -102,7 +106,7 @@ export function Composer({ agentId = 'gm', seatName, gate, subagents, canStop, o
   const otherName = useAgentRecord(otherCall ?? '').name || otherCall;
   // The call is always with this agent: "Call <agent>" once its calls reach it (agent_calls on
   // its settings); until then Call is off and says why, never a call handed to Arturo.
-  const agentCalls = useAgentCallsOn(agentId);
+  const agentCalls = useAgentCallsOn(agentId, seatReady);
   const callee = seatName || agentId;
   const callBlocked = (otherCall ? `You're on a call with ${otherName}` : null) ?? agentCallBlock(agentCalls, callee)
     ?? callSupport().reason ?? (ready && !ready.ok ? ready.reason ?? null : null) ?? callFailed;
@@ -114,7 +118,7 @@ export function Composer({ agentId = 'gm', seatName, gate, subagents, canStop, o
   // lib/agentSendFlow.ts, shared with the floating agent pane so the two behave the same.
   const handleSend = (
     payload: { text: string; attachments: File[] },
-    opts: { force: boolean; priorRowIds?: ReadonlySet<string> },
+    opts: { force: boolean; priorRowIds?: ReadonlySet<string>; clientSendId?: string; onAccepted?: (pending: PendingAnswer) => void },
   ) => sendFromComposer(agentId, payload, opts);
 
   return (

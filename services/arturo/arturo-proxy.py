@@ -99,8 +99,28 @@ _VAULT = _secrets_vault.Vault(Path(ORCHESTRA_DIR) / ".env.secrets")
 TG_NOTIFY = _REPO_ROOT / "scripts" / "tg-notify.sh"
 OMNI_DIR = Path(os.environ.get("OMNI_CONTEXT_DIR", str(Path.home() / "scripts" / "omni-context")))
 SECRETS_FILE = ORCHESTRA_DIR / ".env.secrets"
-MAC_IP = os.environ.get("ORCHESTRA_MAC_TAILSCALE_IP", "")
-MAC_USER = os.environ.get("ORCHESTRA_MAC_SSH_USER", "")
+
+
+def _configured_machines() -> dict:
+    """[machines] from the install's orchestra.toml ($ORCHESTRA_CONFIG only: a checkout's own toml is never read, so
+    a test run in a configured tree never picks up a real Mac). `orchestra up` starts this relay with child_env,
+    which does not export the Mac's address (only scripts/orchestra-env.sh does), so the env alone left a live
+    install with no ssh target. Unset, unreadable or missing = {}."""
+    path = os.environ.get("ORCHESTRA_CONFIG")
+    if not path:
+        return {}
+    try:
+        import tomllib
+        with Path(path).open("rb") as f:
+            machines = tomllib.load(f).get("machines")
+        return machines if isinstance(machines, dict) else {}
+    except Exception:  # noqa: BLE001 — no config is "not configured", never a crash at import
+        return {}
+
+
+_MACHINES = _configured_machines()
+MAC_IP = os.environ.get("ORCHESTRA_MAC_TAILSCALE_IP", "") or str(_MACHINES.get("mac_tailscale_ip") or "")
+MAC_USER = os.environ.get("ORCHESTRA_MAC_SSH_USER", "") or str(_MACHINES.get("mac_ssh_user") or "")
 MAC_SSH_KEY = str(Path.home() / ".ssh" / "id_ed25519")
 VOICE_API = "http://127.0.0.1:5051"
 
@@ -377,6 +397,8 @@ from services.arturo import vq6 as _vq6
 from services.arturo import text_stream as _text_stream   # Phase 2 /text/stream
 from services.arturo import live_steps as _live_steps     # the dashboard's "what Arturo is doing now" line
 from services.arturo import screen_cards as _screen_cards
+from services.arturo import host_page as _host_page             # Arturo inside another app (the finance tracker)
+from services.arturo import tracker_snapshot as _tracker_snapshot
 from services.arturo import card_answers as _card_answers   # a choice card answered by the turn that answers it   # the cards on the operator's screen, per text turn
 # The assistant's name on this install (assistant_name.py: "Arturo" until renamed; the id stays "arturo").
 # Read per call, so a rename reaches the next turn with no restart.
@@ -713,12 +735,20 @@ def _finalize_journal_file(path):
     return True
 
 
+def _endcall_frame_words():
+    from services.arturo import endcall as _endcall
+    return _endcall.DIGEST_FRAME_WORDS
+
+
 _GM_DIGEST_SYSTEM = (
     "You write the GM a two-line awareness note about a voice call the operator just had with Arturo, their "
-    "assistant. Arturo already handled the call; the GM is only being kept informed. Line 1 starts with "
-    "'FYI, handled by Arturo:' and says what the call was about. Line 2 says what Arturo did or started "
-    "(agents, research, questions for the GM) and anything left open, or 'Nothing left open.' No small talk, "
-    "no quotes, no instructions to the GM, under 280 characters in total.")
+    "assistant. Arturo already handled the call; the GM is only being kept informed. Report ONLY what the "
+    "transcript shows, in the operator's and Arturo's own words: never add a name, time, date, place, number, "
+    "decision or action that the transcript does not contain, and never guess what the call was about. "
+    "Line 1 starts with 'FYI, handled by Arturo:' and says what the operator asked or said. Line 2 says what "
+    "Arturo said it did, or 'Nothing left open.' Apart from those labels and the words: "
+    + ", ".join(_endcall_frame_words()) + ", use only words that appear in the transcript. "
+    "No small talk, no instructions to the GM, under 280 characters in total.")
 
 
 def _gm_call_note(turns, summary):
@@ -739,7 +769,7 @@ def _gm_call_note(turns, summary):
             {"role": "system", "content": _named(_GM_DIGEST_SYSTEM)},
             {"role": "user", "content": transcript}])
         digest = _endcall.sanitize_summary((resp.choices[0].message.content or "").strip())
-        if _endcall.digest_is_grounded(digest, turns, wrapper_words=("FYI", "handled", "by", _aname())):
+        if _endcall.digest_is_grounded(digest, turns, wrapper_words=_endcall.DIGEST_FRAME_WORDS + (_aname(),)):
             return digest, None
         if digest:
             log.warning("gm digest rejected as ungrounded; sending literal transcript")
@@ -1331,38 +1361,51 @@ def check_auth():
 
 # --- SSH + Tool Execution ---
 
-_mac_reachable_cache = {"ok": False, "checked": 0, "sessions": []}
+_mac_reachable_cache = {"ok": False, "online": None, "checked": 0, "ts_checked": 0, "sessions": []}
+MAC_RECHECK_S = 120   # tailscale's view of the Mac is re-read at most this often
 
-def _read_mac_heartbeat():
-    """Read mac-heartbeat.json to determine Mac status without SSH."""
-    try:
-        hb_file = ORCHESTRA_DIR / "state" / "mac-heartbeat.json"
-        if not hb_file.exists():
-            return False
-        hb = json.loads(hb_file.read_text())
-        status = hb.get("status", "offline")
-        last_check = hb.get("last_check", "")
-        if not last_check:
-            return False
-        from datetime import datetime, timezone
-        age = (datetime.now(timezone.utc) - datetime.fromisoformat(last_check.replace("Z", "+00:00"))).total_seconds()
-        return status == "online" and age < 300  # online and checked within 5 min
-    except Exception:
-        return False
 
-# Seed cache from heartbeat file on startup
-_mac_reachable_cache["ok"] = _read_mac_heartbeat()
-_mac_reachable_cache["checked"] = time.time()
-log.info(f"Mac reachability from heartbeat: {'ONLINE' if _mac_reachable_cache['ok'] else 'OFFLINE'}")
+def _mac_online():
+    """The Mac as tailscale sees it (`tailscale status --json`, the peer at MAC_IP): True/False, or None when
+    it can't tell (tailscale missing or hung). It replaced mac-heartbeat.json, which nothing has written
+    since 2026-09-21, so every Mac command was refused as unreachable while the Mac was up."""
+    from services.arturo import pipeline_status as _ps
+    return _ps._mac({"mac_host": MAC_IP}, _ps._tailscale_json)
+
+
+_mac_refresh_lock = _threading.Lock()
+
+
+def _mac_refresh(now=None):
+    """Re-read the Mac's state when the cache is older than MAC_RECHECK_S. Unknown is not offline: ssh decides.
+    One lookup at a time: a request that finds another already refreshing uses the cached state, never waits."""
+    now = now or time.time()
+    # "ts_checked" is tailscale's own clock: an ssh that finishes late writes "checked" (its 60 s refusal), never this
+    if now - _mac_reachable_cache.get("ts_checked", 0) > MAC_RECHECK_S and _mac_refresh_lock.acquire(blocking=False):
+        try:
+            if now - _mac_reachable_cache.get("ts_checked", 0) > MAC_RECHECK_S:
+                try:
+                    online = _mac_online() if MAC_IP else False
+                except Exception:  # noqa: BLE001 — a broken lookup is "can't tell", never a crash in a tool
+                    online = None
+                _mac_reachable_cache.update(online=online, ok=online is not False, checked=now, ts_checked=now)
+        finally:
+            _mac_refresh_lock.release()
+    return _mac_reachable_cache["ok"]
+
+
+def _mac_status_word():
+    if not MAC_IP:
+        return "not configured"
+    _mac_refresh()
+    return {True: "ONLINE", False: "OFFLINE"}.get(_mac_reachable_cache.get("online"), "status unknown")
+
 
 def ssh_mac(cmd, timeout=10, force=False):
     """Run a command on Mac via SSH. Returns (success, output).
     Skips if Mac was unreachable in the last 60 seconds, unless force=True."""
     now = time.time()
-    # Refresh from heartbeat every 120s (no SSH needed)
-    if now - _mac_reachable_cache.get("checked", 0) > 120:
-        _mac_reachable_cache["ok"] = _read_mac_heartbeat()
-        _mac_reachable_cache["checked"] = now
+    _mac_refresh(now)
     if not force and not _mac_reachable_cache["ok"] and (now - _mac_reachable_cache.get("checked", 0)) < 60:
         return False, "MAC_UNREACHABLE (cached)"
     try:
@@ -1373,16 +1416,14 @@ def ssh_mac(cmd, timeout=10, force=False):
             capture_output=True, text=True, timeout=timeout,
         )
         success = r.returncode == 0
-        _mac_reachable_cache["ok"] = success
-        _mac_reachable_cache["checked"] = now
+        reached = r.returncode != 255          # ssh's own exit code for "could not connect"; a failed command still reached it
+        _mac_reachable_cache.update(ok=reached, online=reached, checked=now)
         return success, r.stdout.strip() or r.stderr.strip()
     except subprocess.TimeoutExpired:
-        _mac_reachable_cache["ok"] = False
-        _mac_reachable_cache["checked"] = now
+        _mac_reachable_cache.update(ok=False, online=False, checked=now)
         return False, "MAC_UNREACHABLE"
     except Exception as e:
-        _mac_reachable_cache["ok"] = False
-        _mac_reachable_cache["checked"] = now
+        _mac_reachable_cache.update(ok=False, online=False, checked=now)
         return False, "MAC_UNREACHABLE"
 
 
@@ -1605,7 +1646,7 @@ def _knowledge_lookup(query, category=None):
                     sessions = [s.strip() for s in r.stdout.strip().split("\n") if s.strip()]
                     infra = {"cf-tunnel", "restarter", "custom-llm"}
                     interesting = [s for s in sessions if s not in infra][:5]
-                    mac_status = "ONLINE" if _mac_reachable_cache.get("ok") else "OFFLINE"
+                    mac_status = _mac_status_word()
                     mac_count = len(_mac_reachable_cache.get("sessions", []))
                     results.append(f"[AGENTS] {len(sessions)} on VPS including {', '.join(interesting)}. Mac: {mac_status}" +
                                    (f" with {mac_count} sessions" if mac_count else ""))
@@ -1906,8 +1947,20 @@ TOOLS = [
         "type": "function",
         "function": {
             "name": "list_agents",
-            "description": "List all running tmux sessions (agents) across Mac and VPS.",
+            "description": "Who is working on what: the agent seats running now (live sessions only, capped). NOT for whether a pipeline or service is running (message intake, the post-call sweep, the calendar): that is pipeline_status.",
             "parameters": {"type": "object", "properties": {}},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "pipeline_status",
+            "description": "Is one of the owner's pipelines running right now, in one sentence each: message intake (WhatsApp, iMessage), the post-call sweep, the calendar refresh. Use it FIRST for status questions: 'are we still running intake on WhatsApp', 'is iMessage intake working', 'did the post-call sweep run', 'is my calendar up to date'. Fast and read-only; answer from it, don't look further.",
+            "parameters": {
+                "type": "object",
+                "properties": {"what": {"type": "string", "enum": ["whatsapp", "imessage", "postcall", "calendar", "all"],
+                                        "description": "Which pipeline (default all)."}},
+            },
         },
     },
     {
@@ -2242,11 +2295,13 @@ TOOLS = [
         "type": "function",
         "function": {
             "name": "client_briefing",
-            "description": "Get a briefing on a client or project. Use before calls, meetings, or when the operator asks 'brief me on X'. Returns recent activity, deliverables, team, blockers.",
+            "description": "Get a briefing on a client or project. Use before calls, meetings, or when the operator asks 'brief me on X'. Returns the brief, who is on their side, what is open with them (promised / owed), recent messages, roadmap. For an ACCESS question ('they added us to their Meta / Google / Stripe account but I don't see it'), call with topic='access' and the platform: it returns what we know about the invite plus the three checks in order. Say what we know and the checks; never answer an access question with a tip alone.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "client": {"type": "string", "description": "Client or project name (e.g., 'acme', 'northwind', 'globex')."},
+                    "topic": {"type": "string", "enum": ["all", "access"], "description": "'access' for an access/invite question; default 'all'."},
+                    "platform": {"type": "string", "description": "For topic='access': meta, google, stripe or another platform name."},
                 },
                 "required": ["client"],
             },
@@ -2287,6 +2342,13 @@ TOOLS = [
 if os.environ.get("ARTURO_DISPATCHER") == "1":
     from services.arturo import dispatcher as _dispatcher
     TOOLS = _dispatcher.transform_tools(TOOLS)
+
+# The "spending" group (spending_tools.py): the spending tracker's agent API, GENERATED from its tools.json, named
+# spending_<tool>. Not in TOOLS: _bound_tools adds it per turn. Unarmed (empty, never fetches) until __main__ arms it,
+# so an import (tests, the native service) never reaches the tracker; a tracker that is down leaves it empty, retried
+# lazily in the background. Verified fleet/owner turns only; a fenced voice turn keeps its lookups, not its writes.
+from services.arturo import spending_tools as _spending_tools
+_SPENDING = _spending_tools.SpendingTools()
 
 # Telegram config — token/chat id come from env only, never a literal here.
 # orchestra.toml's notify.telegram.bot_token_env names which env var to read.
@@ -2642,25 +2704,40 @@ def _registry_hierarchy(registry=None):
     return sorted(rows, key=lambda h: (h["tier"], h["agent_id"]))
 
 
+LIST_AGENTS_MAX_LINES = 25    # a spoken answer, not a registry dump (a 12-04 call got 912 lines)
+LIST_AGENTS_BUDGET_S = 4.0    # the status detector's whole budget; a seat it has not answered for is "could not tell"
+LIST_AGENTS_WORKERS = 8      # the detector is contention-bound: 32 at a time checked fewer seats than 8 (12-04)
+
+
 def _list_agents_text(hierarchy_agents, live_sessions, infra, detect=None, names=None):
     """list_agents' answer. RUNNING only when the status detector sees an agent CLI on the seat's
     pane (the dashboard's truth); a session holding a shell or a nested tmux client is "session up,
-    no agent running in it", and a detector that could not answer is "could not tell". The detector
-    runs only for seats with a session, in parallel. `names` ({id: name}, _seat_names()): a renamed
-    seat shows its name beside its id, so the name the operator uses is in the list."""
-    from concurrent.futures import ThreadPoolExecutor
+    no agent running in it", and a detector that could not answer (or not within LIST_AGENTS_BUDGET_S)
+    is "could not tell". Only seats with a live session are listed, running ones first, at most
+    LIST_AGENTS_MAX_LINES; seats with no session (retired generations, stopped seats) are counted,
+    never listed. `names` ({id: name}, _seat_names()): a renamed seat shows its name beside its id."""
+    from concurrent.futures import ThreadPoolExecutor, wait
     detect = detect or _detector_state
     names = names or {}
     live_ids = [h.get("agent_id", "") for h in hierarchy_agents if h.get("agent_id", "") in live_sessions]
-    with ThreadPoolExecutor(max_workers=8) as ex:
-        states = dict(zip(live_ids, ex.map(lambda n: detect(n) or "unknown", live_ids)))
-    parts, running = [], 0
+    ex = ThreadPoolExecutor(max_workers=LIST_AGENTS_WORKERS)
+    futures = {aid: ex.submit(detect, aid) for aid in live_ids}
+    wait(list(futures.values()), timeout=LIST_AGENTS_BUDGET_S)
+    ex.shutdown(wait=False, cancel_futures=True)
+    states, unchecked = {}, sum(1 for f in futures.values() if not f.done())
+    for aid, f in futures.items():
+        try:
+            states[aid] = (f.result(timeout=0) if f.done() else None) or "unknown"
+        except Exception:  # noqa: BLE001 — a detector error is "could not tell"
+            states[aid] = "unknown"
+    running_lines, other_lines, running, no_session = [], [], 0, 0
     for h in hierarchy_agents:
         aid = h.get("agent_id", "")
         state = states.get(aid)
         if state is None:
-            status = "stopped (no session)"
-        elif state in _RUNNING_STATES:
+            no_session += 1
+            continue
+        if state in _RUNNING_STATES:
             status = f"RUNNING ({state})"
             running += 1
         elif state == "stopped":
@@ -2671,14 +2748,26 @@ def _list_agents_text(hierarchy_agents, live_sessions, infra, detect=None, names
         shown = f"{aid} ({names[aid]})" if names.get(aid) else aid
         if h.get("tier"):
             under = f", reports to {h['reports_to']}" if h.get("reports_to") else ""
-            parts.append(f"  {shown}: {h['tier']} {h.get('role') or 'agent'}{under} — {status}{always_on}")
+            line = f"  {shown}: {h['tier']} {h.get('role') or 'agent'}{under} — {status}{always_on}"
         else:
-            parts.append(f"  {shown}: {h.get('role', '?')} for {h.get('project', '')} — {status}{always_on}")
+            line = f"  {shown}: {h.get('role', '?')} for {h.get('project', '')} — {status}{always_on}"
+        (running_lines if state in _RUNNING_STATES else other_lines).append(line)
+    lines = running_lines + other_lines
+    parts = lines[:LIST_AGENTS_MAX_LINES]
+    if len(lines) > LIST_AGENTS_MAX_LINES:
+        more_running = max(0, len(running_lines) - LIST_AGENTS_MAX_LINES)
+        more = len(lines) - LIST_AGENTS_MAX_LINES
+        parts.append(f"  ...and {more_running} more running" if more == more_running
+                     else f"  ...and {more} more ({more_running} running)")
+    if no_session:
+        parts.append(f"  {no_session} more registered with no session (not listed)")
     hierarchy_ids = {h.get("agent_id") for h in hierarchy_agents}
     orphans = sorted(s for s in live_sessions - infra if s not in hierarchy_ids)
     if orphans:
-        parts.append(f"\n  Unregistered sessions: {', '.join(orphans)}")
-    return f"Agents ({len(hierarchy_agents)} registered, {running} running):\n" + "\n".join(parts)
+        parts.append(f"\n  Unregistered sessions: {', '.join(orphans[:10])}"
+                     + (f" (+{len(orphans) - 10} more)" if len(orphans) > 10 else ""))
+    late = f", {unchecked} not checked in time" if unchecked else ""
+    return f"Agents ({len(hierarchy_agents)} registered, {running} running{late}):\n" + "\n".join(parts)
 
 
 def starter_team_state(seen=None):
@@ -3243,9 +3332,58 @@ def _bound_tools(turn=None, use_current=True):
         return [t for t in TOOLS if t["function"]["name"] in _DEEP_ALLOWED]
     if _is_fleet(turn):
         if _is_browser_voice(turn):
-            return [t for t in TOOLS if t["function"]["name"] not in _BROWSER_VOICE_EXCLUDED]
-        return TOOLS
-    return [t for t in TOOLS if t["function"]["name"] in _NON_FLEET_ALLOWED]
+            return _with_spending([t for t in TOOLS if t["function"]["name"] not in _BROWSER_VOICE_EXCLUDED], turn)
+        return _with_spending(TOOLS, turn)
+    return _with_spending([t for t in TOOLS if t["function"]["name"] in _NON_FLEET_ALLOWED], turn)
+
+
+def _spending_principal(turn):
+    p = (turn or {}).get("principal") or ""
+    return turn is not None and not _is_deep(turn) and (p == "fleet" or p.startswith("owner:"))
+
+
+def _with_spending(tools, turn):
+    """The spending group for a verified fleet/owner turn: all of it, or only its lookups once the turn is fenced.
+    Never for a non-fleet or deep turn. `tools` comes back unchanged when there is nothing to add."""
+    if not _spending_principal(turn):
+        return tools
+    extra = _SPENDING.openai_tools(reads_only=bool(turn.get("fenced")))
+    have = {t["function"]["name"] for t in tools}
+    extra = [t for t in extra if t["function"]["name"] not in have]
+    return list(tools) + extra if extra else tools
+
+
+def _spending_target(name, args):
+    """(spending tool, its args) a call reaches: the tool itself, or the one an async_task names; else (None, None)."""
+    for _ in range(8):                   # async_task inside async_task: follow the wrapping, bounded
+        if _SPENDING.owns(name):
+            return name, args
+        if name != "async_task" or not isinstance(args, dict):
+            return None, None
+        name, args = args.get("tool_name"), args.get("tool_args")
+    return None, None
+
+
+def _log_args(name, args):
+    """What a log line may show of a tool's arguments: spending_* (direct, or named by an async_task) -> name, class
+    and arg KEYS only (no amount, merchant, note or date, nor the task's summary); any other tool exactly as before."""
+    target, target_args = _spending_target(name, args)
+    return _SPENDING.log_args(target, target_args) if target else None
+
+
+def _log_result(name, result):
+    return _SPENDING.log_result(name, result) if _SPENDING.owns(name) else None
+
+
+def _spending_execute(name, args, user_turns, turn):
+    """One spending tool. A guard's confirm/allow_duplicate is honoured only for this conversation + principal, on a
+    LATER operator turn than the one that asked (the turn = the operator's recent words), whose words say yes."""
+    words = [w for w in (user_turns or []) if isinstance(w, str)]
+    conv = (turn or {}).get("conversation_id") or _CALLER_CONV.get()
+    scope = f"{(turn or {}).get('principal') or ''}|{conv}" if conv else None
+    turn_key = hashlib.sha256(json.dumps(words[-5:]).encode()).hexdigest() if words else None
+    out = _SPENDING.call(name, args, scope=scope, turn_key=turn_key, caller_words=words[-1] if words else "")
+    return _spending_tools.render_text(out)
 
 
 def _unverified_tag(turn):
@@ -3264,6 +3402,11 @@ def _unverified_via(turn):
 
 
 def _non_fleet_refusal(name, turn):
+    if _SPENDING.owns(name) and _spending_principal(turn) and turn.get("fenced"):
+        if _SPENDING.is_read(name):
+            return None
+        return (f"NOT RUN: {name} changes the spending tracker. After a lookup in this turn, changes wait for the "
+                f"operator's next words: tell them what you found and ask.")
     if _is_deep(turn):
         if name not in _DEEP_ALLOWED:
             return (f"NOT RUN: {name} is not available while thinking a question through (no shell, no new "
@@ -4042,7 +4185,7 @@ def _dispatch_guarded(tool_name, tool_args):
         prior = led.reserve(tool_name, tool_args)
         if prior is not None:
             log.warning(f"DUP-CALL SUPPRESSED (indirect): {tool_name} not re-dispatched this turn. "
-                        f"reason={prior[:90]!r} args={_dedup_argsum(tool_args)}")
+                        f"reason={prior[:90]!r} args={_log_args(tool_name, tool_args) or _dedup_argsum(tool_args)}")
             return prior
     _tok = _NESTED_DISPATCH.set(True)
     try:
@@ -4615,7 +4758,7 @@ def _execute_tool_raw(name, args, user_turns=None):
     send_telegram appropriateness gate reads texting intent from them. Callers
     that don't thread turns fail CLOSED on send_telegram (policy: internal
     messages never reach the operator's TG without an ask or a deliverable link)."""
-    log.info(f"EXECUTING TOOL: {name}({json.dumps(args)})")
+    log.info(f"EXECUTING TOOL: {name}({_log_args(name, args) or json.dumps(args)})")
     args, _name_refusal = _resolve_agent_names(name, args)
     if _name_refusal:
         return _name_refusal
@@ -4643,9 +4786,13 @@ def _execute_tool_raw(name, args, user_turns=None):
     _bucket = _TOOLS_THIS_TURN.get()
     if _bucket is not None:
         try:
-            _bucket.append({"tool": name, "args": args})
+            _target, _target_args = _spending_target(name, args)
+            _bucket.append({"tool": name, "args": _SPENDING.ledger_args(_target_args) if _target else args})
         except Exception:
             pass
+
+    if _SPENDING.owns(name):
+        return _spending_execute(name, args, user_turns, _turn)
 
     if name == "knowledge":
         query = args.get("query", "")
@@ -4973,6 +5120,15 @@ def _execute_tool_raw(name, args, user_turns=None):
             return f"Output from '{session}' ({machine}):\n{cleaned}"
         return f"Session '{session}' not found on {machine}: {out}"
 
+    elif name == "pipeline_status":
+        from services.arturo import messages_read as _mr
+        from services.arturo import pipeline_status as _ps
+        try:
+            return _ps.status(args.get("what") or "all", tz=_mr.owner_tz(timeout=_ps.STORE_TIMEOUT_S))
+        except Exception as e:  # noqa: BLE001 — a status answer never breaks the turn
+            log.warning(f"pipeline_status failed: {e!r}")
+            return "I couldn't read the pipeline status just now."
+
     elif name == "list_agents":
         # Get live tmux sessions
         ok_v, out_v = run_local("tmux list-sessions -F '#{session_name}' 2>/dev/null", timeout=5)
@@ -5000,8 +5156,10 @@ def _execute_tool_raw(name, args, user_turns=None):
         else:
             # Fallback: raw tmux list if hierarchy is empty
             agent_sessions = sorted(live_sessions - infra)
+            more = len(agent_sessions) - LIST_AGENTS_MAX_LINES
             return (f"No registered agents found. {len(agent_sessions)} tmux sessions on this host "
-                    f"(not checked for a running agent): {', '.join(agent_sessions)}")
+                    f"(not checked for a running agent): {', '.join(agent_sessions[:LIST_AGENTS_MAX_LINES])}"
+                    + (f" (+{more} more)" if more > 0 else ""))
 
     elif name == "kill_agent":
         session = args.get("session_name", "")
@@ -5382,33 +5540,30 @@ def _execute_tool_raw(name, args, user_turns=None):
         })
 
     elif name == "client_briefing":
-        client = args.get("client", "").lower()
+        client = (args.get("client") or "").strip()
         if not client:
             return "No client specified."
+        # The client's records (services/arturo/client_brief.py: folder, people, obligations, messages; read-only).
+        # It used to load a context module from <data dir>/lib, which the install never has: every run failed.
+        from services.arturo import client_brief as _client_brief
+        topic = "access" if args.get("topic") == "access" else "all"
         try:
-            import sys as _sys_brief
-            _sys_brief.path.insert(0, str(ORCHESTRA_DIR / "lib"))
-            from context_engine import ContextEngine
-            engine = ContextEngine()
-            parts = []
-            # Project info from knowledge
-            k = _knowledge_lookup(client)
-            if k and "No knowledge found" not in k:
-                parts.append(k)
-            # Recent messages
-            result = engine.query(f"messages {client}")
-            msgs = result.get("messages", [])
-            if msgs:
-                parts.append(f"\nRecent messages ({len(msgs)}):")
-                for m in msgs[:5]:
-                    parts.append(f"  {m.get('from_agent','')} → {m.get('to_agent','')}: {m.get('subject','')}")
-            # Roadmap status
-            roadmap = execute_tool("query_roadmap", {"project": client, "filter": "all"})
-            if roadmap and "No roadmap" not in roadmap:
-                parts.append(f"\nRoadmap:{roadmap}")
-            return "\n".join(parts) if parts else f"No data found for client '{client}'."
-        except Exception as e:
-            return f"Briefing error: {e}"
+            text = _client_brief.briefing(client, topic=topic, platform=args.get("platform"))
+        except Exception as e:  # noqa: BLE001 — a broken store is a sentence, the other parts still answer
+            log.warning(f"client_briefing: records unreadable: {e!r}")
+            text = "The client records could not be read just now."
+            if topic == "access":
+                text += "\n" + _client_brief.access_checks(args.get("platform"))
+        if topic == "access":
+            return text
+        parts = [text]
+        k = _knowledge_lookup(client)
+        if k and "No knowledge found" not in k:
+            parts.append(k)
+        roadmap = execute_tool("query_roadmap", {"project": client.lower(), "filter": "all"})
+        if roadmap and "No roadmap" not in roadmap:
+            parts.append(f"Roadmap:{roadmap}")
+        return "\n".join(parts)
 
     elif name == "async_task":
         tool_name = args.get("tool_name", "")
@@ -5416,6 +5571,9 @@ def _execute_tool_raw(name, args, user_turns=None):
         summary = args.get("summary", tool_name)
         if not tool_name:
             return "No tool_name provided."
+        if _spending_target(name, args)[0]:
+            # never background work (nested or not): a spending write runs only through its own guard
+            return f"NOT RUN: {_spending_target(name, args)[0]} is never background work. Call it itself."
         if _current_thread() and _JOBS is not None and not _is_deep(_TEAM_TURN.get()):
             # In an Arturo conversation, background work is a job in the drawer: its step shows live, and its
             # result comes back into this conversation (spoken on a live call), not out by Telegram.
@@ -5491,7 +5649,7 @@ def _execute_tool_raw(name, args, user_turns=None):
         _ctx = _contextvars.copy_context()
         t = threading.Thread(target=lambda: _ctx.run(_run_async), daemon=True)
         t.start()
-        log.info(f"ASYNC TASK launched: {tool_name}({json.dumps(tool_args)[:200]})")
+        log.info(f"ASYNC TASK launched: {tool_name}({_log_args(tool_name, tool_args) or json.dumps(tool_args)[:200]})")
         return f"Task queued: {summary}. I'll text you the result on Telegram when it's done."
 
     elif name == "agent_message":
@@ -5864,6 +6022,23 @@ After spawning, the session name is auto-texted to Telegram.""")
     except Exception:
         pass
 
+    # Memory slice 1, step 5: the rendered context views gm keeps under state/context/ (operator, now,
+    # projects, decisions, recent), one block "WHAT I KNOW NOW (as of HH:MM)". Behind
+    # ARTURO_CONTEXT_FILES=1 and for fleet principals only (a guest's turn never sees them). Flag off,
+    # this prompt is byte-identical to before (services/arturo/test_context_files.py pins it).
+    # services/arturo/context_files.py reads the files (never a context.db), strips the [c:<id>]
+    # citations, announces a stale file with its as_of and skips a missing or malformed one; it never
+    # raises, and a turn never fails on it.
+    from services.arturo import context_files as _context_files
+    if _context_files.enabled() and _is_fleet(_TEAM_TURN.get()):
+        try:
+            _ctx = _context_files.block(ORCHESTRA_DIR, voice=calling_channel in _context_files.VOICE_CHANNELS,
+                                       zone=_context_files.operator_zone(ARTURO_STATE))
+            if _ctx:
+                parts.append("\n" + _ctx)
+        except Exception:  # noqa: BLE001 — the views are a nicety; a turn never fails on them
+            pass
+
     # Mode 1 (voice-surface-context spec §2): one honest line about what the operator is looking at in
     # the app RIGHT NOW, so Arturo can ground "what am I looking at". Arturo KNOWS but does not
     # narrate navigation (no proactive announcements). Omitted entirely if the file is missing/
@@ -5874,6 +6049,14 @@ After spawning, the session name is auto-texted to Telegram.""")
             _line = _readout(ARTURO_STATE / "active-surface.json")
             if _line:
                 parts.append("\n" + _line)
+        except Exception:
+            pass
+        # A call from inside another app (the finance tracker's Arturo button): its page and, for the tracker, a
+        # read-only finances snapshot, from the web slot the call keeps fresh (host_page.surface_block).
+        try:
+            _hb = _host_page.surface_block(ARTURO_STATE / "active-surface.json", _tracker_snapshot.get)
+            if _hb:
+                parts.append("\n" + _hb)
         except Exception:
             pass
 
@@ -6762,7 +6945,7 @@ def chat_completions():
                     # Final fallback — just acknowledge
                     if not choice.message.tool_calls and not (choice.message.content or "").strip():
                         choice.message.content = "I'm having trouble processing that. Could you try again?"
-                        if _BRAIN_THIS_TURN.get() is not None:
+                        if _BRAIN_THIS_TURN.get() is not None or _brain.STRICT_TURN.get():
                             _brain.TURN_FAILURE.set({"code": "empty_response"})
                         log.warning("Using fallback response after empty retry")
 
@@ -6924,7 +7107,7 @@ def chat_completions():
                         _prior = _dedup.reserve(fn_name, fn_args)
                         if _prior is not None:
                             log.warning(f"DUP-CALL SUPPRESSED: {fn_name} not re-executed this turn. "
-                                        f"reason={_prior[:90]!r} args={_dedup_argsum(fn_args)}")
+                                        f"reason={_prior[:90]!r} args={_log_args(fn_name, fn_args) or _dedup_argsum(fn_args)}")
                             workers_and_holders.append((tc, fn_name, fn_args, None, {"r": _prior}, True, _cid))
                         else:
                             _worker, _holder = _spawn_tool_worker(fn_name, fn_args,
@@ -6957,7 +7140,7 @@ def chat_completions():
                         # this guard exists for (peer NIT, congruence round 2).
                         if not _suppressed:
                             _dedup.record(fn_name, fn_args, result)
-                        log.info(f"Tool result ({fn_name}): {result[:200]}")
+                        log.info(f"Tool result ({fn_name}): {_log_result(fn_name, result) or result[:200]}")
                         if _sink is not None:
                             _sink.result(_cid, fn_name, _tool_ok(result), result)
                         tool_results.append({
@@ -6965,8 +7148,9 @@ def chat_completions():
                             "tool_call_id": tc.id,
                             "content": result,
                         })
-                        all_tool_calls_log.append({"name": fn_name, "args": (tc.function.arguments or "")[:200]})
-                        all_tool_results_log.append({"id": tc.id, "result": result[:200]})
+                        all_tool_calls_log.append({"name": fn_name, "args": _log_args(fn_name, fn_args)
+                                                   or (tc.function.arguments or "")[:200]})
+                        all_tool_results_log.append({"id": tc.id, "result": _log_result(fn_name, result) or result[:200]})
 
                     # Build assistant message for this round
                     assistant_msg = {
@@ -7063,6 +7247,8 @@ def chat_completions():
                         except Exception as _rre:
                             log.error(f"EMPTY-AFTER-TOOLS retry failed: {_rre}")
                         if not final_text:
+                            if _BRAIN_THIS_TURN.get() is not None or _brain.STRICT_TURN.get():
+                                _brain.TURN_FAILURE.set({"code": "empty_response"})
                             final_text = "Sorry, I lost that one. Can you say it again?"
                     if final_text:
                         words = final_text.split(" ")
@@ -7189,7 +7375,7 @@ def chat_completions():
         except Exception as e:
             import traceback as _tb
             log.error(f"generate() EXCEPTION after {time.time() - _gen_t0:.2f}s: {e}\n{_tb.format_exc()[:600]}")
-            if _BRAIN_THIS_TURN.get() is not None:
+            if _BRAIN_THIS_TURN.get() is not None or _brain.STRICT_TURN.get():
                 # A chosen brain's failure is an error for the turn, not "I hit a snag" saved as a reply.
                 _brain.TURN_FAILURE.set({"code": "brain_failed"})
             yield make_sse_chunk(f"I hit a snag. {str(e)[:100]}")
@@ -7865,10 +8051,13 @@ def _onboarding_progress_ctx():
     return out
 
 
-def text_turn(text, conversation_id, brain=None, context=None, principal=None, turn_id=None, card_answer=None):
+def text_turn(text, conversation_id, brain=None, context=None, principal=None, turn_id=None, card_answer=None,
+              record=True):
     """Returns (http_status, {ok, reply_text, conversation_id, brain, tools_called}).
     `brain` = {provider, model} names this turn's brain (None = the default); `context` = the
-    web client's ArturoContext {route, entityKind?, entityId?, hint?} (None = none)."""
+    web client's ArturoContext {route, entityKind?, entityId?, hint?} (None = none).
+    `record=False` (the native after-call answer, which posts the one line itself): nothing is saved to the thread,
+    and a failed or empty turn of ANY brain is an error, never its apology as a reply."""
     # The parameter names are the wire names; inside, they are renamed at once so neither can be
     # confused with the module-global `brain` or with the directive `context` built further down.
     brain_req, page_ctx = brain, context
@@ -7965,6 +8154,11 @@ def text_turn(text, conversation_id, brain=None, context=None, principal=None, t
     _sc = _screen_cards.cards_block(screen)
     if _sc:
         context = f"{context}\n\n{_sc}".strip() if context else _sc
+    # Sent from inside another app (context.app): which of its pages is open and what it shows (untrusted page data),
+    # and for the finance tracker a read-only snapshot of their finances (host_page.py, tracker_snapshot.py).
+    _hp = _host_page.context_block(page_ctx, _tracker_snapshot.get)
+    if _hp:
+        context = f"{context}\n\n{_hp}".strip() if context else _hp
     messages = _ptt.build_messages(context, history, text, current_brain=effective)
     brain_tok = _BRAIN_THIS_TURN.set(chosen) if chosen is not None else None
     fail_tok = _brain.TURN_FAILURE.set(None)
@@ -7976,6 +8170,7 @@ def text_turn(text, conversation_id, brain=None, context=None, principal=None, t
         team_turn = _begin_team_turn(conversation_id, step, principal, operator_text)
         team_tok = _TEAM_TURN.set(team_turn)
     team_turn["screen_refs"] = _screen_cards.refs(screen)
+    strict_tok = _brain.STRICT_TURN.set(not record)      # right before the try: its finally always resets it
     try:
         _res = _brain_reply(messages, conversation_id)
         # Tolerant unpack: a stub (and any older caller) may still return the 2-tuple.
@@ -7986,11 +8181,12 @@ def text_turn(text, conversation_id, brain=None, context=None, principal=None, t
         return 502, {"ok": False, "error": f"brain_http_{e.status}", "detail": e.body}
     finally:
         _brain.TURN_FAILURE.reset(fail_tok)
+        _brain.STRICT_TURN.reset(strict_tok)
         if brain_tok is not None:
             _BRAIN_THIS_TURN.reset(brain_tok)
         if team_tok is not None:
             _TEAM_TURN.reset(team_tok)
-    if chosen is not None:
+    if chosen is not None or not record:
         if failure is None and not (reply or "").strip():
             failure = {"code": "empty_response"}
         if failure is not None:
@@ -7999,10 +8195,12 @@ def text_turn(text, conversation_id, brain=None, context=None, principal=None, t
             # already ran, so a retry is never presented as side-effect free.
             return 502, {"ok": False, "error": failure.get("code", "brain_failed"),
                          **({"reason": failure["reason"]} if failure.get("reason") else {}),
-                         "provider": chosen_id["provider"], "model": chosen_id["model"],
+                         **({"provider": chosen_id["provider"], "model": chosen_id["model"]} if chosen_id else {}),
                          "tools_called": tools_called, "spawned": spawned,
                          "conversation_id": conversation_id}
-    if returning:
+    if not record:
+        pass                                 # the caller posts the reply itself, once
+    elif returning:
         # Never stored: a reload must not grow the thread (or the brain's history window). Held for
         # the operator's next turn instead (above).
         _hold_returning_reply(conversation_id, reply)
@@ -8672,6 +8870,9 @@ def text_stream_endpoint():
         _sc = _screen_cards.cards_block(screen)
         if _sc:
             _stream_context = f"{_stream_context}\n\n{_sc}" if _stream_context else _sc
+        _hp = _host_page.context_block(page_ctx, _tracker_snapshot.get)     # the host app's page (text_turn's twin)
+        if _hp:
+            _stream_context = f"{_stream_context}\n\n{_hp}" if _stream_context else _hp
         messages = _ptt.build_messages(_stream_context, history, body_text, current_brain=effective)
 
         def _spawn(cmd):
@@ -8745,7 +8946,7 @@ def text_stream_endpoint():
                 name, args = call["name"], call.get("arguments") or {}
                 prior = _stream_ledger.reserve(name, args)
                 if prior is not None:
-                    log.warning(f"DUP-CALL SUPPRESSED (stream): {name} args={_dedup_argsum(args)}")
+                    log.warning(f"DUP-CALL SUPPRESSED (stream): {name} args={_log_args(name, args) or _dedup_argsum(args)}")
                     results.append({"name": name, "ok": True, "result": prior})
                     continue
                 try:
@@ -8753,7 +8954,7 @@ def text_stream_endpoint():
                 except Exception as e:  # noqa: BLE001 — a failed tool is information for the model
                     result, ok = f"error: {e}", False
                 _stream_ledger.record(name, args, result)
-                log.info(f"Tool result ({name}): {str(result)[:200]}")
+                log.info(f"Tool result ({name}): {_log_result(name, result) or str(result)[:200]}")
                 results.append({"name": name, "ok": ok, "result": result})
             return results
 
@@ -9513,6 +9714,7 @@ if __name__ == "__main__":
         sweep_unredeemed_pairings()
     except Exception as e:  # noqa: BLE001 — housekeeping must never stop the proxy starting
         log.warning(f"startup pairing sweep failed: {e}")
+    _SPENDING.arm()                    # background fetch of the spending group; a down tracker never blocks startup
     try:
         # Onboarding decided at boot, before a seat can appear (orchestra-builder D-7): an upgrade with
         # evidence is flagged upgrade-inferred, a fresh install is marked a first run.

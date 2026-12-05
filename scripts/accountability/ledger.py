@@ -47,6 +47,9 @@ MATCH_JACCARD = 0.5     # content-token overlap on `what`
 REMINDER_EVERY_S = 3 * 86400   # overdue: re-push the SAME card at overdue, then at most every 3 days
 REMIND_STATUSES = ("offered", "declined")  # the owner's move; a handed row is the agent's
 DIRECTIONS = ("promised", "asked", "owed")
+# No counterpart was known. record() will replace this on attach when a sighting names
+# someone. A real name is never replaced by a different source.
+UNKNOWN_PERSON = "someone you mentioned"
 # A promised deliverable leads the filing order (the owner's example: API docs promised on a call).
 DELIVERABLE_VERBS = {"draft", "send", "write", "review", "share", "deliver", "finish", "email"}
 
@@ -215,6 +218,22 @@ def find_match(con: sqlite3.Connection, person: str, what: str,
 
 # --------------------------------------------------------------------------- writes
 
+def _named_person(name: str) -> bool:
+    """A real counterpart: not blank, and not the neutral placeholder."""
+    s = (name or "").strip()
+    return bool(s) and person_key(s) != person_key(UNKNOWN_PERSON)
+
+
+def _take_person(stored: str, sighted: str, replace_person: bool) -> bool:
+    """The placeholder yields to a real name. A real name changes only when the caller
+    says this sighting is the authority for the counterpart."""
+    if not _named_person(sighted) or person_key(stored or "") == person_key(sighted):
+        return False
+    if person_key(stored or "") == person_key(UNKNOWN_PERSON):
+        return True
+    return bool(replace_person)
+
+
 def _new_id(person: str, what: str, source_ref: str) -> str:
     h = hashlib.sha256(f"{person_key(person)}|{_norm_what(what)}|{source_ref}".encode()).hexdigest()
     return "obl_" + h[:12]
@@ -225,13 +244,16 @@ def record(*, person: str, what: str, direction: str, source: str, source_ref: s
            label: Optional[str] = None, by_when: Optional[str] = None, kind: str = "work",
            owning_agent: Optional[str] = None, offer: Optional[str] = None,
            match_id: Optional[str] = None, now: Optional[int] = None,
-           path: Optional[str] = None, similar: bool = True) -> Dict[str, Any]:
+           path: Optional[str] = None, similar: bool = True,
+           replace_person: bool = False) -> Dict[str, Any]:
     """Record one sighting of an obligation. Returns {"id", "attached", "new_evidence"}.
 
     The same `source_ref` twice is a no-op. A sighting that matches an open row (explicit
     `match_id`, else same person + similar `what`) ATTACHES its evidence to that row and is
     logged in attach_log; otherwise it becomes a new row. `similar=False` skips the same-person
-    fallback: the caller already chose (`match_id` or a new row)."""
+    fallback: the caller already chose (`match_id` or a new row). Attaching replaces
+    `UNKNOWN_PERSON` when this sighting names someone, and `person_key` follows. A real name
+    stays unless `replace_person` (the caller is the authority for that counterpart)."""
     if direction not in DIRECTIONS:
         raise ValueError(f"direction must be one of {DIRECTIONS}, not {direction!r}")
     if direction == "owed":
@@ -268,7 +290,11 @@ def record(*, person: str, what: str, direction: str, source: str, source_ref: s
             else:
                 oid = target["id"]
                 # Fill gaps only; an existing card's offer is never rewritten.
+                # The placeholder takes a real name. Another source never replaces one.
                 sets, vals = ["updated_at=?"], [now]
+                if _take_person(target.get("person") or "", person, replace_person):
+                    sets += ["person=?", "person_key=?"]
+                    vals += [person, person_key(person)]
                 if not target.get("by_when") and by_when:
                     sets.append("by_when=?"); vals.append(by_when)
                 if not target.get("card_id") and not target.get("offer") and offer:
@@ -326,6 +352,73 @@ def mark_done(oid: str, path: Optional[str] = None) -> None:
 
 def mark_dropped(oid: str, path: Optional[str] = None) -> None:
     _set(oid, path, status="dropped")
+
+
+_DUE_DATE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
+def _require_due_date(by_when: object) -> str:
+    if not isinstance(by_when, str) or _DUE_DATE.fullmatch(by_when) is None:
+        raise ValueError(f"by_when must be YYYY-MM-DD, not {by_when!r}")
+    try:
+        datetime.strptime(by_when, "%Y-%m-%d")
+    except ValueError:
+        raise ValueError(f"by_when must be YYYY-MM-DD, not {by_when!r}") from None
+    return by_when
+
+
+def _due_source_ref(con: sqlite3.Connection, oid: str, by_when: str, now: int) -> str:
+    base = f"due:{oid}:{by_when}:{now}"
+    ref = base
+    n = 0
+    while con.execute("SELECT 1 FROM evidence WHERE source_ref=?", (ref,)).fetchone():
+        n += 1
+        ref = f"{base}:{n}"
+    return ref
+
+
+def update_due(oid: str, by_when: str, evidence: str = "", now: Optional[int] = None,
+               path: Optional[str] = None) -> bool:
+    """Overwrite by_when on an open row. Returns True when the row changed.
+
+    by_when is YYYY-MM-DD; anything else raises ValueError. A done row, a dropped
+    row, or a missing id returns False and writes nothing. The same date again is
+    a no-op. A later date clears last_reminded_at; an earlier date keeps it.
+    Non-empty evidence is attached the same way record() attaches a follow-up
+    (one evidence row and one attach_log row). No new table.
+    """
+    by_when = _require_due_date(by_when)
+    now_i = int(now if now is not None else time.time())
+    con = connect(path)
+    try:
+        with con:
+            row = con.execute("SELECT * FROM obligations WHERE id=?", (oid,)).fetchone()
+            if row is None or row["status"] not in OPEN_STATUSES:
+                return False
+            if row["by_when"] == by_when:
+                return False
+            later = bool(row["by_when"]) and by_when > row["by_when"]
+            if later:
+                con.execute(
+                    "UPDATE obligations SET by_when=?, updated_at=?, last_reminded_at=NULL WHERE id=?",
+                    (by_when, now_i, oid))
+            else:
+                con.execute(
+                    "UPDATE obligations SET by_when=?, updated_at=? WHERE id=?",
+                    (by_when, now_i, oid))
+            if evidence:
+                ref = _due_source_ref(con, oid, by_when, now_i)
+                con.execute(
+                    "INSERT INTO attach_log (obligation_id, source, source_ref, method, score, at)"
+                    " VALUES (?,?,?,?,?,?)",
+                    (oid, "due", ref, "explicit", None, now_i))
+                con.execute(
+                    "INSERT INTO evidence (obligation_id, source, source_ref, sender, label, ts,"
+                    " excerpt, added_at) VALUES (?,?,?,?,?,?,?,?)",
+                    (oid, "due", ref, row["person"], None, now_i, evidence, now_i))
+        return True
+    finally:
+        con.close()
 
 
 # --------------------------------------------------------------------------- reads

@@ -57,14 +57,14 @@ export async function refreshAgentCallsOn(agentId: string, fetchFn: typeof fetch
 }
 
 /** The flag for this agent, read when its page opens; false until the answer says true. */
-export function useAgentCallsOn(agentId: string): boolean {
+export function useAgentCallsOn(agentId: string, ready = true): boolean {
   const on = useAgentCallsStore((s) => s.on[agentId]);
   useEffect(() => {
-    if (!agentId) return;
+    if (!agentId || !ready) return;
     let alive = true;
     void fetchAgentCallsOn(agentId).then((v) => { if (alive) useAgentCallsStore.getState().set(agentId, v); });
     return () => { alive = false; };
-  }, [agentId]);
+  }, [agentId, ready]);
   return on === true;
 }
 

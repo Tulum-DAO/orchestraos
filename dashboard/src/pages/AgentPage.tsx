@@ -6,6 +6,7 @@ import { Feed } from '../components/agent/Feed';
 import { Composer } from '../components/agent/Composer';
 import { AgentWorkingRow } from '../components/agent/AgentWorkingRow';
 import { useAgentJobs, usePollAgentJobs } from '../stores/agentJobs';
+import { useSeatReady } from '../stores/seatReady';
 import CallBar from '../components/call/CallBar';
 import { stepFrom } from '../lib/liveStep';
 import { useAgentSteps } from '../stores/agentSteps';
@@ -13,6 +14,8 @@ import { useFeedHealth } from '../hooks/useFeedHealth';
 import { useAgentSettings } from '../stores/agentSettings';
 import { reviveAgent } from '../lib/api';
 import { composerGate, canStopTurn } from '../lib/composerGate';
+import { answeredHolds, menuKey, type MenuLike } from '../lib/answeredMenu';
+import { useAnsweredMenus } from '../stores/answeredMenus';
 import { useAgents } from '../hooks/useAgents';
 import WebTerminal from '../components/WebTerminal';
 import ActionBar from '../components/ActionBar';
@@ -70,7 +73,9 @@ export default function AgentPage() {
   const streamStep = useAgentSteps((s) => (id ? s.byAgent[id] : undefined));
   // Its background jobs, polled while this page is open: the thread's launching tool cards and the slideout's History
   // (Running) read them.
-  usePollAgentJobs(agentId);
+  // The seat's other reads start once its chat has answered (stores/seatReady): a switch's one critical read goes first.
+  const seatReady = useSeatReady(agentId);
+  usePollAgentJobs(agentId, seatReady);
   const runningBg = useAgentJobs(agentId).filter((j) => j.status === 'running');
   // The header shows the agent's full name ("Demo · dev"): outside the sidebar there's no project header around it.
   const seat = id ? { id, generation: seatRow?.generation, name: seatRow?.full_name } : undefined;
@@ -81,6 +86,13 @@ export default function AgentPage() {
   const seatStatus = (seatRow as { status?: string } | undefined)?.status;
   const seatMenu = (seatRow as { pending_menu?: unknown } | undefined)?.pending_menu;
   const canStop = canStopTurn({ state: seatStatus, pendingMenu: seatMenu });
+  // A menu answered from this tab: the composer is free the moment its answer is taken, while the server
+  // still reports that menu or the status it had then. A different menu locks again.
+  const answeredMenu = useAnsweredMenus((st) => st.byAgent[agentId]);
+  const reportedKey = menuKey(seatMenu as MenuLike | null | undefined);
+  const justAnswered = answeredHolds(answeredMenu, reportedKey, seatStatus);
+  const sawReading = useAnsweredMenus((st) => st.saw);
+  useEffect(() => { if (answeredMenu) sawReading(agentId, reportedKey, seatStatus); }, [answeredMenu, agentId, reportedKey, seatStatus, sawReading]);
   // A headless seat's Dev switches its terminal on and off: the terminal shows once it is open (a tmux seat's view
   // is the chosen style, unchanged).
   // Back to chat: the button, or the terminal left from inside it while it is shown (the same result either way).
@@ -274,6 +286,7 @@ export default function AgentPage() {
                 state: seatStatus,
                 pendingMenu: seatMenu,
                 subagents: (seatRow as { subagents?: number } | undefined)?.subagents,
+                answered: justAnswered,
               })}
               subagents={(seatRow as { subagents?: number } | undefined)?.subagents}
               canStop={canStop}

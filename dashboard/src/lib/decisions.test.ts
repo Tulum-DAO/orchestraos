@@ -159,3 +159,27 @@ test('the outcome row: choice · who · where · when · delivery speed', () => 
   assert.equal(deliveryText({ ...x, delivery: 'held' }), 'delivery held');
   assert.equal(deliveryText({ ...x, delivery: null }), '');
 });
+
+test('the same answer to the same menu twice in one turn folds to one row; another turn, answer or menu does not', () => {
+  const Q = 'Keep the old setting, or replace it?';
+  const menu = { options: [{ n: '1', label: 'Replace it' }] };
+  const ans = (id: string, at: string, over: Partial<Decision> = {}) => d({ id, kind: 'menu_answer', state: 'answered', question: Q,
+    menu, answer: 'answer', option_n: '1', created_at: at, answered_at: at, ...over });
+  const a1 = ans('menu-answer-1-29', '2026-12-01T00:25:53.000Z');
+  const a2 = ans('menu-answer-2-30', '2026-12-01T00:31:24.000Z');
+  const nodes = [tools('ask', '2026-12-01T00:25:12Z'), node('reply', '2026-12-01T00:35:40Z')];
+  const out = keys(interleave(nodes, [a1, a2]));
+  assert.deepEqual(out.filter((k) => k.startsWith('menu-answer')), ['menu-answer-1-29'], 'one Chose row, the first');
+  assert.equal(out.length, 3);
+  assert.equal(keys(interleave(nodes, [a1, ans('b', '2026-12-01T00:31:24Z', { option_n: '2' })])).length, 4);
+  assert.equal(keys(interleave(nodes, [a1, ans('c', '2026-12-01T00:31:24Z', { answer_text: 'only for enterprise' })])).length, 4);
+  assert.equal(keys(interleave(nodes, [a1, ans('e', '2026-12-01T00:31:24Z', { question: 'Another question?' })])).length, 4);
+  assert.equal(keys(interleave(nodes, [a1, ans('g', '2026-12-01T00:31:24Z', { menu: { options: [{ n: '1', label: 'No, cap at the partner' }] } })])).length, 4);
+  // A turn here ends at the operator's next message. One of his messages between the two answers keeps both rows.
+  const later = [tools('ask', '2026-12-01T00:25:12Z'), user('gap', '2026-12-01T00:28:00Z'), node('next', '2026-12-01T00:40:00Z')];
+  assert.equal(keys(interleave(later, [a1, ans('f', '2026-12-01T00:31:24Z')])).filter((k) => k.startsWith('menu-answer') || k === 'f').length, 2);
+  const perm = (id: string) => ans(id, '2026-12-01T00:26:00Z', { question: 'Do you want to proceed?', menu: { options: [{ n: '1', label: 'Yes' }] } });
+  assert.equal(keys(interleave(nodes, [perm('p1'), perm('p2')])).length, 4);
+  const card = (id: string) => d({ id, kind: 'menu', created_at: '2026-12-01T00:26:00Z' });
+  assert.equal(keys(interleave(nodes, [card('k1'), card('k2')])).length, 4);
+});

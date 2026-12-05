@@ -77,6 +77,9 @@ export interface ModelProbeConfig {
   /** Key flagging the login's DEFAULT model on its row (codex: `isDefault`). Where the CLI
    *  instead lists a default POINTER (`default_id`), the pointer's resolved model is it. */
   default_key?: string;
+  /** Key holding the CLI's own default effort for the model (codex: `defaultReasoningEffort`); the picker names it
+   *  for an agent that has no level set (lib/effortDefault.ts). */
+  default_effort_key?: string;
   hidden_key?: string;
   modalities_key?: string;
 }
@@ -151,7 +154,7 @@ function jsonLines(stdout: string): Record<string, unknown>[] {
   return out;
 }
 
-interface RawModel { id: string; label?: string; description?: string; modalities?: string[]; resolved?: string; isDefault?: boolean }
+interface RawModel { id: string; label?: string; description?: string; modalities?: string[]; resolved?: string; isDefault?: boolean; servedEffort?: string }
 
 function readRows(rows: unknown, cfg: ModelProbeConfig): RawModel[] {
   if (!Array.isArray(rows)) return [];
@@ -167,6 +170,7 @@ function readRows(rows: unknown, cfg: ModelProbeConfig): RawModel[] {
     const modalities = cfg.modalities_key ? r[cfg.modalities_key] : undefined;
     const resolved = cfg.resolved_key ? r[cfg.resolved_key] : undefined;
     const isDefault = cfg.default_key ? r[cfg.default_key] === true : false;
+    const servedEffort = cfg.default_effort_key ? r[cfg.default_effort_key] : undefined;
     out.push({
       id,
       label: typeof label === 'string' ? label : undefined,
@@ -174,6 +178,7 @@ function readRows(rows: unknown, cfg: ModelProbeConfig): RawModel[] {
       modalities: Array.isArray(modalities) ? modalities.filter((m): m is string => typeof m === 'string') : undefined,
       resolved: typeof resolved === 'string' && resolved ? resolved : undefined,
       ...(isDefault ? { isDefault } : {}),
+      ...(typeof servedEffort === 'string' && servedEffort ? { servedEffort } : {}),
     });
   }
   return out;
@@ -344,6 +349,7 @@ function toModels(raw: RawModel[], staticModels: StaticModel[]): ModelInfo[] {
       capabilities,
       // The CLI's own words for the model, passed on as they are: the picker's purpose words when it has none of its own.
       ...(row.description ? { description: row.description } : {}),
+      ...(row.servedEffort ? { served_effort: row.servedEffort } : {}),
       ...(unverified.length ? { capabilities_unverified: unverified } : {}),
     });
   }

@@ -70,6 +70,20 @@ def _http_post(url, headers, data):
     with urllib.request.urlopen(req, timeout=10) as r:
         return r.status
 
+def push_text(row):
+    """A card's question as a push or a text message shows it: no card chrome around it, so a secure form
+    (kind secret_form, whose card draws "Secure form" from its kind) says what it is. apns_sender.card_from_approval
+    builds the same text for the direct banner."""
+    q = str(row.get("question") or "")
+    return f"Secure form: {q}" if row.get("kind") == "secret_form" else q
+
+
+# A secure form is answered ONLY in its dashboard form: a text never offers an option to reply with, so the secret
+# is never typed into a chat.
+SECRET_FORM_ANSWER = ("Answer it only in the secure form on the OrchestraOS dashboard. "
+                      "Never send the secret in a message.")
+
+
 def build_payload(row, token):
     """Build the JSON publish payload for ntfy's root endpoint.
     Action bodies are JSON strings embedded inside the JSON document — comma-safe,
@@ -88,6 +102,10 @@ def build_payload(row, token):
     # recorded as a mis-answer by approval_listener. Tap opens the app.
     if row.get("kind") == "menu":
         return base
+    # kind=secret_form (the secure form): the push says so (push_text). NO action buttons: only the form can answer
+    # it (apply_answer refuses every verb on this kind).
+    if row.get("kind") == "secret_form":
+        return {**base, "message": push_text(row)}
     opts = json.loads(row["options"])
     labels = {"approve": "Approve", "deny": "Deny", "hold": "Hold"}
     actions = []
@@ -150,7 +168,7 @@ def _gateway():
 STOP = "stop"   # _direct_push: another notifier owns this card's push; send nothing, stamp nothing
 
 
-def _direct_push(field, rid):
+def _direct_push(field, rid, body=None):
     """With `[push] delivery = "direct"`, ask the gateway's APNs sender (POST /push/send) to push this card. True when
     it sent a push, or the burst summary that stands for it: the card is notified and ntfy is not used. False (not
     direct, no device registered, nothing reached a device, the gateway unreachable or refusing) leaves today's ntfy
@@ -181,14 +199,17 @@ def _direct_push(field, rid):
     stage = "before"
     try:
         url, bearer = _gateway()
-        req = urllib.request.Request(f"{url}/push/send", data=json.dumps({field: rid}).encode(), method="POST",
+        req = urllib.request.Request(f"{url}/push/send", data=json.dumps(body or {field: rid}).encode(), method="POST",
                                      headers={"Authorization": f"Bearer {bearer}", "Content-Type": "application/json"})
         stage = "during"
         try:
             with urllib.request.urlopen(req, timeout=20) as r:
                 got = json.loads(r.read() or b"{}")
         except urllib.error.HTTPError as e:        # the gateway answered: it refused, nothing went out
-            got = json.loads(e.read() or b"{}")
+            try:
+                got = json.loads(e.read() or b"{}")
+            except ValueError:                     # a non-JSON refusal (an aiohttp 500) is still "nothing went out"
+                got = {"ok": False, "reason": f"http_{e.code}"}
     except Exception as e:  # noqa: BLE001 — an APNs fault must never cost the card its ntfy push
         _ledger_finish(claim, "not_run" if stage == "before" else "uncertain", f"{type(e).__name__}: {stage} send")
         print(f"[approval_notify] direct push for {rid} not sent: {type(e).__name__}", file=sys.stderr)
@@ -345,8 +366,14 @@ def _save_tg_state(path, state):
 
 def _tg_send(text):
     """One Telegram ping via the operator's verified tg-notify.sh (NEVER raw curl).
-    True only on ok exit(0). Never raises — caller decides retry."""
+    True only on ok exit(0). Never raises — caller decides retry.
+    Refused under pytest: the script carries live credentials, so a test that
+    reaches here would send a real message. A test injects send=."""
     import subprocess
+    import approval_config
+    if approval_config.under_pytest():
+        print("[approval_notify] _tg_send refused under pytest (inject send=)", file=sys.stderr)
+        return False
     here = os.path.dirname(os.path.abspath(__file__))
     r = subprocess.run(["bash", os.path.join(here, "tg-notify.sh"), text],
                        capture_output=True, text=True, timeout=15)
@@ -354,7 +381,7 @@ def _tg_send(text):
 
 
 def _tg_text_for_approval(row):
-    return (f"APPROVAL — {row['from_agent']}: {row['question']} "
+    return (f"APPROVAL — {row['from_agent']}: {push_text(row)} "
             f"— open OrchestraOS to answer.")
 
 
@@ -515,13 +542,18 @@ def phone_tailnet_status(now=None, run=None, host=None, threshold_s=None, timeou
 def _tg_full_card_text(row):
     """The FULL card for Telegram: what the app would show, plus how to answer
     without the app. Not the ~159-char stub the operator missed on apr_321ad47b."""
-    labels = _card_option_labels(row)
-    lines = [
+    head = [
         f"ESCALATION — your phone has been off Tailscale, so the OrchestraOS push could not reach you.",
         f"Card {row['id']} from {row['from_agent']}:",
         "",
-        str(row.get("question") or ""),
+        push_text(row),
         "",
+    ]
+    if row.get("kind") == "secret_form":
+        return "\n".join(head + ["To answer: reconnect Tailscale. " + SECRET_FORM_ANSWER])
+    labels = _card_option_labels(row)
+    lines = [
+        *head,
         "Options:",
         *labels,
         "",
@@ -562,6 +594,8 @@ def _digest_entry(kind, row):
     if kind == "qnr":
         return (f"- Questionnaire {row['id']} from {row['from_agent']}: {row['title']} "
                 f"({row['question_count']} questions)")
+    if row.get("kind") == "secret_form":
+        return f"- {row['id']} from {row['from_agent']}: {push_text(row)}\n    {SECRET_FORM_ANSWER}"
     labels = _card_option_labels(row)
     opts = "; ".join(labels) if labels else "(no options)"
     return (f"- {row['id']} from {row['from_agent']}: {row.get('question') or ''}\n"
@@ -578,8 +612,15 @@ def _tg_digest_text(items):
     for kind, row in items:
         lines.append(_digest_entry(kind, row))
         lines.append("")
-    lines.append("To answer: reconnect Tailscale and open OrchestraOS (all are still pending), "
-                 "or reply to this message with '<card id>: <option>' per card and the GM will relay it.")
+    secret = [kind != "qnr" and row.get("kind") == "secret_form" for kind, row in items]
+    if all(secret):                        # nothing here can be answered by a reply
+        lines.append("To answer: reconnect Tailscale. " + SECRET_FORM_ANSWER)
+    else:
+        lines.append("To answer: reconnect Tailscale and open OrchestraOS (all are still pending), "
+                     "or reply to this message with '<card id>: <option>' per card and the GM will relay it.")
+        if any(secret):
+            lines.append("That reply is only for a card that is not a secure form. A secure form is answered only "
+                         "in its form on the OrchestraOS dashboard. Never send the secret in a message.")
     return "\n".join(lines)
 
 
@@ -881,9 +922,14 @@ def _read_instance_n(ledger, sess, digest):
     budget = the bounded gap the operator ACCEPTED as D-A)."""
     e = ledger.get(f"{sess}|{digest}")
     try:
-        return int(e.get("instance_n", 1)) if isinstance(e, dict) else 1
+        n = int(e.get("instance_n", 1)) if isinstance(e, dict) else 1
     except (TypeError, ValueError):
         return 1
+    # The prompt is on screen now (the scan only asks for present prompts). A ledger entry still "gone" means it was
+    # answered or went away and has been asked again before any gateway read: the gateway's own rule
+    # (watch_gateway._instance_step: gone + present -> instance_n + 1) makes that a new instance, so this row
+    # gets its own push and Telegram budget instead of reusing the answered one's (PR #793 r4).
+    return n + 1 if isinstance(e, dict) and e.get("phase") == "gone" else n
 
 
 def _scan_permission_prompts():
@@ -962,7 +1008,87 @@ def _send_perm_push(agent, question, kind):
                    capture_output=True, text=True, timeout=15)
 
 
-def permission_backstop(now=None, state_path=None, scan=None, send=None):
+def _perm_direct_push(op_key, session):
+    """APNs for a live permission prompt (ITEM 0 d). The claim notify.apns is keyed on op_key
+    (menu:<session>:<digest>:<n>) and covers two senders racing; once-per-row is _perm_apns_beat's sidecar plus the
+    done ledger row. The gateway re-reads the screen and refuses when that instance is no longer the one up."""
+    perm_key = ":".join(op_key.rsplit(":", 2)[1:])
+    return _direct_push("perm_session", op_key, body={"perm_session": session, "perm_key": perm_key})
+
+
+APNS_FORGET_AFTER_BEATS = 3   # a row's push is forgotten only after this many beats without the prompt
+
+
+PERM_PUSHED_RECENT_S = 600   # a done push this recent stands for this sighting; older = a re-asked prompt
+
+
+def _perm_already_pushed(op_key, now=None):
+    """A RECENT done notify.apns ledger row for this row: pushed by an overlapping beat (a done row does not block a
+    new claim, so it is checked first, as repush_notify does). Only within PERM_PUSHED_RECENT_S: the same instance
+    asked again later is a new prompt to the person and may push again."""
+    import time as _time
+    from datetime import datetime, timezone
+    now = _time.time() if now is None else now
+    try:
+        L = _ledger()
+        h = L.canonical_hash("notify.apns", {"card_id": op_key})
+        for r in L.show(action_hash=h):
+            if r.get("state") != "done":
+                continue
+            ts = datetime.fromisoformat(str(r.get("finished_at") or r.get("updated_at")))
+            if ts.tzinfo is None:
+                ts = ts.replace(tzinfo=timezone.utc)
+            if now - ts.timestamp() <= PERM_PUSHED_RECENT_S:
+                return True
+        return False
+    except Exception:  # noqa: BLE001 -- an unreadable ledger falls back to the sidecar alone
+        return False
+
+
+def _perm_apns_beat(state_path, present, now, apns, actions, decide=None, pushed_before=None):
+    """APNs for each stuck permission prompt, ONCE per row (op_key). A sidecar (<state>.apns), saved after every push,
+    plus the done notify.apns ledger row remember what was pushed, so neither a Telegram failure (push1 retries), a
+    one-beat scan miss (backstop state dropped) nor an overlapping beat pushes the same row again. A row is forgotten
+    after APNS_FORGET_AFTER_BEATS beats without it, so the same instance asked again later can push.
+    Settings > Notifications applies as for every card push (notify_policy "needs_me"): suppressed = handled, never
+    pushed; quiet = not now, pushed once quiet hours end if it is still up. Never raises."""
+    decide = decide or (lambda agent: notify_policy.decision("needs_me", agent))
+    pushed_before = pushed_before or _perm_already_pushed
+    path = state_path + ".apns"
+    try:
+        sent = {k: v for k, v in _load_perm_state(path).items() if isinstance(v, dict)}
+        for k in list(sent):
+            if k in present:
+                sent[k]["absent"] = 0
+            else:
+                sent[k]["absent"] = int(sent[k].get("absent", 0)) + 1
+                if sent[k]["absent"] >= APNS_FORGET_AFTER_BEATS:
+                    del sent[k]
+        _save_perm_state(path, sent)
+        for op_key, meta in present.items():
+            if op_key in sent or not meta.get("_due"):
+                continue
+            d = decide(meta["agent"])
+            if d == notify_policy.QUIET:
+                continue
+            if d == notify_policy.SUPPRESSED or pushed_before(op_key):
+                sent[op_key] = {"at": now, "absent": 0, "why": "suppressed" if d == notify_policy.SUPPRESSED else "done"}
+                _save_perm_state(path, sent)
+                continue
+            try:
+                pushed = apns(op_key, meta["agent"])
+            except Exception as e:  # noqa: BLE001 -- an APNs fault never costs the Telegram line
+                print(f"[approval_notify] perm apns {op_key} failed: {type(e).__name__}", file=sys.stderr)
+                continue
+            if pushed and pushed != STOP:
+                sent[op_key] = {"at": now, "absent": 0}
+                _save_perm_state(path, sent)
+                actions.append((op_key, "apns"))
+    except Exception as e:  # noqa: BLE001 -- the backstop's own state is saved after this, whatever happens here
+        print(f"[approval_notify] perm apns beat failed: {type(e).__name__}", file=sys.stderr)
+
+
+def permission_backstop(now=None, state_path=None, scan=None, send=None, apns=None):
     """One cron beat of the D2 permission backstop. Pure-ish: now/scan/send/state
     are injectable for tests. Returns the list of (op_key, "push1"|"push2") fired
     this beat. See module header for the 2-push cap + reset semantics."""
@@ -971,6 +1097,7 @@ def permission_backstop(now=None, state_path=None, scan=None, send=None):
     state_path = state_path or _PERM_STATE_DEFAULT
     scan = scan or _scan_permission_prompts
     send = send or _send_perm_push
+    apns = apns or _perm_direct_push
 
     try:
         present = scan()
@@ -1014,6 +1141,8 @@ def permission_backstop(now=None, state_path=None, scan=None, send=None):
                     print(f"[approval_notify] perm push2 {op_key} failed: {e}", file=sys.stderr)
 
     _save_perm_state(state_path, state)
+    _perm_apns_beat(state_path, {k: {**m, "_due": k in state and (now - state[k]["first_seen"]) >= PERM_PUSH1_DELAY_S}
+                                 for k, m in present.items()}, now, apns, actions)   # after Telegram and the save: a slow gateway delays neither
     return actions
 
 
@@ -1051,7 +1180,7 @@ def _perm_durable_enabled(path=None):
 
 def permission_durable_backstop(now=None, state_path=None, scan=None, send=None,
                                 push1_delay_s=PERM_PUSH1_DELAY_S,
-                                escalate_repeat_s=None):
+                                escalate_repeat_s=None, apns=None):
     """One beat of the SLA-based permission escalator. Push #1 once the prompt has
     persisted past push1_delay_s, then re-escalate every escalate_repeat_s while
     it is still present (UNCAPPED — the differentiator from the 2-push cap). Guard
@@ -1063,6 +1192,7 @@ def permission_durable_backstop(now=None, state_path=None, scan=None, send=None,
     state_path = state_path or PERM_DURABLE_STATE_DEFAULT
     scan = scan or _scan_permission_prompts
     send = send or _send_perm_push
+    apns = apns or _perm_direct_push
     escalate_repeat_s = (PERM_ESCALATE_REPEAT_S if escalate_repeat_s is None
                          else escalate_repeat_s)
 
@@ -1109,6 +1239,8 @@ def permission_durable_backstop(now=None, state_path=None, scan=None, send=None,
                 print(f"[approval_notify] perm durable escalate {op_key} failed: {e}", file=sys.stderr)
 
     _save_perm_state(state_path, state)
+    _perm_apns_beat(state_path, {k: {**m, "_due": k in state and (now - state[k]["first_seen"]) >= push1_delay_s}
+                                 for k, m in present.items()}, now, apns, fired)   # after Telegram and the save: a slow gateway delays neither
     return fired
 
 

@@ -2,7 +2,7 @@ import { execFile } from 'child_process';
 import { readFileSync, statSync, existsSync } from 'fs';
 import { join } from 'path';
 import os from 'os';
-import { getTmuxSessionNames } from './tmux-monitor.js';
+import { getTmuxSessionNames, getTmuxSessionNamesAsync } from './tmux-monitor.js';
 import { CODE_ROOT } from '../lib/codeRoot.js';
 import { dataDir } from '../lib/config.js';
 import { gatewayAgentMessage } from '../lib/gatewayMessage.js';
@@ -125,7 +125,7 @@ export interface UnifiedAgentStatus {
 
 export async function getUnifiedAgentStatus(registry: any): Promise<Record<string, UnifiedAgentStatus>> {
   const agents = registry?.agents || {};
-  const localSessions = getTmuxSessionNames();
+  const localSessions = await getTmuxSessionNamesAsync();
 
   // Collect heartbeat data for ALL machines (instant, from disk)
   const heartbeatSessions: Record<string, Set<string>> = {};

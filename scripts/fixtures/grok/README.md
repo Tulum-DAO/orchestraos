@@ -20,3 +20,9 @@ Files:
 
 The interactive TUI writes the same `turn_started` / `turn_ended` pair per prompt (the seat
 readers in scripts/grok_context.py and the mail watcher depend on it).
+
+## Pane captures
+
+| file | what it is |
+|---|---|
+| `trust_prompt_1.0.98.pane.txt` | grok 1.0.98 started in an untrusted directory on a private tmux server (160x45), `tmux capture-pane -p`, prompt never answered: "Do you trust the contents of this directory?" with `Yes, proceed  y` / `No, quit  n`. Directory path scrubbed to `/home/orchestra/work/grok-seat`. Read by scripts/test_menu_card_tripwire.py. |

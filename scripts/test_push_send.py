@@ -332,6 +332,23 @@ def test_a_filed_card_with_options_pushes_its_buttons(env):
         assert post["body"]["free_text"] is True
 
 
+def test_the_push_send_line_logs_the_category_and_buttons_sent(env, caplog):
+    """gm 12-03: pushes showed only Open and the server log could not say what was sent."""
+    _register(PHONE)
+    rid = env.ledger.create(from_agent="builder", question="Ship it?", worker_kind="pane", kind="menu",
+                            options=["Ship", "Hold", "Other / Write-in..."],
+                            menu={"question": "Ship it?", "options": [
+                                {"n": "1", "label": "Ship", "input_kind": "direct"},
+                                {"n": "2", "label": "Hold", "input_kind": "direct"},
+                                {"n": "3", "label": "Other / Write-in...", "input_kind": "free_text"}]})
+    with caplog.at_level("INFO"):
+        _send({"card_id": rid})
+    line = next(r.getMessage() for r in caplog.records if r.getMessage().startswith("push/send {"))
+    logged = json.loads(line[len("push/send "):])
+    assert (logged["category"], logged["options"], logged["free_text"], logged["fallback"]) == \
+        ("card.options", 2, True, None)
+
+
 def test_an_approve_card_pushes_approve_deny(env):
     _register(PHONE)
     _send({"card_id": _card(env.ledger)})
@@ -389,3 +406,79 @@ def test_surface_stays_watch_or_phone_without_the_notification_marker(env, monke
     assert env.ledger.get(rid)["answer_surface"] == "watch"
     assert G._gateway_answer_tags({"surface": "phone", "via": "notification"}) == ("notification", "operator")
     assert G._gateway_answer_tags({"surface": "phone", "via": "dashboard"}) == ("phone", "operator")
+
+
+# --- ITEM 0 (d): a live permission prompt gets its own push -------------------------------------------------------
+PERM_MENU = {"kind": "permission", "question": "Do you want to proceed? [Bash]",
+             "context": "Bash command · from the general-purpose agent\n│ rm -f $RB/*.err\nDangerous rm operation",
+             "options": [{"n": "1", "label": "Yes"}, {"n": "2", "label": "No"}], "selected_n": "1", "captured_at": 1.0}
+
+
+@pytest.fixture
+def perm_up(env, monkeypatch):
+    shown = {"menu": dict(PERM_MENU)}
+
+    class _AS:
+        def get_agent_status(self, session):
+            return {"state": "working", "pending_menu": shown["menu"] if session == "pm-x" else None}
+
+    monkeypatch.setattr(G, "_agent_status", lambda: _AS())
+    monkeypatch.setattr(G, "_PERM_INSTANCE_LEDGER", str(env.dir / "perm-ledger.json"), raising=False)
+    return shown
+
+
+def test_a_permission_prompt_that_is_up_is_pushed_as_an_open_only_card_with_its_row_id(env, perm_up):
+    _register(PHONE)
+    row = G._perm_pseudo_row("pm-x", PERM_MENU)
+    status, body = _send({"perm_session": "pm-x", "perm_key": row["instance_id"]})
+    assert status == 200 and body["sent"] == 1
+    sent = env.fake.posts[0]
+    assert sent["body"]["card_id"] == row["id"] and sent["body"]["kind"] == "permission"
+    assert sent["body"]["deep_link"] == f"orchestra://card/{row['id']}"
+    assert sent["body"]["aps"]["category"] == "card.open" and "options" not in sent["body"]
+    assert sent["body"]["aps"]["alert"]["title"] == "pm-x: Bash command · from the general-purpose agent"
+    assert sent["body"]["aps"]["alert"]["body"] == "Do you want to proceed? [Bash]"
+    assert sent["headers"]["apns-collapse-id"] == row["id"][:64]
+
+
+def test_a_prompt_that_changed_or_went_is_not_pushed(env, perm_up):
+    _register(PHONE)
+    assert _send({"perm_session": "pm-x", "perm_key": "0000000000000000:1"}) == (409, {"ok": False,
+                                                                                         "reason": "not_pending"})
+    perm_up["menu"] = None
+    assert _send({"perm_session": "pm-x"})[0] == 409
+    assert env.fake.posts == []
+
+
+def test_a_prompt_no_device_may_answer_is_not_pushed(env, perm_up):
+    _register(PHONE)
+    perm_up["menu"] = {**PERM_MENU, "context": ""}                    # no command shown: terminal only
+    assert _send({"perm_session": "pm-x"})[0] == 409
+    perm_up["menu"] = {**PERM_MENU, "menu_family": "codex"}
+    assert _send({"perm_session": "pm-x"})[0] == 409
+    assert env.fake.posts == []
+
+
+
+def test_a_screen_read_error_is_nothing_up_not_a_500(env, perm_up, monkeypatch):
+    """r2 SF2: a 500 text body made the notifier record a refused push as 'may have sent'."""
+    _register(PHONE)
+
+    class _Boom:
+        def get_agent_status(self, session):
+            raise RuntimeError("tmux timed out")
+
+    monkeypatch.setattr(G, "_agent_status", lambda: _Boom())
+    assert _send({"perm_session": "pm-x"}) == (409, {"ok": False, "reason": "not_pending"})
+
+
+
+def test_a_push_request_never_changes_the_prompts_instance_number(env, perm_up):
+    """r3 SF-1: stamping on push bumped n under the notifier -> a second Telegram line for one prompt."""
+    _register(PHONE)
+    row = G._perm_pseudo_row("pm-x", PERM_MENU)                      # what a poll served: ...:1
+    G._mark_instance_answered("pm-x", PERM_MENU["question"], PERM_MENU["context"])   # answered, then asked again
+    before = (env.dir / "perm-ledger.json").read_text()
+    status, body = _send({"perm_session": "pm-x", "perm_key": row["instance_id"]})     # the notifier still has n=1
+    assert status == 200 and body["sent"] == 1
+    assert (env.dir / "perm-ledger.json").read_text() == before

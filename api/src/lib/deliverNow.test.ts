@@ -43,3 +43,21 @@ test('no gateway token is a 502 and no call', async () => {
   assert.equal((await deliverNow(d, 'gm')).status, 502);
   assert.equal(calls.length, 0);
 });
+
+// gm msg_23eb0458 (12-04): a chip's press names its message, so the waiver covers that row and no other.
+test('deliver-now forwards a chip press message id; a session press sends none', async () => {
+  const { d, calls } = deps();
+  await deliverNow(d, 'gm', 'shaw', 'msg_9553bbbf_20085031');
+  assert.deepEqual(JSON.parse(String(calls[0].init.body)), { session: 'gm', message_id: 'msg_9553bbbf_20085031' });
+  await deliverNow(d, 'gm', 'shaw');
+  assert.deepEqual(JSON.parse(String(calls[1].init.body)), { session: 'gm' });
+});
+
+test('a message id that is not a msg_ id is refused before any call', async () => {
+  for (const bad of ['stq_0123456789abcdef', '../x', '', 'msg_' + 'x'.repeat(90), 7 as unknown as string]) {
+    const { d, calls } = deps();
+    const r = await deliverNow(d, 'gm', 'shaw', bad);
+    assert.equal(r.status, 400, String(bad));
+    assert.equal(calls.length, 0);
+  }
+});

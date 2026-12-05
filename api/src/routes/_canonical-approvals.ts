@@ -22,6 +22,8 @@
 import { execFile, execFileSync } from 'child_process';
 import { join } from 'path';
 import { statSync } from 'fs';
+import { createHash } from 'crypto';
+import Database from 'better-sqlite3';
 import { loadConfig } from '../lib/config.js';
 import { CODE_ROOT } from '../lib/codeRoot.js';
 
@@ -126,14 +128,46 @@ export function readCanonicalPending(): CanonicalRow[] {
   return readCanonicalPendingOrNull() ?? [];
 }
 
+/**
+ * What the feed is made of: a hash of the very rows `approval.py pending` reads (pending_to_notify: every column of
+ * every pending approval_requests row). Any change to the feed changes it (a new card, an answer or a retire from
+ * any process, a note on a pending card), and nothing else does: tasks.db also holds the fleet's mail, and keyed on
+ * the file the cache turned over with every message (gm 2026-12-03: 12 runs a minute). One in-process read, no fork.
+ * Falls back to the file stamp when the table cannot be read (no such table: a scratch db).
+ */
+let stampDb: { ino: string; db: Database.Database } | null = null;
+let noRows: { ino: string; at: number } | null = null;     // this file had no readable approval_requests
+function pendingRowsStamp(): string | null {
+  let ino: string;                             // inode + birth time: a recreated file can reuse the inode number
+  try { const st = statSync(TASKS_DB); ino = `${st.ino}:${st.birthtimeMs}`; } catch { return null; }
+  // Opening a WAL database touches its -shm, which is in the file stamp: a file that could not be read this way
+  // is not opened again (for CANONICAL_TTL_MS, or until it is replaced), or every read would change the stamp.
+  if (noRows && noRows.ino === ino && Date.now() - noRows.at < CANONICAL_TTL_MS) return null;
+  try {
+    if (stampDb?.ino !== ino) {                // first read, or tasks.db was replaced (a restore)
+      try { stampDb?.db.close(); } catch { /* already closed */ }
+      stampDb = { ino, db: new Database(TASKS_DB, { readonly: true, fileMustExist: true }) };
+    }
+    const rows = stampDb.db.prepare("SELECT * FROM approval_requests WHERE status='pending' ORDER BY created_at ASC").raw().all();
+    noRows = null;
+    return `rows:${createHash('sha1').update(JSON.stringify(rows)).digest('hex')}`;
+  } catch {
+    try { stampDb?.db.close(); } catch { /* already closed */ }
+    stampDb = null;
+    noRows = { ino, at: Date.now() };
+    return null;
+  }
+}
+
 /** mtime+size of tasks.db and its WAL/SHM: any writer (the API, a gateway answer, the python CLI) changes it. */
 function tasksDbStamp(): string {
-  return [TASKS_DB, `${TASKS_DB}-wal`, `${TASKS_DB}-shm`].map((f) => {
+  return pendingRowsStamp() ?? [TASKS_DB, `${TASKS_DB}-wal`, `${TASKS_DB}-shm`].map((f) => {
     try { const st = statSync(f); return `${st.mtimeMs}:${st.size}`; } catch { return '-'; }
   }).join('|');
 }
 
-export const CANONICAL_TTL_MS = 3_000;
+/** A backstop only: the rows stamp above already drops the kept feed on any change to it. */
+export const CANONICAL_TTL_MS = 30_000;
 /** How long the last good rows may stand in for a failing CLI before the list goes empty instead. */
 export const CANONICAL_FALLBACK_MAX_AGE_MS = 60_000;
 let canonicalCache: { at: number; stamp: string; rows: CanonicalRow[]; stale: boolean } | null = null;
@@ -149,12 +183,11 @@ export function invalidateCanonicalPendingCache(): void {
 }
 
 /**
- * The pending feed for the list routes: one `approval.py pending --json` per tasks.db stamp, shared by
- * the concurrent requests that saw that stamp (a stamp change or an answer starts another run; runs are
- * not capped while tasks.db keeps changing), and kept while tasks.db (and its WAL) is unchanged, for at
- * most CANONICAL_TTL_MS. tasks.db has many writers across a fleet, so on a busy host the saving is
- * mostly the concurrent requests; the point is that the event loop never blocks. A write by ANY process
- * changes the stamp, so a gateway answer drops from the web feed on the next read (the resolve-everywhere
+ * The pending feed for the list routes: one `approval.py pending --json` per stamp (tasksDbStamp: the pending
+ * rows themselves), shared by the concurrent requests that saw that stamp (a stamp change or an answer starts
+ * another run), and kept while the stamp is unchanged, for at most CANONICAL_TTL_MS; the event loop never
+ * blocks. A change to a pending row by ANY process changes the stamp, so a gateway answer drops from the web
+ * feed on the next read (the resolve-everywhere
  * contract, api/test/unified-approvals-canonical.test.mjs c2). A failed read is never kept: it returns
  * the last good rows while they are younger than CANONICAL_FALLBACK_MAX_AGE_MS, else []. Those rows may
  * predate an answer (they are marked stale, not dropped), so while the CLI is failing a just-answered

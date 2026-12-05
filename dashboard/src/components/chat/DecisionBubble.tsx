@@ -2,6 +2,7 @@ import { clsx } from 'clsx';
 import DecisionCard, { AgentSide, CardVerbsAnswer } from './DecisionCard';
 import DecisionQuestion, { AnsweredDecision } from './DecisionQuestion';
 import { dismissMenuCard } from '../../lib/api';
+import { shownQuestion } from '../../lib/decisionCard';
 import { cardVerbs, verbOptionLines } from '../../lib/cardVerbs';
 import { answeredByLine, chosenText, decisionTone, menuAnswerLine, outcomeLine, previewText, type Decision } from '../../lib/decisions';
 import { refState } from '../../lib/cardRefs';
@@ -57,7 +58,7 @@ function DecisionCardBubble({ decision: d, onAnswered }: { decision: Decision; o
         <div id={`decision-${d.id}`} data-decision-state={d.state}>
           {open ? (
             <DecisionQuestion row={row} onAnswered={onAnswered} onDismiss={async () => {
-              const err = await dismissMenuCard(d.id, d.from_agent, d.menu?.question || d.question);
+              const err = await dismissMenuCard(d.id, d.from_agent, shownQuestion(d.menu, d.question));
               if (!err) onAnswered();
               return err;
             }} />

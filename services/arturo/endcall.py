@@ -72,6 +72,13 @@ def short_call_literal(turns):
     return f"{len(users)} {noun}: {users[-1]!r}; {reply}"
 
 
+# The non-claim words a call digest may use beyond the transcript: the label, the reporting verbs and
+# the closing line the digest prompt asks for. Deliberately no names, times, places, numbers, decisions
+# or actions -- those must come from the call itself. The digest prompt lists these same words.
+DIGEST_FRAME_WORDS = ("FYI", "handled", "by", "the", "operator", "asked", "said", "wanted", "about",
+                      "and", "that", "Nothing", "left", "open")
+
+
 def digest_is_grounded(digest, turns, wrapper_words=()):
     """True only when every meaningful digest token appears in the call transcript.
 
@@ -83,7 +90,9 @@ def digest_is_grounded(digest, turns, wrapper_words=()):
         if t.get("role") in ("user", "arturo"))))
     allowed = {str(w).lower() for w in wrapper_words}
     words = re.findall(r"[a-z0-9]+", sanitize_summary(digest).lower())
-    return bool(words) and all(len(w) < 3 or w in source or w in allowed for w in words)
+    # a short token is exempt ("a", "to", "it") unless it carries a digit: a number must come from the call
+    return bool(words) and all((len(w) < 3 and not any(c.isdigit() for c in w)) or w in source or w in allowed
+                               for w in words)
 
 
 def build_marker(call_id: str, abs_path: str) -> str:

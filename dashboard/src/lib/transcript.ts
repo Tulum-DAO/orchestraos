@@ -20,6 +20,8 @@ import { transcriptUrl } from './transcriptUrl';
 import type { ResultNode } from './threadKit/results';
 import { compactionText, isCompaction, type CompactionItem } from './compaction';
 import { isTranscriptLine } from './threadKit/paging';
+import { machineKindOf } from './systemMessages';
+import { stripAckMarker } from './ackMarker';
 
 // The compaction notice (lib/compaction.ts) is a transcript item the generated contract types do not name yet; it
 // joins the union here until they do.
@@ -59,7 +61,9 @@ export type RenderNode =
       ref?: string }
   /** afterReaction: the node right after a hidden reaction wake (api chat-transcript reaction_wake), i.e. the agent's
    *  answer to the operator's reaction; never folded into the message before it (view.ts withReactions). */
-  | { kind: 'assistant'; text: string; ts?: string; key: string; afterReaction?: boolean; ref?: string;
+  /** byOperator: its turn was started by the operator's own message (not an agent's mail, a hook, a cron, a reaction): a
+   *  reply to him (lib/threadKit/catchUp.ts). */
+  | { kind: 'assistant'; text: string; ts?: string; key: string; afterReaction?: boolean; ref?: string; byOperator?: boolean;
       /** Images the reply referenced (the server's stamp, one opaque id each): thumbnails under the words. */
       images?: ImageRef[] }
   | { kind: 'thinking'; text: string; ts?: string; key: string }
@@ -75,6 +79,11 @@ export type RenderNode =
  * and flag the (huge) spawn system-prompt so the UI can collapse it. Order is
  * preserved from the transcript.
  */
+/** A line that starts a turn: a user-role text that did not land mid-turn (a reaction wake and a hidden machine wake,
+ *  both empty, still start one). The server's own rule (api/src/lib/audience.ts isOpener). */
+const opensTurn = (it: ChatItem): boolean =>
+  it.kind === 'text' && it.role === 'user' && (it as { mid_turn?: boolean }).mid_turn !== true;
+
 export function buildRenderList(items: ChatItem[]): RenderNode[] {
   // index results by tool_use_id
   const resultById = new Map<string, { text: string; isError: boolean; ts?: string }>();
@@ -92,6 +101,8 @@ export function buildRenderList(items: ChatItem[]): RenderNode[] {
   const seen = new Map<string, number>();
   // Where the node after each hidden reaction wake lands (marked at the end when it is the agent's reply).
   const afterWake: number[] = [];
+  // Who started the turn now running: the operator's own words, or anything else (mail, a hook, a cron, a reaction wake).
+  let byOperator = false;
   for (const it of items) {
     if (it.kind === 'compaction') {
       if (isCompaction(it) && compactionText(it.state, it.trigger)) {
@@ -109,12 +120,16 @@ export function buildRenderList(items: ChatItem[]): RenderNode[] {
     i++;
     if (it.kind === 'tool_result') continue; // consumed via pairing
     if (it.kind === 'text') {
-      if (it.role === 'user' && (it as { reaction_wake?: boolean }).reaction_wake === true) { afterWake.push(nodes.length); continue; }
-      const text = it.text?.trim();
-      if (!text) continue;
+      if (it.role === 'user' && (it as { reaction_wake?: boolean }).reaction_wake === true) {
+        if (opensTurn(it)) byOperator = false;
+        afterWake.push(nodes.length); continue;
+      }
+      // A reply's closing ack marker is never drawn (lib/ackMarker.ts); a reply that is only the marker draws no row.
+      const text = it.role === 'assistant' ? stripAckMarker(it.text ?? '').trim() : it.text?.trim();
+      if (!text) { if (it.role === 'user' && opensTurn(it)) byOperator = false; continue; }
       if (it.role === 'user') {
         // Said on a voice call and handed to the agent (api chat-transcript voice_said): the call's card holds it.
-        if ((it as { voice_said?: boolean }).voice_said === true) continue;
+        if ((it as { voice_said?: boolean }).voice_said === true) { if (opensTurn(it)) byOperator = true; continue; }
         // Not the operator's words, so never a blue bubble: what the server already flagged (codex's
         // developer brief and its <environment_context>/<multi_agent_mode> envelopes), the spawn
         // boot line ("You are gm. Read /tmp/agent-init-gm.md ..."), and the first user text of a
@@ -125,12 +140,14 @@ export function buildRenderList(items: ChatItem[]): RenderNode[] {
         if (!flagged) firstUserSeen = true;
         const machine = (it as { machine?: string }).machine;
         const midTurn = (it as { mid_turn?: boolean }).mid_turn === true;
+        // A held line has not reached the agent: it starts nothing yet.
+        if (opensTurn(it) && (it as { queued?: boolean }).queued !== true) byOperator = !isSystem && !machine && !machineKindOf(text);
         nodes.push({ kind: 'user', text, ts: it.ts, key, isSystem, queued: (it as any).queued === true, ...(machine ? { machine } : {}),
           ...(midTurn ? { midTurn } : {}), ...(it.ref ? { ref: it.ref } : {}) });
       } else {
         const images = (it as { images?: ImageRef[] }).images;
         nodes.push({ kind: 'assistant', text, ts: it.ts, key, ...(it.ref ? { ref: it.ref } : {}),
-          ...(Array.isArray(images) && images.length ? { images } : {}) });
+          ...(Array.isArray(images) && images.length ? { images } : {}), ...(byOperator ? { byOperator: true } : {}) });
       }
       continue;
     }
@@ -265,8 +282,9 @@ export function shortPath(p: string): string {
 
 const API_BASE = '/api';
 /** The seat's transcript, or with `subagentId` one subagent's own (agent-tree drill-in, read-only). */
-export async function fetchTranscript(agentId: string, limit = 120, opts: { subagentId?: string } = {}): Promise<TranscriptResponse> {
-  const res = await fetch(transcriptUrl(agentId, { limit, subagentId: opts.subagentId }));
+export async function fetchTranscript(agentId: string, limit = 120, opts: { subagentId?: string; signal?: AbortSignal } = {}):
+    Promise<TranscriptResponse> {
+  const res = await fetch(transcriptUrl(agentId, { limit, subagentId: opts.subagentId }), opts.signal ? { signal: opts.signal } : undefined);
   if (!res.ok) throw new Error(`transcript ${agentId}: ${res.status}`);
   return res.json();
 }

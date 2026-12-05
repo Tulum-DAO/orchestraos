@@ -16,7 +16,7 @@ import { unconfirmed, type Echo, type Row } from './heldEchoReconcile.ts';
  *  queuedInTurn delivered while the agent was mid-turn (its CLI queues it): faded + "queued" chip.
  *  held         the server holds it for the agent's next turn boundary: amber.
  *  queued       /send stored it for later delivery (agent unreachable or stopped): amber. */
-export type PendingKind = 'sent' | 'queuedInTurn' | 'held' | 'queued';
+export type PendingKind = 'sending' | 'sent' | 'queuedInTurn' | 'held' | 'queued';
 
 export interface PendingSend extends Echo {
   id: string;
@@ -24,6 +24,13 @@ export interface PendingSend extends Echo {
   /** What the person typed (the bubble's words). `text` is what the agent got, markers included. */
   display: string;
   kind: PendingKind;
+  /** Hover words. Cleared when the answer arrives. */
+  tooltip?: string;
+  /** Saved by the server and still being typed: the idle backstop keeps it like a send in flight. */
+  accepted?: boolean;
+  /** A saved send whose status never became a delivery. Held like an in-flight send, apart from the tip words. */
+  unconfirmed?: boolean;
+  reason?: string;
   createdAt: number;
   /** The agent has been seen not idle since this was sent, so its next idle means the turn that
    *  read the message has ended (the backstop below). */
@@ -39,6 +46,19 @@ export function pendingLabel(kind: PendingKind): string | null {
   if (kind === 'held') return 'held for its next turn';
   if (kind === 'queued') return 'saved to its inbox';
   return null;
+}
+
+export interface PendingAnswer { text: string; kind: PendingKind; pointer?: string; reason?: string; tooltip?: string; accepted?: boolean; unconfirmed?: boolean; messageId?: string }
+
+/** The fields a bubble takes from its answer. */
+export function pendingFields(a: PendingAnswer): Pick<PendingSend, 'kind' | 'text' | 'pointer' | 'reason' | 'tooltip' | 'accepted' | 'unconfirmed'> {
+  return {
+    kind: a.kind, text: a.text, pointer: a.pointer,
+    ...(a.reason ? { reason: a.reason } : {}),
+    ...(a.tooltip ? { tooltip: a.tooltip } : {}),
+    ...(a.accepted ? { accepted: true } : {}),
+    ...(a.unconfirmed ? { unconfirmed: true } : {}),
+  };
 }
 
 export function kindFor(state: 'delivered' | 'held' | 'queued', agentState?: string | null): PendingKind {
@@ -84,6 +104,8 @@ export const IDLE_BACKSTOP_MS = 20_000;
 export function afterIdle(pending: readonly PendingSend[], agentIdle: boolean, now: number): PendingSend[] {
   if (!agentIdle) return pending.map((p) => (p.sawBusy ? p : { ...p, sawBusy: true }));
   return pending.filter((p) => {
+    // In flight, saved and still being typed, or not confirmed after a 202: kept until the send gives up.
+    if (p.kind === 'sending' || p.accepted || p.unconfirmed) return now - p.createdAt < 2 * 60_000;
     if (p.kind === 'held' || p.kind === 'queued') return now - p.createdAt < 10 * 60_000;
     return !(p.sawBusy || now - p.createdAt >= IDLE_BACKSTOP_MS);
   });

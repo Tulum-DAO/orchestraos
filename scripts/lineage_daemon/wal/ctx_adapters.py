@@ -153,12 +153,27 @@ def read_ctx_detectorfile(seat, *, detector_dir=None, sid=None, now=None,
     return (frac, True)
 
 
+def _codex_context():
+    """The codex_context module from either import root.
+
+    A bare import needs the scripts directory on sys.path. Fall back to
+    scripts.codex_context only when that bare module is missing. A missing
+    dependency inside the module is not a path problem and is re-raised."""
+    try:
+        import codex_context  # noqa: E402
+    except ModuleNotFoundError as e:
+        if e.name != "codex_context":
+            raise
+        from scripts import codex_context  # noqa: E402
+    return codex_context
+
+
 def read_ctx_codex(seat, **_):
     """Codex adapter: codex_context.get_codex_session_context(seat) -> (used_pct, tokens,
     window) | None. NORMALIZE tokens/window (the reliable rollout reader, NOT the screen).
     seat-not-found / import failure => (None, False) (fail-closed)."""
     try:
-        import codex_context  # noqa: E402  (lazy — a reader hiccup must not wedge the beat)
+        codex_context = _codex_context()  # lazy — a reader hiccup must not wedge the beat
         info = codex_context.get_codex_session_context(seat)
     except Exception:  # noqa: BLE001 — fail-soft to a clean miss
         return (None, False)
@@ -381,7 +396,7 @@ def resolve_codex_cid(seat, *, retired_sids_fn=None):
     # A SUBAGENT rollout repeats its parent's 'You are <seat>' boot line and is usually the
     # NEWEST file, so it would win here. Only a rollout whose session_meta proves it is a MAIN
     # thread is a candidate; an unreadable one is skipped (fail closed).
-    import codex_context as _cc  # noqa: E402  (lazy, same as read_ctx_codex)
+    _cc = _codex_context()  # lazy, same as read_ctx_codex
     for p in sorted(_glob.glob(f"{root}/*/*/*/rollout-*.jsonl"),
                     key=_os.path.getmtime, reverse=True):
         if not _cc.is_main_rollout(p):

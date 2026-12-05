@@ -42,3 +42,28 @@ test('another agent cannot read it, and unknown or malformed ids are null', () =
   assert.equal(readAgentMessage(p, 'dev-demo', "x' or '1'='1"), null);
   assert.equal(readAgentMessage(join(tmpdir(), 'no-such-dir', 'tasks.db'), 'dev-demo', 'msg_demo_1'), null);
 });
+
+// gm msg_88449ca1 (12-04): a held msg_ chip clears from this route too, so it says whether the mail went out.
+test('the message says its status, delivered_at and acked_at (null where the store has none)', () => {
+  const p = join(testTmpDir('agent-msg-'), 'tasks.db');
+  const db = new Database(p);
+  db.exec(`create table messages (id text primary key, from_agent text, to_agent text, subject text, body text,
+           priority text, created_at text, type text, status text, delivered_at text, acknowledged_at text)`);
+  db.prepare('insert into messages values (?,?,?,?,?,?,?,?,?,?,?)').run('msg_held_1', 'operator', 'pm-demo', null,
+    'why not via api?', 'high', '2026-12-04T21:34:45Z', 'held_message', 'acknowledged', '2026-12-04T21:34:48Z',
+    '2026-12-04T21:35:01Z');
+  db.prepare('insert into messages values (?,?,?,?,?,?,?,?,?,?,?)').run('msg_held_2', 'operator', 'pm-demo', null,
+    'still waiting', 'high', '2026-12-04T21:40:00Z', 'held_message', 'pending', null, null);
+  db.close();
+  const done = readAgentMessage(p, 'pm-demo', 'msg_held_1');
+  assert.equal(done?.status, 'acknowledged');
+  assert.equal(done?.delivered_at, '2026-12-04T21:34:48Z');
+  assert.equal(done?.acked_at, '2026-12-04T21:35:01Z');
+  const waiting = readAgentMessage(p, 'pm-demo', 'msg_held_2');
+  assert.equal(waiting?.status, 'pending');
+  assert.equal(waiting?.delivered_at, null);
+  assert.equal(waiting?.acked_at, null);
+  const old = readAgentMessage(store(), 'dev-demo', 'msg_demo_1');   // a store without those columns still reads
+  assert.equal(old?.body, 'Example body.\n\nSecond paragraph.');
+  assert.equal(old?.status, null);
+});

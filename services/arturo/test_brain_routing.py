@@ -270,3 +270,27 @@ def test_a_live_id_that_is_not_well_shaped_is_still_refused(tmp_path):
     cat = B.load_model_catalog(PROVIDERS, live)
     with pytest.raises(B.ModelNotAllowed):
         B.validate_model("claude", "--version", cat)
+
+
+def test_a_strict_turn_a_cli_reply_that_is_only_a_tool_call_with_no_tools_offered_is_a_failure():
+    """The no-tools retry / the forced final answer: an envelope-only reply is shown as "I garbled that one"; on a
+    strict turn (text_turn record=False) that is a failure, never the answer. An ordinary turn is unchanged."""
+    env = '{"tool_calls": [{"name": "knowledge", "arguments": {}}]}'
+    for stream in (False, True):
+        tok, stok = B.TURN_FAILURE.set(None), B.STRICT_TURN.set(True)
+        try:
+            r = B.RuntimeBrain("claude", "claude", model="", runner=lambda spec, timeout: env).complete(
+                [{"role": "user", "content": "hi"}], stream=stream)
+            if stream:
+                list(r)
+            assert (B.TURN_FAILURE.get() or {}).get("code") == "brain_failed", stream
+        finally:
+            B.STRICT_TURN.reset(stok)
+            B.TURN_FAILURE.reset(tok)
+    tok = B.TURN_FAILURE.set(None)
+    try:
+        B.RuntimeBrain("claude", "claude", model="", runner=lambda spec, timeout: env).complete(
+            [{"role": "user", "content": "hi"}])
+        assert B.TURN_FAILURE.get() is None
+    finally:
+        B.TURN_FAILURE.reset(tok)

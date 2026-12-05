@@ -33,6 +33,12 @@ import os from 'os';
 import chokidar from 'chokidar';
 import type { Response } from 'express';
 import { dataDir } from '../lib/config.js';
+import { fetchGatewayStates, fetchGatewayMenus, menuAnsweredAt, onMenuAnswered, waitingFor, type DetectorStatus } from './agent-status.js';
+import { gatewayChips } from '../lib/gatewayChips.js';
+import {
+  buildNeedsYou, countPendingApprovalsByAgent, countPendingQuestionsByAgent, countInboxByAgent,
+  detectorNeedsYou, lookupCount, replaceNeedsYou, type NeedsYouCounts,
+} from './needs-you-store.js';
 
 const STATUS_FILE =
   process.env.REALTIME_STATUS_FILE ||
@@ -50,6 +56,293 @@ let watcher: ReturnType<typeof chokidar.watch> | null = null;
 let stepWatcher: ReturnType<typeof chokidar.watch> | null = null;
 // last step text sent per seat, so only changes go out.
 const lastStep = new Map<string, string>();
+
+// Shared gateway poller (one for every SSE client). The gateway has no agent-liveness
+// push of its own (/events explicitly excludes it), so we poll /agents about once a
+// second and broadcast only diffs. Status words are the detector's, matching GET /api/agents.
+const GATEWAY_POLL_MS = Number(process.env.STATUS_GATEWAY_POLL_MS) || 1000;
+let gatewayPollTimer: ReturnType<typeof setInterval> | null = null;
+let gatewayPolling = false;
+let gatewayOk = false;
+type LiveEvent = {
+  seat: string;
+  id?: string;
+  status: string;
+  ts: number | null;
+  runtime?: string | null;
+  activity?: string;
+  has_pending_menu?: boolean;
+  pending_menu?: unknown;
+  waiting_for?: 'question' | 'permission' | null;
+  needs_you?: NeedsYouCounts;
+  tool?: string;
+  context_pct?: string;
+  context_left_pct?: number;
+};
+let lastGatewayFp = new Map<string, string>();
+let lastGatewayEvents: LiveEvent[] = [];
+
+/** Seats written to a new SSE client per frame, so the rail can paint the first rows before the rest arrive. */
+export const SNAPSHOT_CHUNK = 8;
+
+export type StreamAlerts = {
+  approvals_pending: number;
+  questionnaires_pending: number;
+  inbox_total: number;
+  needs_you_total: number;
+};
+let lastAlerts: StreamAlerts | null = null;
+let lastAlertsFp = '';
+
+export function snapshotChunks<T>(seats: T[], size = SNAPSHOT_CHUNK): T[][] {
+  const out: T[][] = [];
+  for (let i = 0; i < seats.length; i += size) out.push(seats.slice(i, i + size));
+  return out.length ? out : [[]];
+}
+
+function sumCounts(m: Record<string, number> | undefined): number {
+  if (!m) return 0;
+  let n = 0;
+  for (const v of Object.values(m)) n += Number(v) || 0;
+  return n;
+}
+
+function writeFlushed(res: Response, payload: string): void {
+  res.write(payload);
+  const flush = (res as Response & { flush?: () => void }).flush;
+  if (typeof flush === 'function') {
+    try { flush.call(res); } catch { /* proxy may not buffer */ }
+  }
+}
+
+function writeSnapshotChunks(res: Response, seats: LiveEvent[]): void {
+  const chunks = snapshotChunks(seats, SNAPSHOT_CHUNK);
+  for (const chunk of chunks) {
+    writeFlushed(res, `event: snapshot\ndata: ${JSON.stringify({ seats: chunk, partial: true })}\n\n`);
+  }
+}
+
+function eventFromDetector(session: string, st: DetectorStatus): LiveEvent {
+  const id = typeof st.agent_id === 'string' && st.agent_id ? st.agent_id : undefined;
+  // Menu / needs_you fields are filled by the poller only when they were actually computed.
+  // Omitting them (rather than sending false/null) lets the client keep its last good value.
+  const ev: LiveEvent = {
+    seat: session,
+    id,
+    status: st.state,
+    ts: Date.now() / 1000,
+    activity: st.activity || '',
+    tool: typeof st.tool === 'string' ? st.tool : '',
+  };
+  if (st.context_pct) ev.context_pct = st.context_pct;
+  return ev;
+}
+
+/** Which menu is on screen: its question and options. A new question replacing an answered one must change the
+ * fingerprint, or the event carrying it never goes out and the chat keeps showing the answered question. */
+function menuIdentity(menu: unknown): unknown {
+  if (!menu || typeof menu !== 'object') return menu;
+  const m = menu as { question?: unknown; context?: unknown; options?: Array<{ n?: unknown; label?: unknown }> };
+  const opts = Array.isArray(m.options) ? m.options : [];
+  return [m.question ?? '', m.context ?? '', opts.map((o) => [o?.n ?? '', o?.label ?? ''])];
+}
+
+export function fingerprint(ev: LiveEvent): string {
+  return JSON.stringify({
+    status: ev.status,
+    activity: ev.activity || '',
+    has_pending_menu: ev.has_pending_menu,
+    tool: ev.tool || '',
+    pending: menuIdentity(ev.pending_menu),
+    waiting_for: ev.waiting_for ?? null,
+    needs_you: ev.needs_you,
+    context_pct: ev.context_pct || '',
+    context_left_pct: ev.context_left_pct ?? null,
+  });
+}
+
+const MENU_TTL_MS = 8_000;
+// How long after an answer the stream does not re-read that seat's screen (see pollGatewayOnce).
+const ANSWER_SETTLE_MS = 1_500;
+const MENU_FETCH_CONCURRENCY = 8;
+// flagged: the gateway's own has_pending_menu on the tick the screen was read.
+type MenuCacheEntry = { at: number; computed: boolean; has: boolean; menu: unknown; flagged?: boolean };
+const menuCache = new Map<string, MenuCacheEntry>();
+
+/** A screen read as cached: `flagged` is the gateway's has_pending_menu on the tick it was read. */
+export function menuRead(at: number, menu: unknown, flagged: boolean): MenuCacheEntry {
+  return { at, computed: true, has: !!menu || flagged, menu: menu ?? null, flagged };
+}
+
+/** A screen read taken at or before the seat's menu was answered shows the answered menu: the poller forgets it. */
+export function readBeforeAnswer(cached: MenuCacheEntry | undefined, answeredAt: number | undefined): boolean {
+  return !!cached && answeredAt !== undefined && cached.at <= answeredAt;
+}
+
+/** A gateway row is a real computation both ways: it carries has_pending_menu only when the detector's sweep saw a
+ * menu, so a live row without it is the gateway's "no". A row from anywhere else answers neither way. */
+function gatewaySaysNo(st: DetectorStatus): boolean {
+  return st.source === 'gateway' && !st.has_pending_menu;
+}
+
+export function attachCachedMenu(ev: LiveEvent, st: DetectorStatus, prev: LiveEvent | undefined,
+                                 cached: MenuCacheEntry | undefined = menuCache.get(st.session), now = Date.now()): void {
+  // Trust the gateway's "no" the way its "yes" is trusted (gm 2026-11-23). Only a fresh screen read taken under that
+  // "no" may still show a menu (one that appeared after the sweep). A read from while it said yes, a stale read, or
+  // the last event's value is the answered menu: carried forward, it was a dead card and "Needs you 1" on the rail.
+  if (gatewaySaysNo(st)) {
+    const fresh = !!cached?.computed && cached.flagged === false && now - cached.at < MENU_TTL_MS;
+    ev.has_pending_menu = fresh ? cached!.has : false;
+    ev.pending_menu = fresh ? (cached!.menu ?? null) : null;
+    return;
+  }
+  if (cached?.computed) {
+    ev.has_pending_menu = cached.has || !!st.has_pending_menu;
+    // A computed "no menu" is sent as null, not omitted: the client keeps its last pending_menu when the field is
+    // missing, and that kept menu is the answered question the chat then shows as still being asked.
+    ev.pending_menu = cached.menu ?? null;
+    return;
+  }
+  // Gateway's own has_pending_menu is a real computation even when we have not fetched the screen.
+  if (st.has_pending_menu) {
+    ev.has_pending_menu = true;
+    return;
+  }
+  // Not a gateway row: carry the last computed value so a skipped fetch never looks like "no menu".
+  if (prev && prev.has_pending_menu !== undefined) {
+    ev.has_pending_menu = prev.has_pending_menu;
+    if (prev.pending_menu !== undefined) ev.pending_menu = prev.pending_menu;
+  }
+}
+
+/** The seat's menu count for needs_you: the event's own flag once it has one; only an event with no menu answer at
+ * all carries the last count (a carried 1 under the gateway's "no" kept the rail at "Needs you 1"). */
+export function menuCountFor(ev: LiveEvent, prev: LiveEvent | undefined): number {
+  if (ev.has_pending_menu !== undefined) return ev.has_pending_menu ? 1 : 0;
+  return prev?.needs_you?.menus ?? 0;
+}
+
+/** Whether to re-read a seat's menu this tick. A status change re-reads even a fresh cached copy: the moment an
+ * answered menu goes away (or the next question arrives) is a status change, and serving the cached question for
+ * up to MENU_TTL_MS after it is the answered question showing as still being asked. */
+export function needsMenuRefresh(o: { flagged: boolean; statusChanged: boolean; hadMenu: boolean; stale: boolean }): boolean {
+  return (o.flagged || o.statusChanged || o.hadMenu) && (o.stale || o.statusChanged);
+}
+
+// An answered menu goes out on the next event now, not on the next tick (agent-status.ts noteMenuAnswered). A tick
+// already in flight is not run again: the answer strips the rows it is reading (cache.data), and a read still on the
+// wire is stripped when it lands (fetchGatewayStates). A screen read that tick cached before the answer can still
+// show the menu for that one tick; the next tick (1 s) drops it, as before this kick.
+function kickGatewayPoll(): void {
+  if (gatewayPollTimer) void pollGatewayOnce();  // no stream running: nothing to send to
+}
+onMenuAnswered(kickGatewayPoll);
+
+async function pollGatewayOnce(): Promise<void> {
+  if (gatewayPolling) return;
+  // No dashboard is listening: keep the last snapshot, don't burn a /agents poll every second.
+  if (clients.size === 0 && lastGatewayEvents.length) return;
+  gatewayPolling = true;
+  try {
+    // Status/activity only on this tick. Menus are fetched cheaply for a short, stale, flagged list.
+    const map = await fetchGatewayStates({ includeMenus: false });
+    if (!map) { gatewayOk = false; return; }
+    gatewayOk = true;
+    const now = Date.now();
+
+    const toRefresh: string[] = [];
+    for (const [session, st] of map) {
+      if (!st || !session) continue;
+      const answeredAt = menuAnsweredAt(session, now);
+      if (readBeforeAnswer(menuCache.get(session), answeredAt)) menuCache.delete(session);
+      // Just answered: the screen may not have redrawn yet, so a read now still shows the answered prompt and would
+      // be cached as the seat's menu (Claude gate on 6e107c4d). A new menu shows once the gateway's sweep flags it.
+      if (answeredAt !== undefined && now - answeredAt < ANSWER_SETTLE_MS) continue;
+      const prev = lastGatewayEvents.find((e) => e.seat === session);
+      const statusChanged = !!prev && prev.status !== st.state;
+      const flagged = !!(st.has_pending_menu || detectorNeedsYou(st.state));
+      const cached = menuCache.get(session);
+      const stale = !cached || now - cached.at >= MENU_TTL_MS;
+      const hadMenu = !!(cached?.has || prev?.has_pending_menu);
+      if (needsMenuRefresh({ flagged, statusChanged, hadMenu, stale })) toRefresh.push(session);
+    }
+    if (toRefresh.length) {
+      const batch = toRefresh.slice(0, MENU_FETCH_CONCURRENCY);
+      const menus = await fetchGatewayMenus(batch);
+      for (const session of batch) {
+        if (!menus.has(session)) continue;
+        const menu = menus.get(session);
+        const flagged = !!map.get(session)?.has_pending_menu;
+        menuCache.set(session, menuRead(now, menu, flagged));
+      }
+    }
+
+    const approvals = countPendingApprovalsByAgent(now);
+    const inbox = countInboxByAgent();
+    const questions = await countPendingQuestionsByAgent(now);
+
+    const nextFp = new Map<string, string>();
+    const events: LiveEvent[] = [];
+    const nextStore = new Map<string, NeedsYouCounts>();
+    for (const [session, st] of map) {
+      if (!st || !session) continue;
+      const prev = lastGatewayEvents.find((e) => e.seat === session);
+      const ev = eventFromDetector(session, st);
+      attachCachedMenu(ev, st, prev, menuCache.get(session), now);
+      ev.waiting_for = waitingFor({ state: st.state, pending_menu: ev.pending_menu });
+      const chip = (ev.id && gatewayChips.current().get(ev.id)) || gatewayChips.current().get(session);
+      const left = chip?.context_left_pct;
+      if (typeof left === 'number' && Number.isFinite(left) && left >= 0 && left < 100) {
+        ev.context_left_pct = left;
+      } else if (typeof prev?.context_left_pct === 'number') {
+        ev.context_left_pct = prev.context_left_pct;
+      }
+      if (!ev.context_pct && prev?.context_pct) ev.context_pct = prev.context_pct;
+
+      const ids = [ev.id, session].filter((x): x is string => !!x);
+      const menusN = menuCountFor(ev, prev);
+      const counts = buildNeedsYou({
+        approvals: lookupCount(approvals, ...ids),
+        menus: menusN,
+        questions: lookupCount(questions, ...ids),
+        inbox: lookupCount(inbox, ...ids),
+        other: detectorNeedsYou(st.state) && menusN === 0 ? 1 : 0,
+      });
+      ev.needs_you = counts;
+      for (const id of ids) nextStore.set(id, counts);
+
+      events.push(ev);
+      const fp = fingerprint(ev);
+      nextFp.set(session, fp);
+      if (lastGatewayFp.get(session) !== fp) {
+        send(`event: status\ndata: ${JSON.stringify(ev)}\n\n`);
+      }
+    }
+    for (const session of Array.from(lastGatewayFp.keys())) {
+      if (!nextFp.has(session)) send(`event: gone\ndata: ${JSON.stringify({ seat: session })}\n\n`);
+    }
+    lastGatewayFp = nextFp;
+    lastGatewayEvents = events;
+    replaceNeedsYou(nextStore);
+    const alerts: StreamAlerts = {
+      approvals_pending: sumCounts(approvals),
+      questionnaires_pending: sumCounts(questions),
+      inbox_total: sumCounts(inbox),
+      needs_you_total: events.reduce((n, ev) => n + (ev.needs_you?.total || 0), 0),
+    };
+    const afp = JSON.stringify(alerts);
+    if (afp !== lastAlertsFp) {
+      lastAlerts = alerts;
+      lastAlertsFp = afp;
+      send(`event: alerts\ndata: ${afp}\n\n`);
+    }
+  } catch {
+    gatewayOk = false;
+  } finally {
+    gatewayPolling = false;
+  }
+}
+
 
 export interface StepLine { seat: string; text: string; ts: number | null }
 
@@ -149,6 +442,7 @@ function send(payload: string): void {
 }
 
 function broadcastStatusDeltas(): void {
+  if (gatewayOk) return; // gateway poller is the status source; telemetryd still feeds steps
   const seats = readSeats();
   const seen = new Set<string>();
   for (const [seat, info] of Object.entries(seats)) {
@@ -186,22 +480,30 @@ export function initStatusStream(): void {
   stepWatcher = chokidar.watch(STEPS_FILE, { persistent: true, usePolling: false, ignoreInitial: true });
   stepWatcher.on('change', broadcastSteps);
   stepWatcher.on('add', broadcastSteps);
+  if (!gatewayPollTimer) {
+    void pollGatewayOnce();
+    gatewayPollTimer = setInterval(() => { void pollGatewayOnce(); }, GATEWAY_POLL_MS);
+    gatewayPollTimer.unref?.();
+  }
 }
 
-/** Attach an SSE client and immediately hand it the current full snapshot. */
+/** Attach an SSE client and immediately hand it the current seats in small chunks (not one 82-seat frame). */
 export function addStatusSSEClient(res: Response): void {
   clients.add(res);
-  // one-shot snapshot so a fresh subscriber is correct before the next change
   try {
-    const seats = readSeats();
-    const snapshot = Object.entries(seats)
-      .filter(([, i]) => i && typeof i.status === 'string' && i.status)
-      .map(([seat, i]) => ({ seat, status: i.status, ts: i.ts ?? null, runtime: i.runtime ?? null }));
-    res.write(`event: snapshot\ndata: ${JSON.stringify({ seats: snapshot })}\n\n`);
-    for (const d of freshSteps(readSteps(), Date.now() / 1000)) res.write(`event: step\ndata: ${JSON.stringify(d)}\n\n`);
+    const snapshot: LiveEvent[] = lastGatewayEvents.length
+      ? lastGatewayEvents
+      : Object.entries(readSeats())
+        .filter(([, i]) => i && typeof i.status === 'string' && i.status)
+        .map(([seat, i]) => ({ seat, status: i.status as string, ts: i.ts ?? null, runtime: i.runtime ?? null }));
+    writeSnapshotChunks(res, snapshot);
+    if (lastAlerts) writeFlushed(res, `event: alerts\ndata: ${JSON.stringify(lastAlerts)}\n\n`);
+    for (const d of freshSteps(readSteps(), Date.now() / 1000)) writeFlushed(res, `event: step\ndata: ${JSON.stringify(d)}\n\n`);
   } catch {
     /* snapshot best-effort */
   }
+  // Cold start: no cached gateway map yet — kick a poll so seats start arriving as status events.
+  if (!lastGatewayEvents.length) void pollGatewayOnce();
   res.on('close', () => {
     clients.delete(res);
   });
@@ -219,6 +521,10 @@ export function stopStatusStream(): void {
   if (stepWatcher) {
     void stepWatcher.close();
     stepWatcher = null;
+  }
+  if (gatewayPollTimer) {
+    clearInterval(gatewayPollTimer);
+    gatewayPollTimer = null;
   }
 }
 

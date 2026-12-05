@@ -80,6 +80,13 @@ export function clearsComposer(r: { ok?: boolean; queued?: boolean; held?: boole
   return !!(r.ok || r.queued || r.held);
 }
 
+/** Delivered, held and store-queued settle the bubble. A refusal or a failure puts the words back. */
+export function instantOutcome(r: { ok?: boolean; queued?: boolean; held?: boolean; refused?: boolean }): 'settle' | 'refused' | 'failed' {
+  if (r.refused) return 'refused';
+  if (r.ok || r.queued || r.held) return 'settle';
+  return 'failed';
+}
+
 /** The text a send carries. A forced retry prefers the box's CURRENT text (the operator may have
  *  edited it after the refusal) and falls back to the refused attempt only when the box is empty. */
 export function retryText(force: boolean, boxText: string, attemptText?: string): string {
@@ -100,8 +107,15 @@ export function composerGate(args: {
   pendingMenu?: unknown;
   /** Delegated agents in flight. Informational only — it must NOT gate the send. */
   subagents?: number;
+  /** The menu on screen was just answered from this tab (lib/answeredMenu.ts). The server's menu and
+   *  'waiting' are its lag, never a lock. The agent is taking the answer in, so a send waits. */
+  answered?: boolean;
 }): ComposerGate {
   const st = normalizeAgentState(args.state);
+
+  if (args.answered && (args.pendingMenu || st === 'waiting') && st !== 'retired' && !NOT_RUNNING.has(st)) {
+    return { send: 'enabled', queued: true, reason: 'Will be queued — the agent is taking in your answer.' };
+  }
 
   // A keypress answers the menu. This is the one case where sending is actively harmful.
   if (args.pendingMenu) {

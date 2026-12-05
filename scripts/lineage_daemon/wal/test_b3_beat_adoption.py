@@ -93,12 +93,12 @@ def test_core_max_concurrent_greens_constant_is_2():
 
 
 def test_fanout_cap_defers_solo_seat_at_cap(tmp_path):
-    """2 greens already in-flight (PREWARMING/READY) + 1 SOLO candidate, cap=2 => the SOLO seat is
-    DEFERRED (arm.beat NOT called for it), reason=fanout:cap logged, and the in-flight seats still
-    driven."""
+    """2 greens PREWARMING + 1 SOLO candidate, cap=2 => the SOLO seat is DEFERRED (arm.beat NOT
+    called for it), reason=fanout:cap logged, and the in-flight seats still driven. (Only
+    PREWARMING counts toward the cap; a READY green releases its slot.)"""
     for r in ("a", "b", "c"):
         _arm_flag(tmp_path, r)
-    states = {"a": "PREWARMING", "b": "READY", "c": "SOLO"}
+    states = {"a": "PREWARMING", "b": "PREWARMING", "c": "SOLO"}
     made = {}
     logs = []
     kw = _common(tmp_path, lambda w, r, **k: made.setdefault(r, _RecArm(w, r, **k)),
@@ -116,7 +116,7 @@ def test_fanout_cap_env_override_raises_cap(tmp_path, monkeypatch):
     assert bg_beat._effective_max_concurrent_greens() == 3
     for r in ("a", "b", "c"):
         _arm_flag(tmp_path, r)
-    states = {"a": "PREWARMING", "b": "READY", "c": "SOLO"}
+    states = {"a": "PREWARMING", "b": "PREWARMING", "c": "SOLO"}
     made = {}
     kw = _common(tmp_path, lambda w, r, **k: made.setdefault(r, _RecArm(w, r, **k)),
                  inflight_state_fn=lambda r: states[r])
@@ -131,7 +131,7 @@ def test_fanout_cap_never_blocks_forced_seat(tmp_path):
     blocks the safety path."""
     for r in ("a", "b", "c"):
         _arm_flag(tmp_path, r)
-    states = {"a": "PREWARMING", "b": "READY", "c": "SOLO"}
+    states = {"a": "PREWARMING", "b": "PREWARMING", "c": "SOLO"}
     made = {}
     kw = _common(tmp_path, lambda w, r, **k: made.setdefault(r, _RecArm(w, r, **k)),
                  inflight_state_fn=lambda r: states[r], force_roots=["c"])
@@ -139,6 +139,159 @@ def test_fanout_cap_never_blocks_forced_seat(tmp_path):
         [_agent("a"), _agent("b"), _agent("c")], **kw)
     assert summary["deferred_fanout"] == 0
     assert made["c"].beats           # forced => admitted despite in-flight >= cap
+
+
+# ---- 2b. READY greens release the slot; READY ceiling ---------------------------------
+
+def test_ready_greens_release_their_fanout_slot(tmp_path):
+    """3 READY greens (work-held / lull-waiting) + 1 PREWARMING, cap 2 => the next SOLO
+    seat past the prewarm line is ADMITTED: the cap bounds the expensive boot+hydrate phase only.
+    Before, READY greens pinned every slot while every seat past the prewarm line waited."""
+    roots = ("r1", "r2", "r3", "p", "s")
+    for r in roots:
+        _arm_flag(tmp_path, r)
+    states = {"r1": "READY", "r2": "READY", "r3": "READY", "p": "PREWARMING", "s": "SOLO"}
+    made, logs = {}, []
+    kw = _common(tmp_path, lambda w, r, **k: made.setdefault(r, _RecArm(w, r, **k)),
+                 inflight_state_fn=lambda r: states[r], log_fn=logs.append)
+    summary = bg_beat.bg_supervise_fleet([_agent(r) for r in roots], **kw)
+    assert summary["deferred_fanout"] == 0, logs
+    assert made["s"].beats                                  # admitted
+    assert not any("fanout:" in ln for ln in logs)
+
+
+def test_ready_ceiling_defers_new_prewarm_at_6(tmp_path):
+    """6 READY greens fleet-wide (the RAM ceiling) => no new PREWARMING: the SOLO seat is DEFERRED
+    with reason=fanout:ready-ceiling even though no green is booting; the READY seats are driven."""
+    ready = [f"r{i}" for i in range(6)]
+    for r in ready + ["s"]:
+        _arm_flag(tmp_path, r)
+    states = dict({r: "READY" for r in ready}, s="SOLO")
+    made, logs = {}, []
+    kw = _common(tmp_path, lambda w, r, **k: made.setdefault(r, _RecArm(w, r, **k)),
+                 inflight_state_fn=lambda r: states[r], log_fn=logs.append)
+    summary = bg_beat.bg_supervise_fleet([_agent(r) for r in ready + ["s"]], **kw)
+    assert summary["deferred_fanout"] == 1
+    assert summary["deferred_ready_ceiling"] == 1
+    assert "s" not in made
+    assert all(made[r].beats for r in ready)
+    assert any("fanout:ready-ceiling" in ln and "root=s" in ln for ln in logs)
+
+
+def test_ready_ceiling_five_ready_admits(tmp_path):
+    """5 READY (one under the ceiling) + 0 PREWARMING => the SOLO seat is admitted."""
+    ready = [f"r{i}" for i in range(5)]
+    for r in ready + ["s"]:
+        _arm_flag(tmp_path, r)
+    states = dict({r: "READY" for r in ready}, s="SOLO")
+    made = {}
+    kw = _common(tmp_path, lambda w, r, **k: made.setdefault(r, _RecArm(w, r, **k)),
+                 inflight_state_fn=lambda r: states[r])
+    summary = bg_beat.bg_supervise_fleet([_agent(r) for r in ready + ["s"]], **kw)
+    assert summary["deferred_fanout"] == 0
+    assert made["s"].beats
+
+
+def test_ready_ceiling_never_blocks_forced_seat(tmp_path):
+    ready = [f"r{i}" for i in range(6)]
+    for r in ready + ["s"]:
+        _arm_flag(tmp_path, r)
+    states = dict({r: "READY" for r in ready}, s="SOLO")
+    made = {}
+    kw = _common(tmp_path, lambda w, r, **k: made.setdefault(r, _RecArm(w, r, **k)),
+                 inflight_state_fn=lambda r: states[r], force_roots=["s"])
+    summary = bg_beat.bg_supervise_fleet([_agent(r) for r in ready + ["s"]], **kw)
+    assert summary["deferred_fanout"] == 0
+    assert made["s"].beats
+
+
+def test_ready_ceiling_env_override(tmp_path, monkeypatch):
+    """BG_MAX_READY_GREENS tunes the ceiling like BG_MAX_CONCURRENT_GREENS; a malformed or <1
+    value falls back to the core constant (a typo never lifts the bound or freezes rotation)."""
+    assert bg_beat.MAX_READY_GREENS == 6
+    assert bg_beat._effective_max_ready_greens() == 6
+    monkeypatch.setenv("BG_MAX_READY_GREENS", "8")
+    assert bg_beat._effective_max_ready_greens() == 8
+    for bad in ("x", "0", "-2"):
+        monkeypatch.setenv("BG_MAX_READY_GREENS", bad)
+        assert bg_beat._effective_max_ready_greens() == 6
+
+
+def test_prewarm_to_ready_this_beat_frees_the_slot_for_a_later_seat(tmp_path):
+    """Within-beat accounting: cap=1, one PREWARMING seat (worst ctx, walked first) verifies to
+    READY this beat => its slot frees and the SOLO seat later in the same walk is admitted."""
+    for r in ("p", "s"):
+        _arm_flag(tmp_path, r)
+    BgStateStore(str(tmp_path), "p").write_state("PREWARMING", reason="test")
+    BgStateStore(str(tmp_path), "s").write_state("SOLO", reason="test")
+    made = {}
+
+    def _rec(w, r, **k):
+        return made.setdefault(r, _RecArm(w, r, flip_to=("READY" if r == "p" else "PREWARMING"), **k))
+    kw = _common(tmp_path, _rec, max_concurrent_greens=1)
+    summary = bg_beat.bg_supervise_fleet([_agent("p", ctx_pct=0.95), _agent("s", ctx_pct=0.80)], **kw)
+    assert made["p"].beats and made["s"].beats
+    assert summary["deferred_fanout"] == 0
+
+
+def test_solo_to_prewarm_this_beat_still_consumes_the_slot(tmp_path):
+    """The other direction stays: cap=1, two SOLO seats; the first boots a green (PREWARMING) and
+    the second is deferred in the same walk."""
+    for r in ("a", "b"):
+        _arm_flag(tmp_path, r)
+    made = {}
+    kw = _common(tmp_path,
+                 lambda w, r, **k: made.setdefault(r, _RecArm(w, r, flip_to="PREWARMING", **k)),
+                 max_concurrent_greens=1)
+    summary = bg_beat.bg_supervise_fleet([_agent("a", ctx_pct=0.95), _agent("b", ctx_pct=0.80)], **kw)
+    assert made["a"].beats and "b" not in made
+    assert summary["deferred_fanout"] == 1
+
+
+def test_ready_ceiling_counts_greens_of_unobservable_roots(tmp_path):
+    """the ceiling is FLEET-WIDE. 5 READY driven roots + 1 READY green on an
+    armed root that is not in the collected fleet this beat (unobservable) = 6 resident => the SOLO
+    seat is deferred."""
+    ready = [f"r{i}" for i in range(5)]
+    for r in ready + ["ghost", "s"]:
+        _arm_flag(tmp_path, r)
+    for r in ready + ["ghost"]:
+        BgStateStore(str(tmp_path), r).write_state("READY", reason="test")
+    BgStateStore(str(tmp_path), "s").write_state("SOLO", reason="test")
+    made, logs = {}, []
+    kw = _common(tmp_path, lambda w, r, **k: made.setdefault(r, _RecArm(w, r, **k)),
+                 log_fn=logs.append)
+    summary = bg_beat.bg_supervise_fleet([_agent(r) for r in ready + ["s"]], **kw)
+    assert summary["deferred_ready_ceiling"] == 1, logs
+    assert "s" not in made
+
+
+class _FailArm(_RecArm):
+    """Arm whose beat moves its own state (like a prune-on-fail to SOLO) and then raises."""
+    def beat(self, obs):
+        self.beats.append(obs)
+        BgStateStore(self.wal_dir, self.root).write_state("SOLO", reason="test-pruned")
+        raise RuntimeError("boom")
+
+
+def test_failed_prewarm_root_pruned_to_solo_frees_the_slot_same_beat(tmp_path):
+    """the counters reconcile on the FAILURE path too. cap=1, a PREWARMING root
+    (worst ctx, walked first) fails and ends SOLO => its slot is free for the SOLO seat walked
+    later in the same beat."""
+    for r in ("p", "s"):
+        _arm_flag(tmp_path, r)
+    BgStateStore(str(tmp_path), "p").write_state("PREWARMING", reason="test")
+    BgStateStore(str(tmp_path), "s").write_state("SOLO", reason="test")
+    made = {}
+
+    def _rec(w, r, **k):
+        cls = _FailArm if r == "p" else _RecArm
+        return made.setdefault(r, cls(w, r, **k))
+    kw = _common(tmp_path, _rec, max_concurrent_greens=1)
+    summary = bg_beat.bg_supervise_fleet([_agent("p", ctx_pct=0.95), _agent("s", ctx_pct=0.80)], **kw)
+    assert summary["failed"] == 1
+    assert made["s"].beats, "the failed root's freed slot admits the later SOLO seat"
+    assert summary["deferred_fanout"] == 0
 
 
 def _run_beat_for_decision_line(tmp_path, logs):

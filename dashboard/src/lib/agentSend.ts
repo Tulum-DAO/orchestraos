@@ -16,7 +16,7 @@ import { STATE_COPY } from './stateCopy.ts';
 
 /** `unknown`: typed but not confirmed (gateway 502 unverified_submit, or no answer in time). The
  *  caller checks the transcript before saying anything (sendOutcome.ts). */
-export type SendState = 'delivered' | 'queued' | 'held' | 'unknown';
+export type SendState = 'delivered' | 'queued' | 'held' | 'unknown' | 'accepted';
 
 export interface SendAttachment { upload_id: string }
 
@@ -25,6 +25,8 @@ export interface SendToAgentOptions {
   /** Human override — retries a held/refused send through the gateway's
    * force path. Mirrors ChatInput.tsx's busy.attemptText + force retry. */
   force?: boolean;
+  /** One id for this draft. A resend of the same words reuses it. A named send may be answered 202 accepted. */
+  clientSendId?: string;
 }
 
 /** The full parsed response — capability-gated shape (state enum) when the
@@ -52,9 +54,15 @@ export interface AgentSendResult {
   error?: string;
   /** A refusal's reason in words, from the server (a "/compact" the agent cannot do yet): said as it is. */
   detail?: string;
+  /** The answer is a replay of this client_send_id's first answer. */
+  replayed?: boolean;
+  /** The send's name, echoed by the server. */
+  client_send_id?: string;
 }
 
 const CLIENT_CAPS = ['send-states'];
+/** A named send can be answered 202 accepted and read back by its id. An unnamed send never asks for that. */
+const NAMED_CAPS = ['send-states', 'send-accepted'];
 
 /** The sentence for a send the server typed but could not confirm, after the transcript did not
  *  show it either. Never "not sent": the agent may have it, and saying otherwise invites a resend. */
@@ -65,13 +73,15 @@ export async function sendToAgent(
   { text, attachments }: { text: string; attachments?: SendAttachment[] },
   opts: SendToAgentOptions = {}
 ): Promise<AgentSendResult> {
+  const caps = opts.clientSendId ? NAMED_CAPS : CLIENT_CAPS;
   const body: Record<string, unknown> = {
     text,
-    client_caps: CLIENT_CAPS,
+    client_caps: caps,
   };
   if (attachments && attachments.length) body.attachments = attachments;
   if (opts.attachments && opts.attachments.length) body.attachments = opts.attachments;
   if (opts.force) body.force = true;
+  if (opts.clientSendId) body.client_send_id = opts.clientSendId;
 
   let resp: Response;
   try {
@@ -79,7 +89,7 @@ export async function sendToAgent(
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
-        'X-Client-Capabilities': CLIENT_CAPS.join(','),
+        'X-Client-Capabilities': caps.join(','),
       },
       body: JSON.stringify(body),
     });

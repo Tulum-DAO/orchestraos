@@ -22,7 +22,7 @@ export interface Decision {
   question: string;
   summary: string | null;
   options: string[];
-  menu: { question?: string; options?: MenuOption[] } | null;
+  menu: { question?: string; question_visible?: string; options?: MenuOption[] } | null;
   risk_level: string | null;
   reversibility: string | null;
   answer: string | null;
@@ -175,6 +175,15 @@ export function anchorIndex(nodes: GroupedNode[], d: Decision): number {
   return i;
 }
 
+/** One in-agent menu answer's identity for folding: what was asked (with its options), what was chosen, by whom. */
+function menuAnswerKey(d: Decision): string | null {
+  if (d.kind !== 'menu_answer') return null;
+  // A permission prompt asks one question for every command and its record keeps no command: two approvals stay two rows.
+  if (/^do you want to\b/i.test((d.question || '').trim())) return null;
+  const menu = (d.menu?.options || []).map((o) => `${o.n}:${o.label}`);
+  return JSON.stringify([(d.question || '').trim(), menu, d.answer ?? '', d.option_n ?? '', (d.answer_text || '').trim(), d.answered_by ?? '']);
+}
+
 /** The conversation with each decision placed at its anchor (anchorIndex), in filing order.
  *  `cutAbove`: the nodes start partway through the thread (older pages not read yet). A card filed before the first
  *  of them that none of them names belongs up there, so it waits above everything (not at the end of the first turn shown, from where it
@@ -186,7 +195,11 @@ export function interleave(nodes: GroupedNode[], decisions: Decision[], { cutAbo
   for (const d of ds) {
     const named = nodes.findIndex((n) => n.kind === 'assistant' && (n as { text?: string }).text?.includes(d.id));
     const k = named < 0 && firstTs !== undefined && Date.parse(d.created_at) < firstTs ? -1 : anchorIndex(nodes, d);
-    after.set(k, [...(after.get(k) ?? []), d]);
+    const here = after.get(k) ?? [];
+    // The same answer to the same menu recorded twice in one place (no message between them) is one row.
+    const key = menuAnswerKey(d);
+    if (key !== null && here.some((e) => menuAnswerKey(e) === key)) continue;
+    after.set(k, [...here, d]);
   }
   const out: FeedEntry[] = [];
   for (const d of after.get(-1) ?? []) out.push({ kind: 'decision', decision: d });

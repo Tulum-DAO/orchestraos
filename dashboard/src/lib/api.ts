@@ -1,5 +1,6 @@
 import { operatorUserId } from './runtimeConfig';
 import { setInstallRole } from './myRole';
+import { cardIsLiveMenu } from './decisionCard';
 const BASE = '/api';
 
 function handleAuthError(res: Response, path: string) {
@@ -238,8 +239,10 @@ export interface AgentKeyResult {
   confirm_text?: string;
   state?: string;
   error?: string;
-  /** 409 reason: instance_mismatch (a different menu is up now) | instance_unknown */
+  /** 409 reason: instance_mismatch | answer_in_terminal | busy | menu_gone */
   reason?: string;
+  /** Set when reason is busy: another sender is typing. */
+  activity?: string;
 }
 /** The menu a card rendered: the gateway answers only while that same menu is on screen. */
 export interface MenuExpect { question: string; context?: string | null }
@@ -274,15 +277,17 @@ export async function dismissAgentMenu(id: string, expect: MenuExpect): Promise<
  *  reads here; the gateway checks it again), so the pane and the card agree. Otherwise (an agent's own written
  *  decision, or a menu no longer on screen) the card is closed on the server, which tells the agent not to
  *  keep waiting on it. Returns an error to show, or null once dismissed. */
-export async function dismissMenuCard(cardId: string, agentId: string | null | undefined, question: string): Promise<string | null> {
-  const norm = (s: unknown) => String(s || '').replace(/\s+/g, ' ').trim();
+export async function dismissMenuCard(cardId: string, agentId: string | null | undefined, question: string,
+                                      opKey?: string | null): Promise<string | null> {
   const root = (s: string) => s.replace(/-(?:gen|g)\d+$/, '');
   try {
     const res = await fetch(`${BASE}/agents`);
     const json = await res.json();
-    const list: Array<{ id: string; pending_menu?: { question?: string; context?: string | null } | null }> =
+    const list: Array<{ id: string; pending_menu?: { question?: string; context?: string | null; op_key?: string | null } | null }> =
       Array.isArray(json) ? json : (json.agents ?? []);
-    const agent = agentId ? list.find((a) => a.pending_menu && root(a.id) === root(agentId) && norm(a.pending_menu.question) === norm(question)) : undefined;
+    // The card's own menu only: by id when the card and the live menu both carry one (#836), else by the words.
+    const agent = agentId ? list.find((a) => a.pending_menu && root(a.id) === root(agentId)
+      && cardIsLiveMenu(opKey, question, a.pending_menu)) : undefined;
     if (!agent?.pending_menu) return dismissCardOnServer(cardId);
     const r = await dismissAgentMenu(agent.id, { question: agent.pending_menu.question || '', context: agent.pending_menu.context ?? '' });
     if (r.status === 200 && r.ok) return null;

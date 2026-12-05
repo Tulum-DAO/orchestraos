@@ -65,6 +65,23 @@ def test_away_rejects_an_unknown_anchor_mode(box):
     assert _call(box, "GET", "/away", params={"anchor": "everything"})[0] == 400
 
 
+def test_away_for_one_agent_anchors_on_your_last_send_to_it(box, monkeypatch):
+    monkeypatch.setattr(G, "verified_inject", lambda s, t, f=False, source="mail", **k: (True, {"verified": True}))
+    assert _call(box, "POST", "/agent-message", token="dev", body={"session": "gm", "text": "fix the card"},
+                 headers={"X-Surface": "phone"})[0] == 200
+    with open(box["data"] / "state" / "operator-actions.jsonl", "a") as f:     # a newer send to another agent
+        f.write(json.dumps({"kind": "message", "at": "2099-01-01T00:00:00Z", "target": "pm-alpha",
+                            "said": "ship alpha", "device": None, "surface": "phone"}) + "\n")
+    assert _call(box, "GET", "/away")[1]["anchor"]["target"] == "pm-alpha"
+    status, body = _call(box, "GET", "/away", params={"agent": "gm"})
+    assert status == 200 and (body["anchor"]["target"], body["anchor"]["said"]) == ("gm", "fix the card")
+
+
+def test_away_refuses_an_agent_that_is_not_an_agent_id(box):
+    for bad in ("../x", "-lead", "a b", "x" * 101):
+        assert _call(box, "GET", "/away", params={"agent": bad})[0] == 400, bad
+
+
 # ---- the ledger: delivered or held only ---------------------------------------------------------------
 
 def test_a_delivered_send_from_a_device_is_the_anchor_with_its_device(box, monkeypatch):
@@ -204,3 +221,76 @@ def test_agents_rows_carry_the_last_person_message(box, monkeypatch):
     G._stamp_last_user_message(rows)
     assert rows[0]["last_user_message_at"] == first
     assert "last_user_message_at" not in rows[1]
+
+
+def test_away_passes_since_through_and_refuses_a_bad_one(box, monkeypatch):
+    seen = []
+    import away as AW
+    real = AW.build
+    monkeypatch.setattr(AW, "build", lambda *a, **k: seen.append(k.get("since")) or real(*a, **k))
+    assert _call(box, "GET", "/away", params={"since": "2026-12-02T21:00:00Z"})[0] == 200
+    assert _call(box, "GET", "/away")[0] == 200
+    assert seen == [AW.epoch("2026-12-02T21:00:00Z"), None]
+    for bad in ("yesterday", "2026-13-40T00:00:00Z", "x" * 70, "2026-12-02T21:00:00"):   # unzoned: refused
+        assert _call(box, "GET", "/away", params={"since": bad})[0] == 400, bad
+
+
+def test_away_reads_one_agents_replies_from_the_api_for_the_apps_too(box, monkeypatch):
+    """ios-watch-dev msg_e8c2a0b3: the apps reach only this gateway, so GET /away carries the same replies the web
+    gets (one builder). The replies come from the API's chat reader."""
+    import away as AW
+    monkeypatch.setattr(AW, "min_away_s", lambda: 0)
+    asked = []
+    monkeypatch.setattr(G, "_away_replies", lambda agent, start, **_k: asked.append((agent, start)) or {
+        "ok": True, "count": 1, "partial": False,
+        "replies": [{"ts": "2026-12-02T21:10:00Z", "text": "Live: https://example.test/x"}]})
+    status, body = _call(box, "GET", "/away", params={"agent": "gm", "since": "2026-12-02T21:00:00Z"})
+    assert status == 200 and asked == [("gm", AW.epoch("2026-12-02T21:00:00Z"))]
+    assert body["replies"] == [{"ts": "2026-12-02T21:10:00Z", "one_line": "Live: https://example.test/x"}]
+    assert body["deliverables"] == [{"title": "example.test/x", "url": "https://example.test/x"}]
+    assert body["in_short"] == "Since you last looked: 1 answer and 1 link."
+
+
+def test_the_replies_fetch_asks_the_api_on_loopback_and_survives_it_being_down(monkeypatch):
+    seen = []
+
+    class _R:
+        def __init__(self, b): self.b = b
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+        def read(self): return self.b
+    import urllib.request
+    monkeypatch.setattr(urllib.request, "urlopen", lambda url, timeout: seen.append((url, timeout)) or _R(
+        b'{"ok": true, "replies": [], "count": 0, "partial": false}'))
+    assert G._away_replies("gm", 0.0)["ok"] is True
+    assert seen == [(f"{G.API_URL}/api/agents/gm/replies?since=1970-01-01T00%3A00%3A00Z", 2)]
+    monkeypatch.setattr(urllib.request, "urlopen", lambda url, timeout: (_ for _ in ()).throw(OSError("down")))
+    assert G._away_replies("gm", 0.0) is None
+
+
+def test_the_replies_reads_of_one_away_share_a_budget_not_two_seconds_each(monkeypatch):
+    """gm msg_440adb90 (12-04): a cold chat parse took ~4 s on a busy API; a 2 s cap per read said "couldn't read".
+    Each read gets what is left of one budget, and none starts with too little left."""
+    import time as _time
+    seen = []
+    monkeypatch.setattr(G, "_away_replies", lambda agent, start, timeout: seen.append(round(timeout)) or {"ok": True})
+    fn = G._away_replies_within(_time.monotonic() + G.AWAY_REPLIES_BUDGET_S)
+    assert fn("gm", 0.0) == {"ok": True} and seen == [7]
+    assert G.AWAY_REPLIES_BUDGET_S > 4 > G.AWAY_REPLIES_TIMEOUT_S
+    spent = G._away_replies_within(_time.monotonic() + G.AWAY_REPLIES_MIN_S / 2)
+    assert spent("gm", 0.0) is None and seen == [7]
+
+
+def test_an_unread_or_partial_replies_read_logs_one_line_that_names_itself(monkeypatch, caplog):
+    """gm msg_0f4d1e76: agent, since, which read, elapsed; a whole read logs nothing."""
+    import logging
+    import time as _time
+    answers = iter([None, {"ok": True, "partial": True}, {"ok": True, "partial": False}])
+    monkeypatch.setattr(G, "_away_replies", lambda agent, start, timeout: next(answers))
+    fn = G._away_replies_within(_time.monotonic() + G.AWAY_REPLIES_BUDGET_S, since=100.0)
+    with caplog.at_level(logging.WARNING, logger="watch_gateway"):
+        fn("pm-x", 100.0); fn("pm-x", 50.0); fn("pm-x", 100.0)
+    lines = [r.getMessage() for r in caplog.records if r.name == "watch_gateway"]
+    assert len(lines) == 2
+    assert lines[0].startswith("away replies unread: agent=pm-x since=1970-01-01T00:01:40Z read=1(look) elapsed=")
+    assert lines[1].startswith("away replies partial: agent=pm-x since=1970-01-01T00:00:50Z read=2(action) elapsed=")

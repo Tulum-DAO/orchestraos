@@ -62,6 +62,7 @@ def seams(monkeypatch):
                         lambda aid: ("lab-seat", "direct-live"))
     monkeypatch.setattr(approval_resume, "_default_inject",
                         lambda s, t: rec.injected.append((s, t)) or (True, {}))
+    monkeypatch.setattr(approval_resume, "_menu_open_on", lambda s: "")   # never the host's real panes
     return rec
 
 

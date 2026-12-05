@@ -1,7 +1,7 @@
 /**
  * The canonical pending feed is read WITHOUT blocking the event loop, once at a time, and the list routes
- * keep it only while tasks.db is unchanged (at most 3 s; with the fleet writing tasks.db, mostly the
- * concurrent requests of one poll share a read). Live finding (2026-11-25): every GET /api/approvals
+ * keep it only while the feed's stamp is unchanged (the pending rows themselves; the file's stamp when they
+ * cannot be read, as with the plain-file db here). Live finding (2026-11-25): every GET /api/approvals
  * ran `approval.py pending --json` with execFileSync (hundreds of ms), so every other request on the API,
  * SSE flushes included, stalled for that long on each dashboard poll.
  *
@@ -175,4 +175,30 @@ test('an answer through this process drops the kept feed, and a failed read keep
   const again = await mod.readCanonicalPendingCached();
   assert.equal(again.length, 2);
   assert.ok(calls() - before >= 3, 'the failure was not kept: the read after it ran the CLI again');
+});
+
+// ---- API forks (gm 2026-12-03): the fleet's mail lives in tasks.db too; only a change to the feed drops it ----
+test('keyed on the pending rows: mail and history writes keep the feed, any pending-row change drops it', async () => {
+  const mod = await import('./_canonical-approvals.js');
+  const py = (code: string) => execFileSync('python3', ['-c', `import sqlite3; c=sqlite3.connect(${JSON.stringify(db)}); ${code}; c.commit(); c.close()`]);
+  rmSync(db, { force: true }); rmSync(`${db}-wal`, { force: true }); rmSync(`${db}-shm`, { force: true });
+  py(`c.execute("pragma journal_mode=wal"); c.execute("create table approval_requests(id text primary key, status text, summary text, created_at text)"); ` +
+     `c.execute("create table messages(id text)"); c.execute("insert into approval_requests values('apr_1','pending','s','2026-12-03T00:00:00Z')"); ` +
+     `c.execute("insert into approval_requests values('apr_0','answered','old','2026-12-01T00:00:00Z')")`);
+  mod.invalidateCanonicalPendingCache();
+  await mod.readCanonicalPendingCached();
+  const before = calls();
+  py(`c.execute("insert into messages values('msg_1')")`);                                   // a mail send
+  py(`c.execute("update approval_requests set summary='edited' where id='apr_0'")`);          // a history row
+  await mod.readCanonicalPendingCached();
+  assert.equal(calls() - before, 0, 'writes outside the pending rows kept the feed');
+  py(`c.execute("update approval_requests set summary='noted' where id='apr_1'")`);           // a note on a pending card
+  await mod.readCanonicalPendingCached();
+  assert.equal(calls() - before, 1, 'a pending card changed: read again');
+  py(`c.execute("update approval_requests set status='answered' where id='apr_1'")`);         // a gateway answer
+  await mod.readCanonicalPendingCached();
+  assert.equal(calls() - before, 2, 'an answer from another process: read again');
+  py(`c.execute("insert into approval_requests values('apr_2','pending','new','2026-12-03T01:00:00Z')")`);
+  await mod.readCanonicalPendingCached();
+  assert.equal(calls() - before, 3, 'a new card: read again');
 });

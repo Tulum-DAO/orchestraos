@@ -1,7 +1,9 @@
 /**
  * The "While you were away" card for the web dashboard (RFC 0002, docs/rfcs/0002-away-card.md).
  *
- *   GET  /api/away?anchor=action|screen  -> gateway GET /away
+ *   GET  /api/away?anchor=action|screen[&agent=<id>][&since=<iso>]  -> gateway GET /away (with agent: that agent's
+ *        card; with since: what happened since the client's last-presence time, Shaw rule 2). The gateway builds the
+ *        whole card (scripts/away.py), replies included, so the web and the apps get the same body.
  *   POST /api/presence {client_id, label}  -> gateway POST /presence {"foreground": true, "surface": "web", ...}
  *
  * Thin bearer-holding forwarders: the browser never sees the gateway token, and the web dashboard carries no
@@ -32,6 +34,10 @@ export function defaultAwayDeps(): AwayDeps {
 }
 
 const ANCHORS = new Set(['action', 'screen']);
+/** An agent id, as the gateway's handle_away accepts it. */
+const AGENT_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/;
+/** An ISO time that names its zone. */
+const ZONED = /(?:Z|[+-]\d{2}:?\d{2})$/;
 
 function cut(v: unknown, n: number): string | undefined {
   if (typeof v !== 'string') return undefined;
@@ -58,7 +64,22 @@ export function createAwayRouter(deps: AwayDeps = defaultAwayDeps()): Router {
   router.get('/away', async (req, res) => {
     const anchor = String(req.query.anchor || 'action');
     if (!ANCHORS.has(anchor)) { res.status(400).json({ ok: false, error: 'anchor must be action or screen' }); return; }
-    await forward(res, `/away?anchor=${anchor}`, { method: 'GET' });
+    // ?agent=<id>: that agent's card (your last action toward it, its own items); absent = the fleet card. Send the
+    // registry id (the /agents row id); any of its generations' session names (<id>-gN) asks for the same seat.
+    const agent = req.query.agent;
+    if (agent !== undefined && (typeof agent !== 'string' || !AGENT_ID.test(agent))) {
+      res.status(400).json({ ok: false, error: 'agent must be an agent id' }); return;
+    }
+    // ?since=<iso>: the client's last-presence time (Shaw rule 2); the gateway counts what happened from then.
+    const since = req.query.since;
+    // With a zone: an unzoned time is UTC to the gateway and local time to Date.parse.
+    if (since !== undefined && (typeof since !== 'string' || since.length > 64 || !ZONED.test(since)
+        || !Number.isFinite(Date.parse(since)))) {
+      res.status(400).json({ ok: false, error: 'since must be an ISO 8601 time with a zone' }); return;
+    }
+    const one = typeof agent === 'string' ? `&agent=${encodeURIComponent(agent)}` : '';
+    const from = typeof since === 'string' ? `&since=${encodeURIComponent(since)}` : '';
+    await forward(res, `/away?anchor=${anchor}${one}${from}`, { method: 'GET' });
   });
 
   router.post('/presence', async (req, res) => {

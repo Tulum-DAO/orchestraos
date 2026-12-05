@@ -25,6 +25,13 @@ test('a menu, unsent text or a stopped seat is never replaced', () => {
     assert.equal(a.status, status);
   }
 });
+test('a held stream reading does not cover a stopped, retired, or stranded row', () => {
+  const seat = { status: 'waiting_permission', at: 9_000, has_pending_menu: false, pending_menu: null };
+  for (const status of ['stopped', 'retired', 'stranded_input', 'queued_input']) {
+    const [a] = overlayLiveStatus([{ id: 'seat', status }], { seat }, 9_000);
+    assert.equal(a.status, status, status);
+  }
+});
 test('a pending menu keeps the detector reading even if it says idle', () => {
   const [a] = overlayLiveStatus([{ id: 'pm-demo', status: 'idle', pending_menu: { options: [] } }], { 'pm-demo': live('streaming') });
   assert.equal(a.status, 'idle');

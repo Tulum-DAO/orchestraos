@@ -149,3 +149,94 @@ def test_loop_pages_down_before_holding_and_persists():
     assert idle < down < hold
     assert src.index("note_detector_health(") < src.index("save_downs(down_state)")
     assert "down_state = load_downs()" in src
+
+
+# ---- a retired generation is not DOWN: the swap ended it (gm msg_71f8f4d6, 12-03) -----------------------------
+
+def _registry(tmp_path, rows):
+    import sqlite3
+    db = tmp_path / "orchestra-registry.db"
+    c = sqlite3.connect(db)
+    c.execute("CREATE TABLE generations (id INTEGER PRIMARY KEY, root TEXT, generation INTEGER, retired_at TEXT)")
+    c.executemany("INSERT INTO generations (root, generation, retired_at) VALUES (?,?,?)", rows)
+    c.commit(); c.close()
+    return str(db)
+
+
+def test_a_retired_generation_session_is_never_paged(sent, monkeypatch, tmp_path):
+    db = _registry(tmp_path, [("seat-x", 81, "2026-12-02T23:24:21Z"), ("seat-x", 82, None),
+                              ("grok-canary-rotation-20261203", 2, "2026-12-03T00:51:40Z")])
+    monkeypatch.setattr(mr, "_registry_db_path", lambda: db)
+    for retired in ("seat-x-g81", "grok-canary-rotation-20261203-g2", "seat-x-gen81"):
+        assert mr.page_seat_down({}, retired, 3, T, T - 600) is False
+    assert sent == []
+    # the live generation, a bare root and a name the DB does not know still page, to the lead and the owner
+    for live in ("seat-x-g82", "seat-x", "seat-x-g99"):
+        sent.clear()
+        assert mr.page_seat_down({}, live, 3, T, T - 600) is True
+        assert [to for to, _s, _b in sent] == ["lead-a", OWNER]
+
+
+def test_an_unreadable_registry_pages_as_before(sent, monkeypatch, tmp_path):
+    monkeypatch.setattr(mr, "_registry_db_path", lambda: str(tmp_path / "missing" / "orchestra-registry.db"))
+    assert mr.page_seat_down({}, "seat-x-g81", 3, T, T - 600) is True
+    assert [to for to, _s, _b in sent] == ["lead-a", OWNER]
+
+
+# ---- a promoted green's boot alias is not DOWN: the swap is renaming its pane (gm msg_1121ecc1, 12-03) -----------
+
+def _registry_with_canonical(tmp_path, gens, canonical):
+    """gens: (id, root, generation, promoted_at, retired_at); canonical: (root, generation_id, tmux_session)."""
+    import sqlite3
+    db = tmp_path / "orchestra-registry.db"
+    c = sqlite3.connect(db)
+    c.execute("CREATE TABLE generations (id INTEGER PRIMARY KEY, root TEXT, generation INTEGER, promoted_at TEXT, "
+              "retired_at TEXT)")
+    c.execute("CREATE TABLE canonical (root TEXT PRIMARY KEY, generation_id INTEGER, tmux_session TEXT, status TEXT)")
+    c.executemany("INSERT INTO generations VALUES (?,?,?,?,?)", gens)
+    c.executemany("INSERT INTO canonical VALUES (?,?,?, 'online')", canonical)
+    c.commit(); c.close()
+    return str(db)
+
+
+def _iso(epoch):
+    from datetime import datetime, timezone
+    return datetime.fromtimestamp(epoch, timezone.utc).isoformat()
+
+
+def test_a_just_promoted_boot_alias_is_never_paged(sent, monkeypatch, tmp_path):
+    # The real case: gm-context-writer-g7 promoted at T-1, its pane renamed to gm-context-writer.
+    db = _registry_with_canonical(tmp_path, [(2378, "gm-context-writer", 6, _iso(T - 9000), _iso(T - 1)),
+                                             (2379, "gm-context-writer", 7, _iso(T - 1), None)],
+                                  [("gm-context-writer", 2379, "gm-context-writer")])
+    monkeypatch.setattr(mr, "_registry_db_path", lambda: db)
+    monkeypatch.setattr(mr, "_detector_status", lambda s: _status("stopped"))   # even if the root read down
+    assert mr.page_seat_down({}, "gm-context-writer-g7", 1, T, T) is False
+    # still in the grace window, even before the canonical row is repointed to the root
+    (tmp_path / "b").mkdir()
+    db2 = _registry_with_canonical(tmp_path / "b", [(1, "seat-y", 3, _iso(T - 120), None)],
+                                   [("seat-y", 1, "seat-y-g3")])
+    monkeypatch.setattr(mr, "_registry_db_path", lambda: db2)
+    assert mr.page_seat_down({}, "seat-y-g3", 1, T, T) is False
+    assert sent == []
+
+
+def test_after_the_grace_a_promoted_alias_pages_only_when_its_live_session_is_down(sent, monkeypatch, tmp_path):
+    db = _registry_with_canonical(tmp_path, [(10, "seat-z", 4, _iso(T - 3600), None)], [("seat-z", 10, "seat-z")])
+    monkeypatch.setattr(mr, "_registry_db_path", lambda: db)
+    live = {"seat-z": _status("idle", True)}
+    monkeypatch.setattr(mr, "_detector_status", lambda s: live.get(s, _status("stopped")))
+    assert mr.page_seat_down({}, "seat-z-g4", 2, T, T - 60) is False     # the seat answers as seat-z
+    assert sent == []
+    live["seat-z"] = _status("stopped")                                   # the seat itself is down: page
+    assert mr.page_seat_down({}, "seat-z-g4", 2, T, T - 60) is True
+    assert [to for to, _s, _b in sent] == ["lead-a", OWNER]
+
+
+def test_a_green_that_is_not_the_head_still_pages(sent, monkeypatch, tmp_path):
+    # seat-w-g9 is a booting green (not canonical, not retired): a dead green is a real outage.
+    db = _registry_with_canonical(tmp_path, [(20, "seat-w", 8, _iso(T - 7200), None), (21, "seat-w", 9, None, None)],
+                                  [("seat-w", 20, "seat-w")])
+    monkeypatch.setattr(mr, "_registry_db_path", lambda: db)
+    assert mr.page_seat_down({}, "seat-w-g9", 1, T, T - 60) is True
+    assert [to for to, _s, _b in sent] == ["lead-a", OWNER]

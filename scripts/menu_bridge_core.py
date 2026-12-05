@@ -87,9 +87,11 @@ def build_menu_payload(capture: dict, source_session: str) -> dict:
     # ("Do you want to proceed?" + enter_select) carries this hint so the card
     # renders Approve-styled verbs (relabel the affirmative to "Approve", keep the
     # raw option labels as secondary). Additive — absent on ordinary menus.
+    # question_partial: the detector saw only part of a long question (menu_bridge fills
+    # the full one from the agent's log when it can). Absent on a whole question.
     for k in ("checkbox", "has_submit", "tabs", "submit_tab_index",
               "multipart", "part_count", "part_index", "walk_complete", "parts",
-              "perm_shaped"):
+              "perm_shaped", "question_partial"):
         if capture.get(k) is not None:
             payload[k] = capture[k]
     return payload
