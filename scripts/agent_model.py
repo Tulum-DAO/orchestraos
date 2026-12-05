@@ -532,8 +532,51 @@ def _wait_answer(path0, since, offset, model, title, capture, keys, timeout_s, s
         sleep(0.25)
 
 
+# While the gateway's own switch drives a pane, the confirm dialog it opens and answers is not a question for a person.
+# The marker says so to the detector (agent-status.py reads <data dir>/state/model-switching/<session>.json). It is
+# written right before /model is typed (never while a question that is not ours is up) and removed when the switch
+# returns; a marker older than SWITCHING_MARKER_MAX_S is ignored, so a crashed switch can hide nothing for long.
+# It names the model asked for, and it covers ONE screen only: an open switch dialog offering that model
+# (is_marked_switch_dialog). Any other question shown in the window, a person's or another model's dialog, still reads
+# as needing you.
+SWITCHING_MARKER_MAX_S = 60.0
+
+
+def switching_marker_path(orch_dir, session: str) -> Path:
+    return Path(orch_dir) / "state" / "model-switching" / f"{session}.json"
+
+
+def write_switching_marker(orch_dir, session: str, *, model: str, title: str | None = None, now=time.time) -> Path:
+    p = switching_marker_path(orch_dir, session)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=str(p.parent), suffix=".tmp")
+    try:
+        os.write(fd, json.dumps({"ts": now(), "pid": os.getpid(), "model": model, "title": title}).encode())
+    finally:
+        os.close(fd)
+    os.replace(tmp, p)
+    return p
+
+
+def clear_switching_marker(orch_dir, session: str) -> None:
+    with contextlib.suppress(FileNotFoundError):
+        switching_marker_path(orch_dir, session).unlink()
+
+
+def is_marked_switch_dialog(marker, screen: str) -> bool:
+    """True only when `screen` (no ANSI) is an OPEN switch dialog offering the model `marker` names.
+
+    `marker` is the parsed marker file. One without a model (or not a dict) covers nothing."""
+    model = marker.get("model") if isinstance(marker, dict) else None
+    if not isinstance(model, str) or not model:
+        return False
+    title = marker.get("title")
+    offered = switch_dialog(screen)
+    return offered is not None and display_matches(offered, model, title if isinstance(title, str) else None)
+
+
 def switch_live(*, model: str, settings_path: Path, send, find_jsonl, title: str | None = None,
-                capture=None, keys=None,
+                capture=None, keys=None, on_typing=None,
                 timeout_s: float = 10.0, settle_s: float = 3.0, recheck_s: float = 5.0,
                 sleep=time.sleep, now=utc_iso_now):
     """Type `/model <model>` with `send(text) -> (ok, info)` under the host lock, wait for the
@@ -546,7 +589,8 @@ def switch_live(*, model: str, settings_path: Path, send, find_jsonl, title: str
     With `capture()` (the pane's text) and `keys(k)` (one literal key), the confirm dialog a seat
     with history shows is answered INSIDE the lock ("1" for the requested model, else "2"), so the
     CLI's save lands before the restore; and a dialog still on screen when the switch ends is
-    answered "2" (No, go back): a pane is never left sitting in it.
+    answered "2" (No, go back): a pane is never left sitting in it. `on_typing()` runs right before `/model` is typed
+    (the gateway writes its switching marker there; see write_switching_marker).
 
     Returns (status, body): 200 switched, 409 busy, 502 unconfirmable / unsent / failed /
     unconfirmed / refused / a different model confirmed, 500 when the host setting could not be put back (the body says
@@ -583,6 +627,9 @@ def switch_live(*, model: str, settings_path: Path, send, find_jsonl, title: str
                 ok, info = False, {"reason": "busy", "asking": asking}
             else:
                 typed = True    # from here on the pane may hold our text or the dialog it opened
+                if on_typing is not None:
+                    with contextlib.suppress(Exception):    # a marker that cannot be written hides nothing
+                        on_typing()
                 ok, info = send(f"/model {model}")
             info = info or {}
             # Typed unless the sender says nothing was typed (busy) or it took our text back. A

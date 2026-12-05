@@ -3973,6 +3973,82 @@ def overlay_hook_events(rows, read_event, pending_cards=None, now=None):
     return out
 
 
+# A row the sweep read as waiting (or with a menu) is served as swept until the next sweep: up to AGENTS_CACHE_S plus
+# the ~6 s scan. A dialog that closes without a hook event (the gateway's own /model switch answers its confirm dialog
+# in about a second; neither the dialog nor the answer fires a hook) then kept the seat reading "needs you" for ~25 s,
+# and the chat drew an "On screen" card over an idle screen (seen 2026-12-05). Only those rows are read again,
+# one screen read each, once they are WAITING_RECHECK_S old.
+WAITING_RECHECK_S = 2.0
+WAITING_RECHECK_MAX = 8
+_waiting_recheck = {"running": False}
+
+
+def _waiting_row_due(r, now):
+    read_at = r.get("state_read_at")
+    return ((r.get("state") == "waiting" or bool(r.get("has_pending_menu")))
+            and isinstance(read_at, (int, float)) and now - read_at >= WAITING_RECHECK_S)
+
+
+def recheck_waiting_rows(rows, read_status, pending_cards=None, now=None):
+    """The rows with each due waiting/menu row read again (read_status(session) -> the detector's dict).
+
+    A fresh read that is no longer waiting and shows no menu takes the row down to what it reads now; one that still
+    waits only moves its state_read_at. At most WAITING_RECHECK_MAX rows are read. Rows are copied, never changed in
+    place. Fail-open: a row whose read fails is kept as it was. Returns (rows, changed)."""
+    now = _time_now() if now is None else now
+    out, changed, budget = [], False, WAITING_RECHECK_MAX
+    for r in rows:
+        if budget <= 0 or not isinstance(r, dict) or not _waiting_row_due(r, now):
+            out.append(r)
+            continue
+        budget -= 1
+        try:
+            st = read_status(r.get("tmux_session") or r.get("id"))
+            if not isinstance(st, dict) or not st.get("state"):
+                out.append(r)
+                continue
+            o = dict(r)
+            o["state_read_at"] = now
+            changed = True
+            new = _STATE_MAP.get(st.get("state"), "idle")
+            if new == "waiting" or st.get("pending_menu"):
+                out.append(o)
+                continue
+            o.update({
+                "state": new,
+                "activity": st.get("activity") or "",
+                "tool": st.get("tool") or "",
+                "confidence": st.get("confidence"),
+                "state_age_s": st.get("state_age_s"),
+                "state_source": "recheck",
+            })
+            o.pop("has_pending_menu", None)
+            chip = o.get("chip")
+            if isinstance(chip, dict) and chip.get("status") is not None:
+                from scripts.agent_chip import chip_status
+                cards = (pending_cards or {}).get(o.get("id"), 0)
+                o["chip"] = {**chip, "status": chip_status(new, False, cards)}
+            out.append(o)
+        except Exception:  # noqa: BLE001 — never break /agents over one row
+            out.append(r)
+    return out, changed
+
+
+def _recheck_waiting_in_cache():
+    """Off the event loop: recheck the cached sweep's waiting rows and store the result, unless a full sweep replaced
+    the cache meanwhile (its rows are newer than ours)."""
+    try:
+        data = _agents_cache.get("data")
+        if not isinstance(data, list):
+            return
+        rows, changed = recheck_waiting_rows(data, _agent_status().get_agent_status,
+                                             _pending_cards_cache.get("counts") or {})
+        if changed and _agents_cache.get("data") is data:
+            _agents_cache["data"] = rows
+    finally:
+        _waiting_recheck["running"] = False
+
+
 def _read_newer_hook_event(session, after):
     """The seat's hook-event file when it was written after `after` (one stat; a read only then)."""
     pane = _AGENT_PANES.get(session)
@@ -4008,6 +4084,9 @@ async def handle_agents(request):
         else:
             asyncio.get_event_loop().run_in_executor(None, _refresh_agents_cache)
     rows = _agents_cache["data"] or []
+    if not _waiting_recheck["running"] and any(isinstance(r, dict) and _waiting_row_due(r, _time.time()) for r in rows):
+        _waiting_recheck["running"] = True
+        asyncio.get_event_loop().run_in_executor(None, _recheck_waiting_in_cache)
     try:
         # The sweep's card counts as cached (never a card-store query on the event loop).
         rows = overlay_hook_events(rows, _read_newer_hook_event, _pending_cards_cache.get("counts") or {})
@@ -9169,13 +9248,24 @@ def _switch_model_now(session, model, root, meta, runtime, current, catalog, des
             effort = AE.get(AE.store_path(ORCH_DIR), AE.root_of(root or session))
             reapply = effort is not None
         if model_changes:
-            status, body = AM.switch_live(
-                model=model, settings_path=AM.claude_settings_path(),
-                title=next((r["title"] for r in catalog if r["id"] == model), None),
-                # Claude asks to confirm a switch on a seat with history; the switch answers it.
-                capture=capture,
-                keys=lambda k: _tmux("send-keys", "-t", _st(session), "-l", str(k)),
-                send=send, find_jsonl=lambda: _seat_transcript_path(session, meta))
+            title = next((r["title"] for r in catalog if r["id"] == model), None)
+            try:
+                status, body = AM.switch_live(
+                    model=model, settings_path=AM.claude_settings_path(),
+                    title=title,
+                    # Claude asks to confirm a switch on a seat with history; the switch answers it. The marker,
+                    # written right before /model is typed, tells the detector that dialog is ours, not a question
+                    # for a person (agent-status.py _gateway_switching). It names the model: only a dialog offering
+                    # that model is covered.
+                    capture=capture,
+                    keys=lambda k: _tmux("send-keys", "-t", _st(session), "-l", str(k)),
+                    send=send, find_jsonl=lambda: _seat_transcript_path(session, meta),
+                    on_typing=lambda: AM.write_switching_marker(ORCH_DIR, session, model=model, title=title))
+            finally:
+                try:
+                    AM.clear_switching_marker(ORCH_DIR, session)
+                except Exception:  # noqa: BLE001 — a stale marker expires on its own (SWITCHING_MARKER_MAX_S)
+                    pass
             if status != 200:
                 # Name the models, so a client's words say which one the agent is on.
                 return status, {**body, "model": model, "current": current}

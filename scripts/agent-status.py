@@ -115,6 +115,26 @@ def deriver_status_disabled() -> bool:
     return os.path.exists(deriver_status_kill_file())
 
 
+# Kept in step with scripts/agent_model.py (switching_marker_path, SWITCHING_MARKER_MAX_S); this module stays
+# import-light, so it reads the file itself.
+SWITCHING_MARKER_MAX_S = 60.0
+
+
+def _gateway_switching(session, now, raw) -> bool:
+    """True while the gateway's model switch holds this seat (a fresh state/model-switching/<session>.json) AND the
+    screen is that switch's own dialog: open, offering the model the marker names. Any other question reads as usual."""
+    try:
+        with open(os.path.join(ORCH_DIR, "state", "model-switching", f"{session}.json")) as f:
+            marker = json.load(f)
+        ts = float(marker.get("ts"))
+    except (OSError, ValueError, TypeError, AttributeError):
+        return False
+    if not 0 <= now - ts <= SWITCHING_MARKER_MAX_S:
+        return False
+    from agent_model import is_marked_switch_dialog  # stdlib-only; imported only while a fresh marker is up
+    return is_marked_switch_dialog(marker, '\n'.join(strip_ansi(l) for l in (raw or '').split('\n')))
+
+
 def _deriver_lookup(session, now):
     """Return (mapped_state, deriver_state, age_s) if a FRESH deriver status
     exists for this session, else None (=> TTL fallback). Does NOT look at the kill
@@ -2051,6 +2071,12 @@ def get_agent_status(session: str, deriver: bool = True) -> dict:
         }
 
     screen = parse_status(raw, runtime=proc.get('runtime'))
+    if screen.get('state') == 'waiting_permission' and _gateway_switching(session, now, raw):
+        # The gateway's own /model switch opened this confirm dialog and answers it itself (scripts/agent_model.py
+        # switch_live): nobody needs to answer it, so the seat reads as busy switching, not as needing you.
+        # Its menu is the switch's too: no bridge card, no "On screen" prompt for a dialog that closes in a second.
+        screen = {**screen, 'state': 'working', 'activity': 'Switching model', 'switching_model': True,
+                  'pending_menu': None}
     hook = _read_hook_event(session)
     prev = _load_prev(session)
 
