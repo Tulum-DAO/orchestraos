@@ -14,10 +14,9 @@ function fake() {
   const state = { up: new Set<string>(), calls: [] as string[] };
   const d: PaneDeps = {
     tmux: (args) => {
-      const name = args[args.indexOf('-t') + 1];
-      state.calls.push(name);
-      if (!state.up.has(name)) throw new Error(`can't find window: ${name}`);
-      return '4242 %7 1\n';
+      assert.equal(args[1], '-a');
+      state.calls.push(args[0]);
+      return [...state.up].map((name) => `1 4242 %7 1 ${name}\n`).join('');
     },
     readText: () => { throw new Error('ENOENT'); },
     readDir: (p) => { if (p === '/proc/4242/task') return ['4242']; throw new Error('ENOENT'); },
@@ -32,15 +31,14 @@ test("tmux's stderr never reaches the API's log", () => {
   assert.deepEqual(TMUX_EXEC.stdio, ['ignore', 'pipe', 'ignore']);
 });
 
-test('a missing window costs one tmux call per MISS_TTL_MS, per name', () => {
+test('missing windows cost one tmux call per MISS_TTL_MS between them, not one per name', () => {
   const f = fake();
   for (let i = 0; i < 20; i++) { assert.equal(paneGone('pm-demo'), true); f.advance(200); }   // 4 s of polling
-  assert.deepEqual(f.state.calls, ['pm-demo']);
-  assert.equal(paneGone('qa-demo'), true);                                                   // its own entry
-  assert.deepEqual(f.state.calls, ['pm-demo', 'qa-demo']);
+  assert.equal(paneGone('qa-demo'), true);                                                   // the same snapshot
+  assert.equal(f.state.calls.length, 1);
   f.advance(MISS_TTL_MS);
   paneGone('pm-demo');
-  assert.equal(f.state.calls.filter((n) => n === 'pm-demo').length, 2);
+  assert.equal(f.state.calls.length, 2);
 });
 
 test('a window that comes back is seen once the miss expires, and then cached as a hit', () => {
@@ -55,10 +53,13 @@ test('a window that comes back is seen once the miss expires, and then cached as
   assert.equal(f.state.calls.length, n);                     // a hit, not another call
 });
 
-test('forgetPane drops a cached miss too', () => {
+test('forgetPane drops the snapshot (once per snapshot it forced)', () => {
   const f = fake();
   paneGone('dev-demo');
   forgetPane('dev-demo');
+  paneGone('dev-demo');
+  assert.equal(f.state.calls.length, 2);
+  forgetPane('dev-demo');                                    // but not twice in one forced snapshot
   paneGone('dev-demo');
   assert.equal(f.state.calls.length, 2);
 });

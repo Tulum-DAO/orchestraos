@@ -318,14 +318,26 @@ def _file_uncertain_card(row):
         _FILING_CARD = False
 
 
+# Pushes that only ever log an uncertain outcome, never a card (gm msg_101f1c1e 12-03): an ntfy push is an internal
+# self-check, not a channel the operator answers from, and the card it was pushing for is still on the Approvals page.
+# Four "Check: notify.ntfy may have run" cards in a day read as noise there. A Shaw-facing push (notify.apns,
+# notify.telegram, notify.repush) keeps its card.
+LOG_ONLY_UNCERTAIN = frozenset({"notify.ntfy"})
+
+
 def _after_uncertain(row):
     """Every uncertain row is mirrored onto its card. The D7 card is filed for every policy='once'
     row at once; a policy='at_least_once' row (notify.*) is surfaced by its ONE resend first (V6),
-    so its card is filed only when attempt 2 also ends uncertain (V6a)."""
+    so its card is filed only when attempt 2 also ends uncertain (V6a). A LOG_ONLY_UNCERTAIN action
+    logs one line instead of a card."""
     _mirror(row)
     if row.get("policy") == "at_least_once" and int(row.get("attempt") or 1) < 2:
         print(f"[outward_ledger] {row['action']} {row['action_hash'][:12]} uncertain: one resend allowed "
               f"(policy at_least_once)", file=sys.stderr)
+        return
+    if row.get("action") in LOG_ONLY_UNCERTAIN:
+        print(f"[outward_ledger] {row['action']} {row['action_hash'][:12]} uncertain after its resend: logged, "
+              f"no card ({row.get('card_id') or 'direct send'}: {row.get('reason') or 'uncertain'})", file=sys.stderr)
         return
     _file_uncertain_card(row)
 

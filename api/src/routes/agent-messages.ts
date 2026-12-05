@@ -24,22 +24,49 @@ export interface AgentMessage {
   /** msg_store's message type (task, reply, status, phase_report, handoff, ...): a hand-back is drawn as a
    *  finished-work card. Additive. */
   type: string | null;
+  /** gm msg_88449ca1 (12-04): whether the mail went out, so a held send's chip can clear from here. msg_store's
+   *  status, delivered_at and acknowledged_at (as acked_at); null on a store without those columns. Additive. */
+  status: string | null;
+  delivered_at: string | null;
+  acked_at: string | null;
 }
 
 const MSG_ID = /^[A-Za-z0-9_]{1,80}$/;
 /** A seat's generations share its messages ("dev-demo-g2" reads what "dev-demo" was sent). */
 const base = (id: string) => id.replace(/-(?:gen|g)\d+$/, '');
 
+let msgDb: { path: string; db: Database.Database } | null = null;
+function openMsgDb(dbPath: string): Database.Database {
+  if (msgDb && msgDb.path === dbPath) return msgDb.db;
+  try { msgDb?.db.close(); } catch { /* previous handle */ }
+  const db = new Database(dbPath, { readonly: true, fileMustExist: true });
+  msgDb = { path: dbPath, db };
+  return db;
+}
+
 export function readAgentMessage(dbPath: string, agentId: string, msgId: string): AgentMessage | null {
   if (!MSG_ID.test(msgId) || !existsSync(dbPath)) return null;
   try {
-    const db = new Database(dbPath, { readonly: true, fileMustExist: true });
-    try {
-      const row = db.prepare(
-        `select id, from_agent, to_agent, priority, subject, body, created_at, type from messages where id = ?`,
-      ).get(msgId) as AgentMessage | undefined;
-      return row && base(String(row.to_agent || '')) === base(agentId) ? row : null;
-    } finally { db.close(); }
+    const db = openMsgDb(dbPath);
+    // select *: a store from before the delivery columns still reads (they come back null).
+    const r = db.prepare(`select * from messages where id = ?`).get(msgId) as Record<string, any> | undefined;
+    if (!r || base(String(r.to_agent || '')) !== base(agentId)) return null;
+    const v = (k: string) => (r[k] ?? null) as string | null;
+    return { id: r.id, from_agent: r.from_agent, to_agent: r.to_agent, priority: v('priority'), subject: v('subject'),
+             body: v('body'), created_at: v('created_at'), type: v('type'), status: v('status'),
+             delivered_at: v('delivered_at'), acked_at: v('acknowledged_at') };
+  } catch { return null; }
+}
+
+/** A message's delivery, by id alone: {status, delivered_at}, or null when it is unknown or the store can't be read.
+ *  For a send the API parked as mail (GET /api/agents/:id/send/:client_send_id): the id comes from that agent's own
+ *  ledger row, already scoped, and the parked row's to_agent is the tmux session, which need not be the agent id. */
+export function readMessageDelivery(dbPath: string, msgId: string): { status: string; delivered_at: string | null } | null {
+  if (!MSG_ID.test(msgId) || !existsSync(dbPath)) return null;
+  try {
+    const row = openMsgDb(dbPath).prepare(`select status, delivered_at from messages where id = ?`).get(msgId) as
+      { status: string; delivered_at: string | null } | undefined;
+    return row ?? null;
   } catch { return null; }
 }
 

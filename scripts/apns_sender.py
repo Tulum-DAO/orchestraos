@@ -158,12 +158,19 @@ def card_payload(card: dict) -> dict:
                 "sound": "default"},
         "card_id": card["id"], "kind": card["kind"], "deep_link": f"orchestra://card/{card['id']}",
     }
+    plain = body["aps"]["alert"]["body"]
     if body["aps"]["category"] == CATEGORY_OPTIONS:
         body["options"] = [{"n": o["n"], "label": _cut(o["label"], LABEL_MAX)} for o in card.get("options") or []]
+        # The numbered options close the alert body on their own line (gm 12-03): when the app's extension does not
+        # run, iOS draws generic buttons, and this line says which is which. The app strips it (options_line).
+        body["aps"]["alert"]["body"] = f"{plain}\n{options_line(body['options'])}" if plain else options_line(body["options"])
     if body["aps"]["category"] in (CATEGORY_OPTIONS, CATEGORY_WORDS):
         body["free_text"] = bool(card.get("free_text"))
-    # Sized as sent (UTF-8, not ASCII-escaped): buttons that do not fit are dropped (the card opens instead), then the
-    # body is shortened, so a card never loses its push to its own buttons or words.
+    # Sized as sent (UTF-8, not ASCII-escaped): the numbered line goes first (the buttons still name themselves), then
+    # buttons that do not fit (the card opens instead), then the body is shortened, so a card never loses its push to
+    # its own buttons or words.
+    if payload_bytes(body) > MAX_PAYLOAD_BYTES:
+        body["aps"]["alert"]["body"] = plain
     if payload_bytes(body) > MAX_PAYLOAD_BYTES:
         body.pop("options", None)
         body.pop("free_text", None)
@@ -173,6 +180,11 @@ def card_payload(card: dict) -> dict:
         key = "body" if len(alert["body"]) >= len(alert["title"]) else "title"
         alert[key] = _cut(alert[key], max(40, len(alert[key]) // 2))
     return body
+
+
+def options_line(options: list[dict]) -> str:
+    """The numbered options as one line, e.g. "1 Yes - 2 No - 3 Later": the last line of a card.options alert body."""
+    return " - ".join(f"{o['n']} {o['label']}" for o in options)
 
 
 def payload_body(payload: dict) -> str:
@@ -282,7 +294,10 @@ def card_from_approval(row: dict) -> dict:
     kind = "human_task" if row.get("kind") == "human_task" else "decision"
     agent = str(row.get("from_agent") or "")
     category, options, words = banner_category(row)
-    return {"id": row["id"], "kind": kind, "agent": agent, "title": agent, "body": str(row.get("question") or ""),
+    body = str(row.get("question") or "")
+    if row.get("kind") == "secret_form":     # the banner has no card around it: same text as approval_notify.push_text
+        body = f"Secure form: {body}"
+    return {"id": row["id"], "kind": kind, "agent": agent, "title": agent, "body": body,
             "category": category, "options": options, "free_text": words}
 
 
@@ -367,8 +382,21 @@ def send_payload(payload: dict, collapse_id: str, targets: list[dict], *, provid
     return out
 
 
+def sent_shape(card: dict, payload: dict) -> dict:
+    """What a card's push carried, for the log (gm 12-03: a push that showed only Open could not be traced): the aps
+    category, the option-button count, whether it took own words, and `fallback` when the payload had to drop the
+    card's buttons for size (card_payload's card.open fallback); None otherwise."""
+    sent = payload["aps"].get("category")
+    wanted = card.get("category") or CATEGORY_OPEN
+    return {"category": sent, "options": len(payload.get("options") or []), "free_text": payload.get("free_text"),
+            "fallback": "payload_too_large" if sent != wanted else None}
+
+
 def send_card(card: dict, targets: list[dict], *, provider, post, unregister) -> dict:
-    return send_payload(card_payload(card), card["id"], targets, provider=provider, post=post, unregister=unregister)
+    payload = card_payload(card)
+    got = send_payload(payload, card["id"], targets, provider=provider, post=post, unregister=unregister)
+    got.update(sent_shape(card, payload))
+    return got
 
 
 class BurstCap:

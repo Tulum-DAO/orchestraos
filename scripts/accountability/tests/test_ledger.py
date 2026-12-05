@@ -62,6 +62,45 @@ def test_explicit_match_id_attaches(db):
     assert second["attached"] is True and second["id"] == first["id"]
 
 
+def _stored_person_key(oid):
+    import sqlite3
+    con = sqlite3.connect(ledger.db_path())
+    try:
+        return con.execute("SELECT person_key FROM obligations WHERE id=?", (oid,)).fetchone()[0]
+    finally:
+        con.close()
+
+
+def test_a_placeholder_row_takes_the_real_name_on_attach(db):
+    first = _rec(person="someone you mentioned", source_ref="call-ph", what="send the pricing deck",
+                 offer=None, owning_agent=None)
+    second = _rec(person="Dana Reyes", source="intake:whatsapp", source_ref="wa:ph",
+                  what="send the pricing deck", match_id=first["id"], offer=None, owning_agent=None)
+    assert second["attached"] is True and second["id"] == first["id"]
+    assert ledger.get(first["id"])["person"] == "Dana Reyes"
+    assert _stored_person_key(first["id"]) == ledger.person_key("Dana Reyes")
+
+
+def test_a_real_name_stays_when_another_source_attaches(db):
+    first = _rec(person="Dana Reyes", source_ref="call-keep", what="send the pricing deck")
+    _rec(person="Alex Kim", source="intake:whatsapp", source_ref="wa:keep",
+         what="the pricing deck", match_id=first["id"])
+    row = ledger.get(first["id"])
+    assert row["person"] == "Dana Reyes"
+    assert _stored_person_key(first["id"]) == ledger.person_key("Dana Reyes")
+
+
+def test_a_named_row_does_not_flip_to_a_later_source(db):
+    first = _rec(person="someone you mentioned", source_ref="call-flip", what="send the pricing deck",
+                 offer=None, owning_agent=None)
+    _rec(person="Dana Reyes", source="intake:whatsapp", source_ref="wa:flip",
+         what="send the pricing deck", match_id=first["id"], offer=None, owning_agent=None)
+    _rec(person="Alex Kim", source="intake:imessage", source_ref="im:flip",
+         what="pricing deck", match_id=first["id"], offer=None, owning_agent=None)
+    assert ledger.get(first["id"])["person"] == "Dana Reyes"
+    assert _stored_person_key(first["id"]) == ledger.person_key("Dana Reyes")
+
+
 def test_unrelated_work_for_same_person_is_a_new_row(db):
     _rec()
     other = _rec(source_ref="call-3", what="book flights to Denver")
@@ -169,6 +208,99 @@ def test_overdue_reminder_same_card_every_three_days(db):
     assert ledger.reminders_due(now=_ts(2026, 12, 9, 9), tz=TZ) == []   # agent's move, not his
     u = ledger.render_update(now=_ts(2026, 12, 9, 9), tz=TZ)
     assert "OVERDUE" in u
+
+
+def test_later_due_clears_last_reminded_and_leaves_reminders(db):
+    r = _rec(by_when="2026-12-02")
+    ledger.mark_offered(r["id"], "apr_card_1")
+    reminded = _ts(2026, 12, 3, 9)
+    ledger.mark_reminded(r["id"], now=reminded)
+    moved = _ts(2026, 12, 4, 9)
+    assert ledger.update_due(r["id"], "2026-12-10", now=moved) is True
+    row = ledger.get(r["id"])
+    assert row["by_when"] == "2026-12-10"
+    assert row["last_reminded_at"] is None
+    assert row["updated_at"] == moved
+    # The day before the new date the row is not overdue, so it is not due a reminder.
+    assert ledger.reminders_due(now=_ts(2026, 12, 9, 9), tz=TZ) == []
+
+
+def test_earlier_due_keeps_last_reminded(db):
+    r = _rec(by_when="2026-12-10")
+    ledger.mark_offered(r["id"], "apr_card_1")
+    reminded = _ts(2026, 12, 11, 9)
+    ledger.mark_reminded(r["id"], now=reminded)
+    moved = _ts(2026, 12, 12, 9)
+    assert ledger.update_due(r["id"], "2026-12-04", now=moved) is True
+    row = ledger.get(r["id"])
+    assert row["by_when"] == "2026-12-04"
+    assert row["last_reminded_at"] == reminded
+    assert row["updated_at"] == moved
+
+
+def test_done_row_is_refused(db):
+    r = _rec(by_when="2026-12-02")
+    ledger.mark_done(r["id"])
+    before = ledger.get(r["id"])
+    ev = ledger.evidence(r["id"])
+    assert ledger.update_due(r["id"], "2026-12-20", evidence="rescheduled") is False
+    after = ledger.get(r["id"])
+    assert after["by_when"] == before["by_when"]
+    assert after["updated_at"] == before["updated_at"]
+    assert after["status"] == "done"
+    assert ledger.evidence(r["id"]) == ev
+
+
+def test_dropped_or_missing_row_is_refused(db):
+    r = _rec(by_when="2026-12-02")
+    ledger.mark_dropped(r["id"])
+    before = ledger.get(r["id"])
+    ev = ledger.evidence(r["id"])
+    assert ledger.update_due(r["id"], "2026-12-20") is False
+    after = ledger.get(r["id"])
+    assert after["by_when"] == before["by_when"]
+    assert after["updated_at"] == before["updated_at"]
+    assert ledger.evidence(r["id"]) == ev
+    assert ledger.update_due("obl_missing", "2026-12-20") is False
+
+
+def test_bad_date_raises(db):
+    r = _rec(by_when="2026-12-02")
+    before = ledger.get(r["id"])
+    for bad in ("next week", "2026-13-01", "2026-12-2", ""):
+        with pytest.raises(ValueError):
+            ledger.update_due(r["id"], bad)
+    after = ledger.get(r["id"])
+    assert after["by_when"] == before["by_when"]
+    assert after["updated_at"] == before["updated_at"]
+
+
+def test_same_due_date_is_a_no_op(db):
+    r = _rec(by_when="2026-12-02")
+    before = ledger.get(r["id"])
+    ev = ledger.evidence(r["id"])
+    assert ledger.update_due(r["id"], "2026-12-02", evidence="rescheduled",
+                             now=before["updated_at"] + 50) is False
+    after = ledger.get(r["id"])
+    assert after["by_when"] == "2026-12-02"
+    assert after["updated_at"] == before["updated_at"]
+    assert after["last_reminded_at"] == before["last_reminded_at"]
+    assert ledger.evidence(r["id"]) == ev
+
+
+def test_due_change_appends_follow_up_evidence(db):
+    r = _rec(by_when="2026-12-02")
+    moved = _ts(2026, 12, 4, 9)
+    assert ledger.update_due(r["id"], "2026-12-09", evidence="rescheduled", now=moved) is True
+    ev = ledger.evidence(r["id"])
+    assert len(ev) == 2
+    assert ev[1]["excerpt"] == "rescheduled"
+    assert ev[1]["source"] == "due"
+    log = ledger.attach_log(r["id"])
+    assert len(log) == 1
+    assert log[0]["source"] == "due"
+    assert log[0]["method"] == "explicit"
+    assert log[0]["source_ref"] == ev[1]["source_ref"]
 
 
 def test_old_file_migrates(tmp_path, monkeypatch):

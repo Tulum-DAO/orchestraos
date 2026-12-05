@@ -48,6 +48,7 @@ import questionnairesRouter from './routes/questionnaires.js';
 import { createAttentionRouter } from './routes/attention.js';
 import { createSupervisionRouter } from './routes/supervision.js';
 import unifiedApprovalsRouter from './routes/unified-approvals.js';
+import { createSecretsRouter } from './routes/secrets.js';
 import tokenAuthRouter from './routes/token-auth.js';
 import tasksV2Router from './routes/tasks-v2.js';
 import northStarsRouter from './routes/northstars.js';
@@ -157,6 +158,9 @@ app.use(baselineHeaders);
 // gzip for the JSON the dashboard reads per seat (lib/compress.ts): never an event stream, never
 // the media route. Mounted before the routes so every JSON body a route sends goes through it.
 app.use(apiCompression());
+// The secure form's submit route reads its own raw body BEFORE the global JSON parser: that parser's error on a
+// malformed body quotes part of it, and the default error handler would print a secret to api.log (routes/secrets.ts).
+app.use('/api/secrets', createSecretsRouter());
 app.use(express.json({ limit: '10mb' }));
 
 app.get('/health', (_, res) => res.json({ status: 'ok', service: 'orchestraOS-api' }));

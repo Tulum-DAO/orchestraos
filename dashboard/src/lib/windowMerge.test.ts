@@ -5,6 +5,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { applyStreamEvent, mergeWindow, nextPollDelay, POLL_MS, POLL_MAX_MS, reduceStream } from './transcriptStream.ts';
+import { cachedWindow, rememberWindow, CACHED_ITEMS } from './seatWindow.ts';
 import { CHAT_WINDOW } from './transcriptUrl.ts';
 import { joinHead, joinTail, transcriptKey } from './threadKit/paging.ts';
 
@@ -133,6 +134,12 @@ test('an older page from an earlier generation never takes the newer generation\
     ['a6', 'a7', 'a8', 'a9', 'rot:s2', 'b7', 'b9']);
 });
 
+test('the switch cache keeps the newest rows only, so a revisit draws a window, not the whole merged thread', () => {
+  rememberWindow('gm-cache-test', run(0, 1000) as never[]);
+  assert.equal(cachedWindow('gm-cache-test')!.length, CACHED_ITEMS);
+  assert.equal((cachedWindow('gm-cache-test')!.at(-1) as never as It).uuid, 'u999');
+});
+
 test('a window that does not meet the thread at all is another conversation (or a jump past it): it is drawn alone', () => {
   // Scrolling up reads the rest back (lib/threadKit/useOlderPages.ts pages from its first line).
   assert.deepEqual(ids(mergeWindow(run(0, 50) as never[], run(500, 540) as never[])), ids(run(500, 540)));
@@ -153,8 +160,10 @@ test('the chat asks for the newest window, merges every answer into what it drew
   assert.match(v, /subscribeTranscriptStream\(agentId, CHAT_WINDOW,/);
   assert.doesNotMatch(v, /fetchTranscript\(agentId, 150\)|subscribeTranscriptStream\(agentId, 150/);
   const send = readFileSync(new URL('./agentSendFlow.ts', import.meta.url), 'utf8');
-  assert.match(send, /fetchTranscript\(agentId, PROBE_WINDOW\)/, 'the send probe reads wider than the chat window');
+  assert.match(send, /fetchTranscript\(agentId, PROBE_WINDOW(, \{ signal: ctl\.signal \})?\)/, 'the send probe reads wider than the chat window');
   assert.match(send, /export const PROBE_WINDOW = 150;/);
+  const rail = readFileSync(new URL('../components/workbench/AgentRail.tsx', import.meta.url), 'utf8');
+  assert.match(rail, /fetchTranscript\(id, CHAT_WINDOW\)/);
   assert.match(v, /setTimeout\(\(\) => ctl\.abort\(\), READ_TIMEOUT_MS\)/, 'a read that never settles is given up');
   assert.match(v, /stop\.abort\(\);/, 'and the one in flight ends with the view');
   assert.match(v, /setItems\(\(prev\) => mergeWindow\(prev, its\)\)/);

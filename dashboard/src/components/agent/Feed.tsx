@@ -25,7 +25,9 @@ export function Feed({ agentId = 'gm', subagent }: FeedProps) {
   const row = Array.isArray(rows) ? rows.find((a) => a.id === agentId) : undefined;
   if (subagent) return <SubagentTranscriptView key={subagent.id} agentId={agentId} subagentId={subagent.id} banner={subagent.banner} />;
   return (
+    // Keyed by seat: a switch drops the last seat's chat, its stream and its reads in the same frame.
     <TranscriptChatView
+      key={agentId}
       agentId={agentId}
       state={row?.status || 'unknown'}
       strandedText={typeof row?.stranded === 'string' ? row.stranded : (row?.stranded as { text?: string } | undefined)?.text}

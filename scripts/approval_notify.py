@@ -70,6 +70,20 @@ def _http_post(url, headers, data):
     with urllib.request.urlopen(req, timeout=10) as r:
         return r.status
 
+def push_text(row):
+    """A card's question as a push or a text message shows it: no card chrome around it, so a secure form
+    (kind secret_form, whose card draws "Secure form" from its kind) says what it is. apns_sender.card_from_approval
+    builds the same text for the direct banner."""
+    q = str(row.get("question") or "")
+    return f"Secure form: {q}" if row.get("kind") == "secret_form" else q
+
+
+# A secure form is answered ONLY in its dashboard form: a text never offers an option to reply with, so the secret
+# is never typed into a chat.
+SECRET_FORM_ANSWER = ("Answer it only in the secure form on the OrchestraOS dashboard. "
+                      "Never send the secret in a message.")
+
+
 def build_payload(row, token):
     """Build the JSON publish payload for ntfy's root endpoint.
     Action bodies are JSON strings embedded inside the JSON document — comma-safe,
@@ -88,6 +102,10 @@ def build_payload(row, token):
     # recorded as a mis-answer by approval_listener. Tap opens the app.
     if row.get("kind") == "menu":
         return base
+    # kind=secret_form (the secure form): the push says so (push_text). NO action buttons: only the form can answer
+    # it (apply_answer refuses every verb on this kind).
+    if row.get("kind") == "secret_form":
+        return {**base, "message": push_text(row)}
     opts = json.loads(row["options"])
     labels = {"approve": "Approve", "deny": "Deny", "hold": "Hold"}
     actions = []
@@ -348,8 +366,14 @@ def _save_tg_state(path, state):
 
 def _tg_send(text):
     """One Telegram ping via the operator's verified tg-notify.sh (NEVER raw curl).
-    True only on ok exit(0). Never raises — caller decides retry."""
+    True only on ok exit(0). Never raises — caller decides retry.
+    Refused under pytest: the script carries live credentials, so a test that
+    reaches here would send a real message. A test injects send=."""
     import subprocess
+    import approval_config
+    if approval_config.under_pytest():
+        print("[approval_notify] _tg_send refused under pytest (inject send=)", file=sys.stderr)
+        return False
     here = os.path.dirname(os.path.abspath(__file__))
     r = subprocess.run(["bash", os.path.join(here, "tg-notify.sh"), text],
                        capture_output=True, text=True, timeout=15)
@@ -357,7 +381,7 @@ def _tg_send(text):
 
 
 def _tg_text_for_approval(row):
-    return (f"APPROVAL — {row['from_agent']}: {row['question']} "
+    return (f"APPROVAL — {row['from_agent']}: {push_text(row)} "
             f"— open OrchestraOS to answer.")
 
 
@@ -518,13 +542,18 @@ def phone_tailnet_status(now=None, run=None, host=None, threshold_s=None, timeou
 def _tg_full_card_text(row):
     """The FULL card for Telegram: what the app would show, plus how to answer
     without the app. Not the ~159-char stub the operator missed on apr_321ad47b."""
-    labels = _card_option_labels(row)
-    lines = [
+    head = [
         f"ESCALATION — your phone has been off Tailscale, so the OrchestraOS push could not reach you.",
         f"Card {row['id']} from {row['from_agent']}:",
         "",
-        str(row.get("question") or ""),
+        push_text(row),
         "",
+    ]
+    if row.get("kind") == "secret_form":
+        return "\n".join(head + ["To answer: reconnect Tailscale. " + SECRET_FORM_ANSWER])
+    labels = _card_option_labels(row)
+    lines = [
+        *head,
         "Options:",
         *labels,
         "",
@@ -565,6 +594,8 @@ def _digest_entry(kind, row):
     if kind == "qnr":
         return (f"- Questionnaire {row['id']} from {row['from_agent']}: {row['title']} "
                 f"({row['question_count']} questions)")
+    if row.get("kind") == "secret_form":
+        return f"- {row['id']} from {row['from_agent']}: {push_text(row)}\n    {SECRET_FORM_ANSWER}"
     labels = _card_option_labels(row)
     opts = "; ".join(labels) if labels else "(no options)"
     return (f"- {row['id']} from {row['from_agent']}: {row.get('question') or ''}\n"
@@ -581,8 +612,15 @@ def _tg_digest_text(items):
     for kind, row in items:
         lines.append(_digest_entry(kind, row))
         lines.append("")
-    lines.append("To answer: reconnect Tailscale and open OrchestraOS (all are still pending), "
-                 "or reply to this message with '<card id>: <option>' per card and the GM will relay it.")
+    secret = [kind != "qnr" and row.get("kind") == "secret_form" for kind, row in items]
+    if all(secret):                        # nothing here can be answered by a reply
+        lines.append("To answer: reconnect Tailscale. " + SECRET_FORM_ANSWER)
+    else:
+        lines.append("To answer: reconnect Tailscale and open OrchestraOS (all are still pending), "
+                     "or reply to this message with '<card id>: <option>' per card and the GM will relay it.")
+        if any(secret):
+            lines.append("That reply is only for a card that is not a secure form. A secure form is answered only "
+                         "in its form on the OrchestraOS dashboard. Never send the secret in a message.")
     return "\n".join(lines)
 
 

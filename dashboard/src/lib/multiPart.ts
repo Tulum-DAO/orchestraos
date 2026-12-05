@@ -162,6 +162,13 @@ export function emptySubmit(s: CardState, o: { allowEmpty: boolean; confirmed: b
 
 export type SubmitAnswer = { part: number; ns: string[]; text?: string } | { part: number; skipped: true };
 
+/** A tick-box menu's /menu-submit body. Null when nothing is ticked. Typed words are not sent: a tick-box menu takes ticks only. */
+export function checkboxSubmit(answers: PartAnswer[], cardId: string):
+  { answers: { part: number; ns: string[] }[]; card_id: string; confirm: true } | null {
+  const ns = answers[0]?.ns ?? [];
+  return ns.length ? { answers: [{ part: 0, ns }], card_id: cardId, confirm: true } : null;
+}
+
 /** The submit body's answers: every part, in order. A part left unanswered goes as an explicit skip, which the
  *  gateway records as skipped and steps past on the agent's screen (the card moves past a part by answering it, or
  *  by Next / Submit without an answer, which skips it). */

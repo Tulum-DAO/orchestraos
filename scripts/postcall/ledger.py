@@ -462,7 +462,12 @@ class Ledger:
         if eff.kind == "obligation":
             # A register write, not an outside one: record() is idempotent by source_ref, so a crash
             # anywhere here re-records the same row on the next sweep.
-            self._set_effect(eff.effect_id, "confirmed", self._record_obligation(adapter.register_path, eff.payload))
+            self._obligation_effect_id = eff.effect_id
+            try:
+                external = self._record_obligation(adapter.register_path, eff.payload)
+            finally:
+                self._obligation_effect_id = None
+            self._set_effect(eff.effect_id, "confirmed", external)
             return
         found = adapter.find(eff)
         if found:
@@ -501,6 +506,7 @@ class Ledger:
             # ("proposal to the landlord" / "to the investor"), and the neutral label shared by every
             # such row is never a match key.
             p["similar"] = False
+        replace_person = False
         if payload.get("match_key"):
             earlier = self.obligation_effect(key=payload["match_key"], any_state=True)
             if earlier and earlier["state"] in _OPEN:
@@ -512,7 +518,27 @@ class Ledger:
                 return target["id"]       # it was settled meanwhile: record nothing (no second row or card)
             if target is None:
                 p["offer"], p["owning_agent"] = None, None
-        return acct.record(path=register, **p)["id"]
+            elif self._same_call_reingest(earlier):
+                # This call is the authority for its own counterpart. A later ingest may correct
+                # the name it stored. Other sources never get that (record() only fills the placeholder).
+                replace_person = True
+        p.pop("replace_person", None)
+        return acct.record(path=register, replace_person=replace_person, **p)["id"]
+
+    def _effect_call_id(self, effect_id):
+        with self._conn() as c:
+            row = c.execute("SELECT call_id FROM effects WHERE effect_id=?", (effect_id,)).fetchone()
+        return row[0] if row else None
+
+    def _same_call_reingest(self, earlier):
+        """True when the effect being recorded is a later ingest of the call that owns the row."""
+        effect_id = getattr(self, "_obligation_effect_id", None)
+        call_id = earlier.get("call_id") if earlier else None
+        if not effect_id or not call_id or earlier.get("effect_id") == effect_id:
+            return False
+        if earlier.get("state") != "confirmed":
+            return False
+        return self._effect_call_id(effect_id) == call_id
 
     def _quiet(self):
         now = _tulum(_throttle_now())

@@ -1,9 +1,11 @@
 """scripts/away.py: the "While you were away" card's data (RFC 0002, gm msg_8a661e3c conditions)."""
+import datetime as _dt
 import json
 import os
 import re
 import sqlite3
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -602,3 +604,555 @@ def test_every_one_agent_answer_names_its_agent_and_the_fleet_answer_never_does(
     assert (one["anchor"]["target"], one["agent"]) == ("gm", "gm")
     fleet = A.build(data, [], [], scan=no_secrets)
     assert fleet["anchor"]["target"] == "gm" and "agent" not in fleet       # the seat on the fleet card too
+
+
+# ---- Shaw 12-02 (gm msg_6270fa09): the card appears only after a while without input from you -------------
+
+@pytest.fixture
+def no_config(tmp_path, monkeypatch):
+    """No [away] section anywhere: neither ORCHESTRA_CONFIG nor <ORCHESTRA_ROOT>/orchestra.toml."""
+    monkeypatch.delenv("ORCHESTRA_CONFIG", raising=False)
+    monkeypatch.setenv("ORCHESTRA_ROOT", str(tmp_path / "no-root"))
+
+
+def _config(tmp_path, monkeypatch, body, *, via_root=False):
+    cfg = tmp_path / "orchestra.toml"
+    cfg.write_text(body)
+    os.utime(cfg, ns=(time.time_ns(), time.time_ns() + len(body) + 7))   # a new mtime each write: re-read
+    if via_root:
+        monkeypatch.delenv("ORCHESTRA_CONFIG", raising=False)
+        monkeypatch.setenv("ORCHESTRA_ROOT", str(tmp_path))
+    else:
+        monkeypatch.setenv("ORCHESTRA_CONFIG", str(cfg))
+
+
+def _row(d, row, name="operator-actions.jsonl"):
+    with open(d / "state" / name, "a") as f:
+        f.write(json.dumps(row) + "\n")
+
+
+NOW = T0 + 100_000
+
+
+def test_input_five_minutes_ago_does_not_show_the_card_and_sends_no_items(data, no_config):
+    _ledger(data, NOW - 2000, target="gm", said="gm, fix it")
+    _task(data, "t1", "gm", NOW - 1000)
+    _ledger(data, NOW - 300, target="pm-x", said="hi")             # your last input anywhere: another agent
+    one = A.build(data, [], [], scan=no_secrets, agent="gm", now=NOW)
+    assert (one["away_for_s"], one["show"]) == (300, False)
+    assert one["moved"] == [] and one["summary"] is None and one["down_now"] == []
+    assert one["moved_count"] == 1 and one["anchor"]["target"] == "gm"
+    fleet = A.build(data, [], [], scan=no_secrets, now=NOW)
+    assert (fleet["away_for_s"], fleet["show"]) == (300, False)
+
+
+def test_thirty_one_minutes_without_input_shows_the_card(data, no_config):
+    _ledger(data, NOW - 1860, target="gm", said="gm, fix it")
+    _task(data, "t1", "gm", NOW - 1000)
+    one = A.build(data, [], [], scan=no_secrets, agent="gm", now=NOW)
+    assert (one["away_for_s"], one["show"]) == (1860, True)
+    assert [m["text"] for m in one["moved"]] == ["Done: task t1 (gm)"] and one["summary"]["text"]
+
+
+def test_the_threshold_comes_from_orchestra_toml_and_a_bad_value_keeps_thirty_minutes(data, tmp_path, monkeypatch):
+    _ledger(data, NOW - 300, target="gm")
+    _config(tmp_path, monkeypatch, "[away]\nmin_away_s = 60\n")
+    assert A.build(data, [], [], scan=no_secrets, now=NOW)["show"] is True
+    # no ORCHESTRA_CONFIG: <ORCHESTRA_ROOT>/orchestra.toml, as the other readers of [push] etc. (r1 SHOULD-FIX 5)
+    _config(tmp_path, monkeypatch, "[away]\nmin_away_s = 120\n", via_root=True)
+    assert A.min_away_s() == 120
+    for bad in ("[away]\nmin_away_s = -5\n", "[away]\nmin_away_s = \"soon\"\n", "[away]\nmin_away_s = true\n",
+                "[away]\nmin_away_s = 60.0\n", "[away\n", ""):
+        _config(tmp_path, monkeypatch, bad)
+        assert A.min_away_s() == 1800, bad
+        assert A.build(data, [], [], scan=no_secrets, now=NOW)["show"] is False
+
+
+def test_only_your_own_input_counts(data, no_config):
+    """An automated send, an agent answering its own menu, or a bare fleet-bearer menu answer (which an agent can
+    make: r1 BLOCKER) is not you."""
+    _ledger(data, NOW - 4000, target="gm", said="gm, fix it")
+    _row(data, {"kind": "message", "at": _iso(NOW - 60), "target": "gm", "said": "x", "person": False})
+    _row(data, {"kind": "message", "at": _iso(NOW - 55), "target": "gm", "said": "x"})        # no mark: not you
+    _row(data, {"session": "gm", "at": _iso(NOW - 50), "by": "gm", "surface": None}, "menu-answers.jsonl")
+    _row(data, {"session": "gm", "at": _iso(NOW - 45), "by": None, "device": None, "surface": None},
+         "menu-answers.jsonl")
+    assert A.build(data, [], [], scan=no_secrets, now=NOW)["away_for_s"] == 4000
+    # your answer to a live menu from the web, or from a paired device, is you
+    # a web row that names nobody is not evidence it was you (grok first pass on 05965452)
+    _row(data, {"session": "gm", "at": _iso(NOW - 40), "by": None, "surface": "web"}, "menu-answers.jsonl")
+    _row(data, {"session": "gm", "at": _iso(NOW - 35), "by": "  ", "surface": "web"}, "menu-answers.jsonl")
+    assert A.build(data, [], [], scan=no_secrets, now=NOW)["away_for_s"] == 4000
+    _row(data, {"session": "gm", "at": _iso(NOW - 30), "by": "shaw", "surface": "web"}, "menu-answers.jsonl")
+    assert A.build(data, [], [], scan=no_secrets, now=NOW)["away_for_s"] == 30
+    _row(data, {"session": "gm", "at": _iso(NOW - 20), "by": None, "device": "dev_7:iPhone"}, "menu-answers.jsonl")
+    assert A.build(data, [], [], scan=no_secrets, now=NOW)["away_for_s"] == 20
+    _answer(data, "apr_a", NOW - 10, agent="gm")
+    assert A.build(data, [], [], scan=no_secrets, now=NOW)["away_for_s"] == 10
+
+
+def test_your_send_is_found_behind_many_automated_rows_and_a_ledger_rotation(data, no_config):
+    """r1 SHOULD-FIX 2: 200+ automated rows after your send, and a rotation right after it."""
+    _ledger(data, NOW - 100, target="gm", said="gm, fix it")
+    for i in range(300):
+        _row(data, {"kind": "message", "at": _iso(NOW - 99 + i * 0.1), "target": "gm", "said": "continue",
+                    "person": False})
+    assert A.build(data, [], [], scan=no_secrets, now=NOW)["away_for_s"] == 100
+    os.replace(data / "state" / "operator-actions.jsonl", data / "state" / "operator-actions.jsonl.1")
+    _row(data, {"kind": "message", "at": _iso(NOW - 5), "target": "gm", "said": "continue", "person": False})
+    assert A.build(data, [], [], scan=no_secrets, now=NOW)["away_for_s"] == 100
+
+
+def test_an_open_terminal_or_a_live_call_is_you_right_now(data, no_config):
+    """r1 SHOULD-FIX 3 + 4: typing in a live terminal or talking on a call is input until it ends."""
+    _ledger(data, NOW - 5000, target="gm")
+    term = {"kind": "terminal", "target": "gm", "device": "dev_7:iPhone", "surface": "phone", "person": True}
+    _row(data, dict(term, event="open", at=_iso(NOW - 2400)))
+    assert A.build(data, [], [], scan=no_secrets, now=NOW)["away_for_s"] == 0       # 40 min in a terminal: you
+    _row(data, dict(term, event="close", at=_iso(NOW - 600)))
+    assert A.build(data, [], [], scan=no_secrets, now=NOW)["away_for_s"] == 600
+    _row(data, dict(term, event="open", at=_iso(NOW - 13 * 3600), target="pm-x"))   # a dropped socket, long ago
+    assert A.build(data, [], [], scan=no_secrets, now=NOW)["away_for_s"] == 600
+    _row(data, dict(term, event="open", at=_iso(NOW - 100), person=False, target="ops"))   # automation's terminal
+    assert A.build(data, [], [], scan=no_secrets, now=NOW)["away_for_s"] == 600
+    _call(data, "c1", NOW - 2100, status="live")                                    # 35 min into a call
+    assert A.build(data, [], [], scan=no_secrets, now=NOW)["away_for_s"] == 0
+
+
+def test_a_call_journal_stuck_live_ages_out(data, no_config):
+    """grok first pass on 05965452: a journal left at status live (the call ended, the journal was never closed)
+    must not hold the card back for ever."""
+    _ledger(data, NOW - 30000, target="gm")
+    _call(data, "c-stuck", NOW - A.CALL_LIVE_MAX_S - 60, status="live")
+    assert A.build(data, [], [], scan=no_secrets, now=NOW)["away_for_s"] == A.CALL_LIVE_MAX_S + 60
+    _call(data, "c-now", NOW - 600, status="live")                                  # a real call in progress
+    assert A.build(data, [], [], scan=no_secrets, now=NOW)["away_for_s"] == 0
+
+
+def test_with_show_false_a_down_agent_is_held_back_too(data, no_config):
+    """grok first pass on 05965452: the clear of down_now is exercised with a seat that IS down."""
+    agents = [{"id": "seat", "state": "crashed"}]
+    _ledger(data, NOW - 300, target="seat")
+    held = A.build(data, agents, [], scan=no_secrets, now=NOW)
+    assert held["show"] is False and held["down_now"] == []
+    shown = A.build(data, agents, [], scan=no_secrets, now=NOW + 1800)
+    assert shown["show"] is True and [d["agent"] for d in shown["down_now"]] == ["seat"]
+
+
+def test_no_input_ever_shows_the_welcome_card(data, no_config):
+    out = A.build(data, [], [], scan=no_secrets)
+    assert (out["away_for_s"], out["show"]) == (None, True)
+
+
+# ---- Shaw rule 2 (12-02, gm msg_c42ae0dc): the card says what happened since you last LOOKED ---------------
+
+def test_since_counts_from_your_last_look_not_your_last_message(data, no_config):
+    """His last message was hours ago; he last looked an hour ago. Only what moved after the look is news, and the
+    anchor (what you last said) is unchanged."""
+    _ledger(data, NOW - 20000, target="gm", said="gm, fix it")
+    _task(data, "old", "gm", NOW - 10000)                       # before the look: he saw it
+    _task(data, "new", "gm", NOW - 1000)                        # after the look: news
+    full = A.build(data, [], [], scan=no_secrets, agent="gm", now=NOW)
+    assert full["moved_count"] == 2 and full["since"] is None
+    looked = A.build(data, [], [], scan=no_secrets, agent="gm", now=NOW, since=NOW - 3600)
+    assert [m["text"] for m in looked["moved"]] == ["Done: task new (gm)"]
+    assert looked["anchor"]["said"] == "gm, fix it" and looked["since"] == A.iso(NOW - 3600)
+    assert looked["summary"]["text"] == "Done: task new (gm)."                # its own window, never the anchor's cache
+    future = A.build(data, [], [], scan=no_secrets, agent="gm", now=NOW, since=NOW + 60)
+    assert future["moved_count"] == 2 and future["since"] is None              # a since ahead of now: the anchor
+
+
+def test_cards_filed_for_you_and_cards_you_answered_since_are_listed(data, monkeypatch):
+    monkeypatch.setattr(A, "min_away_s", lambda: 0)                   # the window, not the threshold, is under test
+    _ledger(data, NOW - 20000, target="gm")
+    _answer(data, "apr_before", NOW - 9000, agent="gm")               # answered before the look
+    _answer(data, "apr_after", NOW - 500, agent="gm")                 # answered after it
+    _answer(data, "apr_other", NOW - 400, agent="pm-x")               # another agent's
+    _answer(data, "apr_self", NOW - 300, agent="gm", by="gm")         # the agent's own gate: not you
+    pending = [_card(data, "apr_wait", "gm", NOW - 200), _card(data, "apr_old", "gm", NOW - 9000),
+               dict(_card(data, "apr_rot", "gm", NOW - 100), question="gm moved to generation 156")]
+    one = A.build(data, [], pending, scan=no_secrets, agent="gm", now=NOW, since=NOW - 3600)
+    assert [(c["id"], c["state"]) for c in one["cards"]] == [("apr_wait", "waiting"), ("apr_after", "answered")]
+    fleet = A.build(data, [], pending, scan=no_secrets, now=NOW, since=NOW - 3600)
+    assert [c["id"] for c in fleet["cards"]] == ["apr_wait", "apr_other", "apr_after"]
+    monkeypatch.setattr(A, "min_away_s", lambda: 1800)                # input 400 s ago: held back, cards too
+    held = A.build(data, [], pending, scan=no_secrets, agent="gm", now=NOW, since=NOW - 3600)
+    assert held["show"] is False and held["cards"] == []
+
+
+# ---- rule 2: one builder for the web and the apps -- replies, links, in_short (ios-watch-dev msg_e8c2a0b3) --------
+
+REPLIES3 = [{"ts": "2026-12-02T21:10:00Z", "text": "**#802 is live.** The strip no longer lists rotations."},
+            {"ts": "2026-12-02T21:20:00Z", "text": "Merged #806. Proof: [PR 806](https://github.com/o/r/pull/806)."},
+            {"ts": "2026-12-02T21:40:00Z", "text": "Card filed; see https://example.test/away?x=1."}]
+
+
+def test_three_replies_and_a_card_after_since_are_listed_and_never_nothing_moved(data, monkeypatch):
+    """gm's red test: 3 gm replies + 1 card after `since` -> 3 replies listed, not "Nothing moved"."""
+    monkeypatch.setattr(A, "min_away_s", lambda: 0)
+    _ledger(data, NOW - 20000, target="gm", said="gm, fix it")
+    asked = []
+    fn = lambda agent, start: asked.append((agent, start)) or {"ok": True, "replies": REPLIES3, "count": 3,
+                                                                 "partial": False}
+    out = A.build(data, [], [_card(data, "apr_1", "gm", NOW - 100)], scan=no_secrets, agent="gm-g7", now=NOW,
+                  since=NOW - 3600, replies_fn=fn)
+    # the seat, from the look; then from your action, for the anchor's outcome (the look came after it)
+    assert asked == [("gm", NOW - 3600), ("gm", NOW - 20000)]
+    assert [r["one_line"] for r in out["replies"]] == [
+        "Card filed; see https://example.test/away?x=1.", "Merged #806. Proof: PR 806.",
+        "#802 is live. The strip no longer lists rotations."]
+    assert out["deliverables"] == [{"title": "example.test/away?x=1", "url": "https://example.test/away?x=1"},
+                                   {"title": "PR 806", "url": "https://github.com/o/r/pull/806"}]
+    assert out["in_short"] == "Since you last looked: 3 answers, 1 card waiting on you and 2 links."
+    assert out["summary"]["text"] == "gm asks: gm needs you."      # the rules sentence names what moved: kept
+    assert "Nothing moved" not in json.dumps(out)
+    # with no card in the window, the rules sentence would say "Nothing moved": in_short replaces it
+    alone = A.build(data, [], [], scan=no_secrets, agent="gm", now=NOW, since=NOW - 3600, replies_fn=fn)
+    assert alone["summary"]["text"] == alone["in_short"] == "Since you last looked: 3 answers and 2 links."
+
+
+def test_without_since_replies_count_from_your_last_message_and_the_fleet_card_reads_no_chat(data, monkeypatch):
+    monkeypatch.setattr(A, "min_away_s", lambda: 0)
+    _ledger(data, NOW - 20000, target="gm")
+    asked = []
+    fn = lambda agent, start: asked.append(start) or {"ok": True, "replies": [], "count": 0, "partial": False}
+    quiet = A.build(data, [], [], scan=no_secrets, agent="gm", now=NOW, replies_fn=fn)
+    assert asked == [NOW - 20000]
+    assert quiet["in_short"] == "Nothing moved since then." and quiet["summary"]["text"] == "Nothing moved since then."
+    fleet = A.build(data, [], [], scan=no_secrets, now=NOW, replies_fn=fn)
+    assert asked == [NOW - 20000] and fleet["replies"] == []
+
+
+def test_replies_it_could_not_read_never_read_as_nothing_moved(data, monkeypatch):
+    monkeypatch.setattr(A, "min_away_s", lambda: 0)
+    _ledger(data, NOW - 20000, target="gm")
+    for broken in (lambda a, s: None, lambda a, s: 1 / 0, lambda a, s: {"ok": True, "replies": "x"}):
+        out = A.build(data, [], [], scan=no_secrets, agent="gm", now=NOW, replies_fn=broken)
+        assert out["replies"] == [] and out["in_short"] == "Couldn't read this chat's replies just now."
+        assert out["replies_partial"] is True
+        assert out["summary"]["text"] == out["in_short"]
+
+
+def test_held_back_reads_no_chat_and_carries_no_replies(data, no_config):
+    _ledger(data, NOW - 60, target="gm")
+    calls = []
+    out = A.build(data, [], [], scan=no_secrets, agent="gm", now=NOW,
+                  replies_fn=lambda a, s: calls.append(a) or {"ok": True, "replies": REPLIES3, "count": 3})
+    assert out["show"] is False and calls == []
+    assert (out["replies"], out["deliverables"], out["in_short"], out["replies_count"]) == ([], [], None, 0)
+
+
+def test_replies_cap_at_twenty_newest_and_the_count_keeps_the_total(data, monkeypatch):
+    monkeypatch.setattr(A, "min_away_s", lambda: 0)
+    _ledger(data, NOW - 20000, target="gm")
+    many = [{"ts": f"2026-12-02T21:{10 + i:02d}:00Z", "text": f"reply {i}"} for i in range(25)]
+    out = A.build(data, [], [], scan=no_secrets, agent="gm", now=NOW,
+                  replies_fn=lambda a, s: {"ok": True, "replies": many, "count": 60, "partial": True})
+    assert len(out["replies"]) == 20 and out["replies"][0]["one_line"] == "reply 24"
+    assert (out["replies_count"], out["replies_partial"]) == (60, True)
+
+
+def test_one_line_keeps_issue_numbers_and_snake_case():
+    assert A.one_line("## Done: #803 adds away_for_s") == "Done: #803 adds away_for_s"
+    assert A.one_line("> - **Live:** `show` is true") == "Live: show is true"
+    assert A.one_line("```\ncode\n```") == "code"
+    assert len(A.one_line("x" * 200)) == 140
+
+
+# ---- grok delta on 00e90552 + gm trims (12-02) ---------------------------------------------------------------
+
+def test_the_headline_counts_answers_and_the_rows_stay_complete(data, monkeypatch):
+    monkeypatch.setattr(A, "min_away_s", lambda: 0)
+    _ledger(data, NOW - 20000, target="gm")
+    nine = [{"ts": f"2026-12-02T21:{10 + i:02d}:00Z", "text": f"line {i}"} for i in range(9)]
+    out = A.build(data, [], [], scan=no_secrets, agent="gm", now=NOW,
+                  replies_fn=lambda a, s: {"ok": True, "replies": nine, "count": 9, "answers": 3, "partial": False})
+    assert len(out["replies"]) == 9 and (out["replies_count"], out["replies_answers"]) == (9, 3)
+    assert out["in_short"] == "Since you last looked: 3 answers."
+
+
+def test_a_since_window_or_a_held_card_writes_no_summary_file(data, monkeypatch):
+    summaries = data / "state" / "away-summary"
+    _ledger(data, NOW - 20000, target="gm")
+    _task(data, "t1", "gm", NOW - 100)
+    monkeypatch.setattr(A, "min_away_s", lambda: 0)
+    brain = []
+    for i in range(5):                                             # five looks, five different since values
+        A.build(data, [], [], scan=no_secrets, agent="gm", now=NOW, since=NOW - 3600 - i, write_brain=lambda *a: brain.append(a))
+    assert not summaries.exists() or list(summaries.iterdir()) == []
+    assert brain == []
+    monkeypatch.setattr(A, "min_away_s", lambda: 10 ** 9)          # held back
+    A.build(data, [], [], scan=no_secrets, agent="gm", now=NOW, write_brain=lambda *a: brain.append(a))
+    assert not summaries.exists() or list(summaries.iterdir()) == []
+    assert brain == []
+    monkeypatch.setattr(A, "min_away_s", lambda: 0)                # shown, no since: the anchor's cache, as before
+    A.build(data, [], [], scan=no_secrets, agent="gm", now=NOW, write_brain=lambda *a: brain.append(a))
+    assert len(list(summaries.iterdir())) == 1 and len(brain) == 1
+
+
+def test_a_dismissed_card_is_not_listed_as_answered_and_both_time_formats_count(data, monkeypatch):
+    monkeypatch.setattr(A, "min_away_s", lambda: 0)
+    _ledger(data, NOW - 20000, target="gm")
+    con = sqlite3.connect(data / "state" / "tasks.db")
+    row = "INSERT INTO approval_requests VALUES (?,?,?,?,?,?,?,?,?,?)"
+    plus = lambda t: _dt.datetime.fromtimestamp(t, _dt.timezone.utc).isoformat()          # "+00:00", fractions
+    con.execute(row, ("apr_dis", "gm", "drop it?", None, "discarded", plus(NOW - 900), plus(NOW - 500), "web", "operator", None))
+    con.execute(row, ("apr_plus", "gm", "ok?", "yes", "answered", plus(NOW - 900), plus(NOW - 3600 + 0.4), "web", "operator", None))
+    con.execute(row, ("apr_edge", "gm", "edge?", "yes", "answered", plus(NOW - 900), plus(NOW - 3600 - 0.4), "web", "operator", None))
+    con.commit(); con.close()
+    out = A.build(data, [], [], scan=no_secrets, agent="gm", now=NOW, since=NOW - 3600)
+    assert [c["id"] for c in out["cards"]] == ["apr_plus"]            # 0.4 s after the look counts; 0.4 s before not
+
+
+def test_cards_past_the_moved_cap_are_not_counted_again_as_other_updates(data, monkeypatch):
+    monkeypatch.setattr(A, "min_away_s", lambda: 0)
+    _ledger(data, NOW - 20000, target="gm")
+    pending = [_card(data, f"apr_{i}", "gm", NOW - 100 - i) for i in range(30)]
+    out = A.build(data, [], pending, scan=no_secrets, agent="gm", now=NOW,
+                  replies_fn=lambda a, s: {"ok": True, "replies": [], "count": 0, "partial": False})
+    assert out["moved_count"] == 30 and len(out["moved"]) == A.MOVED_MAX_AGENT
+    assert "other update" not in out["in_short"]
+
+
+def test_every_answer_carries_the_threshold_shown_or_held(data, tmp_path, monkeypatch):
+    _ledger(data, NOW - 300, target="gm")
+    _config(tmp_path, monkeypatch, "[away]\nmin_away_s = 600\n")
+    held = A.build(data, [], [], scan=no_secrets, agent="gm", now=NOW)
+    shown = A.build(data, [], [], scan=no_secrets, agent="gm", now=NOW + 400)
+    assert (held["show"], held["min_away_s"]) == (False, 600) and (shown["show"], shown["min_away_s"]) == (True, 600)
+    assert A.build(data, [], [], scan=no_secrets, now=NOW)["min_away_s"] == 600          # the fleet form too
+
+
+# ---- grok delta on b63d8f42 (12-02) ----------------------------------------------------------------------
+
+def test_cards_past_the_list_cap_still_count_in_the_short_line(data, monkeypatch):
+    monkeypatch.setattr(A, "min_away_s", lambda: 0)
+    _ledger(data, NOW - 20000, target="gm")
+    pending = [_card(data, f"apr_{i}", "gm", NOW - 100 - i) for i in range(A.CARDS_MAX + 5)]
+    out = A.build(data, [], pending, scan=no_secrets, agent="gm", now=NOW, since=NOW - 3600,
+                  replies_fn=lambda a, s: {"ok": True, "replies": [], "count": 0, "partial": False})
+    assert len(out["cards"]) == A.CARDS_MAX
+    assert out["in_short"] == f"Since you last looked: {A.CARDS_MAX + 5} cards waiting on you."
+    assert not any(k.startswith("_") for k in out)
+
+
+def test_a_partial_read_that_found_nothing_never_says_nothing_moved(data, monkeypatch):
+    monkeypatch.setattr(A, "min_away_s", lambda: 0)
+    _ledger(data, NOW - 20000, target="gm")
+    out = A.build(data, [], [], scan=no_secrets, agent="gm", now=NOW,
+                  replies_fn=lambda a, s: {"ok": True, "replies": [], "count": 0, "partial": True})
+    assert out["in_short"] == "Couldn't read all of this chat's replies just now."
+    assert out["summary"]["text"] == out["in_short"] and out["replies_partial"] is True
+
+
+def test_a_screen_card_with_no_presence_row_still_lists_the_cards_since_the_look(data, monkeypatch):
+    monkeypatch.setattr(A, "min_away_s", lambda: 0)
+    out = A.build(data, [], [_card(data, "apr_s", "gm", NOW - 100)], mode="screen", scan=no_secrets, agent="gm",
+                  now=NOW, since=NOW - 3600,
+                  replies_fn=lambda a, s: {"ok": True, "replies": [], "count": 0, "partial": False})
+    assert out["reason"] == "no_presence_yet"
+    assert [c["id"] for c in out["cards"]] == ["apr_s"]
+    assert out["in_short"] == "Since you last looked: 1 card waiting on you."
+
+
+# ---- the anchor's outcome comes from what the chat answered (gm msg_178a190d 12-03, Shaw: "a lie") ----------------
+
+ACK = ("Got it: checking prod for the onboarding flow and turning sign-ups on if it is ready.\n\n⤷ continuing")
+FINAL = "Yes: onboarding is live on prod. Sign-ups are on and /signup answers 200; I texted you the link."
+
+
+def _from(replies):
+    """A replies_fn over a fixed chat: the replies after `start`, as the API's GET /api/agents/<id>/replies does."""
+    def fn(agent, start):
+        got = [r for r in replies if A.epoch(r["ts"]) > start]
+        return {"ok": True, "replies": got, "count": len(got), "partial": False}
+    return fn
+
+
+def test_an_ack_then_the_final_reply_reads_done_with_the_answer_never_still_working(data, monkeypatch):
+    """The 12-03 case: the turn's first reply was the ack, the same turn answered later, and the seat is busy with
+    later work when you look. The outcome is the answer, not the pane state."""
+    monkeypatch.setattr(A, "min_away_s", lambda: 0)
+    _ledger(data, NOW - 7200, target="pm-x", said="Is the onboarding flow fully deployed to prod?")
+    chat = [{"ts": _iso(NOW - 7190), "text": ACK}, {"ts": _iso(NOW - 6900), "text": FINAL}]
+    out = A.build(data, [{"id": "pm-x", "state": "working"}], [], scan=no_secrets, agent="pm-x", now=NOW,
+                  replies_fn=_from(chat))
+    o = out["anchor"]["outcome"]
+    assert o["state"] == "done" and o["answer"].startswith("Yes: onboarding is live on prod.")
+    assert o["answered_at"] == _iso(NOW - 6900)
+    assert not out["in_short"].startswith("Nothing moved")
+
+
+def test_the_answer_from_a_later_generation_after_a_swap_counts(data, monkeypatch):
+    """A swap mid-thread: the ack came from the blue, the answer from the green. The replies are the root's stitched
+    chat (asked for the seat root), so the green's answer is the outcome. Asked from your action even though you
+    looked after it."""
+    monkeypatch.setattr(A, "min_away_s", lambda: 0)
+    _ledger(data, NOW - 7200, target="pm-x-g6", said="Is the onboarding flow fully deployed to prod?")
+    asked = []
+    chat = [{"ts": _iso(NOW - 7190), "text": ACK}, {"ts": _iso(NOW - 3000), "text": FINAL}]
+    fn = _from(chat)
+    out = A.build(data, [{"id": "pm-x", "state": "working"}], [], scan=no_secrets, agent="pm-x-g7", now=NOW,
+                  since=NOW - 1000, replies_fn=lambda a, s: asked.append((a, s)) or fn(a, s))
+    assert [a for a, _s in asked] == ["pm-x", "pm-x"]                   # the root, never a generation's session
+    assert out["anchor"]["outcome"]["state"] == "done"
+    assert out["replies"] == [] and out["in_short"] == "Nothing new since you last looked."
+
+
+def test_ack_only_replies_leave_a_busy_seat_working_and_a_waiting_card_wins(data, monkeypatch):
+    monkeypatch.setattr(A, "min_away_s", lambda: 0)
+    _ledger(data, NOW - 7200, target="pm-x")
+    ack_only = _from([{"ts": _iso(NOW - 7190), "text": ACK}])
+    out = A.build(data, [{"id": "pm-x", "state": "working"}], [], scan=no_secrets, agent="pm-x", now=NOW,
+                  replies_fn=ack_only)
+    assert out["anchor"]["outcome"]["state"] == "working" and "answer" not in out["anchor"]["outcome"]
+    unknown = A.build(data, [], [], scan=no_secrets, agent="pm-x", now=NOW, replies_fn=ack_only)
+    assert unknown["anchor"]["outcome"]["state"] == "working"         # an ack says it started
+    card = _card(data, "apr_w", "pm-x", NOW - 100)
+    waiting = A.build(data, [{"id": "pm-x", "state": "working"}], [card], scan=no_secrets, agent="pm-x", now=NOW,
+                      replies_fn=_from([{"ts": _iso(NOW - 6900), "text": FINAL}]))
+    assert waiting["anchor"]["outcome"]["state"] == "waiting_on_you"
+
+
+def test_unreadable_replies_leave_the_outcome_as_the_pane_says(data, monkeypatch):
+    monkeypatch.setattr(A, "min_away_s", lambda: 0)
+    _ledger(data, NOW - 7200, target="pm-x")
+    out = A.build(data, [{"id": "pm-x", "state": "working"}], [], scan=no_secrets, agent="pm-x", now=NOW,
+                  replies_fn=lambda a, s: None)
+    assert out["anchor"]["outcome"]["state"] == "working"
+
+
+def test_is_ack_reads_only_the_last_line():
+    assert A.is_ack(ACK) and A.is_ack("ok\n⤷ continuing\n\n")
+    assert not A.is_ack(FINAL) and not A.is_ack("⤷ continuing was the marker; here is the answer.") and not A.is_ack("")
+
+
+# ---- grok first pass on f4493225 (12-03) --------------------------------------------------------------------------
+
+def test_a_look_before_the_action_never_takes_an_earlier_reply_as_its_answer(data, monkeypatch):
+    monkeypatch.setattr(A, "min_away_s", lambda: 0)
+    _ledger(data, NOW - 7200, target="pm-x")
+    chat = [{"ts": _iso(NOW - 7500), "text": "An answer to something you asked before."}]
+    out = A.build(data, [{"id": "pm-x", "state": "working"}], [], scan=no_secrets, agent="pm-x", now=NOW,
+                  since=NOW - 8000, replies_fn=_from(chat))
+    assert out["anchor"]["outcome"]["state"] == "working" and "answer" not in out["anchor"]["outcome"]
+
+
+def test_an_empty_window_from_a_look_never_says_nothing_moved_anywhere(data, monkeypatch):
+    monkeypatch.setattr(A, "min_away_s", lambda: 0)
+    _ledger(data, NOW - 7200, target="pm-x")
+    out = A.build(data, [], [], scan=no_secrets, agent="pm-x", now=NOW, since=NOW - 1000, replies_fn=_from([]))
+    assert out["in_short"] == out["summary"]["text"] == "Nothing new since you last looked."
+    assert "Nothing moved" not in json.dumps(out)
+
+
+def test_a_failed_or_partial_read_from_a_look_still_says_so(data, monkeypatch):
+    monkeypatch.setattr(A, "min_away_s", lambda: 0)
+    _ledger(data, NOW - 7200, target="pm-x")
+    failed = A.build(data, [], [], scan=no_secrets, agent="pm-x", now=NOW, since=NOW - 1000, replies_fn=lambda a, s: None)
+    assert failed["in_short"] == failed["summary"]["text"] == "Couldn't read this chat's replies just now."
+    partial = A.build(data, [], [], scan=no_secrets, agent="pm-x", now=NOW, since=NOW - 1000,
+                      replies_fn=lambda a, s: {"ok": True, "replies": [], "count": 0, "partial": True})
+    assert partial["in_short"] == "Couldn't read all of this chat's replies just now."
+
+
+def test_a_progress_reply_rides_a_working_outcome_and_ack_only_overrides_a_done_pane(data, monkeypatch):
+    monkeypatch.setattr(A, "min_away_s", lambda: 0)
+    _ledger(data, NOW - 7200, target="pm-x")
+    progress = "Sign-ups are on; now checking /signup on prod.\n\n⤷ continuing"
+    done_pane = [{"id": "pm-x", "state": "idle", "last_used_ts": NOW - 100}]          # the pane alone would say done
+    out = A.build(data, done_pane, [], scan=no_secrets, agent="pm-x", now=NOW,
+                  replies_fn=_from([{"ts": _iso(NOW - 7190), "text": ACK}, {"ts": _iso(NOW - 7000), "text": progress}]))
+    o = out["anchor"]["outcome"]
+    assert o["state"] == "working" and o["progress"] == "Sign-ups are on; now checking /signup on prod."
+
+
+def test_a_partial_read_never_reads_as_a_count(data, monkeypatch):
+    # ios-watch-dev via gm msg_e6c71d1d (12-03): live bodies had replies_partial true while in_short said "N answers";
+    # older replies may exist, so the number is a floor
+    monkeypatch.setattr(A, "min_away_s", lambda: 0)
+    _ledger(data, NOW - 20000, target="gm")
+    three = [{"ts": f"2026-12-02T21:{10 + i:02d}:00Z", "text": f"reply {i}"} for i in range(3)]
+    part = A.build(data, [], [], scan=no_secrets, agent="gm", now=NOW,
+                   replies_fn=lambda a, s: {"ok": True, "replies": three, "count": 3, "answers": 3, "partial": True})
+    assert part["in_short"] == "Since you last looked: at least 3 answers."
+    one = A.build(data, [], [], scan=no_secrets, agent="gm", now=NOW,
+                  replies_fn=lambda a, s: {"ok": True, "replies": three[:1], "count": 1, "answers": 1, "partial": True})
+    assert one["in_short"] == "Since you last looked: at least 1 answer."
+    whole = A.build(data, [], [], scan=no_secrets, agent="gm", now=NOW,
+                    replies_fn=lambda a, s: {"ok": True, "replies": three, "count": 3, "answers": 3, "partial": False})
+    assert whole["in_short"] == "Since you last looked: 3 answers."
+    assert A.in_short(3) == "Since you last looked: 3 answers."
+
+
+# ---- gm msg_440adb90 (12-04, Shaw on pm-intentmagic: "is still wrong") ---------------------------------------------
+# His look came after his question (since 20:07:46Z > anchor 20:07:24Z). The read from his look timed out (a cold chat
+# parse on a busy API), the read from his question then hit the cache that parse left and returned the answer: the
+# strip said "Couldn't read this chat's replies just now." over an outcome of "done", with 2 answers since his look.
+
+def _cold_then_warm(chat, cold_start):
+    """The API as measured 20:54:22Z: the first read from `cold_start` fails (timeout), every later read answers."""
+    calls, fn = [], _from(chat)
+
+    def replies(agent, start):
+        calls.append(start)
+        if start == cold_start and calls.count(start) == 1:
+            return None
+        return fn(agent, start)
+    return replies, calls
+
+
+def test_a_look_after_the_question_whose_first_read_timed_out_reads_again_and_counts_the_answers(data, monkeypatch):
+    monkeypatch.setattr(A, "min_away_s", lambda: 0)
+    _ledger(data, NOW - 7200, target="pm-x", said="Also, remember the role based permissions issue?")
+    chat = [{"ts": _iso(NOW - 7170), "text": "Yes. On Oct 30 you ruled that client / partner roles split."},
+            {"ts": _iso(NOW - 5550), "text": "The Plus server deploy is 230 of 357 functions done."}]
+    since = NOW - 7180
+    fn, calls = _cold_then_warm(chat, since)
+    out = A.build(data, [{"id": "pm-x", "state": "working"}], [], scan=no_secrets, agent="pm-x", now=NOW,
+                  since=since, replies_fn=fn)
+    assert out["anchor"]["outcome"]["state"] == "done"
+    assert out["replies_unread"] is False and out["replies_partial"] is False
+    assert out["replies_count"] == 2 and out["in_short"] == "Since you last looked: 2 answers."
+    assert "Couldn't read" not in json.dumps(out)
+    assert calls == [since, NOW - 7200, since]                      # look, question, look again (the cache is warm)
+
+
+def test_when_only_the_question_read_answers_the_look_counts_from_it_as_a_floor(data, monkeypatch):
+    monkeypatch.setattr(A, "min_away_s", lambda: 0)
+    _ledger(data, NOW - 7200, target="pm-x")
+    chat = [{"ts": _iso(NOW - 7170), "text": "Yes: the roles split per account."},
+            {"ts": _iso(NOW - 5550), "text": "The deploy is half done."}]
+    since = NOW - 7180
+    wide = _from(chat)
+    out = A.build(data, [], [], scan=no_secrets, agent="pm-x", now=NOW, since=since,
+                  replies_fn=lambda a, s: None if s == since else wide(a, s))
+    assert out["anchor"]["outcome"]["state"] == "done"
+    assert out["replies_unread"] is False and out["replies_partial"] is True
+    assert [r["one_line"] for r in out["replies"]] == ["The deploy is half done.", "Yes: the roles split per account."]
+    assert out["in_short"] == "Since you last looked: at least 1 answer."        # turns unknown: a floor, never 0
+    assert "Nothing" not in out["in_short"]
+
+
+def test_a_read_that_never_answers_says_unread_and_never_nothing(data, monkeypatch):
+    monkeypatch.setattr(A, "min_away_s", lambda: 0)
+    _ledger(data, NOW - 7200, target="pm-x")
+    out = A.build(data, [{"id": "pm-x", "state": "working"}], [], scan=no_secrets, agent="pm-x", now=NOW,
+                  since=NOW - 7180, replies_fn=lambda a, s: None)
+    assert out["replies_unread"] is True and out["replies_partial"] is True
+    assert out["in_short"] == "Couldn't read this chat's replies just now."
+    assert out["anchor"]["outcome"]["state"] == "working"            # no "done" from a read nobody got
+    ok = A.build(data, [], [], scan=no_secrets, agent="pm-x", now=NOW, since=NOW - 7180, replies_fn=_from([]))
+    assert ok["replies_unread"] is False
+    monkeypatch.setattr(A, "min_away_s", lambda: 10 ** 9)
+    held = A.build(data, [], [], scan=no_secrets, agent="pm-x", now=NOW, replies_fn=_from([]))
+    assert held["show"] is False and held["replies_unread"] is False
+
+
+def test_without_a_look_a_failed_first_read_is_answered_by_the_second_and_not_asked_a_third_time(data, monkeypatch):
+    monkeypatch.setattr(A, "min_away_s", lambda: 0)
+    _ledger(data, NOW - 7200, target="pm-x")
+    fn, calls = _cold_then_warm([{"ts": _iso(NOW - 7170), "text": FINAL}], NOW - 7200)
+    out = A.build(data, [], [], scan=no_secrets, agent="pm-x", now=NOW, replies_fn=fn)
+    assert calls == [NOW - 7200, NOW - 7200]
+    assert out["replies_unread"] is False and out["replies_count"] == 1 and out["anchor"]["outcome"]["state"] == "done"

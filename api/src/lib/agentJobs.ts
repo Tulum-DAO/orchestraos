@@ -99,8 +99,9 @@ function noticeOutcome(text: string): { status: JobStatus; reason?: string } {
 }
 
 /** Every job in one Claude Code log, in the order they started. `now` decides a ScheduleWakeup's end. */
-export function parseJobs(lines: readonly string[], now: number = Date.now()): Job[] {
+export function parseJobs(lines: readonly string[], now: number = Date.now(), prior: readonly Job[] = []): Job[] {
   const jobs = new Map<string, Job & { awaitNotice?: boolean; launched?: boolean; wakeUntil?: number }>();
+  for (const j of prior) jobs.set(j.id, { ...j });
   const finish = (id: string, status: JobStatus, ts: string | null, uuid: unknown, reason?: string) => {
     const j = jobs.get(id);
     if (!j || j.status !== 'running') return;
@@ -216,18 +217,47 @@ export function trayJobs(jobs: Job[], keepDone = 20, now: number = Date.now()): 
   return [...running, ...done];
 }
 
-// Parsed per file while it is unchanged: the tray polls.
-const cache = new Map<string, { sig: string; jobs: Job[] }>();
+// Parsed per file while it is unchanged; grown files are read from the last complete-line offset only.
+const cache = new Map<string, { sig: string; ino: number; offset: number; jobs: Job[] }>();
+
+function completeLinesFrom(text: string): { lines: string[]; leftoverBytes: number } {
+  if (!text) return { lines: [], leftoverBytes: 0 };
+  if (text.endsWith('\n')) return { lines: text.slice(0, -1).split('\n'), leftoverBytes: 0 };
+  const i = text.lastIndexOf('\n');
+  if (i < 0) return { lines: [], leftoverBytes: Buffer.byteLength(text, 'utf-8') };
+  return { lines: text.slice(0, i).split('\n'), leftoverBytes: Buffer.byteLength(text.slice(i + 1), 'utf-8') };
+}
 
 /** The jobs in one transcript file, re-read only when it changes. A ScheduleWakeup's end depends on the clock, so
- *  running wakeups are settled on each read. */
+ *  running wakeups are settled on each read. Appends are parsed on top of the last map (no full-file reread). */
 export function jobsInFile(path: string, now: number = Date.now()): Job[] {
   const st = fs.statSync(path);
   const sig = `${st.ino}:${st.mtimeMs}:${st.size}`;
   const hit = cache.get(path);
   if (hit && hit.sig === sig && !hit.jobs.some((j) => j.status === 'running' && j.kind === 'wait')) return hit.jobs;
-  const jobs = parseJobs(fs.readFileSync(path, 'utf-8').split('\n'), now);
-  cache.set(path, { sig, jobs });
+  let jobs: Job[];
+  let offset: number;
+  if (hit && hit.ino === st.ino && st.size >= hit.offset) {
+    const add = st.size - hit.offset;
+    let text = '';
+    if (add > 0) {
+      const fd = fs.openSync(path, 'r');
+      try {
+        const buf = Buffer.alloc(add);
+        fs.readSync(fd, buf, 0, add, hit.offset);
+        text = buf.toString('utf-8');
+      } finally { fs.closeSync(fd); }
+    }
+    const { lines, leftoverBytes } = completeLinesFrom(text);
+    jobs = parseJobs(lines, now, hit.jobs);
+    offset = st.size - leftoverBytes;
+  } else {
+    const raw = fs.readFileSync(path, 'utf-8');
+    const { lines, leftoverBytes } = completeLinesFrom(raw);
+    jobs = parseJobs(lines, now);
+    offset = st.size - leftoverBytes;
+  }
+  cache.set(path, { sig, ino: st.ino, offset, jobs });
   if (cache.size > 64) cache.delete(cache.keys().next().value as string);
   return jobs;
 }

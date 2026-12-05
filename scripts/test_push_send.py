@@ -332,6 +332,23 @@ def test_a_filed_card_with_options_pushes_its_buttons(env):
         assert post["body"]["free_text"] is True
 
 
+def test_the_push_send_line_logs_the_category_and_buttons_sent(env, caplog):
+    """gm 12-03: pushes showed only Open and the server log could not say what was sent."""
+    _register(PHONE)
+    rid = env.ledger.create(from_agent="builder", question="Ship it?", worker_kind="pane", kind="menu",
+                            options=["Ship", "Hold", "Other / Write-in..."],
+                            menu={"question": "Ship it?", "options": [
+                                {"n": "1", "label": "Ship", "input_kind": "direct"},
+                                {"n": "2", "label": "Hold", "input_kind": "direct"},
+                                {"n": "3", "label": "Other / Write-in...", "input_kind": "free_text"}]})
+    with caplog.at_level("INFO"):
+        _send({"card_id": rid})
+    line = next(r.getMessage() for r in caplog.records if r.getMessage().startswith("push/send {"))
+    logged = json.loads(line[len("push/send "):])
+    assert (logged["category"], logged["options"], logged["free_text"], logged["fallback"]) == \
+        ("card.options", 2, True, None)
+
+
 def test_an_approve_card_pushes_approve_deny(env):
     _register(PHONE)
     _send({"card_id": _card(env.ledger)})

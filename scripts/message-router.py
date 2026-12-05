@@ -41,6 +41,19 @@ CODE_ROOT = Path(os.environ.get("ORCHESTRA_ROOT") or Path(__file__).resolve().pa
 sys.path.insert(0, str(CODE_ROOT))   # msg_store.py + scripts.identity_store are code, not data
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from msg_store import MessageStore  # noqa: E402
+
+
+def _msg_store_cli() -> Path:
+    """The msg_store.py a send runs and a "To reply:" line names: CODE_ROOT's, else this file's own checkout's.
+    Send-time delivery and the down-page run this file inside the SENDER's process, and a sender started by an
+    overlay cron carries ORCHESTRA_ROOT=<overlay>, a tree with no msg_store.py (gm msg_ccce6b41, 12-03)."""
+    for root in (CODE_ROOT, Path(__file__).resolve().parent.parent):
+        if (root / "msg_store.py").is_file():
+            return root / "msg_store.py"
+    return CODE_ROOT / "msg_store.py"
+
+
+MSG_STORE_CLI = _msg_store_cli()
 # G1/G3 charter predicate lives in ONE importable home (lane_charter) so the
 # send side (gm's G3 leg-1) and this receipt side share the SAME rule — a
 # hyphenated module name is why a second copy was the only alternative.
@@ -303,7 +316,7 @@ def _send_page(to: str, subject: str, body: str) -> None:
     if to == OWNER_CHANNEL:
         telegram(f"{subject}\n{body}")
         return
-    r = subprocess.run([sys.executable, str(CODE_ROOT / "msg_store.py"), "send",
+    r = subprocess.run([sys.executable, str(MSG_STORE_CLI), "send",
                         "--from", "message-router", "--to", to,
                         "--subject", subject, "--body", body],
                        capture_output=True, text=True, timeout=30)
@@ -959,6 +972,24 @@ def deliver_now_waiver(session: str):
         return deliver_now.active_waiver(ORCHESTRA_DIR, session)
     except Exception:  # noqa: BLE001 — no waiver is the safe answer
         return None
+
+
+def deliver_now_waiver_for(session: str, msg_id: str):
+    """The waiver in force for this session if it covers this row (a chip's press names one message), else None."""
+    rec = deliver_now_waiver(session)
+    try:
+        import deliver_now
+        return rec if deliver_now.waives(rec, msg_id) else None
+    except Exception:  # noqa: BLE001 — no waiver is the safe answer
+        return None
+
+
+def deliver_now_session_wide(rec) -> bool:
+    try:
+        import deliver_now
+        return deliver_now.session_wide(rec)
+    except Exception:  # noqa: BLE001 — unknown = not session-wide, the narrow answer
+        return False
 
 
 def claude_mid_turn_safe(session: str) -> bool:
@@ -2200,7 +2231,7 @@ def format_injection(msg, store) -> str:
     return (
         f"[MSG from {msg['from_agent']} | {msg['priority']}]{prefix_str} "
         f"{(msg.get('subject') or 'message')[:80]} — Read {msg_file} and act on it. "
-        f"To reply: python3 {CODE_ROOT / 'msg_store.py'} send "
+        f"To reply: python3 {MSG_STORE_CLI} send "
         f"--from YOUR_AGENT_ID --to {msg['from_agent']} --type reply "
         f"--subject 're: {(msg.get('subject') or '')[:40]}' --body 'your reply'"
     )
@@ -2426,6 +2457,57 @@ def _identity_note(seat: str, agent: str | None) -> str:
             f"'{agent}'. The probe measures the pane, the count is the agent's mail.\n")
 
 
+def _session_generation_retired(session: str, db_path=None) -> bool:
+    """True when `session` is a '<root>-gN' / '-genN' generation session whose generations row is retired: a blue
+    the swap retired and renamed, whose agent exits on purpose. Its outage is the swap, never a page (gm msg_71f8f4d6,
+    12-03: every swap paged gm and the owner [DOWN] for the old generation). Fails OPEN to False (page as before) on
+    any read error or a name that is no generation's."""
+    m = re.match(r"^(.+)-g(?:en)?(\d+)$", session or "")
+    if not m:
+        return False
+    try:
+        c = sqlite3.connect(f"file:{db_path or _registry_db_path()}?mode=ro", uri=True, timeout=3)
+        try:
+            row = c.execute("SELECT retired_at FROM generations WHERE root=? AND generation=? "
+                            "ORDER BY id DESC LIMIT 1", [m.group(1), int(m.group(2))]).fetchone()
+        finally:
+            c.close()
+        return bool(row and row[0])
+    except Exception:  # noqa: BLE001 - unreadable DB = no signal: page as before
+        return False
+
+
+#: A boot alias is not paged DOWN this long after its generation was promoted: the swap renames its pane to the root
+#: moments after the promotion, so a probe in between reads the alias as gone (gm msg_1121ecc1, 12-03).
+PROMOTED_ALIAS_GRACE_S = 300
+
+
+def _promoted_alias_head(session: str, now: float, db_path=None):
+    """(live_session, seconds_since_promotion or None) when `session` is a '<root>-gN' / '-genN' boot alias whose
+    generation is its root's CANONICAL head: a promoted green, whose pane the swap renames to the root. The canonical
+    row names the session the seat lives in now. None for any other name, and on any read error (page as before)."""
+    m = re.match(r"^(.+)-g(?:en)?(\d+)$", session or "")
+    if not m:
+        return None
+    try:
+        c = sqlite3.connect(f"file:{db_path or _registry_db_path()}?mode=ro", uri=True, timeout=3)
+        try:
+            row = c.execute("SELECT c.tmux_session, g.promoted_at FROM canonical c "
+                            "JOIN generations g ON g.id = c.generation_id WHERE c.root = ? AND g.generation = ?",
+                            [m.group(1), int(m.group(2))]).fetchone()
+        finally:
+            c.close()
+    except Exception:  # noqa: BLE001 - unreadable DB = no signal: page as before
+        return None
+    if not row:
+        return None
+    try:
+        ago = now - datetime.fromisoformat(str(row[1]).replace("Z", "+00:00")).timestamp()
+    except (TypeError, ValueError):
+        ago = None
+    return (row[0] or session), ago
+
+
 def page_seat_down(down_state: dict, seat: str, held: int, now: float,
                    first_seen_down: float, agent: str | None = None) -> bool:
     """PAGE that `seat` is down, to its escalation — never to itself. Carries the facts so the
@@ -2439,6 +2521,26 @@ def page_seat_down(down_state: dict, seat: str, held: int, now: float,
             rec["test_quiet_logged"] = True
             log(f"[down-page] {seat} is a test seat: not paged")
         return False
+    if _session_generation_retired(seat):
+        if not rec.get("retired_quiet_logged"):
+            rec["retired_quiet_logged"] = True
+            log(f"[down-page] {seat} is a retired generation (the swap ended it): not paged")
+        return False
+    # A promoted green's boot alias: the probe reads the pane the swap is renaming. Never paged in the first minutes
+    # after the promotion; after that, only when the session the canonical row names is down too.
+    head = _promoted_alias_head(seat, now)
+    if head:
+        live, ago = head
+        if ago is not None and ago < PROMOTED_ALIAS_GRACE_S:
+            if not rec.get("promoted_quiet_logged"):
+                rec["promoted_quiet_logged"] = True
+                log(f"[down-page] {seat} was promoted {int(ago)}s ago (its pane moves to {live}): not paged")
+            return False
+        if live != seat and not seat_is_down(live):
+            if not rec.get("promoted_quiet_logged"):
+                rec["promoted_quiet_logged"] = True
+                log(f"[down-page] {seat} is a promoted alias; the seat answers as {live}: not paged")
+            return False
     if now - rec.get("paged_at", 0) < DOWN_PAGE_REPEAT_S:
         return False
     rec["paged_at"] = now
@@ -3334,7 +3436,7 @@ def main():
             # cycle (second lands mid-render of the first). (spec round-1 fix)
             if session in delivered_to:
                 continue  # one message per session per cycle
-            _dn = deliver_now_waiver(session)
+            _dn = deliver_now_waiver_for(session, msg["id"])
             _dn_waived = []
             if now - cooldowns.get(session, 0) < COOLDOWN_SECONDS:
                 if not _dn:
@@ -3497,7 +3599,10 @@ def main():
             # through to the normal path unchanged.
             # A Deliver-now mid-turn delivery goes through the singles path only, where the
             # composer is re-checked right before the claim; the digest path injects without it.
+            # A chip's press waives its own row only: the digest would paste every other stale row with it
+            # (Claude gate on #848), so a row let through by a per-message waiver goes alone.
             if "mid-turn" not in _dn_waived and session not in _digest_attempted \
+                    and not (_dn_waived and not deliver_now_session_wide(_dn)) \
                     and is_digest_session(session):
                 _digest_attempted.add(session)
                 try:

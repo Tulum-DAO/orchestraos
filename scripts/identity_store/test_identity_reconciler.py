@@ -448,3 +448,193 @@ def test_reconciler_guards_green_post_pass(od):
     assert any("guard" in a.lower() for a in alarms)
     # NEVER auto-revert: seatI's post-pass state is untouched by the red guard result
     assert _status(od, "seatI") == "online"
+
+
+# ---------------------------------------------------------------------------
+# Birth window: a seat younger than SID_BIRTH_WINDOW_S is not resolvable yet.
+# Log it, do not alarm, do not write. Older than the window: the alarm stands.
+# A green alias `{root}-g{N}` reads its spawn time from the provisional row.
+# A seat with no spawned_at falls back to the tmux session's creation time.
+# ---------------------------------------------------------------------------
+
+def _set_spawned(od, root, iso):
+    c = orchestra_db.get_connection(str(od / "state" / "orchestra-registry.db"))
+    try:
+        c.execute("UPDATE generations SET spawned_at=? WHERE root=?", (iso, root))
+        c.commit()
+    finally:
+        c.close()
+
+
+def test_a_seat_younger_than_the_birth_window_is_not_alarmed(od):
+    conn = orchestra_db.get_connection(str(od / "state" / "orchestra-registry.db"))
+    _seed_seat(conn, "young", status="online", tmux="young")
+    _seed_seat(conn, "old", status="online", tmux="old")
+    conn.close()
+    now = 1_796_187_651.0
+    _set_spawned(od, "young", "2026-12-02T05:00:34.285609+00:00")
+    _set_spawned(od, "old", "2026-12-02T04:50:00Z")
+    alarms = []
+    rep = identity_reconciler.sid_resolve_pass(
+        str(od), apply=True, live_roots={"young", "old"},
+        resolve_registry={"claude": lambda root: None},
+        register_sid_fn=lambda root: None, now_fn=lambda: now,
+        send_fn=lambda subj, body: alarms.append(body))
+    assert rep["too_young"] == ["young"]
+    assert rep["unresolved"] == ["old"]
+    assert not any("young" in a for a in alarms)
+    assert any("old" in a and "UNRESOLVABLE" in a.upper() for a in alarms)
+    log = (od / "logs" / "identity-reconciler.log").read_text()
+    assert "young" in log and "too young" in log
+
+
+def test_an_unreadable_spawn_time_keeps_the_alarm(od):
+    conn = orchestra_db.get_connection(str(od / "state" / "orchestra-registry.db"))
+    _seed_seat(conn, "odd", status="online", tmux="odd")
+    conn.close()
+    _set_spawned(od, "odd", "not-a-time")
+    alarms = []
+    rep = identity_reconciler.sid_resolve_pass(
+        str(od), apply=True, live_roots={"odd"},
+        resolve_registry={"claude": lambda root: None},
+        register_sid_fn=lambda root: None, now_fn=lambda: 1_796_187_651.0,
+        send_fn=lambda subj, body: alarms.append(body))
+    assert rep["too_young"] == [] and rep["unresolved"] == ["odd"]
+    assert any("odd" in a for a in alarms)
+
+
+def test_a_spawn_time_in_the_future_keeps_the_alarm(od):
+    conn = orchestra_db.get_connection(str(od / "state" / "orchestra-registry.db"))
+    _seed_seat(conn, "skew", status="online", tmux="skew")
+    conn.close()
+    _set_spawned(od, "skew", "2026-12-02T05:10:00Z")
+    alarms = []
+    rep = identity_reconciler.sid_resolve_pass(
+        str(od), apply=True, live_roots={"skew"},
+        resolve_registry={"claude": lambda root: None},
+        register_sid_fn=lambda root: None, now_fn=lambda: 1_796_187_651.0,
+        send_fn=lambda subj, body: alarms.append(body))
+    assert rep["too_young"] == [] and rep["unresolved"] == ["skew"]
+    assert any("skew" in a for a in alarms)
+
+
+def _seed_green_alias(od, root, gen, spawned_iso):
+    conn = orchestra_db.get_connection(str(od / "state" / "orchestra-registry.db"))
+    try:
+        _seed_seat(conn, root, status="online", tmux=root, gen=gen - 1)
+        conn.execute(
+            "INSERT INTO generations (root, generation, model, spawned_at) VALUES (?,?,?,?)",
+            (root, gen, "claude-sonnet-5-5", spawned_iso))
+        alias = f"{root}-g{gen}"
+        _seed_seat(conn, alias, status="online", tmux=alias)
+        conn.execute("UPDATE generations SET spawned_at=NULL WHERE root=?", (alias,))
+        conn.commit()
+    finally:
+        conn.close()
+    return alias
+
+
+def test_a_young_green_alias_reads_its_spawn_time_from_the_provisional_row(od):
+    alias = _seed_green_alias(od, "writer", 6, "2026-12-02T10:30:18.606972+00:00")
+    alarms = []
+    rep = identity_reconciler.sid_resolve_pass(
+        str(od), apply=True, live_roots={alias},
+        resolve_registry={"claude": lambda root: None},
+        register_sid_fn=lambda root: None, now_fn=lambda: 1_796_207_424.79,
+        send_fn=lambda subj, body: alarms.append(body))
+    assert rep["too_young"] == [alias] and rep["unresolved"] == []
+    assert alarms == []
+
+
+def test_an_old_green_alias_keeps_the_alarm(od):
+    alias = _seed_green_alias(od, "writer", 6, "2026-12-02T10:00:00Z")
+    alarms = []
+    rep = identity_reconciler.sid_resolve_pass(
+        str(od), apply=True, live_roots={alias},
+        resolve_registry={"claude": lambda root: None},
+        register_sid_fn=lambda root: None, now_fn=lambda: 1_796_207_424.79,
+        send_fn=lambda subj, body: alarms.append(body))
+    assert rep["too_young"] == [] and rep["unresolved"] == [alias]
+    assert any(alias in a for a in alarms)
+
+
+def test_an_alias_shaped_root_without_a_provisional_row_keeps_the_alarm(od):
+    conn = orchestra_db.get_connection(str(od / "state" / "orchestra-registry.db"))
+    _seed_seat(conn, "lone-g3", status="online", tmux="lone-g3")
+    conn.execute("UPDATE generations SET spawned_at=NULL WHERE root='lone-g3'")
+    conn.commit()
+    conn.close()
+    alarms = []
+    rep = identity_reconciler.sid_resolve_pass(
+        str(od), apply=True, live_roots={"lone-g3"},
+        resolve_registry={"claude": lambda root: None},
+        register_sid_fn=lambda root: None, now_fn=lambda: 1_796_207_424.79,
+        send_fn=lambda subj, body: alarms.append(body))
+    assert rep["too_young"] == [] and rep["unresolved"] == ["lone-g3"]
+    assert any("lone-g3" in a for a in alarms)
+
+
+def test_card_hygiene_step_finds_modules_beside_the_symlink_target(tmp_path, monkeypatch, capsys):
+    import sys
+    scripts_dir = os.path.dirname(os.path.dirname(os.path.abspath(identity_reconciler.__file__)))
+    link = os.path.join(scripts_dir, "card_hygiene.py")
+    od = tmp_path / "od"
+    monkeypatch.setattr(sys, "path", list(sys.path))
+    for m in ("card_hygiene", "seat_identity_probe_dep"):
+        monkeypatch.delitem(sys.modules, m, raising=False)
+    identity_reconciler._card_hygiene_step(str(od))
+    assert capsys.readouterr().out == ""
+
+    tree = tmp_path / "tree"
+    tree.mkdir()
+    (tree / "seat_identity_probe_dep.py").write_text("VALUE = 1\n")
+    (tree / "card_hygiene.py").write_text(
+        "import seat_identity_probe_dep\n"
+        "RAN = []\n"
+        "def run_for_orchestra(d):\n    RAN.append(d)\n")
+    os.symlink(tree / "card_hygiene.py", link)
+    try:
+        for m in ("card_hygiene", "seat_identity_probe_dep"):
+            monkeypatch.delitem(sys.modules, m, raising=False)
+        identity_reconciler._card_hygiene_step(str(od))
+        assert "step failed" not in capsys.readouterr().out
+        assert sys.modules["card_hygiene"].RAN == [str(od)]
+    finally:
+        os.unlink(link)
+
+
+def _seed_fresh(od, root):
+    conn = orchestra_db.get_connection(str(od / "state" / "orchestra-registry.db"))
+    _seed_seat(conn, root, status="online", tmux=root, runtime="claude")
+    conn.execute("UPDATE generations SET spawned_at=NULL WHERE root=?", (root,))
+    conn.commit()
+    conn.close()
+
+
+def _pass_with_session_created(od, root, created):
+    alarms = []
+    rep = identity_reconciler.sid_resolve_pass(
+        str(od), apply=True, live_roots={root},
+        resolve_registry={"claude": lambda r: None},
+        register_sid_fn=lambda r: None, now_fn=lambda: 1_796_250_000.0,
+        send_fn=lambda subj, body: alarms.append(body),
+        session_created_fn=lambda s: created)
+    return rep, alarms
+
+
+def test_a_fresh_seat_without_spawned_at_is_young_by_its_tmux_session(od):
+    _seed_fresh(od, "freshseat")
+    rep, alarms = _pass_with_session_created(od, "freshseat", 1_796_250_000.0 - 6)
+    assert rep["too_young"] == ["freshseat"] and rep["unresolved"] == [] and alarms == []
+
+
+def test_an_old_session_without_spawned_at_keeps_the_alarm(od):
+    _seed_fresh(od, "oldseat")
+    rep, alarms = _pass_with_session_created(od, "oldseat", 1_796_250_000.0 - 600)
+    assert rep["too_young"] == [] and rep["unresolved"] == ["oldseat"] and alarms
+
+
+def test_no_session_and_no_spawned_at_keeps_the_alarm(od):
+    _seed_fresh(od, "goneseat")
+    rep, alarms = _pass_with_session_created(od, "goneseat", None)
+    assert rep["unresolved"] == ["goneseat"] and alarms

@@ -10,6 +10,10 @@ interface PendingSendsState {
   /** The operator rows each open conversation last showed, for the send-time snapshot. */
   rows: Record<string, Row[]>;
   add: (p: PendingSend) => void;
+  /** The server answered a bubble. Clearing `accepted` starts its idle-backstop life from now. */
+  update: (agentId: string, id: string, patch: Partial<Pick<PendingSend, 'kind' | 'text' | 'pointer' | 'reason' | 'tooltip' | 'accepted' | 'unconfirmed'>>) => void;
+  /** Nothing was sent: the bubble goes. */
+  remove: (agentId: string, id: string) => void;
   /** The conversation's rows changed: remember them, and retire the bubbles they confirm. */
   setRows: (agentId: string, rows: Row[]) => void;
   /** The agent's live state changed: the idle backstop. */
@@ -27,6 +31,20 @@ export const usePendingSends = create<PendingSendsState>((set) => ({
     const rows = s.rows[p.agentId];
     if (rows && visiblePending([p], rows).length === 0) return {};
     return { byAgent: { ...s.byAgent, [p.agentId]: [...(s.byAgent[p.agentId] ?? []), p] } };
+  }),
+  update: (agentId, id, patch) => set((s) => {
+    const cur = s.byAgent[agentId];
+    if (!cur?.some((p) => p.id === id)) return {};
+    const next = cur.map((p) => (p.id !== id ? p
+      : ((p.kind === 'sending' && patch.kind && patch.kind !== 'sending') || (p.accepted && 'accepted' in patch && !patch.accepted))
+        ? { ...p, ...patch, sawBusy: false, createdAt: Date.now() }
+        : { ...p, ...patch }));
+    return { byAgent: { ...s.byAgent, [agentId]: next } };
+  }),
+  remove: (agentId, id) => set((s) => {
+    const cur = s.byAgent[agentId];
+    if (!cur) return {};
+    return { byAgent: { ...s.byAgent, [agentId]: cur.filter((p) => p.id !== id) } };
   }),
   setRows: (agentId, rows) => set((s) => {
     const cur = s.byAgent[agentId] ?? [];

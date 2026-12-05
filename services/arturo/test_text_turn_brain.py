@@ -260,3 +260,54 @@ def test_with_no_brain_chosen_the_identity_is_still_the_default(P):
     P.brain = P._brain.RuntimeBrain("claude", "claude", runner=default_runner)
     P.text_turn("which model are you", "c-id2")
     assert "thinking with Claude" in got["sys"]
+
+
+# ---- record=False (the native after-call answer posts the reply itself): ANY brain's failure is an error -----------
+
+def test_record_false_a_default_brain_that_raises_is_a_502_not_its_snag_apology(P):
+    def raises(**kw):
+        raise RuntimeError("upstream 500")
+    P.brain.complete = raises
+    code, body = P.text_turn("hello", "c20", record=False)
+    assert code == 502 and body["error"] == "brain_failed" and "snag" not in json.dumps(body)
+    assert _rows(P, "c20") == 0
+    code, body = P.text_turn("hello", "c21")                   # an ordinary turn: today's prose, recorded
+    assert code == 200 and "snag" in body["reply_text"] and _rows(P, "c21") == 2
+
+
+def test_record_false_a_default_cli_brain_that_fails_is_a_502(P):
+    def boom(spec, timeout):
+        raise RuntimeError("cli exploded")
+    P.brain = P._brain.RuntimeBrain("claude", "claude", model="", runner=boom)     # the default: not strict
+    code, body = P.text_turn("hello", "c22", record=False)
+    assert code == 502 and body["error"] == "brain_failed" and _rows(P, "c22") == 0
+    code, body = P.text_turn("hello", "c23")
+    assert code == 200 and _rows(P, "c23") == 2
+
+
+def test_record_false_an_empty_reply_after_a_tool_is_a_502_not_sorry_i_lost_that(P, monkeypatch):
+    n = {"i": 0}
+
+    def complete(**kw):
+        n["i"] += 1
+        if n["i"] == 1:
+            return P._brain.make_response(None, [P._brain._tool_call("knowledge", {"query": "x"}, "c1")])
+        return P._brain.make_response("", None, "stop")              # the follow-up AND its retry: empty
+    P.brain.complete = complete
+    monkeypatch.setattr(P, "execute_tool", lambda *a, **k: "a result")
+    code, body = P.text_turn("hello", "c24", record=False)
+    assert code == 502 and body["error"] == "empty_response" and "lost that" not in json.dumps(body), body
+    assert _rows(P, "c24") == 0
+
+
+def test_record_false_no_brain_configured_is_a_502(P):
+    P.brain = P._brain.NullBrain()
+    code, body = P.text_turn("hello", "c25", record=False)
+    assert code == 502 and body["error"] == "no_brain" and "think yet" not in json.dumps(body)
+    assert P.text_turn("hello", "c26")[0] == 200                     # an ordinary turn: today's prose
+
+
+def test_record_false_a_cli_brain_that_garbles_twice_is_a_502(P):
+    P.brain = P._brain.RuntimeBrain("claude", "claude", model="", runner=lambda spec, timeout: "<function_calls><invoke name=\"\">")
+    code, body = P.text_turn("hello", "c27", record=False)
+    assert code == 502 and body["error"] == "brain_failed" and "garbled" not in json.dumps(body), body

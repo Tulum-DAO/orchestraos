@@ -83,7 +83,7 @@ const PROCS: Record<string, { tasks: Record<string, string>; fds?: Record<string
 const PANES: Record<string, string> = { [CLAUDE_SEAT]: '100 %7 1\n', [GEMINI_SEAT]: '100 %8 1\n', [GROK_SEAT]: '200 %9 1\n' };
 const calls = { tmux: 0, fdScans: 0 };
 setPaneProbeDeps({
-  tmux: (args) => { calls.tmux++; const s = PANES[args[args.indexOf('-t') + 1]]; if (!s) throw new Error('no session'); return s; },
+  tmux: () => { calls.tmux++; return Object.entries(PANES).map(([name, row]) => `1 ${row.trim()} ${name}\n`).join(''); },
   readText: (p) => {
     let m = p.match(/^\/proc\/(\d+)\/task\/(\d+)\/children$/);
     if (m && PROCS[m[1]]?.tasks[m[2]] !== undefined) return PROCS[m[1]].tasks[m[2]];

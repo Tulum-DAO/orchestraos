@@ -552,7 +552,7 @@ def _evidence(r):
 
 # The menu column parser lives in menu_parse (dependency-free, so approval.py's pending feed can use it
 # without importing this module). Kept under its old name for every caller here and in tests.
-from menu_parse import parse_menu as _menu  # noqa: E402
+from menu_parse import parse_menu as _menu, pane_question as _pane_question, q_norm as _q_norm_shared  # noqa: E402
 
 
 # §1a answer-payload validation matrix. Returns an error string (→ 400) or
@@ -964,6 +964,22 @@ def _perm_digest(session, question, context=""):
     return hashlib.sha256((session + "|" + menu_identity(question, context)).encode()).hexdigest()[:16]
 
 
+def _menu_card_key(session, capture):
+    """The op_key menu_bridge files this menu's card under, so a client can tie the live menu to its card by id,
+    not by question text (gm msg_a03c24a8). Keyed on the detector's own capture, as the bridge keys it. None for a
+    menu kind the bridge never files (a permission prompt: its id is instance_id; a codex or answer-in-terminal
+    menu) and for part 2+ of a multi-part question, whose question is not the one its card was keyed on. A key can
+    still match no pending row (the bridge skipped that seat, or re-uses an answered row inside its re-card guard):
+    a client links only to a PENDING card with this op_key."""
+    if not isinstance(capture, dict) or not capture.get("question"):
+        return None
+    if capture.get("kind") == "permission" or capture.get("menu_family") == "codex" \
+            or capture.get("answer_in_terminal") is True or (capture.get("part_index") or 0) > 0:
+        return None
+    from menu_bridge_core import menu_op_key
+    return menu_op_key(session, capture["question"], capture.get("context") or "")
+
+
 def _mark_instance_answered(session, question, context=""):
     """Record that the current (session,question) permission prompt was ANSWERED.
     An answer is a CONFIRMED dismissal, so we flip phase->gone IMMEDIATELY (not
@@ -1259,7 +1275,9 @@ def _pending_rows(request):
     unchanged) and the attention detector. `request` None (the detector): no client capability gate and no
     served-instance bookkeeping, since no client is being served."""
     store = ApprovalStore(); store.migrate()
-    rows = store.pending_to_notify()
+    # A secure form (kind 'secret_form') is filled in on the web dashboard only: the native apps cannot take a value
+    # yet, and a card they cannot answer would only show buttons that are refused.
+    rows = [r for r in store.pending_to_notify() if r.get("kind") != "secret_form"]
     out = [{"id": r["id"], "from_agent": r["from_agent"], "question": r["question"],
             "options": _options_n_str(
                 json.loads(r["options"]) if isinstance(r["options"], str) else r["options"]),
@@ -1476,6 +1494,11 @@ def apply_answer(store, rid, answer, *, text=None, option_n=None,
             except Exception as e:  # noqa: BLE001 — answer durable even if resume hiccups
                 print(f"[watch_gateway] human_task resume failed for {rid}: {e}", file=sys.stderr)
         return {"ok": True, "status": 200, "applied": applied, "id": rid}
+    # A secure form takes its value only through the form (POST /api/secrets/<id>/submit -> secret_store.py), never
+    # an answer: an Approve, a pick or words here would close it with nothing stored. The card's X still cancels it.
+    if _r0 is not None and _r0.get("kind") == "secret_form":
+        return {"ok": False, "status": 400, "error": "secret_form_needs_the_form",
+                "why": "Enter it in the secure form on the dashboard, or dismiss the card.", "id": rid}
     if _r0 is not None and answer in ("done", "cant", "snooze"):
         return {"ok": False, "status": 400,
                 "error": "done|cant|snooze are human_task-only verbs", "id": rid}
@@ -1781,6 +1804,9 @@ async def handle_history(request):
     store = ApprovalStore(); store.migrate()
     rows = store.history(limit)
     out = [{"id": r["id"], "from_agent": r["from_agent"], "question": r["question"],
+            # A menu card whose question was filled from the agent's log (menu_bridge._fill_full_question): the slice
+            # the pane showed, which is what a live menu carries. None otherwise. Additive.
+            "question_visible": (_menu(r) or {}).get("question_visible"),
             "options": json.loads(r["options"]) if isinstance(r["options"], str) else r["options"],
             "created_at": r["created_at"], "answered_at": r.get("answered_at"),
             "answer": r.get("answer"), "answer_text": r.get("answer_text"),
@@ -1823,13 +1849,45 @@ async def handle_history(request):
     return _json({"ok": True, "history": out})
 
 
+# A card id as agents write it in chat: its prefix + the 8-hex head of the full id (apr_539091a7 for
+# apr_539091a7_93834637). A card chip opens the card by that short form (Shaw order 2026-12-03, gm msg_d2959ffb).
+_SHORT_CARD_ID = re.compile(r"^(apr|qnr)_[0-9a-f]{8}$")
+_SHORT_ID_MAX_IDS = 5   # at most this many ids in a short id's 409; "more": true says the list is cut
+
+
+def _resolve_card_id(db_path, table, cid):
+    """The full id a card reference names: (full_id, None) for a full id (passed through; the store's get() decides)
+    or a short id with exactly one card; (None, None) when no card has that head; (None, [ids]) when more than one
+    does. `table` is a fixed table name from the caller, never request text."""
+    if not _SHORT_CARD_ID.match(cid or ""):
+        return cid, None
+    import sqlite3
+    c = sqlite3.connect(db_path, timeout=30)
+    try:
+        # GLOB on a literal prefix walks the id index; the head is hex, so it holds no GLOB metacharacters.
+        ids = [r[0] for r in c.execute(f"SELECT id FROM {table} WHERE id GLOB ? ORDER BY id LIMIT ?",
+                                         (cid + "_*", _SHORT_ID_MAX_IDS + 1))]
+    finally:
+        c.close()
+    if len(ids) > 1:
+        return None, ids
+    return (ids[0] if ids else None), None
+
+
+def _many_ids(ids):
+    """A short id's 409 body: the first ids, and whether there were more."""
+    return {"ids": ids[:_SHORT_ID_MAX_IDS], "more": len(ids) > _SHORT_ID_MAX_IDS}
+
+
 async def handle_approval_detail(request):
-    """One full ledger row, any status — the iOS detail screen (pending or past)."""
+    """One full ledger row, any status — the iOS detail screen (pending or past). Takes a short id too."""
     if not _authorized(request):
         return _json({"ok": False, "error": "unauthorized"}, status=401)
-    rid = request.match_info.get("id", "")
     store = ApprovalStore(); store.migrate()
-    row = store.get(rid)
+    rid, many = _resolve_card_id(store.db_path, "approval_requests", request.match_info.get("id", ""))
+    if many:
+        return _json({"ok": False, "error": "more than one card has that id", **_many_ids(many)}, status=409)
+    row = store.get(rid) if rid else None
     if not row:
         return _json({"ok": False, "error": "not found"}, status=404)
     if isinstance(row.get("options"), str):
@@ -3357,8 +3415,10 @@ def compute_agents():
     out, seen = [], set()
     perm_present = set()
     agent_start = {}
+    read_at = {}
     for sess in _tmux_session_names():
         seen.add(sess)
+        read_at[sess] = _time_now()
         st = ast.get_agent_status(sess)
         agent_start[sess] = _proc_start_epoch(((st.get("process") or {}) if isinstance(st, dict) else {}).get("pid"))
         _pm = st.get("pending_menu") if isinstance(st, dict) else None
@@ -3385,6 +3445,8 @@ def compute_agents():
             "provider": _str_or_none((st.get("process") or {}).get("runtime")),
             "tmux_session": sess,
             "unregistered": sess not in sess_meta,
+            # When this seat's status was read (epoch s): a hook event after it is newer (overlay_hook_events).
+            "state_read_at": read_at[sess],
             # v2 detector additive fields (agent-state-truth 2026-08-09)
             "confidence": st.get("confidence"),
             "state_age_s": st.get("state_age_s"),
@@ -3433,6 +3495,7 @@ def compute_agents():
         })
 
     get_pane = getattr(ast, "get_pane_id", None)
+    panes = {}
 
     def _pane_event(sess):
         if not callable(get_pane):
@@ -3440,10 +3503,13 @@ def compute_agents():
         pane = (get_pane(sess) or "").lstrip("%")
         if not pane:
             return None
+        panes[sess] = pane
         ev = _load_json(ORCH_DIR / "state" / "agent-events" / "panes" / f"{pane}.json")
         return ev if _hook_event_is_current(ev, agent_start.get(sess), sess in agent_start) else None
 
     _stamp_recency_and_subagents(out, _pane_event)
+    _AGENT_PANES.clear()
+    _AGENT_PANES.update(panes)
     _stamp_last_user_message(out)
     _stamp_lineage(out, reg_agents)
     _stamp_chips(out, {name: meta for name, meta in sess_meta.values()})
@@ -3841,6 +3907,87 @@ async def handle_usage(request):
     return _json({"ok": True, "usage": rows, "as_of": _usage_cache["at"]})
 
 
+def _time_now():
+    import time as _time
+    return _time.time()
+
+
+# session -> pane id (no '%') from the last sweep, so a served row can find its seat's hook-event file.
+_AGENT_PANES: dict = {}
+# Hook states a served row takes over from the sweep. Only these two: a Notification's 'waiting_permission'
+# carries no menu, and SessionEnd's 'stopped' is the sweep's to judge.
+_HOOK_OVERLAY_STATES = {"working": "working", "idle": "idle"}
+
+
+def overlay_hook_events(rows, read_event, pending_cards=None, now=None):
+    """The /agents rows with each seat's NEWEST hook event laid over a sweep that read it earlier.
+
+    /agents serves the last sweep while the next one (~6 s for the fleet) runs, so a seat that went idle
+    -> working read 'idle' for that long (recording 12-03 10:21, gm msg_2b8e4a45: Shaw's message landed,
+    the rail dropped gm out of WORKING for 2.5 s). The hook event is the push truth the next sweep will
+    agree with: UserPromptSubmit/PreToolUse/PostToolUse/PreCompact -> working, Stop/SessionStart -> idle.
+    Only an event written AFTER the row's own read (state_read_at) wins; an older one is already in it. A row the
+    sweep read as waiting, or with a menu, is served as swept: only a screen read takes a menu down.
+    read_event(session, after) returns that event dict or None. Rows are copied, never changed in place
+    (the cache keeps the sweep's). Fail-open: a row that cannot be judged is served as swept."""
+    now = _time_now() if now is None else now
+    out = []
+    for r in rows:
+        try:
+            read_at = r.get("state_read_at")
+            if "confidence" not in r or not isinstance(read_at, (int, float)):
+                out.append(r)
+                continue
+            ev = read_event(r.get("tmux_session"), read_at)
+            new = _HOOK_OVERLAY_STATES.get(ev.get("state")) if isinstance(ev, dict) else None
+            ts = float(ev.get("ts") or 0) if new else 0.0
+            # Agreeing with the sweep changes nothing: its activity text is richer than the hook's. And no event hides
+            # a menu the sweep read: PreToolUse/PreCompact can fire with a dialog still on screen (grok-gm on
+            # 104d9b94), SessionStart maps to idle too, and the file is per pane, so a child `claude -p` there can
+            # write Stop or SessionStart while the seat's question is up. Only the next sweep, which reads the
+            # screen, takes a menu down (this event already started it); an answer clears it through the API.
+            if not new or ts <= read_at or r.get("state") == new or \
+                    r.get("has_pending_menu") or r.get("state") == "waiting":
+                out.append(r)
+                continue
+            tool = str(ev.get("tool") or "") if new == "working" else ""
+            o = dict(r)
+            o.update({
+                "state": new,
+                "activity": (f"Active turn ({tool})" if tool else "Active turn") if new == "working" else "",
+                "tool": tool,
+                "confidence": "hook",
+                "state_age_s": max(0, int(now - ts)),
+                "state_source": "hook",
+                "stranded_text": None,
+                "stranded_age_s": None,
+            })
+            chip = o.get("chip")
+            if isinstance(chip, dict) and chip.get("status") is not None:
+                from scripts.agent_chip import chip_status
+                cards = (pending_cards or {}).get(o.get("id"), 0)
+                o["chip"] = {**chip, "status": chip_status(new, False, cards)}
+            out.append(o)
+        except Exception:  # noqa: BLE001 — never break /agents over one row
+            out.append(r)
+    return out
+
+
+def _read_newer_hook_event(session, after):
+    """The seat's hook-event file when it was written after `after` (one stat; a read only then)."""
+    pane = _AGENT_PANES.get(session)
+    if not pane:
+        return None
+    path = ORCH_DIR / "state" / "agent-events" / "panes" / f"{pane}.json"
+    try:
+        if path.stat().st_mtime <= after:
+            return None
+    except OSError:
+        return None
+    ev = _load_json(path)
+    return ev if isinstance(ev, dict) else None
+
+
 async def handle_agents(request):
     """Stale-while-revalidate: never block a request on the ~6s fleet scan.
     Revalidation fires on the TTL OR when registry.json mtime changes (a
@@ -3860,7 +4007,13 @@ async def handle_agents(request):
             await asyncio.get_event_loop().run_in_executor(None, _refresh_agents_cache)
         else:
             asyncio.get_event_loop().run_in_executor(None, _refresh_agents_cache)
-    body = {"ok": True, "agents": _agents_cache["data"] or [], "as_of": _agents_cache["at"]}
+    rows = _agents_cache["data"] or []
+    try:
+        # The sweep's card counts as cached (never a card-store query on the event loop).
+        rows = overlay_hook_events(rows, _read_newer_hook_event, _pending_cards_cache.get("counts") or {})
+    except Exception:  # noqa: BLE001 — serve the sweep as it is
+        pass
+    body = {"ok": True, "agents": rows, "as_of": _agents_cache["at"]}
     # The same rows as GET /usage, for a caller that holds the usage verb: /agents itself is a
     # read route, and read alone does not show plan usage.
     if _may_see_usage(request):
@@ -4086,6 +4239,53 @@ def _away_scan(data: bytes):
 _AWAY_AGENT_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}")
 
 
+_AWAY_ZONED_RE = re.compile(r"(?:Z|[+-]\d{2}:?\d{2})$")
+AWAY_REPLIES_TIMEOUT_S = 2           # gm 12-02: past it the card says the replies could not be read
+# gm msg_440adb90 (12-04): one cold chat parse on a busy API took ~4 s, so a 2 s cap per read said "couldn't read" on
+# a chat that had 2 answers. Every replies read of one /away shares this budget instead (the API forwards /away with
+# 10 s, the rest of the card needs the remainder); a read starts only with AWAY_REPLIES_MIN_S left.
+AWAY_REPLIES_BUDGET_S = 7.0
+AWAY_REPLIES_MIN_S = 0.5
+
+
+def _away_replies_within(deadline, since=None):
+    """A replies_fn for one /away: each read gets what is left of the shared budget, None once too little is.
+    gm msg_0f4d1e76: an unread or partial read logs one line (agent, since, which read, elapsed) so the next one
+    names itself; "look" reads from your last look (since), "action" from your last action."""
+    import time as _time
+    n = [0]
+
+    def replies(agent, start):
+        n[0] += 1
+        t0 = _time.monotonic()
+        left = deadline - t0
+        got = None if left < AWAY_REPLIES_MIN_S else _away_replies(agent, start, timeout=left)
+        if got is None or got.get("partial"):
+            import away as AW
+            log.warning("away replies %s: agent=%s since=%s read=%d(%s) elapsed=%.2fs budget_left=%.2fs",
+                        "unread" if got is None else "partial", agent, AW.iso(start), n[0],
+                        "look" if since is not None and start == since else "action", _time.monotonic() - t0, left)
+        return got
+    return replies
+
+
+def _away_replies(agent, start, timeout=AWAY_REPLIES_TIMEOUT_S):
+    """One agent's replies since `start` (epoch) from the API's chat reader (GET /api/agents/<id>/replies, loopback,
+    redacted there): the away card's replies come from the same pipeline the chat draws with. None when unreadable.
+    Runs on the executor thread with the rest of the card."""
+    import urllib.parse
+    import urllib.request
+    import away as AW
+    url = (f"{API_URL}/api/agents/{urllib.parse.quote(agent, safe='')}/replies"
+           f"?since={urllib.parse.quote(AW.iso(start))}")
+    try:
+        with urllib.request.urlopen(url, timeout=timeout) as r:
+            body = json.loads(r.read().decode("utf-8", "replace"))
+    except Exception:  # noqa: BLE001 -- the card says it could not read them
+        return None
+    return body if isinstance(body, dict) and body.get("ok") else None
+
+
 async def handle_away(request):
     """GET /away?anchor=action|screen: the "While you were away" card (RFC 0002, scripts/away.py).
     Read scope. Uses the agents cache, as /briefing does, so it never waits on a fleet scan."""
@@ -4100,11 +4300,20 @@ async def handle_away(request):
     agent = request.query.get("agent")
     if agent is not None and not _AWAY_AGENT_RE.fullmatch(agent):
         return _json({"ok": False, "error": "agent must be an agent id"}, status=400)
+    # ?since=<iso>: count what moved from the client's last-presence time, not your last action (Shaw rule 2).
+    since_q = request.query.get("since")
+    # With a zone ("Z" or an offset): an unzoned time would be UTC here and local time in a browser's parser.
+    since = AW.epoch(since_q) if since_q and len(since_q) <= 64 and _AWAY_ZONED_RE.search(since_q) else None
+    if since_q and since is None:
+        return _json({"ok": False, "error": "since must be an ISO 8601 time with a zone"}, status=400)
     agents = _agents_cache["data"] or []
+    import time as _time
+    replies_fn = _away_replies_within(_time.monotonic() + AWAY_REPLIES_BUDGET_S, since)
 
     def _build():
         store = ApprovalStore(); store.migrate()
-        return AW.build(ORCH_DIR, agents, store.pending_to_notify(), mode=mode, scan=_away_scan, agent=agent)
+        return AW.build(ORCH_DIR, agents, store.pending_to_notify(), mode=mode, scan=_away_scan, agent=agent,
+                        since=since, replies_fn=replies_fn)
     return _json(await asyncio.get_event_loop().run_in_executor(None, _build))
 
 
@@ -5443,10 +5652,9 @@ def _current_menu(session):
     return st.get("pending_menu") if isinstance(st, dict) else None
 
 
-def _q_norm(s):
-    """Normalize a menu question for identity: collapse whitespace, drop the
-    visible truncation ellipsis."""
-    return " ".join((s or "").replace("\u2026", " ").split())
+# Normalize a menu question for identity: collapse whitespace, drop the visible truncation ellipsis.
+# Shared with menu_bridge (menu_parse.q_norm), so the bridge's fill guard and these checks cannot drift.
+_q_norm = _q_norm_shared
 
 
 def _menu_matches(session, expect_question, menu=None):
@@ -6837,7 +7045,7 @@ def _anchor_expect_questions(row):
     out = {}
     for p in (menu.get("parts") or []):
         if isinstance(p, dict) and isinstance(p.get("index"), int) and p.get("question"):
-            out[p["index"]] = p["question"]
+            out[p["index"]] = _pane_question(p)      # what that screen showed (question_visible on a filled part)
     return out
 
 
@@ -7336,8 +7544,36 @@ def _waiting_for(session):
     return deliver_now.waiting_summary(rows, holds if isinstance(holds, dict) else {}, session)
 
 
+def _pending_for_session(session, message_id):
+    """True when `message_id` is mail still pending for this session (addressed to the session or to the agent
+    registered on it), the only row a chip's Deliver now may waive."""
+    reg = _load_json(ORCH_DIR / "registry.json") or {}
+    name, _meta = _resolve_sess_meta(reg.get("agents", {}) if isinstance(reg, dict) else {}) \
+        .get(session, (session, {}))
+    with _held_store()._conn() as conn:
+        row = conn.execute("SELECT to_agent FROM messages WHERE id=? AND status='pending'", [message_id]).fetchone()
+    if row is None:
+        return False
+    # Any of the seat's names: a row parked under an earlier generation's name is forwarded to this session by the
+    # router (Claude gate + grok on #848), so its chip must not 404.
+    import away as AW
+    to = str(row[0] or "")
+    return to in (session, name) or AW.seat_root(to) in (AW.seat_root(session), AW.seat_root(name))
+
+
+_DELIVER_NOW_ID_RE = re.compile(r"^msg_[A-Za-z0-9_]{1,76}$")
+
+
+def _waiver_view(deliver_now, waiver):
+    """A waiver as /held and /deliver-now show it: `waiver` is the session-wide press only (the banner reads any
+    waiver as "delivering all" and hides its button); chip presses are listed by id in `waiver_messages`."""
+    if waiver is not None and not deliver_now.session_wide(waiver):
+        return {"waiver": None, "waiver_messages": list(waiver.get("message_ids") or [])}
+    return {"waiver": waiver}
+
+
 async def handle_held(request):
-    """GET /held?session=<s> -> {ok, count, messages, reason, waiver}."""
+    """GET /held?session=<s> -> {ok, count, messages, reason, waiver, waiver_messages?} (_waiver_view)."""
     if not _authorized(request):
         return _json({"ok": False, "error": "unauthorized"}, status=401)
     session = str(request.query.get("session", "")).strip()
@@ -7353,7 +7589,7 @@ async def handle_held(request):
         waiver = deliver_now.active_waiver(ORCH_DIR, session)
     except ValueError:
         return _json({"ok": False, "error": "bad session"}, status=400)
-    return _json({"ok": True, **out, "waiver": waiver})
+    return _json({"ok": True, **out, **_waiver_view(deliver_now, waiver)})
 
 
 def _kick_router():
@@ -7390,8 +7626,8 @@ def _kick_router_debounced():
 
 
 async def handle_deliver_now(request):
-    """POST /deliver-now {session} -> waive the soft delivery gates for that session for five
-    minutes (scripts/deliver_now.py) and run a router pass. Hard gates still hold; the reply
+    """POST /deliver-now {session, message_id?} -> waive the soft delivery gates for that session (or, with a
+    message_id, for that one pending message) for five minutes (scripts/deliver_now.py) and run a router pass. Hard gates still hold; the reply
     says what is still waiting and why."""
     if not _authorized(request):
         return _json({"ok": False, "error": "unauthorized"}, status=401)
@@ -7419,14 +7655,23 @@ async def handle_deliver_now(request):
                       "operator|interactive|app, or use a paired device"}, status=403)
     by = (principal or {}).get("label") if is_device else None
     by = by or (f"{_cls}:{_name}" if _name else _cls) or "unknown"
+    # gm msg_23eb0458: a chip's press names its message; the waiver then covers that pending row only, so a press
+    # never delivers another held message the person did not choose. No id = the session-wide press.
+    message_id = (data or {}).get("message_id")
+    if message_id is not None:
+        if not isinstance(message_id, str) or not _DELIVER_NOW_ID_RE.fullmatch(message_id):
+            return _json({"ok": False, "error": "message_id must be a msg_ id"}, status=400)
+        import asyncio
+        if not await asyncio.get_event_loop().run_in_executor(None, _pending_for_session, session, message_id):
+            return _json({"ok": False, "error": "message not pending"}, status=404)
     try:
-        waiver = deliver_now.write_waiver(ORCH_DIR, session, by)
+        waiver = deliver_now.write_waiver(ORCH_DIR, session, by, message_id=message_id)
     except ValueError:
         return _json({"ok": False, "error": "bad session"}, status=400)
     import asyncio
     kicked = _kick_router_debounced()
     out = await asyncio.get_event_loop().run_in_executor(None, _waiting_for, session)
-    return _json({"ok": True, "waiver": waiver, "router_started": kicked, **out})
+    return _json({"ok": True, **_waiver_view(deliver_now, waiver), "router_started": kicked, **out})
 
 
 def _caller_desc(request) -> str:
@@ -9471,6 +9716,9 @@ async def handle_agent_screen(request):
             _note_served(request, session, f"{_digest}:{_n}")
         else:
             _note_served(request, session, _SERVED_OTHER)
+        _key = _menu_card_key(session, st["pending_menu"])
+        if _key:
+            pm["op_key"] = _key             # the same op_key as this menu's card row (/api/approvals/unified)
         out["pending_menu"] = pm
     elif isinstance(st, dict):
         await loop.run_in_executor(None, _menu_hook_instance, session, None)   # no menu: reset the memo
@@ -11151,7 +11399,11 @@ def _push_send_blocking(card: dict, cfg) -> dict:
             with _APNS_LOCK:
                 cap.summary_failed()      # nothing arrived: the next summary sounds, and this card falls to ntfy
     got["ok"] = True
+    # What the push carried rides the line (gm 12-03); a burst summary carries no category (null).
     log.info("push/send " + json.dumps({"card": card["id"], "kind": card["kind"], "verdict": verdict,
+                                        "category": got.get("category"),
+                                        "options": got.get("options", 0), "free_text": got.get("free_text"),
+                                        "fallback": got.get("fallback"),
                                         "sent": got["sent"], "failed": got["failed"], "results": got["results"]}))
     return got
 
@@ -13119,7 +13371,10 @@ async def handle_questionnaire_detail(request):
     if not _authorized(request):
         return _json({"ok": False, "error": "unauthorized"}, status=401)
     store = QuestionnaireStore(); store.migrate()
-    d = store.get(request.match_info["id"])
+    qid, many = _resolve_card_id(store.db_path, "questionnaires", request.match_info["id"])
+    if many:
+        return _json({"ok": False, "error": "more than one questionnaire has that id", **_many_ids(many)}, status=409)
+    d = store.get(qid) if qid else None
     if not d:
         return _json({"ok": False, "error": "not found"}, status=404)
     return _json({"ok": True, "questionnaire": d})
@@ -13257,7 +13512,10 @@ def _on_screen_menu(row):
     if readable == "unreadable":
         return "unreadable"
     try:
-        return "on" if _ledger_menu_matches(session, row.get("question")) else "off"
+        # what the pane SHOWED (a filled card's question_visible), never a longer filled text: containment
+        # against the full question would call a shorter later question the same menu
+        shown = _pane_question(_menu(row)) or row.get("question")
+        return "on" if _ledger_menu_matches(session, shown) else "off"
     except Exception as e:  # noqa: BLE001 — a menu reader that cannot run (its module failed to load) is not an empty screen
         log.warning(f"discard: the menu reader failed for {row.get('id')} ({session}): {e!r}; answering unreadable")
         return "unreadable"

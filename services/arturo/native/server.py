@@ -410,6 +410,7 @@ class NativeCall:
         # must never strand a MAX_CALLS entry or skip the call report.
         self._close_task = None
         self.arturo_text = self.user_text = ""
+        self.last_ask = self.said_after_ask = ""      # the miss ledger: the last ask, and what Arturo said after it
         self._arturo_row_done = self._user_row_done = True
         self._was_speaking = False
         self._uplink_speech_s = 0.0
@@ -625,10 +626,14 @@ class NativeCall:
             was_blocked = self.gate.blocked
             self.gate.feed_transcript(frame.get("delta") or "")
             if self.gate.blocked and not was_blocked:
+                # the withdrawn utterance's earlier words are no answer either (the miss ledger, the after-call answer)
+                self.said_after_ask = unsay(self.said_after_ask,
+                                            self.gate.text[:len(self.gate.text) - len(frame.get("delta") or "")])
                 log.warning(f"native {self.binding.conversation_id}: CLAIM-UNBACKED {self.gate.blocked_text[-120:]!r}")
                 self.emit({"type": "transcript", "who": "arturo", "text": "", "new": False, "withdrawn": True})
             if not self.gate.blocked:
                 self._mark("first_transcript_s")
+                self.said_after_ask += frame.get("delta") or ""
                 self.arturo_text += frame.get("delta") or ""
                 self.emit({"type": "transcript", "who": "arturo", "text": self.arturo_text.strip(), "new": fresh})
         elif t == "session.input_transcript.delta":
@@ -641,6 +646,7 @@ class NativeCall:
                 self.user_text = ""
             self._user_row_done = False
             self.user_text += frame.get("delta") or ""
+            self.last_ask, self.said_after_ask = self.user_text, ""
             self.spend.activity()
             self.emit({"type": "transcript", "who": "user", "text": self.user_text.strip(), "new": fresh})
         elif t == "error":
@@ -1071,6 +1077,8 @@ class NativeCall:
             name, ok, text, _at = self._late_raw.get(cid, (None, False, "", 0.0))
             if name is None:
                 state = "lost"
+            elif getattr(self, "_answer_owns_ask", False):
+                state = "superseded"                                # the after-call answer covers the ask
             elif name in DETACH_TOOLS:
                 state = "gm_chat"                                   # gm's answer is gm's to post (#674)
             elif not target:
@@ -1078,9 +1086,8 @@ class NativeCall:
             elif gm_answers._may_write(self.server.thread_store(), target, self.binding.principal):
                 state = "not_owner"                                 # #687's rule: fleet, the thread's starter, or new
             else:
-                line = (f"After the call, {name} finished.\n\n" if ok else f"After the call, {name} didn't finish.\n\n")
                 seq = self.server.thread_store().append_message(
-                    target, "assistant", line + tc._redact(text or ""),
+                    target, "assistant", _after_call_line(name, ok, tc._redact(text or "")),
                     meta={"kind": "after_call", "tool": name, "call_id": cid, "conversation_id": conv},
                     principal=self.binding.principal, require_owner=True)
                 state = "posted" if seq is not None else "post_failed"
@@ -1097,6 +1104,51 @@ class NativeCall:
                 self._post_after_call(sent_since=sent_since)
         except Exception as e:  # noqa: BLE001 — never block the teardown on the archive
             log.warning(f"native {self.binding.conversation_id}: late results not posted: {e!r}")
+
+    def _answer_after_call(self, ask):
+        """On the connect pool, after the hang-up: the ask the call left on a filler ("On it:") is answered once by the
+        text Arturo and posted as ONE line in the call's page thread, under the same rule as any after-call line."""
+        conv, target = self.binding.conversation_id, self.page_thread
+        if not target:
+            log.info(f"native {conv}: AFTER-CALL-ANSWER skipped: no thread")
+            return
+        try:
+            reply = " ".join((self.server.after_call_answer(ask, target, self.binding.principal) or "").split())
+        except Exception as e:  # noqa: BLE001 — the ledger row stands; no half line
+            log.warning(f"native {conv}: AFTER-CALL-ANSWER failed: {e!r}")
+            return
+        if not reply:
+            return
+        if len(reply) > AFTER_CALL_ANSWER_MAX:
+            reply = reply[:AFTER_CALL_ANSWER_MAX].rsplit(" ", 1)[0] + " ..."
+        with self._late_lock:
+            if gm_answers._may_write(self.server.thread_store(), target, self.binding.principal):
+                log.info(f"native {conv}: AFTER-CALL-ANSWER not posted: not_owner")
+                return
+            seq = self.server.thread_store().append_message(
+                target, "assistant", "After the call: " + call_context.thread_context._redact(reply),
+                meta={"kind": "after_call_answer", "conversation_id": conv},
+                principal=self.binding.principal, require_owner=True)
+        log.info(f"native {conv}: AFTER-CALL-ANSWER {'posted' if seq is not None else 'post_failed'} "
+                 f"(thread {target[:24]})")
+        if seq is not None:
+            self._notify_after_call("After the call: " + call_context.thread_context._redact(reply))
+
+    def _notify_after_call(self, line):
+        """A posted after-call answer also reaches the operator's phone. A thread line has no push of its own (the
+        install's pushes are for cards), so it goes by the operator's Telegram, and only for the operator's own call
+        (principal 'fleet'): that chat is theirs, never another caller's. A failed send leaves the thread line."""
+        notify = self.server.after_call_notify
+        if notify is None:
+            path = "off"
+        elif self.binding.principal != "fleet":
+            path = "not_operator"
+        else:
+            try:
+                path = "telegram" if notify(line) else "telegram_failed"
+            except Exception as e:  # noqa: BLE001 — the thread line stands
+                path = f"telegram_failed ({type(e).__name__})"
+        log.info(f"native {self.binding.conversation_id}: AFTER-CALL-NOTIFY {path}")
 
     def _flush_chat_feed(self):
         """From _tick, after session.started: poll the chat every CHAT_POLL_S off the loop; send at most one stamped
@@ -1331,6 +1383,10 @@ class NativeCall:
         if self._close_task is None:
             self.closed, self.close_reason = True, reason
             self.session.deliveries_open = False               # nobody hears a note now: late results go to the thread
+            # An ask left on a filler ("On it:") is answered after the call (_answer_after_call): that answer owns it,
+            # so a tool result for it that lands after the hang-up is superseded, never a second line.
+            self._answer_owns_ask = bool(self.server.after_call_answer and (self.last_ask or "").strip()
+                                         and only_fillers(self.said_after_ask))
             sent_since = time.time() - LATE_NOTE_VOICE_S
             try:                                                   # sqlite + threads.db: off the event loop
                 self._end_late_fut = self.server.connect_pool.submit(self._end_late, sent_since)
@@ -1410,8 +1466,149 @@ class NativeCall:
                  f"out_gaps>150ms={rep['cadence']['phone_out']['over_150ms']} "
                  f"opening_tokens={self.opening_tokens} chat_feed_sent={self.feed_sent} "
                  f"voice_to_sent_s={[t.get('voice_to_sent_s') for t in self._turn_lat]}")
+        try:
+            ran = [t["name"] for t in rep.get("tool_timeline") or []]
+            late = getattr(self, "_late_raw", {})
+            running = [h["name"] for h in rep.get("handed_over") or [] if h["call_id"] not in late]
+            row = miss_row(self.binding.conversation_id, getattr(self, "last_ask", ""),
+                           getattr(self, "said_after_ask", ""), ran, running, len(self.gate.blocks))
+            if row:
+                await asyncio.get_running_loop().run_in_executor(self.server.connect_pool, record_miss, row)
+                log.info(f"native {self.binding.conversation_id}: MISS {row['why']}")
+        except Exception as e:  # noqa: BLE001 — the ledger never holds the teardown
+            log.warning(f"native {self.binding.conversation_id}: miss row not written: {e!r}")
+        if getattr(self, "_answer_owns_ask", False):          # late results were already superseded: it must run
+            try:
+                self.server.connect_pool.submit(self._answer_after_call, self.last_ask)   # never holds the teardown
+            except Exception as e:  # noqa: BLE001
+                log.warning(f"native {self.binding.conversation_id}: AFTER-CALL-ANSWER not started: {e!r}")
         self.emit({"type": "stopped", "reason": reason, "report": {
             k: rep[k] for k in ("tool_calls", "duplicate_call_events", "spent_usd", "claims_blocked")}})
+
+
+# ---- the miss ledger: a call that ends with the caller's ask unanswered leaves a row ---------------------------------
+_FILLER = re.compile(
+    r"^(good question|sure|okay|ok|yeah|yep|right|got it|hmm+|mm+|ah|one (sec|second|moment)|give me a (sec|second|moment)"
+    r"|on it|checking( (that|now|on that))?|i'?ll (check|look)( (into )?(that|it|this))?( for you)?( now)?"
+    r"|let me (check|look|see)( (into )?(that|it|this))?( for you)?( now)?)$")
+MISSES_ENV = "ARTURO_MISSES_FILE"     # default <ORCHESTRA_DIR>/state/arturo-misses.jsonl
+MISS_MAIL_TO_ENV = "ARTURO_MISS_MAIL_TO"   # who gets one line per miss; unset = the row only (run.sh sets it)
+
+
+def unsay(said, withdrawn):
+    """What Arturo said after the ask, without the start of an utterance the claim gate just withdrew (`withdrawn`:
+    its words before the delta that tripped the gate; those after it were never added)."""
+    if not withdrawn:
+        return said
+    if said.endswith(withdrawn):
+        return said[:len(said) - len(withdrawn)]
+    return "" if withdrawn.endswith(said) else said      # the ask came mid-utterance: all of it was withdrawn
+
+
+def only_fillers(said):
+    """True when nothing in what Arturo said answers anything: every sentence is a filler or a promise to look."""
+    parts = [re.sub(r"[^a-z' ]", "", p.lower().replace("\u2019", "'")).strip() for p in re.split(r"[.!?:;\n]+", said or "")]
+    return all(_FILLER.match(p) for p in parts if p)
+
+
+def miss_row(call_id, ask, said_after, tools, still_running, claims_withdrawn, now=None):
+    """The ledger row for a call that ended with its ask unanswered, a tool still running, or a reply withdrawn by the
+    claim gate; None when the call did what was asked."""
+    why = []
+    unanswered = bool((ask or "").strip()) and only_fillers(said_after)
+    if unanswered:
+        why.append("the caller's last ask got no answer before the hang-up")
+    if still_running:
+        why.append("a tool was still running at hang-up: " + ", ".join(still_running))
+    if claims_withdrawn:
+        why.append(f"{claims_withdrawn} repl{'y' if claims_withdrawn == 1 else 'ies'} withdrawn by the claim gate")
+    if not why:
+        return None
+    last = (said_after or "").strip().splitlines()[-1].strip() if (said_after or "").strip() else ""
+    last = re.split(r"(?<=[.!?])\s+", last)[-1] if last else ""
+    outcome = (f"no answer before the call ended; final line {last!r}" if unanswered and last
+               else "no answer before the call ended" if unanswered else "answered, with the misses below")
+    ts = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() if now is None else now))
+    ran = [f"{t} (still running at hang-up)" if t in still_running else t for t in tools]
+    return {"ts": ts, "call_id": call_id, "ask": " ".join((ask or "").split())[:300], "what_ran": ran,
+            "outcome": outcome, "why": "; ".join(why), "fix_owner": None, "filed_by": "native"}
+
+
+def _misses_path():
+    base = Path(os.environ.get("ORCHESTRA_DIR") or ORCHESTRA_DIR)
+    return Path(os.environ.get(MISSES_ENV) or base / "state" / "arturo-misses.jsonl")
+
+
+def _mail_miss(row):
+    """One line to the fleet's manager (ARTURO_MISS_MAIL_TO) so the improvement gets filed."""
+    root = str(Path(__file__).resolve().parents[3])
+    import sys
+    if root not in sys.path:
+        sys.path.insert(0, root)
+    from msg_store import MessageStore
+    MessageStore().send(from_agent="arturo", to_agent=os.environ[MISS_MAIL_TO_ENV], type="status",
+                        subject=f"ARTURO MISS {row['call_id']}: {row['ask'][:80]}", body=json.dumps(row))
+
+
+def record_miss(row):
+    path = _misses_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "a") as f:
+        f.write(json.dumps(row) + "\n")
+    if not os.environ.get(MISS_MAIL_TO_ENV):          # opt-in (run.sh sets it): a test never mails the fleet
+        return
+    try:
+        _mail_miss(row)
+    except Exception as e:  # noqa: BLE001 — the row is the record; the mail is a nudge
+        log.warning(f"native {row['call_id']}: miss mail not sent: {e!r}")
+
+
+AFTER_CALL_ANSWER_ENV = "ARTURO_NATIVE_AFTER_CALL_ANSWER"
+AFTER_CALL_ANSWER_MAX = 600   # "After the call: <answer>": a short spoken-style answer, not a document
+_PROXY = {}
+
+
+def _text_arturo_answer(ask, thread_id, principal):
+    """The caller's ask, run once through the text Arturo (the proxy's text turn: same tools, same principal, fenced as
+    any turn), for an ask the call left unanswered. Returns the reply text ('' when it has none)."""
+    if "mod" not in _PROXY:
+        from .tools import _load_proxy
+        _PROXY["mod"] = _load_proxy()
+    status, body = _PROXY["mod"].text_turn(ask, thread_id, principal=principal, record=False)   # posted once, here
+    body = body or {}
+    if status != 200 or body.get("ok") is False or body.get("error"):
+        return ""                                   # a failed turn's apology is never posted as an answer
+    return body.get("reply_text") or ""
+
+
+TG_NOTIFY = Path(__file__).resolve().parents[3] / "scripts" / "tg-notify.sh"   # reads <ORCHESTRA_DIR>/.env.telegram
+
+
+def _telegram_after_call(text, run=None):
+    """One Telegram message to the operator by the repo's verified sender (never a raw request: the token stays in its
+    env file). True only when tg-notify.sh says it was delivered."""
+    if run is None:
+        import subprocess
+        run = subprocess.run
+    return run(["bash", str(TG_NOTIFY), "--from", "arturo", text], capture_output=True, text=True,
+               timeout=60).returncode == 0
+
+
+AFTER_CALL_LINE_MAX = 240     # a late result in the call's thread: its gist, never the raw output (a 12-04 call got 52 KB)
+
+
+def _after_call_line(name, ok, text):
+    """One short line for a result that came back after the hang-up: the tool, finished or not, and the start of the
+    result (its first line when it has lines), the whole line at most AFTER_CALL_LINE_MAX characters."""
+    head = f"After the call, {name} finished" if ok else f"After the call, {name} didn't finish"
+    body = " ".join((text or "").split())
+    if not body:
+        return head + "."
+    room = AFTER_CALL_LINE_MAX - len(head) - 2
+    if len(body) <= room:
+        return f"{head}: {body}"
+    cut = body[:room - 30].rsplit(" ", 1)[0]
+    return f"{head}: {cut} ... (more in the full result)"
 
 
 # ---- the service -------------------------------------------------------------------------------------------------
@@ -1438,6 +1635,10 @@ class NativeServer:
         self.page_thread_loader = lambda tid, principal: call_context.opening_thread(tid, principal=principal)
         self.calls_loader = call_context.opening_calls              # () -> Arturo's own calls, no chat
         self.page_feed_factory = call_context.ThreadFeed            # (thread id, principal=) -> .poll() -> [notes]
+        # (ask, thread id, principal) -> answer text; opt-in (run.sh): a test never runs a real brain
+        self.after_call_answer = _text_arturo_answer if os.environ.get(AFTER_CALL_ANSWER_ENV) == "1" else None
+        # (line) -> sent?; the posted answer to the operator's Telegram, on the same opt-in
+        self.after_call_notify = _telegram_after_call if os.environ.get(AFTER_CALL_ANSWER_ENV) == "1" else None
         self.starts = 0                                             # calls started since process start (cold|warm)
         self.chat_feed_factory = call_context.ChatFeed              # (agent) -> .poll() -> [stamped notes]
         self._thread_store = None

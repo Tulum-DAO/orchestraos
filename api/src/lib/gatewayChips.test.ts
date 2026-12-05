@@ -5,7 +5,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { chipsFromAgents, createChipSource, CHIP_TTL_MS, CHIP_MAX_AGE_MS, type ChipDeps } from './gatewayChips.js';
+import { chipsFromAgents, createChipSource, mergeChips, CHIP_TTL_MS, CHIP_MAX_AGE_MS, type Chip, type ChipDeps } from './gatewayChips.js';
 
 const FIXTURE = JSON.parse(readFileSync(new URL('../../../contract/fixtures/agent-chips.json', import.meta.url), 'utf8'));
 const BODY = { ok: true, agents: FIXTURE.map((c: any) => ({ id: c.row.id, chip: c.chip })) };
@@ -41,14 +41,16 @@ test('the first poll does not wait for the gateway; the next one has the chips',
   assert.equal(src.current().get('gm')?.status, 'working');
 });
 
-test('a gateway down longer than CHIP_MAX_AGE_MS means no chips, not old ones', async () => {
+test('a gateway down longer than CHIP_MAX_AGE_MS still keeps the last good chips', async () => {
   const clock = { t: 0 };
   let up = true;
   const { d } = deps({ clock, fetchJson: async () => { if (!up) throw new Error('down'); return { status: 200, body: BODY }; } });
   const src = createChipSource(d);
   await src.refresh();
+  const left = src.current().get('gm')?.context_left_pct;
   up = false; clock.t += CHIP_MAX_AGE_MS + 1;
-  assert.equal(src.current().size, 0);
+  assert.equal(src.current().size, FIXTURE.length);
+  assert.equal(src.current().get('gm')?.context_left_pct, left);
 });
 
 test('a gateway that goes down briefly keeps the last good chips', async () => {
@@ -79,4 +81,20 @@ test('an external chip (status null) is kept; a null status on anything else is 
     { id: 'nokind', chip: { name: 'nokind', status: 'idle' } },
   ] });
   assert.deepEqual([...m.keys()], ['remote']);
+});
+
+test('a later body that nulls context_left_pct keeps the last known value', () => {
+  const prev = new Map<string, Chip>([['gm', { name: 'gm', kind: 'agent', provider: 'claude', model_label: 'Opus', status: 'working', context_left_pct: 92 }]]);
+  const next = chipsFromAgents({ agents: [{ id: 'gm', chip: { name: 'gm', kind: 'agent', provider: 'claude', model_label: 'Opus', status: 'idle', context_left_pct: null } }] });
+  const m = mergeChips(prev, next);
+  assert.equal(m.get('gm')?.status, 'idle');
+  assert.equal(m.get('gm')?.context_left_pct, 92);
+});
+
+test('ingest from a stream poller body fills chips without dropping later null context', () => {
+  const { d } = deps();
+  const src = createChipSource(d);
+  src.ingest({ agents: [{ id: 'gm', chip: { name: 'gm', kind: 'agent', provider: 'claude', model_label: null, status: 'working', context_left_pct: 40 } }] });
+  src.ingest({ agents: [{ id: 'gm', chip: { name: 'gm', kind: 'agent', provider: 'claude', model_label: null, status: 'working', context_left_pct: null } }] });
+  assert.equal(src.current().get('gm')?.context_left_pct, 40);
 });
