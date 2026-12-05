@@ -397,6 +397,8 @@ from services.arturo import vq6 as _vq6
 from services.arturo import text_stream as _text_stream   # Phase 2 /text/stream
 from services.arturo import live_steps as _live_steps     # the dashboard's "what Arturo is doing now" line
 from services.arturo import screen_cards as _screen_cards
+from services.arturo import host_page as _host_page             # Arturo inside another app (the finance tracker)
+from services.arturo import tracker_snapshot as _tracker_snapshot
 from services.arturo import card_answers as _card_answers   # a choice card answered by the turn that answers it   # the cards on the operator's screen, per text turn
 # The assistant's name on this install (assistant_name.py: "Arturo" until renamed; the id stays "arturo").
 # Read per call, so a rename reaches the next turn with no restart.
@@ -2308,6 +2310,13 @@ if os.environ.get("ARTURO_DISPATCHER") == "1":
     from services.arturo import dispatcher as _dispatcher
     TOOLS = _dispatcher.transform_tools(TOOLS)
 
+# The "spending" group (spending_tools.py): the spending tracker's agent API, GENERATED from its tools.json, named
+# spending_<tool>. Not in TOOLS: _bound_tools adds it per turn. Unarmed (empty, never fetches) until __main__ arms it,
+# so an import (tests, the native service) never reaches the tracker; a tracker that is down leaves it empty, retried
+# lazily in the background. Verified fleet/owner turns only; a fenced voice turn keeps its lookups, not its writes.
+from services.arturo import spending_tools as _spending_tools
+_SPENDING = _spending_tools.SpendingTools()
+
 # Telegram config — token/chat id come from env only, never a literal here.
 # orchestra.toml's notify.telegram.bot_token_env names which env var to read.
 TELEGRAM_BOT_TOKEN = os.environ.get("ORCHESTRA_TELEGRAM_BOT_TOKEN", "")
@@ -3275,9 +3284,46 @@ def _bound_tools(turn=None, use_current=True):
         return [t for t in TOOLS if t["function"]["name"] in _DEEP_ALLOWED]
     if _is_fleet(turn):
         if _is_browser_voice(turn):
-            return [t for t in TOOLS if t["function"]["name"] not in _BROWSER_VOICE_EXCLUDED]
-        return TOOLS
-    return [t for t in TOOLS if t["function"]["name"] in _NON_FLEET_ALLOWED]
+            return _with_spending([t for t in TOOLS if t["function"]["name"] not in _BROWSER_VOICE_EXCLUDED], turn)
+        return _with_spending(TOOLS, turn)
+    return _with_spending([t for t in TOOLS if t["function"]["name"] in _NON_FLEET_ALLOWED], turn)
+
+
+def _spending_principal(turn):
+    p = (turn or {}).get("principal") or ""
+    return turn is not None and not _is_deep(turn) and (p == "fleet" or p.startswith("owner:"))
+
+
+def _with_spending(tools, turn):
+    """The spending group for a verified fleet/owner turn: all of it, or only its lookups once the turn is fenced.
+    Never for a non-fleet or deep turn. `tools` comes back unchanged when there is nothing to add."""
+    if not _spending_principal(turn):
+        return tools
+    extra = _SPENDING.openai_tools(reads_only=bool(turn.get("fenced")))
+    have = {t["function"]["name"] for t in tools}
+    extra = [t for t in extra if t["function"]["name"] not in have]
+    return list(tools) + extra if extra else tools
+
+
+def _log_args(name, args):
+    """What a log line may show of a tool's arguments: spending_* -> name, class and arg KEYS only (no amount,
+    merchant, note or date); any other tool exactly as before (the caller's own rendering)."""
+    return _SPENDING.log_args(name, args) if _SPENDING.owns(name) else None
+
+
+def _log_result(name, result):
+    return _SPENDING.log_result(name, result) if _SPENDING.owns(name) else None
+
+
+def _spending_execute(name, args, user_turns, turn):
+    """One spending tool. A guard's confirm/allow_duplicate is honoured only for this conversation + principal, on a
+    LATER operator turn than the one that asked (the turn = the operator's recent words), whose words say yes."""
+    words = [w for w in (user_turns or []) if isinstance(w, str)]
+    conv = (turn or {}).get("conversation_id") or _CALLER_CONV.get()
+    scope = f"{(turn or {}).get('principal') or ''}|{conv}" if conv else None
+    turn_key = hashlib.sha256(json.dumps(words[-5:]).encode()).hexdigest() if words else None
+    out = _SPENDING.call(name, args, scope=scope, turn_key=turn_key, caller_words=words[-1] if words else "")
+    return _spending_tools.render_text(out)
 
 
 def _unverified_tag(turn):
@@ -3296,6 +3342,11 @@ def _unverified_via(turn):
 
 
 def _non_fleet_refusal(name, turn):
+    if _SPENDING.owns(name) and _spending_principal(turn) and turn.get("fenced"):
+        if _SPENDING.is_read(name):
+            return None
+        return (f"NOT RUN: {name} changes the spending tracker. After a lookup in this turn, changes wait for the "
+                f"operator's next words: tell them what you found and ask.")
     if _is_deep(turn):
         if name not in _DEEP_ALLOWED:
             return (f"NOT RUN: {name} is not available while thinking a question through (no shell, no new "
@@ -4074,7 +4125,7 @@ def _dispatch_guarded(tool_name, tool_args):
         prior = led.reserve(tool_name, tool_args)
         if prior is not None:
             log.warning(f"DUP-CALL SUPPRESSED (indirect): {tool_name} not re-dispatched this turn. "
-                        f"reason={prior[:90]!r} args={_dedup_argsum(tool_args)}")
+                        f"reason={prior[:90]!r} args={_log_args(tool_name, tool_args) or _dedup_argsum(tool_args)}")
             return prior
     _tok = _NESTED_DISPATCH.set(True)
     try:
@@ -4647,7 +4698,7 @@ def _execute_tool_raw(name, args, user_turns=None):
     send_telegram appropriateness gate reads texting intent from them. Callers
     that don't thread turns fail CLOSED on send_telegram (policy: internal
     messages never reach the operator's TG without an ask or a deliverable link)."""
-    log.info(f"EXECUTING TOOL: {name}({json.dumps(args)})")
+    log.info(f"EXECUTING TOOL: {name}({_log_args(name, args) or json.dumps(args)})")
     args, _name_refusal = _resolve_agent_names(name, args)
     if _name_refusal:
         return _name_refusal
@@ -4675,9 +4726,12 @@ def _execute_tool_raw(name, args, user_turns=None):
     _bucket = _TOOLS_THIS_TURN.get()
     if _bucket is not None:
         try:
-            _bucket.append({"tool": name, "args": args})
+            _bucket.append({"tool": name, "args": _SPENDING.ledger_args(args) if _SPENDING.owns(name) else args})
         except Exception:
             pass
+
+    if _SPENDING.owns(name):
+        return _spending_execute(name, args, user_turns, _turn)
 
     if name == "knowledge":
         query = args.get("query", "")
@@ -5534,7 +5588,7 @@ def _execute_tool_raw(name, args, user_turns=None):
         _ctx = _contextvars.copy_context()
         t = threading.Thread(target=lambda: _ctx.run(_run_async), daemon=True)
         t.start()
-        log.info(f"ASYNC TASK launched: {tool_name}({json.dumps(tool_args)[:200]})")
+        log.info(f"ASYNC TASK launched: {tool_name}({_log_args(tool_name, tool_args) or json.dumps(tool_args)[:200]})")
         return f"Task queued: {summary}. I'll text you the result on Telegram when it's done."
 
     elif name == "agent_message":
@@ -5916,6 +5970,14 @@ After spawning, the session name is auto-texted to Telegram.""")
             _line = _readout(ARTURO_STATE / "active-surface.json")
             if _line:
                 parts.append("\n" + _line)
+        except Exception:
+            pass
+        # A call from inside another app (the finance tracker's Arturo button): its page and, for the tracker, a
+        # read-only finances snapshot, from the web slot the call keeps fresh (host_page.surface_block).
+        try:
+            _hb = _host_page.surface_block(ARTURO_STATE / "active-surface.json", _tracker_snapshot.get)
+            if _hb:
+                parts.append("\n" + _hb)
         except Exception:
             pass
 
@@ -6966,7 +7028,7 @@ def chat_completions():
                         _prior = _dedup.reserve(fn_name, fn_args)
                         if _prior is not None:
                             log.warning(f"DUP-CALL SUPPRESSED: {fn_name} not re-executed this turn. "
-                                        f"reason={_prior[:90]!r} args={_dedup_argsum(fn_args)}")
+                                        f"reason={_prior[:90]!r} args={_log_args(fn_name, fn_args) or _dedup_argsum(fn_args)}")
                             workers_and_holders.append((tc, fn_name, fn_args, None, {"r": _prior}, True, _cid))
                         else:
                             _worker, _holder = _spawn_tool_worker(fn_name, fn_args,
@@ -6999,7 +7061,7 @@ def chat_completions():
                         # this guard exists for (peer NIT, congruence round 2).
                         if not _suppressed:
                             _dedup.record(fn_name, fn_args, result)
-                        log.info(f"Tool result ({fn_name}): {result[:200]}")
+                        log.info(f"Tool result ({fn_name}): {_log_result(fn_name, result) or result[:200]}")
                         if _sink is not None:
                             _sink.result(_cid, fn_name, _tool_ok(result), result)
                         tool_results.append({
@@ -7007,8 +7069,9 @@ def chat_completions():
                             "tool_call_id": tc.id,
                             "content": result,
                         })
-                        all_tool_calls_log.append({"name": fn_name, "args": (tc.function.arguments or "")[:200]})
-                        all_tool_results_log.append({"id": tc.id, "result": result[:200]})
+                        all_tool_calls_log.append({"name": fn_name, "args": _log_args(fn_name, fn_args)
+                                                   or (tc.function.arguments or "")[:200]})
+                        all_tool_results_log.append({"id": tc.id, "result": _log_result(fn_name, result) or result[:200]})
 
                     # Build assistant message for this round
                     assistant_msg = {
@@ -8007,6 +8070,11 @@ def text_turn(text, conversation_id, brain=None, context=None, principal=None, t
     _sc = _screen_cards.cards_block(screen)
     if _sc:
         context = f"{context}\n\n{_sc}".strip() if context else _sc
+    # Sent from inside another app (context.app): which of its pages is open and what it shows (untrusted page data),
+    # and for the finance tracker a read-only snapshot of their finances (host_page.py, tracker_snapshot.py).
+    _hp = _host_page.context_block(page_ctx, _tracker_snapshot.get)
+    if _hp:
+        context = f"{context}\n\n{_hp}".strip() if context else _hp
     messages = _ptt.build_messages(context, history, text, current_brain=effective)
     brain_tok = _BRAIN_THIS_TURN.set(chosen) if chosen is not None else None
     fail_tok = _brain.TURN_FAILURE.set(None)
@@ -8714,6 +8782,9 @@ def text_stream_endpoint():
         _sc = _screen_cards.cards_block(screen)
         if _sc:
             _stream_context = f"{_stream_context}\n\n{_sc}" if _stream_context else _sc
+        _hp = _host_page.context_block(page_ctx, _tracker_snapshot.get)     # the host app's page (text_turn's twin)
+        if _hp:
+            _stream_context = f"{_stream_context}\n\n{_hp}" if _stream_context else _hp
         messages = _ptt.build_messages(_stream_context, history, body_text, current_brain=effective)
 
         def _spawn(cmd):
@@ -8787,7 +8858,7 @@ def text_stream_endpoint():
                 name, args = call["name"], call.get("arguments") or {}
                 prior = _stream_ledger.reserve(name, args)
                 if prior is not None:
-                    log.warning(f"DUP-CALL SUPPRESSED (stream): {name} args={_dedup_argsum(args)}")
+                    log.warning(f"DUP-CALL SUPPRESSED (stream): {name} args={_log_args(name, args) or _dedup_argsum(args)}")
                     results.append({"name": name, "ok": True, "result": prior})
                     continue
                 try:
@@ -8795,7 +8866,7 @@ def text_stream_endpoint():
                 except Exception as e:  # noqa: BLE001 — a failed tool is information for the model
                     result, ok = f"error: {e}", False
                 _stream_ledger.record(name, args, result)
-                log.info(f"Tool result ({name}): {str(result)[:200]}")
+                log.info(f"Tool result ({name}): {_log_result(name, result) or str(result)[:200]}")
                 results.append({"name": name, "ok": ok, "result": result})
             return results
 
@@ -9555,6 +9626,7 @@ if __name__ == "__main__":
         sweep_unredeemed_pairings()
     except Exception as e:  # noqa: BLE001 — housekeeping must never stop the proxy starting
         log.warning(f"startup pairing sweep failed: {e}")
+    _SPENDING.arm()                    # background fetch of the spending group; a down tracker never blocks startup
     try:
         # Onboarding decided at boot, before a seat can appear (orchestra-builder D-7): an upgrade with
         # evidence is flagged upgrade-inferred, a fresh install is marked a first run.
