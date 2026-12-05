@@ -68,7 +68,7 @@ import settingsRouter from './routes/settings.js';
 import settingsAgentsRouter from './routes/settings-agents.js';
 import { ensureAgentReactToken } from './lib/agent-react-token.js';
 import { initActivityStream } from './services/activity-stream.js';
-import { initStatusStream, addStatusSSEClient } from './services/status-stream.js';
+import { initStatusStream, openStatusStream } from './services/status-stream.js';
 import { setupTerminalWebSocket } from './routes/terminal.js';
 import { browserIsAuthenticated, isAllowedOrigin, setupVoiceLiveWebSocket, createVoiceLiveReadyRouter } from './routes/voice-live.js';
 import { setupVoiceNativeWebSocket, createVoiceNativeRouter } from './routes/voice-native.js';
@@ -176,20 +176,7 @@ app.get('/api/health', (_, res) => {
 
 // E4 — same-second agent-status SSE fan-out (read-only view of telemetryd's
 // authoritative realtime/status.json; single-source-of-truth per DEC-1787826639).
-app.get('/api/status/stream', (_req, res) => {
-  res.writeHead(200, {
-    'Content-Type': 'text/event-stream',
-    'Cache-Control': 'no-cache',
-    Connection: 'keep-alive',
-  });
-  res.write('retry: 3000\n\n');
-  addStatusSSEClient(res);
-  const heartbeat = setInterval(() => {
-    try { res.write(': ping\n\n'); } catch { /* client gone */ }
-  }, 25000);
-  heartbeat.unref?.();
-  res.on('close', () => clearInterval(heartbeat));
-});
+app.get('/api/status/stream', (_req, res) => openStatusStream(res));
 
 // Caller identity. Derived by lib/principal, never inline from raw headers — the inline
 // version defaulted to admin + wildcard scope and let `X-Orchestra-User: eve` mint an

@@ -509,6 +509,30 @@ export function addStatusSSEClient(res: Response): void {
   });
 }
 
+/** How often an open status stream gets a named heartbeat. */
+export const STATUS_HEARTBEAT_MS = 15_000;
+
+/** GET /api/status/stream on `res`: SSE headers sent at once with no proxy buffering, then the snapshot, then a
+ *  named `event: ping` every `everyMs`. A browser EventSource never sees a comment line (`: ping`), so the
+ *  dashboard could not tell a quiet stream from a dead one; a named event it can count as a sign of life. */
+export function openStatusStream(res: Response, everyMs = STATUS_HEARTBEAT_MS): void {
+  res.writeHead(200, {
+    'Content-Type': 'text/event-stream',
+    'Cache-Control': 'no-cache, no-store, must-revalidate',
+    'X-Accel-Buffering': 'no',
+    Connection: 'keep-alive',
+  });
+  res.flushHeaders?.();
+  try { res.socket?.setNoDelay(true); } catch { /* no socket */ }
+  res.write('retry: 3000\n\n');
+  addStatusSSEClient(res);
+  const heartbeat = setInterval(() => {
+    try { res.write('event: ping\ndata: {}\n\n'); } catch { /* client gone */ }
+  }, everyMs);
+  heartbeat.unref?.();
+  res.on('close', () => clearInterval(heartbeat));
+}
+
 export function getStatusSSEClientCount(): number {
   return clients.size;
 }
