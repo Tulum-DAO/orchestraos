@@ -241,6 +241,7 @@ def run_once(*, now=None, extractor=None, adapter=None, mode=None, root=None, ba
         except Exception as e:
             out["errors"].append({"call": None, "error": f"results: {e!r}"})
         out["failed_effects"] = led.failed_effects()
+        out["gone_effects"] = led.gone_effects()
         out["failed_final"] = led.calls_with_status("failed_final")   # for manual review
         return out
     finally:

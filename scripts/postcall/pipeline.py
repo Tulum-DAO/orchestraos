@@ -269,12 +269,18 @@ def file_register(ledger, adapter, *, now=None):
         prior = repushed.get(row["card_id"], [])
         if row["card_id"] in racks_open or any(r["state"] in _OPEN_STATES for r in prior):
             continue
+        if any(r["state"] == "gone" for r in prior):
+            continue            # approval.py said this card can never be re-pushed (retired, closed)
+        ended = [r["created"] for r in prior if r["state"] in _ENDED_UNSENT]
+        if ended and max(ended) > now - acct.REMINDER_EVERY_S:
+            continue            # a slot that ended without going out waits the reminder interval, not one sweep
         out = [r["delivered"] for r in prior if r["state"] == "confirmed"]
         if None in out or (out and max(out) > now - acct.REMINDER_EVERY_S):
             continue            # the last one's push is not known to have gone, or went too recently
         seq = max((r["payload"]["seq"] for r in prior), default=0) + 1
         ledger.plan(Effect(f"repush:{row['id']}:s{seq}", "repush", {
-            "request": row["card_id"], "seq": seq, "title": _still_open(row), "obligation": row["id"]}),
+            "request": row["card_id"], "seq": seq, "title": _still_open(row), "obligation": row["id"],
+            "answered_at": adapter.card_answered_at(row["card_id"])}),
             call_id=None)
     _drop_answered_repushes(ledger)
     ledger.run_pending(adapter)
@@ -294,6 +300,9 @@ def file_register(ledger, adapter, *, now=None):
 
 
 _OPEN_STATES = ("planned", "sent")
+# A repush slot that ended without the push going out: retries used up, set aside because the card
+# showed an answer not yet acked (a write-in waits for a hand), or dropped for an answer since the read.
+_ENDED_UNSENT = ("failed", "obsolete", "dropped")
 
 
 def _repushes_by_card(ledger, adapter=None):
@@ -312,7 +321,8 @@ def _repushes_by_card(ledger, adapter=None):
                 if str(e["external_id"] or "").endswith("-deferred"):
                     sent = adapter.card_notified_at(p["request"]) if adapter is not None else None
                     at = max(at, sent) if sent is not None else None
-            out.setdefault(p["request"], []).append({"payload": p, "state": e["state"], "delivered": at})
+            out.setdefault(p["request"], []).append({"payload": p, "state": e["state"], "delivered": at,
+                                                     "created": _parse(e["created_at"]).timestamp()})
     return out
 
 

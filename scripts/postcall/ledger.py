@@ -445,7 +445,7 @@ class Ledger:
                 self._effect_failed(eff.effect_id, e)
 
     def _run_one(self, eff, adapter):
-        from .effects import Effect
+        from .effects import CardGone, Dropped, Effect
         if eff.kind == "dispatch" and not self._dispatch_authorized(eff):
             self._set_effect(eff.effect_id, "refused")
             return
@@ -483,7 +483,19 @@ class Ledger:
             return                  # stays planned, no attempt counted; a later sweep sends it
         self._release(eff)          # stamped before the write, so a lost ack still marks the card out
         self._set_effect(eff.effect_id, "sent")
-        self._set_effect(eff.effect_id, "confirmed", adapter.send(eff))
+        try:
+            ext = adapter.send(eff)
+        except Dropped:
+            # The outside world refused because the reason went away (a repush whose card was answered
+            # after the read). Drop it: the next sweep applies the answer. Not a failure, so no retry.
+            self._set_effect(eff.effect_id, "dropped")
+            return
+        except CardGone:
+            # The card can never be re-pushed (retired, closed elsewhere). Not a failure, so no retry;
+            # file_register plans no further repush for it.
+            self._set_effect(eff.effect_id, "gone")
+            return
+        self._set_effect(eff.effect_id, "confirmed", ext)
 
     def _release(self, eff):
         if eff.kind == "card":
@@ -557,6 +569,12 @@ class Ledger:
             c.execute("UPDATE effects SET attempts=attempts+1, last_error=?, "
                       "state=CASE WHEN attempts+1 >= ? THEN 'failed' ELSE state END WHERE effect_id=?",
                       (repr(error)[-500:], MAX_EFFECT_ATTEMPTS, effect_id))
+
+    def gone_effects(self):
+        """Repushes refused for good (the card was retired or closed elsewhere): their rows get no more
+        reminders, so the sweep reports them for a look."""
+        return [{"effect_id": r["effect_id"], "kind": r["kind"], "error": r["last_error"]}
+                for r in self.effects() if r["state"] == "gone"]
 
     def failed_effects(self):
         return [{"effect_id": r["effect_id"], "kind": r["kind"], "attempts": r["attempts"], "error": r["last_error"]}
