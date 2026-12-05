@@ -102,15 +102,22 @@ _SEND_RE = re.compile(r"\b(?:sent|messaged|pinged|texted|emailed|forwarded|submi
 # The hand-over backs only an ask that NAMES gm: "I asked gm", "I've asked the GM", "passed it on to
 # gm". "I've asked the iOS seat" / "my deep brain" (real call lines, no such tool ran) name someone else; "I've asked."
 # names no one. Words still streaming in ("I asked", "I asked the") are held open until the recipient arrives.
-_GM_NAMED_RE = re.compile(r"(?:to\s+)?(?:the\s+)?(?:gm|g\.\s?m\.?|general manager)(?!\w|['\u2019]s?\b)", re.I)
-_GM_FORMS = tuple(f"{to}{the}{gm}" for to in ("to ", "") for the in ("the ", "")
+_GM_NAMED_RE = re.compile(r"(?:to\s+)?(?:(?:the|our|my)\s+)?(?:gm|g\.\s?m\.?|general manager)(?![\w-]|['\u2019]s?\b)",
+                          re.I)
+_GM_FORMS = tuple(f"{to}{the}{gm}" for to in ("to ", "") for the in ("the ", "our ", "my ", "")
                   for gm in ("gm", "g.m.", "g. m.", "general manager"))
 # EVERY ask/tell verb in the utterance must name gm, unless someone else is plainly its subject ("as you asked", "what
 # they told me"). Matching only Arturo-subject verbs leaked carried-over ones ("I asked gm but told the designer", "and
 # have since told", "and later asked"): a joiner list never closes. Unsure means untagged, which only withholds backing.
+# NOT covered: a second recipient joined to gm ("I asked gm and the designer"); a rule for it would also cut "I asked gm
+# and the answer comes to your chat".
 _ASK_VERB_RE = re.compile(r"\b(?:told(?!\s+you)|asked(?!\s+you)|passed (?:it|that) on)\b", re.I)
-_OTHER_SUBJ_RE = re.compile(r"\b(?:you|he|she|they|it|who|someone|somebody|gm|g\.\s?m\.?)(?:\s+(?:have|has|had|"
-                            r"also|just|already))?\s+$", re.I)
+_NOT_NAMES = r"(?:I|And|But|Then|Or|So|Plus|Also|Just|Already|Later|Since|Now)"
+_OTHER_SUBJ_RE = re.compile(r"(?:\b(?i:you|he|she|they|it|we|who|someone|somebody|gm|g\.\s?m\.?|was|were|been|being|is|"
+                            r"are|be|get|got)|(?<![.!?]\s)(?<!^)\b(?!" + _NOT_NAMES + r"\b)[A-Z][a-z]+)"
+                            r"(?i:\s+(?:have|has|had|also|just|already))?\s+$")
+# (pronouns, a passive "was asked", or a Name mid-sentence: "the card Sam asked for". A plain noun subject ("what the
+# designer told us") is not recognised: that verb counts as Arturo's, so the claim loses backing. Fail closed.)
 
 
 def _names_gm(rest):
