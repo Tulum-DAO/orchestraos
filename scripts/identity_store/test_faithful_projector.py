@@ -536,3 +536,29 @@ def test_a_provisional_alias_survives_the_migrate_project_roundtrip(conn, tmp_pa
     out = tmp_path / "faithful"
     projector.project_faithful(conn, str(out))
     assert migrate.diff_report(str(src), str(out)) == []
+
+
+def test_a_symlinked_registry_is_written_through_not_replaced(conn, tmp_path):
+    """Two data dirs can share one registry.json: the API's dir holds a symlink to the
+    file the projector daemon keeps fresh. A projection into the symlinked dir must
+    update the target and keep the link. os.replace onto the link swaps in a plain file
+    and splits the two again, so a new seat stays invisible to the API until the next
+    projection into its dir (2026-12-04: 5 min 20 s)."""
+    src = tmp_path / "src"
+    _synthetic_sources(src)
+    _migrate(conn, src)
+    daemon_dir, api_dir = tmp_path / "code-tree", tmp_path / "data-dir"
+    daemon_dir.mkdir()
+    api_dir.mkdir()
+    (daemon_dir / "registry.json").write_text('{"agents": {}}')
+    (api_dir / "registry.json").symlink_to(daemon_dir / "registry.json")
+
+    projector.project_faithful(conn, str(api_dir))
+
+    link = api_dir / "registry.json"
+    assert link.is_symlink(), "the projection replaced the symlink with a plain file"
+    assert os.path.samefile(link, daemon_dir / "registry.json")
+    assert _load(daemon_dir, "registry.json")["agents"], "the link target was not updated"
+    assert _load(api_dir, "registry.json") == _load(daemon_dir, "registry.json")
+    leftover = [p.name for p in tmp_path.rglob("*") if ".tmp" in p.name]
+    assert leftover == [], leftover

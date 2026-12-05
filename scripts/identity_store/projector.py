@@ -124,7 +124,12 @@ def _build_projections(snapshot, snapshot_id, generated_at):
 def _atomic_write_json(path, obj):
     """temp+rename write. os.replace is atomic on the same filesystem — a reader
     either sees the previous file or the new one, never a partial. Returns the
-    exact bytes written (for manifest checksumming)."""
+    exact bytes written (for manifest checksumming).
+
+    A symlinked target is written THROUGH: the API's data dir can hold registry.json
+    as a link to the file the projector daemon keeps fresh, and os.replace onto the
+    link would swap in a plain file and split the two copies again."""
+    path = os.path.realpath(path)
     os.makedirs(os.path.dirname(path), exist_ok=True)
     data = json.dumps(obj, indent=2, sort_keys=True).encode()
     tmp = f"{path}.{os.getpid()}.tmp"
