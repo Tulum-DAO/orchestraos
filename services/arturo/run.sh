@@ -114,5 +114,8 @@ export ARTURO_STREAM_AGENT_TEXT="${ARTURO_STREAM_AGENT_TEXT:-1}"
 # dead client (no uplink feed AND no events poll for ARTURO_ORPHAN_END_S=60) => full end().
 # Default ON so a watchdog restart cannot silently drop it.
 export ARTURO_ORPHAN_END="${ARTURO_ORPHAN_END:-1}"
+# Context views (state/context/*.md, context_files.py) go into build_context on fleet turns. ON by default:
+# the views have fed the chat side since late November. Kill switch = 0 (turn text byte-identical).
+export ARTURO_CONTEXT_FILES="${ARTURO_CONTEXT_FILES:-1}"
 echo "run.sh: launching single Arturo instance on :5071 (ARTURO_GM_INJECT=$ARTURO_GM_INJECT, VOICE_BRAIN_SESSION=$VOICE_BRAIN_SESSION, ARTURO_SEMANTIC_RECALL=$ARTURO_SEMANTIC_RECALL, ARTURO_DISPATCHER=$ARTURO_DISPATCHER, ARTURO_ENDED_ONCE=$ARTURO_ENDED_ONCE, ARTURO_STREAM_RELAY=$ARTURO_STREAM_RELAY, ARTURO_STREAM_PARTIALS=$ARTURO_STREAM_PARTIALS, ARTURO_STREAM_IDLE_CLOSE=$ARTURO_STREAM_IDLE_CLOSE, ARTURO_STREAM_SPEAKING=$ARTURO_STREAM_SPEAKING, VOICE_DAILY_CAP_MIN=$VOICE_DAILY_CAP_MIN)"
 exec python3 services/arturo/arturo-proxy.py
