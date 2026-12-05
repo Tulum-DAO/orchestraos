@@ -445,7 +445,7 @@ class Ledger:
                 self._effect_failed(eff.effect_id, e)
 
     def _run_one(self, eff, adapter):
-        from .effects import Dropped, Effect
+        from .effects import CardGone, Dropped, Effect
         if eff.kind == "dispatch" and not self._dispatch_authorized(eff):
             self._set_effect(eff.effect_id, "refused")
             return
@@ -489,6 +489,11 @@ class Ledger:
             # The outside world refused because the reason went away (a repush whose card was answered
             # after the read). Drop it: the next sweep applies the answer. Not a failure, so no retry.
             self._set_effect(eff.effect_id, "dropped")
+            return
+        except CardGone:
+            # The card can never be re-pushed (retired, closed elsewhere). Not a failure, so no retry;
+            # file_register plans no further repush for it.
+            self._set_effect(eff.effect_id, "gone")
             return
         self._set_effect(eff.effect_id, "confirmed", ext)
 

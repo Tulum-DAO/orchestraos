@@ -17,6 +17,11 @@ class Dropped(Exception):
     """The write was refused because its reason went away. Complete the effect as dropped; do not retry."""
 
 
+class CardGone(Exception):
+    """The card can never be re-pushed (retired, closed elsewhere, expired). The effect ends as gone and
+    no later sweep plans another repush for that card."""
+
+
 class Recorder:
     """Test adapter: an in-memory outside world. Touches nothing outside the process."""
 
@@ -176,6 +181,12 @@ class Shadow:
         return None
 
 
+# approval.py repush refuses a card outside pending/resumed. Only "answered" is on its way back (resumed
+# once its answer is handed over); any other status (retired, resolved_elsewhere, expired) never returns.
+_REPUSH_NEVER = _re.compile(r"only a pending or resumed card can be repushed")
+_REPUSH_LATER = _re.compile(r" is answered\b")
+
+
 class Live:
     throttled = True        # ledger holds its cards in quiet hours; no daily cap (gm msg_e9abc29d)
     """Files through the approval CLI (never by writing its DB). find() is a read-only lookup by op_key,
@@ -272,12 +283,14 @@ class Live:
         p = effect.payload
         argv = [_sys.executable, self.cli, "repush", "--id", p["request"], "--from", AUTHOR,
                 "--title", p["title"], "--seq", str(p["seq"])]
-        if "answered_at" in p:
+        if "answered_at" in p and self._cli_knows("--if-answered-at"):
             argv += ["--if-answered-at", p["answered_at"] if p["answered_at"] else "none"]
         r = _run(argv, capture_output=True, text=True, timeout=120)
         err = r.stderr or ""
         if r.returncode == 4 and "answered-since" in err:
             raise Dropped(err.strip()[-300:])
+        if r.returncode == 4 and _REPUSH_NEVER.search(err) and not _REPUSH_LATER.search(err):
+            raise CardGone(err.strip()[-300:])
         if r.returncode not in (0, 6, 7):
             raise RuntimeError(f"approval.py repush failed rc={r.returncode}: {err[-300:]}")
         # 6: the push is the backstop's to deliver later; its time is the card's notified_at, read later.
@@ -308,6 +321,18 @@ class Live:
             return _parse(at).timestamp()
         except ValueError:
             return None
+
+    def _cli_knows(self, flag):
+        """Whether this approval CLI accepts `flag` (read from its source once). An older CLI without it
+        gets today's call, so the sweep never breaks on an argument it would reject."""
+        known = self.__dict__.setdefault("_cli_flags", {})
+        if flag not in known:
+            try:
+                with open(self.cli) as f:
+                    known[flag] = f'"{flag}"' in f.read()
+            except OSError:
+                known[flag] = False
+        return known[flag]
 
     def card_answered_at(self, rid):
         """The card's answered_at stamp, or None when it has never been answered. Read-only."""

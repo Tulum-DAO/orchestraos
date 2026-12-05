@@ -277,7 +277,8 @@ def _capture_repush(monkeypatch, result):
     return effects, calls
 
 
-def test_repush_passes_if_answered_at_none_and_a_stamp(monkeypatch):
+def test_repush_passes_if_answered_at_none_and_a_stamp(tmp_path, monkeypatch):
+    monkeypatch.setenv("POSTCALL_APPROVAL_CLI", _cli_file(tmp_path, with_flag=True))
     effects, calls = _capture_repush(monkeypatch, _Cli(0))
     live = effects.Live()
     assert live.send(_repush_effect()).startswith("repush-apr_synthetic-s1")
@@ -348,3 +349,93 @@ def test_a_repush_reopens_the_same_card_with_the_new_title(request, monkeypatch)
         c.execute("UPDATE approval_requests SET status='resumed', option_n=1, answer='Yes' WHERE id=?", (rid,))
     assert live.card_has_new_answer(rid) is True             # a repush now would wipe this Yes
 
+
+
+# --- a card that can never be re-pushed (retired, closed elsewhere) is not re-planned ----------------
+
+def _cli_file(tmp_path, with_flag):
+    """A stand-in approval CLI path: only its text is read, to see whether it knows --if-answered-at."""
+    p = tmp_path / ("approval_flag.py" if with_flag else "approval_old.py")
+    p.write_text('rp.add_argument("--if-answered-at")\n' if with_flag else 'rp.add_argument("--seq")\n')
+    return str(p)
+
+
+def test_repush_leaves_out_if_answered_at_when_the_cli_does_not_know_it(tmp_path, monkeypatch):
+    monkeypatch.setenv("POSTCALL_APPROVAL_CLI", _cli_file(tmp_path, with_flag=False))
+    effects, calls = _capture_repush(monkeypatch, _Cli(0))
+    assert effects.Live().send(_repush_effect(answered_at=STAMP)).startswith("repush-apr_synthetic-s1")
+    assert "--if-answered-at" not in calls[0]
+
+
+def test_a_retired_card_refusal_marks_the_repush_gone_and_does_not_retry(tmp_path, monkeypatch):
+    from postcall import ledger
+    effects, calls = _capture_repush(monkeypatch, _Cli(
+        4, "REFUSED: apr_synthetic is retired; only a pending or resumed card can be repushed\n"))
+    led = ledger.Ledger(str(tmp_path / "ledger.db"))
+    led.plan(_repush_effect(), call_id=None)
+    led.run_pending(effects.Live())
+    row = led.effects()[0]
+    assert row["state"] == "gone" and row["attempts"] == 0
+    ledger.Ledger(led.path).run_pending(effects.Live())   # the next sweep
+    assert len(calls) == 1
+
+
+def test_an_answer_still_being_handed_over_is_a_retry_not_gone(tmp_path, monkeypatch):
+    from postcall import ledger
+    effects, calls = _capture_repush(monkeypatch, _Cli(
+        4, "REFUSED: apr_synthetic is answered: its answer is still being handed to the author; repush after "
+           "it is resumed; only a pending or resumed card can be repushed\n"))
+    led = ledger.Ledger(str(tmp_path / "ledger.db"))
+    led.plan(_repush_effect(), call_id=None)
+    led.run_pending(effects.Live())
+    row = led.effects()[0]
+    assert row["state"] == "sent" and row["attempts"] == 1
+
+
+class GoneWorld(RepushWorld):
+    """approval.py refuses every repush: the card was retired."""
+
+    def send(self, effect):
+        if effect.kind == "repush":
+            from postcall.effects import CardGone
+            raise CardGone("REFUSED: retired")
+        return super().send(effect)
+
+
+class BrokenWorld(RepushWorld):
+    """Every repush fails (the CLI is broken)."""
+
+    def send(self, effect):
+        if effect.kind == "repush":
+            raise RuntimeError("approval.py repush failed rc=1")
+        return super().send(effect)
+
+
+def _repush_slots(led, oid):
+    """This row's repush slots (the owed row in the fixture is overdue too and has its own)."""
+    return [e for e in led.effects() if e["kind"] == "repush" and f"repush:{oid}:" in e["effect_id"]]
+
+
+def test_a_gone_cards_row_gets_no_more_repush_slots(led, world, monkeypatch):
+    world.__class__ = GoneWorld
+    oid = _offered(led, world, monkeypatch)[0].payload["obligation"]
+    pipeline.file_register(led, world, now=LATER)
+    assert [e["state"] for e in _repush_slots(led, oid)] == ["gone"]
+    from postcall.ledger import Ledger
+    for k in range(1, 4):                       # sweeps every few minutes, then days later
+        pipeline.file_register(Ledger(led.path), world, now=LATER + k * 300)
+    pipeline.file_register(Ledger(led.path), world, now=LATER + 10 * DAY)
+    assert len(_repush_slots(led, oid)) == 1
+
+
+def test_a_failed_repush_waits_the_reminder_interval_before_a_new_slot(led, world, monkeypatch):
+    from postcall.ledger import MAX_EFFECT_ATTEMPTS
+    world.__class__ = BrokenWorld
+    oid = _offered(led, world, monkeypatch)[0].payload["obligation"]
+    from postcall.ledger import Ledger
+    for k in range(MAX_EFFECT_ATTEMPTS + 3):     # one sweep (one Ledger) every five minutes
+        pipeline.file_register(Ledger(led.path), world, now=LATER + k * 300)
+    slots = _repush_slots(led, oid)
+    assert len(slots) == 1 and slots[0]["state"] == "failed"
+    pipeline.file_register(Ledger(led.path), world, now=LATER + 3 * DAY + 1)
+    assert len(_repush_slots(led, oid)) == 2

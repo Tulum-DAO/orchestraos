@@ -269,6 +269,11 @@ def file_register(ledger, adapter, *, now=None):
         prior = repushed.get(row["card_id"], [])
         if row["card_id"] in racks_open or any(r["state"] in _OPEN_STATES for r in prior):
             continue
+        if any(r["state"] == "gone" for r in prior):
+            continue            # approval.py said this card can never be re-pushed (retired, closed)
+        failed = [r["created"] for r in prior if r["state"] == "failed"]
+        if failed and max(failed) > now - acct.REMINDER_EVERY_S:
+            continue            # a slot that used up its retries waits the reminder interval, not one sweep
         out = [r["delivered"] for r in prior if r["state"] == "confirmed"]
         if None in out or (out and max(out) > now - acct.REMINDER_EVERY_S):
             continue            # the last one's push is not known to have gone, or went too recently
@@ -313,7 +318,8 @@ def _repushes_by_card(ledger, adapter=None):
                 if str(e["external_id"] or "").endswith("-deferred"):
                     sent = adapter.card_notified_at(p["request"]) if adapter is not None else None
                     at = max(at, sent) if sent is not None else None
-            out.setdefault(p["request"], []).append({"payload": p, "state": e["state"], "delivered": at})
+            out.setdefault(p["request"], []).append({"payload": p, "state": e["state"], "delivered": at,
+                                                     "created": _parse(e["created_at"]).timestamp()})
     return out
 
 
