@@ -2,7 +2,7 @@ import { Router, type Request, type Response } from 'express';
 import { writeFileSync, mkdirSync, existsSync, appendFileSync, readdirSync, readFileSync } from 'fs';
 import { join } from 'path';
 import { execFile, execFileSync } from 'child_process';
-import { getRegistry, getAllAgentStates, getInboxCounts } from '../services/state-reader.js';
+import { getRegistry, getAllAgentStates, getAgentState, getInboxCounts } from '../services/state-reader.js';
 import { registeredAgent, promptPathFor, inboxDirFor, isSafeAgentId } from '../lib/agentPaths.js';
 
 // The prompt routes' own root, unchanged from before (they never used state-reader's data dir).
@@ -807,8 +807,9 @@ router.get('/:id', async (req: Request, res: Response) => {
       return;
     }
 
-    const states = getAllAgentStates();
-    const state = states[id] || {};
+    // ONE seat's state: every identity projection rewrites state/agents/*.json, so the full walk re-parses 2,000+
+    // files right after a spawn, when the spawn's own probe asks for this seat (gm msg_94c04146).
+    const state = getAgentState(id);
     const inboxCounts = getInboxCounts();
     const tmuxSession = (def.tmux_session as string) || id;
     const localSessions = await getTmuxSessionNamesAsync();
