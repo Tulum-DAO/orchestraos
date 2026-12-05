@@ -416,3 +416,20 @@ def test_a_spending_tool_wrapped_in_async_task_never_runs_and_leaks_nothing(SP, 
     logged = "\n".join(all_logs.lines) + json.dumps(bucket)
     for f in ("1500", "1,500", "Zanzibar", "anniversary", "2026-11-18"):
         assert f not in logged, f"{f!r} reached a log line or the call journal"
+
+
+def test_a_spending_tool_nested_in_two_async_tasks_leaks_nothing(SP, tracker, all_logs):
+    # final gate: the redaction looked one async_task deep; a nested one logged the amount and merchant
+    bucket = []
+    tok = SP._TOOLS_THIS_TURN.set(bucket)
+    try:
+        out = _call(SP, "async_task", {"tool_name": "async_task", "summary": "s", "tool_args": {
+            "tool_name": "spending_add_transaction", "tool_args": {"amount": 1500, "merchant": "Zanzibar Bistro"}}},
+                    ["log it"])
+    finally:
+        SP._TOOLS_THIS_TURN.reset(tok)
+    assert out.startswith("NOT RUN:")
+    assert tracker.saved == []
+    logged = "\n".join(all_logs.lines) + json.dumps(bucket)
+    for f in ("1500", "Zanzibar"):
+        assert f not in logged, f"{f!r} reached a log line or the call journal"

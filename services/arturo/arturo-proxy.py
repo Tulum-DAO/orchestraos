@@ -3307,10 +3307,12 @@ def _with_spending(tools, turn):
 
 def _spending_target(name, args):
     """(spending tool, its args) a call reaches: the tool itself, or the one an async_task names; else (None, None)."""
-    if _SPENDING.owns(name):
-        return name, args
-    if name == "async_task" and isinstance(args, dict) and _SPENDING.owns(args.get("tool_name")):
-        return args.get("tool_name"), args.get("tool_args")
+    for _ in range(8):                   # async_task inside async_task: follow the wrapping, bounded
+        if _SPENDING.owns(name):
+            return name, args
+        if name != "async_task" or not isinstance(args, dict):
+            return None, None
+        name, args = args.get("tool_name"), args.get("tool_args")
     return None, None
 
 
@@ -5524,9 +5526,9 @@ def _execute_tool_raw(name, args, user_turns=None):
         summary = args.get("summary", tool_name)
         if not tool_name:
             return "No tool_name provided."
-        if _SPENDING.owns(tool_name):
-            # never background work: a spending write runs only through its own guard, on the operator's words
-            return f"NOT RUN: {tool_name} is never background work. Call {tool_name} itself."
+        if _spending_target(name, args)[0]:
+            # never background work (nested or not): a spending write runs only through its own guard
+            return f"NOT RUN: {_spending_target(name, args)[0]} is never background work. Call it itself."
         if _current_thread() and _JOBS is not None and not _is_deep(_TEAM_TURN.get()):
             # In an Arturo conversation, background work is a job in the drawer: its step shows live, and its
             # result comes back into this conversation (spoken on a live call), not out by Telegram.
