@@ -120,14 +120,19 @@ def deriver_status_disabled() -> bool:
 SWITCHING_MARKER_MAX_S = 60.0
 
 
-def _gateway_switching(session, now) -> bool:
-    """True while the gateway's model switch holds this seat (a fresh state/model-switching/<session>.json)."""
+def _gateway_switching(session, now, raw) -> bool:
+    """True while the gateway's model switch holds this seat (a fresh state/model-switching/<session>.json) AND the
+    screen is that switch's own dialog: open, offering the model the marker names. Any other question reads as usual."""
     try:
         with open(os.path.join(ORCH_DIR, "state", "model-switching", f"{session}.json")) as f:
-            ts = float(json.load(f).get("ts"))
+            marker = json.load(f)
+        ts = float(marker.get("ts"))
     except (OSError, ValueError, TypeError, AttributeError):
         return False
-    return 0 <= now - ts <= SWITCHING_MARKER_MAX_S
+    if not 0 <= now - ts <= SWITCHING_MARKER_MAX_S:
+        return False
+    from agent_model import is_marked_switch_dialog  # stdlib-only; imported only while a fresh marker is up
+    return is_marked_switch_dialog(marker, '\n'.join(strip_ansi(l) for l in (raw or '').split('\n')))
 
 
 def _deriver_lookup(session, now):
@@ -2066,7 +2071,7 @@ def get_agent_status(session: str, deriver: bool = True) -> dict:
         }
 
     screen = parse_status(raw, runtime=proc.get('runtime'))
-    if screen.get('state') == 'waiting_permission' and _gateway_switching(session, now):
+    if screen.get('state') == 'waiting_permission' and _gateway_switching(session, now, raw):
         # The gateway's own /model switch opened this confirm dialog and answers it itself (scripts/agent_model.py
         # switch_live): nobody needs to answer it, so the seat reads as busy switching, not as needing you.
         # Its menu is the switch's too: no bridge card, no "On screen" prompt for a dialog that closes in a second.

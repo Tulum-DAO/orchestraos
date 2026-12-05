@@ -1,7 +1,7 @@
 """/agents reads a waiting seat's screen again once its row is WAITING_RECHECK_S old, so a dialog that closes
 without a hook event stops reading "needs you" within seconds, not at the next fleet sweep.
 
-The case (12-05 15:54 Tulum): the gateway's own /model switch typed into gm, Claude Code asked "Switch model?
+The case (2026-12-05): the gateway's own /model switch typed into gm, Claude Code asked "Switch model?
 1. Yes / 2. No", and the switch answered it about a second later. Neither the dialog nor the answer fires a hook,
 and overlay_hook_events serves a waiting row as swept, so gm read "needs you" until the next sweep (~25 s) and the
 chat drew an "On screen" card over an idle screen. The fixtures are that dialog and the screen 1 s after "1",

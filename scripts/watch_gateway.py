@@ -3976,7 +3976,7 @@ def overlay_hook_events(rows, read_event, pending_cards=None, now=None):
 # A row the sweep read as waiting (or with a menu) is served as swept until the next sweep: up to AGENTS_CACHE_S plus
 # the ~6 s scan. A dialog that closes without a hook event (the gateway's own /model switch answers its confirm dialog
 # in about a second; neither the dialog nor the answer fires a hook) then kept the seat reading "needs you" for ~25 s,
-# and the chat drew an "On screen" card over an idle screen (12-05 15:54 Tulum, gm). Only those rows are read again,
+# and the chat drew an "On screen" card over an idle screen (seen 2026-12-05). Only those rows are read again,
 # one screen read each, once they are WAITING_RECHECK_S old.
 WAITING_RECHECK_S = 2.0
 WAITING_RECHECK_MAX = 8
@@ -9248,17 +9248,19 @@ def _switch_model_now(session, model, root, meta, runtime, current, catalog, des
             effort = AE.get(AE.store_path(ORCH_DIR), AE.root_of(root or session))
             reapply = effort is not None
         if model_changes:
+            title = next((r["title"] for r in catalog if r["id"] == model), None)
             try:
                 status, body = AM.switch_live(
                     model=model, settings_path=AM.claude_settings_path(),
-                    title=next((r["title"] for r in catalog if r["id"] == model), None),
+                    title=title,
                     # Claude asks to confirm a switch on a seat with history; the switch answers it. The marker,
                     # written right before /model is typed, tells the detector that dialog is ours, not a question
-                    # for a person (agent-status.py _gateway_switching).
+                    # for a person (agent-status.py _gateway_switching). It names the model: only a dialog offering
+                    # that model is covered.
                     capture=capture,
                     keys=lambda k: _tmux("send-keys", "-t", _st(session), "-l", str(k)),
                     send=send, find_jsonl=lambda: _seat_transcript_path(session, meta),
-                    on_typing=lambda: AM.write_switching_marker(ORCH_DIR, session))
+                    on_typing=lambda: AM.write_switching_marker(ORCH_DIR, session, model=model, title=title))
             finally:
                 try:
                     AM.clear_switching_marker(ORCH_DIR, session)

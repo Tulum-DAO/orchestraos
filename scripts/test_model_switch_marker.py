@@ -2,10 +2,12 @@
 
 On a seat with history, `/model <id>` asks "Switch model? 1. Yes / 2. No" and switch_live answers it (scripts/
 agent_model.py). While it did, the detector read the seat as waiting_permission with a menu: the dashboard said
-"needs you" and drew an "On screen" card (12-05 15:54 Tulum, gm). The switch now writes
+"needs you" and drew an "On screen" card (seen 2026-12-05). The switch now writes
 state/model-switching/<session>.json right before it types, and the detector reads that dialog as working
 ("Switching model") with no menu. A person's own /model (no marker), or a marker left by a crashed switch
 (older than SWITCHING_MARKER_MAX_S), still reads waiting.
+The marker names the model asked for and covers only an open switch dialog offering THAT model: a person's question
+shown during the switch window, or a dialog for another model, still reads as needing you.
 The fixture is that dialog, captured on a scratch seat (Claude Code 2.1.284).
 """
 import importlib.util
@@ -35,18 +37,27 @@ def A():
     return m
 
 
+# The model the fixture's dialog offers ("Opus 5.5 (1M context)").
+DIALOG_MODEL = "claude-opus-5-5[1m]"
+
+
 def _dialog():
     with open(os.path.join(_HERE, "fixtures", "model-switch", "dialog_open.v2.1.284.ansi"), encoding="utf-8") as f:
         return f.read()
 
 
-def _wire(A, monkeypatch, tmp_path, marker_age=None):
+def _persons_question():
+    with open(os.path.join(_HERE, "fixtures", "claude-2.1.284", "auq_multi_select.pane.txt"), encoding="utf-8") as f:
+        return f.read()
+
+
+def _wire(A, monkeypatch, tmp_path, marker_age=None, model=DIALOG_MODEL, screen=_dialog, marker=None):
     orch = tmp_path / "orch"
     (orch / "state").mkdir(parents=True)
     monkeypatch.setattr(A, "ORCH_DIR", str(orch))
     monkeypatch.setattr(A, "check_claude_process",
                         lambda s: {"running": True, "cpu": 0.5, "pid": 1234, "rss_mb": 100, "elapsed": "01:00"})
-    monkeypatch.setattr(A, "get_tmux_output", lambda s, *a, **k: _dialog())
+    monkeypatch.setattr(A, "get_tmux_output", lambda s, *a, **k: screen())
     monkeypatch.setattr(A, "EVENTS_DIR", str(tmp_path))
     monkeypatch.setattr(A, "STATE_DIR", str(tmp_path))
     monkeypatch.setattr(A, "get_pane_id", lambda s: "%9")
@@ -54,7 +65,11 @@ def _wire(A, monkeypatch, tmp_path, marker_age=None):
     with open(tmp_path / "9.json", "w") as f:     # the seat's last hook: its turn ended (no hook fires for /model)
         json.dump({"event": "Stop", "state": "idle", "ts": time.time() - 30, "tool": ""}, f)
     if marker_age is not None:
-        AM.write_switching_marker(orch, SESSION, now=lambda: time.time() - marker_age)
+        AM.write_switching_marker(orch, SESSION, model=model, now=lambda: time.time() - marker_age)
+    if marker is not None:      # a marker file written by hand (an older shape)
+        p = AM.switching_marker_path(orch, SESSION)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(json.dumps(marker))
     return A.get_agent_status(SESSION)
 
 
@@ -86,10 +101,49 @@ def test_a_marker_left_by_a_crashed_switch_hides_nothing(A, monkeypatch, tmp_pat
     assert st["state"] == "waiting_permission", st
 
 
+def test_a_persons_question_during_the_switch_window_still_reads_needs_you(A, monkeypatch, tmp_path):
+    # The marker is fresh, but the screen is not the switch's dialog: a question that came up while the switch ran.
+    st = _wire(A, monkeypatch, tmp_path, marker_age=1.0, screen=_persons_question)
+    assert st["state"] == "waiting_permission", st
+    assert _menu(st), "the person's question keeps its card"
+
+
+def test_a_dialog_for_another_model_still_reads_needs_you(A, monkeypatch, tmp_path):
+    # The gateway asked for Sonnet; the dialog on screen offers Opus. The switch declines it ("2"); it is not covered.
+    st = _wire(A, monkeypatch, tmp_path, marker_age=1.0, model="claude-sonnet-5-5")
+    assert st["state"] == "waiting_permission", st
+    assert _menu(st)
+
+
+@pytest.mark.parametrize("marker", [{"ts": None}, {"ts": "now"}, {"pid": 1}, [1, 2]],
+                         ids=["ts-null", "ts-text", "no-ts", "not-a-dict"])
+def test_a_malformed_marker_hides_nothing(A, monkeypatch, tmp_path, marker):
+    st = _wire(A, monkeypatch, tmp_path, marker=marker)
+    assert st["state"] == "waiting_permission", st
+
+
+def test_a_marker_that_names_no_model_hides_nothing(A, monkeypatch, tmp_path):
+    # The first shape of the marker (ts + pid only) covered any dialog; it now covers none.
+    st = _wire(A, monkeypatch, tmp_path, marker={"ts": time.time(), "pid": 1})
+    assert st["state"] == "waiting_permission", st
+    assert _menu(st)
+
+
+def test_only_an_open_dialog_is_covered(A):
+    marker = {"ts": time.time(), "model": DIALOG_MODEL}
+    assert AM.is_marked_switch_dialog(marker, A.strip_ansi(_dialog()))
+    # The same dialog with a prompt under it is scrollback, not open.
+    assert not AM.is_marked_switch_dialog(marker, A.strip_ansi(_dialog()) + "\n❯ \n")
+    assert not AM.is_marked_switch_dialog({**marker, "model": "claude-opus-5"}, A.strip_ansi(_dialog())), \
+        "Opus 5 is not Opus 5.5"
+
+
 def test_the_detector_and_the_switch_agree_on_the_marker(A, tmp_path):
     assert A.SWITCHING_MARKER_MAX_S == AM.SWITCHING_MARKER_MAX_S
-    p = AM.write_switching_marker(tmp_path, SESSION)
+    p = AM.write_switching_marker(tmp_path, SESSION, model=DIALOG_MODEL, title="Opus 5.5")
     assert p == tmp_path / "state" / "model-switching" / f"{SESSION}.json"
+    m = json.loads(p.read_text())
+    assert (m["model"], m["title"]) == (DIALOG_MODEL, "Opus 5.5")
     AM.clear_switching_marker(tmp_path, SESSION)
     AM.clear_switching_marker(tmp_path, SESSION)      # twice: already gone is fine
     assert not p.exists()
@@ -146,6 +200,7 @@ def test_the_gateway_marks_its_own_switch_and_clears_the_marker_after(monkeypatc
     def fake_switch(**kw):
         kw["on_typing"]()
         seen.append(marker.exists())
+        seen.append(json.loads(marker.read_text())["model"])
         raise RuntimeError("the switch died mid-way")
 
     monkeypatch.setattr(AM, "switch_live", fake_switch)
@@ -154,5 +209,5 @@ def test_the_gateway_marks_its_own_switch_and_clears_the_marker_after(monkeypatc
                             [{"id": "claude-sonnet-5-5", "title": "Sonnet 5.5"}], {"how": "live"}, "test")
     except Exception:  # noqa: BLE001 — whatever the gateway does with the error, the marker must be gone
         pass
-    assert seen == [True], "the marker is up while the switch types"
+    assert seen == [True, "claude-sonnet-5-5"], "the marker is up while the switch types, naming the model asked for"
     assert not marker.exists(), "and gone when it ends, even when it fails"

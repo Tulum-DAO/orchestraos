@@ -536,6 +536,9 @@ def _wait_answer(path0, since, offset, model, title, capture, keys, timeout_s, s
 # The marker says so to the detector (agent-status.py reads <data dir>/state/model-switching/<session>.json). It is
 # written right before /model is typed (never while a question that is not ours is up) and removed when the switch
 # returns; a marker older than SWITCHING_MARKER_MAX_S is ignored, so a crashed switch can hide nothing for long.
+# It names the model asked for, and it covers ONE screen only: an open switch dialog offering that model
+# (is_marked_switch_dialog). Any other question shown in the window, a person's or another model's dialog, still reads
+# as needing you.
 SWITCHING_MARKER_MAX_S = 60.0
 
 
@@ -543,12 +546,12 @@ def switching_marker_path(orch_dir, session: str) -> Path:
     return Path(orch_dir) / "state" / "model-switching" / f"{session}.json"
 
 
-def write_switching_marker(orch_dir, session: str, now=time.time) -> Path:
+def write_switching_marker(orch_dir, session: str, *, model: str, title: str | None = None, now=time.time) -> Path:
     p = switching_marker_path(orch_dir, session)
     p.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=str(p.parent), suffix=".tmp")
     try:
-        os.write(fd, json.dumps({"ts": now(), "pid": os.getpid()}).encode())
+        os.write(fd, json.dumps({"ts": now(), "pid": os.getpid(), "model": model, "title": title}).encode())
     finally:
         os.close(fd)
     os.replace(tmp, p)
@@ -558,6 +561,18 @@ def write_switching_marker(orch_dir, session: str, now=time.time) -> Path:
 def clear_switching_marker(orch_dir, session: str) -> None:
     with contextlib.suppress(FileNotFoundError):
         switching_marker_path(orch_dir, session).unlink()
+
+
+def is_marked_switch_dialog(marker, screen: str) -> bool:
+    """True only when `screen` (no ANSI) is an OPEN switch dialog offering the model `marker` names.
+
+    `marker` is the parsed marker file. One without a model (or not a dict) covers nothing."""
+    model = marker.get("model") if isinstance(marker, dict) else None
+    if not isinstance(model, str) or not model:
+        return False
+    title = marker.get("title")
+    offered = switch_dialog(screen)
+    return offered is not None and display_matches(offered, model, title if isinstance(title, str) else None)
 
 
 def switch_live(*, model: str, settings_path: Path, send, find_jsonl, title: str | None = None,
