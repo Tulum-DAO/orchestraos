@@ -19,7 +19,7 @@ process.env.HOME = join(dir, 'home');
 if (!process.env.ORCHESTRA_CONFIG) {
   process.env.ORCHESTRA_CONFIG = join(new URL('../../..', import.meta.url).pathname, 'orchestra.example.toml');
 }
-const { cachedLog, clearLogCache, logCacheParses, logCacheFullParses, logCacheAppends } = await import('./transcript-log-cache.js');
+const { cachedLog, clearLogCache, logCacheParses, logCacheFullParses, logCacheAppends, logCacheBytesRead } = await import('./transcript-log-cache.js');
 const { logParser, logItems } = await import('../routes/chat-transcript.js');
 
 const T = (n: number) => new Date(Date.UTC(2026, 10, 26, 3, 0, n % 60, Math.floor(n / 60))).toISOString();
@@ -242,16 +242,35 @@ test('a 5 MB log: an append costs a small fraction of the full parse', () => {
   }
   writeFileSync(path, chunk.join('\n') + '\n');
   logItems(chunk.slice(0, 400), false);                        // warm the parser: the measured full parse is not a cold JIT
-  const t0 = performance.now();
-  const first = cachedLog(path, parser);
-  const fullMs = performance.now() - t0;
-  appendFileSync(path, [user('the newest question'), assistant('msg_new', 'the newest answer', { input_tokens: 5, output_tokens: 5 })].join('\n') + '\n');
-  const t1 = performance.now();
-  const grown = cachedLog(path, parser);
-  const appendMs = performance.now() - t1;
-  console.log(`5 MB log: full parse ${fullMs.toFixed(0)} ms, one append ${appendMs.toFixed(0)} ms, items ${grown.items.length}`);
-  assert.equal(grown.items.length, first.items.length + 2);
-  assert.equal(grown.items[grown.items.length - 1].text, 'the newest answer');
+  // Best of N, both sides: one sample is at the mercy of a GC pause or a preempted runner (CI 12-05: one append took
+  // 42 ms against a full parse of 79 ms, where every other run measured 12-14 ms against 42-88 ms). Noise only ever
+  // adds time, so the fastest of a few runs is the cost of the work itself.
+  const N = 5;
+  let fullMs = Infinity;
+  let first!: ReturnType<typeof cachedLog>;
+  for (let r = 0; r < 3; r++) {
+    clearLogCache();
+    const t0 = performance.now();
+    first = cachedLog(path, parser);
+    fullMs = Math.min(fullMs, performance.now() - t0);
+  }
+  let appendMs = Infinity;
+  let grown = first;
+  for (let r = 0; r < N; r++) {
+    const add = [user(`the newest question ${r}`), assistant(`msg_new_${r}`, `the newest answer ${r}`, { input_tokens: 5, output_tokens: 5 })].join('\n') + '\n';
+    appendFileSync(path, add);
+    const full0 = logCacheFullParses(), appends0 = logCacheAppends(), read0 = logCacheBytesRead();
+    const t1 = performance.now();
+    grown = cachedLog(path, parser);
+    appendMs = Math.min(appendMs, performance.now() - t1);
+    // By count, not by clock: an append reads the new bytes (and the short probe under the old end), never the 5 MB.
+    assert.equal(logCacheFullParses(), full0, 'an append is not a full parse');
+    assert.equal(logCacheAppends(), appends0 + 1);
+    assert.ok(logCacheBytesRead() - read0 < add.length + 64 * 1024, `an append read ${logCacheBytesRead() - read0} bytes`);
+  }
+  console.log(`5 MB log: full parse ${fullMs.toFixed(0)} ms, one append ${appendMs.toFixed(0)} ms (best of 3 / ${N}), items ${grown.items.length}`);
+  assert.equal(grown.items.length, first.items.length + 2 * N);
+  assert.equal(grown.items[grown.items.length - 1].text, `the newest answer ${N - 1}`);
   // Half, not a fixed number: the box this runs on may be loaded (the whole-array passes dominate an append, the
   // read + JSON of 5 MB dominates a full parse; idle they measure ~20 ms vs ~400 ms, saturated ~190 ms vs ~500 ms).
   assert.ok(appendMs * 2 < fullMs, `an append (${appendMs.toFixed(0)} ms) must be well under half the full parse (${fullMs.toFixed(0)} ms)`);

@@ -520,7 +520,13 @@ def rig():
         p = subprocess.Popen([sys.executable, str(runner)], env={**env, **extra}, stdin=subprocess.DEVNULL,
                              stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
         procs.append(p)
-        wait_for(lambda: status() is not None, what="supervisor socket")
+
+        def up():
+            if p.poll() is not None:                    # it will never bind: say why now, not 20 s later
+                raise AssertionError(f"supervisor exited {p.returncode} before its socket: "
+                                     f"{p.stderr.read().decode(errors='replace')[-2000:]}")
+            return status() is not None
+        wait_for(up, what="supervisor socket")
         wait_for(lambda: (status() or {}).get("state") == "idle", what="idle")
         return p
 
@@ -531,11 +537,17 @@ def rig():
             return None
 
     r = type("Rig", (), {})()
-    r.orch, r.state, r.start, r.status = orch, state, start, status
+    r.orch, r.state, r.start, r.status, r.procs = orch, state, start, status, procs
     r.home = HS.seat_dir(SEAT, orch)
     r.settings = lambda **k: (state / "settings.json").write_text(json.dumps(k))
     r.ctx = lambda n: (state / "ctx").write_text(str(n))
-    jl = lambda p: [json.loads(x) for x in p.read_text().splitlines()] if p.exists() else []
+    def jl(p):
+        """Every complete line. The supervisor and the fake append while we read, and a reader can see the start
+        of a line before the rest of its write lands: a last line with no newline yet is left for the next read."""
+        if not p.exists():
+            return []
+        text = p.read_text()
+        return [json.loads(x) for x in text[:text.rfind("\n") + 1].splitlines()]
     r.events = lambda: jl(r.home / "events.jsonl")
     r.calls = lambda: jl(state / "calls.jsonl")
     r.stdin = lambda: jl(state / "stdin.jsonl")
@@ -1050,8 +1062,12 @@ def test_a_failed_check_logs_what_the_copy_answered(rig):
 
 
 def _restart(rig, **extra):
+    old = rig.procs[-1]
     assert HS.request(SEAT, {"cmd": "stop"}, orch_dir=rig.orch)["ok"]
     wait_for(lambda: rig.status() is None, what="stopped")
+    # The socket refuses before the old supervisor has released the seat's lock (it unlinks the socket, logs with
+    # an fsync, then closes the lock): a new one started in that window exits "already running". Gone means exited.
+    wait_for(lambda: old.poll() is not None, what="the old supervisor to exit")
     return rig.start(**extra)
 
 
