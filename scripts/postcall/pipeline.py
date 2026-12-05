@@ -251,7 +251,17 @@ def file_register(ledger, adapter, *, now=None):
     from accountability import ledger as acct
     now = time.time() if now is None else now
     reg, tz = adapter.register_path, _owner_tz()
-    for row in acct.needing_card(path=reg, source_prefix="postcall"):
+    # Close a meeting whose time has passed before any new offer is planned, so a
+    # meeting that is already over never gets its first card.
+    for row in acct.close_passed_events(now, tz, path=reg, source_prefix="postcall"):
+        cid = row.get("card_id")
+        if not cid or adapter.card_answers(cid)[0] != "pending":
+            continue
+        ledger.plan(Effect(f"retire-event:{row['id']}", "retire", {
+            "questionnaire": cid,
+            "reason": "The meeting time has passed; anything from the meeting comes from its recording.",
+        }), call_id=None)
+    for row in acct.needing_card(path=reg, source_prefix="postcall", now=now, tz=tz):
         c = card_shape.offer_card(row, acct.evidence(row["id"], path=reg), decide_by=_decide_by(row, now, tz), tz=tz)
         ledger.plan(Effect(f"offer:{row['id']}", "offer", {**c, "obligation": row["id"]}), call_id=None)
     _mark_repushes(ledger, adapter, acct, reg)

@@ -50,6 +50,8 @@ MATCH_RATIO = 0.72      # difflib ratio on normalised `what`
 MATCH_JACCARD = 0.5     # content-token overlap on `what`
 REMINDER_EVERY_S = 3 * 86400   # overdue: re-push the SAME card at overdue, then at most every 3 days
 REMIND_STATUSES = ("offered", "declined")  # the owner's move; a handed row is the agent's
+# A meeting ends when its time passes, card or not. A handed row stays: an agent is already on it.
+EVENT_CLOSE_STATUSES = ("open", "offered", "declined")
 # Finished work whose reply waits on the owner to send it is his move too; it re-pushes the
 # RESULT card (the one holding the reply), not the answered offer card.
 REMIND_RESULT_STATUSES = ("reply_offered",)
@@ -76,6 +78,7 @@ CREATE TABLE IF NOT EXISTS obligations (
   result_card_id TEXT,
   result_ref    TEXT,
   last_reminded_at INTEGER,
+  event         INTEGER NOT NULL DEFAULT 0,
   created_at    INTEGER NOT NULL,
   updated_at    INTEGER NOT NULL
 );
@@ -129,13 +132,15 @@ def connect(path: Optional[str] = None) -> sqlite3.Connection:
         con.execute("ALTER TABLE obligations ADD COLUMN kind TEXT NOT NULL DEFAULT 'work'")
     if "last_reminded_at" not in have:
         con.execute("ALTER TABLE obligations ADD COLUMN last_reminded_at INTEGER")
+    if "event" not in have:
+        con.execute("ALTER TABLE obligations ADD COLUMN event INTEGER NOT NULL DEFAULT 0")
     _widen_direction(con)
     return con
 
 
 def _widen_direction(con: sqlite3.Connection) -> None:
     """A register made before `owed` is rebuilt in place (SQLite cannot widen a CHECK), keeping
-    every row and every column it already had (kind, last_reminded_at included)."""
+    every row and every column it already had (kind, last_reminded_at, event included)."""
     sql = con.execute("SELECT sql FROM sqlite_master WHERE name='obligations'").fetchone()[0]
     if "'owed'" in sql:
         return
@@ -272,7 +277,7 @@ def record(*, person: str, what: str, direction: str, source: str, source_ref: s
            owning_agent: Optional[str] = None, offer: Optional[str] = None,
            match_id: Optional[str] = None, now: Optional[int] = None,
            path: Optional[str] = None, similar: bool = True,
-           replace_person: bool = False) -> Dict[str, Any]:
+           replace_person: bool = False, event: bool = False) -> Dict[str, Any]:
     """Record one sighting of an obligation. Returns {"id", "attached", "new_evidence"}.
 
     The same `source_ref` twice is a no-op. A sighting that matches an open row (explicit
@@ -312,10 +317,10 @@ def record(*, person: str, what: str, direction: str, source: str, source_ref: s
                 oid = _new_id(person, what, source_ref)
                 con.execute(
                     "INSERT INTO obligations (id, person, person_key, what, direction, kind, by_when,"
-                    " owning_agent, offer, status, created_at, updated_at)"
-                    " VALUES (?,?,?,?,?,?,?,?,?, 'open', ?, ?)",
+                    " owning_agent, offer, status, event, created_at, updated_at)"
+                    " VALUES (?,?,?,?,?,?,?,?,?, 'open', ?, ?, ?)",
                     (oid, person, person_key(person), what, direction, kind, by_when,
-                     owning_agent if offer else None, offer or None, now, now))
+                     owning_agent if offer else None, offer or None, 1 if event else 0, now, now))
                 attached = False
             else:
                 oid = target["id"]
@@ -327,6 +332,11 @@ def record(*, person: str, what: str, direction: str, source: str, source_ref: s
                     vals += [person, person_key(person)]
                 if not target.get("by_when") and by_when:
                     sets.append("by_when=?"); vals.append(by_when)
+                # A later sighting can be the first time the row has a deadline. Flag it then.
+                # An event flag already set is never cleared.
+                stored_when = target.get("by_when") or by_when
+                if not target.get("event") and is_event(target.get("what") or "", stored_when):
+                    sets.append("event=?"); vals.append(1)
                 if not target.get("card_id") and not target.get("offer") and offer:
                     sets += ["offer=?", "owning_agent=?"]; vals += [offer, owning_agent]
                 con.execute(f"UPDATE obligations SET {', '.join(sets)} WHERE id=?", (*vals, oid))
@@ -428,13 +438,16 @@ def update_due(oid: str, by_when: str, evidence: str = "", now: Optional[int] = 
             if row["by_when"] == by_when:
                 return False
             later = bool(row["by_when"]) and by_when > row["by_when"]
+            flag = (not row["event"] and is_event(row["what"], by_when))
             if later:
                 con.execute(
-                    "UPDATE obligations SET by_when=?, updated_at=?, last_reminded_at=NULL WHERE id=?",
+                    "UPDATE obligations SET by_when=?, updated_at=?, last_reminded_at=NULL"
+                    + (", event=1" if flag else "") + " WHERE id=?",
                     (by_when, now_i, oid))
             else:
                 con.execute(
-                    "UPDATE obligations SET by_when=?, updated_at=? WHERE id=?",
+                    "UPDATE obligations SET by_when=?, updated_at=?"
+                    + (", event=1" if flag else "") + " WHERE id=?",
                     (by_when, now_i, oid))
             if evidence:
                 ref = _due_source_ref(con, oid, by_when, now_i)
@@ -453,7 +466,7 @@ def update_due(oid: str, by_when: str, evidence: str = "", now: Optional[int] = 
 
 # --------------------------------------------------------------------------- reads
 
-_PUBLIC_COLS = ("id, person, what, direction, kind, by_when, owning_agent, offer, status, card_id,"
+_PUBLIC_COLS = ("id, person, what, direction, kind, event, by_when, owning_agent, offer, status, card_id,"
                 " result_card_id, result_ref, last_reminded_at, created_at, updated_at")
 
 
@@ -523,7 +536,8 @@ def open_obligations(path: Optional[str] = None) -> List[Dict[str, Any]]:
 
 
 def needing_card(path: Optional[str] = None, *,
-                 source_prefix: Optional[str] = None) -> List[Dict[str, Any]]:
+                 source_prefix: Optional[str] = None,
+                 now: Optional[float] = None, tz: Optional[str] = None) -> List[Dict[str, Any]]:
     """Rows an agent can act on that have never had a card. With `source_prefix`, only rows
     FIRST seen by that source: each source's filing loop files its own rows, so two loops
     never card the same obligation."""
@@ -536,10 +550,14 @@ def needing_card(path: Optional[str] = None, *,
             sql += (" AND (SELECT source FROM evidence e WHERE e.obligation_id=o.id"
                     " ORDER BY e.id LIMIT 1) LIKE ?")
             args = (source_prefix + "%",)
-        rows = con.execute(sql + " ORDER BY created_at", args)
-        return sorted((dict(r) for r in rows), key=_card_rank)
+        rows = [dict(r) for r in con.execute(sql + " ORDER BY created_at", args)]
     finally:
         con.close()
+    # A meeting that is already over must not get its first card.
+    clock = time.time() if now is None else float(now)
+    rows = [r for r in rows
+            if not (r.get("event") and r.get("by_when") and _event_passed(r["by_when"], clock, tz))]
+    return sorted(rows, key=_card_rank)
 
 
 def _card_rank(row: Dict[str, Any]):
@@ -576,6 +594,49 @@ def _today(now: Optional[float], tz: Optional[str]) -> str:
     return datetime.fromtimestamp(now if now is not None else time.time(), zone).strftime("%Y-%m-%d")
 
 
+# A meeting the owner attends ends when its time passes. The leading verb decides; a later
+# "meeting" or "join" does not. Anything else stays ordinary work.
+_EVENT_VERBS = {"attend", "join", "meet"}
+_EVENT_PHRASES = ("be at", "go to")
+_WORK_VERBS = {"call", "schedule", "book", "arrange", "confirm", "reply", "send"}
+_WORK_PHRASES = ("set up",)
+
+
+def _leading_action(text: str) -> str:
+    """The action the line starts with: a phrase, a verb, or the verb after "Name to"."""
+    low = " ".join(text.lower().split())
+    if low.startswith("shaw "):
+        low = low[5:].strip()
+        if low.startswith("to "):
+            low = low[3:].strip()
+    for phrase in _EVENT_PHRASES + _WORK_PHRASES:
+        if low == phrase or low.startswith(phrase + " "):
+            return phrase
+    if re.match(r"^meet\s+(?:(?:the|a|an|our|this|that)\s+)?(?:[a-z0-9'-]+\s+){0,2}?"
+                r"(?:deadline|target|goal|quota|requirements?|expectations)\b", low):
+        return ""
+    word = low.split(" ", 1)[0].strip(".,;:!?") if low else ""
+    if word in _EVENT_VERBS or word in _WORK_VERBS:
+        return word
+    named = re.match(r"[a-z][a-z'-]*\s+to\s+([a-z][a-z'-]*)\b", low)
+    if named:
+        return named.group(1)
+    return ""
+
+
+def is_event(what: Optional[str], by_when: Optional[str]) -> bool:
+    """True only for an obligation to attend a meeting at a known time.
+
+    The time must be set, and the line must lead with attend, join, meet, "be at", or "go to"
+    (a leading name, or "Shaw", may sit in front of "to"). Call, schedule, book, arrange,
+    confirm, reply, send, and "set up" are work. When the lead is anything else, this is false.
+    """
+    if by_when is None or not str(by_when).strip():
+        return False
+    action = _leading_action(what or "")
+    return action in _EVENT_VERBS or action in _EVENT_PHRASES
+
+
 def reminders_due(now: Optional[float] = None, tz: Optional[str] = None,
                   path: Optional[str] = None, *, source_prefix: Optional[str] = None,
                   include_results: bool = False) -> List[Dict[str, Any]]:
@@ -600,7 +661,8 @@ def reminders_due(now: Optional[float] = None, tz: Optional[str] = None,
                f"   OR (status IN ({rmarks}) AND result_card_id IS NOT NULL)"
                "   OR (direction='owed' AND status='open' AND card_id IS NULL))"
                " AND by_when IS NOT NULL AND by_when < ?"
-               " AND (last_reminded_at IS NULL OR last_reminded_at <= ?)")
+               " AND (last_reminded_at IS NULL OR last_reminded_at <= ?)"
+               " AND event=0")
         args: tuple = (*rstatuses, *REMIND_STATUSES, *rstatuses, today, now - REMINDER_EVERY_S)
         if source_prefix:
             sql += (" AND (SELECT source FROM evidence e WHERE e.obligation_id=o.id"
@@ -610,6 +672,53 @@ def reminders_due(now: Optional[float] = None, tz: Optional[str] = None,
         return [dict(r) for r in rows]
     finally:
         con.close()
+
+
+def _event_passed(by_when: str, now: float, tz: Optional[str]) -> bool:
+    """A date-only deadline has passed before today in tz. A local YYYY-MM-DD HH:MM has passed
+    once that clock time is behind now. Anything else is left open."""
+    from zoneinfo import ZoneInfo
+    zone = ZoneInfo(tz or os.environ.get("OWNER_TZ") or "America/Cancun")
+    local_now = datetime.fromtimestamp(now, zone)
+    s = (by_when or "").strip()
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", s):
+        return s < local_now.strftime("%Y-%m-%d")
+    m = re.fullmatch(r"(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2})(?::(\d{2}))?", s)
+    if not m:
+        return False
+    due = datetime(int(m[1]), int(m[2]), int(m[3]), int(m[4]), int(m[5]), int(m[6] or 0), tzinfo=zone)
+    return due < local_now
+
+
+def close_passed_events(now: Optional[float] = None, tz: Optional[str] = None,
+                        path: Optional[str] = None, *, source_prefix: Optional[str] = None,
+                        ) -> List[Dict[str, Any]]:
+    """Mark done every event row that is still the owner's move and whose meeting time has passed.
+
+    Returns those rows as they were (card_id included). A future event and ordinary work stay.
+    Date-only by_when passes on the next local day. YYYY-MM-DD HH:MM passes when that local time
+    is behind now."""
+    now = float(now if now is not None else time.time())
+    con = connect(path)
+    try:
+        marks = ",".join("?" * len(EVENT_CLOSE_STATUSES))
+        sql = (f"SELECT {_PUBLIC_COLS} FROM obligations o WHERE event=1"
+               f" AND status IN ({marks}) AND by_when IS NOT NULL")
+        args: tuple = EVENT_CLOSE_STATUSES
+        if source_prefix:
+            sql += (" AND (SELECT source FROM evidence e WHERE e.obligation_id=o.id"
+                    " ORDER BY e.id LIMIT 1) LIKE ?")
+            args += (source_prefix + "%",)
+        rows = [dict(r) for r in con.execute(sql, args)]
+    finally:
+        con.close()
+    closed = []
+    for row in rows:
+        if not _event_passed(row["by_when"], now, tz):
+            continue
+        _set(row["id"], path, status="done")
+        closed.append(row)
+    return closed
 
 
 def mark_reminded(oid: str, now: Optional[float] = None, path: Optional[str] = None) -> None:

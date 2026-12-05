@@ -528,6 +528,7 @@ class Ledger:
                 # the name it stored. Other sources never get that (record() only fills the placeholder).
                 replace_person = True
         p.pop("replace_person", None)
+        p["event"] = acct.is_event(p.get("what"), p.get("by_when"))
         return acct.record(path=register, replace_person=replace_person, **p)["id"]
 
     def _effect_call_id(self, effect_id):
