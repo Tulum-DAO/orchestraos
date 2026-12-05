@@ -583,3 +583,10 @@ if __name__ == "__main__":                                              # captur
     for channel, who in COMBOS:
         (FIXTURES / f"{channel}_{who}.txt").write_text(_build(mod, channel, who))
         print("wrote", FIXTURES / f"{channel}_{who}.txt")
+
+
+def test_a_huge_cut_count_never_raises():
+    # review: int() refuses a number over 4300 digits, so a writer's runaway "…cut, N more" raised out of read_view
+    lines = [f"Line {i} about a synthetic thing." for i in range(400)] + ["…cut, " + "9" * 5000 + " more"]
+    out = C._cap_lines(lines, 200)
+    assert out and out[-1].startswith("…cut, ")

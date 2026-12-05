@@ -56,7 +56,7 @@ LINE_PREFIX = "  - "
 ELLIPSIS = "…"
 
 _CITATION_OPEN = re.compile(r"\[c:", re.IGNORECASE)
-_CUT_LINE = re.compile(r"^\s*…cut, (\d+) more$")
+_CUT_LINE = re.compile(r"^\s*…cut, (\d{1,9}) more$")   # bounded: a runaway count is a body line, never a raise
 _HEADER_KEY = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*):\s*(.*)$")
 #: scripts/notify_policy, loaded once by path (never by mutating sys.path per turn); None = not loadable.
 _SCRIPTS_DIR = Path(__file__).resolve().parent.parent.parent / "scripts"
