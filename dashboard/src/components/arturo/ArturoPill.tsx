@@ -55,7 +55,7 @@ import SpawnedAgentCard from './SpawnedAgentCard';
 import ModelPicker from '../kit/ModelPicker';
 import { useArturoBrain } from '../../stores/arturoBrain';
 import { useArturoUi } from '../../stores/arturoUi';
-import { describeTurnError, resumeBrain, turnWireBrain, VOICE_BRAIN_NOTE } from '../../lib/arturoBrain';
+import { defaultTextBrain, describeTurnError, resumeBrain, turnWireBrain, VOICE_BRAIN_NOTE } from '../../lib/arturoBrain';
 import { choiceTitle } from '../../lib/modelTitle';
 import { brainProviderId, type HealthBrain } from '../../lib/brainLogo';
 import { arturoComposerText, arturoShownText } from '../../lib/arturoComposer';
@@ -185,9 +185,11 @@ export function ArturoPill() {
     }).catch(() => {});
     return () => { alive = false; };
   }, []);
-  const brainProvider = brainProviderId(brainChoice, (health?.brain ?? null) as HealthBrain | null);
+  const textDefault = defaultTextBrain(health);
+  const brainProvider = brainProviderId(brainChoice ?? textDefault, (health?.brain ?? null) as HealthBrain | null);
   const brainLogo = brainProvider ? logos[brainProvider] : undefined;
-  const brainName = brainChoice ? choiceTitle(brainChoice) : brainLogo ? `${brainLogo.label} (default)` : 'the default brain';
+  const brainName = brainChoice ? choiceTitle(brainChoice) : textDefault ? `${choiceTitle(textDefault)} (default)`
+    : brainLogo ? `${brainLogo.label} (default)` : 'the default brain';
 
   // ── Live voice mode, IN THIS PANE ──────────────────────────────────
   // The shared call (hooks/useHandsFreeCall → lib/handsFree → lib/voiceSession → /api/voice/live →

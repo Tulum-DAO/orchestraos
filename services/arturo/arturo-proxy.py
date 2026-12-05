@@ -7990,6 +7990,35 @@ def _text_default_brain():
     return chosen
 
 
+from services.arturo import brain_picks as _brain_picks
+
+
+def _save_pick(principal, brain_id):
+    """A typed turn named its brain (None = the default): keep it as this principal's pick, on the server."""
+    if not _brain_picks.save(ARTURO_STATE, _thread_key(principal), brain_id):
+        log.warning("brain pick: could not save it (the turn still runs)")
+
+
+def _saved_pick_brain(principal):
+    """The brain this principal last picked, when it still resolves; None with the reason logged otherwise."""
+    pick = _brain_picks.get(ARTURO_STATE, _thread_key(principal))
+    if not pick:
+        return None
+    chosen, _id, refusal = _resolve_turn_brain(pick)
+    if refusal:
+        body = refusal[1]
+        log.warning(f"SAVED-PICK-FALLBACK {pick['provider']}:{pick['model']} -> text default: "
+                    f"{body.get('error')} {body.get('reason', '')}".rstrip())
+        return None
+    return chosen
+
+
+def _typed_default_brain(principal, brain_said):
+    """A typed turn that named no brain: null (a default pick) -> _TEXT_DEFAULT; no field at all (the phone, the
+    watch) -> this principal's saved pick, then _TEXT_DEFAULT. None = the install default."""
+    return (None if brain_said else _saved_pick_brain(principal)) or _text_default_brain()
+
+
 from services.arturo import onboarding_progress as _progress
 from services.arturo import turn_lock as _turn_lock
 
@@ -8095,7 +8124,8 @@ def text_turn(text, conversation_id, brain=None, context=None, principal=None, t
     `record=False` (the native after-call answer, which posts the one line itself): nothing is saved to the thread,
     and a failed or empty turn of ANY brain is an error, never its apology as a reply. `brain_said=False` = the
     request had no `brain` field at all (not even null): the thread keeps the brain it remembers. `text_default` = a
-    typed turn from a client: with no brain named it answers on _TEXT_DEFAULT (never recorded as a pick)."""
+    typed turn from a client: the brain it names (or null) is saved as the principal's pick; with none named it
+    answers on _typed_default_brain (never recorded as the thread's brain)."""
     # The parameter names are the wire names; inside, they are renamed at once so neither can be
     # confused with the module-global `brain` or with the directive `context` built further down.
     brain_req, page_ctx = brain, context
@@ -8104,8 +8134,12 @@ def text_turn(text, conversation_id, brain=None, context=None, principal=None, t
         chosen, chosen_id, refusal = _resolve_turn_brain(brain_req)
         if refusal:
             return refusal
+        if text_default:
+            _save_pick(principal, chosen_id)
     elif text_default:
-        chosen = _text_default_brain()
+        if brain_said:
+            _save_pick(principal, None)
+        chosen = _typed_default_brain(principal, brain_said)
     if page_ctx is not None and not _valid_context(page_ctx):
         return 400, {"ok": False, "error": "bad_context", "field": "context"}
     screen, refusal = _screen_of(page_ctx)
@@ -8301,7 +8335,9 @@ def threads_endpoint():
     # A non-fleet reader (a paired device) lists only the threads it started.
     principal = _stamped_principal(request)
     mine = None if principal == "fleet" else _thread_key(principal)
-    return jsonify({"ok": True, "threads": _THREADS.list_threads(limit=limit, offset=offset, started_by=mine)})
+    # brain_pick: this principal's pick kept on the server; a browser that lost its own copy adopts it.
+    return jsonify({"ok": True, "threads": _THREADS.list_threads(limit=limit, offset=offset, started_by=mine),
+                    "brain_pick": _brain_picks.get(ARTURO_STATE, _thread_key(principal))})
 
 
 @app.route("/threads/<path:conversation_id>", methods=["GET"])
@@ -8784,8 +8820,8 @@ def text_prewarm_endpoint():
         chosen, _chosen_id, refusal = _resolve_turn_brain(brain_req)
         if refusal:
             return jsonify(refusal[1]), refusal[0]
-    else:
-        chosen = _text_default_brain()                    # warm the brain the typed turn will answer on
+    else:                                                 # warm the brain the typed turn will answer on
+        chosen = _typed_default_brain(_stamped_principal(request), "brain" in data)
     turn_brain = chosen or _turn_brain()
     runtime = getattr(turn_brain, "runtime", "")
     if getattr(turn_brain, "kind", "") != "runtime" or runtime not in _cli_events.WARM_RUNTIMES:
@@ -8838,8 +8874,11 @@ def text_stream_endpoint():
         chosen, chosen_id, refusal = _resolve_turn_brain(brain_req)
         if refusal:
             return jsonify(refusal[1]), refusal[0]
+        _save_pick(_stamped_principal(request), chosen_id)
     else:
-        chosen = _text_default_brain()
+        if "brain" in data:
+            _save_pick(_stamped_principal(request), None)
+        chosen = _typed_default_brain(_stamped_principal(request), "brain" in data)
     if page_ctx is not None and not _valid_context(page_ctx):
         return jsonify({"ok": False, "error": "bad_context", "field": "context"}), 400
     screen, refusal = _screen_of(page_ctx)
@@ -9230,6 +9269,9 @@ def health():
         # T2/T3: which brain answers turns, and whether voice is even possible on this install.
         "brain": brain.describe(),
         "brain_mode": BRAIN_MODE,
+        # The brain a typed turn with no pick answers on ({provider, model}; None = `brain` above), so the picker's
+        # "default" says what typed turns really get.
+        "text_default": dict(_TEXT_DEFAULT) if _TEXT_DEFAULT else None,
         # Who the operator is, from the server-side store — every surface (home, pill, iOS)
         # reads the same name here instead of a per-browser localStorage copy.
         "operator": __import__("services.arturo.operator_store", fromlist=["public"]).public(ARTURO_STATE),

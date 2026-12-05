@@ -106,3 +106,73 @@ def test_prewarm_with_no_pick_warms_the_text_default(P):  # noqa: F811
     with P.app.test_client() as c:
         c.post("/text/prewarm", json={"conversation_id": "w"})
     assert seen == [1]
+
+
+# ---- the pick kept on the server, per principal (a browser drops localStorage after days away) ------------------
+
+from services.arturo import brain_picks  # noqa: E402
+
+
+def _saved(P):  # noqa: F811
+    return brain_picks.get(P.ARTURO_STATE, P._thread_key(None))
+
+
+def test_a_typed_turn_that_names_a_brain_saves_it_as_the_pick(P):  # noqa: F811
+    _post(P, {"text": "hi", "conversation_id": "s", "brain": TERRA})
+    assert _saved(P) == TERRA
+
+
+def test_a_typed_default_pick_clears_the_saved_pick(P):  # noqa: F811
+    _post(P, {"text": "hi", "conversation_id": "s", "brain": TERRA})
+    _post(P, {"text": "default now", "conversation_id": "s", "brain": None})
+    assert _saved(P) is None
+
+
+def test_a_turn_with_no_brain_field_answers_on_the_saved_pick_and_leaves_it(P):  # noqa: F811
+    _post(P, {"text": "hi", "conversation_id": "s", "brain": TERRA})
+    P._test.calls["runner"].clear()
+    r = _post(P, {"text": "from the phone", "conversation_id": "s2"})
+    assert r.get_json()["reply_text"] == "from the chosen brain"
+    assert any("--model=gpt-5.6-terra" in argv for argv in P._test.calls["runner"])
+    assert _saved(P) == TERRA
+
+
+def test_an_unusable_saved_pick_falls_back_to_the_text_default_and_says_so(P, caplog):  # noqa: F811
+    brain_picks.save(P.ARTURO_STATE, P._thread_key(None), TERRA)
+    P._test.pool(P._test.ok_runner, authed=("claude",))              # codex logged out since
+    r = _post(P, {"text": "hi", "conversation_id": "s"})
+    assert r.get_json()["reply_text"] == "from the default brain"
+    assert "SAVED-PICK-FALLBACK" in caplog.text
+
+
+def test_the_thread_list_hands_the_saved_pick_back(P):  # noqa: F811
+    with P.app.test_client() as c:
+        assert c.get("/threads").get_json()["brain_pick"] is None
+    _post(P, {"text": "hi", "conversation_id": "s", "brain": TERRA})
+    with P.app.test_client() as c:
+        assert c.get("/threads").get_json()["brain_pick"] == TERRA
+
+
+def test_prewarm_never_saves_a_pick(P):  # noqa: F811
+    with P.app.test_client() as c:
+        c.post("/text/prewarm", json={"conversation_id": "w", "brain": TERRA})
+    assert _saved(P) is None
+
+
+def test_health_names_the_typed_turn_default(P):  # noqa: F811
+    P._TEXT_DEFAULT = {"provider": "claude", "model": "opus"}
+    with P.app.test_client() as c:
+        assert c.get("/health").get_json()["text_default"] == {"provider": "claude", "model": "opus"}
+    P._TEXT_DEFAULT = None
+    with P.app.test_client() as c:
+        assert c.get("/health").get_json()["text_default"] is None
+
+
+def test_brain_picks_store_roundtrip_and_bad_file(tmp_path):
+    assert brain_picks.get(tmp_path, "fleet") is None
+    assert brain_picks.save(tmp_path, "fleet", {"provider": "claude", "model": "opus"})
+    assert brain_picks.get(tmp_path, "fleet") == {"provider": "claude", "model": "opus"}
+    assert brain_picks.get(tmp_path, "device:x") is None
+    assert brain_picks.save(tmp_path, "fleet", None) and brain_picks.get(tmp_path, "fleet") is None
+    (tmp_path / brain_picks.FILENAME).write_text("not json")
+    assert brain_picks.get(tmp_path, "fleet") is None

@@ -26,7 +26,7 @@ import { ArturoPanel } from '../components/arturo/ArturoPanel';
 import ModelPicker from '../components/kit/ModelPicker';
 import { useArturoBrain } from '../stores/arturoBrain';
 import { arturoTurn, arturoPrewarm } from '../lib/arturoStream';
-import { describeTurnError, toWireBrain, turnWireBrain, VOICE_BRAIN_NOTE } from '../lib/arturoBrain';
+import { defaultTextBrain, describeTurnError, toWireBrain, turnWireBrain, VOICE_BRAIN_NOTE } from '../lib/arturoBrain';
 import { choiceTitle } from '../lib/modelTitle';
 import { arturoHealth, runtimesAvailable, brainLabel, greeting, newConversationId,
   isStarting, isArturoDisabled, waitForArturo, STARTING_TEXT, ARTURO_DISABLED_TEXT, sendOutcomeText, firstStep, onboardingTurn, onboardingDone,
@@ -540,9 +540,12 @@ export default function ArturoHome() {
 
   const brain = health?.brain;
   const arturoDisabled = isArturoDisabled(health);
-  // The chip shows the CHOSEN brain when there is one; otherwise what the install defaults to.
-  const model = arturoDisabled ? 'turned off' : starting ? 'starting…' : brainChoice ? choiceTitle(brainChoice) : brainLabel(brain);
-  const eff = brainChoice ? 'CLI' : brain?.kind === 'runtime' ? 'CLI' : brain?.kind === 'api' ? 'API' : '';
+  // The chip shows the CHOSEN brain when there is one; otherwise what a typed turn defaults to (the install's
+  // typed-turn default when it has one, else its brain).
+  const textDefault = defaultTextBrain(health);
+  const model = arturoDisabled ? 'turned off' : starting ? 'starting…' : brainChoice ? choiceTitle(brainChoice)
+    : textDefault ? choiceTitle(textDefault) : brainLabel(brain);
+  const eff = brainChoice || textDefault ? 'CLI' : brain?.kind === 'runtime' ? 'CLI' : brain?.kind === 'api' ? 'API' : '';
   // Arturo's avatar works while a turn is in flight here or a call is live (agentState.ts adds its steps).
   useEffect(() => { setArturoActivity({ busy, inCall: call.inCall }); }, [busy, call.inCall]);
   useEffect(() => { if (brain) setArturoProvider(arturoProvider(brain, brainChoice)); }, [brain, brainChoice]);

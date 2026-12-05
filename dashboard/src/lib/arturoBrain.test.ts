@@ -7,7 +7,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
-import { ARTURO_BRAIN_KEY, loadArturoBrain, saveArturoBrain, brainFromThread, resumeBrain, toWireBrain, turnWireBrain, VOICE_BRAIN_NOTE, describeTurnError } from './arturoBrain';
+import { ARTURO_BRAIN_KEY, loadArturoBrain, saveArturoBrain, brainFromThread, resumeBrain, toWireBrain, turnWireBrain, VOICE_BRAIN_NOTE, hasLocalPick, adoptServerPick, defaultTextBrain, describeTurnError } from './arturoBrain';
 import { buildTextBody, contextLine, type ArturoReply } from './arturo';
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -121,6 +121,33 @@ test('the brain picker says in words that calls use the voice model, not this pi
   assert.match(VOICE_BRAIN_NOTE, /typed messages/);
   for (const f of ['../components/arturo/ArturoPill.tsx', '../pages/ArturoHome.tsx'])
     assert.match(readFileSync(join(here, f), 'utf8'), /note=\{VOICE_BRAIN_NOTE\}/, f);
+});
+
+// The pick lives on the server too (GET /threads brain_pick): a browser drops localStorage after days away
+// (Safari: 7 days without a visit), on another origin, device or profile, and the page fell back to the default.
+test('a browser with no local pick adopts the server pick; a local one (even an explicit default) is kept', () => {
+  const opus = { provider: 'claude', model: 'opus' };
+  const fresh = memStorage();
+  assert.equal(hasLocalPick(fresh), false);
+  assert.deepEqual(adoptServerPick(fresh, null, opus), { provider: 'claude', model: 'opus', label: '' });
+  assert.equal(adoptServerPick(fresh, null, null), null);
+  const picked = memStorage();
+  saveArturoBrain(picked, { provider: 'codex', model: 'gpt-5.6-terra', label: 'Terra' });
+  const mine = loadArturoBrain(picked);
+  assert.equal(adoptServerPick(picked, mine, opus), mine);
+  // an explicit default pick is a local record too: it reads as the default and is not overridden
+  const dflt = memStorage();
+  saveArturoBrain(dflt, null);
+  assert.equal(loadArturoBrain(dflt), null);
+  assert.equal(hasLocalPick(dflt), true);
+  assert.equal(adoptServerPick(dflt, null, opus), null);
+});
+
+test('the default the chip names is the typed-turn default when the install has one', () => {
+  assert.deepEqual(defaultTextBrain({ text_default: { provider: 'claude', model: 'opus' } }), { provider: 'claude', model: 'opus' });
+  assert.equal(defaultTextBrain({ text_default: null }), null);
+  assert.equal(defaultTextBrain(null), null);
+  assert.equal(defaultTextBrain({ text_default: { provider: '', model: '' } }), null);
 });
 
 // ---- honest error states --------------------------------------------------------------------
