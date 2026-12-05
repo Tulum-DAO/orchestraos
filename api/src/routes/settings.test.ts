@@ -84,6 +84,7 @@ test('bad input is a 400 with the reason; unknown 404; read-only 405; a store fa
   assert.deepEqual(await put('general.timeZone', 'Mars/Base'), { status: 400, body: { ok: false, error: 'Pick a time zone from the list' } });
   assert.equal((await put('nope.nothing', 1)).status, 404);
   assert.equal((await put('agents.safetyLimits', 1)).status, 405);
+  assert.equal((await put('general.zoneLabels', { X: 'UTC' })).status, 405);
   const lines = logLines().length;
   const r = await put('voice.provider', 'openai');
   assert.deepEqual([r.status, r.body.error], [502, 'the voice service is down']);
