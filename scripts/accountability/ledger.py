@@ -46,6 +46,9 @@ MATCH_RATIO = 0.72      # difflib ratio on normalised `what`
 MATCH_JACCARD = 0.5     # content-token overlap on `what`
 REMINDER_EVERY_S = 3 * 86400   # overdue: re-push the SAME card at overdue, then at most every 3 days
 REMIND_STATUSES = ("offered", "declined")  # the owner's move; a handed row is the agent's
+# Finished work whose reply waits on the owner to send it is his move too; it re-pushes the
+# RESULT card (the one holding the reply), not the answered offer card.
+REMIND_RESULT_STATUSES = ("reply_offered",)
 DIRECTIONS = ("promised", "asked", "owed")
 # No counterpart was known. record() will replace this on attach when a sighting names
 # someone. A real name is never replaced by a different source.
@@ -513,23 +516,31 @@ def _today(now: Optional[float], tz: Optional[str]) -> str:
 
 
 def reminders_due(now: Optional[float] = None, tz: Optional[str] = None,
-                  path: Optional[str] = None, *, source_prefix: Optional[str] = None) -> List[Dict[str, Any]]:
+                  path: Optional[str] = None, *, source_prefix: Optional[str] = None,
+                  include_results: bool = False) -> List[Dict[str, Any]]:
     """Rows past their by-when that are the owner's move, due a reminder: never reminded, or last
     reminded REMINDER_EVERY_S ago. A carded row re-pushes the SAME card (never a new one). An `owed`
     row (someone owes the owner) has no offer card, so its first reminder IS its one card
     (`card_id` is NULL until the filer stores it with mark_offered). With `source_prefix`, only
-    rows FIRST seen by that source (one filer per row)."""
+    rows FIRST seen by that source (one filer per row). With `include_results`, reply_offered rows
+    come too: their reminder re-pushes the RESULT card, so only its author may file it (re-push is
+    author-only; the caller checks). Each row carries `remind_card`: the card to re-push (the
+    result card for a reply_offered row, else `card_id`; NULL for an owed row's first reminder)."""
     now = int(now if now is not None else time.time())
     today = _today(now, tz)
     con = connect(path)
     try:
         marks = ",".join("?" * len(REMIND_STATUSES))
-        sql = (f"SELECT {_PUBLIC_COLS} FROM obligations o WHERE"
+        rstatuses = REMIND_RESULT_STATUSES if include_results else ()
+        rmarks = ",".join("?" * len(rstatuses)) or "NULL"
+        sql = (f"SELECT {_PUBLIC_COLS}, CASE WHEN status IN ({rmarks}) THEN result_card_id"
+               " ELSE card_id END AS remind_card FROM obligations o WHERE"
                f" ((status IN ({marks}) AND card_id IS NOT NULL)"
+               f"   OR (status IN ({rmarks}) AND result_card_id IS NOT NULL)"
                "   OR (direction='owed' AND status='open' AND card_id IS NULL))"
                " AND by_when IS NOT NULL AND by_when < ?"
                " AND (last_reminded_at IS NULL OR last_reminded_at <= ?)")
-        args: tuple = (*REMIND_STATUSES, today, now - REMINDER_EVERY_S)
+        args: tuple = (*rstatuses, *REMIND_STATUSES, *rstatuses, today, now - REMINDER_EVERY_S)
         if source_prefix:
             sql += (" AND (SELECT source FROM evidence e WHERE e.obligation_id=o.id"
                     " ORDER BY e.id LIMIT 1) LIKE ?")
