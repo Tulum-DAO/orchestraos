@@ -593,6 +593,23 @@ test('Grok switch: args, words, its own terms file, and refusals do not say Code
   assert.equal(v?.switching, undefined);
 });
 
+test('Grok cards: when --holders cannot answer, enrolled Codex profiles never stand in as Grok cards', async () => {
+  const h = new Host();
+  writeFileSync(join(h.od, 'state', 'claude_profiles.json'), JSON.stringify({ profiles: [
+    { id: 'cx1', provider: 'codex', config_dir: '~/.codex', enrolled: true },
+    { id: 'cx2', provider: 'codex', config_dir: '~/.codex-2', enrolled: true }] }));
+  const down: RunCli = async () => cli(1, {});
+  const codex = await loadCodexAccountsView({ dataDir: h.od, cli: '/x/s.py', run: down });
+  assert.deepEqual(codex?.accounts.map((a) => a.id), ['cx1', 'cx2'], 'the Codex fallback still lists them');
+  assert.equal(await loadGrokAccountsView({ dataDir: h.od, cli: '/x/s.py', run: down }), null);
+  writeFileSync(join(h.od, 'state', 'claude_profiles.json'), JSON.stringify({ profiles: [
+    { id: 'cx1', provider: 'codex', config_dir: '~/.codex', enrolled: true },
+    { id: 'gk1', provider: 'grok', config_dir: '~/.grok', enrolled: true },
+    { id: 'gk2', provider: 'grok', config_dir: '~/.grok-2', enrolled: true }] }));
+  const g = await loadGrokAccountsView({ dataDir: h.od, cli: '/x/s.py', run: down });
+  assert.deepEqual(g?.accounts.map((a) => [a.id, a.canUse]), [['gk1', false], ['gk2', false]]);
+});
+
 test('Codex usage note: a window at 90% or more says so with its reset in Shaw\'s zone; under 90% or no file is null; canUse unchanged', () => {
   const h = new Host();
   mkdirSync(join(h.od, 'state', 'usage'), { recursive: true });

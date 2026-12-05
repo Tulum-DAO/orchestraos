@@ -556,8 +556,9 @@ export function codexSwitching(dataDir: string, now: Date = new Date()): CodexSw
 const CODEX_UNREADABLE = 'Where each login is cannot be read right now.';
 
 /** The Codex cards from `--provider codex --holders`. null with fewer than two Codex accounts. holders null: the
- *  registry's enrolled Codex profiles (if any) are listed, every button disabled, saying so. */
-export function codexAccountsView(opts: { dataDir: string; holders: Holders | null; now?: Date }): CodexAccountsView | null {
+ *  registry's enrolled profiles of `provider` (default codex; if any) are listed, every button disabled, saying so. */
+export function codexAccountsView(opts: { dataDir: string; holders: Holders | null; now?: Date; provider?: 'codex' | 'grok' }): CodexAccountsView | null {
+  const enrolledAs = opts.provider ?? 'codex';
   const H = opts.holders && typeof opts.holders === 'object' ? (opts.holders as Record<string, any>) : null;
   let accounts: CodexAccountCard[];
   if (H) {
@@ -576,7 +577,7 @@ export function codexAccountsView(opts: { dataDir: string; holders: Holders | nu
   } else {
     const reg = readJson(join(opts.dataDir, 'state', 'claude_profiles.json'));
     const list = reg && Array.isArray(reg.profiles) ? reg.profiles : [];
-    accounts = list.filter((p: any) => p && p.enrolled === true && p.provider === 'codex' && typeof p.id === 'string' && LABEL_RE.test(p.id))
+    accounts = list.filter((p: any) => p && p.enrolled === true && p.provider === enrolledAs && typeof p.id === 'string' && LABEL_RE.test(p.id))
       .map((p: any) => ({ id: p.id, name: displayName(p), email: emailOf(p), where: 'missing' as const, agents: 0, canUse: false, whyNot: CODEX_UNREADABLE,
         note: codexUsageNote(opts.dataDir, p.id, opts.now) }));
   }
@@ -602,7 +603,9 @@ export async function loadCodexAccountsView(opts: { dataDir: string; run?: RunCl
 /** The Grok cards from `--provider grok --holders`. Same shape as Codex. null with fewer than two accounts.
  *  The shared card's words, the switch time, and the terms file are Grok's, not Codex's. */
 export async function loadGrokAccountsView(opts: { dataDir: string; run?: RunCli; cli?: string; now?: Date }): Promise<CodexAccountsView | null> {
-  const view = codexAccountsView({ dataDir: opts.dataDir, now: opts.now, holders: await readHolders({ ...opts, provider: 'grok' }) });
+  // provider 'grok': when --holders cannot answer, only Grok-enrolled profiles may stand in, never the Codex ones.
+  const view = codexAccountsView({ dataDir: opts.dataDir, now: opts.now, provider: 'grok',
+    holders: await readHolders({ ...opts, provider: 'grok' }) });
   if (!view) return null;
   const accounts = view.accounts.map((a) => ({
     ...a,
