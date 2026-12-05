@@ -136,6 +136,15 @@ class ClaimGate:
         self.late = 0                           # utterances whose audio played before any of their words
         self._released_wordless = False
         self._late_counted = False
+        self.spoke = False                      # some of this utterance's audio already played
+
+    def kept_text(self):
+        """A block that lands after part of the utterance played keeps what came before the claim's sentence: those
+        words were already heard (call native-ad3d59941eb6 blanked a long spoken reply over its last two words). ''
+        when the claim is in the first sentence."""
+        text = (self.blocked_text or self.text).rstrip()
+        cut = max(text.rfind(p) for p in (". ", "! ", "? ", "\n"))
+        return text[:cut + 1].strip() if cut >= 0 else ""
 
     def feed_transcript(self, delta):
         self.text += delta or ""
@@ -163,15 +172,17 @@ class ClaimGate:
             return out
         while self._q and (flush or not self.enabled or now - self._q[0][0] >= self.hold_s):
             out.append(self._q.popleft()[1])
-        if out and not self.text.strip():
-            self._released_wordless = True
+        if out:
+            self.spoke = True
+            if not self.text.strip():
+                self._released_wordless = True
         return out
 
     def end_utterance(self, now):
         """Arturo's span ended: release what is held (unless blocked), start a fresh utterance. Returns frames."""
         out = self.release(now, flush=True)
         self.text, self.blocked, self.blocked_text = "", False, None
-        self._released_wordless = self._late_counted = False
+        self._released_wordless = self._late_counted = self.spoke = False
         return out
 
     def take_correction(self):
@@ -182,7 +193,7 @@ class ClaimGate:
         """Shaw cut in: whatever is held is never played."""
         self._drop_queued()
         self.text, self.blocked, self.blocked_text = "", False, None
-        self._released_wordless = self._late_counted = False
+        self._released_wordless = self._late_counted = self.spoke = False
 
     def _drop_queued(self):
         while self._q:

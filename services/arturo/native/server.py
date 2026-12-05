@@ -626,11 +626,20 @@ class NativeCall:
             was_blocked = self.gate.blocked
             self.gate.feed_transcript(frame.get("delta") or "")
             if self.gate.blocked and not was_blocked:
-                # the withdrawn utterance's earlier words are no answer either (the miss ledger, the after-call answer)
-                self.said_after_ask = unsay(self.said_after_ask,
-                                            self.gate.text[:len(self.gate.text) - len(frame.get("delta") or "")])
-                log.warning(f"native {self.binding.conversation_id}: CLAIM-UNBACKED {self.gate.blocked_text[-120:]!r}")
-                self.emit({"type": "transcript", "who": "arturo", "text": "", "new": False, "withdrawn": True})
+                prior = self.gate.text[:len(self.gate.text) - len(frame.get("delta") or "")]
+                kept = self.gate.kept_text() if self.gate.spoke else ""
+                # the withdrawn words are no answer either (the miss ledger, the after-call answer); words already
+                # heard before the claim's sentence stay (a late block never blanks what was said)
+                self.said_after_ask = unsay(self.said_after_ask, prior) + (kept + " " if kept else "")
+                if kept:
+                    base = self.arturo_text[:len(self.arturo_text) - len(prior)] if self.arturo_text.endswith(prior) else ""
+                    self.arturo_text = base + kept + " "
+                    log.warning(f"native {self.binding.conversation_id}: CLAIM-UNBACKED-LATE kept {len(kept)} chars, "
+                                f"dropped {self.gate.blocked_text[len(kept):][-120:]!r}")
+                    self.emit({"type": "transcript", "who": "arturo", "text": self.arturo_text.strip(), "new": False})
+                else:
+                    log.warning(f"native {self.binding.conversation_id}: CLAIM-UNBACKED {self.gate.blocked_text[-120:]!r}")
+                    self.emit({"type": "transcript", "who": "arturo", "text": "", "new": False, "withdrawn": True})
             if not self.gate.blocked:
                 self._mark("first_transcript_s")
                 self.said_after_ask += frame.get("delta") or ""
