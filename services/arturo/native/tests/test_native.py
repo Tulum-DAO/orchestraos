@@ -2039,7 +2039,7 @@ def test_a_reply_is_never_credited_with_an_earlier_or_later_utterances_frame():
     nothing of which was sent (claim gate / barge) keeps sent_s None instead of taking the next frame."""
     c = srv.NativeCall.__new__(srv.NativeCall)
     c._accepted, c._turn_lat, c._turn_open, c._turn_frame = time.monotonic(), [], None, None
-    c._voiced_start = c._heard_first = None
+    c._voiced_start = c._heard_first = c._heard_last = None
     c.session = type("S", (), {"_last_user_t": None})()
     c.downlink = srv.DownlinkPacer("t")
     c.out = asyncio.Queue()
