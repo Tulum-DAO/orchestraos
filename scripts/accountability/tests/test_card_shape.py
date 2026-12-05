@@ -61,7 +61,7 @@ def test_result_card_carries_work_and_reply_offer():
 def test_result_card_options_follow_the_send_path():
     manual = card_shape.result_card(ROW, summary="s", reply_text="hi", reply_channel="WhatsApp",
                                     decide_by="x")
-    assert manual["options"] == ["Got it", "Edit", "Not now"]
+    assert manual["options"] == ["I sent it to Osman", "Change the reply", "Not now"]
     assert "copy it and send it yourself" in manual["summary"]
     armed = card_shape.result_card(ROW, summary="s", reply_text="hi", reply_channel="WhatsApp",
                                    decide_by="x", send_armed=True)
@@ -70,3 +70,58 @@ def test_result_card_options_follow_the_send_path():
     assert no_reply["options"] == ["Looks good", "Needs changes"]
     for c in (manual, armed, no_reply):
         assert not any("," in o for o in c["options"])
+
+
+def test_armed_reply_card_opens_with_the_exact_signed_text():
+    # #763: a card filed with --send-payload must OPEN with "Reply: <payload text>" then a blank
+    # line (or end), so what Shaw reads first is exactly what gets signed; anything else exit 2.
+    text = "Sent you the API docs draft.\nShout if anything is off."
+    armed = card_shape.result_card(ROW, summary="s", link="docs/api.md", reply_text=text,
+                                   reply_channel="WhatsApp", decide_by="x", send_armed=True)
+    head, sep, rest = armed["summary"].partition(f"Reply: {text}")
+    assert head == "" and sep
+    assert rest == "" or rest.startswith("\n\n")
+    assert rest.count(text) == 0  # the text appears once, at the top
+    assert "Decide by: x" in rest and "docs/api.md" in rest
+    assert "Reply to Osman Khan on WhatsApp" in rest
+
+
+def test_manual_reply_card_still_opens_with_decide_by():
+    manual = card_shape.result_card(ROW, summary="s", reply_text="hi", reply_channel="WhatsApp",
+                                    decide_by="x")
+    assert manual["summary"].startswith("Decide by: x")
+
+
+def test_result_card_has_no_dead_end_got_it():
+    # Shaw 2026-12-01: "Got it is not a viable option... these should be dynamic".
+    manual = card_shape.result_card(ROW, summary="s", reply_text="hi", reply_channel="WhatsApp",
+                                    decide_by="x")
+    assert "Got it" not in manual["options"]
+    assert manual["options"][0] == "I sent it to Osman"
+
+
+def test_result_card_takes_work_specific_options():
+    opts = ["I sent it to Osman", "Make the reply shorter", "Put the list on a page", "Not now"]
+    c = card_shape.result_card(ROW, summary="s", reply_text="hi", decide_by="x", options=opts)
+    assert c["options"] == opts
+
+
+def test_result_card_options_are_sanitised_for_approval_py():
+    c = card_shape.result_card(ROW, summary="s", decide_by="x",
+                               options=["Shorter, please", "shorter please", "x" * 80, "A", "B", "C"])
+    assert all("," not in o and len(o) <= 40 for o in c["options"])
+    assert len(c["options"]) <= 4
+    assert len({o.lower() for o in c["options"]}) == len(c["options"])
+
+
+def test_result_card_hides_server_paths_shaw_cannot_open():
+    local = card_shape.result_card(ROW, summary="s", link="/srv/agent/x/report.md", decide_by="x")
+    assert "/srv/agent" not in local["summary"]
+    web = card_shape.result_card(ROW, summary="s", link="https://example.netlify.app", decide_by="x")
+    assert "Where: https://example.netlify.app" in web["summary"]
+
+
+def test_armed_card_keeps_send_first_with_caller_options():
+    c = card_shape.result_card(ROW, summary="s", reply_text="hi", decide_by="x", send_armed=True,
+                               options=["Make the reply shorter", "Not now"])
+    assert c["options"][0] == "Send this reply"

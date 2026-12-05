@@ -41,7 +41,11 @@ DEFAULT_DB = "~/.orchestra/state/accountability/obligations.db"
 QUIET_START_MIN = 22 * 60
 QUIET_END_MIN = 7 * 60 + 30
 OPEN_STATUSES = ("open", "offered", "declined", "handed", "delivered", "reply_offered")
-MATCHABLE_STATUSES = ("open", "offered", "declined", "handed")  # a delivered row is finished work
+MATCHABLE_STATUSES = ("open", "offered", "declined", "handed")
+# Finished work still absorbs a follow-up about the SAME thing for a while (Shaw 2026-12-01: a
+# second message from a contact re-carded work already delivered). Older than the window = a new ask.
+FINISHED_STATUSES = ("delivered", "reply_offered")  # done = the outside act happened: a new sighting is new work
+FOLLOW_UP_WINDOW_S = 14 * 86400
 MATCH_RATIO = 0.72      # difflib ratio on normalised `what`
 MATCH_JACCARD = 0.5     # content-token overlap on `what`
 REMINDER_EVERY_S = 3 * 86400   # overdue: re-push the SAME card at overdue, then at most every 3 days
@@ -205,13 +209,33 @@ def similarity(a: str, b: str) -> float:
     return max(ratio, jac * MATCH_RATIO / MATCH_JACCARD if jac >= MATCH_JACCARD else jac)
 
 
+def _last_seen(con: sqlite3.Connection, oid: str) -> int:
+    """Newest REAL evidence: follow-ups absorbed by a finished row never extend its window (else
+    a weekly ask restarts the 14 days forever and every repeat is lost)."""
+    r = con.execute("SELECT MAX(ts) FROM evidence e WHERE obligation_id=? AND NOT EXISTS ("
+                    " SELECT 1 FROM attach_log a WHERE a.obligation_id=e.obligation_id"
+                    " AND a.source_ref=e.source_ref AND a.method='follow_up')", (oid,)).fetchone()
+    return int(r[0] or 0)
+
+
+def _can_absorb(con: sqlite3.Connection, r: Any, ts: Optional[int]) -> bool:
+    if r["status"] in MATCHABLE_STATUSES:
+        return True
+    if r["status"] in FINISHED_STATUSES and ts is not None:
+        return abs(int(ts) - _last_seen(con, r["id"])) <= FOLLOW_UP_WINDOW_S
+    return False
+
+
 def find_match(con: sqlite3.Connection, person: str, what: str,
-               direction: str = "promised") -> Optional[Dict[str, Any]]:
+               direction: str = "promised", ts: Optional[int] = None,
+               exclude: Optional[str] = None) -> Optional[Dict[str, Any]]:
     pk = person_key(person)
     best, best_score = None, 0.0
-    marks = ",".join("?" * len(MATCHABLE_STATUSES))
-    for r in con.execute(f"SELECT * FROM obligations WHERE status IN ({marks})", MATCHABLE_STATUSES):
-        if not _same_person(pk, r["person_key"]) or not _same_side(direction, r["direction"]):
+    sts = MATCHABLE_STATUSES + FINISHED_STATUSES
+    marks = ",".join("?" * len(sts))
+    for r in con.execute(f"SELECT * FROM obligations WHERE status IN ({marks})", sts):
+        if r["id"] == exclude or not _same_person(pk, r["person_key"]) \
+                or not _same_side(direction, r["direction"]) or not _can_absorb(con, r, ts):
             continue
         s = similarity(what, r["what"])
         if s >= MATCH_RATIO and s > best_score:
@@ -272,15 +296,18 @@ def record(*, person: str, what: str, direction: str, source: str, source_ref: s
             if hit:
                 return {"id": hit[0], "attached": False, "new_evidence": False}
             target, method, score = None, None, None
+            seen = ts if ts is not None else now   # no sighting time: it is being seen now
             if match_id:
                 r = con.execute("SELECT * FROM obligations WHERE id=?", (match_id,)).fetchone()
-                if (r is not None and r["status"] in MATCHABLE_STATUSES
+                if (r is not None and _can_absorb(con, r, seen)
                         and _same_side(direction, r["direction"])):
                     target, method, score = dict(r), "explicit", None
             if target is None and similar:
-                m = find_match(con, person, what, direction)
+                m = find_match(con, person, what, direction, ts=seen)
                 if m:
                     target, method, score = m["row"], "similarity", m["score"]
+            if target is not None and target["status"] in FINISHED_STATUSES:
+                method = "follow_up"   # never extends the finished row's window (_last_seen)
             if target is None:
                 oid = _new_id(person, what, source_ref)
                 con.execute(
@@ -428,6 +455,40 @@ def update_due(oid: str, by_when: str, evidence: str = "", now: Optional[int] = 
 
 _PUBLIC_COLS = ("id, person, what, direction, kind, by_when, owning_agent, offer, status, card_id,"
                 " result_card_id, result_ref, last_reminded_at, created_at, updated_at")
+
+
+def duplicate_offers(path: Optional[str] = None) -> List[Dict[str, Any]]:
+    """Rows with a PENDING offer card that are the same obligation as an older row already
+    handed, delivered or done: that card offers work that is already happening or finished."""
+    con = connect(path)
+    try:
+        out = []
+        for r in con.execute("SELECT * FROM obligations WHERE status='offered' ORDER BY created_at"):
+            ts = _last_seen(con, r["id"]) or None
+            m = find_match(con, r["person"], r["what"], r["direction"], ts=ts, exclude=r["id"])
+            if m and m["row"]["status"] in ("handed",) + FINISHED_STATUSES \
+                    and m["row"]["created_at"] <= r["created_at"]:
+                out.append({"dup": r["id"], "into": m["row"]["id"], "card_id": r["card_id"]})
+        return out
+    finally:
+        con.close()
+
+
+def merge(dup: str, into: str, now: Optional[int] = None, path: Optional[str] = None) -> None:
+    """Fold a duplicate row into the real one: its evidence moves, the duplicate is dropped."""
+    now = int(now if now is not None else time.time())
+    con = connect(path)
+    try:
+        with con:
+            for e in con.execute("SELECT source, source_ref FROM evidence WHERE obligation_id=?",
+                                 (dup,)).fetchall():
+                con.execute("INSERT INTO attach_log (obligation_id, source, source_ref, method, score, at)"
+                            " VALUES (?,?,?,?,?,?)", (into, e["source"], e["source_ref"], "merged", None, now))
+            con.execute("UPDATE evidence SET obligation_id=? WHERE obligation_id=?", (into, dup))
+            con.execute("UPDATE obligations SET status='dropped', updated_at=? WHERE id=?", (now, dup))
+            con.execute("UPDATE obligations SET updated_at=? WHERE id=?", (now, into))
+    finally:
+        con.close()
 
 
 def get(oid: str, path: Optional[str] = None) -> Optional[Dict[str, Any]]:

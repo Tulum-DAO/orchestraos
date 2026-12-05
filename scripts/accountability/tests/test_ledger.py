@@ -4,6 +4,7 @@ No quota anywhere: the only noise controls are "a card only when an agent can ac
 "one card per obligation, ever" (a second source attaches). Quiet hours hold, never cap.
 """
 from datetime import datetime
+import time
 
 import pytest
 
@@ -341,3 +342,84 @@ def test_old_file_migrates(tmp_path, monkeypatch):
     con.commit(); con.close()
     _rec()
     assert ledger.open_obligations()[0]["kind"] == "work"
+
+
+def test_follow_up_after_delivery_attaches_to_the_finished_row(db):
+    # Shaw 2026-12-01: a contact's follow-up message became a SECOND row and a second offer card
+    # for work already delivered. A same-thing sighting soon after delivery joins that row.
+    first = _rec(what="Suggest worthwhile events or conferences happening in January",
+                 person="Dana Reyes", source="intake:imessage", source_ref="im:1")
+    ledger.mark_offered(first["id"], "apr_1"); ledger.mark_handed(first["id"])
+    ledger.mark_delivered(first["id"], "apr_2")
+    again = _rec(what="Suggest worthwhile events or conferences in January",
+                 person="Dana Reyes", source="intake:imessage", source_ref="im:2",
+                 ts=_ts(2026, 11, 30, 16))
+    assert again["id"] == first["id"] and again["attached"] is True
+    assert not ledger.needing_card()
+
+
+def test_same_ask_long_after_it_was_done_is_new(db):
+    first = _rec(source_ref="call-1", ts=_ts(2026, 10, 1, 10), now=_ts(2026, 10, 1, 10))
+    ledger.mark_done(first["id"])
+    later = _rec(source_ref="call-9", ts=_ts(2026, 11, 30, 10), now=_ts(2026, 11, 30, 10))
+    assert later["id"] != first["id"]
+
+
+def test_duplicate_offer_is_found_and_merged_into_the_handled_row(db):
+    a = _rec(what="Suggest worthwhile events or conferences happening in January",
+             person="Dana Reyes", source_ref="im:1")
+    ledger.mark_offered(a["id"], "apr_1"); ledger.mark_handed(a["id"])
+    # a duplicate that slipped in before the follow-up rule (or via another source)
+    con = ledger.connect()
+    with con:
+        con.execute("INSERT INTO obligations (id, person, person_key, what, direction, kind,"
+                    " owning_agent, offer, status, card_id, created_at, updated_at) VALUES"
+                    " ('obl_dup','Dana Reyes','dana reyes','Suggest worthwhile events or"
+                    " conferences in January','promised','work','gm','research?','offered','apr_9',9999999999,9999999999)")
+        con.execute("INSERT INTO evidence (obligation_id, source, source_ref, sender, label, ts,"
+                    " excerpt, added_at) VALUES ('obl_dup','intake:imessage','im:2','Dana',NULL,?,'x',1)",
+                    (_ts(2026, 11, 30, 16),))
+    con.close()
+    pairs = ledger.duplicate_offers()
+    assert pairs == [{"dup": "obl_dup", "into": a["id"], "card_id": "apr_9"}]
+    ledger.merge("obl_dup", a["id"])
+    assert ledger.get("obl_dup")["status"] == "dropped"
+    assert {e["source_ref"] for e in ledger.evidence(a["id"])} == {"im:1", "im:2"}
+    assert ledger.duplicate_offers() == []
+
+
+def test_follow_up_window_does_not_slide_with_absorbed_sightings(db):
+    # A delivered row absorbs a restatement inside 14 days, but those absorbed sightings never
+    # extend its window: a weekly ask six weeks on is new work, not one more follow-up.
+    day = 86400
+    t0 = _ts(2026, 12, 1, 9)
+    r = ledger.record(person="Dana Reyes", what="send the weekly numbers to the board",
+                      direction="promised", source="postcall", source_ref="c:0", ts=t0)
+    ledger.mark_delivered(r["id"], "apr_res_1")
+    ids = [ledger.record(person="Dana Reyes", what="send the weekly numbers to the board",
+                         direction="promised", source="postcall", source_ref=f"c:{i}",
+                         ts=t0 + i * 7 * day)["id"] for i in range(1, 5)]   # weekly restatements
+    assert ids[:2] == [r["id"], r["id"]]       # days 7 and 14: follow-ups on the delivered work
+    assert ids[2] != r["id"]                   # day 21: past the window, a new obligation
+    assert ids[3] == ids[2]                    # day 28 joins that new open row, not the old one
+    assert ledger.needing_card() or ledger.get(ids[2])["status"] == "open"
+    assert ledger.get(r["id"])["status"] == "delivered"
+
+
+def test_done_row_never_absorbs_a_new_sighting(db):
+    t0 = _ts(2026, 12, 1, 9)
+    r = ledger.record(person="Dana Reyes", what="send the board deck", direction="promised",
+                      source="postcall", source_ref="c:0", ts=t0)
+    ledger.mark_done(r["id"])
+    out = ledger.record(person="Dana Reyes", what="send the board deck", direction="promised",
+                        source="postcall", source_ref="c:1", ts=t0 + 86400)
+    assert out["attached"] is False and out["id"] != r["id"]
+
+
+def test_sighting_without_ts_still_joins_recent_finished_work(db):
+    r = ledger.record(person="Dana Reyes", what="send the board deck", direction="promised",
+                      source="postcall", source_ref="c:0", ts=int(time.time()))
+    ledger.mark_delivered(r["id"], "apr_res_1")
+    out = ledger.record(person="Dana Reyes", what="send the board deck", direction="promised",
+                        source="postcall", source_ref="c:1", ts=None)
+    assert out["attached"] is True and out["id"] == r["id"]
