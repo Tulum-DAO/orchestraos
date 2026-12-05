@@ -24,3 +24,16 @@ def test_an_old_three_argument_writer_still_works_without_a_host():
     sess = B.RelayLiveSession(None, "http://x", {}, on_surface=lambda r, f, c: pages.append((r, f)))
     sess._note_page(json.dumps({"route": "/agents", "focusedEntity": "agent:a1"}))
     assert pages == [("/agents", "agent:a1")]
+
+
+def test_a_writer_without_host_still_records_the_screen_on_a_tracker_frame():
+    # review: main's gateway writer is (route, focused, conv_id=None, cards=None) -- no `host`; a tracker frame raised
+    # TypeError inside the stamp and nothing was recorded, not even the route
+    pages = []
+
+    def main_writer(route, focused, conv_id=None, cards=None):
+        pages.append((route, focused, cards))
+    sess = B.RelayLiveSession(None, "http://x", {}, on_surface=main_writer)
+    sess._note_page(json.dumps({"route": "/spending-tracker/home", "focusedEntity": None, "app": "spending-tracker",
+                                "page": {"title": "Home"}, "cards": {"c1": {"title": "x"}}}))
+    assert pages == [("/spending-tracker/home", None, {"c1": {"title": "x"}})]

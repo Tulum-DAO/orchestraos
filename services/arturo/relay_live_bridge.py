@@ -31,6 +31,7 @@ never reads as "app backgrounded" (surface.STALE_S).
 """
 import asyncio
 import hashlib
+import inspect
 import json
 import logging
 import re
@@ -120,6 +121,15 @@ def translate(ev):
     return []
 
 
+def _takes(fn, name):
+    """True when `fn` accepts the keyword `name` (by name or **kwargs); an unreadable signature is False."""
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    return name in params or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+
 class RelayLiveSession:
     """One browser call on the relay. `base` is :5071's /ptt/stream; `headers` carry the gateway's own
     principal stamp (the caller is the fleet bearer, as on the Gemini path)."""
@@ -171,8 +181,11 @@ class RelayLiveSession:
         if self.on_surface is None or self._page is None:
             return
         try:
-            # Only what was sent is passed: an older gateway's on_surface takes no `host`.
+            # Only what was sent is passed, and `host` only to a writer that takes it (a gateway from before the
+            # host page has no `host`; passing it would drop the whole stamp).
             extra = {k: v for k, v in (("cards", self._cards), ("host", self._host)) if v is not None}
+            if "host" in extra and not _takes(self.on_surface, "host"):
+                del extra["host"]
             self.on_surface(self._page[0], self._page[1], self.cid, **extra)
         except Exception as e:  # noqa: BLE001 — screen context is best effort, never the call
             log.warning(f"relay live {self.cid}: surface stamp failed: {e}")
