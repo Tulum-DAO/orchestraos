@@ -7,11 +7,14 @@
  *   GET  /api/usage/accounts  {ok, accounts: null | {provider, shared, followers, terms_ack, terms_text,
  *                                                    accounts: [{id, name, where, agents, canUse, whyNot}]}}
  *                             ?provider=codex: the Codex cards (account_switch.py --provider codex --holders);
- *                             any provider other than claude/codex is a 400.
+ *                             ?provider=grok: the Grok cards (account_switch.py --provider grok --holders);
+ *                             any other provider is a 400.
  *   POST /api/usage/account   {account, ack_terms?} -> agent-orchestra account_switch.py --shared <account>:
  *                             every agent on the shared ~/.claude moves to that login at its next model call.
  *                             {provider: "codex", account, ack_terms?} -> --provider codex --shared <account>: new
  *                             Codex sessions use that login; running ones keep theirs until their next start.
+ *                             {provider: "grok", account, ack_terms?} -> --provider grok --shared <account>: new
+ *                             Grok processes read that login; ones already running keep theirs until they restart.
  *
  * A thin bearer-holding forwarder like away.ts for the reading: the browser never sees the gateway token. The plan
  * belongs to the operator, so only an admin principal gets any of it; anyone else (a client user behind the sign-in
@@ -29,7 +32,7 @@ import { isCrossSiteWrite, isForeignOriginWrite } from '../lib/cross-site-write.
 import { configuredOrigins, originDecision } from '../lib/cors-origin.js';
 import { dataDir as configDataDir, loadConfig } from '../lib/config.js';
 import {
-  CODEX_TERMS_LINE, loadAccountsView, loadCodexAccountsView, LABEL_RE, recordSwitchBy, recordTermsAck, registryProvider, serialised,
+  CODEX_TERMS_LINE, GROK_TERMS_LINE, loadAccountsView, loadCodexAccountsView, loadGrokAccountsView, LABEL_RE, recordSwitchBy, recordTermsAck, registryProvider, serialised,
   switchAllAgents, type AccountsView, type CodexAccountsView, type Provider, type RunCli, type SwitchAnswer, termsAcknowledged, TERMS_LINE,
 } from '../lib/accountSwitch.js';
 
@@ -48,16 +51,20 @@ export interface UsageDeps {
   switchAll?: (account: string, dataDir: string, names: Record<string, string>) => Promise<SwitchAnswer>;
   /** The Codex cards (loadCodexAccountsView: account_switch.py --provider codex --holders). */
   codexAccounts?: (dataDir: string) => Promise<CodexAccountsView | null>;
+  /** The Grok cards (loadGrokAccountsView: account_switch.py --provider grok --holders). */
+  grokAccounts?: (dataDir: string) => Promise<CodexAccountsView | null>;
   /** Runs account_switch.py --provider codex --shared <account> and words its answer. */
   switchCodex?: (account: string, dataDir: string, names: Record<string, string>) => Promise<SwitchAnswer>;
+  /** Runs account_switch.py --provider grok --shared <account> and words its answer. */
+  switchGrok?: (account: string, dataDir: string, names: Record<string, string>) => Promise<SwitchAnswer>;
   /** The CLI runner the default Codex reader/switch use (tests stub it). */
   run?: RunCli;
 }
 
-/** ?provider / body.provider: absent = claude; anything but claude/codex is null (a 400). */
+/** ?provider / body.provider: absent = claude; anything but claude/codex/grok is null (a 400). */
 function providerOf(v: unknown): Provider | null {
   if (v === undefined) return 'claude';
-  return v === 'claude' || v === 'codex' ? v : null;
+  return v === 'claude' || v === 'codex' || v === 'grok' ? v : null;
 }
 
 export function defaultUsageDeps(): UsageDeps {
@@ -111,7 +118,9 @@ export function createUsageRouter(deps: UsageDeps = defaultUsageDeps()): Router 
   const dd = () => (deps.dataDir || configDataDir)();
   const view = (d: string) => (deps.accounts || ((x: string) => loadAccountsView({ dataDir: x })))(d);
   const codexView = (d: string) => (deps.codexAccounts || ((x: string) => loadCodexAccountsView({ dataDir: x, run: deps.run })))(d);
-  const viewOf = (p: Provider, d: string): Promise<AccountsView | CodexAccountsView | null> => (p === 'codex' ? codexView(d) : view(d));
+  const grokView = (d: string) => (deps.grokAccounts || ((x: string) => loadGrokAccountsView({ dataDir: x, run: deps.run })))(d);
+  const viewOf = (p: Provider, d: string): Promise<AccountsView | CodexAccountsView | null> =>
+    (p === 'codex' ? codexView(d) : p === 'grok' ? grokView(d) : view(d));
   // The cards are read by the Usage page, the sidebar line and each agent header: one --holders run per 10 s at most,
   // per provider.
   const cache = new Map<Provider, { at: number; d: string; v: AccountsView | CodexAccountsView | null }>();
@@ -148,6 +157,7 @@ export function createUsageRouter(deps: UsageDeps = defaultUsageDeps()): Router 
     }
     const d = dd();
     if (provider === 'codex') return pressCodex(req, res, b, account, d);
+    if (provider === 'grok') return pressGrok(req, res, b, account, d);
     const refuse = async (reason: string, message: string, extra: Record<string, unknown> = {}) =>
       res.status(409).json({ ok: false, status: 'refused', reason, account, message, ...extra, accounts: await view(d).catch(() => null) });
     const v = await view(d).catch(() => null);
@@ -201,6 +211,33 @@ export function createUsageRouter(deps: UsageDeps = defaultUsageDeps()): Router 
     } catch (err: any) {
       res.status(502).json({ ok: false, status: 'unknown', reason: 'switch-error', account,
         message: 'The account switch failed to run. The cards re-read where each login is.', accounts: await codexView(d).catch(() => null) });
+    }
+  }
+
+  /** The Grok card's press. New processes read the chosen login. Ones already running keep theirs until they restart. */
+  async function pressGrok(req: Request, res: any, b: any, account: string, d: string) {
+    const refuse = async (reason: string, message: string, extra: Record<string, unknown> = {}) =>
+      res.status(409).json({ ok: false, status: 'refused', reason, account, message, ...extra, accounts: await grokView(d).catch(() => null) });
+    const v = await grokView(d).catch(() => null);
+    if (!v) return refuse('single-account', 'There is only one Grok account, so there is nothing to choose.');
+    if (!v.accounts.some((a) => a.id === account)) return refuse('unknown-account', `No Grok account is called ${account}.`);
+    if (!termsAcknowledged(d, 'grok')) {
+      if (b.ack_terms !== true) return refuse('terms-not-acknowledged', GROK_TERMS_LINE, { terms_text: GROK_TERMS_LINE });
+      recordTermsAck(d, 'dashboard', new Date(), 'grok');
+    }
+    const names = Object.fromEntries(v.accounts.map((a) => [a.id, a.name]));
+    const run = deps.switchGrok
+      || ((a: string, x: string, n: Record<string, string>) => switchAllAgents(a, { dataDir: x, names: n, run: deps.run, provider: 'grok' }));
+    try {
+      const out = await serialised(() => run(account, d, names));
+      cache.delete('grok');
+      if (out.body.status === 'switched') {
+        try { recordSwitchBy(d, account, `${actingAgent(req) || 'operator'} (dashboard)`, new Date(), 'grok'); } catch { /* "by hand" */ }
+      }
+      res.status(out.http).json({ ...out.body, accounts: await grokView(d).catch(() => null) });
+    } catch (err: any) {
+      res.status(502).json({ ok: false, status: 'unknown', reason: 'switch-error', account,
+        message: 'The account switch failed to run. The cards re-read where each login is.', accounts: await grokView(d).catch(() => null) });
     }
   }
   return router;
