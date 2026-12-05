@@ -33,6 +33,6 @@ def test_install_twice_does_not_double_register(tmp_path: Path):
         # each guard rel at most once on this event
         for rel in ("hooks/git_state_guard.py", "hooks/delete-guard.sh", "hooks/write-handoff.sh",
                     "hooks/send_shape_guard.py", "hooks/body_backtick_guard.py",
-                    "hooks/worktree_path_guard.py"):
+                    "hooks/worktree_path_guard.py", "hooks/netlify_url_guard.py"):
             hits = [c for c in cmds if rel in c]
             assert len(hits) <= 1, f"{ev} has {len(hits)} copies of {rel}"
