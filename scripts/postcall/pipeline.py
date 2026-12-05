@@ -271,9 +271,9 @@ def file_register(ledger, adapter, *, now=None):
             continue
         if any(r["state"] == "gone" for r in prior):
             continue            # approval.py said this card can never be re-pushed (retired, closed)
-        failed = [r["created"] for r in prior if r["state"] == "failed"]
-        if failed and max(failed) > now - acct.REMINDER_EVERY_S:
-            continue            # a slot that used up its retries waits the reminder interval, not one sweep
+        ended = [r["created"] for r in prior if r["state"] in _ENDED_UNSENT]
+        if ended and max(ended) > now - acct.REMINDER_EVERY_S:
+            continue            # a slot that ended without going out waits the reminder interval, not one sweep
         out = [r["delivered"] for r in prior if r["state"] == "confirmed"]
         if None in out or (out and max(out) > now - acct.REMINDER_EVERY_S):
             continue            # the last one's push is not known to have gone, or went too recently
@@ -300,6 +300,9 @@ def file_register(ledger, adapter, *, now=None):
 
 
 _OPEN_STATES = ("planned", "sent")
+# A repush slot that ended without the push going out: retries used up, set aside because the card
+# showed an answer not yet acked (a write-in waits for a hand), or dropped for an answer since the read.
+_ENDED_UNSENT = ("failed", "obsolete", "dropped")
 
 
 def _repushes_by_card(ledger, adapter=None):

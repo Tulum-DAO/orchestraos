@@ -439,3 +439,34 @@ def test_a_failed_repush_waits_the_reminder_interval_before_a_new_slot(led, worl
     assert len(slots) == 1 and slots[0]["state"] == "failed"
     pipeline.file_register(Ledger(led.path), world, now=LATER + 3 * DAY + 1)
     assert len(_repush_slots(led, oid)) == 2
+
+
+class AnsweredWorld(RepushWorld):
+    """The card shows an answer the sweep does not apply (a write-in waits for a hand), so every repush
+    slot is set aside (obsolete) before it is sent."""
+
+    def card_has_new_answer(self, rid):
+        return True
+
+
+def test_a_set_aside_repush_waits_the_reminder_interval_before_a_new_slot(led, world, monkeypatch):
+    from postcall.ledger import Ledger
+    world.__class__ = AnsweredWorld
+    oid = _offered(led, world, monkeypatch)[0].payload["obligation"]
+    for k in range(6):                          # one sweep every five minutes
+        pipeline.file_register(Ledger(led.path), world, now=LATER + k * 300)
+    slots = _repush_slots(led, oid)
+    assert [e["state"] for e in slots] == ["obsolete"]
+    pipeline.file_register(Ledger(led.path), world, now=LATER + 3 * DAY + 1)
+    assert len(_repush_slots(led, oid)) == 2
+
+
+def test_a_gone_repush_is_reported_by_the_ledger(tmp_path, monkeypatch):
+    from postcall import ledger
+    effects, _ = _capture_repush(monkeypatch, _Cli(
+        4, "REFUSED: apr_synthetic is retired; only a pending or resumed card can be repushed\n"))
+    led = ledger.Ledger(str(tmp_path / "ledger.db"))
+    led.plan(_repush_effect(), call_id=None)
+    led.run_pending(effects.Live())
+    assert [g["effect_id"] for g in led.gone_effects()] == ["repush:obl_synthetic:s1"]
+    assert led.failed_effects() == []

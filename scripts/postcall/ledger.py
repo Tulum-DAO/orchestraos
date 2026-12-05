@@ -570,6 +570,12 @@ class Ledger:
                       "state=CASE WHEN attempts+1 >= ? THEN 'failed' ELSE state END WHERE effect_id=?",
                       (repr(error)[-500:], MAX_EFFECT_ATTEMPTS, effect_id))
 
+    def gone_effects(self):
+        """Repushes refused for good (the card was retired or closed elsewhere): their rows get no more
+        reminders, so the sweep reports them for a look."""
+        return [{"effect_id": r["effect_id"], "kind": r["kind"], "error": r["last_error"]}
+                for r in self.effects() if r["state"] == "gone"]
+
     def failed_effects(self):
         return [{"effect_id": r["effect_id"], "kind": r["kind"], "attempts": r["attempts"], "error": r["last_error"]}
                 for r in self.effects() if r["state"] == "failed"]
