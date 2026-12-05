@@ -733,12 +733,20 @@ def _finalize_journal_file(path):
     return True
 
 
+def _endcall_frame_words():
+    from services.arturo import endcall as _endcall
+    return _endcall.DIGEST_FRAME_WORDS
+
+
 _GM_DIGEST_SYSTEM = (
     "You write the GM a two-line awareness note about a voice call the operator just had with Arturo, their "
-    "assistant. Arturo already handled the call; the GM is only being kept informed. Line 1 starts with "
-    "'FYI, handled by Arturo:' and says what the call was about. Line 2 says what Arturo did or started "
-    "(agents, research, questions for the GM) and anything left open, or 'Nothing left open.' No small talk, "
-    "no quotes, no instructions to the GM, under 280 characters in total.")
+    "assistant. Arturo already handled the call; the GM is only being kept informed. Report ONLY what the "
+    "transcript shows, in the operator's and Arturo's own words: never add a name, time, date, place, number, "
+    "decision or action that the transcript does not contain, and never guess what the call was about. "
+    "Line 1 starts with 'FYI, handled by Arturo:' and says what the operator asked or said. Line 2 says what "
+    "Arturo said it did, or 'Nothing left open.' Apart from those labels and the words: "
+    + ", ".join(_endcall_frame_words()) + ", use only words that appear in the transcript. "
+    "No small talk, no instructions to the GM, under 280 characters in total.")
 
 
 def _gm_call_note(turns, summary):
@@ -759,7 +767,7 @@ def _gm_call_note(turns, summary):
             {"role": "system", "content": _named(_GM_DIGEST_SYSTEM)},
             {"role": "user", "content": transcript}])
         digest = _endcall.sanitize_summary((resp.choices[0].message.content or "").strip())
-        if _endcall.digest_is_grounded(digest, turns, wrapper_words=("FYI", "handled", "by", _aname())):
+        if _endcall.digest_is_grounded(digest, turns, wrapper_words=_endcall.DIGEST_FRAME_WORDS + (_aname(),)):
             return digest, None
         if digest:
             log.warning("gm digest rejected as ungrounded; sending literal transcript")

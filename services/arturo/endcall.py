@@ -72,6 +72,13 @@ def short_call_literal(turns):
     return f"{len(users)} {noun}: {users[-1]!r}; {reply}"
 
 
+# The non-claim words a call digest may use beyond the transcript: the label, the reporting verbs and
+# the closing line the digest prompt asks for. Deliberately no names, times, places, numbers, decisions
+# or actions -- those must come from the call itself. The digest prompt lists these same words.
+DIGEST_FRAME_WORDS = ("FYI", "handled", "by", "the", "operator", "asked", "said", "wanted", "about",
+                      "and", "that", "Nothing", "left", "open")
+
+
 def digest_is_grounded(digest, turns, wrapper_words=()):
     """True only when every meaningful digest token appears in the call transcript.
 

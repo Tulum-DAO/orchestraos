@@ -185,6 +185,29 @@ def test_gm_digest_rejects_a_fabricated_time_and_uses_the_literal_transcript(P, 
     assert "research competitors" in transcript and "Thursday" not in transcript
 
 
+def test_gm_digest_prompt_demands_transcript_words_only_and_lists_the_frame(P):
+    from services.arturo import endcall as _ec
+    prompt = P._GM_DIGEST_SYSTEM
+    assert "Report ONLY what the transcript shows" in prompt
+    assert "never guess what the call was about" in prompt
+    for w in _ec.DIGEST_FRAME_WORDS:          # the prompt and the grounding check name the same words
+        assert w in prompt, w
+
+
+def test_an_honest_gm_digest_is_kept_and_no_transcript_is_sent(P, monkeypatch):
+    turns = [{"role": "user", "text": "check whether the nightly build passed"},
+             {"role": "arturo", "text": "The nightly build passed."},
+             {"role": "user", "text": "thanks"}]
+    honest = ("FYI, handled by Arturo: the operator asked whether the nightly build passed. "
+              "Arturo said the nightly build passed. Nothing left open.")
+    monkeypatch.setenv("ARTURO_GM_DIGEST", "1")
+    monkeypatch.setattr(P, "brain", type("B", (), {"complete": staticmethod(lambda **k: P._brain.make_response(
+        honest, None, "stop"))}))
+    summary, transcript = P._gm_call_note(turns, "Voice call: 3 turns")
+    assert transcript is None
+    assert "nightly build passed" in summary and "Nothing left open" in summary
+
+
 def test_deep_think_runs_arturos_brain_on_the_thread_and_answers_as_its_turn(P, monkeypatch):
     held = []
     P._JOBS = P._jobs_mod.JobBoard(None, on_done=P._post_job_result, spawn=held.append)

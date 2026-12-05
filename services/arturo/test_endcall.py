@@ -151,3 +151,30 @@ def test_sweep_dropped_flips_stale_live_to_ended(tmp_path):
     assert flipped == ["vc_stale0001"]
     assert json.loads(live.read_text())["status"] == "ended"
     assert json.loads(fresh.read_text())["status"] == "live"
+
+
+def test_an_honest_digest_in_the_prompts_own_frame_is_grounded():
+    # The digest prompt asks for "FYI, handled by Arturo: ..." and "Nothing left open." -- a digest
+    # that does exactly that, in the call's own words, must not be thrown away as ungrounded.
+    turns = [{"role": "user", "text": "check whether the nightly build passed"},
+             {"role": "arturo", "text": "The nightly build passed."},
+             {"role": "user", "text": "thanks"}]
+    digest = ("FYI, handled by Arturo: the operator asked whether the nightly build passed. "
+              "Arturo said the nightly build passed. Nothing left open.")
+    assert endcall.digest_is_grounded(digest, turns, wrapper_words=endcall.DIGEST_FRAME_WORDS + ("Arturo",))
+
+
+def test_the_frame_words_carry_no_claims():
+    # names, times, numbers and decisions must come from the call, never from the frame
+    for w in endcall.DIGEST_FRAME_WORDS:
+        assert w.isalpha(), w
+        assert w.lower() not in {"monday", "tuesday", "wednesday", "thursday", "friday", "saturday",
+                                 "sunday", "today", "tomorrow", "meeting", "moved", "confirmed", "vendor"}, w
+
+
+def test_frame_words_do_not_ground_a_fabrication():
+    turns = [{"role": "user", "text": "hello there"}, {"role": "arturo", "text": "hi"},
+             {"role": "user", "text": "bye"}]
+    assert not endcall.digest_is_grounded(
+        "FYI, handled by Arturo: the operator confirmed tomorrow's vendor meeting. Nothing left open.",
+        turns, wrapper_words=endcall.DIGEST_FRAME_WORDS + ("Arturo",))
