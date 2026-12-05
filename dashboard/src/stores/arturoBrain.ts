@@ -18,18 +18,23 @@ interface ArturoBrainStore {
   adopt: (server: { provider: string; model: string } | null) => void;
 }
 
+// A pick made on this page, kept in memory: storage may refuse to keep it (private mode, quota), and the server's
+// copy arriving after it must not undo it.
+let pickedHere = false;
+
 export const useArturoBrain = create<ArturoBrainStore>((set) => ({
   choice: (() => { const s = storage(); return s ? loadArturoBrain(s) : null; })(),
   choose: (choice) => {
+    pickedHere = true;
     const s = storage();
     if (s) saveArturoBrain(s, choice);
     set({ choice });
   },
   adopt: (server) => {
-    const s = storage();
-    if (!s) return;
+    // No storage at all (it threw): nothing local to keep, so the server's pick is taken.
+    const s = storage() ?? { getItem: () => null, setItem: () => {}, removeItem: () => {} };
     const cur = useArturoBrain.getState().choice;
-    const next = adoptServerPick(s, cur, server);
+    const next = adoptServerPick(s, cur, server, pickedHere);
     if (next !== cur) useArturoBrain.getState().choose(next);
   },
 }));

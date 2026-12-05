@@ -43,10 +43,12 @@ export function hasLocalPick(storage: Storage): boolean {
 
 /** The pick to hold once the server's copy (GET /threads brain_pick, kept per principal) arrives: a browser with
  *  no pick of its own (a fresh profile, another device, or one that dropped its storage after days away) takes the
- *  server's; one with its own keeps it. */
+ *  server's; one with its own keeps it. `pickedHere`: a pick made on this page already, even one storage could not
+ *  keep (private mode, quota), is never overridden by a reply that lands after it. */
 export function adoptServerPick(storage: Storage, current: ArturoBrainChoice | null,
-                                server: { provider: string; model: string } | null | undefined): ArturoBrainChoice | null {
-  if (!server?.provider || hasLocalPick(storage)) return current;
+                                server: { provider: string; model: string } | null | undefined,
+                                pickedHere = false): ArturoBrainChoice | null {
+  if (!server?.provider || pickedHere || hasLocalPick(storage)) return current;
   return { provider: server.provider, model: server.model || '', label: '' };
 }
 

@@ -141,6 +141,10 @@ test('a browser with no local pick adopts the server pick; a local one (even an 
   assert.equal(loadArturoBrain(dflt), null);
   assert.equal(hasLocalPick(dflt), true);
   assert.equal(adoptServerPick(dflt, null, opus), null);
+  // a pick made on this page that storage could not keep (private mode) is not undone by a late server reply
+  const terra = { provider: 'codex', model: 'gpt-5.6-terra', label: 'Terra' };
+  assert.equal(adoptServerPick(memStorage(), terra, opus, true), terra);
+  assert.equal(adoptServerPick(memStorage(), null, opus, true), null);
 });
 
 test('the default the chip names is the typed-turn default when the install has one', () => {
