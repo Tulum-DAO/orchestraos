@@ -19,8 +19,8 @@ from typing import Any, Dict, List, Optional
 
 from accountability import ledger
 
-PROMPTS_DIR = "/home/shaw/.orchestra/prompts"
-REGISTRY_JSON = "/home/shaw/scripts/agent-orchestra/registry.json"
+PROMPTS_DIR = "~/.orchestra/prompts"
+REGISTRY_JSON = "~/.orchestra/registry.json"
 RARE_DF = 3            # a word in at most this many seat titles is distinctive
 MIN_HITS = 2
 # Words too common in fleet titles or obligations to say anything about ownership.
@@ -39,8 +39,8 @@ def reset_cache() -> None:
 
 
 def _paths() -> tuple:
-    return (os.environ.get("ORCHESTRA_PROMPTS_DIR", PROMPTS_DIR),
-            os.environ.get("ORCHESTRA_REGISTRY_JSON", REGISTRY_JSON))
+    return (os.path.expanduser(os.environ.get("ORCHESTRA_PROMPTS_DIR", PROMPTS_DIR)),
+            os.path.expanduser(os.environ.get("ORCHESTRA_REGISTRY_JSON", REGISTRY_JSON)))
 
 
 def _seat_titles() -> List[Dict[str, Any]]:

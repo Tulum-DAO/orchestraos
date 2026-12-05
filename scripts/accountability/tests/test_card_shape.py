@@ -115,7 +115,7 @@ def test_result_card_options_are_sanitised_for_approval_py():
 
 
 def test_result_card_hides_server_paths_shaw_cannot_open():
-    local = card_shape.result_card(ROW, summary="s", link="/home/shaw/x/report.md", decide_by="x")
-    assert "/home/shaw" not in local["summary"]
+    local = card_shape.result_card(ROW, summary="s", link="/srv/agent/x/report.md", decide_by="x")
+    assert "/srv/agent" not in local["summary"]
     web = card_shape.result_card(ROW, summary="s", link="https://example.netlify.app", decide_by="x")
     assert "Where: https://example.netlify.app" in web["summary"]
