@@ -154,6 +154,26 @@ test('the default the chip names is the typed-turn default when the install has 
   assert.equal(defaultTextBrain({ text_default: { provider: '', model: '' } }), null);
 });
 
+test('a pick in the picker is saved on the server at once (prewarm with save_pick)', async () => {
+  const { arturoPrewarm } = await import('./arturoStream');
+  const sent: Record<string, unknown>[] = [];
+  const real = globalThis.fetch;
+  globalThis.fetch = (async (_u: string, init: { body: string }) => { sent.push(JSON.parse(init.body)); return new Response('{}'); }) as unknown as typeof fetch;
+  try {
+    arturoPrewarm('c', null, true);
+    arturoPrewarm('c', { provider: 'claude', model: 'opus' }, true);
+    arturoPrewarm('c', null);
+  } finally { globalThis.fetch = real; }
+  assert.deepEqual(sent, [{ conversation_id: 'c', save_pick: true, brain: null },
+                          { conversation_id: 'c', brain: { provider: 'claude', model: 'opus' }, save_pick: true },
+                          { conversation_id: 'c' }]);
+  for (const f of ['../components/arturo/ArturoPill.tsx', '../pages/ArturoHome.tsx']) {
+    const src = readFileSync(join(here, f), 'utf8');
+    assert.match(src, /arturoPrewarm\([^)]*turnWireBrain\(c\), true\)/, f);
+    assert.match(src, /onPickDefault=\{\(\) => pickBrain\(null\)\}/, f);
+  }
+});
+
 // ---- honest error states --------------------------------------------------------------------
 
 test('409 provider_unavailable says which provider and offers to connect it', () => {

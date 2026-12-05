@@ -176,3 +176,20 @@ def test_brain_picks_store_roundtrip_and_bad_file(tmp_path):
     assert brain_picks.save(tmp_path, "fleet", None) and brain_picks.get(tmp_path, "fleet") is None
     (tmp_path / brain_picks.FILENAME).write_text("not json")
     assert brain_picks.get(tmp_path, "fleet") is None
+
+
+def test_a_pick_made_in_the_picker_is_saved_without_a_turn(P):  # noqa: F811
+    # The owner picks a brain and leaves for days without typing: the picker's prewarm carries save_pick.
+    with P.app.test_client() as c:
+        c.post("/text/prewarm", json={"conversation_id": "w", "brain": TERRA, "save_pick": True})
+    assert _saved(P) == TERRA
+    with P.app.test_client() as c:
+        c.post("/text/prewarm", json={"conversation_id": "w", "brain": None, "save_pick": True})
+    assert _saved(P) is None
+
+
+def test_a_bad_brain_in_a_pick_save_is_refused_and_saves_nothing(P):  # noqa: F811
+    with P.app.test_client() as c:
+        r = c.post("/text/prewarm", json={"conversation_id": "w", "brain": {"provider": "nope", "model": ""},
+                                          "save_pick": True})
+    assert r.status_code == 400 and _saved(P) is None

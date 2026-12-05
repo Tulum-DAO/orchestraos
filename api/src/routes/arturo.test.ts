@@ -273,6 +273,19 @@ test('POST /text/prewarm forwards the conversation and the chosen brain', async 
   assert.deepEqual(bodies[0].body, { conversation_id: 'c1', brain: { provider: 'claude', model: 'claude-opus-5' } });
 });
 
+test('POST /text/prewarm with save_pick forwards it, and a null brain (a default pick) as null', async () => {
+  const bodies: any[] = [];
+  const deps = makeDeps({
+    fetchJson: async (url: string, init: any) => { bodies.push(JSON.parse(init.body)); return { status: 200, body: { ok: true } }; },
+  });
+  await postSse(deps, '/api/arturo/text/prewarm', { conversation_id: 'c1', brain: null, save_pick: true });
+  await postSse(deps, '/api/arturo/text/prewarm', { conversation_id: 'c1', brain: { provider: 'claude', model: 'opus' }, save_pick: true });
+  await postSse(deps, '/api/arturo/text/prewarm', { conversation_id: 'c1', brain: null, save_pick: 'yes' });
+  assert.deepEqual(bodies, [{ conversation_id: 'c1', save_pick: true, brain: null },
+                            { conversation_id: 'c1', save_pick: true, brain: { provider: 'claude', model: 'opus' } },
+                            { conversation_id: 'c1' }]);
+});
+
 test('POST /text/prewarm needs a conversation — there is nothing to warm without one', async () => {
   const deps = makeDeps();
   const r = await postSse(deps, '/api/arturo/text/prewarm', {});

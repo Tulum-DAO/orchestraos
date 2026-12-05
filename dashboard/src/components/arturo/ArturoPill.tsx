@@ -17,7 +17,7 @@
  *     tell Arturo to stop focusing on this page, and it can be put back.
  */
 import { hydrateTurns, isBusy } from '../../lib/arturoResume';
-import { arturoTurn } from '../../lib/arturoStream';
+import { arturoTurn, arturoPrewarm } from '../../lib/arturoStream';
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { applyScreenAnswer, focusOf, getScreen, screenLabel, screenPayload, subscribeScreen } from '../../lib/screenCards';
 import JobTray from './JobTray';
@@ -55,7 +55,7 @@ import SpawnedAgentCard from './SpawnedAgentCard';
 import ModelPicker from '../kit/ModelPicker';
 import { useArturoBrain } from '../../stores/arturoBrain';
 import { useArturoUi } from '../../stores/arturoUi';
-import { defaultTextBrain, describeTurnError, resumeBrain, turnWireBrain, VOICE_BRAIN_NOTE } from '../../lib/arturoBrain';
+import { defaultTextBrain, describeTurnError, resumeBrain, turnWireBrain, VOICE_BRAIN_NOTE, type ArturoBrainChoice } from '../../lib/arturoBrain';
 import { choiceTitle } from '../../lib/modelTitle';
 import { brainProviderId, type HealthBrain } from '../../lib/brainLogo';
 import { arturoComposerText, arturoShownText } from '../../lib/arturoComposer';
@@ -131,6 +131,8 @@ export function ArturoPill() {
   // Which brain answers the next turn: the same Arturo-scoped choice the home uses.
   const brainChoice = useArturoBrain((s) => s.choice);
   const chooseBrain = useArturoBrain((s) => s.choose);
+  // A pick in the picker is saved on the server at once (save_pick), not only at the next typed turn.
+  const pickBrain = (c: ArturoBrainChoice | null) => { chooseBrain(c); arturoPrewarm(convId, turnWireBrain(c), true); };
   const [modelOpen, setModelOpen] = useState(false);
   // The brain chip in the composer: the model picker floats directly above it (as it does over an agent's pill).
   const brainChipRef = useRef<HTMLButtonElement>(null);
@@ -586,8 +588,8 @@ export function ArturoPill() {
           above the brain chip (anchorRef), never mid-screen. */}
       <ModelPicker chooser="arturo" trigger={false} anchorRef={brainChipRef} placement="above" open={open && modelOpen} onOpenChange={setModelOpen}
         value={brainChoice ? { providerId: brainChoice.provider, modelId: brainChoice.model } : null}
-        onValueChange={(p) => chooseBrain({ provider: p.providerId, model: p.modelId, label: p.modelLabel })}
-        onPickDefault={() => chooseBrain(null)} note={VOICE_BRAIN_NOTE} />
+        onValueChange={(p) => pickBrain({ provider: p.providerId, model: p.modelId, label: p.modelLabel })}
+        onPickDefault={() => pickBrain(null)} note={VOICE_BRAIN_NOTE} />
     </>
   );
 }

@@ -8822,6 +8822,10 @@ def text_prewarm_endpoint():
             return jsonify(refusal[1]), refusal[0]
     else:                                                 # warm the brain the typed turn will answer on
         chosen = _typed_default_brain(_stamped_principal(request), "brain" in data)
+    if data.get("save_pick") is True:
+        # The picker changed (save_pick): keep it as the principal's pick now, not only at the next typed turn, so a
+        # pick made and left for days without typing is still there on another browser.
+        _save_pick(_stamped_principal(request), _chosen_id if brain_req is not None else None)
     turn_brain = chosen or _turn_brain()
     runtime = getattr(turn_brain, "runtime", "")
     if getattr(turn_brain, "kind", "") != "runtime" or runtime not in _cli_events.WARM_RUNTIMES:

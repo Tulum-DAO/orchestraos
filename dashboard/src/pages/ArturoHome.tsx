@@ -26,7 +26,7 @@ import { ArturoPanel } from '../components/arturo/ArturoPanel';
 import ModelPicker from '../components/kit/ModelPicker';
 import { useArturoBrain } from '../stores/arturoBrain';
 import { arturoTurn, arturoPrewarm } from '../lib/arturoStream';
-import { defaultTextBrain, describeTurnError, toWireBrain, turnWireBrain, VOICE_BRAIN_NOTE } from '../lib/arturoBrain';
+import { defaultTextBrain, describeTurnError, toWireBrain, turnWireBrain, VOICE_BRAIN_NOTE, type ArturoBrainChoice } from '../lib/arturoBrain';
 import { choiceTitle } from '../lib/modelTitle';
 import { arturoHealth, runtimesAvailable, brainLabel, greeting, newConversationId,
   isStarting, isArturoDisabled, waitForArturo, STARTING_TEXT, ARTURO_DISABLED_TEXT, sendOutcomeText, firstStep, onboardingTurn, onboardingDone,
@@ -144,6 +144,8 @@ export default function ArturoHome() {
   const brainChipRef = useRef<HTMLButtonElement>(null);
   const brainChoice = useArturoBrain((s) => s.choice);
   const chooseBrain = useArturoBrain((s) => s.choose);
+  // A pick in the picker is saved on the server at once (save_pick), not only at the next typed turn.
+  const pickBrain = (c: ArturoBrainChoice | null) => { chooseBrain(c); arturoPrewarm(convId.current, turnWireBrain(c), true); };
   // The onboarding terminal. A first-time installer has NO CLI yet, so this is where they
   // install one. POST /api/agents/login-shell works with nothing installed, so it is
   // reachable BEFORE there is a brain to talk to — no chicken-and-egg.
@@ -752,8 +754,8 @@ export default function ArturoHome() {
           above the brain chip (anchorRef), never mid-screen. */}
       <ModelPicker chooser="arturo" trigger={false} anchorRef={brainChipRef} placement="above" open={modelOpen} onOpenChange={setModelOpen}
         value={brainChoice ? { providerId: brainChoice.provider, modelId: brainChoice.model } : null}
-        onValueChange={(p) => chooseBrain({ provider: p.providerId, model: p.modelId, label: p.modelLabel })}
-        onPickDefault={() => chooseBrain(null)} note={VOICE_BRAIN_NOTE} />
+        onValueChange={(p) => pickBrain({ provider: p.providerId, model: p.modelId, label: p.modelLabel })}
+        onPickDefault={() => pickBrain(null)} note={VOICE_BRAIN_NOTE} />
     </div>
   );
 }

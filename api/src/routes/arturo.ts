@@ -303,6 +303,11 @@ export function createArturoRouter(deps: ArturoDeps = defaultArturoDeps()): Rout
     const conversation_id = String((req.body || {}).conversation_id || '').slice(0, 200);
     if (!conversation_id) { res.status(400).json({ ok: false, error: 'conversation_id required' }); return; }
     const upstream: Record<string, unknown> = { conversation_id };
+    // save_pick: the picker changed; the proxy keeps the brain (null = the default) as this principal's pick.
+    if ((req.body || {}).save_pick === true) {
+      upstream.save_pick = true;
+      if ((req.body || {}).brain === null) upstream.brain = null;
+    }
     const raw = (req.body || {}).brain;
     if (raw !== undefined && raw !== null) {
       const picked = pickBrain(raw);
