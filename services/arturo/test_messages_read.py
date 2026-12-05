@@ -131,7 +131,7 @@ def test_nothing_about_one_owner_is_built_in(tmp_path, monkeypatch):
     monkeypatch.setenv(mr.TZ_ENV, "UTC")
     assert str(mr.owner_tz(p)) == "UTC"                              # the setting wins
     monkeypatch.setenv(mr.TZ_ENV, "Not/AZone")
-    assert mr.owner_tz(p) is None                                     # a bad name: local time, never a crash
+    assert str(mr.owner_tz(p)) == DIGEST["tz"]                        # a bad name: the next source, never a crash
     monkeypatch.delenv(mr.TZ_ENV)
     c = sqlite3.connect(p)
     for bad in (123, ["UTC"], {"zone": "UTC"}, ""):                   # a digest declaring a non-string zone
