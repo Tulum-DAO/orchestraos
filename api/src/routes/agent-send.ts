@@ -57,6 +57,7 @@ import { loadConfig } from '../lib/config.js';
 import { actingAgent } from '../lib/principal.js';
 import { gatewayTokenFile } from '../lib/gateway-token.js';
 import { resolveMsgStorePath } from './messages.js';
+import { readMessageDelivery } from './agent-messages.js';
 import { agentScopeParam } from '../lib/agent-scope.js';
 import { gatewayUrl } from '../lib/gateway-url.js';
 import { replyToStore, validateReplyTo, type ReplyTo, type SentReply } from '../lib/reply-to-store.js';
@@ -758,12 +759,33 @@ export interface SendLedgerDeps {
   ledger(): Pick<SendLedger, 'claim' | 'finish' | 'get'>;
   publish?(ev: SendEvent): void;
   acceptWaitMs?: number;
+  /** A parked send's mail row (msg_store): {status, delivered_at}, or null. May throw; the status then stays as stored. */
+  messageDelivery?(agent: string, messageId: string): { status: string; delivered_at: string | null } | null;
 }
 
 export const defaultSendLedgerDeps: SendLedgerDeps = {
   ledger: () => sendLedger(),
   publish: (ev) => broadcastSend(ev),
+  messageDelivery: (_agent, messageId) =>
+    readMessageDelivery(join(process.env.ORCHESTRA_DIR || loadConfig().dataDir, 'state', 'tasks.db'), messageId),
 };
+
+const DELIVERED_MAIL = new Set(['delivered', 'acknowledged']);
+
+/** A parked send (queued/held, answered with a msg_store id) whose mail row was delivered since: gm msg_40aa99c8
+ *  (12-04), a send parked during a gateway restart was delivered 3.5 s later by the send-time path and still read
+ *  "queued" here. Only the reported state moves; the ledger row keeps the route's answer. */
+function deliveredSince(ld: SendLedgerDeps, agent: string, e: SendLedgerEntry): string | null {
+  const id = (e.result as any)?.message_id;
+  if ((e.state !== 'queued' && e.state !== 'held') || typeof id !== 'string' || !/^msg_[A-Za-z0-9_]{1,76}$/.test(id)
+      || !ld.messageDelivery) return null;
+  try {
+    const row = ld.messageDelivery(agent, id);
+    // An allowlist: a stuck inject is requeued with its delivered_at left set, and the row may then go processing,
+    // failed, dead_letter or expired (Claude gate on bd530128); only a row still delivered (or read) was received.
+    return row && row.delivered_at && DELIVERED_MAIL.has(row.status) ? row.delivered_at : null;
+  } catch { return null; }
+}
 
 /** The client's name for this send (body client_send_id, else the X-Client-Send-Id header): undefined when there is
  *  none, null when it is malformed. */
@@ -861,7 +883,19 @@ export function handleSendStatus(ld: SendLedgerDeps, req: Request, res: Response
   if (!CLIENT_SEND_ID_RE.test(id)) { res.status(400).json({ error: 'bad client_send_id' }); return; }
   const e = ld.ledger().get(agent, id);
   if (!e) { res.status(404).json({ error: 'unknown send', client_send_id: id }); return; }
-  res.status(200).json({ client_send_id: e.client_send_id, state: e.state, http_status: e.http_status, result: e.result,
+  const deliveredAt = deliveredSince(ld, agent, e);
+  // The result says it too: a client that spreads result over state (dashboard sendAccepted.ts rowAnswer) reads it
+  // there, and keys its chip on outcome before state (pendingSends.ts kindFor: "held" is the Queued chip), so the
+  // parked "held" goes. Which pane state the mail met is not on the row, so no new outcome is claimed for it. Its
+  // msg_ id goes too: a delivered bubble's chip offers Send now for any message_id, and /send-now takes only a steer
+  // id (Claude gate on e468d80a); the ledger row keeps it.
+  let result = e.result;
+  if (deliveredAt) {
+    const { outcome: _parked, message_id: _mail, ...rest } = (e.result ?? {}) as Record<string, unknown>;
+    result = { ...rest, state: 'delivered', delivered_at: deliveredAt };
+  }
+  res.status(200).json({ client_send_id: e.client_send_id, state: deliveredAt ? 'delivered' : e.state,
+                         ...(deliveredAt ? { delivered_at: deliveredAt } : {}), http_status: e.http_status, result,
                          created_at: e.created_at, updated_at: e.updated_at });
 }
 
