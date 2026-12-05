@@ -7962,6 +7962,34 @@ def _resolve_turn_brain(req):
     return chosen, {"provider": provider, "model": model}, None
 
 
+def _parse_brain_spec(spec):
+    """"provider:model" (the model optional) -> {provider, model}; empty -> None."""
+    spec = (spec or "").strip()
+    if not spec:
+        return None
+    provider, _, model = spec.partition(":")
+    return {"provider": provider.strip(), "model": model.strip()}
+
+
+# The install's brain for TYPED turns that name none, e.g. "claude:opus" (the owner kept picking it by hand). It is not
+# a pick: the thread remembers no brain for it. Calls, the after-call answer and the canary keep the install default.
+_TEXT_DEFAULT = _parse_brain_spec(os.environ.get("ARTURO_TEXT_DEFAULT_BRAIN") or secrets.get("ARTURO_TEXT_DEFAULT_BRAIN"))
+
+
+def _text_default_brain():
+    """The brain a typed turn with no pick answers on: _TEXT_DEFAULT when it resolves, else None (the install
+    default), with the reason logged."""
+    if not _TEXT_DEFAULT:
+        return None
+    chosen, _id, refusal = _resolve_turn_brain(_TEXT_DEFAULT)
+    if refusal:
+        body = refusal[1]
+        log.warning(f"TEXT-DEFAULT-FALLBACK {_TEXT_DEFAULT['provider']}:{_TEXT_DEFAULT['model']} -> install default: "
+                    f"{body.get('error')} {body.get('reason', '')}".rstrip())
+        return None
+    return chosen
+
+
 from services.arturo import onboarding_progress as _progress
 from services.arturo import turn_lock as _turn_lock
 
@@ -8060,13 +8088,14 @@ def _onboarding_progress_ctx():
 
 
 def text_turn(text, conversation_id, brain=None, context=None, principal=None, turn_id=None, card_answer=None,
-              record=True, brain_said=True):
+              record=True, brain_said=True, text_default=False):
     """Returns (http_status, {ok, reply_text, conversation_id, brain, tools_called}).
     `brain` = {provider, model} names this turn's brain (None = the default); `context` = the
     web client's ArturoContext {route, entityKind?, entityId?, hint?} (None = none).
     `record=False` (the native after-call answer, which posts the one line itself): nothing is saved to the thread,
     and a failed or empty turn of ANY brain is an error, never its apology as a reply. `brain_said=False` = the
-    request had no `brain` field at all (not even null): the thread keeps the brain it remembers."""
+    request had no `brain` field at all (not even null): the thread keeps the brain it remembers. `text_default` = a
+    typed turn from a client: with no brain named it answers on _TEXT_DEFAULT (never recorded as a pick)."""
     # The parameter names are the wire names; inside, they are renamed at once so neither can be
     # confused with the module-global `brain` or with the directive `context` built further down.
     brain_req, page_ctx = brain, context
@@ -8075,6 +8104,8 @@ def text_turn(text, conversation_id, brain=None, context=None, principal=None, t
         chosen, chosen_id, refusal = _resolve_turn_brain(brain_req)
         if refusal:
             return refusal
+    elif text_default:
+        chosen = _text_default_brain()
     if page_ctx is not None and not _valid_context(page_ctx):
         return 400, {"ok": False, "error": "bad_context", "field": "context"}
     screen, refusal = _screen_of(page_ctx)
@@ -8753,6 +8784,8 @@ def text_prewarm_endpoint():
         chosen, _chosen_id, refusal = _resolve_turn_brain(brain_req)
         if refusal:
             return jsonify(refusal[1]), refusal[0]
+    else:
+        chosen = _text_default_brain()                    # warm the brain the typed turn will answer on
     turn_brain = chosen or _turn_brain()
     runtime = getattr(turn_brain, "runtime", "")
     if getattr(turn_brain, "kind", "") != "runtime" or runtime not in _cli_events.WARM_RUNTIMES:
@@ -8805,6 +8838,8 @@ def text_stream_endpoint():
         chosen, chosen_id, refusal = _resolve_turn_brain(brain_req)
         if refusal:
             return jsonify(refusal[1]), refusal[0]
+    else:
+        chosen = _text_default_brain()
     if page_ctx is not None and not _valid_context(page_ctx):
         return jsonify({"ok": False, "error": "bad_context", "field": "context"}), 400
     screen, refusal = _screen_of(page_ctx)
@@ -8915,7 +8950,7 @@ def text_stream_endpoint():
             try:
                 return text_turn(text_in, conversation_id, brain=brain_req, context=page_ctx,
                                  principal=_team_turn.get("principal"), **({"turn_id": tid} if tid else {}),
-                                 card_answer=data.get("card_answer"), brain_said="brain" in data)
+                                 card_answer=data.get("card_answer"), brain_said="brain" in data, text_default=True)
             finally:
                 _TEAM_TURN.reset(team_tok)
                 _TURN_DEDUP.reset(ledger_tok)
@@ -9123,7 +9158,8 @@ def text_endpoint():
             code, result = text_turn(data.get("text"), data.get("conversation_id"),
                                      brain=data.get("brain"), context=data.get("context"),
                                      principal=principal, **({"turn_id": tid} if tid else {}),
-                                     card_answer=data.get("card_answer"), brain_said="brain" in data)
+                                     card_answer=data.get("card_answer"), brain_said="brain" in data,
+                                     text_default=True)
         finally:
             if turn is not None:
                 _TURN_DEDUP.reset(ledger_tok)

@@ -117,7 +117,7 @@ test('a turn on the default sends brain: null (an explicit default pick), never 
 });
 
 test('the brain picker says in words that calls use the voice model, not this pick', () => {
-  assert.match(VOICE_BRAIN_NOTE, /Calls always talk through GPT-Live/);
+  assert.match(VOICE_BRAIN_NOTE, /^Calls don't use this pick/);
   assert.match(VOICE_BRAIN_NOTE, /typed messages/);
   for (const f of ['../components/arturo/ArturoPill.tsx', '../pages/ArturoHome.tsx'])
     assert.match(readFileSync(join(here, f), 'utf8'), /note=\{VOICE_BRAIN_NOTE\}/, f);

@@ -34,8 +34,8 @@ export function saveArturoBrain(storage: Storage, choice: ArturoBrainChoice | nu
   }
 }
 
-/** Said in the brain picker, in words: calls do not use the brain picked here (they always run on GPT-Live). */
-export const VOICE_BRAIN_NOTE = 'Calls always talk through GPT-Live, whatever you pick here. This picks the brain for typed messages.';
+/** Said in the brain picker, in words: calls do not use the brain picked here (calls keep their own voice engine). */
+export const VOICE_BRAIN_NOTE = 'Calls don\'t use this pick. It\'s the brain for typed messages.';
 
 /** A turn's brain on the wire: {provider, model}, or null for the default. null is an explicit default pick, so
  *  the server clears the thread's remembered brain; a client that sends no field at all leaves it as it was. */
