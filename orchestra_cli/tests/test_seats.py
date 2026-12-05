@@ -466,3 +466,19 @@ def test_an_existing_row_is_never_re_tiered(repo_with_templates, tmp_path, monke
     _register(tmp_path, old="T2")
     assert _create(tmp_path, monkeypatch, "old") == 0
     assert _row(tmp_path, "old")["tier"] == "T2" and "role" not in _row(tmp_path, "old")
+
+
+def test_a_registry_write_goes_through_a_symlinked_registry_json(tmp_path):
+    """The data dir's registry.json can be a link to the copy the projector keeps fresh. A seat write must
+    update the target and keep the link; os.replace onto the link split the two copies again."""
+    real = tmp_path / "code" / "registry.json"; real.parent.mkdir(); real.write_text('{"agents": {}}')
+    link = tmp_path / "data" / "registry.json"; link.parent.mkdir(); link.symlink_to(real)
+    SE._write_json(link, {"agents": {"gm": {}}})
+    assert link.is_symlink()
+    assert json.loads(real.read_text()) == {"agents": {"gm": {}}}
+    assert [p.name for p in tmp_path.rglob("*.tmp")] == []
+
+
+def test_every_registry_write_in_seats_goes_through_write_json():
+    src = Path(SE.__file__).read_text()
+    assert "os.replace(tmp, p)" not in src and "os.replace(tmp, path)" not in src

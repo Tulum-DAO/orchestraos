@@ -160,3 +160,15 @@ def test_a_lineage_that_already_recovered_is_refused_not_renumbered(conn):
     # And above all: the number the next rotation will mint stays FREE.
     taken = {g for (g,) in conn.execute("SELECT generation FROM generations WHERE root=?", (ROOT,))}
     assert 13 not in taken
+
+
+def test_the_flat_patch_writes_through_a_symlinked_registry(tmp_path):
+    real = tmp_path / "code" / "registry.json"
+    real.parent.mkdir()
+    real.write_text(json.dumps({"agents": {ROOT: {"generation": 2}}}))
+    link = tmp_path / "data" / "registry.json"
+    link.parent.mkdir()
+    link.symlink_to(real)
+    rgr._patch_flat(str(link), ROOT, 90, apply=True)
+    assert link.is_symlink()
+    assert json.loads(real.read_text())["agents"][ROOT]["generation"] == 90
