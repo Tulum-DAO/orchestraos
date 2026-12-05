@@ -6796,7 +6796,7 @@ def chat_completions():
                     # Final fallback — just acknowledge
                     if not choice.message.tool_calls and not (choice.message.content or "").strip():
                         choice.message.content = "I'm having trouble processing that. Could you try again?"
-                        if _BRAIN_THIS_TURN.get() is not None:
+                        if _BRAIN_THIS_TURN.get() is not None or _brain.STRICT_TURN.get():
                             _brain.TURN_FAILURE.set({"code": "empty_response"})
                         log.warning("Using fallback response after empty retry")
 
@@ -7097,6 +7097,8 @@ def chat_completions():
                         except Exception as _rre:
                             log.error(f"EMPTY-AFTER-TOOLS retry failed: {_rre}")
                         if not final_text:
+                            if _BRAIN_THIS_TURN.get() is not None or _brain.STRICT_TURN.get():
+                                _brain.TURN_FAILURE.set({"code": "empty_response"})
                             final_text = "Sorry, I lost that one. Can you say it again?"
                     if final_text:
                         words = final_text.split(" ")
@@ -7223,7 +7225,7 @@ def chat_completions():
         except Exception as e:
             import traceback as _tb
             log.error(f"generate() EXCEPTION after {time.time() - _gen_t0:.2f}s: {e}\n{_tb.format_exc()[:600]}")
-            if _BRAIN_THIS_TURN.get() is not None:
+            if _BRAIN_THIS_TURN.get() is not None or _brain.STRICT_TURN.get():
                 # A chosen brain's failure is an error for the turn, not "I hit a snag" saved as a reply.
                 _brain.TURN_FAILURE.set({"code": "brain_failed"})
             yield make_sse_chunk(f"I hit a snag. {str(e)[:100]}")
@@ -7899,10 +7901,13 @@ def _onboarding_progress_ctx():
     return out
 
 
-def text_turn(text, conversation_id, brain=None, context=None, principal=None, turn_id=None, card_answer=None):
+def text_turn(text, conversation_id, brain=None, context=None, principal=None, turn_id=None, card_answer=None,
+              record=True):
     """Returns (http_status, {ok, reply_text, conversation_id, brain, tools_called}).
     `brain` = {provider, model} names this turn's brain (None = the default); `context` = the
-    web client's ArturoContext {route, entityKind?, entityId?, hint?} (None = none)."""
+    web client's ArturoContext {route, entityKind?, entityId?, hint?} (None = none).
+    `record=False` (the native after-call answer, which posts the one line itself): nothing is saved to the thread,
+    and a failed or empty turn of ANY brain is an error, never its apology as a reply."""
     # The parameter names are the wire names; inside, they are renamed at once so neither can be
     # confused with the module-global `brain` or with the directive `context` built further down.
     brain_req, page_ctx = brain, context
@@ -8010,6 +8015,7 @@ def text_turn(text, conversation_id, brain=None, context=None, principal=None, t
         team_turn = _begin_team_turn(conversation_id, step, principal, operator_text)
         team_tok = _TEAM_TURN.set(team_turn)
     team_turn["screen_refs"] = _screen_cards.refs(screen)
+    strict_tok = _brain.STRICT_TURN.set(not record)      # right before the try: its finally always resets it
     try:
         _res = _brain_reply(messages, conversation_id)
         # Tolerant unpack: a stub (and any older caller) may still return the 2-tuple.
@@ -8020,11 +8026,12 @@ def text_turn(text, conversation_id, brain=None, context=None, principal=None, t
         return 502, {"ok": False, "error": f"brain_http_{e.status}", "detail": e.body}
     finally:
         _brain.TURN_FAILURE.reset(fail_tok)
+        _brain.STRICT_TURN.reset(strict_tok)
         if brain_tok is not None:
             _BRAIN_THIS_TURN.reset(brain_tok)
         if team_tok is not None:
             _TEAM_TURN.reset(team_tok)
-    if chosen is not None:
+    if chosen is not None or not record:
         if failure is None and not (reply or "").strip():
             failure = {"code": "empty_response"}
         if failure is not None:
@@ -8033,10 +8040,12 @@ def text_turn(text, conversation_id, brain=None, context=None, principal=None, t
             # already ran, so a retry is never presented as side-effect free.
             return 502, {"ok": False, "error": failure.get("code", "brain_failed"),
                          **({"reason": failure["reason"]} if failure.get("reason") else {}),
-                         "provider": chosen_id["provider"], "model": chosen_id["model"],
+                         **({"provider": chosen_id["provider"], "model": chosen_id["model"]} if chosen_id else {}),
                          "tools_called": tools_called, "spawned": spawned,
                          "conversation_id": conversation_id}
-    if returning:
+    if not record:
+        pass                                 # the caller posts the reply itself, once
+    elif returning:
         # Never stored: a reload must not grow the thread (or the brain's history window). Held for
         # the operator's next turn instead (above).
         _hold_returning_reply(conversation_id, reply)

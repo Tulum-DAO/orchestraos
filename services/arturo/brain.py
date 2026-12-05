@@ -510,6 +510,9 @@ def _discard_output_file(spec: CommandSpec) -> None:
 # Set by a STRICT (explicitly chosen) brain when it fails, so the turn can answer with an error
 # instead of recording the brain's apology prose as a reply. Read by arturo-proxy's text_turn.
 TURN_FAILURE: contextvars.ContextVar = contextvars.ContextVar("arturo_turn_failure", default=None)
+# This turn's caller posts the reply itself (the native after-call answer, text_turn record=False): every brain, the
+# default too, signals its failure through TURN_FAILURE instead of letting its apology pass as the answer.
+STRICT_TURN: contextvars.ContextVar = contextvars.ContextVar("arturo_strict_turn", default=False)
 
 # A leading alphanumeric keeps a value from ever reading as a flag, whatever the argv form.
 MODEL_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/@-]{0,99}$")
@@ -772,7 +775,7 @@ class RuntimeBrain(Brain):
         except Exception as e:  # noqa: BLE001 — a CLI hiccup is a sentence, not a 500
             log.error(f"runtime brain ({self.runtime}) failed: {e}")
             logged_out = isinstance(e, CliFailed) and e.auth
-            if self.strict:
+            if self.strict or STRICT_TURN.get():
                 TURN_FAILURE.set({"code": "brain_failed", "provider": self.runtime, "model": self._model_flag,
                                   **({"reason": "not_logged_in"} if logged_out else {})})
             # The detail goes to the LOG above and NEVER into the reply: a CalledProcessError
@@ -789,10 +792,13 @@ class RuntimeBrain(Brain):
                         f"exited unexpectedly. Try that again, and run `orchestra doctor` if it "
                         f"keeps happening.")
             tools = None
-        if stream:
-            return (make_chunk(c) for c in _chunked(without_envelope(text.strip())))
-        if not tools:
-            return make_response(without_envelope(text.strip()), None, "stop")
+        if stream or not tools:
+            clean = without_envelope(text.strip())
+            if clean == NATIVE_MARKUP_FALLBACK and STRICT_TURN.get():     # only a tool call, none offered
+                TURN_FAILURE.set({"code": "brain_failed", "provider": self.runtime, "model": self._model_flag})
+            if stream:
+                return (make_chunk(c) for c in _chunked(clean))
+            return make_response(clean, None, "stop")
         out = parse_cli_reply(text)
         if out.choices[0].message.content == NATIVE_MARKUP_FALLBACK and not _asked_again:
             # A reply that is neither a readable tool call nor prose: once, say so and ask again, rather than
@@ -801,6 +807,8 @@ class RuntimeBrain(Brain):
             again = list(messages) + [{"role": "user", "content": UNREADABLE_RETRY}]
             return self.complete(again, tools=tools, tool_choice=tool_choice, max_tokens=max_tokens,
                                  temperature=temperature, timeout=timeout, model=model, _asked_again=True)
+        if out.choices[0].message.content == NATIVE_MARKUP_FALLBACK and STRICT_TURN.get():
+            TURN_FAILURE.set({"code": "brain_failed", "provider": self.runtime, "model": self._model_flag})
         return out
 
     def describe(self):
@@ -817,6 +825,8 @@ class NullBrain(Brain):
     def complete(self, messages, tools=None, tool_choice=None, max_tokens=1024, temperature=0.7,
                  stream=False, timeout=None, model=None):
         text = f"I can't think yet. {self.reason}"
+        if STRICT_TURN.get():
+            TURN_FAILURE.set({"code": "no_brain"})
         if stream:
             return (make_chunk(c) for c in _chunked(text))
         return make_response(text, None, "stop")
