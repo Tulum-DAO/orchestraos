@@ -274,6 +274,7 @@ test('the pending list: items carry decide_by / decide_by_at and are otherwise u
   assert.equal(p.title, 'still waiting?');
   assert.equal(p.description, 'Decide by: Fri Dec 4, 12:00 PM · If no answer: nothing changes');
   assert.equal(p.decide_by, 'Fri Dec 4, 12:00 PM');
-  assert.equal(p.decide_by_at, '2026-12-04T12:00:00-05:00');
+  // orchestra.example.toml sets no [operator] timezone, so a time with no zone label names no instant.
+  assert.equal(p.decide_by_at, null);
   assert.ok(!body.items.some((i) => i.id === ids.approve), 'answered cards stay out of the pending list');
 });
