@@ -627,11 +627,12 @@ class NativeCall:
             self.gate.feed_transcript(frame.get("delta") or "")
             if self.gate.blocked and not was_blocked:
                 prior = self.gate.text[:len(self.gate.text) - len(frame.get("delta") or "")]
-                kept = self.gate.kept_text() if self.gate.spoke else ""
+                kept = self.gate.kept_text(prior) if self.gate.spoke else ""
                 # the withdrawn words are no answer either (the miss ledger, the after-call answer); words already
                 # heard before the claim's sentence stay (a late block never blanks what was said)
                 self.said_after_ask = unsay(self.said_after_ask, prior) + (kept + " " if kept else "")
                 if kept:
+                    self.gate.late_kept += 1
                     base = self.arturo_text[:len(self.arturo_text) - len(prior)] if self.arturo_text.endswith(prior) else ""
                     self.arturo_text = base + kept + " "
                     log.warning(f"native {self.binding.conversation_id}: CLAIM-UNBACKED-LATE kept {len(kept)} chars, "
@@ -1480,7 +1481,8 @@ class NativeCall:
             late = getattr(self, "_late_raw", {})
             running = [h["name"] for h in rep.get("handed_over") or [] if h["call_id"] not in late]
             row = miss_row(self.binding.conversation_id, getattr(self, "last_ask", ""),
-                           getattr(self, "said_after_ask", ""), ran, running, len(self.gate.blocks))
+                           getattr(self, "said_after_ask", ""), ran, running, len(self.gate.blocks),
+                           claims_late_kept=self.gate.late_kept)
             if row:
                 await asyncio.get_running_loop().run_in_executor(self.server.connect_pool, record_miss, row)
                 log.info(f"native {self.binding.conversation_id}: MISS {row['why']}")
@@ -1520,7 +1522,7 @@ def only_fillers(said):
     return all(_FILLER.match(p) for p in parts if p)
 
 
-def miss_row(call_id, ask, said_after, tools, still_running, claims_withdrawn, now=None):
+def miss_row(call_id, ask, said_after, tools, still_running, claims_withdrawn, now=None, claims_late_kept=0):
     """The ledger row for a call that ended with its ask unanswered, a tool still running, or a reply withdrawn by the
     claim gate; None when the call did what was asked."""
     why = []
@@ -1530,7 +1532,8 @@ def miss_row(call_id, ask, said_after, tools, still_running, claims_withdrawn, n
     if still_running:
         why.append("a tool was still running at hang-up: " + ", ".join(still_running))
     if claims_withdrawn:
-        why.append(f"{claims_withdrawn} repl{'y' if claims_withdrawn == 1 else 'ies'} withdrawn by the claim gate")
+        why.append(f"{claims_withdrawn} repl{'y' if claims_withdrawn == 1 else 'ies'} withdrawn by the claim gate"
+                   + (f" ({claims_late_kept} after part was spoken: the spoken words kept)" if claims_late_kept else ""))
     if not why:
         return None
     last = (said_after or "").strip().splitlines()[-1].strip() if (said_after or "").strip() else ""
@@ -1540,7 +1543,8 @@ def miss_row(call_id, ask, said_after, tools, still_running, claims_withdrawn, n
     ts = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() if now is None else now))
     ran = [f"{t} (still running at hang-up)" if t in still_running else t for t in tools]
     return {"ts": ts, "call_id": call_id, "ask": " ".join((ask or "").split())[:300], "what_ran": ran,
-            "outcome": outcome, "why": "; ".join(why), "fix_owner": None, "filed_by": "native"}
+            "outcome": outcome, "why": "; ".join(why), "claims_withdrawn": claims_withdrawn,
+            "claims_late_kept": claims_late_kept, "fix_owner": None, "filed_by": "native"}
 
 
 def _misses_path():

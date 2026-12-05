@@ -1,8 +1,8 @@
 """RED-first (call native-ad3d59941eb6, 2026-12-02): three long replies ending "... I asked" / "I've asked" (gm) were
 withdrawn mid-speech although gm_command had handed the question to gm 4-22 s before each. A handed-over gm_command is
 ok:false in the ledger (no answer yet), and only ok:true rows backed a claim, so a true "I asked gm" could never be
-backed. A gm_command that reached gm backs "I asked / told gm" (a message claim) for the rest of the call; it never
-backs "fixed / saved / done"; one that did not reach gm backs nothing."""
+backed. A gm_command that reached gm in this turn (or the last minute) backs "I asked / told gm" (a message claim); it
+never backs "fixed / saved / done"; one that did not reach gm backs nothing."""
 import json
 import time
 
@@ -26,31 +26,46 @@ def _gm(tmp_path, reply):
 
 def test_a_handed_over_gm_command_backs_i_asked_gm(tmp_path):
     t, b, since = _gm(tmp_path, HANDED)
-    assert t.backed(b.conversation_id, since, ("action", "message")) is True
+    assert t.backed(b.conversation_id, since, ("action", "message", "ask")) is True
 
 
-def test_it_never_backs_done_saved_or_fixed(tmp_path):
+def test_it_never_backs_done_saved_fixed_or_a_send(tmp_path):
     t, b, since = _gm(tmp_path, HANDED)
-    for cls in ("fix", "save", "stop"):
+    for cls in ("fix", "save", "stop", "message"):
         assert t.backed(b.conversation_id, since, ("action", cls)) is False, cls
+
+
+def test_a_send_claim_after_a_gm_hand_over_is_still_withdrawn(tmp_path):
+    t, b, since = _gm(tmp_path, HANDED)
+    for line in ("I've texted you the address.", "I asked gm and sent you the link.", "Sent. Anything else?"):
+        gate = claim_gate.ClaimGate(is_backed=lambda k: t.backed(b.conversation_id, since, k))
+        gate.feed_transcript(line)
+        assert gate.blocked, line
+
+
+def test_ask_verbs_alone_are_tagged():
+    assert claim_gate.tag_ask(claim_gate.claim_kinds("I've asked"), "I've asked") == [("action", "message", "ask")]
+    assert claim_gate.tag_ask(claim_gate.claim_kinds("I told gm"), "I told gm") == [("action", "message", "ask")]
+    assert claim_gate.tag_ask(claim_gate.claim_kinds("I've sent it"), "I've sent it") == [("action", "message")]
 
 
 def test_gm_answered_backs_i_asked_too(tmp_path):
     t, b, since = _gm(tmp_path, ANSWERED)
-    assert t.backed(b.conversation_id, since, ("action", "message")) is True
+    assert t.backed(b.conversation_id, since, ("action", "message", "ask")) is True
 
 
 def test_a_gm_command_that_never_reached_gm_backs_nothing(tmp_path):
     t, b, since = _gm(tmp_path, UNREACHED)
-    assert t.backed(b.conversation_id, since, ("action", "message")) is False
+    assert t.backed(b.conversation_id, since, ("action", "message", "ask")) is False
 
 
-def test_i_asked_gm_stays_true_for_the_rest_of_the_call(tmp_path, monkeypatch):
-    t, b, _ = _gm(tmp_path, HANDED)
+def test_only_this_turns_hand_over_backs_it_never_an_earlier_one(tmp_path, monkeypatch):
+    t, b, since = _gm(tmp_path, HANDED)
+    assert t.backed(b.conversation_id, since, ("action", "message", "ask")) is True
     monkeypatch.setattr(ntools, "RECENT_RECEIPT_S", 0.0)
-    later_turn = time.time() + 600
-    assert t.backed(b.conversation_id, later_turn, ("action", "message")) is True
-    assert t.backed("another-call", later_turn, ("action", "message")) is False
+    later_turn = time.time() + 600                              # a later turn: that hand-over is not this claim's
+    assert t.backed(b.conversation_id, later_turn, ("action", "message", "ask")) is False
+    assert t.backed("another-call", since, ("action", "message", "ask")) is False
 
 
 def test_the_12_02_lines_are_no_longer_withdrawn(tmp_path):
@@ -69,15 +84,12 @@ def test_the_12_02_lines_are_no_longer_withdrawn(tmp_path):
 # ---- a late block keeps what was already heard -------------------------------------------------------------------
 def test_kept_text_is_what_came_before_the_claims_sentence():
     gate = claim_gate.ClaimGate(is_backed=lambda k: False)
-    gate.feed_transcript("The text input lags badly. ")
-    gate.release(0.0, flush=True)
-    gate.feed_audio(b"\0" * 320, 0.0)
-    gate.spoke = True
-    gate.feed_transcript("I've sent it to them")
-    assert gate.blocked and gate.kept_text() == "The text input lags badly."
-    first = claim_gate.ClaimGate(is_backed=lambda k: False)
-    first.feed_transcript("I've sent it to them")
-    assert first.blocked and first.kept_text() == ""
+    assert gate.kept_text("The text input lags badly. I've sent") == "The text input lags badly."
+    assert gate.kept_text("I've sent") == ""
+    # a claim that needs its closing punctuation never survives: the cut is in the words before the blocking delta
+    assert gate.kept_text("Sent") == ""
+    assert gate.kept_text("Okay. All done") == "Okay."
+    assert gate.kept_text("Got it. The message went through") == "Got it."
 
 
 def test_spoke_resets_per_utterance():
@@ -123,3 +135,10 @@ def test_a_block_after_spoken_words_keeps_them_on_the_phone(tmp_path, monkeypatc
         corr = [f for f in p.sent if f["type"] == "session.commentary.append"]
         assert corr and corr[0]["content"] == claim_gate.CORRECTION
     _run(go())
+
+
+def test_the_miss_row_counts_the_blocks():
+    from services.arturo.native.server import miss_row
+    row = miss_row("c1", "", "Sure.", ["gm_command"], [], 3, now=1, claims_late_kept=2)
+    assert row["claims_withdrawn"] == 3 and row["claims_late_kept"] == 2
+    assert "3 replies withdrawn by the claim gate (2 after part was spoken" in row["why"]
