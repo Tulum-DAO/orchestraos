@@ -99,8 +99,28 @@ _VAULT = _secrets_vault.Vault(Path(ORCHESTRA_DIR) / ".env.secrets")
 TG_NOTIFY = _REPO_ROOT / "scripts" / "tg-notify.sh"
 OMNI_DIR = Path(os.environ.get("OMNI_CONTEXT_DIR", str(Path.home() / "scripts" / "omni-context")))
 SECRETS_FILE = ORCHESTRA_DIR / ".env.secrets"
-MAC_IP = os.environ.get("ORCHESTRA_MAC_TAILSCALE_IP", "")
-MAC_USER = os.environ.get("ORCHESTRA_MAC_SSH_USER", "")
+
+
+def _configured_machines() -> dict:
+    """[machines] from the install's orchestra.toml ($ORCHESTRA_CONFIG only: a checkout's own toml is never read, so
+    a test run in a configured tree never picks up a real Mac). `orchestra up` starts this relay with child_env,
+    which does not export the Mac's address (only scripts/orchestra-env.sh does), so the env alone left a live
+    install with no ssh target. Unset, unreadable or missing = {}."""
+    path = os.environ.get("ORCHESTRA_CONFIG")
+    if not path:
+        return {}
+    try:
+        import tomllib
+        with Path(path).open("rb") as f:
+            machines = tomllib.load(f).get("machines")
+        return machines if isinstance(machines, dict) else {}
+    except Exception:  # noqa: BLE001 — no config is "not configured", never a crash at import
+        return {}
+
+
+_MACHINES = _configured_machines()
+MAC_IP = os.environ.get("ORCHESTRA_MAC_TAILSCALE_IP", "") or str(_MACHINES.get("mac_tailscale_ip") or "")
+MAC_USER = os.environ.get("ORCHESTRA_MAC_SSH_USER", "") or str(_MACHINES.get("mac_ssh_user") or "")
 MAC_SSH_KEY = str(Path.home() / ".ssh" / "id_ed25519")
 VOICE_API = "http://127.0.0.1:5051"
 
