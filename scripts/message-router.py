@@ -1025,6 +1025,10 @@ BOT_NUDGE_PATTERNS = (
     re.compile(r"^check (your )?inbox\b", re.I),
     re.compile(r"^drain your inbox\b", re.I),
     re.compile(r"^you are (promoted|the (newly promoted )?canonical)\b", re.I),
+    # A seat's BOOT line (spawn-agent.sh inject_prompt): "You are <id>. Read /tmp/agent-init-<id>.md ..." or the
+    # roster resume wake "You are <id>, resumed (session ...) ...". intentmagic-tiers sat 20 min with it unsubmitted (12-05).
+    re.compile(r"^you are [\w.-]+\. read /tmp/agent-init-[\w.-]+\.md\b", re.I),
+    re.compile(r"^you are [\w.-]+, resumed \(session [\w-]+\) after a crash by roster-resume-all\b", re.I),
     re.compile(r"^read /tmp/agent-(msg|init)-[\w.-]+\.md\b", re.I),
     # The longer wake form, with the assigned work appended after the command: an
     # end-of-line-only rule misses it and leaves our own text blocking the seat.
