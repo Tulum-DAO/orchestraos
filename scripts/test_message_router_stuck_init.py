@@ -29,7 +29,7 @@ def test_a_green_boot_line_is_a_bot_nudge():
 
 
 def test_the_resume_wake_line_is_a_bot_nudge():
-    assert mr.is_bot_nudge_text("You are canvas-dev2, resumed (session 0d1e2f3a-1111-2222-3333-444455556666) after a "
+    assert mr.is_bot_nudge_text("You are canvas-dev2, resumed (session 00000000-0000-0000-0000-000000000001) after a "
                                 "crash by roster-resume-all. Check your msg_store inbox (python3 /x/msg_store.py inbox "
                                 "--agent canvas-dev2) and continue your last task.")
 
