@@ -34,6 +34,8 @@ def test_another_recipient_is_not_backed_by_a_gm_hand_over(tmp_path):
     t, b, since = _gm(tmp_path, HANDED)
     for line in ("I've asked the iOS seat to fix it.", "I've asked my deep brain for a summary.",
                  "I asked them to look.", "I told the designer.", "I passed it on to the team.", "I asked gm and told the designer.",
+                 "I asked gm but told the designer to wait.", "I asked gm and have told the designer.",
+                 "I asked gm, asked the designer, and asked the team.", "I asked gm; told the team.",
                  "I've asked my deeper reasoning to explain it."):
         blocked, _ = _streamed(t, b, since, line)
         assert blocked, line

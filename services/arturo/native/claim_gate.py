@@ -103,8 +103,10 @@ _SEND_RE = re.compile(r"\b(?:sent|messaged|pinged|texted|emailed|forwarded|submi
 # gm". "I've asked the iOS seat" / "my deep brain" (real call lines, no such tool ran) name someone else; "I've asked."
 # names no one. Words still streaming in ("I asked", "I asked the") are held open until the recipient arrives.
 _GM_NAMED_RE = re.compile(r"(?:to\s+)?(?:the\s+)?(?:gm|g\.\s?m\.?|general manager)(?!\w)", re.I)
-# every ask/tell verb whose subject is Arturo, said or carried over ("I asked gm and told the designer"): each must name gm
-_ASK_EACH_RE = re.compile(rf"(?:\b{_SUBJ}\s+{_ADV}(?:got (?:it|that) )?|\b(?:and|then)\s+{_ADV})"
+# every ask/tell verb whose subject is Arturo, said or carried over after a joiner ("I asked gm and told the designer",
+# "... but told", "..., and have told", "...; asked the team"): each must name gm
+_CARRY = r"(?:\b(?:and|but|then|or|so|plus)\b|[,;])\s+(?:(?:i\s+)?(?:have|'ve|had|also|then|just|already|now)\s+)*"
+_ASK_EACH_RE = re.compile(rf"(?:\b{_SUBJ}\s+{_ADV}(?:got (?:it|that) )?|{_CARRY})"
                           r"(?:told(?!\s+you)|asked(?!\s+you)|passed (?:it|that) on)", re.I)
 _GM_FORMS = tuple(f"{to}{the}{gm}" for to in ("to ", "") for the in ("the ", "")
                   for gm in ("gm", "g.m.", "g. m.", "general manager"))
