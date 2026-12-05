@@ -20,6 +20,14 @@ from pathlib import Path
 
 from . import settings as S
 
+
+def _write_json(path: Path, obj) -> None:
+    """temp + rename onto the REAL file: a data dir can hold registry.json as a symlink to the copy
+    the projector keeps fresh, and os.replace onto the link would swap in a plain file and split them."""
+    real = Path(os.path.realpath(path))
+    tmp = real.with_suffix(".json.tmp"); tmp.write_text(json.dumps(obj, indent=2) + "\n"); os.replace(tmp, real)
+
+
 DEFAULT_MODEL = {"claude": "claude-opus-5-5[1m]", "gemini": "gemini-3.7-flash", "codex": "gpt-5.6-terra",
                  "grok": "grok-4.7"}
 
@@ -128,7 +136,7 @@ def register_seat(st: S.Settings, seat: str, *, gm: bool, runtime: str | None, m
     row.setdefault("status", "provisioning")
     reg["agents"][seat] = row
     p.parent.mkdir(parents=True, exist_ok=True)
-    S.guard_test_write(p, "registry.json"); tmp = p.with_suffix(".json.tmp"); tmp.write_text(json.dumps(reg, indent=2) + "\n"); os.replace(tmp, p)
+    S.guard_test_write(p, "registry.json"); _write_json(p, reg)
     _record_armed(st, seat, row)
     return row
 
@@ -232,7 +240,7 @@ def retire_seat(st: S.Settings, seat: str, *, reason: str = "retired by the oper
         S.guard_test_write(p, "registry.json")
         for path, obj in ((p, reg), (sp, meta)):
             path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = path.with_suffix(".json.tmp"); tmp.write_text(json.dumps(obj, indent=2) + "\n"); os.replace(tmp, path)
+            _write_json(path, obj)
     # Its effort level goes too (scripts/agent_effort.py, kept by lineage name): a seat made later under
     # the same name starts on the default, never on this one's level. A resume by hand starts on the
     # CLI's own default. Never fails the retire.
@@ -726,7 +734,7 @@ def cmd_agent_create(ns) -> int:
         print(f"agent create refused: {e}", file=sys.stderr); return 2
     if ns.parent and row.get("reports_to") != ns.parent:
         p, reg = _registry(st); reg["agents"][name]["reports_to"] = ns.parent; row["reports_to"] = ns.parent
-        S.guard_test_write(p, "registry.json"); tmp = p.with_suffix(".json.tmp"); tmp.write_text(json.dumps(reg, indent=2) + "\n"); os.replace(tmp, p)
+        S.guard_test_write(p, "registry.json"); _write_json(p, reg)
         _record_armed(st, name, reg["agents"][name])
     env = S.child_env(st); env["AGENT_RUNTIME"] = row["runtime"]
     if row.get("model"):
@@ -1039,7 +1047,7 @@ def _starter_seats(st, ns) -> int:
             if seat["gm"]:
                 row["always_on"] = True
             reg["agents"][name] = row
-            S.guard_test_write(p, "registry.json"); tmp = p.with_suffix(".json.tmp"); tmp.write_text(json.dumps(reg, indent=2) + "\n"); os.replace(tmp, p)
+            S.guard_test_write(p, "registry.json"); _write_json(p, reg)
         if row and _pane_alive(row.get("tmux_session") or name):
             print(f"{name} ({seat['tier']}) already running — skipped")
             continue
@@ -1051,7 +1059,7 @@ def _starter_seats(st, ns) -> int:
                 p, reg = _registry(st)
                 if reg["agents"][name].get("reports_to") != seat["parent"]:
                     reg["agents"][name]["reports_to"] = seat["parent"]
-                    S.guard_test_write(p, "registry.json"); tmp = p.with_suffix(".json.tmp"); tmp.write_text(json.dumps(reg, indent=2) + "\n"); os.replace(tmp, p)
+                    S.guard_test_write(p, "registry.json"); _write_json(p, reg)
         else:
             cwd = None
             if seat["tier"] == "T2":
