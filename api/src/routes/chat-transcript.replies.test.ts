@@ -129,8 +129,8 @@ test('since is required and must be a time with a zone', async () => {
   }
 });
 
-test('the route keeps the newest REPLIES_ROUTE_MAX and the count keeps the total', async () => {
-  const { REPLIES_ROUTE_MAX } = await import('./chat-transcript.js');
+test('the route keeps the newest REPLIES_ROUTE_MAX, plus the first answering turns, and the count keeps the total', async () => {
+  const { REPLIES_ROUTE_MAX, REPLIES_FIRST_TURNS } = await import('./chat-transcript.js');
   const lines: string[] = [];
   for (let i = 0; i < REPLIES_ROUTE_MAX + 10; i++) {
     const t = new Date(Date.parse('2026-12-02T21:00:00Z') + i * 60_000).toISOString();
@@ -139,6 +139,25 @@ test('the route keeps the newest REPLIES_ROUTE_MAX and the count keeps the total
   write(G2, lines);
   const { body } = await get(`?since=${encodeURIComponent('2026-12-02T20:59:00Z')}`);
   assert.equal(body.count, REPLIES_ROUTE_MAX + 10);
-  assert.equal(body.replies.length, REPLIES_ROUTE_MAX);
+  assert.equal(body.replies.length, REPLIES_ROUTE_MAX + REPLIES_FIRST_TURNS);
+  assert.deepEqual(body.replies.slice(0, REPLIES_FIRST_TURNS + 1).map((r: any) => r.text),
+    [...Array.from({ length: REPLIES_FIRST_TURNS }, (_, i) => `answer ${i}`), 'answer 10']);
   assert.equal(body.replies[body.replies.length - 1].text, `answer ${REPLIES_ROUTE_MAX + 9}`);
+});
+
+test('the answer to his ask survives more than REPLIES_ROUTE_MAX later mail replies (codex-gm on #879)', async () => {
+  const { REPLIES_ROUTE_MAX } = await import('./chat-transcript.js');
+  const at = (i: number) => new Date(Date.parse('2026-12-03T09:00:00Z') + i * 60_000).toISOString();
+  const lines = [user('p0', 'draft the reply', at(0)), said('p1', 'Reading the thread.', at(0)), tool('p2', at(0)),
+    said('p3', 'Draft: here it is.', at(1))];
+  for (let i = 0; i < REPLIES_ROUTE_MAX + 10; i++) {
+    lines.push(user(`x${i}`, `[MSG from gm | low] (sent 0m ago) alert ${i} — Read /tmp/agent-msg-x${i}.md and act on it.`, at(2 + i)),
+      said(`y${i}`, `Alert ${i} handled.`, at(2 + i)));
+  }
+  write(G2, lines);
+  const { body } = await get(`?since=${encodeURIComponent('2026-12-03T08:59:00Z')}`);
+  assert.equal(body.count, REPLIES_ROUTE_MAX + 12);
+  assert.equal(body.replies.length, REPLIES_ROUTE_MAX + 1, 'the newest, plus the closing reply of his turn only');
+  assert.deepEqual([body.replies[0].text, body.replies[0].opener], ['Draft: here it is.', 'person']);
+  assert.ok(body.replies.slice(1).every((r: any) => r.opener === 'relay'));
 });

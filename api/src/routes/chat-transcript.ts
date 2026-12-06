@@ -3449,9 +3449,31 @@ export function chatRepliesSince(agentId: string, sinceMs: number, limit = 400):
 
 export const REPLIES_ROUTE_MAX = 50;   // newest kept; `count` says how many there were
 const REPLY_TEXT_MAX = 4000;
+// Openers of a turn that can answer the operator: his own words, or a card answer relayed to the seat (scripts/away.py
+// ANSWER_OPENERS). Mail, a background job or a harness line opens the seat's own later work.
+const ANSWERING_OPENERS: ReadonlySet<ReplyOpener> = new Set<ReplyOpener>(['person', 'approval', 'decision', 'questionnaire', 'human_task']);
+export const REPLIES_FIRST_TURNS = 5;
+
+/** The newest REPLIES_ROUTE_MAX replies, and, when that cuts older ones off, the closing reply of each of the first
+ *  REPLIES_FIRST_TURNS turns that could answer him (oldest first, before the newest). The away card's Outcome is the first
+ *  turn after his action that answers it (gm 12-06), so it must survive a seat that handled 50 mail replies since. */
+export function repliesForRoute<R extends { turn: number; opener: ReplyOpener }>(replies: R[]): R[] {
+  const tail = replies.slice(-REPLIES_ROUTE_MAX);
+  if (tail.length === replies.length) return replies;
+  const cut = replies.slice(0, replies.length - tail.length);
+  const inTail = new Set(tail.map((r) => r.turn));
+  const closing = new Map<number, R>();
+  for (const r of cut) {
+    if (!ANSWERING_OPENERS.has(r.opener) || inTail.has(r.turn)) continue;
+    if (!closing.has(r.turn) && closing.size >= REPLIES_FIRST_TURNS) break;
+    closing.set(r.turn, r);              // the turn's last reply in the cut part is its closing reply
+  }
+  return [...closing.values(), ...tail];
+}
 
 // GET /api/agents/:id/replies?since=<iso> -> {replies: [{ts, text, turn, opener}], count, partial}: the replies the chat drew for the
-// operator since then (chatRepliesSince), newest REPLIES_ROUTE_MAX, each through the secret redactor. The gateway's
+// operator since then (chatRepliesSince), newest REPLIES_ROUTE_MAX (plus the first answering turns, repliesForRoute), each
+// through the secret redactor. The gateway's
 // away card (scripts/away.py) reads it, so the web and the apps get one card. Same agent-scope check (router.param).
 router.get('/:id/replies', (req: Request, res: Response) => {
   const since = typeof req.query.since === 'string' ? req.query.since : '';
@@ -3462,7 +3484,7 @@ router.get('/:id/replies', (req: Request, res: Response) => {
   const { replies, partial } = chatRepliesSince(String(req.params.id), sinceMs);
   // `answers`: the turns those replies came in (gm 12-02: the headline counts answers, the rows stay complete).
   res.json({ ok: true, count: replies.length, answers: new Set(replies.map((r) => r.turn)).size, partial,
-    replies: replies.slice(-REPLIES_ROUTE_MAX).map((r) => ({ ts: r.ts, text: redactSecrets(r.text.slice(0, REPLY_TEXT_MAX)).text,
+    replies: repliesForRoute(replies).map((r) => ({ ts: r.ts, text: redactSecrets(r.text.slice(0, REPLY_TEXT_MAX)).text,
       turn: r.turn, opener: r.opener })) });
 });
 

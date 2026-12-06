@@ -1234,3 +1234,14 @@ def test_replies_without_turns_from_an_older_api_keep_the_old_rule(data, monkeyp
     o = A.build(data, [{"id": "gm", "state": "working"}], [], scan=no_secrets, agent="gm", now=NOW,
                 replies_fn=_from(chat))["anchor"]["outcome"]
     assert o["state"] == "done" and o["answer"] == A.one_line(MAIL_2)
+
+
+def test_the_answer_kept_ahead_of_fifty_later_mail_replies_is_the_outcome(data, monkeypatch):
+    # codex-gm on #879: the route keeps the newest 50 plus the closing reply of the first answering turns; the Outcome
+    # reads that kept reply, not "working".
+    monkeypatch.setattr(A, "min_away_s", lambda: 0)
+    _ledger(data, NOW - 9000, target="gm")
+    rows = [(8990, DRAFT, 1, "person")] + [(8000 - i * 60, f"Alert {i} handled.", 2 + i, "relay") for i in range(50)]
+    o = A.build(data, [{"id": "gm", "state": "working"}], [], scan=no_secrets, agent="gm", now=NOW,
+                replies_fn=_from(_turns(rows)))["anchor"]["outcome"]
+    assert (o["state"], o["answer"]) == ("done", A.one_line(DRAFT))
