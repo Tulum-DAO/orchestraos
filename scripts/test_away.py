@@ -1156,3 +1156,81 @@ def test_without_a_look_a_failed_first_read_is_answered_by_the_second_and_not_as
     out = A.build(data, [], [], scan=no_secrets, agent="pm-x", now=NOW, replies_fn=fn)
     assert calls == [NOW - 7200, NOW - 7200]
     assert out["replies_unread"] is False and out["replies_count"] == 1 and out["anchor"]["outcome"]["state"] == "done"
+
+
+# ---- gm 12-06: the Outcome quoted a later mail-turn reply, not the answer to his ask -------------------------------
+# He asked gm for a draft; gm answered with it in the turn his message opened. Two later turns (an alarm-digest mail and
+# a disk alert) each drew a reply. The strip showed "done" with the alarm-digest line, and the draft was nowhere on it.
+# The API now says each reply's turn and what opened it; the Outcome is the closing reply of the FIRST turn that answers
+# him (one he opened, or for a card answer the line relaying it), never the newest reply.
+
+DRAFT = "Draft, written as a reply-all to the thread: Subject: re: the venue dates."
+MAIL_1 = "This is the routine 6-hour repeat of the disk alert. The disk is steady at 91%."
+MAIL_2 = "The daily alarm digest had nothing new: it was mostly the routine seat-swap notices."
+
+
+def _turns(rows):
+    """Chat rows (seconds before NOW, text, turn, opener) as the API's replies, oldest first."""
+    return [{"ts": _iso(NOW - s), "text": t, "turn": n, "opener": o} for s, t, n, o in rows]
+
+
+def test_the_outcome_is_the_answer_to_his_ask_not_a_later_mail_turn_reply(data, monkeypatch):
+    monkeypatch.setattr(A, "min_away_s", lambda: 0)
+    _ledger(data, NOW - 9000, target="gm", said="Draft a reply to the venue thread")
+    chat = _turns([(8990, DRAFT, 1, "person"), (6600, MAIL_1, 2, "relay"), (4700, MAIL_2, 3, "relay")])
+    out = A.build(data, [{"id": "gm", "state": "idle", "last_used_ts": NOW - 4700}], [], scan=no_secrets, agent="gm",
+                  now=NOW, replies_fn=_from(chat))
+    o = out["anchor"]["outcome"]
+    assert o["state"] == "done", o
+    assert o["answer"] == A.one_line(DRAFT) and o["answered_at"] == _iso(NOW - 8990)
+    assert len(out["replies"]) == 3, "the rows stay complete: every reply the chat drew"
+
+
+def test_the_answer_is_the_closing_reply_of_his_turn_after_an_ack_turn(data, monkeypatch):
+    monkeypatch.setattr(A, "min_away_s", lambda: 0)
+    _ledger(data, NOW - 9000, target="gm")
+    chat = _turns([(8990, ACK, 1, "person"),                         # the ack closes the turn his message opened
+                   (8900, "Reading the thread first.", 2, "person"),  # "continue": a line mid-turn, then the answer
+                   (8800, FINAL, 2, "person"),
+                   (6000, MAIL_2, 3, "task")])
+    o = A.build(data, [{"id": "gm", "state": "working"}], [], scan=no_secrets, agent="gm", now=NOW,
+                replies_fn=_from(chat))["anchor"]["outcome"]
+    assert (o["state"], o["answer"], o["answered_at"]) == ("done", A.one_line(FINAL), _iso(NOW - 8800))
+
+
+def test_mail_turn_replies_alone_never_read_as_his_answer(data, monkeypatch):
+    monkeypatch.setattr(A, "min_away_s", lambda: 0)
+    _ledger(data, NOW - 9000, target="gm")
+    chat = _turns([(6600, MAIL_1, 4, "relay"), (4700, MAIL_2, 5, "system")])
+    out = A.build(data, [{"id": "gm", "state": "working"}], [], scan=no_secrets, agent="gm", now=NOW,
+                  replies_fn=_from(chat))
+    o = out["anchor"]["outcome"]
+    assert o["state"] == "working" and "answer" not in o and "progress" not in o
+    assert out["replies_count"] == 2
+
+
+def test_an_ack_only_turn_of_his_is_progress_while_mail_turns_answer_nothing(data, monkeypatch):
+    monkeypatch.setattr(A, "min_away_s", lambda: 0)
+    _ledger(data, NOW - 9000, target="gm")
+    chat = _turns([(8990, ACK, 1, "person"), (6600, MAIL_1, 2, "relay")])
+    o = A.build(data, [{"id": "gm", "state": "idle", "last_used_ts": NOW - 100}], [], scan=no_secrets, agent="gm",
+                now=NOW, replies_fn=_from(chat))["anchor"]["outcome"]
+    assert o["state"] == "working" and o["progress"] == A.one_line(ACK)
+
+
+@pytest.mark.parametrize("opener,answers", [("approval", True), ("decision", True), ("questionnaire", True),
+                                            ("human_task", True), ("person", True), ("relay", False),
+                                            ("task", False), ("system", False)])
+def test_which_turns_answer_a_message_and_a_card_answer(opener, answers):
+    rows = [{"ts": "t", "text": FINAL, "turn": 1, "opener": opener}]
+    assert bool(A._answering_turns(rows, "answer")) is answers
+    assert bool(A._answering_turns(rows, "message")) is (opener == "person")
+
+
+def test_replies_without_turns_from_an_older_api_keep_the_old_rule(data, monkeypatch):
+    monkeypatch.setattr(A, "min_away_s", lambda: 0)
+    _ledger(data, NOW - 9000, target="gm")
+    chat = [{"ts": _iso(NOW - 8990), "text": DRAFT}, {"ts": _iso(NOW - 4700), "text": MAIL_2}]
+    o = A.build(data, [{"id": "gm", "state": "working"}], [], scan=no_secrets, agent="gm", now=NOW,
+                replies_fn=_from(chat))["anchor"]["outcome"]
+    assert o["state"] == "done" and o["answer"] == A.one_line(MAIL_2)

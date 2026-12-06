@@ -105,6 +105,17 @@ test('replies since a time: across the rotation, oldest first, every line a mail
   assert.ok(!body.replies.some((r: any) => /ship it|Old answer/.test(r.text)), 'no user text, nothing before since');
 });
 
+test('each reply says its turn and what opened that turn, so a mail turn is never read as his answer', async () => {
+  const { body } = await get(`?since=${encodeURIComponent('2026-12-02T19:00:00Z')}`);
+  assert.deepEqual(body.replies.map((r: any) => [r.text.slice(0, 12), r.opener]), [
+    ['Deployed: ht', 'person'], ['Checking CI ', 'person'], ['Shipped. The', 'person'],
+    ['Working on t', 'relay'], ['Mail answere', 'relay'], ['All done.', 'person'],
+  ]);
+  const turns = body.replies.map((r: any) => r.turn);
+  assert.equal(turns[1], turns[2], 'the ship-it turn drew two lines');
+  assert.ok(turns[2] < turns[3] && turns[3] === turns[4] && turns[4] < turns[5], 'turns count up across the rotation');
+});
+
 test('a secret in a reply is redacted before it leaves', async () => {
   const { body } = await get(`?since=${encodeURIComponent('2026-12-02T20:11:00Z')}`);
   assert.equal(body.replies.length, 4);

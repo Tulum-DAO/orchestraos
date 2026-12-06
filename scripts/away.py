@@ -671,17 +671,50 @@ def _read_replies(replies_fn, agent, start):
     return dict(got, replies=[r for r in got["replies"] if isinstance(r, dict)])
 
 
+# What may open the turn that answers your action (the API's `opener` on each reply): your own words, or, for a card you
+# answered, the line that relays the answer. A turn agent mail, a background job or a harness line opened is the seat's
+# own later work, never the answer to you (gm 12-06: the Outcome quoted a 13:00 alarm-digest reply, not the draft he
+# asked for at 11:xx).
+ANSWER_OPENERS = {"message": frozenset({"person"}),
+                  "answer": frozenset({"person", "decision", "questionnaire", "approval", "human_task"})}
+
+
+def _answering_turns(anchor_replies, kind):
+    """The replies of the turns that answer the anchor, grouped by turn, oldest turn first; None when the replies do not
+    say their turn and opener (an older API)."""
+    if not anchor_replies or not all(isinstance(r.get("turn"), int) and "opener" in r for r in anchor_replies):
+        return None
+    turns = {}
+    for r in anchor_replies:
+        if r.get("opener") in ANSWER_OPENERS[kind]:
+            turns.setdefault(r["turn"], []).append(r)
+    return [turns[t] for t in sorted(turns)]
+
+
 def _outcome_from_replies(card, anchor_replies):
     """gm 12-03 (Shaw: "a lie"): the anchor's outcome comes from what the chat ANSWERED after it, not from the seat's
     pane state now (a seat busy with later work read as "still working" on a question it had answered). A reply after
     your action that is not an ack-only reply makes it "done", with that answer's first line; ack-only replies leave
     a busy seat "working". A card of the seat's still waiting on you keeps "waiting_on_you". The replies come from the
-    stitched chat, so an answer a later generation gave (a swap mid-thread) counts."""
+    stitched chat, so an answer a later generation gave (a swap mid-thread) counts.
+    gm 12-06: the answer is the FIRST turn after your action that answers it, and that turn's closing reply, never the
+    newest reply: replies in turns mail or a hook opened later are not answers to you (ANSWER_OPENERS)."""
     anchor = card.get("anchor") or {}
     out = anchor.get("outcome")
     if not isinstance(out, dict) or anchor.get("kind") not in ("message", "answer") or anchor_replies is None:
         return
     if out.get("card_id"):
+        return
+    turns = _answering_turns(anchor_replies, anchor["kind"])
+    if turns is not None:
+        # An answer never ends on the ack marker (FOUNDATION §1), so a turn that closes on it is progress; the answer is
+        # the closing reply of the first turn that does not.
+        closing = next((t[-1] for t in turns if not is_ack(t[-1].get("text"))), None)
+        if closing is not None:
+            anchor["outcome"] = dict(out, state="done", answer=one_line(closing.get("text")),
+                                     answered_at=closing.get("ts"))
+        elif turns:
+            anchor["outcome"] = dict(out, state="working", progress=one_line(turns[-1][-1].get("text")))
         return
     # An answer never ends on the ack marker (FOUNDATION §1: a progress reply may, the answer never does), so a reply
     # that does is progress: its first line rides a working outcome, never a "done".
