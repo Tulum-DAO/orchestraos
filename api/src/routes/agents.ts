@@ -18,6 +18,7 @@ import { buildCanonicalIndex, supersededBy, rootHasAnotherHead, type CanonicalIn
 import { hierarchyFieldsFor } from './agentHierarchy.js';
 import { applyIdentityPrecedence, resolveMachineAndLiveness, discoverUnregistered, baseAgentId } from './agents-identity.js';
 import { loadConfig, dataDir } from '../lib/config.js';
+import { decideByFields, type DecideByZones } from '../lib/decide-by.js';
 import { readGatewayToken } from '../lib/gateway-token.js';
 import { injectRefusalReply, wantsHeld, type GatewayInjectReply } from '../lib/injectReply.js';
 import { createPaneNotes } from '../lib/stoppedPaneNote.js';
@@ -1588,6 +1589,24 @@ export function menuAnswerDecisions(lines: string[], session: string, agent: str
   return out.slice(-100);
 }
 
+/** The install's zones for reading a card's "Decide by:" time ([operator] timezone + zone_labels). A config that cannot
+ *  be read gives no zone, so only a time with a built-in label (ET, UTC, ...) gets an instant. */
+export function configZones(): DecideByZones {
+  try {
+    const cfg = loadConfig();
+    return { zone: cfg.operatorTimezone, labels: cfg.zoneLabels };
+  } catch {
+    return { zone: '' };
+  }
+}
+
+/** decide_by / decide_by_at of one approval_requests row: the same fields, from the same text (summary, else
+ *  question), as the Approvals list carries, so a card in the chat shows the same due time. */
+export function decideByOf(row: { summary?: string | null; question?: string | null; created_at?: string | null },
+  zones: DecideByZones): { decide_by: string | null; decide_by_at: string | null } {
+  return decideByFields(row.summary || row.question || '', row.created_at || '', zones);
+}
+
 /** Whether an ANSWERED card's answer has reached its agent: 'delivered' once the approval loop put it
  *  in the agent's pane (resumed_at), 'held' while it is recorded but still waiting to be delivered
  *  (the agent busy, or no live head yet), null for a card that is not answered. */
@@ -1631,12 +1650,13 @@ router.get('/:id/decisions', async (req: Request, res: Response) => {
         ORDER BY created_at DESC LIMIT 100`,
       [seat, new Date(Date.now() - 60 * 86400_000).toISOString()]) as any[];
     const now = Date.now();
+    const zones = configZones();
     const decisions = rows.reverse().map((r) => {
       let options: unknown = [];
       let menu: unknown = null;
       try { options = JSON.parse(r.options || '[]'); } catch { options = []; }
       try { menu = r.menu ? JSON.parse(r.menu) : null; } catch { menu = null; }
-      return { ...r, options, menu, state: decisionStatus(r, now), delivery: decisionDelivery(r) };
+      return { ...r, options, menu, state: decisionStatus(r, now), delivery: decisionDelivery(r), ...decideByOf(r, zones) };
     });
     let answered: any[] = [];
     try {
@@ -1670,9 +1690,9 @@ export function menuBatchRecords(rows: any[]): any[] {
 }
 
 /** One approval_requests row, in any state, as the card a reference to it opens (a chip in a message): the
- *  decisions feed's shape (state, delivery, parsed options and menu), plus whether it mirrors an agent's terminal
+ *  decisions feed's shape (state, delivery, parsed options and menu, decide_by / decide_by_at), plus whether it mirrors an agent's terminal
  *  menu (op_key "menu:…", answered a pick OR words) and, for a recorded multi-part answer, that record. */
-export function cardLookup(row: any, now = Date.now()): any {
+export function cardLookup(row: any, now = Date.now(), zones: DecideByZones = configZones()): any {
   let options: unknown = [];
   let menu: unknown = null;
   try { options = JSON.parse(row.options || '[]'); } catch { options = []; }
@@ -1682,7 +1702,7 @@ export function cardLookup(row: any, now = Date.now()): any {
   // op_key is the id the live pending_menu carries too (gateway /agent-screen), so a chip's card pairs with it by id.
   return {
     ...rest, op_key: opKey ?? null, options, menu, state: decisionStatus(row, now), delivery: decisionDelivery(row),
-    terminal: /^menu:/.test(String(opKey || '')) || origin === 'menu_bridge', batch,
+    terminal: /^menu:/.test(String(opKey || '')) || origin === 'menu_bridge', batch, ...decideByOf(row, zones),
   };
 }
 

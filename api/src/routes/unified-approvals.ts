@@ -35,7 +35,7 @@ import {
   type HistoryQuery,
   type AnswerResult,
 } from './_canonical-approvals.js';
-import { decideByText, decideByAt } from '../lib/decide-by.js';
+import { decideByFields } from '../lib/decide-by.js';
 import { principal, installRole, type InstallRole, type Principal } from '../lib/principal.js';
 import { dismissCard, defaultDismissDeps, type DismissFields } from '../lib/approval-dismiss.js';
 import {
@@ -214,10 +214,8 @@ export interface UnifiedApproval {
 
 /** decide_by / decide_by_at of a description written at `createdAt`. */
 function decideBy(description: string, createdAt: string): { decide_by: string | null; decide_by_at: string | null } {
-  const text = decideByText(description);
   const cfg = loadConfig();
-  return { decide_by: text,
-    decide_by_at: text ? decideByAt(text, createdAt, { zone: cfg.operatorTimezone, labels: cfg.zoneLabels }) : null };
+  return decideByFields(description, createdAt, { zone: cfg.operatorTimezone, labels: cfg.zoneLabels });
 }
 
 function normalizeProposal(p: any): UnifiedApproval {
