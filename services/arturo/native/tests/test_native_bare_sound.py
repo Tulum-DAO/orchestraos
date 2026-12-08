@@ -19,7 +19,8 @@ def test_bare_sounds():
 def test_a_bare_sound_answers_nothing():
     for said in ("Uh-h", "uh.", "Uh-h uh.", "Um. Let me check."):
         assert srv.only_fillers(said), said
-    assert not srv.only_fillers("Uh, the fleet is fine.")
+    for said in ("Uh, the fleet is fine.", "Um, 42.", "Uh, 你好。"):
+        assert not srv.only_fillers(said), said
 
 
 def _rows(got):

@@ -1597,7 +1597,7 @@ bare_sound = endcall.bare_sound
 
 def only_fillers(said):
     """True when nothing in what Arturo said answers anything: every sentence is a filler or a promise to look."""
-    parts = [re.sub(r"[^a-z' ]", "", p.lower().replace("\u2019", "'")).strip() for p in re.split(r"[.!?:;\n]+", said or "")]
+    parts = [re.sub(r"[^\w' ]", "", p.lower().replace("\u2019", "'")).strip() for p in re.split(r"[.!?:;\n]+", said or "")]
     return all(_FILLER.match(p) or bare_sound(p) for p in parts if p)
 
 
