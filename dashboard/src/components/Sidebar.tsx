@@ -43,6 +43,7 @@ import { arturoHealth } from '../lib/arturo';
 import { arturoProvider } from '../lib/avatarStatus';
 import { applyAssistantName, useAssistantName } from '../lib/assistantName';
 import { useArturoBrain } from '../stores/arturoBrain';
+import { defaultTextBrain } from '../lib/arturoBrain';
 import { loadSavedLooksOnce } from '../lib/avatarLooks';
 import { appearanceRows } from '../lib/theme';
 import { useCallStore } from '../stores/callStore';
@@ -253,7 +254,7 @@ export function Sidebar({ onNavigate, variant = 'desktop' }: SidebarProps = {}) 
     let live = true;
     arturoHealth().then((h) => {
       if (!live) return;
-      if (h.brain) setArturoProvider(arturoProvider(h.brain, brainChoice));
+      if (h.brain) setArturoProvider(arturoProvider(h.brain, brainChoice, defaultTextBrain(h)));
       if (h.ok) applyAssistantName(h.assistant_name);
     }).catch(() => {});
     return () => { live = false; };
