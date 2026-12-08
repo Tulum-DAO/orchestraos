@@ -52,19 +52,42 @@ def build_full_transcript(turns, max_chars=6000):
     return body
 
 
-def short_call_literal(turns):
-    """Return the only permitted GM digest for fewer than two non-empty user turns.
+# a hesitation sound, hyphens dropped: uh, uhh ("Uh-h"), uh-huh, um, er(m), oh, ah, hmm, mm-hm, mhm
+SOUND = r"(u+h+(h*u*h+)?|u+m+|e+r+m*|o+h+|a+h+|h*m+(h*m+)?)"
 
-    A short call does not carry enough evidence for an interpretive summary.  This string is
-    composed solely from the literal user turn and literal Arturo reply, so it cannot invent a
-    person, time, decision, or follow-up.
+
+def bare_sound(text):
+    """True when `text` has words and every one is a hesitation sound: no reply at all ("Uh-h", "uh.": the start of a
+    reply the live model dropped when the caller went on)."""
+    # every word counts, in any script, digits included ("Um, 42." and "Uh, 你好" are replies); only punctuation and
+    # spaces may sit between the sounds
+    words = re.findall(r"\w+", (text or "").lower().replace("-", ""))
+    return bool(words) and all(re.fullmatch(SOUND, w) for w in words)
+
+
+def spoken_turns(turns):
+    """The call's turns without Arturo turns that are only a hesitation sound."""
+    return [t for t in turns if not (t.get("role") == "arturo" and bare_sound(t.get("text", "")))]
+
+
+def short_call_literal(turns):
+    """Return the only permitted GM digest for fewer than two non-empty user turns, or for a call
+    where Arturo never answered (a hesitation sound is no answer).
+
+    A short call does not carry enough evidence for an interpretive summary, and a call with no reply
+    leaves nothing to report but what was said: a model would read a fragment ("it can") as a request.
+    This string is composed solely from the literal user turns and literal Arturo reply, so it cannot
+    invent a person, time, decision, or follow-up.
     """
+    turns = spoken_turns(turns)
     users = [sanitize_summary(t.get("text", "")).replace("\n", " ") for t in turns
              if t.get("role") == "user" and sanitize_summary(t.get("text", ""))]
-    if len(users) >= 2:
-        return None
     replies = [sanitize_summary(t.get("text", "")).replace("\n", " ") for t in turns
                if t.get("role") == "arturo" and sanitize_summary(t.get("text", ""))]
+    if len(users) >= 2:
+        if replies:
+            return None
+        return f"{len(users)} turns: " + " / ".join(repr(u) for u in users[-3:]) + "; no reply"
     if not users:
         return "0 turns; no reply" if not replies else f"0 turns; reply: {replies[-1]!r}"
     noun = "turn" if len(users) == 1 else "turns"
@@ -74,8 +97,9 @@ def short_call_literal(turns):
 
 # The non-claim words a call digest may use beyond the transcript: the label, the reporting verbs and
 # the closing line the digest prompt asks for. Deliberately no names, times, places, numbers, decisions
-# or actions -- those must come from the call itself. The digest prompt lists these same words.
-DIGEST_FRAME_WORDS = ("FYI", "handled", "by", "the", "operator", "asked", "said", "wanted", "about",
+# or actions -- those must come from the call itself. The digest prompt lists these same words. The
+# owner's own name (the caller) is added by the caller of digest_is_grounded, never written here.
+DIGEST_FRAME_WORDS = ("FYI", "handled", "by", "the", "asked", "said", "wanted", "about",
                       "and", "that", "Nothing", "left", "open")
 
 

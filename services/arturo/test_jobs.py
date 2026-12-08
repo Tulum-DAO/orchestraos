@@ -187,7 +187,7 @@ def test_gm_digest_rejects_a_fabricated_time_and_uses_the_literal_transcript(P, 
 
 def test_gm_digest_prompt_demands_transcript_words_only_and_lists_the_frame(P):
     from services.arturo import endcall as _ec
-    prompt = P._GM_DIGEST_SYSTEM
+    prompt = P._gm_digest_system("Ada")
     assert "Report ONLY what the transcript shows" in prompt
     assert "never guess what the call was about" in prompt
     for w in _ec.DIGEST_FRAME_WORDS:          # the prompt and the grounding check name the same words
@@ -198,14 +198,61 @@ def test_an_honest_gm_digest_is_kept_and_no_transcript_is_sent(P, monkeypatch):
     turns = [{"role": "user", "text": "check whether the nightly build passed"},
              {"role": "arturo", "text": "The nightly build passed."},
              {"role": "user", "text": "thanks"}]
-    honest = ("FYI, handled by Arturo: the operator asked whether the nightly build passed. "
+    honest = ("FYI, handled by Arturo: Ada asked whether the nightly build passed. "
               "Arturo said the nightly build passed. Nothing left open.")
     monkeypatch.setenv("ARTURO_GM_DIGEST", "1")
+    monkeypatch.setattr(P, "_owner_label", lambda: "Ada")
     monkeypatch.setattr(P, "brain", type("B", (), {"complete": staticmethod(lambda **k: P._brain.make_response(
         honest, None, "stop"))}))
     summary, transcript = P._gm_call_note(turns, "Voice call: 3 turns")
     assert transcript is None
     assert "nightly build passed" in summary and "Nothing left open" in summary
+
+
+# call native-82e91c77aa11 (2026-12-08): two cut-off user turns, two dropped false starts ("Uh-h", "uh."). The GM note
+# said "the operator said that it can. Nothing left open.": a fragment read as a request, under a generic label.
+CALL_1208 = [{"role": "user", "text": "I hear it now but it's actually gonna use chat right now chatgpt live 1.1.0 "
+                                      "duplex conversational like"},
+             {"role": "arturo", "text": "Uh-h"},
+             {"role": "user", "text": "it can"},
+             {"role": "arturo", "text": "uh."}]
+
+
+def test_a_call_arturo_never_answered_gets_the_literal_not_a_digest(P, monkeypatch):
+    monkeypatch.setenv("ARTURO_GM_DIGEST", "1")
+
+    def no_brain(**k):
+        raise AssertionError("no digest model for a call with no reply")
+    monkeypatch.setattr(P, "brain", type("B", (), {"complete": staticmethod(no_brain)}))
+    summary, transcript = P._gm_call_note(CALL_1208, "Voice call: 4 turns, 0 tool runs.\nuh.")
+    assert transcript is None
+    assert summary.endswith("'it can'; no reply") and "duplex conversational like" in summary, summary
+    assert "operator" not in summary and "Uh-h" not in summary
+
+
+def test_the_gm_note_names_the_owner_and_the_prompt_never_the_operator(P, monkeypatch):
+    seen = {}
+
+    def brain(**k):
+        seen["system"] = k["messages"][0]["content"]
+        return P._brain.make_response("FYI, handled by Arturo: Ada asked whether the nightly build passed. "
+                                      "Arturo said the nightly build passed. Nothing left open.", None, "stop")
+    monkeypatch.setenv("ARTURO_GM_DIGEST", "1")
+    monkeypatch.setattr(P, "_owner_label", lambda: "Ada")
+    monkeypatch.setattr(P, "brain", type("B", (), {"complete": staticmethod(brain)}))
+    turns = [{"role": "user", "text": "check whether the nightly build passed"},
+             {"role": "arturo", "text": "The nightly build passed."},
+             {"role": "user", "text": "thanks"}]
+    summary, transcript = P._gm_call_note(turns, "Voice call: 3 turns")
+    assert transcript is None and summary.startswith("FYI, handled by Arturo: Ada asked")
+    assert "{owner}" not in seen["system"] and "call with Arturo" not in seen["system"]
+    assert "voice call Ada just had" in seen["system"] and "the operator just had" not in seen["system"]
+    # the old generic label no longer grounds: a note that says "the operator" falls back to the transcript
+    monkeypatch.setattr(P, "brain", type("B", (), {"complete": staticmethod(lambda **k: P._brain.make_response(
+        "FYI, handled by Arturo: the operator asked whether the nightly build passed. Nothing left open.",
+        None, "stop"))}))
+    summary, transcript = P._gm_call_note(turns, "Voice call: 3 turns")
+    assert summary == "Voice call: 3 turns" and transcript
 
 
 def test_deep_think_runs_arturos_brain_on_the_thread_and_answers_as_its_turn(P, monkeypatch):

@@ -8,6 +8,7 @@ cd "$(dirname "$0")/../../.."
 export ORCHESTRA_DIR="${ORCHESTRA_DIR:-$PWD}"
 export ARTURO_NATIVE_GPTLIVE="${ARTURO_NATIVE_GPTLIVE:-0}"          # OFF unless set: every call is refused (503)
 export ARTURO_NATIVE_CLAIM_GATE="${ARTURO_NATIVE_CLAIM_GATE:-1}"    # escape hatch: 0 = no hold, no claim check
+export ARTURO_NATIVE_LIVE_MODEL="${ARTURO_NATIVE_LIVE_MODEL:-gpt-live-1.1}"   # rollback: gpt-live-1
 export ARTURO_NATIVE_SESSION_MAX_USD="${ARTURO_NATIVE_SESSION_MAX_USD:-0.50}"
 # Screen context from the app ({type:context}) -> GPT-Live. Probe 10-16 16:3x ET ($0.023): both appends acked, neither
 # spoken (idle + delegation pending). Undo: ARTURO_NATIVE_CONTEXT=0.
