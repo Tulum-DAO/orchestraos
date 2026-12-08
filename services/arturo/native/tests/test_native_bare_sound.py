@@ -11,7 +11,8 @@ from services.arturo.native.tests.test_native import _audio_frame, _call, _clien
 def test_bare_sounds():
     for text in ("Uh-h", "uh.", "Um", "uh-huh", "Mm-hm.", "mhm", "Hmm...", "Er, uh", "Oh.", "ah"):
         assert srv.bare_sound(text), text
-    for text in ("", "Uh, the fleet is fine.", "Huh? Say that again.", "Okay.", "Mm, no.", "The build is green."):
+    for text in ("", "Uh, the fleet is fine.", "Huh? Say that again.", "Okay.", "Mm, no.", "The build is green.",
+                 "Um, 42.", "Uh, 你好。", "Ah, sí."):
         assert not srv.bare_sound(text), text
 
 

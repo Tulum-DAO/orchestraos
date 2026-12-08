@@ -195,7 +195,7 @@ def test_a_number_the_call_never_said_is_not_grounded():
 def test_a_hesitation_sound_is_no_reply():
     for t in ("Uh-h", "uh.", "uh-huh", "Mm-hm.", "Um, uh"):
         assert endcall.bare_sound(t), t
-    for t in ("", "Uh, the build passed.", "Huh? Say again.", "Okay."):
+    for t in ("", "Uh, the build passed.", "Huh? Say again.", "Okay.", "Um, 42.", "Uh, 你好。", "Ah, sí.", "uh_oh"):
         assert not endcall.bare_sound(t), t
     turns = [{"role": "user", "text": "duplex conversational like"}, {"role": "arturo", "text": "Uh-h"},
              {"role": "user", "text": "it can"}, {"role": "arturo", "text": "uh."}]

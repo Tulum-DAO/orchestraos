@@ -59,7 +59,9 @@ SOUND = r"(u+h+(h*u*h+)?|u+m+|e+r+m*|o+h+|a+h+|h*m+(h*m+)?)"
 def bare_sound(text):
     """True when `text` has words and every one is a hesitation sound: no reply at all ("Uh-h", "uh.": the start of a
     reply the live model dropped when the caller went on)."""
-    words = [w for w in re.split(r"[^a-z]+", (text or "").lower().replace("-", "")) if w]
+    # every word counts, in any script, digits included ("Um, 42." and "Uh, 你好" are replies); only punctuation and
+    # spaces may sit between the sounds
+    words = re.findall(r"\w+", (text or "").lower().replace("-", ""))
     return bool(words) and all(re.fullmatch(SOUND, w) for w in words)
 
 
