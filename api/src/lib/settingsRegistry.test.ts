@@ -149,6 +149,26 @@ test('safety limits are read-only: forced compaction at 90%, the context ceiling
   assert.deepEqual((await e.read(ctx)).value, { forced_compaction_pct: 90, context_ceiling_pct: 80 });
 });
 
+test('zone labels are read-only and come from [operator.zone_labels]: a word to a real zone only', async () => {
+  const { ctx } = makeCtx();
+  const e = settingEntry('general.zoneLabels')!;
+  assert.equal(e.readOnly, true);
+  assert.equal(e.write, undefined);
+  assert.equal(e.admin, false, 'every viewer may read it: the dashboard names times with it');
+  assert.deepEqual(await e.read(ctx), { value: {}, source: 'builtin' }, 'none set');
+  writeFileSync(ctx.configPath, TOML + '\n[operator.zone_labels]\nLisbon = "Europe/Lisbon"\nBad = "Mars/Base"\nNum = 3\n');
+  assert.deepEqual(await e.read(ctx), { value: { Lisbon: 'Europe/Lisbon' }, source: 'store' });
+});
+
+test('zone labels read the file as it is now, and a file that does not parse reads as none', async () => {
+  const { ctx } = makeCtx();
+  const e = settingEntry('general.zoneLabels')!;
+  writeFileSync(ctx.configPath, TOML + '\n[operator.zone_labels]\nOslo = "Europe/Oslo"\n');
+  assert.deepEqual((await e.read(ctx)).value, { Oslo: 'Europe/Oslo' });
+  writeFileSync(ctx.configPath, '[operator\n');
+  assert.deepEqual(await e.read(ctx), { value: {}, source: 'builtin' });
+});
+
 test('a time zone the file cannot safely take is refused with the reason, and orchestra.toml is left untouched', async () => {
   const { ctx } = makeCtx();
   const odd = 'operator = { id = "operator", timezone = "UTC" }\n# hand-made\n';
