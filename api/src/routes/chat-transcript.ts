@@ -14,7 +14,7 @@ import { readFileSync, existsSync, readdirSync, statSync, openSync, readSync, cl
 import { join, basename, relative, sep } from 'path';
 import { isSafeAgentId } from '../lib/agentPaths.js';
 import { LIVE_CARDS, mergeQueuedItems, queuedStateSig } from '../services/queued-merge.js';
-import { tagAudience, tagSynthetics, openerKind, wakeKind, mailWake, isRouterMail, promoteWake, promoteEnvelopeRest, NEWEST_DRAWN } from '../lib/audience.js';
+import { tagAudience, tagSynthetics, openerKind, wakeKind, mailWake, isRouterMail, promoteWake, promoteEnvelopeRest, NEWEST_DRAWN, machineKind, type MachineKind } from '../lib/audience.js';
 import { hasReactionWake, stripReactionWake, silentReply } from '../lib/reaction-wake-text.js';
 import { refable, partAt, messageRef } from '../lib/messageRef.js';
 import { storeRules, applyStoreRules, compactionNotices, mergeNotices, storePath } from '../services/conversation-store.js';
@@ -3405,8 +3405,12 @@ router.get('/:id/transcript', (req: Request, res: Response) => {
  *  the assistant text items the chat shows him (every assistant line, in turns he, mail or a hook opened), from the stitched
  *  chat's newest `limit` items, wake replies dropped as the chat drops them. `partial`: the window ended before `sinceMs`, so older replies may exist.
  *  Never throws: an unreadable chat is no replies. */
+/** What opened a reply's turn: 'person' (the operator's own words), the machine kind of a machine-typed line (a card's
+ *  answer, agent mail, a background job, a harness line), or null before the first turn. */
+export type ReplyOpener = 'person' | MachineKind | null;
+
 export function chatRepliesSince(agentId: string, sinceMs: number, limit = 400):
-    { replies: { ts: string; text: string; turn: number }[]; partial: boolean } {
+    { replies: { ts: string; text: string; turn: number; opener: ReplyOpener }[]; partial: boolean } {
   try {
     const { path, sid } = resolveTranscriptPath(agentId);
     if (!path) return { replies: [], partial: false };
@@ -3424,12 +3428,18 @@ export function chatRepliesSince(agentId: string, sinceMs: number, limit = 400):
     // line with text is a row in the chat (grok #818: a mail turn's earlier lines are rows too), whatever its audience; a
     // wake's silent or emoji answer was already dropped (finishWindow). `turn` counts openers, so `answers` counts only
     // the turns that drew a line.
-    const replies: { ts: string; text: string; turn: number }[] = [];
+    // `opener`: what opened that turn, so the away card can tell the turn that answered a person's ask from a later turn
+    // mail or a hook opened (gm 12-06: its Outcome quoted an alarm-digest reply, not the draft he asked for).
+    const replies: { ts: string; text: string; turn: number; opener: ReplyOpener }[] = [];
     let turn = 0;
+    let opener: ReplyOpener = null;
     for (const it of items) {
-      if (it?.kind === 'text' && it.role === 'user' && !it.mid_turn) turn++;
+      if (it?.kind === 'text' && it.role === 'user' && !it.mid_turn) {
+        turn++;
+        opener = it.is_system ? 'system' : (machineKind(it.text) ?? 'person');
+      }
       if (it?.kind === 'text' && it.role === 'assistant' && String(it.text ?? '').trim() && typeof it.ts === 'string'
-          && Date.parse(it.ts) > sinceMs) replies.push({ ts: String(it.ts), text: String(it.text), turn });
+          && Date.parse(it.ts) > sinceMs) replies.push({ ts: String(it.ts), text: String(it.text), turn, opener });
     }
     return { replies, partial: win.has_older && Number.isFinite(firstTs) && firstTs > sinceMs };
   } catch {
@@ -3439,9 +3449,31 @@ export function chatRepliesSince(agentId: string, sinceMs: number, limit = 400):
 
 export const REPLIES_ROUTE_MAX = 50;   // newest kept; `count` says how many there were
 const REPLY_TEXT_MAX = 4000;
+// Openers of a turn that can answer the operator: his own words, or a card answer relayed to the seat (scripts/away.py
+// ANSWER_OPENERS). Mail, a background job or a harness line opens the seat's own later work.
+const ANSWERING_OPENERS: ReadonlySet<ReplyOpener> = new Set<ReplyOpener>(['person', 'approval', 'decision', 'questionnaire', 'human_task']);
+export const REPLIES_FIRST_TURNS = 5;
 
-// GET /api/agents/:id/replies?since=<iso> -> {replies: [{ts, text}], count, partial}: the replies the chat drew for the
-// operator since then (chatRepliesSince), newest REPLIES_ROUTE_MAX, each through the secret redactor. The gateway's
+/** The newest REPLIES_ROUTE_MAX replies, and, when that cuts older ones off, the closing reply of each of the first
+ *  REPLIES_FIRST_TURNS turns that could answer him (oldest first, before the newest). The away card's Outcome is the first
+ *  turn after his action that answers it (gm 12-06), so it must survive a seat that handled 50 mail replies since. */
+export function repliesForRoute<R extends { turn: number; opener: ReplyOpener }>(replies: R[]): R[] {
+  const tail = replies.slice(-REPLIES_ROUTE_MAX);
+  if (tail.length === replies.length) return replies;
+  const cut = replies.slice(0, replies.length - tail.length);
+  const inTail = new Set(tail.map((r) => r.turn));
+  const closing = new Map<number, R>();
+  for (const r of cut) {
+    if (!ANSWERING_OPENERS.has(r.opener) || inTail.has(r.turn)) continue;
+    if (!closing.has(r.turn) && closing.size >= REPLIES_FIRST_TURNS) break;
+    closing.set(r.turn, r);              // the turn's last reply in the cut part is its closing reply
+  }
+  return [...closing.values(), ...tail];
+}
+
+// GET /api/agents/:id/replies?since=<iso> -> {replies: [{ts, text, turn, opener}], count, partial}: the replies the chat drew for the
+// operator since then (chatRepliesSince), newest REPLIES_ROUTE_MAX (plus the first answering turns, repliesForRoute), each
+// through the secret redactor. The gateway's
 // away card (scripts/away.py) reads it, so the web and the apps get one card. Same agent-scope check (router.param).
 router.get('/:id/replies', (req: Request, res: Response) => {
   const since = typeof req.query.since === 'string' ? req.query.since : '';
@@ -3452,7 +3484,8 @@ router.get('/:id/replies', (req: Request, res: Response) => {
   const { replies, partial } = chatRepliesSince(String(req.params.id), sinceMs);
   // `answers`: the turns those replies came in (gm 12-02: the headline counts answers, the rows stay complete).
   res.json({ ok: true, count: replies.length, answers: new Set(replies.map((r) => r.turn)).size, partial,
-    replies: replies.slice(-REPLIES_ROUTE_MAX).map((r) => ({ ts: r.ts, text: redactSecrets(r.text.slice(0, REPLY_TEXT_MAX)).text })) });
+    replies: repliesForRoute(replies).map((r) => ({ ts: r.ts, text: redactSecrets(r.text.slice(0, REPLY_TEXT_MAX)).text,
+      turn: r.turn, opener: r.opener })) });
 });
 
 // GET /api/agents/:id/transcript.md?last=<turns>&tools=full -> the conversation as a Markdown file
