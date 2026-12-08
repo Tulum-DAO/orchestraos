@@ -1288,3 +1288,21 @@ def test_a_working_outcome_carries_no_answer_text(data, monkeypatch):
     o = A.build(data, [{"id": "gm", "state": "working"}], [], scan=no_secrets, agent="gm", now=NOW,
                 replies_fn=_from(_turns([(8990, ACK, 1, "person")])))["anchor"]["outcome"]
     assert o["state"] == "working" and "answer_text" not in o
+
+
+def test_a_secret_past_the_redactor_is_hidden_in_the_answer_its_text_and_the_rows(data, monkeypatch):
+    """gm 12-08: the answer, its whole text and every row's line go through the scan, as said and summary do."""
+    monkeypatch.setattr(A, "min_away_s", lambda: 0)
+    _ledger(data, NOW - 9000, target="gm")
+    leaky = "Done: the key is LEAKY-TOKEN-0000 and it is set.\n\nSecond paragraph, clean."
+    chat = [{"ts": _iso(NOW - 8990), "text": "Clean earlier reply."}, {"ts": _iso(NOW - 8000), "text": leaky}]
+    flag = lambda b: b"LEAKY-TOKEN" in b                           # noqa: E731
+    out = A.build(data, [{"id": "gm", "state": "idle", "last_used_ts": NOW - 100}], [], scan=flag, agent="gm",
+                  now=NOW, replies_fn=_from(chat))
+    o = out["anchor"]["outcome"]
+    assert o["state"] == "done" and o["answer"] == A.HIDDEN and "answer_text" not in o
+    assert [r["one_line"] for r in out["replies"]] == [A.HIDDEN, "Clean earlier reply."]
+    assert "LEAKY" not in json.dumps(out)
+    clean = A.build(data, [{"id": "gm", "state": "idle", "last_used_ts": NOW - 100}], [], scan=no_secrets,
+                    agent="gm", now=NOW, replies_fn=_from(chat))["anchor"]["outcome"]
+    assert clean["answer_text"].endswith("Second paragraph, clean.")           # control: a clean scan keeps it

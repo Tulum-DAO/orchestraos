@@ -761,7 +761,29 @@ def _outcome_from_replies(card, anchor_replies):
         anchor["outcome"] = dict(out, state="working", progress=one_line(anchor_replies[-1].get("text")))
 
 
-def _add_replies(card, agent, since, replies_fn, moved_cards=0, card_totals=None):
+HIDDEN = "(hidden: looked like a secret)"
+
+
+def _scan_line(text, scan):
+    """A reply's line through the secret scan, as said and summary are (gm 12-08): the replies route redacts first, and
+    this catches what its redactor missed. Without a scan (a direct caller), the text as is."""
+    return text if scan is None or not text else (_safe(text, scan) or HIDDEN)
+
+
+def _scan_outcome(card, scan):
+    """The outcome's answer and progress lines through the scan; answer_text is dropped when flagged, so a client falls
+    back to the hidden answer line."""
+    out = (card.get("anchor") or {}).get("outcome")
+    if not isinstance(out, dict) or scan is None:
+        return
+    for key in ("answer", "progress"):
+        if out.get(key):
+            out[key] = _scan_line(out[key], scan)
+    if out.get("answer_text") and _safe(out["answer_text"], scan) is None:
+        out.pop("answer_text")
+
+
+def _add_replies(card, agent, since, replies_fn, moved_cards=0, card_totals=None, scan=None):
     """Shaw rule 2: one agent's replies since `since` (else since the anchor: your last action toward it), their links,
     and in_short; a rules summary that says "Nothing moved" while anything landed says in_short instead.
     replies_fn(agent, start_epoch) -> {"replies": [{ts, text}] oldest first (redacted), "count", "partial"}, or None
@@ -792,6 +814,7 @@ def _add_replies(card, agent, since, replies_fn, moved_cards=0, card_totals=None
                     rows = [r for r in wide["replies"] if (epoch(r.get("ts")) or 0) > start]
                     got, unread = {"replies": rows, "count": len(rows), "answers": 1 if rows else 0, "partial": True}, False
     _outcome_from_replies(card, anchor_replies)
+    _scan_outcome(card, scan)
     replies = got["replies"]
     count = got.get("count") if isinstance(got.get("count"), int) else len(replies)
     # gm 12-02: the headline counts ANSWERS (turns), the rows stay complete (every reply the chat drew).
@@ -799,7 +822,8 @@ def _add_replies(card, agent, since, replies_fn, moved_cards=0, card_totals=None
     links = deliverables(replies)
     cards = card.get("cards") or []
     other = max(0, (card.get("moved_count") or 0) - moved_cards)
-    card["replies"] = [{"ts": r.get("ts"), "one_line": one_line(r.get("text"))} for r in replies[-REPLIES_MAX:]][::-1]
+    card["replies"] = [{"ts": r.get("ts"), "one_line": _scan_line(one_line(r.get("text")), scan)}
+                       for r in replies[-REPLIES_MAX:]][::-1]
     card["replies_count"], card["replies_answers"] = count, answers
     card["replies_partial"], card["deliverables"] = bool(got.get("partial")), links
     # replies_unread: no read answered, so what moved in this chat is unknown (a client never draws "nothing moved").
@@ -861,7 +885,8 @@ def build(data_dir, agents, pending_cards, *, mode="action", scan, write_brain=N
         card.update(replies=[], replies_count=0, replies_answers=0, replies_partial=False, replies_unread=False,
                     deliverables=[], in_short=None)
         return card
-    return _add_replies(card, None if agent is None else seat_root(agent), since, replies_fn, moved_cards, card_totals)
+    return _add_replies(card, None if agent is None else seat_root(agent), since, replies_fn, moved_cards, card_totals,
+                        scan=scan)
 
 
 def _card(data_dir, agents, pending_cards, *, mode, scan, write_brain, agent, since=None, held=False, now=None):
