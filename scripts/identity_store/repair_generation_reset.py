@@ -145,10 +145,11 @@ def _patch_flat(path: str, root: str, new_gen: int, apply: bool):
         return f"  (already {new_gen}) {os.path.basename(path)}"
     if apply:
         entry["generation"] = new_gen
-        tmp = path + ".repair-tmp"
+        real = os.path.realpath(path)  # write through a symlinked registry.json, never replace the link
+        tmp = real + ".repair-tmp"
         with open(tmp, "w") as fh:
             json.dump(doc, fh, indent=2)
-        os.replace(tmp, path)
+        os.replace(tmp, real)
     return f"  {os.path.basename(path)}: {root}.generation {old!r} -> {new_gen}"
 
 
