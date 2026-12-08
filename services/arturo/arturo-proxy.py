@@ -391,6 +391,7 @@ def _record_spawned_this_turn(session_name):
 # in-flight TEXT response, but ONLY before the partial has committed a side-effecting tool
 # dispatch (cancel cannot un-run execute_tool). Lock is held only for tiny flag ops.
 from services.arturo import thread_store as _thread_store   # G20 durable thread archive
+from services.arturo import spelled as _spelled
 from services.arturo import thread_context as _thread_ctx   # an agent's chat + calls, every line stamped
 from services.arturo import thread_delete as _thread_delete   # a deleted chat's other traces, and its facts
 from services.arturo import vq6 as _vq6
@@ -768,6 +769,7 @@ def _gm_call_note(turns, summary):
     work (that duplicated what Arturo had already done). ARTURO_GM_INJECT_FULL=1 restores the transcript."""
     from services.arturo import endcall as _endcall
     turns = _endcall.spoken_turns(turns)           # a bare "uh" is no reply (a dropped false start)
+    turns = _spelled.apply_turns(turns)            # a name the caller spelled ("Marrow, M O R R O W") reads as spelled
     literal = _endcall.short_call_literal(turns)
     if literal is not None:
         return literal, None

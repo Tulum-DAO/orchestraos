@@ -30,6 +30,42 @@ _CLASSES = {
            r"went ahead and \w+)",
 }
 _ACTION_RES = [(cls, re.compile(rf"\b{_SUBJ}\s+{_ADV}(?:got (?:it|that) )?{verb}", re.I)) for cls, verb in _CLASSES.items()]
+# PROGRESSIVE action claims (call native-0471b8d5e301, 2026-12-08): "I'm saving his details there" was said before any
+# tool ran, and "I'm starting a seat called research-acme" right after spawn_agent was refused. Neither happened, and
+# the caller heard both as done. "I'm <doing> it" now needs the same backing as "I've done it": a tool of that class that
+# succeeded. Said BEFORE the tool, an action is the future ("I'll start a seat called ..."; the read-back is that).
+# Not claims: "I'm not ...", "I'm going to / about to ...", "starting to <verb>", "updating you" / "saving you", and a
+# report of what Arturo does ("you're saying that I'm sending two messages", "I see why I'm sending them twice").
+_PROG_SUBJ = r"(?<!that )(?<!why )(?<!how )(?<!where )(?<!when )(?<!if )(?:i'?m|i\s+am|we'?re|we\s+are)"
+_PROG_CLASSES = {
+    "start": r"(?:starting(?!\s+to\b)|spawning|creating|launching|kicking off|setting up|spinning up)",
+    "message": r"(?:sending|messaging|pinging|texting|emailing|forwarding|submitting|passing (?:it|that|this) on)",
+    "save": r"(?:saving(?!\s+you\b)|noting|storing|writing (?:it|that|this|those|these|them|his|her|their|your) down|"
+            r"adding (?:it|that|this|him|her|them|those|these))",
+    "fix": r"(?:fixing(?!\s+to\b)|updating(?!\s+you\b)|deploying|scheduling|queu(?:e)?ing)",
+}
+# Streamed words: the verb counts once the word after it is complete (or the clause ends), so "I'm starting" is held open
+# until "to think" or "a seat" arrives.
+_NEXT_DONE = r"(?=\s*(?:[.!?,;:]|[^\s.!?,;:]+[\s.!?,;:]))"
+_PROG_RES = [(cls, re.compile(rf"\b{_PROG_SUBJ}\s+{_ADV}{verb}\b{_NEXT_DONE}", re.I))
+             for cls, verb in _PROG_CLASSES.items()]
+# the caller's report of what Arturo does, earlier in the same sentence: "You're saying that, even with pauses, I'm sending
+# separate messages" describes a bug, it claims nothing
+_REPORTED_RE = re.compile(r"\byou(?:'re|\s+are)?\s+(?:saying|telling me|said|say|mentioned|noticed|seeing|see|hearing|hear)\b",
+                          re.I)
+
+
+def _prog_claims(text):
+    """The classes of the progressive action claims in `text`, skipping any inside a sentence that reports the caller."""
+    out = []
+    for cls, r in _PROG_RES:
+        for m in r.finditer(text):
+            head = text[:m.start()]
+            sentence = head[max(head.rfind(p) for p in (". ", "! ", "? ", "\n")) + 1:]
+            if not _REPORTED_RE.search(sentence):
+                out.append(cls)
+                break
+    return out
 # "I've got it started" / subjectless "Started." "Sent." "Saved." at the start of a sentence or clause (";" ":" ","
 # count: "It's under way; Started." must not hide the "Started." main blocks alone, #698's invariant test)
 _ACTION_RES += [
@@ -74,9 +110,9 @@ _TEMPORAL_RE = re.compile(
     rf"(?:{_STATE_WORD}|under ?way|finished)\b"
     r"(?!,?\s+(?:already|fine|anyway)\b)",
     re.I)
-# NOT claims, by design: progress/announcement tense ("I'm starting a seat called X to ..." is how the spawn read-back
-# is said BEFORE the call), the future ("I'll start ..."), capability ("I can start one"), questions, other people's
-# actions ("you started"), and narration to Shaw ("I told you", "I asked you").
+# NOT claims, by design: the future ("I'll start ...", how the spawn read-back is said BEFORE the call), capability ("I
+# can start one"), questions, other people's actions ("you started"), and narration to Shaw ("I told you", "I asked you").
+# The progressive ("I'm starting a seat called X") WAS exempt as a read-back until 2026-12-08; it is a claim now (above).
 
 
 # PROGRESS state claims ("that's running now", "it's under way") say work is going, not that it is done: a tool still
@@ -137,11 +173,25 @@ def tag_ask(kinds, text):
     return kinds
 
 
+# A START claim whose utterance names a SEAT is tagged ("action", "start", "seat"): only spawn_agent backs it (a research
+# or gm_command success backs "I've started the research", never "I'm starting a seat called X"). "agent" is left out on
+# purpose: the research tool's background helper is fairly "a research agent" once it runs.
+_SEAT_RE = re.compile(r"\bseats?\b", re.I)
+
+
+def tag_seat(kinds, text):
+    """`kinds` with the start claim tagged ("action", "start", "seat") when the utterance names a seat."""
+    if ("action", "start") in kinds and _SEAT_RE.search(text or ""):
+        return [("action", "start", "seat") if k == ("action", "start") else k for k in kinds]
+    return kinds
+
+
 def claim_kinds(text):
     """EVERY claim in the utterance, each of which must be backed on its own (codex round 3 on #698: "I've started it
     and it's done" was checked only as a start). Kinds: ("action", class), ("state", "progress"), ("state", None)."""
     text = text or ""
-    kinds = list(dict.fromkeys(("action", cls) for cls, r in _ACTION_RES if r.search(text)))
+    kinds = list(dict.fromkeys([("action", cls) for cls, r in _ACTION_RES if r.search(text)]
+                               + [("action", cls) for cls in _prog_claims(text)]))
     said = _TEMPORAL_RE.sub(" ", text)                       # state only: a temporal clause hides no action claim
     words = [m.group("word") for m in _STATE_RES[0].finditer(said)]
     other = any(r.search(said) for r in _STATE_RES[1:]) or bool(_DELIVERED_RE.search(_CONDITIONAL_RE.sub(" ", said)))
@@ -198,7 +248,7 @@ class ClaimGate:
         if self._released_wordless and not self._late_counted and self.text.strip():
             self.late += 1
             self._late_counted = True
-        kinds = tag_ask(claim_kinds(self.text), self.text) if self.enabled and not self.blocked else []
+        kinds = tag_seat(tag_ask(claim_kinds(self.text), self.text), self.text) if self.enabled and not self.blocked else []
         if any(not self.is_backed(k) for k in kinds):        # every claim in it needs its own backing
             self.blocked, self.blocked_text = True, self.text.strip()
             self.blocks.append(self.blocked_text[-200:])
