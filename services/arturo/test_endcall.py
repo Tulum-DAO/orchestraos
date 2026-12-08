@@ -159,9 +159,9 @@ def test_an_honest_digest_in_the_prompts_own_frame_is_grounded():
     turns = [{"role": "user", "text": "check whether the nightly build passed"},
              {"role": "arturo", "text": "The nightly build passed."},
              {"role": "user", "text": "thanks"}]
-    digest = ("FYI, handled by Arturo: the operator asked whether the nightly build passed. "
+    digest = ("FYI, handled by Arturo: Ada asked whether the nightly build passed. "
               "Arturo said the nightly build passed. Nothing left open.")
-    assert endcall.digest_is_grounded(digest, turns, wrapper_words=endcall.DIGEST_FRAME_WORDS + ("Arturo",))
+    assert endcall.digest_is_grounded(digest, turns, wrapper_words=endcall.DIGEST_FRAME_WORDS + ("Arturo", "Ada"))
 
 
 def test_the_frame_words_carry_no_claims():
@@ -184,8 +184,30 @@ def test_a_number_the_call_never_said_is_not_grounded():
     # review of the port: tokens under three characters were exempt, so an invented "99" passed in the frame
     turns = [{"role": "user", "text": "hello there"}, {"role": "arturo", "text": "hi"},
              {"role": "user", "text": "bye"}]
-    assert not endcall.digest_is_grounded("FYI, handled by Arturo: the operator wanted 99. Nothing left open.",
-                                          turns, wrapper_words=endcall.DIGEST_FRAME_WORDS + ("Arturo",))
+    assert not endcall.digest_is_grounded("FYI, handled by Arturo: Ada wanted 99. Nothing left open.",
+                                          turns, wrapper_words=endcall.DIGEST_FRAME_WORDS + ("Arturo", "Ada"))
     said = turns + [{"role": "user", "text": "move it to 9"}]
-    assert endcall.digest_is_grounded("FYI, handled by Arturo: the operator said move it to 9. Nothing left open.",
-                                      said, wrapper_words=endcall.DIGEST_FRAME_WORDS + ("Arturo",))
+    assert endcall.digest_is_grounded("FYI, handled by Arturo: Ada said move it to 9. Nothing left open.",
+                                      said, wrapper_words=endcall.DIGEST_FRAME_WORDS + ("Arturo", "Ada"))
+
+
+# call native-82e91c77aa11 (2026-12-08): Arturo's two turns were dropped false starts, not replies
+def test_a_hesitation_sound_is_no_reply():
+    for t in ("Uh-h", "uh.", "uh-huh", "Mm-hm.", "Um, uh"):
+        assert endcall.bare_sound(t), t
+    for t in ("", "Uh, the build passed.", "Huh? Say again.", "Okay."):
+        assert not endcall.bare_sound(t), t
+    turns = [{"role": "user", "text": "duplex conversational like"}, {"role": "arturo", "text": "Uh-h"},
+             {"role": "user", "text": "it can"}, {"role": "arturo", "text": "uh."}]
+    assert endcall.spoken_turns(turns) == [turns[0], turns[2]]
+    assert endcall.short_call_literal(turns) == "2 turns: 'duplex conversational like' / 'it can'; no reply"
+
+
+def test_a_two_turn_call_with_a_real_reply_still_gets_a_digest():
+    turns = [{"role": "user", "text": "how is the build"}, {"role": "arturo", "text": "uh."},
+             {"role": "arturo", "text": "It passed."}, {"role": "user", "text": "thanks"}]
+    assert endcall.short_call_literal(turns) is None
+
+
+def test_the_frame_never_names_the_owner_generically():
+    assert "operator" not in {w.lower() for w in endcall.DIGEST_FRAME_WORDS}

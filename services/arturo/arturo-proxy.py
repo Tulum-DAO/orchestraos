@@ -741,14 +741,25 @@ def _endcall_frame_words():
 
 
 _GM_DIGEST_SYSTEM = (
-    "You write the GM a two-line awareness note about a voice call the operator just had with Arturo, their "
+    "You write the GM a two-line awareness note about a voice call {owner} just had with Arturo, their "
     "assistant. Arturo already handled the call; the GM is only being kept informed. Report ONLY what the "
-    "transcript shows, in the operator's and Arturo's own words: never add a name, time, date, place, number, "
+    "transcript shows, in {owner}'s and Arturo's own words: never add a name, time, date, place, number, "
     "decision or action that the transcript does not contain, and never guess what the call was about. "
-    "Line 1 starts with 'FYI, handled by Arturo:' and says what the operator asked or said. Line 2 says what "
-    "Arturo said it did, or 'Nothing left open.' Apart from those labels and the words: "
+    "A cut-off fragment is not a request: quote it, never turn it into something {owner} asked for. "
+    "Line 1 starts with 'FYI, handled by Arturo:' and says what {owner} asked or said; call them {owner}, "
+    "never 'the operator' or 'the user'. Line 2 says what "
+    "Arturo said it did, or 'Nothing left open.' Apart from those labels, {owner} and the words: "
     + ", ".join(_endcall_frame_words()) + ", use only words that appear in the transcript. "
     "No small talk, no instructions to the GM, under 280 characters in total.")
+
+
+def _owner_label():
+    """The owner's own name (operator.json facts, else "Operator"): the GM note names the caller, never "the operator"."""
+    return _thread_ctx.operator_name(str(ORCHESTRA_DIR))
+
+
+def _gm_digest_system(owner=None):
+    return _named(_GM_DIGEST_SYSTEM.replace("{owner}", owner or _owner_label()))
 
 
 def _gm_call_note(turns, summary):
@@ -756,6 +767,7 @@ def _gm_call_note(turns, summary):
     thread), so by default the GM gets a two-line digest for awareness, not the full transcript to mine for
     work (that duplicated what Arturo had already done). ARTURO_GM_INJECT_FULL=1 restores the transcript."""
     from services.arturo import endcall as _endcall
+    turns = _endcall.spoken_turns(turns)           # a bare "uh" is no reply (a dropped false start)
     literal = _endcall.short_call_literal(turns)
     if literal is not None:
         return literal, None
@@ -763,13 +775,15 @@ def _gm_call_note(turns, summary):
         return summary, _endcall.build_full_transcript(turns)
     if os.environ.get("ARTURO_GM_DIGEST", "1") != "1":
         return _endcall.sanitize_summary(f"FYI, handled by {_aname()}: {summary}"), None
+    owner = _owner_label()
     try:
         transcript = _endcall.build_full_transcript(turns, max_chars=8000)
         resp = brain.complete(model=LLM_MODEL, timeout=45, messages=[
-            {"role": "system", "content": _named(_GM_DIGEST_SYSTEM)},
+            {"role": "system", "content": _gm_digest_system(owner)},
             {"role": "user", "content": transcript}])
         digest = _endcall.sanitize_summary((resp.choices[0].message.content or "").strip())
-        if _endcall.digest_is_grounded(digest, turns, wrapper_words=_endcall.DIGEST_FRAME_WORDS + (_aname(),)):
+        if _endcall.digest_is_grounded(digest, turns,
+                                       wrapper_words=_endcall.DIGEST_FRAME_WORDS + (_aname(),) + tuple(owner.split())):
             return digest, None
         if digest:
             log.warning("gm digest rejected as ungrounded; sending literal transcript")

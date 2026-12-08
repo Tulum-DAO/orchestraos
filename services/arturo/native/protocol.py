@@ -16,7 +16,21 @@ DOC_CONVERSATIONS = "https://developers.openai.com/api/docs/guides/live-conversa
 DOC_RESPONSES_STREAM = "https://developers.openai.com/api/reference/resources/responses/streaming-events"
 
 URL = "wss://api.openai.com/v1/live/sessions"                       # DOC_PRIMARY_WS "Connection"
-MODEL = "gpt-live-1"
+# DOC_MODEL_1_1 (fetched 2026-12-08): gpt-live-1.1 on the same /v1/live/sessions endpoint, same $0.05/min, delegation
+# supported; it transcribes speech more accurately than gpt-live-1. gpt-live-1 stays the rollback (env, no code change).
+DOC_MODEL_1_1 = "https://developers.openai.com/api/docs/models/gpt-live-1.1"
+LIVE_MODELS = ("gpt-live-1.1", "gpt-live-1")
+MODEL_ENV = "ARTURO_NATIVE_LIVE_MODEL"
+
+
+def live_model(environ=None):
+    """The live model for new sessions: ARTURO_NATIVE_LIVE_MODEL when it names a known one, else gpt-live-1.1."""
+    import os
+    m = ((os.environ if environ is None else environ).get(MODEL_ENV) or "").strip()
+    return m if m in LIVE_MODELS else LIVE_MODELS[0]
+
+
+MODEL = live_model()
 APPEND_MAX_TOKENS = 500                                             # DOC_PRIMARY_WS: each *.append content
 AUDIO_RATE = 16000                                                  # MEASURED 10-10 (rate 16000 accepted);
 #                                                                     the doc example uses 24000
@@ -149,8 +163,8 @@ def validate_client(frame):
         raise ValueError(f"not a documented Live client event: {t!r}")
     if t == "session.start":
         s = frame.get("session") or {}
-        if s.get("model") != MODEL:
-            raise ValueError("session.model must be gpt-live-1")
+        if s.get("model") not in LIVE_MODELS:
+            raise ValueError(f"session.model must be one of {LIVE_MODELS}")
         d = s.get("delegation") or {}
         if d.get("type") == "responses":
             r = d.get("responses") or {}

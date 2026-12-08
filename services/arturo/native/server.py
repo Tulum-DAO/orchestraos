@@ -28,7 +28,7 @@ from pathlib import Path
 from aiohttp import WSMsgType, web
 
 from . import call_context, claim_gate, native_config, protocol, spend
-from .. import gm_answers
+from .. import endcall, gm_answers
 from .. import host_page, tracker_snapshot
 from .offline import LocalTransport, OfflineTools
 from .session import RUNNING, Driver, NativeSession, TransportDown
@@ -424,6 +424,7 @@ class NativeCall:
         self.arturo_text = self.user_text = ""
         self.last_ask = self.said_after_ask = ""      # the miss ledger: the last ask, and what Arturo said after it
         self._arturo_row_done = self._user_row_done = True
+        self._arturo_row_shown, self._arturo_row_new = False, False   # this Arturo row reached the phone / opens a row
         self._was_speaking = False
         self._uplink_speech_s = 0.0
         self._barge_cue = None
@@ -639,6 +640,7 @@ class NativeCall:
             fresh = not self.session.assistant_speaking and self._arturo_row_done
             if fresh:
                 self.arturo_text = ""
+                self._arturo_row_shown, self._arturo_row_new = False, True
             self._arturo_row_done = False
             self._user_row_done = True
             if self._force_muted:
@@ -665,7 +667,7 @@ class NativeCall:
                 self._mark("first_transcript_s")
                 self.said_after_ask += frame.get("delta") or ""
                 self.arturo_text += frame.get("delta") or ""
-                self.emit({"type": "transcript", "who": "arturo", "text": self.arturo_text.strip(), "new": fresh})
+                self._emit_arturo_row()
         elif t == "session.input_transcript.delta":
             if self._heard_first is None:
                 self._heard_first = now
@@ -688,6 +690,16 @@ class NativeCall:
         reason = self.spend.on_frame(frame) if self.mode == "live" else None
         if reason:
             asyncio.ensure_future(self.close(reason))
+
+    def _emit_arturo_row(self):
+        """Arturo's row so far, to the phone (its caption and the call journal). A row that is only a hesitation sound
+        so far ("Uh-h", "uh.": call native-82e91c77aa11, a reply GPT-Live started in a mid-sentence pause and dropped when
+        the caller went on) is held back: it is shown once real words follow, and never if none do."""
+        text = self.arturo_text.strip()
+        if not self._arturo_row_shown and bare_sound(text):
+            return
+        self.emit({"type": "transcript", "who": "arturo", "text": text, "new": self._arturo_row_new})
+        self._arturo_row_shown, self._arturo_row_new = True, False
 
     def _end_utterance(self, now):
         for pcm in self.gate.end_utterance(now):
@@ -943,7 +955,7 @@ class NativeCall:
             asyncio.ensure_future(self.provider.start())
         self._mark("start_s")
         log.info(f"native {self.binding.conversation_id}: START principal={self.binding.principal} "
-                 f"device={self.binding.device} tools={len(self.binding.allowed)} "
+                 f"model={protocol.MODEL} device={self.binding.device} tools={len(self.binding.allowed)} "
                  f"claim_gate={'on' if self.gate.enabled else 'off'} chat={self.chat_agent if self.chat_named else '-'} "
                  f"thread={self.page_thread or '-'} "
                  f"opening_tokens={self.opening_tokens} turns={self.opening_info['turns']} start={self.start_kind} "
@@ -1507,7 +1519,7 @@ class NativeCall:
         rep = self.session.report()
         legs = {k: self.legs.get(k) for k in ("start_frame_s", "provider_connected_s", "start_s", "session_started_s",
                                               "first_transcript_s", "first_audio_s")}
-        rep.update(start=getattr(self, "start_kind", None), legs=legs, reason=reason,
+        rep.update(start=getattr(self, "start_kind", None), live_model=protocol.MODEL, legs=legs, reason=reason,
                    accepted_at=self._accepted_at, turn_latency=self._turn_lat,
                    spent_usd=self.spend.usd(billed), claims_blocked=self.gate.blocks,
                    claim_dropped_audio_s=round(self.gate.dropped_s, 2), claim_late=self.gate.late,
@@ -1561,8 +1573,9 @@ class NativeCall:
 
 
 # ---- the miss ledger: a call that ends with the caller's ask unanswered leaves a row ---------------------------------
+_SOUND = endcall.SOUND
 _FILLER = re.compile(
-    r"^(good question|sure|okay|ok|yeah|yep|right|got it|hmm+|mm+|ah|one (sec|second|moment)|give me a (sec|second|moment)"
+    r"^(good question|sure|okay|ok|yeah|yep|right|got it|" + _SOUND + r"|one (sec|second|moment)|give me a (sec|second|moment)"
     r"|on it|checking( (that|now|on that))?|i'?ll (check|look)( (into )?(that|it|this))?( for you)?( now)?"
     r"|let me (check|look|see)( (into )?(that|it|this))?( for you)?( now)?)$")
 MISSES_ENV = "ARTURO_MISSES_FILE"     # default <ORCHESTRA_DIR>/state/arturo-misses.jsonl
@@ -1579,10 +1592,13 @@ def unsay(said, withdrawn):
     return "" if withdrawn.endswith(said) else said      # the ask came mid-utterance: all of it was withdrawn
 
 
+bare_sound = endcall.bare_sound
+
+
 def only_fillers(said):
     """True when nothing in what Arturo said answers anything: every sentence is a filler or a promise to look."""
     parts = [re.sub(r"[^a-z' ]", "", p.lower().replace("\u2019", "'")).strip() for p in re.split(r"[.!?:;\n]+", said or "")]
-    return all(_FILLER.match(p) for p in parts if p)
+    return all(_FILLER.match(p) or bare_sound(p) for p in parts if p)
 
 
 def miss_row(call_id, ask, said_after, tools, still_running, claims_withdrawn, now=None, claims_late_kept=0,
@@ -1820,7 +1836,7 @@ def main(argv=None):
     from services.arturo import spending_tools
     srv = NativeServer(ORCHESTRA_DIR / "state" / "arturo" / "native", spending=spending_tools.SpendingTools().arm())
     log.info(f"native GPT-Live on 127.0.0.1:{a.port} (enabled={native_config.enabled()}, "
-             f"claim_gate={native_config.claim_gate_enabled()}, backend={native_config.BACKEND_MODEL})")
+             f"claim_gate={native_config.claim_gate_enabled()}, live={protocol.MODEL}, backend={native_config.BACKEND_MODEL})")
     web.run_app(srv.app(), host="127.0.0.1", port=a.port, print=None)
 
 
