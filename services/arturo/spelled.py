@@ -31,13 +31,33 @@ def fixes(text):
     return out
 
 
+_EDGE = "\"'()[]{},.;:!?\u201c\u201d\u2018\u2019"
+
+
 def apply(text, found):
-    """`text` with every heard word in `found` replaced, as a whole word, by its spelling."""
+    """`text` with every heard word in `found` replaced by its spelling, only where the word stands alone between
+    spaces (sentence punctuation and a possessive "'s" around it are fine). A word inside a URL, a path, an email or a
+    dotted name ("https://marrow.example", "/srv/marrow/x.json", "marrow@x.io") is never touched (codex review)."""
     if not text or not found:
         return text
-    for heard, spelled in found.items():
-        text = re.sub(rf"(?<![\w-]){re.escape(heard)}(?![\w-])", spelled, text, flags=re.IGNORECASE)
-    return text
+    low = {h.lower(): s for h, s in found.items()}
+
+    def one(m):
+        chunk = m.group(0)
+        core = chunk.strip(_EDGE)
+        if not core:
+            return chunk
+        start = chunk.index(core)
+        tail = ""
+        for poss in ("'s", "\u2019s"):
+            if core.lower().endswith(poss):
+                core, tail = core[:-len(poss)], core[-len(poss):]
+                break
+        spelled = low.get(core.lower())
+        if spelled is None:
+            return chunk
+        return chunk[:start] + spelled + tail + chunk[start + len(core) + len(tail):]
+    return re.sub(r"\S+", one, text)
 
 
 # Only words meant for people are rewritten; identifiers never are (codex review: a seat id "marrow" must not become

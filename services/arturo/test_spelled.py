@@ -38,3 +38,12 @@ def test_native_tool_args_get_the_spelling(tmp_path):
     t.spellings_fn = lambda conv: {"Marrow": "Morrow"}
     t.execute(_fleet(t), "c1", "remember_note", json.dumps({"note": "Meeting with Dana Marrow tomorrow"}))
     assert seen.get("note") == "Meeting with Dana Morrow tomorrow", seen
+
+
+def test_urls_paths_and_emails_are_never_rewritten():
+    found = {"Marrow": "Morrow"}
+    for text in ("see https://marrow.example/api", "Use /srv/marrow/config.json", "mail marrow@example.io",
+                 "the marrow.example site", "seat dev-marrow", "MARROW_KEY"):
+        assert spelled.apply(text, found) == text, text
+    assert spelled.apply('Call Marrow, then "Marrow." and Marrow\'s notes (marrow)', found) == \
+        'Call Morrow, then "Morrow." and Morrow\'s notes (Morrow)'
