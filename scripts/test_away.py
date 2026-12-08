@@ -1245,3 +1245,101 @@ def test_the_answer_kept_ahead_of_fifty_later_mail_replies_is_the_outcome(data, 
     o = A.build(data, [{"id": "gm", "state": "working"}], [], scan=no_secrets, agent="gm", now=NOW,
                 replies_fn=_from(_turns(rows)))["anchor"]["outcome"]
     assert (o["state"], o["answer"]) == ("done", A.one_line(DRAFT))
+
+
+# ---- gm 12-08: the outcome carries the whole answer, not only its first line --------------------------------------
+
+LONG = ("Your approval is in, and all five changes are **merged**. The gateway restart is queued.\n\n"
+        "Once it's live, the strip carries what you asked for: the [answer](https://example.com/a) and every reply "
+        "since.\n\n- `#881` is staged\n- its card goes out once CI finishes\n\n```\ngh pr merge 881\n```\n\n"
+        "⤷ continuing")
+
+
+def test_answer_text_keeps_every_paragraph_and_drops_marks_code_and_the_marker():
+    assert A.answer_text(LONG) == (
+        "Your approval is in, and all five changes are merged. The gateway restart is queued.\n\n"
+        "Once it's live, the strip carries what you asked for: the answer and every reply since.\n\n"
+        "• #881 is staged\n• its card goes out once CI finishes")
+
+
+def test_answer_text_is_cut_on_a_word_at_the_cap():
+    text = " ".join(["word"] * 400)
+    got = A.answer_text(text)
+    assert len(got) <= A.ANSWER_TEXT and got.endswith("…") and got[:-1].endswith("word")
+    assert A.answer_text("") == "" and A.answer_text(None) == ""
+
+
+def test_a_done_outcome_carries_the_whole_answer_beside_its_first_line(data, monkeypatch):
+    monkeypatch.setattr(A, "min_away_s", lambda: 0)
+    _ledger(data, NOW - 9000, target="gm", said="the answer to my ask PLUS everything since")
+    final = LONG.replace("\n\n⤷ continuing", "")
+    for chat in (_turns([(8990, final, 1, "person"), (6600, MAIL_1, 2, "relay")]),      # API with turns
+                 [{"ts": _iso(NOW - 8990), "text": final}]):                              # an older API: no turns
+        o = A.build(data, [{"id": "gm", "state": "idle", "last_used_ts": NOW - 100}], [], scan=no_secrets,
+                    agent="gm", now=NOW, replies_fn=_from(chat))["anchor"]["outcome"]
+        assert o["state"] == "done" and o["answer"] == A.one_line(final)
+        assert o["answer_text"] == A.answer_text(final) and "\n\n" in o["answer_text"]
+        assert o["answer_text"].startswith(o["answer"][:40]) and "every reply since" in o["answer_text"]
+
+
+def test_a_working_outcome_carries_no_answer_text(data, monkeypatch):
+    monkeypatch.setattr(A, "min_away_s", lambda: 0)
+    _ledger(data, NOW - 9000, target="gm")
+    o = A.build(data, [{"id": "gm", "state": "working"}], [], scan=no_secrets, agent="gm", now=NOW,
+                replies_fn=_from(_turns([(8990, ACK, 1, "person")])))["anchor"]["outcome"]
+    assert o["state"] == "working" and "answer_text" not in o
+
+
+def test_a_secret_past_the_redactor_is_hidden_in_the_answer_its_text_and_the_rows(data, monkeypatch):
+    """gm 12-08: the answer, its whole text and every row's line go through the scan, as said and summary do."""
+    monkeypatch.setattr(A, "min_away_s", lambda: 0)
+    _ledger(data, NOW - 9000, target="gm")
+    leaky = "Done: the key is LEAKY-TOKEN-0000 and it is set.\n\nSecond paragraph, clean."
+    chat = [{"ts": _iso(NOW - 8990), "text": "Clean earlier reply."}, {"ts": _iso(NOW - 8000), "text": leaky}]
+    flag = lambda b: b"LEAKY-TOKEN" in b                           # noqa: E731
+    out = A.build(data, [{"id": "gm", "state": "idle", "last_used_ts": NOW - 100}], [], scan=flag, agent="gm",
+                  now=NOW, replies_fn=_from(chat))
+    o = out["anchor"]["outcome"]
+    assert o["state"] == "done" and o["answer"] == A.HIDDEN and "answer_text" not in o
+    assert [r["one_line"] for r in out["replies"]] == [A.HIDDEN, "Clean earlier reply."]
+    assert "LEAKY" not in json.dumps(out)
+    clean = A.build(data, [{"id": "gm", "state": "idle", "last_used_ts": NOW - 100}], [], scan=no_secrets,
+                    agent="gm", now=NOW, replies_fn=_from(chat))["anchor"]["outcome"]
+    assert clean["answer_text"].endswith("Second paragraph, clean.")           # control: a clean scan keeps it
+
+
+def test_a_link_carrying_a_secret_never_reaches_deliverables(data, monkeypatch):
+    """gm 12-08: deliverables are scanned too. A flagged link (URL or title) is left out and takes no place; clean links
+    stay."""
+    monkeypatch.setattr(A, "min_away_s", lambda: 0)
+    _ledger(data, NOW - 9000, target="gm")
+    chat = [{"ts": _iso(NOW - 8990), "text": "Report: [the doc](https://example.test/doc) is up."},
+            {"ts": _iso(NOW - 8000), "text": "Login at https://example.test/in?k=LEAKY-TOKEN-0000 and "
+                                             "[preview](https://example.test/p?t=LEAKY-TOKEN-0001)."}]
+    flag = lambda b: b"LEAKY-TOKEN" in b                           # noqa: E731
+    out = A.build(data, [{"id": "gm", "state": "idle", "last_used_ts": NOW - 100}], [], scan=flag, agent="gm",
+                  now=NOW, replies_fn=_from(chat))
+    assert out["deliverables"] == [{"title": "the doc", "url": "https://example.test/doc"}]
+    assert "LEAKY" not in json.dumps(out)
+    clean = A.build(data, [{"id": "gm", "state": "idle", "last_used_ts": NOW - 100}], [], scan=no_secrets,
+                    agent="gm", now=NOW, replies_fn=_from(chat))
+    assert len(clean["deliverables"]) == 3                                     # control: a clean scan keeps all three
+
+
+@pytest.mark.parametrize("where", ["title", "url", "line", "answer_text"])
+def test_a_secret_straddling_a_cut_is_judged_whole_never_as_its_prefix(data, monkeypatch, where):
+    """codex-gm on #885: a cut (title 80, URL 300, line 140, answer_text 600) can split a secret into a prefix the scan
+    no longer recognises. The scan judges the whole URL, title and reply, and only then is anything cut."""
+    monkeypatch.setattr(A, "min_away_s", lambda: 0)
+    _ledger(data, NOW - 9000, target="gm")
+    tok = "LEAKY-TOKEN-0009"
+    text = {"title": "See [" + "t" * 76 + tok + "](https://example.test/doc).",
+            "url": "See https://example.test/" + "u" * (300 - len("https://example.test/") - 4) + tok + " now.",
+            "line": "w" * (A.ONE_LINE - 5) + tok + " and more.",
+            "answer_text": "Short first line.\n\n" + "x" * (A.ANSWER_TEXT - 25) + tok}[where]   # no space: a hard cut
+    flag = lambda b: tok.encode() in b                             # noqa: E731
+    out = A.build(data, [{"id": "gm", "state": "idle", "last_used_ts": NOW - 100}], [], scan=flag, agent="gm",
+                  now=NOW, replies_fn=_from([{"ts": _iso(NOW - 8990), "text": text}]))
+    assert "LEAK" not in json.dumps(out), where
+    assert "_src" not in out["anchor"]["outcome"]
+    assert out["deliverables"] == [] if where in ("title", "url") else True
