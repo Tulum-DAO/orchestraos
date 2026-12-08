@@ -602,6 +602,7 @@ def min_away_s():
 REPLIES_MAX = 20            # newest first; replies_count keeps the total
 DELIVERABLES_MAX = 10
 ONE_LINE = 140
+ANSWER_TEXT = 600           # the outcome's whole answer, paragraph breaks kept (gm 12-08: his ask's answer, not line 1)
 _MD_LINK = re.compile(r"\[([^\]]{1,200})\]\((https?://[^\s)]+)\)")
 _BARE_URL = re.compile(r"https?://[^\s<>()`]+")
 
@@ -614,6 +615,39 @@ def one_line(text):
     plain = re.sub(r"\s+", " ", re.sub(r"\*\*|__|`", "", _MD_LINK.sub(r"\1", plain))).strip()
     plain = re.sub(r"\[([^\]]+)\]\([^)]*\)", r"\1", plain)
     return plain if len(plain) <= ONE_LINE else plain[:ONE_LINE - 1].rstrip() + "…"
+
+
+def answer_text(text):
+    """A reply as plain text for the strip's answer: every paragraph, in order, blank lines between them kept as one
+    blank line; a code block and the ack marker line dropped; heading and quote marks, bold and code marks and link
+    syntax dropped as one_line does, a list item kept as "• item". Cut at ANSWER_TEXT on a word, with "…"."""
+    paras, cur, fence = [], [], False
+    for raw in str(text or "").split("\n"):
+        line = raw.strip()
+        if line.startswith("```"):
+            fence = not fence
+            continue
+        if fence or line == ACK_MARK:
+            continue
+        if not line:
+            if cur:
+                paras.append(cur)
+                cur = []
+            continue
+        bullet = re.match(r"^(?:[-*]|\d+[.)])\s+", line)
+        plain = re.sub(r"^(?:#{1,6}\s+|>\s*|[-*]\s+)+", "", line)
+        plain = re.sub(r"\s+", " ", re.sub(r"\*\*|__|`", "", _MD_LINK.sub(r"\1", plain))).strip()
+        plain = re.sub(r"\[([^\]]+)\]\([^)]*\)", r"\1", plain)
+        if plain:
+            cur.append(("• " + plain) if bullet and not re.match(r"^\d", line) else plain)
+    if cur:
+        paras.append(cur)
+    out = "\n\n".join("\n".join(p) for p in paras)
+    if len(out) <= ANSWER_TEXT:
+        return out
+    cut = out[:ANSWER_TEXT - 1]
+    space = max(cut.rfind(" "), cut.rfind("\n"))
+    return (cut[:space] if space > ANSWER_TEXT // 2 else cut).rstrip() + "…"
 
 
 def deliverables(replies):
@@ -698,7 +732,8 @@ def _outcome_from_replies(card, anchor_replies):
     a busy seat "working". A card of the seat's still waiting on you keeps "waiting_on_you". The replies come from the
     stitched chat, so an answer a later generation gave (a swap mid-thread) counts.
     gm 12-06: the answer is the FIRST turn after your action that answers it, and that turn's closing reply, never the
-    newest reply: replies in turns mail or a hook opened later are not answers to you (ANSWER_OPENERS)."""
+    newest reply: replies in turns mail or a hook opened later are not answers to you (ANSWER_OPENERS).
+    gm 12-08: a done outcome also carries answer_text, the whole answer (answer_text()); answer stays its first line."""
     anchor = card.get("anchor") or {}
     out = anchor.get("outcome")
     if not isinstance(out, dict) or anchor.get("kind") not in ("message", "answer") or anchor_replies is None:
@@ -712,7 +747,7 @@ def _outcome_from_replies(card, anchor_replies):
         closing = next((t[-1] for t in turns if not is_ack(t[-1].get("text"))), None)
         if closing is not None:
             anchor["outcome"] = dict(out, state="done", answer=one_line(closing.get("text")),
-                                     answered_at=closing.get("ts"))
+                                     answer_text=answer_text(closing.get("text")), answered_at=closing.get("ts"))
         elif turns:
             anchor["outcome"] = dict(out, state="working", progress=one_line(turns[-1][-1].get("text")))
         return
@@ -720,7 +755,8 @@ def _outcome_from_replies(card, anchor_replies):
     # that does is progress: its first line rides a working outcome, never a "done".
     final = [r for r in anchor_replies if not is_ack(r.get("text"))]
     if final:
-        anchor["outcome"] = dict(out, state="done", answer=one_line(final[-1].get("text")), answered_at=final[-1].get("ts"))
+        anchor["outcome"] = dict(out, state="done", answer=one_line(final[-1].get("text")),
+                                 answer_text=answer_text(final[-1].get("text")), answered_at=final[-1].get("ts"))
     elif anchor_replies:
         anchor["outcome"] = dict(out, state="working", progress=one_line(anchor_replies[-1].get("text")))
 
