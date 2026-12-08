@@ -835,6 +835,71 @@ class NullBrain(Brain):
         return {"kind": "none", "model": "none", "reason": self.reason}
 
 
+class FallbackBrain(Brain):
+    """The install brain when it is a named CLI brain: the CLI answers; when its turn fails, the fallback (the API
+    brain) answers that turn instead of the CLI's apology, and the swap is logged (INSTALL-BRAIN-FALLBACK), never
+    silent. The primary runs strict so its failure is seen; the caller's turn state is left as it was."""
+
+    def __init__(self, primary: Brain, fallback: Brain):
+        self.primary = primary
+        self.fallback = fallback
+        self.kind = primary.kind
+        self.model = primary.model
+        for attr in ("runtime", "cli"):
+            if hasattr(primary, attr):
+                setattr(self, attr, getattr(primary, attr))
+
+    def complete(self, messages, tools=None, tool_choice=None, max_tokens=1024, temperature=0.7,
+                 stream=False, timeout=None, model=None):
+        kw = dict(tools=tools, tool_choice=tool_choice, max_tokens=max_tokens, temperature=temperature,
+                  stream=stream, timeout=timeout, model=model)
+        strict_tok, fail_tok = STRICT_TURN.set(True), TURN_FAILURE.set(None)
+        try:
+            out = self.primary.complete(messages, **kw)
+            failure = TURN_FAILURE.get()
+            if not failure:
+                if stream:       # a CLI stream is chunks of a reply already read: hold them to check it said something
+                    out = list(out)
+                    said = "".join((c.choices[0].delta.content or "") for c in out)
+                    out = iter(out)
+                else:
+                    msg = out.choices[0].message
+                    said = (msg.content or "") if not getattr(msg, "tool_calls", None) else "tool"
+                if not said.strip():
+                    failure = {"code": "brain_failed", "reason": "empty reply"}
+        except Exception as e:  # noqa: BLE001 — any primary failure is the fallback's turn
+            out, failure = None, {"code": "brain_failed", "error": type(e).__name__}
+        finally:
+            STRICT_TURN.reset(strict_tok)
+            TURN_FAILURE.reset(fail_tok)
+        if not failure:
+            return out
+        p, f = self.primary.describe(), self.fallback.describe()
+        log.warning(f"INSTALL-BRAIN-FALLBACK {p.get('runtime') or p.get('kind')}:{p.get('model')} -> "
+                    f"{f.get('provider') or f.get('kind')}:{f.get('model')} ({failure.get('code')}"
+                    f"{' ' + failure['reason'] if failure.get('reason') else ''})")
+        return self.fallback.complete(messages, **kw)
+
+    def describe(self):
+        return {**self.primary.describe(), "fallback": self.fallback.describe()}
+
+
+def install_brain(spec, selected: Brain, probes: list, runner: Callable = run_command) -> Brain:
+    """`spec` = "provider:model" for a CLI brain (e.g. "claude:opus"): that brain, with `selected` (the API brain)
+    as its logged fallback. No spec: `selected`, unchanged. A CLI that is not installed or logged in at boot is
+    still the brain: it is tried on every turn (a login later needs no restart) and each turn the fallback
+    answers is logged, so a missing CLI is never a silent switch to the fallback."""
+    provider, _, model = (spec or "").strip().partition(":")
+    provider, model = provider.strip(), model.strip()
+    if not provider:
+        return selected
+    row = next((p for p in (probes or []) if p.get("id") == provider), None)
+    if not row or not row.get("installed") or row.get("authed") is not True:
+        why = "not installed" if not row or not row.get("installed") else "not logged in"
+        log.warning(f"INSTALL-BRAIN-UNAVAILABLE {provider}:{model} ({why}); every turn falls back, logged")
+    return FallbackBrain(RuntimeBrain(provider, (row or {}).get("cli") or provider, model, runner=runner), selected)
+
+
 # --- selection ------------------------------------------------------------------------------
 
 def select_brain(mode: str, api_key: str, probes: list, api_model: str = "gemini-2.5-flash",

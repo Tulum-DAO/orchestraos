@@ -1267,6 +1267,11 @@ brain = _brain.select_brain(
     probes=[] if (BRAIN_MODE == "api" or (BRAIN_MODE == "auto" and GEMINI_API_KEY))
     else _brain.probe_runtimes(_REPO_ROOT, _RUNTIMES_ENABLED or None),
     api_model=LLM_MODEL, runtime_model=RUNTIME_MODEL)
+# A named CLI brain for everything that does not pick one (calls on this relay, the after-call answer, the canary),
+# e.g. "claude:opus": the brain selected above stays only as its logged fallback (INSTALL-BRAIN-FALLBACK).
+_INSTALL_SPEC = (os.environ.get("ARTURO_INSTALL_BRAIN") or secrets.get("ARTURO_INSTALL_BRAIN") or "").strip()
+if _INSTALL_SPEC:
+    brain = _brain.install_brain(_INSTALL_SPEC, brain, _brain.probe_runtimes(_REPO_ROOT, None))
 if brain.kind == "runtime":
     LLM_MODEL = brain.model
 elif brain.kind == "none":
