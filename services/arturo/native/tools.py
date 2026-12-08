@@ -358,7 +358,7 @@ RECENT_RECEIPT_S = 60.0     # a receipt this fresh backs a claim across a turn b
 CLAIM_BACKERS = {
     "start": frozenset({"spawn_agent", "research", "gm_command"}),
     "message": frozenset({"inject_message", "agent_message", "send_telegram", "gm_command"}),
-    "save": frozenset({"remember_note"}),
+    "save": frozenset({"remember_note", "save_contact"}),
     "stop": frozenset(),
     # focus_entity only moves the screen's focus: it fixes nothing (review round 4)
     "fix": frozenset({"gm_command", "inject_message", "spawn_agent", "answer_menu", "research"}),
@@ -455,6 +455,7 @@ _ACTION_OK = {
     "agent_message": re.compile(r"^Message sent to \S+: \["),
     "send_telegram": re.compile(r"^Message sent to Shaw on Telegram\."),
     "remember_note": re.compile(r"^Noted and saved: "),
+    "save_contact": re.compile(r"^Saved to your contacts: "),
     "answer_menu": re.compile(r"^Sent option "),
 }
 _SPAWN_TASK_LOST = "Warning: task injection failed."
