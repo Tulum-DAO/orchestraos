@@ -1324,3 +1324,22 @@ def test_a_link_carrying_a_secret_never_reaches_deliverables(data, monkeypatch):
     clean = A.build(data, [{"id": "gm", "state": "idle", "last_used_ts": NOW - 100}], [], scan=no_secrets,
                     agent="gm", now=NOW, replies_fn=_from(chat))
     assert len(clean["deliverables"]) == 3                                     # control: a clean scan keeps all three
+
+
+@pytest.mark.parametrize("where", ["title", "url", "line", "answer_text"])
+def test_a_secret_straddling_a_cut_is_judged_whole_never_as_its_prefix(data, monkeypatch, where):
+    """codex-gm on #885: a cut (title 80, URL 300, line 140, answer_text 600) can split a secret into a prefix the scan
+    no longer recognises. The scan judges the whole URL, title and reply, and only then is anything cut."""
+    monkeypatch.setattr(A, "min_away_s", lambda: 0)
+    _ledger(data, NOW - 9000, target="gm")
+    tok = "LEAKY-TOKEN-0009"
+    text = {"title": "See [" + "t" * 76 + tok + "](https://example.test/doc).",
+            "url": "See https://example.test/" + "u" * (300 - len("https://example.test/") - 4) + tok + " now.",
+            "line": "w" * (A.ONE_LINE - 5) + tok + " and more.",
+            "answer_text": "Short first line.\n\n" + "x" * (A.ANSWER_TEXT - 25) + tok}[where]   # no space: a hard cut
+    flag = lambda b: tok.encode() in b                             # noqa: E731
+    out = A.build(data, [{"id": "gm", "state": "idle", "last_used_ts": NOW - 100}], [], scan=flag, agent="gm",
+                  now=NOW, replies_fn=_from([{"ts": _iso(NOW - 8990), "text": text}]))
+    assert "LEAK" not in json.dumps(out), where
+    assert "_src" not in out["anchor"]["outcome"]
+    assert out["deliverables"] == [] if where in ("title", "url") else True

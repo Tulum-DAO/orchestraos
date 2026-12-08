@@ -657,14 +657,15 @@ def deliverables(replies, scan=None):
     out, seen = [], set()
 
     def add(title, url):
-        u = re.sub(r"[.,;:!?)\]'\"]+$", "", url)[:300]
+        full = re.sub(r"[.,;:!?)\]'\"]+$", "", url)
+        u = full[:300]
         if not re.match(r"^https?://[^\s/]+", u) or u in seen or len(out) >= DELIVERABLES_MAX:
             return
-        seen.add(u)
-        item = {"title": (title.strip() or re.sub(r"^https?://", "", u))[:80], "url": u}
-        if scan is not None and (_safe(item["url"], scan) is None or _safe(item["title"], scan) is None):
+        name = title.strip() or re.sub(r"^https?://", "", full)
+        if _flagged(full, scan) or _flagged(name, scan):     # the whole URL and title, cut only after (codex-gm #885)
             return
-        out.append(item)
+        seen.add(u)
+        out.append({"title": name[:80], "url": u})
     for r in reversed(replies):
         text = str(r.get("text") or "")
         for m in _MD_LINK.finditer(text):
@@ -751,40 +752,47 @@ def _outcome_from_replies(card, anchor_replies):
         closing = next((t[-1] for t in turns if not is_ack(t[-1].get("text"))), None)
         if closing is not None:
             anchor["outcome"] = dict(out, state="done", answer=one_line(closing.get("text")),
-                                     answer_text=answer_text(closing.get("text")), answered_at=closing.get("ts"))
+                                     answer_text=answer_text(closing.get("text")), answered_at=closing.get("ts"),
+                                     _src=closing.get("text"))
         elif turns:
-            anchor["outcome"] = dict(out, state="working", progress=one_line(turns[-1][-1].get("text")))
+            anchor["outcome"] = dict(out, state="working", progress=one_line(turns[-1][-1].get("text")),
+                                     _src=turns[-1][-1].get("text"))
         return
     # An answer never ends on the ack marker (FOUNDATION §1: a progress reply may, the answer never does), so a reply
     # that does is progress: its first line rides a working outcome, never a "done".
     final = [r for r in anchor_replies if not is_ack(r.get("text"))]
     if final:
         anchor["outcome"] = dict(out, state="done", answer=one_line(final[-1].get("text")),
-                                 answer_text=answer_text(final[-1].get("text")), answered_at=final[-1].get("ts"))
+                                 answer_text=answer_text(final[-1].get("text")), answered_at=final[-1].get("ts"),
+                                 _src=final[-1].get("text"))
     elif anchor_replies:
-        anchor["outcome"] = dict(out, state="working", progress=one_line(anchor_replies[-1].get("text")))
+        anchor["outcome"] = dict(out, state="working", progress=one_line(anchor_replies[-1].get("text")),
+                                 _src=anchor_replies[-1].get("text"))
 
 
 HIDDEN = "(hidden: looked like a secret)"
 
 
-def _scan_line(text, scan):
-    """A reply's line through the secret scan, as said and summary are (gm 12-08): the replies route redacts first, and
-    this catches what its redactor missed. Without a scan (a direct caller), the text as is."""
-    return text if scan is None or not text else (_safe(text, scan) or HIDDEN)
+def _flagged(text, scan):
+    """True when the secret scan flags the WHOLE reply text (gm 12-08: the replies route redacts first; this catches
+    what its redactor missed). The whole text, never a line cut from it: a cut can split a secret into a prefix the
+    scan no longer recognises (codex-gm on #885). Without a scan (a direct caller), nothing is flagged."""
+    return scan is not None and bool(text) and _safe(str(text), scan) is None
 
 
 def _scan_outcome(card, scan):
-    """The outcome's answer and progress lines through the scan; answer_text is dropped when flagged, so a client falls
-    back to the hidden answer line."""
+    """The outcome's answer and progress read HIDDEN and answer_text is dropped (a client falls back to the hidden
+    answer) when the scan flags the reply they were cut from. The source is never sent."""
     out = (card.get("anchor") or {}).get("outcome")
-    if not isinstance(out, dict) or scan is None:
+    if not isinstance(out, dict):
+        return
+    src = out.pop("_src", None)
+    if not _flagged(src, scan):
         return
     for key in ("answer", "progress"):
         if out.get(key):
-            out[key] = _scan_line(out[key], scan)
-    if out.get("answer_text") and _safe(out["answer_text"], scan) is None:
-        out.pop("answer_text")
+            out[key] = HIDDEN
+    out.pop("answer_text", None)
 
 
 def _add_replies(card, agent, since, replies_fn, moved_cards=0, card_totals=None, scan=None):
@@ -826,7 +834,8 @@ def _add_replies(card, agent, since, replies_fn, moved_cards=0, card_totals=None
     links = deliverables(replies, scan)
     cards = card.get("cards") or []
     other = max(0, (card.get("moved_count") or 0) - moved_cards)
-    card["replies"] = [{"ts": r.get("ts"), "one_line": _scan_line(one_line(r.get("text")), scan)}
+    card["replies"] = [{"ts": r.get("ts"),
+                        "one_line": HIDDEN if _flagged(r.get("text"), scan) else one_line(r.get("text"))}
                        for r in replies[-REPLIES_MAX:]][::-1]
     card["replies_count"], card["replies_answers"] = count, answers
     card["replies_partial"], card["deliverables"] = bool(got.get("partial")), links
