@@ -1306,3 +1306,21 @@ def test_a_secret_past_the_redactor_is_hidden_in_the_answer_its_text_and_the_row
     clean = A.build(data, [{"id": "gm", "state": "idle", "last_used_ts": NOW - 100}], [], scan=no_secrets,
                     agent="gm", now=NOW, replies_fn=_from(chat))["anchor"]["outcome"]
     assert clean["answer_text"].endswith("Second paragraph, clean.")           # control: a clean scan keeps it
+
+
+def test_a_link_carrying_a_secret_never_reaches_deliverables(data, monkeypatch):
+    """gm 12-08: deliverables are scanned too. A flagged link (URL or title) is left out and takes no place; clean links
+    stay."""
+    monkeypatch.setattr(A, "min_away_s", lambda: 0)
+    _ledger(data, NOW - 9000, target="gm")
+    chat = [{"ts": _iso(NOW - 8990), "text": "Report: [the doc](https://example.test/doc) is up."},
+            {"ts": _iso(NOW - 8000), "text": "Login at https://example.test/in?k=LEAKY-TOKEN-0000 and "
+                                             "[preview](https://example.test/p?t=LEAKY-TOKEN-0001)."}]
+    flag = lambda b: b"LEAKY-TOKEN" in b                           # noqa: E731
+    out = A.build(data, [{"id": "gm", "state": "idle", "last_used_ts": NOW - 100}], [], scan=flag, agent="gm",
+                  now=NOW, replies_fn=_from(chat))
+    assert out["deliverables"] == [{"title": "the doc", "url": "https://example.test/doc"}]
+    assert "LEAKY" not in json.dumps(out)
+    clean = A.build(data, [{"id": "gm", "state": "idle", "last_used_ts": NOW - 100}], [], scan=no_secrets,
+                    agent="gm", now=NOW, replies_fn=_from(chat))
+    assert len(clean["deliverables"]) == 3                                     # control: a clean scan keeps all three

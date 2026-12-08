@@ -650,9 +650,10 @@ def answer_text(text):
     return (cut[:space] if space > ANSWER_TEXT // 2 else cut).rstrip() + "…"
 
 
-def deliverables(replies):
+def deliverables(replies, scan=None):
     """The links in the replies (oldest first in), newest reply first out, each once: a markdown link keeps its text as
-    the title, a bare URL is titled by its host and path."""
+    the title, a bare URL is titled by its host and path. With `scan` (gm 12-08), a link whose URL or title the secret
+    scan flags is left out, so it neither shows nor takes one of the DELIVERABLES_MAX places."""
     out, seen = [], set()
 
     def add(title, url):
@@ -660,7 +661,10 @@ def deliverables(replies):
         if not re.match(r"^https?://[^\s/]+", u) or u in seen or len(out) >= DELIVERABLES_MAX:
             return
         seen.add(u)
-        out.append({"title": (title.strip() or re.sub(r"^https?://", "", u))[:80], "url": u})
+        item = {"title": (title.strip() or re.sub(r"^https?://", "", u))[:80], "url": u}
+        if scan is not None and (_safe(item["url"], scan) is None or _safe(item["title"], scan) is None):
+            return
+        out.append(item)
     for r in reversed(replies):
         text = str(r.get("text") or "")
         for m in _MD_LINK.finditer(text):
@@ -819,7 +823,7 @@ def _add_replies(card, agent, since, replies_fn, moved_cards=0, card_totals=None
     count = got.get("count") if isinstance(got.get("count"), int) else len(replies)
     # gm 12-02: the headline counts ANSWERS (turns), the rows stay complete (every reply the chat drew).
     answers = got.get("answers") if isinstance(got.get("answers"), int) else count
-    links = deliverables(replies)
+    links = deliverables(replies, scan)
     cards = card.get("cards") or []
     other = max(0, (card.get("moved_count") or 0) - moved_cards)
     card["replies"] = [{"ts": r.get("ts"), "one_line": _scan_line(one_line(r.get("text")), scan)}
