@@ -21,8 +21,10 @@ def test_a_run_with_no_near_word_changes_nothing():
 
 def test_tool_args_and_the_gm_note_carry_the_spelling():
     found = spelled.fixes(LINE)
-    args = {"note": "Meeting with Dana Marrow at 11", "tags": ["marrow"], "n": 3}
-    assert spelled.apply_args(args, found) == {"note": "Meeting with Dana Morrow at 11", "tags": ["Morrow"], "n": 3}
+    args = {"note": "Meeting with Dana Marrow at 11", "n": 3, "session_name": "marrow", "to_agent": "Marrow",
+            "task": ["call Marrow"]}
+    assert spelled.apply_args(args, found) == {"note": "Meeting with Dana Morrow at 11", "n": 3, "session_name": "marrow",
+                                               "to_agent": "Marrow", "task": ["call Morrow"]}
     turns = [{"role": "user", "text": LINE}, {"role": "arturo", "text": "Got it, Dana Marrow at eleven."}]
     fixed = spelled.apply_turns(turns)
     assert fixed[1]["text"] == "Got it, Dana Morrow at eleven." and "Morrow" in fixed[0]["text"]

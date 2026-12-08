@@ -2725,7 +2725,21 @@ LIST_AGENTS_BUDGET_S = 4.0    # the status detector's whole budget; a seat it ha
 LIST_AGENTS_WORKERS = 8      # the detector is contention-bound: 32 at a time checked fewer seats than 8 (12-04)
 
 
-def _list_agents_text(hierarchy_agents, live_sessions, infra, detect=None, names=None):
+def _mail_agents(registry=None):
+    """Agents a message reaches with no session to run in (call 12-08: Arturo could not message a service
+    agent woken by its own webhook): a contact inbox in the registry, a service runtime, or an external machine.
+    Sorted ids; [] when the registry can't be read."""
+    try:
+        reg = registry if registry is not None else json.loads((Path(ORCHESTRA_DIR) / "registry.json").read_text())
+    except Exception as e:  # noqa: BLE001
+        log.warning(f"registry unreadable for mail agents: {e!r}")
+        return []
+    agents = reg.get("agents", reg) if isinstance(reg, dict) else {}
+    return sorted(k for k, a in agents.items() if isinstance(a, dict) and (
+        (a.get("contact") or {}).get("inbox") or a.get("runtime") == "service" or a.get("machine") == "external"))
+
+
+def _list_agents_text(hierarchy_agents, live_sessions, infra, detect=None, names=None, mail_agents=None):
     """list_agents' answer. RUNNING only when the status detector sees an agent CLI on the seat's
     pane (the dashboard's truth); a session holding a shell or a nested tmux client is "session up,
     no agent running in it", and a detector that could not answer (or not within LIST_AGENTS_BUDGET_S)
@@ -2782,6 +2796,8 @@ def _list_agents_text(hierarchy_agents, live_sessions, infra, detect=None, names
     if orphans:
         parts.append(f"\n  Unregistered sessions: {', '.join(orphans[:10])}"
                      + (f" (+{len(orphans) - 10} more)" if len(orphans) > 10 else ""))
+    if mail_agents:
+        parts.append(f"\n  Reachable by message with no session (agent_message): {', '.join(mail_agents[:12])}")
     late = f", {unchecked} not checked in time" if unchecked else ""
     return f"Agents ({len(hierarchy_agents)} registered, {running} running{late}):\n" + "\n".join(parts)
 
@@ -4721,7 +4737,8 @@ def _resolve_agent_arg(name, args):
         return args, (f"{_seat_label(seat)} is back as its next generation (same id, name and memory) and can be "
                       f"talked to now. A briefing on what it last did is loading in the background; it holds its "
                       f"replies until that arrives. {r['last_line']}"), None
-    elif not seat.get("alive") and name not in _READS_ONLY:
+    elif not seat.get("alive") and name not in _READS_ONLY and not (
+            name == "agent_message" and seat.get("id") in _mail_agents()):    # a mailbox agent needs no session
         if name == "kill_agent":
             return args, f"{_seat_label(seat)} is not running already: nothing to stop.", None
         return args, "NOT SENT: " + _revive_question(seat) + " Then send this.", None
@@ -5181,7 +5198,8 @@ def _execute_tool_raw(name, args, user_turns=None):
             # operator two freshly registered seats were not real agents, 2026-10-24).
             hierarchy_agents = _registry_hierarchy()
         if hierarchy_agents:
-            return _list_agents_text(hierarchy_agents, live_sessions, infra, names=_seat_names())
+            return _list_agents_text(hierarchy_agents, live_sessions, infra, names=_seat_names(),
+                                     mail_agents=_mail_agents())
         else:
             # Fallback: raw tmux list if hierarchy is empty
             agent_sessions = sorted(live_sessions - infra)

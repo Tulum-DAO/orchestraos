@@ -80,3 +80,15 @@ def test_late_note_chunks_fit_the_append_cap():
     from services.arturo.native import protocol, server as srv
     notes = srv.NativeCall._late_notes("list_agents", True, "agent-orchestra-builder-g136 " * 400)
     assert len(notes) > 1 and all(len(n) <= protocol.APPEND_MAX_TOKENS * 3 for n in notes)
+
+
+# ---- the same call hit the $0.50 cost cap mid-sentence: the caller's last turn never reached the transcript ----------
+def test_a_cap_close_waits_for_the_callers_last_words():
+    from services.arturo.native.server import cap_grace
+    cap = "call cost cap ($0.50)"
+    assert cap_grace(cap, 100.0, None, voiced_end=99.5, heard_last=None, grace_s=10) == (True, 100.0)   # speaking
+    assert cap_grace(cap, 103.0, 100.0, voiced_end=99.5, heard_last=102.0, grace_s=10) == (True, 100.0)  # transcribing
+    assert cap_grace(cap, 105.0, 100.0, voiced_end=99.5, heard_last=102.0, grace_s=10) == (False, 100.0)  # quiet 2 s
+    assert cap_grace(cap, 110.5, 100.0, voiced_end=110.4, heard_last=110.4, grace_s=10) == (False, 100.0)  # never past
+    assert cap_grace("you hung up", 100.0, None, voiced_end=99.9, heard_last=99.9, grace_s=10) == (False, None)
+    assert cap_grace("idle for 90 s", 100.0, None, voiced_end=99.9, heard_last=None, grace_s=10)[0] is False

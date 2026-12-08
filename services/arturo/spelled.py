@@ -40,17 +40,25 @@ def apply(text, found):
     return text
 
 
+# Only words meant for people are rewritten; identifiers never are (codex review: a seat id "marrow" must not become
+# "Morrow" and reach a different seat). Keys outside this set pass through untouched, nested ones included.
+PROSE_KEYS = frozenset({"note", "prompt", "message", "body", "subject", "task", "query", "text", "content", "title",
+                        "summary", "description", "question", "details", "reason"})
+
+
+def _prose(value, found):
+    if isinstance(value, str):
+        return apply(value, found)
+    if isinstance(value, list):
+        return [_prose(v, found) for v in value]
+    return value                                  # a dict under a prose key is structure, not prose
+
+
 def apply_args(args, found):
-    """A tool's arguments with every string value (nested too) carrying the spelled names."""
-    if not found:
+    """A tool's arguments with the spelled names in their prose fields (PROSE_KEYS, top level) only."""
+    if not found or not isinstance(args, dict):
         return args
-    if isinstance(args, str):
-        return apply(args, found)
-    if isinstance(args, dict):
-        return {k: apply_args(v, found) for k, v in args.items()}
-    if isinstance(args, list):
-        return [apply_args(v, found) for v in args]
-    return args
+    return {k: _prose(v, found) if k in PROSE_KEYS else v for k, v in args.items()}
 
 
 def apply_turns(turns):

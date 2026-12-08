@@ -108,7 +108,7 @@ def test_a_kill_or_restart_is_refused_as_needing_a_card_and_never_runs(tmp_path)
     b = _fleet(t)
     for name in ("kill_agent", "restart_seat"):
         out = t.execute(b, f"call_{name}", name, "{}")
-        assert out["error"] == "NEEDS_A_CARD" and out["detail"] == NEEDS_A_CARD
+        assert out["error"] == "NEEDS_A_CARD" and out["detail"].startswith(NEEDS_A_CARD) and "did NOT run" in out["detail"]
     assert ex.calls == []
 
 
@@ -274,9 +274,12 @@ def test_a_state_claim_needs_any_tool_result_an_action_claim_a_side_effect():
 
 def test_the_read_back_announcement_is_not_a_claim():
     g = _gate()
-    g.feed_transcript("I'll start a seat called research-bot to compare the vendors. I'm starting it now.")
+    g.feed_transcript("I'll start a seat called research-bot to compare the vendors. ")
     g.feed_audio(_pcm(), now=0.0)
     assert len(g.release(1.0)) == 1
+    # 2026-12-08: the progressive is a claim now ("I'm starting it now" before any tool ran never happened)
+    g.feed_transcript("I'm starting it now.")
+    assert g.blocked
 
 
 def test_claim_gate_off_plays_everything():

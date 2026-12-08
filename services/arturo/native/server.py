@@ -33,7 +33,7 @@ from .. import host_page, tracker_snapshot
 from .offline import LocalTransport, OfflineTools
 from .session import RUNNING, Driver, NativeSession, TransportDown
 from .tool_ledger import ToolLedger
-from .tools import RECENT_RECEIPT_S, ArturoTools, backers_for
+from .tools import CLAIM_BACKERS, RECENT_RECEIPT_S, ArturoTools, backers_for   # noqa: F401 (tests read CLAIM_BACKERS here)
 
 log = logging.getLogger("arturo-native")
 ORCHESTRA_DIR = Path(os.environ.get("ORCHESTRA_DIR") or Path(__file__).resolve().parents[3])
@@ -410,6 +410,8 @@ class NativeCall:
         self._accepted_at = _utc()                                 # the same zero in UTC: joins the gateway + phone logs
         # per reply: the caller's last voiced uplink chunk -> model audio -> first frame sent
         self._voiced_end = None
+        self._heard_last = None                # the caller's latest input transcript delta (monotonic)
+        self._cap_hit_at = None                # a spend cap was reached here; the close waits for his last words
         self._voiced_start = self._heard_first = None   # this turn's first voiced chunk / first input transcript delta
         self._turn_lat, self._turn_open, self._turn_frame = [], None, None
         self.legs = {}                                             # leg -> seconds since accept (first time only)
@@ -670,6 +672,7 @@ class NativeCall:
                 self.arturo_text += frame.get("delta") or ""
                 self._emit_arturo_row()
         elif t == "session.input_transcript.delta":
+            self._heard_last = now
             if self._heard_first is None:
                 self._heard_first = now
             self.arturo_text = ""
@@ -1372,6 +1375,10 @@ class NativeCall:
                        "cost": {"spent_usd": self.spend.usd(billed)}})
             reason = self.spend.check(billed)
             if reason:
+                hold, self._cap_hit_at = cap_grace(reason, time.monotonic(), self._cap_hit_at, self._voiced_end,
+                                                   self._heard_last)
+                if hold:
+                    continue
                 await self.close(reason)
 
     def _transport_stats(self):
@@ -1574,6 +1581,30 @@ class NativeCall:
                 log.warning(f"native {self.binding.conversation_id}: AFTER-CALL-ANSWER not started: {e!r}")
         self.emit({"type": "stopped", "reason": reason, "report": {
             k: rep[k] for k in ("tool_calls", "duplicate_call_events", "spent_usd", "claims_blocked")}})
+
+
+# ---- a cap close waits for the caller's last words ---------------------------------------------------------------
+# Call native-0471b8d5e301 (12-08) hit the per-call cost cap while the caller was mid-sentence: the session closed at
+# once and his last turn never reached the transcript. A cap close (not a hang-up, not idle) now waits while he is still
+# speaking or his words are still being transcribed, up to CAP_GRACE_S after the cap.
+CAP_GRACE_S = float(os.environ.get("ARTURO_NATIVE_CAP_GRACE_S", "10"))
+CAP_QUIET_S = 2.0
+_CAP_REASONS = ("call cost cap", "call time cap", "today's GPT-Live voice cap")
+
+
+def cap_grace(reason, now, hit_at, voiced_end, heard_last, grace_s=None, quiet_s=CAP_QUIET_S):
+    """(hold the close?, the time the cap was first hit). Only the spend caps wait; only while the caller spoke or was
+    transcribed within quiet_s; never past grace_s after the cap was first hit."""
+    grace_s = CAP_GRACE_S if grace_s is None else grace_s
+    if not str(reason).startswith(_CAP_REASONS):
+        return False, hit_at
+    if hit_at is None:
+        hit_at = now
+        log.info(f"native: CAP-GRACE {reason}: waiting up to {grace_s:.0f} s for the caller's last words")
+    if now - hit_at >= grace_s:
+        return False, hit_at
+    busy = any(t is not None and now - t < quiet_s for t in (voiced_end, heard_last))
+    return busy, hit_at
 
 
 # ---- the miss ledger: a call that ends with the caller's ask unanswered leaves a row ---------------------------------
