@@ -2142,6 +2142,24 @@ TOOLS = [
     {
         "type": "function",
         "function": {
+            "name": "save_contact",
+            "description": "Save a person to the operator's contacts (the people list), when they dictate someone's details: 'save his number', 'add her to my contacts', a name with a phone number or email. Checks for an existing contact with that phone or name first, then saves and reads the row back. Use the spelling the operator gives letter by letter. Say it is saved only after this returns 'Saved to your contacts'.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string", "description": "Full name as the operator gave it (their spelling wins)."},
+                    "phone": {"type": "string", "description": "Phone number with country code if given, e.g. +1 917 555 0100."},
+                    "email": {"type": "string", "description": "Email address, if given."},
+                    "company": {"type": "string", "description": "Company or project, if given."},
+                    "note": {"type": "string", "description": "How the operator knows them / why they matter, in a sentence."},
+                },
+                "required": ["name"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "remember_note",
             "description": "Save a persistent note to voice memory. Use when the operator says 'remember this', 'don't say that again', 'always do X', 'never do Y', or gives any feedback about how you should behave. Notes persist across ALL future voice calls.",
             "parameters": {
@@ -4734,6 +4752,89 @@ def _resolve_agent_arg(name, args):
     return args, None, note
 
 
+def _people_api(method, path, body=None, timeout=5.0):
+    """One call to the Node API's people routes on loopback (the install's own API; loopback is the operator)."""
+    import urllib.request
+    data = json.dumps(body).encode() if body is not None else None
+    req = urllib.request.Request(f"{_thread_ctx.api_base()}{path}", data=data, method=method,
+                                 headers={"Content-Type": "application/json"} if data else {})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read() or b"{}")
+
+
+def _digits(phone):
+    return re.sub(r"\D", "", str(phone or ""))
+
+
+def _phone_forms(phone):
+    """The phone as given, plus its +1 form when it is a bare 10-digit (US) number: the API matches all digits."""
+    d = _digits(phone)
+    forms = [str(phone).strip()]
+    if len(d) == 10:
+        forms.append("+1" + d)
+    elif len(d) == 11 and d.startswith("1"):
+        forms.append(d[1:])                       # a stored bare 10-digit US number (review r2)
+    return forms
+
+
+def _same_phone(asked, stored):
+    a, b = _digits(asked), _digits(stored)
+    return bool(a) and (a == b or (len(a) == 10 and b == "1" + a) or (len(b) == 10 and a == "1" + b))
+
+
+_SAVE_CONTACT_LOCK = _threading.Lock()   # one lookup+create at a time in this process (review r2: two overlapping saves)
+
+
+def _save_contact(args, api=None):
+    with _SAVE_CONTACT_LOCK:
+        return _save_contact_locked(args, api)
+
+
+def _save_contact_locked(args, api=None):
+    """save_contact: a dictated person into the people list (call 12-08: "remember Sam, here's his number" became a
+    voice-memory note and never reached the contacts). An existing contact with that phone, or exactly that name, is
+    reported and left alone; a new one is created, then READ BACK and reported only if the saved row has the name and
+    phone that were asked for."""
+    api = api or _people_api
+    name = " ".join(str(args.get("name") or "").split())
+    if not name:
+        return "NOT RUN: save_contact needs the person's name."
+    phone = str(args.get("phone") or "").strip()
+    email = str(args.get("email") or "").strip()
+    if phone and len(_digits(phone)) < 7:
+        return f"NOT RUN: '{phone}' is not a phone number. Ask for the number, or save the contact without one."
+    from urllib.parse import quote
+    try:
+        found = []
+        for form in (_phone_forms(phone) if phone else []):
+            found = (api("GET", f"/api/people?phone={quote(form)}") or {}).get("people") or []
+            if found:
+                break
+        if not found:
+            same = (api("GET", f"/api/people?search={quote(name)}") or {}).get("people") or []
+            found = [p for p in same if " ".join(str(p.get("name") or "").split()).lower() == name.lower()]
+        if found:
+            p = found[0]
+            return (f"Already in your contacts: {p.get('name')} ({p.get('phone') or 'no phone'}, id {p.get('id')}). "
+                    f"Nothing was changed.")
+        body = {"name": name, "relationship": "contact", "source": "arturo-call"}
+        for k, v in (("phone", phone), ("email", email), ("company", str(args.get("company") or "").strip()),
+                     ("context", str(args.get("note") or "").strip())):
+            if v:
+                body[k] = v
+        created = api("POST", "/api/people", body) or {}
+        pid = created.get("id")
+        if not pid:
+            return "FAILED: the contacts list did not return a new id; nothing is confirmed saved."
+        row = api("GET", f"/api/people/{quote(str(pid))}") or {}
+        if " ".join(str(row.get("name") or "").split()).lower() != name.lower() or (
+                phone and not any(_same_phone(phone, x) for x in (row.get("phones") or [row.get("phone")]))):
+            return f"FAILED: saved row {pid} does not read back as {name} {phone}; tell the operator it needs checking."
+        return f"Saved to your contacts: {row.get('name')}" + (f", {row.get('phone')}" if row.get("phone") else "") + f" (id {pid})."
+    except Exception as e:  # noqa: BLE001
+        return f"FAILED: could not reach the contacts list ({type(e).__name__}); nothing was saved."
+
+
 def _execute_tool_impl(name, args, user_turns=None):
     """Every tool result, with any key value blanked before anything (a model, the drawer, a call) sees it."""
     args, early, note = _resolve_agent_arg(name, args) if name in _AGENT_ARG else (args, None, None)
@@ -5477,6 +5578,9 @@ def _execute_tool_raw(name, args, user_turns=None):
             return f"Not recorded: could not write the operator store ({e.__class__.__name__})"
         log.info(f"operator fact set [{args.get('field')}] = {entry['value']!r}")
         return f"Recorded: {args.get('field')} = {entry['value']}"
+
+    elif name == "save_contact":
+        return _save_contact(args)
 
     elif name == "remember_note":
         note = args.get("note", "")
