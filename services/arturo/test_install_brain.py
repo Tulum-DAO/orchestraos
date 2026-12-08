@@ -97,6 +97,26 @@ def test_a_cli_missing_from_the_probe_is_still_tried():
     assert calls and calls[0].argv[0] == "claude"
 
 
+def test_an_empty_cli_reply_is_a_failed_turn_and_falls_back(caplog):
+    api = _Api()
+    b = B.install_brain("claude:opus", api, _probes(("claude", "claude", True)), runner=lambda s, t: "  ")
+    with caplog.at_level(logging.WARNING):
+        assert b.complete([{"role": "user", "content": "hi"}]).choices[0].message.content == "from api"
+        chunks = list(b.complete([{"role": "user", "content": "hi"}], stream=True))
+    assert "".join(c.choices[0].delta.content for c in chunks) == "from api"
+    assert sum("INSTALL-BRAIN-FALLBACK" in m and "empty reply" in m for m in caplog.messages) == 2
+
+
+def test_a_tool_call_reply_is_not_empty():
+    api = _Api()
+    b = B.install_brain("claude:opus", api, _probes(("claude", "claude", True)),
+                        runner=lambda s, t: '{"tool_calls":[{"name":"knowledge","arguments":{"query":"x"}}]}')
+    tools = [{"type": "function", "function": {"name": "knowledge", "description": "d",
+                                               "parameters": {"type": "object", "properties": {}}}}]
+    r = b.complete([{"role": "user", "content": "hi"}], tools=tools)
+    assert r.choices[0].message.tool_calls[0].function.name == "knowledge" and api.calls == 0
+
+
 def test_no_spec_keeps_the_selected_brain():
     api = _Api()
     assert B.install_brain("", api, _probes(("claude", "claude", True))) is api

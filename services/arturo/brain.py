@@ -857,6 +857,16 @@ class FallbackBrain(Brain):
         try:
             out = self.primary.complete(messages, **kw)
             failure = TURN_FAILURE.get()
+            if not failure:
+                if stream:       # a CLI stream is chunks of a reply already read: hold them to check it said something
+                    out = list(out)
+                    said = "".join((c.choices[0].delta.content or "") for c in out)
+                    out = iter(out)
+                else:
+                    msg = out.choices[0].message
+                    said = (msg.content or "") if not getattr(msg, "tool_calls", None) else "tool"
+                if not said.strip():
+                    failure = {"code": "brain_failed", "reason": "empty reply"}
         except Exception as e:  # noqa: BLE001 — any primary failure is the fallback's turn
             out, failure = None, {"code": "brain_failed", "error": type(e).__name__}
         finally:
