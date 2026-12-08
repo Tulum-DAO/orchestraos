@@ -2727,8 +2727,9 @@ LIST_AGENTS_WORKERS = 8      # the detector is contention-bound: 32 at a time ch
 
 def _mail_agents(registry=None):
     """Agents a message reaches with no session to run in (call 12-08: Arturo could not message a service
-    agent woken by its own webhook): a contact inbox in the registry, a service runtime, or an external machine.
-    Sorted ids; [] when the registry can't be read."""
+    agent woken by its own webhook): a contact inbox in the registry, or an external machine. A bare "service" runtime
+    is not enough: the dashboard, the gateways and the routers are services nobody reads mail for. Sorted ids; [] when
+    the registry can't be read."""
     try:
         reg = registry if registry is not None else json.loads((Path(ORCHESTRA_DIR) / "registry.json").read_text())
     except Exception as e:  # noqa: BLE001
@@ -2736,7 +2737,7 @@ def _mail_agents(registry=None):
         return []
     agents = reg.get("agents", reg) if isinstance(reg, dict) else {}
     return sorted(k for k, a in agents.items() if isinstance(a, dict) and (
-        (a.get("contact") or {}).get("inbox") or a.get("runtime") == "service" or a.get("machine") == "external"))
+        (a.get("contact") or {}).get("inbox") or a.get("machine") == "external"))
 
 
 def _list_agents_text(hierarchy_agents, live_sessions, infra, detect=None, names=None, mail_agents=None):

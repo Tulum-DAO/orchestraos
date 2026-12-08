@@ -1,6 +1,7 @@
 """A call on 12-08 could not message a service agent ("I need its exact seat or session name"): it runs from its own
 webhook with no session, so the resolver offered to revive it instead of sending. An agent a message reaches with no
-session (contact inbox, service runtime, external machine) gets agent_message; a seat that needs a pane still does not."""
+session (contact inbox, external machine) gets agent_message; a seat that needs a pane still does not, and neither does
+a bare service (a dashboard or a gateway reads no mail)."""
 import importlib.util
 import pathlib
 
@@ -43,7 +44,7 @@ def keep_real(mod):
 
 
 def test_mail_agents_come_from_the_registry(mod):
-    assert mod._mail_agents(REGISTRY) == ["mailbot", "svc"]
+    assert mod._mail_agents(REGISTRY) == ["mailbot"]                       # "svc" is a bare service: no inbox
     assert mod._mail_agents({"agents": {"x": {"runtime": "claude", "machine": "vps"}}}) == []
 
 
