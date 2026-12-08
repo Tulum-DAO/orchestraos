@@ -18,6 +18,9 @@ stamped with the id of the ONE open call that matches it (scripts/menu_instance.
 
 HARD CONTRACT: always exit 0, never print to stdout (UserPromptSubmit stdout is
 injected as context; PreToolUse/Stop exit 2 would block the agent). Fail silent.
+ONE EXCEPTION, PostToolUse only: when urgent mail is pending for this seat, the hook prints the CLI's
+hookSpecificOutput JSON with that mail as additionalContext (hooks/mail_midturn.py), so a working seat
+sees it at its next tool boundary instead of at the end of the turn. Nothing else is ever printed.
 """
 import fcntl
 import json
@@ -207,6 +210,22 @@ def main() -> None:
     finally:
         os.close(fd)
     os.replace(tmp, path)
+
+    if event == "PostToolUse":
+        mail_midturn(pane)
+
+
+def mail_midturn(pane, out=None) -> None:
+    """Urgent mail for this seat, handed to the running turn (hooks/mail_midturn.py). Prints nothing when there is none."""
+    try:
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        import mail_midturn as MM
+        text = MM.run(_DATA, pane, events_dir=EVENTS_DIR)
+        if text:
+            (out or sys.stdout).write(json.dumps({"hookSpecificOutput": {
+                "hookEventName": "PostToolUse", "additionalContext": text}}))
+    except Exception:  # noqa: BLE001 — the state file above is this hook's job; mail is best-effort
+        pass
 
 
 if __name__ == "__main__":
