@@ -96,3 +96,8 @@ def test_review_cases(P):
     api = FakePeople()
     assert P._save_contact({"name": "Sam Rivera", "phone": "unknown"}, api=api).startswith("NOT RUN")
     assert not api.calls
+
+
+def test_a_plus_one_number_finds_a_stored_bare_ten_digit_one(P):
+    api = FakePeople([{"id": "person_9", "name": "S. Rivera", "phone": "9175550100"}])
+    assert P._save_contact({"name": "Sam Rivera", "phone": "+1 917 555 0100"}, api=api).startswith("Already in your contacts")

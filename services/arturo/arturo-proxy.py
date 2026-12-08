@@ -4772,6 +4772,8 @@ def _phone_forms(phone):
     forms = [str(phone).strip()]
     if len(d) == 10:
         forms.append("+1" + d)
+    elif len(d) == 11 and d.startswith("1"):
+        forms.append(d[1:])                       # a stored bare 10-digit US number (review r2)
     return forms
 
 
@@ -4780,7 +4782,15 @@ def _same_phone(asked, stored):
     return bool(a) and (a == b or (len(a) == 10 and b == "1" + a) or (len(b) == 10 and a == "1" + b))
 
 
+_SAVE_CONTACT_LOCK = _threading.Lock()   # one lookup+create at a time in this process (review r2: two overlapping saves)
+
+
 def _save_contact(args, api=None):
+    with _SAVE_CONTACT_LOCK:
+        return _save_contact_locked(args, api)
+
+
+def _save_contact_locked(args, api=None):
     """save_contact: a dictated person into the people list (call 12-08: "remember Sam, here's his number" became a
     voice-memory note and never reached the contacts). An existing contact with that phone, or exactly that name, is
     reported and left alone; a new one is created, then READ BACK and reported only if the saved row has the name and
