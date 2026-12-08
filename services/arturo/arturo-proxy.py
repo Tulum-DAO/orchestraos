@@ -4766,6 +4766,20 @@ def _digits(phone):
     return re.sub(r"\D", "", str(phone or ""))
 
 
+def _phone_forms(phone):
+    """The phone as given, plus its +1 form when it is a bare 10-digit (US) number: the API matches all digits."""
+    d = _digits(phone)
+    forms = [str(phone).strip()]
+    if len(d) == 10:
+        forms.append("+1" + d)
+    return forms
+
+
+def _same_phone(asked, stored):
+    a, b = _digits(asked), _digits(stored)
+    return bool(a) and (a == b or (len(a) == 10 and b == "1" + a) or (len(b) == 10 and a == "1" + b))
+
+
 def _save_contact(args, api=None):
     """save_contact: a dictated person into the people list (call 12-08: "remember Sam, here's his number" became a
     voice-memory note and never reached the contacts). An existing contact with that phone, or exactly that name, is
@@ -4777,11 +4791,15 @@ def _save_contact(args, api=None):
         return "NOT RUN: save_contact needs the person's name."
     phone = str(args.get("phone") or "").strip()
     email = str(args.get("email") or "").strip()
+    if phone and len(_digits(phone)) < 7:
+        return f"NOT RUN: '{phone}' is not a phone number. Ask for the number, or save the contact without one."
     from urllib.parse import quote
     try:
         found = []
-        if _digits(phone):
-            found = (api("GET", f"/api/people?phone={quote(phone)}") or {}).get("people") or []
+        for form in (_phone_forms(phone) if phone else []):
+            found = (api("GET", f"/api/people?phone={quote(form)}") or {}).get("people") or []
+            if found:
+                break
         if not found:
             same = (api("GET", f"/api/people?search={quote(name)}") or {}).get("people") or []
             found = [p for p in same if " ".join(str(p.get("name") or "").split()).lower() == name.lower()]
@@ -4800,7 +4818,7 @@ def _save_contact(args, api=None):
             return "FAILED: the contacts list did not return a new id; nothing is confirmed saved."
         row = api("GET", f"/api/people/{quote(str(pid))}") or {}
         if " ".join(str(row.get("name") or "").split()).lower() != name.lower() or (
-                _digits(phone) and _digits(phone)[-10:] not in {_digits(x)[-10:] for x in (row.get("phones") or [row.get("phone")])}):
+                phone and not any(_same_phone(phone, x) for x in (row.get("phones") or [row.get("phone")]))):
             return f"FAILED: saved row {pid} does not read back as {name} {phone}; tell the operator it needs checking."
         return f"Saved to your contacts: {row.get('name')}" + (f", {row.get('phone')}" if row.get("phone") else "") + f" (id {pid})."
     except Exception as e:  # noqa: BLE001

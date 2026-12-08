@@ -23,9 +23,10 @@ class FakePeople:
         self.calls.append((method, path, body))
         if self.fail:
             raise self.fail
-        if method == "GET" and path.startswith("/api/people?phone="):
-            want = "".join(c for c in path.split("=", 1)[1] if c.isdigit())[-10:]
-            return {"people": [p for p in self.people if want and want in "".join(c for c in p.get("phone") or "" if c.isdigit())]}
+        if method == "GET" and path.startswith("/api/people?phone="):       # the API compares ALL digits
+            from urllib.parse import unquote
+            want = "".join(c for c in unquote(path.split("=", 1)[1]) if c.isdigit())
+            return {"people": [p for p in self.people if want and want == "".join(c for c in p.get("phone") or "" if c.isdigit())]}
         if method == "GET" and path.startswith("/api/people?search="):
             from urllib.parse import unquote
             q = unquote(path.split("=", 1)[1]).lower()
@@ -82,3 +83,16 @@ def test_only_a_read_back_save_backs_im_saving_on_a_call():
 def test_it_is_a_fleet_tool_only(P):
     assert "save_contact" in {t["function"]["name"] for t in P.TOOLS}
     assert "save_contact" not in P._NON_FLEET_ALLOWED
+
+
+def test_review_cases(P):
+    # a bare 10-digit number finds the stored +1 number (no duplicate)
+    api = FakePeople([{"id": "person_9", "name": "Sam Rivera", "phone": "+19175550100"}])
+    assert P._save_contact({"name": "Samuel Rivera", "phone": "917-555-0100"}, api=api).startswith("Already in your contacts")
+    # another country code with the same last 10 digits is a different phone
+    api = FakePeople(mangle=lambda r: dict(r, phone="+449175550100", phones=["+449175550100"]))
+    assert P._save_contact({"name": "Sam Rivera", "phone": "+1 917 555 0100"}, api=api).startswith("FAILED: saved row")
+    # a phone that is not a number is refused before anything is written
+    api = FakePeople()
+    assert P._save_contact({"name": "Sam Rivera", "phone": "unknown"}, api=api).startswith("NOT RUN")
+    assert not api.calls
