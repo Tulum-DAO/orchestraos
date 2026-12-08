@@ -876,7 +876,9 @@ class FallbackBrain(Brain):
 
 def install_brain(spec, selected: Brain, probes: list, runner: Callable = run_command) -> Brain:
     """`spec` = "provider:model" for a CLI brain (e.g. "claude:opus"): that brain, with `selected` (the API brain)
-    as its logged fallback. No spec, or a CLI that is not installed and logged in: `selected`, unchanged (logged)."""
+    as its logged fallback. No spec: `selected`, unchanged. A CLI that is not installed or logged in at boot is
+    still the brain: it is tried on every turn (a login later needs no restart) and each turn the fallback
+    answers is logged, so a missing CLI is never a silent switch to the fallback."""
     provider, _, model = (spec or "").strip().partition(":")
     provider, model = provider.strip(), model.strip()
     if not provider:
@@ -884,9 +886,8 @@ def install_brain(spec, selected: Brain, probes: list, runner: Callable = run_co
     row = next((p for p in (probes or []) if p.get("id") == provider), None)
     if not row or not row.get("installed") or row.get("authed") is not True:
         why = "not installed" if not row or not row.get("installed") else "not logged in"
-        log.warning(f"INSTALL-BRAIN-UNAVAILABLE {provider}:{model} ({why}); keeping {selected.describe()}")
-        return selected
-    return FallbackBrain(RuntimeBrain(provider, row["cli"], model, runner=runner), selected)
+        log.warning(f"INSTALL-BRAIN-UNAVAILABLE {provider}:{model} ({why}); every turn falls back, logged")
+    return FallbackBrain(RuntimeBrain(provider, (row or {}).get("cli") or provider, model, runner=runner), selected)
 
 
 # --- selection ------------------------------------------------------------------------------

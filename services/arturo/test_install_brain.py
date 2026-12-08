@@ -77,12 +77,24 @@ def test_the_fallback_leaves_the_turn_unfailed_and_the_strict_flag_as_it_was():
         B.STRICT_TURN.reset(tok)
 
 
-def test_a_cli_that_is_not_logged_in_keeps_the_api_brain_with_a_log_line(caplog):
+def test_a_cli_that_is_not_logged_in_at_boot_still_falls_back_logged_on_every_turn(caplog):
     api = _Api()
     with caplog.at_level(logging.WARNING):
-        b = B.install_brain("claude:opus", api, _probes(("claude", "claude", False)))
-    assert b is api
+        b = B.install_brain("claude:opus", api, _probes(("claude", "claude", False)), runner=_boom)
     assert any("INSTALL-BRAIN-UNAVAILABLE" in m for m in caplog.messages)
+    assert b.describe()["runtime"] == "claude"          # /health names the brain that is meant to answer
+    for _ in range(2):
+        caplog.clear()
+        with caplog.at_level(logging.WARNING):
+            assert b.complete([{"role": "user", "content": "hi"}]).choices[0].message.content == "from api"
+        assert any("INSTALL-BRAIN-FALLBACK" in m for m in caplog.messages)   # every turn, not once at boot
+
+
+def test_a_cli_missing_from_the_probe_is_still_tried():
+    calls = []
+    b = B.install_brain("claude:opus", _Api(), [], runner=lambda spec, t: calls.append(spec) or "from opus")
+    assert b.complete([{"role": "user", "content": "hi"}]).choices[0].message.content == "from opus"
+    assert calls and calls[0].argv[0] == "claude"
 
 
 def test_no_spec_keeps_the_selected_brain():
