@@ -115,6 +115,19 @@ test("Arturo's badge is its actual brain: a picked brain first, else the service
   assert.equal(arturoProvider({ kind: 'runtime', runtime: 'claude' }, { provider: 'gemini' }), 'gemini');
 });
 
+test("Arturo's badge with no pick is the typed-turn default, not the install brain (an Opus chip under a Gemini badge)", async () => {
+  const { readFileSync } = await import('node:fs');
+  const install = { kind: 'api', provider: 'gemini' };
+  assert.equal(arturoProvider(install, null, { provider: 'claude', model: 'opus' }), 'claude');
+  assert.equal(arturoProvider(install, { provider: 'codex' }, { provider: 'claude', model: 'opus' }), 'codex');   // a pick still wins
+  assert.equal(arturoProvider(install, null, null), 'gemini');   // no typed default: the install brain, as before
+  // Both pages that set the badge hand it the typed default from the same health read.
+  for (const f of ['../components/Sidebar.tsx', '../pages/ArturoHome.tsx']) {
+    const src = readFileSync(new URL(f, import.meta.url), 'utf-8');
+    assert.match(src, /setArturoProvider\(arturoProvider\(\w+(?:\?\.brain|\.brain)?, brainChoice, (?:defaultTextBrain\(h\)|health\?\.text_default)\)\)/, f);
+  }
+});
+
 test('a reload draws saved looks from the first frame; the server then corrects this browser\'s copy', async () => {
   const { applyCachedLooks, readCachedLooks, writeCachedLooks, LOOKS_CACHE_KEY } = await import('./avatarLooks.ts');
   const m = new Map<string, string>();

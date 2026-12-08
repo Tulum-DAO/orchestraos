@@ -550,7 +550,7 @@ export default function ArturoHome() {
   const eff = brainChoice || textDefault ? 'CLI' : brain?.kind === 'runtime' ? 'CLI' : brain?.kind === 'api' ? 'API' : '';
   // Arturo's avatar works while a turn is in flight here or a call is live (agentState.ts adds its steps).
   useEffect(() => { setArturoActivity({ busy, inCall: call.inCall }); }, [busy, call.inCall]);
-  useEffect(() => { if (brain) setArturoProvider(arturoProvider(brain, brainChoice)); }, [brain, brainChoice]);
+  useEffect(() => { if (brain) setArturoProvider(arturoProvider(brain, brainChoice, health?.text_default)); }, [brain, brainChoice, health?.text_default]);
   useEffect(() => { if (health?.ok) applyAssistantName(health.assistant_name); }, [health]);
   useEffect(() => () => setArturoActivity({ busy: false, inCall: false }), []);
   const empty = turns.length === 0 && !call.inCall;

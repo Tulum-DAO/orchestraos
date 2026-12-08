@@ -19,12 +19,15 @@ export function avatarStateFor(status: string | undefined, hasPendingMenu: boole
 }
 
 /** Arturo's badge provider, from its actual brain: the brain picked on its page when there is one, else
- *  the brain its service reports (a CLI runtime by its runtime id, an API brain by its provider). Null when
+ *  what a typed turn with no pick answers on (/health `text_default`, the same brain the composer chip names),
+ *  else the brain its service reports (a CLI runtime by its runtime id, an API brain by its provider). Null when
  *  there is no brain yet, so no badge is shown rather than a guessed one. The voice-call vendor is not the
  *  brain and does not set it. */
 export function arturoProvider(brain: { kind?: string; runtime?: string; cli?: string; provider?: string } | null | undefined,
-                               choice?: { provider?: string } | null): string | null {
+                               choice?: { provider?: string } | null,
+                               textDefault?: { provider?: string } | null): string | null {
   if (choice?.provider) return choice.provider;
+  if (textDefault?.provider) return textDefault.provider;
   if (!brain || brain.kind === 'none') return null;
   if (brain.kind === 'runtime') return brain.runtime || brain.cli || null;
   return brain.provider || null;
