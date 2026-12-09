@@ -186,6 +186,8 @@ export function startReactDecider(deps: ReactDeciderDeps): { stop: () => void; o
       if (n <= 0) return [];
       const buf = Buffer.alloc(n);
       readSync(fd, buf, 0, n, t.offset);
+      // A read from the log's first byte: its first user text is the spawn brief, as the chat reads it (atStart).
+      const atStart = t.offset === 0 && !t.rest;
       t.offset += n;
       const chunk = t.rest + buf.toString('utf-8');
       const cut = chunk.lastIndexOf('\n');
@@ -193,7 +195,7 @@ export function startReactDecider(deps: ReactDeciderDeps): { stop: () => void; o
       t.rest = chunk.slice(cut + 1);
       const lines = chunk.slice(0, cut).split('\n').filter((l) => l.trim());
       const got = t.parser.full(lines);
-      return stampRefs(t.parser.finish(got.items, got.state, false), t.sid);
+      return stampRefs(t.parser.finish(got.items, got.state, atStart), t.sid);
     } catch { return []; } finally { if (fd >= 0) try { closeSync(fd); } catch { /* closed */ } }
   }
 

@@ -76,6 +76,16 @@ test('one reaction per operator message, as the agent, on the message the chat d
   assert.ok(!e.mine()[`${SID}~u-old#0`], 'backlog stays untouched');
 });
 
+test("a new session's first message (the spawn brief) is never reacted to", async () => {
+  const e = env();
+  writeFileSync(e.transcript, '');
+  e.user('u-brief', 'You are dev-seat-g2. Read /tmp/agent-init-dev-seat-g2.md and follow all instructions in it.');
+  await e.event('UserPromptSubmit');
+  e.user('u-1', 'deploy it');
+  await e.event('UserPromptSubmit');
+  assert.deepEqual(Object.keys(e.mine()), [`${SID}~u-1#0`]);
+});
+
 test('a message sent mid-turn (queued_command) is reacted to on its own line, found by the size beat', async () => {
   const e = env(() => ({ emoji: '👀', intent: 'work' }));
   await e.event('PreToolUse');
