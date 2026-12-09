@@ -206,7 +206,7 @@ def test_the_screen_is_read_again_under_the_send_locks(screen, monkeypatch):
     reads = [copy.deepcopy(m), dict(copy.deepcopy(m), selected_n=None)]
     monkeypatch.setattr(G, "_current_menu", lambda session: reads.pop(0) if reads else None)
     ok, info = G.menu_resume_keypress(SESSION, "3", expect_question=m["question"])
-    assert not ok and info["reason"] == "answer_in_terminal" and screen["sent"] == []
+    assert not ok and info["reason"] == "screen_moved" and screen["sent"] == []
 
 
 @pytest.mark.parametrize("fx", ["hooks_review", "trust_prompt"])
@@ -217,3 +217,35 @@ def test_the_live_menu_answer_path_never_keys_a_codex_menu(screen, fx):
     expect = {"question": m["question"], "options": [{"n": o["n"], "label": o["label"]} for o in m["options"]]}
     ok, info = G.menu_answer_live(SESSION, "2", expect)
     assert not ok and info["reason"] == "answer_in_terminal" and screen["sent"] == []
+
+
+
+@pytest.mark.parametrize("moved", ["highlight_unreadable", "gone", "other_screen"])
+def test_a_mismatch_found_at_the_keys_puts_the_card_back_to_pending(ledger, screen, monkeypatch, moved):
+    """The answer passed apply_answer's live check and was recorded; the screen changed before the resume held
+    the locks. No key is sent, and the card is pending again, not resume_failed (gate review of #890)."""
+    import approval_resume as AR
+    monkeypatch.setattr(AR, "_menu_transport", lambda: G)
+    rid, m = _card(ledger, "hooks_review")
+    screen["menu"] = m
+    r = G.apply_answer(ledger, rid, "option", option_n="3", fire=False, surface="phone", answered_by="operator")
+    assert r["ok"] and ledger.get(rid)["status"] == "answered"
+    screen["menu"] = {"highlight_unreadable": dict(copy.deepcopy(m), selected_n=None), "gone": None,
+                      "other_screen": menu("trust_prompt")}[moved]
+    AR._fire_menu_resume(ledger.get(rid), ledger, live_fn=lambda: {SESSION})
+    row = ledger.get(rid)
+    assert row["status"] == "pending" and not row.get("option_n") and not row.get("answered_at")
+    assert not row.get("resume_error") and screen["sent"] == []
+    screen["menu"] = m                                             # the prompt is back: the card answers again
+    r = G.apply_answer(ledger, rid, "option", option_n="3", fire=False, surface="phone", answered_by="operator")
+    assert r["ok"] and r["applied"]
+
+
+def test_taking_an_answer_back_needs_the_same_answer(ledger):
+    rid = ledger.create(from_agent=SESSION, question="q?", worker_kind="pane")
+    ledger.record_answer(rid, "approve", None, surface="phone", answered_by="operator")
+    at = ledger.get(rid)["answered_at"]
+    assert ledger.return_to_pending(rid, "2000-01-01T00:00:00Z") is False
+    assert ledger.get(rid)["status"] == "answered"
+    assert ledger.return_to_pending(rid, at) is True and ledger.get(rid)["status"] == "pending"
+    assert ledger.return_to_pending(rid, at) is False              # not answered any more

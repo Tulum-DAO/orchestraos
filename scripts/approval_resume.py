@@ -567,6 +567,14 @@ def _fire_menu_resume(row, store, *, live_fn=None, msg_send=None,
     # R7b telemetry: submit-tap -> menu-disappear for the in-agent-menu lane.
     # This is the measurement that isolates the menu_gone drop class to this lane.
     _log_delivery(row, lane, ok, reason=(None if ok else info.get("reason")))
+    if not ok and menu.get("menu_family") == "codex" \
+            and info.get("reason") in ("answer_in_terminal", "screen_moved", "menu_gone"):
+        # A codex card: no key was sent because the live screen no longer matches what was answered (gm
+        # msg_7c50fed1). The answer is taken back and the card is pending again: it is answered again if the
+        # prompt is still up, or resolved by the bridge's reconcile when it has left the screen. Never the R7b
+        # inject below: a codex startup dialog's pick is not a message for the agent.
+        store.return_to_pending(rid, row.get("answered_at"))
+        return
     if ok:
         store.ack(rid)                                # answered -> resumed
     elif info.get("reason") in ("menu_gone", "no_menu"):

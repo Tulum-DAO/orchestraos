@@ -5966,7 +5966,7 @@ def _codex_menu_keypress(session, key, expect_question, first_read=None):
                 return False, {"reason": "menu_gone"}
             keys = codex_menu_contract.keys_for(live, key)
             if keys is None:
-                return False, {"reason": "answer_in_terminal"}        # fail-closed: zero keys
+                return False, {"reason": "screen_moved"}              # fail-closed: zero keys, card back to pending
             r = _tmux("send-keys", "-t", _st(session), *keys)
             if r.returncode != 0:
                 return False, {"reason": "send_failed"}
