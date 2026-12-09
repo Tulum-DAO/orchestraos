@@ -81,6 +81,11 @@ def build_menu_payload(capture: dict, source_session: str) -> dict:
         payload["answer_in_terminal"] = True
         if capture.get("menu_family"):
             payload["menu_family"] = capture["menu_family"]
+    elif capture.get("codex_screen"):
+        # A codex screen with a proven key contract (codex_menu_contract): its card takes an answer, which the
+        # gateway checks against the live screen. Its options carry a `detail` saying what each one does.
+        payload["menu_family"] = "codex"
+        payload["codex_screen"] = capture["codex_screen"]
     # Menu-level multi-select structure : a checkbox/multi-tab
     # AskUserQuestion carries these so the app knows to render toggles + Submit
     # (and the gateway knows the submit-tab nav). All additive — a single-select

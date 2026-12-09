@@ -1409,6 +1409,24 @@ class ApprovalStore:
             if isinstance(menu, dict) and menu.get("walk_complete") and menu.get("parts"):
                 return menu
         return None
+    def return_to_pending(self, rid, answered_at):
+        """Undo an answer that was never delivered and must not be: answered|resumed -> pending, the answer
+        columns cleared, only while the row still holds THAT answer (answered_at compare-and-set). For a codex
+        menu card whose live screen stopped matching between the answer and its keys (gm msg_7c50fed1: no key,
+        the card stays pending). notified_at is kept, so nothing is pushed again; resume_attempts restarts at 0, so a
+        re-answered card never inherits a watchdog escalation. Returns True when reverted."""
+        c = self._conn()
+        try:
+            cols = _cols(c, "approval_requests")
+            clear = [k for k in _REPUSH_CLEAR if k in cols and k not in ("notified_at", "notify_skipped")]
+            sets = ", ".join(["status='pending'", "resume_attempts=0"] + [f"{k}=NULL" for k in clear])
+            res = c.execute(f"UPDATE approval_requests SET {sets} WHERE id=? AND status IN ('answered','resumed') "
+                            f"AND answered_at IS ?", [rid, answered_at])
+            c.commit()
+            return res.rowcount == 1
+        finally:
+            c.close()
+
     def mark_resume_failed(self, rid, error):
         """Menu rows (§1a): a resume phase failed — record the honest error,
         never a silent half-submit. Terminal; watchdog never re-fires."""

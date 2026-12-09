@@ -15,3 +15,8 @@ allowance is removed; nothing else is edited.
 | `update_prompt_0.153.4.pane.txt` | Startup "Update available! 0.153.4 -> 0.162.1" menu; `› 1. Update now` is the Enter default. Seats launch with `-c check_for_update_on_startup=false` (docs/INSTALL.md "Codex seats and updates"). |
 | `hooks_review_0.153.4.pane.*` | Startup "Hooks need review" dialog (`› 1. Review hooks` / `2. Trust all and continue` / `3. Continue without trusting (hooks won't run)`), shown when a hook is new or changed. Captured 2026-12-09 from a lab pane (80x24) on the host's codex-cli 0.153.4, started in a scratch project with one new `SessionStart` hook; the dialog was not answered. Bridged as a card no device may answer (answer in the terminal). |
 | `starting_mcp_0.153.4.pane.txt` | About 1 s after start with an MCP server configured: `• Starting MCP servers (1/2): codex_apps (0s • esc to interrupt)`. Boot waits this out. |
+
+Key contract, measured 2026-12-09 on a lab pane (codex-cli 0.153.4) for the trust and hooks-review dialogs: a digit for
+an option other than the highlighted one selects and confirms it at once, a digit for the highlighted option does
+nothing, and Enter confirms the highlighted option. `scripts/codex_menu_contract.py` holds which screens and options a
+person may answer from a device on that contract. The update prompt is never one of them.

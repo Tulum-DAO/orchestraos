@@ -38,18 +38,22 @@ def lines(name):
 
 # --- the detector ---------------------------------------------------------------------------
 
-@pytest.mark.parametrize("fx,labels,kind", [
-    ("trust_prompt", ["Yes, continue", "No, quit"], "yes_no"),
-    ("update_prompt", ["Update now (runs `npm install -g @openai/codex`)", "Skip", "Skip until next version"], "options"),
+@pytest.mark.parametrize("fx,labels,kind,screen", [
+    ("trust_prompt", ["Yes, continue", "No, quit"], "yes_no", "dir_trust"),
+    ("update_prompt", ["Update now (runs `npm install -g @openai/codex`)", "Skip", "Skip until next version"], "options",
+     None),
     ("hooks_review", ["Review hooks", "Trust all and continue", "Continue without trusting (hooks won't run)"],
-     "options"),
+     "options", "hooks_review"),
 ])
-def test_a_real_codex_menu_is_seen_and_marked_answer_in_terminal(fx, labels, kind):
+def test_a_real_codex_menu_is_seen_and_marked(fx, labels, kind, screen):
+    """Every codex menu is seen. A screen with a proven key contract is stamped with it; any other stays
+    answer-in-terminal (the update prompt: its option 1 runs npm install -g)."""
     m = AS.parse_pending_menu(lines(fx), now=0, runtime="codex")
     assert m is not None, "a codex menu must be visible on the surfaces, not silently absent"
     assert [o["label"] for o in m["options"]] == labels and m["kind"] == kind
-    assert m["selected_n"] == "1"
-    assert m["menu_family"] == "codex" and m["answer_in_terminal"] is True
+    assert m["selected_n"] == "1" and m["menu_family"] == "codex"
+    assert m.get("codex_screen") == screen
+    assert (m.get("answer_in_terminal") is True) == (screen is None)
 
 
 @pytest.mark.parametrize("fx", ["trust_prompt", "update_prompt"])
@@ -75,7 +79,7 @@ def test_an_unknown_runtime_showing_the_codex_cursor_reads_a_codex_menu(fx, labe
     claude menu with option 1 eaten into the question that a device could answer with claude keys (gm msg_93f757f7)."""
     m = AS.parse_pending_menu(lines(fx), now=0, runtime=None)
     assert [o["label"] for o in m["options"]] == labels
-    assert m["menu_family"] == "codex" and m["answer_in_terminal"] is True
+    assert m["menu_family"] == "codex" and (m.get("answer_in_terminal") is True or m.get("codex_screen"))
     assert G._terminal_only(m) is True and G._menu_card_key(SESSION, m) is not None
 
 
@@ -105,7 +109,7 @@ class _Store:
         return f"apr_{len(self.created)}"
 
 
-@pytest.mark.parametrize("fx", ["trust_prompt", "update_prompt", "hooks_review"])
+@pytest.mark.parametrize("fx", ["update_prompt"])
 def test_a_codex_menu_becomes_a_card_no_device_can_answer(fx):
     """Card yes: every real codex dialog is filed, with its question and every option, flagged answer-in-terminal
     with the gateway's own sentence (the surfaces show it in place of answer buttons)."""
@@ -144,7 +148,7 @@ def _file(store, menu):
     return rid
 
 
-@pytest.mark.parametrize("fx", ["trust_prompt", "update_prompt", "hooks_review"])
+@pytest.mark.parametrize("fx", ["update_prompt"])
 def test_keys_no_an_answer_to_a_codex_card_is_refused_and_records_nothing(ledger, fx):
     """Keys no: a pick sent to the card anyway (a client that does not read the flag, a stale tap) is refused before
     any state changes; the card stays pending while the prompt waits on the seat's screen. 423, never 409 (the web
