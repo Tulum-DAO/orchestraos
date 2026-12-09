@@ -4,11 +4,16 @@ Codex draws its menu cursor as '›' (U+203A). The detector only knew Claude's '
 Codex menu produced no pending_menu at all, and the gateway's fallback imported a codex_menu_parser
 module this repo never shipped, inside a bare `except: pass`: it silently did nothing. Codex seats run
 `--yolo`, so they raise no command-approval prompts; the menus they can still meet have no answer
-contract proven on the real CLI. So: the detector now SEES a codex menu (real captures below), marks it
-answer-in-terminal, the bridge makes no card, and every gateway answer path refuses with zero keys.
+contract proven on the real CLI. So: the detector SEES a codex menu (real captures below) and marks it
+answer-in-terminal; every gateway answer path refuses it with zero keys.
 
-Real captures (codex-cli 0.153.4, gate container): fixtures/codex/trust_prompt_0.153.4.pane.txt,
-fixtures/codex/update_prompt_0.153.4.pane.txt.
+CARD YES, KEYS NO (gm msg_6a89cd64, Shaw: every in-agent menu is a card): the bridge files a codex menu as a card
+that shows what the seat is asking and its options, flagged answer_in_terminal with the gateway's sentence, so the
+surfaces draw no answer buttons; an answer sent to that card anyway is refused before anything is recorded.
+
+Real captures (codex-cli 0.153.4): fixtures/codex/trust_prompt_0.153.4.pane.txt,
+fixtures/codex/update_prompt_0.153.4.pane.txt (gate container), fixtures/codex/hooks_review_0.153.4.pane.*
+(the startup "Hooks need review" dialog, a lab pane).
 """
 import asyncio
 import importlib.util
@@ -18,6 +23,7 @@ from pathlib import Path
 import pytest
 
 import scripts.watch_gateway as G
+from scripts import menu_bridge as BR
 from scripts import menu_bridge_core as MB
 
 HERE = Path(__file__).resolve().parent
@@ -35,6 +41,8 @@ def lines(name):
 @pytest.mark.parametrize("fx,labels,kind", [
     ("trust_prompt", ["Yes, continue", "No, quit"], "yes_no"),
     ("update_prompt", ["Update now (runs `npm install -g @openai/codex`)", "Skip", "Skip until next version"], "options"),
+    ("hooks_review", ["Review hooks", "Trust all and continue", "Continue without trusting (hooks won't run)"],
+     "options"),
 ])
 def test_a_real_codex_menu_is_seen_and_marked_answer_in_terminal(fx, labels, kind):
     m = AS.parse_pending_menu(lines(fx), now=0, runtime="codex")
@@ -51,6 +59,14 @@ def test_other_runtimes_parse_exactly_as_before(fx, rt):
     assert AS.parse_pending_menu(lines(fx), now=0, runtime=rt) is None
 
 
+@pytest.mark.parametrize("rt", [None, "claude", "gemini"])
+def test_other_runtimes_never_read_the_hooks_dialog_as_a_codex_menu(rt):
+    """The hooks dialog's unselected options ("  2. ...") match the shared option pattern, so another runtime reads
+    a menu there, as it always did; the codex flags (and so the card's terminal-only state) stay codex-only."""
+    m = AS.parse_pending_menu(lines("hooks_review"), now=0, runtime=rt)
+    assert not (m or {}).get("menu_family") and not (m or {}).get("answer_in_terminal")
+
+
 def test_parse_status_hands_the_runtime_to_the_menu_parser():
     raw = "\n".join(lines("trust_prompt"))
     assert AS.parse_status(raw)["pending_menu"] is None
@@ -60,9 +76,73 @@ def test_parse_status_hands_the_runtime_to_the_menu_parser():
 
 # --- the bridge -----------------------------------------------------------------------------
 
-def test_the_bridge_never_makes_a_card_from_a_codex_menu():
-    m = AS.parse_pending_menu(lines("update_prompt"), now=0, runtime="codex")
-    assert MB.should_bridge("idle", m, first_seen_ts=0, now=60) is False
+class _Store:
+    def __init__(self):
+        self.created = []
+
+    def create(self, **kw):
+        self.created.append(kw)
+        return f"apr_{len(self.created)}"
+
+
+@pytest.mark.parametrize("fx", ["trust_prompt", "update_prompt", "hooks_review"])
+def test_a_codex_menu_becomes_a_card_no_device_can_answer(fx):
+    """Card yes: every real codex dialog is filed, with its question and every option, flagged answer-in-terminal
+    with the gateway's own sentence (the surfaces show it in place of answer buttons)."""
+    m = AS.parse_pending_menu(lines(fx), now=0, runtime="codex")
+    assert MB.should_bridge("idle", m, first_seen_ts=0, now=60) is True
+    store = _Store()
+    assert BR.bridge_one(store, SESSION, m, first_seen_ts=0, now=60, state="idle") == "apr_1"
+    row = store.created[0]
+    assert row["kind"] == "menu" and row["question"] == m["question"]
+    assert row["options"] == [o["label"] for o in m["options"]]
+    card = row["menu"]
+    assert card["answer_in_terminal"] is True and card["menu_family"] == "codex"
+    assert "Codex" in card["answer_in_terminal_reason"] and "terminal" in card["answer_in_terminal_reason"]
+    assert row["op_key"] == G._menu_card_key(SESSION, m)
+
+
+def test_control_a_claude_menu_card_carries_no_terminal_flag():
+    m = {"kind": "options", "question": "Which?", "options": [{"n": "1", "label": "A"}, {"n": "2", "label": "B"}]}
+    store = _Store()
+    assert BR.bridge_one(store, SESSION, m, first_seen_ts=0, now=60, state="idle") == "apr_1"
+    card = store.created[0]["menu"]
+    assert not {"answer_in_terminal", "answer_in_terminal_reason", "menu_family"} & set(card)
+
+
+@pytest.fixture
+def ledger(tmp_path):
+    from approval_schema import ApprovalStore
+    store = ApprovalStore(db_path=str(tmp_path / "approvals.db"))
+    store.migrate()
+    return store
+
+
+def _file(store, menu):
+    rid = BR.bridge_one(store, SESSION, menu, first_seen_ts=0, now=60, state="idle")
+    assert rid and store.get(rid)["status"] == "pending"
+    return rid
+
+
+@pytest.mark.parametrize("fx", ["trust_prompt", "update_prompt", "hooks_review"])
+def test_keys_no_an_answer_to_a_codex_card_is_refused_and_records_nothing(ledger, fx):
+    """Keys no: a pick sent to the card anyway (a client that does not read the flag, a stale tap) is refused before
+    any state changes; the card stays pending while the prompt waits on the seat's screen. 423, never 409 (the web
+    reads 409 as "already answered")."""
+    rid = _file(ledger, AS.parse_pending_menu(lines(fx), now=0, runtime="codex"))
+    r = G.apply_answer(ledger, rid, "option", option_n="1", fire=True, surface="phone", answered_by="operator")
+    assert r["ok"] is False and r["status"] == 423 and r["reason"] == "answer_in_terminal"
+    assert "Codex" in r["error"] and "terminal" in r["error"]
+    assert "resume_row" not in r
+    row = ledger.get(rid)
+    assert row["status"] == "pending" and not row.get("option_n") and not row.get("answered_at")
+
+
+def test_control_a_claude_menu_card_still_takes_an_answer(ledger):
+    rid = _file(ledger, {"kind": "options", "question": "Which?",
+                         "options": [{"n": "1", "label": "A"}, {"n": "2", "label": "B"}]})
+    r = G.apply_answer(ledger, rid, "option", option_n="1", fire=False, surface="phone", answered_by="operator")
+    assert r["ok"] is True and r["applied"] is True and ledger.get(rid)["status"] == "answered"
 
 
 def test_control_a_claude_options_menu_still_bridges():
@@ -133,7 +213,7 @@ def test_the_ledger_answer_paths_refuse_a_codex_menu_with_zero_keys(screen):
     assert screen["sent"] == []
 
 
-@pytest.mark.parametrize("fx", ["trust_prompt", "update_prompt"])
+@pytest.mark.parametrize("fx", ["trust_prompt", "update_prompt", "hooks_review"])
 def test_an_armed_batch_submit_refuses_a_codex_menu_with_zero_keys(fx):
     """/agent-key submit -> durable_first_batch_submit -> menu_batch_submit(armed=True) whenever a
     pending row exists for the session; a STALE row (written before the seat ran codex, or by a
@@ -151,7 +231,7 @@ def test_an_armed_batch_submit_refuses_a_codex_menu_with_zero_keys(fx):
     assert sent == []
 
 
-@pytest.mark.parametrize("fx", ["trust_prompt", "update_prompt"])
+@pytest.mark.parametrize("fx", ["trust_prompt", "update_prompt", "hooks_review"])
 def test_an_armed_single_submit_refuses_a_codex_menu_with_zero_keys(fx):
     menu = AS.parse_pending_menu(lines(fx), now=0, runtime="codex")
     sent = []
@@ -175,7 +255,7 @@ def test_control_a_claude_menu_still_reaches_the_batch_replay():
 
 
 def test_every_codex_menu_kind_is_terminal_only():
-    for fx in ("trust_prompt", "update_prompt"):
+    for fx in ("trust_prompt", "update_prompt", "hooks_review"):
         m = AS.parse_pending_menu(lines(fx), now=0, runtime="codex")
         assert G._terminal_only(m) is True
         assert "Codex" in G._terminal_only_reason(m)

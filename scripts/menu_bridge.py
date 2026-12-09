@@ -328,6 +328,10 @@ def bridge_one(store, source_session, capture, first_seen_ts, now, state,
     # menu dict; we stamp in place before persisting.
     from watch_gateway import stamp_input_kinds
     stamp_input_kinds(payload)
+    if payload.get("answer_in_terminal"):
+        # The gateway's own sentence (one source): the surfaces show it verbatim in place of answer buttons.
+        from watch_gateway import _terminal_only_reason
+        payload["answer_in_terminal_reason"] = _terminal_only_reason(payload)
     op_key = core.menu_op_key(source_session, capture["question"], capture.get("context") or "")
     if not _has_pending_card(store, op_key):
         _fill_full_question(source_session, capture, payload)

@@ -74,6 +74,13 @@ def build_menu_payload(capture: dict, source_session: str) -> dict:
         "source_session": source_session,
         "captured_at": capture.get("captured_at"),
     }
+    # Answer-in-terminal (every codex menu): the card shows the question and its options but no device may
+    # answer it. The surfaces read menu.answer_in_terminal (+ its reason, stamped by the bridge layer) and
+    # draw no answer buttons. Additive: absent on every other menu, so those payloads are unchanged.
+    if capture.get("answer_in_terminal") is True:
+        payload["answer_in_terminal"] = True
+        if capture.get("menu_family"):
+            payload["menu_family"] = capture["menu_family"]
     # Menu-level multi-select structure : a checkbox/multi-tab
     # AskUserQuestion carries these so the app knows to render toggles + Submit
     # (and the gateway knows the submit-tab nav). All additive — a single-select
@@ -135,12 +142,10 @@ def should_bridge(
     # AUQ is kind='options' and keeps bridging .
     if isinstance(pending_menu, dict) and pending_menu.get("kind") == "permission":
         return False
-    # CODEX-FAIL-CLOSED (gm msg_325ca9bf): a codex menu (detector stamps menu_family='codex' +
-    # answer_in_terminal) never becomes a durable, device-answerable card. The live status still
-    # shows it, marked "answer in the terminal", and every gateway answer path refuses keys for it.
-    if isinstance(pending_menu, dict) and (pending_menu.get("menu_family") == "codex"
-                                           or pending_menu.get("answer_in_terminal") is True):
-        return False
+    # A codex menu (the detector stamps menu_family='codex' + answer_in_terminal) DOES bridge: every
+    # in-agent menu is a card. Its card carries answer_in_terminal (build_menu_payload), so the surfaces
+    # draw no answer buttons, and every gateway answer path still refuses keys for it (fail-closed for
+    # keys until a codex screen has a real fixture and a proven answer contract).
     if state in _NON_BRIDGE_STATES:
         return False
     return (now - first_seen_ts) >= debounce_s

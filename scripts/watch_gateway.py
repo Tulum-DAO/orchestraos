@@ -967,14 +967,14 @@ def _perm_digest(session, question, context=""):
 def _menu_card_key(session, capture):
     """The op_key menu_bridge files this menu's card under, so a client can tie the live menu to its card by id,
     not by question text (gm msg_a03c24a8). Keyed on the detector's own capture, as the bridge keys it. None for a
-    menu kind the bridge never files (a permission prompt: its id is instance_id; a codex or answer-in-terminal
-    menu) and for part 2+ of a multi-part question, whose question is not the one its card was keyed on. A key can
+    menu kind the bridge never files (a permission prompt: its id is instance_id) and for part 2+ of a multi-part
+    question, whose question is not the one its card was keyed on. A codex or other answer-in-terminal menu IS filed,
+    as a card no device may answer. A key can
     still match no pending row (the bridge skipped that seat, or re-uses an answered row inside its re-card guard):
     a client links only to a PENDING card with this op_key."""
     if not isinstance(capture, dict) or not capture.get("question"):
         return None
-    if capture.get("kind") == "permission" or capture.get("menu_family") == "codex" \
-            or capture.get("answer_in_terminal") is True or (capture.get("part_index") or 0) > 0:
+    if capture.get("kind") == "permission" or (capture.get("part_index") or 0) > 0:
         return None
     from menu_bridge_core import menu_op_key
     return menu_op_key(session, capture["question"], capture.get("context") or "")
@@ -1506,6 +1506,13 @@ def apply_answer(store, rid, answer, *, text=None, option_n=None,
     # §1a option answers ({answer:"option", option_n, answer_text?}) validate
     # against the row's captured menu BEFORE any state changes.
     resolved_option_n = None
+    # An answer-in-terminal menu card (every codex menu) shows its question and options so the person knows what the
+    # seat is asking, but no device may answer it: recording the pick would close the card while the prompt still
+    # waits on the seat's screen, and the resume would press no key (fail-closed). Refused before any state change;
+    # the card stays waiting until the prompt leaves the screen. 423, not 409: 409 reads as "already answered".
+    if _r0 is not None and _r0.get("kind") == "menu" and _terminal_only(_menu(_r0) or {}):
+        return {"ok": False, "status": 423, "error": _terminal_only_reason(_menu(_r0) or {}),
+                "reason": "answer_in_terminal", "id": rid}
     if answer == "option":
         resolved_option_n = option_n
         at = str(answer_text).strip() if answer_text is not None else None
@@ -1759,8 +1766,9 @@ async def handle_answer(request):
                           device=_answer_device(request), caller=lambda: _http_caller(request))
     if not result["ok"]:
         body = {"ok": False, "error": result["error"]}
-        if result.get("why"):
-            body["why"] = result["why"]
+        for k in ("why", "reason"):
+            if result.get(k):
+                body[k] = result[k]
         return _json(body, status=result["status"])
     if surface == "notification" and not result["applied"] and not result.get("snoozed"):
         # A notification button answering a card that is no longer waiting: 409 (the apps read it as "already

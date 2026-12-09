@@ -94,12 +94,21 @@ def test_one_question_about_two_things_gets_two_ids(screen):
     assert _served(screen, b)["op_key"] == _card_key(b)
 
 
-@pytest.mark.parametrize("menu", [_perm("echo safe"), dict(QUESTION, menu_family="codex"),
-                                  dict(QUESTION, answer_in_terminal=True)],
-                         ids=["permission", "codex", "answer-in-terminal"])
-def test_a_menu_the_bridge_never_files_has_no_id(screen, menu):
+def test_a_menu_the_bridge_never_files_has_no_id(screen):
+    menu = _perm("echo safe")
     assert mb.bridge_one(_FakeStore(), SESSION, dict(menu), 0, 100, "working") is None
     assert "op_key" not in _served(screen, menu)
+
+
+@pytest.mark.parametrize("menu", [dict(QUESTION, menu_family="codex", answer_in_terminal=True),
+                                  dict(QUESTION, answer_in_terminal=True)],
+                         ids=["codex", "answer-in-terminal"])
+def test_an_answer_in_terminal_menu_is_filed_and_carries_its_cards_id(screen, menu):
+    """Every in-agent menu is a card (gm msg_6a89cd64): a codex menu is filed too, as a card no device may answer,
+    and the live menu links to it by the same op_key."""
+    store = _FakeStore()
+    assert mb.bridge_one(store, SESSION, dict(menu), 0, 100, "working") is not None
+    assert _served(screen, menu)["op_key"] == _card_key(menu)
 
 
 def test_a_later_part_of_a_multi_part_question_has_no_id(screen):
