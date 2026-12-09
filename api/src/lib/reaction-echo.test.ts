@@ -6,9 +6,9 @@
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, readFileSync } from 'fs';
-import { tmpdir } from 'os';
+import { mkdirSync, readFileSync } from 'fs';
 import { join } from 'path';
+import { testTmpDir } from './testTmp.js';
 import { ReactionStore } from './reactions-store.js';
 import { stripReactionEchoes, storeReactedRefs, withoutLeadingCopies } from './reaction-echo.js';
 
@@ -58,7 +58,7 @@ test('emoji-only reply kept; repeated copies and light punctuation go; FE0F coun
 });
 
 test("each strip is logged once per reply, never with text; the store lookup is the seat root's agent reactions only", () => {
-  const orch = mkdtempSync(join(tmpdir(), 'echo-'));
+  const orch = testTmpDir('echo-');
   mkdirSync(join(orch, 'state'), { recursive: true });
   const store = new ReactionStore(join(orch, 'state', 'reactions.db'));
   store.toggle({ surface: 'agent-chat', conv: 'gm', ref: 'u1', reactor: { kind: 'agent', id: 'gm' } }, '😎');

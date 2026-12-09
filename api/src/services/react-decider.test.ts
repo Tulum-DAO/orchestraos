@@ -8,9 +8,9 @@
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, writeFileSync, appendFileSync, readFileSync, existsSync } from 'fs';
-import { tmpdir } from 'os';
+import { mkdirSync, writeFileSync, appendFileSync, readFileSync, existsSync } from 'fs';
 import { join } from 'path';
+import { testTmpDir } from '../lib/testTmp.js';
 import { ReactionStore, type ReactionChange } from '../lib/reactions-store.js';
 import { startReactDecider, frustrated, guard, reactable, sensitive, FALLBACK, type Decide, type DecideInput, type Decision } from './react-decider.js';
 import { modelDecider, parseDecision, systemPrompt } from './react-decider-model.js';
@@ -19,7 +19,7 @@ const SID = 'sess-1111';
 const T0 = Date.parse('2026-12-09T02:00:00.000Z');
 
 function env(answer: (i: DecideInput) => Partial<Decision> | null = () => ({ emoji: '🫡', intent: 'work' })) {
-  const orch = mkdtempSync(join(tmpdir(), 'react-decider-'));
+  const orch = testTmpDir('react-decider-');
   const panes = join(orch, 'state', 'agent-events', 'panes');
   mkdirSync(panes, { recursive: true });
   const transcript = join(orch, 't.jsonl');
@@ -237,7 +237,7 @@ test('parseDecision: JSON, a wrapped object, and "null" spelled as text', () => 
 });
 
 function keyDir(): string {
-  const orch = mkdtempSync(join(tmpdir(), 'react-keys-'));
+  const orch = testTmpDir('react-keys-');
   writeFileSync(join(orch, '.env.secrets'), 'OPENAI_API_KEY=fake-openai\nGEMINI_API_KEY="fake-gemini"\n');  // pragma: allowlist secret
   return orch;
 }
