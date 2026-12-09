@@ -22,6 +22,7 @@ On top of the existing layer (each has a test and a sabotage):
 """
 import importlib.util
 import json
+import logging
 import re
 import time
 import uuid
@@ -29,8 +30,14 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from . import protocol
-from .. import call_tool_lines
+from .. import call_tool_lines, spelled
 from .tool_ledger import ToolLedger
+
+log = logging.getLogger("arturo-native")
+# Every refusal says so in words the model cannot read as "under way" (call native-0471b8d5e301: spawn_agent was refused
+# and Arturo said "I'm starting a seat called research-acme" 6 s later).
+NOT_RUN = (" It did NOT run: never say it is starting, under way or done. Say it has not happened yet, and that you'll ask "
+           "gm to do it if the caller wants it.")
 
 PRINCIPAL_KEYS = frozenset({"principal", "user", "user_id", "tenant", "tenant_id", "device", "device_id",
                             "as_user", "on_behalf_of", "owner", "caller", "identity", "scope", "scopes"})
@@ -153,6 +160,7 @@ class ArturoTools:
         self.executor = executor or ProxyExecutor()
         self.spoken_fn = spoken_fn or (lambda conversation_id: "")
         self.user_fn = lambda conversation_id: ""
+        self.spellings_fn = lambda conversation_id: {}     # names the caller spelled in this call: heard -> spelled
         self.thread_fn = lambda conversation_id: ""   # the chat thread the call was placed from (the server sets it)
         self._fenced = set()                     # conversations whose current turn has had a tool result
         self._turn_start = {}                    # conversation -> when the caller's current turn began (new_turn)
@@ -197,9 +205,11 @@ class ArturoTools:
         """The one entry point for a model-requested call. Returns the JSON-able function_call_output. Never raises for
         a model error: the model gets a refusal it can say out loud."""
         def refuse(code, detail):
+            conv = getattr(binding, "conversation_id", None)
             self.trace.append({"call_id": tool_call_id, "name": name, "decision": "refused", "error": code,
-                               "conversation_id": getattr(binding, "conversation_id", None)})
-            return {"ok": False, "error": code, "detail": detail}
+                               "conversation_id": conv})
+            log.info(f"native {conv}: TOOL-REFUSED {name} {tool_call_id} {code}")
+            return {"ok": False, "error": code, "detail": detail + NOT_RUN}
 
         if not isinstance(binding, SessionBinding):
             raise TypeError("execute() needs the server-made SessionBinding")
@@ -218,6 +228,7 @@ class ArturoTools:
         # top-level keys only: the proxy's tools take no principal argument at any depth (it comes from _TEAM_TURN)
         if PRINCIPAL_KEYS & {k.lower() for k in args}:
             return refuse("PRINCIPAL_IN_ARGS", "the caller identity comes from the session, not from arguments")
+        args = spelled.apply_args(args, self.spellings_fn(binding.conversation_id))   # "Marrow, M O R R O W" -> Morrow
         if name == "inject_message" and _PANE_COMMAND.match(str(args.get("message", ""))):
             return refuse("NOT_A_MESSAGE", "Typing a command into a seat is not a voice action.")
         fenced = binding.conversation_id in self._fenced
@@ -255,7 +266,8 @@ class ArturoTools:
         if result.get("error") in ("SPAWN_CAP",):
             self.trace.append({"call_id": tool_call_id, "name": name, "decision": "refused", "error": "SPAWN_CAP",
                                "conversation_id": binding.conversation_id})
-            return result
+            log.info(f"native {binding.conversation_id}: TOOL-REFUSED {name} {tool_call_id} SPAWN_CAP")
+            return dict(result, detail=str(result.get("detail") or "") + NOT_RUN)
         self._fenced.add(binding.conversation_id)        # a result is in this turn now (G1')
         self.trace.append({"call_id": tool_call_id, "name": name, "decision": "duplicate" if dup else "executed",
                            "ok": result.get("ok"), "conversation_id": binding.conversation_id})
@@ -337,7 +349,7 @@ class ArturoTools:
                 return True
             if kind[1:] == ("message", "ask") and self._gm_reached(conversation_id, since):
                 return True
-            return bool(ok & CLAIM_BACKERS.get(kind[1], frozenset()))
+            return bool(ok & backers_for(kind))
         return bool(ok)
 
     def _gm_reached(self, conversation_id, since):
@@ -363,6 +375,16 @@ CLAIM_BACKERS = {
     # focus_entity only moves the screen's focus: it fixes nothing (review round 4)
     "fix": frozenset({"gm_command", "inject_message", "spawn_agent", "answer_menu", "research"}),
 }
+SEAT_BACKERS = frozenset({"spawn_agent"})
+
+
+def backers_for(kind):
+    """The tools whose success backs an action claim: a start that names a seat or agent needs spawn_agent itself."""
+    if kind[1:] == ("start", "seat"):
+        return SEAT_BACKERS
+    return CLAIM_BACKERS.get(kind[1], frozenset())
+
+
 # A successful spending WRITE ("Spent $12 at Chipotle", "Marked Rent paid") backs "I've saved / added / updated it". A
 # guard's question is not a success (ok false), so "I saved it" after a duplicate question stays unbacked.
 SPENDING_BACKS = frozenset({"save", "fix"})
