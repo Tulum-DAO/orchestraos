@@ -207,3 +207,13 @@ def test_the_screen_is_read_again_under_the_send_locks(screen, monkeypatch):
     monkeypatch.setattr(G, "_current_menu", lambda session: reads.pop(0) if reads else None)
     ok, info = G.menu_resume_keypress(SESSION, "3", expect_question=m["question"])
     assert not ok and info["reason"] == "answer_in_terminal" and screen["sent"] == []
+
+
+@pytest.mark.parametrize("fx", ["hooks_review", "trust_prompt"])
+def test_the_live_menu_answer_path_never_keys_a_codex_menu(screen, fx):
+    """/menu-answer answers the live screen with no person check: a codex menu is answered only from its card."""
+    m = menu(fx)
+    screen["menu"] = m
+    expect = {"question": m["question"], "options": [{"n": o["n"], "label": o["label"]} for o in m["options"]]}
+    ok, info = G.menu_answer_live(SESSION, "2", expect)
+    assert not ok and info["reason"] == "answer_in_terminal" and screen["sent"] == []

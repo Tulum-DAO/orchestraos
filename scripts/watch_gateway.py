@@ -12515,6 +12515,9 @@ def menu_answer_live(session, option_n, expect, *, read_fn=None, press_fn=None):
     menu = stamp_input_kinds(dict(menu))
     if menu.get("kind") == "permission":
         return False, {"reason": "permission_menu"}
+    if menu.get("menu_family") == "codex":
+        # A codex menu is answered only from its card (apply_answer checks the person and the live screen first).
+        return False, {"reason": "answer_in_terminal"}
     if menu.get("ambiguous_options"):
         return False, {"reason": "ambiguous_options"}
     parts = menu.get("parts") or []
