@@ -1022,6 +1022,16 @@ _ANSWER_IN_TERMINAL_CODEX = ("Codex is asking this on its own screen. Answering 
                              "open its web terminal).")
 
 
+# A codex screen with a proven key contract (codex_menu_contract.SCREENS) is answered from its CARD, where the answer
+# is checked against the live screen and verified by effect; the live-screen paths (/agent-key) stay terminal-only.
+_ANSWER_ON_CARD_CODEX = ("Codex is asking this on its own screen. Answer it on its card in Approvals, or in the "
+                         "terminal (attach to the seat, or open its web terminal).")
+_CODEX_OPTION_IN_TERMINAL = ("This option opens a Codex screen a device cannot answer yet, so pick it in the "
+                             "terminal (attach to the seat, or open its web terminal).")
+_CODEX_SCREEN_MOVED = ("The Codex prompt on that seat's screen no longer matches this card, so nothing was sent. "
+                       "The card stays open; answer it in the terminal if it does not update.")
+
+
 def _terminal_only(menu) -> bool:
     """A menu no device may answer: a permission prompt with no command shown, or ANY codex menu
     (the detector stamps codex menus menu_family='codex' + answer_in_terminal; fail-closed until a
@@ -1031,8 +1041,9 @@ def _terminal_only(menu) -> bool:
 
 
 def _terminal_only_reason(menu) -> str:
-    return _ANSWER_IN_TERMINAL_CODEX if isinstance(menu, dict) and menu.get("menu_family") == "codex" \
-        else _ANSWER_IN_TERMINAL
+    if isinstance(menu, dict) and menu.get("menu_family") == "codex":
+        return _ANSWER_ON_CARD_CODEX if menu.get("codex_screen") else _ANSWER_IN_TERMINAL_CODEX
+    return _ANSWER_IN_TERMINAL
 
 
 def _perm_pseudo_row(session, menu):
@@ -1510,8 +1521,26 @@ def apply_answer(store, rid, answer, *, text=None, option_n=None,
     # seat is asking, but no device may answer it: recording the pick would close the card while the prompt still
     # waits on the seat's screen, and the resume would press no key (fail-closed). Refused before any state change;
     # the card stays waiting until the prompt leaves the screen. 423, not 409: 409 reads as "already answered".
-    if _r0 is not None and _r0.get("kind") == "menu" and _terminal_only(_menu(_r0) or {}):
-        return {"ok": False, "status": 423, "error": _terminal_only_reason(_menu(_r0) or {}),
+    _card = (_menu(_r0) or {}) if _r0 is not None and _r0.get("kind") == "menu" else None
+    if _card is not None and _card.get("menu_family") == "codex" and not _card.get("answer_in_terminal") \
+            and _card.get("codex_screen") and _r0.get("status") == "pending":
+        # A codex screen with a proven key contract: answerable by a PERSON, one allowed option, and only while
+        # the live screen is still that same screen (gm msg_7c50fed1). Every refusal records nothing.
+        import codex_menu_contract
+        if answer != "option" or not codex_menu_contract.answerable(_card, option_n):
+            return {"ok": False, "status": 423, "error": _CODEX_OPTION_IN_TERMINAL,
+                    "reason": "answer_in_terminal", "id": rid}
+        why = _gate_answer_refusal(store, _r0, caller, handed_to)
+        if why:
+            return {"ok": False, "status": 403, "error": "agent_cannot_answer_gate_card", "why": why, "id": rid}
+        try:
+            _live = _current_menu(_card.get("source_session") or _r0.get("from_agent"))
+        except Exception:  # noqa: BLE001 -- unreadable screen: send nothing
+            _live = None
+        if codex_menu_contract.keys_for(_live, option_n, card_menu=_card) is None:
+            return {"ok": False, "status": 423, "error": _CODEX_SCREEN_MOVED, "reason": "screen_moved", "id": rid}
+    elif _card is not None and _terminal_only(_card):
+        return {"ok": False, "status": 423, "error": _terminal_only_reason(_card),
                 "reason": "answer_in_terminal", "id": rid}
     if answer == "option":
         resolved_option_n = option_n
@@ -5890,7 +5919,7 @@ def menu_resume_keypress(session, key, expect_question=None, commit=True):
         return False, {"reason": "no_session"}
     cur = _current_menu(session)            # ONE read: the same menu gates both checks below
     if isinstance(cur, dict) and cur.get("menu_family") == "codex":
-        return False, {"reason": "answer_in_terminal"}    # codex menus: fail-closed, zero keys
+        return _codex_menu_keypress(session, key, expect_question, first_read=cur)
     if not _ledger_menu_matches(session, expect_question, menu=cur):
         return False, {"reason": "menu_gone"}
     if _is_gemini_session(session) or _is_codex_session(session):
@@ -5913,6 +5942,39 @@ def menu_resume_keypress(session, key, expect_question=None, commit=True):
         if not _ledger_menu_matches(session, expect_question):
             return True, {"sent": key, "verified": True, "attempts": attempt}
     return False, {"reason": "unverified_submit"}
+
+
+def _codex_menu_keypress(session, key, expect_question, first_read=None):
+    """Answer a codex menu by its measured key contract (codex_menu_contract), under both send locks. The screen is
+    read again under the locks; unless it is a known screen, still the expected question, with `key` answerable and
+    its highlight readable, NO key is sent (reason answer_in_terminal / menu_gone). After the keys the answer is
+    verified by effect: the question must leave the pane, else unverified_submit (never a false delivered)."""
+    import codex_menu_contract
+    import time as _time
+    if first_read is not None and codex_menu_contract.keys_for(first_read, key) is None:
+        return False, {"reason": "answer_in_terminal"}                # not answerable at all: no lock, no key
+    with _pane_guard(session) as _pane_held:
+        if not _pane_held:
+            return False, {"reason": "busy", "phase": 0}
+        with _send_lock_held(session) as _held:
+            if not _held:
+                return False, {"reason": "busy", "phase": 0}
+            live = _current_menu(session)
+            if not (isinstance(live, dict) and live.get("menu_family") == "codex"):
+                return False, {"reason": "menu_gone"}
+            if not _ledger_menu_matches(session, expect_question, menu=live):
+                return False, {"reason": "menu_gone"}
+            keys = codex_menu_contract.keys_for(live, key)
+            if keys is None:
+                return False, {"reason": "answer_in_terminal"}        # fail-closed: zero keys
+            r = _tmux("send-keys", "-t", _st(session), *keys)
+            if r.returncode != 0:
+                return False, {"reason": "send_failed"}
+            for attempt, wait_s in enumerate(MENU_COMMIT_VERIFY_WAITS_S, start=1):
+                _time.sleep(wait_s)
+                if not _ledger_menu_matches(session, expect_question):
+                    return True, {"sent": keys, "verified": True, "attempts": attempt}
+            return False, {"reason": "unverified_submit", "sent": keys}
 
 
 def menu_resume_free_text(session, key, text, expect_question=None):

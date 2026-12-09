@@ -47,6 +47,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import providers  # noqa: E402  — provider-aware process truth (Tier 1)
 from context_meter import footer_meter_line  # noqa: E402  — the footer is the only meter source
 from context_reading import claude_context  # noqa: E402  — window/budget %, one reading
+import codex_menu_contract  # noqa: E402  — which codex menus a device may answer (pure, stdlib-only)
 
 # The ONE data-dir default is orchestra_cli.settings.data_dir (data-dir sweep S5); orchestra_cli
 # lives in this file's checkout, appended (never prepended) so nothing already on the path is shadowed.
@@ -944,11 +945,12 @@ def parse_pending_menu(stripped: list[str], now: float | None = None,
             raw_lines = [_CODEX_SELECTOR_RE.sub('\\1\u276f\\2', l) for l in raw_lines]
     result = _parse_pending_menu(stripped, now, raw_lines)
     if runtime == 'codex' and result:
-        # FAIL-CLOSED (gm msg_325ca9bf): no codex menu is answerable from a device until its exact
-        # screen has a real fixture AND an answer contract proven on the real CLI. The surfaces say
-        # "answer in the terminal"; the gateway refuses keys; the bridge makes no card.
+        # FAIL-CLOSED (gm msg_325ca9bf): a codex menu is answerable from a device only when its exact screen
+        # has a real fixture AND a key contract proven on the real CLI (codex_menu_contract.SCREENS; gm
+        # msg_7c50fed1). Any other codex menu is stamped answer_in_terminal: its card says so and the gateway
+        # refuses keys for it.
         result['menu_family'] = 'codex'
-        result['answer_in_terminal'] = True
+        codex_menu_contract.annotate(result)
     return result
 
 
