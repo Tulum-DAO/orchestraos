@@ -929,6 +929,11 @@ def parse_pending_menu(stripped: list[str], now: float | None = None,
     """
     if has_composer_box:
         return None
+    if runtime is None and any(_CODEX_SELECTOR_RE.match(l) for l in stripped):
+        # A pane whose runtime is unknown but whose menu cursor is codex's '›' IS a codex menu. Read as a claude
+        # menu it loses option 1 (the '›' line becomes the question) and looks answerable with claude keys
+        # (gm msg_93f757f7). Real capture: fixtures/codex/hooks_review_0.153.4. A known runtime is never overridden.
+        runtime = 'codex'
     if runtime == 'codex':
         # Codex draws its menu cursor as '›' (U+203A), e.g. "› 1. Yes, continue" (real captures:
         # fixtures/codex/trust_prompt_0.153.4, update_prompt_0.153.4). Normalise ONLY that glyph, ONLY

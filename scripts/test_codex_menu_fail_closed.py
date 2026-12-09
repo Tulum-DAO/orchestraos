@@ -53,25 +53,45 @@ def test_a_real_codex_menu_is_seen_and_marked_answer_in_terminal(fx, labels, kin
 
 
 @pytest.mark.parametrize("fx", ["trust_prompt", "update_prompt"])
-@pytest.mark.parametrize("rt", [None, "claude", "gemini"])
+@pytest.mark.parametrize("rt", ["claude", "gemini"])
 def test_other_runtimes_parse_exactly_as_before(fx, rt):
-    """The '›' normalisation is codex-only: on any other runtime these screens parse as they did."""
+    """The '›' normalisation is codex-only: on any other KNOWN runtime these screens parse as they did."""
     assert AS.parse_pending_menu(lines(fx), now=0, runtime=rt) is None
 
 
-@pytest.mark.parametrize("rt", [None, "claude", "gemini"])
-def test_other_runtimes_never_read_the_hooks_dialog_as_a_codex_menu(rt):
-    """The hooks dialog's unselected options ("  2. ...") match the shared option pattern, so another runtime reads
-    a menu there, as it always did; the codex flags (and so the card's terminal-only state) stay codex-only."""
+@pytest.mark.parametrize("rt", ["claude", "gemini"])
+def test_a_known_runtime_is_never_overridden_by_the_codex_cursor(rt):
     m = AS.parse_pending_menu(lines("hooks_review"), now=0, runtime=rt)
     assert not (m or {}).get("menu_family") and not (m or {}).get("answer_in_terminal")
 
 
+@pytest.mark.parametrize("fx,labels", [
+    ("trust_prompt", ["Yes, continue", "No, quit"]),
+    ("update_prompt", ["Update now (runs `npm install -g @openai/codex`)", "Skip", "Skip until next version"]),
+    ("hooks_review", ["Review hooks", "Trust all and continue", "Continue without trusting (hooks won't run)"]),
+])
+def test_an_unknown_runtime_showing_the_codex_cursor_reads_a_codex_menu(fx, labels):
+    """Runtime unknown (process detection failed): the '›' cursor makes it a codex menu with every option, never a
+    claude menu with option 1 eaten into the question that a device could answer with claude keys (gm msg_93f757f7)."""
+    m = AS.parse_pending_menu(lines(fx), now=0, runtime=None)
+    assert [o["label"] for o in m["options"]] == labels
+    assert m["menu_family"] == "codex" and m["answer_in_terminal"] is True
+    assert G._terminal_only(m) is True and G._menu_card_key(SESSION, m) is not None
+
+
+def test_control_an_unknown_runtime_claude_menu_is_unchanged():
+    screen = ["", " Which one?", "", "\u276f 1. A", "  2. B", "", " Enter to select \u00b7 Esc to cancel"]
+    m = AS.parse_pending_menu(screen, now=0, runtime=None)
+    assert m and m.get("menu_family") != "codex" and not m.get("answer_in_terminal")
+    assert [o["label"] for o in m["options"]] == ["A", "B"]
+
+
 def test_parse_status_hands_the_runtime_to_the_menu_parser():
     raw = "\n".join(lines("trust_prompt"))
-    assert AS.parse_status(raw)["pending_menu"] is None
-    m = AS.parse_status(raw, runtime="codex")["pending_menu"]
-    assert m and m["menu_family"] == "codex"
+    assert AS.parse_status(raw, runtime="claude")["pending_menu"] is None
+    for rt in ("codex", None):
+        m = AS.parse_status(raw, runtime=rt)["pending_menu"]
+        assert m and m["menu_family"] == "codex"
 
 
 # --- the bridge -----------------------------------------------------------------------------
