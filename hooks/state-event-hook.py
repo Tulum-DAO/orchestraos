@@ -18,6 +18,9 @@ stamped with the id of the ONE open call that matches it (scripts/menu_instance.
 
 HARD CONTRACT: always exit 0, never print to stdout (UserPromptSubmit stdout is
 injected as context; PreToolUse/Stop exit 2 would block the agent). Fail silent.
+ONE EXCEPTION, PostToolUse only: when the react decider has just put this seat's emoji on the operator's message,
+the hook prints the CLI's hookSpecificOutput JSON with one line saying so as additionalContext (hooks/react_hint.py),
+so the reply neither repeats nor narrates the reaction. Nothing else is ever printed.
 """
 import fcntl
 import json
@@ -207,6 +210,22 @@ def main() -> None:
     finally:
         os.close(fd)
     os.replace(tmp, path)
+
+    if event == "PostToolUse":
+        react_hint(data)
+
+
+def react_hint(data, out=None) -> None:
+    """The seat's own reaction on the operator's message, told once (hooks/react_hint.py). Prints nothing otherwise."""
+    try:
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        import react_hint as RH
+        text = RH.run(_DATA, data.get("session_id"))
+        if text:
+            (out or sys.stdout).write(json.dumps({"hookSpecificOutput": {
+                "hookEventName": "PostToolUse", "additionalContext": text}}))
+    except Exception:  # noqa: BLE001 — the state file above is this hook's job; the hint is best-effort
+        pass
 
 
 if __name__ == "__main__":

@@ -55,17 +55,17 @@ Keep ${i.current} (answer null) when the work is not finished, the reply asks hi
 Answer with JSON only: {"emoji": "<one emoji>" or null, "intent": "celebrate" or "none", "confidence": 0.0-1.0}`;
   }
   return `${head}
-React on MOST messages. Pick the emoji that fits THIS message's intent and tone:
+React to EVERY message: there is always a reaction, never null. Pick the emoji that fits THIS message's intent and tone:
 ${palette}
 Use another single emoji only if it clearly fits better than all of these.
 
-Return null (no reaction) ONLY when nothing fits, or when he is angry, frustrated, upset, or the topic is serious, sensitive or a report that something is broken. Never joke at an angry or frustrated message: for an angry order use 🫡 or null, never 😂/💀/🔥/🎉.
+When he is angry, frustrated or upset, or reports that something is broken, react in a way that takes it seriously: 🫡 an order received, 👀 on it / looking now, 🙏 heard / sorry, 😬 we messed up. Never a joke or a party there (never 😂/💀/🔥/🎉/🚀/❤️).
 Do not repeat the emoji you used on his previous message (${i.lastEmoji ?? 'none'}) unless it is clearly the only fit.
 
 Recent messages from him for tone (oldest first), not to react to:
 ${i.recent.length ? i.recent.map((m) => '- ' + m.slice(0, 200)).join('\n') : '- (none)'}
 
-Answer with JSON only: {"emoji": "<one emoji>" or null, "intent": one of "ack","work","celebrate","laugh","agree","empathy","question","none", "confidence": 0.0-1.0}`;
+Answer with JSON only: {"emoji": "<one emoji>", "intent": one of "ack","work","celebrate","laugh","agree","empathy","question", "confidence": 0.0-1.0}`;
 }
 
 export function userText(i: DecideInput): string {

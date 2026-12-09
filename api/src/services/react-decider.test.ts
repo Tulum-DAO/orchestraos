@@ -12,7 +12,7 @@ import { mkdtempSync, mkdirSync, writeFileSync, appendFileSync, readFileSync, ex
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { ReactionStore, type ReactionChange } from '../lib/reactions-store.js';
-import { startReactDecider, frustrated, guard, reactable, type Decide, type DecideInput, type Decision } from './react-decider.js';
+import { startReactDecider, frustrated, guard, reactable, sensitive, FALLBACK, type Decide, type DecideInput, type Decision } from './react-decider.js';
 import { modelDecider, parseDecision, systemPrompt } from './react-decider-model.js';
 
 const SID = 'sess-1111';
@@ -118,13 +118,18 @@ test('the kill switch stops every reaction at once', async () => {
   assert.equal(e.log().at(-1)?.outcome, 'off');
 });
 
-test('a frustrated message never gets a joke, whatever the model says', async () => {
+test('a frustrated message always gets a reaction that takes it seriously, never a joke', async () => {
   const e = env(() => ({ emoji: '😂', intent: 'laugh' }));
   await e.event('SessionStart');
   e.user('u-1', 'NO NOT RUNDAY I SAID MUSE');
   await e.event('UserPromptSubmit');
-  assert.deepEqual(e.mine(), {});
+  assert.deepEqual(e.mine(), { [`${SID}~u-1#0`]: ['🙏'] });
   assert.equal(e.log().at(-1)?.guarded, true);
+  const n = env(() => ({ emoji: null, intent: 'work' }));      // the model says nothing on an angry order: 🫡
+  await n.event('SessionStart');
+  n.user('u-1', 'FUCKING ASK IT NOW WHY DO I HAVE TO SAY IT AGAIN');
+  await n.event('UserPromptSubmit');
+  assert.deepEqual(n.mine(), { [`${SID}~u-1#0`]: ['🫡'] });
   assert.equal(guard({ emoji: '🔥', intent: 'work', confidence: 1, model: 'x', ms: 1 }, 'WHY IS THIS STILL BROKEN').emoji, '🫡');
   assert.equal(guard({ emoji: '😂', intent: 'laugh', confidence: 1, model: 'x', ms: 1 }, 'lol nice one').emoji, '😂');
   assert.ok(frustrated('what the fuck')); assert.ok(!frustrated('Ship it today please'));
@@ -178,18 +183,34 @@ test('the same words again within two minutes (a queued copy logged later as a t
   assert.deepEqual(Object.keys(e.mine()), [`${SID}~q-1#0`]);
 });
 
-test('a model that fails or answers nothing leaves no reaction and never throws', async () => {
-  const e = env(() => null);
+test('no answer, a timeout, a throw or a null from the model is 👀, never nothing, and logged as a fallback', async () => {
+  for (const answer of [() => null, () => { throw new Error('model down'); }, () => ({ emoji: null, intent: 'ack' })]) {
+    const e = env(answer as any);
+    await e.event('SessionStart');
+    e.user('u-1', 'hello there');
+    await e.event('UserPromptSubmit');
+    assert.deepEqual(e.mine(), { [`${SID}~u-1#0`]: [FALLBACK] });
+    const row = e.log().filter((r) => r.kind === 'decision' && r.outcome === 'reacted').at(-1);
+    assert.ok(row?.fallback, JSON.stringify(row));
+  }
+});
+
+test('a message with a secret never reaches the model, nor rides as context; it still gets 👀', async () => {
+  const e = env();
   await e.event('SessionStart');
-  e.user('u-1', 'hello there');
+  e.user('u-1', 'the github token is ghp_SENTINELabcdefghijklmnopqrstuvwxyz0123');  // pragma: allowlist secret
   await e.event('UserPromptSubmit');
-  assert.deepEqual(e.mine(), {});
-  assert.equal(e.log().at(-1)?.outcome, 'no-answer');
-  const boom = env(() => { throw new Error('model down'); });
-  await boom.event('SessionStart');
-  boom.user('u-1', 'hello there');
-  await boom.event('UserPromptSubmit');
-  assert.equal(boom.log().at(-1)?.outcome, 'error');
+  e.tick(5000);
+  e.user('u-2', 'my verification code 482913');
+  await e.event('UserPromptSubmit');
+  e.tick(5000);
+  e.user('u-3', 'ok now deploy it');
+  await e.event('UserPromptSubmit');
+  assert.equal(e.asked.length, 1);                               // only the third message went to the model
+  assert.ok(!JSON.stringify(e.asked).includes('SENTINEL') && !JSON.stringify(e.asked).includes('482913'));
+  assert.equal(e.mine()[`${SID}~u-1#0`]?.[0], '👀');
+  assert.equal(e.mine()[`${SID}~u-2#0`]?.[0], '👀');
+  assert.ok(sensitive('password: hunter22')); assert.ok(!sensitive('deploy the build at 10:30'));
 });
 
 test('no message text is logged', async () => {

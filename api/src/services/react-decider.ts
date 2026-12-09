@@ -30,6 +30,7 @@ import { logParser, stripPageContext } from '../routes/chat-transcript.js';
 import { stampRefs } from '../lib/messageRef.js';
 import { openerKind } from '../lib/audience.js';
 import { isEmoji } from '../lib/emoji.js';
+import { redactSecrets } from '../lib/redactSecrets.js';
 import type { ReactionChange, ReactionKey, StoredReaction } from '../lib/reactions-store.js';
 
 export type Intent = 'ack' | 'work' | 'celebrate' | 'laugh' | 'agree' | 'empathy' | 'question' | 'none';
@@ -78,11 +79,27 @@ export function frustrated(text: string): boolean {
   return shouting && /\b(no|not|never|why|what|said|stop|again|still|wrong|broken|fix|hate|annoying|wont|won't|doesnt|doesn't|didnt|didn't|cant|can't)\b/i.test(text);
 }
 
-/** The guarded emoji: playful ones never on a frustrated message (an order there gets 🫡, anything else nothing). */
-export function guard(d: Decision, text: string): { emoji: string | null; guarded: boolean } {
-  if (!d.emoji || !isEmoji(d.emoji)) return { emoji: null, guarded: !!d.emoji };
-  if (frustrated(text) && PLAYFUL.has(d.emoji)) return { emoji: d.intent === 'work' ? '🫡' : null, guarded: true };
+/** Every message gets a reaction (the operator 12-09: "∅ is not viable as a response"). When nothing usable came back. */
+export const FALLBACK = '👀';
+/** A frustrated message is taken seriously: an order 🫡, a question 👀, anything else 🙏 (heard). */
+const SERIOUS: Record<string, string> = { work: '🫡', question: '👀' };
+
+/** The guarded emoji, never null: playful ones never on a frustrated message, and no answer or a bad one is 👀. */
+export function guard(d: Decision | null, text: string): { emoji: string; guarded: boolean } {
+  const upset = frustrated(text);
+  if (!d || !d.emoji || !isEmoji(d.emoji)) {
+    return { emoji: upset ? (SERIOUS[d?.intent ?? ''] ?? '🙏') : FALLBACK, guarded: !!d?.emoji };
+  }
+  if (upset && PLAYFUL.has(d.emoji)) return { emoji: SERIOUS[d.intent] ?? '🙏', guarded: true };
   return { emoji: d.emoji, guarded: false };
+}
+
+/** A message the models must never see (codex-gm on #888): a secret by its shape (lib/redactSecrets.ts), a one-time
+ *  code, or a password or code given in words. It still gets a reaction, 👀, decided here. */
+export function sensitive(text: string): boolean {
+  if (redactSecrets(text).count > 0) return true;
+  if (/\b(?:otp|2fa|mfa|one[- ]time|verification|passcode|pin|code)\b[^\n]{0,24}?\b\d{4,8}\b/i.test(text)) return true;
+  return /\b(?:password|passwd|passcode|pwd|pin|secret|api[ _-]?key|token)\b\s*(?:is|:|=|was)\s*\S{3,}/i.test(text);
 }
 
 /** A person's message the decider may react to: the chat's own operator bubble, never machine input. */
@@ -103,7 +120,8 @@ export function startReactDecider(deps: ReactDeciderDeps): { stop: () => void; o
   const panes = join(deps.orch, 'state', 'agent-events', 'panes');
   const offPath = join(deps.orch, 'state', 'react-decider.off');
   const logPath = join(deps.orch, 'logs', 'react-decider.jsonl');
-  const lastPath = (agent: string) => join(deps.orch, 'state', 'react-decider', 'last', `${agent}.json`);
+  // The seat's hint (hooks/react_hint.py): its newest reaction, by SESSION id (the hook knows its session, not its seat).
+  const lastPath = (sid: string) => join(deps.orch, 'state', 'react-decider', 'last', `${sid.replace(/[^A-Za-z0-9_-]/g, '_')}.json`);
   const tails = new Map<string, Tail>();
   const recent = new Map<string, string[]>();       // agent -> the operator's last messages (tone), oldest first
   const lastEmoji = new Map<string, string>();
@@ -132,21 +150,35 @@ export function startReactDecider(deps: ReactDeciderDeps): { stop: () => void; o
     deps.publish(change);
   };
 
+  /** The seat's hint file: the reaction it now has, so its reply never repeats or narrates it (hooks/react_hint.py). */
+  function hint(t: Tail, ref: string, emoji: string): void {
+    try {
+      const p = lastPath(t.sid);
+      mkdirSync(dirname(p), { recursive: true });
+      writeFileSync(p, JSON.stringify({ agent: t.agent, ref, emoji, at: new Date(now()).toISOString() }));
+    } catch { /* the hint is a courtesy; the reply-side strip (lib/reaction-echo.ts) still holds */ }
+  }
+
   async function pass1(t: Tail, it: any, pickedAt: number): Promise<void> {
     const text = stripPageContext(String(it.text ?? '')).trim();
     const agent = t.agent;
+    const secret = sensitive(text);
     const tone = recent.get(agent) ?? [];
-    recent.set(agent, [...tone, text].slice(-3));
+    if (!secret) recent.set(agent, [...tone, text].slice(-3));      // a flagged message never rides as context either
     if (off()) { log({ kind: 'decision', agent, ref: it.ref, outcome: 'off' }); return; }
     let d: Decision | null = null;
-    try { d = await deps.decide({ agent, text, recent: tone, lastEmoji: lastEmoji.get(agent) ?? null }); }
-    catch (e) { log({ kind: 'decision', agent, ref: it.ref, outcome: 'error', error: String((e as any)?.message || e).slice(0, 120) }); return; }
-    if (!d) { log({ kind: 'decision', agent, ref: it.ref, outcome: 'no-answer' }); return; }
+    let why = '';
+    if (secret) why = 'sensitive';                                   // never sent to a model: 👀, decided here
+    else {
+      try { d = await deps.decide({ agent, text, recent: tone, lastEmoji: lastEmoji.get(agent) ?? null }); }
+      catch (e) { why = 'error'; log({ kind: 'decision', agent, ref: it.ref, outcome: 'error', error: String((e as any)?.message || e).slice(0, 120) }); }
+      if (!d && !why) why = 'no-answer';
+    }
     const g = guard(d, text);
-    const row = { kind: 'decision', pass: 1, agent, ref: it.ref, model: d.model, model_ms: d.ms, emoji: g.emoji,
-      raw: d.emoji, intent: d.intent, confidence: d.confidence, guarded: g.guarded, frustrated: frustrated(text),
+    const row = { kind: 'decision', pass: 1, agent, ref: it.ref, model: d?.model ?? null, model_ms: d?.ms ?? null,
+      emoji: g.emoji, raw: d?.emoji ?? null, intent: d?.intent ?? null, confidence: d?.confidence ?? null,
+      guarded: g.guarded, frustrated: frustrated(text), fallback: why || (d && !d.emoji ? 'null' : null) || null,
       len: text.length };
-    if (!g.emoji) { log({ ...row, outcome: 'none' }); return; }
     if (off()) { log({ ...row, outcome: 'off' }); return; }
     if (current(agent, it.ref)) { log({ ...row, outcome: 'agent-already-reacted' }); return; }
     put(agent, it.ref, g.emoji);
@@ -154,14 +186,13 @@ export function startReactDecider(deps: ReactDeciderDeps): { stop: () => void; o
     const msgAt = Date.parse(it.ts) || pickedAt;
     log({ ...row, outcome: 'reacted', pickup_ms: now() - pickedAt, e2e_ms: now() - msgAt });
     if (WORKING.has(g.emoji)) t.pending.set(it.ref, { text, emoji: g.emoji, at: now() });
-    try { mkdirSync(dirname(lastPath(agent)), { recursive: true });
-      writeFileSync(lastPath(agent), JSON.stringify({ ref: it.ref, emoji: g.emoji, at: new Date(now()).toISOString() })); }
-    catch { /* a later hook's hint only */ }
+    hint(t, it.ref, g.emoji);
   }
 
   async function pass2(t: Tail, ref: string, p: { text: string; emoji: string }): Promise<void> {
     const agent = t.agent;
     if (off() || !t.reply) return;
+    if (sensitive(p.text) || sensitive(t.reply)) { log({ kind: 'decision', pass: 2, agent, ref, outcome: 'sensitive-kept' }); return; }
     if (current(agent, ref) !== p.emoji) { log({ kind: 'decision', pass: 2, agent, ref, outcome: 'changed-since' }); return; }
     let d: Decision | null = null;
     try { d = await deps.decide({ agent, text: p.text, recent: [], lastEmoji: null, reply: t.reply, current: p.emoji }); }
@@ -172,6 +203,7 @@ export function startReactDecider(deps: ReactDeciderDeps): { stop: () => void; o
     if (off() || current(agent, ref) !== p.emoji) { log({ ...row, outcome: 'changed-since' }); return; }
     put(agent, ref, swap);
     lastEmoji.set(agent, swap);
+    hint(t, ref, swap);
     log({ ...row, emoji: swap, outcome: 'swapped' });
   }
 
