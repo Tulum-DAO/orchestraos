@@ -540,6 +540,14 @@ def _fire_menu_resume(row, store, *, live_fn=None, msg_send=None,
     session = menu.get("source_session")
     key = row.get("option_n")
 
+    if menu.get("menu_family") == "codex" and (not _session_is_live(session, live_fn=live_fn)
+                                               or _headless_session(session)):
+        # A codex startup dialog's pick is a key on that pane, never a message for the agent: with no live pane to
+        # key, the answer is taken back and the card is pending again (the bridge's reconcile resolves it once the
+        # dialog is gone). Path (B) below would send the pick to the seat as text (gate review of #890).
+        store.return_to_pending(rid, row.get("answered_at"))
+        return
+
     # Path (B): no live source pane to keypress -> deliver by live-head inject. A headless seat's
     # pane holds its supervisor, never this menu: no keys are pressed there (the digest goes to
     # the agent through the supervisor instead).
@@ -562,7 +570,9 @@ def _fire_menu_resume(row, store, *, live_fn=None, msg_send=None,
                                            expect_question=expect_q)
         lane = "menu_free_text"
     else:
-        ok, info = t.menu_resume_keypress(session, key, expect_question=expect_q)
+        # A codex card is checked against its own screen and question again under the send locks.
+        extra = {"card_menu": menu} if menu.get("menu_family") == "codex" else {}
+        ok, info = t.menu_resume_keypress(session, key, expect_question=expect_q, **extra)
         lane = "menu_keypress"
     # R7b telemetry: submit-tap -> menu-disappear for the in-agent-menu lane.
     # This is the measurement that isolates the menu_gone drop class to this lane.

@@ -1530,7 +1530,8 @@ def apply_answer(store, rid, answer, *, text=None, option_n=None,
         if answer != "option" or not codex_menu_contract.answerable(_card, option_n):
             return {"ok": False, "status": 423, "error": _CODEX_OPTION_IN_TERMINAL,
                     "reason": "answer_in_terminal", "id": rid}
-        why = _gate_answer_refusal(store, _r0, caller, handed_to)
+        # handed_to=None: a timeout rule's hand-off lets an agent answer an ordinary card for a person, never this one.
+        why = _gate_answer_refusal(store, _r0, caller, None)
         if why:
             return {"ok": False, "status": 403, "error": "agent_cannot_answer_gate_card", "why": why, "id": rid}
         try:
@@ -5897,7 +5898,7 @@ def _ledger_menu_matches(session, expect_question, menu=None):
 MENU_COMMIT_VERIFY_WAITS_S = (0.8, 1.6)
 
 
-def menu_resume_keypress(session, key, expect_question=None, commit=True):
+def menu_resume_keypress(session, key, expect_question=None, commit=True, card_menu=None):
     """Answer a still-present menu by option digit. Returns (ok, info);
     reason 'menu_gone' == the 409 class -> caller marks resolved_elsewhere.
 
@@ -5919,7 +5920,7 @@ def menu_resume_keypress(session, key, expect_question=None, commit=True):
         return False, {"reason": "no_session"}
     cur = _current_menu(session)            # ONE read: the same menu gates both checks below
     if isinstance(cur, dict) and cur.get("menu_family") == "codex":
-        return _codex_menu_keypress(session, key, expect_question, first_read=cur)
+        return _codex_menu_keypress(session, key, expect_question, first_read=cur, card_menu=card_menu)
     if not _ledger_menu_matches(session, expect_question, menu=cur):
         return False, {"reason": "menu_gone"}
     if _is_gemini_session(session) or _is_codex_session(session):
@@ -5944,10 +5945,11 @@ def menu_resume_keypress(session, key, expect_question=None, commit=True):
     return False, {"reason": "unverified_submit"}
 
 
-def _codex_menu_keypress(session, key, expect_question, first_read=None):
+def _codex_menu_keypress(session, key, expect_question, first_read=None, card_menu=None):
     """Answer a codex menu by its measured key contract (codex_menu_contract), under both send locks. The screen is
     read again under the locks; unless it is a known screen, still the expected question, with `key` answerable and
-    its highlight readable, NO key is sent (reason answer_in_terminal / menu_gone). After the keys the answer is
+    its highlight readable, and (given `card_menu`, the card's own capture) the card's own screen and question,
+    NO key is sent (reason answer_in_terminal / menu_gone / screen_moved). After the keys the answer is
     verified by effect: the question must leave the pane, else unverified_submit (never a false delivered)."""
     import codex_menu_contract
     import time as _time
@@ -5964,7 +5966,7 @@ def _codex_menu_keypress(session, key, expect_question, first_read=None):
                 return False, {"reason": "menu_gone"}
             if not _ledger_menu_matches(session, expect_question, menu=live):
                 return False, {"reason": "menu_gone"}
-            keys = codex_menu_contract.keys_for(live, key)
+            keys = codex_menu_contract.keys_for(live, key, card_menu=card_menu)
             if keys is None:
                 return False, {"reason": "screen_moved"}              # fail-closed: zero keys, card back to pending
             r = _tmux("send-keys", "-t", _st(session), *keys)

@@ -171,6 +171,18 @@ def test_an_agent_cannot_answer_a_codex_card(ledger, screen, monkeypatch):
     assert ledger.get(rid)["status"] == "pending" and screen["sent"] == []
 
 
+@pytest.mark.parametrize("fx,n", [("hooks_review", "2"), ("trust_prompt", "1")])
+def test_an_agent_a_timeout_rule_handed_the_card_cannot_answer_it_either(ledger, screen, monkeypatch, fx, n):
+    """A hand-off lets a supervisor answer an ordinary card for a person; a codex dialog is the person's alone."""
+    rid, m = _card(ledger, fx)
+    screen["menu"] = m
+    monkeypatch.setattr(AC, "self_caller", lambda: AC.Caller(("some-dev",), False, "process"))
+    r = G.apply_answer(ledger, rid, "option", option_n=n, fire=False, surface="cli", answered_by="some-dev",
+                       handed_to="some-dev")
+    assert r["status"] == 403 and r["error"] == "agent_cannot_answer_gate_card"
+    assert ledger.get(rid)["status"] == "pending" and screen["sent"] == []
+
+
 def test_the_resume_checks_the_screen_again_and_sends_nothing_on_a_mismatch(screen):
     m = menu("hooks_review")
     screen["menu"] = dict(copy.deepcopy(m), selected_n=None)      # changed between the answer and the resume
@@ -236,6 +248,7 @@ def test_a_mismatch_found_at_the_keys_puts_the_card_back_to_pending(ledger, scre
     row = ledger.get(rid)
     assert row["status"] == "pending" and not row.get("option_n") and not row.get("answered_at")
     assert not row.get("resume_error") and screen["sent"] == []
+    assert row["resume_attempts"] == 0                             # a fresh pending card: no watchdog escalation
     screen["menu"] = m                                             # the prompt is back: the card answers again
     r = G.apply_answer(ledger, rid, "option", option_n="3", fire=False, surface="phone", answered_by="operator")
     assert r["ok"] and r["applied"]
@@ -249,3 +262,37 @@ def test_taking_an_answer_back_needs_the_same_answer(ledger):
     assert ledger.get(rid)["status"] == "answered"
     assert ledger.return_to_pending(rid, at) is True and ledger.get(rid)["status"] == "pending"
     assert ledger.return_to_pending(rid, at) is False              # not answered any more
+
+
+def test_under_the_locks_the_screen_must_still_be_the_cards_own_question(ledger, screen, monkeypatch):
+    """Same dialog, but its question is no longer the card's (it grew): containment would pass, the card check must
+    not. No key, and the card is pending again (gate review of #890, under-lock check)."""
+    import approval_resume as AR
+    monkeypatch.setattr(AR, "_menu_transport", lambda: G)
+    rid, m = _card(ledger, "hooks_review")
+    screen["menu"] = m
+    assert G.apply_answer(ledger, rid, "option", option_n="3", fire=False, surface="phone", answered_by="operator")["ok"]
+    grown = copy.deepcopy(m)
+    grown["question"] = m["question"] + " One more hook changed."
+    assert C.keys_for(grown, "3") is not None                      # on its own the live screen is answerable
+    screen["menu"] = grown
+    AR._fire_menu_resume(ledger.get(rid), ledger, live_fn=lambda: {SESSION})
+    assert ledger.get(rid)["status"] == "pending" and screen["sent"] == []
+
+
+@pytest.mark.parametrize("why", ["dead", "headless"])
+def test_a_codex_answer_is_never_sent_to_the_agent_as_a_message(ledger, screen, monkeypatch, why):
+    """The seat's pane is gone (or is a headless supervisor) when the resume fires: a startup dialog's pick is not
+    a message for the agent. Nothing is sent anywhere; the card is pending again."""
+    import approval_resume as AR
+    monkeypatch.setattr(AR, "_menu_transport", lambda: G)
+    sent = []
+    monkeypatch.setattr(AR, "_fire_menu_inject", lambda *a, **k: sent.append((a, k)))
+    rid, m = _card(ledger, "trust_prompt")
+    screen["menu"] = m
+    assert G.apply_answer(ledger, rid, "option", option_n="2", fire=False, surface="phone", answered_by="operator")["ok"]
+    if why == "headless":
+        monkeypatch.setattr(AR, "_headless_session", lambda s: True)
+    AR._fire_menu_resume(ledger.get(rid), ledger, live_fn=(lambda: set()) if why == "dead" else (lambda: {SESSION}))
+    assert sent == [] and screen["sent"] == []
+    assert ledger.get(rid)["status"] == "pending"
