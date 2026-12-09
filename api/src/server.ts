@@ -59,6 +59,10 @@ import telemetryRouter from './routes/telemetry.js';
 import agentSendRouter, { defaultAgentSendDeps, postAgentMessage } from './routes/agent-send.js';
 import { startReactionWake, messageTextIn } from './services/reaction-wake.js';
 import { reactionStore } from './lib/reactions-store.js';
+import { startReactDecider, feedbackLogger } from './services/react-decider.js';
+import { modelDecider } from './services/react-decider-model.js';
+import { publishReaction, onReaction } from './services/reaction-bus.js';
+import { sessionOwners } from './services/identity-store-reader.js';
 import runtimesAvailableRouter from './routes/runtimes-available.js';
 import providerConnectRouter, { connectManager, startConnectLoop } from './routes/provider-connect.js';
 import factsRouter from './routes/facts.js';
@@ -311,11 +315,30 @@ const stopReactionWake = startReactionWake({
   reactions: { list: (surface, conv) => reactionStore().list(surface, conv), toggle: (key, emoji) => reactionStore().toggle(key, emoji) },
 });
 
+// The react decider (services/react-decider.ts): an agent reacts to the operator's message with one emoji at pickup,
+// decided by a fast model, beside the delivery and never in it. Off with state/react-decider.off (any time) or
+// REACT_DECIDER=0 (at start). Its reactions are the agent's own (reactor kind agent), so they never wake anyone.
+const stopReactDecider = (() => {
+  if (process.env.NODE_TEST_CONTEXT || process.env.REACT_DECIDER === '0') return () => {};
+  try {
+    const orch = ORCHESTRA_DIR_PATH;
+    const d = startReactDecider({
+      orch,
+      ownerOf: (sid) => { const o = sessionOwners(orch)?.sessions.get(sid); return o?.current ? o.root : null; },
+      decide: modelDecider(orch),
+      reactions: { list: (surface, conv) => reactionStore().list(surface, conv), toggle: (key, emoji) => reactionStore().toggle(key, emoji) },
+      publish: publishReaction,
+    });
+    const unfeed = onReaction(feedbackLogger(orch));
+    return () => { d.stop(); unfeed(); };
+  } catch (e) { console.warn(`[react-decider] not started: ${String(e)}`); return () => {}; }
+})();
+
 // PORT (supervisor) > ORCHESTRA_API_PORT (orchestra-env.sh) > [api] port in orchestra.toml.
 const PORT = process.env.PORT || process.env.ORCHESTRA_API_PORT || loadConfig().apiPort;
 const server = createServer(app);
 // Shutdown: server.close() tears the wake down too (unsubscribes from the bus, clears its pending timers).
-server.on('close', () => stopReactionWake());
+server.on('close', () => { stopReactionWake(); stopReactDecider(); });
 
 // WebSocket terminal server on /ws/terminal. It is a shell into a seat's pane and browsers do
 // not apply the same-origin policy to WebSockets, so every handshake passes lib/ws-origin.ts.
