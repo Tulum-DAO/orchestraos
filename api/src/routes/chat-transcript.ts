@@ -41,6 +41,7 @@ import { readGatewayToken } from '../lib/gateway-token.js';
 import { findImagePaths, imagePathsInToolUse } from '../lib/imageRefs.js';
 import { defaultImageRefsFor, windowFor, type RefsFor } from '../lib/mediaStore.js';
 import { stampReplyTo } from '../lib/reply-to-store.js';
+import { stripReactionEchoes, storeReactedRefs } from '../lib/reaction-echo.js';
 
 const router = Router();
 // Every /:id route on this router is scoped to the caller's principal — the same rule GET /
@@ -50,6 +51,7 @@ router.param('id', agentScopeParam);
 
 const HOME = process.env.HOME || homedir();
 const ORCH_DIR = dataDir();
+const reactedRefs = storeReactedRefs(ORCH_DIR);
 const CLAUDE_PROJECTS = join(HOME, '.claude', 'projects');
 const GEMINI_BRAIN = join(HOME, '.gemini', 'antigravity-cli', 'brain');
 
@@ -3105,6 +3107,8 @@ function finishWindow(windowed: any[], agentId: string, includeQueued: boolean,
   // reply_to (reply threads P1): the operator's message whose words are a recorded send carries the uuid and excerpt
   // of the message it answered (lib/reply-to-store.ts). The SSE tailer stamps its own items the same way. Fail-open.
   windowed = stampReplyTo(windowed, agentId);
+  // No echo (lib/reaction-echo.ts): a reply never opens with the emoji the seat already reacted with. Fail-open.
+  windowed = stripReactionEchoes(windowed, agentId, reactedRefs, ORCH_DIR);
   return { items: windowed, render_items: buildRenderItems(windowed) };
 }
 

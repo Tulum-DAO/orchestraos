@@ -43,6 +43,10 @@ import { finalReplyUuids, turnScan } from './live-step.js';
 import { RawTail } from './raw-tail.js';
 import { stampRefs } from '../lib/messageRef.js';
 import { stampReplyTo } from '../lib/reply-to-store.js';
+import { stripReactionEchoes, storeReactedRefs } from '../lib/reaction-echo.js';
+import { dataDir } from '../lib/config.js';
+
+const TAIL_REACTED = storeReactedRefs(dataDir());
 
 /** Upper bound on items the SSE tailer will normalize per tick (see the call site). */
 const TAIL_ITEM_CAP = 2000;
@@ -271,6 +275,8 @@ export class TranscriptTailer {
     env.items = dropWakeReplies(env.items);
     // reply_to (reply threads P1): the same stamp the poll route's finishWindow gives its items. Fail-open.
     env.items = stampReplyTo(env.items, this.agentId);
+    // No echo (lib/reaction-echo.ts): the same strip the poll route's finishWindow gives its items. Fail-open.
+    env.items = stripReactionEchoes(env.items, this.agentId, TAIL_REACTED, dataDir());
     // Old and new windows of one log: at the item cap the window slides (one in, one out, its length stuck at the cap),
     // so they are aligned on the last kept item, never compared by bare index. null: they cannot be lined up.
     // A shorter window is a shrunk log, except one the cap cut: a window never starts inside a line, so it is one item
