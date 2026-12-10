@@ -88,6 +88,11 @@ DEAD_AIR_MAX = 3            # nudges (and idle-clock extensions) per call; then 
 DEAD_AIR_LINE = ("You have said nothing for {s:.0f} seconds{ask}. Answer now from what you have, or say in one short "
                  "sentence what you are still waiting on.")
 NO_INPUT_S = 6.0           # gm msg_5b124db0: a live call this old with no input tells the client why it is silent
+# The phone sends a frame every ~100 ms, silence included (in-gap p90 104 ms, max 331 ms measured). On 12-10 it stopped
+# mid-word and sent nothing more (native-e5ef3ca86bf4): GPT-Live ends a turn only on silence it HEARS, so it never
+# answered. After this long with no frame the server sends the silence itself until the phone is back.
+UPLINK_STALL_S = 0.5
+_SILENCE_100MS = bytes(3200)                               # 16 kHz s16 mono
 _WAKE = object()                 # sender-queue token: the caller's words are waiting in NativeCall._fast
 DOWNLINK_WARN_S = float(os.environ.get("ARTURO_NATIVE_DOWNLINK_WARN_S", "2.0"))
 # gm's answer to a question a call asked lands in that call's chat thread (services/arturo/gm_answers.py), swept this
@@ -443,6 +448,11 @@ class NativeCall:
         self.up_frames = self.up_bytes = self.up_pre_start = 0
         self.up_speech_s = 0.0
         self.up_first_s = None
+        self._up_last = None             # monotonic time of the phone's last frame
+        self._stall_at = None            # set while the uplink is stalled; the padding has reached _pad_to
+        self._pad_to = None
+        self.up_stalls = 0
+        self.up_padded_s = 0.0
         self.no_input = None             # None | "no_audio" | "provider_not_ready" | "provider_not_hearing"
         self._no_input_checked = False
         self.backend_rejected = None     # "<code>: <message>" once the provider rejected the delegation config
@@ -1239,6 +1249,12 @@ class NativeCall:
             return
         if self.up_frames == 0:
             self.up_first_s = round(time.monotonic() - self.t0, 2)  # frames buffered during the connect land at ~0
+        now = time.monotonic()
+        if self._stall_at is not None:
+            log.info(f"native {self.binding.conversation_id}: UPLINK-RESUMED after {now - self._stall_at + UPLINK_STALL_S:.1f} s "
+                     f"(padded {self.up_padded_s:.1f} s so far)")
+            self._stall_at = None
+        self._up_last = now
         self.up_frames += 1
         self.up_bytes += len(pcm)
         from services.arturo import openai_live
@@ -1345,6 +1361,7 @@ class NativeCall:
                 self.emit(pcm)
             self._check_barge()
             self._check_no_input()
+            self._check_uplink_stall(time.monotonic())
             if n % 20 == 0:
                 self._check_dead_air(time.monotonic())
             if await self._check_backend_rejected(time.monotonic()):
@@ -1385,13 +1402,35 @@ class NativeCall:
         return {"provider_in": _gap_stats(self._in_gaps), "phone_out": _gap_stats(self._out_gaps),
                 "out_gaps_over_150ms_at": self._out_events[:200], "audio_end_at": self._audio_end_at[:200]}
 
+    def _check_uplink_stall(self, now):
+        """The phone stopped sending mid-call: send GPT-Live the silence it would have sent, 100 ms at a time from the
+        last frame, so the caller's turn can end and Arturo answers. Logged once per stall; stops when a frame arrives."""
+        if self.mode != "live" or self.closed or self._up_last is None or now - self._up_last < UPLINK_STALL_S:
+            return
+        if self._stall_at is None:
+            self._stall_at = now
+            self._pad_to = self._up_last
+            self.up_stalls += 1
+            log.warning(f"native {self.binding.conversation_id}: UPLINK-STALL no audio from the phone for "
+                        f"{now - self._up_last:.1f} s at +{now - self.t0:.1f} s (after {self.up_bytes / 32000.0:.1f} s of "
+                        f"uplink); sending silence so the caller's turn can end")
+        while self._pad_to + 0.1 <= now and not self.closed:
+            try:
+                self.driver.send(protocol.input_audio_append(base64.b64encode(_SILENCE_100MS).decode()))
+            except TransportDown:
+                asyncio.ensure_future(self.close("connection lost"))
+                return
+            self.session.on_uplink(_SILENCE_100MS)
+            self._pad_to += 0.1
+            self.up_padded_s += 0.1
+
     def uplink_report(self):
         st = self._transport_stats()
         return {"pre_start_frames": self.up_pre_start, "frames": self.up_frames, "bytes": self.up_bytes,
                 "audio_s": round(self.up_bytes / 32000.0, 2), "speech_s": round(self.up_speech_s, 2),
                 "first_frame_s": self.up_first_s, "provider_started": st.get("started"),
                 "appends_sent": st.get("appends_sent"), "pending_s": st.get("pending_s"),
-                "pump_alive": st.get("pump_alive")}
+                "pump_alive": st.get("pump_alive"), "stalls": self.up_stalls, "padded_s": round(self.up_padded_s, 1)}
 
     def _check_dead_air(self, now):
         """Once per silent stretch: DEAD_AIR_S with neither side speaking while the caller's last ask has only fillers
@@ -1542,6 +1581,7 @@ class NativeCall:
                  f"usd={self.spend.usd(billed)} tools={len(rep['tool_calls'])} CLAIM-UNBACKED={len(self.gate.blocks)} "
                  f"CLAIM-GATE-LATE={self.gate.late} DEAD-AIR={len(self.dead_air)} hold_s={self.gate.hold_s} forced_barges={self.forced_barges} "
                  f"uplink_frames={rep['uplink']['frames']} uplink_s={rep['uplink']['audio_s']} "
+                 f"uplink_stalls={rep['uplink']['stalls']} padded_s={rep['uplink']['padded_s']} "
                  f"speech_s={rep['uplink']['speech_s']} pre_start={rep['uplink']['pre_start_frames']} "
                  f"appends_sent={rep['uplink']['appends_sent']} pending_s={rep['uplink']['pending_s']} "
                  f"pump_alive={rep['uplink']['pump_alive']} started={rep['uplink']['provider_started']} "
