@@ -453,6 +453,8 @@ class NativeCall:
         self._pad_to = None
         self.up_stalls = 0
         self.up_padded_s = 0.0
+        self._resume_at, self._resume_n = None, 0
+        self.up_resume_burst_max = 0     # most frames that landed within 150 ms of a stall ending
         self.no_input = None             # None | "no_audio" | "provider_not_ready" | "provider_not_hearing"
         self._no_input_checked = False
         self.backend_rejected = None     # "<code>: <message>" once the provider rejected the delegation config
@@ -1251,9 +1253,15 @@ class NativeCall:
             self.up_first_s = round(time.monotonic() - self.t0, 2)  # frames buffered during the connect land at ~0
         now = time.monotonic()
         if self._stall_at is not None:
-            log.info(f"native {self.binding.conversation_id}: UPLINK-RESUMED after {now - self._stall_at + UPLINK_STALL_S:.1f} s "
+            log.info(f"native {self.binding.conversation_id}: UPLINK-RESUMED after {now - self._up_last:.1f} s "
                      f"(padded {self.up_padded_s:.1f} s so far)")
             self._stall_at = None
+            self._resume_at, self._resume_n = now, 0
+        if self._resume_at is not None and now - self._resume_at <= 0.15:
+            # Frames landing together right after a stall were held back (a network stall), not lost: the silence
+            # sent meanwhile sits before them. Counted, so the threshold can be tuned by measurement.
+            self._resume_n += 1
+            self.up_resume_burst_max = max(self.up_resume_burst_max, self._resume_n)
         self._up_last = now
         self.up_frames += 1
         self.up_bytes += len(pcm)
@@ -1294,11 +1302,15 @@ class NativeCall:
                     self._cue_sustained = False
                     self._uplink_speech_s = 0.0
             else:
-                self._uplink_speech_s = 0.0
-                if self._barge_cue is not None:
-                    self._cue_gap_s += len(chunk) / 32000.0
-                    if self._cue_gap_s >= BARGE_GAP_S:          # a pause, not a gap between words: a new stretch
-                        self._cue_run_s = 0.0
+                self._uplink_silence(len(chunk) / 32000.0)
+
+    def _uplink_silence(self, dur):
+        """Barge bookkeeping for a chunk without speech (the phone's own silence, or the padding of a stall)."""
+        self._uplink_speech_s = 0.0
+        if self._barge_cue is not None:
+            self._cue_gap_s += dur
+            if self._cue_gap_s >= BARGE_GAP_S:                  # a pause, not a gap between words: a new stretch
+                self._cue_run_s = 0.0
 
     def _backlog_s(self):
         return sum(len(m) for m in list(self.out._queue) if isinstance(m, (bytes, bytearray))) / 32000.0
@@ -1421,6 +1433,7 @@ class NativeCall:
                 asyncio.ensure_future(self.close("connection lost"))
                 return
             self.session.on_uplink(_SILENCE_100MS)
+            self._uplink_silence(0.1)
             self._pad_to += 0.1
             self.up_padded_s += 0.1
 
@@ -1430,7 +1443,8 @@ class NativeCall:
                 "audio_s": round(self.up_bytes / 32000.0, 2), "speech_s": round(self.up_speech_s, 2),
                 "first_frame_s": self.up_first_s, "provider_started": st.get("started"),
                 "appends_sent": st.get("appends_sent"), "pending_s": st.get("pending_s"),
-                "pump_alive": st.get("pump_alive"), "stalls": self.up_stalls, "padded_s": round(self.up_padded_s, 1)}
+                "pump_alive": st.get("pump_alive"), "stalls": self.up_stalls, "padded_s": round(self.up_padded_s, 1),
+                "resume_burst_max": self.up_resume_burst_max}
 
     def _check_dead_air(self, now):
         """Once per silent stretch: DEAD_AIR_S with neither side speaking while the caller's last ask has only fillers

@@ -23,7 +23,7 @@ def _silent_appends(p):
 
 def _call(tmp_path, monkeypatch, plan):
     """plan: list of ("talk", s) | ("quiet", s) — talk sends speech frames every 100 ms; quiet sends nothing."""
-    monkeypatch.setattr(srv, "UPLINK_STALL_S", 0.3)
+    monkeypatch.setattr(srv, "UPLINK_STALL_S", 0.5)      # the live value; the client sends every 0.1 s
 
     async def go():
         c = await _client(_server(tmp_path, monkeypatch, CountingProvider))
@@ -51,15 +51,15 @@ def _call(tmp_path, monkeypatch, plan):
 
 
 def test_a_phone_that_stops_sending_mid_call_gets_its_silence_filled(tmp_path, monkeypatch):
-    p, marks = _call(tmp_path, monkeypatch, [("talk", 0.5), ("quiet", 1.5)])
+    p, marks = _call(tmp_path, monkeypatch, [("talk", 0.5), ("quiet", 2.0)])
     assert marks[0] == 0.0                                    # while the phone talks, nothing is added
-    assert marks[1] >= 0.8, marks                             # the gap after it reaches the provider as silence
+    assert marks[1] >= 1.2, marks                             # the gap after it reaches the provider as silence
     up = _report(tmp_path)["uplink"]
-    assert up["stalls"] == 1 and up["padded_s"] >= 0.8
+    assert up["stalls"] == 1 and up["padded_s"] >= 1.2
 
 
 def test_the_padding_stops_when_the_phone_comes_back(tmp_path, monkeypatch):
-    p, marks = _call(tmp_path, monkeypatch, [("talk", 0.5), ("quiet", 1.0), ("talk", 1.0)])
+    p, marks = _call(tmp_path, monkeypatch, [("talk", 0.5), ("quiet", 1.5), ("talk", 1.0)])
     assert marks[1] > 0.0
     assert marks[2] - marks[1] <= 0.2, marks                  # real audio again: no silence on top of it
     assert _report(tmp_path)["uplink"]["stalls"] == 1
