@@ -54,7 +54,8 @@ import { mkdtempSync, writeFileSync, rmSync } from 'fs';
 import { tmpdir } from 'os';
 import { getRegistry } from '../services/state-reader.js';
 import { loadConfig } from '../lib/config.js';
-import { actingAgent } from '../lib/principal.js';
+import { actingAgent, principal } from '../lib/principal.js';
+import { deliverNow as gatewayDeliverNow, defaultDeliverNowDeps, DELIVER_NOW_ID } from '../lib/deliverNow.js';
 import { gatewayTokenFile } from '../lib/gateway-token.js';
 import { resolveMsgStorePath } from './messages.js';
 import { readMessageDelivery } from './agent-messages.js';
@@ -616,6 +617,8 @@ export interface AgentSendNowDeps {
   resolveSession(agentId: string): string;
   /** POST /agent-send-now on the watch gateway. Never throws. */
   gatewaySendNow(session: string, messageId: string): Promise<GatewaySendNowResult>;
+  /** POST /deliver-now on the watch gateway for one held msg_ id (lib/deliverNow.ts): a named send that became mail. */
+  deliverNow?(session: string, messageId: string, by?: string): Promise<{ status: number; body: any }>;
 }
 
 export async function postAgentSendNow(session: string, messageId: string,
@@ -647,6 +650,7 @@ export const defaultAgentSendNowDeps: AgentSendNowDeps = {
   agentExists: realAgentExists,
   resolveSession: realResolveSession,
   gatewaySendNow: postAgentSendNow,
+  deliverNow: (session, messageId, by) => gatewayDeliverNow(defaultDeliverNowDeps(), session, by ? String(by).slice(0, 48) : undefined, messageId),
 };
 
 const SEND_NOW_WORDS = {
@@ -848,6 +852,8 @@ export async function handleNamedSend(deps: AgentSendDeps, ld: SendLedgerDeps, r
     status(code: number) { status = code; return capture; },
     json(b: Record<string, unknown>) { body = b; return capture; },
   } as unknown as Response;
+  const key = sendKey(agent, id);
+  sendsInFlight.add(key);
   const run = handleAgentSend(deps, req, capture)
     .catch((err) => {
       console.error('[agent-send] unhandled error:', err);
@@ -860,6 +866,9 @@ export async function handleNamedSend(deps: AgentSendDeps, ld: SendLedgerDeps, r
       catch (err) { console.error('[agent-send] send ledger finish failed:', (err as any)?.message || err); state = stateOf(status, body); }
       try { ld.publish?.({ seat: agent, client_send_id: id, state, ts: new Date().toISOString() }); }
       catch { /* a stream hiccup never fails the send: the row has it */ }
+      // A send-now pressed while this was being typed fires now, with no wait for the client to learn the id.
+      sendsInFlight.delete(key);
+      sendNowIntents.get(key)?.fire?.(status, body);
     });
   if (!acceptsAccepted) {                 // written first and never typed twice, but answered only when done
     await run;
@@ -894,10 +903,154 @@ export function handleSendStatus(ld: SendLedgerDeps, req: Request, res: Response
     const { outcome: _parked, message_id: _mail, ...rest } = (e.result ?? {}) as Record<string, unknown>;
     result = { ...rest, state: 'delivered', delivered_at: deliveredAt };
   }
+  const sendNow = sendNowOf(agent, id);
   res.status(200).json({ client_send_id: e.client_send_id, state: deliveredAt ? 'delivered' : e.state,
                          ...(deliveredAt ? { delivered_at: deliveredAt } : {}), http_status: e.http_status, result,
+                         ...(sendNow ? { send_now: sendNow } : {}),
                          created_at: e.created_at, updated_at: e.updated_at });
 }
+
+// ── send-now by client_send_id: a press while the send is still being typed acts the moment it lands ──────────────
+// Shaw 2026-12-11 (gm msg_302fca9a): "instant sending the moment that button is clicked". A send answered 202 accepted
+// has no message id yet, so the chip had to wait for one before it could POST /send-now (3.0 s measured). Now the
+// press names the send by client_send_id: still being typed, it is armed and fires as soon as handleNamedSend's inject
+// returns; already typed, it acts at once. A queued steer goes to the CLI's send-now, mail held for the seat goes to
+// deliver-now, a send already submitted needs nothing. One action per send (a double press = one send).
+
+/** Named sends whose inject is still running in this process (handleNamedSend): only these can be armed. */
+const sendsInFlight = new Set<string>();
+interface SendNowAnswer { status: number; body: Record<string, unknown> }
+interface SendNowIntent {
+  state: 'armed' | 'running' | 'done';
+  at: number;
+  answer?: SendNowAnswer;
+  /** Set while armed: handleNamedSend calls it with the send's answer once the inject returns. */
+  fire?: (status: number, body: Record<string, unknown>) => void;
+}
+const sendNowIntents = new Map<string, SendNowIntent>();
+const INTENT_TTL_MS = 60 * 60 * 1000;
+const INTENTS_MAX = 2000;
+const sendKey = (agent: string, id: string) => `${agent}\u0000${id}`;
+
+function pruneIntents(now: number): void {
+  for (const [k, v] of sendNowIntents) {
+    if (sendNowIntents.size <= INTENTS_MAX && now - v.at < INTENT_TTL_MS) break;   // insertion order: oldest first
+    if (v.state !== 'armed' && v.state !== 'running') sendNowIntents.delete(k);
+  }
+}
+
+/** The send-now press's answer for a send that has landed, from what the send became. */
+async function actOnLandedSend(deps: AgentSendNowDeps, req: Request, agentId: string, session: string,
+  status: number, body: Record<string, unknown>): Promise<SendNowAnswer> {
+  const mid = typeof body.message_id === 'string' ? body.message_id : '';
+  if (STEER_ID.test(mid)) {
+    // The CLI holds it in its queue: the same send-now as a press that names the id (its answers unchanged).
+    let st = 500;
+    let out: Record<string, unknown> = { ok: false, error: 'internal error' };
+    const capture = {
+      status(code: number) { st = code; return capture; },
+      json(b: Record<string, unknown>) { out = b; return capture; },
+    } as unknown as Response;
+    const asIfNamed = Object.assign(Object.create(req), { params: { ...req.params, id: agentId }, body: { message_id: mid } });
+    await handleAgentSendNow(deps, asIfNamed as Request, capture);
+    return { status: st, body: out };
+  }
+  if (DELIVER_NOW_ID.test(mid)) {
+    // Mail held for the seat: release that one message, as a chip's Deliver now does.
+    if (!deps.deliverNow) return { status: 501, body: { outcome: 'unsupported', session, error: 'Deliver now is not available here.' } };
+    try {
+      const r = await deps.deliverNow(session, mid, principal(req)?.username);
+      return { status: r.status, body: { ...(r.body && typeof r.body === 'object' ? r.body : {}), via: 'deliver-now', message_id: mid } };
+    } catch {
+      return { status: 502, body: { state: 'unknown', outcome: 'unknown', session, message_id: mid, error: SEND_NOW_WORDS.unknown } };
+    }
+  }
+  // Typed and submitted at once (a pane that was free): nothing is waiting, so nothing more is sent.
+  if (status === 200 && body.state === 'delivered' && body.outcome !== 'delivered-steer') {
+    return { status: 200, body: { outcome: 'already-sent', session } };
+  }
+  return { status: 200, body: { outcome: 'not-queued', session, send_state: stateOf(status, body) } };
+}
+
+/** POST /api/agents/:id/send-now {client_send_id} (also /deliver-now with one): send-now for a named send, by its
+ *  client name. 202 {outcome:"armed"} while the send is still being typed (it fires the moment the inject returns; the
+ *  result goes on GET /send/:client_send_id as `send_now` and out as a status-stream `send` event); else the answer
+ *  of what it did: POST /send-now's answers for a queued steer, deliver-now's (via:"deliver-now") for held mail,
+ *  {outcome:"already-sent"} for a send already submitted, {outcome:"not-queued"} otherwise. A repeat press replays
+ *  the first press's answer (replayed:true) and sends nothing. 404 {outcome:"unknown-id"} for a send not on the
+ *  ledger; 409 {outcome:"refused", reason:"unconfirmed"} for one an API restart left unconfirmed. */
+export async function handleSendNowByClientId(deps: AgentSendNowDeps, ld: SendLedgerDeps, req: Request, res: Response): Promise<void> {
+  const agentId = String(req.params.id || '').trim();
+  const id = String((req.body || {}).client_send_id ?? '').trim();
+  if (!agentId || !CLIENT_SEND_ID_RE.test(id)) { res.status(400).json({ error: 'A client_send_id from a named send is required.' }); return; }
+  if (!deps.agentExists(agentId)) { res.status(404).json({ ok: false, error: 'unknown agent', agent: agentId }); return; }
+  if (!actingAgent(req)) { res.status(401).json({ ok: false, error: 'unauthenticated' }); return; }
+  const session = deps.resolveSession(agentId);
+  const key = sendKey(agentId, id);
+  const now = Date.now();
+  pruneIntents(now);
+  const prior = sendNowIntents.get(key);
+  if (prior) {
+    if (prior.state === 'done' && prior.answer) res.status(prior.answer.status).json({ ...prior.answer.body, client_send_id: id, replayed: true });
+    else res.status(202).json({ outcome: 'armed', session, client_send_id: id, replayed: true });
+    return;
+  }
+  let e: SendLedgerEntry | null;
+  try { e = ld.ledger().get(agentId, id); }
+  catch { res.status(503).json({ outcome: 'refused', reason: 'ledger-unavailable', session, error: SEND_NOW_WORDS.failed }); return; }
+  if (!e) {
+    res.status(404).json({ outcome: 'unknown-id', session, client_send_id: id, error: 'That send is not known here; nothing was sent.' });
+    return;
+  }
+  const unconfirmed = () => res.status(409).json({ outcome: 'refused', reason: 'unconfirmed', session, client_send_id: id,
+    error: 'That send could not be confirmed, so nothing more was sent.' });
+  if (e.state === 'unconfirmed' || (e.state === 'accepted' && !sendsInFlight.has(key))) { unconfirmed(); return; }
+
+  const intent: SendNowIntent = { state: 'armed', at: now };
+  sendNowIntents.set(key, intent);
+  const run = async (status: number, body: Record<string, unknown>): Promise<SendNowAnswer> => {
+    intent.state = 'running';
+    let answer: SendNowAnswer;
+    try { answer = await actOnLandedSend(deps, req, agentId, session, status, body); }
+    catch (err) {
+      console.error('[agent-send] send-now by client_send_id failed:', (err as any)?.message || err);
+      answer = { status: 502, body: { state: 'unknown', outcome: 'unknown', session, error: SEND_NOW_WORDS.unknown } };
+    }
+    intent.state = 'done';
+    intent.answer = answer;
+    return answer;
+  };
+
+  if (e.state === 'accepted') {
+    intent.fire = (status, body) => {
+      intent.fire = undefined;
+      const landed = Date.now();
+      void run(status, body).then((a) => {
+        console.log(`[agent-send] send-now armed ${agentId}/${id}: ${String(a.body.outcome ?? a.status)} `
+          + `(fired at the send's landing, ${landed - now} ms after the press)`);
+        try { ld.publish?.({ seat: agentId, client_send_id: id, state: stateOf(status, body),
+                             send_now: String(a.body.outcome ?? 'unknown'), ts: new Date().toISOString() }); }
+        catch { /* the row has it */ }
+      });
+    };
+    console.log(`[agent-send] send-now armed ${agentId}/${id} while it is being typed`);
+    res.status(202).json({ outcome: 'armed', session, client_send_id: id });
+    return;
+  }
+  const a = await run(e.http_status ?? 0, (e.result ?? {}) as Record<string, unknown>);
+  res.status(a.status).json({ ...a.body, client_send_id: id });
+}
+
+/** A named send's send-now, for GET /send/:client_send_id: armed, running, or what it did. */
+function sendNowOf(agent: string, id: string): Record<string, unknown> | undefined {
+  const it = sendNowIntents.get(sendKey(agent, id));
+  if (!it) return undefined;
+  if (it.state !== 'done' || !it.answer) return { state: it.state };
+  return { state: 'done', http_status: it.answer.status, outcome: it.answer.body.outcome ?? null };
+}
+
+/** Test seam: forget every send in flight and every press. */
+export function resetSendNowIntents(): void { sendsInFlight.clear(); sendNowIntents.clear(); }
 
 const router = Router();
 // Every /:id route on this router is scoped to the caller's principal — the same rule GET /
@@ -923,7 +1076,11 @@ router.get('/:id/send/:sendId', (req: Request, res: Response) => {
 });
 
 router.post('/:id/send-now', (req: Request, res: Response) => {
-  handleAgentSendNow(defaultAgentSendNowDeps, req, res).catch((err) => {
+  // A press that names its send by client name (no message id yet): handleSendNowByClientId.
+  const b = req.body || {};
+  const byName = (b.message_id === undefined || b.message_id === null || b.message_id === '') && b.client_send_id !== undefined;
+  (byName ? handleSendNowByClientId(defaultAgentSendNowDeps, defaultSendLedgerDeps, req, res)
+    : handleAgentSendNow(defaultAgentSendNowDeps, req, res)).catch((err) => {
     console.error('[agent-send] send-now unhandled error:', err);
     res.status(500).json({ ok: false, error: 'internal error' });
   });
