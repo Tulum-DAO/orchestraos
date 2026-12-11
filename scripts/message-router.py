@@ -3378,6 +3378,13 @@ def main():
                 except Exception as e:  # noqa: BLE001 — the log line is the record
                     log(f"PARKED {root} :: gm alarm failed: {e}")
 
+        def _took_mail(agent, session):
+            """A parked seat took mail, however it came back: its wake record and alarm episode end."""
+            if _wake_marks:
+                for _wr in parked_resume.root_candidates(agent, session, meta) & _wake_marks:
+                    _wake_marks.discard(_wr)
+                    parked_resume.forget(_wr)
+
         def _rows():
             """Every pending row, then the rows that waited on a parked-seat wake (bounded wait)."""
             yield from pending
@@ -3442,15 +3449,19 @@ def main():
             # never dead-lettered, tells gm once per episode, and is not retried for BACKOFF_S.
             if session is None or session not in sessions:
                 _wk_root = _wake_root_of.get(msg["id"]) or parked_resume.parked_root_for(agent, meta)
+                if _wk_root and not (msg.get("subject") or "").strip() and not (msg.get("body") or "").strip():
+                    _wk_root = None        # an empty notification never wakes a seat; it waits like before
                 if _wk_root and _wk_root not in _wake_verdict:
                     if _wk_root not in _wake_rows:      # first row for this root in this pass
                         _wake_sess[_wk_root] = parked_resume.parked_session(_wk_root) or _wk_root
                         _wk_kind, _wk_st = parked_resume.wake_status(_wk_root)
+                        # A parked file exists and the seat is not live, so a finished "ok" or "dead"
+                        # record belongs to an EARLIER park: a fresh wake (the helper is idempotent).
                         if _wk_kind == "running":
-                            pass
-                        elif _wk_kind in ("ok", "dead"):
-                            _wake_verdict[_wk_root] = (_wk_kind, _wk_st)
+                            _wake_verdict[_wk_root] = ("later", _wk_st)    # an earlier pass's wake
                         elif _wk_kind == "failed" and parked_resume.in_backoff(_wk_st):
+                            if not parked_resume.alarm_open(_wk_root):
+                                _note_wake_failure(_wk_root, _wk_st, msg, agent)   # ended after its pass
                             _wake_verdict[_wk_root] = ("backoff", _wk_st)
                         elif _wake_starts[0] >= parked_resume.MAX_STARTS_PER_PASS:
                             _wake_verdict[_wk_root] = ("later", None)
@@ -3493,7 +3504,7 @@ def main():
                                 _wk_sess, (agent if agent != _wk_sess else None), "parked-resumed")
                         if session is not None and session in sessions:
                             _just_woken.add(session)
-                            _wake_marks.add(session)
+                            _wake_marks.add(_wk_root)
                             try:
                                 store.stamp_metadata(msg["id"], parked_resume=(_wk_st or {}).get("info"),
                                                      parked_resumed_at=now_iso())
@@ -3750,9 +3761,7 @@ def main():
                 store.deliver(msg["id"])
                 cooldowns[session] = now
                 delivered_to.add(session)
-                if session in _wake_marks:      # a parked seat took mail, however it came back
-                    _wake_marks.discard(session)
-                    parked_resume.forget(session)
+                _took_mail(agent, session)
                 # Stage 3: confirm the agent actually started processing. On the pool: the poll takes
                 # 3-20 s per seat, and inline it made a burst deliver one seat every ~6 s.
                 # The before-picture is taken now: with more than CONFIRM_WORKERS queued, a worker may start late,
@@ -3764,6 +3773,7 @@ def main():
                 # Mark delivered (a re-pend would double-paste after the operator's
                 # manual Enter submits it) and alert for the one manual step.
                 store.deliver(msg["id"])
+                _took_mail(agent, session)
                 with store._conn() as conn:
                     conn.execute(
                         "UPDATE messages SET error='router: Enter swallowed — text left in input line, alerted the operator' WHERE id=?",

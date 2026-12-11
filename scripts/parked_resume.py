@@ -86,6 +86,14 @@ def parked_root_for(agent: str, meta: dict) -> str | None:
     return None
 
 
+def root_candidates(agent: str, session: str | None, meta: dict) -> set:
+    """Every name the parked root of `agent` / `session` can go by (the address, its lineage_root,
+    the session, and each without a -gN alias suffix)."""
+    entry = (meta or {}).get(agent) or {}
+    names = {agent, entry.get("lineage_root"), session}
+    return {n for x in names if x for n in (x, _ALIAS_RE.sub("", x)) if _safe_root(n)}
+
+
 def parked_session(root: str) -> str | None:
     """tmux_session named by the parked file (it may already be gone: resume deletes it)."""
     try:
@@ -176,7 +184,7 @@ def wake_status(root: str):
         return "none", None
     if not st.get("done"):
         if _runner_alive(st.get("pid")) or (st.get("pid") is None
-                                             and time.time() - float(st.get("started_ts") or 0) < 10):
+                                             and time.time() - float(st.get("started_ts") or 0) < 30):
             return "running", st
         st = {**st, "done": True, "ok": False, "rc": None, "finished_ts": st.get("started_ts"),
               "info": {"root": root, "action": "failed", "error": "the wake runner ended without a result"}}
@@ -189,8 +197,18 @@ def wake_status(root: str):
 
 
 def in_backoff(st: dict | None, now: float | None = None) -> bool:
+    """A failed wake of THIS park is younger than BACKOFF_S. A park newer than the failure (the
+    parked file rewritten since) is a new park: no backoff."""
     now = time.time() if now is None else now
-    return bool(st) and now - float(st.get("finished_ts") or 0) < BACKOFF_S
+    if not st:
+        return False
+    fin = float(st.get("finished_ts") or 0)
+    try:
+        if (parked_dir() / f"{st.get('root')}.json").stat().st_mtime > fin:
+            return False
+    except OSError:
+        pass
+    return now - fin < BACKOFF_S
 
 
 def start_wake(root: str, msg_id: str, *, popen=subprocess.Popen) -> bool:
@@ -200,12 +218,10 @@ def start_wake(root: str, msg_id: str, *, popen=subprocess.Popen) -> bool:
         _write_json(_state_path(root), {"root": root, "msg_id": msg_id, "started_ts": now, "pid": None,
                                         "done": False})
         env = {**os.environ, "ORCHESTRA_DIR": str(_orch_dir())}
-        p = popen([sys.executable, str(Path(__file__).resolve()), "run", root, msg_id], env=env,
-                  stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                  start_new_session=True, close_fds=True)
-        st = _read_state(root) or {}
-        if not st.get("done"):
-            _write_json(_state_path(root), {**st, "pid": p.pid})
+        # The runner records its own pid: a write from here could land after its result and wipe it.
+        popen([sys.executable, str(Path(__file__).resolve()), "run", root, msg_id], env=env,
+              stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+              start_new_session=True, close_fds=True)
         return True
     except Exception:  # noqa: BLE001
         return False
@@ -244,8 +260,9 @@ def marked_roots() -> set:
 
 def run(root: str, msg_id: str) -> int:
     """The detached runner: one helper call, the result recorded, a router pass kicked on success."""
+    st = _read_state(root) or {"root": root, "msg_id": msg_id, "started_ts": time.time()}
+    _write_json(_state_path(root), {**st, "pid": os.getpid(), "done": False})
     ok, info = resume(root, msg_id)
-    st = _read_state(root) or {"root": root, "msg_id": msg_id}
     _write_json(_state_path(root), {**st, "pid": os.getpid(), "done": True, "ok": ok, "rc": info.get("rc"),
                                     "info": info, "finished_ts": time.time()})
     if ok:
@@ -280,6 +297,10 @@ def should_alarm(root: str) -> bool:
     except Exception:  # noqa: BLE001 — alarm bookkeeping never breaks delivery
         pass
     return True
+
+
+def alarm_open(root: str) -> bool:
+    return root in _load_alarms()
 
 
 def clear_alarm(root: str) -> None:

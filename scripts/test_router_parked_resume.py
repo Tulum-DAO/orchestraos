@@ -39,6 +39,10 @@ HELPER = textwrap.dedent("""\
         sys.exit(1)
     if mode == "slow":
         time.sleep(3.0)
+    if mode == "slowfail":
+        time.sleep(3.0)
+        print(json.dumps({"root": root, "action": "failed", "ms": 3000}))
+        sys.exit(1)
     if mode == "gone":
         print(json.dumps({"root": root, "action": "not-parked", "ms": 1}))
         sys.exit(2)
@@ -320,3 +324,88 @@ def test_not_parked_and_no_session_is_a_dead_seat_not_an_alarm(MR):
 
 def test_the_live_gate_literal_is_in_the_router_source():
     assert "MEMORY_CEILING_RESUME_V1 = True" in (HERE / "message-router.py").read_text()
+
+
+def _record(root, **kw):
+    import parked_resume
+    parked_resume._write_json(parked_resume._state_path(root), {"root": root, "msg_id": "old", **kw})
+
+
+@pytest.mark.parametrize("kind", [dict(ok=True, rc=0), dict(ok=False, rc=2)])
+def test_a_finished_record_from_an_earlier_park_never_blocks_a_new_wake(MR, kind):
+    """A record left from a park the seat came back from (taken by a path that did not end it) is stale
+    the moment a parked file exists and the seat is not live: a fresh wake starts."""
+    _record(SEAT, started_ts=time.time() - 900, finished_ts=time.time() - 890, done=True, pid=1, **kind)
+    _park(MR)
+    mid = MR._store.send("gm", SEAT, "message", subject="s", body="a real body", priority="high")
+    MR.main()
+    assert len(_calls(MR)) == 1
+    assert MR._injected == [(SEAT, f"[MSG] {mid}")]
+
+
+def test_an_empty_notification_never_wakes_a_parked_seat(MR):
+    _park(MR)
+    mid = MR._store.send("gm", SEAT, "message", subject="", body="", priority="high")
+    MR.main()
+    assert _calls(MR) == [] and MR._injected == []
+    assert MR._store.get(mid)["status"] == "pending"
+
+
+def test_a_new_park_after_a_failure_is_not_held_by_the_old_backoff(MR):
+    (MR._data / "helper-mode").write_text("fail")
+    _park(MR)
+    MR._store.send("gm", SEAT, "message", subject="s", body="a real body", priority="high")
+    MR.main()
+    assert len(_calls(MR)) == 1
+    time.sleep(0.05)
+    _park(MR)                                         # the ceiling rewrote the parked file: a new park
+    (MR._data / "helper-mode").write_text("ok")
+    MR.main()
+    assert len(_calls(MR)) == 2
+    assert [s for s, _ in MR._injected] == [SEAT]
+
+
+def test_a_failure_that_ends_after_its_pass_still_pages_gm_on_the_next(MR, monkeypatch):
+    monkeypatch.setattr(MR.parked_resume, "WAKE_WAIT_S", 0.5)
+    (MR._data / "helper-mode").write_text("slowfail")
+    _park(MR)
+    MR._store.send("gm", SEAT, "message", subject="s", body="a real body", priority="high")
+    MR.main()
+    assert MR._pages == []
+    _settle(MR)
+    MR.main()
+    assert len(MR._pages) == 1                        # paged now, not after the 300 s backoff
+    assert len(_calls(MR)) == 1                       # and no new wake while backing off
+    MR.main()
+    assert len(MR._pages) == 1
+
+
+def test_a_pass_never_waits_on_a_wake_an_earlier_pass_started(MR, monkeypatch):
+    monkeypatch.setattr(MR.parked_resume, "WAKE_WAIT_S", 2.0)
+    (MR._data / "helper-mode").write_text("slow")
+    _park(MR)
+    MR._store.send("gm", SEAT, "message", subject="s", body="a real body", priority="high")
+    MR.main()                                         # starts the wake, waits 2 s of its 3 s
+    t0 = time.monotonic()
+    MR.main()
+    assert time.monotonic() - t0 < 1.0
+    assert len(_calls(MR)) == 1
+
+
+def test_root_candidates_cover_alias_sessions_and_lineage():
+    import parked_resume
+    got = parked_resume.root_candidates("dev-x-g4", "dev-y-g9", {"dev-x-g4": {"lineage_root": "dev-x"}})
+    assert {"dev-x-g4", "dev-x", "dev-y-g9", "dev-y"} <= got
+    assert parked_resume.root_candidates("../x", None, {}) == set()
+
+
+def test_a_delivery_to_an_alias_session_ends_the_roots_episode(MR, monkeypatch):
+    import parked_resume
+    assert parked_resume.should_alarm(SEAT)
+    (MR._data / f"up-{SEAT}-g3").touch()
+    monkeypatch.setattr(MR, "resolve_delivery_target",
+                        lambda agent, sessions, meta: (f"{SEAT}-g3", None, "direct-live"))
+    MR._store.send("gm", SEAT, "message", subject="s", body="a real body", priority="high")
+    MR.main()
+    assert [s for s, _ in MR._injected] == [f"{SEAT}-g3"]
+    assert not parked_resume.alarm_open(SEAT)
