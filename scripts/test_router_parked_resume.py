@@ -1,0 +1,218 @@
+"""Mail to a PARKED seat wakes it and is delivered as its first prompt, in the same router pass.
+
+A memory ceiling parks an idle seat: its tmux session is closed and $ORCHESTRA_DIR/state/parked/<root>.json
+is left behind. Before this, the router saw no live session and held the row until something else
+reopened the seat. Now the pass calls the resume helper once and delivers.
+
+Real main() on a temp store. The resume helper is a real subprocess (a stub script in the temp dir,
+named by ORCHESTRA_RESUME_HELPER) that "reopens" the session by writing a file the stubbed tmux read
+checks, exactly as the real helper's spawn makes the session appear. Nothing touches tmux or live state."""
+import importlib.util
+import json
+import sqlite3
+import sys
+import textwrap
+import time
+from pathlib import Path
+
+import pytest
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parent
+for p in (str(ROOT), str(HERE)):
+    if p not in sys.path:
+        sys.path.insert(0, p)
+from test_msg_store_kick_on_send import SCHEMA  # noqa: E402
+
+SEAT = "dev-parked"
+OTHER = "dev-awake"
+
+HELPER = textwrap.dedent("""\
+    import json, os, sys, time
+    data = os.environ["ORCHESTRA_DIR"]
+    with open(os.path.join(data, "helper-calls.jsonl"), "a") as f:
+        f.write(json.dumps(sys.argv[1:]) + "\\n")
+    mode = open(os.path.join(data, "helper-mode")).read().strip()
+    root = sys.argv[2]
+    if mode == "fail":
+        print(json.dumps({"root": root, "action": "failed", "ms": 5}))
+        sys.exit(1)
+    time.sleep(float(os.environ.get("STUB_RESUME_S", "0")))
+    open(os.path.join(data, "up-" + root), "w").close()
+    os.remove(os.path.join(data, "state", "parked", root + ".json"))
+    print(json.dumps({"root": root, "action": "resumed", "ms": 3000}))
+    """)
+
+
+@pytest.fixture
+def MR(monkeypatch, tmp_path):
+    data = tmp_path / "data"
+    (data / "state" / "parked").mkdir(parents=True)
+    monkeypatch.setenv("ORCHESTRA_DIR", str(data))
+    monkeypatch.setenv("ORCH_DIR", str(data))
+    monkeypatch.setenv("MSG_STORE_NO_KICK", "1")
+    monkeypatch.delenv("TMUX_PANE", raising=False)
+    helper = tmp_path / "helper.py"
+    helper.write_text(HELPER)
+    monkeypatch.setenv("ORCHESTRA_RESUME_HELPER", str(helper))
+    (data / "helper-mode").write_text("ok")
+    spec = importlib.util.spec_from_file_location("mr_parked_resume", HERE / "message-router.py")
+    m = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(m)
+    db = data / "state" / "tasks.db"
+    conn = sqlite3.connect(str(db))
+    conn.executescript(SCHEMA)
+    conn.close()
+    store = m.MessageStore(db_path=str(db))
+    store.migrate()
+    for attr, name in (("LOCKFILE", "router.lock"), ("COOLDOWN_FILE", "cooldowns.json"),
+                       ("ALERT_FILE", "alerts.json"), ("HOLD_FILE", "holds.json"),
+                       ("HOLD_FILE_LEGACY", "holds-legacy.json"), ("DOWN_FILE", "downs.json")):
+        monkeypatch.setattr(m, attr, tmp_path / name)
+    monkeypatch.setattr(m, "MessageStore", lambda: store)
+
+    def live():
+        return {OTHER} | {p.name[3:] for p in data.glob("up-*")}
+
+    def resolve(agent, sessions, meta):
+        sess = agent.rsplit("-g", 1)[0] if agent.rsplit("-g", 1)[-1].isdigit() else agent
+        if sess in sessions:
+            return (sess, None if sess == agent else agent, "direct-live")
+        return (None, agent, "no-live-head")
+
+    m._injected, m._pages, m._lines = [], [], []
+    for name, fn in dict(
+            load_env_telegram=lambda: None, live_sessions=live,
+            # A session the helper just opened has been quiet for 3 s: inside the breathe window.
+            session_info=lambda: {s: (0, 3.0) for s in live()}, client_presence=lambda: {},
+            load_agent_meta=lambda: {f"{SEAT}-g7": {"lineage_root": SEAT}},
+            resolve_delivery_target=resolve,
+            agent_for_session=lambda session, meta: session,
+            is_service_target=lambda agent, cache=None: False,
+            headless_seat_for=lambda session, runtime=None: None,
+            cleanup_stuck_injection=lambda *a, **k: None, submit_stuck_bot_nudge=lambda *a, **k: None,
+            agent_is_idle=lambda session, runtime="claude": True, is_digest_session=lambda s: False,
+            injection_text=lambda msg, store: f"[MSG] {msg['id']}", telegram=lambda t: None,
+            capture_text=lambda session: "", confirm_processing=lambda *a, **k: True,
+            inject=lambda session, text, runtime="claude", **kw: m._injected.append((session, text)) or "submitted",
+            _send_page=lambda to, s, b: m._pages.append((to, s, b)),
+            handle_no_delivery=lambda *a, **k: None,
+            log=lambda msg: m._lines.append(msg)).items():
+        monkeypatch.setattr(m, name, fn)
+    monkeypatch.setattr(m.pane_reachability, "note_recovered", lambda s: None)
+    m._store, m._data = store, data
+    return m
+
+
+def _park(MR, root=SEAT):
+    (MR._data / "state" / "parked" / f"{root}.json").write_text(json.dumps({
+        "schema": 1, "root": root, "tmux_session": root, "runtime": "claude",
+        "session_id": "00000000-0000-4000-8000-000000000001", "parked_at": "2026-12-11T04:00:00Z",
+        "parked_by": "memory-ceiling", "reason": "test", "freed_mb": 1}))
+
+
+def _calls(MR):
+    p = MR._data / "helper-calls.jsonl"
+    return [json.loads(x) for x in p.read_text().splitlines()] if p.exists() else []
+
+
+def test_high_mail_to_a_parked_seat_wakes_it_and_is_delivered_within_10_s(MR, monkeypatch):
+    monkeypatch.setenv("STUB_RESUME_S", "3.0")        # the measured `claude --resume` to composer
+    _park(MR)
+    mid = MR._store.send("gm", SEAT, "message", subject="wake up", body="a real body", priority="high")
+    t0 = time.monotonic()
+    MR.main()
+    took = time.monotonic() - t0
+    assert _calls(MR) == [["resume", SEAT, "--why", f"mail:{mid}"]]
+    assert MR._injected == [(SEAT, f"[MSG] {mid}")]
+    assert MR._store.get(mid)["status"] in ("delivered", "acknowledged")
+    assert took < 10, f"woke + delivered in {took:.1f} s"
+    assert not (MR._data / "state" / "parked" / f"{SEAT}.json").exists()
+    assert MR._pages == []
+
+
+@pytest.mark.parametrize("priority", ["medium", "low"])
+def test_every_priority_wakes_the_seat(MR, priority):
+    _park(MR)
+    mid = MR._store.send("gm", SEAT, "message", subject="s", body="a real body", priority=priority)
+    MR.main()
+    assert len(_calls(MR)) == 1
+    assert MR._injected == [(SEAT, f"[MSG] {mid}")]
+
+
+def test_an_alias_address_wakes_its_parked_root(MR):
+    _park(MR)
+    mid = MR._store.send("gm", f"{SEAT}-g7", "message", subject="s", body="a real body", priority="high")
+    MR.main()
+    assert _calls(MR) == [["resume", SEAT, "--why", f"mail:{mid}"]]
+    assert [s for s, _ in MR._injected] == [SEAT]
+
+
+def test_an_alias_with_no_lineage_entry_still_finds_its_root(MR):
+    _park(MR)
+    mid = MR._store.send("gm", f"{SEAT}-g9", "message", subject="s", body="a real body", priority="high")
+    MR.main()
+    assert _calls(MR) == [["resume", SEAT, "--why", f"mail:{mid}"]]
+
+
+def test_a_failed_wake_keeps_the_row_pending_and_tells_gm_once(MR):
+    (MR._data / "helper-mode").write_text("fail")
+    _park(MR)
+    a = MR._store.send("gm", SEAT, "message", subject="one", body="a real body", priority="high")
+    b = MR._store.send("pm-x", SEAT, "message", subject="two", body="a real body", priority="high")
+    MR.main()
+    MR.main()
+    assert len(_calls(MR)) == 2                      # one wake per root per pass, not one per row
+    assert MR._injected == []
+    assert MR._store.get(a)["status"] == "pending" and MR._store.get(b)["status"] == "pending"
+    assert [p[0] for p in MR._pages] == ["gm"]       # once per episode, not per pass
+    assert SEAT in MR._pages[0][1]
+
+
+def test_a_success_ends_the_episode_so_a_later_failure_alarms_again(MR):
+    (MR._data / "helper-mode").write_text("fail")
+    _park(MR)
+    MR._store.send("gm", SEAT, "message", subject="one", body="a real body", priority="high")
+    MR.main()
+    (MR._data / "helper-mode").write_text("ok")
+    MR.main()
+    assert len(MR._injected) == 1
+    (MR._data / f"up-{SEAT}").unlink()               # parked again later, and this wake fails
+    _park(MR)
+    (MR._data / "helper-mode").write_text("fail")
+    MR._store.send("gm", SEAT, "message", subject="two", body="a real body", priority="high")
+    MR.main()
+    assert len(MR._pages) == 2
+
+
+def test_a_seat_with_no_parked_file_never_calls_the_helper(MR):
+    mid = MR._store.send("gm", SEAT, "message", subject="s", body="a real body", priority="high")
+    MR.main()
+    assert _calls(MR) == []
+    assert MR._injected == []
+    assert MR._store.get(mid)["status"] == "pending"
+
+
+def test_a_live_seat_never_calls_the_helper_even_with_a_stale_parked_file(MR):
+    _park(MR, OTHER)
+    MR._store.send("gm", OTHER, "message", subject="s", body="a real body", priority="high")
+    MR.main()
+    assert _calls(MR) == []
+    assert [s for s, _ in MR._injected] == [OTHER]
+
+
+def test_a_live_seat_still_keeps_its_breathe_window(MR):
+    """The quiet-wait skip is only for a seat THIS pass woke: an awake seat 3 s after its turn waits."""
+    mid = MR._store.send("gm", OTHER, "message", subject="s", body="a real body", priority="medium")
+    MR.main()
+    assert MR._injected == []
+    assert MR._store.get(mid)["status"] == "pending"
+
+
+def test_a_missing_helper_is_a_failed_wake_not_a_crash(MR, monkeypatch):
+    monkeypatch.setenv("ORCHESTRA_RESUME_HELPER", str(MR._data / "nope.py"))
+    _park(MR)
+    mid = MR._store.send("gm", SEAT, "message", subject="s", body="a real body", priority="high")
+    assert MR.main() is True
+    assert MR._store.get(mid)["status"] == "pending"
+    assert len(MR._pages) == 1 and "helper missing" in MR._pages[0][2]

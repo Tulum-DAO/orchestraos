@@ -191,6 +191,7 @@ def routing_runtime(agent_id: str, meta: dict | None = None) -> str:
 # this idle-gate (gm ruling 3 — one place judges liveness, no parallel
 # watchdog). SHADOW-ONLY in this build: would-clear jsonl, zero live actions.
 import pane_reachability  # noqa: E402
+import parked_resume  # noqa: E402
 import pane_lock  # noqa: E402
 
 #: Cross-process pane lock wait for a router delivery (pane_lock.py, gm msg_2291dee3). Short on
@@ -3354,6 +3355,8 @@ def main():
         _down_cache = {}
         _down_errors = []          # (session, error) per failed probe THIS cycle
         _confirms = []             # confirm_processing futures, drained before the pass ends
+        _just_woken = set()        # sessions a parked-seat wake reopened THIS pass
+        _resume_failed = set()     # parked roots whose wake failed THIS pass
         for msg in pending:
             agent = msg["to_agent"]
 
@@ -3399,6 +3402,49 @@ def main():
 
             # Lineage-aware resolution: address -> live-head session (or None).
             session, forwarded_from, reason = resolve_delivery_target(agent, sessions, meta)
+            # PARKED SEAT: the memory ceiling closed its session and left a parked file. Mail must
+            # not wait for a pane that does not exist: wake it (one helper call, every priority),
+            # then deliver this row as its first prompt in this same pass. A failed wake keeps the
+            # row PENDING, never dead-lettered, and tells gm once per episode.
+            if session is None or session not in sessions:
+                _pk_root = parked_resume.parked_root_for(agent, meta)
+                if _pk_root and _pk_root in _resume_failed:
+                    continue                    # one failed wake per root per pass
+                if _pk_root:
+                    _pk_sess = parked_resume.parked_session(_pk_root) or _pk_root
+                    _pk_ok, _pk_info = parked_resume.resume(_pk_root, msg["id"])
+                    if not _pk_ok:
+                        _resume_failed.add(_pk_root)
+                        log(f"PARKED {_pk_root} :: wake for {msg['id']} FAILED {_pk_info} "
+                            f"— row stays pending")
+                        if parked_resume.should_alarm(_pk_root):
+                            try:
+                                _send_page("gm", f"parked seat {_pk_root} did not wake",
+                                           f"Mail {msg['id']} from {msg['from_agent']} is waiting for "
+                                           f"{agent}, which is parked. The resume helper failed: "
+                                           f"{json.dumps(_pk_info)}. The row stays pending and is "
+                                           f"retried every pass; this alarm is sent once until a "
+                                           f"wake succeeds.")
+                            except Exception as e:  # noqa: BLE001 — the log line is the record
+                                log(f"PARKED {_pk_root} :: gm alarm failed: {e}")
+                        continue
+                    parked_resume.clear_alarm(_pk_root)
+                    log(f"PARKED {_pk_root} :: woke for {msg['id']} ({_pk_info})")
+                    sessions = live_sessions()
+                    sess_info = session_info()
+                    session, forwarded_from, reason = resolve_delivery_target(agent, sessions, meta)
+                    if (session is None or session not in sessions) and _pk_sess in sessions:
+                        # The projection still names the session dead: the helper reopened it
+                        # under the parked file's name, which is the canonical root's session.
+                        session, forwarded_from, reason = (
+                            _pk_sess, (agent if agent != _pk_sess else None), "parked-resumed")
+                    if session is not None and session in sessions:
+                        _just_woken.add(session)
+                        try:
+                            store.stamp_metadata(msg["id"], parked_resume=_pk_info,
+                                                 parked_resumed_at=now_iso())
+                        except Exception:  # noqa: BLE001
+                            pass
             if session is None:
                 # Not deliverable this cycle. Stays queued (never silent-dropped);
                 # surfaced loud-but-throttled once >1h, telegram only for broken
@@ -3509,7 +3555,9 @@ def main():
                 continue  # a client is actively typing: human plausibly mid-convo.
                 # Past the TTL a persistent-but-idle attach no longer freezes mail
                 # (2026-08-15 fix). Typed-input clobber protection is agent_is_idle.
-            if (idle_secs < BREATHE_WINDOW_S and not _breathe_exempt(msg) and not _hook_release
+            if session in _just_woken:
+                pass   # woken from parked for this mail: no earlier turn to let breathe
+            elif (idle_secs < BREATHE_WINDOW_S and not _breathe_exempt(msg) and not _hook_release
                     and not _codex_idle_release and _dn):
                 _dn_waived.append("breathe-window")
             elif idle_secs < BREATHE_WINDOW_S and not _breathe_exempt(msg) and not _hook_release and not _codex_idle_release:
