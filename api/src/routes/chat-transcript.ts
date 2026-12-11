@@ -3453,9 +3453,11 @@ export function chatRepliesSince(agentId: string, sinceMs: number, limit = 400):
     for (const it of items) {
       if (it?.kind === 'text' && it.role === 'user' && !it.mid_turn) {
         turn++;
-        // A hidden wake's line is already emptied (hideWakes): it was a machine's, never a person's (#893 review). The
-        // promote wake keeps its old reading: its turn can carry the answer to a message still open across the swap.
-        opener = it.is_system || (it.wake && it.wake !== 'promote') ? 'system' : (machineKind(it.text) ?? 'person');
+        // A hidden wake's line is already emptied (hideWakes): it was a machine's, never a person's (#893 review). Two
+        // keep their old reading: the promote wake (its turn can carry the answer to a message still open across the
+        // swap) and a Stop-hook line (`hook`: it continues the turn before it, whose answer may come after it).
+        const machineWake = !!it.wake && it.wake !== 'promote' && !it.hook;
+        opener = it.is_system || machineWake ? 'system' : (machineKind(it.text) ?? 'person');
       }
       if (it?.kind === 'text' && it.role === 'assistant' && String(it.text ?? '').trim() && typeof it.ts === 'string'
           && Date.parse(it.ts) > sinceMs) replies.push({ ts: String(it.ts), text: String(it.text), turn, opener });

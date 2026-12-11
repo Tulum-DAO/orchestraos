@@ -64,6 +64,10 @@ write(G2, [
   said('w2', 'Digest read: two alarms, both cleared.', '2026-12-02T20:20:05Z'),
   user('w3', mail('some-new-daemon', '[some-new-daemon] ok'), '2026-12-02T20:25:00Z'),
   said('w4', 'Noted.', '2026-12-02T20:25:05Z'),
+  // His ask, then a Stop-hook line that continues the same turn: the reply after it is still the answer to him.
+  user('q1', 'and the invoice?', '2026-12-02T20:30:00Z'), said('q2', 'Checking.', '2026-12-02T20:30:05Z'),
+  user('k1', 'Stop hook feedback: Self-audit: your last turn ended without the answer.', '2026-12-02T20:30:10Z'),
+  said('k2', 'Invoice sent: #1042.', '2026-12-02T20:30:20Z'),
 ]);
 writeFileSync(join(orch, 'state', 'agents', `${SEAT}.json`), JSON.stringify({ session_id: G2, cwd: '/repo' }));
 // A registry, so the allowlist applies: some-new-daemon is no seat.
@@ -89,6 +93,7 @@ test('a reply in a turn daemon mail opened is never a person-opened reply', asyn
   assert.equal(status, 200);
   const by = Object.fromEntries(body.replies.map((r: any) => [r.text, r.opener]));
   assert.equal(by['Draft: here it is.'], 'person');
+  assert.equal(by['Invoice sent: #1042.'], 'person', 'a hook line continues his turn; it is not a machine-opened turn');
   for (const t of ['Digest read: two alarms, both cleared.', 'Noted.']) {
     assert.ok(t in by, `${t} is still a row`);
     assert.notEqual(by[t], 'person', t);
