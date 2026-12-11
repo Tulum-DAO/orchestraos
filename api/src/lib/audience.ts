@@ -230,6 +230,13 @@ export function voiceAskRequest(body: unknown): string | null {
 /** A queued-batch entry that is Arturo's voice ask: the chat draws the ask from its router line (or nothing), never its
  *  body (#901 review: with no registry the entry was kept and the ask drawn twice). */
 export const isVoiceAskEntry = (agent: unknown, body: unknown): boolean => agent === 'arturo' && voiceAskRequest(body) !== null;
+/** Arturo's router line for a voice ask (not [FINAL] or [LOOP-SUSPECT], the voice tag on its subject): what relayAsk
+ *  resolves, whether or not it can. */
+export function isVoiceAskLine(text: unknown): boolean {
+  const t = String(text ?? '').trimStart();
+  const m = MAIL.exec(t);
+  return !!m && m[1] === 'arturo' && !NOT_AN_ASK.test(t) && VOICE_ASK.test(m[2].trim());
+}
 /** His words behind a relay's request, from the call record (lib/spokenAsk.ts resolveSpokenAsk); null = not resolved. */
 export type SpokenResolver = (convId: unknown, request: string) => string | null;
 
@@ -240,16 +247,14 @@ export type SpokenResolver = (convId: unknown, request: string) => string | null
  *  "[voice" subject on another path has no call and is not his ask). Anything unresolved is null: the line stays hidden, as before #901. */
 export function relayAsk(text: unknown, lookup?: RelayLookup, spoken?: SpokenResolver): { via: string; ask: string } | null {
   const t = String(text ?? '').trimStart();
-  const m = MAIL.exec(t);
-  if (!m || m[1] !== 'arturo' || NOT_AN_ASK.test(t) || !lookup || !spoken) return null;
-  const subject = m[2].trim();
-  if (!VOICE_ASK.test(subject)) return null;
+  if (!isVoiceAskLine(t) || !lookup || !spoken) return null;
+  const subject = MAIL.exec(t)![2].trim();
   const id = mailId(t);
   const row = id ? lookup(id) : null;
   if (!row || row.from_agent !== 'arturo' || !row.subject.trim().startsWith(subject)) return null;
   const request = voiceAskRequest(row.body);
   const words = request ? spoken(row.metadata.voice_call, request) : null;
-  return words ? { via: m[1], ask: words } : null;
+  return words ? { via: 'arturo', ask: words } : null;
 }
 
 /** Stamp `machine` on a user-role text item (and on queued-batch entries), in place. */

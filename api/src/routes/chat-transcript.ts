@@ -15,7 +15,7 @@ import { join, basename, relative, sep } from 'path';
 import { isSafeAgentId } from '../lib/agentPaths.js';
 import { LIVE_CARDS, mergeQueuedItems, queuedStateSig, readRelayMessage } from '../services/queued-merge.js';
 import { QUIET_MARKER, stripQuietMarker } from '../lib/quietMarker.js';
-import { tagAudience, tagSynthetics, openerKind, wakeKind, mailWake, isRouterMail, mailSender, mailCarriesPersonWords, relayAsk, isVoiceAskEntry, promoteWake, promoteEnvelopeRest, NEWEST_DRAWN, machineKind, type MachineKind } from '../lib/audience.js';
+import { tagAudience, tagSynthetics, openerKind, wakeKind, mailWake, isRouterMail, mailSender, mailCarriesPersonWords, relayAsk, isVoiceAskEntry, isVoiceAskLine, promoteWake, promoteEnvelopeRest, NEWEST_DRAWN, machineKind, type MachineKind } from '../lib/audience.js';
 import { hasReactionWake, stripReactionWake, silentReply } from '../lib/reaction-wake-text.js';
 import { refable, partAt, messageRef } from '../lib/messageRef.js';
 import { storeRules, applyStoreRules, compactionNotices, mergeNotices, storePath } from '../services/conversation-store.js';
@@ -30,10 +30,10 @@ import { agentScopeParam, canPrincipalSeeAgent, defaultResolveTags } from '../li
 import { expandChipDodge } from '../lib/chipDodge.js';
 import { usageFromClaude, usageFromCodex, addUsage, type TokenUsage } from '../lib/tokenUsage.js';
 import { sessionOwners, predecessorOf, lineageChainOf, getCanonicalAgents, identityStoreSig } from '../services/identity-store-reader.js';
-import { cachedLog, cachedLogTail, logRange, type LogParser } from '../services/transcript-log-cache.js';
+import { cachedLog, cachedLogTail, logRange, REFINISH, type LogParser } from '../services/transcript-log-cache.js';
 import { firstPage } from '../services/transcript-first-page-cache.js';
 import { callsDir } from '../lib/agentCalls.js';
-import { resolveSpokenAsk } from '../lib/spokenAsk.js';
+import { resolveSpokenAsk, callJournalsSig } from '../lib/spokenAsk.js';
 import { dataDir } from '../lib/config.js';
 import { paneInfo, forgetPane, childPids, procArgv, liveGeminiSid } from '../lib/paneProbe.js';
 import { transcriptMarkdown, DEFAULT_LAST_TURNS } from '../lib/transcriptMarkdown.js';
@@ -2421,7 +2421,8 @@ function finishLogItems(items: any[], atStart = true, dedupeQueued = false): any
   });
   // audience/exchange (the chat fold): tagged on the WHOLE log, so a turn whose opener falls
   // outside the window keeps its tags. Then the machine wakes are taken out (hideWakes), on the whole log too.
-  return foldMachineTurns(hideWakes(tagAudience(enrichItems(relayAsks(splitPromoteEnvelopes(items)), atStart))));
+  const asked = relayAsks(splitPromoteEnvelopes(items));
+  return refinishOnCalls(foldMachineTurns(hideWakes(tagAudience(enrichItems(asked, atStart)))), !!(asked as any)[PENDING]);
 }
 
 /**
@@ -2530,12 +2531,31 @@ export function foldMachineTurns(items: any[]): any[] {
  *  so it is his turn from here on (audience, fold, the away card's opener). Before the turn is tagged. */
 /** His words behind a relay request, from the call record, read under the data dir at call time. */
 const spokenAsk = (convId: unknown, request: string): string | null => resolveSpokenAsk(dataDir(), convId, request);
+/** How long an unresolved voice ask keeps its transcript re-finishing as the call records move: the relay journals its
+ *  tool turn when the call's turn ends, after the mail is delivered (review r2). */
+export const RELAY_PENDING_MS = 15 * 60_000;
+const PENDING = Symbol('relayPending');
 function relayAsks(items: any[]): any[] {
-  return items.map((it) => {
+  let pending = false;
+  const now = Date.now();
+  const out = items.map((it) => {
     if (it?.kind !== 'text' || it.role !== 'user' || it.mid_turn || it.is_system) return it;
     const r = relayAsk(it.text, readRelayMessage, spokenAsk);
-    return r ? { ...it, text: r.ask, via: r.via } : it;
+    if (r) return { ...it, text: r.ask, via: r.via };
+    if (!pending && isVoiceAskLine(it.text) && now - Date.parse(String(it.ts ?? it.timestamp ?? '')) < RELAY_PENDING_MS) pending = true;
+    return it;
   });
+  if (pending) Object.defineProperty(out, PENDING, { value: true });
+  return out;
+}
+/** A finished log with a recent voice ask not yet resolved: finished again (transcript-log-cache REFINISH) once the
+ *  call journals move, until the ask resolves or is older than RELAY_PENDING_MS. */
+function refinishOnCalls(finished: any[], pending: boolean): any[] {
+  if (!pending) return finished;
+  const dir = dataDir();
+  const sig = callJournalsSig(dir);
+  Object.defineProperty(finished, REFINISH, { value: () => callJournalsSig(dir) !== sig });
+  return finished;
 }
 
 /** A router-injected promote wake with an operator's words after it in the same prompt (lib/audience.ts

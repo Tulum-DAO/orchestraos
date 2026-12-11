@@ -270,3 +270,57 @@ test('a queued relayed ask is never dropped as covered by its batch (the batch e
   assert.ok(out.some((i: any) => i.uuid === 'q1'), 'his relayed ask stays');
   assert.ok(!out.some((i: any) => i.uuid === 'q2'), 'a typed message its batch covers is still dropped');
 });
+
+test('the call record is written after the ask is delivered: a cached transcript draws his words once it lands (review r2)', async () => {
+  const { normalizeTranscriptFile } = await import('./chat-transcript.js');
+  const { unlinkSync } = await import('fs');
+  const iso = (ms: number) => new Date(ms).toISOString();
+  const now = Date.now();
+  const line = (uuid: string, ms: number, role: 'user' | 'assistant', text: string) => JSON.stringify(role === 'user'
+    ? { type: 'user', uuid, timestamp: iso(ms), message: { role: 'user', content: text } }
+    : { type: 'assistant', uuid, timestamp: iso(ms), message: { id: `m-${uuid}`, role: 'assistant', content: [{ type: 'text', text }] } });
+  const REQ = 'Shaw asked the docs agent to publish the sample changelog after his review.';
+  const db = new Database(process.env.MSG_DB_PATH!);
+  db.prepare('INSERT INTO messages VALUES (?, ?, ?, ?, ?, ?, ?, ?)').run('msg_ask_late', 'arturo', 'gm', subjectOf(REQ), `${TAG} ${REQ}${FOOT}`,
+    'task', null, JSON.stringify({ voice_call: 'conv-late' }));
+  db.close();
+  const log = join(dir, 'late.jsonl');
+  writeFileSync(log, [line('p1', now - 60_000, 'user', 'start'), line('p2', now - 59_000, 'assistant', 'Started.'),
+    line('v1', now - 30_000, 'user', mail('arturo', subjectOf(REQ), 'msg_ask_late')), line('v2', now - 29_000, 'assistant', 'Publishing it.'),
+  ].join('\n') + '\n');
+  const draw = () => normalizeTranscriptFile(log, 'gm', 'sid', 500, false, true).items.find((i: any) => i.via === 'arturo');
+  assert.equal(draw(), undefined, 'no call record yet: hidden');
+  const SAID = 'Have the docs agent publish the sample changelog once I have reviewed it.';
+  journal('vc_late.json', 'conv-late', [
+    { role: 'user', text: SAID, ts: now / 1000 - 40 },
+    { role: 'tool', tool: 'gm_command', input: { prompt: REQ }, ts: now / 1000 - 35 },
+  ]);
+  try {
+    assert.equal(draw()?.text, SAID, 'the same cached log, finished again once the call record moved');
+  } finally { unlinkSync(join(dir, 'state', 'voice-calls', 'vc_late.json')); }
+});
+
+test('an old unresolved ask does not keep its transcript re-finishing', async () => {
+  const { REFINISH } = await import('../services/transcript-log-cache.js');
+  const { logItems } = await import('./chat-transcript.js');
+  const old = logItems([user('p1', 0, 'start'), said('p2', 1, 'Started.'), user('v1', 10, ask('msg_ask_nojournal'))], false);
+  assert.equal((old as any)[REFINISH], undefined, 'an ask from long ago is not waited on');
+});
+
+test('his words must share at least 3 content words with the request', () => {
+  const turns = (text: string) => [{ role: 'user', text, ts: 10 }, { role: 'tool', tool: 'gm_command', input: { prompt: REQUEST }, ts: 20 }];
+  assert.equal(spokenWords(turns('Check the release status tonight'), REQUEST), null, '1 shared word');
+  assert.equal(spokenWords(turns('Check the release notes status tonight'), REQUEST), null, '2 shared words');
+  assert.equal(spokenWords(turns('Check the release notes for the project tonight'), REQUEST), 'Check the release notes for the project tonight', '3');
+});
+
+test('every journal of a call is tried (a server and a client journal share its conv_id), and ask_gm / async_task turns count', () => {
+  journal('vc_dup_server.json', 'conv-dup', [{ role: 'user', text: 'unrelated', ts: 1 }]);
+  journal('vc_client_dup.json', 'conv-dup', [
+    { role: 'user', text: HIS, ts: T0 },
+    { role: 'tool', tool: 'ask_gm', input: { request: REQUEST }, ts: T0 + 5 },
+  ]);
+  assert.equal(resolveSpokenAsk(dir, 'conv-dup', REQUEST), HIS);
+  const viaTask = [{ role: 'user', text: HIS, ts: 1 }, { role: 'tool', tool: 'async_task', input: { tool_name: 'gm_command', tool_args: { prompt: REQUEST } }, ts: 2 }];
+  assert.equal(spokenWords(viaTask, REQUEST), HIS);
+});
