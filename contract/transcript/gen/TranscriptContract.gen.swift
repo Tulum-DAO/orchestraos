@@ -94,6 +94,7 @@ struct TextItem: Codable, Equatable {
     let queued: Bool?
     let mid_turn: Bool?
     let machine: String?
+    let via: String?
     let images: [ImageRef]?
     let model: String?
     let usage: TokenUsage?
@@ -266,6 +267,7 @@ struct RenderUser: Codable, Equatable {
     let is_system: Bool?
     let queued: Bool?
     let machine: String?
+    let via: String?
     let ts: String?
     let key: String
 }

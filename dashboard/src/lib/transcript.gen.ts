@@ -27,6 +27,7 @@ export interface TextItem {
   queued?: boolean;
   mid_turn?: boolean;
   machine?: 'decision' | 'questionnaire' | 'approval' | 'human_task' | 'relay' | 'task' | 'system';
+  via?: 'arturo' | 'chatgpt' | 'grok-bot';
   images?: ImageRef[];
   model?: string;
   usage?: TokenUsage;
@@ -167,6 +168,7 @@ export interface RenderUser {
   is_system?: boolean;
   queued?: boolean;
   machine?: 'decision' | 'questionnaire' | 'approval' | 'human_task' | 'relay' | 'task' | 'system';
+  via?: 'arturo' | 'chatgpt' | 'grok-bot';
   ts?: string;
   key: string;
 }

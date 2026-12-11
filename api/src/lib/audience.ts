@@ -193,6 +193,23 @@ export function mailCarriesPersonWords(text: unknown): boolean {
   return false;
 }
 
+/** Relays whose mail is drawn as his own line (gm msg_d334479b, msg_c137d622). The inspiration app is left out: its
+ *  mail is the app's own digest, not an ask of his. */
+const ASK_RELAYS: ReadonlySet<string> = new Set(['arturo', 'chatgpt', 'grok-bot']);
+/** A relay's own tag in front of his ask: Arturo's "[voice ...]" (thread/call ids), never his words. */
+const RELAY_TAG = /^\[voice\b[^\]]*\]\s*/;
+/** His ask in a relay's router mail line, and which relay carried it; null for anything else: a relay's telemetry, an
+ *  unverified caller (not known to be him), a relay's reply to a seat ("re: ..."), another sender. The ask is the
+ *  subject without the relay's tag (the body carries plumbing and is not read here, so every path draws the same text). */
+export function relayAsk(text: unknown): { via: string; ask: string } | null {
+  const m = MAIL.exec(String(text ?? '').trimStart());
+  if (!m || !ASK_RELAYS.has(m[1])) return null;
+  const subject = m[2].trim();
+  if (RELAY_TELEMETRY.test(subject) || /^\[unverified\b/i.test(subject) || /^re:/i.test(subject)) return null;
+  const ask = subject.replace(RELAY_TAG, '').trim();
+  return ask ? { via: m[1], ask } : null;
+}
+
 /** Stamp `machine` on a user-role text item (and on queued-batch entries), in place. */
 function stampMachine(it: any): void {
   if (it?.kind === 'text' && it.role === 'user' && !it.is_system) {
