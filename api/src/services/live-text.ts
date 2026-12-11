@@ -16,6 +16,7 @@
  * waits for its line up to LAND_GRACE_MS.
  */
 import { closeSync, fstatSync, openSync, readSync } from 'fs';
+import { stripQuietMarker } from '../lib/quietMarker.js';
 
 export const LAND_GRACE_MS = 5000;
 /** How much of the log's end is read when a seat is first watched (a turn already under way). */
@@ -114,7 +115,9 @@ export class LiveTextState {
   clear(): void { this.blocks = []; }
 
   view(): LiveTextView {
-    const shown = this.blocks.filter((b) => b.text.trim());
+    // The quiet marker is never drawn, not even while it is being written (lib/quietMarker.ts).
+    const shown = this.blocks.map((b) => ({ ...b, text: stripQuietMarker(b.text, { partial: !b.closed }) ?? b.text }))
+      .filter((b) => b.text.trim());
     if (!shown.length) return EMPTY;
     return {
       message_id: shown[shown.length - 1].message_id,

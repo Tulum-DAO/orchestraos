@@ -160,7 +160,7 @@ function seatLog(seat: string, after: number, late = false, kind = ''): string[]
   if (kind === 'fwd') {
     lines.push(user('m-1', at(live0, 0), mail('peer', 'status?')), say('m-1c', at(live0, 1), 'status ok'),
       user('m-2', at(live0, 60), `[QUEUE-DIGEST] 1 pending message(s) for ${seat} older than 30s — batch-process now`),
-      say('m-2c', at(live0, 61), 'queue drained'));
+      say('m-2c', at(live0, 61), 'queue drained\n\n⤷ quiet'));   // quiet: the chunk edge must keep its fold
   }
   if (kind === 'digest') {
     for (let i = 0; i < 30; i++) {

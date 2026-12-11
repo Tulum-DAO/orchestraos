@@ -1,7 +1,8 @@
 /**
- * A reply in a turn that hidden machine mail opened folds with that turn's work (gm msg_ef4b8289, 12-11: "pm-glenn is now
- * set to hand over... Nothing for you to do." drew as a reply bubble under a hidden bg-arm-fleet notice). The server
- * stamps `fold: "machine"` on those replies (items and render_items); the web and iOS draw them in the work strip.
+ * A turn that hidden machine mail opened folds with that turn's work ONLY when the seat ends its closing reply with the
+ * line `⤷ quiet` (gm msg_aadb85bc, 12-11: a reply there can carry news for Shaw, e.g. "The VPS disk is 95% full", and
+ * stays drawn). The server stamps `fold: "machine"` on a quiet turn's replies (items and render_items) and removes the
+ * marker line from every reply; the web and iOS draw folded replies in the work strip (gm msg_ef4b8289).
  * A turn a person, seat mail, a Stop-hook line or the promote wake opened keeps its replies as they were.
  *
  * Run: npx tsx --test src/routes/chat-transcript.fold-machine.test.ts   (from api/)
@@ -35,14 +36,16 @@ const mail = (from: string, subject: string) => `[MSG from ${from} | low] (sent 
 /** The line the router typed into gm's pane at 2026-12-11T01:15:17Z, install path neutral (#893). */
 const BG_ARM = "[MSG from bg-arm-fleet | low] (sent 0m ago) [bg-arm-fleet] armed=1 refused=0 — Read /tmp/agent-msg-msg_6bf5850b_51711397.md and act on it. To reply: python3 /opt/orchestra/msg_store.py send --from YOUR_AGENT_ID --to bg-arm-fleet --type reply --subject 're: [bg-arm-fleet] armed=1 refused=0' --body 'your reply'";
 const GM_REPLY = 'pm-demo is now set to hand over to a fresh copy of itself when its memory fills up. Nothing for you to do.';
+const Q = (text: string) => `${text}\n\n⤷ quiet`;
 
 const run = () => normalizeTranscript([
   user('p1', 0, 'hand everything on the client to pm-demo'), said('p2', 5, 'Asked runday to send it all.'),
-  user('d1', 10, BG_ARM), tool('d2', 11), said('d3', 12, GM_REPLY),
+  user('d1', 10, BG_ARM), tool('d2', 11), said('d3', 12, Q(GM_REPLY)),
   user('h1', 20, 'and the invoice?'), said('h2', 21, 'Checking.'),
   user('h3', 22, 'Stop hook feedback: Self-audit: your last turn ended without the answer.'), said('h4', 23, 'Invoice sent.'),
   user('s1', 30, mail('peer-dev', 'please look at the build')), said('s2', 31, 'Looked: the build is green.'),
-  user('x1', 40, mail('disk-guard', '[disk-guard] root 93% used')), said('x2', 41, 'Disk noted.'),
+  user('x1', 40, mail('disk-guard', '[disk-guard] root 93% used')), said('x2', 41, Q('Disk noted.')),
+  user('y1', 50, mail('disk-guard', '[disk-guard] root 95% used')), said('y2', 51, 'The VPS disk is 95% full with 20 GB left.'),
 ], 'gm', 'sid', 500, false, true);
 
 const foldOf = (items: any[], text: string) => {
@@ -51,11 +54,36 @@ const foldOf = (items: any[], text: string) => {
   return it.fold ?? null;
 };
 
-test("the reply in the turn Shaw's bg-arm-fleet notice opened folds, in items and render_items", () => {
+test("a quiet reply in the turn Shaw's bg-arm-fleet notice opened folds, in items and render_items, marker removed", () => {
   const env = run();
   assert.equal(foldOf(env.items, GM_REPLY), 'machine');
   assert.equal(foldOf(env.render_items, GM_REPLY), 'machine');
   assert.equal(foldOf(env.items, 'Disk noted.'), 'machine');
+  assert.ok(!JSON.stringify(env).includes('⤷ quiet'), 'the marker line is never sent to a client');
+});
+
+test('a reply with news in a machine-opened turn stays drawn (no marker, no fold)', () => {
+  const env = run();
+  assert.equal(foldOf(env.items, 'The VPS disk is 95% full with 20 GB left.'), null);
+  assert.equal(foldOf(env.render_items, 'The VPS disk is 95% full with 20 GB left.'), null);
+});
+
+test("the marker in a person's turn is removed and never folds the reply", () => {
+  const env = normalizeTranscript([
+    user('p1', 0, 'anything new?'), said('p2', 1, Q('Nothing new.')),
+  ], 'gm', 'sid', 500, false, true);
+  assert.equal(foldOf(env.items, 'Nothing new.'), null);
+  assert.ok(!JSON.stringify(env).includes('⤷ quiet'));
+});
+
+test('only an exact LAST line is the marker; a mention inside the text stays and draws', async () => {
+  const { stripQuietMarker } = await import('./chat-transcript.js');
+  assert.equal(stripQuietMarker('ok\n\n⤷ quiet\n'), 'ok');
+  assert.equal(stripQuietMarker('ok\n⤷ quiet'), 'ok');
+  assert.equal(stripQuietMarker('⤷ quiet'), '');
+  assert.equal(stripQuietMarker('end with ⤷ quiet when idle'), null);
+  assert.equal(stripQuietMarker('⤷ quiet\nthen news'), null);
+  assert.equal(stripQuietMarker('ok\n⤷ quieter'), null);
 });
 
 test("a person's turn, a seat's mail and a Stop-hook line keep their replies as they were", () => {
@@ -70,10 +98,10 @@ test('a machine turn that also carried a person\'s or a seat\'s line keeps its r
   const { foldMachineTurns } = await import('./chat-transcript.js');
   const t = (uuid: string, role: string, text: string, extra: Record<string, unknown> = {}) => ({ kind: 'text', role, text, uuid, ...extra });
   const out = foldMachineTurns([
-    t('w1', 'user', '', { wake: 'beat' }), t('a1', 'assistant', 'noted'),
-    t('w2', 'user', '', { wake: 'beat' }), t('m1', 'user', 'also check the invoice', { mid_turn: true }), t('a2', 'assistant', 'Invoice checked.'),
-    t('w3', 'user', '', { wake: 'beat', queued: true }), t('a3', 'assistant', 'still on his ask'),
-    t('w4', 'user', '', { wake: 'promote' }), t('a4', 'assistant', 'the answer he was owed'),
+    t('w1', 'user', '', { wake: 'beat' }), t('a1', 'assistant', 'noted\n⤷ quiet'),
+    t('w2', 'user', '', { wake: 'beat' }), t('m1', 'user', 'also check the invoice', { mid_turn: true }), t('a2', 'assistant', 'Invoice checked.\n⤷ quiet'),
+    t('w3', 'user', '', { wake: 'beat', queued: true }), t('a3', 'assistant', 'still on his ask\n⤷ quiet'),
+    t('w4', 'user', '', { wake: 'promote' }), t('a4', 'assistant', 'the answer he was owed\n⤷ quiet'),
   ]);
   assert.deepEqual(out.filter((i: any) => i.role === 'assistant').map((i: any) => [i.text, i.fold ?? null]), [
     ['noted', 'machine'], ['Invoice checked.', null], ['still on his ask', null], ['the answer he was owed', null]]);
@@ -83,12 +111,12 @@ test('a Stop-hook line continues the turn before it, folded or not; a job notice
   const { foldMachineTurns } = await import('./chat-transcript.js');
   const t = (uuid: string, role: string, text: string, extra: Record<string, unknown> = {}) => ({ kind: 'text', role, text, uuid, ...extra });
   const out = foldMachineTurns([
-    t('w1', 'user', '', { wake: 'beat' }), t('a1', 'assistant', 'noted'),
-    t('h1', 'user', '', { wake: 'beat', hook: true }), t('a2', 'assistant', 'still about the notice'),
+    t('w1', 'user', '', { wake: 'beat' }), t('a1', 'assistant', 'noted\n⤷ quiet'),
+    t('h1', 'user', '', { wake: 'beat', hook: true }), t('a2', 'assistant', 'still about the notice\n⤷ quiet'),
     t('w2', 'user', '', { wake: 'beat' }), t('n1', 'user', '<task-notification>done</task-notification>', { mid_turn: true, machine: 'task' }),
-    t('a3', 'assistant', 'job done, notice handled'),
+    t('a3', 'assistant', 'job done, notice handled\n⤷ quiet'),
     t('p1', 'user', 'his ask'), t('a4', 'assistant', 'answer to him'),
-    t('h2', 'user', '', { wake: 'beat', hook: true }), t('a5', 'assistant', 'more of his answer'),
+    t('h2', 'user', '', { wake: 'beat', hook: true }), t('a5', 'assistant', 'more of his answer\n⤷ quiet'),
   ]);
   assert.deepEqual(out.filter((i: any) => i.role === 'assistant').map((i: any) => [i.text, i.fold ?? null]), [
     ['noted', 'machine'], ['still about the notice', 'machine'], ['job done, notice handled', 'machine'],
@@ -97,9 +125,61 @@ test('a Stop-hook line continues the turn before it, folded or not; a job notice
 
 test('with no person turn in the log the newest reply is drawn (never folded), as the server has always drawn it', () => {
   const env = normalizeTranscript([
-    user('d1', 10, BG_ARM), said('d2', 11, 'first notice handled'),
-    user('d3', 20, mail('disk-guard', '[disk-guard] root 93% used')), said('d4', 21, 'Disk noted.'),
+    user('d1', 10, BG_ARM), said('d2', 11, Q('first notice handled')),
+    user('d3', 20, mail('disk-guard', '[disk-guard] root 93% used')), said('d4', 21, Q('Disk noted.')),
   ], 'zz-fold-quiet', 'sid', 500, false, true);
   assert.equal(foldOf(env.items, 'first notice handled'), 'machine');
   assert.equal(foldOf(env.items, 'Disk noted.'), null, 'the newest reply is the one drawn when no person turn exists');
+});
+
+test('a machine turn folds whole on a quiet closing reply, stays drawn on news, and an empty reply folds either way', async () => {
+  const { foldMachineTurns } = await import('./chat-transcript.js');
+  const t = (uuid: string, role: string, text: string, extra: Record<string, unknown> = {}) => ({ kind: 'text', role, text, uuid, ...extra });
+  const out = foldMachineTurns([
+    t('w1', 'user', '', { wake: 'beat' }), t('a1', 'assistant', 'Reading the notice.'), t('a2', 'assistant', 'nothing in it\n⤷ quiet'),
+    t('w2', 'user', '', { wake: 'beat' }), t('b1', 'assistant', 'Reading the alarm.'), t('b2', 'assistant', ''),
+    t('b3', 'assistant', 'The deploy failed: Shaw should know.'),
+    t('w3', 'user', '', { wake: 'beat' }), t('c1', 'assistant', '  '),
+  ]);
+  assert.deepEqual(out.filter((i: any) => i.role === 'assistant').map((i: any) => [i.text, i.fold ?? null]), [
+    ['Reading the notice.', 'machine'], ['nothing in it', 'machine'],
+    ['Reading the alarm.', null], ['', 'machine'], ['The deploy failed: Shaw should know.', null],
+    ['  ', 'machine']]);
+});
+
+test('the quiet decision covers the whole continued turn: Stop-hook and queued continuations, and a marker-only reply', async () => {
+  const { foldMachineTurns } = await import('./chat-transcript.js');
+  const t = (uuid: string, role: string, text: string, extra: Record<string, unknown> = {}) => ({ kind: 'text', role, text, uuid, ...extra });
+  const pick = (out: any[]) => out.filter((i: any) => i.role === 'assistant').map((i: any) => [i.text, i.fold ?? null]);
+  // news, then a Stop hook, then a quiet closing reply: the whole turn folds (grok r1 on #896, order 1)
+  assert.deepEqual(pick(foldMachineTurns([
+    t('w1', 'user', '', { wake: 'beat' }), t('a1', 'assistant', 'looked at it'),
+    t('h1', 'user', '', { wake: 'beat', hook: true }), t('a2', 'assistant', 'nothing else\n⤷ quiet'),
+  ])), [['looked at it', 'machine'], ['nothing else', 'machine']]);
+  // a quiet reply, then a Stop hook, then news: the turn's closing reply has news, nothing folds (order 2)
+  assert.deepEqual(pick(foldMachineTurns([
+    t('w1', 'user', '', { wake: 'beat' }), t('a1', 'assistant', 'nothing yet\n⤷ quiet'),
+    t('h1', 'user', '', { wake: 'beat', hook: true }), t('a2', 'assistant', 'The deploy failed.'),
+  ])), [['nothing yet', null], ['The deploy failed.', null]]);
+  // narration, a tool call, then a reply that is ONLY the marker (Claude r1 on #896)
+  assert.deepEqual(pick(foldMachineTurns([
+    t('w1', 'user', '', { wake: 'beat' }), t('a1', 'assistant', 'Reading the notice.'),
+    { kind: 'tool', id: 'x', name: 'Bash' }, t('a2', 'assistant', '⤷ quiet'),
+  ])), [['Reading the notice.', 'machine'], ['', 'machine']]);
+  // a queued wake in the middle of the turn: decided by the turn's closing reply after it
+  assert.deepEqual(pick(foldMachineTurns([
+    t('w1', 'user', '', { wake: 'beat' }), t('a1', 'assistant', 'Reading it.'),
+    t('q1', 'user', '', { wake: 'beat', queued: true }), t('a2', 'assistant', 'both handled\n⤷ quiet'),
+  ])), [['Reading it.', 'machine'], ['both handled', 'machine']]);
+  // an EARLIER reply marked, the closing reply not: drawn
+  assert.deepEqual(pick(foldMachineTurns([
+    t('w1', 'user', '', { wake: 'beat' }), t('a1', 'assistant', 'first pass\n⤷ quiet'), t('a2', 'assistant', 'Actually: disk 95%.'),
+  ])), [['first pass', null], ['Actually: disk 95%.', null]]);
+});
+
+test('CRLF and trailing space around the marker; a reaction answer with the marker is still a wake answer', async () => {
+  const { stripQuietMarker, markWakeReplies } = await import('./chat-transcript.js');
+  assert.equal(stripQuietMarker('ok\r\n\r\n⤷ quiet \r\n'), 'ok');
+  const out = markWakeReplies([{ kind: 'text', role: 'user', text: '', reaction_wake: true }, { kind: 'text', role: 'assistant', text: '👍\n⤷ quiet' }]);
+  assert.ok(out[1].wake_reply, 'the emoji answer is recognised under the marker');
 });

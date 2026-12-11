@@ -14,6 +14,7 @@ import { readFileSync, existsSync, readdirSync, statSync, openSync, readSync, cl
 import { join, basename, relative, sep } from 'path';
 import { isSafeAgentId } from '../lib/agentPaths.js';
 import { LIVE_CARDS, mergeQueuedItems, queuedStateSig } from '../services/queued-merge.js';
+import { QUIET_MARKER, stripQuietMarker } from '../lib/quietMarker.js';
 import { tagAudience, tagSynthetics, openerKind, wakeKind, mailWake, isRouterMail, promoteWake, promoteEnvelopeRest, NEWEST_DRAWN, machineKind, type MachineKind } from '../lib/audience.js';
 import { hasReactionWake, stripReactionWake, silentReply } from '../lib/reaction-wake-text.js';
 import { refable, partAt, messageRef } from '../lib/messageRef.js';
@@ -2421,19 +2422,34 @@ function finishLogItems(items: any[], atStart = true, dedupeQueued = false): any
 }
 
 /**
- * A reply in a turn that hidden machine mail opened (a `beat` wake from a sender that is not a seat or a person,
- * lib/mailSenders.ts) is the agent answering plumbing, never a person: it is stamped `fold: "machine"`, and the clients
- * draw it with that turn's work, not as a reply bubble (gm msg_ef4b8289, 12-11). A Stop-hook line (`hook`) and a wake
+ * A turn that hidden machine mail opened (a `beat` wake from a sender that is not a seat or a person, lib/mailSenders.ts)
+ * is the agent answering plumbing. Its replies stay DRAWN by default: a reply there can carry news for the person (gm
+ * msg_aadb85bc, 12-11). They fold only when the seat says the turn had none: its closing reply (the last one with words,
+ * or one that was only the marker; the turn includes its Stop-hook and queued continuations) ends with the line
+ * `⤷ quiet` (lib/quietMarker.ts) alone. Then every reply of the turn is stamped `fold: "machine"` and the clients draw it with
+ * that turn's work, not as a reply bubble (gm msg_ef4b8289). An empty reply in such a turn folds either way. The marker
+ * line is removed from every reply, in any turn, so no client ever draws it. A Stop-hook line (`hook`) and a wake
  * typed in mid-turn (`queued`) open no turn of their own: they continue the one before, folded or not. A turn a person,
  * seat mail or the promote wake opened is never folded, nor one that carried a line of a person's or a seat's (a
  * background job's notice is neither). The newest reply of a log with no person turn stays drawn (tagAudience
  * NEWEST_DRAWN). Stamped in place, like tagAudience.
  */
 const NOT_A_PERSONS_LINE: ReadonlySet<string> = new Set(['task', 'system']);
+export { QUIET_MARKER, stripQuietMarker };
 /** On a reply foldMachineTurns did not fold only because it was drawn as the newest (NEWEST_DRAWN): the fold it holds. */
 const FOLD_HELD = Symbol('foldHeld');
 export function foldMachineTurns(items: any[]): any[] {
+  const quiet = new Set<any>();
+  for (const it of items) {
+    if (it?.kind !== 'text' || it.role !== 'assistant') continue;
+    const rest = stripQuietMarker(it.text);
+    if (rest !== null) { it.text = rest; quiet.add(it); }
+  }
+  // Segments run from one turn opener to the next. A Stop-hook line or a queued wake continues the turn before it, so
+  // segments are grouped into turns: a new turn starts at an opener that does not continue.
+  const segs: { from: number; to: number; folding: boolean; turn: number }[] = [];
   let folding = false;
+  let turn = -1;
   let i = 0;
   while (i < items.length) {
     if (!isTurnOpener(items[i])) { i++; continue; }
@@ -2441,6 +2457,7 @@ export function foldMachineTurns(items: any[]): any[] {
     while (end < items.length && !isTurnOpener(items[end])) end++;
     const op = items[i];
     const continues = op.wake === 'beat' && (op.hook || op.queued);
+    if (!continues) turn++;
     folding = continues ? folding : op.wake === 'beat';
     if (folding) {
       for (let k = i + 1; k < end; k++) {
@@ -2449,19 +2466,35 @@ export function foldMachineTurns(items: any[]): any[] {
             && !NOT_A_PERSONS_LINE.has(it.machine ?? machineKind(it.text) ?? '')) { folding = false; break; }
       }
     }
-    if (folding) {
-      for (let k = i + 1; k < end; k++) {
-        const it = items[k];
-        if (it?.kind !== 'text' || it.role !== 'assistant') continue;
-        // Drawn for want of a person's turn in THIS chunk: held, and put back where the whole log has one (withHeadTags).
-        if (Object.prototype.hasOwnProperty.call(it, NEWEST_DRAWN)) {
-          Object.defineProperty(it, FOLD_HELD, { value: 'machine', enumerable: false, configurable: true });
-        } else {
-          it.fold = 'machine';
-        }
+    segs.push({ from: i + 1, to: end, folding, turn });
+    i = end;
+  }
+  // A machine turn is quiet when its closing reply (the last one with words, or one that was only the marker) carries
+  // the marker, or it has no words at all. Decided over the whole turn: every folding segment of it, hook and queued
+  // continuations included.
+  const closing = new Map<number, any>();
+  for (const sg of segs) {
+    if (!sg.folding) continue;
+    for (let k = sg.from; k < sg.to; k++) {
+      const it = items[k];
+      if (it?.kind === 'text' && it.role === 'assistant' && (String(it.text ?? '').trim() || quiet.has(it))) closing.set(sg.turn, it);
+    }
+  }
+  for (const sg of segs) {
+    if (!sg.folding) continue;
+    const last = closing.get(sg.turn);
+    const quietTurn = last === undefined || quiet.has(last);
+    for (let k = sg.from; k < sg.to; k++) {
+      const it = items[k];
+      if (it?.kind !== 'text' || it.role !== 'assistant') continue;
+      if (!quietTurn && String(it.text ?? '').trim()) continue;
+      // Drawn for want of a person's turn in THIS chunk: held, and put back where the whole log has one (withHeadTags).
+      if (Object.prototype.hasOwnProperty.call(it, NEWEST_DRAWN)) {
+        Object.defineProperty(it, FOLD_HELD, { value: 'machine', enumerable: false, configurable: true });
+      } else {
+        it.fold = 'machine';
       }
     }
-    i = end;
   }
   return items;
 }
@@ -2907,7 +2940,7 @@ export function markWakeReplies(items: any[]): any[] {
   return items.map((it) => {
     if (it?.kind === 'text' && it.role === 'user') { inWake = it.reaction_wake === true; return it; }
     if (!inWake || it?.kind !== 'text' || it.role !== 'assistant') return it;
-    const quiet = silentReply(it.text);
+    const quiet = silentReply(stripQuietMarker(it.text) ?? it.text);
     return quiet ? { ...it, wake_reply: quiet } : it;
   });
 }
