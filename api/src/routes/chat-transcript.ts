@@ -2429,12 +2429,25 @@ function finishLogItems(items: any[], atStart = true, dedupeQueued = false): any
  * `⤷ quiet` (lib/quietMarker.ts) alone. Then every reply of the turn is stamped `fold: "machine"` and the clients draw it with
  * that turn's work, not as a reply bubble (gm msg_ef4b8289). An empty reply in such a turn folds either way. The marker
  * line is removed from every reply, in any turn, so no client ever draws it. A Stop-hook line (`hook`) and a wake
- * typed in mid-turn (`queued`) open no turn of their own: they continue the one before, folded or not. A turn a person,
- * seat mail or the promote wake opened is never folded, nor one that carried a line of a person's or a seat's (a
- * background job's notice is neither). The newest reply of a log with no person turn stays drawn (tagAudience
+ * typed in mid-turn (`queued`) open no turn of their own: they continue the one before, folded or not. The same quiet
+ * rule holds in every turn a person did not open (opensFoldableTurn, gm msg_20fd1494): a seat's mail (its own line stays
+ * drawn), a relayed card answer, a job's notice. A turn a person or the promote wake opened is never folded, nor one that
+ * carried a line of a person's or a seat's typed in mid-turn (a background job's notice is neither). The newest reply of a log with no person turn stays drawn (tagAudience
  * NEWEST_DRAWN). Stamped in place, like tagAudience.
  */
 const NOT_A_PERSONS_LINE: ReadonlySet<string> = new Set(['task', 'system']);
+/** A slash command the operator typed (and the harness's caveat line in front of its output) is his own turn. */
+const COMMAND_ROW = /^(?:<command-name>|<local-command-std(?:out|err)>|Caveat: The messages below were generated)/;
+/** A turn whose replies may fold on the closing marker: any turn a person did not open (gm msg_20fd1494, 12-11). Hidden
+ *  machine mail (`beat`), a seat's mail (forwarded or not; its card stays drawn), a card or questionnaire answer the
+ *  approval loop relays, a background job's notice, the spawn brief. Never the operator's own words or slash command,
+ *  never the promote wake's turn. */
+export function opensFoldableTurn(op: any): boolean {
+  if (op?.wake) return op.wake === 'beat';
+  const t = String(op?.text ?? '').trimStart();
+  if (/^\[fwd from /.test(t)) return true;
+  return openerKind(op) !== 'person' && !COMMAND_ROW.test(t);
+}
 export { QUIET_MARKER, stripQuietMarker };
 /** On a reply foldMachineTurns did not fold only because it was drawn as the newest (NEWEST_DRAWN): the fold it holds. */
 const FOLD_HELD = Symbol('foldHeld');
@@ -2458,7 +2471,7 @@ export function foldMachineTurns(items: any[]): any[] {
     const op = items[i];
     const continues = op.wake === 'beat' && (op.hook || op.queued);
     if (!continues) turn++;
-    folding = continues ? folding : op.wake === 'beat';
+    folding = continues ? folding : opensFoldableTurn(op);
     if (folding) {
       for (let k = i + 1; k < end; k++) {
         const it = items[k];
