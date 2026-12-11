@@ -30,8 +30,9 @@ const STOP: ReadonlySet<string> = new Set(('this that with what have from they t
 
 const contentWords = (s: string): Set<string> =>
   new Set((s.toLowerCase().match(/[a-z][a-z'-]{3,}/g) ?? []).filter((w) => !STOP.has(w)));
-/** A transcription's sound tags ("[laugh ]", "[breath]") and runs of space. */
-const clean = (s: string): string => s.replace(/\[[a-z]+ ?\]/g, '').replace(/\s+/g, ' ').trim();
+/** A transcription's sound tags ("[laugh ]", "[breath]"), U+FFFD replacement characters (an undecodable sound in the
+ *  call record: drawn as a box) and runs of space. */
+const clean = (s: string): string => s.replace(/\[[a-z]+ ?\]/g, '').replace(/�/g, ' ').replace(/\s+/g, ' ').trim();
 const shared = (a: Set<string>, b: Set<string>): number => { let n = 0; for (const w of a) if (b.has(w)) n++; return n; };
 
 /** The request a relay tool turn sent on: gm_command's `prompt`, ask_gm's `request` (it runs gm_command with it), or an
