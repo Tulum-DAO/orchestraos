@@ -853,6 +853,9 @@ export async function handleNamedSend(deps: AgentSendDeps, ld: SendLedgerDeps, r
     json(b: Record<string, unknown>) { body = b; return capture; },
   } as unknown as Response;
   const key = sendKey(agent, id);
+  // A new attempt (or one re-claimed after a send that typed nothing, e.g. "Overwrite draft & send"): an earlier
+  // attempt's press has landed and answered, and must not answer for this one (Claude gate on 9685ed66).
+  sendNowIntents.delete(key);
   sendsInFlight.add(key);
   const run = handleAgentSend(deps, req, capture)
     .catch((err) => {
@@ -1018,6 +1021,10 @@ export async function handleSendNowByClientId(deps: AgentSendNowDeps, ld: SendLe
     }
     intent.state = 'done';
     intent.answer = answer;
+    // Both paths say what it did on the stream: a repeat press answered 202 waits for this, as an armed one does.
+    try { ld.publish?.({ seat: agentId, client_send_id: id, state: stateOf(status, body),
+                         send_now: String(answer.body.outcome ?? 'unknown'), ts: new Date().toISOString() }); }
+    catch { /* the row has it */ }
     return answer;
   };
 
@@ -1028,9 +1035,6 @@ export async function handleSendNowByClientId(deps: AgentSendNowDeps, ld: SendLe
       void run(status, body).then((a) => {
         console.log(`[agent-send] send-now armed ${agentId}/${id}: ${String(a.body.outcome ?? a.status)} `
           + `(fired at the send's landing, ${landed - now} ms after the press)`);
-        try { ld.publish?.({ seat: agentId, client_send_id: id, state: stateOf(status, body),
-                             send_now: String(a.body.outcome ?? 'unknown'), ts: new Date().toISOString() }); }
-        catch { /* the row has it */ }
       });
     };
     console.log(`[agent-send] send-now armed ${agentId}/${id} while it is being typed`);

@@ -140,6 +140,25 @@ test('a send already submitted (a free pane) needs nothing more', async () => {
   assert.deepEqual(log, []);
 });
 
+test('a send re-run under the same name (e.g. Overwrite draft & send) gets its own press: never the old answer', async () => {
+  const { ld, events } = setup();
+  const log: string[] = [];
+  const slow = slowInject();
+  await handleNamedSend(sendDeps(slow.inject), ld, req(sendBody), fakeRes().res);
+  await handleSendNowByClientId(nowDeps(log), ld, req({ client_send_id: ID }), fakeRes().res);
+  // A draft sat in the composer: nothing typed, the row is reclaimable; the armed press answers not-queued.
+  slow.release({ httpStatus: 409, ok: false, composer_text: 'his draft', state: 'idle' } as GatewayInjectResult);
+  await tick(20);
+  assert.deepEqual(log, []);
+  await handleNamedSend(sendDeps(async () => STEERED), ld, req({ ...sendBody, force: true }), fakeRes().res);
+  const press = fakeRes();
+  await handleSendNowByClientId(nowDeps(log), ld, req({ client_send_id: ID }), press.res);
+  assert.equal(press.calls.json.outcome, 'delivered-now');
+  assert.equal(press.calls.json.replayed, undefined);
+  assert.deepEqual(log, [`send-now ${STQ}`], 'one send-now, for the attempt that queued');
+  assert.ok(events.some((e) => e.send_now === 'delivered-now'), 'a press that acts at once is on the stream too');
+});
+
 test('unknown, malformed, or not in flight here: nothing is sent', async () => {
   const { ledger, ld } = setup();
   const log: string[] = [];
