@@ -2430,6 +2430,8 @@ function finishLogItems(items: any[], atStart = true, dedupeQueued = false): any
  * NEWEST_DRAWN). Stamped in place, like tagAudience.
  */
 const NOT_A_PERSONS_LINE: ReadonlySet<string> = new Set(['task', 'system']);
+/** On a reply foldMachineTurns did not fold only because it was drawn as the newest (NEWEST_DRAWN): the fold it holds. */
+const FOLD_HELD = Symbol('foldHeld');
 export function foldMachineTurns(items: any[]): any[] {
   let folding = false;
   let i = 0;
@@ -2450,7 +2452,11 @@ export function foldMachineTurns(items: any[]): any[] {
     if (folding) {
       for (let k = i + 1; k < end; k++) {
         const it = items[k];
-        if (it?.kind === 'text' && it.role === 'assistant' && !Object.prototype.hasOwnProperty.call(it, NEWEST_DRAWN)) {
+        if (it?.kind !== 'text' || it.role !== 'assistant') continue;
+        // Drawn for want of a person's turn in THIS chunk: held, and put back where the whole log has one (withHeadTags).
+        if (Object.prototype.hasOwnProperty.call(it, NEWEST_DRAWN)) {
+          Object.defineProperty(it, FOLD_HELD, { value: 'machine', enumerable: false, configurable: true });
+        } else {
           it.fold = 'machine';
         }
       }
@@ -2860,7 +2866,11 @@ function withHeadTags(items: any[], exchange: string | undefined): any[] {
     if (at >= 0) for (const k of keys.slice(at + 1)) { const v = c[k]; delete c[k]; c[k] = v; }
   }
   for (let i = 0; i < items.length; i++) {
-    if (items[i] && Object.prototype.hasOwnProperty.call(items[i], NEWEST_DRAWN)) copy(i).audience = items[i][NEWEST_DRAWN];
+    if (items[i] && Object.prototype.hasOwnProperty.call(items[i], NEWEST_DRAWN)) {
+      const c = copy(i);
+      c.audience = items[i][NEWEST_DRAWN];
+      if (Object.prototype.hasOwnProperty.call(items[i], FOLD_HELD)) c.fold = items[i][FOLD_HELD];
+    }
   }
   return out;
 }
