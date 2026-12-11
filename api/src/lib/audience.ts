@@ -18,6 +18,8 @@
  * ios-watch-dev 2026-10-21: 12 operator turns vs 8 machine turns, each answered on screen.
  */
 
+import { humanFacingSender } from './mailSenders.js';
+
 /** User-role texts the harness or another agent wrote, never the operator typing. */
 const MACHINE_OPENERS: RegExp[] = [
   /^\[MSG from /,                 // agent mail delivered into the pane
@@ -105,12 +107,15 @@ const ROTATION_TYPED = /^(?:\[ROTATION\] You were RETIRED at [^()\n]{1,40}? \(sw
 // the harness talking; the same words later in a person's message are his.
 const BEAT_TYPED = new RegExp(`^(?:bg-beat -> [\\w.-]+: |${QUEUE_DIGEST.source}|Stop hook feedback:)`);
 
-/** A queue entry or a parsed mail line: what its sender and subject (or body) make it. */
+/** A queue entry or a parsed mail line: what its sender and subject (or body) make it. Mail from a sender that is not a
+ *  seat or a person (lib/mailSenders.ts: a daemon, a cron, a loop) is a `beat`: its line is never drawn, whatever
+ *  it says, and the agent's work after it stays folded (Shaw 2026-12-10: never a "Message from bg-arm-fleet"). */
 export function mailWake(sender: unknown, subject: unknown): WakeKind | null {
   const from = String(sender ?? '');
   const t = String(subject ?? '').trimStart();
   if (ROTATION_SENDERS.has(from) || ROTATION_SUBJECT.test(t)) return 'rotation';
   if (BEAT_SENDERS.has(from) || BEAT_SUBJECT.test(t)) return 'beat';
+  if (!humanFacingSender(from)) return 'beat';
   return null;
 }
 
