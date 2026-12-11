@@ -15,7 +15,7 @@ import { join, basename, relative, sep } from 'path';
 import { isSafeAgentId } from '../lib/agentPaths.js';
 import { LIVE_CARDS, mergeQueuedItems, queuedStateSig } from '../services/queued-merge.js';
 import { QUIET_MARKER, stripQuietMarker } from '../lib/quietMarker.js';
-import { tagAudience, tagSynthetics, openerKind, wakeKind, mailWake, isRouterMail, promoteWake, promoteEnvelopeRest, NEWEST_DRAWN, machineKind, type MachineKind } from '../lib/audience.js';
+import { tagAudience, tagSynthetics, openerKind, wakeKind, mailWake, isRouterMail, mailSender, promoteWake, promoteEnvelopeRest, NEWEST_DRAWN, machineKind, type MachineKind } from '../lib/audience.js';
 import { hasReactionWake, stripReactionWake, silentReply } from '../lib/reaction-wake-text.js';
 import { refable, partAt, messageRef } from '../lib/messageRef.js';
 import { storeRules, applyStoreRules, compactionNotices, mergeNotices, storePath } from '../services/conversation-store.js';
@@ -37,7 +37,7 @@ import { dataDir } from '../lib/config.js';
 import { paneInfo, forgetPane, childPids, procArgv, liveGeminiSid } from '../lib/paneProbe.js';
 import { transcriptMarkdown, DEFAULT_LAST_TURNS } from '../lib/transcriptMarkdown.js';
 import { getRegistry } from '../services/state-reader.js';
-import { isJsonBody } from '../lib/mailSenders.js';
+import { isJsonBody, PERSON_SENDERS } from '../lib/mailSenders.js';
 import { principal } from '../lib/principal.js';
 import { readGatewayToken } from '../lib/gateway-token.js';
 import { findImagePaths, imagePathsInToolUse } from '../lib/imageRefs.js';
@@ -2429,9 +2429,10 @@ function finishLogItems(items: any[], atStart = true, dedupeQueued = false): any
  * `⤷ quiet` (lib/quietMarker.ts) alone. Then every reply of the turn is stamped `fold: "machine"` and the clients draw it with
  * that turn's work, not as a reply bubble (gm msg_ef4b8289). An empty reply in such a turn folds either way. The marker
  * line is removed from every reply, in any turn, so no client ever draws it. A Stop-hook line (`hook`) and a wake
- * typed in mid-turn (`queued`) open no turn of their own: they continue the one before, folded or not. The same quiet
+ * typed in mid-turn (`queued`), or a seat's mail queued the same way, open no turn of their own: they continue the one
+ * before, folded or not. The same quiet
  * rule holds in every turn a person did not open (opensFoldableTurn, gm msg_20fd1494): a seat's mail (its own line stays
- * drawn), a relayed card answer, a job's notice. A turn a person or the promote wake opened is never folded, nor one that
+ * drawn), a job's notice. A relayed card answer is his input (gm msg_d8f9cb70). A turn a person or the promote wake opened is never folded, nor one that
  * carried a line of a person's or a seat's typed in mid-turn (a background job's notice is neither). The newest reply of a log with no person turn stays drawn (tagAudience
  * NEWEST_DRAWN). Stamped in place, like tagAudience.
  */
@@ -2439,13 +2440,16 @@ const NOT_A_PERSONS_LINE: ReadonlySet<string> = new Set(['task', 'system']);
 /** A slash command the operator typed (and the harness's caveat line in front of its output) is his own turn. */
 const COMMAND_ROW = /^(?:<command-name>|<local-command-std(?:out|err)>|Caveat: The messages below were generated)/;
 /** A turn whose replies may fold on the closing marker: any turn a person did not open (gm msg_20fd1494, 12-11). Hidden
- *  machine mail (`beat`), a seat's mail (forwarded or not; its card stays drawn), a card or questionnaire answer the
- *  approval loop relays, a background job's notice, the spawn brief. Never the operator's own words or slash command,
- *  never the promote wake's turn. */
+ *  machine mail (`beat`), a seat's mail (forwarded or not; its card stays drawn), a background job's notice, the spawn
+ *  brief. Never the operator's own words, his slash command, his answer on a card, questionnaire or human task (the
+ *  approval loop relays it), mail that carries a person's words (lib/mailSenders.ts PERSON_SENDERS: telegram,
+ *  client-feedback, ...), or the promote wake's turn. */
 export function opensFoldableTurn(op: any): boolean {
   if (op?.wake) return op.wake === 'beat';
   const t = String(op?.text ?? '').trimStart();
-  if (/^\[fwd from /.test(t)) return true;
+  const from = mailSender(t);
+  if (from !== null) return !PERSON_SENDERS.has(from);
+  if (CARD_ANSWER.test(t)) return false;           // his answer on a card: his input (gm msg_d8f9cb70)
   return openerKind(op) !== 'person' && !COMMAND_ROW.test(t);
 }
 export { QUIET_MARKER, stripQuietMarker };
@@ -2469,7 +2473,9 @@ export function foldMachineTurns(items: any[]): any[] {
     let end = i + 1;
     while (end < items.length && !isTurnOpener(items[end])) end++;
     const op = items[i];
-    const continues = op.wake === 'beat' && (op.hook || op.queued);
+    // A seat's mail typed in mid-turn (queued) continues the turn it landed in too, folded or not: it never makes a
+    // person's turn foldable. A person's queued words still open their own turn.
+    const continues = (op.wake === 'beat' && (op.hook || op.queued)) || (op.queued && !op.wake && opensFoldableTurn(op));
     if (!continues) turn++;
     folding = continues ? folding : opensFoldableTurn(op);
     if (folding) {

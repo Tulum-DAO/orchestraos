@@ -165,6 +165,12 @@ export function promoteEnvelopeRest(text: unknown): string | null {
 
 /** Router mail (forwarded or not), in its full format: never a person's own words. */
 export const isRouterMail = (text: unknown): boolean => MAIL.test(String(text ?? '').trimStart());
+/** The sender of a mail line the router typed in (`[MSG from <sender> | ...`, forwarded or not), else null. Loose on the
+ *  tail, so a shape MAIL does not know still names its sender. */
+export function mailSender(text: unknown): string | null {
+  const m = /^(?:\[fwd from [^\]\s]+\] )?\[MSG from ([^\s|\]]+)/.exec(String(text ?? '').trimStart());
+  return m ? m[1] : null;
+}
 
 /** Stamp `machine` on a user-role text item (and on queued-batch entries), in place. */
 function stampMachine(it: any): void {

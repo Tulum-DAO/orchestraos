@@ -184,7 +184,7 @@ test('CRLF and trailing space around the marker; a reaction answer with the mark
   assert.ok(out[1].wake_reply, 'the emoji answer is recognised under the marker');
 });
 
-test("a seat's mail, a card answer and a job notice fold on a quiet closing reply; the seat's own line stays drawn (gm msg_20fd1494)", () => {
+test("a seat's mail and a job notice fold on a quiet closing reply; the seat's own line stays drawn (gm msg_20fd1494)", () => {
   const CARD = '[DECISION ANSWERED apr_1 by shaw] Merge it? -> Yes';
   const JOB = '<task-notification>\n<task-id>b1</task-id>\n<status>completed</status>\n</task-notification>';
   const env = normalizeTranscript([
@@ -196,11 +196,12 @@ test("a seat's mail, a card answer and a job notice fold on a quiet closing repl
     user('n1', 50, mail('peer-dev', 'build failed')), said('n2', 51, 'The build failed: 3 tests are red.'),
     user('p3', 60, 'thanks'), said('p4', 61, 'You are welcome.'),
   ], 'gm', 'sid', 500, false, true);
-  for (const t of ['Line is live; no news for you.', 'Report filed.', 'Noted the answer.', 'Job finished, nothing new.']) {
+  for (const t of ['Line is live; no news for you.', 'Report filed.', 'Job finished, nothing new.']) {
     assert.equal(foldOf(env.items, t), 'machine', t);
     assert.equal(foldOf(env.render_items, t), 'machine', t);
   }
   assert.equal(foldOf(env.items, 'The build failed: 3 tests are red.'), null, 'news from a seat turn stays drawn');
+  assert.equal(foldOf(env.items, 'Noted the answer.'), null, "a card answer is Shaw's input: its turn never folds (gm msg_d8f9cb70)");
   const seatLine = env.items.find((i: any) => i.role === 'user' && String(i.text ?? '').includes('FOUNDATION line live'));
   assert.ok(seatLine && !seatLine.fold, "the seat's mail line itself is kept and never folded");
   assert.ok(!JSON.stringify(env).includes('⤷ quiet'));
@@ -222,4 +223,45 @@ test("the operator's own words and slash commands never fold, marker or not; a S
   ]);
   assert.deepEqual(out.filter((i: any) => i.role === 'assistant').map((i: any) => [i.text, i.fold ?? null]), [
     ['noted', 'machine'], ['hook handled', 'machine'], ['Invoice sent.', null], ['switched', null]]);
+});
+
+test("mail that carries a person's words never folds: telegram, client feedback, forwarded or not; a hand-typed [fwd from] is his (review r1)", async () => {
+  const { opensFoldableTurn } = await import('./chat-transcript.js');
+  const line = (text: string) => ({ kind: 'text', role: 'user', text });
+  for (const from of ['telegram', 'client-feedback', 'shaw', 'operator', 'web']) {
+    assert.equal(opensFoldableTurn(line(mail(from, 'can you check the invoice?'))), false, from);
+    assert.equal(opensFoldableTurn(line(`[fwd from gm] ${mail(from, 'forwarded ask')}`)), false, `fwd ${from}`);
+  }
+  assert.equal(opensFoldableTurn(line('[fwd from x] what I typed myself')), false);
+  assert.equal(opensFoldableTurn(line(mail('peer-dev', 'report'))), true);
+  const env = normalizeTranscript([
+    user('p1', 0, 'start'), said('p2', 1, 'Started.'),
+    user('t1', 10, mail('telegram', 'is the site up?')), said('t2', 11, Q('Yes, it is up.')),
+    user('c1', 20, mail('client-feedback', 'the button is broken')), said('c2', 21, Q('Logged the button report.')),
+  ], 'gm', 'sid', 500, false, true);
+  assert.equal(foldOf(env.items, 'Yes, it is up.'), null);
+  assert.equal(foldOf(env.items, 'Logged the button report.'), null);
+});
+
+test("a seat's mail queued mid-turn continues the turn it landed in: never folds a person's turn, keeps a quiet turn's fold (review r1)", async () => {
+  const { foldMachineTurns } = await import('./chat-transcript.js');
+  const t = (uuid: string, role: string, text: string, extra: Record<string, unknown> = {}) => ({ kind: 'text', role, text, uuid, ...extra });
+  const out = foldMachineTurns([
+    t('p1', 'user', 'fix the build'), t('a1', 'assistant', 'Working on it.'),
+    t('q1', 'user', mail('peer-dev', 'status'), { queued: true }), t('a2', 'assistant', 'Build fixed.\n⤷ quiet'),
+    t('s1', 'user', mail('peer-dev', 'report')), t('a3', 'assistant', 'noted'),
+    t('q2', 'user', mail('peer-dev', 'another report'), { queued: true }), t('a4', 'assistant', 'both noted\n⤷ quiet'),
+    t('q3', 'user', 'and the invoice?', { queued: true }), t('a5', 'assistant', 'Invoice sent.\n⤷ quiet'),
+  ]);
+  assert.deepEqual(out.filter((i: any) => i.role === 'assistant').map((i: any) => [i.text, i.fold ?? null]), [
+    ['Working on it.', null], ['Build fixed.', null], ['noted', 'machine'], ['both noted', 'machine'], ['Invoice sent.', null]]);
+});
+
+test("a card, questionnaire, approval or human-task answer is Shaw's input: its turn never folds, marker or not (gm msg_d8f9cb70)", async () => {
+  const { opensFoldableTurn } = await import('./chat-transcript.js');
+  for (const text of ['[DECISION ANSWERED apr_1 by shaw] Merge it? -> Yes', '[MULTI-PART DECISION ANSWERED apr_2] a, b',
+    '[APPROVAL RESOLVED apr_3] approved', '[HUMAN-TASK done] plugged in the phone', '[questionnaire-answers q1] ...',
+    '[questionnaire-discarded q2]']) {
+    assert.equal(opensFoldableTurn({ kind: 'text', role: 'user', text }), false, text);
+  }
 });
