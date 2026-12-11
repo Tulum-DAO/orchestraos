@@ -2423,25 +2423,36 @@ function finishLogItems(items: any[], atStart = true, dedupeQueued = false): any
 /**
  * A reply in a turn that hidden machine mail opened (a `beat` wake from a sender that is not a seat or a person,
  * lib/mailSenders.ts) is the agent answering plumbing, never a person: it is stamped `fold: "machine"`, and the clients
- * draw it with that turn's work, not as a reply bubble (gm msg_ef4b8289, 12-11). A Stop-hook line (`hook`, it continues
- * the turn before it), a wake typed in mid-turn (`queued`) and the promote wake are not such openers; a turn that also
- * carried a line of a person's or a seat's keeps its replies. Stamped in place, like tagAudience.
+ * draw it with that turn's work, not as a reply bubble (gm msg_ef4b8289, 12-11). A Stop-hook line (`hook`) and a wake
+ * typed in mid-turn (`queued`) open no turn of their own: they continue the one before, folded or not. A turn a person,
+ * seat mail or the promote wake opened is never folded, nor one that carried a line of a person's or a seat's (a
+ * background job's notice is neither). The newest reply of a log with no person turn stays drawn (tagAudience
+ * NEWEST_DRAWN). Stamped in place, like tagAudience.
  */
+const NOT_A_PERSONS_LINE: ReadonlySet<string> = new Set(['task', 'system']);
 export function foldMachineTurns(items: any[]): any[] {
+  let folding = false;
   let i = 0;
   while (i < items.length) {
     if (!isTurnOpener(items[i])) { i++; continue; }
     let end = i + 1;
     while (end < items.length && !isTurnOpener(items[end])) end++;
     const op = items[i];
-    if (op.wake === 'beat' && !op.hook && !op.queued) {
-      let carried = false;
+    const continues = op.wake === 'beat' && (op.hook || op.queued);
+    folding = continues ? folding : op.wake === 'beat';
+    if (folding) {
       for (let k = i + 1; k < end; k++) {
         const it = items[k];
-        if (it?.kind === 'text' && it.role === 'user' && !it.wake && String(it.text ?? '').trim()) { carried = true; break; }
+        if (it?.kind === 'text' && it.role === 'user' && !it.wake && String(it.text ?? '').trim()
+            && !NOT_A_PERSONS_LINE.has(it.machine ?? machineKind(it.text) ?? '')) { folding = false; break; }
       }
-      if (!carried) {
-        for (let k = i + 1; k < end; k++) if (items[k]?.kind === 'text' && items[k].role === 'assistant') items[k].fold = 'machine';
+    }
+    if (folding) {
+      for (let k = i + 1; k < end; k++) {
+        const it = items[k];
+        if (it?.kind === 'text' && it.role === 'assistant' && !Object.prototype.hasOwnProperty.call(it, NEWEST_DRAWN)) {
+          it.fold = 'machine';
+        }
       }
     }
     i = end;

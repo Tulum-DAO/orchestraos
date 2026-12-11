@@ -78,3 +78,28 @@ test('a machine turn that also carried a person\'s or a seat\'s line keeps its r
   assert.deepEqual(out.filter((i: any) => i.role === 'assistant').map((i: any) => [i.text, i.fold ?? null]), [
     ['noted', 'machine'], ['Invoice checked.', null], ['still on his ask', null], ['the answer he was owed', null]]);
 });
+
+test('a Stop-hook line continues the turn before it, folded or not; a job notice inside a machine turn keeps the fold', async () => {
+  const { foldMachineTurns } = await import('./chat-transcript.js');
+  const t = (uuid: string, role: string, text: string, extra: Record<string, unknown> = {}) => ({ kind: 'text', role, text, uuid, ...extra });
+  const out = foldMachineTurns([
+    t('w1', 'user', '', { wake: 'beat' }), t('a1', 'assistant', 'noted'),
+    t('h1', 'user', '', { wake: 'beat', hook: true }), t('a2', 'assistant', 'still about the notice'),
+    t('w2', 'user', '', { wake: 'beat' }), t('n1', 'user', '<task-notification>done</task-notification>', { mid_turn: true, machine: 'task' }),
+    t('a3', 'assistant', 'job done, notice handled'),
+    t('p1', 'user', 'his ask'), t('a4', 'assistant', 'answer to him'),
+    t('h2', 'user', '', { wake: 'beat', hook: true }), t('a5', 'assistant', 'more of his answer'),
+  ]);
+  assert.deepEqual(out.filter((i: any) => i.role === 'assistant').map((i: any) => [i.text, i.fold ?? null]), [
+    ['noted', 'machine'], ['still about the notice', 'machine'], ['job done, notice handled', 'machine'],
+    ['answer to him', null], ['more of his answer', null]]);
+});
+
+test('with no person turn in the log the newest reply is drawn (never folded), as the server has always drawn it', () => {
+  const env = normalizeTranscript([
+    user('d1', 10, BG_ARM), said('d2', 11, 'first notice handled'),
+    user('d3', 20, mail('disk-guard', '[disk-guard] root 93% used')), said('d4', 21, 'Disk noted.'),
+  ], 'zz-fold-quiet', 'sid', 500, false, true);
+  assert.equal(foldOf(env.items, 'first notice handled'), 'machine');
+  assert.equal(foldOf(env.items, 'Disk noted.'), null, 'the newest reply is the one drawn when no person turn exists');
+});
