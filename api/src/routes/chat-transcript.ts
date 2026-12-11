@@ -2421,18 +2421,39 @@ function finishLogItems(items: any[], atStart = true, dedupeQueued = false): any
 }
 
 /**
- * A reply in a turn that hidden machine mail opened (a `beat` wake from a sender that is not a seat or a person,
- * lib/mailSenders.ts) is the agent answering plumbing, never a person: it is stamped `fold: "machine"`, and the clients
- * draw it with that turn's work, not as a reply bubble (gm msg_ef4b8289, 12-11). A Stop-hook line (`hook`) and a wake
+ * A turn that hidden machine mail opened (a `beat` wake from a sender that is not a seat or a person, lib/mailSenders.ts)
+ * is the agent answering plumbing. Its replies stay DRAWN by default: a reply there can carry news for the person (gm
+ * msg_aadb85bc, 12-11). They fold only when the seat says the turn had none: its closing reply ends with the line
+ * `⤷ quiet` (QUIET_MARKER) alone. Then every reply of the turn is stamped `fold: "machine"` and the clients draw it with
+ * that turn's work, not as a reply bubble (gm msg_ef4b8289). An empty reply in such a turn folds either way. The marker
+ * line is removed from every reply, in any turn, so no client ever draws it. A Stop-hook line (`hook`) and a wake
  * typed in mid-turn (`queued`) open no turn of their own: they continue the one before, folded or not. A turn a person,
  * seat mail or the promote wake opened is never folded, nor one that carried a line of a person's or a seat's (a
  * background job's notice is neither). The newest reply of a log with no person turn stays drawn (tagAudience
  * NEWEST_DRAWN). Stamped in place, like tagAudience.
  */
 const NOT_A_PERSONS_LINE: ReadonlySet<string> = new Set(['task', 'system']);
+/** The last line of a reply in a machine-opened turn that has no news for the person (FOUNDATION §1). */
+export const QUIET_MARKER = '⤷ quiet';
+/** `text` without a closing quiet-marker line (and the blank line before it), or null when its last line is not exactly
+ *  the marker. Only the LAST line: a mention inside the text stays. */
+export function stripQuietMarker(text: unknown): string | null {
+  if (typeof text !== 'string') return null;
+  const lines = text.replace(/\s+$/, '').split(/\r?\n/);
+  if (lines[lines.length - 1] !== QUIET_MARKER) return null;
+  lines.pop();
+  if (lines.length && !lines[lines.length - 1].trim()) lines.pop();
+  return lines.join('\n');
+}
 /** On a reply foldMachineTurns did not fold only because it was drawn as the newest (NEWEST_DRAWN): the fold it holds. */
 const FOLD_HELD = Symbol('foldHeld');
 export function foldMachineTurns(items: any[]): any[] {
+  const quiet = new Set<any>();
+  for (const it of items) {
+    if (it?.kind !== 'text' || it.role !== 'assistant') continue;
+    const rest = stripQuietMarker(it.text);
+    if (rest !== null) { it.text = rest; quiet.add(it); }
+  }
   let folding = false;
   let i = 0;
   while (i < items.length) {
@@ -2450,9 +2471,17 @@ export function foldMachineTurns(items: any[]): any[] {
       }
     }
     if (folding) {
+      // The turn is quiet when its closing reply (the last one with words) carries the marker, or it has no words.
+      let closing: any = null;
+      for (let k = i + 1; k < end; k++) {
+        const it = items[k];
+        if (it?.kind === 'text' && it.role === 'assistant' && String(it.text ?? '').trim()) closing = it;
+      }
+      const quietTurn = closing === null || quiet.has(closing);
       for (let k = i + 1; k < end; k++) {
         const it = items[k];
         if (it?.kind !== 'text' || it.role !== 'assistant') continue;
+        if (!quietTurn && String(it.text ?? '').trim()) continue;
         // Drawn for want of a person's turn in THIS chunk: held, and put back where the whole log has one (withHeadTags).
         if (Object.prototype.hasOwnProperty.call(it, NEWEST_DRAWN)) {
           Object.defineProperty(it, FOLD_HELD, { value: 'machine', enumerable: false, configurable: true });
