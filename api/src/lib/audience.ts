@@ -179,38 +179,85 @@ const RELAY_TELEMETRY = /^ARTURO (?:MISS|TEXT CANARY)\b/;
 /** His answer on a card, relayed as mail when typing it into the pane failed (approval_resume.py: "Approval <id>
  *  resolved", "... resolved (fallback)"). An expired or discarded card is not his answer. */
 const CARD_ANSWER_MAIL = /^Approval \S+ resolved\b/;
+/** The message behind a router mail line, read by the id in the line (services/queued-merge.ts readRelayMessage); null
+ *  when the store or the row cannot be read. */
+export interface RelayRow {
+  from_agent: string; subject: string; body: string; type: string; parent_id: string | null; metadata: Record<string, unknown>;
+}
+export type RelayLookup = (id: string) => RelayRow | null;
+/** The message id in a router mail line ("— Read /tmp/agent-msg-<id>.md and act on it."). */
+const MAIL_ID = / — Read \/tmp\/agent-msg-([A-Za-z0-9_]{1,80})\.md and act on it\./;
+const mailId = (t: string): string | null => MAIL_ID.exec(t)?.[1] ?? null;
+/** Relays whose mail is his ask only when it is not a reply to a seat's own mail (gm ruling C, #902): msg_store reply keeps
+ *  the seat's subject, so the line alone cannot tell; the stored row's type and parent can. */
+const ASK_OR_REPLY_RELAYS: ReadonlySet<string> = new Set(['chatgpt', 'grok-bot']);
+/** The stored message types that are an ask (gm 12-11, #902): a notification, status, info or plain message from the bot
+ *  is its own news, seat mail. */
+const ASK_TYPES: ReadonlySet<string> = new Set(['task', 'task_request', 'request']);
+
 /** A router mail line that carries a person's words: a person surface (PERSON_SENDERS), a relay of his words, or his
- *  card answer delivered as mail. A turn it opens never folds (routes/chat-transcript.ts opensFoldableTurn). */
-export function mailCarriesPersonWords(text: unknown): boolean {
+ *  card answer delivered as mail. A turn it opens never folds (routes/chat-transcript.ts opensFoldableTurn). ChatGPT or
+ *  Grok bot mail counts only when its stored row is an unsolicited ask (an ask type, no parent); a reply to a seat's
+ *  mail, the bot's notification / status / info, or a row that cannot be read, is seat mail and folds on the marker. */
+export function mailCarriesPersonWords(text: unknown, lookup?: RelayLookup): boolean {
   const t = String(text ?? '').trimStart();
   const m = MAIL.exec(t);
   const from = m ? m[1] : mailSender(t);
   if (from === null) return false;
   const subject = m ? m[2].trimStart() : '';
   if (PERSON_SENDERS.has(from)) return true;
-  if (RELAY_SENDERS.has(from)) return !RELAY_TELEMETRY.test(subject);
+  if (RELAY_SENDERS.has(from)) {
+    if (RELAY_TELEMETRY.test(subject)) return false;
+    if (!ASK_OR_REPLY_RELAYS.has(from)) return true;
+    const id = mailId(t);
+    const row = id && lookup ? lookup(id) : null;
+    return !!row && row.from_agent === from && ASK_TYPES.has(row.type) && !row.parent_id;
+  }
   if (from === 'approval-loop') return CARD_ANSWER_MAIL.test(subject);
   return false;
 }
 
-/** His spoken question, relayed by Arturo to a seat (arturo-proxy.py _ask_brain): the only relay mail that is
- *  unambiguously his ask (gm msg_d334479b, msg_c137d622). Its subject always starts with Arturo's "[voice ...]" tag,
- *  and only a verified caller reaches that path. Other relay mail (ChatGPT, the Grok bot, an Arturo task) cannot be told
- *  from the relay's own reply to a seat (msg_store reply keeps the subject, the router line has no type), so it stays
- *  hidden until the relays tag their asks (#901 review). */
-const VOICE_ASK = /^\[voice\b[^\]]*\]\s*/;
+/** His spoken question, relayed by Arturo to a seat (arturo-proxy.py _ask_brain): the only relay mail that can be his
+ *  ask (gm msg_d334479b, msg_c137d622). Its subject starts with Arturo's tag, "[voice]" or "[voice <words>]" (never
+ *  "[voice-..."). Other relay mail stays hidden (#893, #901 review). */
+const VOICE_ASK = /^\[voice(?: [^\]]*)?\]\s*/;
 /** A reply sent with --close ([FINAL]) or one the loop guard flagged is never a fresh ask. */
 const NOT_AN_ASK = /^(?:\[fwd from [^\]\s]+\] )?\[MSG from \S+ \| [a-z]+\] \[(?:FINAL|LOOP-SUSPECT)\b/;
-/** His ask in a relay's router mail line, and which relay carried it; null for anything else. The ask is the subject
- *  without the relay's tag (the body carries plumbing and is not read here, so every path draws the same text). */
-export function relayAsk(text: unknown): { via: string; ask: string } | null {
+/** _ask_brain's body: Arturo's provenance tag, ARTURO'S OWN written request, then the reply instructions. */
+const VOICE_BODY = /^\[via [^\]\n]{1,40} voice — relay of the operator's spoken request\]\s*([\s\S]*?)\s*\n\nAnswer with a msg_store reply to this message\./;
+/** The relay's written request in an _ask_brain body, or null. */
+export function voiceAskRequest(body: unknown): string | null {
+  const b = VOICE_BODY.exec(String(body ?? ''));
+  return b && b[1].trim() ? b[1].trim() : null;
+}
+/** A queued-batch entry that is Arturo's voice ask: the chat draws the ask from its router line (or nothing), never its
+ *  body (#901 review: with no registry the entry was kept and the ask drawn twice). */
+export const isVoiceAskEntry = (agent: unknown, body: unknown): boolean => agent === 'arturo' && voiceAskRequest(body) !== null;
+/** Arturo's router line for a voice ask (not [FINAL] or [LOOP-SUSPECT], the voice tag on its subject): what relayAsk
+ *  resolves, whether or not it can. */
+export function isVoiceAskLine(text: unknown): boolean {
   const t = String(text ?? '').trimStart();
   const m = MAIL.exec(t);
-  if (!m || m[1] !== 'arturo' || NOT_AN_ASK.test(t)) return null;
-  const subject = m[2].trim();
-  if (!VOICE_ASK.test(subject)) return null;
-  const ask = subject.replace(VOICE_ASK, '').trim();
-  return ask ? { via: m[1], ask } : null;
+  return !!m && m[1] === 'arturo' && !NOT_AN_ASK.test(t) && VOICE_ASK.test(m[2].trim());
+}
+/** His words behind a relay's request, from the call record (lib/spokenAsk.ts resolveSpokenAsk); null = not resolved. */
+export type SpokenResolver = (convId: unknown, request: string) => string | null;
+
+/** His ask in Arturo's router mail line: HIS VERBATIM spoken words, full length, or null (gm ruling A, #902). The router
+ *  line and the stored subject are clipped, and the body is Arturo's own summary ("Shaw asked whether ..."), so neither is
+ *  shown. The stored row (by the id in the line) must be Arturo's and match the line's subject; his words are then read
+ *  from the record of the call it is stamped with (metadata.voice_call: only _ask_brain sets it, so a model-written
+ *  "[voice" subject on another path has no call and is not his ask). Anything unresolved is null: the line stays hidden, as before #901. */
+export function relayAsk(text: unknown, lookup?: RelayLookup, spoken?: SpokenResolver): { via: string; ask: string } | null {
+  const t = String(text ?? '').trimStart();
+  if (!isVoiceAskLine(t) || !lookup || !spoken) return null;
+  const subject = MAIL.exec(t)![2].trim();
+  const id = mailId(t);
+  const row = id ? lookup(id) : null;
+  if (!row || row.from_agent !== 'arturo' || !row.subject.trim().startsWith(subject)) return null;
+  const request = voiceAskRequest(row.body);
+  const words = request ? spoken(row.metadata.voice_call, request) : null;
+  return words ? { via: 'arturo', ask: words } : null;
 }
 
 /** Stamp `machine` on a user-role text item (and on queued-batch entries), in place. */

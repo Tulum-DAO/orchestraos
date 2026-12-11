@@ -43,6 +43,7 @@ import Database, { type Database as DB } from 'better-sqlite3';
 import { join } from 'path';
 import { loadConfig } from '../lib/config.js';
 import { hasReactionWake } from '../lib/reaction-wake-text.js';
+import type { RelayRow } from '../lib/audience.js';
 
 const ORCHESTRA = process.env.ORCHESTRA_DIR || loadConfig().dataDir;
 
@@ -66,6 +67,30 @@ function conn(): DB | null {
     cached = null;
     return null;
   }
+}
+
+/** One message by id, for the chat to tell what a relay's router line carries (lib/audience.ts relayAsk,
+ *  mailCarriesPersonWords: the line has only a clipped subject). Read-only, best-effort: null when the store or the row cannot be read. Rows never change,
+ *  so a hit is memoised (bounded). */
+const relayRows = new Map<string, RelayRow>();
+const RELAY_MEMO_MAX = 256;
+export function readRelayMessage(id: string): RelayRow | null {
+  if (!/^[A-Za-z0-9_]{1,80}$/.test(id)) return null;
+  const hit = relayRows.get(id);
+  if (hit) return hit;
+  const db = conn();
+  if (!db) return null;
+  try {
+    const row = db.prepare(`SELECT from_agent, subject, body, type, parent_id, metadata FROM messages WHERE id = ?`).get(id) as any;
+    if (!row) return null;
+    let metadata: Record<string, unknown> = {};
+    try { const m = JSON.parse(String(row.metadata ?? '')); if (m && typeof m === 'object') metadata = m; } catch { /* none */ }
+    const msg: RelayRow = { from_agent: String(row.from_agent ?? ''), subject: String(row.subject ?? ''), body: String(row.body ?? ''),
+      type: String(row.type ?? ''), parent_id: row.parent_id ? String(row.parent_id) : null, metadata };
+    if (relayRows.size >= RELAY_MEMO_MAX) relayRows.delete(relayRows.keys().next().value as string);
+    relayRows.set(id, msg);
+    return msg;
+  } catch { return null; }
 }
 
 interface BatchEntry { agent: string; sent_ts: string; body: string }

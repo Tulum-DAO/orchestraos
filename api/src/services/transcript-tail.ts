@@ -36,7 +36,7 @@
 import { statSync } from 'fs';
 import {
   normalizeTranscript, normalizeTranscriptFile, buildRenderItems, dropWakeReplies, GRAMMAR_VERSION,
-  mergeInterruptedTurns, readInterruptedTurns, interruptedTurnsSig, stitchedOlder, type InterruptedTurn,
+  mergeInterruptedTurns, readInterruptedTurns, interruptedTurnsSig, stitchedOlder, awaitsCalls, type InterruptedTurn,
 } from '../routes/chat-transcript.js';
 import { storeRules } from './conversation-store.js';
 import { finalReplyUuids, turnScan } from './live-step.js';
@@ -152,6 +152,9 @@ export class TranscriptTailer {
   private interrupted: Interrupted;
   private interruptedSig = '';
   private rulesSig = '';
+  /** The last read's REFINISH check (chat-transcript awaitsCalls): a recent relayed ask whose call record had not landed.
+   *  While set, an unchanged log is read again once the call journals move, so the ask reaches the stream (review r3). */
+  private callsDue: (() => boolean) | null = null;
   private windowGone: () => boolean;
   private goneBeats = 0;
   private stopped = false;
@@ -236,7 +239,9 @@ export class TranscriptTailer {
     // shown without the log growing, so it re-reads and re-sends the window.
     let rsig = '';
     try { rsig = this.keepSidechain ? '' : storeRules(sid).sig; } catch { rsig = ''; }
-    if (!rotated && path === this.path && size === this.fileSize && isig === this.interruptedSig && rsig === this.rulesSig) {
+    let due = false;
+    try { due = !!this.callsDue && this.callsDue(); } catch { due = false; }
+    if (!rotated && path === this.path && size === this.fileSize && isig === this.interruptedSig && rsig === this.rulesSig && !due) {
       return { rotated: false, fresh: 0 };
     }
 
@@ -261,6 +266,7 @@ export class TranscriptTailer {
       if (!isReadError(err)) throw err;
       env = normalizeTranscript([], this.agentId, sid, tailItemCap, false, false, null, true, this.keepSidechain);
     }
+    this.callsDue = awaitsCalls(env);
     // What the read itself held, before the merges below: fewer than the cap is the whole log.
     const readCount = env.items.length;
     let turns: InterruptedTurn[] = [];

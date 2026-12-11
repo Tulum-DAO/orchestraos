@@ -56,6 +56,13 @@ export interface LogParser<S = unknown> {
   clean?(state: S): boolean;
 }
 
+/** A `finish` result that read state outside the log (a call record not yet written: routes/chat-transcript.ts) carries
+ *  this, a function the cache calls on a hit: true = that state moved, so `finish` runs again over the kept raw items (no
+ *  re-parse) and the entry is REPLACED. Note `finish` stamps some fields on the raw items themselves (audience/exchange,
+ *  machine, symbols), as it does on every append: an earlier items array a caller still holds can see those change.
+ *  Absent on almost every result. */
+export const REFINISH: unique symbol = Symbol('refinish');
+
 export interface CachedLog {
   readonly items: readonly any[];
   /** Derived views of `items` (a filtered list, an index), dropped with the entry. */
@@ -279,8 +286,11 @@ function read<S>(path: string, parser: LogParser<S>, want: number): Entry {
   const hit = entries.get(slot);
   if (hit && hit.ino === st.ino && hit.size === st.size && hit.mtimeMs === st.mtimeMs && covers(hit, want)) {   // ino: an atomic replace keeps size and mtime
     entries.delete(slot);
-    entries.set(slot, hit);
-    return hit;
+    const again = (hit.items as any)[REFINISH];
+    const fresh = typeof again === 'function' && again()
+      ? { ...hit, items: parser.finish(hit.raw, hit.state as S, hit.start === 0), memo: new Map<string, unknown>() } : hit;
+    entries.set(slot, fresh);
+    return fresh;
   }
   if (hit && hit.state !== null && hit.ino === st.ino && st.size > hit.offset && probeMatches(path, hit)) {
     const added = readRange(path, hit.offset, st.size);
