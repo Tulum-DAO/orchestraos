@@ -36,6 +36,7 @@ import { dataDir } from '../lib/config.js';
 import { paneInfo, forgetPane, childPids, procArgv, liveGeminiSid } from '../lib/paneProbe.js';
 import { transcriptMarkdown, DEFAULT_LAST_TURNS } from '../lib/transcriptMarkdown.js';
 import { getRegistry } from '../services/state-reader.js';
+import { isJsonBody } from '../lib/mailSenders.js';
 import { principal } from '../lib/principal.js';
 import { readGatewayToken } from '../lib/gateway-token.js';
 import { findImagePaths, imagePathsInToolUse } from '../lib/imageRefs.js';
@@ -1605,12 +1606,19 @@ export function dropBatchEntriesCoveredByMachineTurns(items: any[]): any[] {
   return out;
 }
 
-/** A processed batch's machine wakes (lib/audience.ts wakeKind) left out, and a batch left empty with them. */
+/** A card's answer relayed to its author ([DECISION ANSWERED ...], [APPROVAL RESOLVED ...], ...): the answer itself,
+ *  drawn as its card's outcome whoever relayed it (the approvals loop is not a seat). */
+const CARD_ANSWER_KINDS: ReadonlySet<string> = new Set(['decision', 'questionnaire', 'approval', 'human_task']);
+
+/** A processed batch's machine wakes (lib/audience.ts wakeKind, mail from a sender that is not a seat or a person
+ *  included, unless the row is a card's answer) and raw JSON bodies (lib/mailSenders.ts isJsonBody) left out, and a
+ *  batch left empty with them. */
 export function dropWakeBatchEntries(items: any[]): any[] {
   const out: any[] = [];
   for (const it of items) {
     if (it?.kind !== 'queued_batch' || !Array.isArray(it.entries)) { out.push(it); continue; }
-    const kept = it.entries.filter((e: any) => !wakeKind(e?.body) && !mailWake(e?.agent, e?.body));
+    const kept = it.entries.filter((e: any) => !wakeKind(e?.body) && !isJsonBody(e?.body)
+      && (CARD_ANSWER_KINDS.has(machineKind(e?.body) ?? '') || !mailWake(e?.agent, e?.body)));
     if (kept.length === it.entries.length) { out.push(it); continue; }
     if (!kept.length) continue;
     const copy = { ...it, entries: kept, count: kept.length };

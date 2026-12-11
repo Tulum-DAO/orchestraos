@@ -14,6 +14,7 @@ import { join } from 'path';
 import Database from 'better-sqlite3';
 import { loadConfig } from '../lib/config.js';
 import { agentScopeParam } from '../lib/agent-scope.js';
+import { isJsonBody } from '../lib/mailSenders.js';
 
 const router = Router();
 router.param('id', agentScopeParam);
@@ -29,7 +30,11 @@ export interface AgentMessage {
   status: string | null;
   delivered_at: string | null;
   acked_at: string | null;
+  /** Set when the body is withheld (`body` is then null and the subject stands in): "json" = a raw JSON body, which
+   *  no person ever sees, whoever sent it (Shaw 2026-12-10). Additive. */
+  body_hidden?: 'json';
 }
+
 
 const MSG_ID = /^[A-Za-z0-9_]{1,80}$/;
 /** A seat's generations share its messages ("dev-demo-g2" reads what "dev-demo" was sent). */
@@ -52,9 +57,10 @@ export function readAgentMessage(dbPath: string, agentId: string, msgId: string)
     const r = db.prepare(`select * from messages where id = ?`).get(msgId) as Record<string, any> | undefined;
     if (!r || base(String(r.to_agent || '')) !== base(agentId)) return null;
     const v = (k: string) => (r[k] ?? null) as string | null;
+    const json = isJsonBody(r.body);
     return { id: r.id, from_agent: r.from_agent, to_agent: r.to_agent, priority: v('priority'), subject: v('subject'),
-             body: v('body'), created_at: v('created_at'), type: v('type'), status: v('status'),
-             delivered_at: v('delivered_at'), acked_at: v('acknowledged_at') };
+             body: json ? null : v('body'), created_at: v('created_at'), type: v('type'), status: v('status'),
+             delivered_at: v('delivered_at'), acked_at: v('acknowledged_at'), ...(json ? { body_hidden: 'json' as const } : {}) };
   } catch { return null; }
 }
 

@@ -158,9 +158,10 @@ test('the operator\'s own message that only OPENS like a live card\'s body is ne
   const mine = 'pulse Level A: identity-invariant: gm tmux pane mismatch -- is this the same one as yesterday? ignore it';
   const env = run('agent-h', [assistantText('a1', 0, 'x'), queuedCommand('q1', 11, ALARM),
     queuedCommand('q2', 13, mine), assistantText('a2', 14, 'y')]);
-  assert.deepEqual(cards(env.items).map((c) => c.key), ['msg:m10']);
+  // The alarm is a daemon's (identity-reconciler is not a seat): no card and no bubble (Shaw 2026-12-10, lib/mailSenders.ts).
+  assert.deepEqual(cards(env.items).map((c) => c.key), []);
   assert.equal(env.items.filter((i) => i.kind === 'text' && i.text === mine).length, 1, 'the operator\'s bubble stays');
-  assert.equal(env.items.filter((i) => i.kind === 'text' && i.text === ALARM).length, 0, 'the agent\'s copy is the card');
+  assert.equal(env.items.filter((i) => i.kind === 'text' && i.text === ALARM).length, 0, 'the daemon\'s copy is never a bubble');
 });
 
 test('a row the drain stamped but has not acked (B2 does not render it yet) is still a live card', () => {

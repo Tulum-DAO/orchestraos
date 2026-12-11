@@ -67,3 +67,27 @@ test('the message says its status, delivered_at and acked_at (null where the sto
   assert.equal(old?.body, 'Example body.\n\nSecond paragraph.');
   assert.equal(old?.status, null);
 });
+
+// Shaw 2026-12-10 (gm msg_d334479b): no raw JSON body ever reaches a person, whoever sent it. The subject stands in.
+test('a JSON body is never served: body null, body_hidden "json"; a body that only looks like JSON is served', () => {
+  const p = join(testTmpDir('agent-msg-'), 'tasks.db');
+  const db = new Database(p);
+  db.exec(`create table messages (id text primary key, from_agent text, to_agent text, subject text, body text,
+           priority text, created_at text, type text)`);
+  const put = db.prepare('insert into messages values (?,?,?,?,?,?,?,?)');
+  put.run('msg_json_1', 'pm-demo', 'dev-demo', '[bg-arm-fleet] armed=1 refused=0',
+    '{"disabled": false, "eligible": ["pm-demo"], "armed": ["pm-demo"], "refused": []}', 'low', '2026-12-11T01:15:17Z', 'status');
+  put.run('msg_json_2', 'pm-demo', 'dev-demo', 'list', ' [1, 2, 3]\n', 'low', '2026-12-11T01:15:18Z', 'status');
+  put.run('msg_text_1', 'pm-demo', 'dev-demo', 'braces', '{not json} but words', 'low', '2026-12-11T01:15:19Z', 'status');
+  put.run('msg_text_2', 'pm-demo', 'dev-demo', 'number', '42', 'low', '2026-12-11T01:15:20Z', 'status');
+  db.close();
+  for (const id of ['msg_json_1', 'msg_json_2']) {
+    const m = readAgentMessage(p, 'dev-demo', id);
+    assert.equal(m?.body, null, id);
+    assert.equal(m?.body_hidden, 'json', id);
+    assert.ok(m?.subject, 'the subject still reads');
+  }
+  assert.equal(readAgentMessage(p, 'dev-demo', 'msg_text_1')?.body, '{not json} but words');
+  assert.equal(readAgentMessage(p, 'dev-demo', 'msg_text_2')?.body, '42');
+  assert.equal(readAgentMessage(p, 'dev-demo', 'msg_text_1')?.body_hidden, undefined);
+});
