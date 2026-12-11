@@ -15,7 +15,7 @@ import { join, basename, relative, sep } from 'path';
 import { isSafeAgentId } from '../lib/agentPaths.js';
 import { LIVE_CARDS, mergeQueuedItems, queuedStateSig, readRelayMessage } from '../services/queued-merge.js';
 import { QUIET_MARKER, stripQuietMarker } from '../lib/quietMarker.js';
-import { tagAudience, tagSynthetics, openerKind, wakeKind, mailWake, isRouterMail, mailSender, mailCarriesPersonWords, relayAsk, promoteWake, promoteEnvelopeRest, NEWEST_DRAWN, machineKind, type MachineKind } from '../lib/audience.js';
+import { tagAudience, tagSynthetics, openerKind, wakeKind, mailWake, isRouterMail, mailSender, mailCarriesPersonWords, relayAsk, isVoiceAskEntry, promoteWake, promoteEnvelopeRest, NEWEST_DRAWN, machineKind, type MachineKind } from '../lib/audience.js';
 import { hasReactionWake, stripReactionWake, silentReply } from '../lib/reaction-wake-text.js';
 import { refable, partAt, messageRef } from '../lib/messageRef.js';
 import { storeRules, applyStoreRules, compactionNotices, mergeNotices, storePath } from '../services/conversation-store.js';
@@ -33,6 +33,7 @@ import { sessionOwners, predecessorOf, lineageChainOf, getCanonicalAgents, ident
 import { cachedLog, cachedLogTail, logRange, type LogParser } from '../services/transcript-log-cache.js';
 import { firstPage } from '../services/transcript-first-page-cache.js';
 import { callsDir } from '../lib/agentCalls.js';
+import { resolveSpokenAsk } from '../lib/spokenAsk.js';
 import { dataDir } from '../lib/config.js';
 import { paneInfo, forgetPane, childPids, procArgv, liveGeminiSid } from '../lib/paneProbe.js';
 import { transcriptMarkdown, DEFAULT_LAST_TURNS } from '../lib/transcriptMarkdown.js';
@@ -1623,7 +1624,7 @@ export function dropWakeBatchEntries(items: any[]): any[] {
   const out: any[] = [];
   for (const it of items) {
     if (it?.kind !== 'queued_batch' || !Array.isArray(it.entries)) { out.push(it); continue; }
-    const kept = it.entries.filter((e: any) => !wakeKind(e?.body) && !isJsonBody(e?.body)
+    const kept = it.entries.filter((e: any) => !wakeKind(e?.body) && !isJsonBody(e?.body) && !isVoiceAskEntry(e?.agent, e?.body)
       && (isCardAnswerRow(e) || !mailWake(e?.agent, e?.body)));
     if (kept.length === it.entries.length) { out.push(it); continue; }
     if (!kept.length) continue;
@@ -2451,7 +2452,7 @@ const COMMAND_ROW = /^(?:<command-name>|<local-command-std(?:out|err)>|Caveat: T
 export function opensFoldableTurn(op: any): boolean {
   if (op?.wake) return op.wake === 'beat' && !op[PERSON_WORDS];
   const t = String(op?.text ?? '').trimStart();
-  if (mailSender(t) !== null) return !mailCarriesPersonWords(t);
+  if (mailSender(t) !== null) return !mailCarriesPersonWords(t, readRelayMessage);
   if (CARD_ANSWER.test(t)) return false;           // his answer on a card: his input (gm msg_d8f9cb70)
   return openerKind(op) !== 'person' && !COMMAND_ROW.test(t);
 }
@@ -2524,13 +2525,15 @@ export function foldMachineTurns(items: any[]): any[] {
 }
 
 /** His words relayed to the seat (lib/audience.ts relayAsk: his spoken question through Arturo) become ONE line in his
- *  words, `via` the relay (gm msg_d334479b, msg_c137d622): never the router's line. The ask is read from the message
- *  body (the line's subject is clipped).
+ *  words, `via` the relay (gm msg_d334479b, msg_c137d622): never the router's line. Only his verbatim words from the call
+ *  record (lib/spokenAsk.ts); unresolved, the line stays hidden.
  *  so it is his turn from here on (audience, fold, the away card's opener). Before the turn is tagged. */
+/** His words behind a relay request, from the call record, read under the data dir at call time. */
+const spokenAsk = (convId: unknown, request: string): string | null => resolveSpokenAsk(dataDir(), convId, request);
 function relayAsks(items: any[]): any[] {
   return items.map((it) => {
     if (it?.kind !== 'text' || it.role !== 'user' || it.mid_turn || it.is_system) return it;
-    const r = relayAsk(it.text, readRelayMessage);
+    const r = relayAsk(it.text, readRelayMessage, spokenAsk);
     return r ? { ...it, text: r.ask, via: r.via } : it;
   });
 }
@@ -2555,7 +2558,7 @@ const STOP_HOOK = /^Stop hook feedback:/;
  *  folds. A symbol, so no client ever receives it; spread copies keep it. */
 const PERSON_WORDS = Symbol('personWords');
 const beatLine = (it: any): any => ({ ...it, text: '', wake: 'beat', ...(STOP_HOOK.test(String(it.text ?? '').trimStart()) ? { hook: true } : {}),
-  ...(mailCarriesPersonWords(it.text) ? { [PERSON_WORDS]: true } : {}) });
+  ...(mailCarriesPersonWords(it.text, readRelayMessage) ? { [PERSON_WORDS]: true } : {}) });
 
 export function hideWakes(items: any[]): any[] {
   let any = false;

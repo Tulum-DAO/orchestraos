@@ -17,7 +17,18 @@ const dir = testTmpDir('fold-machine-');
 mkdirSync(join(dir, 'state'), { recursive: true });
 process.env.ORCHESTRA_DIR = dir;
 process.env.HOME = join(dir, 'home');
-process.env.MSG_DB_PATH = join(dir, 'no-tasks.db');
+process.env.MSG_DB_PATH = join(dir, 'state', 'tasks.db');
+{
+  // ChatGPT / Grok bot mail is his words only when its stored row is an unsolicited relay (#902 ruling C).
+  const Database = (await import('better-sqlite3')).default;
+  const db = new Database(process.env.MSG_DB_PATH);
+  db.exec('CREATE TABLE messages (id TEXT PRIMARY KEY, from_agent TEXT, subject TEXT, body TEXT, type TEXT, parent_id TEXT, metadata TEXT)');
+  for (const [id, from, type, parent] of [['msg_fm_gpt', 'chatgpt', 'task', null], ['msg_fm_grok', 'grok-bot', 'task', null],
+    ['msg_fm_gpt_reply', 'chatgpt', 'reply', 'msg_fm_seat']] as const) {
+    db.prepare('INSERT INTO messages VALUES (?, ?, ?, ?, ?, ?, ?)').run(id, from, 'x', 'x', type, parent, '{}');
+  }
+  db.close();
+}
 if (!process.env.ORCHESTRA_CONFIG) {
   process.env.ORCHESTRA_CONFIG = join(new URL('../../..', import.meta.url).pathname, 'orchestra.example.toml');
 }
@@ -32,7 +43,7 @@ const said = (uuid: string, s: number, text: string) => JSON.stringify({
 const tool = (uuid: string, s: number) => JSON.stringify({
   type: 'assistant', uuid, timestamp: T(s),
   message: { id: `m-${uuid}`, role: 'assistant', content: [{ type: 'tool_use', id: `t-${uuid}`, name: 'Bash', input: { command: 'ls' } }] } });
-const mail = (from: string, subject: string) => `[MSG from ${from} | low] (sent 0m ago) ${subject} — Read /tmp/agent-msg-x.md and act on it.`;
+const mail = (from: string, subject: string, id = 'x') => `[MSG from ${from} | low] (sent 0m ago) ${subject} — Read /tmp/agent-msg-${id}.md and act on it.`;
 /** The line the router typed into gm's pane at 2026-12-11T01:15:17Z, install path neutral (#893). */
 const BG_ARM = "[MSG from bg-arm-fleet | low] (sent 0m ago) [bg-arm-fleet] armed=1 refused=0 — Read /tmp/agent-msg-msg_6bf5850b_51711397.md and act on it. To reply: python3 /opt/orchestra/msg_store.py send --from YOUR_AGENT_ID --to bg-arm-fleet --type reply --subject 're: [bg-arm-fleet] armed=1 refused=0' --body 'your reply'";
 const GM_REPLY = 'pm-demo is now set to hand over to a fresh copy of itself when its memory fills up. Nothing for you to do.';
@@ -266,15 +277,16 @@ test("a card, questionnaire, approval or human-task answer is Shaw's input: its 
   }
 });
 
-test("his card answer delivered as approval-loop mail, and a relay of his words, never fold; Arturo's telemetry and a lapsed card do (gm msg_9333d2c2)", () => {
+test("his card answer delivered as approval-loop mail, and a relay of his words, never fold; Arturo's telemetry, a lapsed card and a relay's reply to a seat do (gm msg_9333d2c2, #902)", () => {
   const env = normalizeTranscript([
     user('p1', 0, 'start'), said('p2', 1, 'Started.'),
     user('a1', 10, mail('approval-loop', 'Approval apr_1 resolved')), said('a2', 11, Q('Merged as you chose.')),
     user('a3', 20, mail('approval-loop', 'Approval apr_2 resolved (fallback)')), said('a4', 21, Q('Done per your answer.')),
     user('v1', 30, mail('arturo', '[voice thread gm-chat call native-1] is the site up?')), said('v2', 31, Q('Yes, it is up.')),
     user('v3', 40, mail('arturo', 'Investigate the nightly export')), said('v4', 41, Q('On it.')),
-    user('g1', 50, mail('chatgpt', 'Refresh the ground truth doc')), said('g2', 51, Q('Refreshed.')),
-    user('g3', 60, mail('grok-bot', 'Shaw order: add an illustration')), said('g4', 61, Q('Added.')),
+    user('g1', 50, mail('chatgpt', 'Refresh the ground truth doc', 'msg_fm_gpt')), said('g2', 51, Q('Refreshed.')),
+    user('g3', 60, mail('grok-bot', 'Shaw order: add an illustration', 'msg_fm_grok')), said('g4', 61, Q('Added.')),
+    user('g7', 65, mail('chatgpt', 're: Refresh the ground truth doc', 'msg_fm_gpt_reply')), said('g8', 66, Q('Closed the thread.')),
     user('g5', 70, mail('inspiration-app', 'Weekly digest 12-11')), said('g6', 71, Q('Read it.')),
     user('m1', 80, mail('arturo', 'ARTURO MISS native-2: Hey, A')), said('m2', 81, Q('Miss noted.')),
     user('m3', 90, mail('approval-loop', 'Approval apr_3 discarded')), said('m4', 91, Q('Card lapsed, moving on.')),
@@ -283,7 +295,7 @@ test("his card answer delivered as approval-loop mail, and a relay of his words,
   for (const t of ['Merged as you chose.', 'Done per your answer.', 'Yes, it is up.', 'On it.', 'Refreshed.', 'Added.', 'Read it.']) {
     assert.equal(foldOf(env.items, t), null, t);
   }
-  for (const t of ['Miss noted.', 'Card lapsed, moving on.']) assert.equal(foldOf(env.items, t), 'machine', t);
+  for (const t of ['Miss noted.', 'Card lapsed, moving on.', 'Closed the thread.']) assert.equal(foldOf(env.items, t), 'machine', t);
   assert.ok(!JSON.stringify(env).includes('personWords'), 'the flag never reaches a client');
 });
 
@@ -291,7 +303,7 @@ test('mailCarriesPersonWords: person surfaces, relays, card answers; seats, daem
   const { mailCarriesPersonWords } = await import('../lib/audience.js');
   for (const [from, subject, want] of [
     ['telegram', 'is the site up?', true], ['arturo', '[voice call native-1] Shaw asks', true],
-    ['arturo', '[unverified caller] Investigate', true], ['chatgpt', 'Draft messaging notes', true],
+    ['arturo', '[unverified caller] Investigate', true], ['chatgpt', 'Draft messaging notes', false],
     ['approval-loop', 'Approval apr_9 resolved', true], ['arturo', 'ARTURO MISS native-1: x', false],
     ['arturo', 'ARTURO TEXT CANARY FAIL: a text turn', false], ['approval-loop', 'Approval apr_9 expired', false],
     ['peer-dev', 'build report', false], ['disk-guard', '[disk-guard] root 93% used', false],
@@ -300,6 +312,9 @@ test('mailCarriesPersonWords: person surfaces, relays, card answers; seats, daem
     assert.equal(mailCarriesPersonWords(`[fwd from gm] ${mail(from, subject)}`), want, `fwd ${from}: ${subject}`);
   }
   assert.equal(mailCarriesPersonWords('just words'), false);
+  const { readRelayMessage } = await import('../services/queued-merge.js');
+  assert.equal(mailCarriesPersonWords(mail('chatgpt', 'Draft messaging notes', 'msg_fm_gpt'), readRelayMessage), true, 'an unsolicited ChatGPT relay');
+  assert.equal(mailCarriesPersonWords(mail('chatgpt', 're: x', 'msg_fm_gpt_reply'), readRelayMessage), false, 'a ChatGPT reply to a seat');
 });
 
 /** A line typed into the pane while the agent worked: the harness logs it as a queued_command attachment. */
