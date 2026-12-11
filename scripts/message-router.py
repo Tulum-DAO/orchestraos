@@ -1840,6 +1840,20 @@ def _confirm_pool():
     return _CONFIRM_POOL
 
 
+# The memory ceiling's LIVE gate reads this literal in the running router's source: it parks nothing
+# until the router wakes parked seats (scripts/parked_resume.py; the wake block in main()).
+MEMORY_CEILING_RESUME_V1 = True
+_WAKE_POOL = None
+
+
+def _wake_pool():
+    global _WAKE_POOL
+    if _WAKE_POOL is None:
+        from concurrent.futures import ThreadPoolExecutor
+        _WAKE_POOL = ThreadPoolExecutor(max_workers=4, thread_name_prefix="wake")
+    return _WAKE_POOL
+
+
 def _confirm_delivery(store, session: str, msg_id: str, agent: str, base_text: str | None = None) -> None:
     """Stage 3 for one delivered row, off the delivery loop: acknowledge it when the seat visibly starts."""
     if confirm_processing(session, base_text=base_text):
@@ -3356,8 +3370,21 @@ def main():
         _down_errors = []          # (session, error) per failed probe THIS cycle
         _confirms = []             # confirm_processing futures, drained before the pass ends
         _just_woken = set()        # sessions a parked-seat wake reopened THIS pass
-        _resume_failed = set()     # parked roots whose wake failed THIS pass
-        for msg in pending:
+        _wake_futs, _wake_sess, _wake_rows, _wake_root_of = {}, {}, {}, {}
+        _wake_done, _wake_alarmed = {}, set()
+
+        def _rows():
+            """Every pending row, then the rows that waited on a parked-seat wake, once it ends."""
+            yield from pending
+            for _root, _fut in list(_wake_futs.items()):
+                try:
+                    _wake_done[_root] = _fut.result(timeout=parked_resume.RESUME_TIMEOUT_S + 15)
+                except Exception as e:  # noqa: BLE001 — a wake that never answered is a failed wake
+                    _wake_done[_root] = (False, {"root": _root, "action": "failed",
+                                                 "error": f"{type(e).__name__}: {e}"})
+                yield from _wake_rows.get(_root, [])
+
+        for msg in _rows():
             agent = msg["to_agent"]
 
             # §9.6-B.4 envelope lint (DEC-1787032722): FLAG-ONLY — log + stamp,
@@ -3402,49 +3429,62 @@ def main():
 
             # Lineage-aware resolution: address -> live-head session (or None).
             session, forwarded_from, reason = resolve_delivery_target(agent, sessions, meta)
-            # PARKED SEAT: the memory ceiling closed its session and left a parked file. Mail must
-            # not wait for a pane that does not exist: wake it (one helper call, every priority),
-            # then deliver this row as its first prompt in this same pass. A failed wake keeps the
-            # row PENDING, never dead-lettered, and tells gm once per episode.
+            # PARKED SEAT: the memory ceiling closed its session (or is closing it) and left a parked
+            # file. Mail must not wait for a pane that does not exist. The wake runs OFF this loop (one
+            # helper call per root, on a pool) so a parked seat never stalls other mail; its rows come
+            # back at the end of the pass and are delivered as the woken seat's first prompt. A failed
+            # wake keeps the row PENDING, never dead-lettered, and tells gm once per episode.
             if session is None or session not in sessions:
-                _pk_root = parked_resume.parked_root_for(agent, meta)
-                if _pk_root and _pk_root in _resume_failed:
-                    continue                    # one failed wake per root per pass
-                if _pk_root:
-                    _pk_sess = parked_resume.parked_session(_pk_root) or _pk_root
-                    _pk_ok, _pk_info = parked_resume.resume(_pk_root, msg["id"])
-                    if not _pk_ok:
-                        _resume_failed.add(_pk_root)
-                        log(f"PARKED {_pk_root} :: wake for {msg['id']} FAILED {_pk_info} "
-                            f"— row stays pending")
-                        if parked_resume.should_alarm(_pk_root):
-                            try:
-                                _send_page("gm", f"parked seat {_pk_root} did not wake",
-                                           f"Mail {msg['id']} from {msg['from_agent']} is waiting for "
-                                           f"{agent}, which is parked. The resume helper failed: "
-                                           f"{json.dumps(_pk_info)}. The row stays pending and is "
-                                           f"retried every pass; this alarm is sent once until a "
-                                           f"wake succeeds.")
-                            except Exception as e:  # noqa: BLE001 — the log line is the record
-                                log(f"PARKED {_pk_root} :: gm alarm failed: {e}")
+                _wk_root = _wake_root_of.get(msg["id"]) or parked_resume.parked_root_for(agent, meta)
+                if _wk_root and _wk_root not in _wake_done:
+                    if _wk_root not in _wake_futs:
+                        _wake_futs[_wk_root] = _wake_pool().submit(
+                            parked_resume.resume, _wk_root, msg["id"])
+                        _wake_sess[_wk_root] = parked_resume.parked_session(_wk_root) or _wk_root
+                        log(f"PARKED {_wk_root} :: waking for {msg['id']} (off the delivery loop)")
+                    _wake_root_of[msg["id"]] = _wk_root
+                    _wake_rows.setdefault(_wk_root, []).append(msg)
+                    continue
+                if _wk_root:
+                    _wk_ok, _wk_info = _wake_done[_wk_root]
+                    if not _wk_ok and _wk_info.get("rc") == 2:
+                        _wk_root = None             # not parked and no session: a dead seat, as before
+                    elif not _wk_ok:
+                        if _wk_root not in _wake_alarmed:
+                            _wake_alarmed.add(_wk_root)
+                            log(f"PARKED {_wk_root} :: wake FAILED {_wk_info} — rows stay pending")
+                            if parked_resume.should_alarm(_wk_root):
+                                try:
+                                    _send_page("gm", f"parked seat {_wk_root} did not wake",
+                                               f"Mail {msg['id']} from {msg['from_agent']} is waiting for "
+                                               f"{agent}, which is parked. The resume helper failed: "
+                                               f"{json.dumps(_wk_info)}. The row stays pending and is "
+                                               f"retried every pass; this alarm is sent once until a "
+                                               f"wake succeeds.")
+                                except Exception as e:  # noqa: BLE001 — the log line is the record
+                                    log(f"PARKED {_wk_root} :: gm alarm failed: {e}")
                         continue
-                    parked_resume.clear_alarm(_pk_root)
-                    log(f"PARKED {_pk_root} :: woke for {msg['id']} ({_pk_info})")
-                    sessions = live_sessions()
-                    sess_info = session_info()
-                    session, forwarded_from, reason = resolve_delivery_target(agent, sessions, meta)
-                    if (session is None or session not in sessions) and _pk_sess in sessions:
-                        # The projection still names the session dead: the helper reopened it
-                        # under the parked file's name, which is the canonical root's session.
-                        session, forwarded_from, reason = (
-                            _pk_sess, (agent if agent != _pk_sess else None), "parked-resumed")
-                    if session is not None and session in sessions:
-                        _just_woken.add(session)
-                        try:
-                            store.stamp_metadata(msg["id"], parked_resume=_pk_info,
-                                                 parked_resumed_at=now_iso())
-                        except Exception:  # noqa: BLE001
-                            pass
+                    else:
+                        if _wk_root not in _wake_alarmed:
+                            _wake_alarmed.add(_wk_root)
+                            parked_resume.clear_alarm(_wk_root)
+                            log(f"PARKED {_wk_root} :: woke ({_wk_info})")
+                            sessions = live_sessions()
+                            sess_info = session_info()
+                        session, forwarded_from, reason = resolve_delivery_target(agent, sessions, meta)
+                        _wk_sess = _wake_sess.get(_wk_root) or _wk_root
+                        if (session is None or session not in sessions) and _wk_sess in sessions:
+                            # The projection still names the session dead: the helper reopened it
+                            # under the parked file's name, which is the canonical root's session.
+                            session, forwarded_from, reason = (
+                                _wk_sess, (agent if agent != _wk_sess else None), "parked-resumed")
+                        if session is not None and session in sessions:
+                            _just_woken.add(session)
+                            try:
+                                store.stamp_metadata(msg["id"], parked_resume=_wk_info,
+                                                     parked_resumed_at=now_iso())
+                            except Exception:  # noqa: BLE001
+                                pass
             if session is None:
                 # Not deliverable this cycle. Stays queued (never silent-dropped);
                 # surfaced loud-but-throttled once >1h, telegram only for broken

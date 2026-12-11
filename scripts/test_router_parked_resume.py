@@ -37,6 +37,9 @@ HELPER = textwrap.dedent("""\
     if mode == "fail":
         print(json.dumps({"root": root, "action": "failed", "ms": 5}))
         sys.exit(1)
+    if mode == "gone":
+        print(json.dumps({"root": root, "action": "not-parked", "ms": 1}))
+        sys.exit(2)
     time.sleep(float(os.environ.get("STUB_RESUME_S", "0")))
     open(os.path.join(data, "up-" + root), "w").close()
     os.remove(os.path.join(data, "state", "parked", root + ".json"))
@@ -80,7 +83,7 @@ def MR(monkeypatch, tmp_path):
             return (sess, None if sess == agent else agent, "direct-live")
         return (None, agent, "no-live-head")
 
-    m._injected, m._pages, m._lines = [], [], []
+    m._injected, m._inject_at, m._pages, m._lines = [], [], [], []
     for name, fn in dict(
             load_env_telegram=lambda: None, live_sessions=live,
             # A session the helper just opened has been quiet for 3 s: inside the breathe window.
@@ -94,7 +97,8 @@ def MR(monkeypatch, tmp_path):
             agent_is_idle=lambda session, runtime="claude": True, is_digest_session=lambda s: False,
             injection_text=lambda msg, store: f"[MSG] {msg['id']}", telegram=lambda t: None,
             capture_text=lambda session: "", confirm_processing=lambda *a, **k: True,
-            inject=lambda session, text, runtime="claude", **kw: m._injected.append((session, text)) or "submitted",
+            inject=lambda session, text, runtime="claude", **kw: (m._injected.append((session, text)),
+                                                                  m._inject_at.append(time.monotonic()))[0] or "submitted",
             _send_page=lambda to, s, b: m._pages.append((to, s, b)),
             handle_no_delivery=lambda *a, **k: None,
             log=lambda msg: m._lines.append(msg)).items():
@@ -216,3 +220,32 @@ def test_a_missing_helper_is_a_failed_wake_not_a_crash(MR, monkeypatch):
     assert MR.main() is True
     assert MR._store.get(mid)["status"] == "pending"
     assert len(MR._pages) == 1 and "helper missing" in MR._pages[0][2]
+
+
+def test_a_parked_wake_never_stalls_mail_to_another_seat(MR, monkeypatch):
+    monkeypatch.setenv("STUB_RESUME_S", "3.0")
+    _park(MR)
+    a = MR._store.send("gm", SEAT, "message", subject="wake", body="a real body", priority="critical")
+    b = MR._store.send("gm", OTHER, "message", subject="other", body="a real body", priority="high")
+    t0 = time.monotonic()
+    MR.main()
+    assert [s for s, _ in MR._injected] == [OTHER, SEAT]    # the awake seat first, while the wake runs
+    assert MR._inject_at[0] - t0 < 2.0, "mail to an awake seat waited on the parked seat's wake"
+    assert MR._store.get(a)["status"] != "pending" and MR._store.get(b)["status"] != "pending"
+
+
+def test_not_parked_and_no_session_is_a_dead_seat_not_an_alarm(MR):
+    (MR._data / "helper-mode").write_text("gone")
+    _park(MR)
+    seen = []
+    MR.handle_no_delivery = lambda msg, agent, reason, *a, **k: seen.append((msg["id"], reason))
+    mid = MR._store.send("gm", SEAT, "message", subject="s", body="a real body", priority="high")
+    MR.main()
+    assert MR._pages == []
+    assert MR._injected == []
+    assert MR._store.get(mid)["status"] == "pending"
+    assert seen == [(mid, "no-live-head")]                  # the normal dead-seat path took it
+
+
+def test_the_live_gate_literal_is_in_the_router_source():
+    assert "MEMORY_CEILING_RESUME_V1 = True" in (HERE / "message-router.py").read_text()
