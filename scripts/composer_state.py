@@ -44,11 +44,25 @@ we refuse to guess (a wrong 'typed' silently holds the fleet; a wrong 'empty' cl
 human work — both are the 'success that isn't' class).
 """
 import json
+import os
 import re
 import subprocess
+import sys
 
-from scripts.runtime_signatures import (  # noqa: E402
-    ORCHESTRA_DIR, PROMPT_SIGNATURES, resolve_runtime)
+try:
+    from scripts.runtime_signatures import (  # noqa: E402
+        ORCHESTRA_DIR, PROMPT_SIGNATURES, resolve_runtime)
+except ModuleNotFoundError as _e:
+    # Run as a script's sibling (`python3 ~/.orchestra/scripts/boot_inject.py`): only this
+    # directory is on sys.path, so there is no `scripts` package. Import the sibling instead
+    # (gm msg_e0eb2a52, 12-11: every spawn's boot_inject died here, pm-glenn bootstrap_failed).
+    if _e.name != "scripts":
+        raise
+    _HERE = os.path.dirname(os.path.abspath(__file__))
+    if _HERE not in sys.path:
+        sys.path.insert(0, _HERE)
+    from runtime_signatures import (  # noqa: E402
+        ORCHESTRA_DIR, PROMPT_SIGNATURES, resolve_runtime)
 
 DEFAULT_RUNTIME = "claude"
 
