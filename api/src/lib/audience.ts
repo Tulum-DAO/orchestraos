@@ -191,11 +191,14 @@ const mailId = (t: string): string | null => MAIL_ID.exec(t)?.[1] ?? null;
 /** Relays whose mail is his ask only when it is not a reply to a seat's own mail (gm ruling C, #902): msg_store reply keeps
  *  the seat's subject, so the line alone cannot tell; the stored row's type and parent can. */
 const ASK_OR_REPLY_RELAYS: ReadonlySet<string> = new Set(['chatgpt', 'grok-bot']);
+/** The stored message types that are an ask (gm 12-11, #902): a notification, status, info or plain message from the bot
+ *  is its own news, seat mail. */
+const ASK_TYPES: ReadonlySet<string> = new Set(['task', 'task_request', 'request']);
 
 /** A router mail line that carries a person's words: a person surface (PERSON_SENDERS), a relay of his words, or his
  *  card answer delivered as mail. A turn it opens never folds (routes/chat-transcript.ts opensFoldableTurn). ChatGPT or
- *  Grok bot mail counts only when its stored row shows an unsolicited relay (not type reply, no parent); a reply to a
- *  seat's mail, or a row that cannot be read, is seat mail and folds on the marker. */
+ *  Grok bot mail counts only when its stored row is an unsolicited ask (an ask type, no parent); a reply to a seat's
+ *  mail, the bot's notification / status / info, or a row that cannot be read, is seat mail and folds on the marker. */
 export function mailCarriesPersonWords(text: unknown, lookup?: RelayLookup): boolean {
   const t = String(text ?? '').trimStart();
   const m = MAIL.exec(t);
@@ -208,7 +211,7 @@ export function mailCarriesPersonWords(text: unknown, lookup?: RelayLookup): boo
     if (!ASK_OR_REPLY_RELAYS.has(from)) return true;
     const id = mailId(t);
     const row = id && lookup ? lookup(id) : null;
-    return !!row && row.from_agent === from && row.type !== 'reply' && !row.parent_id;
+    return !!row && row.from_agent === from && ASK_TYPES.has(row.type) && !row.parent_id;
   }
   if (from === 'approval-loop') return CARD_ANSWER_MAIL.test(subject);
   return false;

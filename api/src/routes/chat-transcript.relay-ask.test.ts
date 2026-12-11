@@ -75,6 +75,9 @@ const ROWS: Array<[string, string, string, string, string, string | null, any]> 
   ['msg_gpt_ask', 'chatgpt', 'Refresh the onboarding doc', 'Refresh the onboarding doc please', 'task', null, {}],
   ['msg_gpt_reply', 'chatgpt', 're: Refresh the onboarding doc', 'Done, refreshed.', 'reply', 'msg_seat_1', {}],
   ['msg_grok_child', 'grok-bot', 'Draft a post about the launch', 'Drafted.', 'task', 'msg_seat_2', {}],
+  ['msg_grok_note', 'grok-bot', 'Posted the launch thread', 'Posted.', 'notification', null, {}],
+  ['msg_grok_status', 'grok-bot', 'Bot status: ok', 'ok', 'status', null, {}],
+  ['msg_grok_req', 'grok-bot', 'Shaw: restart the sample seat', 'restart it', 'task_request', null, {}],
 ];
 {
   const db = new Database(process.env.MSG_DB_PATH!);
@@ -226,11 +229,14 @@ test('a relayed ask typed in mid-turn is his line too', () => {
   assert.equal(it.via, 'arturo');
 });
 
-test('ChatGPT / Grok bot mail is his words only when it is not a reply to a seat (gm ruling C, #902)', () => {
+test('ChatGPT / Grok bot mail is his words only when it is an unsolicited ask: not a reply, a notification or a status (gm ruling C, #902)', () => {
   const look = readRelayMessage;
   assert.equal(mailCarriesPersonWords(mail('chatgpt', 'Refresh the onboarding doc', 'msg_gpt_ask'), look), true, 'unsolicited');
   assert.equal(mailCarriesPersonWords(mail('chatgpt', 're: Refresh the onboarding doc', 'msg_gpt_reply'), look), false, 'type reply');
   assert.equal(mailCarriesPersonWords(mail('grok-bot', 'Draft a post about the launch', 'msg_grok_child'), look), false, 'has a parent');
+  assert.equal(mailCarriesPersonWords(mail('grok-bot', 'Posted the launch thread', 'msg_grok_note'), look), false, 'a notification: seat mail');
+  assert.equal(mailCarriesPersonWords(mail('grok-bot', 'Bot status: ok', 'msg_grok_status'), look), false, 'a status: seat mail');
+  assert.equal(mailCarriesPersonWords(mail('grok-bot', 'Shaw: restart the sample seat', 'msg_grok_req'), look), true, 'a task_request: his ask');
   assert.equal(mailCarriesPersonWords(mail('chatgpt', 'Refresh the onboarding doc', 'msg_gpt_ask')), false, 'no row: no evidence');
   assert.equal(mailCarriesPersonWords(mail('chatgpt', 'Refresh the onboarding doc', 'msg_ask_1'), look), false, 'another sender\'s row');
   const e = normalizeTranscript([
