@@ -901,8 +901,13 @@ router.post('/:id/wake', (req: Request, res: Response) => {
       let out: any = null;
       try { out = JSON.parse(String(stdout || '').trim().split('\n').pop() || 'null'); } catch { out = null; }
       if (!err && out && typeof out === 'object') { res.json({ ok: true, ...out }); return; }
-      res.status(502).json({ ok: false, root, action: 'failed',
-        error: (out && out.error) || (err ? String(err.message || err).slice(0, 300) : 'no answer from the resume helper') });
+      // The chat shows `error` to the person: the helper's own words (it says `reason`), else plain words. execFile's
+      // message ("Command failed: python3 /path/... resume ...") goes to the server log only.
+      if (err) console.warn(`[wake] ${root}: ${String(err.message || err).slice(0, 300)}`);
+      const words = (out && typeof out === 'object' && (out.error || out.reason))
+        || (err && (err as any).killed ? 'the seat did not come up in time'
+          : out && typeof out === 'object' ? 'the seat did not come back up' : 'no answer from the resume helper');
+      res.status(502).json({ ok: false, root, action: 'failed', error: String(words).slice(0, 300) });
     });
 });
 
