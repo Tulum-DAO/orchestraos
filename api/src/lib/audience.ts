@@ -18,7 +18,7 @@
  * ios-watch-dev 2026-10-21: 12 operator turns vs 8 machine turns, each answered on screen.
  */
 
-import { humanFacingSender } from './mailSenders.js';
+import { humanFacingSender, PERSON_SENDERS } from './mailSenders.js';
 
 /** User-role texts the harness or another agent wrote, never the operator typing. */
 const MACHINE_OPENERS: RegExp[] = [
@@ -170,6 +170,27 @@ export const isRouterMail = (text: unknown): boolean => MAIL.test(String(text ??
 export function mailSender(text: unknown): string | null {
   const m = /^(?:\[fwd from [^\]\s]+\] )?\[MSG from ([^\s|\]]+)/.exec(String(text ?? '').trimStart());
   return m ? m[1] : null;
+}
+
+/** Relays that carry the operator's own words (gm msg_9333d2c2, 12-11): Arturo's voice questions and voice tasks, and
+ *  his asks through ChatGPT, the inspiration app and the Grok bot. Arturo's own telemetry is not his words. */
+const RELAY_SENDERS: ReadonlySet<string> = new Set(['arturo', 'chatgpt', 'inspiration-app', 'grok-bot']);
+const RELAY_TELEMETRY = /^ARTURO (?:MISS|TEXT CANARY)\b/;
+/** His answer on a card, relayed as mail when typing it into the pane failed (approval_resume.py: "Approval <id>
+ *  resolved", "... resolved (fallback)"). An expired or discarded card is not his answer. */
+const CARD_ANSWER_MAIL = /^Approval \S+ resolved\b/;
+/** A router mail line that carries a person's words: a person surface (PERSON_SENDERS), a relay of his words, or his
+ *  card answer delivered as mail. A turn it opens never folds (routes/chat-transcript.ts opensFoldableTurn). */
+export function mailCarriesPersonWords(text: unknown): boolean {
+  const t = String(text ?? '').trimStart();
+  const m = MAIL.exec(t);
+  const from = m ? m[1] : mailSender(t);
+  if (from === null) return false;
+  const subject = m ? m[2].trimStart() : '';
+  if (PERSON_SENDERS.has(from)) return true;
+  if (RELAY_SENDERS.has(from)) return !RELAY_TELEMETRY.test(subject);
+  if (from === 'approval-loop') return CARD_ANSWER_MAIL.test(subject);
+  return false;
 }
 
 /** Stamp `machine` on a user-role text item (and on queued-batch entries), in place. */

@@ -265,3 +265,57 @@ test("a card, questionnaire, approval or human-task answer is Shaw's input: its 
     assert.equal(opensFoldableTurn({ kind: 'text', role: 'user', text }), false, text);
   }
 });
+
+test("his card answer delivered as approval-loop mail, and a relay of his words, never fold; Arturo's telemetry and a lapsed card do (gm msg_9333d2c2)", () => {
+  const env = normalizeTranscript([
+    user('p1', 0, 'start'), said('p2', 1, 'Started.'),
+    user('a1', 10, mail('approval-loop', 'Approval apr_1 resolved')), said('a2', 11, Q('Merged as you chose.')),
+    user('a3', 20, mail('approval-loop', 'Approval apr_2 resolved (fallback)')), said('a4', 21, Q('Done per your answer.')),
+    user('v1', 30, mail('arturo', '[voice thread gm-chat call native-1] is the site up?')), said('v2', 31, Q('Yes, it is up.')),
+    user('v3', 40, mail('arturo', 'Investigate the GPT Live pipeline')), said('v4', 41, Q('On it.')),
+    user('g1', 50, mail('chatgpt', 'Refresh the ground truth doc')), said('g2', 51, Q('Refreshed.')),
+    user('g3', 60, mail('grok-bot', 'Shaw order: add an illustration')), said('g4', 61, Q('Added.')),
+    user('g5', 70, mail('inspiration-app', 'Weekly steal package 12-11')), said('g6', 71, Q('Read it.')),
+    user('m1', 80, mail('arturo', 'ARTURO MISS native-2: Hey, A')), said('m2', 81, Q('Miss noted.')),
+    user('m3', 90, mail('approval-loop', 'Approval apr_3 discarded')), said('m4', 91, Q('Card lapsed, moving on.')),
+    user('p3', 100, 'thanks'), said('p4', 101, 'Welcome.'),
+  ], 'gm', 'sid', 500, false, true);
+  for (const t of ['Merged as you chose.', 'Done per your answer.', 'Yes, it is up.', 'On it.', 'Refreshed.', 'Added.', 'Read it.']) {
+    assert.equal(foldOf(env.items, t), null, t);
+  }
+  for (const t of ['Miss noted.', 'Card lapsed, moving on.']) assert.equal(foldOf(env.items, t), 'machine', t);
+  assert.ok(!JSON.stringify(env).includes('personWords'), 'the flag never reaches a client');
+});
+
+test('mailCarriesPersonWords: person surfaces, relays, card answers; seats, daemons and telemetry are not', async () => {
+  const { mailCarriesPersonWords } = await import('../lib/audience.js');
+  for (const [from, subject, want] of [
+    ['telegram', 'is the site up?', true], ['arturo', '[voice call native-1] Shaw asks', true],
+    ['arturo', '[unverified caller] Investigate', true], ['chatgpt', 'Muse messaging', true],
+    ['approval-loop', 'Approval apr_9 resolved', true], ['arturo', 'ARTURO MISS native-1: x', false],
+    ['arturo', 'ARTURO TEXT CANARY FAIL: a text turn', false], ['approval-loop', 'Approval apr_9 expired', false],
+    ['peer-dev', 'build report', false], ['disk-guard', '[disk-guard] root 93% used', false],
+  ] as const) {
+    assert.equal(mailCarriesPersonWords(mail(from, subject)), want, `${from}: ${subject}`);
+    assert.equal(mailCarriesPersonWords(`[fwd from gm] ${mail(from, subject)}`), want, `fwd ${from}: ${subject}`);
+  }
+  assert.equal(mailCarriesPersonWords('just words'), false);
+});
+
+/** A line typed into the pane while the agent worked: the harness logs it as a queued_command attachment. */
+const queuedLine = (uuid: string, s: number, text: string) => JSON.stringify({
+  type: 'attachment', uuid, timestamp: T(s), attachment: { type: 'queued_command', prompt: text, origin: { kind: 'human' } } });
+
+test("his relayed words or mailed card answer queued mid-turn open their own turn, which never folds (review r1 on #900)", () => {
+  const env = normalizeTranscript([
+    user('p1', 0, 'start'), said('p2', 1, 'Started.'),
+    user('d1', 10, mail('disk-guard', '[disk-guard] root 93% used')), said('d2', 11, 'Looking at the disk.'),
+    queuedLine('q12', 12, mail('arturo', '[voice call native-1] is the site up?')),
+    said('d3', 14, Q('Yes, the site is up.')),
+    user('d4', 20, mail('disk-guard', '[disk-guard] root 94% used')), said('d5', 21, 'Checking.'),
+    queuedLine('q22', 22, mail('approval-loop', 'Approval apr_1 resolved')),
+    said('d6', 24, Q('Merged as you chose.')),
+  ], 'gm', 'sid', 500, false, true);
+  assert.equal(foldOf(env.items, 'Yes, the site is up.'), null);
+  assert.equal(foldOf(env.items, 'Merged as you chose.'), null);
+});
