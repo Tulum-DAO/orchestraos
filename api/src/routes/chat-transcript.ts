@@ -2421,8 +2421,11 @@ function finishLogItems(items: any[], atStart = true, dedupeQueued = false): any
   });
   // audience/exchange (the chat fold): tagged on the WHOLE log, so a turn whose opener falls
   // outside the window keeps its tags. Then the machine wakes are taken out (hideWakes), on the whole log too.
+  // The journals' signature BEFORE relayAsks reads them: a write in between re-finishes on the next read (review r3).
+  const dir = dataDir();
+  const callsAt = callJournalsSig(dir);
   const asked = relayAsks(splitPromoteEnvelopes(items));
-  return refinishOnCalls(foldMachineTurns(hideWakes(tagAudience(enrichItems(asked, atStart)))), !!(asked as any)[PENDING]);
+  return refinishOnCalls(foldMachineTurns(hideWakes(tagAudience(enrichItems(asked, atStart)))), !!(asked as any)[PENDING], dir, callsAt);
 }
 
 /**
@@ -2550,12 +2553,21 @@ function relayAsks(items: any[]): any[] {
 }
 /** A finished log with a recent voice ask not yet resolved: finished again (transcript-log-cache REFINISH) once the
  *  call journals move, until the ask resolves or is older than RELAY_PENDING_MS. */
-function refinishOnCalls(finished: any[], pending: boolean): any[] {
-  if (!pending) return finished;
-  const dir = dataDir();
-  const sig = callJournalsSig(dir);
-  Object.defineProperty(finished, REFINISH, { value: () => callJournalsSig(dir) !== sig });
+function refinishOnCalls(finished: any[], pending: boolean, dir: string, sig: string): any[] {
+  if (pending) Object.defineProperty(finished, REFINISH, { value: () => callJournalsSig(dir) !== sig });
   return finished;
+}
+/** The REFINISH check a normalized window's log carries (refinishOnCalls), for a reader that skips re-reading an
+ *  unchanged log (services/transcript-tail.ts): true = the call journals moved, read it again. Null when none. */
+const AWAITS_CALLS = Symbol('awaitsCalls');
+export function awaitsCalls(env: object): (() => boolean) | null {
+  const f = (env as any)[AWAITS_CALLS];
+  return typeof f === 'function' ? f : null;
+}
+function carryAwait<E extends object>(env: E, items: readonly any[]): E {
+  const f = (items as any)[REFINISH];
+  if (typeof f === 'function') Object.defineProperty(env, AWAITS_CALLS, { value: f });
+  return env;
 }
 
 /** A router-injected promote wake with an operator's words after it in the same prompt (lib/audience.ts
@@ -3128,8 +3140,8 @@ export function normalizeTranscriptFile(
   const parser = logParser(antigravityHint, keepSidechain);
   if (!tailFirst) {
     const log = cachedLog(path, parser);
-    return windowFromLog(log.items, agentId, sessionId, limit, includeQueued, null, keepWakeReplies, keepSidechain,
-      { path, parser, start: log.start, eof: true });
+    return carryAwait(windowFromLog(log.items, agentId, sessionId, limit, includeQueued, null, keepWakeReplies, keepSidechain,
+      { path, parser, start: log.start, eof: true }), log.items);
   }
   // Tail-first (the SSE tailer's first read of a log): the last TAIL_WANT0 bytes, doubled until they hold `limit` shown
   // items with a PERSON turn opener below the oldest of them (the same rule as the poll route's pages: the audience pass
@@ -3147,14 +3159,14 @@ export function normalizeTranscriptFile(
     let opened = false;
     for (let k = oldest - 1; k >= 0 && !opened; k--) if (anchorsExchange(live.items[k])) opened = true;
     if (live.whole || (live.items.length >= limit && opened)) {
-      return windowFromLog(log.items, agentId, sessionId, limit, includeQueued, null, keepWakeReplies, keepSidechain,
-        file, live.items);
+      return carryAwait(windowFromLog(log.items, agentId, sessionId, limit, includeQueued, null, keepWakeReplies, keepSidechain,
+        file, live.items), log.items);
     }
     want *= 2;
   }
   const log = cachedLog(path, parser);
-  return windowFromLog(log.items, agentId, sessionId, limit, includeQueued, null, keepWakeReplies, keepSidechain,
-    { path, parser, start: log.start, eof: true });
+  return carryAwait(windowFromLog(log.items, agentId, sessionId, limit, includeQueued, null, keepWakeReplies, keepSidechain,
+    { path, parser, start: log.start, eof: true }), log.items);
 }
 
 /** The store's rules and the warm-up a seat's window applies. A subagent's own log (keepSidechain) shares the seat's

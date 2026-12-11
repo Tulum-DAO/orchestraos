@@ -330,3 +330,51 @@ test('every journal of a call is tried (a server and a client journal share its 
   const viaTask = [{ role: 'user', text: HIS, ts: 1 }, { role: 'tool', tool: 'async_task', input: { tool_name: 'gm_command', tool_args: { prompt: REQUEST } }, ts: 2 }];
   assert.equal(spokenWords(viaTask, REQUEST), HIS);
 });
+
+test('the live stream re-reads an unchanged log once the call record lands, and sends his words (review r3)', async () => {
+  const { TranscriptTailer } = await import('../services/transcript-tail.js');
+  const { unlinkSync } = await import('fs');
+  const iso = (ms: number) => new Date(ms).toISOString();
+  const now = Date.now();
+  const line = (uuid: string, ms: number, role: 'user' | 'assistant', text: string) => JSON.stringify(role === 'user'
+    ? { type: 'user', uuid, timestamp: iso(ms), message: { role: 'user', content: text } }
+    : { type: 'assistant', uuid, timestamp: iso(ms), message: { id: `m-${uuid}`, role: 'assistant', content: [{ type: 'text', text }] } });
+  const REQ = 'Shaw asked the docs agent to archive the sample roadmap after the release ships.';
+  const db = new Database(process.env.MSG_DB_PATH!);
+  db.prepare('INSERT INTO messages VALUES (?, ?, ?, ?, ?, ?, ?, ?)').run('msg_ask_stream', 'arturo', 'gm', subjectOf(REQ), `${TAG} ${REQ}${FOOT}`,
+    'task', null, JSON.stringify({ voice_call: 'conv-stream' }));
+  db.close();
+  const log = join(dir, 'stream.jsonl');
+  writeFileSync(log, [line('p1', now - 60_000, 'user', 'start'), line('p2', now - 59_000, 'assistant', 'Started.'),
+    line('v1', now - 30_000, 'user', mail('arturo', subjectOf(REQ), 'msg_ask_stream')), line('v2', now - 29_000, 'assistant', 'Archiving it.'),
+  ].join('\n') + '\n');
+  const t = new TranscriptTailer({ agentId: 'gm', resolve: () => ({ path: log, sid: 'stream' }) });
+  const got: any[] = [];
+  t.subscribe((ev: any) => got.push(ev));
+  const via = () => got[got.length - 1]?.items?.find((i: any) => i.via === 'arturo');
+  assert.equal(via(), undefined, 'no call record yet: hidden');
+  t.tick();
+  const before = got.length;
+  const SAID = 'Have the docs agent archive the sample roadmap once the release ships.';
+  journal('vc_stream.json', 'conv-stream', [
+    { role: 'user', text: SAID, ts: now / 1000 - 40 },
+    { role: 'tool', tool: 'gm_command', input: { prompt: REQ }, ts: now / 1000 - 35 },
+  ]);
+  try {
+    t.tick();
+    assert.ok(got.length > before, 'the stream sent something although the log did not grow');
+    assert.equal(via()?.text, SAID, 'his words reach the stream');
+  } finally { unlinkSync(join(dir, 'state', 'voice-calls', 'vc_stream.json')); }
+});
+
+test('an unresolved ask keeps its log re-finishing for 15 minutes from its line, then stops', async () => {
+  const { REFINISH } = await import('../services/transcript-log-cache.js');
+  const { logItems, RELAY_PENDING_MS } = await import('./chat-transcript.js');
+  const at = (ms: number) => JSON.stringify({ type: 'user', uuid: `u${ms}`, timestamp: new Date(ms).toISOString(),
+    message: { role: 'user', content: ask('msg_ask_nojournal') } });
+  const now = Date.now();
+  const recent = logItems([user('p1', 0, 'start'), said('p2', 1, 'Started.'), at(now - RELAY_PENDING_MS + 60_000)], false);
+  assert.equal(typeof (recent as any)[REFINISH], 'function', 'a recent unresolved ask is waited on');
+  const stale = logItems([user('p1', 0, 'start'), said('p2', 1, 'Started.'), at(now - RELAY_PENDING_MS - 60_000)], false);
+  assert.equal((stale as any)[REFINISH], undefined, 'past the window it is not');
+});

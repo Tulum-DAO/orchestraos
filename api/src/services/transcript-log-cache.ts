@@ -58,7 +58,9 @@ export interface LogParser<S = unknown> {
 
 /** A `finish` result that read state outside the log (a call record not yet written: routes/chat-transcript.ts) carries
  *  this, a function the cache calls on a hit: true = that state moved, so `finish` runs again over the kept raw items (no
- *  re-parse). Absent on almost every result. */
+ *  re-parse) and the entry is REPLACED. Note `finish` stamps some fields on the raw items themselves (audience/exchange,
+ *  machine, symbols), as it does on every append: an earlier items array a caller still holds can see those change.
+ *  Absent on almost every result. */
 export const REFINISH: unique symbol = Symbol('refinish');
 
 export interface CachedLog {
