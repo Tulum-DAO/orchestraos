@@ -137,8 +137,8 @@ test('a queued relayed ask is never dropped as covered by its batch (the batch e
   assert.ok(!out.some((i: any) => i.uuid === 'q2'), 'a typed message its batch covers is still dropped');
 });
 
-// The router line and the stored subject are both clipped (live 12-08: "Shaw asked whether I can m"); the ask is the
-// message body, read by the id in the line (avatar-dev, #901 follow-up).
+// The router line and the stored subject are both clipped (seen live: the ask cut mid-word); the ask is the
+// message body, read by the id in the line (#901 follow-up).
 const Database = (await import('better-sqlite3')).default;
 const { readRelayMessage } = await import('../services/queued-merge.js');
 const TAG = "[via Arturo voice — relay of the operator's spoken request]";
