@@ -83,6 +83,7 @@ enum ChatItem: Codable, Equatable {
 }
 
 struct TextItem: Codable, Equatable {
+    let fold: String?
     let audience: String?
     let exchange: String?
     let kind: String
@@ -270,6 +271,7 @@ struct RenderUser: Codable, Equatable {
 }
 
 struct RenderAssistant: Codable, Equatable {
+    let fold: String?
     let audience: String?
     let exchange: String?
     let kind: String
