@@ -15,14 +15,18 @@ const HELPER = `import json, os, sys
 d = os.environ["ORCHESTRA_DIR"]
 open(os.path.join(d, "calls"), "a").write(json.dumps(sys.argv[1:]) + "\\n")
 root = sys.argv[2]
-if open(os.path.join(d, "mode")).read().strip() == "fail":
+mode = open(os.path.join(d, "mode")).read().strip()
+if mode == "fail":
     print(json.dumps({"root": root, "action": "failed", "ms": 4}))
+    sys.exit(1)
+if mode == "reason":
+    print(json.dumps({"root": root, "action": "failed", "reason": "tmux did not answer", "ms": 0}))
     sys.exit(1)
 os.remove(os.path.join(d, "state", "parked", root + ".json"))
 print(json.dumps({"root": root, "action": "resumed", "ms": 2900}))
 `;
 
-function setup(mode: 'ok' | 'fail') {
+function setup(mode: 'ok' | 'fail' | 'reason') {
   const d = testTmpDir('agents-wake-');
   mkdirSync(join(d, 'state', 'parked'), { recursive: true });
   writeFileSync(join(d, 'helper.py'), HELPER);
@@ -96,6 +100,19 @@ test('a failed wake answers 502 with the helper verdict', async () => {
     assert.equal(r.body.action, 'failed');
     assert.equal(r.body.root, 'dev-parked');
     assert.ok(existsSync(join(s.d, 'state', 'parked', 'dev-parked.json')));
+    // No reason from the helper: plain words, never execFile's "Command failed: python3 /path/... resume ..." line.
+    assert.equal(r.body.error, 'the seat did not come back up');
+  } finally { s.restore(); }
+});
+
+test("a failed wake says the helper's own reason", async () => {
+  const s = setup('reason');
+  try {
+    s.park('dev-parked');
+    const r = await post('/api/agents/dev-parked/wake');
+    assert.equal(r.status, 502);
+    assert.equal(r.body.action, 'failed');
+    assert.equal(r.body.error, 'tmux did not answer');
   } finally { s.restore(); }
 });
 
