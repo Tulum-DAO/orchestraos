@@ -873,6 +873,39 @@ router.post('/:id/revive', (req: Request, res: Response) => {
     });
 });
 
+// POST /api/agents/:id/wake
+// Wake a seat the memory ceiling PARKED (its session closed, state/parked/<root>.json left behind): the dashboard
+// calls this when a chat is opened, so it is cheap when there is nothing to do. No parked file -> 200
+// {ok:true, action:'not-parked'} with no process started. Otherwise one call to the resume helper (the same one the
+// message router uses for mail), which reopens the saved conversation and deletes the parked file: 200
+// {ok:true, action:'resumed'|'already-up', ms} once the seat is up, 502 {ok:false, action:'failed'} when it is not.
+export function parkedRoot(id: unknown, parkedDir: string): string | null {
+  if (!isSafeAgentId(id)) return null;
+  for (const c of [id as string, (id as string).replace(/-g\d+$/, '')]) {
+    if (existsSync(join(parkedDir, `${c}.json`))) return c;
+  }
+  return null;
+}
+
+export function wakeArgv(root: string): string[] {
+  const helper = process.env.ORCHESTRA_RESUME_HELPER || join(dataDir(), 'scripts', 'memory_ceiling.py');
+  return [helper, 'resume', root, '--why', 'dashboard'];
+}
+
+router.post('/:id/wake', (req: Request, res: Response) => {
+  if (!isSafeAgentId(req.params.id)) { res.status(400).json({ ok: false, error: 'bad agent id' }); return; }
+  const root = parkedRoot(req.params.id, join(dataDir(), 'state', 'parked'));
+  if (!root) { res.json({ ok: true, action: 'not-parked' }); return; }
+  execFile('python3', wakeArgv(root), { timeout: 150000, env: { ...process.env, ORCHESTRA_DIR: dataDir() } },
+    (err, stdout) => {
+      let out: any = null;
+      try { out = JSON.parse(String(stdout || '').trim().split('\n').pop() || 'null'); } catch { out = null; }
+      if (!err && out && typeof out === 'object') { res.json({ ok: true, ...out }); return; }
+      res.status(502).json({ ok: false, root, action: 'failed',
+        error: (out && out.error) || (err ? String(err.message || err).slice(0, 300) : 'no answer from the resume helper') });
+    });
+});
+
 // POST /api/agents/:id/kill
 router.post('/:id/kill', async (req: Request, res: Response) => {
   try {
