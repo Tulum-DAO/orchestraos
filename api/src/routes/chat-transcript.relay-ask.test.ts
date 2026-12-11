@@ -323,10 +323,12 @@ test('his words must share at least 3 content words with the request', () => {
 test('a transcription\'s U+FFFD replacement characters are dropped from his words (gm msg_6a5624ae)', () => {
   const turns = (...texts: string[]) => [...texts.map((text, i) => ({ role: 'user', text, ts: 10 + i })),
     { role: 'tool', tool: 'gm_command', input: { prompt: REQUEST }, ts: 20 }];
-  assert.equal(spokenWords(turns('Check the release notes, I figured that you�a might', 'for the� project tonight�'), REQUEST),
+  assert.equal(spokenWords(turns('Check the release notes, I figured that you\uFFFDa might', 'for the\uFFFD project tonight\uFFFD'), REQUEST),
     'Check the release notes, I figured that you a might for the project tonight');
-  assert.equal(spokenWords(turns('��', 'Check the release notes for the project tonight'), REQUEST),
+  assert.equal(spokenWords(turns('Check the release notes', '\uFFFD\uFFFD', 'for the project tonight'), REQUEST),
     'Check the release notes for the project tonight', 'a turn that is only replacement characters is no turn');
+  assert.equal(spokenWords(turns('Check the release notes [laugh\uFFFD] for the project tonight'), REQUEST),
+    'Check the release notes for the project tonight', 'a sound tag with one in it is still a sound tag');
 });
 
 test('every journal of a call is tried (a server and a client journal share its conv_id), and ask_gm / async_task turns count', () => {
