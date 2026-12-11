@@ -1606,9 +1606,13 @@ export function dropBatchEntriesCoveredByMachineTurns(items: any[]): any[] {
   return out;
 }
 
-/** A card's answer relayed to its author ([DECISION ANSWERED ...], [APPROVAL RESOLVED ...], ...): the answer itself,
- *  drawn as its card's outcome whoever relayed it (the approvals loop is not a seat). */
+/** A card's answer relayed to its author ([DECISION ANSWERED ...], [APPROVAL RESOLVED ...], ...) by the loops that
+ *  write them: the answer itself, drawn as its card's outcome although those loops are not seats. Any other non-seat
+ *  sender's row is left out whatever its body opens with. */
 const CARD_ANSWER_KINDS: ReadonlySet<string> = new Set(['decision', 'questionnaire', 'approval', 'human_task']);
+const CARD_ANSWER_RELAYS: ReadonlySet<string> = new Set(['approval-loop', 'questionnaire-loop']);
+const isCardAnswerRow = (e: any): boolean =>
+  CARD_ANSWER_RELAYS.has(String(e?.agent ?? '')) && CARD_ANSWER_KINDS.has(machineKind(e?.body) ?? '');
 
 /** A processed batch's machine wakes (lib/audience.ts wakeKind, mail from a sender that is not a seat or a person
  *  included, unless the row is a card's answer) and raw JSON bodies (lib/mailSenders.ts isJsonBody) left out, and a
@@ -1618,7 +1622,7 @@ export function dropWakeBatchEntries(items: any[]): any[] {
   for (const it of items) {
     if (it?.kind !== 'queued_batch' || !Array.isArray(it.entries)) { out.push(it); continue; }
     const kept = it.entries.filter((e: any) => !wakeKind(e?.body) && !isJsonBody(e?.body)
-      && (CARD_ANSWER_KINDS.has(machineKind(e?.body) ?? '') || !mailWake(e?.agent, e?.body)));
+      && (isCardAnswerRow(e) || !mailWake(e?.agent, e?.body)));
     if (kept.length === it.entries.length) { out.push(it); continue; }
     if (!kept.length) continue;
     const copy = { ...it, entries: kept, count: kept.length };
@@ -3313,6 +3317,7 @@ function firstPageValidity(agentId: string, sid: string | null, current: string)
     interruptedTurnsSig(agentId),
     warmupMarkFor(agentId, sid).sig,
     fileSig(join(dir, 'state', 'seat-settings.json')), fileSig(join(dir, 'state', 'seat-settings-default.json')),
+    fileSig(join(dir, 'registry.json')),          // whose mail is drawn (lib/mailSenders.ts)
     fileSig(store), fileSig(`${store}-wal`),
     callsSig(callsDir(dir)), fileSig(join(dir, 'state', 'voice-call-handoffs.json')), fileSig(join(dir, 'state', 'voice-call-ratings.json')),
   ].join('|');
@@ -3448,7 +3453,9 @@ export function chatRepliesSince(agentId: string, sinceMs: number, limit = 400):
     for (const it of items) {
       if (it?.kind === 'text' && it.role === 'user' && !it.mid_turn) {
         turn++;
-        opener = it.is_system ? 'system' : (machineKind(it.text) ?? 'person');
+        // A hidden wake's line is already emptied (hideWakes): it was a machine's, never a person's (#893 review). The
+        // promote wake keeps its old reading: its turn can carry the answer to a message still open across the swap.
+        opener = it.is_system || (it.wake && it.wake !== 'promote') ? 'system' : (machineKind(it.text) ?? 'person');
       }
       if (it?.kind === 'text' && it.role === 'assistant' && String(it.text ?? '').trim() && typeof it.ts === 'string'
           && Date.parse(it.ts) > sinceMs) replies.push({ ts: String(it.ts), text: String(it.text), turn, opener });

@@ -7,6 +7,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdirSync, writeFileSync, rmSync, utimesSync } from 'fs';
 import { join } from 'path';
+import Database from 'better-sqlite3';
 
 const root = testTmpDir('mail-senders-');
 const orch = join(root, 'orch');
@@ -22,6 +23,22 @@ if (!process.env.ORCHESTRA_CONFIG) {
 const REGISTRY = join(orch, 'registry.json');
 const register = (ids: string[]) => writeFileSync(REGISTRY, JSON.stringify({ agents: Object.fromEntries(ids.map((i) => [i, {}])) }));
 register(['gm', 'peer-dev', 'pm-demo']);
+// The identity store: a live seat registry.json has lost (a foreign checkout of the shared tree), and a retired one.
+{
+  const db = new Database(join(orch, 'state', 'orchestra-registry.db'));
+  db.exec(`CREATE TABLE lineages (root TEXT PRIMARY KEY, tier TEXT, runtime TEXT, reports_to TEXT,
+             always_on INTEGER, purpose TEXT, machine TEXT, cwd TEXT);
+           CREATE TABLE generations (id INTEGER PRIMARY KEY, root TEXT, generation INTEGER, session_id TEXT,
+             conversation_path TEXT, model TEXT, spawned_at TEXT, spawned_by TEXT, promoted_at TEXT,
+             promoted_by TEXT, retired_at TEXT, resume_command TEXT, note TEXT);
+           CREATE TABLE canonical (root TEXT PRIMARY KEY, generation_id INTEGER, tmux_session TEXT, status TEXT);`);
+  db.prepare('INSERT INTO lineages (root) VALUES (?)').run('flapped-seat');
+  db.prepare('INSERT INTO lineages (root) VALUES (?)').run('retired-pm');
+  db.prepare('INSERT INTO generations (id, root, generation, session_id, retired_at) VALUES (1, ?, 3, ?, NULL)').run('flapped-seat', 'sid-1');
+  db.prepare('INSERT INTO generations (id, root, generation, session_id, retired_at) VALUES (2, ?, 1, ?, ?)').run('retired-pm', 'sid-2', '2026-11-27T04:31:22Z');
+  db.prepare("INSERT INTO canonical VALUES ('flapped-seat', 1, 'flapped-seat', 'online')").run();
+  db.close();
+}
 
 const { wakeKind, mailWake } = await import('./audience.js');
 const { humanFacingSender } = await import('./mailSenders.js');
@@ -46,18 +63,24 @@ test('a queued batch never carries a daemon row (its raw JSON body included)', (
     { agent: 'bg-arm-fleet', sent_ts: '', body: BG_ARM_BODY },
     { agent: 'peer-dev', sent_ts: '', body: 'the real note' }] }]);
   assert.deepEqual(out[0].entries.map((e: any) => e.body), ['the real note']);
+  // Only the card loops' rows are card answers: a daemon that opens its body like one is still left out.
+  const relayed = dropWakeBatchEntries([{ kind: 'queued_batch', count: 2, entries: [
+    { agent: 'approval-loop', sent_ts: '', body: '[DECISION ANSWERED apr_1] Ship it? -> Yes' },
+    { agent: 'some-new-daemon', sent_ts: '', body: '[DECISION ANSWERED apr_2] not a card answer' }] }]);
+  assert.deepEqual(relayed[0].entries.map((e: any) => e.agent), ['approval-loop']);
   // A seat's raw JSON body is left out too; a batch with nothing else left goes.
   const seatJson = dropWakeBatchEntries([{ kind: 'queued_batch', count: 1, entries: [{ agent: 'peer-dev', sent_ts: '', body: BG_ARM_BODY }] }]);
   assert.deepEqual(seatJson, []);
 });
 
 test('the allowlist: registered seats (and their generations) and person surfaces draw; every other sender does not', () => {
-  for (const from of ['gm', 'gm-g172', 'peer-dev', 'pm-demo', 'shaw', 'operator', 'web']) {
+  for (const from of ['gm', 'gm-g172', 'gm-next', 'peer-dev', 'pm-demo', 'shaw', 'operator', 'web', 'telegram',
+                      'client-feedback', 'flapped-seat', 'flapped-seat-g4']) {
     assert.equal(wakeKind(mail(from, 'a real note')), null, from);
     assert.equal(mailWake(from, 'a real note'), null, from);
   }
   // A process nobody listed, a retired seat no longer registered, and every daemon gm named.
-  for (const from of ['some-new-daemon', 'retired-seat', 'bg-arm-fleet', 'disk-guard', 'card-hygiene', 'alarm-digest',
+  for (const from of ['some-new-daemon', 'retired-seat', 'retired-pm', 'bg-arm-fleet', 'disk-guard', 'card-hygiene', 'alarm-digest',
                       'completion-watcher', 'fallback-reaper', 'codex-respawn', 'approval-loop']) {
     assert.equal(wakeKind(mail(from, 'routine report')), 'beat', from);
   }
