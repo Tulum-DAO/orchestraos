@@ -13,7 +13,7 @@ import { Router, type Request, type Response } from 'express';
 import { readFileSync, existsSync, readdirSync, statSync, openSync, readSync, closeSync, realpathSync } from 'fs';
 import { join, basename, relative, sep } from 'path';
 import { isSafeAgentId } from '../lib/agentPaths.js';
-import { LIVE_CARDS, mergeQueuedItems, queuedStateSig } from '../services/queued-merge.js';
+import { LIVE_CARDS, mergeQueuedItems, queuedStateSig, readRelayMessage } from '../services/queued-merge.js';
 import { QUIET_MARKER, stripQuietMarker } from '../lib/quietMarker.js';
 import { tagAudience, tagSynthetics, openerKind, wakeKind, mailWake, isRouterMail, mailSender, mailCarriesPersonWords, relayAsk, promoteWake, promoteEnvelopeRest, NEWEST_DRAWN, machineKind, type MachineKind } from '../lib/audience.js';
 import { hasReactionWake, stripReactionWake, silentReply } from '../lib/reaction-wake-text.js';
@@ -2524,12 +2524,13 @@ export function foldMachineTurns(items: any[]): any[] {
 }
 
 /** His words relayed to the seat (lib/audience.ts relayAsk: his spoken question through Arturo) become ONE line in his
- *  words, `via` the relay (gm msg_d334479b, msg_c137d622): never the router's line,
+ *  words, `via` the relay (gm msg_d334479b, msg_c137d622): never the router's line. The ask is read from the message
+ *  body (the line's subject is clipped).
  *  so it is his turn from here on (audience, fold, the away card's opener). Before the turn is tagged. */
 function relayAsks(items: any[]): any[] {
   return items.map((it) => {
     if (it?.kind !== 'text' || it.role !== 'user' || it.mid_turn || it.is_system) return it;
-    const r = relayAsk(it.text);
+    const r = relayAsk(it.text, readRelayMessage);
     return r ? { ...it, text: r.ask, via: r.via } : it;
   });
 }

@@ -68,6 +68,30 @@ function conn(): DB | null {
   }
 }
 
+/** One message by id, for the chat to read a relay's whole ask (lib/audience.ts relayAsk: the router line carries
+ *  only a clipped subject). Read-only, best-effort: null when the store or the row cannot be read. Rows never change,
+ *  so a hit is memoised (bounded). */
+export interface RelayMessage { from_agent: string; subject: string; body: string; metadata: Record<string, unknown> }
+const relayRows = new Map<string, RelayMessage>();
+const RELAY_MEMO_MAX = 256;
+export function readRelayMessage(id: string): RelayMessage | null {
+  if (!/^[A-Za-z0-9_]{1,80}$/.test(id)) return null;
+  const hit = relayRows.get(id);
+  if (hit) return hit;
+  const db = conn();
+  if (!db) return null;
+  try {
+    const row = db.prepare(`SELECT from_agent, subject, body, metadata FROM messages WHERE id = ?`).get(id) as any;
+    if (!row) return null;
+    let metadata: Record<string, unknown> = {};
+    try { const m = JSON.parse(String(row.metadata ?? '')); if (m && typeof m === 'object') metadata = m; } catch { /* none */ }
+    const msg = { from_agent: String(row.from_agent ?? ''), subject: String(row.subject ?? ''), body: String(row.body ?? ''), metadata };
+    if (relayRows.size >= RELAY_MEMO_MAX) relayRows.delete(relayRows.keys().next().value as string);
+    relayRows.set(id, msg);
+    return msg;
+  } catch { return null; }
+}
+
 interface BatchEntry { agent: string; sent_ts: string; body: string }
 
 // B1: still-pending held phone/watch messages for this agent.

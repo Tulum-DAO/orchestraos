@@ -197,20 +197,43 @@ export function mailCarriesPersonWords(text: unknown): boolean {
  *  unambiguously his ask (gm msg_d334479b, msg_c137d622). Its subject always starts with Arturo's "[voice ...]" tag,
  *  and only a verified caller reaches that path. Other relay mail (ChatGPT, the Grok bot, an Arturo task) cannot be told
  *  from the relay's own reply to a seat (msg_store reply keeps the subject, the router line has no type), so it stays
- *  hidden until the relays tag their asks (#901 review). */
-const VOICE_ASK = /^\[voice\b[^\]]*\]\s*/;
+ *  hidden until the relays tag their asks (#901 review). The tag is "[voice]" or "[voice <words>]", never "[voice-...". */
+const VOICE_ASK = /^\[voice(?: [^\]]*)?\]\s*/;
 /** A reply sent with --close ([FINAL]) or one the loop guard flagged is never a fresh ask. */
 const NOT_AN_ASK = /^(?:\[fwd from [^\]\s]+\] )?\[MSG from \S+ \| [a-z]+\] \[(?:FINAL|LOOP-SUSPECT)\b/;
-/** His ask in a relay's router mail line, and which relay carried it; null for anything else. The ask is the subject
- *  without the relay's tag (the body carries plumbing and is not read here, so every path draws the same text). */
-export function relayAsk(text: unknown): { via: string; ask: string } | null {
+/** The message id in a router mail line ("— Read /tmp/agent-msg-<id>.md and act on it."). */
+const MAIL_ID = / — Read \/tmp\/agent-msg-([A-Za-z0-9_]{1,80})\.md and act on it\./;
+/** _ask_brain's body: Arturo's provenance tag, his ask, then the reply instructions. */
+const VOICE_BODY = /^\[via [^\]\n]{1,40} voice — relay of the operator's spoken request\]\s*([\s\S]*?)\s*\n\nAnswer with a msg_store reply to this message\./;
+/** _ask_brain cuts the subject's ask at 70 characters; message-router.py cuts the whole subject in its line at 80. */
+const SUBJECT_ASK_MAX = 70;
+const ROUTER_SUBJECT_MAX = 80;
+/** The relay message behind a router line, read by id (services/queued-merge.ts readRelayMessage); null = unreadable. */
+export type RelayLookup = (id: string) => { from_agent: string; subject: string; body: string; metadata: Record<string, unknown> } | null;
+/** His ask in a relay's router mail line, and which relay carried it; null for anything else. The router line and the
+ *  stored subject are both clipped (_ask_brain keeps 70 characters, the router fewer), so the ask is read from the
+ *  message BODY by the id in the line, with Arturo's tag and the reply instructions taken off. The row must be
+ *  Arturo's, carry the call (metadata.voice_call: only _ask_brain sets it, so a model-written "[voice" subject on
+ *  another path is not his ask) and match the line's subject. When the store cannot be read, the subject is the
+ *  fallback, marked with an ellipsis when _ask_brain or the router cut it. */
+export function relayAsk(text: unknown, lookup?: RelayLookup): { via: string; ask: string } | null {
   const t = String(text ?? '').trimStart();
   const m = MAIL.exec(t);
   if (!m || m[1] !== 'arturo' || NOT_AN_ASK.test(t)) return null;
   const subject = m[2].trim();
   if (!VOICE_ASK.test(subject)) return null;
+  const id = MAIL_ID.exec(t)?.[1];
+  const row = id && lookup ? lookup(id) : null;
+  if (row) {
+    if (row.from_agent !== 'arturo' || !row.metadata?.voice_call || !row.subject.trim().startsWith(subject)) return null;
+    const b = VOICE_BODY.exec(row.body);
+    const ask = b ? b[1].trim() : '';
+    return ask ? { via: m[1], ask } : null;
+  }
   const ask = subject.replace(VOICE_ASK, '').trim();
-  return ask ? { via: m[1], ask } : null;
+  if (!ask) return null;
+  const cut = ask.length >= SUBJECT_ASK_MAX || m[2].length >= ROUTER_SUBJECT_MAX;
+  return { via: m[1], ask: cut ? `${ask}…` : ask };
 }
 
 /** Stamp `machine` on a user-role text item (and on queued-batch entries), in place. */

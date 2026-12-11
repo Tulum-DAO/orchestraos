@@ -36,7 +36,8 @@ const queuedLine = (uuid: string, s: number, text: string) => JSON.stringify({
 const mail = (from: string, subject: string) =>
   `[MSG from ${from} | high] (sent 0m ago) ${subject} — Read /tmp/agent-msg-msg_00000000_1.md and act on it. To reply: python3 /opt/orchestra/msg_store.py send --from YOUR_AGENT_ID --to ${from} --type reply --subject 're: x' --body 'your reply'`;
 
-const VOICE = '[voice thread th-sample1 call call-sample1] Shaw asked whether the docs agent can draft the release notes';
+/** Under the router's 80-character cut, as a short ask is typed. */
+const VOICE = '[voice thread th-s1 call c-s1] Shaw asked whether the docs agent can draft them';
 
 const env = () => normalizeTranscript([
   user('p1', 0, 'start the build'), said('p2', 1, 'Started.'),
@@ -55,7 +56,7 @@ const userLines = (e: any) => e.items.filter((i: any) => i.kind === 'text' && i.
 
 test("a relayed ask is one line in his words, labelled with the relay, in items and render_items", () => {
   const e = env();
-  const want = [['Shaw asked whether the docs agent can draft the release notes', 'arturo']];
+  const want = [['Shaw asked whether the docs agent can draft them', 'arturo']];
   for (const [text, via] of want) {
     const it = userLines(e).find((i: any) => i.text === text);
     assert.ok(it, `${via}: "${text}" is drawn`);
@@ -106,7 +107,7 @@ test('a relayed ask typed in mid-turn is his line too', () => {
 });
 
 test('relayAsk: only Arturo\'s voice question is his ask; replies, [FINAL], tasks and other relays are not', () => {
-  assert.deepEqual(relayAsk(mail('arturo', VOICE)), { via: 'arturo', ask: 'Shaw asked whether the docs agent can draft the release notes' });
+  assert.deepEqual(relayAsk(mail('arturo', VOICE)), { via: 'arturo', ask: 'Shaw asked whether the docs agent can draft them' });
   assert.deepEqual(relayAsk(mail('arturo', '[voice] Is it up?')), { via: 'arturo', ask: 'Is it up?' });
   assert.deepEqual(relayAsk(`[fwd from gm] ${mail('arturo', '[voice call call-sample4] Is it up?')}`), { via: 'arturo', ask: 'Is it up?' });
   const final = mail('arturo', '[voice call call-sample5] Is it up?').replace('| high]', '| high] [FINAL]');
@@ -134,4 +135,66 @@ test('a queued relayed ask is never dropped as covered by its batch (the batch e
   const out = dropQueuedCommandsCoveredByBatches(items);
   assert.ok(out.some((i: any) => i.uuid === 'q1'), 'his relayed ask stays');
   assert.ok(!out.some((i: any) => i.uuid === 'q2'), 'a typed message its batch covers is still dropped');
+});
+
+// The router line and the stored subject are both clipped (live 12-08: "Shaw asked whether I can m"); the ask is the
+// message body, read by the id in the line (avatar-dev, #901 follow-up).
+const Database = (await import('better-sqlite3')).default;
+const { readRelayMessage } = await import('../services/queued-merge.js');
+const TAG = "[via Arturo voice — relay of the operator's spoken request]";
+const FOOT = '\n\nAnswer with a msg_store reply to this message. A reply within 25 s is spoken in the call; later, put the answer in the operator\'s chat (thread th-sample1).';
+const FULL = 'Shaw asked whether the docs agent can draft the release notes for the sample project, and said to wait for his outline. Return whether it can.';
+const mailId = (id: string, subject: string) => mail('arturo', subject).replace('msg_00000000_1', id);
+function withStore(rows: Array<{ id: string; from_agent?: string; subject: string; body: string; metadata?: any }>, fn: () => void) {
+  const path = join(dir, `tasks-${rows.map((r) => r.id).join('-')}.db`);
+  const db = new Database(path);
+  db.exec('CREATE TABLE messages (id TEXT PRIMARY KEY, from_agent TEXT, to_agent TEXT, subject TEXT, body TEXT, metadata TEXT)');
+  for (const r of rows) {
+    db.prepare('INSERT INTO messages VALUES (?, ?, ?, ?, ?, ?)').run(r.id, r.from_agent ?? 'arturo', 'gm', r.subject, r.body,
+      r.metadata === undefined ? JSON.stringify({ voice_call: 'call-sample1', thread_id: 'th-sample1' }) : JSON.stringify(r.metadata));
+  }
+  db.close();
+  const prev = process.env.MSG_DB_PATH;
+  process.env.MSG_DB_PATH = path;
+  try { fn(); } finally { process.env.MSG_DB_PATH = prev; }
+}
+const stored = `[voice thread th-sample1 call call-sample1] ${FULL.slice(0, 70)}`;
+const clipped = stored.slice(0, 80);
+
+test('a clipped relayed ask is drawn whole: the ask is the message body, without the tag or the reply instructions', () => {
+  withStore([{ id: 'msg_relay_1', subject: stored, body: `${TAG} ${FULL}${FOOT}` }], () => {
+    const e = normalizeTranscript([user('v1', 10, mailId('msg_relay_1', clipped)), said('v2', 11, 'Asking it now.')], 'gm', 'sid', 500, false, true);
+    const it = userLines(e).find((i: any) => i.via === 'arturo');
+    assert.ok(it, 'his ask is drawn');
+    assert.equal(it.text, FULL);
+    const node = e.render_items.find((n: any) => n.kind === 'user' && n.via === 'arturo');
+    assert.equal(node?.text, FULL);
+    assert.ok(!JSON.stringify(e).includes('Answer with a msg_store reply'), 'reply instructions never reach a client');
+  });
+});
+
+test('a "[voice" line whose message is not _ask_brain\'s is not his ask: no call stamp, another sender, another subject', () => {
+  const cases = [
+    { id: 'msg_relay_2', subject: stored, body: `${TAG} ${FULL}${FOOT}`, metadata: {} },
+    { id: 'msg_relay_3', subject: stored, body: `${TAG} ${FULL}${FOOT}`, from_agent: 'peer-dev' },
+    { id: 'msg_relay_4', subject: '[voice call call-sample1] something else entirely', body: `${TAG} ${FULL}${FOOT}` },
+    { id: 'msg_relay_5', subject: stored, body: 'commissioned sample-seat: draft the release notes' },
+  ];
+  withStore(cases, () => {
+    for (const c of cases) {
+      assert.equal(relayAsk(mailId(c.id, clipped), readRelayMessage), null, c.id);
+      const e = normalizeTranscript([user('v1', 10, mailId(c.id, clipped)), said('v2', 11, 'Noted.')], 'gm', 'sid', 500, false, true);
+      assert.ok(!userLines(e).some((i: any) => i.via || String(i.text).includes('docs agent')), `${c.id}: never drawn as his`);
+    }
+  });
+});
+
+test('no readable store: the subject is the fallback, marked when it was cut', () => {
+  assert.deepEqual(relayAsk(mailId('msg_relay_none', clipped), () => null), { via: 'arturo', ask: `${clipped.replace(/^\[voice[^\]]*\] /, '')}…` });
+  assert.deepEqual(relayAsk(mail('arturo', '[voice] Is it up?'), () => null), { via: 'arturo', ask: 'Is it up?' });
+});
+
+test('only "[voice]" or "[voice <words>]" is the voice tag, never "[voice-call: ...]" (#901 review)', () => {
+  assert.equal(relayAsk(mail('arturo', '[voice-call: call-sample1] Is it up?')), null);
+  assert.equal(relayAsk(mail('arturo', '[voicemail] Is it up?')), null);
 });
