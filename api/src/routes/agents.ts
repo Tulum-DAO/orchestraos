@@ -34,6 +34,7 @@ import { gatewayUrl } from '../lib/gateway-url.js';
 import { gatewayChips } from '../lib/gatewayChips.js';
 import { getNeedsYou, needsYouActionable, buildNeedsYou, detectorNeedsYou, countPendingApprovalsByAgent, countInboxByAgent, peekPendingQuestionsByAgent, lookupCount } from '../services/needs-you-store.js';
 import { sessionFor, held, deliverNow, defaultDeliverNowDeps } from '../lib/deliverNow.js';
+import { handleSendNowByClientId, defaultAgentSendNowDeps, defaultSendLedgerDeps } from './agent-send.js';
 import { MODEL_PUT_TIMEOUT_MS, parseModelPut } from '../lib/agentModelPut.js';
 import { headlessSeats } from '../services/status-stream.js';
 import { headlessInDev, paneHoldsSupervisor, PANE_IS_SUPERVISOR } from '../lib/paneGuard.js';
@@ -1179,6 +1180,17 @@ router.get('/:id/held', async (req: Request, res: Response) => {
 router.post('/:id/deliver-now', async (req: Request, res: Response) => {
   const session = sessionFor(getRegistry(), String(req.params.id));
   if (!session) { res.status(404).json({ error: 'Agent not found' }); return; }
+  // A chip that knows its send only by client name (still being typed: no id yet): the same press as /send-now's
+  // (routes/agent-send.ts handleSendNowByClientId), which picks send-now or deliver-now from what the send became.
+  const nb = req.body || {};
+  if ((nb.message_id === undefined || nb.message_id === null || nb.message_id === '') && nb.client_send_id !== undefined) {
+    try { await handleSendNowByClientId(defaultAgentSendNowDeps, defaultSendLedgerDeps, req, res); }
+    catch (err) {
+      console.error('[agents] deliver-now by client_send_id failed:', (err as any)?.message || err);
+      res.status(500).json({ ok: false, error: 'internal error' });
+    }
+    return;
+  }
   try {
     const who = principal(req)?.username;
     // A chip's press names its message (gm msg_23eb0458); absent = the session-wide press.

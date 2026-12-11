@@ -535,7 +535,9 @@ export function broadcastSetting(change: SettingChangeEvent): void {
   send(`event: setting\ndata: ${JSON.stringify(change)}\n\n`);
 }
 
-export interface SendEvent { seat: string; client_send_id: string; state: string; ts: string }
+export interface SendEvent { seat: string; client_send_id: string; state: string; ts: string;
+  /** A send-now pressed while the send was being typed (routes/agent-send.ts): what it did once it fired. */
+  send_now?: string }
 
 /** A named send's outcome (lib/send-ledger.ts): the chat's Queued bubble resolves from this, never from a timeout.
  *  The words never ride the stream; a client fetches GET /api/agents/:id/send/:client_send_id for the full answer. */
