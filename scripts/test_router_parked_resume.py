@@ -4,9 +4,9 @@ A memory ceiling parks an idle seat: its tmux session is closed and $ORCHESTRA_D
 is left behind. Before this, the router saw no live session and held the row until something else
 reopened the seat. Now the pass calls the resume helper once and delivers.
 
-Real main() on a temp store. The resume helper is a real subprocess (a stub script in the temp dir,
-named by ORCHESTRA_RESUME_HELPER) that "reopens" the session by writing a file the stubbed tmux read
-checks, exactly as the real helper's spawn makes the session appear. Nothing touches tmux or live state."""
+Real main() on a temp store. The wake is the real detached runner (scripts/parked_resume.py run), which
+calls a stub helper (ORCHESTRA_RESUME_HELPER) that "reopens" the session by writing a file the stubbed
+tmux read checks, as the real helper's spawn makes the session appear. Nothing touches tmux or live state."""
 import importlib.util
 import json
 import sqlite3
@@ -37,6 +37,8 @@ HELPER = textwrap.dedent("""\
     if mode == "fail":
         print(json.dumps({"root": root, "action": "failed", "ms": 5}))
         sys.exit(1)
+    if mode == "slow":
+        time.sleep(3.0)
     if mode == "gone":
         print(json.dumps({"root": root, "action": "not-parked", "ms": 1}))
         sys.exit(2)
@@ -108,6 +110,14 @@ def MR(monkeypatch, tmp_path):
     return m
 
 
+def _settle(MR, root=SEAT, timeout=15):
+    """Wait for a runner the pass stopped waiting for to record its result."""
+    import parked_resume
+    end = time.monotonic() + timeout
+    while parked_resume.wake_status(root)[0] == "running" and time.monotonic() < end:
+        time.sleep(0.1)
+
+
 def _park(MR, root=SEAT):
     (MR._data / "state" / "parked" / f"{root}.json").write_text(json.dumps({
         "schema": 1, "root": root, "tmux_session": root, "runtime": "claude",
@@ -159,21 +169,26 @@ def test_an_alias_with_no_lineage_entry_still_finds_its_root(MR):
     assert _calls(MR) == [["resume", SEAT, "--why", f"mail:{mid}"]]
 
 
-def test_a_failed_wake_keeps_the_row_pending_and_tells_gm_once(MR):
+def test_a_failed_wake_keeps_the_row_pending_tells_gm_once_and_backs_off(MR, monkeypatch):
     (MR._data / "helper-mode").write_text("fail")
     _park(MR)
     a = MR._store.send("gm", SEAT, "message", subject="one", body="a real body", priority="high")
     b = MR._store.send("pm-x", SEAT, "message", subject="two", body="a real body", priority="high")
     MR.main()
+    assert len(_calls(MR)) == 1                      # one wake per root, not one per row
     MR.main()
-    assert len(_calls(MR)) == 2                      # one wake per root per pass, not one per row
+    assert len(_calls(MR)) == 1                      # backing off: no new wake on the next pass
+    monkeypatch.setattr(MR.parked_resume, "BACKOFF_S", 0.0)
+    MR.main()
+    assert len(_calls(MR)) == 2                      # after the backoff it is tried again
     assert MR._injected == []
     assert MR._store.get(a)["status"] == "pending" and MR._store.get(b)["status"] == "pending"
     assert [p[0] for p in MR._pages] == ["gm"]       # once per episode, not per pass
     assert SEAT in MR._pages[0][1]
 
 
-def test_a_success_ends_the_episode_so_a_later_failure_alarms_again(MR):
+def test_a_success_ends_the_episode_so_a_later_failure_alarms_again(MR, monkeypatch):
+    monkeypatch.setattr(MR.parked_resume, "BACKOFF_S", 0.0)
     (MR._data / "helper-mode").write_text("fail")
     _park(MR)
     MR._store.send("gm", SEAT, "message", subject="one", body="a real body", priority="high")
@@ -187,6 +202,62 @@ def test_a_success_ends_the_episode_so_a_later_failure_alarms_again(MR):
     MR._store.send("gm", SEAT, "message", subject="two", body="a real body", priority="high")
     MR.main()
     assert len(MR._pages) == 2
+
+
+def test_a_seat_brought_back_another_way_ends_the_episode(MR):
+    """Revive, the dashboard's /wake or a hand spawn: the next delivery to the seat ends the episode."""
+    (MR._data / "helper-mode").write_text("fail")
+    _park(MR)
+    MR._store.send("gm", SEAT, "message", subject="one", body="a real body", priority="high")
+    MR.main()
+    assert len(MR._pages) == 1
+    (MR._data / f"up-{SEAT}").touch()
+    (MR._data / "state" / "parked" / f"{SEAT}.json").unlink()
+    MR.main()
+    assert [s for s, _ in MR._injected] == [SEAT]
+    (MR._data / f"up-{SEAT}").unlink()
+    _park(MR)
+    MR._store.send("gm", SEAT, "message", subject="two", body="a real body", priority="high")
+    MR.main()
+    assert len(MR._pages) == 2                        # a new episode alarms again
+
+
+def test_a_slow_wake_never_holds_the_pass_and_the_next_pass_delivers(MR, monkeypatch):
+    monkeypatch.setattr(MR.parked_resume, "WAKE_WAIT_S", 0.5)
+    (MR._data / "helper-mode").write_text("slow")     # 3 s, past the pass's wait
+    _park(MR)
+    mid = MR._store.send("gm", SEAT, "message", subject="s", body="a real body", priority="high")
+    t0 = time.monotonic()
+    MR.main()
+    assert time.monotonic() - t0 < 2.5, "the pass waited for the whole wake"
+    assert MR._injected == [] and MR._store.get(mid)["status"] == "pending"
+    _settle(MR)
+    MR.main()
+    assert len(_calls(MR)) == 1                      # the seat is up: delivered with no second wake
+    assert MR._injected == [(SEAT, f"[MSG] {mid}")]
+    assert MR._pages == []
+
+
+def test_two_parked_seats_in_one_pass_both_wake(MR):
+    _park(MR)
+    _park(MR, "dev-parked2")
+    a = MR._store.send("gm", SEAT, "message", subject="a", body="a real body", priority="high")
+    b = MR._store.send("gm", "dev-parked2", "message", subject="b", body="a real body", priority="high")
+    MR.main()
+    assert sorted(c[1] for c in _calls(MR)) == ["dev-parked", "dev-parked2"]
+    assert sorted(s for s, _ in MR._injected) == ["dev-parked", "dev-parked2"]
+    assert MR._store.get(a)["status"] != "pending" and MR._store.get(b)["status"] != "pending"
+
+
+def test_a_runner_that_died_without_a_result_is_a_failed_wake(MR):
+    import parked_resume
+    _park(MR)
+    parked_resume._write_json(parked_resume._state_path(SEAT), {
+        "root": SEAT, "msg_id": "x", "started_ts": time.time() - 600, "pid": 2 ** 22 + 1, "done": False})
+    mid = MR._store.send("gm", SEAT, "message", subject="s", body="a real body", priority="high")
+    MR.main()
+    assert len(MR._pages) == 1 and "without a result" in MR._pages[0][2]
+    assert MR._injected == [(SEAT, f"[MSG] {mid}")]   # and a fresh wake was started at once
 
 
 def test_a_seat_with_no_parked_file_never_calls_the_helper(MR):
