@@ -16,6 +16,7 @@ export type ChatItem =
   | CompactionItem;
 
 export interface TextItem {
+  fold?: 'machine';
   audience?: 'user' | 'agent';
   exchange?: string;
   kind: 'text';
@@ -171,6 +172,7 @@ export interface RenderUser {
 }
 
 export interface RenderAssistant {
+  fold?: 'machine';
   audience?: 'user' | 'agent';
   exchange?: string;
   kind: 'assistant';

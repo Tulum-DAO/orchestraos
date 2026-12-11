@@ -2034,10 +2034,11 @@ const BRIEF_GUESS = new WeakSet<object>();
 // Server-side pairing (schema render_items[]): tool_result attached under its
 // tool_use, empties dropped, order preserved. Replaces the duplicated web
 // buildRenderList() / iOS buildRows() logic — clients do node -> view only.
-/** audience/exchange ride along onto the render node built from an item. */
+/** audience/exchange (and a machine turn's `fold`, foldMachineTurns) ride along onto the render node built from an item. */
 function withAudience(node: any, it: any): any {
   if (it?.audience !== undefined) node.audience = it.audience;
   if (it?.exchange !== undefined) node.exchange = it.exchange;
+  if (it?.fold !== undefined) node.fold = it.fold;
   return node;
 }
 
@@ -2416,7 +2417,53 @@ function finishLogItems(items: any[], atStart = true, dedupeQueued = false): any
   });
   // audience/exchange (the chat fold): tagged on the WHOLE log, so a turn whose opener falls
   // outside the window keeps its tags. Then the machine wakes are taken out (hideWakes), on the whole log too.
-  return hideWakes(tagAudience(enrichItems(splitPromoteEnvelopes(items), atStart)));
+  return foldMachineTurns(hideWakes(tagAudience(enrichItems(splitPromoteEnvelopes(items), atStart))));
+}
+
+/**
+ * A reply in a turn that hidden machine mail opened (a `beat` wake from a sender that is not a seat or a person,
+ * lib/mailSenders.ts) is the agent answering plumbing, never a person: it is stamped `fold: "machine"`, and the clients
+ * draw it with that turn's work, not as a reply bubble (gm msg_ef4b8289, 12-11). A Stop-hook line (`hook`) and a wake
+ * typed in mid-turn (`queued`) open no turn of their own: they continue the one before, folded or not. A turn a person,
+ * seat mail or the promote wake opened is never folded, nor one that carried a line of a person's or a seat's (a
+ * background job's notice is neither). The newest reply of a log with no person turn stays drawn (tagAudience
+ * NEWEST_DRAWN). Stamped in place, like tagAudience.
+ */
+const NOT_A_PERSONS_LINE: ReadonlySet<string> = new Set(['task', 'system']);
+/** On a reply foldMachineTurns did not fold only because it was drawn as the newest (NEWEST_DRAWN): the fold it holds. */
+const FOLD_HELD = Symbol('foldHeld');
+export function foldMachineTurns(items: any[]): any[] {
+  let folding = false;
+  let i = 0;
+  while (i < items.length) {
+    if (!isTurnOpener(items[i])) { i++; continue; }
+    let end = i + 1;
+    while (end < items.length && !isTurnOpener(items[end])) end++;
+    const op = items[i];
+    const continues = op.wake === 'beat' && (op.hook || op.queued);
+    folding = continues ? folding : op.wake === 'beat';
+    if (folding) {
+      for (let k = i + 1; k < end; k++) {
+        const it = items[k];
+        if (it?.kind === 'text' && it.role === 'user' && !it.wake && String(it.text ?? '').trim()
+            && !NOT_A_PERSONS_LINE.has(it.machine ?? machineKind(it.text) ?? '')) { folding = false; break; }
+      }
+    }
+    if (folding) {
+      for (let k = i + 1; k < end; k++) {
+        const it = items[k];
+        if (it?.kind !== 'text' || it.role !== 'assistant') continue;
+        // Drawn for want of a person's turn in THIS chunk: held, and put back where the whole log has one (withHeadTags).
+        if (Object.prototype.hasOwnProperty.call(it, NEWEST_DRAWN)) {
+          Object.defineProperty(it, FOLD_HELD, { value: 'machine', enumerable: false, configurable: true });
+        } else {
+          it.fold = 'machine';
+        }
+      }
+    }
+    i = end;
+  }
+  return items;
 }
 
 /** A router-injected promote wake with an operator's words after it in the same prompt (lib/audience.ts
@@ -2819,7 +2866,11 @@ function withHeadTags(items: any[], exchange: string | undefined): any[] {
     if (at >= 0) for (const k of keys.slice(at + 1)) { const v = c[k]; delete c[k]; c[k] = v; }
   }
   for (let i = 0; i < items.length; i++) {
-    if (items[i] && Object.prototype.hasOwnProperty.call(items[i], NEWEST_DRAWN)) copy(i).audience = items[i][NEWEST_DRAWN];
+    if (items[i] && Object.prototype.hasOwnProperty.call(items[i], NEWEST_DRAWN)) {
+      const c = copy(i);
+      c.audience = items[i][NEWEST_DRAWN];
+      if (Object.prototype.hasOwnProperty.call(items[i], FOLD_HELD)) c.fold = items[i][FOLD_HELD];
+    }
   }
   return out;
 }
