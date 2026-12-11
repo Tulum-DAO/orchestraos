@@ -10110,10 +10110,12 @@ async def handle_agent_wake(request):
     if refusal is not None:
         return _json(refusal, status=403)
     now = _time.monotonic()
+    # Every call sweeps every finished wake nobody collected in time, so the map holds only running wakes
+    # and results younger than AGENT_WAKE_KEEP_S, whatever ids were asked for once.
+    for _a, _e in list(_agent_wakes.items()):
+        if _e["task"].done() and now - (_e["done_at"] or now) > AGENT_WAKE_KEEP_S:
+            _agent_wakes.pop(_a, None)
     ent = _agent_wakes.get(agent)
-    if ent is not None and ent["task"].done() and now - (ent["done_at"] or now) > AGENT_WAKE_KEEP_S:
-        _agent_wakes.pop(agent, None)
-        ent = None
     if ent is None:
         ent = {"task": asyncio.ensure_future(_agent_wake_api(agent)), "done_at": None}
         ent["task"].add_done_callback(lambda _t, e=ent: e.__setitem__("done_at", _time.monotonic()))

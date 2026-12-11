@@ -125,3 +125,23 @@ def test_a_result_nobody_collected_expires(monkeypatch):
 
 def test_the_route_is_declared_with_the_message_verb():
     assert G.ROUTE_SCOPES[("POST", "/agent-wake")] == "message"
+
+
+def test_a_result_nobody_collected_is_swept_by_any_later_call(monkeypatch):
+    """grok r1 on #897: the keep time must bound the map, not only a repeat call for the same id."""
+    monkeypatch.setattr(G, "AGENT_WAKE_FIRST_WAIT_S", 0.05)
+    monkeypatch.setattr(G, "AGENT_WAKE_KEEP_S", 0.1)
+    _api(monkeypatch, lambda a: (200, {"ok": True, "action": "resumed" if a == "dev-parked" else "not-parked"}),
+         delay=0.0)
+
+    async def slow_then_fast(agent):
+        await asyncio.sleep(0.15 if agent == "dev-parked" else 0)
+        return 200, {"ok": True, "action": "resumed" if agent == "dev-parked" else "not-parked"}
+    monkeypatch.setattr(G, "_agent_wake_api", slow_then_fast)
+
+    async def run():
+        await _wake("dev-parked")                   # 202, never polled again
+        await asyncio.sleep(0.4)                    # finished and past the keep time
+        await _wake("other-seat")                   # a call for ANOTHER seat
+    asyncio.run(run())
+    assert "dev-parked" not in G._agent_wakes
