@@ -1553,7 +1553,8 @@ export function dropQueuedCommandsCoveredByBatches(items: any[]): any[] {
   if (!bodies.length && !exact.size) return items;
   const MIN = 40; // below this a prefix is not distinctive enough to act on
   return items.filter((it) => {
-    if (!it?.queued || it.kind !== 'text') return true;
+    // His relayed ask (relayAsks) is never covered: its batch entry is the relay's mail, which dropWakeBatchEntries hides.
+    if (!it?.queued || it.kind !== 'text' || it.via) return true;
     if (exact.has(norm(it.text))) return false;
     const t = String(it.text || '').trim();
     if (t.length < MIN) return true;
@@ -2522,8 +2523,8 @@ export function foldMachineTurns(items: any[]): any[] {
   return items;
 }
 
-/** His words relayed to the seat (lib/audience.ts relayAsk: an Arturo voice question or task, an ask through ChatGPT or
- *  the Grok bot) become ONE line in his words, `via` the relay (gm msg_d334479b, msg_c137d622): never the router's line,
+/** His words relayed to the seat (lib/audience.ts relayAsk: his spoken question through Arturo) become ONE line in his
+ *  words, `via` the relay (gm msg_d334479b, msg_c137d622): never the router's line,
  *  so it is his turn from here on (audience, fold, the away card's opener). Before the turn is tagged. */
 function relayAsks(items: any[]): any[] {
   return items.map((it) => {

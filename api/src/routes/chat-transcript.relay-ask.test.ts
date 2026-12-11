@@ -1,8 +1,9 @@
 /**
- * Shaw's words relayed to a seat (an Arturo voice question or task, an ask through ChatGPT or the Grok bot) are drawn as
- * ONE line in his words, labelled with the relay (`via`), never as relay plumbing (gm msg_d334479b, msg_c137d622,
- * 12-11). The ask is the mail's subject with the relay's own tag taken off. Arturo's telemetry, an unverified caller and
- * a relay's reply to a seat stay hidden, as #893 ruled. His relayed turn is his: its replies never fold.
+ * Shaw's spoken question relayed to a seat by Arturo (the "[voice ...]" mail) is drawn as ONE line in his words,
+ * labelled with the relay (`via`), never as relay plumbing (gm msg_d334479b, msg_c137d622, 12-11). The ask is the
+ * mail's subject with Arturo's tag taken off. Everything else a relay mails stays hidden, as #893 ruled: telemetry, an
+ * unverified caller, an Arturo task, and any ChatGPT / Grok bot mail, which cannot be told from the relay's own reply to
+ * a seat (msg_store reply keeps the subject; #901 review). His relayed turn is his: its replies never fold.
  *
  * Run: npx tsx --test src/routes/chat-transcript.relay-ask.test.ts   (from api/)
  */
@@ -41,7 +42,7 @@ const env = () => normalizeTranscript([
   user('p1', 0, 'start the build'), said('p2', 1, 'Started.'),
   user('v1', 10, mail('arturo', VOICE)), said('v2', 11, 'The docs agent can; asking it now.\n\n⤷ quiet'),
   user('c1', 20, mail('chatgpt', 'Refresh the onboarding doc')), said('c2', 21, 'Refreshed.'),
-  user('g1', 30, mail('grok-bot', 'Shaw order: add a chart to the deck')), said('g2', 31, 'Added.'),
+  user('g1', 30, mail('grok-bot', 'Draft a post about the launch')), said('g2', 31, 'Posted the draft.'),
   user('a1', 40, mail('arturo', 'Investigate the nightly export')), said('a2', 41, 'Investigating.'),
   user('m1', 50, mail('arturo', 'ARTURO MISS call-sample2: Hey, A')), said('m2', 51, 'Miss logged.'),
   user('u1', 60, mail('arturo', '[unverified caller] Investigate the export')), said('u2', 61, 'Checked who asked.'),
@@ -54,12 +55,7 @@ const userLines = (e: any) => e.items.filter((i: any) => i.kind === 'text' && i.
 
 test("a relayed ask is one line in his words, labelled with the relay, in items and render_items", () => {
   const e = env();
-  const want = [
-    ['Shaw asked whether the docs agent can draft the release notes', 'arturo'],
-    ['Refresh the onboarding doc', 'chatgpt'],
-    ['Shaw order: add a chart to the deck', 'grok-bot'],
-    ['Investigate the nightly export', 'arturo'],
-  ];
+  const want = [['Shaw asked whether the docs agent can draft the release notes', 'arturo']];
   for (const [text, via] of want) {
     const it = userLines(e).find((i: any) => i.text === text);
     assert.ok(it, `${via}: "${text}" is drawn`);
@@ -82,9 +78,10 @@ test('relay plumbing never reaches a client: no router line, no tag, no reply in
   }
 });
 
-test("Arturo's telemetry, an unverified caller and a relay's reply stay hidden (#893)", () => {
+test("everything else a relay mails stays hidden: telemetry, unverified, an Arturo task, ChatGPT and Grok bot mail (#893, #901 review)", () => {
   const texts = userLines(env()).map((i: any) => i.text);
-  for (const hidden of ['ARTURO MISS', 'unverified caller', 'Investigate the export', 're: Shaw']) {
+  for (const hidden of ['ARTURO MISS', 'unverified caller', 'Investigate the export', 're: Shaw', 'Investigate the nightly export',
+    'Refresh the onboarding doc', 'Draft a post about the launch']) {
     assert.ok(!texts.some((t: string) => t.includes(hidden)), hidden);
   }
   assert.ok(texts.some((t: string) => t.includes('build report')), "a seat's mail keeps its own line");
@@ -108,13 +105,33 @@ test('a relayed ask typed in mid-turn is his line too', () => {
   assert.equal(it.via, 'arturo');
 });
 
-test('relayAsk: the ask and its relay, or null', () => {
+test('relayAsk: only Arturo\'s voice question is his ask; replies, [FINAL], tasks and other relays are not', () => {
   assert.deepEqual(relayAsk(mail('arturo', VOICE)), { via: 'arturo', ask: 'Shaw asked whether the docs agent can draft the release notes' });
   assert.deepEqual(relayAsk(mail('arturo', '[voice] Is it up?')), { via: 'arturo', ask: 'Is it up?' });
-  assert.deepEqual(relayAsk(`[fwd from gm] ${mail('chatgpt', 'Draft messaging notes')}`), { via: 'chatgpt', ask: 'Draft messaging notes' });
-  for (const line of [mail('arturo', 'ARTURO TEXT CANARY FAIL: x'), mail('arturo', '[unverified device] x'), mail('grok-bot', 'RE: x'),
-    mail('inspiration-app', 'Weekly digest 12-11'), mail('peer-dev', 'x'), mail('telegram', 'x'), mail('arturo', '[voice call call-sample3] '),
-    'plain words']) {
-    assert.equal(relayAsk(line), null, line.slice(0, 60));
+  assert.deepEqual(relayAsk(`[fwd from gm] ${mail('arturo', '[voice call call-sample4] Is it up?')}`), { via: 'arturo', ask: 'Is it up?' });
+  const final = mail('arturo', '[voice call call-sample5] Is it up?').replace('| high]', '| high] [FINAL]');
+  for (const line of [final, mail('arturo', 'ARTURO TEXT CANARY FAIL: x'), mail('arturo', '[unverified device] x'),
+    mail('arturo', 'commissioned sample-seat'), mail('arturo', 'Investigate the export'),
+    // gm mails the Grok bot; the bot answers with msg_store reply, which keeps gm's subject (#901 review finding 1)
+    mail('grok-bot', 'Draft a post about the launch'), mail('chatgpt', 'Draft messaging notes'), mail('grok-bot', 'RE: x'),
+    mail('inspiration-app', 'Weekly digest 12-11'), mail('peer-dev', '[voice] x'), mail('telegram', 'x'),
+    mail('grok-bot', '[voice] x'), mail('chatgpt', '[voice call call-sample6] x'),
+    mail('arturo', '[voice call call-sample3] '), 'plain words']) {
+    assert.equal(relayAsk(line), null, line.slice(0, 70));
   }
+});
+
+test('a queued relayed ask is never dropped as covered by its batch (the batch entry is the relay mail, hidden) (#901 review)', async () => {
+  const { dropQueuedCommandsCoveredByBatches } = await import('./chat-transcript.js');
+  const ask = 'Shaw asked whether the docs agent can draft the release notes for the sample project';
+  const items = [
+    { kind: 'text', role: 'user', text: ask, queued: true, via: 'arturo', uuid: 'q1' },
+    { kind: 'text', role: 'user', text: 'a long typed message of his that the batch below really covers, word for word', queued: true, uuid: 'q2' },
+    { kind: 'queued_batch', entries: [
+      { agent: 'arturo', body: `[via Arturo voice — relay of the operator's spoken request] ${ask}\n\nAnswer with a reply.` },
+      { agent: 'shaw', body: 'a long typed message of his that the batch below really covers, word for word' }] },
+  ];
+  const out = dropQueuedCommandsCoveredByBatches(items);
+  assert.ok(out.some((i: any) => i.uuid === 'q1'), 'his relayed ask stays');
+  assert.ok(!out.some((i: any) => i.uuid === 'q2'), 'a typed message its batch covers is still dropped');
 });
