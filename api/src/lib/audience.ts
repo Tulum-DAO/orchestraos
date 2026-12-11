@@ -193,6 +193,26 @@ export function mailCarriesPersonWords(text: unknown): boolean {
   return false;
 }
 
+/** His spoken question, relayed by Arturo to a seat (arturo-proxy.py _ask_brain): the only relay mail that is
+ *  unambiguously his ask (gm msg_d334479b, msg_c137d622). Its subject always starts with Arturo's "[voice ...]" tag,
+ *  and only a verified caller reaches that path. Other relay mail (ChatGPT, the Grok bot, an Arturo task) cannot be told
+ *  from the relay's own reply to a seat (msg_store reply keeps the subject, the router line has no type), so it stays
+ *  hidden until the relays tag their asks (#901 review). */
+const VOICE_ASK = /^\[voice\b[^\]]*\]\s*/;
+/** A reply sent with --close ([FINAL]) or one the loop guard flagged is never a fresh ask. */
+const NOT_AN_ASK = /^(?:\[fwd from [^\]\s]+\] )?\[MSG from \S+ \| [a-z]+\] \[(?:FINAL|LOOP-SUSPECT)\b/;
+/** His ask in a relay's router mail line, and which relay carried it; null for anything else. The ask is the subject
+ *  without the relay's tag (the body carries plumbing and is not read here, so every path draws the same text). */
+export function relayAsk(text: unknown): { via: string; ask: string } | null {
+  const t = String(text ?? '').trimStart();
+  const m = MAIL.exec(t);
+  if (!m || m[1] !== 'arturo' || NOT_AN_ASK.test(t)) return null;
+  const subject = m[2].trim();
+  if (!VOICE_ASK.test(subject)) return null;
+  const ask = subject.replace(VOICE_ASK, '').trim();
+  return ask ? { via: m[1], ask } : null;
+}
+
 /** Stamp `machine` on a user-role text item (and on queued-batch entries), in place. */
 function stampMachine(it: any): void {
   if (it?.kind === 'text' && it.role === 'user' && !it.is_system) {

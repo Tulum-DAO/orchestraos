@@ -15,7 +15,7 @@ import { join, basename, relative, sep } from 'path';
 import { isSafeAgentId } from '../lib/agentPaths.js';
 import { LIVE_CARDS, mergeQueuedItems, queuedStateSig } from '../services/queued-merge.js';
 import { QUIET_MARKER, stripQuietMarker } from '../lib/quietMarker.js';
-import { tagAudience, tagSynthetics, openerKind, wakeKind, mailWake, isRouterMail, mailSender, mailCarriesPersonWords, promoteWake, promoteEnvelopeRest, NEWEST_DRAWN, machineKind, type MachineKind } from '../lib/audience.js';
+import { tagAudience, tagSynthetics, openerKind, wakeKind, mailWake, isRouterMail, mailSender, mailCarriesPersonWords, relayAsk, promoteWake, promoteEnvelopeRest, NEWEST_DRAWN, machineKind, type MachineKind } from '../lib/audience.js';
 import { hasReactionWake, stripReactionWake, silentReply } from '../lib/reaction-wake-text.js';
 import { refable, partAt, messageRef } from '../lib/messageRef.js';
 import { storeRules, applyStoreRules, compactionNotices, mergeNotices, storePath } from '../services/conversation-store.js';
@@ -1553,7 +1553,8 @@ export function dropQueuedCommandsCoveredByBatches(items: any[]): any[] {
   if (!bodies.length && !exact.size) return items;
   const MIN = 40; // below this a prefix is not distinctive enough to act on
   return items.filter((it) => {
-    if (!it?.queued || it.kind !== 'text') return true;
+    // His relayed ask (relayAsks) is never covered: its batch entry is the relay's mail, which dropWakeBatchEntries hides.
+    if (!it?.queued || it.kind !== 'text' || it.via) return true;
     if (exact.has(norm(it.text))) return false;
     const t = String(it.text || '').trim();
     if (t.length < MIN) return true;
@@ -2065,6 +2066,7 @@ export function buildRenderItems(items: any[]): any[] {
         if (it.is_system) node.is_system = true;
         if (it.queued) node.queued = true;
         if (it.machine) node.machine = it.machine;
+        if (it.via) node.via = it.via;
         if (it.ts !== undefined) node.ts = it.ts;
         node.key = key;
         nodes.push(withAudience(node, it));
@@ -2418,7 +2420,7 @@ function finishLogItems(items: any[], atStart = true, dedupeQueued = false): any
   });
   // audience/exchange (the chat fold): tagged on the WHOLE log, so a turn whose opener falls
   // outside the window keeps its tags. Then the machine wakes are taken out (hideWakes), on the whole log too.
-  return foldMachineTurns(hideWakes(tagAudience(enrichItems(splitPromoteEnvelopes(items), atStart))));
+  return foldMachineTurns(hideWakes(tagAudience(enrichItems(relayAsks(splitPromoteEnvelopes(items)), atStart))));
 }
 
 /**
@@ -2519,6 +2521,17 @@ export function foldMachineTurns(items: any[]): any[] {
     }
   }
   return items;
+}
+
+/** His words relayed to the seat (lib/audience.ts relayAsk: his spoken question through Arturo) become ONE line in his
+ *  words, `via` the relay (gm msg_d334479b, msg_c137d622): never the router's line,
+ *  so it is his turn from here on (audience, fold, the away card's opener). Before the turn is tagged. */
+function relayAsks(items: any[]): any[] {
+  return items.map((it) => {
+    if (it?.kind !== 'text' || it.role !== 'user' || it.mid_turn || it.is_system) return it;
+    const r = relayAsk(it.text);
+    return r ? { ...it, text: r.ask, via: r.via } : it;
+  });
 }
 
 /** A router-injected promote wake with an operator's words after it in the same prompt (lib/audience.ts
