@@ -345,8 +345,12 @@ test('the live stream re-reads an unchanged log once the call record lands, and 
     'task', null, JSON.stringify({ voice_call: 'conv-stream' }));
   db.close();
   const log = join(dir, 'stream.jsonl');
+  // The relay journals its turn when the call's turn ends: by then the seat may have written a whole turn after the ask
+  // (grok r4), so the resolved line is well above the window's tail.
+  const work = Array.from({ length: 12 }, (_, k) => line(`w${k}`, now - 28_000 + k * 100, 'assistant', `Step ${k} of the archive.`));
   writeFileSync(log, [line('p1', now - 60_000, 'user', 'start'), line('p2', now - 59_000, 'assistant', 'Started.'),
     line('v1', now - 30_000, 'user', mail('arturo', subjectOf(REQ), 'msg_ask_stream')), line('v2', now - 29_000, 'assistant', 'Archiving it.'),
+    ...work, line('v9', now - 20_000, 'assistant', 'Archived.'),
   ].join('\n') + '\n');
   const t = new TranscriptTailer({ agentId: 'gm', resolve: () => ({ path: log, sid: 'stream' }) });
   const got: any[] = [];
@@ -363,7 +367,8 @@ test('the live stream re-reads an unchanged log once the call record lands, and 
   try {
     t.tick();
     assert.ok(got.length > before, 'the stream sent something although the log did not grow');
-    assert.equal(via()?.text, SAID, 'his words reach the stream');
+    assert.equal(via()?.text, SAID, 'his words reach the stream, though 13 items follow the ask');
+    assert.equal(got[got.length - 1].type, 'snapshot', 'a line above the tail goes out as a snapshot');
   } finally { unlinkSync(join(dir, 'state', 'voice-calls', 'vc_stream.json')); }
 });
 
