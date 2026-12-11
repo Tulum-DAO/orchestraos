@@ -146,3 +146,40 @@ test('a machine turn folds whole on a quiet closing reply, stays drawn on news, 
     ['Reading the alarm.', null], ['', 'machine'], ['The deploy failed: Shaw should know.', null],
     ['  ', 'machine']]);
 });
+
+test('the quiet decision covers the whole continued turn: Stop-hook and queued continuations, and a marker-only reply', async () => {
+  const { foldMachineTurns } = await import('./chat-transcript.js');
+  const t = (uuid: string, role: string, text: string, extra: Record<string, unknown> = {}) => ({ kind: 'text', role, text, uuid, ...extra });
+  const pick = (out: any[]) => out.filter((i: any) => i.role === 'assistant').map((i: any) => [i.text, i.fold ?? null]);
+  // news, then a Stop hook, then a quiet closing reply: the whole turn folds (grok r1 on #896, order 1)
+  assert.deepEqual(pick(foldMachineTurns([
+    t('w1', 'user', '', { wake: 'beat' }), t('a1', 'assistant', 'looked at it'),
+    t('h1', 'user', '', { wake: 'beat', hook: true }), t('a2', 'assistant', 'nothing else\n⤷ quiet'),
+  ])), [['looked at it', 'machine'], ['nothing else', 'machine']]);
+  // a quiet reply, then a Stop hook, then news: the turn's closing reply has news, nothing folds (order 2)
+  assert.deepEqual(pick(foldMachineTurns([
+    t('w1', 'user', '', { wake: 'beat' }), t('a1', 'assistant', 'nothing yet\n⤷ quiet'),
+    t('h1', 'user', '', { wake: 'beat', hook: true }), t('a2', 'assistant', 'The deploy failed.'),
+  ])), [['nothing yet', null], ['The deploy failed.', null]]);
+  // narration, a tool call, then a reply that is ONLY the marker (Claude r1 on #896)
+  assert.deepEqual(pick(foldMachineTurns([
+    t('w1', 'user', '', { wake: 'beat' }), t('a1', 'assistant', 'Reading the notice.'),
+    { kind: 'tool', id: 'x', name: 'Bash' }, t('a2', 'assistant', '⤷ quiet'),
+  ])), [['Reading the notice.', 'machine'], ['', 'machine']]);
+  // a queued wake in the middle of the turn: decided by the turn's closing reply after it
+  assert.deepEqual(pick(foldMachineTurns([
+    t('w1', 'user', '', { wake: 'beat' }), t('a1', 'assistant', 'Reading it.'),
+    t('q1', 'user', '', { wake: 'beat', queued: true }), t('a2', 'assistant', 'both handled\n⤷ quiet'),
+  ])), [['Reading it.', 'machine'], ['both handled', 'machine']]);
+  // an EARLIER reply marked, the closing reply not: drawn
+  assert.deepEqual(pick(foldMachineTurns([
+    t('w1', 'user', '', { wake: 'beat' }), t('a1', 'assistant', 'first pass\n⤷ quiet'), t('a2', 'assistant', 'Actually: disk 95%.'),
+  ])), [['first pass', null], ['Actually: disk 95%.', null]]);
+});
+
+test('CRLF and trailing space around the marker; a reaction answer with the marker is still a wake answer', async () => {
+  const { stripQuietMarker, markWakeReplies } = await import('./chat-transcript.js');
+  assert.equal(stripQuietMarker('ok\r\n\r\n⤷ quiet \r\n'), 'ok');
+  const out = markWakeReplies([{ kind: 'text', role: 'user', text: '', reaction_wake: true }, { kind: 'text', role: 'assistant', text: '👍\n⤷ quiet' }]);
+  assert.ok(out[1].wake_reply, 'the emoji answer is recognised under the marker');
+});

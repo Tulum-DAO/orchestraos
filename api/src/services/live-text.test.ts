@@ -109,3 +109,22 @@ test('LiveText reports a change once, and a seat that is not headless (or in Dev
   const off = new LiveText(p);
   assert.equal(off.step(never, false), null, 'never on: never a frame');
 });
+
+test('the quiet marker never shows in live words: a finished marker line goes, and so does one still being written', () => {
+  const s = new LiveTextState();
+  for (const r of [start(), blockStart(0), delta(0, 'Nothing new.\n\n⤷ q')]) s.apply(r);
+  s.prune(never);
+  assert.equal(s.view().text, 'Nothing new.', 'a partial marker on the last line is hidden while written');
+  s.apply(delta(0, 'uiet'));
+  s.apply(stop(0));
+  s.prune(never);
+  assert.equal(s.view().text, 'Nothing new.');
+  const only = new LiveTextState();
+  for (const r of [start(), blockStart(0), delta(0, '⤷ quiet')]) only.apply(r);
+  only.prune(never);
+  assert.equal(only.view().text, '', 'a reply that is only the marker shows nothing');
+  const mention = new LiveTextState();
+  for (const r of [start(), blockStart(0), delta(0, 'end with ⤷ quiet when idle')]) mention.apply(r);
+  mention.prune(never);
+  assert.equal(mention.view().text, 'end with ⤷ quiet when idle');
+});

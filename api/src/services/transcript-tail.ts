@@ -309,12 +309,14 @@ export class TranscriptTailer {
 
     // Codex reports a response's tokens after its items: `usage` can land on an item a delta
     // already carried. Deltas only append, so a usage change on a sent item is re-sent as a
-    // (non-reset) snapshot. Only the last few sent items can gain one.
+    // (non-reset) snapshot. Only the last few sent items can gain one. Same for `fold`: a machine
+    // turn's replies fold when its closing reply lands quiet, after the earlier ones were sent.
     let restated = false;
     if (prevCount > 0 && shift === null) restated = true;  // cannot line them up: re-send everything
     else if (shift !== null) {
       for (let i = prevCount - 1; i >= Math.max(0, prevCount - 20); i--) {
-        if (JSON.stringify(this.items[i]?.usage) !== JSON.stringify(env.items[i + shift]?.usage)) { restated = true; break; }
+        if (JSON.stringify(this.items[i]?.usage) !== JSON.stringify(env.items[i + shift]?.usage)
+            || this.items[i]?.fold !== env.items[i + shift]?.fold) { restated = true; break; }
       }
     }
     if (insertedBeforeTail) restated = true;
