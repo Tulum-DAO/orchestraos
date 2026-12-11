@@ -33,19 +33,19 @@ const queuedLine = (uuid: string, s: number, text: string) => JSON.stringify({
   type: 'attachment', uuid, timestamp: T(s), attachment: { type: 'queued_command', prompt: text, origin: { kind: 'human' } } });
 /** The router's line, as message-router.py types it (install path neutral). */
 const mail = (from: string, subject: string) =>
-  `[MSG from ${from} | high] (sent 0m ago) ${subject} — Read /tmp/agent-msg-msg_1a2b3c4d_1.md and act on it. To reply: python3 /opt/orchestra/msg_store.py send --from YOUR_AGENT_ID --to ${from} --type reply --subject 're: x' --body 'your reply'`;
+  `[MSG from ${from} | high] (sent 0m ago) ${subject} — Read /tmp/agent-msg-msg_00000000_1.md and act on it. To reply: python3 /opt/orchestra/msg_store.py send --from YOUR_AGENT_ID --to ${from} --type reply --subject 're: x' --body 'your reply'`;
 
-const VOICE = '[voice thread pill_th86jh3x call native-0471b8d5e301] Shaw asked whether I can message Muse and get a response';
+const VOICE = '[voice thread th-sample1 call call-sample1] Shaw asked whether the docs agent can draft the release notes';
 
 const env = () => normalizeTranscript([
   user('p1', 0, 'start the build'), said('p2', 1, 'Started.'),
-  user('v1', 10, mail('arturo', VOICE)), said('v2', 11, 'Muse answers; asking it now.\n\n⤷ quiet'),
-  user('c1', 20, mail('chatgpt', 'Refresh the Orchestra OS ground truth doc')), said('c2', 21, 'Refreshed.'),
-  user('g1', 30, mail('grok-bot', 'Shaw order: add an illustration to the deck')), said('g2', 31, 'Added.'),
-  user('a1', 40, mail('arturo', 'Investigate the GPT Live pipeline')), said('a2', 41, 'Investigating.'),
-  user('m1', 50, mail('arturo', 'ARTURO MISS native-2: Hey, A')), said('m2', 51, 'Miss logged.'),
-  user('u1', 60, mail('arturo', '[unverified caller] Investigate the pipeline')), said('u2', 61, 'Checked who asked.'),
-  user('r1', 70, mail('grok-bot', 're: Shaw: re-commission pm-x')), said('r2', 71, 'Noted the bot reply.'),
+  user('v1', 10, mail('arturo', VOICE)), said('v2', 11, 'The docs agent can; asking it now.\n\n⤷ quiet'),
+  user('c1', 20, mail('chatgpt', 'Refresh the onboarding doc')), said('c2', 21, 'Refreshed.'),
+  user('g1', 30, mail('grok-bot', 'Shaw order: add a chart to the deck')), said('g2', 31, 'Added.'),
+  user('a1', 40, mail('arturo', 'Investigate the nightly export')), said('a2', 41, 'Investigating.'),
+  user('m1', 50, mail('arturo', 'ARTURO MISS call-sample2: Hey, A')), said('m2', 51, 'Miss logged.'),
+  user('u1', 60, mail('arturo', '[unverified caller] Investigate the export')), said('u2', 61, 'Checked who asked.'),
+  user('r1', 70, mail('grok-bot', 're: Shaw: restart the sample seat')), said('r2', 71, 'Noted the bot reply.'),
   user('s1', 80, mail('peer-dev', 'build report')), said('s2', 81, 'Read it.'),
   user('w1', 90, 'thanks'), said('w2', 91, 'Welcome.'),
 ], 'gm', 'sid', 500, false, true);
@@ -55,10 +55,10 @@ const userLines = (e: any) => e.items.filter((i: any) => i.kind === 'text' && i.
 test("a relayed ask is one line in his words, labelled with the relay, in items and render_items", () => {
   const e = env();
   const want = [
-    ['Shaw asked whether I can message Muse and get a response', 'arturo'],
-    ['Refresh the Orchestra OS ground truth doc', 'chatgpt'],
-    ['Shaw order: add an illustration to the deck', 'grok-bot'],
-    ['Investigate the GPT Live pipeline', 'arturo'],
+    ['Shaw asked whether the docs agent can draft the release notes', 'arturo'],
+    ['Refresh the onboarding doc', 'chatgpt'],
+    ['Shaw order: add a chart to the deck', 'grok-bot'],
+    ['Investigate the nightly export', 'arturo'],
   ];
   for (const [text, via] of want) {
     const it = userLines(e).find((i: any) => i.text === text);
@@ -84,7 +84,7 @@ test('relay plumbing never reaches a client: no router line, no tag, no reply in
 
 test("Arturo's telemetry, an unverified caller and a relay's reply stay hidden (#893)", () => {
   const texts = userLines(env()).map((i: any) => i.text);
-  for (const hidden of ['ARTURO MISS', 'unverified caller', 'Investigate the pipeline', 're: Shaw']) {
+  for (const hidden of ['ARTURO MISS', 'unverified caller', 'Investigate the export', 're: Shaw']) {
     assert.ok(!texts.some((t: string) => t.includes(hidden)), hidden);
   }
   assert.ok(texts.some((t: string) => t.includes('build report')), "a seat's mail keeps its own line");
@@ -92,7 +92,7 @@ test("Arturo's telemetry, an unverified caller and a relay's reply stay hidden (
 
 test('his relayed turn is his: its replies are for him and never fold, even on the quiet marker', () => {
   const e = env();
-  const reply = e.items.find((i: any) => i.role === 'assistant' && i.text === 'Muse answers; asking it now.');
+  const reply = e.items.find((i: any) => i.role === 'assistant' && i.text === 'The docs agent can; asking it now.');
   assert.ok(reply);
   assert.equal(reply.fold, undefined);
   assert.equal(reply.audience, 'user');
@@ -101,7 +101,7 @@ test('his relayed turn is his: its replies are for him and never fold, even on t
 test('a relayed ask typed in mid-turn is his line too', () => {
   const e = normalizeTranscript([
     user('p1', 0, 'start'), said('p2', 1, 'Working.'),
-    queuedLine('q1', 2, mail('arturo', '[voice call native-9] Is the site up?')), said('p3', 3, 'Yes, it is up.'),
+    queuedLine('q1', 2, mail('arturo', '[voice call call-sample9] Is the site up?')), said('p3', 3, 'Yes, it is up.'),
   ], 'gm', 'sid', 500, false, true);
   const it = userLines(e).find((i: any) => i.text === 'Is the site up?');
   assert.ok(it, 'the queued relay line is drawn as his words');
@@ -109,11 +109,11 @@ test('a relayed ask typed in mid-turn is his line too', () => {
 });
 
 test('relayAsk: the ask and its relay, or null', () => {
-  assert.deepEqual(relayAsk(mail('arturo', VOICE)), { via: 'arturo', ask: 'Shaw asked whether I can message Muse and get a response' });
+  assert.deepEqual(relayAsk(mail('arturo', VOICE)), { via: 'arturo', ask: 'Shaw asked whether the docs agent can draft the release notes' });
   assert.deepEqual(relayAsk(mail('arturo', '[voice] Is it up?')), { via: 'arturo', ask: 'Is it up?' });
-  assert.deepEqual(relayAsk(`[fwd from gm] ${mail('chatgpt', 'Muse messaging instructions')}`), { via: 'chatgpt', ask: 'Muse messaging instructions' });
+  assert.deepEqual(relayAsk(`[fwd from gm] ${mail('chatgpt', 'Draft messaging notes')}`), { via: 'chatgpt', ask: 'Draft messaging notes' });
   for (const line of [mail('arturo', 'ARTURO TEXT CANARY FAIL: x'), mail('arturo', '[unverified device] x'), mail('grok-bot', 'RE: x'),
-    mail('inspiration-app', 'Weekly steal package 12-11'), mail('peer-dev', 'x'), mail('telegram', 'x'), mail('arturo', '[voice call c1] '),
+    mail('inspiration-app', 'Weekly digest 12-11'), mail('peer-dev', 'x'), mail('telegram', 'x'), mail('arturo', '[voice call call-sample3] '),
     'plain words']) {
     assert.equal(relayAsk(line), null, line.slice(0, 60));
   }
