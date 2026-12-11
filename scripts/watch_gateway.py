@@ -237,6 +237,9 @@ ROUTE_SCOPES: dict[tuple[str, str], str | None] = {
     ("PUT", "/agent-model"): "message",
     # Releasing waiting mail early sends it, so it takes the same verb as sending.
     ("POST", "/deliver-now"): "message",
+    # Wake a seat the memory ceiling parked when its chat is opened (thin proxy to the API's POST
+    # /api/agents/:id/wake). Mail to a parked seat already wakes it, so this is the same verb as sending.
+    ("POST", "/agent-wake"): "message",
     # Submitting a person's message the CLI already holds in its queue (ctrl+x ctrl+s) sends it, the same verb.
     # A person's surface only, checked in the handler.
     ("POST", "/agent-send-now"): "message",
@@ -10062,6 +10065,72 @@ async def handle_upload(request):
         return _json({"ok": False, "error": f"api unreachable: {e}"}, status=502)
 
 
+# --- Wake a parked seat on chat open (#895 follow-up for the apps) ------------------------------
+# The apps reach only this gateway. The API's POST /api/agents/:id/wake answers at once when the seat is
+# not parked, and otherwise holds the request until the seat is up (~15-25 s, up to 150 s). A Funnel hop
+# must not hold that long, so the gateway answers within AGENT_WAKE_FIRST_WAIT_S: the API's own answer
+# when it has one, else 202 {"action":"waking"} while the wake goes on here. The app polls the same POST:
+# one wake per seat at a time; a finished result is handed to the next poll (kept AGENT_WAKE_KEEP_S).
+AGENT_WAKE_FIRST_WAIT_S = 8.0
+AGENT_WAKE_KEEP_S = 120.0
+_AGENT_WAKE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}\Z")
+_agent_wakes: dict = {}
+
+
+async def _agent_wake_api(agent: str):
+    """Loopback hop to the API; returns (status, json). Patched in tests."""
+    import aiohttp   # module-local, like every other aiohttp user in this file
+    async with aiohttp.ClientSession() as s:
+        async with s.post(f"{API_URL}/api/agents/{agent}/wake",
+                          timeout=aiohttp.ClientTimeout(total=170)) as r:
+            return r.status, await r.json(content_type=None)
+
+
+def _agent_wake_result(task):
+    try:
+        return task.result()
+    except Exception as e:  # noqa: BLE001 — surface cleanly to the app
+        return 502, {"ok": False, "action": "failed", "error": f"api unreachable: {e}"}
+
+
+async def handle_agent_wake(request):
+    """POST /agent-wake {agent} -> the API's wake answer, or 202 {"action":"waking"} while it runs."""
+    import asyncio
+    import time as _time
+    if not _authorized(request):
+        return _json({"ok": False, "error": "unauthorized"}, status=401)
+    try:
+        data = await request.json()
+    except Exception:
+        return _json({"ok": False, "error": "bad json"}, status=400)
+    agent = str((data or {}).get("agent", "")).strip()
+    if not _AGENT_WAKE_ID_RE.fullmatch(agent):
+        return _json({"ok": False, "error": "bad agent id"}, status=400)
+    refusal = _protected_refusal(request, agent)
+    if refusal is not None:
+        return _json(refusal, status=403)
+    now = _time.monotonic()
+    ent = _agent_wakes.get(agent)
+    if ent is not None and ent["task"].done() and now - (ent["done_at"] or now) > AGENT_WAKE_KEEP_S:
+        _agent_wakes.pop(agent, None)
+        ent = None
+    if ent is None:
+        ent = {"task": asyncio.ensure_future(_agent_wake_api(agent)), "done_at": None}
+        ent["task"].add_done_callback(lambda _t, e=ent: e.__setitem__("done_at", _time.monotonic()))
+        _agent_wakes[agent] = ent
+    if not ent["task"].done():
+        try:
+            await asyncio.wait_for(asyncio.shield(ent["task"]), timeout=AGENT_WAKE_FIRST_WAIT_S)
+        except asyncio.TimeoutError:
+            return _json({"ok": True, "action": "waking", "agent": agent}, status=202)
+        except Exception:  # noqa: BLE001 — the task's own result says what happened
+            pass
+    if _agent_wakes.get(agent) is ent:
+        _agent_wakes.pop(agent, None)       # handed over once
+    status, body = _agent_wake_result(ent["task"])
+    return _json(body, status=status)
+
+
 # --- RED ALERT report button (deliverable 6, docs/RED_ALERT.md; iOS/watch G18) ------------------
 # The phone and watch have ONE base and ONE bearer (this gateway); :8888 is loopback-only for them.
 # This is the thin authenticated front door: forward the report to the API, return its JSON verbatim.
@@ -14212,6 +14281,7 @@ def build_app():
     app.router.add_get("/terminal/ws", handle_terminal_ws)
     app.router.add_get("/held", handle_held)
     app.router.add_post("/deliver-now", handle_deliver_now)
+    app.router.add_post("/agent-wake", handle_agent_wake)
     app.router.add_get("/usage", handle_usage)
     app.router.add_get("/projects", handle_projects)
     app.router.add_get("/people", handle_people)
