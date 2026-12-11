@@ -49,15 +49,13 @@ import re
 import subprocess
 import sys
 
-try:
-    from scripts.runtime_signatures import (  # noqa: E402
+if __package__:
+    from .runtime_signatures import (  # noqa: E402
         ORCHESTRA_DIR, PROMPT_SIGNATURES, resolve_runtime)
-except ModuleNotFoundError as _e:
-    # Run as a script's sibling (`python3 ~/.orchestra/scripts/boot_inject.py`): only this
+else:
+    # Loaded as a script's sibling (`python3 ~/.orchestra/scripts/boot_inject.py`): only this
     # directory is on sys.path, so there is no `scripts` package. Import the sibling instead
     # (gm msg_e0eb2a52, 12-11: every spawn's boot_inject died here, pm-glenn bootstrap_failed).
-    if _e.name != "scripts":
-        raise
     _HERE = os.path.dirname(os.path.abspath(__file__))
     if _HERE not in sys.path:
         sys.path.insert(0, _HERE)
