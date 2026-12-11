@@ -315,8 +315,12 @@ export class TranscriptTailer {
     if (prevCount > 0 && shift === null) restated = true;  // cannot line them up: re-send everything
     else if (shift !== null) {
       for (let i = prevCount - 1; i >= Math.max(0, prevCount - 20); i--) {
-        if (JSON.stringify(this.items[i]?.usage) !== JSON.stringify(env.items[i + shift]?.usage)
-            || this.items[i]?.fold !== env.items[i + shift]?.fold) { restated = true; break; }
+        if (JSON.stringify(this.items[i]?.usage) !== JSON.stringify(env.items[i + shift]?.usage)) { restated = true; break; }
+      }
+      // `fold` can change on ANY sent item of a running machine turn (a long one has many tool items before its
+      // closing reply), so every aligned item is compared: a plain string compare, cheap at the window cap.
+      for (let i = prevCount - 1; !restated && i >= Math.max(0, -shift); i--) {
+        if (this.items[i]?.fold !== env.items[i + shift]?.fold) restated = true;
       }
     }
     if (insertedBeforeTail) restated = true;

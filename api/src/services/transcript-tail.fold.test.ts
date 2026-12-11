@@ -41,3 +41,23 @@ test('a quiet closing reply re-sends the earlier reply of its turn with its fold
   assert.equal(last.items.find((i: any) => i.text === 'Reading the notice.')?.fold, 'machine');
   assert.ok(!JSON.stringify(last).includes('⤷ quiet'));
 });
+
+test('a long quiet turn (many tool items before its closing reply) still re-sends the narration with its fold', () => {
+  const f = join(dir, 'sid-long.jsonl');
+  const toolUse = (n: number, s: number) => JSON.stringify({ type: 'assistant', uuid: `tu${n}`, timestamp: T(s),
+    message: { id: `m-tu${n}`, role: 'assistant', content: [{ type: 'tool_use', id: `t${n}`, name: 'Bash', input: { command: `ls ${n}` } }] } }) + '\n';
+  const toolRes = (n: number, s: number) => JSON.stringify({ type: 'user', uuid: `tr${n}`, timestamp: T(s),
+    message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: `t${n}`, content: `out ${n}` }] } }) + '\n';
+  let body = user('p1', 0, 'how is the box?') + said('p2', 1, 'Fine.') + user('d1', 10, DAEMON) + said('d2', 11, 'Reading the notice.');
+  for (let n = 0; n < 15; n++) body += toolUse(n, 12 + n) + toolRes(n, 12 + n);
+  writeFileSync(f, body);
+  const t = new TranscriptTailer({ agentId: 'gm', resolve: () => ({ path: f, sid: 'sid-long' }) });
+  const got: TailEvent[] = [];
+  t.subscribe((ev: TailEvent) => got.push(ev));
+  assert.equal(got[0].items.find((i: any) => i.text === 'Reading the notice.')?.fold, undefined);
+  appendFileSync(f, said('d3', 40, 'all fine\n⤷ quiet'));
+  t.tick();
+  const last = got[got.length - 1];
+  assert.equal(last.type, 'snapshot');
+  assert.equal(last.items.find((i: any) => i.text === 'Reading the notice.')?.fold, 'machine');
+});
