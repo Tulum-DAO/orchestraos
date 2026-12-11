@@ -301,3 +301,21 @@ test('mailCarriesPersonWords: person surfaces, relays, card answers; seats, daem
   }
   assert.equal(mailCarriesPersonWords('just words'), false);
 });
+
+/** A line typed into the pane while the agent worked: the harness logs it as a queued_command attachment. */
+const queuedLine = (uuid: string, s: number, text: string) => JSON.stringify({
+  type: 'attachment', uuid, timestamp: T(s), attachment: { type: 'queued_command', prompt: text, origin: { kind: 'human' } } });
+
+test("his relayed words or mailed card answer queued mid-turn open their own turn, which never folds (review r1 on #900)", () => {
+  const env = normalizeTranscript([
+    user('p1', 0, 'start'), said('p2', 1, 'Started.'),
+    user('d1', 10, mail('disk-guard', '[disk-guard] root 93% used')), said('d2', 11, 'Looking at the disk.'),
+    queuedLine('q12', 12, mail('arturo', '[voice call native-1] is the site up?')),
+    said('d3', 14, Q('Yes, the site is up.')),
+    user('d4', 20, mail('disk-guard', '[disk-guard] root 94% used')), said('d5', 21, 'Checking.'),
+    queuedLine('q22', 22, mail('approval-loop', 'Approval apr_1 resolved')),
+    said('d6', 24, Q('Merged as you chose.')),
+  ], 'gm', 'sid', 500, false, true);
+  assert.equal(foldOf(env.items, 'Yes, the site is up.'), null);
+  assert.equal(foldOf(env.items, 'Merged as you chose.'), null);
+});

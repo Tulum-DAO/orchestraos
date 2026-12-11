@@ -2476,7 +2476,9 @@ export function foldMachineTurns(items: any[]): any[] {
     const op = items[i];
     // A seat's mail typed in mid-turn (queued) continues the turn it landed in too, folded or not: it never makes a
     // person's turn foldable. A person's queued words still open their own turn.
-    const continues = (op.wake === 'beat' && (op.hook || op.queued)) || (op.queued && !op.wake && opensFoldableTurn(op));
+    // His words or card answer (PERSON_WORDS) queued mid-turn never join the turn: they open their own, which never folds.
+    const continues = (op.wake === 'beat' && (op.hook || op.queued) && !op[PERSON_WORDS])
+      || (op.queued && !op.wake && opensFoldableTurn(op));
     if (!continues) turn++;
     folding = continues ? folding : opensFoldableTurn(op);
     if (folding) {
