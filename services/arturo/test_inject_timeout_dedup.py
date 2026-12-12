@@ -1,6 +1,7 @@
 """RED-first (gm msg_f9106d0c): the call-ended notice for vc_client_f18b68944d8d reached gm 9
 times. The gateway POST times out at 10 s under load (urlopen raises 'timed out'), but the
-gateway HAS delivered: each delivery leaves /tmp/agent-inject-*.md carrying our marker. The
+gateway HAS delivered: each end-call delivery (posted with evidence_file:true) leaves
+/tmp/agent-inject-*.md carrying our marker. The
 timeout was logged as failure and the sweeper re-injected every ~5 min. A timed-out POST whose
 marker shows up in a fresh inject file is a delivery, not a failure."""
 import os
