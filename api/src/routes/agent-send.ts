@@ -977,7 +977,8 @@ async function actOnLandedSend(deps: AgentSendNowDeps, req: Request, agentId: st
 
 /** POST /api/agents/:id/send-now {client_send_id} (also /deliver-now with one): send-now for a named send, by its
  *  client name. 202 {outcome:"armed"} while the send is still being typed (it fires the moment the inject returns; the
- *  result goes on GET /send/:client_send_id as `send_now` and out as a status-stream `send` event); else the answer
+ *  result goes on GET /send/:client_send_id as `send_now` {state, http_status, outcome, and when the answer carried
+ *  them reason, error, step_ended, also_submitted, also_submitted_kinds} and out as a status-stream `send` event); else the answer
  *  of what it did: POST /send-now's answers for a queued steer, deliver-now's (via:"deliver-now") for held mail,
  *  {outcome:"already-sent"} for a send already submitted, {outcome:"not-queued"} otherwise. A repeat press replays
  *  the first press's answer (replayed:true) and sends nothing. 404 {outcome:"unknown-id"} for a send not on the
@@ -1050,7 +1051,19 @@ function sendNowOf(agent: string, id: string): Record<string, unknown> | undefin
   const it = sendNowIntents.get(sendKey(agent, id));
   if (!it) return undefined;
   if (it.state !== 'done' || !it.answer) return { state: it.state };
-  return { state: 'done', http_status: it.answer.status, outcome: it.answer.body.outcome ?? null };
+  // Why it went the way it did, from the press's own answer (gm msg_f16f8df9: a refused press shows its real reason;
+  // a delivered one its step facts). Only the fields the send-now answers already carry, and only well-formed.
+  const b = it.answer.body;
+  const str = (v: unknown, max: number) => (typeof v === 'string' && v.trim() ? v.trim().slice(0, max) : undefined);
+  const ids = (v: unknown) => (Array.isArray(v) ? v.filter((k): k is string => typeof k === 'string' && STEER_ID.test(k)) : undefined);
+  const kinds = (v: unknown) => (Array.isArray(v) ? v.filter((k): k is string => typeof k === 'string').map((k) => k.slice(0, 40)) : undefined);
+  const detail: Record<string, unknown> = {
+    reason: str(b.reason, 80), error: str(b.error, 400),
+    step_ended: (STEP_ENDED as readonly string[]).includes(String(b.step_ended)) ? b.step_ended : undefined,
+    also_submitted: ids(b.also_submitted), also_submitted_kinds: kinds(b.also_submitted_kinds),
+  };
+  for (const k of Object.keys(detail)) if (detail[k] === undefined) delete detail[k];
+  return { state: 'done', http_status: it.answer.status, outcome: b.outcome ?? null, ...detail };
 }
 
 /** Test seam: forget every send in flight and every press. */
