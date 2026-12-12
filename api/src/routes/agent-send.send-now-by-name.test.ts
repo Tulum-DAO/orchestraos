@@ -189,14 +189,14 @@ test('send_now keeps only well-formed detail: a hostile deliver-now body is filt
   const { ld } = setup();
   const log: string[] = [];
   const hostile: AgentSendNowDeps = { ...nowDeps(log), deliverNow: async () => ({ status: 409, body: {
-    outcome: 'refused', reason: 7, error: 'e'.repeat(1000), step_ended: 'paused',
+    outcome: 'r'.repeat(100), reason: 7, error: 'e'.repeat(1000), step_ended: 'paused',
     also_submitted: ['stq_XYZ', 3, 'stq_00000000000000cc'], also_submitted_kinds: ['x'.repeat(100), 5] } }) };
   await handleNamedSend(sendDeps(async () => ({ httpStatus: 409, ok: false, state: 'working', reason: 'busy' } as GatewayInjectResult), 'msg_held_5'),
     ld, req(sendBody), fakeRes().res);
   await handleSendNowByClientId(hostile, ld, req({ client_send_id: ID }), fakeRes().res);
   const st = fakeRes();
   handleSendStatus(ld, req({}, { id: 'gm', sendId: ID }), st.res);
-  assert.deepEqual(st.calls.json.send_now, { state: 'done', http_status: 409, outcome: 'refused', error: 'e'.repeat(400),
+  assert.deepEqual(st.calls.json.send_now, { state: 'done', http_status: 409, outcome: 'r'.repeat(40), error: 'e'.repeat(400),
     also_submitted: ['stq_00000000000000cc'], also_submitted_kinds: ['x'.repeat(40)] });
 
   resetSendNowIntents();
