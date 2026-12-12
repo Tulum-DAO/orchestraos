@@ -1063,7 +1063,7 @@ function sendNowOf(agent: string, id: string): Record<string, unknown> | undefin
     also_submitted: ids(b.also_submitted), also_submitted_kinds: kinds(b.also_submitted_kinds),
   };
   for (const k of Object.keys(detail)) if (detail[k] === undefined) delete detail[k];
-  return { state: 'done', http_status: it.answer.status, outcome: b.outcome ?? null, ...detail };
+  return { state: 'done', http_status: it.answer.status, outcome: str(b.outcome, 40) ?? null, ...detail };
 }
 
 /** Test seam: forget every send in flight and every press. */
