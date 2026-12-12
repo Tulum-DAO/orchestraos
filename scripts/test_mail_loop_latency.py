@@ -56,6 +56,35 @@ def test_reply_by_parent_beats_a_later_fresh_send_and_window_applies(tmp_path):
     assert res["seat-a -> seat-b"]["reply"] == {"count": 1, "p50_s": 60.0, "p95_s": 60.0}
 
 
+def test_a_threaded_follow_up_or_third_seat_is_never_bs_answer(tmp_path):
+    db = _db(tmp_path, [
+        ("m1", "seat-a", "seat-b", None, "2026-12-12T10:00:00+00:00", None),
+        ("m2", "seat-a", "seat-b", "m1", "2026-12-12T10:00:05+00:00", None),   # A's own follow-up in the thread
+        ("c1", "seat-c", "seat-a", "m1", "2026-12-12T10:00:06+00:00", None),   # a third seat chimes in
+        ("r1", "seat-b", "seat-a", None, "2026-12-12T10:00:10+00:00", None),   # unrelated fresh send from B
+        ("r2", "seat-b", "seat-a", "m1", "2026-12-12T10:00:40+00:00", None),   # B's real answer to m1
+    ])
+    res = mll.measure(db, ["seat-a", "seat-b", "seat-c"])
+    # m1 -> r2 (40 s, by thread); m2 has no thread answer -> next fresh send from B after it = r1 (5 s)
+    assert sorted([res["seat-a -> seat-b"]["reply"]["p50_s"], res["seat-a -> seat-b"]["reply"]["p95_s"]]) == [5.0, 40.0]
+
+
+def test_a_threaded_answer_to_another_message_is_not_a_fallback_reply(tmp_path):
+    db = _db(tmp_path, [
+        ("m1", "seat-a", "seat-b", None, "2026-12-12T10:00:00+00:00", None),   # B never answers this one
+        ("m2", "seat-a", "seat-b", None, "2026-12-12T10:00:05+00:00", None),
+        ("r", "seat-b", "seat-a", "m2", "2026-12-12T10:00:20+00:00", None),    # answers m2 only
+    ])
+    res = mll.measure(db, ["seat-a", "seat-b"])
+    assert res["seat-a -> seat-b"]["reply"] == {"count": 1, "p50_s": 15.0, "p95_s": 15.0}
+
+
+def test_ring_log_line_that_is_not_an_object_is_skipped(tmp_path):
+    rings = tmp_path / "r.jsonl"
+    rings.write_text("[]\n1\n" + json.dumps({"ts": T.format(3), "agent": "seat-b", "ids": ["m1"]}) + "\n")
+    assert list(mll.load_rings(str(rings)).keys()) == [("seat-b", "m1")]
+
+
 def test_pct_nearest_rank():
     assert mll.pct([], 50) is None
     assert mll.pct([3.0], 95) == 3.0

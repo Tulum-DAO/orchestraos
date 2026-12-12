@@ -10,7 +10,8 @@ For every message from one seat in the set to another (A -> B):
 Each direction gets count, p50 and p95 per step, in seconds. Read-only: the database is opened with mode=ro.
 
   python3 scripts/mail_loop_latency.py --seats friday,grok-bot,runday --since 2026-12-05
-  python3 scripts/mail_loop_latency.py --seats friday,runday --ring-log ~/.orchestra/logs/doorbell-rings.jsonl --json
+  python3 scripts/mail_loop_latency.py --seats friday,runday --ring-log <doorbell ring log> --json
+A ring log comes from a doorbell that writes one; without one, ring shows as absent.
 """
 from __future__ import annotations
 
@@ -62,6 +63,8 @@ def load_rings(path: str | None) -> dict[tuple[str, str], datetime]:
             ev = json.loads(line)
         except ValueError:
             continue
+        if not isinstance(ev, dict):
+            continue
         t, agent = ts(ev.get("ts")), ev.get("agent")
         if not t or not isinstance(agent, str):
             continue
@@ -85,10 +88,13 @@ def measure(db: Path, seats: list[str], since: str | None = None, ring_log: str 
     rows = [dict(r) for r in con.execute(q + " ORDER BY created_at", args)]
     con.close()
     rings = load_rings(ring_log)
-    by_parent = {}
+    # The first threaded answer per (message, who answered, to whom): a follow-up by the sender or a third seat's
+    # reply in the same thread is never taken for B's answer to A.
+    by_parent: dict[tuple[str, str, str], dict] = {}
     for r in rows:
-        if r["parent_id"] and r["parent_id"] not in by_parent:
-            by_parent[r["parent_id"]] = r
+        k = (r["parent_id"], r["from_agent"], r["to_agent"])
+        if r["parent_id"] and k not in by_parent:
+            by_parent[k] = r
     window = timedelta(hours=reply_window_h)
     dirs: dict[str, dict[str, list[float]]] = {}
     for i, m in enumerate(rows):
@@ -103,9 +109,11 @@ def measure(db: Path, seats: list[str], since: str | None = None, ring_log: str 
         acked = ts(m["acknowledged_at"])
         if acked:
             d["read"].append((acked - t0).total_seconds())
-        ans = by_parent.get(m["id"])
-        if not (ans and ans["from_agent"] == m["to_agent"]):
-            ans = next((r for r in rows[i + 1:] if r["from_agent"] == m["to_agent"] and r["to_agent"] == m["from_agent"]), None)
+        ans = by_parent.get((m["id"], m["to_agent"], m["from_agent"]))
+        if not ans:
+            # A fresh send only: a threaded answer to another message is that message's reply, not this one's.
+            ans = next((r for r in rows[i + 1:] if r["from_agent"] == m["to_agent"] and r["to_agent"] == m["from_agent"]
+                        and r["parent_id"] in (None, "", m["id"])), None)
             if ans and (ts(ans["created_at"]) or t0) - t0 > window:
                 ans = None
         if ans and ts(ans["created_at"]):
