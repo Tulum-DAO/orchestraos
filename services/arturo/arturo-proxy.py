@@ -7083,10 +7083,11 @@ def chat_completions():
                 # spoken-style filler and pacing lines are not emitted — in a non-stream turn they
                 # would be folded into the reply text ("One sec.") beside the cards.
                 _sink = _TOOL_EVENTS.get()
-                # Pacing lines ("One sec.", "Working on it — X is running.") are for a LIVE stream only: a turn
-                # served whole (stream=False: typed /text, Telegram) joins every chunk into its reply, so they
-                # landed ahead of the answer and were saved in the thread. The owner's rule: the answer first.
-                _pace = _sink is None and want_stream
+                # Pacing lines ("One sec.", "Working on it — X is running.") are for a stream someone hears LIVE:
+                # a turn read whole (stream=False: typed /text, Telegram; or "pace": false, the GPT-Live delegate
+                # that joins its stream into one answer) put them ahead of the answer and in the thread. The
+                # owner's rule: the answer first.
+                _pace = _sink is None and want_stream and data.get("pace", True) is not False
                 # Publish it for the turn so handler-level dispatches (_dispatch_guarded) share the
                 # same ledger rather than bypassing it. Set, never reset: the ContextVar is per
                 # request context, and generate() owns the turn.
@@ -7154,7 +7155,9 @@ def chat_completions():
                             _worker.join(timeout=0.5)
                             if not _worker.is_alive():
                                 break
-                            _hb_line = _turn_heartbeat.maybe_ping(time.time(), tool_name=fn_name, tool_args=fn_args)
+                            # Not even asked when unpaced: its first ping takes the shared filler cooldown.
+                            _hb_line = (_turn_heartbeat.maybe_ping(time.time(), tool_name=fn_name, tool_args=fn_args)
+                                        if _pace else None)
                             if _hb_line and _pace:
                                 _filler_emitted = True   # VQ-3 cap: no round-start filler after a ping
                                 log.info(f"pacing-heartbeat during {fn_name}: {_hb_line!r}")
@@ -9430,7 +9433,7 @@ def _openai_post_loopback(cid, messages):
     import urllib.request
     req = urllib.request.Request(
         f"http://127.0.0.1:{ARTURO_PORT}/v1/chat/completions?custom_session_id={urllib.parse.quote(cid)}",
-        data=json.dumps({"messages": messages, "stream": True}).encode(),
+        data=json.dumps({"messages": messages, "stream": True, "pace": False}).encode(),   # read whole: no pacing lines
         headers={"Authorization": f"Bearer {BEARER_TOKEN}", "Content-Type": "application/json"})
     with urllib.request.urlopen(req, timeout=90) as r:
         return r.read().decode("utf-8", "replace")

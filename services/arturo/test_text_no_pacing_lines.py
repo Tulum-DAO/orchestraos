@@ -62,3 +62,36 @@ def test_a_live_stream_still_gets_its_pacing_lines(P, monkeypatch):
                        if l.startswith("data: ") and "[DONE]" not in l)
     assert any(p in text for p in P._voice_guards.HEARTBEAT_PREFIXES), text
     assert text.rstrip().endswith("Done.")
+
+
+def test_a_stream_read_whole_asks_for_no_pacing_lines(P, monkeypatch):
+    """The GPT-Live delegate posts stream=True but joins the body into one answer (and posts it after a hang-up)."""
+    _brain(P, 1, "Done.")
+    _fast_heartbeat(P, monkeypatch)
+    _slow_tool(P, monkeypatch)
+    with P.app.test_client() as c:
+        r = c.post("/v1/chat/completions", json={"messages": [{"role": "user", "content": "log it"}], "stream": True,
+                                                 "pace": False},
+                   headers={"X-Arturo-Internal": P._INTERNAL_NONCE})
+        text = P._sse_text(r.get_data(as_text=True))
+    assert text == "Done.", text
+
+
+def test_the_gpt_live_delegate_asks_for_no_pacing_lines(P, monkeypatch):
+    sent = {}
+
+    class R:
+        def __enter__(self):
+            return self
+        def __exit__(self, *a):
+            return False
+        def read(self):
+            return b"data: [DONE]\n"
+
+    def fake_urlopen(req, timeout=None):
+        sent.update(json.loads(req.data))
+        return R()
+    import urllib.request
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    P._openai_post_loopback("cid-1", [{"role": "user", "content": "hi"}])
+    assert sent["stream"] is True and sent["pace"] is False
