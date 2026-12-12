@@ -81,7 +81,8 @@ test('a press while his message is still being typed is armed at once and fires 
   assert.deepEqual(log, [`send-now ${STQ}`], 'fired at the landing, with no client poll in between');
   const status = fakeRes();
   handleSendStatus(ld, req({}, { id: 'gm', sendId: ID }), status.res);
-  assert.deepEqual(status.calls.json.send_now, { state: 'done', http_status: 200, outcome: 'delivered-now' });
+  assert.deepEqual(status.calls.json.send_now, { state: 'done', http_status: 200, outcome: 'delivered-now', step_ended: 'none',
+    also_submitted: [], also_submitted_kinds: [] });
   assert.ok(events.some((e) => e.client_send_id === ID && e.send_now === 'delivered-now'), 'the stream says what it did');
 });
 
@@ -157,6 +158,55 @@ test('a send re-run under the same name (e.g. Overwrite draft & send) gets its o
   assert.equal(press.calls.json.replayed, undefined);
   assert.deepEqual(log, [`send-now ${STQ}`], 'one send-now, for the attempt that queued');
   assert.ok(events.some((e) => e.send_now === 'delivered-now'), 'a press that acts at once is on the stream too');
+});
+
+test('send_now on the status read says why: a refused press carries reason + error, a delivered one its step facts', async () => {
+  const { ld } = setup();
+  const log: string[] = [];
+  const slow = slowInject();
+  await handleNamedSend(sendDeps(slow.inject), ld, req(sendBody), fakeRes().res);
+  await handleSendNowByClientId(nowDeps(log, { httpStatus: 423, body: { outcome: 'refused', reason: 'draft-in-composer',
+    error: 'Someone is typing in that pane; nothing was sent.' } }), ld, req({ client_send_id: ID }), fakeRes().res);
+  slow.release(STEERED);
+  await tick(20);
+  const refused = fakeRes();
+  handleSendStatus(ld, req({}, { id: 'gm', sendId: ID }), refused.res);
+  assert.deepEqual(refused.calls.json.send_now, { state: 'done', http_status: 423, outcome: 'refused', reason: 'draft-in-composer',
+    error: 'Someone is typing in that pane; nothing was sent.' });
+
+  resetSendNowIntents();
+  const ID2 = '00000000-0000-4000-8000-000000000078';
+  await handleNamedSend(sendDeps(async () => STEERED), ld, req({ ...sendBody, client_send_id: ID2 }), fakeRes().res);
+  await handleSendNowByClientId(nowDeps(log, { httpStatus: 200, body: { outcome: 'delivered-now', step_ended: 'truncated',
+    also_submitted: ['stq_00000000000000bb'], also_submitted_kinds: ['task-notification'] } }), ld, req({ client_send_id: ID2 }), fakeRes().res);
+  const sent = fakeRes();
+  handleSendStatus(ld, req({}, { id: 'gm', sendId: ID2 }), sent.res);
+  assert.deepEqual(sent.calls.json.send_now, { state: 'done', http_status: 200, outcome: 'delivered-now', step_ended: 'truncated',
+    also_submitted: ['stq_00000000000000bb'], also_submitted_kinds: ['task-notification'] });
+});
+
+test('send_now keeps only well-formed detail: a hostile deliver-now body is filtered and capped; none = the plain shape', async () => {
+  const { ld } = setup();
+  const log: string[] = [];
+  const hostile: AgentSendNowDeps = { ...nowDeps(log), deliverNow: async () => ({ status: 409, body: {
+    outcome: 'r'.repeat(100), reason: 7, error: 'e'.repeat(1000), step_ended: 'paused',
+    also_submitted: ['stq_XYZ', 3, 'stq_00000000000000cc'], also_submitted_kinds: ['x'.repeat(100), 5] } }) };
+  await handleNamedSend(sendDeps(async () => ({ httpStatus: 409, ok: false, state: 'working', reason: 'busy' } as GatewayInjectResult), 'msg_held_5'),
+    ld, req(sendBody), fakeRes().res);
+  await handleSendNowByClientId(hostile, ld, req({ client_send_id: ID }), fakeRes().res);
+  const st = fakeRes();
+  handleSendStatus(ld, req({}, { id: 'gm', sendId: ID }), st.res);
+  assert.deepEqual(st.calls.json.send_now, { state: 'done', http_status: 409, outcome: 'r'.repeat(40), error: 'e'.repeat(400),
+    also_submitted: ['stq_00000000000000cc'], also_submitted_kinds: ['x'.repeat(40)] });
+
+  resetSendNowIntents();
+  const ID3 = '00000000-0000-4000-8000-000000000079';
+  await handleNamedSend(sendDeps(async () => ({ httpStatus: 200, ok: true, delivered: true, attempts: 1, outcome: 'delivered-now' })),
+    ld, req({ ...sendBody, client_send_id: ID3 }), fakeRes().res);
+  await handleSendNowByClientId(nowDeps(log), ld, req({ client_send_id: ID3 }), fakeRes().res);
+  const plain = fakeRes();
+  handleSendStatus(ld, req({}, { id: 'gm', sendId: ID3 }), plain.res);
+  assert.deepEqual(plain.calls.json.send_now, { state: 'done', http_status: 200, outcome: 'already-sent' });
 });
 
 test('unknown, malformed, or not in flight here: nothing is sent', async () => {
