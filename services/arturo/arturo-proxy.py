@@ -2726,10 +2726,13 @@ def _api_seat_rows(timeout=2.0):
     try:
         with urllib.request.urlopen(f"{_tc.api_base()}/api/agents", timeout=timeout) as resp:
             body = json.loads(resp.read() or b"{}")
-    except Exception:  # noqa: BLE001 — no API: the per-seat detector answers instead
+        rows = body.get("agents") if isinstance(body, dict) else body
+        if not isinstance(rows, list):
+            return {}
+        # keyed by the canonical id (a renamed seat's `name` is its display name), never a non-string
+        return {r["id"]: r for r in rows if isinstance(r, dict) and isinstance(r.get("id"), str) and r["id"]}
+    except Exception:  # noqa: BLE001 — no API or a malformed reply: the per-seat detector answers instead
         return {}
-    rows = body.get("agents") if isinstance(body, dict) else body
-    return {r.get("name") or r.get("id"): r for r in rows or [] if isinstance(r, dict) and (r.get("name") or r.get("id"))}
 
 
 def _transcript_age(row, now=None, home=None):
@@ -2956,7 +2959,7 @@ def _list_agents_text(hierarchy_agents, live_sessions, infra, detect=None, names
     kinds = {aid: kind(aid) for aid in states}
     try:
         said = orders(([a for a in live_ids if kinds.get(a) == "working"]
-                       + [a for a in live_ids if kinds.get(a) == "recent"])[:12]) or {}
+                       + [a for a in live_ids if kinds.get(a) == "recent"])[:LIST_AGENTS_MAX_LINES]) or {}
     except Exception:  # noqa: BLE001 — no orders: the list still answers
         said = {}
     buckets = {"working": [], "recent": [], "idle": [], "other": []}
@@ -5373,12 +5376,12 @@ def _execute_tool_raw(name, args, user_turns=None):
             cleaned = _strip_fleet_noise(cleaned)
             if len(cleaned) > 3000:
                 cleaned = "...(truncated)...\n" + cleaned[-3000:]
-            order = _latest_orders([session]).get(session)
-            if order:
-                cleaned = f"[{session}'s {order}]\n" + cleaned
                 first_nl = cleaned.find("\n", 20)
                 if first_nl > 0:
                     cleaned = "...(truncated)...\n" + cleaned[first_nl+1:]
+            order = _latest_orders([session]).get(session)      # after the trim: the trim must never eat it
+            if order:
+                cleaned = f"[{session}'s {order}]\n" + cleaned
             return f"Output from '{session}' ({machine}):\n{cleaned}"
         return f"Session '{session}' not found on {machine}: {out}"
 

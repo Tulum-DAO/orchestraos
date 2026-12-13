@@ -223,3 +223,30 @@ def test_the_dashboard_row_is_the_status_source(tmp_path):
     assert mod._api_row_state({"status": "stopped"}, now, tmp_path) == "stopped"
     assert mod._api_row_state({"status": "offline"}, now, tmp_path) is None
     assert mod._transcript_age({"session_id": "../../etc/x", "cwd": "/w"}, now, tmp_path) is None
+
+
+def test_api_rows_are_keyed_by_id_and_a_malformed_reply_is_empty(monkeypatch):
+    # codex r1: keyed by display name, a renamed seat missed its row; {"agents": 7} raised outside the guard
+    import io
+    import json as _json
+    import urllib.request
+    mod = _load_proxy()
+
+    def serve(body):
+        monkeypatch.setattr(urllib.request, "urlopen", lambda *a, **k: io.BytesIO(_json.dumps(body).encode()))
+    serve({"agents": [{"id": "pm-cal", "name": "Calendar PM", "status": "working"},
+                      {"id": 7, "status": "idle"}, "junk", {"name": "no-id"}]})
+    assert list(mod._api_seat_rows()) == ["pm-cal"]
+    for bad in ({"agents": 7}, {"agents": {"x": 1}}, 7, None, [["x"]]):
+        serve(bad)
+        assert mod._api_seat_rows() == {}, bad
+
+
+def test_the_latest_order_survives_a_long_pane(monkeypatch):
+    # codex r1: the pane trim ran after the order was prepended and cut it off
+    mod = _load_proxy()
+    monkeypatch.setattr(mod, "_run_on_machine", lambda *a, **k: (True, "x" * 50 + "\n" + ("line\n" * 2000), "vps"))
+    monkeypatch.setattr(mod, "_known_seats", lambda: {"boss"})
+    monkeypatch.setattr(mod, "_latest_orders", lambda ids, **k: {"boss": "latest order: weekend report (to scribe, 2 min ago)"})
+    out = mod._as_turn({"principal": "fleet"}, mod.execute_tool, "get_agent_output", {"session_name": "boss"})
+    assert "[boss's latest order: weekend report" in out, out[:300]
