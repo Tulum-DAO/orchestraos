@@ -365,3 +365,23 @@ def test_an_alarm_that_could_not_be_sent_is_tried_again_and_a_sent_one_survives_
                 "fail_alarmed": bool(st0.get("fail_alarmed")), "unread_alarmed": set(st0.get("unread_alarmed") or [])}
     assert hook.alarms_due("runday", reloaded, now=1003.0, send=lambda s, b: sent.append(s) or True) == []
     assert len(sent) == 2
+
+
+def test_a_new_failure_streak_alarms_again_after_a_success_even_across_a_restart(tmp_path, monkeypatch):
+    p = _box(tmp_path)
+    monkeypatch.setattr(hook.time, "sleep", lambda s: None)
+    seat = {"fails": 3, "fail_alarmed": True}                     # streak 1 already alarmed
+    monkeypatch.setattr(hook, "post_once", lambda *a, **k: 204)
+    hook.check_once(p, "grok-bot", "operator", set(), attempts=1, seat=seat)    # a successful ring ends it
+    saved = hook.load_state(p["state"])
+    assert "fail_alarmed" not in saved, "the cleared mark is what is saved"
+    # restart: load as main does, then three failing passes
+    seat = {"rung_at": dict(saved.get("rung_at") or {}), "fails": int(saved.get("fails") or 0),
+            "fail_alarmed": bool(saved.get("fail_alarmed")), "unread_alarmed": set(saved.get("unread_alarmed") or [])}
+    c = sqlite3.connect(p["db"]); c.execute("INSERT INTO messages VALUES ('m9','grok-bot','pending','operator','9','s','b')")
+    c.commit(); c.close()
+    monkeypatch.setattr(hook, "post_once", lambda *a, **k: 500)
+    for _ in range(3):
+        hook.check_once(p, "grok-bot", "operator", {"m1"}, attempts=1, seat=seat)
+    fired = hook.alarms_due("grok-bot", seat, now=0.0)
+    assert [s for s, _ in fired] == ["doorbell: grok-bot ring failing (3 passes in a row)"]

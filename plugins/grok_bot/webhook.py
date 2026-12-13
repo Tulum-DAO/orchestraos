@@ -284,6 +284,7 @@ def check_once(p: dict, agent: str, tenant: str, sent: set, attempts: int = 3, s
     if not fresh:
         if seat is not None:
             seat["fails"] = 0
+            seat["fail_alarmed"] = False     # the streak is over: the next one alarms again (saved below)
         save_state(p["state"], _state_doc(sent, seat))
         return sent, False
     url, key = cfg
@@ -296,6 +297,7 @@ def check_once(p: dict, agent: str, tenant: str, sent: set, attempts: int = 3, s
         if seat is not None:
             seat.setdefault("rung_at", {}).update({i: t for i in fresh})
             seat["fails"] = 0
+            seat["fail_alarmed"] = False
         log(f"{agent}: posted {len(fresh)} new id(s), {len(ids)} pending")
     else:
         if seat is not None:
