@@ -86,12 +86,18 @@ def osa(a, b):
     return prev[-1]
 
 
+def _is_split(form):
+    """A heard form of several words: "zor tek" for ZorTek is an explicit alias even though its letters are the term's."""
+    return len(_TOKEN.findall(form or "")) > 1
+
+
 def _clean_entries(raw):
     out = []
     for e in raw if isinstance(raw, list) else []:
         if not isinstance(e, dict) or not isinstance(e.get("term"), str) or not key(e["term"]):
             continue
-        heard = [h for h in e.get("heard") or [] if isinstance(h, str) and key(h) and key(h) != key(e["term"])]
+        heard = [h for h in e.get("heard") or [] if isinstance(h, str) and key(h)
+                 and (key(h) != key(e["term"]) or _is_split(h))]
         out.append({**e, "term": e["term"].strip(), "heard": heard[:MAX_HEARD]})
     return out[:MAX_ENTRIES]
 
@@ -110,14 +116,17 @@ class Matcher:
 
     def __init__(self, entries):
         self.entries = _clean_entries(entries)
-        self.exact = {}                                   # key -> (term, is the term's own key)
+        self.exact = {}                                   # key -> (term, own): own True = the term's own key, re-joined
+        #                                                   only when it reads as a name; "split" = the caller confirmed
+        #                                                   a split form of it, which then matches in any case
         self.fuzzy = {}                                   # first letter -> [(term key, term)]
         for e in self.entries:
             t = e["term"]
             k = key(t)
             for h in e["heard"]:
-                self.exact.setdefault(key(h), (t, False))
-            self.exact[k] = (t, True)
+                if key(h) != k:
+                    self.exact.setdefault(key(h), (t, False))
+            self.exact[k] = (t, "split" if any(key(h) == k for h in e["heard"]) else True)
             if len(k) >= FUZZY_MIN_LEN:
                 self.fuzzy.setdefault(k[0], []).append((k, t))
 
@@ -168,7 +177,7 @@ class Matcher:
                 camel = any(c.isupper() for c in term[1:])
                 if span == term or (own and not multi and not camel):
                     return None                           # already right, or a case-only change to a plain word
-                if own and multi and (any(x.casefold() in STOP for x in words) or not self._name_shaped(words)):
+                if own is True and multi and (any(x.casefold() in STOP for x in words) or not self._name_shaped(words)):
                     return None                           # a split term re-joined only when it reads as a name
                 return start, end, term, 0
         if any(x.casefold() in STOP for x in words):
@@ -196,7 +205,9 @@ class Matcher:
     @staticmethod
     def _name_shaped(words):
         """Written the way a transcriber writes a name it does not know, never an ordinary word: one word with a capital
-        inside it ("InnoSwift"; "Marines" or "marines" never), or every word of several capitalised ("Quell Brix")."""
+        inside it ("InnoSwift"; "Marines", "marines" or "MARINES" never), or every word of several capitalised ("Quell Brix")."""
+        if not any(c.islower() for w in words for c in w):
+            return False                                  # ALL CAPS says nothing about names
         if len(words) == 1:
             return any(c.isupper() for c in words[0][1:])
         return all(w[:1].isupper() for w in words)
@@ -268,10 +279,12 @@ def save_entry(path, term, heard=(), note="", source="", keep_term=False):
                 entries.append(entry)
             if not keep_term:
                 entry["term"] = term                      # the newest written form wins (case included)
-            have = {key(h) for h in entry["heard"]} | {key(term)}
+            have = {key(h) for h in entry["heard"]}
             added = []
             for h in heard or ():
                 h = (h or "").strip() if isinstance(h, str) else ""
+                if key(h) == key(term) and not _is_split(h):
+                    continue                              # the term itself (any case) is implied
                 if valid_heard(h) and key(h) not in have and len(entry["heard"]) < MAX_HEARD:
                     entry["heard"].append(h)
                     have.add(key(h))
