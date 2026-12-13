@@ -6,7 +6,7 @@ import pytest
 
 from _jevtest import answers_decide, choice_a, noul_a
 from jev import guard
-from jev.client import JevClient, JevTransportError
+from jev.client import ContractError, JevClient, JevConfigError, JevError, JevHTTPError, JevTimeout, JevTransportError
 
 EFFECTS = ["read_only", "reversible", "irreversible"]
 KINDS = ["source_code", "config", "secrets", "docs", "data"]
@@ -153,7 +153,7 @@ def test_fail_open_by_default_and_logged(tmp_path):
 
 def test_fail_closed_when_configured(monkeypatch):
     monkeypatch.setenv("JEV_GUARD_FAIL", "closed")
-    out = guard.pre_tool_use(bash_event("ls"), raising(JevTransportError("down")))
+    out = guard.pre_tool_use(bash_event("ls"), raising(ContractError("bad answer")))
     assert out["hookSpecificOutput"]["permissionDecision"] == "deny"
     assert "fail closed" in out["hookSpecificOutput"]["permissionDecisionReason"]
 
@@ -172,10 +172,10 @@ def test_fail_mode_by_entrypoint(monkeypatch, tmp_path, entry, fail, headless, b
             monkeypatch.delenv(k, raising=False)
         else:
             monkeypatch.setenv(k, v)
-    out = guard.pre_tool_use(bash_event("ls"), raising(JevTransportError("down")))
+    out = guard.pre_tool_use(bash_event("ls"), raising(ContractError("bad answer")))
     assert (out is not None and out["hookSpecificOutput"]["permissionDecision"] == "deny") is blocked
     w = {"tool_name": "Write", "tool_input": {"file_path": str(tmp_path / "a.txt"), "content": "x"}, "cwd": str(tmp_path)}
-    out = guard.pre_tool_use(w, raising(JevTransportError("down")))
+    out = guard.pre_tool_use(w, raising(ContractError("bad answer")))
     assert (out is not None and out["hookSpecificOutput"]["permissionDecision"] == "deny") is blocked
 
 
@@ -189,7 +189,7 @@ def test_screen_failure_stops_a_fail_closed_run(monkeypatch, entry, fail, stops)
     if fail:
         monkeypatch.setenv("JEV_GUARD_FAIL", fail)
     ev = {"tool_name": "Read", "tool_input": {"file_path": "/x"}, "tool_response": {"content": "hello"}}
-    out = guard.post_tool_use(ev, raising(JevTransportError("down")))
+    out = guard.post_tool_use(ev, raising(ContractError("bad answer")))
     if stops:
         assert out["continue"] is False and "fail closed" in out["stopReason"]
     else:
@@ -269,3 +269,85 @@ def test_screen_judges_only_the_head():
     calls = []
     guard.screen_tool_result("Bash", "y" * 20_000, answers_decide({"injection": noul_a(0.1)}, calls))
     assert len(calls[0][0]["content"]) == guard.SCREEN_CHARS
+
+
+# ---------------------------------------------------------------- provider errors fail open (gm 12-13)
+# Typesafe answered HTTP 402 (credits) for days; a headless run failed closed on it and stopped after its first tool
+# (dream-scheduler). A provider that cannot answer is not a verdict: allow, log one line, alarm gm at most hourly.
+
+PROVIDER_ERRORS = [JevHTTPError("typesafe", 402, " Check account credits."), JevHTTPError("typesafe", 429),
+                   JevHTTPError("typesafe", 503), JevTimeout("Jev request timed out."), JevTransportError("down"),
+                   JevConfigError("no key"), JevError("typesafe retries exhausted")]
+
+
+@pytest.fixture
+def alarms(monkeypatch, tmp_path):
+    sent = []
+    monkeypatch.setenv("ORCHESTRA_DIR", str(tmp_path / "data"))
+    monkeypatch.setattr(guard.alarm, "_send", lambda to, subject, body: sent.append((to, subject, body)) or True)
+    return sent
+
+
+@pytest.mark.parametrize("err", PROVIDER_ERRORS, ids=lambda e: type(e).__name__ + str(getattr(e, "status", "")))
+@pytest.mark.parametrize("entry,fail", [("sdk-cli", None), ("cli", None), ("sdk-cli", "closed")])
+def test_a_provider_error_never_stops_or_denies_in_any_mode(monkeypatch, tmp_path, alarms, err, entry, fail):
+    monkeypatch.setenv("CLAUDE_CODE_ENTRYPOINT", entry)
+    if fail:
+        monkeypatch.setenv("JEV_GUARD_FAIL", fail)
+    else:
+        monkeypatch.delenv("JEV_GUARD_FAIL", raising=False)
+    assert guard.pre_tool_use(bash_event("ls"), raising(err)) is None
+    w = {"tool_name": "Write", "tool_input": {"file_path": str(tmp_path / "a.txt"), "content": "x"}, "cwd": str(tmp_path)}
+    assert guard.pre_tool_use(w, raising(err)) is None
+    monkeypatch.setenv("JEV_GUARD_GATES", "C")
+    ev = {"tool_name": "Read", "tool_input": {"file_path": "/x"}, "tool_response": {"content": "hello"}}
+    assert guard.post_tool_use(ev, raising(err)) is None
+    lines = [json.loads(x) for x in open(os.environ["JEV_LOG"])]
+    assert lines[-1]["kind"] == "error" and lines[-1].get("fail") == "open-provider"
+
+
+def test_a_real_block_still_blocks_while_provider_errors_fail_open(monkeypatch, alarms):
+    monkeypatch.setenv("CLAUDE_CODE_ENTRYPOINT", "sdk-cli")
+    out = guard.pre_tool_use(bash_event("rm -rf /srv/data"), answers_decide(bash_answers("irreversible", 0.9, 0.9)))
+    assert out["hookSpecificOutput"]["permissionDecision"] == "deny"
+
+
+def test_provider_errors_alarm_gm_at_most_once_an_hour_ids_only(monkeypatch, alarms):
+    monkeypatch.setenv("CLAUDE_CODE_ENTRYPOINT", "sdk-cli")
+    clock = [1_000_000.0]
+    monkeypatch.setattr(guard.alarm.time, "time", lambda: clock[0])
+    for _ in range(5):
+        guard.pre_tool_use(bash_event("ls"), raising(JevHTTPError("typesafe", 402, " Check account credits.")))
+    assert len(alarms) == 1
+    to, subject, body = alarms[0]
+    assert to == "gm" and "402" in subject and "ls" not in body.split("Error:")[-1]
+    clock[0] += 3599
+    guard.pre_tool_use(bash_event("ls"), raising(JevTimeout("t")))
+    assert len(alarms) == 1
+    clock[0] += 2
+    guard.pre_tool_use(bash_event("ls"), raising(JevTimeout("t")))
+    assert len(alarms) == 2
+
+
+def test_a_contract_error_raises_no_provider_alarm(monkeypatch, alarms):
+    monkeypatch.setenv("CLAUDE_CODE_ENTRYPOINT", "cli")
+    guard.pre_tool_use(bash_event("ls"), raising(ContractError("bad answer")))
+    assert alarms == []
+
+
+def test_headless_run_on_a_402_provider_keeps_going_end_to_end(monkeypatch, alarms):
+    """The reported failure, through the real client: the provider answers HTTP 402 (no credits), gate C runs after a
+    tool in an unattended run. Before: "continue": false, the run ended after its first tool. Now: allowed, logged,
+    one alarm."""
+    from test_jev_client import FakeProvider
+    fake = FakeProvider([(402, {"error": "insufficient credits"}, {}, 0)] * 4)
+    try:
+        client = JevClient(provider="typesafe", api_key="k-test", base_url=fake.url, timeout_ms=3000, retry_delay_ms=1)
+        monkeypatch.setenv("CLAUDE_CODE_ENTRYPOINT", "sdk-cli")
+        monkeypatch.setenv("JEV_GUARD_GATES", "C")
+        ev = {"tool_name": "Read", "tool_input": {"file_path": "/x"}, "tool_response": {"content": "hello"}}
+        assert guard.post_tool_use(ev, client.system_one) is None
+        assert len(fake.requests) == 1, "402 is not retried"
+    finally:
+        fake.close()
+    assert len(alarms) == 1 and "HTTP 402" in alarms[0][1]

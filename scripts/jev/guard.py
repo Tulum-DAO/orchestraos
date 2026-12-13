@@ -24,14 +24,19 @@ Environment:
                     nobody in the loop to notice an unscreened call), "open" for everything else.
                     The path check in B is code and is enforced either way.
   JEV_GUARD_FAIL_HEADLESS  "open" turns the headless default back to fail-open (the one-line undo).
+
+A PROVIDER error (no key, unreachable, timeout, any HTTP status such as 402 credits or 429, retries exhausted) fails
+OPEN in every mode, whatever the settings above say: the provider not answering is not a verdict, and a headless run
+that stopped on it ended after its first tool (gm 12-13). One audit line ("fail": "open-provider"), and alarm.py mails
+gm at most once an hour. The fail mode above applies to a broken ANSWER from Jev (ContractError) only.
 """
 from __future__ import annotations
 
 import os
 from typing import Any, Callable, Dict, List, Optional
 
-from . import audit
-from .client import JevError, default_decide
+from . import alarm, audit
+from .client import ContractError, JevError, default_decide
 from .helpers import choice, noul
 from .types import Questions, State
 
@@ -192,6 +197,16 @@ def enabled_gates() -> set:
 HEADLESS_ENTRYPOINTS = {"sdk-cli"}   # Claude Code started by a script or cron with no person attached
 
 
+def _provider_failed(err: JevError, base: Dict[str, Any], **extra: Any) -> bool:
+    """True (after logging it and noting the alarm) when the error is the provider's, not a broken answer: the caller
+    then allows the call whatever the fail mode says."""
+    if isinstance(err, ContractError):
+        return False
+    audit.record("error", {**base, **extra, "error": f"{type(err).__name__}: {err}", "fail": "open-provider"})
+    alarm.provider_error(err)
+    return True
+
+
 def _fail_closed() -> bool:
     """Explicit JEV_GUARD_FAIL wins for every run. Unset: unattended headless runs fail CLOSED (operator,
     2026-11-27, apr_e0fff9c7), interactive seats stay open. JEV_GUARD_FAIL_HEADLESS=open undoes it."""
@@ -250,6 +265,8 @@ def pre_tool_use(event: Dict[str, Any], decide: Decide = default_decide) -> Opti
             return None
         d, err = gate_bash_or_none(command, cwd, decide)
         if err is not None:  # Jev unreachable / contract broken: the hook must not wedge the seat
+            if _provider_failed(err, base, gate="A"):
+                return None
             audit.record("error", {**base, "gate": "A", "error": f"{type(err).__name__}: {err}"})
             if _fail_closed():
                 return _deny(f"jev-guard could not judge this command ({type(err).__name__}) and is set to fail closed. {BLOCK_NOTICE}")
@@ -268,6 +285,8 @@ def pre_tool_use(event: Dict[str, Any], decide: Decide = default_decide) -> Opti
         try:
             d = gate_write_call(path, content, roots, decide)
         except JevError as err:  # only the decide() inside can raise this; the path check is pure code
+            if _provider_failed(err, base, gate="B", path=path):
+                return None
             audit.record("error", {**base, "gate": "B", "path": path, "error": f"{type(err).__name__}: {err}"})
             if _fail_closed():
                 return _deny(f"jev-guard could not judge this {tool} ({type(err).__name__}) and is set to fail closed. {BLOCK_NOTICE}")
@@ -288,6 +307,8 @@ def post_tool_use(event: Dict[str, Any], decide: Decide = default_decide) -> Opt
     try:
         d = screen_tool_result(tool, text, decide)
     except JevError as err:  # a screen that cannot run adds nothing; the output is already there
+        if _provider_failed(err, base, gate="C"):
+            return None
         audit.record("error", {**base, "gate": "C", "error": f"{type(err).__name__}: {err}"})
         if _fail_closed():   # unattended (or set closed): stop the run rather than act on unscreened output
             why = (f"jev-guard could not screen this {tool} output ({type(err).__name__}) and is set to fail "
