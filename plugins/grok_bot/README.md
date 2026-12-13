@@ -45,3 +45,17 @@ Pause it without editing config: `touch <data dir>/state/GROK_BOT_WEBHOOK_DISABL
 Sent ids are kept in `<data dir>/state/grok-bot-webhook.json`.
 
 Where inotify is not available (macOS), it re-counts every 10 seconds instead.
+
+## Several bots, one doorbell
+
+```toml
+[plugins.grok_bot]
+enabled = true
+agents = ["grok-bot", "runday"]   # one process; each seat has its own <seat>-webhook.env (URL + key)
+alarm_to = "gm"                   # optional: who hears about failing rings and unread mail
+```
+
+- Each POST also carries `ring_id` and the same value in an `Idempotency-Key` header. The same seat and id set always ring with the same id, so a bot can drop a repeat.
+- A seat whose POST keeps failing is tried again with a growing wait (`--retry-s`, doubling up to 60 s). Other seats keep ringing.
+- Every accepted ring is one line in `<data dir>/logs/doorbell-rings.jsonl` (`{ts, agent, ids}`, millisecond times). `scripts/mail_loop_latency.py --ring-log` reads it to time mail, ring, read and reply.
+- With `alarm_to`, that seat gets one message (ids only) when a seat's POST has failed 3 passes in a row. It also gets one message per message still unread 5 minutes after its ring.

@@ -141,7 +141,9 @@ def build_process_table(st: Settings) -> list:
         # Grok Bot webhook: one POST to the bot app's https webhook when its agent has new mail (ids +
         # count only). Off unless [plugins.grok_bot] enabled = true; URL + key in <data>/state/grok-bot-webhook.env.
         ProcEntry("grok_bot_webhook", "service",
-                  [py, str(root / "plugins" / "grok_bot" / "webhook.py"), "--agent", st.grok_bot_agent], cwd,
+                  [py, str(root / "plugins" / "grok_bot" / "webhook.py"),
+                   *(["--alarm-to", st.grok_bot_alarm_to] if st.grok_bot_alarm_to else []),
+                   *[x for ag in st.grok_bot_agents for x in ("--agent", ag)]], cwd,
                   enabled=st.grok_bot_enabled, note="new-mail webhook for an outside Grok Bot ([plugins.grok_bot] enabled)"),
     ]
 
