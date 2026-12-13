@@ -5803,7 +5803,9 @@ def _execute_tool_raw(name, args, user_turns=None):
             return f"Not saved: could not write the spelling list ({e.__class__.__name__})"
         log.info(f"spelling saved: {entry['term']!r} (+{len(added)} heard)")
         also = f" (fixing: {', '.join(entry['heard'])})" if entry["heard"] else ""
-        return f"Spelling saved: {entry['term']}{also}"
+        ignored = [h for h in heard if isinstance(h, str) and h.strip() and not _spelling.valid_heard(h.strip())]
+        skip = f"; not used, too short or too common: {', '.join(ignored)}" if ignored else ""
+        return f"Spelling saved: {entry['term']}{also}{skip}"
 
     elif name == "query_roadmap":
         # Columns per the writer (msg_store.py) and api/src/lib/db.ts, NOT the names this query

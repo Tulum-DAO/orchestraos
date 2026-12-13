@@ -12,7 +12,10 @@
 # `term` is the written form; `heard` are exact mis-hearings (matched whole-word, any case, space or hyphen between
 # words). On top of those a guarded fuzzy match catches a NEW mis-hearing of a known term. Its guards, each there
 # because a looser version rewrote a real phrase in saved calls:
-#   - 1-3 word windows inside one line, never across punctuation, never a single-letter word (spelled-out letters);
+#   - 1-3 word windows inside one line, never across punctuation, never part of an identifier (next to _ @ / or a dot
+#     inside a name), never a single-letter word (spelled-out letters), exact forms included;
+#   - a fuzzy window must look like a name: first word capitalised, and at a sentence start a capital inside a word
+#     ("the marines" or "Marines arrived" never become a 7-letter term one edit away);
 #   - no stopword, no contraction ("what's up" is not a chat app); a trailing possessive 's stays outside the fix;
 #   - same first letter, length within one letter, term of >= 5 letters;
 #   - a single word that extends the term ("orchestral") is an inflection, not a mis-hearing;
@@ -43,6 +46,19 @@ STOP = frozenset({
 _TOKEN = re.compile(r"[^\W_]+(?:['’][^\W_]+)?")
 _GAP = re.compile(r"[ \t]*-?[ \t]*")
 _POSSESSIVE = re.compile(r"['’]s$", re.I)
+_JOINERS = frozenset("_@/\\")
+_SENTENCE_START = re.compile(r"(?:^|[.!?:;]\s*|[\"“(]\s*)$")
+
+
+def _inside_word(text, start, end):
+    """True when [start, end) is part of a longer identifier: next to _ @ / \\ or a dot inside a name (a domain)."""
+    before = text[start - 1] if start > 0 else ""
+    after = text[end] if end < len(text) else ""
+    if before in _JOINERS or after in _JOINERS:
+        return True
+    if after == "." and end + 1 < len(text) and text[end + 1].isalnum():
+        return True
+    return before == "." and start > 1 and text[start - 2].isalnum()
 
 
 def path_for(state_dir):
@@ -137,10 +153,14 @@ class Matcher:
         span = text[start:end]
         if any("'" in w or "’" in w for w in words):      # a contraction is never a name
             return None
+        if _inside_word(text, start, toks[-1][1]):
+            return None
+        multi = len(words) > 1
+        if multi and any(len(x) == 1 for x in words):    # spelled-out letters ("Zor B I X")
+            return None
         k = "".join(key(w) for w in words)
         if not k:
             return None
-        multi = len(words) > 1
         if harvest_term is None:
             found = self.exact.get(k)
             if found:
@@ -149,9 +169,9 @@ class Matcher:
                 if span == term or (own and not multi and not camel):
                     return None                           # already right, or a case-only change to a plain word
                 return start, end, term, 0
-        if multi and any(len(x) == 1 for x in words):    # spelled-out letters
-            return None
         if any(x.casefold() in STOP for x in words):
+            return None
+        if not self._name_shaped(text, start, words):
             return None
         if harvest_term is not None:
             cands = [(key(harvest_term), harvest_term)] if key(harvest_term)[:1] == k[:1] else []
@@ -170,6 +190,16 @@ class Matcher:
             if 0 < d <= limit:
                 return start, end, term, d
         return None
+
+    @staticmethod
+    def _name_shaped(text, start, words):
+        """A fuzzy window must look like a name to the transcriber: its first word capitalised, and at the start of a
+        sentence (where every word is capitalised) a capital inside a word too ("InnoSwift", not "Marines")."""
+        if not words[0][:1].isupper():
+            return False
+        if _SENTENCE_START.search(text[:start]):
+            return any(c.isupper() for w in words for c in w[1:])
+        return True
 
     def apply(self, text):
         """`text` with every known mis-hearing replaced by its term; unchanged when nothing matches."""
@@ -207,11 +237,12 @@ def harvest(rows, term, known=()):
 
 
 def valid_heard(form):
-    """A heard form worth keeping: some letters, at most MAX_WINDOW words, and not one short or common word."""
+    """A heard form worth keeping: some letters, at most MAX_WINDOW words, no stopword alone, and no single word under
+    3 letters (an explicitly given short alias like "Veks" is kept: it only ever matches exactly)."""
     words = _TOKEN.findall(form or "")
     if not words or len(words) > MAX_WINDOW or len(form) > 60:
         return False
-    if len(words) == 1 and (len(key(words[0])) < FUZZY_MIN_LEN or words[0].casefold() in STOP):
+    if len(words) == 1 and (len(key(words[0])) < 3 or words[0].casefold() in STOP):
         return False
     return not all(w.casefold() in STOP for w in words)
 

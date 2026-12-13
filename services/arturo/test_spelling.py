@@ -10,6 +10,9 @@ from services.arturo import spelling
 ENTRIES = [{"term": "Quelbrix", "heard": ["Kwel Bricks"]}, {"term": "ZorTek", "heard": []}]
 
 
+ENTRIES = ENTRIES + [{"term": "Mariner", "heard": []}]
+
+
 def fix(text, entries=ENTRIES):
     return spelling.apply(text, entries)
 
@@ -49,6 +52,8 @@ def test_a_plain_word_term_is_never_capitalised_by_itself():
     ("then Quell Brix again", "then Quelbrix again"),                # a NEW two-word variant, 1 edit
     ("then Quelbrik again", "then Quelbrix again"),                  # one word, 1 edit, term of 8 letters
     ("then Qeulbrix again", "then Quelbrix again"),                  # adjacent swap counts as 1
+    ("so. Then QuellBrix again", "so. Then Quelbrix again"),         # a sentence start with an inner capital
+    ("we met Marinor today", "we met Mariner today"),
 ])
 def test_a_new_variant_one_edit_away_is_fixed(text, want):
     assert fix(text) == want
@@ -57,10 +62,16 @@ def test_a_new_variant_one_edit_away_is_fixed(text, want):
 @pytest.mark.parametrize("text,entries", [
     ("Qual Brax", ENTRIES),                                          # 2 edits: only a harvested form fixes it
     ("what's up with it", [{"term": "WhatsUpp", "heard": []}]),     # a contraction is never a name
-    ("we notify them", [{"term": "Netlify", "heard": []}]),          # one word 2 edits away
-    ("the codes were coded", [{"term": "Codex", "heard": []}]),      # short term: no one-word fuzzy
+    ("we notify them", [{"term": "Notefly", "heard": []}]),          # one word 2 edits away
+    ("the Codes were Coded", [{"term": "Codez", "heard": []}]),      # short term: no one-word fuzzy
+    ("the marines arrived", [{"term": "Mariner", "heard": []}]),     # a lower-case word is not a name
+    ("Marines arrived.", [{"term": "Mariner", "heard": []}]),        # nor a capital that only starts the sentence
+    ("Quell Brix is it", ENTRIES),                                   # (same rule for a two-word window)
     ("an orchestral piece", [{"term": "Orchestra", "heard": []}]),   # an inflection, not a mis-hearing
     ("the Quel B R I X", ENTRIES),                                   # spelled-out letters
+    ("zor te k and Quel B Rix", ENTRIES),                            # ... even when they spell an exact form
+    ("see foo_zortek_bar and a/zortek", ENTRIES),                    # never part of an identifier
+    ("mail me at zortek.example", ENTRIES),                          # or a dotted name
     ("to Quelbrixes", ENTRIES),                                      # the term extended
     ("the Bricks of Quel", ENTRIES),                                 # wrong order
 ])
@@ -68,10 +79,12 @@ def test_the_guards_hold(text, entries):
     assert fix(text, entries) == text
 
 
-def test_a_short_term_gets_exact_forms_only():
+def test_a_short_term_gets_exact_forms_only(tmp_path):
     e = [{"term": "Vex", "heard": ["Vecks"]}]
     assert fix("call Vecks now", e) == "call Vex now"
     assert fix("call Veks now", e) == "call Veks now"
+    entry, added = spelling.save_entry(spelling.path_for(tmp_path), "Vex", heard=["Veks", "it", "ab"])
+    assert added == ["Veks"]                                         # an explicit short alias is kept; 'it'/'ab' not
 
 
 def test_overlaps_take_the_closest_and_shortest_match():
@@ -80,7 +93,7 @@ def test_overlaps_take_the_closest_and_shortest_match():
 
 # ---- harvest ----------------------------------------------------------------------------------------------------------
 def test_harvest_collects_two_edit_variants_from_the_call_and_skips_known_ones():
-    rows = ["we use Qual Brax for that", "Quel Brix", "Kwel Bricks", "what's up", "Quell Brix today"]
+    rows = ["we use Qual Brax for that", "Quel Brix", "Kwel Bricks", "what's up", "and Quell Brix today"]
     got = spelling.harvest(rows, "Quelbrix", known=["Kwel Bricks"])
     assert got == ["Qual Brax", "Quell Brix"]                         # split term itself is implied, not harvested
 
@@ -92,8 +105,8 @@ def test_harvest_never_takes_a_stopword_window_or_another_word():
 # ---- the file ---------------------------------------------------------------------------------------------------------
 def test_save_entry_merges_by_key_and_writes_atomically(tmp_path):
     p = spelling.path_for(tmp_path)
-    e, added = spelling.save_entry(p, "Quelbrix", heard=["Kwel Bricks", "busy", "Quelbrix"], note="one word")
-    assert added == ["Kwel Bricks"]                                  # a short common word and the term are refused
+    e, added = spelling.save_entry(p, "Quelbrix", heard=["Kwel Bricks", "the", "Quelbrix"], note="one word")
+    assert added == ["Kwel Bricks"]                                  # a stopword and the term itself are refused
     e, added = spelling.save_entry(p, "QuelBrix", heard=["Kwel Bricks", "Qual Brax"])
     assert added == ["Qual Brax"] and e["term"] == "QuelBrix"        # the newest written form wins
     data = json.loads(p.read_text())

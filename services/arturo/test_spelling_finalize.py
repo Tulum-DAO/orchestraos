@@ -60,6 +60,9 @@ def test_set_spelling_refuses_an_unusable_term_and_finalize_without_a_lexicon_ch
     m = _load_proxy(scratch, lex_path)
     assert m.execute_tool("set_spelling", {"term": "  "}).startswith("Not saved: ")
     assert not lex_path.exists()
+    assert m.execute_tool("set_spelling", {"term": "Vex", "heard": ["Veks", "the"]}) == \
+        "Spelling saved: Vex (fixing: Veks); not used, too short or too common: the"
+    lex_path.unlink()                                                # finalize below runs with no lexicon at all
     _journal(scratch, [{"role": "user", "text": "we use Qual Brax", "ts": 1001.0}])
     assert m.finalize_from_client(client_call_id="vc_client_spell01") is True
     j = json.loads((scratch / "vc_client_spell01.json").read_text())

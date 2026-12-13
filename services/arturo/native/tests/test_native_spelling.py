@@ -64,7 +64,6 @@ def _transcripts(got):
 def test_after_one_correction_every_later_frame_shows_the_spelling_even_a_new_mishearing(tmp_path, monkeypatch):
     lex_path = spelling.path_for(tmp_path)
     ex = SpellingExecutor(lex_path)
-    marks = {}
 
     async def script(ws, p):
         p.push({"type": "session.started"})
@@ -75,8 +74,9 @@ def test_after_one_correction_every_later_frame_shows_the_spelling_even_a_new_mi
         _say_user(p, "it's one word, Q U E L B R I X")
         _set_spelling(p, "call_S", {"term": TERM, "note": "one word"})
         assert await _until(lambda: any(f["type"] == "response.item.create" for f in p.sent))
+        # the harvest runs on a worker: the term itself shows at once, the harvested "Qual Brax" once it lands
+        assert await _until(lambda: lex_path.exists() and "Qual Brax" in lex_path.read_text())
         await asyncio.sleep(0.1)
-        marks["after"] = True                                   # every frame from here on is after the correction
         _say_arturo(p, " Saved: Quel Brix.")                   # Arturo still writing it wrong
         await asyncio.sleep(0.2)
         _say_user(p, "so Qual Brax again")                     # the same mis-hearing (harvested from the first line)
@@ -124,7 +124,7 @@ def test_the_next_call_starts_with_the_spelling(tmp_path, monkeypatch):
         p.push({"type": "session.started"})
         _say_user(p, "Qual Brax first thing")
         await asyncio.sleep(0.2)
-        _say_arturo(p, "Quell Brix, sure.")
+        _say_arturo(p, "Sure, Quell Brix it is.")
         await asyncio.sleep(0.3)
 
     async def go():
@@ -138,7 +138,7 @@ def test_the_next_call_starts_with_the_spelling(tmp_path, monkeypatch):
     got, p = _run(go())
     texts = [m["text"] for m in _transcripts(got)]
     assert texts[0] == "Quelbrix first thing"
-    assert any(t.startswith("Quelbrix, sure.") for t in texts)
+    assert any(t.startswith("Sure, Quelbrix it is.") for t in texts)
     assert "Quelbrix (one word)" in p.sent[0]["session"]["instructions"]
     assert p.sent[0]["session"]["instructions"].rstrip().split("\n\n")[-1].startswith("START:")
 

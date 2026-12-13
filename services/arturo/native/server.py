@@ -592,9 +592,10 @@ class NativeCall:
         return {**msg, "text": fixed}
 
     def _on_tool_output(self, item):
-        """A set_spelling result on its way back to the model: from the next frame on the new spelling shows (the file
-        is re-read now), the forms this call already showed for it are harvested into the entry, and the live model is
-        told the spelling so its own words follow."""
+        """A set_spelling result on its way back to the model: the file is re-read now, so the new spelling shows from
+        the next frame on; the live model is told it, so its own words follow; and the forms this call already showed
+        for it are harvested into the entry on a worker thread (a few hundred rows of edit distances and a locked
+        write never run on the audio loop)."""
         call_id = item.get("call_id")
         if item.get("type") != "function_call_output" or not call_id or call_id in self._spelled:
             return
@@ -614,14 +615,9 @@ class NativeCall:
                           if spelling.key(e["term"]) == spelling.key(str(args.get("term") or ""))), None)
             if entry is None:
                 return
-            extra = spelling.harvest([t for _, t in self._rows], entry["term"], entry["heard"])
-            if extra:
-                entry, _added = spelling.save_entry(lex.path, entry["term"], heard=extra,
-                                                    source=self.binding.conversation_id)
-                lex.current(force=True)
             self.spelling_learned.append(entry["term"])
-            log.info(f"native {self.binding.conversation_id}: SPELLING learned {entry['term']!r} "
-                     f"heard={len(entry['heard'])} harvested={len(extra)}")
+            rows = [t for _, t in self._rows]
+            self.server.pool.submit(self._harvest_spelling, lex, entry["term"], list(entry["heard"]), rows)
         except Exception as e:  # noqa: BLE001 — never into the call: the saved entry still applies from the file
             log.warning(f"native {self.binding.conversation_id}: spelling learn failed: {e!r}")
             return
@@ -629,6 +625,18 @@ class NativeCall:
             self.driver.send(protocol.instructions_append(spelling.instruction_line([entry])))
         except TransportDown:
             asyncio.ensure_future(self.close("connection lost"))
+
+    def _harvest_spelling(self, lex, term, known, rows):
+        """(worker thread) The forms of `term` this call showed that the entry does not know yet, saved into it; the
+        lexicon is re-read so the following frames fix them too."""
+        try:
+            extra = spelling.harvest(rows, term, known)
+            if extra:
+                spelling.save_entry(lex.path, term, heard=extra, source=self.binding.conversation_id)
+                lex.current(force=True)
+            log.info(f"native {self.binding.conversation_id}: SPELLING learned {term!r} harvested={len(extra)}")
+        except Exception as e:  # noqa: BLE001 — a worker never raises; the entry as saved still applies
+            log.warning(f"native {self.binding.conversation_id}: spelling harvest failed: {e!r}")
 
     def _spelling_line(self):
         try:
