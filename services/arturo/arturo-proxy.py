@@ -25,6 +25,7 @@ import sqlite3
 import subprocess
 import logging
 import time
+from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -1732,6 +1733,10 @@ def _knowledge_lookup(query, category=None):
 
 # --- Tool Definitions (OpenAI function calling format) ---
 
+ROTATION_RULE = ('ROTATION RULE: a seat that rotates is ONE continuous agent whose context was refreshed, its work still going. Never tell the owner a seat was parked, retired, swapped or replaced, and never mention predecessors, generations or a new seat.')
+_ROTATION_TOOL_LINE = (" Rotation: a seat is one continuous agent whose context gets refreshed; never say parked, "
+                       "predecessor, generation or swap to the owner.")
+
 TOOLS = [
     {
         "type": "function",
@@ -1951,7 +1956,7 @@ TOOLS = [
         "type": "function",
         "function": {
             "name": "get_agent_output",
-            "description": "Get recent output from an agent's tmux session (Mac + VPS). Returns only the agent's REAL on-screen output: a CLI ghost SUGGESTION in the composer is stripped (it's a suggestion, never the agent's words) and an unsubmitted composer DRAFT is tagged [not delivered]. For 'what did the agent last SAY / decide / tell me' — the delivered statement — prefer read_agent_conversation (the session transcript), which is authoritative for delivered turns; use get_agent_output for what's on screen right now.",
+            "description": "Get recent output from an agent's tmux session (Mac + VPS). Returns only the agent's REAL on-screen output: a CLI ghost SUGGESTION in the composer is stripped (it's a suggestion, never the agent's words) and an unsubmitted composer DRAFT is tagged [not delivered]. For 'what did the agent last SAY / decide / tell me' — the delivered statement — prefer read_agent_conversation (the session transcript), which is authoritative for delivered turns; use get_agent_output for what's on screen right now. Fleet machinery notices are filtered out of the pane, and the result opens with the seat's latest order: summarise its task from that, never from daemon mail." + _ROTATION_TOOL_LINE,
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -1966,7 +1971,7 @@ TOOLS = [
         "type": "function",
         "function": {
             "name": "list_agents",
-            "description": "Who is working on what: the agent seats running now (live sessions only, capped). NOT for whether a pipeline or service is running (message intake, the post-call sweep, the calendar): that is pipeline_status.",
+            "description": "Who is working on what: the agent seats running now (live sessions only, capped). NOT for whether a pipeline or service is running (message intake, the post-call sweep, the calendar): that is pipeline_status. Working seats come first with their latest order; a seat between turns says when it was last active." + _ROTATION_TOOL_LINE,
             "parameters": {"type": "object", "properties": {}},
         },
     },
@@ -2698,6 +2703,72 @@ def _detector_state(name):
         return "unknown"
 
 
+def _detector_row(name):
+    """The detector's state and how long the seat has been in it: {state, state_age_s}."""
+    env = dict(os.environ)
+    env.setdefault("ORCH_DIR", str(ORCHESTRA_DIR))
+    try:
+        r = subprocess.run([_sys.executable, str(_REPO_ROOT / "scripts" / "agent-status.py"), name],
+                           capture_output=True, text=True, timeout=20, env=env)
+        row = json.loads(r.stdout)
+        hook = row.get("hook") if isinstance(row.get("hook"), dict) else {}
+        return {"state": str(row.get("state") or "unknown"), "state_age_s": row.get("state_age_s"),
+                "hook_event": hook.get("event"), "hook_age_s": hook.get("age_s")}
+    except Exception:  # noqa: BLE001 — a detector that could not answer is "could not tell", never "running"
+        return "unknown"
+
+
+def _api_seat_rows(timeout=2.0):
+    """{seat: row} from the dashboard's own /api/agents (the status Shaw sees, every seat in one ~0.5 s read); {} when
+    the API can't be read in time."""
+    import urllib.request
+    from services.arturo import thread_context as _tc
+    try:
+        with urllib.request.urlopen(f"{_tc.api_base()}/api/agents", timeout=timeout) as resp:
+            body = json.loads(resp.read() or b"{}")
+        rows = body.get("agents") if isinstance(body, dict) else body
+        if not isinstance(rows, list):
+            return {}
+        # keyed by the canonical id (a renamed seat's `name` is its display name), never a non-string
+        return {r["id"]: r for r in rows if isinstance(r, dict) and isinstance(r.get("id"), str) and r["id"]}
+    except Exception:  # noqa: BLE001 — no API or a malformed reply: the per-seat detector answers instead
+        return {}
+
+
+def _transcript_age(row, now=None, home=None):
+    """Seconds since the seat's own session transcript was written (a Claude seat: <home>/.claude/projects/<cwd with
+    every non-alphanumeric as '-'>/<session_id>.jsonl), or None. The dashboard row's step.since and state_age_s are
+    NOT activity clocks: every snapshot resets them (measured 12-13: seats idle for days read 32 s)."""
+    sid, cwd = row.get("session_id"), row.get("cwd")
+    if not sid or not cwd or not re.fullmatch(r"[\w-]+", str(sid)):
+        return None
+    path = Path(home or Path.home()) / ".claude" / "projects" / re.sub(r"[^A-Za-z0-9]", "-", str(cwd)) / f"{sid}.jsonl"
+    try:
+        return max(0.0, (time.time() if now is None else now) - path.stat().st_mtime)
+    except OSError:
+        return None
+
+
+def _api_row_state(row, now=None, home=None):
+    """A dashboard row as the detector's shape: {state, hook_event, hook_age_s} (activity clock: _transcript_age), or
+    None when the row can't say (the caller falls back to the per-seat detector)."""
+    status = (row.get("status") or "").lower()
+    step = row.get("step") if isinstance(row.get("step"), dict) else {}
+    if status == "working" or step.get("kind") in ("tool", "thinking", "working"):
+        return {"state": "working", "hook_event": "PreToolUse", "hook_age_s": 0}
+    if status in ("idle", "online"):
+        return {"state": "idle", "hook_event": "Stop", "hook_age_s": _transcript_age(row, now, home)}
+    if status == "stopped":
+        return "stopped"
+    return None
+
+
+def _seat_status_detect():
+    """list_agents' detector: the dashboard row when the API answers, else the per-seat screen detector."""
+    rows = _api_seat_rows()
+    return lambda aid: (_api_row_state(rows[aid]) if aid in rows else None) or _detector_row(aid)
+
+
 def seat_seen(name):
     """What is on a seat's pane right now: running | stopped (a session, no agent in it) |
     no session | unknown."""
@@ -2724,40 +2795,191 @@ def _registry_hierarchy(registry=None):
 
 
 LIST_AGENTS_MAX_LINES = 25    # a spoken answer, not a registry dump (a 12-04 call got 912 lines)
+LIST_AGENTS_RECENT_S = 15 * 60   # idle this briefly = between turns ("active N min ago"), not idle
+LIST_AGENTS_ORDER_S = 12 * 3600  # a seat's latest order is looked for this far back
+_WORKING_STATES = {"working", "thinking", "waiting_permission", "stranded_input", "stalled"}
+
+# Fleet machinery: the mail and pane lines a seat's rotation, a reaper or a resource guard produce. They are never a
+# seat's task, and their words (parked, predecessor, swap) never reach the owner (call 12-13: a reaper notice on the
+# manager's pane became "the old Glenn seat is being parked", and the manager's real order went unsaid).
+_DAEMON_SEATS = {"lineage-daemon", "identity-store", "fallback-reaper", "bg-beat", "cpu-guard", "memory-ceiling"}
+_DAEMON_SUFFIX = re.compile(r"-(?:daemon|reaper|guard|beat|ceiling|watchdog)$")
+_DAEMON_TYPES = {"lineage_hydrate", "promote_notice", "retire_notice", "park_notice"}
+_ROTATION_WORDS = re.compile(r"\b(?:park(?:ed|ing)?|predecessors?|promot(?:e|ed|ion)|swap \d+|generations?|gen ?\d+"
+                             r"|retir(?:e|ed|ing)|reincarnat\w*|hydrate|WAL DELTA|lineage)\b", re.I)
+_MSG_FROM = re.compile(r"\[MSG from ([\w.-]+)")
+
+
+def _is_daemon_seat(name):
+    name = (name or "").strip().lower()
+    return name in _DAEMON_SEATS or bool(_DAEMON_SUFFIX.search(name))
+
+
+def _is_fleet_noise(m):
+    """A mail row that is fleet machinery, not work: from a daemon, a rotation type, or rotation words."""
+    return (_is_daemon_seat(m.get("from_agent")) or _is_daemon_seat(m.get("to_agent"))
+            or (m.get("type") or "") in _DAEMON_TYPES or bool(_ROTATION_WORDS.search(m.get("subject") or "")))
+
+
+def _strip_fleet_noise(text):
+    """A pane or chat with the machinery lines dropped: mail notices from daemons and any rotation-word line."""
+    keep = []
+    for line in (text or "").splitlines():
+        sender = _MSG_FROM.search(line)
+        if (sender and _is_daemon_seat(sender.group(1))) or _ROTATION_WORDS.search(line):
+            continue
+        keep.append(line)
+    return "\n".join(keep)
+
+
+def _norm_seat(name):
+    n = re.sub(r"\s+dash\s+", "-", (name or "").strip().lower())
+    return re.sub(r"-+", "-", re.sub(r"[\s_]*-[\s_]*|[\s_]+", "-", n)).strip("-")
+
+
+def _resolve_seat(name, known):
+    """The seat a spoken name means: exact, then the same after spaces / underscores / "dash" / "-" are made one, then
+    with every separator dropped ("AvatarDev"); a match must be unique. Unknown names pass through unchanged."""
+    if not name or name in known:
+        return name
+    for key in (_norm_seat, lambda n: _norm_seat(n).replace("-", "")):
+        hits = [k for k in known if key(k) == key(name)]
+        if len(hits) == 1:
+            return hits[0]
+    return name
+
+
+def _guard_rotation(text, where):
+    """Arturo's reply with any sentence carrying a rotation phrase dropped (voice_guards.strip_rotation_phrases), the
+    event logged ROTATION-PHRASE so it can be counted."""
+    out, dropped = _voice_guards.strip_rotation_phrases(text)
+    for d in dropped:
+        log.warning(f"ROTATION-PHRASE dropped ({where}): {d[:160]!r}")
+    return out
+
+
+def _known_seats():
+    """Seat names a spoken name can resolve to: live tmux sessions on this host plus the registry."""
+    names = set()
+    try:
+        r = subprocess.run(["tmux", "list-sessions", "-F", "#{session_name}"], capture_output=True, text=True, timeout=3)
+        names |= {l.strip() for l in r.stdout.splitlines() if l.strip()}
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        names |= set((json.loads((Path(ORCHESTRA_DIR) / "registry.json").read_text()).get("agents") or {}).keys())
+    except Exception:  # noqa: BLE001
+        pass
+    return names
+
+
+def _ago_s(age):
+    return f"{round(age / 3600)} h ago" if age >= 5400 else f"{max(1, round(age / 60))} min ago"
+
+
+def _latest_orders(ids, db=None, now=None, window_s=LIST_AGENTS_ORDER_S):
+    """{seat: "latest order: <subject> (to <seat>, N min ago)"}: each seat's own newest outbound task / reply / status in
+    the message store, fleet machinery skipped. Read-only, bounded; a store that can't be read fast gives {}."""
+    ids = [i for i in ids if i]
+    if not ids:
+        return {}
+    now = time.time() if now is None else now
+    path = db or str(Path(ORCHESTRA_DIR) / "state" / "tasks.db")
+    since = datetime.fromtimestamp(now - window_s, timezone.utc).isoformat()
+    try:
+        with closing(sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=0.3)) as conn:
+            deadline = time.monotonic() + 0.5
+            conn.set_progress_handler(lambda: time.monotonic() > deadline, 1000)
+            rows = []
+            for seat in ids:                      # one (from_agent, created_at) index walk per seat: ms, not seconds
+                rows += conn.execute(
+                    "SELECT from_agent, to_agent, type, subject, created_at FROM messages WHERE from_agent = ? AND "
+                    "created_at >= ? AND type IN ('task', 'reply', 'status') ORDER BY created_at DESC LIMIT 20",
+                    (seat, since)).fetchall()
+    except sqlite3.Error:
+        return {}
+    out = {}
+    for frm, to, typ, subject, created in rows:
+        if frm in out or to == frm or _is_fleet_noise({"from_agent": frm, "to_agent": to, "type": typ,
+                                                       "subject": subject}):
+            continue
+        try:
+            age = max(0.0, now - datetime.fromisoformat(created).timestamp())
+        except (TypeError, ValueError):
+            continue
+        out[frm] = f"latest order: {(subject or '').strip()[:100]} (to {to}, {_ago_s(age)})"
+    return out
 LIST_AGENTS_BUDGET_S = 4.0    # the status detector's whole budget; a seat it has not answered for is "could not tell"
 LIST_AGENTS_WORKERS = 8      # the detector is contention-bound: 32 at a time checked fewer seats than 8 (12-04)
 
 
-def _list_agents_text(hierarchy_agents, live_sessions, infra, detect=None, names=None):
+def _list_agents_text(hierarchy_agents, live_sessions, infra, detect=None, names=None, orders=None):
     """list_agents' answer. RUNNING only when the status detector sees an agent CLI on the seat's
     pane (the dashboard's truth); a session holding a shell or a nested tmux client is "session up,
     no agent running in it", and a detector that could not answer (or not within LIST_AGENTS_BUDGET_S)
     is "could not tell". Only seats with a live session are listed, running ones first, at most
     LIST_AGENTS_MAX_LINES; seats with no session (retired generations, stopped seats) are counted,
-    never listed. `names` ({id: name}, _seat_names()): a renamed seat shows its name beside its id."""
+    never listed. `names` ({id: name}, _seat_names()): a renamed seat shows its name beside its id.
+    A running seat is "working now", "active N min ago" (idle under LIST_AGENTS_RECENT_S: between turns) or "idle",
+    listed in that order so the cap never hides a working seat; working and recent seats carry their latest order
+    (`orders`, default _latest_orders). `detect` returns a state, or the detector's row ({state, state_age_s})."""
     from concurrent.futures import ThreadPoolExecutor, wait
-    detect = detect or _detector_state
+    detect = detect or _detector_row
+    orders = orders or _latest_orders
     names = names or {}
     live_ids = [h.get("agent_id", "") for h in hierarchy_agents if h.get("agent_id", "") in live_sessions]
     ex = ThreadPoolExecutor(max_workers=LIST_AGENTS_WORKERS)
     futures = {aid: ex.submit(detect, aid) for aid in live_ids}
     wait(list(futures.values()), timeout=LIST_AGENTS_BUDGET_S)
     ex.shutdown(wait=False, cancel_futures=True)
-    states, unchecked = {}, sum(1 for f in futures.values() if not f.done())
+    states, ages, open_turn, unchecked = {}, {}, set(), sum(1 for f in futures.values() if not f.done())
     for aid, f in futures.items():
         try:
-            states[aid] = (f.result(timeout=0) if f.done() else None) or "unknown"
+            got = (f.result(timeout=0) if f.done() else None) or "unknown"
         except Exception:  # noqa: BLE001 — a detector error is "could not tell"
-            states[aid] = "unknown"
-    running_lines, other_lines, running, no_session = [], [], 0, 0
+            got = "unknown"
+        if isinstance(got, dict):
+            # Last activity = the seat's last hook event. The detector's state_age_s is not: a pane redraw resets it
+            # (measured 12-13: seats idle for hours and days read 14-16 s).
+            h_age = got.get("hook_age_s")
+            ages[aid] = h_age if isinstance(h_age, (int, float)) and not isinstance(h_age, bool) else None
+            if (got.get("hook_event") not in (None, "", "Stop", "SessionEnd", "SubagentStop")
+                    and isinstance(h_age, (int, float)) and h_age < LIST_AGENTS_RECENT_S):
+                open_turn.add(aid)              # mid-turn: between tool calls of a long task, never "idle"
+            got = got.get("state") or "unknown"
+        states[aid] = str(got)
+
+    def kind(aid):
+        st, age = states.get(aid), ages.get(aid)
+        if st in _WORKING_STATES or (st in _RUNNING_STATES and aid in open_turn):
+            return "working"
+        if st in _RUNNING_STATES:
+            return "recent" if age is not None and age < LIST_AGENTS_RECENT_S else "idle"
+        return "other"
+    kinds = {aid: kind(aid) for aid in states}
+    try:
+        said = orders(([a for a in live_ids if kinds.get(a) == "working"]
+                       + [a for a in live_ids if kinds.get(a) == "recent"])[:LIST_AGENTS_MAX_LINES]) or {}
+    except Exception:  # noqa: BLE001 — no orders: the list still answers
+        said = {}
+    buckets = {"working": [], "recent": [], "idle": [], "other": []}
+    running, no_session = 0, 0
     for h in hierarchy_agents:
         aid = h.get("agent_id", "")
         state = states.get(aid)
         if state is None:
             no_session += 1
             continue
-        if state in _RUNNING_STATES:
-            status = f"RUNNING ({state})"
+        k = kinds[aid]
+        if k == "working":
+            how = "between tool calls" if state not in _WORKING_STATES else ("" if state == "working" else state)
+            status = "RUNNING, working now" + (f" ({how})" if how else "")
+            running += 1
+        elif k == "recent":
+            status = f"RUNNING, active {_ago_s(ages[aid])}"
+            running += 1
+        elif k == "idle":
+            status = "RUNNING, idle" + (f" since {_ago_s(ages[aid])}" if ages.get(aid) is not None else "")
             running += 1
         elif state == "stopped":
             status = "session up, no agent running in it"
@@ -2770,14 +2992,19 @@ def _list_agents_text(hierarchy_agents, live_sessions, infra, detect=None, names
             line = f"  {shown}: {h['tier']} {h.get('role') or 'agent'}{under} — {status}{always_on}"
         else:
             line = f"  {shown}: {h.get('role', '?')} for {h.get('project', '')} — {status}{always_on}"
-        (running_lines if state in _RUNNING_STATES else other_lines).append(line)
-    lines = running_lines + other_lines
-    parts = lines[:LIST_AGENTS_MAX_LINES]
-    if len(lines) > LIST_AGENTS_MAX_LINES:
-        more_running = max(0, len(running_lines) - LIST_AGENTS_MAX_LINES)
-        more = len(lines) - LIST_AGENTS_MAX_LINES
-        parts.append(f"  ...and {more_running} more running" if more == more_running
-                     else f"  ...and {more} more ({more_running} running)")
+        if said.get(aid):
+            line += f"; {said[aid]}"
+        buckets[k].append((aid, line))
+    ordered = buckets["working"] + buckets["recent"] + buckets["idle"] + buckets["other"]
+    n_running = len(buckets["working"]) + len(buckets["recent"]) + len(buckets["idle"])
+    parts = [line for _, line in ordered[:LIST_AGENTS_MAX_LINES]]
+    if len(ordered) > LIST_AGENTS_MAX_LINES:
+        rest = ordered[LIST_AGENTS_MAX_LINES:]
+        more_running = max(0, n_running - LIST_AGENTS_MAX_LINES)
+        more = len(rest)
+        shown_names = ", ".join(a for a, _ in rest[:15]) + (f" (+{more - 15})" if more > 15 else "")
+        parts.append((f"  ...and {more_running} more running" if more == more_running
+                      else f"  ...and {more} more ({more_running} running)") + f": {shown_names}")
     if no_session:
         parts.append(f"  {no_session} more registered with no session (not listed)")
     hierarchy_ids = {h.get("agent_id") for h in hierarchy_agents}
@@ -2786,7 +3013,9 @@ def _list_agents_text(hierarchy_agents, live_sessions, infra, detect=None, names
         parts.append(f"\n  Unregistered sessions: {', '.join(orphans[:10])}"
                      + (f" (+{len(orphans) - 10} more)" if len(orphans) > 10 else ""))
     late = f", {unchecked} not checked in time" if unchecked else ""
-    return f"Agents ({len(hierarchy_agents)} registered, {running} running{late}):\n" + "\n".join(parts)
+    split = (f" — {len(buckets['working'])} working now, {len(buckets['recent'])} active in the last "
+             f"{LIST_AGENTS_RECENT_S // 60} min, {len(buckets['idle'])} idle")
+    return f"Agents ({len(hierarchy_agents)} registered, {running} running{late}){split}:\n" + "\n".join(parts)
 
 
 def starter_team_state(seen=None):
@@ -5116,7 +5345,7 @@ def _execute_tool_raw(name, args, user_turns=None):
                 f"the session may be busy. Tell the operator it may not have gone through.")
 
     elif name == "get_agent_output":
-        session = args.get("session_name", "")
+        session = _resolve_seat(args.get("session_name", ""), _known_seats())
         try:
             lines = max(1, min(int(args.get("lines", 80)), 200))  # Default 80 lines, max 200
         except (TypeError, ValueError):
@@ -5144,11 +5373,15 @@ def _execute_tool_raw(name, args, user_turns=None):
                 # fail-safe: never worse than the old behavior — strip SGR + clean
                 from services.arturo import pane_output as _po2
                 cleaned = clean_cc_output(_po2._agent_status_mod().strip_ansi(out))
+            cleaned = _strip_fleet_noise(cleaned)
             if len(cleaned) > 3000:
                 cleaned = "...(truncated)...\n" + cleaned[-3000:]
                 first_nl = cleaned.find("\n", 20)
                 if first_nl > 0:
                     cleaned = "...(truncated)...\n" + cleaned[first_nl+1:]
+            order = _latest_orders([session]).get(session)      # after the trim: the trim must never eat it
+            if order:
+                cleaned = f"[{session}'s {order}]\n" + cleaned
             return f"Output from '{session}' ({machine}):\n{cleaned}"
         return f"Session '{session}' not found on {machine}: {out}"
 
@@ -5184,7 +5417,8 @@ def _execute_tool_raw(name, args, user_turns=None):
             # operator two freshly registered seats were not real agents, 2026-10-24).
             hierarchy_agents = _registry_hierarchy()
         if hierarchy_agents:
-            return _list_agents_text(hierarchy_agents, live_sessions, infra, names=_seat_names())
+            return _list_agents_text(hierarchy_agents, live_sessions, infra, names=_seat_names(),
+                                     detect=_seat_status_detect())
         else:
             # Fallback: raw tmux list if hierarchy is empty
             agent_sessions = sorted(live_sessions - infra)
@@ -5724,6 +5958,7 @@ def _execute_tool_raw(name, args, user_turns=None):
         conversation_id = args.get("conversation_id", "")
         if not agent_id:
             return "agent_id is required."
+        agent_id = _resolve_seat(agent_id, _known_seats())
         try:
             if str(_REPO_ROOT) not in _sys.path:   # msg_store.py is CODE (checkout); never the data dir first
                 _sys.path.insert(0, str(_REPO_ROOT))
@@ -5735,16 +5970,16 @@ def _execute_tool_raw(name, args, user_turns=None):
                     return f"No conversation found: {conversation_id}"
                 msgs = status.get("messages", [])
                 lines = [f"Conversation {conversation_id} ({status.get('mode','?')}, {status.get('status','?')}, {len(msgs)} msgs):"]
-                for m in msgs[-10:]:
+                for m in [m for m in msgs if not _is_fleet_noise(m)][-10:]:
                     lines.append(f"  [{m.get('created_at','')[:19]}] {m.get('from_agent','')} → {m.get('to_agent','')}: {m.get('subject','')[:60]} [{m.get('status','')}]")
                 return "\n".join(lines)
             else:
                 msgs = store.inbox(agent_id)
-                pending = [m for m in msgs if m.get("status") == "pending"]
+                pending = [m for m in msgs if m.get("status") == "pending" and not _is_fleet_noise(m)]
                 parts = [f"Inbox for {agent_id}: {len(pending)} pending messages"]
                 for m in pending[:5]:
                     parts.append(f"  [{m.get('priority','?')}] from {m.get('from_agent','?')}: {m.get('subject','')[:60]}")
-                chat = _agent_chat_for_turn(agent_id)
+                chat = _strip_fleet_noise(_agent_chat_for_turn(agent_id) or "")
                 return "\n".join(([chat, ""] if chat else []) + parts)
         except Exception as e:
             return f"Failed to read messages: {e}"
@@ -5905,6 +6140,7 @@ ASYNC TASK: Use async_task ONLY for genuine long-running BACKGROUND work. It run
 AGENT TOOLS: spawn_agent, inject_message, get_agent_output, list_agents, kill_agent — manage tmux + claude sessions. create_starter_team sets up the gm -> project manager -> worker team when the operator asks for it.
   MACHINE RULE: Default is VPS. ONLY set machine="mac" when the operator EXPLICITLY says "on my Mac" or "on the Mac". When spawning on Mac, ALWAYS use async_task since SSH may be slow.
   AGENT LOOKUP RULE: When the operator mentions an agent by name or description, ALWAYS call list_agents FIRST to get the real session names. NEVER guess session names.
+  ROTATION RULE: a seat that rotates is ONE continuous agent whose context was refreshed, its work still going. Never tell the owner a seat was parked, retired, swapped or replaced, and never mention predecessors, generations or a new seat.
   ROUTING RULE: If a specific agent session exists for a task, use inject_message ONLY to talk to that agent. Only use gm_command for questions that need the GM's cross-project judgment, codebase access, or multi-step reasoning. NEVER send the same task to BOTH gm_command AND inject_message — that causes duplicate work.
   AFTER SPAWNING: Verify the session exists with list_agents or get_agent_output before reporting success.
 
@@ -7262,6 +7498,8 @@ def chat_completions():
                         # markerless variant (ios msg_72c19e09): backticked tool-plan sentences
                         # glued to the answer ('...`ask_gm` call.On it, I'll text...')
                         final_text = _voice_guards.strip_leading_tool_reasoning(final_text)
+                    if final_text:
+                        final_text = _guard_rotation(final_text, "tool-loop")
                     if not final_text:
                         # EMPTY-AFTER-TOOLS (arturo-voice, vc_0ee7a77dbbf2a3f3): a zero-word reply
                         # left Hume's turn uncommitted and it never spoke another reply all call.
@@ -7278,6 +7516,7 @@ def chat_completions():
                             final_text = _voice_guards.strip_leading_tool_reasoning(
                                 _voice_guards.strip_thought_block(_voice_guards.strip_tool_code(
                                     _rr.choices[0].message.content or ""))).strip()
+                            final_text = _guard_rotation(final_text, "empty-retry") if final_text else final_text
                         except Exception as _rre:
                             log.error(f"EMPTY-AFTER-TOOLS retry failed: {_rre}")
                         if not final_text:
@@ -8286,6 +8525,8 @@ def text_turn(text, conversation_id, brain=None, context=None, principal=None, t
             _BRAIN_THIS_TURN.reset(brain_tok)
         if team_tok is not None:
             _TEAM_TURN.reset(team_tok)
+    if (reply or "").strip():
+        reply = _guard_rotation(reply, "text-turn")
     if chosen is not None or not record:
         if failure is None and not (reply or "").strip():
             failure = {"code": "empty_response"}

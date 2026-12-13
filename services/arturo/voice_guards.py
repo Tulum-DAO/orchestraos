@@ -876,3 +876,24 @@ class AnsweredFinalMemory:
     def forget(self, conversation_id):
         with self._lock:
             self._m.pop(conversation_id, None)
+
+
+# --- Rotation phrases (call 12-13: "the old Glenn seat is being parked and the new one picks up") ---------------------
+# A seat that rotates is ONE continuous agent with its context refreshed; the owner has corrected the "parked / new
+# seat" framing more than once. NARROW on purpose: only rotation phrases, never "parked" alone (a parked car is fine).
+ROTATION_PHRASES = re.compile(
+    r"\b(?:predecessors?|old seat|new seat|generation \d+|gen ?\d+|swap \d+|being parked|rotated out"
+    r"|fresh generation|new generation)\b", re.I)
+ROTATION_FALLBACK = "That agent is still on its work; its context was just refreshed."
+
+
+def strip_rotation_phrases(text):
+    """(text without the sentences that carry a rotation phrase, [dropped sentences]). Text with no hit is returned
+    unchanged; when every sentence hits, ROTATION_FALLBACK stands in, so a reply is never empty for this reason."""
+    if not text or not ROTATION_PHRASES.search(text):
+        return text, []
+    parts = re.split(r"(?<=[.!?])\s+", text.strip())
+    kept = [p for p in parts if not ROTATION_PHRASES.search(p)]
+    dropped = [p for p in parts if ROTATION_PHRASES.search(p)]
+    return (" ".join(kept) if kept else ROTATION_FALLBACK), dropped
+
