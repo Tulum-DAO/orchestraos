@@ -88,10 +88,95 @@ def test_a_failed_pull_is_not_running(tmp_path):
     assert out.startswith("WhatsApp intake looks stalled:") and "failed (rc 2)" in out, out
 
 
-def test_imessage_intake_reads_its_own_pull_and_lag(tmp_path):
+def test_imessage_intake_reads_its_own_pull(tmp_path):
     out = ps.status("imessage", cfg=_cfg(tmp_path), store=_store(tmp_path), tz=TZ, now=NOW, tailscale=_tailscale())
     assert out.startswith("iMessage intake is running:"), out
-    assert "last pull 2:45 PM" in out and "newest message 9:50 AM" in out and "lag 37 min" in out
+    assert "last pull 2:45 PM" in out and "no new iMessages since 9:50 AM" in out
+
+
+# ---- message age is not lag (call 12-13: "46 minutes, what's causing that lag") -------------------------------------
+# The pull log's "ingest-lag imessage 2760s" was the AGE of the newest iMessage (a 2:49 PM tapback re-pulled and
+# deduped every minute), growing 60 s a cycle with nobody texting. Arturo read "lag 46 min" as a fault and escalated.
+TODAY = int(datetime(2026, 12, 13, 20, 35, tzinfo=timezone.utc).timestamp())    # 3:35 PM local
+QUIET = TODAY - 46 * 60                                                          # 2:49 PM, the newest iMessage
+
+
+def _today(tmp_path, landed_after_s=69, newest=QUIET):
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    p = tmp_path / "intake-store.db"
+    c = sqlite3.connect(p)
+    c.execute("CREATE TABLE items (id TEXT PRIMARY KEY, source TEXT NOT NULL, thread TEXT, sender TEXT, from_me INTEGER,"
+              " ts INTEGER, text TEXT, url TEXT, meta TEXT, source_id TEXT, summary TEXT, due TEXT, ingested_at INTEGER)")
+    c.executemany("INSERT INTO items (id, source, from_me, ts, ingested_at) VALUES (?,?,?,?,?)",
+                  [("imessage:old", "imessage", 0, newest - 3000, newest - 3000 + 40),     # landed > 1 h ago: not counted
+                   ("imessage:mine", "imessage", 1, newest - 100, TODAY - 120),            # the owner's own: not counted
+                   ("imessage:new", "imessage", 0, newest, newest + landed_after_s)])
+    c.commit()
+    c.close()
+    cfg = {"mac_host": "owner-mac",
+           "pull_logs": {"imessage": _log(tmp_path / "cont.log",
+                                          ["continuous[live] pulled 1 (imessage 1) kept 1 stored 0 | "
+                                           f"ingest-lag imessage {TODAY - newest}s | classified 1"], TODAY - 60)},
+           "expect_every_s": {"imessage": 900}}
+    return cfg, str(p)
+
+
+def test_todays_shape_says_no_new_messages_since_never_lag(tmp_path):
+    cfg, store = _today(tmp_path)
+    out = ps.status("imessage", cfg=cfg, store=store, tz=TZ, now=TODAY, tailscale=_tailscale())
+    assert out.startswith("iMessage intake is running:"), out
+    assert "no new iMessages since 2:49 PM, 46 min ago" in out and "Mac online" in out, out
+    assert "lag" not in out.lower(), out                          # 46 min of quiet is not a delay
+    assert "messages arrive within ~1 min" in out, out           # the true delay: ingested_at minus ts, last hour
+
+
+def test_a_real_ingest_delay_is_said_as_a_delay(tmp_path):
+    cfg, store = _today(tmp_path, landed_after_s=40 * 60, newest=TODAY - 41 * 60)
+    out = ps.status("imessage", cfg=cfg, store=store, tz=TZ, now=TODAY, tailscale=_tailscale())
+    assert "messages arrive within ~40 min" in out, out
+
+
+def test_the_delay_is_the_median_and_names_a_slow_straggler(tmp_path):
+    cfg, store = _today(tmp_path, newest=TODAY - 10 * 60)
+    c = sqlite3.connect(store)
+    c.executemany("INSERT INTO items (id, source, from_me, ts, ingested_at) VALUES (?,?,?,?,?)",
+                  [("imessage:a", "imessage", 0, TODAY - 1500, TODAY - 1440),
+                   ("imessage:b", "imessage", 0, TODAY - 2400, TODAY - 600)])           # one landed 30 min late
+    c.commit()
+    c.close()
+    out = ps.status("imessage", cfg=cfg, store=store, tz=TZ, now=TODAY, tailscale=_tailscale())
+    assert "messages arrive within ~1 min (slowest 30 min)" in out, out
+
+
+def test_a_history_backfill_is_not_a_delay(tmp_path):
+    # live store 12-13: one pull stored dozens of WhatsApp rows sent 3-13 h earlier; the median said "~299 min"
+    cfg, store = _today(tmp_path, newest=TODAY - 10 * 60)
+    c = sqlite3.connect(store)
+    c.executemany("INSERT INTO items (id, source, from_me, ts, ingested_at) VALUES (?,?,?,?,?)",
+                  [(f"imessage:bf{i}", "imessage", 0, TODAY - 13 * 3600 + i * 60, TODAY - 300) for i in range(30)])
+    c.commit()
+    c.close()
+    out = ps.status("imessage", cfg=cfg, store=store, tz=TZ, now=TODAY, tailscale=_tailscale())
+    assert "messages arrive within ~1 min" in out and "slowest" not in out, out
+
+
+def test_nothing_landed_in_the_last_hour_says_nothing_about_delay(tmp_path):
+    cfg, store = _today(tmp_path, newest=TODAY - 3 * 3600)
+    out = ps.status("imessage", cfg=cfg, store=store, tz=TZ, now=TODAY, tailscale=_tailscale())
+    assert "no new iMessages since 12:35 PM, 3 h ago" in out and "arrive" not in out, out
+
+
+def test_quiet_with_the_mac_offline_is_not_called_no_new_messages(tmp_path):
+    # offline, nothing can arrive: "no new messages since" would read as all clear
+    cfg, store = _today(tmp_path)
+    out = ps.status("imessage", cfg=cfg, store=store, tz=TZ, now=TODAY, tailscale=_tailscale(online=False))
+    assert "no new iMessages" not in out and "newest message 2:49 PM" in out and "Mac offline" in out, out
+
+
+def test_a_fresh_message_is_just_the_newest(tmp_path):
+    cfg, store = _today(tmp_path, newest=TODAY - 5 * 60)
+    out = ps.status("imessage", cfg=cfg, store=store, tz=TZ, now=TODAY, tailscale=_tailscale())
+    assert "newest message 3:30 PM, 5 min ago" in out and "no new" not in out, out
 
 
 def test_the_post_call_sweep(tmp_path):
@@ -228,3 +313,19 @@ def test_a_slow_store_query_is_cut_off(tmp_path, monkeypatch):
     monkeypatch.setattr(ps, "STORE_QUERY_S", 0.0)
     out = ps.status("whatsapp", cfg=_cfg(tmp_path), store=store, tz=TZ, now=NOW, tailscale=_tailscale())
     assert out.startswith("WhatsApp intake is running: last pull 2:09 PM (ok); Mac online."), out
+
+
+def test_replay_the_lag_question_through_the_typed_turn(P, tmp_path, monkeypatch):
+    # "46 minutes, what's causing that lag?" (iMessage, 12-13 3:35 PM local)
+    cfg, store = _today(tmp_path)
+    cfgf = tmp_path / "status.json"
+    cfgf.write_text(json.dumps(cfg))
+    monkeypatch.setenv(ps.CONFIG_ENV, str(cfgf))
+    monkeypatch.setenv("ARTURO_MESSAGES_STORE", store)
+    monkeypatch.setenv("ARTURO_TZ", "America/Bogota")
+    monkeypatch.setattr(ps, "_tailscale_json", _tailscale())
+    monkeypatch.setattr(ps.time, "time", lambda: TODAY)
+    spec = next(t["function"] for t in P.TOOLS if t["function"]["name"] == "pipeline_status")
+    assert "not a delay" in spec["description"] and "never call it lag" in spec["description"], spec["description"]
+    out = P._as_turn({"principal": "fleet"}, P.execute_tool, "pipeline_status", {"what": "imessage"})
+    assert "no new iMessages since 2:49 PM, 46 min ago" in out and "lag" not in out.lower(), out

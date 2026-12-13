@@ -5,13 +5,18 @@ calendar fresh?".
 What it reads (paths from a config file, ARTURO_STATUS_CONFIG, default <ORCHESTRA_DIR>/state/arturo-status.json; nothing
 about one install is built in):
   {"mac_host": "<tailscale host name or IP of the machine the messages come from>",
-   "pull_logs": {"whatsapp": "<log>", "imessage": "<log>"},   # last line: an ISO time + "rc=N", else the file's mtime;
-                                                                # "ingest-lag <source> Ns" anywhere in it is the lag
+   "pull_logs": {"whatsapp": "<log>", "imessage": "<log>"},   # last line: an ISO time + "rc=N", else the file's mtime
    "postcall_log": "<log>",                                     # last line: JSON {"errors": [...], "failed_effects": [...]}
    "calendar_dir": "<dir>",                                     # newest file = last refresh
    "expect_every_s": {"whatsapp": 3600, ...}}                   # a run older than twice this looks stalled
-plus the message-intake store (messages_read: newest row and rows in the last 3 hours per source) and `tailscale status
---json` for the Mac. A source that is not configured says "I can't tell", never a guess.
+plus the message-intake store (messages_read: newest row, rows in the last 3 hours, and how long inbound rows stored in
+the last hour took to land, ingested_at minus ts, per source) and `tailscale status --json` for the Mac. A source that is not configured says
+"I can't tell", never a guess.
+
+The age of the newest message is not a delay: nobody texting for 46 min reads "no new iMessages since 2:49 PM", never
+"lag" (call 12-13: the pull log's old "ingest-lag" number was that age, and was spoken as a fault). The only delay said
+is the median (and a slow straggler) of ingested_at minus ts over the newest few inbound rows sent in the last 2 hours
+and stored in the last hour (a history backfill, sent hours ago and stored now, is not a delay); none, no delay.
 """
 import json
 import os
@@ -26,6 +31,11 @@ from services.arturo import messages_read as mr
 
 CONFIG_ENV = "ARTURO_STATUS_CONFIG"
 SOURCES = {"whatsapp": "WhatsApp", "imessage": "iMessage"}
+PLURAL = {"whatsapp": "WhatsApp messages", "imessage": "iMessages"}
+DELAY_WINDOW_S = 3600        # the delay is measured over inbound rows stored this recently...
+DELAY_SENT_S = 2 * 3600      # ...and sent this recently: a history backfill (rows sent hours ago, stored now) is no delay
+DELAY_ROWS = 5               # ...the newest few by send time
+QUIET_S = 15 * 60             # a newest message older than this, on a running source with the Mac up: "no new ... since"
 WHAT = ("whatsapp", "imessage", "postcall", "calendar")
 DEFAULT_EVERY_S = {"whatsapp": 3600, "imessage": 900, "postcall": 300, "calendar": 3600}
 RECENT_S = 3 * 3600
@@ -113,11 +123,11 @@ def _last_line(path):
     return (None, None) if lines is None else ((lines[-1] if lines else ""), mtime)
 
 
-def _pull(path, source):
-    """(ts, rc, lag_s) of the last pull logged at path; ts None when there is no log."""
+def _pull(path):
+    """(ts, rc) of the last pull logged at path; ts None when there is no log."""
     lines, mtime = _tail(path) if path else (None, None)
     if lines is None:
-        return None, None, None
+        return None, None
     line = lines[-1] if lines else ""
     m = re.match(r"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})Z", line)
     try:
@@ -125,16 +135,16 @@ def _pull(path, source):
     except ValueError:                               # a garbled time: the file's own time instead
         ts = mtime
     rc = re.search(r"\brc=(\d+)", line)
-    lag = next((m for m in (re.search(rf"ingest-lag\b[^|]*?\b{source} (\d+)s", l) for l in reversed(lines)) if m),
-               None)                                 # the newest line that reports a lag, not only the last line
-    return ts, (int(rc.group(1)) if rc else None), (int(lag.group(1)) if lag else None)
+    return ts, (int(rc.group(1)) if rc else None)
 
 
 def _store_counts(source, store, now):
-    """(newest ts, rows in the last RECENT_S) for a source; (None, None) when the store can't be read fast."""
+    """(newest ts, rows in the last RECENT_S, [seconds each of the newest DELAY_ROWS inbound rows took to land, among
+    those stored in the last DELAY_WINDOW_S and sent in the last DELAY_SENT_S]) for a source; (None, None, []) when the
+    store can't be read fast."""
     path = store or mr.store_path()
     if not os.path.exists(path):
-        return None, None
+        return None, None, []
     try:
         with closing(sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=STORE_TIMEOUT_S)) as conn:
             conn.execute("PRAGMA query_only=1")
@@ -142,29 +152,48 @@ def _store_counts(source, store, now):
             conn.set_progress_handler(lambda: time.monotonic() > deadline, 1000)   # non-zero = interrupt
             r = conn.execute("SELECT max(ts), sum(ts >= ?) FROM items WHERE source = ?",
                              (now - RECENT_S, source)).fetchone()
-        return r[0], int(r[1] or 0)
+            took = [d for (d,) in conn.execute(
+                "SELECT ingested_at - ts FROM items WHERE source = ? AND ingested_at >= ? AND ts >= ?"
+                " AND coalesce(from_me, 0) = 0 ORDER BY ts DESC LIMIT ?",
+                (source, now - DELAY_WINDOW_S, now - DELAY_SENT_S, DELAY_ROWS)) if isinstance(d, (int, float))]
+        return r[0], int(r[1] or 0), took
     except sqlite3.Error:
-        return None, None
+        return None, None, []
+
+
+def _delay(took):
+    """'messages arrive within ~N min' from the median, plus the slowest when it stands out; None with no rows."""
+    if not took:
+        return None
+    took = sorted(max(0, d) for d in took)
+    mid = took[len(took) // 2] if len(took) % 2 else (took[len(took) // 2 - 1] + took[len(took) // 2]) / 2
+    med, slow = max(1, round(mid / 60)), max(1, round(took[-1] / 60))
+    return f"messages arrive within ~{med} min" + (f" (slowest {slow} min)" if slow >= 2 * med and slow - med >= 5 else "")
 
 
 def _intake(source, cfg, store, tz, now, tailscale):
     name = f"{SOURCES[source]} intake"
     every = _every(cfg, source)
     log_path = _dict(cfg, "pull_logs").get(source)
-    ts, rc, lag = _pull(log_path if isinstance(log_path, str) else None, source)
-    newest, recent = _store_counts(source, store, now)
+    ts, rc = _pull(log_path if isinstance(log_path, str) else None)
+    newest, recent, took = _store_counts(source, store, now)
     if ts is None and newest is None:
         return f"I can't tell whether {name} is running: I have no pull log or store for it."
+    running = ts is not None and now - ts <= 2 * every and rc in (None, 0)
+    mac = _mac(cfg, tailscale)
     facts = []
     if ts is not None:
         facts.append(f"last pull {_at(ts, tz)}" + (f", {_ago(now - ts)}" if now - ts > 2 * every else "")
                      + (" (ok)" if rc == 0 else f" failed (rc {rc})" if rc else ""))
     if newest:
-        facts.append(f"newest message {_at(newest, tz)}, {recent} in the last 3 hours")
-    if lag is not None:
-        facts.append(f"lag {round(lag / 60)} min")
-    facts.append(_say_mac(_mac(cfg, tailscale)))
-    running = ts is not None and now - ts <= 2 * every and rc in (None, 0)
+        quiet = running and mac is not False and now - newest >= QUIET_S      # checked and reachable: nobody texted
+        facts.append((f"no new {PLURAL[source]} since" if quiet else "newest message")
+                     + f" {_at(newest, tz)}, {_ago(now - newest)}")
+        facts.append(f"{recent} in the last 3 hours")
+    delay = _delay(took)
+    if delay:
+        facts.append(delay)
+    facts.append(_say_mac(mac))
     return f"{name} {'is running' if running else 'looks stalled'}: " + "; ".join(facts) + "."
 
 
