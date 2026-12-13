@@ -58,6 +58,8 @@ from grok_mail_watch import (  # noqa: E402
     IN_MOVED_TO,
     Inotify,
     pending_ids,
+    read_tenants,
+    unread_other_tenants,
 )
 
 PLACEHOLDER = "REPLACE_ME"
@@ -265,6 +267,16 @@ def _state_doc(sent: set, seat: dict | None) -> dict:
     return doc
 
 
+def _say_other_tenants(db: str, agent: str, tenant, seat: dict) -> None:
+    """Name pending mail for `agent` stored under tenants this doorbell does not read (counts only), once per change:
+    otherwise that seat is never rung and nothing says why."""
+    other = unread_other_tenants(db, agent, tenant)
+    if other != seat.get("other_tenants", {}) and other:
+        log(f"{sum(other.values())} pending row(s) for {agent} under tenant(s) {sorted(other)} are NOT read here "
+            f"(reads {[tenant] if tenant else read_tenants()}); add them to [messages] also_read if they are this install's")
+    seat["other_tenants"] = other
+
+
 def check_once(p: dict, agent: str, tenant: str, sent: set, attempts: int = 3, seat: dict | None = None,
                now=time.time) -> tuple[set, bool]:
     """One pass: post the ids not reported yet. Returns (sent ids, still owing a POST). With `seat` (a dict this
@@ -275,6 +287,7 @@ def check_once(p: dict, agent: str, tenant: str, sent: set, attempts: int = 3, s
         return sent, False
     ids = pending_ids(p["db"], agent, tenant)
     if seat is not None:
+        _say_other_tenants(p["db"], agent, tenant, seat)
         seat["pending"] = set(ids)
         # Only mail still waiting matters for the unread alarm: what was read drops out (memory stays bounded).
         seat["rung_at"] = {i: t for i, t in (seat.get("rung_at") or {}).items() if i in seat["pending"]}
