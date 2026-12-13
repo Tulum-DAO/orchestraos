@@ -59,6 +59,7 @@ _PHRASES = {
     "cancel_job": "Stopping a background job",
     "async_task": "Starting a background task",
     "remember_note": "Saving a note",
+    "set_spelling": "Saving a spelling",
     "set_operator_fact": "Saving a note",
     "pair_device": "Pairing a device",
     "check_paired": "Checking a pairing",

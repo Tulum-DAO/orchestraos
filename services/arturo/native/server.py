@@ -28,7 +28,7 @@ from pathlib import Path
 from aiohttp import WSMsgType, web
 
 from . import call_context, claim_gate, native_config, protocol, spend
-from .. import endcall, gm_answers
+from .. import endcall, gm_answers, spelling
 from .. import host_page, tracker_snapshot
 from .offline import LocalTransport, OfflineTools
 from .session import RUNNING, Driver, NativeSession, TransportDown
@@ -64,6 +64,8 @@ OPENING_WAIT_S = 6.0          # the thread above the call loads while the provid
 # Arturo used from inside another app (the finance tracker's widget; services/arturo/host_page.py): its page is sent as
 # its own appends, capped separately (a page and a filter change each resend it), plus one finances snapshot a call.
 HOST_CONTEXT_MAX_SENDS = 12
+SPELLING_RECHECK_S = 1.0      # the lexicon file is stat'ed at most this often (a set_spelling result re-reads it at once)
+SPELLING_ROWS_MAX = 400       # this call's raw transcript rows kept for set_spelling's harvest
 _AGENT_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
 MAX_CALLS = int(os.environ.get("ARTURO_NATIVE_MAX_CALLS", "2"))   # review M7: concurrent calls share one daily cap
 # A start whose backend config the provider rejects leaves a session with NO backend that still promises to check things
@@ -427,6 +429,10 @@ class NativeCall:
         # must never strand a MAX_CALLS entry or skip the call report.
         self._close_task = None
         self.arturo_text = self.user_text = ""
+        self._rows = collections.deque(maxlen=SPELLING_ROWS_MAX)   # [who, raw text] per transcript row, for harvest
+        self._spelled = set()                    # set_spelling call ids already applied
+        self.spelling_fixed = 0                  # transcript frames the lexicon changed
+        self.spelling_learned = []               # terms set_spelling saved in this call
         self.last_ask = self.said_after_ask = ""      # the miss ledger: the last ask, and what Arturo said after it
         self._arturo_row_done = self._user_row_done = True
         self._arturo_row_shown, self._arturo_row_new = False, False   # this Arturo row reached the phone / opens a row
@@ -545,6 +551,8 @@ class NativeCall:
         t["voice_to_sent_s"] = round(t["sent_s"] - t["voiced_end_s"], 3)
 
     def emit(self, msg):
+        if isinstance(msg, dict) and msg.get("type") == "transcript":
+            msg = self._spell(msg)
         if isinstance(msg, dict) and msg.get("type") == "transcript" and msg.get("who") == "user":
             self._fast.append(msg)
             self._fast_evt.set()
@@ -560,6 +568,73 @@ class NativeCall:
             if self._turn_open is not None and self._turn_frame is None:
                 self._turn_frame = msg                            # this utterance's first frame to the phone
         self.out.put_nowait(msg)
+
+    def _spell(self, msg):
+        """The ONE display seam for the spelling lexicon: a transcript frame on its way out (the pane, the phone, and
+        so the saved call json and its thread) with every known mis-hearing replaced. The raw row is kept for
+        set_spelling's harvest; arturo_text / user_text are never touched (the claim gate cuts them by length)."""
+        text = msg.get("text")
+        if not isinstance(text, str) or not text:
+            return msg
+        who = msg.get("who")
+        if msg.get("new") or not self._rows or self._rows[-1][0] != who:
+            self._rows.append([who, text])
+        else:
+            self._rows[-1][1] = text
+        try:
+            fixed = self.server.spelling.apply(text)
+        except Exception as e:  # noqa: BLE001 — a lexicon problem never costs a transcript line
+            log.warning(f"native: spelling apply failed: {e!r}")
+            return msg
+        if fixed == text:
+            return msg
+        self.spelling_fixed += 1
+        return {**msg, "text": fixed}
+
+    def _on_tool_output(self, item):
+        """A set_spelling result on its way back to the model: from the next frame on the new spelling shows (the file
+        is re-read now), the forms this call already showed for it are harvested into the entry, and the live model is
+        told the spelling so its own words follow."""
+        call_id = item.get("call_id")
+        if item.get("type") != "function_call_output" or not call_id or call_id in self._spelled:
+            return
+        if getattr(getattr(self.session, "m", None), "tool_names", {}).get(call_id) != "set_spelling":
+            return
+        self._spelled.add(call_id)
+        try:
+            out = json.loads(item.get("output") or "{}")
+            if not (isinstance(out, dict) and out.get("ok")):
+                return
+            args = {}
+            for d in self.session.delegations.values():
+                if call_id in d["calls"]:
+                    args = json.loads(d["calls"][call_id][1] or "{}")
+            lex = self.server.spelling
+            entry = next((e for e in lex.current(force=True).entries
+                          if spelling.key(e["term"]) == spelling.key(str(args.get("term") or ""))), None)
+            if entry is None:
+                return
+            extra = spelling.harvest([t for _, t in self._rows], entry["term"], entry["heard"])
+            if extra:
+                entry, _added = spelling.save_entry(lex.path, entry["term"], heard=extra,
+                                                    source=self.binding.conversation_id)
+                lex.current(force=True)
+            self.spelling_learned.append(entry["term"])
+            log.info(f"native {self.binding.conversation_id}: SPELLING learned {entry['term']!r} "
+                     f"heard={len(entry['heard'])} harvested={len(extra)}")
+        except Exception as e:  # noqa: BLE001 — never into the call: the saved entry still applies from the file
+            log.warning(f"native {self.binding.conversation_id}: spelling learn failed: {e!r}")
+            return
+        try:
+            self.driver.send(protocol.instructions_append(spelling.instruction_line([entry])))
+        except TransportDown:
+            asyncio.ensure_future(self.close("connection lost"))
+
+    def _spelling_line(self):
+        try:
+            return spelling.instruction_line(self.server.spelling.current().entries)
+        except Exception:  # noqa: BLE001 — a start frame never fails for the lexicon
+            return ""
 
     async def _flush_fast(self):
         while self._fast:
@@ -612,6 +687,8 @@ class NativeCall:
 
     def on_frame(self, direction, frame):
         if direction != "in":
+            if frame.get("type") == "response.item.create":
+                self._on_tool_output(frame.get("item") or {})
             if frame.get("type") in ("response.item.create", "response.create"):
                 self.emit(self.tools_snapshot())
             return
@@ -783,7 +860,8 @@ class NativeCall:
         tools, opening = self._start_args
         self.backend_fallback = "sent"
         try:
-            self.driver.send(native_config.session_start_frame(tools, context=opening, fallback=True))
+            self.driver.send(native_config.session_start_frame(tools, context=opening, fallback=True,
+                                                               spelling=self._spelling_line()))
         except Exception as e:  # noqa: BLE001 — any failure here is a call without tools: say so, never go silent
             log.warning(f"native {self.binding.conversation_id}: BACKEND-FALLBACK start failed: {e!r}")
             self.backend_fallback = "failed"
@@ -956,7 +1034,8 @@ class NativeCall:
         self.opening_info = {**call_context.describe(opening), **_OPENING_UNREAD,
                              **(getattr(opening, "info", None) or {}), "skipped": skipped}
         self._start_args = (self.toolset.declared_tools(self.binding), opening)
-        self.driver.send(native_config.session_start_frame(self._start_args[0], context=opening))
+        self.driver.send(native_config.session_start_frame(self._start_args[0], context=opening,
+                                                           spelling=self._spelling_line()))
         if threaded:
             try:
                 self.chat_feed = (self.server.page_feed_factory(self.page_thread, principal=self.binding.principal) if self.page_thread
@@ -1582,6 +1661,7 @@ class NativeCall:
                    backend_rejected=self.backend_rejected, backend_fallback=self.backend_fallback,
                    cadence=self.cadence_report(),
                    handed_over=getattr(self.session.orchestra, "handed_over", list)(),
+                   spelling={"fixed_frames": self.spelling_fixed, "learned": self.spelling_learned},
                    thread={"chat": self.chat_agent if self.chat_named else None, "thread_id": self.page_thread,
                            "opening_tokens": self.opening_tokens, "feed_sent": self.feed_sent,
                            **self.opening_info})
@@ -1774,6 +1854,9 @@ class NativeServer:
         self.tools.user_fn = self._user_words
         self.tools.thread_fn = self._thread_of
         self.offline_tools = OfflineTools(ToolLedger(self.state_dir / "offline"))
+        # the names callers corrected (<state>/arturo/spelling.json, next to this native dir): every transcript frame
+        # goes through it, and a set_spelling result re-reads it at once
+        self.spelling = spelling.Lexicon(spelling.path_for(self.state_dir.parent), recheck_s=SPELLING_RECHECK_S)
         self.transport_factory = transport_factory or OpenAITransport
         if usage_store is None:
             from services.arturo import voice_usage

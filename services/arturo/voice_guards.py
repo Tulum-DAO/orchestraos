@@ -525,7 +525,7 @@ def tg_send_appropriate(message, recent_user_turns, lookback=5):
 # refines an answer, and suppressing that would degrade real work.
 SIDE_EFFECTING_TOOLS = frozenset({
     "inject_message", "send_telegram", "spawn_agent", "kill_agent",
-    "agent_message", "async_task", "run_command", "remember_note",
+    "agent_message", "async_task", "run_command", "remember_note", "set_spelling",
     "answer_menu", "focus_entity", "create_starter_team", "decline_starter_team",
     "ask_choices", "finish_onboarding", "pair_device", "answer_screen_card",
 })
