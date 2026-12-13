@@ -85,12 +85,20 @@ def paths(base: str | None = None, agent: str = "grok-bot", shared: bool = False
     (an install with agent = "my-bot" keeps its URL, key and sent ids). Several seats: one file pair per seat."""
     base = base or data_dir()
     state = os.path.join(base, "state")
-    stem = "grok-bot" if shared else agent
+    stem = env_stem(state, agent, shared)
     return {"env": os.path.join(state, f"{stem}-webhook.env"),
             "state": os.path.join(state, f"{stem}-webhook.json"),
             "kill": os.path.join(state, "GROK_BOT_WEBHOOK_DISABLED"),
             "rings": os.path.join(base, "logs", "doorbell-rings.jsonl"),
             "db": os.environ.get("MSG_DB_PATH") or os.path.join(state, "tasks.db")}
+
+
+def env_stem(state_dir: str, agent: str, shared: bool) -> str:
+    """The seat's own <agent>-webhook.env always wins (a seat never rings with another seat's URL and key, e.g.
+    after an install drops to one seat); a one-seat install without one keeps the original grok-bot files."""
+    if not shared or os.path.exists(os.path.join(state_dir, f"{agent}-webhook.env")):
+        return agent
+    return "grok-bot"
 
 
 def ring_id(agent: str, ids) -> str:

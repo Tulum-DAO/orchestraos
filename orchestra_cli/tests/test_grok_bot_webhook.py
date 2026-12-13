@@ -333,3 +333,16 @@ def test_doctor_checks_every_seat(tmp_path):
     (state / "runday-webhook.env").write_text("GROKBOT_WEBHOOK_URL=REPLACE_ME\nGROKBOT_WEBHOOK_KEY=REPLACE_ME\n")
     row = plugin.status(raw)
     assert row["level"] == "WARN" and row["detail"].startswith("runday:")
+
+
+def test_dropping_to_one_seat_never_rings_with_another_seats_url(tmp_path):
+    # agents = ["grok-bot", "runday"] -> ["runday"]: runday keeps runday-webhook.env, never grok-bot's URL + key.
+    state = tmp_path / "state"; state.mkdir()
+    for seat, url in (("grok-bot", "https://g.example/h"), ("runday", "https://r.example/h")):
+        f = state / f"{seat}-webhook.env"; f.write_text(f"GROKBOT_WEBHOOK_URL={url}\nGROKBOT_WEBHOOK_KEY=k\n"); os.chmod(f, 0o600)
+    p = hook.paths(str(tmp_path), agent="runday", shared=True)
+    assert p["env"].endswith("runday-webhook.env") and p["state"].endswith("runday-webhook.json")
+    raw = {"data": {"dir": str(tmp_path)}, "plugins": {"grok_bot": {"enabled": True, "agents": ["runday"]}}}
+    assert plugin._env_path(raw).endswith("runday-webhook.env"), "doctor reads the same file"
+    assert hook.paths(str(tmp_path), agent="my-bot", shared=True)["env"].endswith("grok-bot-webhook.env"), \
+        "a one-seat install with no file of its own keeps the original"

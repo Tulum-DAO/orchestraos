@@ -34,9 +34,10 @@ def agents(raw: Optional[dict]) -> list:
 def _env_path(raw: Optional[dict], seat: Optional[str] = None) -> str:
     """The seat's credentials file, as the doorbell resolves it (webhook.paths): one seat = grok-bot-webhook.env."""
     from orchestra_cli.settings import resolve_data_dir
+    from .webhook import env_stem
     seats = agents(raw)
-    stem = "grok-bot" if len(seats) == 1 else (seat or seats[0])
-    return os.path.join(str(resolve_data_dir(raw or {})), "state", f"{stem}-webhook.env")
+    state = os.path.join(str(resolve_data_dir(raw or {})), "state")
+    return os.path.join(state, f"{env_stem(state, seat or seats[0], len(seats) == 1)}-webhook.env")
 
 
 def status(raw: Optional[dict]) -> dict:
