@@ -74,9 +74,8 @@ def test_after_one_correction_every_later_frame_shows_the_spelling_even_a_new_mi
         _say_user(p, "it's one word, Q U E L B R I X")
         _set_spelling(p, "call_S", {"term": TERM, "note": "one word"})
         assert await _until(lambda: any(f["type"] == "response.item.create" for f in p.sent))
-        # the harvest runs on a worker: the term itself shows at once, the harvested "Qual Brax" once it lands
-        assert await _until(lambda: lex_path.exists() and "Qual Brax" in lex_path.read_text())
-        await asyncio.sleep(0.1)
+        # the harvest ran before the result was released: the file already holds the harvested form
+        assert "Qual Brax" in lex_path.read_text()
         _say_arturo(p, " Saved: Quel Brix.")                   # Arturo still writing it wrong
         await asyncio.sleep(0.2)
         _say_user(p, "so Qual Brax again")                     # the same mis-hearing (harvested from the first line)

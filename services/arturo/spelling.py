@@ -14,8 +14,9 @@
 # because a looser version rewrote a real phrase in saved calls:
 #   - 1-3 word windows inside one line, never across punctuation, never part of an identifier (next to _ @ / or a dot
 #     inside a name), never a single-letter word (spelled-out letters), exact forms included;
-#   - a fuzzy window must look like a name: first word capitalised, and at a sentence start a capital inside a word
-#     ("the marines" or "Marines arrived" never become a 7-letter term one edit away);
+#   - a fuzzy window (and a split term re-joined) must be written like a name: one word with a capital inside it
+#     ("InnoSwift"), or every word of several capitalised ("Quell Brix"); "the Marines" never becomes a term one edit
+#     away, "let us" never becomes "Letus";
 #   - no stopword, no contraction ("what's up" is not a chat app); a trailing possessive 's stays outside the fix;
 #   - same first letter, length within one letter, term of >= 5 letters;
 #   - a single word that extends the term ("orchestral") is an inflection, not a mis-hearing;
@@ -47,7 +48,6 @@ _TOKEN = re.compile(r"[^\W_]+(?:['’][^\W_]+)?")
 _GAP = re.compile(r"[ \t]*-?[ \t]*")
 _POSSESSIVE = re.compile(r"['’]s$", re.I)
 _JOINERS = frozenset("_@/\\")
-_SENTENCE_START = re.compile(r"(?:^|[.!?:;]\s*|[\"“(]\s*)$")
 
 
 def _inside_word(text, start, end):
@@ -168,10 +168,12 @@ class Matcher:
                 camel = any(c.isupper() for c in term[1:])
                 if span == term or (own and not multi and not camel):
                     return None                           # already right, or a case-only change to a plain word
+                if own and multi and (any(x.casefold() in STOP for x in words) or not self._name_shaped(words)):
+                    return None                           # a split term re-joined only when it reads as a name
                 return start, end, term, 0
         if any(x.casefold() in STOP for x in words):
             return None
-        if not self._name_shaped(text, start, words):
+        if not self._name_shaped(words):
             return None
         if harvest_term is not None:
             cands = [(key(harvest_term), harvest_term)] if key(harvest_term)[:1] == k[:1] else []
@@ -192,14 +194,12 @@ class Matcher:
         return None
 
     @staticmethod
-    def _name_shaped(text, start, words):
-        """A fuzzy window must look like a name to the transcriber: its first word capitalised, and at the start of a
-        sentence (where every word is capitalised) a capital inside a word too ("InnoSwift", not "Marines")."""
-        if not words[0][:1].isupper():
-            return False
-        if _SENTENCE_START.search(text[:start]):
-            return any(c.isupper() for w in words for c in w[1:])
-        return True
+    def _name_shaped(words):
+        """Written the way a transcriber writes a name it does not know, never an ordinary word: one word with a capital
+        inside it ("InnoSwift"; "Marines" or "marines" never), or every word of several capitalised ("Quell Brix")."""
+        if len(words) == 1:
+            return any(c.isupper() for c in words[0][1:])
+        return all(w[:1].isupper() for w in words)
 
     def apply(self, text):
         """`text` with every known mis-hearing replaced by its term; unchanged when nothing matches."""
@@ -247,9 +247,10 @@ def valid_heard(form):
     return not all(w.casefold() in STOP for w in words)
 
 
-def save_entry(path, term, heard=(), note="", source=""):
+def save_entry(path, term, heard=(), note="", source="", keep_term=False):
     """Add or extend the entry for `term` (matched on key) and write the file atomically under a lock. Returns
-    (entry, added heard forms). Raises ValueError on an unusable term, OSError on an unwritable dir."""
+    (entry, added heard forms). `keep_term`: only add heard forms to an existing entry, never re-case its term (a
+    harvest must not undo a newer correction). Raises ValueError on an unusable term, OSError on an unwritable dir."""
     term = (term or "").strip()
     if not key(term) or len(term) > 40 or not any(c.isalpha() for c in term):
         raise ValueError("a spelling needs a written form of 1-40 characters with letters")
@@ -265,7 +266,8 @@ def save_entry(path, term, heard=(), note="", source=""):
                     raise ValueError(f"the spelling list is full ({MAX_ENTRIES})")
                 entry = {"term": term, "heard": []}
                 entries.append(entry)
-            entry["term"] = term                          # the newest written form wins (case included)
+            if not keep_term:
+                entry["term"] = term                      # the newest written form wins (case included)
             have = {key(h) for h in entry["heard"]} | {key(term)}
             added = []
             for h in heard or ():

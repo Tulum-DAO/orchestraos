@@ -282,7 +282,7 @@ ACCEPTED = {"ok": True, "receipt": "accepted", "status": "running",
 # Never handed over: a tool whose result is a guard's question the caller must answer on a LATER turn (answer_menu's
 # staged read-back, a spending guard), and the spending group (G6: its words carry amounts and merchants, which must
 # not reach the native ledger's deliveries table or a thread). The tracker's call timeout bounds a spending hold.
-HOLD_TOOLS = frozenset({"answer_menu"})
+HOLD_TOOLS = frozenset({"answer_menu", "set_spelling"})   # set_spelling: a local write + harvest, never "accepted"
 _GM_ANSWER = "gm says:"
 
 
@@ -305,12 +305,13 @@ class ToolRunner:
     then the result. (Before this, a 120 s spawn_agent ran inside the event loop and froze every call's audio.)
     Idempotency stays in ArturoTools/ToolLedger: a call id runs at most once there whatever happens here.
     A call still running at DETACH_AFTER_S is handed over instead (see ACCEPTED): late(call_id, name, ok, text) gets
-    its result, once."""
+    its result, once. `after(binding, name, arguments_json, result)` runs on the same worker once a tool returns,
+    BEFORE its result is released to the model (set_spelling's harvest: the next frame already knows every form)."""
 
-    def __init__(self, tools, pool, late=None, clock=time.monotonic):
+    def __init__(self, tools, pool, late=None, clock=time.monotonic, after=None):
         self.tools, self.pool = tools, pool
         self.ledger = tools.ledger
-        self.late, self.clock = late, clock
+        self.late, self.clock, self.after = late, clock, after
         self._futs, self._started, self._detached = {}, {}, {}      # _detached: call id -> (name, output, at)
 
     def new_turn(self, conversation_id):
@@ -321,8 +322,7 @@ class ToolRunner:
             return dict(self._detached[tool_call_id][1])   # session re-polls a held delegation; never a second answer
         fut = self._futs.get(tool_call_id)
         if fut is None:
-            fut = self._futs[tool_call_id] = self.pool.submit(self.tools.execute, binding, tool_call_id, name,
-                                                              arguments_json)
+            fut = self._futs[tool_call_id] = self.pool.submit(self._run, binding, tool_call_id, name, arguments_json)
             self._started[tool_call_id] = self.clock()
         if not fut.done():
             if ((name in DETACH_TOOLS or (_receipts_on() and not self.holds(name)))
@@ -339,6 +339,15 @@ class ToolRunner:
         except Exception as e:  # noqa: BLE001 — never lets a tool crash the session
             log.error(f"native {binding.conversation_id}: tool {name} raised {e!r}")
             return {"ok": False, "error": "TOOL_ERROR", "detail": type(e).__name__}
+
+    def _run(self, binding, tool_call_id, name, arguments_json):
+        out = self.tools.execute(binding, tool_call_id, name, arguments_json)
+        if self.after is not None:
+            try:
+                self.after(binding, name, arguments_json, out)
+            except Exception as e:  # noqa: BLE001 — a follow-up never costs the tool's own result
+                log.warning(f"native {binding.conversation_id}: after {name} failed: {e!r}")
+        return out
 
     def holds(self, name):
         """True for a tool that is never handed over (HOLD_TOOLS, the spending group)."""
@@ -407,7 +416,7 @@ class NativeCall:
         self._late_lock = threading.Lock()      # a late result (tool thread) vs the call ending (loop)
         self._late_raw = {}                      # call id -> (name, ok, text): what the thread line is made of
         self._ended = False                      # the call ended: late results go to its thread
-        self._use(server.tools, ToolRunner(server.tools, server.pool, late=self._late))
+        self._use(server.tools, ToolRunner(server.tools, server.pool, late=self._late, after=self._after_tool))
         self.spend = spend.CallSpend(server.usage_store, native_config.BACKEND_MODEL)
         self.gate = claim_gate.ClaimGate(is_backed=self._is_backed, enabled=native_config.claim_gate_enabled())
         self.out = asyncio.Queue()
@@ -430,6 +439,7 @@ class NativeCall:
         self._close_task = None
         self.arturo_text = self.user_text = ""
         self._rows = collections.deque(maxlen=SPELLING_ROWS_MAX)   # [who, raw text] per transcript row, for harvest
+        self._rows_lock = threading.Lock()       # the loop appends rows; a tool worker copies them for the harvest
         self._spelled = set()                    # set_spelling call ids already applied
         self.spelling_fixed = 0                  # transcript frames the lexicon changed
         self.spelling_learned = []               # terms set_spelling saved in this call
@@ -577,10 +587,11 @@ class NativeCall:
         if not isinstance(text, str) or not text:
             return msg
         who = msg.get("who")
-        if msg.get("new") or not self._rows or self._rows[-1][0] != who:
-            self._rows.append([who, text])
-        else:
-            self._rows[-1][1] = text
+        with self._rows_lock:
+            if msg.get("new") or not self._rows or self._rows[-1][0] != who:
+                self._rows.append([who, text])
+            else:
+                self._rows[-1][1] = text
         try:
             fixed = self.server.spelling.apply(text)
         except Exception as e:  # noqa: BLE001 — a lexicon problem never costs a transcript line
@@ -591,11 +602,28 @@ class NativeCall:
         self.spelling_fixed += 1
         return {**msg, "text": fixed}
 
+    def _after_tool(self, binding, name, arguments_json, out):
+        """(tool worker, before the result is released) A set_spelling that saved: the forms this call already showed
+        for the term are harvested into its entry and the lexicon is re-read, so the frame after the result already
+        shows the spelling for every one of them."""
+        if name != "set_spelling" or not (isinstance(out, dict) and out.get("ok")):
+            return
+        term = str(json.loads(arguments_json or "{}").get("term") or "")
+        lex = self.server.spelling
+        entry = next((e for e in lex.current(force=True).entries if spelling.key(e["term"]) == spelling.key(term)), None)
+        if entry is None:
+            return
+        with self._rows_lock:
+            rows = [t for _, t in self._rows]
+        extra = spelling.harvest(rows, entry["term"], entry["heard"])
+        if extra:
+            spelling.save_entry(lex.path, entry["term"], heard=extra, source=binding.conversation_id, keep_term=True)
+            lex.current(force=True)
+        log.info(f"native {binding.conversation_id}: SPELLING learned {entry['term']!r} harvested={len(extra)}")
+
     def _on_tool_output(self, item):
-        """A set_spelling result on its way back to the model: the file is re-read now, so the new spelling shows from
-        the next frame on; the live model is told it, so its own words follow; and the forms this call already showed
-        for it are harvested into the entry on a worker thread (a few hundred rows of edit distances and a locked
-        write never run on the audio loop)."""
+        """A set_spelling result on its way back to the model (the harvest is already in: _after_tool): the lexicon is
+        re-read on this loop too, and the live model is told the spelling so its own words follow."""
         call_id = item.get("call_id")
         if item.get("type") != "function_call_output" or not call_id or call_id in self._spelled:
             return
@@ -610,14 +638,11 @@ class NativeCall:
             for d in self.session.delegations.values():
                 if call_id in d["calls"]:
                     args = json.loads(d["calls"][call_id][1] or "{}")
-            lex = self.server.spelling
-            entry = next((e for e in lex.current(force=True).entries
+            entry = next((e for e in self.server.spelling.current(force=True).entries
                           if spelling.key(e["term"]) == spelling.key(str(args.get("term") or ""))), None)
             if entry is None:
                 return
             self.spelling_learned.append(entry["term"])
-            rows = [t for _, t in self._rows]
-            self.server.pool.submit(self._harvest_spelling, lex, entry["term"], list(entry["heard"]), rows)
         except Exception as e:  # noqa: BLE001 — never into the call: the saved entry still applies from the file
             log.warning(f"native {self.binding.conversation_id}: spelling learn failed: {e!r}")
             return
@@ -625,18 +650,6 @@ class NativeCall:
             self.driver.send(protocol.instructions_append(spelling.instruction_line([entry])))
         except TransportDown:
             asyncio.ensure_future(self.close("connection lost"))
-
-    def _harvest_spelling(self, lex, term, known, rows):
-        """(worker thread) The forms of `term` this call showed that the entry does not know yet, saved into it; the
-        lexicon is re-read so the following frames fix them too."""
-        try:
-            extra = spelling.harvest(rows, term, known)
-            if extra:
-                spelling.save_entry(lex.path, term, heard=extra, source=self.binding.conversation_id)
-                lex.current(force=True)
-            log.info(f"native {self.binding.conversation_id}: SPELLING learned {term!r} harvested={len(extra)}")
-        except Exception as e:  # noqa: BLE001 — a worker never raises; the entry as saved still applies
-            log.warning(f"native {self.binding.conversation_id}: spelling harvest failed: {e!r}")
 
     def _spelling_line(self):
         try:

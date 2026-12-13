@@ -50,10 +50,11 @@ def test_a_plain_word_term_is_never_capitalised_by_itself():
 # ---- fuzzy (display budget) -------------------------------------------------------------------------------------------
 @pytest.mark.parametrize("text,want", [
     ("then Quell Brix again", "then Quelbrix again"),                # a NEW two-word variant, 1 edit
-    ("then Quelbrik again", "then Quelbrix again"),                  # one word, 1 edit, term of 8 letters
-    ("then Qeulbrix again", "then Quelbrix again"),                  # adjacent swap counts as 1
+    ("then QuelBrik again", "then Quelbrix again"),                  # one word, 1 edit, term of 8 letters
+    ("then QeulBrix again", "then Quelbrix again"),                  # adjacent swap counts as 1
     ("so. Then QuellBrix again", "so. Then Quelbrix again"),         # a sentence start with an inner capital
-    ("we met Marinor today", "we met Mariner today"),
+    ("Quell Brix is it", "Quelbrix is it"),                          # every word capitalised, even at a sentence start
+    ("we met MariNor today", "we met Mariner today"),
 ])
 def test_a_new_variant_one_edit_away_is_fixed(text, want):
     assert fix(text) == want
@@ -66,7 +67,10 @@ def test_a_new_variant_one_edit_away_is_fixed(text, want):
     ("the Codes were Coded", [{"term": "Codez", "heard": []}]),      # short term: no one-word fuzzy
     ("the marines arrived", [{"term": "Mariner", "heard": []}]),     # a lower-case word is not a name
     ("Marines arrived.", [{"term": "Mariner", "heard": []}]),        # nor a capital that only starts the sentence
-    ("Quell Brix is it", ENTRIES),                                   # (same rule for a two-word window)
+    ("then the Marines arrived", [{"term": "Mariner", "heard": []}]),  # nor a capitalised ordinary word
+    ("we met Marinor today", [{"term": "Mariner", "heard": []}]),    # one word needs a capital inside it
+    ("please let us in", [{"term": "LetUs", "heard": []}]),          # a split term re-joins only as a name
+    ("the quell brix team", ENTRIES),                                # two words, not both capitalised
     ("an orchestral piece", [{"term": "Orchestra", "heard": []}]),   # an inflection, not a mis-hearing
     ("the Quel B R I X", ENTRIES),                                   # spelled-out letters
     ("zor te k and Quel B Rix", ENTRIES),                            # ... even when they spell an exact form
@@ -109,9 +113,12 @@ def test_save_entry_merges_by_key_and_writes_atomically(tmp_path):
     assert added == ["Kwel Bricks"]                                  # a stopword and the term itself are refused
     e, added = spelling.save_entry(p, "QuelBrix", heard=["Kwel Bricks", "Qual Brax"])
     assert added == ["Qual Brax"] and e["term"] == "QuelBrix"        # the newest written form wins
+    e, added = spelling.save_entry(p, "Quelbrix", heard=["Kwel Brix"], keep_term=True)
+    assert e["term"] == "QuelBrix" and added == ["Kwel Brix"]        # a harvest never re-cases a newer correction
     data = json.loads(p.read_text())
     assert [x["term"] for x in data["entries"]] == ["QuelBrix"]
-    assert data["entries"][0]["heard"] == ["Kwel Bricks", "Qual Brax"] and data["entries"][0]["note"] == "one word"
+    assert data["entries"][0]["heard"] == ["Kwel Bricks", "Qual Brax", "Kwel Brix"]
+    assert data["entries"][0]["note"] == "one word"
     assert not [f for f in os.listdir(tmp_path) if f.endswith(".tmp")]
 
 
