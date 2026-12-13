@@ -61,6 +61,8 @@ test('with nothing stored, each row reads its built-in default', async () => {
   assert.deepEqual(await v('voice.newAgentsTakeCalls'), { value: true, source: 'builtin' });
   assert.deepEqual(await v('agents.compactAt'), { value: 65, source: 'builtin' });
   assert.deepEqual(await v('general.defaultChatStyle'), { value: 'bubbles', source: 'builtin' });
+  assert.deepEqual(await v('general.sidebarRows'), { value: '1', source: 'builtin' });
+  assert.deepEqual(await v('general.sidebarContext'), { value: true, source: 'builtin' });
   assert.deepEqual([(await v('notifications.level')).value, (await v('notifications.level')).source], ['all', 'builtin']);
   assert.deepEqual(await v('notifications.agentOverrides'), { value: {}, source: 'builtin' });
   assert.deepEqual([(await v('notifications.quietHours')).value, (await v('notifications.quietHours')).source], [null, 'builtin']);
@@ -69,6 +71,8 @@ test('with nothing stored, each row reads its built-in default', async () => {
 
 const CASES: [string, unknown, unknown, string][] = [
   ['general.defaultChatStyle', 'modern', 'dev', 'state/users/operator/prefs.json'],
+  ['general.sidebarRows', '2', 2, 'state/users/operator/prefs.json'],
+  ['general.sidebarContext', false, 'hide', 'state/users/operator/prefs.json'],
   ['general.timeZone', 'Europe/Berlin', 'Mars/Base', 'orchestra.toml'],
   ['voice.newAgentsTakeCalls', false, 'no', 'state/agent-calls.json'],
   ['voice.dailyLimitMin', 45, 0, 'state/voice-limits.json'],
