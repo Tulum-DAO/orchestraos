@@ -1,7 +1,7 @@
 """Tell a seat (gm by default) when Jev's provider cannot answer, at most once an hour.
 
-The hooks fail open on a provider error (guard.py): nothing is blocked or stopped, so without this a credit outage
-(HTTP 402 for days) would be silent. The mail names the error class and status only: never a command, a path or
+Without this a credit outage (HTTP 402 for days) was silent: interactive seats fail open and say nothing, and a
+headless run that fails closed just stops. The mail names the error class and status only: never a command, a path or
 any tool output.
 
 Environment:
@@ -80,5 +80,6 @@ def provider_error(err: BaseException) -> None:
         return   # cannot remember it: stay quiet rather than mail on every tool call
     what = describe(err)
     _send(to, f"Jev provider failing: {what}",
-          f"Jev's provider could not answer ({what}). The hooks are failing OPEN: tool calls are not screened until "
-          f"it answers again. Next alarm in an hour if it is still failing. Error: {what}.")
+          f"Jev's provider could not answer ({what}). Until it answers, interactive seats run unscreened (fail open) and "
+          f"unattended runs stop at their first screened call (fail closed). Next alarm in an hour if it is still "
+          f"failing. Error: {what}.")
