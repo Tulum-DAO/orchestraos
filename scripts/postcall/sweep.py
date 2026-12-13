@@ -240,6 +240,8 @@ def run_once(*, now=None, extractor=None, adapter=None, mode=None, root=None, ba
         # "Which voice is you?": one questionnaire for every call that failed on attribution this far.
         out["voice_asked"] = []
         led.defer_kinds = set()
+        # A voice question is sent only for a transcript this sweep actually loaded (codex #911 r2).
+        led.voice_seen = {c.call_id: c.content_hash for c in seen}
         try:
             out["voice_asked"] = pipeline.plan_voice_questions(led, seen)
             led.run_pending(adapter)

@@ -113,11 +113,11 @@ def voice_profile(transcript):
 
 
 def display(label, generic_index):
-    """How a voice is shown: generic labels as Voice A, B, ...; a Pocket name neutrally, never as the
-    likely one (Shaw 2026-12-13: Pocket's names can be wrong)."""
+    """How a voice is shown: generic labels as Voice A, B, ...; a Pocket name as a guess, neutrally, never
+    as the likely one (Shaw 2026-12-13: a name is true only when he filled the labels in himself)."""
     from . import participants
     if participants._pocket_named(label):
-        return f'Pocket labelled this "{label.strip()}"'
+        return f'Pocket guessed "{label.strip()}"'
     return f"Voice {chr(ord('A') + generic_index)}"
 
 

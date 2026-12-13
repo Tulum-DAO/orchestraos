@@ -79,7 +79,12 @@ def process(call, *, ledger, extractor, effects):
                                error_kind="attribution", candidates=len((extraction.raw or {}).get("items") or []))
         return Result("failed_retry", reason=str(e))
     if not items:
-        ledger.set_call_status(call.call_id, "no_card", content_hash=call.content_hash)
+        lost = stats.get("ambiguous") or (call.shaw_labels and stats.get("dropped"))
+        # Every item fell to an ambiguous quote (or, after Shaw's answer, to a speaker conflict): the call
+        # ends with no card, but error_kind "dropped" puts it on the daily alarm (codex #911 r2).
+        ledger.set_call_status(call.call_id, "no_card", content_hash=call.content_hash,
+                               error=f"{stats['dropped']} item(s) dropped" if lost else None,
+                               error_kind="dropped" if lost else None)
         if call.shaw_labels and stats.get("dropped"):
             # Shaw answered, yet every item fell to an ambiguous quote or a speaker conflict: report it,
             # never lose the call silently.
@@ -805,6 +810,11 @@ def alarm(ledger, now=None):
             lines.append(f"{r['call_id']}: voice answer {r['state']}: {(r['last_error'] or '')[:160]}")
         elif r["state"] == "sent" and r["last_error"]:
             lines.append(f"{r['call_id']}: voice answer not applied: {r['last_error'][:160]}")
+    seen_dropped = set(json.loads(_meta_get(ledger, "alarm_dropped_calls") or "[]"))
+    dropped = [cid for cid in ledger.calls_with_status("no_card")
+               if (ledger.call_row(cid) or {}).get("error_kind") == "dropped" and cid not in seen_dropped]
+    lines += [f"{cid}: no card, every item dropped (a quote two voices said, or a speaker conflict): "
+              f"{(ledger.call_row(cid) or {}).get('last_error')}" for cid in dropped]
     reported = set(json.loads(_meta_get(ledger, "alarm_failed_effects") or "[]"))
     fresh = [f for f in ledger.failed_effects() if f["effect_id"] not in reported]
     lines += [f"effect {f['effect_id']} failed ({f['kind']}): {(f['error'] or '')[:160]}" for f in fresh]
@@ -822,6 +832,8 @@ def alarm(ledger, now=None):
         c.execute("CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT)")
         c.execute("INSERT INTO meta(k, v) VALUES('alarm_failed_effects', ?) ON CONFLICT(k) DO UPDATE SET v=excluded.v",
                   (json.dumps(sorted(reported | {f["effect_id"] for f in fresh})),))
+        c.execute("INSERT INTO meta(k, v) VALUES('alarm_dropped_calls', ?) ON CONFLICT(k) DO UPDATE SET v=excluded.v",
+                  (json.dumps(sorted(seen_dropped | set(dropped))),))
     return ids
 
 

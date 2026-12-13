@@ -195,6 +195,7 @@ def ground(call, extraction, stats=None):
                 raise AttributionError(f"{call.call_id}: shaw_label {shaw_label!r} evidence does not name Shaw")
     stats = stats if stats is not None else {}
     stats.setdefault("dropped", 0)
+    stats.setdefault("ambiguous", 0)
     items = []
     for raw in raw_all.get("items") or []:
         span = locate_quote(raw.get("quote"), call.transcript)
@@ -207,6 +208,7 @@ def ground(call, extraction, stats=None):
             said_by = {_speaker_of(s, call_turns) for s in locate_all(raw.get("quote"), call.transcript)}
             if len(said_by) > 1:
                 stats["dropped"] += 1
+                stats["ambiguous"] += 1
                 continue
             speaker = _speaker_of(span, call_turns)
             if speaker is None or (owner == "shaw") != (speaker in voices):

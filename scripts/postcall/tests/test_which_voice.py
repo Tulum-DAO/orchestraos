@@ -139,12 +139,12 @@ def test_voices_are_numbered_by_share_and_pocket_names_are_neutral(led, world):
     ask(led, world, mk(transcript=t))
     (q,) = sent_voiceq(world)
     labels = [o["label"] for o in q.payload["questions"][0]["menu"]["options"]]
-    assert labels == ["1. Voice A", '2. Pocket labelled this "Sean"', "3. Voice B", voices.WRITE_IN]
+    assert labels == ["1. Voice A", '2. Pocket guessed "Sean"', "3. Voice B", voices.WRITE_IN]
     assert not any("not" in l.lower() or "likely" in l.lower() or "you" in l.lower() for l in labels)
     detail = q.payload["questions"][0]["menu"]["options"][0]["detail"]
     assert "rollout plan" in detail and "% of words" in detail
     opts = json.loads(led.voice_rows()[0]["options_json"])
-    assert opts["2"] == {"label": "Sean", "display": 'Pocket labelled this "Sean"'}
+    assert opts["2"] == {"label": "Sean", "display": 'Pocket guessed "Sean"'}
 
 
 def test_a_label_with_a_comma_keeps_its_number(led, world):
@@ -394,7 +394,7 @@ def test_the_sweep_can_hold_voice_questions_until_calls_are_loaded(led, world):
 
 
 def test_write_ins_naming_whole_labels():
-    opts = {"1": {"label": "SPEAKER_00", "display": "Voice A"}, "2": {"label": "Noah", "display": 'Pocket labelled this "Noah"'}}
+    opts = {"1": {"label": "SPEAKER_00", "display": "Voice A"}, "2": {"label": "Noah", "display": 'Pocket guessed "Noah"'}}
     labels = ["SPEAKER_00", "Noah", "Reyes, Dana"]
     assert voices.parse_answer("3", "Reyes, Dana", opts, labels) == ["Reyes, Dana"]
     assert voices.parse_answer("3", "Noah", opts, labels) == ["Noah"]
@@ -411,3 +411,39 @@ def test_a_half_planned_alarm_gets_its_other_notice_on_replay(led, world):
         c.execute("DELETE FROM effects WHERE effect_id=?", (ids[1],))
     assert pipeline.alarm(led, now=_at_local(10)) == ids
     assert {e["effect_id"] for e in led.effects() if e["kind"] == "notice"} == set(ids)
+
+
+# --- codex #911 r2 -------------------------------------------------------------------------------
+
+def test_a_question_waits_while_its_transcript_was_not_loaded_this_sweep(led, world):
+    call = mk()
+    fail(led, call, world)
+    pipeline.plan_voice_questions(led, [call])
+    led.voice_seen = {}                                                 # still syncing: not loaded
+    led.run_pending(world)
+    assert sent_voiceq(world) == []
+    assert [e["state"] for e in led.effects() if e["kind"] == "voiceq"] == ["planned"]
+    led.voice_seen = {"pocket:v1": "h1"}
+    led.run_pending(world)
+    assert len(sent_voiceq(world)) == 1
+
+
+def test_a_call_whose_every_item_is_ambiguous_reaches_the_alarm_once(led, world):
+    t = T3.replace("Okay, noted.", "Sure! I will send the signed contract on Monday morning.")
+    raw = {"shaw_label": "SPEAKER_00", "shaw_label_evidence": "", "items": [item(THEIR_LINE, "participant",
+                                                                                 "Send the signed contract")]}
+    call = dataclasses.replace(mk(transcript=t), shaw_labels=())
+    res = pipeline.process(call, ledger=led, extractor=extract_ok(raw), effects=world)
+    assert res.status == "failed_retry"         # no proof of Shaw's label: asked first, as any call
+    # with Shaw proven by name, the ambiguous item is the only one: no card, but alarmed.
+    named = T3.replace("**SPEAKER_00**", "**Shaw Cole**").replace("Okay, noted.",
+                                                                  "Sure! I will send the signed contract on Monday morning.")
+    raw2 = {**raw, "shaw_label": "Shaw Cole"}
+    res = pipeline.process(mk(call_id="pocket:v3", transcript=named), ledger=led, extractor=extract_ok(raw2),
+                           effects=world)
+    assert res.status == "no_card" and led.call_row("pocket:v3")["error_kind"] == "dropped"
+    ids = pipeline.alarm(led, now=_at_local(9))
+    assert "pocket:v3: no card, every item dropped" in _notice(led, ids[0])["body"]
+    with sqlite3.connect(led.path) as c:
+        c.execute("DELETE FROM effects WHERE kind='notice'")
+    assert "pocket:v3" not in json.dumps([_notice(led, i) for i in pipeline.alarm(led, now=_at_local(10))])

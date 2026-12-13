@@ -80,6 +80,7 @@ class Ledger:
         self.path = path
         self._failed_this_run = set()   # one Ledger per sweep: a failed effect is retried next sweep
         self.defer_kinds = set()        # kinds run_pending leaves planned for now (the sweep sets it)
+        self.voice_seen = None          # {call_id: content_hash} loaded this sweep; None = no constraint
         with self._conn() as c:
             c.executescript(_SCHEMA)
             for table, columns in (("commitments", _CMT_COLUMNS), ("effects", _EFFECT_COLUMNS),
@@ -230,16 +231,22 @@ class Ledger:
             c.row_factory = sqlite3.Row
             rows = [dict(r) for r in c.execute("SELECT * FROM voice_requests WHERE effect_id=? AND state='planned' "
                                                "ORDER BY rowid", (eff.effect_id,))]
-            keep = []
+            keep, waiting = [], False
             for r in rows:
-                if self._voice_eligible(c, r["call_id"], r["content_hash"]):
+                if self.voice_seen is not None and self.voice_seen.get(r["call_id"]) != r["content_hash"]:
+                    waiting = True      # its transcript was not loaded this sweep (still syncing?): ask later
+                elif self._voice_eligible(c, r["call_id"], r["content_hash"]):
                     keep.append(r)
                 else:
                     c.execute("UPDATE voice_requests SET state='obsolete', updated_at=? WHERE call_id=? AND "
                               "content_hash=?", (_now(), r["call_id"], r["content_hash"]))
             if not keep:
-                c.execute("UPDATE effects SET state='obsolete' WHERE effect_id=? AND state='planned'", (eff.effect_id,))
+                if not waiting:
+                    c.execute("UPDATE effects SET state='obsolete' WHERE effect_id=? AND state='planned'",
+                              (eff.effect_id,))
                 return None
+            if waiting:
+                return None             # one questionnaire per batch: wait until every call is loaded
             for n, r in enumerate(keep, 1):
                 c.execute("UPDATE voice_requests SET q_n=? WHERE call_id=? AND content_hash=?",
                           (n, r["call_id"], r["content_hash"]))
