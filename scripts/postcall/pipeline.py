@@ -259,6 +259,17 @@ def _decide_by(row, now, tz):
     return card_shape.when_label(at, tz)
 
 
+def _with_recording_links(c, evidence):
+    """The card with each recording its evidence came from linked in the body, once each (gm 2026-12-13:
+    every post-call card carries its recording's link; title links are not clickable)."""
+    urls = [u for u in dict.fromkeys(sources.recording_url((e.get("source_ref") or "").split("#")[0])
+                                     for e in evidence if e.get("source") == "postcall") if u]
+    if not urls:
+        return c
+    lines = ["Open the recording: " + u for u in urls]
+    return {**c, "summary": c["summary"] + "\n\n" + "\n".join(lines)}
+
+
 def file_register(ledger, adapter, *, now=None):
     """Offers for rows a call found first that an agent can act on, and the first overdue reminder of
     an owed row (its one card); each through the effect log (op_key = effect id), then marked on the
@@ -278,15 +289,16 @@ def file_register(ledger, adapter, *, now=None):
             "reason": "The meeting time has passed; anything from the meeting comes from its recording.",
         }), call_id=None)
     for row in acct.needing_card(path=reg, source_prefix="postcall", now=now, tz=tz):
-        c = card_shape.offer_card(row, acct.evidence(row["id"], path=reg), decide_by=_decide_by(row, now, tz), tz=tz)
+        ev = acct.evidence(row["id"], path=reg)
+        c = _with_recording_links(card_shape.offer_card(row, ev, decide_by=_decide_by(row, now, tz), tz=tz), ev)
         ledger.plan(Effect(f"offer:{row['id']}", "offer", {**c, "obligation": row["id"]}), call_id=None)
     _mark_repushes(ledger, adapter, acct, reg)
     repushed, racks_open = _repushes_by_card(ledger, adapter), _open_racks(ledger)
     for row in acct.reminders_due(now, tz, path=reg, source_prefix="postcall"):
         if row["card_id"] is None:
             # An owed row's first overdue reminder IS its one card (register rule 4c).
-            c = card_shape.reminder_card(row, acct.evidence(row["id"], path=reg),
-                                         decide_by=_decide_by(row, now, tz), tz=tz)
+            ev = acct.evidence(row["id"], path=reg)
+            c = _with_recording_links(card_shape.reminder_card(row, ev, decide_by=_decide_by(row, now, tz), tz=tz), ev)
             ledger.plan(Effect(f"remind:{row['id']}", "remind", {**c, "obligation": row["id"]}), call_id=None)
             continue
         # A carded row re-pushes its SAME card (rule 4a, approval.py repush): at overdue, then at most

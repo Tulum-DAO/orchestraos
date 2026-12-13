@@ -134,6 +134,18 @@ def test_two_failed_calls_are_one_questionnaire_with_one_question_each(led, worl
     assert pipeline.plan_voice_questions(led, [a, b]) == []          # never asked twice at one transcript
 
 
+def test_each_question_has_its_recording_link_in_the_body(led, world):
+    """gm 2026-12-13 (the owner asked for each recording's own link): the card body lists
+    every call's Pocket link, numbered like its question; links in titles or prompts are not clickable."""
+    a, b = mk(), mk(call_id="pocket:v2", title="Second Sync", when="2026-12-10T18:00:00Z")
+    ask(led, world, a, b)
+    (q,) = sent_voiceq(world)
+    s = q.payload["summary"]
+    assert "1. Synthetic Sync: https://app.heypocket.com/app/recordings/v1" in s
+    assert "2. Second Sync: https://app.heypocket.com/app/recordings/v2" in s
+    assert sources.recording_url("upload:x") is None
+
+
 def test_voices_are_numbered_by_share_and_pocket_names_are_neutral(led, world):
     t = T3.replace("**SPEAKER_01**", "**Sean**")
     ask(led, world, mk(transcript=t))
