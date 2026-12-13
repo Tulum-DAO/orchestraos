@@ -113,6 +113,19 @@ def test_filing_sends_one_offer_per_row_and_marks_it_offered(led, world, monkeyp
     assert promised["status"] == "offered" and promised["card_id"] == world.find(offers[0])
 
 
+def test_an_offer_carries_each_recording_link_once(led, world, monkeypatch):
+    """gm 2026-12-13: every post-call card carries its recording's link, in the body (title links are
+    not clickable); a row restated on a second call links both recordings, each once."""
+    _process(led, world, _two_items()[:1], monkeypatch)
+    _process(led, world, _two_items()[:1], monkeypatch, call_id="pocket:c2", when="2026-11-26T19:00:00Z")
+    pipeline.file_register(led, world, now=NOW)
+    (offer,) = [e for e in world.sent if e.kind == "offer"]
+    s = offer.payload["summary"]
+    assert s.count("https://app.heypocket.com/app/recordings/c1") == 1
+    assert s.count("https://app.heypocket.com/app/recordings/c2") == 1
+    assert s.index("Open the recording") > s.index("What was said:")
+
+
 def test_quiet_hours_hold_an_offer(led, world, monkeypatch):
     monkeypatch.setattr(ledger, "_throttle_now", lambda: "2026-12-03T04:00:00+00:00")   # 23:00 local
     world.throttled = True

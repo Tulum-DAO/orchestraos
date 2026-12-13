@@ -155,6 +155,11 @@ def batch_payload(rows, *, decide_by):
                f"{total} possible item{'' if total == 1 else 's'} stay untracked\n\n"
                "The recorder could not tell which voice is you. Pick yours on each call; the quotes are what "
                "that voice said. If you are more than one voice, write the numbers (\"1 and 3\").")
+    from . import sources
+    links = [f"{n}. {r['title']}: {sources.recording_url(r['call_id'])}"
+             for n, r in enumerate(rows, 1) if sources.recording_url(r["call_id"])]
+    if links:
+        summary += "\n\nOpen each recording in Pocket:\n" + "\n".join(links)
     return {"title": title, "summary": summary, "questions": [json.loads(r["question_json"]) for r in rows]}
 
 

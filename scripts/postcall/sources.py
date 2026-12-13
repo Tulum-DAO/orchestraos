@@ -23,6 +23,16 @@ class Call:
     shaw_labels: tuple = ()
 
 
+POCKET_RECORDING_URL = "https://app.heypocket.com/app/recordings/{}"
+
+
+def recording_url(call_id):
+    """The link that opens a call's recording for the owner, or None. Pocket's web app routes
+    /app/recordings/<id> to the recording page, which loads it by the same id the public API uses."""
+    source, _, rid = (call_id or "").partition(":")
+    return POCKET_RECORDING_URL.format(rid) if source == "pocket" and rid else None
+
+
 def load_pocket(rec_dir):
     with open(os.path.join(rec_dir, "meta.json")) as f:
         meta = json.load(f)
