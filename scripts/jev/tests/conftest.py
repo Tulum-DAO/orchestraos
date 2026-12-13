@@ -1,7 +1,8 @@
 """Fences for the Jev suite: fully offline, nothing written outside tmp_path.
 
   * scripts/ goes on sys.path so `import jev` resolves to THIS tree's package (asserted).
-  * The provider alarm never sends (alarm._send stubbed) and remembers its last alarm in tmp.
+  * The provider alarm never sends (alarm._send stubbed), never files or retires a card (alarm._spawn_sync
+    stubbed) and remembers its last alarm and any outage in tmp.
   * Every Jev env var is cleared; JEV_DOTENV points at a missing file so the real
     ~/.orchestra/.env key can never be read; JEV_STATE_DIR / JEV_LOG go to tmp.
   * Outbound sockets are refused except to loopback (the fake provider server).
@@ -19,7 +20,7 @@ if SCRIPTS not in sys.path:
 JEV_ENV = ("JEV_BACKEND", "JEV_LIVE", "TYPESAFE_API_KEY", "OPENROUTER_API_KEY", "JEV_DOTENV", "JEV_LOG",
            "JEV_STATE_DIR", "JEV_GUARD_GATES", "JEV_WRITE_ROOTS", "JEV_GUARD_FAIL", "JEV_COMPACT_LINES",
            "JEV_CONTEXT_WINDOW", "JEV_KEEP_RECENT_TOKENS", "JEV_HOOKS_DISABLED", "JEV_HOOK_ALLOW_MOCK",
-           "JEV_HOOK_TIMEOUT_MS", "JEV_GUARD_FAIL_HEADLESS", "JEV_ALARM_TO", "JEV_ALARM_STATE")
+           "JEV_HOOK_TIMEOUT_MS", "JEV_GUARD_FAIL_HEADLESS", "JEV_ALARM_TO", "JEV_ALARM_STATE", "JEV_CARD_FROM")
 
 
 @pytest.fixture(autouse=True)
@@ -33,6 +34,7 @@ def jev_fence(monkeypatch, tmp_path):
     monkeypatch.setenv("JEV_ALARM_STATE", str(tmp_path / "provider-alarm.json"))
     from jev import alarm
     monkeypatch.setattr(alarm, "_send", lambda to, subject, body: True)   # a test never mails anyone
+    monkeypatch.setattr(alarm, "_spawn_sync", lambda: True)               # ...and never files a card
 
     real_connect = socket.socket.connect
 

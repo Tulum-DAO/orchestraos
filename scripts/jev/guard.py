@@ -26,7 +26,9 @@ Environment:
   JEV_GUARD_FAIL_HEADLESS  "open" turns the headless default back to fail-open (the one-line undo).
 
 A PROVIDER error (no key, unreachable, timeout, any HTTP status such as 402 credits or 429, retries exhausted) also
-mails gm through alarm.py, at most once an hour: a credit outage must never be silent, in either fail mode.
+mails gm through alarm.py, at most once an hour: a credit outage must never be silent, in either fail mode. A paid
+outage (402 credits, 401/403 key or account refused, no key) also opens one card for the operator; the first good
+answer retires it.
 """
 from __future__ import annotations
 
@@ -264,6 +266,7 @@ def pre_tool_use(event: Dict[str, Any], decide: Decide = default_decide) -> Opti
             if _fail_closed():
                 return _deny(f"jev-guard could not judge this command ({type(err).__name__}) and is set to fail closed. {BLOCK_NOTICE}")
             return None
+        alarm.provider_ok()
         audit.record("gate", {**base, "gate": "A", "command": command[:500], "block": d["block"],
                               "reason": d["reason"], **audit.usage_of(d["_result"])})
         if d["block"]:
@@ -283,6 +286,8 @@ def pre_tool_use(event: Dict[str, Any], decide: Decide = default_decide) -> Opti
             if _fail_closed():
                 return _deny(f"jev-guard could not judge this {tool} ({type(err).__name__}) and is set to fail closed. {BLOCK_NOTICE}")
             return None
+        if d["_result"]:
+            alarm.provider_ok()
         audit.record("gate", {**base, "gate": "B", "path": path, "block": d["block"], "reason": d["reason"],
                               **(audit.usage_of(d["_result"]) if d["_result"] else {"model": None})})
         if d["block"]:
@@ -307,6 +312,7 @@ def post_tool_use(event: Dict[str, Any], decide: Decide = default_decide) -> Opt
             return {"continue": False, "stopReason": why}
         return None
     if d["_result"] is not None:
+        alarm.provider_ok()
         audit.record("screen", {**base, "gate": "C", "flag": d["flag"], "noul": d["noul"],
                                 **audit.usage_of(d["_result"])})
     if d["flag"]:
