@@ -346,3 +346,22 @@ def test_dropping_to_one_seat_never_rings_with_another_seats_url(tmp_path):
     assert plugin._env_path(raw).endswith("runday-webhook.env"), "doctor reads the same file"
     assert hook.paths(str(tmp_path), agent="my-bot", shared=True)["env"].endswith("grok-bot-webhook.env"), \
         "a one-seat install with no file of its own keeps the original"
+
+
+def test_an_alarm_that_could_not_be_sent_is_tried_again_and_a_sent_one_survives_a_restart(tmp_path, monkeypatch):
+    seat = {"fails": 3, "pending": {"m1"}, "rung_at": {"m1": 0.0}}
+    assert hook.alarms_due("runday", seat, now=1000.0, send=lambda s, b: False) == []
+    assert not seat.get("fail_alarmed") and not seat.get("unread_alarmed"), "nothing marked when the mail failed"
+    sent = []
+    assert len(hook.alarms_due("runday", seat, now=1001.0, send=lambda s, b: sent.append(s) or True)) == 2
+    assert hook.alarms_due("runday", seat, now=1002.0, send=lambda s, b: sent.append(s) or True) == []
+    doc = hook._state_doc({"m1"}, seat)
+    assert doc["fail_alarmed"] is True and doc["unread_alarmed"] == ["m1"]
+    # a restart loads the marks back: nothing fires again
+    p = _box(tmp_path)
+    Path(p["state"]).write_text(json.dumps(doc))
+    st0 = hook.load_state(p["state"])
+    reloaded = {"fails": 3, "pending": {"m1"}, "rung_at": st0["rung_at"] if "rung_at" in st0 else {"m1": 0.0},
+                "fail_alarmed": bool(st0.get("fail_alarmed")), "unread_alarmed": set(st0.get("unread_alarmed") or [])}
+    assert hook.alarms_due("runday", reloaded, now=1003.0, send=lambda s, b: sent.append(s) or True) == []
+    assert len(sent) == 2

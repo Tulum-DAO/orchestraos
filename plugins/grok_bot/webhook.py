@@ -257,6 +257,11 @@ def _state_doc(sent: set, seat: dict | None) -> dict:
             doc["rung_at"] = rung
         if seat.get("fails"):
             doc["fails"] = seat["fails"]
+        if seat.get("fail_alarmed"):
+            doc["fail_alarmed"] = True
+        alarmed = sorted(set(seat.get("unread_alarmed") or set()) & sent)
+        if alarmed:
+            doc["unread_alarmed"] = alarmed
     return doc
 
 
@@ -304,27 +309,33 @@ FAIL_ALARM_AT = 3          # passes in a row whose POST failed
 UNREAD_ALARM_S = 300.0     # a rung message still pending this long
 
 
-def alarms_due(agent: str, seat: dict, now: float) -> list[tuple[str, str]]:
-    """(subject, body) for each alarm owed now, ids only. Each fires once: the failure alarm until a ring
-    succeeds again, the unread alarm once per message."""
+def alarms_due(agent: str, seat: dict, now: float, send=lambda subject, body: True) -> list[tuple[str, str]]:
+    """Send each alarm owed now through `send(subject, body) -> bool` (ids only) and return the ones sent. An
+    alarm is marked done only when `send` says it went, so a failed one is tried on the next pass; the marks are
+    saved with the seat's state, so a restart does not repeat them. The failure alarm fires once per streak
+    (re-armed by a successful ring), the unread alarm once per message."""
     out = []
     fails = int(seat.get("fails") or 0)
-    if fails >= FAIL_ALARM_AT and not seat.get("fail_alarmed"):
-        seat["fail_alarmed"] = True
-        out.append((f"doorbell: {agent} ring failing ({fails} passes in a row)",
-                    f"The doorbell POST for {agent} has failed {fails} passes in a row; its new mail is not being "
-                    f"announced. Ids waiting: {', '.join(sorted(seat.get('pending') or [])) or 'none'}."))
     if fails == 0:
         seat["fail_alarmed"] = False
+    if fails >= FAIL_ALARM_AT and not seat.get("fail_alarmed"):
+        subj = f"doorbell: {agent} ring failing ({fails} passes in a row)"
+        body = (f"The doorbell POST for {agent} has failed {fails} passes in a row; its new mail is not being "
+                f"announced. Ids waiting: {', '.join(sorted(seat.get('pending') or [])) or 'none'}.")
+        if send(subj, body):
+            seat["fail_alarmed"] = True
+            out.append((subj, body))
     pending = seat.get("pending") or set()
     alarmed = seat.setdefault("unread_alarmed", set())
     late = sorted(i for i, t in (seat.get("rung_at") or {}).items()
                   if i in pending and i not in alarmed and now - float(t) >= UNREAD_ALARM_S)
     if late:
-        alarmed.update(late)
-        out.append((f"doorbell: {agent} has rung mail unread > {int(UNREAD_ALARM_S // 60)} min",
-                    f"{agent} was rung and has not read {len(late)} message(s) after {int(UNREAD_ALARM_S // 60)} min: "
-                    f"{', '.join(late)}."))
+        subj = f"doorbell: {agent} has rung mail unread > {int(UNREAD_ALARM_S // 60)} min"
+        body = (f"{agent} was rung and has not read {len(late)} message(s) after {int(UNREAD_ALARM_S // 60)} min: "
+                f"{', '.join(late)}.")
+        if send(subj, body):
+            alarmed.update(late)
+            out.append((subj, body))
     return out
 
 
@@ -376,7 +387,9 @@ def main(argv=None) -> int:
         ensure_env_file(p["env"])
         st0 = load_state(p["state"])
         seats[ag] = {"p": p, "sent": set(st0.get("sent") or []), "rung_at": dict(st0.get("rung_at") or {}),
-                     "fails": int(st0.get("fails") or 0), "owing": False, "next_try": 0.0, "wait": a.retry_s}
+                     "fails": int(st0.get("fails") or 0), "fail_alarmed": bool(st0.get("fail_alarmed")),
+                     "unread_alarmed": set(st0.get("unread_alarmed") or []),
+                     "owing": False, "next_try": 0.0, "wait": a.retry_s}
         if loose_permissions(p["env"]):
             log(f"{p['env']} is readable by others: chmod 600 it; nothing is posted for {ag} until then")
         elif webhook_config(read_env(p["env"])) is None:
@@ -394,9 +407,12 @@ def main(argv=None) -> int:
             sd["wait"] = a.retry_s
         sd["owing"] = owing
         if a.alarm_to:
-            for subj, body in alarms_due(ag, sd, t):
+            def _send(subj, body):
                 ok = send_alarm(a.alarm_to, subj, body)
-                log(f"alarm to {a.alarm_to}: {subj} ({'sent' if ok else 'NOT sent'})")
+                log(f"alarm to {a.alarm_to}: {subj} ({'sent' if ok else 'NOT sent; tried again next pass'})")
+                return ok
+            if alarms_due(ag, sd, t, send=_send):
+                save_state(sd["p"]["state"], _state_doc(sd["sent"], sd))
 
     if a.once:
         owing_any = False
