@@ -447,3 +447,27 @@ def test_a_call_whose_every_item_is_ambiguous_reaches_the_alarm_once(led, world)
     with sqlite3.connect(led.path) as c:
         c.execute("DELETE FROM effects WHERE kind='notice'")
     assert "pocket:v3" not in json.dumps([_notice(led, i) for i in pipeline.alarm(led, now=_at_local(10))])
+
+
+# --- codex #911 r3 -------------------------------------------------------------------------------
+
+def test_a_changed_transcript_in_a_batch_never_holds_back_the_other_calls(led, world):
+    a, b = mk(), mk(call_id="pocket:v2", title="Second Sync")
+    for c in (a, b):
+        fail(led, c, world)
+    pipeline.plan_voice_questions(led, [a, b])
+    led.voice_seen = {"pocket:v1": "h2", "pocket:v2": "h1"}           # A loaded, at a new transcript
+    led.run_pending(world)
+    (q,) = sent_voiceq(world)
+    assert [x["prompt"].split(",")[0] for x in q.payload["questions"]] == ["Second Sync"]
+    assert {r["call_id"]: r["state"] for r in led.voice_rows()} == {"pocket:v1": "obsolete", "pocket:v2": "sent"}
+
+
+def test_a_question_held_over_a_day_reaches_the_alarm(led, world):
+    call = mk()
+    fail(led, call, world)
+    pipeline.plan_voice_questions(led, [call])
+    with sqlite3.connect(led.path) as c:
+        c.execute("UPDATE voice_requests SET created_at='2026-12-01T00:00:00+00:00'")
+    ids = pipeline.alarm(led, now=_at_local(9))
+    assert "planned over 24 h ago and still not sent" in _notice(led, ids[0])["body"]

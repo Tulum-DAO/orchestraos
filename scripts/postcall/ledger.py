@@ -233,9 +233,10 @@ class Ledger:
                                                "ORDER BY rowid", (eff.effect_id,))]
             keep, waiting = [], False
             for r in rows:
-                if self.voice_seen is not None and self.voice_seen.get(r["call_id"]) != r["content_hash"]:
+                if self.voice_seen is not None and r["call_id"] not in self.voice_seen:
                     waiting = True      # its transcript was not loaded this sweep (still syncing?): ask later
-                elif self._voice_eligible(c, r["call_id"], r["content_hash"]):
+                elif (self.voice_seen is None or self.voice_seen[r["call_id"]] == r["content_hash"]) and \
+                        self._voice_eligible(c, r["call_id"], r["content_hash"]):
                     keep.append(r)
                 else:
                     c.execute("UPDATE voice_requests SET state='obsolete', updated_at=? WHERE call_id=? AND "

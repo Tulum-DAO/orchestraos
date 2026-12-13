@@ -805,8 +805,11 @@ def alarm(ledger, now=None):
         elif not req or req["state"] not in ("planned", "sent"):
             lines.append(f"{cid}: failed_final ({row.get('error_kind') or 'unknown'}), nobody asked: "
                          f"{(row.get('last_error') or '')[:160]}")
+    stuck_before = (dt.datetime.fromtimestamp(now, dt.timezone.utc) - dt.timedelta(hours=24)).isoformat(timespec="seconds")
     for r in asked.values():
-        if r["state"] in ("unresolved", "unanswered", "applied_empty"):
+        if r["state"] == "planned" and r["created_at"] < stuck_before:
+            lines.append(f"{r['call_id']}: voice question planned over 24 h ago and still not sent")
+        elif r["state"] in ("unresolved", "unanswered", "applied_empty"):
             lines.append(f"{r['call_id']}: voice answer {r['state']}: {(r['last_error'] or '')[:160]}")
         elif r["state"] == "sent" and r["last_error"]:
             lines.append(f"{r['call_id']}: voice answer not applied: {r['last_error'][:160]}")
