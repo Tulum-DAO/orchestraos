@@ -212,9 +212,19 @@ export function parseInline(text: string): Inline[] {
   return out;
 }
 
-/** Leading attachment markers a composer puts on a message ("[IMAGE: /…/state/uploads/x.png] the words"), split off.
- *  An image saved in the uploads folder is shown from /uploads/<file>; anything else stays a file chip. */
+/** Attachment markers on a message, split off: the leading `[IMAGE: path]` / `[FILE: path]` a composer puts first
+ *  ("[IMAGE: /…/state/uploads/x.png] the words"), and the shared whole-line `[attached: "<name>" <path> (<ext>, <size>)]`
+ *  the phone, the Mac and agent-send write after the words (SPEC_ios-attach §B.3), whose name is the file's original
+ *  name. An image saved in the uploads folder is shown from /uploads/<file>; anything else stays a file chip. */
 export interface Attachment { kind: 'image' | 'file'; name: string; url: string | null }
+
+const IMAGE_EXTS = new Set(['png', 'jpg', 'jpeg', 'gif', 'webp', 'heic', 'heif', 'bmp', 'svg']);
+const ATTACHED_LINE = /^\s*\[attached:\s*(?:"([^"]*)"\s+)?(\/\S+)\s+\(([a-z0-9]+),\s*([^)]+)\)\]\s*$/;
+
+function uploadsUrl(path: string): string | null {
+  const file = path.split('/').pop() || path;
+  return /\/state\/uploads\/[^/]+$/.test(path) && /^[\w.-]+$/.test(file) ? `/uploads/${file}` : null;
+}
 
 export function splitAttachments(text: string): { attachments: Attachment[]; text: string } {
   const attachments: Attachment[] = [];
@@ -224,9 +234,22 @@ export function splitAttachments(text: string): { attachments: Attachment[]; tex
   while ((m = rest.match(re))) {
     const path = m[2].trim();
     const name = path.split('/').pop() || path;
-    const inUploads = /\/state\/uploads\/[^/]+$/.test(path) && /^[\w.-]+$/.test(name);
-    attachments.push({ kind: m[1] === 'IMAGE' ? 'image' : 'file', name, url: inUploads ? `/uploads/${name}` : null });
+    attachments.push({ kind: m[1] === 'IMAGE' ? 'image' : 'file', name, url: uploadsUrl(path) });
     rest = rest.slice(m[0].length);
   }
-  return { attachments, text: attachments.length ? rest.trimStart() : rest };
+  if (attachments.length) rest = rest.trimStart();
+  if (rest.includes('[attached:')) {
+    const kept: string[] = [];
+    let found = false;
+    for (const line of rest.split('\n')) {
+      const a = line.match(ATTACHED_LINE);
+      if (!a) { kept.push(line); continue; }
+      found = true;
+      const path = a[2];
+      attachments.push({ kind: IMAGE_EXTS.has(a[3]) ? 'image' : 'file', name: (a[1] || '').trim() || path.split('/').pop() || path,
+        url: uploadsUrl(path) });
+    }
+    if (found) rest = kept.join('\n').trimEnd();
+  }
+  return { attachments, text: rest };
 }

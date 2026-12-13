@@ -67,7 +67,8 @@ async function uploadOnce(file: File): Promise<SendAttachment> {
   if (!res.ok) throw new Error(`Upload failed: ${res.status}`);
   const data = await res.json();
   if (!data?.filename) throw new Error('Upload failed: no file name');
-  return { upload_id: data.filename };
+  const name = typeof data.originalname === 'string' && data.originalname.trim() ? data.originalname : file.name;
+  return { upload_id: data.filename, ...(name ? { name } : {}) };
 }
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));

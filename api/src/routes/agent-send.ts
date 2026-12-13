@@ -61,6 +61,7 @@ import { resolveMsgStorePath } from './messages.js';
 import { readMessageDelivery } from './agent-messages.js';
 import { agentScopeParam } from '../lib/agent-scope.js';
 import { gatewayUrl } from '../lib/gateway-url.js';
+import { sanitizeDisplayName } from '../lib/displayName.js';
 import { replyToStore, validateReplyTo, type ReplyTo, type SentReply } from '../lib/reply-to-store.js';
 import { CLIENT_SEND_ID_RE, sendLedger, stateOf, type SendLedger, type SendLedgerEntry } from '../lib/send-ledger.js';
 import { broadcastSend, type SendEvent } from '../services/status-stream.js';
@@ -93,7 +94,8 @@ const IMAGE_EXTS = new Set(['png', 'jpg', 'jpeg', 'gif', 'webp', 'heic', 'heif',
  *  neither stored for a later delivery (that can deliver it twice) nor reported as not sent. */
 export type SendState = 'delivered' | 'queued' | 'held' | 'unknown';
 
-export interface Attachment { upload_id: string }
+/** upload_id = the server-generated filename uploads.ts returned; name = the file's original name (display only). */
+export interface Attachment { upload_id: string; name?: string }
 
 export interface SendBody {
   text?: string;
@@ -369,9 +371,6 @@ export function clientAcceptsAccepted(req: Request): boolean {
 
 // ── message text (marker grammar) ───────────────────────────────────────
 
-/** Prepends `[IMAGE: path]` / `[FILE: path]` markers — the SAME grammar
- * ChatInput.tsx already uses for its paperclip upload (extends, doesn't
- * fork). upload_id is the server-generated filename uploads.ts returns. */
 /** The filename uploads.ts generates: `<unix-seconds>_<base36>.<ext>`. Anything else is refused:
  *  an upload_id like ../../.ssh/id_ed25519 became a [FILE: <abs path>] marker the agent then read. */
 export const SAFE_UPLOAD_ID = /^[0-9]{1,12}_[a-z0-9]{1,16}\.[a-z0-9]{1,8}$/i;
@@ -383,18 +382,43 @@ export function badUploadId(attachments: Attachment[] | undefined): string | nul
   return null;
 }
 
-export function buildMessageText(text: string, attachments: Attachment[] | undefined): string {
+/** The file's size in bytes, or null when it cannot be read. */
+export type SizeOf = (absPath: string) => number | null;
+
+const realSizeOf: SizeOf = (absPath) => {
+  try { return statSync(absPath).size; } catch { return null; }
+};
+
+/** The phone's and Mac's size label: "512 B", "103 KB", "1.8 MB". */
+export function humanSize(n: number): string {
+  if (n >= 1_048_576) return `${(n / 1_048_576).toFixed(1)} MB`;
+  if (n >= 1024) return `${Math.floor(n / 1024)} KB`;
+  return `${n} B`;
+}
+
+/** An attachment with its original name is delivered as the shared line the phone and Mac write and read
+ *  (SPEC_ios-attach §B.3): `[attached: "<name>" <abs-path> (<ext>, <size>)]`, one per line after the text, so the
+ *  agent and every chat show the name the operator picked, not the server's ts_hash file name. Without a usable
+ *  name (an older client) or a size, the legacy leading `[IMAGE: path]` / `[FILE: path]` marker is kept. */
+export function buildMessageText(text: string, attachments: Attachment[] | undefined, sizeOf: SizeOf = realSizeOf): string {
   const trimmed = (text || '').trim();
   if (!attachments || attachments.length === 0) return trimmed;
-  const markers = attachments
-    .filter((a) => a && a.upload_id && SAFE_UPLOAD_ID.test(String(a.upload_id)))
-    .map((a) => {
-      const ext = (a.upload_id.split('.').pop() || '').toLowerCase();
-      const tag = IMAGE_EXTS.has(ext) ? 'IMAGE' : 'FILE';
-      const absPath = join(UPLOADS_DIR, a.upload_id);
-      return `[${tag}: ${absPath}]`;
-    });
-  return [...markers, trimmed].filter(Boolean).join(' ');
+  const leading: string[] = [];
+  const lines: string[] = [];
+  for (const a of attachments) {
+    if (!a || !a.upload_id || !SAFE_UPLOAD_ID.test(String(a.upload_id))) continue;
+    const ext = (a.upload_id.split('.').pop() || '').toLowerCase();
+    const absPath = join(UPLOADS_DIR, a.upload_id);
+    const name = typeof a.name === 'string' ? sanitizeDisplayName(a.name) : '';
+    const size = name ? sizeOf(absPath) : null;
+    if (name && size !== null) lines.push(`[attached: "${name}" ${absPath} (${ext}, ${humanSize(size)})]`);
+    else leading.push(`[${IMAGE_EXTS.has(ext) ? 'IMAGE' : 'FILE'}: ${absPath}]`);
+  }
+  const head = [...leading, trimmed].filter(Boolean).join(' ');
+  // Words that start with "/" never lead: a CLI reads a leading slash as a command (the legacy marker in front used to
+  // prevent that), so the [attached:] lines go first there.
+  const parts = head.startsWith('/') ? [...lines, head] : [head, ...lines];
+  return parts.filter(Boolean).join('\n');
 }
 
 // ── the handler (exported standalone so tests can drive it with fake req/res,

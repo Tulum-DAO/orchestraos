@@ -19,6 +19,7 @@ import {
   MSG_STORE,
 } from './agent-send.js';
 import { resolveMsgStorePath } from './messages.js';
+import { sanitizeDisplayName } from '../lib/displayName.js';
 
 function req(opts: { params?: any; body?: any; headers?: Record<string, string>; query?: Record<string, string> } = {}): Request {
   return {
@@ -249,6 +250,42 @@ test('buildMessageText: image attachment gets an [IMAGE: path] marker prefix', (
 test('buildMessageText: non-image attachment gets [FILE: path]', () => {
   const out = buildMessageText('', [{ upload_id: '1788683412_2w175n.pdf' }]);
   assert.match(out, /^\[FILE: .*1788683412_2w175n\.pdf\]$/);
+});
+
+test('buildMessageText: a named attachment keeps its original name in the shared [attached:] line (Shaw 12-13)', () => {
+  // A zip sent as "call-transcripts-dec8-11.zip" reached the agent as a bare [FILE: …/1797194500_nokymx.zip]
+  // and the chat showed the server name. The path stays server-generated; the name rides in the marker the
+  // phone and Mac already write and read: [attached: "<name>" <abs-path> (<ext>, <size>)], one per line after the text.
+  const out = buildMessageText('the transcripts', [{ upload_id: '1797194500_nokymx.zip', name: 'call-transcripts-dec8-11.zip' }],
+    () => 105881);
+  const [first, line] = out.split('\n');
+  assert.equal(first, 'the transcripts');
+  assert.match(line, /^\[attached: "call-transcripts-dec8-11\.zip" \/\S+\/state\/uploads\/1797194500_nokymx\.zip \(zip, 103 KB\)\]$/);
+});
+
+test('buildMessageText: the client name is display text only: sanitized, never a path, never breaks the line', () => {
+  const out = buildMessageText('', [{ upload_id: '1797194500_abc123.png', name: 'a"b\n] ../../x.png' }], () => 2 * 1048576);
+  assert.equal(out.split('\n').length, 1, 'one line, no injected newline');
+  assert.match(out, /^\[attached: "a'b\] \.\.\/\.\.\/x\.png" \/\S+\/state\/uploads\/1797194500_abc123\.png \(png, 2\.0 MB\)\]$/);
+});
+
+test('buildMessageText: words that start with / never lead the message, so a file never turns them into a command', () => {
+  const out = buildMessageText('/compact', [{ upload_id: '1797194500_abc123.pdf', name: 'r.pdf' }], () => 10);
+  assert.ok(!out.startsWith('/'), out);
+  assert.match(out, /^\[attached: "r\.pdf" \S+ \(pdf, 10 B\)\]\n\/compact$/);
+});
+
+test('sanitizeDisplayName: C1 controls (NEL breaks a line on the phone) and bidi overrides are removed', () => {
+  assert.equal(sanitizeDisplayName('a\u0085b\u009fc.pdf'), 'abc.pdf');
+  assert.equal(sanitizeDisplayName('inv\u202Efdp.exe\u2066x\u2069.pdf'), 'invfdp.exex.pdf');
+});
+
+test('buildMessageText: no name, or a file it cannot size, keeps the legacy leading marker', () => {
+  assert.match(buildMessageText('hi', [{ upload_id: '1797194500_abc123.pdf' }], () => 10), /^\[FILE: \S+1797194500_abc123\.pdf\] hi$/);
+  assert.match(buildMessageText('hi', [{ upload_id: '1797194500_abc123.pdf', name: 'r.pdf' }], () => null),
+    /^\[FILE: \S+1797194500_abc123\.pdf\] hi$/);
+  assert.match(buildMessageText('hi', [{ upload_id: '1797194500_abc123.pdf', name: '  ' }], () => 10),
+    /^\[FILE: \S+1797194500_abc123\.pdf\] hi$/);
 });
 
 test('MSG_STORE resolves to the CODE checkout, never the data dir', () => {
