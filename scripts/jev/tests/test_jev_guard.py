@@ -549,8 +549,18 @@ def test_sync_runs_approval_by_path_for_the_card_author_not_the_noticing_seat(mo
     env = {**os.environ, "ORCHESTRA_ROOT": str(root), "JEV_ALARM_STATE": str(state), "TMUX_PANE": "%9",
            "ORCHESTRA_OPERATOR_TZ": "UTC"}
     env.pop("JEV_ALARM_TO", None)
-    p = subprocess.run([sys.executable, guard.alarm.__file__, "sync"], env=env, capture_output=True, text=True, timeout=60)
+    # The exact argv the hook spawns, with -S so no site .pth that pre-imports the stdlib `types` can hide a shadowing
+    # jev/types.py (the r2 review's BLOCK: run by file path, the sync died at `import json` on a clean Python).
+    cmd, cwd = guard.alarm.sync_command()
+    p = subprocess.run([cmd[0], "-S"] + cmd[1:], cwd=cwd, env=env, capture_output=True, text=True, timeout=60)
     assert p.returncode == 0, p.stderr
     rows = [json.loads(line) for line in log.read_text().splitlines()]
     assert len(rows) == 1 and rows[0]["argv"][0] == "human-task" and rows[0]["pane"] is None
     assert json.load(open(state.parent / "provider-card.json"))["id"] == "apr_feedface_1"
+
+
+def test_a_non_numeric_last_still_alarms(alarms):
+    with open(guard.alarm.state_path(), "w") as fh:
+        json.dump({"last": "abc"}, fh)
+    guard.pre_tool_use(bash_event("ls"), raising(JevTimeout("t")))
+    assert len(alarms) == 1

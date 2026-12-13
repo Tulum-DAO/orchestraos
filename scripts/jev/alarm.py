@@ -10,7 +10,8 @@ at most once an hour while it keeps failing.
 
 Card: an outage only the operator can end (HTTP 402 credits, 401/403 the key or account is refused, no key at all)
 opens ONE "waiting on you" card per outage. The first good answer after it retires the card. The card is filed and
-retired by a detached `alarm.py sync` (serialised by a lock), so a hook never waits on it.
+retired by a detached `python3 -m jev.alarm sync` run from scripts/ (serialised by a lock), so a hook never waits on
+it. Never `python3 scripts/jev/alarm.py`: that puts this package's types.py ahead of the stdlib's.
 
 Environment:
   JEV_ALARM_TO      the seat that gets the mail, default "gm"; "off" sends no mail and files no card
@@ -31,7 +32,8 @@ import time
 from datetime import datetime
 
 EVERY_S = 3600.0
-ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+SCRIPTS = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+ROOT = os.path.dirname(SCRIPTS)
 INSTALL_DEFAULT = "~/orchestraos"
 PAID_STATUSES = {401, 402, 403}
 
@@ -65,11 +67,11 @@ def _code_file(rel: str) -> str | None:
     return None
 
 
-def _detach(argv: list, env: dict | None = None) -> bool:
+def _detach(argv: list, cwd: str | None = None) -> bool:
     """Start argv and do not wait for it: a hook must never stall on mail or a card."""
     try:
         subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                         start_new_session=True, env=env)
+                         start_new_session=True, cwd=cwd)
         return True
     except OSError:
         return False
@@ -83,8 +85,14 @@ def _send(to: str, subject: str, body: str) -> bool:
                     "--priority", "high", "--subject", subject, "--body", body])
 
 
+def sync_command() -> tuple:
+    """(argv, cwd) of the detached sync. As a module from scripts/, never as a file path: a script's own directory
+    goes first on sys.path, and this package's types.py would then shadow the stdlib (it dies at `import json`)."""
+    return [sys.executable, "-m", "jev.alarm", "sync"], SCRIPTS
+
+
 def _spawn_sync() -> bool:
-    return _detach([sys.executable, os.path.abspath(__file__), "sync"])
+    return _detach(*sync_command())
 
 
 def describe(err: BaseException) -> str:
@@ -152,7 +160,10 @@ def _provider_error(err: BaseException) -> None:
     if paid and _open_outage(err, now):
         _spawn_sync()
     path = state_path()
-    last = float(_read_json(path).get("last") or 0)
+    try:
+        last = float(_read_json(path).get("last") or 0)
+    except (TypeError, ValueError):
+        last = 0.0
     if last > now:   # a clock set back (or a bad file) must not silence the alarm for good
         last = 0.0
     if now - last < EVERY_S:
@@ -179,7 +190,7 @@ def provider_ok() -> None:
     _spawn_sync()
 
 
-# ---------------------------------------------------------------- the card (run detached: `alarm.py sync`)
+# ---------------------------------------------------------------- the card (run detached: `python3 -m jev.alarm sync`)
 
 def _operator_zone() -> tuple:
     """(tz, label) for the operator: ORCHESTRA_OPERATOR_TZ, else the location file, else the host's zone."""
@@ -271,5 +282,5 @@ def sync() -> int:
 if __name__ == "__main__":
     if sys.argv[1:] == ["sync"]:
         sys.exit(sync())
-    print("usage: alarm.py sync", file=sys.stderr)
+    print("usage: python3 -m jev.alarm sync   (from scripts/)", file=sys.stderr)
     sys.exit(2)
