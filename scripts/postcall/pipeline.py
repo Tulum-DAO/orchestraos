@@ -726,6 +726,7 @@ def apply_voice_answers(ledger, adapter):
     for e in ledger.effects():
         if e["kind"] != "voiceq" or e["state"] != "confirmed" or e["effect_id"] in done:
             continue
+        ledger.voice_heal(e["effect_id"], e["external_id"])
         rows = ledger.voice_rows(e["effect_id"])
         try:
             status, answers = adapter.voice_answers(e["external_id"])
@@ -785,7 +786,9 @@ def alarm(ledger, now=None):
     if local.hour < ALARM_HOUR:
         return []
     day = local.date().isoformat()
-    if any(e["effect_id"].startswith(f"notice:alarm:{day}:") for e in ledger.effects()):
+    ids = [f"notice:alarm:{day}:postcall-dev", f"notice:alarm:{day}:gm"]
+    have = {e["effect_id"] for e in ledger.effects()}
+    if all(i in have for i in ids):
         return []
     lines = []
     asked = {(r["call_id"], r["content_hash"]): r for r in ledger.voice_rows()}
@@ -808,13 +811,17 @@ def alarm(ledger, now=None):
     if not lines:
         return []
     body = "Post-call items that need a hand (daily check):\n" + "\n".join(f"- {l}" for l in lines)
-    ids = []
-    for to, subject, text in (("postcall-dev", f"postcall alarm {day}: {len(lines)} item(s)", body),
-                              ("gm", f"postcall: {len(lines)} need a hand", "\n".join(lines[:10]))):
-        eid = f"notice:alarm:{day}:{to}"
-        ledger.plan(Effect(eid, "notice", {"to": to, "subject": subject, "body": text}), call_id=None)
-        ids.append(eid)
-    _meta_set(ledger, "alarm_failed_effects", json.dumps(sorted(reported | {f["effect_id"] for f in fresh})))
+    notices = ((ids[0], "postcall-dev", f"postcall alarm {day}: {len(lines)} item(s)", body),
+               (ids[1], "gm", f"postcall: {len(lines)} need a hand", "\n".join(lines[:10])))
+    # Both intents and the reported-effects marker in one transaction (codex #911 r1): a crash can never
+    # leave one notice planned and the other missing for the day. plan() ignores an id already there.
+    import sqlite3
+    with sqlite3.connect(ledger.path, timeout=30) as c:
+        for eid, to, subject, text in notices:
+            ledger.plan(Effect(eid, "notice", {"to": to, "subject": subject, "body": text}), call_id=None, conn=c)
+        c.execute("CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT)")
+        c.execute("INSERT INTO meta(k, v) VALUES('alarm_failed_effects', ?) ON CONFLICT(k) DO UPDATE SET v=excluded.v",
+                  (json.dumps(sorted(reported | {f["effect_id"] for f in fresh})),))
     return ids
 
 
@@ -825,9 +832,3 @@ def _meta_get(ledger, k):
         row = c.execute("SELECT v FROM meta WHERE k=?", (k,)).fetchone()
     return row[0] if row else None
 
-
-def _meta_set(ledger, k, v):
-    import sqlite3
-    with sqlite3.connect(ledger.path, timeout=30) as c:
-        c.execute("CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT)")
-        c.execute("INSERT INTO meta(k, v) VALUES(?, ?) ON CONFLICT(k) DO UPDATE SET v=excluded.v", (k, v))

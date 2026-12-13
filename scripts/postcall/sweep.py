@@ -156,6 +156,9 @@ def run_once(*, now=None, extractor=None, adapter=None, mode=None, root=None, ba
         out = {"status": "ok", "mode": mode, "ledger": path, "processed": 0, "statuses": {},
                "before_start": 0, "settling": 0, "errors": []}
 
+        # A held voice question goes out only after this sweep has loaded the current transcripts, so
+        # the send-time check never relies on a transcript that changed overnight (codex #911 r1).
+        led.defer_kinds = {"voiceq"}
         # Recovery first: whatever an earlier run planned but never confirmed is settled before new work.
         try:
             led.run_pending(adapter)
@@ -236,6 +239,7 @@ def run_once(*, now=None, extractor=None, adapter=None, mode=None, root=None, ba
 
         # "Which voice is you?": one questionnaire for every call that failed on attribution this far.
         out["voice_asked"] = []
+        led.defer_kinds = set()
         try:
             out["voice_asked"] = pipeline.plan_voice_questions(led, seen)
             led.run_pending(adapter)

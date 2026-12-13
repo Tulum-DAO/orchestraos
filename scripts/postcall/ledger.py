@@ -79,6 +79,7 @@ class Ledger:
     def __init__(self, path):
         self.path = path
         self._failed_this_run = set()   # one Ledger per sweep: a failed effect is retried next sweep
+        self.defer_kinds = set()        # kinds run_pending leaves planned for now (the sweep sets it)
         with self._conn() as c:
             c.executescript(_SCHEMA)
             for table, columns in (("commitments", _CMT_COLUMNS), ("effects", _EFFECT_COLUMNS),
@@ -247,10 +248,23 @@ class Ledger:
                       (json.dumps(payload, sort_keys=True), eff.effect_id))
         return Effect(eff.effect_id, eff.kind, payload)
 
-    def _voice_sent(self, effect_id, card_id):
+    def _voice_confirm(self, effect_id, card_id):
+        """The batch is out: its effect confirmed and its numbered requests `sent`, in ONE transaction, so a
+        crash can never leave a confirmed questionnaire whose answers nobody would read (codex #911 r1)."""
         with self._conn() as c:
-            c.execute("UPDATE voice_requests SET state='sent', card_id=?, updated_at=? WHERE effect_id=? AND "
-                      "state='planned' AND q_n IS NOT NULL", (card_id, _now(), effect_id))
+            c.execute("UPDATE effects SET state='confirmed', external_id=COALESCE(?, external_id), confirmed_at=? "
+                      "WHERE effect_id=?", (card_id, _now(), effect_id))
+            self._voice_mark_sent(c, effect_id, card_id)
+
+    @staticmethod
+    def _voice_mark_sent(c, effect_id, card_id):
+        c.execute("UPDATE voice_requests SET state='sent', card_id=?, updated_at=? WHERE effect_id=? AND "
+                  "state='planned' AND q_n IS NOT NULL", (card_id, _now(), effect_id))
+
+    def voice_heal(self, effect_id, card_id):
+        """Requests of a confirmed batch still `planned` (written before the confirm was atomic) become sent."""
+        with self._conn() as c:
+            self._voice_mark_sent(c, effect_id, card_id)
 
     def calls_with_status(self, status):
         with self._conn() as c:
@@ -625,10 +639,13 @@ class Ledger:
         found = adapter.find(eff)
         if found:
             self._release(eff)
-            self._set_effect(eff.effect_id, "confirmed", found)
             if eff.kind == "voiceq":
-                self._voice_sent(eff.effect_id, found)
+                self._voice_confirm(eff.effect_id, found)
+            else:
+                self._set_effect(eff.effect_id, "confirmed", found)
             return
+        if eff.kind in self.defer_kinds:
+            return                  # held for later in this sweep (voice questions: after calls are loaded)
         if eff.kind in ("offer", "remind", "repush", "voiceq") and getattr(adapter, "throttled", False) \
                 and self._quiet():
             return                  # quiet hours hold an offer, reminder or voice question; never a cap
@@ -655,9 +672,10 @@ class Ledger:
             # file_register plans no further repush for it.
             self._set_effect(eff.effect_id, "gone")
             return
-        self._set_effect(eff.effect_id, "confirmed", ext)
         if eff.kind == "voiceq":
-            self._voice_sent(eff.effect_id, ext)
+            self._voice_confirm(eff.effect_id, ext)
+        else:
+            self._set_effect(eff.effect_id, "confirmed", ext)
 
     def _release(self, eff):
         if eff.kind == "card":

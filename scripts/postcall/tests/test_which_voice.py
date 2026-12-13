@@ -366,3 +366,48 @@ def test_live_files_one_questionnaire_and_reads_a_menu_and_write_in_answer(led, 
     pipeline.apply_voice_answers(led, live)
     assert led.voice_override("pocket:v1", "h1") == ("SPEAKER_00",)
     assert led.voice_override("pocket:v2", "h1") == ("SPEAKER_00", "SPEAKER_02")
+
+
+# --- codex #911 r1 -------------------------------------------------------------------------------
+
+def test_a_confirmed_batch_with_requests_left_planned_is_healed_and_applied(led, world):
+    """A crash between the confirm and the request update (before they were one transaction)."""
+    call = mk()
+    ask(led, world, call)
+    with sqlite3.connect(led.path) as c:
+        c.execute("UPDATE voice_requests SET state='planned'")
+    answer(world, option_n="1")
+    pipeline.apply_voice_answers(led, world)
+    assert led.voice_override("pocket:v1", "h1") == ("SPEAKER_00",)
+
+
+def test_the_sweep_can_hold_voice_questions_until_calls_are_loaded(led, world):
+    call = mk()
+    fail(led, call, world)
+    pipeline.plan_voice_questions(led, [call])
+    led.defer_kinds = {"voiceq"}
+    led.run_pending(world)
+    assert sent_voiceq(world) == []
+    led.defer_kinds = set()
+    led.run_pending(world)
+    assert len(sent_voiceq(world)) == 1
+
+
+def test_write_ins_naming_whole_labels():
+    opts = {"1": {"label": "SPEAKER_00", "display": "Voice A"}, "2": {"label": "Noah", "display": 'Pocket labelled this "Noah"'}}
+    labels = ["SPEAKER_00", "Noah", "Reyes, Dana"]
+    assert voices.parse_answer("3", "Reyes, Dana", opts, labels) == ["Reyes, Dana"]
+    assert voices.parse_answer("3", "Noah", opts, labels) == ["Noah"]
+    assert voices.parse_answer("3", "voice A and Noah", opts, labels) == ["SPEAKER_00", "Noah"]
+    assert voices.parse_answer("3", "No. 1", opts, labels) == ["SPEAKER_00"]
+
+
+def test_a_half_planned_alarm_gets_its_other_notice_on_replay(led, world):
+    for _ in range(ledger.MAX_CALL_ATTEMPTS):
+        pipeline.process(mk(), ledger=led, effects=world,
+                         extractor=lambda c, existing=None: extract.Extraction(ok=False, raw=None, error="timeout"))
+    ids = pipeline.alarm(led, now=_at_local(9))
+    with sqlite3.connect(led.path) as c:
+        c.execute("DELETE FROM effects WHERE effect_id=?", (ids[1],))
+    assert pipeline.alarm(led, now=_at_local(10)) == ids
+    assert {e["effect_id"] for e in led.effects() if e["kind"] == "notice"} == set(ids)

@@ -176,6 +176,10 @@ def parse_answer(option_n, answer_text, options, all_labels):
             return None
         picked.append(options[p]["label"])
     if write_in in parts or (not parts and text.strip()):
+        by_label = {extract.norm_name(l): l for l in all_labels}
+        whole = extract.norm_name(text.strip().rstrip("."))
+        if whole in by_label:                       # an exact label first: "Reyes, Dana" is one label
+            return list(dict.fromkeys(picked + [by_label[whole]]))
         tokens = [t for t in _SPLIT.split(text.strip().rstrip(".")) if t]
         if not tokens:
             return None
@@ -185,9 +189,10 @@ def parse_answer(option_n, answer_text, options, all_labels):
             by_display[d] = o["label"]
             if d.startswith("voice "):
                 by_display[d[len("voice "):]] = o["label"]
-        by_label = {extract.norm_name(l): l for l in all_labels}
         for t in tokens:
-            t = re.sub(r"^(?:voice|number|no\.?|#)\s*", "", t.strip(), flags=re.I) if not t.isdigit() else t
+            t = t.strip()
+            if extract.norm_name(t) not in by_label:   # "Noah" stays Noah; "No. 2" / "voice 2" lose the prefix
+                t = re.sub(r"^(?:voice\b|number\b|no\.|#)\s*", "", t, flags=re.I)
             key = extract.norm_name(t)
             if t.isdigit() and t in options:
                 picked.append(options[t]["label"])
