@@ -2718,6 +2718,54 @@ def _detector_row(name):
         return "unknown"
 
 
+def _api_seat_rows(timeout=2.0):
+    """{seat: row} from the dashboard's own /api/agents (the status Shaw sees, every seat in one ~0.5 s read); {} when
+    the API can't be read in time."""
+    import urllib.request
+    from services.arturo import thread_context as _tc
+    try:
+        with urllib.request.urlopen(f"{_tc.api_base()}/api/agents", timeout=timeout) as resp:
+            body = json.loads(resp.read() or b"{}")
+    except Exception:  # noqa: BLE001 — no API: the per-seat detector answers instead
+        return {}
+    rows = body.get("agents") if isinstance(body, dict) else body
+    return {r.get("name") or r.get("id"): r for r in rows or [] if isinstance(r, dict) and (r.get("name") or r.get("id"))}
+
+
+def _transcript_age(row, now=None, home=None):
+    """Seconds since the seat's own session transcript was written (a Claude seat: <home>/.claude/projects/<cwd with
+    every non-alphanumeric as '-'>/<session_id>.jsonl), or None. The dashboard row's step.since and state_age_s are
+    NOT activity clocks: every snapshot resets them (measured 12-13: seats idle for days read 32 s)."""
+    sid, cwd = row.get("session_id"), row.get("cwd")
+    if not sid or not cwd or not re.fullmatch(r"[\w-]+", str(sid)):
+        return None
+    path = Path(home or Path.home()) / ".claude" / "projects" / re.sub(r"[^A-Za-z0-9]", "-", str(cwd)) / f"{sid}.jsonl"
+    try:
+        return max(0.0, (time.time() if now is None else now) - path.stat().st_mtime)
+    except OSError:
+        return None
+
+
+def _api_row_state(row, now=None, home=None):
+    """A dashboard row as the detector's shape: {state, hook_event, hook_age_s} (activity clock: _transcript_age), or
+    None when the row can't say (the caller falls back to the per-seat detector)."""
+    status = (row.get("status") or "").lower()
+    step = row.get("step") if isinstance(row.get("step"), dict) else {}
+    if status == "working" or step.get("kind") in ("tool", "thinking", "working"):
+        return {"state": "working", "hook_event": "PreToolUse", "hook_age_s": 0}
+    if status in ("idle", "online"):
+        return {"state": "idle", "hook_event": "Stop", "hook_age_s": _transcript_age(row, now, home)}
+    if status == "stopped":
+        return "stopped"
+    return None
+
+
+def _seat_status_detect():
+    """list_agents' detector: the dashboard row when the API answers, else the per-seat screen detector."""
+    rows = _api_seat_rows()
+    return lambda aid: (_api_row_state(rows[aid]) if aid in rows else None) or _detector_row(aid)
+
+
 def seat_seen(name):
     """What is on a seat's pane right now: running | stopped (a session, no agent in it) |
     no session | unknown."""
@@ -2839,10 +2887,12 @@ def _latest_orders(ids, db=None, now=None, window_s=LIST_AGENTS_ORDER_S):
         with closing(sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=0.3)) as conn:
             deadline = time.monotonic() + 0.5
             conn.set_progress_handler(lambda: time.monotonic() > deadline, 1000)
-            rows = conn.execute(
-                f"SELECT from_agent, to_agent, type, subject, created_at FROM messages WHERE from_agent IN "
-                f"({','.join('?' * len(ids))}) AND created_at >= ? AND type IN ('task', 'reply', 'status') "
-                f"ORDER BY created_at DESC LIMIT 400", (*ids, since)).fetchall()
+            rows = []
+            for seat in ids:                      # one (from_agent, created_at) index walk per seat: ms, not seconds
+                rows += conn.execute(
+                    "SELECT from_agent, to_agent, type, subject, created_at FROM messages WHERE from_agent = ? AND "
+                    "created_at >= ? AND type IN ('task', 'reply', 'status') ORDER BY created_at DESC LIMIT 20",
+                    (seat, since)).fetchall()
     except sqlite3.Error:
         return {}
     out = {}
@@ -2886,9 +2936,10 @@ def _list_agents_text(hierarchy_agents, live_sessions, infra, detect=None, names
         except Exception:  # noqa: BLE001 — a detector error is "could not tell"
             got = "unknown"
         if isinstance(got, dict):
-            age = got.get("state_age_s")
-            ages[aid] = age if isinstance(age, (int, float)) and not isinstance(age, bool) else None
+            # Last activity = the seat's last hook event. The detector's state_age_s is not: a pane redraw resets it
+            # (measured 12-13: seats idle for hours and days read 14-16 s).
             h_age = got.get("hook_age_s")
+            ages[aid] = h_age if isinstance(h_age, (int, float)) and not isinstance(h_age, bool) else None
             if (got.get("hook_event") not in (None, "", "Stop", "SessionEnd", "SubagentStop")
                     and isinstance(h_age, (int, float)) and h_age < LIST_AGENTS_RECENT_S):
                 open_turn.add(aid)              # mid-turn: between tool calls of a long task, never "idle"
@@ -2904,7 +2955,8 @@ def _list_agents_text(hierarchy_agents, live_sessions, infra, detect=None, names
         return "other"
     kinds = {aid: kind(aid) for aid in states}
     try:
-        said = orders([a for a in live_ids if kinds.get(a) in ("working", "recent")][:12]) or {}
+        said = orders(([a for a in live_ids if kinds.get(a) == "working"]
+                       + [a for a in live_ids if kinds.get(a) == "recent"])[:12]) or {}
     except Exception:  # noqa: BLE001 — no orders: the list still answers
         said = {}
     buckets = {"working": [], "recent": [], "idle": [], "other": []}
@@ -2917,7 +2969,8 @@ def _list_agents_text(hierarchy_agents, live_sessions, infra, detect=None, names
             continue
         k = kinds[aid]
         if k == "working":
-            status = f"RUNNING, working now ({state if state in _WORKING_STATES else 'between tool calls'})"
+            how = "between tool calls" if state not in _WORKING_STATES else ("" if state == "working" else state)
+            status = "RUNNING, working now" + (f" ({how})" if how else "")
             running += 1
         elif k == "recent":
             status = f"RUNNING, active {_ago_s(ages[aid])}"
@@ -5361,7 +5414,8 @@ def _execute_tool_raw(name, args, user_turns=None):
             # operator two freshly registered seats were not real agents, 2026-10-24).
             hierarchy_agents = _registry_hierarchy()
         if hierarchy_agents:
-            return _list_agents_text(hierarchy_agents, live_sessions, infra, names=_seat_names())
+            return _list_agents_text(hierarchy_agents, live_sessions, infra, names=_seat_names(),
+                                     detect=_seat_status_detect())
         else:
             # Fallback: raw tmux list if hierarchy is empty
             agent_sessions = sorted(live_sessions - infra)

@@ -29,10 +29,11 @@ def _rows(n_idle=40):
 
 
 def _states():
-    st = {f"idle-{i}": {"state": "idle", "state_age_s": 3 * 3600} for i in range(40)}
-    st.update({"boss": {"state": "idle", "state_age_s": 25},              # between turns: just finished one
-               "pm-cal": {"state": "idle", "state_age_s": 110},
-               "face-dev": {"state": "thinking", "state_age_s": 112}})
+    st = {f"idle-{i}": {"state": "idle", "state_age_s": 14, "hook_event": "Stop", "hook_age_s": 3 * 3600}
+          for i in range(40)}                 # state_age_s is reset by redraws: never the activity clock
+    st.update({"boss": {"state": "idle", "state_age_s": 15, "hook_event": "Stop", "hook_age_s": 25},   # between turns
+               "pm-cal": {"state": "idle", "state_age_s": 16, "hook_event": "Stop", "hook_age_s": 110},
+               "face-dev": {"state": "thinking", "state_age_s": 112, "hook_event": "PreToolUse", "hook_age_s": 3}})
     return st
 
 
@@ -142,7 +143,7 @@ def test_an_open_turn_between_tool_calls_counts_as_working():
     mod = _load_proxy()
     rows = _rows()
     st = _states()
-    st["pm-cal"] = {"state": "idle", "state_age_s": 40, "hook_event": "PostToolUse", "hook_age_s": 40}
+    st["pm-cal"] = {"state": "idle", "state_age_s": 9, "hook_event": "PostToolUse", "hook_age_s": 40}
     out = mod._list_agents_text(rows, {r["agent_id"] for r in rows}, set(), detect=st.get, orders=lambda ids: {})
     pm = next(l for l in out.splitlines() if l.strip().startswith("pm-cal:"))
     assert "working now (between tool calls)" in pm, pm
@@ -185,3 +186,40 @@ def test_the_prompt_fixture_carries_the_rule():
     mod = _load_proxy()
     fx = pathlib.Path("services/arturo/fixtures/context_files/voice_fleet.txt").read_text()
     assert mod.ROTATION_RULE in fx
+
+
+def test_orders_read_many_seats_inside_the_deadline(tmp_path):
+    # live store 12-13: one IN (...) query over 12 seats took 1.7 s and the 0.5 s deadline cut it to nothing
+    mod = _load_proxy()
+    db = tmp_path / "tasks.db"
+    c = sqlite3.connect(db)
+    c.execute("CREATE TABLE messages (id TEXT, type TEXT, from_agent TEXT, to_agent TEXT, subject TEXT, created_at TEXT)")
+    c.execute("CREATE INDEX idx_messages_from ON messages(from_agent, created_at)")
+    c.executemany("INSERT INTO messages VALUES (?,?,?,?,?,?)",
+                  ((str(i), "task", f"seat-{i % 300}", "other", f"work {i}", f"2027-01-15T0{i % 8}:00:00+00:00")
+                   for i in range(60000)))
+    c.commit()
+    c.close()
+    got = mod._latest_orders([f"seat-{i}" for i in range(12)], db=str(db), now=_ts("2027-01-15T08:30:00+00:00"))
+    assert len(got) == 12, got
+
+
+def test_the_dashboard_row_is_the_status_source(tmp_path):
+    # the per-seat screen detector timed out for 64 seats under load (12-13); the dashboard API holds every row
+    import os
+    mod = _load_proxy()
+    now = _ts("2027-01-15T08:10:00+00:00")
+    proj = tmp_path / ".claude" / "projects" / "-work-seat-a"
+    proj.mkdir(parents=True)
+    (proj / "sid-1.jsonl").write_text("{}")
+    os.utime(proj / "sid-1.jsonl", (now - 120, now - 120))
+    snap = {"kind": "idle", "since": "2027-01-15T08:09:58.000Z"}            # reset every snapshot: not the clock
+    between = {"status": "idle", "session_id": "sid-1", "cwd": "/work/seat.a", "step": snap}
+    unknown = {"status": "idle", "session_id": "sid-2", "cwd": "/work/seat.b", "step": snap}
+    working = {"status": "working", "step": {"kind": "tool", "tool": "Bash", "since": "2027-01-15T08:09:50.000Z"}}
+    assert mod._api_row_state(working, now, tmp_path)["state"] == "working"
+    assert mod._api_row_state(between, now, tmp_path) == {"state": "idle", "hook_event": "Stop", "hook_age_s": 120.0}
+    assert mod._api_row_state(unknown, now, tmp_path)["hook_age_s"] is None             # no transcript: no age said
+    assert mod._api_row_state({"status": "stopped"}, now, tmp_path) == "stopped"
+    assert mod._api_row_state({"status": "offline"}, now, tmp_path) is None
+    assert mod._transcript_age({"session_id": "../../etc/x", "cwd": "/w"}, now, tmp_path) is None
