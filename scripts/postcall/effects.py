@@ -47,6 +47,11 @@ class Recorder:
     def request_answer(self, external_id):
         return "pending", None
 
+    def voice_answers(self, qid):
+        """(status, {question n: {option_n, answer_text, final}}) for a voice questionnaire. Tests set
+        self.voice[qid]; nobody answers otherwise."""
+        return getattr(self, "voice", {}).get(qid, ("pending", {}))
+
     def card_seq(self, rid):
         return max((e.payload["seq"] for e in self.sent if e.kind == "repush" and e.payload["request"] == rid),
                    default=0)
@@ -164,6 +169,9 @@ class Shadow:
     def card_answers(self, external_id):
         return "pending", {}  # nobody answers a shadow card
 
+    def voice_answers(self, qid):
+        return "pending", {}
+
     def request_answer(self, external_id):
         return "pending", None
 
@@ -216,7 +224,7 @@ class Live:
             return self._send_task(effect)
         if effect.kind == "dispatch":
             return self._send_dispatch(effect)
-        if effect.kind == "results":
+        if effect.kind in ("results", "notice"):
             p = effect.payload
             return self._message(effect, p["to"], "reply", p["subject"], p["body"])
         if effect.kind == "duenote":
@@ -248,7 +256,7 @@ class Live:
             if r.returncode != 0:
                 raise RuntimeError(f"approval.py ack failed rc={r.returncode}: {(r.stderr or '')[-300:]}")
             return f"rack-{rid}"
-        if effect.kind != "card":
+        if effect.kind not in ("card", "voiceq"):
             raise NotImplementedError(f"live adapter: {effect.kind} not wired yet")
         p = effect.payload
         with _tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
@@ -468,6 +476,18 @@ class Live:
                    for n, opt, state in rows}
         return status, answers
 
+    def voice_answers(self, qid):
+        """(status, {n: {option_n, answer_text, final}}) for a filed voice questionnaire, read-only. option_n
+        stays text: a menu answer can carry several numbers ("1,3")."""
+        status = self._ro(self._db(), "SELECT status FROM questionnaires WHERE id=?", (qid,))
+        if status is None:
+            return "missing", {}
+        with _sqlite3.connect(f"file:{self._db()}?mode=ro", uri=True) as c:
+            rows = c.execute("SELECT n, option_n, answer_text, state FROM questionnaire_answers WHERE qnr_id=?",
+                             (qid,)).fetchall()
+        return status, {int(n): {"option_n": None if opt is None or str(opt) == "" else str(opt),
+                                 "answer_text": text, "final": state == "final"} for n, opt, text, state in rows}
+
     def _ro(self, path, sql, args):
         if not _os.path.exists(path):
             return None
@@ -479,7 +499,7 @@ class Live:
         return row[0] if row else None
 
     def find(self, effect):
-        if effect.kind == "card":
+        if effect.kind in ("card", "voiceq"):
             return self._ro(self._db(), "SELECT id FROM questionnaires WHERE from_agent=? AND op_key=? "
                                         "ORDER BY created_at LIMIT 1", (AUTHOR, effect.effect_id))
         if effect.kind == "task":
@@ -520,7 +540,7 @@ class Live:
                 return rid if raw and _json.loads(raw) == self._patch_evidence(effect.payload) else None
             except ValueError:
                 return None
-        if effect.kind in ("dispatch", "results", "duenote"):
+        if effect.kind in ("dispatch", "results", "duenote", "notice"):
             return self._ro(self._msg_db(), "SELECT id FROM messages WHERE from_agent=? AND subject LIKE ? "
                                             "ORDER BY created_at LIMIT 1", (AUTHOR, f"[postcall {effect.effect_id}]%"))
         return None

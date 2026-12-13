@@ -63,11 +63,20 @@ restates one of these, add "same_as_occ":"<its occ>" to that item; otherwise omi
 _FENCE = re.compile(r"```(?:json)?\s*(.*?)```", re.S | re.I)
 
 
-def build_prompt(transcript, existing=None):
-    """Prompt text + transcript (capped at MAX_TRANSCRIPT_CHARS, head kept). Returns (prompt, truncated)."""
+_SHAW_HEADER = """
+SHAW HAS CONFIRMED WHICH VOICE IS HIS on this recording: {labels}. Set shaw_label to "{first}" and take \
+his items only from turns of those labels; every other label is a counterpart, whatever name it carries.
+"""
+
+
+def build_prompt(transcript, existing=None, shaw_labels=()):
+    """Prompt text + transcript (capped at MAX_TRANSCRIPT_CHARS, head kept). Returns (prompt, truncated).
+    shaw_labels: Shaw's own answer for this transcript (a hint; extract.ground() still decides)."""
     truncated = len(transcript) > MAX_TRANSCRIPT_CHARS
     body = transcript[:MAX_TRANSCRIPT_CHARS]
     prompt = PROMPT
+    if shaw_labels:
+        prompt += _SHAW_HEADER.format(labels=", ".join(shaw_labels), first=shaw_labels[0])
     if existing:
         lines = [json.dumps({"occ": e.get("occ"), "owner": e.get("owner"), "action": e.get("action"),
                              "quote": e.get("quote")}, ensure_ascii=False) for e in existing]
@@ -128,7 +137,7 @@ def _valid_items(items):
 def run(call, *, runner=None, existing=None, claude_bin=None, model=None, timeout=180):
     """Run the extractor over one call. Never raises for CLI or output problems; returns ok=False."""
     runner = runner or subprocess.run
-    prompt, truncated = build_prompt(call.transcript, existing)
+    prompt, truncated = build_prompt(call.transcript, existing, tuple(getattr(call, "shaw_labels", ()) or ()))
     argv = _PREFIX + [claude_bin or os.environ.get("POSTCALL_CLAUDE_BIN", "claude"), "-p"]
     model = model or os.environ.get("POSTCALL_EXTRACT_MODEL")
     if model:

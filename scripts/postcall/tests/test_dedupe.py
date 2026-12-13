@@ -37,8 +37,8 @@ def _trust_from_fixture(monkeypatch):
     """Stand-in for participants.apply_trust: the fixture says which items are speaker-verified."""
     real = extract.ground
 
-    def ground(call, extraction):
-        return [dataclasses.replace(i, trust=i.fields.get("_trust", "inferred")) for i in real(call, extraction)]
+    def ground(call, extraction, stats=None):
+        return [dataclasses.replace(i, trust=i.fields.get("_trust", "inferred")) for i in real(call, extraction, stats)]
 
     monkeypatch.setattr(extract, "ground", ground)
 

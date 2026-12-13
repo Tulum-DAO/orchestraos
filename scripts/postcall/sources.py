@@ -18,6 +18,9 @@ class Call:
     ingested: bool
     transcript: str
     content_hash: str
+    # Shaw's own answer to "which voice is you?" for THIS transcript (SPEC_which-voice-recovery.md);
+    # set by the pipeline from the ledger, keyed by (call_id, content_hash). Empty = not asked.
+    shaw_labels: tuple = ()
 
 
 def load_pocket(rec_dir):

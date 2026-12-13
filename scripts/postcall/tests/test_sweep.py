@@ -343,7 +343,9 @@ def test_a_call_that_keeps_failing_goes_failed_final_after_three_attempts(seeded
     assert out["failed_final"] == [cid]
     out = sweep.run_once(now=NOW + 3000, extractor=extractor, adapter=world)
     assert len(tried) == 3                               # skipped by the sweep from now on
-    assert out["failed_final"] == [cid] and world.sent == []
+    # Nothing is sent for it but the daily alarm (an extractor failure gets no voice question).
+    assert out["failed_final"] == [cid] and {e.kind for e in world.sent} <= {"notice"}
+    assert all(cid in e.payload["body"] for e in world.sent)
 
 
 # --- the call END decides eligibility (design §1 "No backfill", §7 live_start_ts) ------------------
