@@ -80,11 +80,14 @@ def data_dir() -> str:
     return str(_data_dir())
 
 
-def paths(base: str | None = None, agent: str = "grok-bot") -> dict:
+def paths(base: str | None = None, agent: str = "grok-bot", shared: bool = False) -> dict:
+    """shared: a one-seat install keeps the original grok-bot-webhook.env / .json whatever its agent is called
+    (an install with agent = "my-bot" keeps its URL, key and sent ids). Several seats: one file pair per seat."""
     base = base or data_dir()
     state = os.path.join(base, "state")
-    return {"env": os.path.join(state, f"{agent}-webhook.env"),
-            "state": os.path.join(state, f"{agent}-webhook.json"),
+    stem = "grok-bot" if shared else agent
+    return {"env": os.path.join(state, f"{stem}-webhook.env"),
+            "state": os.path.join(state, f"{stem}-webhook.json"),
             "kill": os.path.join(state, "GROK_BOT_WEBHOOK_DISABLED"),
             "rings": os.path.join(base, "logs", "doorbell-rings.jsonl"),
             "db": os.environ.get("MSG_DB_PATH") or os.path.join(state, "tasks.db")}
@@ -260,6 +263,9 @@ def check_once(p: dict, agent: str, tenant: str, sent: set, attempts: int = 3, s
     ids = pending_ids(p["db"], agent, tenant)
     if seat is not None:
         seat["pending"] = set(ids)
+        # Only mail still waiting matters for the unread alarm: what was read drops out (memory stays bounded).
+        seat["rung_at"] = {i: t for i, t in (seat.get("rung_at") or {}).items() if i in seat["pending"]}
+        seat["unread_alarmed"] = set(seat.get("unread_alarmed") or set()) & seat["pending"]
     sent = sent & set(ids)
     fresh = [i for i in ids if i not in sent]
     if not fresh:
@@ -314,6 +320,16 @@ def alarms_due(agent: str, seat: dict, now: float) -> list[tuple[str, str]]:
     return out
 
 
+def seats_due(seats: dict, fresh_mail: bool, timed_out: bool, now: float) -> list:
+    """Which seats to check this wake, in order. A seat in backoff (owing, its next try not due) waits even when
+    new mail lands anywhere in the store, so a broken bot never delays the others; seats with nothing owed go
+    first. Fresh mail or the periodic re-check: every seat not in backoff. Otherwise only owed seats now due."""
+    ready = [ag for ag, sd in seats.items() if not (sd.get("owing") and now < sd.get("next_try", 0.0))]
+    if not (fresh_mail or timed_out):
+        ready = [ag for ag in ready if seats[ag].get("owing")]
+    return sorted(ready, key=lambda ag: bool(seats[ag].get("owing")))
+
+
 def send_alarm(to: str, subject: str, body: str) -> bool:
     """Mail the alarm through msg_store (body by file, never argv). False when it could not be sent."""
     fd, path = tempfile.mkstemp(prefix="doorbell-alarm-", suffix=".txt")
@@ -348,7 +364,7 @@ def main(argv=None) -> int:
     agents = list(dict.fromkeys(a.agent or ["grok-bot"]))
     seats = {}
     for ag in agents:
-        p = paths(agent=ag)
+        p = paths(agent=ag, shared=len(agents) == 1)
         ensure_env_file(p["env"])
         st0 = load_state(p["state"])
         seats[ag] = {"p": p, "sent": set(st0.get("sent") or []), "rung_at": dict(st0.get("rung_at") or {}),
@@ -394,14 +410,13 @@ def main(argv=None) -> int:
         fresh_mail = bool(names & DB_NAMES) if names else False
         if fresh_mail:
             time.sleep(a.debounce_s)
-        now_t = time.time()
-        for ag, sd in seats.items():
-            if fresh_mail or not names or (sd["owing"] and now_t >= sd["next_try"]):
-                try:
-                    one_pass(ag, sd)
-                except sqlite3.Error as e:
-                    log(f"db read failed: {e}")
-                    sd["owing"] = False
+        for ag in seats_due(seats, fresh_mail, not names, time.time()):
+            sd = seats[ag]
+            try:
+                one_pass(ag, sd)
+            except sqlite3.Error as e:
+                log(f"db read failed: {e}")
+                sd["owing"] = False
 
 
 if __name__ == "__main__":

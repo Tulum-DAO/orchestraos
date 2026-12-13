@@ -25,9 +25,18 @@ def agent(raw: Optional[dict]) -> str:
     return str(_section(raw).get("agent") or DEFAULT_AGENT)
 
 
-def _env_path(raw: Optional[dict]) -> str:
+def agents(raw: Optional[dict]) -> list:
+    """The seats the doorbell rings for: [plugins.grok_bot] agents = [...], else the single agent."""
+    from orchestra_cli.settings import _grok_bot_agents
+    return _grok_bot_agents(_section(raw))
+
+
+def _env_path(raw: Optional[dict], seat: Optional[str] = None) -> str:
+    """The seat's credentials file, as the doorbell resolves it (webhook.paths): one seat = grok-bot-webhook.env."""
     from orchestra_cli.settings import resolve_data_dir
-    return os.path.join(str(resolve_data_dir(raw or {})), "state", "grok-bot-webhook.env")
+    seats = agents(raw)
+    stem = "grok-bot" if len(seats) == 1 else (seat or seats[0])
+    return os.path.join(str(resolve_data_dir(raw or {})), "state", f"{stem}-webhook.env")
 
 
 def status(raw: Optional[dict]) -> dict:
@@ -35,9 +44,22 @@ def status(raw: Optional[dict]) -> dict:
     if not is_enabled(raw):
         return {"ok": True, "level": "INFO", "detail": "disabled ([plugins.grok_bot] enabled = false)",
                 "fix": None}
+    seats = agents(raw)
+    if len(seats) > 1:
+        rows = [(seat, _seat_status(raw, seat)) for seat in seats]
+        bad = [(seat, r) for seat, r in rows if not r["ok"]]
+        if bad:
+            seat, r = bad[0]
+            return {**r, "detail": f"{seat}: {r['detail']}" + (f" (+{len(bad) - 1} more seat(s))" if len(bad) > 1 else "")}
+        return {"ok": True, "level": "OK", "detail": f"posts to an https webhook when any of {', '.join(seats)} has new mail",
+                "fix": None}
+    return _seat_status(raw, seats[0])
+
+
+def _seat_status(raw: Optional[dict], seat: str) -> dict:
     from .webhook import loose_permissions, read_env, webhook_config
-    path = _env_path(raw)
-    where = "<data dir>/state/grok-bot-webhook.env"
+    path = _env_path(raw, seat)
+    where = "<data dir>/state/" + os.path.basename(path)
     if loose_permissions(path):
         return {"ok": False, "level": "WARN", "detail": f"{where} is readable by others; nothing is posted",
                 "fix": f"chmod 600 {where}"}
@@ -46,7 +68,7 @@ def status(raw: Optional[dict]) -> dict:
         url = (env.get("GROKBOT_WEBHOOK_URL") or "").strip()
         why = ("its URL is not https" if url and url != "REPLACE_ME" and not url.startswith("https://")
                else "no webhook URL and key set yet")
-        return {"ok": False, "level": "WARN", "detail": f"enabled for {agent(raw)}, but {why}; nothing is posted",
+        return {"ok": False, "level": "WARN", "detail": f"enabled for {seat}, but {why}; nothing is posted",
                 "fix": f"set the webhook URL and key your bot app gives you in {where} (mode 600)"}
-    return {"ok": True, "level": "OK", "detail": f"posts to an https webhook when {agent(raw)} has new mail",
+    return {"ok": True, "level": "OK", "detail": f"posts to an https webhook when {seat} has new mail",
             "fix": None}

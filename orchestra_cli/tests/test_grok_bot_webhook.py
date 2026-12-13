@@ -288,3 +288,48 @@ def test_once_rings_every_seat_from_the_command_line(tmp_path, monkeypatch):
     assert posts == ["https://g.example/h", "https://r.example/h"]
     rings = [json.loads(x)["agent"] for x in (tmp_path / "logs" / "doorbell-rings.jsonl").read_text().splitlines()]
     assert rings == ["grok-bot", "runday"]
+
+
+def test_a_single_custom_agent_keeps_the_original_files(tmp_path, monkeypatch):
+    # Upgrade safety: an install with agent = "my-bot" keeps grok-bot-webhook.env (URL, key) and its sent ids.
+    state = tmp_path / "state"; state.mkdir()
+    _db(state / "tasks.db", [("b1", "my-bot", "pending", "operator", "1", "s", "b")])
+    legacy = hook.paths(str(tmp_path))
+    hook.ensure_env_file(legacy["env"])
+    Path(legacy["env"]).write_text("GROKBOT_WEBHOOK_URL=https://mine.example/h\nGROKBOT_WEBHOOK_KEY=k\n")
+    monkeypatch.setenv("ORCHESTRA_DIR", str(tmp_path)); monkeypatch.delenv("MSG_DB_PATH", raising=False)
+    posts = []
+    monkeypatch.setattr(hook, "post_once", lambda url, key, payload, timeout=15.0: posts.append(url) or 204)
+    monkeypatch.setattr(hook, "pending_ids", lambda db, agent, tenant: ["b1"] if agent == "my-bot" else [])
+    assert hook.main(["--once", "--agent", "my-bot"]) == 0
+    assert posts == ["https://mine.example/h"]
+    assert not (state / "my-bot-webhook.env").exists()
+    assert json.loads(Path(legacy["state"]).read_text())["sent"] == ["b1"]
+
+
+def test_a_seat_in_backoff_waits_even_on_fresh_mail_and_healthy_seats_go_first():
+    seats = {"broken": {"owing": True, "next_try": 100.0}, "ok-a": {"owing": False}, "due": {"owing": True, "next_try": 10.0}}
+    assert hook.seats_due(seats, fresh_mail=True, timed_out=False, now=50.0) == ["ok-a", "due"]
+    assert hook.seats_due(seats, fresh_mail=False, timed_out=True, now=50.0) == ["ok-a", "due"]
+    assert hook.seats_due(seats, fresh_mail=False, timed_out=False, now=50.0) == ["due"], "a non-mail wake: only owed seats due"
+    assert hook.seats_due(seats, fresh_mail=True, timed_out=False, now=150.0) == ["ok-a", "broken", "due"]
+
+
+def test_read_mail_drops_out_of_the_unread_tracking(tmp_path, monkeypatch):
+    p = _box(tmp_path)
+    monkeypatch.setattr(hook, "post_once", lambda *a, **k: 204)
+    seat = {"rung_at": {"m1": 1.0, "gone": 1.0}, "unread_alarmed": {"gone", "m1"}}
+    hook.check_once(p, "grok-bot", "operator", {"m1"}, seat=seat)
+    assert seat["rung_at"] == {"m1": 1.0} and seat["unread_alarmed"] == {"m1"}
+
+
+def test_doctor_checks_every_seat(tmp_path):
+    raw = {"data": {"dir": str(tmp_path)}, "plugins": {"grok_bot": {"enabled": True, "agents": ["grok-bot", "runday"]}}}
+    state = tmp_path / "state"; state.mkdir(exist_ok=True)
+    for seat in ("grok-bot", "runday"):
+        f = state / f"{seat}-webhook.env"
+        f.write_text("GROKBOT_WEBHOOK_URL=https://x.example/h\nGROKBOT_WEBHOOK_KEY=k\n"); os.chmod(f, 0o600)
+    assert plugin.status(raw)["level"] == "OK"
+    (state / "runday-webhook.env").write_text("GROKBOT_WEBHOOK_URL=REPLACE_ME\nGROKBOT_WEBHOOK_KEY=REPLACE_ME\n")
+    row = plugin.status(raw)
+    assert row["level"] == "WARN" and row["detail"].startswith("runday:")
