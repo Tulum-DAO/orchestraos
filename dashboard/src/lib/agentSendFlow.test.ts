@@ -94,3 +94,19 @@ test('a definite server failure (durable write failed): not delivered, no bubble
   assert.equal(r.forgetSendId, true, 'Send again must not replay this failure');
   assert.match(r.note || '', /not delivered/);
 });
+
+test('an attached file goes to the agent with its original name, the stored file keeps the server name (Shaw 12-13)', async () => {
+  const bodies: unknown[] = [];
+  globalThis.fetch = (async (url: string, init?: RequestInit) => {
+    if (String(url) === '/api/uploads') {
+      return new Response(JSON.stringify({ path: '/d/state/uploads/1797194500_nokymx.zip', filename: '1797194500_nokymx.zip',
+        originalname: 'call-transcripts-dec8-11.zip', size: 105881 }));
+    }
+    if (init?.body && typeof init.body === 'string') bodies.push(JSON.parse(init.body));
+    return new Response(JSON.stringify({ state: 'delivered', agent_state: 'idle', sent_text: 'x' }));
+  }) as typeof fetch;
+  const file = new File(['zip'], 'call-transcripts-dec8-11.zip', { type: 'application/zip' });
+  await sendFromComposer('pm-demo', { text: 'the transcripts', attachments: [file] }, { force: false });
+  const send = bodies.find((b) => (b as { attachments?: unknown }).attachments) as { attachments: unknown[] };
+  assert.deepEqual(send.attachments, [{ upload_id: '1797194500_nokymx.zip', name: 'call-transcripts-dec8-11.zip' }]);
+});

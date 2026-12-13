@@ -18,7 +18,8 @@ import { STATE_COPY } from './stateCopy.ts';
  *  caller checks the transcript before saying anything (sendOutcome.ts). */
 export type SendState = 'delivered' | 'queued' | 'held' | 'unknown' | 'accepted';
 
-export interface SendAttachment { upload_id: string }
+/** upload_id = the server's file name for the upload; name = the file's original name, shown to the agent and in the chat. */
+export interface SendAttachment { upload_id: string; name?: string }
 
 export interface SendToAgentOptions {
   attachments?: SendAttachment[];

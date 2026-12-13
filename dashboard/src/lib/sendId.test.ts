@@ -96,7 +96,7 @@ test('a resend of the same file carries the same upload_id, so the server key of
   await sendFromComposer('pm-demo', { text: 'look at this', attachments: [shot] }, opts);
   await sendFromComposer('pm-demo', { text: 'look at this', attachments: [shot] }, opts);
   assert.equal(ups, 1, 'uploaded once');
-  assert.deepEqual(bodies.map((b) => b.attachments), [[{ upload_id: 'up_1.png' }], [{ upload_id: 'up_1.png' }]]);
+  assert.deepEqual(bodies.map((b) => b.attachments), [[{ upload_id: 'up_1.png', name: 'shot.png' }], [{ upload_id: 'up_1.png', name: 'shot.png' }]]);
   // another file (another File) is its own upload
   await sendFromComposer('pm-demo', { text: 'look at this', attachments: [new File([new Uint8Array([1, 2, 3])], 'shot.png')] }, opts);
   assert.equal(ups, 2);

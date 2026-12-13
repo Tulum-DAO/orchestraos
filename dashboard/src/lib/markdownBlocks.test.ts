@@ -68,3 +68,18 @@ test('attachments: an uploaded image shows from /uploads, anything else is a chi
   assert.deepEqual(splitAttachments('no markers [IMAGE: x]'), { attachments: [], text: 'no markers [IMAGE: x]' });
   assert.equal(splitAttachments('[IMAGE: /srv/state/uploads/../etc/passwd]').attachments[0].url, null);
 });
+
+test('attachments: the shared [attached:] line shows the original name, never the server file name (Shaw 12-13)', () => {
+  const r = splitAttachments('the transcripts\n[attached: "call-transcripts-dec8-11.zip" /d/state/uploads/1797194500_nokymx.zip (zip, 103 KB)]'
+    + '\n[attached: "Photo Oct8 06.36.47.jpg" /d/state/uploads/1791455816_dr29ix.jpg (jpg, 1.8 MB)]');
+  assert.deepEqual(r.attachments, [
+    { kind: 'file', name: 'call-transcripts-dec8-11.zip', url: '/uploads/1797194500_nokymx.zip' },
+    { kind: 'image', name: 'Photo Oct8 06.36.47.jpg', url: '/uploads/1791455816_dr29ix.jpg' },
+  ]);
+  assert.equal(r.text, 'the transcripts');
+  // No name (an older sender): the file name stands in, as before.
+  assert.equal(splitAttachments('[attached: /d/state/uploads/1791455816_dr29ix.pdf (pdf, 9 KB)]').attachments[0].name, '1791455816_dr29ix.pdf');
+  // Only whole lines count: a line that merely mentions the grammar stays words.
+  const mention = 'see [attached: "a.pdf" /d/state/uploads/1_a.pdf (pdf, 1 KB)] above';
+  assert.deepEqual(splitAttachments(mention), { attachments: [], text: mention });
+});
