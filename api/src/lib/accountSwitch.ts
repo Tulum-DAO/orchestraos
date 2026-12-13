@@ -25,9 +25,10 @@ import { dirname, join } from 'node:path';
 export const TERMS_LINE = "Agents may use this account when you choose it. Anthropic's terms on using several accounts "
   + 'are a grey area; this is your call.';
 export const CODEX_TERMS_LINE = "Agents may use this account when you choose it. OpenAI's terms on using several accounts apply to you.";
+export const GROK_TERMS_LINE = "Agents may use this account when you choose it. A new Grok process reads it. One that is already running keeps its login until it restarts.";
 export const LABEL_RE = /^[A-Za-z0-9._-]{1,64}$/;
-export type Provider = 'claude' | 'codex';
-export const PROVIDERS: readonly Provider[] = ['claude', 'codex'];
+export type Provider = 'claude' | 'codex' | 'grok';
+export const PROVIDERS: readonly Provider[] = ['claude', 'codex', 'grok'];
 export const SWITCH_TIMEOUT_MS = 60_000;
 
 export interface AccountCard {
@@ -113,10 +114,11 @@ export function displayName(p: Profile): string {
 }
 
 /** Each provider's terms are acknowledged on their own: Claude's in state/account_terms_ack.json (as always), Codex's
- *  in state/account_terms_ack_codex.json. */
+ *  in state/account_terms_ack_codex.json, Grok's in state/account_terms_ack_grok.json. */
 const termsAckPath = (dataDir: string, provider: Provider) =>
-  join(dataDir, 'state', provider === 'codex' ? 'account_terms_ack_codex.json' : 'account_terms_ack.json');
-export const termsLine = (provider: Provider = 'claude') => (provider === 'codex' ? CODEX_TERMS_LINE : TERMS_LINE);
+  join(dataDir, 'state', provider === 'claude' ? 'account_terms_ack.json' : `account_terms_ack_${provider}.json`);
+export const termsLine = (provider: Provider = 'claude') =>
+  (provider === 'codex' ? CODEX_TERMS_LINE : provider === 'grok' ? GROK_TERMS_LINE : TERMS_LINE);
 
 export function termsAcknowledged(dataDir: string, provider: Provider = 'claude'): boolean {
   const t = readJson(termsAckPath(dataDir, provider));
@@ -149,8 +151,8 @@ export function lastFleetSwitch(dataDir: string, account: string, provider: Prov
   for (const line of raw.slice(-1_048_576).split('\n')) {
     try {
       const d = JSON.parse(line);
-      // Claude's fleet switch writes seat "*shared*"; the Codex switch writes kind "shared" (codex_account_switch.py)
-      const fleetWide = provider === 'codex' ? d?.kind === 'shared' : d?.seat === '*shared*';
+      // Claude's fleet switch writes seat "*shared*"; Codex and Grok write kind "shared".
+      const fleetWide = provider === 'claude' ? d?.seat === '*shared*' : d?.kind === 'shared';
       if (d && fleetWide && d.status === 'switched' && d.to === account && typeof d.ts === 'string'
         && (d.provider ?? 'claude') === provider) best = d.ts;
     } catch { /* not a row */ }
@@ -160,7 +162,7 @@ export function lastFleetSwitch(dataDir: string, account: string, provider: Prov
 
 /** The dashboard remembers who pressed (the switch's own audit line has no name). Atomic, 0600. */
 const switchByPath = (dataDir: string, provider: Provider) =>
-  join(dataDir, 'state', provider === 'codex' ? 'account_switch_by_codex.json' : 'account_switch_by.json');
+  join(dataDir, 'state', provider === 'claude' ? 'account_switch_by.json' : `account_switch_by_${provider}.json`);
 
 export function recordSwitchBy(dataDir: string, to: string, by: string, now: Date = new Date(), provider: Provider = 'claude'): void {
   const p = switchByPath(dataDir, provider);
@@ -275,7 +277,8 @@ export function switchCliPath(env: NodeJS.ProcessEnv = process.env): string {
 
 export const HOLDERS_TIMEOUT_MS = 15_000;
 
-const providerArgs = (provider: Provider | undefined) => (provider === 'codex' ? ['--provider', 'codex'] : []);
+const providerArgs = (provider: Provider | undefined) =>
+  (provider === 'codex' || provider === 'grok' ? ['--provider', provider] : []);
 
 /** account_switch.py --holders: {account: {where, seat, path, live_pids}}, or null when it cannot be asked.
  *  provider "codex": --provider codex --holders -> {account: {where, email, name, agents}}. */
@@ -374,6 +377,27 @@ export function codexRefusalWords(to: string, account: string): Record<string, s
   };
 }
 
+/** Plain words for every refusal the Grok switch (--provider grok --shared) can give. */
+export function grokRefusalWords(to: string, account: string): Record<string, string> {
+  return {
+    'account-not-enrolled': `No Grok account is called ${account}.`,
+    'bad-label': `No Grok account is called ${account}.`,
+    'login-missing': `${to}'s Grok login is not in its vault slot; nothing was changed.`,
+    'login-unreadable': `${to}'s Grok login file cannot be read; nothing was changed.`,
+    'login-empty': `${to}'s Grok login is signed out. It needs a fresh Grok sign-in in that account; nothing was changed.`,
+    'outgoing-login-blank': 'The Grok login new processes read is signed out, so it could not be parked. '
+      + 'Sign in to Grok again before switching; nothing was changed.',
+    'shared-login-unnamed': 'It is not known which account the Grok login in use is, so nothing could be parked; nothing was changed.',
+    'vault-slot-occupied': 'A parked copy of the Grok login in use is already in its vault slot; nothing was overwritten or changed.',
+    'registry-lock-busy': 'The account registry is busy. No Grok login was changed; try again.',
+    'symlink-refused': 'A Grok login file or folder is a link, not a plain file; nothing was changed.',
+    'not-a-regular-file': 'A Grok login file is not a plain file; nothing was changed.',
+    'registry-unreadable': 'The account registry cannot be read; no Grok login was changed.',
+    'pending-switch': 'The Grok switch stopped half-way. New Grok processes may already read the new login; the next press tries to finish it. '
+      + 'Check logs/account-switch.jsonl before pressing again.',
+  };
+}
+
 /** Where the replaced login went (the core's displaced_to), in plain words. Cores before 7a5b68205 send none and always
  * parked. An unknown value is never echoed. */
 export function displacedWords(from: string, where: unknown): string {
@@ -404,6 +428,12 @@ export function switchAnswer(account: string, r: CliResult, names: Record<string
       message: r.error ? 'The account switch could not be started on this server; nothing was changed.'
         : 'The account switch gave no answer. The cards re-read where each login is; check logs/account-switch.jsonl.' } };
   }
+  if (r.code === 0 && out.status === 'switched' && provider === 'grok') {
+    const from = nm(typeof out.from === 'string' ? out.from : null);
+    return { http: 200, body: { ok: true, status: 'switched', account, from: typeof out.from === 'string' ? out.from : null,
+      message: `New Grok processes use ${to} from now on. Ones already running keep ${from} until they restart. `
+        + `${from} is parked; press its card to switch back.` } };
+  }
   if (r.code === 0 && out.status === 'switched' && provider === 'codex') {
     const from = nm(typeof out.from === 'string' ? out.from : null);
     return { http: 200, body: { ok: true, status: 'switched', account, from: typeof out.from === 'string' ? out.from : null,
@@ -419,13 +449,17 @@ export function switchAnswer(account: string, r: CliResult, names: Record<string
   }
   if (r.code === 0 && out.status === 'noop') {
     return { http: 200, body: { ok: true, status: 'noop', account, from: account,
-      message: provider === 'codex' ? `${to} is already the login all Codex agents use.` : `${to} is already the login all agents use.` } };
+      message: provider === 'codex' ? `${to} is already the login all Codex agents use.`
+        : provider === 'grok' ? `${to} is already the login all Grok processes read.`
+        : `${to} is already the login all agents use.` } };
   }
   if (out.status !== 'refused') return refused('unexpected', `The account switch answered "${String(out.status).slice(0, 40)}"; nothing was assumed.`, 502);
   const reason = typeof out.reason === 'string' ? out.reason : 'refused';
   const detail = typeof out.detail === 'string' ? out.detail : '';
   const pids = (/pid ([0-9, ]+)/.exec(detail)?.[1] || '').trim().replace(/,\s*/g, ', ');
-  const M = provider === 'codex' ? codexRefusalWords(to, account) : refusalWords(to, account, pids);
+  const M = provider === 'codex' ? codexRefusalWords(to, account)
+    : provider === 'grok' ? grokRefusalWords(to, account)
+    : refusalWords(to, account, pids);
   const busy = reason === 'cli-lock-busy' || reason === 'registry-lock-busy';
   const words = Object.prototype.hasOwnProperty.call(M, reason) ? M[reason]
     : `Not switched (${/^[a-z][a-z-]{0,40}$/.test(reason) ? reason : 'a reason this page does not know'}). Nothing was changed.`;
@@ -488,7 +522,7 @@ export function codexUsageNote(dataDir: string, id: string, now?: Date): string 
 }
 
 export interface CodexAccountsView {
-  provider: 'codex';
+  provider: 'codex' | 'grok';
   current: CurrentLogin | null;
   /** Always {}: every Codex agent shares ~/.codex. */
   seats: Record<string, string>;
@@ -522,8 +556,9 @@ export function codexSwitching(dataDir: string, now: Date = new Date()): CodexSw
 const CODEX_UNREADABLE = 'Where each login is cannot be read right now.';
 
 /** The Codex cards from `--provider codex --holders`. null with fewer than two Codex accounts. holders null: the
- *  registry's enrolled Codex profiles (if any) are listed, every button disabled, saying so. */
-export function codexAccountsView(opts: { dataDir: string; holders: Holders | null; now?: Date }): CodexAccountsView | null {
+ *  registry's enrolled profiles of `provider` (default codex; if any) are listed, every button disabled, saying so. */
+export function codexAccountsView(opts: { dataDir: string; holders: Holders | null; now?: Date; provider?: 'codex' | 'grok' }): CodexAccountsView | null {
+  const enrolledAs = opts.provider ?? 'codex';
   const H = opts.holders && typeof opts.holders === 'object' ? (opts.holders as Record<string, any>) : null;
   let accounts: CodexAccountCard[];
   if (H) {
@@ -542,7 +577,7 @@ export function codexAccountsView(opts: { dataDir: string; holders: Holders | nu
   } else {
     const reg = readJson(join(opts.dataDir, 'state', 'claude_profiles.json'));
     const list = reg && Array.isArray(reg.profiles) ? reg.profiles : [];
-    accounts = list.filter((p: any) => p && p.enrolled === true && p.provider === 'codex' && typeof p.id === 'string' && LABEL_RE.test(p.id))
+    accounts = list.filter((p: any) => p && p.enrolled === true && p.provider === enrolledAs && typeof p.id === 'string' && LABEL_RE.test(p.id))
       .map((p: any) => ({ id: p.id, name: displayName(p), email: emailOf(p), where: 'missing' as const, agents: 0, canUse: false, whyNot: CODEX_UNREADABLE,
         note: codexUsageNote(opts.dataDir, p.id, opts.now) }));
   }
@@ -563,4 +598,29 @@ export function codexAccountsView(opts: { dataDir: string; holders: Holders | nu
 /** The Codex cards, as GET /api/usage/accounts?provider=codex serves them. */
 export async function loadCodexAccountsView(opts: { dataDir: string; run?: RunCli; cli?: string; now?: Date }): Promise<CodexAccountsView | null> {
   return codexAccountsView({ dataDir: opts.dataDir, now: opts.now, holders: await readHolders({ ...opts, provider: 'codex' }) });
+}
+
+/** The Grok cards from `--provider grok --holders`. Same shape as Codex. null with fewer than two accounts.
+ *  The shared card's words, the switch time, and the terms file are Grok's, not Codex's. */
+export async function loadGrokAccountsView(opts: { dataDir: string; run?: RunCli; cli?: string; now?: Date }): Promise<CodexAccountsView | null> {
+  // provider 'grok': when --holders cannot answer, only Grok-enrolled profiles may stand in, never the Codex ones.
+  const view = codexAccountsView({ dataDir: opts.dataDir, now: opts.now, provider: 'grok',
+    holders: await readHolders({ ...opts, provider: 'grok' }) });
+  if (!view) return null;
+  const accounts = view.accounts.map((a) => ({
+    ...a,
+    note: null,
+    whyNot: a.where === 'shared' ? 'This is the login new Grok processes read.' : a.whyNot,
+  }));
+  const sc = accounts.find((a) => a.where === 'shared') ?? null;
+  let current: CurrentLogin | null = null;
+  if (sc) {
+    const since = lastFleetSwitch(opts.dataDir, sc.id, 'grok');
+    current = { account: sc.id, name: sc.name, email: sc.email, since,
+      since_text: since ? timeText(since, shawZone(opts.dataDir), opts.now) : null,
+      by: switchedBy(opts.dataDir, sc.id, since, 'grok') };
+  }
+  const { switching: _switching, ...rest } = view;
+  return { ...rest, provider: 'grok', accounts, current, followers: sc?.agents ?? 0,
+    terms_text: GROK_TERMS_LINE, terms_ack: termsAcknowledged(opts.dataDir, 'grok') };
 }
