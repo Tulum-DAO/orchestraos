@@ -5,7 +5,7 @@
  * store. No new database. This-device settings never come here (the browser keeps them).
  *
  * Stores, phase 1:
- *   state/users/<you>/prefs.json         general.defaultChatStyle
+ *   state/users/<you>/prefs.json         general.defaultChatStyle, general.sidebarRows, general.sidebarContext
  *   orchestra.toml [operator] timezone   general.timeZone (edited in place, comments kept)
  *   gateway /arturo/ptt/vendor, /voice   voice.provider, voice.defaultVoice (the Arturo service owns those files)
  *   state/agent-calls.json default.on    voice.newAgentsTakeCalls
@@ -165,6 +165,28 @@ export const SETTINGS: readonly SettingEntry[] = [
       return v === 'modern' || v === 'bubbles' ? { value: v, source: 'store' } : { value: 'bubbles', source: 'builtin' };
     },
     write: async (c, v) => writeUserPref(c.dataDir, c.user, 'default_chat_style', v),
+  },
+  {
+    // The agent list: one line per agent, or two with the last message under the name (Shaw 12-13; the client draws it).
+    key: 'general.sidebarRows', section: 'general', scope: 'user', admin: false,
+    store: 'state/users/<you>/prefs.json sidebar_rows',
+    validate: oneOf(['1', '2'], 'Pick 1 or 2 lines'),
+    read: async (c) => {
+      const v = readUserPrefs(c.dataDir, c.user).sidebar_rows;
+      return v === '1' || v === '2' ? { value: v, source: 'store' } : { value: '1', source: 'builtin' };
+    },
+    write: async (c, v) => writeUserPref(c.dataDir, c.user, 'sidebar_rows', v),
+  },
+  {
+    // Show how much context each agent has left in the agent list.
+    key: 'general.sidebarContext', section: 'general', scope: 'user', admin: false,
+    store: 'state/users/<you>/prefs.json sidebar_context',
+    validate: bool('Show context left'),
+    read: async (c) => {
+      const v = readUserPrefs(c.dataDir, c.user).sidebar_context;
+      return typeof v === 'boolean' ? { value: v, source: 'store' } : { value: true, source: 'builtin' };
+    },
+    write: async (c, v) => writeUserPref(c.dataDir, c.user, 'sidebar_context', v),
   },
   {
     key: 'general.timeZone', section: 'general', scope: 'everyone', admin: true,
