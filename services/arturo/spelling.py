@@ -116,9 +116,8 @@ class Matcher:
 
     def __init__(self, entries):
         self.entries = _clean_entries(entries)
-        self.exact = {}                                   # key -> (term, own): own True = the term's own key, re-joined
-        #                                                   only when it reads as a name; "split" = the caller confirmed
-        #                                                   a split form of it, which then matches in any case
+        self.exact = {}                                   # key -> (term, is the term's own key: re-joined only as a name)
+        self.splits = set()                               # word sequences the caller confirmed ("zor", "tek"): any case
         self.fuzzy = {}                                   # first letter -> [(term key, term)]
         for e in self.entries:
             t = e["term"]
@@ -126,7 +125,9 @@ class Matcher:
             for h in e["heard"]:
                 if key(h) != k:
                     self.exact.setdefault(key(h), (t, False))
-            self.exact[k] = (t, "split" if any(key(h) == k for h in e["heard"]) else True)
+                else:
+                    self.splits.add(tuple(key(w) for w in _TOKEN.findall(h)))
+            self.exact[k] = (t, True)
             if len(k) >= FUZZY_MIN_LEN:
                 self.fuzzy.setdefault(k[0], []).append((k, t))
 
@@ -177,8 +178,9 @@ class Matcher:
                 camel = any(c.isupper() for c in term[1:])
                 if span == term or (own and not multi and not camel):
                     return None                           # already right, or a case-only change to a plain word
-                if own is True and multi and (any(x.casefold() in STOP for x in words) or not self._name_shaped(words)):
-                    return None                           # a split term re-joined only when it reads as a name
+                if (own and multi and tuple(key(w) for w in words) not in self.splits
+                        and (any(x.casefold() in STOP for x in words) or not self._name_shaped(words))):
+                    return None                           # a split term re-joined only as a name, or as confirmed
                 return start, end, term, 0
         if any(x.casefold() in STOP for x in words):
             return None

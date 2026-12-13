@@ -100,6 +100,10 @@ def test_a_confirmed_split_alias_matches_in_any_case(tmp_path):
     assert lex.apply("use zor tek now") == "use ZorTek now"
     assert lex.apply("KWEL BRICKS") == "KWEL BRICKS"                 # (no such entry here)
     assert fix("use zor tek now") == "use zor tek now"               # unconfirmed: a lower-case split stays
+    spelling.save_entry(spelling.path_for(tmp_path / "n"), "Notable", heard=["nota ble"])
+    lex = spelling.Lexicon(spelling.path_for(tmp_path / "n"))
+    assert lex.apply("so nota ble then") == "so Notable then"
+    assert lex.apply("we are not able to go") == "we are not able to go"   # only the confirmed word sequence
 
 
 def test_harvest_ignores_all_caps_words():
