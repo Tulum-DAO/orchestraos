@@ -14,7 +14,9 @@ export function sanitizeDisplayName(name: string): string {
   try { if (/%[0-9A-Fa-f]{2}/.test(s)) s = decodeURIComponent(s); } catch { /* keep raw */ }
   s = s
     // eslint-disable-next-line no-control-regex
-    .replace(/[\x00-\x1f\x7f\u2028\u2029]/g, '')
+    // C0 + C1 controls (U+0085 NEL is a line break to Swift), line/paragraph separators, and the bidi overrides and
+    // isolates that can make a name read as something else ("inv\u202Efdp.exe").
+    .replace(/[\x00-\x1f\x7f-\x9f\u2028\u2029\u202a-\u202e\u2066-\u2069]/g, '')
     .replace(/"/g, "'")
     .replace(/\s+/g, ' ')
     .trim();

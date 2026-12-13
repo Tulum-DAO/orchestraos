@@ -79,6 +79,9 @@ test('attachments: the shared [attached:] line shows the original name, never th
   assert.equal(r.text, 'the transcripts');
   // No name (an older sender): the file name stands in, as before.
   assert.equal(splitAttachments('[attached: /d/state/uploads/1791455816_dr29ix.pdf (pdf, 9 KB)]').attachments[0].name, '1791455816_dr29ix.pdf');
+  // Lines first (a message whose words start with "/"): the words are what is left.
+  const lead = splitAttachments('[attached: "r.pdf" /d/state/uploads/1_a.pdf (pdf, 1 KB)]\n/compact');
+  assert.deepEqual([lead.attachments.map((a) => a.name), lead.text], [['r.pdf'], '/compact']);
   // Only whole lines count: a line that merely mentions the grammar stays words.
   const mention = 'see [attached: "a.pdf" /d/state/uploads/1_a.pdf (pdf, 1 KB)] above';
   assert.deepEqual(splitAttachments(mention), { attachments: [], text: mention });

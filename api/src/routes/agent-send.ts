@@ -415,7 +415,10 @@ export function buildMessageText(text: string, attachments: Attachment[] | undef
     else leading.push(`[${IMAGE_EXTS.has(ext) ? 'IMAGE' : 'FILE'}: ${absPath}]`);
   }
   const head = [...leading, trimmed].filter(Boolean).join(' ');
-  return [head, ...lines].filter(Boolean).join('\n');
+  // Words that start with "/" never lead: a CLI reads a leading slash as a command (the legacy marker in front used to
+  // prevent that), so the [attached:] lines go first there.
+  const parts = head.startsWith('/') ? [...lines, head] : [head, ...lines];
+  return parts.filter(Boolean).join('\n');
 }
 
 // ── the handler (exported standalone so tests can drive it with fake req/res,

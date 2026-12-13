@@ -19,6 +19,7 @@ import {
   MSG_STORE,
 } from './agent-send.js';
 import { resolveMsgStorePath } from './messages.js';
+import { sanitizeDisplayName } from '../lib/displayName.js';
 
 function req(opts: { params?: any; body?: any; headers?: Record<string, string>; query?: Record<string, string> } = {}): Request {
   return {
@@ -266,6 +267,17 @@ test('buildMessageText: the client name is display text only: sanitized, never a
   const out = buildMessageText('', [{ upload_id: '1797194500_abc123.png', name: 'a"b\n] ../../x.png' }], () => 2 * 1048576);
   assert.equal(out.split('\n').length, 1, 'one line, no injected newline');
   assert.match(out, /^\[attached: "a'b\] \.\.\/\.\.\/x\.png" \/\S+\/state\/uploads\/1797194500_abc123\.png \(png, 2\.0 MB\)\]$/);
+});
+
+test('buildMessageText: words that start with / never lead the message, so a file never turns them into a command', () => {
+  const out = buildMessageText('/compact', [{ upload_id: '1797194500_abc123.pdf', name: 'r.pdf' }], () => 10);
+  assert.ok(!out.startsWith('/'), out);
+  assert.match(out, /^\[attached: "r\.pdf" \S+ \(pdf, 10 B\)\]\n\/compact$/);
+});
+
+test('sanitizeDisplayName: C1 controls (NEL breaks a line on the phone) and bidi overrides are removed', () => {
+  assert.equal(sanitizeDisplayName('a\u0085b\u009fc.pdf'), 'abc.pdf');
+  assert.equal(sanitizeDisplayName('inv\u202Efdp.exe\u2066x\u2069.pdf'), 'invfdp.exex.pdf');
 });
 
 test('buildMessageText: no name, or a file it cannot size, keeps the legacy leading marker', () => {
