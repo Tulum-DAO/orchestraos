@@ -385,3 +385,27 @@ def test_a_new_failure_streak_alarms_again_after_a_success_even_across_a_restart
         hook.check_once(p, "grok-bot", "operator", {"m1"}, attempts=1, seat=seat)
     fired = hook.alarms_due("grok-bot", seat, now=0.0)
     assert [s for s, _ in fired] == ["doorbell: grok-bot ring failing (3 passes in a row)"]
+
+
+def test_mail_under_a_tenant_it_does_not_read_is_named_once_with_counts_only(tmp_path, monkeypatch, capsys):
+    # A seat whose mail is stored under another tenant would otherwise never ring and never say why.
+    p = _box(tmp_path)
+    c = sqlite3.connect(p["db"])
+    c.executemany("INSERT INTO messages VALUES (?,?,?,?,?,?,?)",
+                  [("s1", "grok-bot", "pending", "acme", "3", "secret subject", "secret body"),
+                   ("s2", "grok-bot", "pending", "acme", "4", "x", "y"),
+                   ("g1", "gm", "pending", "acme", "5", "x", "y")])          # another seat's mail: not counted
+    c.commit(); c.close()
+    monkeypatch.setattr(hook, "post_once", lambda *a, **k: 204)
+    seat = {}
+    hook.check_once(p, "grok-bot", "operator", set(), seat=seat)
+    out = capsys.readouterr().out
+    assert "2 pending row(s) for grok-bot under tenant(s) ['acme'] are NOT read here" in out
+    assert "secret" not in out and "s1" not in out
+    hook.check_once(p, "grok-bot", "operator", {"m1"}, seat=seat)           # unchanged: said once
+    assert "NOT read here" not in capsys.readouterr().out
+    c = sqlite3.connect(p["db"]); c.execute("UPDATE messages SET status='acknowledged' WHERE tenant_id='acme'")
+    c.commit(); c.close()
+    hook.check_once(p, "grok-bot", "operator", {"m1"}, seat=seat)
+    assert "NOT read here" not in capsys.readouterr().out
+    assert seat["other_tenants"] == {}
