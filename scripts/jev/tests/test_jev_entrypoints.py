@@ -21,7 +21,8 @@ def env(tmp_path):
          if not k.startswith("JEV_") and k not in ("TYPESAFE_API_KEY", "OPENROUTER_API_KEY", "PYTEST_CURRENT_TEST")}
     e.update({"ORCHESTRA_DIR": str(tmp_path / "orch"), "JEV_DOTENV": str(tmp_path / "no.env"),
               "JEV_STATE_DIR": str(tmp_path / "state"), "JEV_LOG": str(tmp_path / "jev.jsonl"),
-              "HOME": str(tmp_path / "home"), "CLAUDE_CODE_ENTRYPOINT": "cli"})
+              "HOME": str(tmp_path / "home"), "CLAUDE_CODE_ENTRYPOINT": "cli",
+              "JEV_ALARM_TO": "off", "JEV_ALARM_STATE": str(tmp_path / "provider-alarm.json")})   # never mail anyone
     return e
 
 
