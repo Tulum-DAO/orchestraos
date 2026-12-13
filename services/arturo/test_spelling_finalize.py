@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 
 from services.arturo import spelling
+from services.arturo.conftest import as_fleet
 
 REPO = Path(__file__).resolve().parents[2]
 
@@ -20,7 +21,7 @@ def _load_proxy(scratch, lex_path):
     m.SPELLING_FILE = lex_path
     m._GM_INJECT_ENABLED = False
     m.NATIVE_TOOL_LEDGER = scratch / "no-ledger.sqlite3"
-    return m
+    return as_fleet(m)
 
 
 def _journal(scratch, turns):

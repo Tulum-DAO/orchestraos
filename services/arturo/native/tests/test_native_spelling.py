@@ -113,7 +113,7 @@ def test_after_one_correction_every_later_frame_shows_the_spelling_even_a_new_mi
     told = [f["content"] for f in p.sent if f["type"] == "session.instructions.append"]
     assert any("Quelbrix (one word)" in t for t in told)
     rep = json.loads(next((tmp_path / "native" / "calls").glob("*.json")).read_text())
-    assert rep["spelling"]["learned"] == [TERM] and rep["spelling"]["fixed_frames"] >= 4
+    assert rep["spelling"] == {"fixed_frames": 3, "learned": [TERM]}            # the three wrong lines after it
 
 
 def test_the_next_call_starts_with_the_spelling(tmp_path, monkeypatch):
