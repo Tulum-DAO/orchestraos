@@ -1974,7 +1974,7 @@ TOOLS = [
         "type": "function",
         "function": {
             "name": "pipeline_status",
-            "description": "Is one of the owner's pipelines running right now, in one sentence each: message intake (WhatsApp, iMessage), the post-call sweep, the calendar refresh. Use it FIRST for status questions: 'are we still running intake on WhatsApp', 'is iMessage intake working', 'did the post-call sweep run', 'is my calendar up to date'. Fast and read-only; answer from it, don't look further. 'No new messages since <time>' or 'newest message <time>' is when someone last texted, not a delay: say 'no new iMessages since <time>' and never call it lag. Only 'landed N min after it was sent' is a delay.",
+            "description": "Is one of the owner's pipelines running right now, in one sentence each: message intake (WhatsApp, iMessage), the post-call sweep, the calendar refresh. Use it FIRST for status questions: 'are we still running intake on WhatsApp', 'is iMessage intake working', 'did the post-call sweep run', 'is my calendar up to date'. Fast and read-only; answer from it, don't look further. 'No new messages since <time>' or 'newest message <time>' is when someone last texted, not a delay: say 'no new iMessages since <time>' and never call it lag. Only 'messages arrive within ~N min' is a delay.",
             "parameters": {
                 "type": "object",
                 "properties": {"what": {"type": "string", "enum": ["whatsapp", "imessage", "postcall", "calendar", "all"],

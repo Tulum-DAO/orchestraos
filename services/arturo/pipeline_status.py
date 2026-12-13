@@ -9,13 +9,14 @@ about one install is built in):
    "postcall_log": "<log>",                                     # last line: JSON {"errors": [...], "failed_effects": [...]}
    "calendar_dir": "<dir>",                                     # newest file = last refresh
    "expect_every_s": {"whatsapp": 3600, ...}}                   # a run older than twice this looks stalled
-plus the message-intake store (messages_read: newest row, rows in the last 3 hours, and how long the newest row took to
-land, ingested_at minus ts, per source) and `tailscale status --json` for the Mac. A source that is not configured says
+plus the message-intake store (messages_read: newest row, rows in the last 3 hours, and how long inbound rows stored in
+the last hour took to land, ingested_at minus ts, per source) and `tailscale status --json` for the Mac. A source that is not configured says
 "I can't tell", never a guess.
 
 The age of the newest message is not a delay: nobody texting for 46 min reads "no new iMessages since 2:49 PM", never
-"lag" (call 12-13: the pull log's "ingest-lag" number is that age, and was spoken as a fault). The only delay said is
-the newest row's own ingested_at minus ts.
+"lag" (call 12-13: the pull log's old "ingest-lag" number was that age, and was spoken as a fault). The only delay said
+is the median (and a slow straggler) of ingested_at minus ts over the newest few inbound rows sent in the last 2 hours
+and stored in the last hour (a history backfill, sent hours ago and stored now, is not a delay); none, no delay.
 """
 import json
 import os
@@ -31,6 +32,9 @@ from services.arturo import messages_read as mr
 CONFIG_ENV = "ARTURO_STATUS_CONFIG"
 SOURCES = {"whatsapp": "WhatsApp", "imessage": "iMessage"}
 PLURAL = {"whatsapp": "WhatsApp messages", "imessage": "iMessages"}
+DELAY_WINDOW_S = 3600        # the delay is measured over inbound rows stored this recently...
+DELAY_SENT_S = 2 * 3600      # ...and sent this recently: a history backfill (rows sent hours ago, stored now) is no delay
+DELAY_ROWS = 5               # ...the newest few by send time
 QUIET_S = 15 * 60             # a newest message older than this, on a running source with the Mac up: "no new ... since"
 WHAT = ("whatsapp", "imessage", "postcall", "calendar")
 DEFAULT_EVERY_S = {"whatsapp": 3600, "imessage": 900, "postcall": 300, "calendar": 3600}
@@ -135,11 +139,12 @@ def _pull(path):
 
 
 def _store_counts(source, store, now):
-    """(newest ts, rows in the last RECENT_S, seconds the newest row took to land or None) for a source; all None when
-    the store can't be read fast."""
+    """(newest ts, rows in the last RECENT_S, [seconds each of the newest DELAY_ROWS inbound rows took to land, among
+    those stored in the last DELAY_WINDOW_S and sent in the last DELAY_SENT_S]) for a source; (None, None, []) when the
+    store can't be read fast."""
     path = store or mr.store_path()
     if not os.path.exists(path):
-        return None, None, None
+        return None, None, []
     try:
         with closing(sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=STORE_TIMEOUT_S)) as conn:
             conn.execute("PRAGMA query_only=1")
@@ -147,11 +152,23 @@ def _store_counts(source, store, now):
             conn.set_progress_handler(lambda: time.monotonic() > deadline, 1000)   # non-zero = interrupt
             r = conn.execute("SELECT max(ts), sum(ts >= ?) FROM items WHERE source = ?",
                              (now - RECENT_S, source)).fetchone()
-            took = conn.execute("SELECT ingested_at - ts FROM items WHERE source = ? AND ts = ? AND ingested_at IS NOT"
-                                " NULL LIMIT 1", (source, r[0])).fetchone() if r[0] else None
-        return r[0], int(r[1] or 0), (took[0] if took and isinstance(took[0], (int, float)) else None)
+            took = [d for (d,) in conn.execute(
+                "SELECT ingested_at - ts FROM items WHERE source = ? AND ingested_at >= ? AND ts >= ?"
+                " AND coalesce(from_me, 0) = 0 ORDER BY ts DESC LIMIT ?",
+                (source, now - DELAY_WINDOW_S, now - DELAY_SENT_S, DELAY_ROWS)) if isinstance(d, (int, float))]
+        return r[0], int(r[1] or 0), took
     except sqlite3.Error:
-        return None, None, None
+        return None, None, []
+
+
+def _delay(took):
+    """'messages arrive within ~N min' from the median, plus the slowest when it stands out; None with no rows."""
+    if not took:
+        return None
+    took = sorted(max(0, d) for d in took)
+    mid = took[len(took) // 2] if len(took) % 2 else (took[len(took) // 2 - 1] + took[len(took) // 2]) / 2
+    med, slow = max(1, round(mid / 60)), max(1, round(took[-1] / 60))
+    return f"messages arrive within ~{med} min" + (f" (slowest {slow} min)" if slow >= 2 * med and slow - med >= 5 else "")
 
 
 def _intake(source, cfg, store, tz, now, tailscale):
@@ -170,10 +187,12 @@ def _intake(source, cfg, store, tz, now, tailscale):
                      + (" (ok)" if rc == 0 else f" failed (rc {rc})" if rc else ""))
     if newest:
         quiet = running and mac is not False and now - newest >= QUIET_S      # checked and reachable: nobody texted
-        facts.append((f"no new {PLURAL[source]} since {_at(newest, tz)}" if quiet else f"newest message {_at(newest, tz)}")
-                     + f", {recent} in the last 3 hours")
-        if took is not None:
-            facts.append(f"the last one landed {max(1, round(max(0, took) / 60))} min after it was sent")
+        facts.append((f"no new {PLURAL[source]} since" if quiet else "newest message")
+                     + f" {_at(newest, tz)}, {_ago(now - newest)}")
+        facts.append(f"{recent} in the last 3 hours")
+    delay = _delay(took)
+    if delay:
+        facts.append(delay)
     facts.append(_say_mac(mac))
     return f"{name} {'is running' if running else 'looks stalled'}: " + "; ".join(facts) + "."
 

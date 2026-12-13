@@ -107,9 +107,10 @@ def _today(tmp_path, landed_after_s=69, newest=QUIET):
     c = sqlite3.connect(p)
     c.execute("CREATE TABLE items (id TEXT PRIMARY KEY, source TEXT NOT NULL, thread TEXT, sender TEXT, from_me INTEGER,"
               " ts INTEGER, text TEXT, url TEXT, meta TEXT, source_id TEXT, summary TEXT, due TEXT, ingested_at INTEGER)")
-    c.executemany("INSERT INTO items (id, source, ts, ingested_at) VALUES (?,?,?,?)",
-                  [("imessage:old", "imessage", newest - 3000, newest - 3000 + 40),
-                   ("imessage:new", "imessage", newest, newest + landed_after_s)])
+    c.executemany("INSERT INTO items (id, source, from_me, ts, ingested_at) VALUES (?,?,?,?,?)",
+                  [("imessage:old", "imessage", 0, newest - 3000, newest - 3000 + 40),     # landed > 1 h ago: not counted
+                   ("imessage:mine", "imessage", 1, newest - 100, TODAY - 120),            # the owner's own: not counted
+                   ("imessage:new", "imessage", 0, newest, newest + landed_after_s)])
     c.commit()
     c.close()
     cfg = {"mac_host": "owner-mac",
@@ -124,15 +125,45 @@ def test_todays_shape_says_no_new_messages_since_never_lag(tmp_path):
     cfg, store = _today(tmp_path)
     out = ps.status("imessage", cfg=cfg, store=store, tz=TZ, now=TODAY, tailscale=_tailscale())
     assert out.startswith("iMessage intake is running:"), out
-    assert "no new iMessages since 2:49 PM" in out and "Mac online" in out, out
+    assert "no new iMessages since 2:49 PM, 46 min ago" in out and "Mac online" in out, out
     assert "lag" not in out.lower(), out                          # 46 min of quiet is not a delay
-    assert "the last one landed 1 min after it was sent" in out, out    # the true delay: ingested_at minus ts
+    assert "messages arrive within ~1 min" in out, out           # the true delay: ingested_at minus ts, last hour
 
 
 def test_a_real_ingest_delay_is_said_as_a_delay(tmp_path):
     cfg, store = _today(tmp_path, landed_after_s=40 * 60, newest=TODAY - 41 * 60)
     out = ps.status("imessage", cfg=cfg, store=store, tz=TZ, now=TODAY, tailscale=_tailscale())
-    assert "the last one landed 40 min after it was sent" in out, out
+    assert "messages arrive within ~40 min" in out, out
+
+
+def test_the_delay_is_the_median_and_names_a_slow_straggler(tmp_path):
+    cfg, store = _today(tmp_path, newest=TODAY - 10 * 60)
+    c = sqlite3.connect(store)
+    c.executemany("INSERT INTO items (id, source, from_me, ts, ingested_at) VALUES (?,?,?,?,?)",
+                  [("imessage:a", "imessage", 0, TODAY - 1500, TODAY - 1440),
+                   ("imessage:b", "imessage", 0, TODAY - 2400, TODAY - 600)])           # one landed 30 min late
+    c.commit()
+    c.close()
+    out = ps.status("imessage", cfg=cfg, store=store, tz=TZ, now=TODAY, tailscale=_tailscale())
+    assert "messages arrive within ~1 min (slowest 30 min)" in out, out
+
+
+def test_a_history_backfill_is_not_a_delay(tmp_path):
+    # live store 12-13: one pull stored dozens of WhatsApp rows sent 3-13 h earlier; the median said "~299 min"
+    cfg, store = _today(tmp_path, newest=TODAY - 10 * 60)
+    c = sqlite3.connect(store)
+    c.executemany("INSERT INTO items (id, source, from_me, ts, ingested_at) VALUES (?,?,?,?,?)",
+                  [(f"imessage:bf{i}", "imessage", 0, TODAY - 13 * 3600 + i * 60, TODAY - 300) for i in range(30)])
+    c.commit()
+    c.close()
+    out = ps.status("imessage", cfg=cfg, store=store, tz=TZ, now=TODAY, tailscale=_tailscale())
+    assert "messages arrive within ~1 min" in out and "slowest" not in out, out
+
+
+def test_nothing_landed_in_the_last_hour_says_nothing_about_delay(tmp_path):
+    cfg, store = _today(tmp_path, newest=TODAY - 3 * 3600)
+    out = ps.status("imessage", cfg=cfg, store=store, tz=TZ, now=TODAY, tailscale=_tailscale())
+    assert "no new iMessages since 12:35 PM, 3 h ago" in out and "arrive" not in out, out
 
 
 def test_quiet_with_the_mac_offline_is_not_called_no_new_messages(tmp_path):
@@ -145,7 +176,7 @@ def test_quiet_with_the_mac_offline_is_not_called_no_new_messages(tmp_path):
 def test_a_fresh_message_is_just_the_newest(tmp_path):
     cfg, store = _today(tmp_path, newest=TODAY - 5 * 60)
     out = ps.status("imessage", cfg=cfg, store=store, tz=TZ, now=TODAY, tailscale=_tailscale())
-    assert "newest message 3:30 PM" in out and "no new" not in out, out
+    assert "newest message 3:30 PM, 5 min ago" in out and "no new" not in out, out
 
 
 def test_the_post_call_sweep(tmp_path):
@@ -297,4 +328,4 @@ def test_replay_the_lag_question_through_the_typed_turn(P, tmp_path, monkeypatch
     spec = next(t["function"] for t in P.TOOLS if t["function"]["name"] == "pipeline_status")
     assert "not a delay" in spec["description"] and "never call it lag" in spec["description"], spec["description"]
     out = P._as_turn({"principal": "fleet"}, P.execute_tool, "pipeline_status", {"what": "imessage"})
-    assert "no new iMessages since 2:49 PM" in out and "lag" not in out.lower(), out
+    assert "no new iMessages since 2:49 PM, 46 min ago" in out and "lag" not in out.lower(), out
