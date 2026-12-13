@@ -48,6 +48,10 @@ def register_mode():
 
 
 def process(call, *, ledger, extractor, effects):
+    # Shaw's answer to "which voice is you?" counts only for the transcript he answered about.
+    labels = ledger.voice_override(call.call_id, call.content_hash)
+    if labels:
+        call = replace(call, shaw_labels=labels)
     prior = ledger.call_row(call.call_id)
     if prior and prior["status"] in _DONE and prior["content_hash"] == call.content_hash:
         ledger.run_pending(effects)
@@ -64,16 +68,23 @@ def process(call, *, ledger, extractor, effects):
     extraction = extractor(call, existing=_for_prompt(existing)) if existing else extractor(call)
     if not extraction.ok:
         ledger.set_call_status(call.call_id, "failed_retry", content_hash=call.content_hash,
-                               error=extraction.error or "extractor failed")
+                               error=extraction.error or "extractor failed", error_kind="extractor")
         return Result("failed_retry", reason=extraction.error)
 
+    stats = {}
     try:
-        items = extract.ground(call, extraction)
+        items = extract.ground(call, extraction, stats)
     except extract.AttributionError as e:
-        ledger.set_call_status(call.call_id, "failed_retry", content_hash=call.content_hash, error=str(e))
+        ledger.set_call_status(call.call_id, "failed_retry", content_hash=call.content_hash, error=str(e),
+                               error_kind="attribution", candidates=len((extraction.raw or {}).get("items") or []))
         return Result("failed_retry", reason=str(e))
     if not items:
         ledger.set_call_status(call.call_id, "no_card", content_hash=call.content_hash)
+        if call.shaw_labels and stats.get("dropped"):
+            # Shaw answered, yet every item fell to an ambiguous quote or a speaker conflict: report it,
+            # never lose the call silently.
+            ledger.set_voice_state(call.call_id, call.content_hash, "applied_empty",
+                                   error=f"{stats['dropped']} item(s) dropped after the answer")
         return Result("no_card")
 
     # Participants before dedupe and the card, so verified items can auto-link (design §2a, §5).
@@ -675,3 +686,148 @@ def apply_submitted(ledger, adapter):
         ledger.plan(Effect(f"qack:{e['effect_id']}", "qack", {"questionnaire": e["external_id"]}),
                     call_id=e["call_id"])
     ledger.run_pending(adapter)
+
+
+# --- which voice is Shaw (SPEC_which-voice-recovery.md) -----------------------------------------------
+
+def plan_voice_questions(ledger, calls):
+    """One questionnaire for every call (oldest first) whose first ingest failed on attribution and was
+    never asked about at this transcript: one menu question per call. Returns the call ids asked about."""
+    from accountability import card_shape
+
+    from . import voices
+    tz = _owner_tz()
+    rows = []
+    for call in calls:
+        if not ledger.voice_eligible(call.call_id, call.content_hash) or ledger.voice_request(call.call_id, call.content_hash):
+            continue
+        row = ledger.call_row(call.call_id) or {}
+        candidates = row.get("candidates") or 0
+        when = card_shape.when_label(_epoch(call.created_at), tz) if call.created_at else "time unknown"
+        q, options, all_labels = voices.question(call, candidates, when)
+        rows.append({"call_id": call.call_id, "content_hash": call.content_hash, "title": call.title,
+                     "question": q, "options": options, "all_labels": all_labels, "candidates": candidates})
+    if not rows:
+        return []
+    key = hashlib.sha1(json.dumps(sorted((r["call_id"], r["content_hash"]) for r in rows)).encode()).hexdigest()[:8]
+    effect = Effect(f"voiceq:{rows[0]['call_id']}:{key}", "voiceq", {"calls": [r["call_id"] for r in rows]})
+    return [r["call_id"] for r in ledger.plan_voice_batch(effect, rows)]
+
+
+def apply_voice_answers(ledger, adapter):
+    """Shaw's answers on submitted voice questionnaires, each applied once, before calls are processed:
+    an answered call goes back to pending with his labels as its voice set. A blank or unreadable answer,
+    a changed transcript, or a call that went through meanwhile is recorded and never applied. Errors
+    land on the request row (last_error) for the daily alarm, and the questionnaire is acked only when
+    every question was dealt with."""
+    from . import voices
+    done = {e["effect_id"][len("qack:"):] for e in ledger.effects() if e["kind"] == "qack"}
+    have = {e["effect_id"] for e in ledger.effects()}
+    for e in ledger.effects():
+        if e["kind"] != "voiceq" or e["state"] != "confirmed" or e["effect_id"] in done:
+            continue
+        rows = ledger.voice_rows(e["effect_id"])
+        try:
+            status, answers = adapter.voice_answers(e["external_id"])
+        except Exception as err:
+            for r in rows:
+                if r["state"] == "sent":
+                    ledger.voice_error(r["call_id"], r["content_hash"], f"read: {err!r}")
+            continue
+        if status not in ("submitted", "resumed"):
+            if status == "pending" and rows and all(r["state"] in ("obsolete", "stale") for r in rows):
+                rid = f"retire:{e['effect_id']}"
+                if rid not in have:
+                    ledger.plan(Effect(rid, "retire", {"questionnaire": e["external_id"],
+                                                       "reason": "no longer needed"}), call_id=None)
+            continue
+        qack = Effect(f"qack:{e['effect_id']}", "qack", {"questionnaire": e["external_id"]})
+        clean = True
+        for r in rows:
+            if r["state"] != "sent":
+                continue
+            try:
+                current = (ledger.call_row(r["call_id"]) or {}).get("content_hash")
+                a = answers.get(r["q_n"]) or {}
+                if current != r["content_hash"]:
+                    ledger.set_voice_state(r["call_id"], r["content_hash"], "stale")
+                elif not ledger.voice_eligible(r["call_id"], r["content_hash"]):
+                    ledger.set_voice_state(r["call_id"], r["content_hash"], "obsolete")
+                elif not a.get("option_n") and not (a.get("answer_text") or "").strip():
+                    ledger.set_voice_state(r["call_id"], r["content_hash"], "unanswered")
+                else:
+                    labels = voices.parse_answer(a.get("option_n"), a.get("answer_text"),
+                                                 json.loads(r["options_json"]), json.loads(r["all_labels_json"]))
+                    if labels is None:
+                        ledger.set_voice_state(r["call_id"], r["content_hash"], "unresolved",
+                                               error=f"answer not understood: {a!r}"[:500])
+                    else:
+                        ledger.apply_voice(r["call_id"], r["content_hash"], labels)
+            except Exception as err:
+                clean = False
+                ledger.voice_error(r["call_id"], r["content_hash"], f"apply: {err!r}")
+        if clean:
+            ledger.plan(qack, call_id=None)
+    ledger.run_pending(adapter)
+
+
+ALARM_HOUR = 8
+
+
+def alarm(ledger, now=None):
+    """Once a day, at the first sweep after 08:00 on Shaw's clock: one mail to postcall-dev and one line to
+    gm listing what needs a hand. It covers failed calls nobody is asking about, voice answers that could
+    not be applied, recovered calls that failed again, and effects that failed since the last alarm.
+    Silent when there is nothing. Returns the notice ids planned."""
+    from zoneinfo import ZoneInfo
+    now = time.time() if now is None else now
+    local = dt.datetime.fromtimestamp(now, ZoneInfo(_owner_tz()))
+    if local.hour < ALARM_HOUR:
+        return []
+    day = local.date().isoformat()
+    if any(e["effect_id"].startswith(f"notice:alarm:{day}:") for e in ledger.effects()):
+        return []
+    lines = []
+    asked = {(r["call_id"], r["content_hash"]): r for r in ledger.voice_rows()}
+    for cid in ledger.calls_with_status("failed_final"):
+        row = ledger.call_row(cid) or {}
+        req = asked.get((cid, row.get("content_hash")))
+        if req and req["state"] == "applied":
+            lines.append(f"{cid}: answered which voice, then failed again: {row.get('last_error')}")
+        elif not req or req["state"] not in ("planned", "sent"):
+            lines.append(f"{cid}: failed_final ({row.get('error_kind') or 'unknown'}), nobody asked: "
+                         f"{(row.get('last_error') or '')[:160]}")
+    for r in asked.values():
+        if r["state"] in ("unresolved", "unanswered", "applied_empty"):
+            lines.append(f"{r['call_id']}: voice answer {r['state']}: {(r['last_error'] or '')[:160]}")
+        elif r["state"] == "sent" and r["last_error"]:
+            lines.append(f"{r['call_id']}: voice answer not applied: {r['last_error'][:160]}")
+    reported = set(json.loads(_meta_get(ledger, "alarm_failed_effects") or "[]"))
+    fresh = [f for f in ledger.failed_effects() if f["effect_id"] not in reported]
+    lines += [f"effect {f['effect_id']} failed ({f['kind']}): {(f['error'] or '')[:160]}" for f in fresh]
+    if not lines:
+        return []
+    body = "Post-call items that need a hand (daily check):\n" + "\n".join(f"- {l}" for l in lines)
+    ids = []
+    for to, subject, text in (("postcall-dev", f"postcall alarm {day}: {len(lines)} item(s)", body),
+                              ("gm", f"postcall: {len(lines)} need a hand", "\n".join(lines[:10]))):
+        eid = f"notice:alarm:{day}:{to}"
+        ledger.plan(Effect(eid, "notice", {"to": to, "subject": subject, "body": text}), call_id=None)
+        ids.append(eid)
+    _meta_set(ledger, "alarm_failed_effects", json.dumps(sorted(reported | {f["effect_id"] for f in fresh})))
+    return ids
+
+
+def _meta_get(ledger, k):
+    import sqlite3
+    with sqlite3.connect(ledger.path, timeout=30) as c:
+        c.execute("CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT)")
+        row = c.execute("SELECT v FROM meta WHERE k=?", (k,)).fetchone()
+    return row[0] if row else None
+
+
+def _meta_set(ledger, k, v):
+    import sqlite3
+    with sqlite3.connect(ledger.path, timeout=30) as c:
+        c.execute("CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT)")
+        c.execute("INSERT INTO meta(k, v) VALUES(?, ?) ON CONFLICT(k) DO UPDATE SET v=excluded.v", (k, v))

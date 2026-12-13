@@ -139,7 +139,7 @@ def _default_extractor():
     return default_extractor
 
 
-def run_once(*, now=None, extractor=None, adapter=None, mode=None, root=None, backfill=None):
+def run_once(*, now=None, extractor=None, adapter=None, mode=None, root=None, backfill=None, voice_backfill=False):
     now = time.time() if now is None else now
     mode = mode or effects.mode()
     extractor = extractor or _default_extractor()   # fail loudly before touching any state
@@ -169,6 +169,11 @@ def run_once(*, now=None, extractor=None, adapter=None, mode=None, root=None, ba
             pipeline.apply_submitted(led, adapter)
         except Exception as e:
             out["errors"].append({"call": None, "error": f"answers: {e!r}"})
+        # Shaw's "which voice is you?" answers, so an answered call is processed in this very sweep.
+        try:
+            pipeline.apply_voice_answers(led, adapter)
+        except Exception as e:
+            out["errors"].append({"call": None, "error": f"voice answers: {e!r}"})
         if pipeline.register_mode():
             try:
                 out["errors"] += [{"call": None, "error": f"register answer: {err}"}
@@ -201,26 +206,41 @@ def run_once(*, now=None, extractor=None, adapter=None, mode=None, root=None, ba
                 out["status"] = "backfill_missing"
                 return out
             found = {**found, "ready": [rec]}
+        if voice_backfill:
+            # One more extraction for calls that failed before error kinds were kept (SPEC backlog).
+            out["voice_backfill"] = led.rearm_for_voice_backfill()
         out["before_start"], out["settling"] = found["before_start"], found["settling"]
         out["errors"] += [{"call": name, "error": err} for name, err in found["bad"]]
 
+        seen = []
         for rec in found["ready"]:
             name = os.path.basename(rec)
             call = None
             try:
                 call = sources.load_pocket(rec)
+                seen.append(call)
                 result = pipeline.process(call, ledger=led, extractor=extractor, effects=adapter)
             except Exception as e:                  # one bad call never stops the sweep
                 out["errors"].append({"call": name, "error": repr(e)})
                 if call is not None:                # it counts as an attempt (failed_retry -> failed_final)
                     try:
                         led.set_call_status(call.call_id, "failed_retry", content_hash=call.content_hash,
-                                            error=repr(e)[-500:])
+                                            error=repr(e)[-500:], error_kind="other")
                     except Exception:
                         pass
                 continue
             out["processed"] += 1
             out["statuses"][result.status] = out["statuses"].get(result.status, 0) + 1
+            if result.status not in ("failed_retry", "failed_final"):
+                led.voice_obsolete(call.call_id)    # it went through: never ask about it
+
+        # "Which voice is you?": one questionnaire for every call that failed on attribution this far.
+        out["voice_asked"] = []
+        try:
+            out["voice_asked"] = pipeline.plan_voice_questions(led, seen)
+            led.run_pending(adapter)
+        except Exception as e:
+            out["errors"].append({"call": None, "error": f"voice questions: {e!r}"})
 
         # Cards from the obligations register: offers for new rows, one reminder per overdue row.
         if pipeline.register_mode():
@@ -235,6 +255,11 @@ def run_once(*, now=None, extractor=None, adapter=None, mode=None, root=None, ba
             out["results_recorded"] = pipeline.collect_replies(led, effects.msg_db_path())
         except Exception as e:
             out["errors"].append({"call": None, "error": f"replies: {e!r}"})
+        out["alarm"] = []
+        try:
+            out["alarm"] = pipeline.alarm(led, now=now)
+        except Exception as e:
+            out["errors"].append({"call": None, "error": f"alarm: {e!r}"})
         try:
             out["results_planned"] = len(pipeline.results_due(led, dt.datetime.fromtimestamp(now, dt.timezone.utc)))
             led.run_pending(adapter)
@@ -254,8 +279,10 @@ def main(argv=None):
     p.add_argument("--once", action="store_true", help="run one sweep and exit (the only mode; cron calls it)")
     p.add_argument("--backfill", default=None,
                    help="process this one recording directory name even if it is older than start_ts")
+    p.add_argument("--voice-backfill", action="store_true",
+                   help="one more extraction for failed_final calls with no error kind, then ask which voice")
     args = p.parse_args(argv)
-    print(json.dumps(run_once(backfill=args.backfill), sort_keys=True))
+    print(json.dumps(run_once(backfill=args.backfill, voice_backfill=args.voice_backfill), sort_keys=True))
     return 0
 
 

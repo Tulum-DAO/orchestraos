@@ -1,0 +1,368 @@
+"""Which voice is Shaw (SPEC_which-voice-recovery.md): a call whose first ingest fails on attribution
+gets one menu question in a batched questionnaire; Shaw's answer, bound to that transcript, becomes
+the call's voice set and the call runs again. A daily alarm reports what nobody is asking about.
+
+All names and data are synthetic."""
+import dataclasses
+import json
+import os
+import sqlite3
+import sys
+
+import pytest
+
+from postcall import effects, extract, extractor, ledger, participants, pipeline, sources, voices
+
+SHAW_LINE = "I'll send you the pricing deck by Friday, with the new numbers in it."
+THEIR_LINE = "Sure. I will send the signed contract on Monday morning."
+
+T3 = f"""# Synthetic
+
+## Transcript
+
+**SPEAKER_00** _[00:01]_
+Thanks for making time today, I wanted to walk through the rollout plan and the open pricing questions.
+
+**SPEAKER_01** _[00:20]_
+{THEIR_LINE}
+
+**SPEAKER_00** _[00:30]_
+{SHAW_LINE}
+
+**SPEAKER_02** _[00:45]_
+Okay, noted.
+"""
+
+
+def mk(call_id="pocket:v1", content_hash="h1", transcript=T3, title="Synthetic Sync", when="2026-12-09T18:00:00Z"):
+    return sources.Call(call_id=call_id, source="pocket", title=title, created_at=when, duration_s=900.0,
+                        category="call-external", diarized=True, ingested=True, transcript=transcript,
+                        content_hash=content_hash)
+
+
+def item(quote, owner, text, counterpart="Dana Reyes"):
+    return {"owner": owner, "kind": "commitment", "counterpart": counterpart, "action_type": "document_send",
+            "operation": "send", "deliverable": text.lower(), "commitment_text": text, "timeframe": "",
+            "quote": quote, "recurring": False}
+
+
+RAW = {"shaw_label": "SPEAKER_00", "shaw_label_evidence": "",
+       "items": [item(SHAW_LINE, "shaw", "Send the pricing deck with new numbers"),
+                 item(THEIR_LINE, "participant", "Send the signed contract")]}
+
+
+def extract_ok(raw=RAW):
+    seen = []
+
+    def run(call, existing=None):
+        seen.append(call)
+        return extract.Extraction(ok=True, raw=json.loads(json.dumps(raw)))
+    run.seen = seen
+    return run
+
+
+@pytest.fixture
+def led(tmp_path):
+    return ledger.Ledger(str(tmp_path / "ledger.db"))
+
+
+@pytest.fixture
+def world():
+    w = effects.Recorder()
+    w.voice = {}
+    return w
+
+
+@pytest.fixture(autouse=True)
+def names(monkeypatch):
+    monkeypatch.setenv("POSTCALL_SHAW_NAMES", "Shaw Cole,Shaw")
+
+
+def fail(led, call, world, ex=None):
+    ex = ex or extract_ok()
+    for _ in range(ledger.MAX_CALL_ATTEMPTS):
+        pipeline.process(call, ledger=led, extractor=ex, effects=world)
+    return ex
+
+
+def ask(led, world, *calls):
+    for c in calls:
+        fail(led, c, world)
+    asked = pipeline.plan_voice_questions(led, calls)
+    led.run_pending(world)
+    return asked
+
+
+def sent_voiceq(world):
+    return [e for e in world.sent if e.kind == "voiceq"]
+
+
+# --- names and binding -------------------------------------------------------------------------------
+
+def test_near_names_of_shaw():
+    assert all(voices.near_shaw(n) for n in ("Sean", "Shawn", "Shaun", "Shon", "Shaw Cole"))
+    assert not any(voices.near_shaw(n) for n in ("Dana Reyes", "Tom", "Alex", "Sanjay"))
+
+
+def test_an_attendees_name_on_shaws_voice_does_not_eliminate():
+    """Codex r1 #1: Pocket puts the attendee's name on Shaw, the attendee is SPEAKER_01. No self-intro,
+    so no elimination: SPEAKER_01 must NOT be taken as Shaw."""
+    t = T3.replace("**SPEAKER_00**", "**Dana Reyes**").replace("**SPEAKER_02** _[00:45]_\nOkay, noted.\n", "")
+    raw = {**RAW, "shaw_label": "SPEAKER_01"}
+    with pytest.raises(extract.AttributionError):
+        extract.ground(mk(transcript=t), extract.Extraction(ok=True, raw=raw))
+
+
+# --- failure bookkeeping and the question --------------------------------------------------------
+
+def test_an_attribution_failure_keeps_its_kind_and_candidate_count(led, world):
+    fail(led, mk(), world)
+    row = led.call_row("pocket:v1")
+    assert (row["status"], row["error_kind"], row["candidates"]) == ("failed_final", "attribution", 2)
+
+
+def test_two_failed_calls_are_one_questionnaire_with_one_question_each(led, world):
+    a, b = mk(), mk(call_id="pocket:v2", title="Second Sync", when="2026-12-10T18:00:00Z")
+    assert ask(led, world, a, b) == ["pocket:v1", "pocket:v2"]
+    (q,) = sent_voiceq(world)
+    assert q.payload["title"] == "2 calls need you to pick your voice"
+    assert q.payload["summary"].startswith("Decide by: ")
+    assert "4 possible items stay untracked" in q.payload["summary"]
+    assert [x["prompt"].split(",")[0] for x in q.payload["questions"]] == ["Synthetic Sync", "Second Sync"]
+    rows = led.voice_rows()
+    assert [(r["call_id"], r["q_n"], r["state"]) for r in rows] == [("pocket:v1", 1, "sent"), ("pocket:v2", 2, "sent")]
+    assert pipeline.plan_voice_questions(led, [a, b]) == []          # never asked twice at one transcript
+
+
+def test_voices_are_numbered_by_share_and_pocket_names_are_neutral(led, world):
+    t = T3.replace("**SPEAKER_01**", "**Sean**")
+    ask(led, world, mk(transcript=t))
+    (q,) = sent_voiceq(world)
+    labels = [o["label"] for o in q.payload["questions"][0]["menu"]["options"]]
+    assert labels == ["1. Voice A", '2. Pocket labelled this "Sean"', "3. Voice B", voices.WRITE_IN]
+    assert not any("not" in l.lower() or "likely" in l.lower() or "you" in l.lower() for l in labels)
+    detail = q.payload["questions"][0]["menu"]["options"][0]["detail"]
+    assert "rollout plan" in detail and "% of words" in detail
+    opts = json.loads(led.voice_rows()[0]["options_json"])
+    assert opts["2"] == {"label": "Sean", "display": 'Pocket labelled this "Sean"'}
+
+
+def test_a_label_with_a_comma_keeps_its_number(led, world):
+    t = T3.replace("**SPEAKER_01**", "**Reyes, Dana**")
+    ask(led, world, mk(transcript=t))
+    opts = json.loads(led.voice_rows()[0]["options_json"])
+    assert voices.parse_answer("2", None, opts, ["SPEAKER_00", "Reyes, Dana", "SPEAKER_02"]) == ["Reyes, Dana"]
+
+
+# --- answers ---------------------------------------------------------------------------------------
+
+def answer(world, option_n=None, text=None, n=1, status="submitted"):
+    (q,) = sent_voiceq(world)
+    ext = world.find(q)
+    world.voice[ext] = (status, {n: {"option_n": option_n, "answer_text": text, "final": True}})
+
+
+def test_an_answer_reruns_the_call_with_shaws_voice(led, world):
+    call = mk()
+    ask(led, world, call)
+    answer(world, option_n="1")
+    pipeline.apply_voice_answers(led, world)
+    row = led.call_row("pocket:v1")
+    assert (row["status"], row["attempts"], row["error_kind"]) == ("pending", 0, None)
+    assert led.voice_override("pocket:v1", "h1") == ("SPEAKER_00",)
+    assert any(e.kind == "qack" for e in world.sent)
+    ex = extract_ok()
+    res = pipeline.process(call, ledger=led, extractor=ex, effects=world)
+    assert res.status == "carded"
+    assert {(i.owner, i.speaker) for i in res.items} == {("shaw", "SPEAKER_00"), ("participant", "SPEAKER_01")}
+    assert ex.seen[0].shaw_labels == ("SPEAKER_00",)
+    pipeline.apply_voice_answers(led, world)                         # a replay applies nothing again
+    assert led.call_row("pocket:v1")["status"] == "carded"
+
+
+def test_a_split_voice_write_in_uses_both_labels(led, world):
+    call = mk()
+    ask(led, world, call)
+    answer(world, option_n="4", text="1 and 3")
+    pipeline.apply_voice_answers(led, world)
+    assert led.voice_override("pocket:v1", "h1") == ("SPEAKER_00", "SPEAKER_02")
+    roster = participants.resolve(dataclasses.replace(call, shaw_labels=("SPEAKER_00", "SPEAKER_02")), RAW, [],
+                                  shaw_emails=())
+    assert roster.shaw_voices == {"SPEAKER_00", "SPEAKER_02"}
+    assert "SPEAKER_02" not in roster.label_names
+
+
+def test_an_unreadable_write_in_is_unresolved_and_alarmed(led, world):
+    ask(led, world, mk())
+    answer(world, option_n="4", text="the one who sounded tired")
+    pipeline.apply_voice_answers(led, world)
+    assert led.voice_rows()[0]["state"] == "unresolved"
+    assert led.call_row("pocket:v1")["status"] == "failed_final"
+    ids = pipeline.alarm(led, now=_at_local(9))
+    assert ids and "unresolved" in _notice(led, ids[0])["body"]
+
+
+def test_a_blank_answer_is_unanswered(led, world):
+    ask(led, world, mk())
+    answer(world)
+    pipeline.apply_voice_answers(led, world)
+    assert led.voice_rows()[0]["state"] == "unanswered"
+
+
+def test_an_answer_for_an_older_transcript_is_never_applied(led, world):
+    ask(led, world, mk())
+    pipeline.process(mk(content_hash="h2"), ledger=led, extractor=extract_ok(), effects=world)   # re-diarized
+    answer(world, option_n="1")
+    pipeline.apply_voice_answers(led, world)
+    assert led.voice_rows()[0]["state"] == "stale"
+    assert led.voice_override("pocket:v1", "h1") is None and led.voice_override("pocket:v1", "h2") is None
+
+
+def test_an_applied_answer_never_relabels_a_new_transcript(led, world):
+    """Codex r3: Shaw picked SPEAKER_00 at h1; at h2 SPEAKER_00 is the counterpart. The old answer must
+    not make the counterpart's promise Shaw's."""
+    ask(led, world, mk())
+    answer(world, option_n="1")
+    pipeline.apply_voice_answers(led, world)
+    swapped = T3.replace("**SPEAKER_00**", "**TMP**").replace("**SPEAKER_01**", "**SPEAKER_00**").replace(
+        "**TMP**", "**SPEAKER_01**")
+    raw = {**RAW, "items": [item(THEIR_LINE, "shaw", "Send the signed contract")]}
+    res = pipeline.process(mk(content_hash="h2", transcript=swapped), ledger=led, extractor=extract_ok(raw),
+                           effects=world)
+    assert res.status == "failed_retry" and not res.items
+
+
+# --- send-time check, quiet hours, obsolete -----------------------------------------------------
+
+def test_a_call_that_went_through_before_the_send_is_left_out(led, world):
+    call = mk()
+    fail(led, call, world)
+    pipeline.plan_voice_questions(led, [call])
+    led.set_call_status("pocket:v1", "recorded", content_hash="h1")    # processed by another path meanwhile
+    led.run_pending(world)
+    assert sent_voiceq(world) == []
+    assert [e["state"] for e in led.effects() if e["kind"] == "voiceq"] == ["obsolete"]
+    assert led.voice_rows()[0]["state"] == "obsolete"
+
+
+def test_quiet_hours_hold_the_questionnaire(led, world, monkeypatch):
+    world.throttled = True
+    call = mk()
+    fail(led, call, world)
+    pipeline.plan_voice_questions(led, [call])
+    monkeypatch.setattr(ledger, "_throttle_now", lambda: "2026-12-02T08:00:00+00:00")   # 03:00 local
+    led.run_pending(world)
+    assert sent_voiceq(world) == []
+    monkeypatch.setattr(ledger, "_throttle_now", lambda: "2026-12-02T13:00:00+00:00")   # 08:00 local
+    led = ledger.Ledger(led.path)
+    led.run_pending(world)
+    assert len(sent_voiceq(world)) == 1
+
+
+def test_a_sent_question_for_a_call_that_went_through_is_ignored_then_retired(led, world):
+    ask(led, world, mk())
+    led.voice_obsolete("pocket:v1")
+    pipeline.apply_voice_answers(led, world)
+    assert any(e.kind == "retire" and e.payload["reason"] == "no longer needed" for e in world.sent)
+
+
+# --- grounding -----------------------------------------------------------------------------------
+
+def test_a_quote_said_by_two_voices_is_dropped():
+    t = T3.replace("Okay, noted.", "Sure! I will send the signed contract on Monday morning.")
+    stats = {}
+    items = extract.ground(dataclasses.replace(mk(transcript=t), shaw_labels=("SPEAKER_00",)),
+                           extract.Extraction(ok=True, raw=RAW), stats)
+    assert [i.owner for i in items] == ["shaw"] and stats["dropped"] == 1
+
+
+def test_answered_labels_must_be_in_the_transcript():
+    with pytest.raises(extract.AttributionError):
+        extract.ground(dataclasses.replace(mk(), shaw_labels=("SPEAKER_09",)), extract.Extraction(ok=True, raw=RAW))
+
+
+def test_the_extractor_is_told_which_voice_is_shaw():
+    prompt, _ = extractor.build_prompt(T3, None, ("SPEAKER_00", "SPEAKER_02"))
+    assert "SHAW HAS CONFIRMED WHICH VOICE IS HIS on this recording: SPEAKER_00, SPEAKER_02" in prompt
+    assert "CONFIRMED WHICH VOICE" not in extractor.build_prompt(T3)[0]
+
+
+# --- the daily alarm and the backlog ------------------------------------------------------------
+
+def _at_local(hour):
+    import datetime as dt
+    from zoneinfo import ZoneInfo
+    tz = sources.shaw_location()["tz"]
+    return dt.datetime(2026, 12, 14, hour, 5, tzinfo=ZoneInfo(tz)).timestamp()
+
+
+def _notice(led, eid):
+    return next(json.loads(e["payload_json"]) for e in led.effects() if e["effect_id"] == eid)
+
+
+def test_the_alarm_runs_once_a_day_after_eight(led, world):
+    pipeline.process(mk(), ledger=led, effects=world,
+                     extractor=lambda c, existing=None: extract.Extraction(ok=False, raw=None, error="timeout"))
+    for _ in range(2):
+        pipeline.process(mk(), ledger=led, effects=world,
+                         extractor=lambda c, existing=None: extract.Extraction(ok=False, raw=None, error="timeout"))
+    assert pipeline.alarm(led, now=_at_local(7)) == []
+    ids = pipeline.alarm(led, now=_at_local(9))
+    assert [i.rsplit(":", 1)[1] for i in ids] == ["postcall-dev", "gm"]
+    assert "pocket:v1: failed_final (extractor), nobody asked" in _notice(led, ids[0])["body"]
+    assert pipeline.alarm(led, now=_at_local(11)) == []
+
+
+def test_the_alarm_is_silent_while_shaw_is_being_asked(led, world):
+    ask(led, world, mk())
+    assert pipeline.alarm(led, now=_at_local(9)) == []
+
+
+def test_the_backlog_gets_one_more_extraction_then_one_question(led, world):
+    call = mk()
+    fail(led, call, world)
+    with sqlite3.connect(led.path) as c:                               # as before error kinds were kept
+        c.execute("UPDATE calls SET error_kind=NULL, candidates=NULL")
+    assert led.rearm_for_voice_backfill() == ["pocket:v1"]
+    ex = extract_ok()
+    pipeline.process(call, ledger=led, extractor=ex, effects=world)
+    assert len(ex.seen) == 1
+    row = led.call_row("pocket:v1")
+    assert (row["status"], row["error_kind"], row["candidates"]) == ("failed_final", "attribution", 2)
+    assert pipeline.plan_voice_questions(led, [call]) == ["pocket:v1"]
+
+
+# --- live: the real approval CLI against the fenced scratch DB --------------------------------------
+
+REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+
+
+def test_live_files_one_questionnaire_and_reads_a_menu_and_write_in_answer(led, request, monkeypatch):
+    cli = os.path.join(REPO, "scripts", "approval.py")
+    request.node.postcall_allow_argv = [[sys.executable, cli]]
+    monkeypatch.setenv("POSTCALL_APPROVAL_CLI", cli)
+    live = effects.adapter_for("live")
+    a, b = mk(), mk(call_id="pocket:v2", title="Second Sync")
+    for c in (a, b):
+        fail(led, c, effects.Recorder())
+    pipeline.plan_voice_questions(led, [a, b])
+    led.run_pending(live)
+    (e,) = [e for e in led.effects() if e["kind"] == "voiceq"]
+    qid = e["external_id"]
+    assert e["state"] == "confirmed" and qid.startswith("qnr_")
+    with sqlite3.connect(os.environ["APPROVAL_DB_PATH"]) as c:
+        title, op_key = c.execute("SELECT title, op_key FROM questionnaires WHERE id=?", (qid,)).fetchone()
+        menus = [json.loads(m) for (m,) in c.execute("SELECT menu FROM questionnaire_questions WHERE qnr_id=? "
+                                                     "ORDER BY n", (qid,))]
+        assert (title, op_key) == ("2 calls need you to pick your voice", e["effect_id"])
+        assert [o.get("input_kind") for o in menus[0]["options"]][-1] == "free_text"
+        c.execute("UPDATE questionnaires SET status='submitted' WHERE id=?", (qid,))
+        c.execute("INSERT INTO questionnaire_answers(qnr_id, n, option_n, answer_text, state, updated_at) "
+                  "VALUES (?, 1, '1', NULL, 'final', 'now'), (?, 2, '4', '1 & 3', 'final', 'now')", (qid, qid))
+    status, answers = live.voice_answers(qid)
+    assert status == "submitted" and answers[2]["answer_text"] == "1 & 3"
+    request.node.postcall_allow_argv = []                               # the qack CLI is not exercised here
+    monkeypatch.setattr(live, "send", lambda eff: f"qack-{qid}")
+    pipeline.apply_voice_answers(led, live)
+    assert led.voice_override("pocket:v1", "h1") == ("SPEAKER_00",)
+    assert led.voice_override("pocket:v2", "h1") == ("SPEAKER_00", "SPEAKER_02")

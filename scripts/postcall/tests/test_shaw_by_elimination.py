@@ -1,7 +1,9 @@
 """Shaw by elimination (gm standing fact: Shaw is a diarized speaker in every recording; the question
-is WHICH label, never whether). When exactly one label is generic and every other label is a
-person Pocket named who is not Shaw, the generic label is Shaw without a quoted proof. Found in the
-11-30 backfill: SPEAKER_00 + "Sanjay", SPEAKER_00 + "Osman", with no self-introduction.
+is WHICH label, never whether). When exactly one label is generic and every other label is a person
+who introduces themself by that name in their own turn (not Shaw, not a near-name of him), the generic
+label is Shaw without a quoted proof. A Pocket name alone no longer counts (SPEC_which-voice-recovery.md
+section 1, codex r1 #1): Pocket can put an attendee's name on Shaw's voice; such calls get a
+"which voice is you?" question instead.
 
 All data is synthetic."""
 import dataclasses
@@ -19,7 +21,7 @@ TWO = """# Synthetic
 Thanks for making time today.
 
 **Dana Reyes** _[00:06]_
-Happy to. I will send the API docs tomorrow.
+Happy to, this is Dana Reyes. I will send the API docs tomorrow.
 
 **SPEAKER_00** _[00:10]_
 I'll send you the pricing deck by Friday.
@@ -43,6 +45,29 @@ def test_lone_generic_label_beside_named_people_is_shaw(base, monkeypatch):
     monkeypatch.setenv("POSTCALL_SHAW_NAMES", "Shaw Cole,Shaw")
     items = _ground(dataclasses.replace(base, transcript=TWO))
     assert [(i.owner, i.speaker) for i in items] == [("shaw", "SPEAKER_00")]
+
+
+def test_a_pocket_name_without_a_self_introduction_does_not_eliminate(base, monkeypatch):
+    monkeypatch.setenv("POSTCALL_SHAW_NAMES", "Shaw Cole,Shaw")
+    t = TWO.replace("Happy to, this is Dana Reyes.", "Happy to.")
+    with pytest.raises(extract.AttributionError):
+        _ground(dataclasses.replace(base, transcript=t))
+
+
+def test_being_addressed_by_name_does_not_bind_a_label(base, monkeypatch):
+    monkeypatch.setenv("POSTCALL_SHAW_NAMES", "Shaw Cole,Shaw")
+    t = TWO.replace("Happy to, this is Dana Reyes.", "Happy to.").replace(
+        "Thanks for making time today.", "Dana Reyes, thanks for making time today.")
+    with pytest.raises(extract.AttributionError):
+        _ground(dataclasses.replace(base, transcript=t))
+
+
+def test_a_near_name_of_shaw_never_counts_as_another_person(base, monkeypatch):
+    """The "Sean" pattern (Shaw 12-13): a person talked ABOUT, never on the call, as a Pocket label."""
+    monkeypatch.setenv("POSTCALL_SHAW_NAMES", "Shaw Cole,Shaw")
+    t = TWO.replace("**Dana Reyes**", "**Sean**").replace("this is Dana Reyes", "this is Sean")
+    with pytest.raises(extract.AttributionError):
+        _ground(dataclasses.replace(base, transcript=t))
 
 
 def test_two_generic_labels_still_need_proof(base, monkeypatch):

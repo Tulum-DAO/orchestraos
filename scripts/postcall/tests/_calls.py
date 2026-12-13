@@ -34,7 +34,7 @@ def verified(monkeypatch):
     """Stand-in for a calendar-verified roster: every grounded item is speaker-verified."""
     real = extract.ground
 
-    def ground(c, extraction):
-        return [dataclasses.replace(i, trust="verified") for i in real(c, extraction)]
+    def ground(c, extraction, stats=None):
+        return [dataclasses.replace(i, trust="verified") for i in real(c, extraction, stats)]
 
     monkeypatch.setattr(extract, "ground", ground)

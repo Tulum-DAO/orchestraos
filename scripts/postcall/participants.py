@@ -196,9 +196,15 @@ def resolve(call, raw, events, *, shaw_emails, contacts=()):
     # email). A label naming Shaw is never a participant, even when the extractor claimed another one.
     shaw_names = extract._shaw_names()
     voices = frozenset(extract.shaw_voices(shaw_label, labels))
+    # Shaw's own answer for this transcript is the one voice set (SPEC_which-voice-recovery.md §4): it
+    # replaces the extractor's claim and the configured-name inference, here as in ground().
+    override = tuple(l for l in (getattr(call, "shaw_labels", ()) or ()) if l in labels)
+    if override:
+        voices, shaw_label = frozenset(override), override[0]
     named, lent = {}, set()                             # lent: ids of invitees a named label stands for
     for label in labels:
-        if label == shaw_label or label in voices or _norm(label) in shaw_names or not _pocket_named(label):
+        if label == shaw_label or label in voices or (_norm(label) in shaw_names and not override) \
+                or not _pocket_named(label):
             continue
         invitee = _invitee_named(people, label)
         named[label] = _Person(name=label.strip(), email=invitee.email if invitee else None,
@@ -206,13 +212,14 @@ def resolve(call, raw, events, *, shaw_emails, contacts=()):
         if invitee:
             lent.add(id(invitee))
     named_ids = {id(p) for p in named.values()} | lent
-    generic = tuple(l for l in labels if l not in named and _norm(l) not in shaw_names)
+    generic = tuple(l for l in labels if l not in named and l not in voices
+                    and (override or _norm(l) not in shaw_names))
     # Pocket names verify only when Shaw's names are configured (so a named label can be ruled out as
     # his own voice) AND his label is proven: a generic label (ground() requires a quoted proof, or
     # elimination beside named people, whenever there are items) or his configured name. Anything else fails closed: names are shown but stay
     # unverified.
-    shaw_proven = bool(shaw_names) and bool(voices) and (
-        not _pocket_named(shaw_label) or _norm(shaw_label) in shaw_names)
+    shaw_proven = bool(override) or (bool(shaw_names) and bool(voices) and (
+        not _pocket_named(shaw_label) or _norm(shaw_label) in shaw_names))
 
     pairs = [(l, p) for l, p in _proposed(raw, call, generic, shaw_label, people) if id(p) not in named_ids]
     shortcut = _shortcut(event, invitees, labels, voices, people) if not named else None
