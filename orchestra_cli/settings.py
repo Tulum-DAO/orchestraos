@@ -53,6 +53,8 @@ class Settings:
     telegram_enabled: bool = False
     grok_bot_enabled: bool = False
     grok_bot_agent: str = "grok-bot"
+    grok_bot_agents: list = field(default_factory=lambda: ["grok-bot"])
+    grok_bot_alarm_to: str = ""
     arturo_port: int = 5071
     arturo_brain: str = "auto"          # auto | api | runtime (track T2)
     arturo_runtime_model: str = ""      # optional model flag for the runtime brain
@@ -223,6 +225,16 @@ def guard_test_write(path, what: str) -> None:
                 f"does that for every test unless the test overrides it.")
 
 
+def _grok_bot_agents(sec: dict) -> list:
+    """[plugins.grok_bot] agents = [...] (one doorbell process, one URL + key per seat), else the single agent."""
+    agents = sec.get("agents")
+    if isinstance(agents, list):
+        out = [str(a).strip() for a in agents if str(a).strip()]
+        if out:
+            return list(dict.fromkeys(out))
+    return [str(sec.get("agent") or "grok-bot")]
+
+
 def load_settings(repo_root: Path | None = None, config_path: Path | None = None) -> Settings:
     repo_root = Path(repo_root or repo_root_from_env()).resolve()
     config_path = Path(config_path or config_path_for(repo_root))
@@ -253,6 +265,8 @@ def load_settings(repo_root: Path | None = None, config_path: Path | None = None
         telegram_enabled=bool(((raw.get("plugins") or {}).get("telegram") or {}).get("enabled", False)),
         grok_bot_enabled=bool(((raw.get("plugins") or {}).get("grok_bot") or {}).get("enabled", False)),
         grok_bot_agent=str(((raw.get("plugins") or {}).get("grok_bot") or {}).get("agent") or "grok-bot"),
+        grok_bot_agents=_grok_bot_agents((raw.get("plugins") or {}).get("grok_bot") or {}),
+        grok_bot_alarm_to=str(((raw.get("plugins") or {}).get("grok_bot") or {}).get("alarm_to") or ""),
         arturo_port=int(_get(raw, "arturo", "port", 5071)),
         arturo_brain=str(_get(raw, "arturo", "brain", "auto")),
         arturo_runtime_model=str(_get(raw, "arturo", "runtime_model", "")),

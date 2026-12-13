@@ -68,7 +68,8 @@ def test_posts_new_ids_once_with_no_message_text(tmp_path, monkeypatch, capsys):
     sent, owing = hook.check_once(p, "grok-bot", "operator", sent)               # nothing new: no POST
     assert len(sent_payloads) == 1
     url, key, payload = sent_payloads[0]
-    assert payload == {"agent": "grok-bot", "pending": 1, "new_ids": ["m1"]}      # never gm's mail
+    assert payload == {"agent": "grok-bot", "pending": 1, "new_ids": ["m1"],      # never gm's mail
+                       "ring_id": hook.ring_id("grok-bot", ["m1"])}
     body = json.dumps(payload)
     assert "secret subject" not in body and "secret body" not in body
     assert "k-secret" not in capsys.readouterr().out
@@ -184,3 +185,106 @@ def test_a_credentials_file_others_can_read_is_not_used(tmp_path, monkeypatch, c
     assert row["level"] == "WARN" and "chmod 600" in row["fix"] and str(tmp_path) not in row["fix"]
     os.chmod(p["env"], 0o600)
     assert hook.check_once(p, "grok-bot", "operator", set())[0] == {"m1"}
+
+
+# --- several seats, ring log, idempotency, alarms (fast mail loop) --------------------------------
+
+def _seat_box(tmp_path, agent, url):
+    p = hook.paths(str(tmp_path), agent=agent)
+    hook.ensure_env_file(p["env"])
+    Path(p["env"]).write_text(f"GROKBOT_WEBHOOK_URL={url}\nGROKBOT_WEBHOOK_KEY=k-{agent}\n")
+    return p
+
+
+def test_each_seat_rings_its_own_url_with_its_own_ids_and_a_stable_ring_id(tmp_path, monkeypatch):
+    state = tmp_path / "state"; state.mkdir()
+    _db(state / "tasks.db", [("g1", "grok-bot", "pending", "operator", "1", "s", "b"),
+                              ("r1", "runday", "pending", "operator", "2", "s", "b"),
+                              ("r2", "runday", "pending", "operator", "3", "s", "b")])
+    posts = []
+    monkeypatch.setattr(hook, "post_once", lambda url, key, payload, timeout=15.0: posts.append((url, key, payload)) or 204)
+    pg, pr = _seat_box(tmp_path, "grok-bot", "https://g.example/h"), _seat_box(tmp_path, "runday", "https://r.example/h")
+    assert pg["env"].endswith("grok-bot-webhook.env") and pr["env"].endswith("runday-webhook.env")
+    hook.check_once(pg, "grok-bot", "operator", set(), seat={})
+    hook.check_once(pr, "runday", "operator", set(), seat={})
+    assert [(u, k, sorted(pl["new_ids"])) for u, k, pl in posts] == [
+        ("https://g.example/h", "k-grok-bot", ["g1"]), ("https://r.example/h", "k-runday", ["r1", "r2"])]
+    assert posts[1][2]["ring_id"] == hook.ring_id("runday", ["r2", "r1"]), "same seat + ids = same ring_id, any order"
+    assert hook.ring_id("runday", ["r1"]) != hook.ring_id("grok-bot", ["r1"])
+    assert all("s" != v for _, _, pl in posts for v in pl.values()), "never the subject or body"
+
+
+def test_the_ring_id_goes_out_as_the_idempotency_key_header(monkeypatch):
+    import http.server, threading
+    seen = {}
+
+    class H(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            seen["key"] = self.headers.get("Idempotency-Key")
+            self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            self.send_response(204); self.end_headers()
+
+        def log_message(self, *a):
+            pass
+
+    srv = http.server.HTTPServer(("127.0.0.1", 0), H)
+    threading.Thread(target=srv.handle_request, daemon=True).start()
+    try:
+        code = hook.post_once(f"http://127.0.0.1:{srv.server_port}/h", "k", {"new_ids": ["m1"], "ring_id": "abc123"}, timeout=5)
+    finally:
+        srv.server_close()
+    assert code == 204 and seen["key"] == "abc123"
+
+
+def test_an_accepted_ring_is_logged_with_ids_and_ms_time_a_failed_one_is_not(tmp_path, monkeypatch):
+    p = _box(tmp_path)
+    codes = iter([500, 500, 500, 204])
+    monkeypatch.setattr(hook, "post_once", lambda *a, **k: next(codes))
+    monkeypatch.setattr(hook.time, "sleep", lambda s: None)
+    seat = {}
+    hook.check_once(p, "grok-bot", "operator", set(), seat=seat, now=lambda: 1797000000.123)
+    assert not Path(p["rings"]).exists() and seat["fails"] == 1
+    hook.check_once(p, "grok-bot", "operator", set(), attempts=1, seat=seat, now=lambda: 1797000000.123)
+    lines = [json.loads(x) for x in Path(p["rings"]).read_text().splitlines()]
+    assert lines == [{"ts": "2026-12-11T14:40:00.123+00:00", "agent": "grok-bot", "ids": ["m1"]}]
+    assert seat["fails"] == 0 and seat["rung_at"] == {"m1": 1797000000.123}
+    assert json.loads(Path(p["state"]).read_text())["rung_at"] == {"m1": 1797000000.123}
+
+
+def test_alarms_fire_once_each_and_name_ids_only():
+    seat = {"fails": 3, "pending": {"m1", "m2"}, "rung_at": {"m1": 1000.0, "m2": 1250.0}}
+    first = hook.alarms_due("runday", seat, now=1100.0)             # m1 rung 100 s ago: not late yet
+    assert [s for s, _ in first] == ["doorbell: runday ring failing (3 passes in a row)", ]
+    assert hook.alarms_due("runday", seat, now=1101.0) == [], "the failure alarm is not repeated"
+    seat["fails"] = 0
+    late = hook.alarms_due("runday", seat, now=1310.0)              # m1 rung 310 s ago, m2 only 60 s
+    assert len(late) == 1 and "m1" in late[0][1] and "m2" not in late[0][1]
+    assert hook.alarms_due("runday", seat, now=1600.0)[0][1].endswith("m2."), "m2 later, once"
+    assert hook.alarms_due("runday", seat, now=2000.0) == []
+    seat["fails"] = 3
+    assert len(hook.alarms_due("runday", seat, now=2001.0)) == 1, "after a success the failure alarm re-arms"
+    seat2 = {"fails": 0, "pending": set(), "rung_at": {"m9": 0.0}}
+    assert hook.alarms_due("grok-bot", seat2, now=9999.0) == [], "a read message never alarms"
+
+
+def test_the_supervisor_rings_every_listed_seat_and_names_the_alarm_seat(tmp_path):
+    from orchestra_cli import process_table as PT
+    entry = lambda st: [e for e in PT.build_process_table(st) if e.name == "grok_bot_webhook"][0]
+    on = entry(_settings(tmp_path, '[plugins.grok_bot]\nenabled = true\nagents = ["grok-bot", "runday"]\nalarm_to = "gm"\n'))
+    assert on.argv[-6:] == ["--alarm-to", "gm", "--agent", "grok-bot", "--agent", "runday"]
+
+
+def test_once_rings_every_seat_from_the_command_line(tmp_path, monkeypatch):
+    state = tmp_path / "state"; state.mkdir()
+    _db(state / "tasks.db", [("g1", "grok-bot", "pending", "operator", "1", "s", "b"),
+                              ("r1", "runday", "pending", "operator", "2", "s", "b")])
+    _seat_box(tmp_path, "grok-bot", "https://g.example/h"); _seat_box(tmp_path, "runday", "https://r.example/h")
+    monkeypatch.setenv("ORCHESTRA_DIR", str(tmp_path))
+    monkeypatch.delenv("MSG_DB_PATH", raising=False)
+    posts = []
+    monkeypatch.setattr(hook, "post_once", lambda url, key, payload, timeout=15.0: posts.append(url) or 204)
+    monkeypatch.setattr(hook, "pending_ids", lambda db, agent, tenant: [i for i, a in (("g1", "grok-bot"), ("r1", "runday")) if a == agent])
+    assert hook.main(["--once", "--agent", "grok-bot", "--agent", "runday"]) == 0
+    assert posts == ["https://g.example/h", "https://r.example/h"]
+    rings = [json.loads(x)["agent"] for x in (tmp_path / "logs" / "doorbell-rings.jsonl").read_text().splitlines()]
+    assert rings == ["grok-bot", "runday"]
