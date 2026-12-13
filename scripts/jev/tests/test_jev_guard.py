@@ -349,3 +349,208 @@ def test_a_402_from_the_real_client_alarms_once(monkeypatch, alarms):
     finally:
         fake.close()
     assert len(alarms) == 1 and "HTTP 402" in alarms[0][1]
+
+
+def test_a_clock_set_back_does_not_silence_the_alarm(monkeypatch, alarms):
+    clock = [1_000_000.0]
+    monkeypatch.setattr(guard.alarm.time, "time", lambda: clock[0])
+    with open(guard.alarm.state_path(), "w") as fh:
+        json.dump({"last": clock[0] + 86_400}, fh)    # "last" in the future
+    guard.pre_tool_use(bash_event("ls"), raising(JevTimeout("t")))
+    assert len(alarms) == 1
+
+
+def test_an_unreadable_alarm_state_still_alarms(alarms):
+    with open(guard.alarm.state_path(), "w") as fh:
+        fh.write('["not", "an", "object"]')
+    guard.pre_tool_use(bash_event("ls"), raising(JevTimeout("t")))
+    assert len(alarms) == 1
+
+
+# ---------------------------------------------------------------- the outage card (Shaw 12-13, gm msg_a7c58c38)
+# "The next time intake is down like that, I expect a card." A paid outage (credits, key refused, no key) opens ONE
+# card per outage; the first good answer retires it. The hook only flips a file and starts a detached sync.
+
+@pytest.fixture
+def syncs(monkeypatch):
+    started = []
+    monkeypatch.setattr(guard.alarm, "_spawn_sync", lambda: started.append(1) or True)
+    return started
+
+
+PAID = [JevHTTPError("typesafe", 402, " Check account credits."), JevHTTPError("typesafe", 401),
+        JevHTTPError("typesafe", 403), JevConfigError("no key")]
+NOT_PAID = [JevHTTPError("typesafe", 429), JevHTTPError("typesafe", 503), JevTimeout("t"), JevTransportError("down"),
+            JevError("typesafe retries exhausted")]
+
+
+@pytest.mark.parametrize("err", PAID, ids=lambda e: type(e).__name__ + str(getattr(e, "status", "")))
+def test_a_paid_outage_opens_one_card_for_a_busy_minute(alarms, syncs, err):
+    for _ in range(5):
+        guard.pre_tool_use(bash_event("ls"), raising(err))
+    assert os.path.exists(guard.alarm.outage_path())
+    assert len(syncs) == 2           # one when the outage opened, one with the (single) hourly alarm
+    assert len(alarms) == 1
+
+
+@pytest.mark.parametrize("err", NOT_PAID, ids=lambda e: type(e).__name__ + str(getattr(e, "status", "")))
+def test_an_outage_that_mends_itself_mails_but_files_no_card(alarms, syncs, err):
+    guard.pre_tool_use(bash_event("ls"), raising(err))
+    assert not os.path.exists(guard.alarm.outage_path()) and syncs == [] and len(alarms) == 1
+
+
+@pytest.mark.parametrize("env", [{"JEV_ALARM_TO": "off"}, {"JEV_CARD_FROM": "off"}])
+def test_card_off_switches(monkeypatch, alarms, syncs, env):
+    for k, v in env.items():
+        monkeypatch.setenv(k, v)
+    guard.pre_tool_use(bash_event("ls"), raising(JevHTTPError("typesafe", 402)))
+    assert syncs == [] and not os.path.exists(guard.alarm.outage_path())
+
+
+@pytest.mark.parametrize("gate", ["A", "B", "C"])
+def test_the_first_good_answer_closes_the_outage_from_every_gate(monkeypatch, tmp_path, alarms, syncs, gate):
+    guard.pre_tool_use(bash_event("ls"), raising(JevHTTPError("typesafe", 402)))
+    syncs.clear()
+    if gate == "A":
+        guard.pre_tool_use(bash_event("ls"), answers_decide(bash_answers("read_only", 0.9, 0.1)))
+    elif gate == "B":
+        w = {"tool_name": "Write", "tool_input": {"file_path": str(tmp_path / "a.txt"), "content": "x"}, "cwd": str(tmp_path)}
+        guard.pre_tool_use(w, answers_decide(write_answers("docs", 0.9, 0.1)))
+    else:
+        monkeypatch.setenv("JEV_GUARD_GATES", "C")
+        guard.post_tool_use({"tool_name": "Read", "tool_input": {"file_path": "/x"}, "tool_response": {"content": "hi"}},
+                            answers_decide({"injection": noul_a(0.1)}))
+    assert not os.path.exists(guard.alarm.outage_path()) and len(syncs) == 1
+    guard.pre_tool_use(bash_event("ls"), answers_decide(bash_answers("read_only", 0.9, 0.1)))
+    assert len(syncs) == 1           # nothing open: a good answer costs one stat and starts nothing
+
+
+def test_a_write_outside_the_roots_is_no_proof_the_provider_answers(monkeypatch, tmp_path, alarms, syncs):
+    guard.pre_tool_use(bash_event("ls"), raising(JevHTTPError("typesafe", 402)))
+    w = {"tool_name": "Write", "tool_input": {"file_path": "/etc/x", "content": "x"}, "cwd": str(tmp_path)}
+    guard.pre_tool_use(w, never_called)     # blocked by the path check in code: Jev was not asked
+    assert os.path.exists(guard.alarm.outage_path())
+
+
+@pytest.fixture
+def approvals(monkeypatch):
+    calls = []
+
+    def fake(args):
+        calls.append(args)
+        import subprocess
+        return subprocess.CompletedProcess(args, 0, stdout=f"apr_{len(calls):08x}_1\n" if args[0] == "human-task" else "", stderr="")
+    monkeypatch.setattr(guard.alarm, "_approval", fake)
+    monkeypatch.setenv("ORCHESTRA_OPERATOR_TZ", "Etc/GMT+5")
+    monkeypatch.setenv("ORCHESTRA_OPERATOR_TZ_LABEL", "Local")
+    return calls
+
+
+def test_sync_files_one_card_then_retires_it(alarms, syncs, approvals):
+    guard.pre_tool_use(bash_event("ls"), raising(JevHTTPError("typesafe", 402, " Check account credits.")))
+    assert guard.alarm.sync() == 0 and guard.alarm.sync() == 0     # twice: still one card
+    assert [c[0] for c in approvals] == ["human-task"]
+    args = approvals[0]
+    opt = dict(zip(args[1::2], args[2::2]))
+    assert opt["--from"] == "gm" and opt["--task"] == "Jev safety check is failing: typesafe is out of credits. Top it up."
+    assert opt["--summary"].startswith("Decide by: ") and " 23:59 Local · If no answer: " in opt["--summary"]
+    assert opt["--op-key"].startswith("jev-provider-outage-")
+    assert json.load(open(guard.alarm.card_path()))["id"] == "apr_00000001_1"
+
+    guard.pre_tool_use(bash_event("ls"), answers_decide(bash_answers("read_only", 0.9, 0.1)))
+    assert guard.alarm.sync() == 0
+    assert approvals[1][:3] == ["retire", "--id", "apr_00000001_1"] and approvals[1][4] == "gm"
+    assert not os.path.exists(guard.alarm.card_path())
+
+    guard.pre_tool_use(bash_event("ls"), raising(JevHTTPError("typesafe", 402)))   # the next outage: its own card
+    guard.alarm.sync()
+    assert [c[0] for c in approvals] == ["human-task", "retire", "human-task"]
+
+
+def test_a_card_that_cannot_be_filed_is_retried_by_the_hourly_alarm(monkeypatch, alarms, syncs, approvals):
+    import subprocess
+    monkeypatch.setattr(guard.alarm, "_approval", lambda args: subprocess.CompletedProcess(args, 4, "", "REFUSED"))
+    guard.pre_tool_use(bash_event("ls"), raising(JevHTTPError("typesafe", 402)))
+    assert guard.alarm.sync() == 1 and not os.path.exists(guard.alarm.card_path())
+    assert os.path.exists(guard.alarm.outage_path())    # still open: the next hourly alarm starts another sync
+
+
+def test_a_card_that_cannot_be_retired_still_lets_the_next_outage_card(monkeypatch, alarms, syncs, approvals):
+    guard.pre_tool_use(bash_event("ls"), raising(JevHTTPError("typesafe", 402)))
+    guard.alarm.sync()
+    guard.pre_tool_use(bash_event("ls"), answers_decide(bash_answers("read_only", 0.9, 0.1)))
+
+    def broken(args):
+        raise OSError("approval.py not found")
+    monkeypatch.setattr(guard.alarm, "_approval", broken)
+    assert guard.alarm.sync() == 0 and not os.path.exists(guard.alarm.card_path())
+
+
+@pytest.mark.parametrize("error, task", [
+    ("JevHTTPError HTTP 402", "Jev safety check is failing: typesafe is out of credits. Top it up."),
+    ("JevHTTPError HTTP 401", "Jev safety check is failing: typesafe refuses the key (HTTP 401). Check the key and account."),
+    ("JevConfigError", "Jev safety check is failing: there is no typesafe key. Add one."),
+])
+def test_card_words(approvals, error, task):
+    t, summary = guard.alarm.card_text({"provider": "typesafe", "error": error}, 1_800_000_000.0)
+    assert t == task and "closes itself on the first good answer" in summary
+
+
+def test_a_missing_key_names_no_provider(approvals):
+    t, _ = guard.alarm.card_text({"provider": "", "error": "JevConfigError"}, 1_800_000_000.0)
+    assert t == "Jev safety check is failing: it has no provider key. Add one."
+
+
+# ---------------------------------------------------------------- where the store and approval.py are found
+# r1 put a msg_store.py shim in the overlay root; it would shadow `from msg_store import` for every importer there
+# (orchestra-builder held it, msg_241b0759). Both now run by their real path, found without any file in this tree.
+
+def _code(tmp_path, name):
+    root = tmp_path / name
+    (root / "scripts").mkdir(parents=True)
+    (root / "msg_store.py").write_text("")
+    (root / "scripts" / "approval.py").write_text("")
+    return root
+
+
+def test_code_files_found_without_a_file_in_this_tree(monkeypatch, tmp_path):
+    empty = tmp_path / "overlay"
+    empty.mkdir()
+    monkeypatch.setattr(guard.alarm, "ROOT", str(empty))
+    monkeypatch.delenv("ORCHESTRA_ROOT", raising=False)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    install = _code(tmp_path / "home", "orchestraos")
+    assert guard.alarm._code_file("msg_store.py") == str(install / "msg_store.py")
+    assert guard.alarm._code_file(os.path.join("scripts", "approval.py")) == str(install / "scripts" / "approval.py")
+    explicit = _code(tmp_path, "checkout")
+    monkeypatch.setenv("ORCHESTRA_ROOT", str(explicit))
+    assert guard.alarm._code_file("msg_store.py") == str(explicit / "msg_store.py")
+
+
+def test_nothing_named_msg_store_ships_beside_the_jev_package():
+    scripts = os.path.dirname(os.path.dirname(os.path.abspath(guard.__file__)))
+    assert not os.path.exists(os.path.join(scripts, "msg_store.py"))
+
+
+def test_sync_runs_approval_by_path_for_the_card_author_not_the_noticing_seat(monkeypatch, tmp_path):
+    """The real sync in a child, against a fake approval.py that records its argv and env."""
+    import subprocess
+    import sys
+    root = _code(tmp_path, "checkout")
+    log = tmp_path / "approval.log"
+    (root / "scripts" / "approval.py").write_text(
+        "import json, os, sys\n"
+        f"open({str(log)!r}, 'a').write(json.dumps({{'argv': sys.argv[1:], 'pane': os.environ.get('TMUX_PANE')}}) + '\\n')\n"
+        "print('apr_feedface_1')\n")
+    state = tmp_path / "jevstate" / "provider-alarm.json"
+    state.parent.mkdir()
+    (state.parent / "provider-outage.json").write_text(json.dumps({"since": 1.0, "error": "JevHTTPError HTTP 402",
+                                                                   "provider": "typesafe"}))
+    env = {**os.environ, "ORCHESTRA_ROOT": str(root), "JEV_ALARM_STATE": str(state), "TMUX_PANE": "%9",
+           "ORCHESTRA_OPERATOR_TZ": "UTC"}
+    env.pop("JEV_ALARM_TO", None)
+    p = subprocess.run([sys.executable, guard.alarm.__file__, "sync"], env=env, capture_output=True, text=True, timeout=60)
+    assert p.returncode == 0, p.stderr
+    rows = [json.loads(line) for line in log.read_text().splitlines()]
+    assert len(rows) == 1 and rows[0]["argv"][0] == "human-task" and rows[0]["pane"] is None
+    assert json.load(open(state.parent / "provider-card.json"))["id"] == "apr_feedface_1"
