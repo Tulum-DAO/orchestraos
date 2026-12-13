@@ -21,6 +21,9 @@ class Call:
     # Shaw's own answer to "which voice is you?" for THIS transcript (SPEC_which-voice-recovery.md);
     # set by the pipeline from the ledger, keyed by (call_id, content_hash). Empty = not asked.
     shaw_labels: tuple = ()
+    # Shaw edited this recording in Pocket himself (a transcript.edited webhook, meta.owner_edited_at) or
+    # tagged it "labeled": the speaker names on it are his (gm msg_fa411175).
+    owner_labeled: bool = False
 
 
 POCKET_RECORDING_URL = "https://app.heypocket.com/app/recordings/{}"
@@ -49,6 +52,8 @@ def load_pocket(rec_dir):
         ingested=bool(meta.get("ingested")),
         transcript=transcript,
         content_hash=meta.get("transcript_hash") or "",
+        owner_labeled=bool(meta.get("owner_edited_at"))
+        or "labeled" in [str(t).strip().lower() for t in meta.get("tags") or []],
     )
 
 

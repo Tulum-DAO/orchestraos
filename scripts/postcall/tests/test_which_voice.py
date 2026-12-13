@@ -483,3 +483,61 @@ def test_a_question_held_over_a_day_reaches_the_alarm(led, world):
         c.execute("UPDATE voice_requests SET created_at='2026-12-01T00:00:00+00:00'")
     ids = pipeline.alarm(led, now=_at_local(9))
     assert "planned over 24 h ago and still not sent" in _notice(led, ids[0])["body"]
+
+
+# --- names Shaw filled in himself (gm msg_fa411175) -----------------------------------------------------
+
+NAMED = T3.replace("**SPEAKER_00**", "**Shaw Cole**").replace("**SPEAKER_01**", "**Dana Reyes**")
+WRONG_CLAIM = {**RAW, "shaw_label": "SPEAKER_02"}
+
+
+def owner_labeled(call):
+    return dataclasses.replace(call, owner_labeled=True)
+
+
+def test_an_owner_edited_call_with_his_full_name_needs_no_voice_question(led, world):
+    """Edited in Pocket + a label that is exactly his configured full name: that label is Shaw, even
+    when the extractor claims another voice, and nobody asks."""
+    call = owner_labeled(mk(transcript=NAMED))
+    for _ in range(ledger.MAX_CALL_ATTEMPTS):
+        pipeline.process(call, ledger=led, extractor=extract_ok(WRONG_CLAIM), effects=world)
+    assert led.call_row("pocket:v1")["status"] not in ("failed_final", "failed_retry")
+    assert pipeline.plan_voice_questions(led, [call]) == []
+
+
+def test_his_full_name_without_an_edit_marker_is_still_asked(led, world):
+    """No edit marker: the full name may be Pocket's own owner-name guess, so the normal flow asks."""
+    call = mk(transcript=NAMED)
+    fail(led, call, world, extract_ok(WRONG_CLAIM))
+    assert led.call_row("pocket:v1")["status"] == "failed_final"
+    assert pipeline.plan_voice_questions(led, [call]) == ["pocket:v1"]
+
+
+def test_a_near_name_on_an_edited_call_is_still_asked(led, world):
+    """"Sean" is a guess even on an edited recording: only his exact full name is trusted."""
+    call = owner_labeled(mk(transcript=NAMED.replace("**Shaw Cole**", "**Sean**")))
+    fail(led, call, world, extract_ok(WRONG_CLAIM))
+    assert led.call_row("pocket:v1")["status"] == "failed_final"
+    assert pipeline.plan_voice_questions(led, [call]) == ["pocket:v1"]
+
+
+def test_every_label_carrying_his_name_is_his_on_an_edited_call():
+    """Pocket can split him in two ("Shaw Cole" + "Shaw"): both are his voice, neither is a person."""
+    t = NAMED.replace("**SPEAKER_02**", "**Shaw**")
+    assert pipeline.owner_shaw_labels(owner_labeled(mk(transcript=t))) == ("Shaw Cole", "Shaw")
+    assert pipeline.owner_shaw_labels(mk(transcript=t)) == ()
+    # a short form alone ("Shaw") is not his full name: the normal flow decides
+    alone = NAMED.replace("**Shaw Cole**", "**Shaw**")
+    assert pipeline.owner_shaw_labels(owner_labeled(mk(transcript=alone))) == ()
+
+
+def test_the_edit_marker_and_the_labeled_tag_come_from_meta(tmp_path):
+    def load(**meta):
+        d = tmp_path / str(len(list(tmp_path.iterdir())))
+        d.mkdir()
+        (d / "meta.json").write_text(json.dumps({"recording_id": "r", **meta}))
+        (d / "transcript.md").write_text(NAMED)
+        return sources.load_pocket(str(d)).owner_labeled
+    assert load(owner_edited_at="2026-12-13T23:17:48+00:00") is True
+    assert load(tags=["Labeled"]) is True
+    assert load(tags=["ad"]) is False and load() is False
