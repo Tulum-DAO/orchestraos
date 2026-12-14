@@ -86,6 +86,67 @@ def test_write_outside_roots_blocks_without_a_call(tmp_path):
     assert d["block"] and "outside the workspace roots" in d["reason"]
 
 
+def test_dotdot_after_a_link_must_be_inside_both_ways(tmp_path):
+    """Review #924 r3 (pre-existing): realpath follows ws/inner -> ws/a/b before "..", so ws/inner/../../out/k reads
+    as ws/out/k (inside); a writer that collapses ".." as text first writes ../out/k (outside). Denied by code."""
+    ws = tmp_path / "ws"
+    (ws / "a" / "b").mkdir(parents=True)
+    os.symlink(ws / "a" / "b", ws / "inner")
+    for path in (str(ws / "inner" / ".." / ".." / "out" / "k"), os.path.join("inner", "..", "..", "out", "k")):
+        full = path if os.path.isabs(path) else str(ws / path)
+        assert os.path.realpath(full) == str(ws / "out" / "k"), "control: the kernel reading is inside"
+        assert not guard.inside_root(path, str(ws)), path
+        ev = {"tool_name": "Write", "tool_input": {"file_path": path, "content": "x"}, "cwd": str(ws)}
+        assert guard.pre_tool_use(ev, never_called)["hookSpecificOutput"]["permissionDecision"] == "deny"
+
+
+def test_dotdot_inside_both_ways_and_linked_roots_still_pass(tmp_path):
+    ws = tmp_path / "ws"
+    (ws / "sub").mkdir(parents=True)
+    os.symlink(ws, tmp_path / "wslink")
+    assert guard.inside_root("sub/../x.py", str(ws))
+    assert guard.inside_root(str(ws / "sub" / ".." / "x.py"), str(ws))
+    assert guard.inside_root(str(ws / "sub" / "x.py"), str(tmp_path / "wslink")), "a linked cwd, the real path"
+    assert guard.inside_root(str(tmp_path / "wslink" / "sub" / "x.py"), str(ws)), "the real cwd, a linked path"
+    assert guard.inside_root(str(ws / "sub" / ".." / "x.py"), str(tmp_path / "wslink"))
+    assert guard.inside_root(str(tmp_path / "wslink" / "sub" / ".." / "x.py"), str(ws)), "a linked path with .."
+    assert not guard.inside_root("sub/../../x.py", str(ws))
+
+
+def test_dotdot_before_a_link_must_be_inside_both_ways(tmp_path):
+    """The mirror case pins the kernel reading: ws/l -> outside/d makes ws/l/../k ws/k as text, outside/k to the kernel."""
+    ws, outside = tmp_path / "ws", tmp_path / "outside"
+    ws.mkdir()
+    (outside / "d").mkdir(parents=True)
+    os.symlink(outside / "d", ws / "l")
+    assert os.path.normpath(str(ws / "l" / ".." / "k")) == str(ws / "k"), "control: the text reading is inside"
+    assert not guard.inside_root(str(ws / "l" / ".." / "k"), str(ws))
+    assert not guard.inside_root(os.path.join("l", "..", "k"), str(ws))
+
+
+@pytest.mark.parametrize("path", ["~/.bashrc", "~/x/../.bashrc", "~", "~root/.bashrc"])
+def test_a_leading_tilde_must_be_inside_when_expanded(monkeypatch, tmp_path, path):
+    """A writer that expands "~" writes $HOME/.bashrc where this check would read ws/~/.bashrc (inside)."""
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    if path.startswith("~root") and os.path.expanduser(path) == path:
+        pytest.skip("no root user to expand")
+    assert not guard.inside_root(path, str(ws))
+    ev = {"tool_name": "Write", "tool_input": {"file_path": path, "content": "x"}, "cwd": str(ws)}
+    assert guard.pre_tool_use(ev, never_called)["hookSpecificOutput"]["permissionDecision"] == "deny"
+
+
+def test_a_tilde_that_expands_inside_the_roots_still_passes(monkeypatch, tmp_path):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    (tmp_path / "ws").mkdir()
+    (tmp_path / "other").mkdir()
+    assert guard.inside_root("~/ws/a.py", str(tmp_path / "ws")), "ws/~/ws/a.py and $HOME/ws/a.py: both inside"
+    assert not guard.inside_root("~/ws/a.py", str(tmp_path / "other")), "control: expanded, it is outside other/"
+    assert guard.inside_root("a~b.py", str(tmp_path / "ws")) and guard.inside_root("d/~x.py", str(tmp_path / "ws")), \
+        "a ~ that does not lead the path is a plain name"
+
+
 def test_extra_write_roots(monkeypatch, tmp_path):
     extra = tmp_path / "scratch"
     extra.mkdir()
