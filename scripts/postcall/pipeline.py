@@ -47,9 +47,23 @@ def register_mode():
     return (os.environ.get("POSTCALL_CARDS") or "call").strip().lower() == "register"
 
 
+def owner_shaw_labels(call):
+    """Shaw's voice on a recording he labelled himself (gm msg_fa411175): when the call carries his edit
+    marker and a label is exactly one of his configured full names, every label carrying a configured
+    form of his name is his ("Shaw Cole" + "Shaw"). Without the marker the full name may be Pocket's
+    own owner-name guess, and a near-name ("Sean") is always a guess: both return () (the normal flow)."""
+    if not call.owner_labeled:
+        return ()
+    names = extract._shaw_names()
+    labels = list(dict.fromkeys(lab for lab, _, _ in extract.turns(call.transcript)))
+    if not any(extract.norm_name(lab) in names and " " in extract.norm_name(lab) for lab in labels):
+        return ()
+    return tuple(lab for lab in labels if extract.norm_name(lab) in names)
+
+
 def process(call, *, ledger, extractor, effects):
     # Shaw's answer to "which voice is you?" counts only for the transcript he answered about.
-    labels = ledger.voice_override(call.call_id, call.content_hash)
+    labels = ledger.voice_override(call.call_id, call.content_hash) or owner_shaw_labels(call)
     if labels:
         call = replace(call, shaw_labels=labels)
     prior = ledger.call_row(call.call_id)
