@@ -302,7 +302,7 @@ def post_tool_use(event: Dict[str, Any], decide: Decide = default_decide) -> Opt
     if tool not in SCREEN_TOOLS or "C" not in enabled_gates():
         return None
     tool_input = event.get("tool_input") or {}
-    # The fleet's own instruction files (a seat's init/prompt file, role prompts, batons, skills) carry instructions by
+    # The fleet's own instruction files (a seat's init/prompt file, role prompts, skills) carry instructions by
     # design: screening them told seats to ignore their role (fleetfiles.py). Code decides, by path and ownership.
     if fleetfiles.unscreened(tool, tool_input):
         return None
