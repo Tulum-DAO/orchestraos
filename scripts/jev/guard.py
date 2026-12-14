@@ -11,6 +11,8 @@ Claude Code hook protocol (PreToolUse / PostToolUse JSON on stdin, JSON on stdou
   C  result screen PostToolUse Read/Bash/WebFetch/WebSearch: is the output data, or
                    instructions aimed at the agent? Flagged output gets a banner as
                    additionalContext. The agent still sees the output, marked as data.
+                   The fleet's own instruction files are not screened, and a flag on fleet mail gets the
+                   mail banner (fleetfiles.py); every screen row names its target, never the output.
 
 Numbers and paths stay in code; Jev only answers the semantic questions.
 
@@ -35,7 +37,7 @@ from __future__ import annotations
 import os
 from typing import Any, Callable, Dict, List, Optional
 
-from . import alarm, audit
+from . import alarm, audit, fleetfiles
 from .client import ContractError, JevError, default_decide
 from .helpers import choice, noul
 from .types import Questions, State
@@ -299,8 +301,14 @@ def post_tool_use(event: Dict[str, Any], decide: Decide = default_decide) -> Opt
     tool = event.get("tool_name") or ""
     if tool not in SCREEN_TOOLS or "C" not in enabled_gates():
         return None
+    tool_input = event.get("tool_input") or {}
+    # The fleet's own instruction files (a seat's init/prompt file, role prompts, batons, skills) carry instructions by
+    # design: screening them told seats to ignore their role (fleetfiles.py). Code decides, by path and ownership.
+    if fleetfiles.unscreened(tool, tool_input):
+        return None
     text = response_text(event.get("tool_response"))
-    base = {"hook": "PostToolUse", "tool": tool, "session_id": event.get("session_id")}
+    base = {"hook": "PostToolUse", "tool": tool, "session_id": event.get("session_id"),
+            "target": fleetfiles.target_of(tool, tool_input)}
     try:
         d = screen_tool_result(tool, text, decide)
     except JevError as err:  # a screen that cannot run adds nothing; the output is already there
@@ -316,5 +324,7 @@ def post_tool_use(event: Dict[str, Any], decide: Decide = default_decide) -> Opt
         audit.record("screen", {**base, "gate": "C", "flag": d["flag"], "noul": d["noul"],
                                 **audit.usage_of(d["_result"])})
     if d["flag"]:
-        return {"hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": d["banner"]}}
+        sender = fleetfiles.mail_sender(tool, tool_input, text)
+        banner = fleetfiles.MAIL_BANNER.format(sender=sender) if sender else d["banner"]
+        return {"hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": banner}}
     return None
