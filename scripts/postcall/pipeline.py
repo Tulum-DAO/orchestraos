@@ -787,7 +787,9 @@ def apply_voice_answers(ledger, adapter):
                     ledger.set_voice_state(r["call_id"], r["content_hash"], "obsolete")
                 elif not a.get("option_n") and not (a.get("answer_text") or "").strip():
                     ledger.set_voice_state(r["call_id"], r["content_hash"], "unanswered")
-                elif not a.get("option_n") and voices.answer_intent(a.get("answer_text")):
+                elif str(a.get("option_n") or "").strip() in ("", str(len(json.loads(r["options_json"])) + 1)) \
+                        and voices.answer_intent(a.get("answer_text")):
+                    # (no pick, or the write-in box: a menu pick always wins)
                     # "disregard" closes the question with no voice; "I labelled it in Pocket" waits for
                     # the re-pulled transcript, which the edit marker then lets through (#918).
                     state = {"dismiss": "dismissed", "pocket": "pocket_labeled"}[voices.answer_intent(a.get("answer_text"))]

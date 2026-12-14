@@ -589,3 +589,19 @@ def test_a_voice_write_in_is_not_mistaken_for_a_dismissal():
     assert voices.answer_intent("ignore voice B, I am A") is None
     assert voices.answer_intent("the labeled one is me: A") is None
     assert voices.parse_answer(None, "Voice A", opts, ["SPEAKER_00", "Dana"]) == ["SPEAKER_00"]
+
+
+@pytest.mark.parametrize("text,state", [("disregard", "dismissed"), ("I labelled it in Pocket", "pocket_labeled")])
+def test_the_write_in_box_reads_the_same_intents(led, world, text, state):
+    """Grok #926: text typed in the write-in box arrives with the write-in's own number (4 here)."""
+    ask(led, world, mk())
+    answer(world, option_n="4", text=text)
+    pipeline.apply_voice_answers(led, world)
+    assert led.voice_rows()[0]["state"] == state
+
+
+def test_a_menu_pick_wins_over_the_text(led, world):
+    ask(led, world, mk())
+    answer(world, option_n="1", text="disregard")
+    pipeline.apply_voice_answers(led, world)
+    assert led.voice_override("pocket:v1", "h1") == ("SPEAKER_00",)
