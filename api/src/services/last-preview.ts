@@ -14,7 +14,8 @@
  * refresh, about 35 ms a MB, and it grows all day. So such a log is re-read at most every WHOLE_MIN_MS, never past
  * PREVIEW_WHOLE_MAX_BYTES (null: no preview rather than a stalled API), and never stitched across generations. The
  * stitched fallback (which reads earlier generations) runs at most every STITCH_MIN_MS per seat. A throttled seat
- * keeps its last value and is read again on a later pass.
+ * keeps its last value and schedules its own retry for when the window opens, so its final change lands even when
+ * nothing else asks for a refresh.
  */
 import { closeSync, openSync, readSync, statSync } from 'fs';
 import { chatItemsFor, looksLikeCodex, looksLikeGrok, normalizeTranscriptFile, resolveTranscriptPath } from '../routes/chat-transcript.js';
@@ -39,6 +40,8 @@ export interface PreviewDeps {
   items: (path: string, agentId: string, sid: string | null, limit: number) => readonly any[];
   stitched: (agentId: string, limit: number) => readonly any[];
   now: () => number;
+  /** Run `fn` after `ms` (unref'd): a throttled seat schedules its own retry, so its final change is never lost. */
+  later: (fn: () => void, ms: number) => void;
 }
 
 const realDeps: PreviewDeps = {
@@ -49,6 +52,7 @@ const realDeps: PreviewDeps = {
   stitched: (agentId, limit) => chatItemsFor(agentId, limit),
   kind: (path) => logKind(path),
   now: () => Date.now(),
+  later: (fn, ms) => { setTimeout(fn, ms).unref?.(); },
 };
 
 export type LogKind = 'tail' | 'whole' | 'too-big';
@@ -83,6 +87,14 @@ export function createPreviewCache(deps: PreviewDeps = realDeps) {
   const entries = new Map<string, Entry>();
   let running: Promise<void> | null = null;
   const queued = new Set<string>();
+  const retrying = new Set<string>();
+
+  /** One retry per throttled seat, when its window opens. */
+  function retryAfter(agentId: string, ms: number): void {
+    if (retrying.has(agentId)) return;
+    retrying.add(agentId);
+    deps.later(() => { retrying.delete(agentId); void api.refresh([agentId]); }, Math.max(0, ms));
+  }
 
   /** The preview, or undefined when only the (throttled) stitch could tell: keep the last value, try again later. */
   function previewFrom(e: Entry, agentId: string, kind: LogKind, now: number): LastPreview | null | undefined {
@@ -93,7 +105,7 @@ export function createPreviewCache(deps: PreviewDeps = realDeps) {
       if (items.length < limit) break;      // the whole generation read: nothing in it qualifies
     }
     if (kind !== 'tail') return null;       // earlier generations of a whole-parse seat are whole-parse too
-    if (now - e.stitchedAt < STITCH_MIN_MS) return undefined;
+    if (now - e.stitchedAt < STITCH_MIN_MS) { retryAfter(agentId, STITCH_MIN_MS - (now - e.stitchedAt)); return undefined; }
     e.stitchedAt = now;
     return lastPreviewOf(deps.stitched(agentId, PREVIEW_WINDOWS[1]));
   }
@@ -113,7 +125,7 @@ export function createPreviewCache(deps: PreviewDeps = realDeps) {
     if (sig === e.sig) return;
     const kind = deps.kind(e.path);
     if (kind === 'too-big') { e.value = null; e.sig = sig; return; }
-    if (kind === 'whole' && now - e.readAt < WHOLE_MIN_MS) return;    // throttled: the sig stays old, a later pass reads it
+    if (kind === 'whole' && now - e.readAt < WHOLE_MIN_MS) { retryAfter(agentId, WHOLE_MIN_MS - (now - e.readAt)); return; }
     e.readAt = now;
     const v = previewFrom(e, agentId, kind, now);
     if (v === undefined) return;                                        // the stitch is throttled: same, later
@@ -121,7 +133,7 @@ export function createPreviewCache(deps: PreviewDeps = realDeps) {
     e.sig = sig;
   }
 
-  return {
+  const api = {
     /** The seat's preview as last computed, or null (never computed, no chat, nothing qualifies). Never reads a file. */
     get(agentId: string): LastPreview | null { return entries.get(agentId)?.value ?? null; },
     /** Bring these seats up to date in the background, one at a time. A call while a pass runs adds to the next one. */
@@ -141,6 +153,7 @@ export function createPreviewCache(deps: PreviewDeps = realDeps) {
       return running;
     },
   };
+  return api;
 }
 
 export const previews = createPreviewCache();

@@ -495,6 +495,7 @@ function send(payload: string): void {
       client.write(payload);
     } catch {
       clients.delete(client);
+      previewScope.delete(client);
     }
   }
 }

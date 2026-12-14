@@ -105,6 +105,7 @@ function fakeDeps() {
   const calls = { resolve: 0, items: 0, stitched: 0, limits: [] as number[] };
   const stitched = new Map<string, any[]>();
   let clock = 1_000_000;
+  const scheduled: { fn: () => void; ms: number }[] = [];
   const deps = {
     resolve: (id: string) => { calls.resolve++; return files.has(`/log/${id}`) ? { path: `/log/${id}`, sid: 's' } : { path: null, sid: null }; },
     sig: (p: string) => files.get(p)?.sig ?? null,
@@ -112,9 +113,10 @@ function fakeDeps() {
     items: (p: string, _id: string, _sid: string | null, limit: number) => { calls.items++; calls.limits.push(limit); return files.get(p)!.items.slice(-limit); },
     stitched: (id: string) => { calls.stitched++; return stitched.get(id) ?? []; },
     now: () => clock,
+    later: (fn: () => void, ms: number) => { scheduled.push({ fn, ms }); },
   };
   const reply = (text: string) => [{ kind: 'text', role: 'assistant', audience: 'user', text, ts: T(1) }];
-  return { files, calls, deps, reply, stitched, tick: (ms: number) => { clock += ms; } };
+  return { files, calls, deps, reply, stitched, scheduled, tick: (ms: number) => { clock += ms; } };
 }
 
 test('the cache reads a chat only when its file moved; get() never reads', async () => {
@@ -194,8 +196,10 @@ test('a whole-parse log under the cap is re-read at most every WHOLE_MIN_MS; its
   await cache.refresh(['g']);
   assert.equal(cache.get('g')?.text, 'one', 'throttled: the last value stands');
   assert.equal(f.calls.items, 1, 'and nothing was read');
+  assert.deepEqual(f.scheduled.map((x) => x.ms), [1], 'a retry is scheduled for when the window opens');
   f.tick(1);
-  await cache.refresh(['g']);
+  f.scheduled.shift()!.fn();                         // nothing else asks: the retry alone brings the change in
+  await cache.refresh([]);
   assert.equal(cache.get('g')?.text, 'two', 'the change is read once the window passes');
 });
 
@@ -222,8 +226,10 @@ test('the stitched fallback runs at most every STITCH_MIN_MS per seat', async ()
   await cache.refresh(['rot']);
   assert.equal(f.calls.stitched, 1, 'no second stitch inside the window');
   assert.equal(cache.get('rot')?.text, 'before');
+  assert.deepEqual(f.scheduled.map((x) => x.ms), [1]);
   f.tick(1);
-  await cache.refresh(['rot']);
+  f.scheduled.shift()!.fn();
+  await cache.refresh([]);
   assert.equal(f.calls.stitched, 2);
   assert.equal(cache.get('rot')?.text, 'after');
 });

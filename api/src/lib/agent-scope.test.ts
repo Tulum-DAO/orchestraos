@@ -15,7 +15,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import type { Request } from 'express';
-import { canPrincipalSeeAgent, coerceTags, makeAgentScopeParam } from './agent-scope.js';
+import { canPrincipalSeeAgent, coerceTags, makeAgentScopeParam, streamScope, STREAM_SCOPE_TTL_MS } from './agent-scope.js';
 import type { Principal } from './principal.js';
 
 const P = (over: Partial<Principal>): Principal => ({
@@ -191,4 +191,25 @@ test('canPrincipalSeeAgent selects exactly what GET / selected before the refact
     const now = fleet.filter((a) => canPrincipalSeeAgent(p, a)).map((a) => a.id);
     assert.deepEqual(now, legacyGetRootFilter(p, fleet), JSON.stringify(p));
   }
+});
+
+// ---- the stream's per-client check (status-stream last_preview) ------------------------------
+
+test('streamScope: the same rule, tags read only for a client scope, each id kept STREAM_SCOPE_TTL_MS', () => {
+  let reads = 0;
+  const tags = (id: string) => { reads++; return id === 'acme-dev' ? ['client:acme'] : []; };
+  let t = 0;
+  const all = streamScope(P({ allowedAgents: '*' }), tags, () => t);
+  assert.equal(all('gm'), true);
+  assert.equal(reads, 0, 'no client scope: the registry is never read');
+  assert.equal(streamScope(null, tags)('gm'), false, 'no principal: nothing');
+  assert.equal(streamScope(P({ allowedAgents: ['gm'] }), tags)('pm-x'), false, 'an allowlist: its members only');
+  const acme = streamScope(P({ clientScope: 'acme', allowedAgents: 'acme' }), tags, () => t);
+  assert.deepEqual([acme('acme-dev'), acme('gm')], [true, false]);
+  assert.equal(reads, 2);
+  acme('acme-dev'); acme('gm');
+  assert.equal(reads, 2, 'kept inside the window');
+  t += STREAM_SCOPE_TTL_MS;
+  acme('gm');
+  assert.equal(reads, 3, 'asked again after it');
 });
