@@ -1253,7 +1253,32 @@ def gate_menu_rows_for_client(rows, request):
     it. Accepts a list; single-row callers pass [row] and take [0].
     """
     capable = _client_hydrates_multipart(request)
-    return [_failsafe_unhydrated_multipart(r, capable) for r in rows]
+    return [_stamp_served_menu(_failsafe_unhydrated_multipart(r, capable)) for r in rows]
+
+
+def _stamp_served_menu(out_row):
+    """Every option of a served menu, flat and per part, carries the input_kind the chat card's pending_menu gets
+    (stamp_input_kinds' classifier). The stored bridge capture has none; menu_parse defaults the flat ones to
+    "direct" and leaves parts[] bare, which the app also reads as "direct": the approvals page then offered
+    "Type something." / "Chat about this" as pickable options and its answer was refused (gm msg_a4b5df12).
+    Only ever raises a kind to free_text / chat: a producer's own free_text on a label the classifier does not
+    know is kept. Mutates the row's menu (built fresh per request by _menu)."""
+    menu = out_row.get("menu") if isinstance(out_row, dict) else None
+    if not isinstance(menu, dict):
+        return out_row
+
+    def _stamp(opts):
+        for o in opts if isinstance(opts, list) else []:
+            if isinstance(o, dict):
+                kind = _classify_input_kind(o)
+                if kind != "direct" or not o.get("input_kind"):
+                    o["input_kind"] = kind
+
+    _stamp(menu.get("options"))
+    for part in menu.get("parts") if isinstance(menu.get("parts"), list) else []:
+        if isinstance(part, dict):
+            _stamp(part.get("options"))
+    return out_row
 
 
 def _options_n_str(opts):
@@ -12291,10 +12316,13 @@ async def handle_agent_key(request):
                     agy = _agy_identity_refusal(session)
                     if agy is not None:
                         return "durable", False, agy
+                nonlocal answers
                 st = ApprovalStore(); st.migrate()
+                _anchor = st.pending_menu_row_for_session(session)
+                answers = _own_words_pick_as_text(_anchor, answers)     # the same answer /menu-submit gets
                 # The replay never toggles the own-words option (it is typed), so picking it with
                 # no text would persist a batch whose part gets no key at all.
-                _ft_bad = _free_text_option_without_text(st.pending_menu_row_for_session(session), answers)
+                _ft_bad = _free_text_option_without_text(_anchor, answers)
                 if _ft_bad is not None:
                     return "durable", False, {"reason": "batch_validation",
                                               "detail": f"part {_ft_bad}: the own-words option needs text"}
@@ -12700,6 +12728,28 @@ def _free_text_option_without_text(row, answers):
     return None
 
 
+def _own_words_pick_as_text(row, answers):
+    """A single-choice part answered with ONLY its own-words option plus the words is the words answer: ns -> [].
+    The approvals page sent that shape (it showed "Type something." as an option) while the chat card sends
+    ns [] + text; the validator refuses option + words on a single part, so the same answer got a 422 on one
+    surface and a 200 on the other (gm msg_a4b5df12). A multi part keeps its pick (it takes options and words,
+    and the replay never toggles the own-words row). Needs the hydrated anchor; without one, unchanged."""
+    menu = _menu(row) if isinstance(row, dict) else None
+    parts = (menu or {}).get("parts")
+    if not isinstance(parts, list):
+        return answers
+    by_index = {p.get("index"): p for p in parts if isinstance(p, dict)}
+    out = []
+    for a in answers:
+        part = by_index.get(a.get("part"))
+        if part is not None and a.get("text") and part.get("select") != "multi":
+            ft = _part_free_text_n({"parts": [part]})
+            if ft is not None and [str(n) for n in a.get("ns") or []] == [str(ft)]:
+                a = {**a, "ns": []}
+        out.append(a)
+    return out
+
+
 def _clean_batch_answers(answers):
     """(clean, None) or (None, error). The ONE shape every multi-part submit replays: answers[] of
     {part: distinct int, ns: [digit strings], text?: non-blank str <= ANSWER_TEXT_MAX}, or
@@ -12826,8 +12876,10 @@ async def handle_menu_submit(request):
     device = _answer_device(request)
 
     def _run():
+        nonlocal answers
         st = ApprovalStore(); st.migrate()
         row = st.pending_menu_row_for_session(session)
+        answers = _own_words_pick_as_text(row, answers)
         if card_id is not None and not armed and (row or {}).get("id") != card_id:
             # Unarmed the orchestrator never looks the anchor up; check here so the dry-run
             # tells the device the truth. Armed, the orchestrator checks on its OWN lookup.
