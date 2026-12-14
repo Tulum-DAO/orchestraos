@@ -69,3 +69,11 @@ def test_a_producers_own_words_kind_is_never_downgraded():
 def test_rows_without_a_usable_menu_pass_through(row):
     out = G.gate_menu_rows_for_client([dict(row)], _Req())[0]
     assert out["id"] == row["id"]
+
+
+def test_a_permission_prompt_keeps_its_direct_answers():
+    row = {"id": "perm_1", "kind": "permission",
+           "menu": {"question": "Allow?", "options": [{"n": "1", "label": "Yes", "input_kind": "direct"},
+                                                      {"n": "2", "label": "Other", "input_kind": "direct"}]}}
+    out = G.gate_menu_rows_for_client([row], _Req())[0]["menu"]
+    assert [o["input_kind"] for o in out["options"]] == ["direct", "direct"]
