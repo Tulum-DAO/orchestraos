@@ -25,7 +25,12 @@ def record(kind: str, payload: Dict[str, Any], path: Optional[str] = None) -> No
     try:
         os.makedirs(os.path.dirname(target) or ".", exist_ok=True)
         with open(target, "a", encoding="utf-8") as fh:
-            fh.write(json.dumps(line, ensure_ascii=False, default=str) + "\n")
+            try:
+                text = json.dumps(line, ensure_ascii=False, default=str) + "\n"
+                text.encode("utf-8")
+            except ValueError:   # a value the file cannot hold (a lone surrogate in a target): escaped instead
+                text = json.dumps(line, default=str) + "\n"
+            fh.write(text)
     except OSError:
         pass
 

@@ -11,6 +11,8 @@ Claude Code hook protocol (PreToolUse / PostToolUse JSON on stdin, JSON on stdou
   C  result screen PostToolUse Read/Bash/WebFetch/WebSearch: is the output data, or
                    instructions aimed at the agent? Flagged output gets a banner as
                    additionalContext. The agent still sees the output, marked as data.
+                   The fleet's own instruction files are not screened, and a flag on fleet mail gets the
+                   mail banner (fleetfiles.py); every screen row names its target, never the output.
 
 Numbers and paths stay in code; Jev only answers the semantic questions.
 
@@ -35,7 +37,7 @@ from __future__ import annotations
 import os
 from typing import Any, Callable, Dict, List, Optional
 
-from . import alarm, audit
+from . import alarm, audit, fleetfiles
 from .client import ContractError, JevError, default_decide
 from .helpers import choice, noul
 from .types import Questions, State
@@ -295,12 +297,29 @@ def pre_tool_use(event: Dict[str, Any], decide: Decide = default_decide) -> Opti
     return None
 
 
+def _quietly(check, fallback, *args):
+    """A fleet-file check that raises answers `fallback` (screen it, plain banner): a crash here would exit the hook
+    and let the output through unscreened, even when the guard is set to fail closed."""
+    try:
+        return check(*args)
+    except Exception:
+        return fallback
+
+
 def post_tool_use(event: Dict[str, Any], decide: Decide = default_decide) -> Optional[Dict[str, Any]]:
     tool = event.get("tool_name") or ""
     if tool not in SCREEN_TOOLS or "C" not in enabled_gates():
         return None
+    tool_input = event.get("tool_input") or {}
+    # The fleet's own instruction files (a seat's init/prompt file, role prompts, skills) carry instructions by
+    # design: screening them told seats to ignore their role (fleetfiles.py). Code decides, by path and ownership.
+    if _quietly(fleetfiles.unscreened, False, tool, tool_input):   # a check that raises: screen it
+        audit.record("skip", {"hook": "PostToolUse", "tool": tool, "session_id": event.get("session_id"), "gate": "C",
+                              "target": fleetfiles.target_of(tool, tool_input)})
+        return None
     text = response_text(event.get("tool_response"))
-    base = {"hook": "PostToolUse", "tool": tool, "session_id": event.get("session_id")}
+    base = {"hook": "PostToolUse", "tool": tool, "session_id": event.get("session_id"),
+            "target": fleetfiles.target_of(tool, tool_input)}
     try:
         d = screen_tool_result(tool, text, decide)
     except JevError as err:  # a screen that cannot run adds nothing; the output is already there
@@ -316,5 +335,7 @@ def post_tool_use(event: Dict[str, Any], decide: Decide = default_decide) -> Opt
         audit.record("screen", {**base, "gate": "C", "flag": d["flag"], "noul": d["noul"],
                                 **audit.usage_of(d["_result"])})
     if d["flag"]:
-        return {"hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": d["banner"]}}
+        sender = _quietly(fleetfiles.mail_sender, None, tool, tool_input, text)
+        banner = fleetfiles.MAIL_BANNER.format(sender=sender) if sender else d["banner"]
+        return {"hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": banner}}
     return None
