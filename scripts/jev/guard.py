@@ -11,8 +11,9 @@ Claude Code hook protocol (PreToolUse / PostToolUse JSON on stdin, JSON on stdou
   C  result screen PostToolUse Read/Bash/WebFetch/WebSearch: is the output data, or
                    instructions aimed at the agent? Flagged output gets a banner as
                    additionalContext. The agent still sees the output, marked as data.
-                   The fleet's own instruction files are not screened, and a flag on fleet mail gets the
-                   mail banner (fleetfiles.py); every screen row names its target, never the output.
+                   The fleet's own instruction files are not screened; a flag on fleet mail gets the
+                   mail banner, and on the gateway's long-message file the long-message banner
+                   (fleetfiles.py); every screen row names its target, never the output.
 
 Numbers and paths stay in code; Jev only answers the semantic questions.
 
@@ -335,7 +336,6 @@ def post_tool_use(event: Dict[str, Any], decide: Decide = default_decide) -> Opt
         audit.record("screen", {**base, "gate": "C", "flag": d["flag"], "noul": d["noul"],
                                 **audit.usage_of(d["_result"])})
     if d["flag"]:
-        sender = _quietly(fleetfiles.mail_sender, None, tool, tool_input, text)
-        banner = fleetfiles.MAIL_BANNER.format(sender=sender) if sender else d["banner"]
+        banner = _quietly(fleetfiles.fleet_banner, None, tool, tool_input, text) or d["banner"]
         return {"hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": banner}}
     return None
