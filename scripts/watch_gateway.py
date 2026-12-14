@@ -6415,17 +6415,18 @@ def _review_mismatch(menu, expected):
     return None
 
 
-def _free_text_value_present(menu, typed_text):
+def _free_text_value_present(menu, typed_text, row_n=None):
     """Positive-ingest signal: the typed text (head) now appears in the current
     part's option labels — the AUQ renders the entered value on the 'type
-    something' row once it is accepted."""
+    something' row once it is accepted. With `row_n`, ONLY that row counts: words that are also part of another
+    option's label ("All 5" in "All 5 recommended") must not pass for typing that never reached the row."""
     needle = (typed_text or "").strip()[:24].lower()
     if not needle:
         return False
     part = (menu.get("parts") or [None])[0] if isinstance(menu, dict) else None
     opts = (part or {}).get("options") or (menu.get("options") if isinstance(menu, dict) else []) or []
     return any(needle in str(o.get("label", "")).lower()
-               for o in opts if isinstance(o, dict))
+               for o in opts if isinstance(o, dict) and (row_n is None or str(o.get("n")) == str(row_n)))
 
 
 def _nav_cursor_to(target_n, *, read_fn, key_fn, settle_s, max_steps=16):
@@ -6470,7 +6471,7 @@ def _answer_single_part_with_words(target_n, text, *, read_fn, key_fn, type_fn, 
     menu = read_fn()
     if not isinstance(menu, dict):
         return False, {"reason": "menu_gone", "step": "post_type"}
-    if not _free_text_value_present(menu, text):
+    if not _free_text_value_present(menu, text, row_n=target_n):
         # The words are not in the row: Enter now could submit the empty row, which cancels the menu.
         return False, {"reason": "free_text_not_ingested", "step": "post_type"}
     if not key_fn("Enter"):
@@ -7418,8 +7419,18 @@ def _report_undelivered_answer(session, row, replay, outcome):
               f"recorded, but the live replay did not land it: reason={replay.get('reason')} "
               f"phase={replay.get('phase')} step={replay.get('step')}.\n"
               f"Fallback delivery: injected={outcome.get('injected')} reason={outcome.get('reason')}. "
-              "The durable mail to the seat was written on the first try; if the seat stays 'busy', "
-              "its composer may hold text."))
+              + _fallback_said(outcome)))
+
+
+def _fallback_said(outcome):
+    """What fire_menu_batch_resume actually did, in words (review r2: the alarm claimed a mail it never wrote)."""
+    if outcome.get("injected"):
+        return "The fallback delivered it into the seat's pane."
+    if outcome.get("reason") in ("menu_open", "menu_read_failed"):      # approval_resume._held_reason
+        return ("A menu is still open on the seat, so nothing was written or typed there yet; the watchdog delivers "
+                "it once the menu closes.")
+    return ("The durable mail to the seat was written on its first try; if the seat stays 'busy', its composer may "
+            "hold text.")
 
 
 def durable_first_batch_submit(session, answers, *, store, armed=False,

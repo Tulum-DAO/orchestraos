@@ -296,3 +296,31 @@ def test_an_alarm_that_cannot_send_never_breaks_the_submit():
         submit_fn=lambda *a, **k: (False, {"reason": "menu_gone"}), resume_fn=lambda *a: {},
         alarm_fn=lambda *a: 1 / 0)
     assert ok is True and info["delivered"] is False
+
+
+def test_words_that_match_another_option_are_checked_on_the_own_words_row_only():
+    """Review r2: the ingest check matched the words against EVERY option, so words like "All 5" were "present" in
+    "All 5 recommended" even when the typing never reached the own-words row; Enter then hit the empty row and
+    cancelled the menu."""
+    pane = SingleChoiceAUQ()
+    pane.type = lambda text: pane.sent.append(("type", text)) or True     # tmux took it, the row did not
+    ok, info = _replay(pane, [{"part": 0, "ns": [], "text": "All 5"}, {"part": 1, "ns": ["2"]}])
+    assert ok is False and info["reason"] == "free_text_not_ingested" and pane.closed is None
+    assert "Enter" not in pane.sent
+
+
+@pytest.mark.parametrize("outcome, says", [
+    ({"injected": False, "reason": "menu_open"}, "nothing was written"),
+    ({"injected": False, "reason": "busy"}, "durable mail to the seat was written"),
+    ({"injected": True, "reason": "delivered"}, "fallback delivered it"),
+])
+def test_the_alarm_says_what_the_fallback_actually_did(monkeypatch, outcome, says):
+    sent = []
+
+    class FakeStore:
+        def send(self, **kw):
+            sent.append(kw)
+    monkeypatch.setitem(sys.modules, "msg_store", type(sys)("msg_store"))
+    sys.modules["msg_store"].MessageStore = FakeStore
+    G._report_undelivered_answer("seat-a", {"id": "apr_x", "from_agent": "seat-a"}, {"reason": "menu_gone"}, outcome)
+    assert says in sent[0]["body"]
