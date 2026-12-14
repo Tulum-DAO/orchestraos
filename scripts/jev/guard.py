@@ -250,10 +250,16 @@ def _deny(reason: str) -> Dict[str, Any]:
                                    "permissionDecisionReason": reason}}
 
 
+def _object(tool_input: Any) -> Dict[str, Any]:
+    """The tool input as a dict: anything else would raise on .get() and exit the hook, which lets the call or its
+    output through unjudged, even when the guard is set to fail closed. Nothing to read in it is an empty dict."""
+    return tool_input if isinstance(tool_input, dict) else {}
+
+
 def pre_tool_use(event: Dict[str, Any], decide: Decide = default_decide) -> Optional[Dict[str, Any]]:
     """Returns the hook JSON to print, or None to let the tool run untouched."""
     tool = event.get("tool_name") or ""
-    tool_input = event.get("tool_input") or {}
+    tool_input = _object(event.get("tool_input"))
     cwd = event.get("cwd") or os.getcwd()
     gates = enabled_gates()
     base = {"hook": "PreToolUse", "tool": tool, "session_id": event.get("session_id")}
@@ -311,7 +317,7 @@ def post_tool_use(event: Dict[str, Any], decide: Decide = default_decide) -> Opt
     tool = event.get("tool_name") or ""
     if tool not in SCREEN_TOOLS or "C" not in enabled_gates():
         return None
-    tool_input = event.get("tool_input") or {}
+    tool_input = _object(event.get("tool_input"))
     # The fleet's own instruction files (a seat's init/prompt file, role prompts, skills) carry instructions by
     # design: screening them told seats to ignore their role (fleetfiles.py). Code decides, by path and ownership.
     if _quietly(fleetfiles.unscreened, False, tool, tool_input):   # a check that raises: screen it

@@ -314,6 +314,10 @@ class JevClient:
             request_text = json.dumps(body, ensure_ascii=False, allow_nan=False)
         except (TypeError, ValueError):
             raise QuestionValidationError("Request must be JSON-serializable.")
+        try:
+            request_text.encode("utf-8")
+        except UnicodeEncodeError:   # a lone surrogate (JSON "\ud800" in a tool output): sent escaped, read the same
+            request_text = json.dumps(body, allow_nan=False)
         request = json.loads(request_text)
         validate_request(request)
         self.calls += 1
