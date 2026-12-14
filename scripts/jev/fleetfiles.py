@@ -49,7 +49,7 @@ def owned_regular(path: str) -> bool:
     """A regular file (lstat: a symlink is refused), owned by this uid, writable by no one else."""
     try:
         st = os.lstat(path)
-    except OSError:
+    except (OSError, ValueError):   # ValueError: a path the OS cannot encode (a lone surrogate) is no fleet file
         return False
     return stat.S_ISREG(st.st_mode) and st.st_uid == os.getuid() and not (st.st_mode & 0o022)
 
@@ -58,7 +58,7 @@ def _same_dir(path: str, dirs: List[str]) -> bool:
     try:
         here = os.path.realpath(os.path.dirname(path))
         return any(here == os.path.realpath(d) for d in dirs)
-    except OSError:
+    except (OSError, ValueError):
         return False
 
 

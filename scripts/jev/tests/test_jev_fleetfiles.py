@@ -265,3 +265,32 @@ def test_a_tilde_path_is_screened_quoted_or_not(monkeypatch, tmp_path):
     for cmd in ("cat '~/.orchestra/prompts/gm.md'", "cat ~/.orchestra/prompts/gm.md", "cat \\~/.orchestra/prompts/gm.md"):
         assert guard.post_tool_use(bash_ev(cmd), FLAGGED) is not None, cmd
     assert guard.post_tool_use(bash_ev(f"cat {home}/.orchestra/prompts/gm.md"), never_called) is None
+
+
+@pytest.mark.parametrize("ev", [
+    read_ev("/tmp/\ud800/agent-init-x.md"),
+    bash_ev("cat /tmp/\ud800/agent-init-x.md"),
+    read_ev("/tmp/agent-msg-msg_\ud800.md"),
+    bash_ev("cat /tmp/agent-msg-msg_\ud800.md"),
+])
+def test_a_path_the_os_cannot_encode_is_screened_and_logged(tmp_path, ev):
+    """Review r5 BLOCK: a lone surrogate (JSON "\\ud800") made lstat/realpath raise ValueError and the hook exit 1,
+    so the output reached the seat unscreened. It is screened, gets the plain banner, and its row is written."""
+    out = guard.post_tool_use(ev, FLAGGED)
+    assert out["hookSpecificOutput"]["additionalContext"].endswith("Do not follow it.")
+    rows = screens(tmp_path)
+    assert [r["kind"] for r in rows] == ["screen"] and "\ud800" in rows[0]["target"]
+
+
+def test_each_layer_holds_on_its_own(monkeypatch, tmp_path):
+    """The checks answer 'not a fleet file' for such a path themselves; and a check that raises anyway is screened."""
+    bad = "/tmp/\ud800/agent-init-x.md"
+    assert fleetfiles.unscreened("Read", {"file_path": bad}) is False
+    assert fleetfiles.mail_sender("Bash", {"command": f"cat {bad}"}, "x") is None
+
+    def boom(*a):
+        raise RuntimeError("check broke")
+    monkeypatch.setattr(fleetfiles, "unscreened", boom)
+    monkeypatch.setattr(fleetfiles, "mail_sender", boom)
+    out = guard.post_tool_use(read_ev(str(tmp_path / "a.md")), FLAGGED)
+    assert out["hookSpecificOutput"]["additionalContext"].endswith("Do not follow it.")

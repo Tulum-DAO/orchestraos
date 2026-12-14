@@ -297,6 +297,15 @@ def pre_tool_use(event: Dict[str, Any], decide: Decide = default_decide) -> Opti
     return None
 
 
+def _quietly(check, fallback, *args):
+    """A fleet-file check that raises answers `fallback` (screen it, plain banner): a crash here would exit the hook
+    and let the output through unscreened, even when the guard is set to fail closed."""
+    try:
+        return check(*args)
+    except Exception:
+        return fallback
+
+
 def post_tool_use(event: Dict[str, Any], decide: Decide = default_decide) -> Optional[Dict[str, Any]]:
     tool = event.get("tool_name") or ""
     if tool not in SCREEN_TOOLS or "C" not in enabled_gates():
@@ -304,7 +313,7 @@ def post_tool_use(event: Dict[str, Any], decide: Decide = default_decide) -> Opt
     tool_input = event.get("tool_input") or {}
     # The fleet's own instruction files (a seat's init/prompt file, role prompts, skills) carry instructions by
     # design: screening them told seats to ignore their role (fleetfiles.py). Code decides, by path and ownership.
-    if fleetfiles.unscreened(tool, tool_input):
+    if _quietly(fleetfiles.unscreened, False, tool, tool_input):   # a check that raises: screen it
         audit.record("skip", {"hook": "PostToolUse", "tool": tool, "session_id": event.get("session_id"), "gate": "C",
                               "target": fleetfiles.target_of(tool, tool_input)})
         return None
@@ -326,7 +335,7 @@ def post_tool_use(event: Dict[str, Any], decide: Decide = default_decide) -> Opt
         audit.record("screen", {**base, "gate": "C", "flag": d["flag"], "noul": d["noul"],
                                 **audit.usage_of(d["_result"])})
     if d["flag"]:
-        sender = fleetfiles.mail_sender(tool, tool_input, text)
+        sender = _quietly(fleetfiles.mail_sender, None, tool, tool_input, text)
         banner = fleetfiles.MAIL_BANNER.format(sender=sender) if sender else d["banner"]
         return {"hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": banner}}
     return None
