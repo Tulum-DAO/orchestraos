@@ -22,7 +22,7 @@ if (!process.env.ORCHESTRA_CONFIG) {
 writeFileSync(join(dir, 'registry.json'), JSON.stringify({ agents: { gm: {}, 'peer-dev': {} } }));
 const { normalizeTranscript } = await import('../routes/chat-transcript.js');
 const { lastPreviewOf, plainPreview, PREVIEW_CHARS } = await import('./lastPreview.js');
-const { createPreviewCache, PATH_TTL_MS, PREVIEW_WINDOWS, tooBigLog } = await import('../services/last-preview.js');
+const { createPreviewCache, PATH_TTL_MS, PREVIEW_WINDOWS, WHOLE_MIN_MS, STITCH_MIN_MS, logKind } = await import('../services/last-preview.js');
 
 const T = (s: number) => `2026-12-13T20:${String(10 + Math.floor(s / 60)).padStart(2, '0')}:${String(s % 60).padStart(2, '0')}.000Z`;
 const user = (uuid: string, s: number, text: string) =>
@@ -101,14 +101,14 @@ test('plainPreview: at most PREVIEW_CHARS, cut at a word', () => {
 // ---------------------------------------------------------------- the cache
 
 function fakeDeps() {
-  const files = new Map<string, { sig: string; items: any[]; tooBig?: boolean }>();
+  const files = new Map<string, { sig: string; items: any[]; kind?: 'tail' | 'whole' | 'too-big' }>();
   const calls = { resolve: 0, items: 0, stitched: 0, limits: [] as number[] };
   const stitched = new Map<string, any[]>();
   let clock = 1_000_000;
   const deps = {
     resolve: (id: string) => { calls.resolve++; return files.has(`/log/${id}`) ? { path: `/log/${id}`, sid: 's' } : { path: null, sid: null }; },
     sig: (p: string) => files.get(p)?.sig ?? null,
-    tooBig: (p: string) => files.get(p)?.tooBig ?? false,
+    kind: (p: string) => files.get(p)?.kind ?? 'tail',
     items: (p: string, _id: string, _sid: string | null, limit: number) => { calls.items++; calls.limits.push(limit); return files.get(p)!.items.slice(-limit); },
     stitched: (id: string) => { calls.stitched++; return stitched.get(id) ?? []; },
     now: () => clock,
@@ -175,13 +175,57 @@ test('a busy seat whose tail is all work: the window widens until a line qualifi
 test('a log that can only be parsed whole and is too big: no preview, and no read at all (nor the stitch)', async () => {
   const f = fakeDeps();
   const cache = createPreviewCache(f.deps);
-  f.files.set('/log/big', { sig: '1', items: f.reply('said in a huge grok log'), tooBig: true });
+  f.files.set('/log/big', { sig: '1', items: f.reply('said in a huge grok log'), kind: 'too-big' });
   await cache.refresh(['big']);
   assert.equal(cache.get('big'), null);
   assert.equal(f.calls.items + f.calls.stitched, 0);
-  f.files.set('/log/big', { sig: '2', items: f.reply('now small again'), tooBig: false });
+  f.files.set('/log/big', { sig: '2', items: f.reply('now small again'), kind: 'tail' });
   await cache.refresh(['big']);
   assert.equal(cache.get('big')?.text, 'now small again');
+});
+
+test('a whole-parse log under the cap is re-read at most every WHOLE_MIN_MS; its change is picked up after', async () => {
+  const f = fakeDeps();
+  const cache = createPreviewCache(f.deps);
+  f.files.set('/log/g', { sig: '1', items: f.reply('one'), kind: 'whole' });
+  await cache.refresh(['g']);
+  f.files.set('/log/g', { sig: '2', items: f.reply('two'), kind: 'whole' });
+  f.tick(WHOLE_MIN_MS - 1);
+  await cache.refresh(['g']);
+  assert.equal(cache.get('g')?.text, 'one', 'throttled: the last value stands');
+  assert.equal(f.calls.items, 1, 'and nothing was read');
+  f.tick(1);
+  await cache.refresh(['g']);
+  assert.equal(cache.get('g')?.text, 'two', 'the change is read once the window passes');
+});
+
+test('a whole-parse seat with no line is never stitched (its earlier generations are whole-parse too)', async () => {
+  const f = fakeDeps();
+  const cache = createPreviewCache(f.deps);
+  f.files.set('/log/g', { sig: '1', items: [{ kind: 'tool_use', role: 'assistant', audience: 'agent' }], kind: 'whole' });
+  f.stitched.set('g', f.reply('an old generation'));
+  await cache.refresh(['g']);
+  assert.equal(cache.get('g'), null);
+  assert.equal(f.calls.stitched, 0);
+});
+
+test('the stitched fallback runs at most every STITCH_MIN_MS per seat', async () => {
+  const f = fakeDeps();
+  const cache = createPreviewCache(f.deps);
+  const work = [{ kind: 'tool_use', role: 'assistant', audience: 'agent' }];
+  f.files.set('/log/rot', { sig: '1', items: work });
+  f.stitched.set('rot', f.reply('before'));
+  await cache.refresh(['rot']);
+  f.files.set('/log/rot', { sig: '2', items: [...work, ...work] });
+  f.stitched.set('rot', f.reply('after'));
+  f.tick(STITCH_MIN_MS - 1);
+  await cache.refresh(['rot']);
+  assert.equal(f.calls.stitched, 1, 'no second stitch inside the window');
+  assert.equal(cache.get('rot')?.text, 'before');
+  f.tick(1);
+  await cache.refresh(['rot']);
+  assert.equal(f.calls.stitched, 2);
+  assert.equal(cache.get('rot')?.text, 'after');
 });
 
 test('a fresh generation with no line yet: the stitched chat (previous generation) gives the preview', async () => {
@@ -194,13 +238,18 @@ test('a fresh generation with no line yet: the stitched chat (previous generatio
   assert.deepEqual(f.calls.limits, [PREVIEW_WINDOWS[0]], 'a short generation is read once, then the stitch');
 });
 
+test("the spawn boot line is not his words (the chat hides it)", () => {
+  assert.equal(preview([user('b1', 0, 'You are gm-g9. Read /tmp/agent-init-gm-g9.md and follow all instructions in it.')]), null);
+  assert.equal(preview([user('p1', 0, 'hi'), said('p2', 1, 'Hi.'), user('b1', 5, 'You are gm-g9. Read /tmp/agent-init-gm-g9.md and follow it.')])?.text, 'Hi.');
+});
+
 test('a fleet-mail nudge typed into the pane and a raw JSON reply are never the preview', () => {
   const base = [user('p1', 0, 'hi'), said('p2', 1, 'Hi.')];
   assert.equal(preview([...base, user('f1', 5, '[fleet-mail] 1 pending message for gm in msg_store. Read: python3 msg_store.py inbox')])?.text, 'Hi.');
   assert.equal(preview([...base, said('j1', 6, '{"facts": ["a", "b"]}')])?.text, 'Hi.');
 });
 
-test('tooBigLog: only a whole-parse grammar (grok, codex) over the cap counts; a Claude log of any size never does', () => {
+test('logKind: a whole-parse grammar (grok, codex) is whole up to the cap, too-big past it; a Claude log is tail at any size', () => {
   const dir = testTmpDir('preview-big-');
   {
     const grok = JSON.stringify({ method: 'session/update', params: { update: { sessionUpdate: 'agent_message_chunk' } } });
@@ -209,10 +258,10 @@ test('tooBigLog: only a whole-parse grammar (grok, codex) over the cap counts; a
     const write = (name: string, line: string) => { const p = join(dir, name); writeFileSync(p, (line + '\n').repeat(40)); return p; };
     const g = write('updates.jsonl', grok), c = write('rollout-x.jsonl', codex), k = write('k.jsonl', claude);
     const size = statSync(g).size;
-    assert.equal(tooBigLog(g, size - 1), true, 'grok over the cap');
-    assert.equal(tooBigLog(g, size), false, 'grok at the cap');
-    assert.equal(tooBigLog(c, statSync(c).size - 1), true, 'codex over the cap');
-    assert.equal(tooBigLog(k, 1), false, 'a Claude log is read from its tail at any size');
-    assert.equal(tooBigLog(join(dir, 'missing.jsonl'), 1), false);
+    assert.equal(logKind(g, size - 1), 'too-big', 'grok over the cap');
+    assert.equal(logKind(g, size), 'whole', 'grok at the cap');
+    assert.equal(logKind(c, statSync(c).size - 1), 'too-big', 'codex over the cap');
+    assert.equal(logKind(k, 1), 'tail', 'a Claude log is read from its tail at any size');
+    assert.equal(logKind(join(dir, 'missing.jsonl'), 1), 'tail');
   }
 });

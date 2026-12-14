@@ -22,6 +22,8 @@ const ACK_MARKER = '⤷ continuing';
 const COMMAND_ROW = /^(?:<command-name>|<local-command-std(?:out|err)>|Caveat: The messages below were generated)/;
 /** Lines the fleet types into a pane that the chat's machine rules do not name: the mailbox nudge. */
 const FLEET_LINE = /^\[fleet-mail\] /;
+/** The spawn boot line ("You are X. Read /tmp/agent-init-X.md ..."): the chat hides it (chat-transcript.ts BOOT_LINE). */
+const BOOT_LINE = /^You are [\w.-]+\. Read \/tmp\/agent-init-[\w.-]+\.md\b/;
 
 /** A reply that is one raw JSON object or array (a service seat's output): never a preview. */
 function rawJson(text: string): boolean {
@@ -62,7 +64,7 @@ export function plainPreview(text: string): string {
 function personText(it: any): string | null {
   if (it.is_system || it.wake || it.reaction_wake || it.voice_said || it.machine) return null;
   const text = String(it.text ?? '');
-  if (FLEET_LINE.test(text.trimStart())) return null;
+  if (FLEET_LINE.test(text.trimStart()) || BOOT_LINE.test(text.trimStart())) return null;
   if (it.via) return text;                                    // his words relayed (Arturo): his line, by design
   if (mailSender(text) !== null || COMMAND_ROW.test(text.trimStart())) return null;
   if (it.mid_turn && !it.queued) return null;                 // a job's notice inside a turn

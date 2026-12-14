@@ -50,6 +50,9 @@ const STEPS_FILE =
 export const STEP_FRESH_S = 60;
 
 const clients = new Set<Response>();
+/** Per client: which seats' last_preview it may read (the caller's scope, as GET /api/agents applies it, taken when it
+ *  connected). A client with none gets no preview at all: the stream is one broadcast, the text is not. */
+const previewScope = new Map<Response, (id: string) => boolean>();
 // last broadcast status per seat, so we only push actual transitions.
 const lastStatus = new Map<string, string>();
 let watcher: ReturnType<typeof chokidar.watch> | null = null;
@@ -89,7 +92,10 @@ let previewSource: PreviewSource | null = null;
 export function setPreviewSource(src: PreviewSource | null): void { previewSource = src; }
 /** A working seat's preview is re-read at most this often (a status change re-reads it at once). */
 export const PREVIEW_POKE_MS = 5_000;
+/** After a status change the seat keeps being re-read this long: the final reply can land after the first re-read. */
+export const PREVIEW_SETTLE_MS = 15_000;
 const previewPokedAt = new Map<string, number>();
+const statusMovedAt = new Map<string, number>();
 let lastGatewayFp = new Map<string, string>();
 let lastGatewayEvents: LiveEvent[] = [];
 
@@ -126,8 +132,32 @@ function writeFlushed(res: Response, payload: string): void {
   }
 }
 
+/** The event as this client may see it: without last_preview for a seat outside its scope (or with no scope). */
+function scopedFor(res: Response, ev: LiveEvent): LiveEvent {
+  if (ev.last_preview === undefined) return ev;
+  const canSee = previewScope.get(res);
+  let ok = false;
+  try { ok = !!canSee && canSee(ev.id || ev.seat); } catch { ok = false; }
+  if (ok) return ev;
+  const { last_preview: _hidden, ...rest } = ev;
+  return rest;
+}
+
+/** One seat's status event to every client, each with only what its scope allows. */
+function sendStatus(ev: LiveEvent): void {
+  if (ev.last_preview === undefined) { send(`event: status\ndata: ${JSON.stringify(ev)}\n\n`); return; }
+  for (const client of clients) {
+    try {
+      client.write(`event: status\ndata: ${JSON.stringify(scopedFor(client, ev))}\n\n`);
+    } catch {
+      clients.delete(client);
+      previewScope.delete(client);
+    }
+  }
+}
+
 function writeSnapshotChunks(res: Response, seats: LiveEvent[]): void {
-  const chunks = snapshotChunks(seats, SNAPSHOT_CHUNK);
+  const chunks = snapshotChunks(seats.map((ev) => scopedFor(res, ev)), SNAPSHOT_CHUNK);
   for (const chunk of chunks) {
     writeFlushed(res, `event: snapshot\ndata: ${JSON.stringify({ seats: chunk, partial: true })}\n\n`);
   }
@@ -311,13 +341,18 @@ async function pollGatewayOnce(): Promise<void> {
         ev.context_left_pct = prev.context_left_pct;
       }
       if (!ev.context_pct && prev?.context_pct) ev.context_pct = prev.context_pct;
-      if (previewSource) {
-        // What the cache holds now; a seat whose status moved (a reply landed, a message went in), or that is working,
-        // is re-read in the background and its new line goes out on a later tick.
-        const key = ev.id || session;
+      if (previewSource && ev.id) {
+        // Keyed by the agent id, as GET /api/agents keys it (a row without one carries no preview, rather than a
+        // different seat key's null). What the cache holds now; a seat whose status moved (a reply landed, a message
+        // went in), that is working, or that moved in the last PREVIEW_SETTLE_MS, is re-read in the background and its
+        // new line goes out on a later tick.
+        const key = ev.id;
         ev.last_preview = previewSource.get(key);
         const pokedAt = previewPokedAt.get(key) ?? 0;
-        if (!prev || prev.status !== st.state || (st.state !== 'idle' && now - pokedAt >= PREVIEW_POKE_MS)) {
+        const moved = !prev || prev.status !== st.state;
+        if (moved) statusMovedAt.set(key, now);
+        const settling = now - (statusMovedAt.get(key) ?? 0) < PREVIEW_SETTLE_MS;
+        if (moved || ((st.state !== 'idle' || settling) && now - pokedAt >= PREVIEW_POKE_MS)) {
           poke.push(key);
           previewPokedAt.set(key, now);
         }
@@ -338,9 +373,7 @@ async function pollGatewayOnce(): Promise<void> {
       events.push(ev);
       const fp = fingerprint(ev);
       nextFp.set(session, fp);
-      if (lastGatewayFp.get(session) !== fp) {
-        send(`event: status\ndata: ${JSON.stringify(ev)}\n\n`);
-      }
+      if (lastGatewayFp.get(session) !== fp) sendStatus(ev);
     }
     for (const session of Array.from(lastGatewayFp.keys())) {
       if (!nextFp.has(session)) send(`event: gone\ndata: ${JSON.stringify({ seat: session })}\n\n`);
@@ -513,8 +546,10 @@ export function initStatusStream(): void {
 }
 
 /** Attach an SSE client and immediately hand it the current seats in small chunks (not one 82-seat frame). */
-export function addStatusSSEClient(res: Response): void {
+/** `canSee`: which seats' last_preview this client may read (server.ts passes the caller's agent scope). */
+export function addStatusSSEClient(res: Response, canSee?: (id: string) => boolean): void {
   clients.add(res);
+  if (canSee) previewScope.set(res, canSee);
   try {
     const snapshot: LiveEvent[] = lastGatewayEvents.length
       ? lastGatewayEvents
@@ -531,6 +566,7 @@ export function addStatusSSEClient(res: Response): void {
   if (!lastGatewayEvents.length) void pollGatewayOnce();
   res.on('close', () => {
     clients.delete(res);
+    previewScope.delete(res);
   });
 }
 

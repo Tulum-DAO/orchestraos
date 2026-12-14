@@ -11,7 +11,10 @@
  *
  * Only a Claude log can be read from its tail. A Grok, Codex or Antigravity log is parsed WHOLE on every change (the
  * log cache cannot chunk or append those grammars): a 100 MB grok session took ~3.5 s of the API's one thread per
- * refresh, and it grows all day. Above PREVIEW_WHOLE_MAX_BYTES such a seat has no preview (null) rather than stall the API.
+ * refresh, about 35 ms a MB, and it grows all day. So such a log is re-read at most every WHOLE_MIN_MS, never past
+ * PREVIEW_WHOLE_MAX_BYTES (null: no preview rather than a stalled API), and never stitched across generations. The
+ * stitched fallback (which reads earlier generations) runs at most every STITCH_MIN_MS per seat. A throttled seat
+ * keeps its last value and is read again on a later pass.
  */
 import { closeSync, openSync, readSync, statSync } from 'fs';
 import { chatItemsFor, looksLikeCodex, looksLikeGrok, normalizeTranscriptFile, resolveTranscriptPath } from '../routes/chat-transcript.js';
@@ -22,13 +25,17 @@ export const PATH_TTL_MS = 60_000;
 /** Shown items read off the end of a chat to find its newest conversation line, widened while none qualifies. */
 export const PREVIEW_WINDOWS = [60, 400, 2000] as const;
 /** A log that can only be parsed whole is previewed up to this size; above it, null (see the header). */
-export const PREVIEW_WHOLE_MAX_BYTES = 16 * 1024 * 1024;
+export const PREVIEW_WHOLE_MAX_BYTES = 4 * 1024 * 1024;
+/** A whole-parse log is re-read at most this often (at the cap: ~140 ms each, under 0.5 % of the thread). */
+export const WHOLE_MIN_MS = 30_000;
+/** The stitched fallback runs at most this often per seat. */
+export const STITCH_MIN_MS = 60_000;
 
 export interface PreviewDeps {
   resolve: (agentId: string) => { path: string | null; sid: string | null };
   sig: (path: string) => string | null;
-  /** True when this log can only be parsed whole and weighs more than PREVIEW_WHOLE_MAX_BYTES. */
-  tooBig: (path: string) => boolean;
+  /** How this log can be read: from its tail, only whole, or not at all (whole-parse and over the cap). */
+  kind: (path: string) => LogKind;
   items: (path: string, agentId: string, sid: string | null, limit: number) => readonly any[];
   stitched: (agentId: string, limit: number) => readonly any[];
   now: () => number;
@@ -40,14 +47,15 @@ const realDeps: PreviewDeps = {
   items: (path, agentId, sid, limit) =>
     normalizeTranscriptFile(path, agentId, sid, limit, path.includes('antigravity-cli'), false, false, false, true).items,
   stitched: (agentId, limit) => chatItemsFor(agentId, limit),
-  tooBig: (path) => tooBigLog(path),
+  kind: (path) => logKind(path),
   now: () => Date.now(),
 };
 
-/** True when this log can only be parsed whole and weighs more than `max` bytes. */
-export function tooBigLog(path: string, max = PREVIEW_WHOLE_MAX_BYTES): boolean {
-  try { if (statSync(path).size <= max) return false; } catch { return false; }
-  return wholeOnly(path);
+export type LogKind = 'tail' | 'whole' | 'too-big';
+/** 'tail' for a Claude log (any size), 'whole' for a whole-parse grammar up to `max` bytes, 'too-big' past it. */
+export function logKind(path: string, max = PREVIEW_WHOLE_MAX_BYTES): LogKind {
+  if (!wholeOnly(path)) return 'tail';
+  try { return statSync(path).size > max ? 'too-big' : 'whole'; } catch { return 'whole'; }
 }
 
 /** Whether a log's grammar can only be parsed whole, judged once per path from its first 64 KB (the parser's own test). */
@@ -66,20 +74,27 @@ function wholeOnly(path: string): boolean {
   return whole;
 }
 
-interface Entry { path: string | null; sid: string | null; resolvedAt: number; sig: string | null; value: LastPreview | null }
+interface Entry {
+  path: string | null; sid: string | null; resolvedAt: number; sig: string | null; value: LastPreview | null;
+  readAt: number; stitchedAt: number;
+}
 
 export function createPreviewCache(deps: PreviewDeps = realDeps) {
   const entries = new Map<string, Entry>();
   let running: Promise<void> | null = null;
   const queued = new Set<string>();
 
-  function previewFrom(path: string, agentId: string, sid: string | null): LastPreview | null {
+  /** The preview, or undefined when only the (throttled) stitch could tell: keep the last value, try again later. */
+  function previewFrom(e: Entry, agentId: string, kind: LogKind, now: number): LastPreview | null | undefined {
     for (const limit of PREVIEW_WINDOWS) {
-      const items = deps.items(path, agentId, sid, limit);
+      const items = deps.items(e.path!, agentId, e.sid, limit);
       const found = lastPreviewOf(items);
       if (found) return found;
       if (items.length < limit) break;      // the whole generation read: nothing in it qualifies
     }
+    if (kind !== 'tail') return null;       // earlier generations of a whole-parse seat are whole-parse too
+    if (now - e.stitchedAt < STITCH_MIN_MS) return undefined;
+    e.stitchedAt = now;
     return lastPreviewOf(deps.stitched(agentId, PREVIEW_WINDOWS[1]));
   }
 
@@ -88,14 +103,21 @@ export function createPreviewCache(deps: PreviewDeps = realDeps) {
     let e = entries.get(agentId);
     if (!e || now - e.resolvedAt >= PATH_TTL_MS || (e.path && deps.sig(e.path) === null)) {
       const r = deps.resolve(agentId);
-      e = { path: r.path, sid: r.sid, resolvedAt: now, sig: e?.path === r.path ? e.sig : null, value: e?.value ?? null };
+      e = { path: r.path, sid: r.sid, resolvedAt: now, sig: e?.path === r.path ? e.sig : null, value: e?.value ?? null,
+            readAt: e?.readAt ?? 0, stitchedAt: e?.stitchedAt ?? 0 };
       entries.set(agentId, e);
     }
     if (!e.path) { e.sig = null; e.value = null; return; }
     const sig = deps.sig(e.path);
     if (sig === null) { e.sig = null; e.value = null; return; }
     if (sig === e.sig) return;
-    e.value = deps.tooBig(e.path) ? null : previewFrom(e.path, agentId, e.sid);
+    const kind = deps.kind(e.path);
+    if (kind === 'too-big') { e.value = null; e.sig = sig; return; }
+    if (kind === 'whole' && now - e.readAt < WHOLE_MIN_MS) return;    // throttled: the sig stays old, a later pass reads it
+    e.readAt = now;
+    const v = previewFrom(e, agentId, kind, now);
+    if (v === undefined) return;                                        // the stitch is throttled: same, later
+    e.value = v;
     e.sig = sig;
   }
 
