@@ -552,8 +552,10 @@ export function addStatusSSEClient(res: Response, canSee?: (id: string) => boole
   clients.add(res);
   if (canSee) previewScope.set(res, canSee);
   try {
+    // The last poll's rows, with each seat's preview read fresh from the warm map: the poller pauses while no client is
+    // connected, so after a gap those rows can predate the cache (every seat null, then filled ~1 s later).
     const snapshot: LiveEvent[] = lastGatewayEvents.length
-      ? lastGatewayEvents
+      ? lastGatewayEvents.map((ev) => (previewSource && ev.id ? { ...ev, last_preview: previewSource.get(ev.id) } : ev))
       : Object.entries(readSeats())
         .filter(([, i]) => i && typeof i.status === 'string' && i.status)
         .map(([seat, i]) => ({ seat, status: i.status as string, ts: i.ts ?? null, runtime: i.runtime ?? null }));

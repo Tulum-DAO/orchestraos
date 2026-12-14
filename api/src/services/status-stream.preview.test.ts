@@ -101,6 +101,14 @@ test('a seat row carries last_preview; a new line goes out on the next tick; the
   assert.ok(JSON.stringify([other.frames, bare.frames, lateOut.frames]).indexOf('checks pass') === -1, 'the text never reaches them');
 });
 
+test('a client connecting after the last poll gets the CURRENT preview in its snapshot, not the poll-time one', async () => {
+  held.set('p1', { text: 'newer than the last poll', at: '2026-12-13T20:05:00.000Z', from: 'agent' });
+  const late = client();
+  stream.addStatusSSEClient(late.res, () => true);
+  const seat = framesOf(late.frames, 'snapshot').flatMap((f: any) => f.seats).find((e: any) => e.seat === 'p1');
+  assert.equal(seat.last_preview.text, 'newer than the last poll');
+});
+
 test('a gateway row with no agent id carries no preview (the list keys by agent id; no competing null)', async () => {
   noId = true;
   held.set('p1', { text: 'x', at: null, from: 'agent' });
