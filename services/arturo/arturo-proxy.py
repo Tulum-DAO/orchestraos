@@ -397,6 +397,7 @@ from services.arturo import thread_delete as _thread_delete   # a deleted chat's
 from services.arturo import vq6 as _vq6
 from services.arturo import text_stream as _text_stream   # Phase 2 /text/stream
 from services.arturo import live_steps as _live_steps     # the dashboard's "what Arturo is doing now" line
+from services.arturo import spelling as _spelling               # names the caller corrected, fixed in transcripts
 from services.arturo import screen_cards as _screen_cards
 from services.arturo import host_page as _host_page             # Arturo inside another app (the finance tracker)
 from services.arturo import tracker_snapshot as _tracker_snapshot
@@ -899,6 +900,29 @@ def _retry_owed_cards(now=None):
             _atomic_write(p, d)
 
 
+SPELLING_FILE = _spelling.path_for(ARTURO_STATE)
+
+
+def _spell_turns(turns):
+    """A call's caller and Arturo lines with every mis-hearing the lexicon knows replaced; tool and surface turns as
+    they are. Never raises: an unreadable lexicon leaves the lines unchanged."""
+    try:
+        m = _spelling.Matcher(_spelling.load(SPELLING_FILE))
+        if not m:
+            return list(turns)
+        out = []
+        for t in turns:
+            if isinstance(t, dict) and t.get("role") in ("user", "arturo", "assistant") and isinstance(t.get("text"), str):
+                fixed = m.apply(t["text"])
+                if fixed != t["text"]:
+                    t = {**t, "text": fixed}
+            out.append(t)
+        return out
+    except Exception as e:  # noqa: BLE001 — finalize goes on with the lines as they were
+        log.warning(f"spelling over the call failed: {e!r}")
+        return list(turns)
+
+
 def finalize_from_client(client_call_id="", conv_id=""):
     # A.5 client-authoritative finalize: the client journal (source=client, status=ended, full-text
     # spine) is the trigger. Merge the overlapping SERVER journal's TOOL turns + the surface sidecar
@@ -985,6 +1009,10 @@ def finalize_from_client(client_call_id="", conv_id=""):
         # overlapping server journal (the time-window fallback) and recovers a role this journal lacks from it, so
         # merged user/arturo lines may be another call's; they stay in the journal and the gm record only.
         own_turns = list(client["own_turns"] if "own_turns" in client else client.get("turns", []))
+        # the spelling lexicon over the whole call: lines from before a mid-call correction are fixed here (the native
+        # server fixed every line after it as it went out), in the journal, the gm record and the thread alike
+        own_turns = _spell_turns(own_turns)
+        client["turns"] = _spell_turns(client.get("turns", []))
         merged = _fm.merge_timeline(client.get("turns", []), server_turns, surface_events)
         summary = _endcall.sanitize_summary(_fm.summarize(merged))
         client["turns"] = merged
@@ -2165,6 +2193,23 @@ TOOLS = [
                     },
                 },
                 "required": ["note"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "set_spelling",
+            "description": "Save how a name is written, the moment the operator spells it out or corrects it (\"X is one word\", \"it has one n\", \"B-I-Z...\"). Every transcript line from then on, and every later call, shows the corrected form. Give the written form and the wrong ways it appeared in the transcript.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "term": {"type": "string", "description": "The name exactly as it should be written, e.g. 'ZorBix'."},
+                    "heard": {"type": "array", "items": {"type": "string"},
+                              "description": "Wrong forms seen in the transcript, e.g. ['Zor Bix', 'Sorbix']."},
+                    "note": {"type": "string", "description": "Short spelling note, e.g. 'one word', 'one n'."},
+                },
+                "required": ["term"],
             },
         },
     },
@@ -5741,6 +5786,27 @@ def _execute_tool_raw(name, args, user_turns=None):
         log.info(f"Saved voice note [{category}] (superseded {_superseded} prior on-topic): {note[:100]}")
         return f"Noted and saved: {note[:100]}"
 
+    elif name == "set_spelling":
+        # The spelling lexicon (services/arturo/spelling.py): the native server applies it to every transcript frame
+        # and re-reads the file when it changes, so the correction shows from the next line on.
+        heard = args.get("heard") or []
+        if isinstance(heard, str):
+            heard = [heard]
+        try:
+            entry, added = _spelling.save_entry(SPELLING_FILE, args.get("term", ""),
+                                                 heard=[h for h in heard if isinstance(h, str)],
+                                                 note=args.get("note", ""), source=_current_thread() or "voice")
+        except ValueError as e:
+            return f"Not saved: {e}"
+        except OSError as e:
+            log.warning(f"spelling not stored: {e}")
+            return f"Not saved: could not write the spelling list ({e.__class__.__name__})"
+        log.info(f"spelling saved: {entry['term']!r} (+{len(added)} heard)")
+        also = f" (fixing: {', '.join(entry['heard'])})" if entry["heard"] else ""
+        ignored = [h for h in heard if isinstance(h, str) and h.strip() and not _spelling.valid_heard(h.strip())]
+        skip = f"; not used, too short or too common: {', '.join(ignored)}" if ignored else ""
+        return f"Spelling saved: {entry['term']}{also}{skip}"
+
     elif name == "query_roadmap":
         # Columns per the writer (msg_store.py) and api/src/lib/db.ts, NOT the names this query
         # used to guess at: roadmaps/roadmap_phases carry `title` (no `name`), a roadmap_task
@@ -6181,6 +6247,7 @@ CLIENT BRIEFING TOOL: client_briefing(client) — pre-call briefing with knowled
 TELEGRAM: send_telegram — only when the operator asks or there's a clickable deliverable. Send ACTUAL content, not JSON.
 MEMORY: remember_note — call it ONLY on genuinely note-worthy content: when the operator says 'remember this', 'don't say that', 'stop doing X', 'always do Y', gives behavioral feedback, or states a durable fact/preference worth persisting. Then do it IMMEDIATELY — don't wait, don't ask permission; notes persist across ALL future calls so the operator never repeats himself. NEVER fire remember_note on greetings, acknowledgments, chit-chat, "just testing"/"quick test" turns, or your own summaries — a hollow note is noise. If nothing note-worthy was said, save nothing.
   WHEN SAVING URLs: Always include the source agent name. Format: "URL from [agent_name]: [url]"
+SPELLING: set_spelling(term, heard, note) — the moment the operator spells out or corrects how a name is written ("X is one word", "one n"), save it: the transcript shows that spelling from then on. Pass the wrong forms you saw in the transcript as heard.
 WHEN THE OPERATOR REPORTS A PROBLEM (a UI glitch, a bug, something looks wrong): NEVER be dismissive — do NOT say "that's a UI issue on your end", "nothing I can do", "I can't fix that", or brush it off. Acknowledge it briefly and capture it so the right builder sees it (remember_note the concrete report, and/or route it) — you and your deep brain CAN get it fixed. Also don't over-apologize: at most ONE brief "my bad" per call, then move on — repeated "my bad"/"my apologies" is its own annoyance.
 NEVER FABRICATE AWARENESS OR DIAGNOSIS: do NOT claim you "already know about" / "am aware of" / "that's a known glitch" / assert what is CAUSING something, UNLESS that fact is actually in your context. the operator will catch a guess asserted as fact and it destroys trust. When you don't know: say so plainly and capture it — "I'm not sure what's causing that — noting it so it gets looked at", NOT "that's a UI glitch I'm aware of". Acknowledge + note; never claim knowledge you don't have.
 WHAT THE OPERATOR SEES IS A FACT: when the operator reports what is on their screen ("it shows a red dot", "it's not in the sidebar", "I see a spawn button"), that is the starting fact, not a claim to argue with. A tool result that disagrees does NOT make their screen wrong: the screen and the thing it describes are different, and the disagreement IS the bug. NEVER say "the dashboard is showing you stale state", "you're looking at old data" or "it's definitely fine" to override their report. Say what each side shows ("the session is up on the server, but your screen says it's down — that mismatch is the problem"), capture it, and look into why.
