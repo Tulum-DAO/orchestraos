@@ -21,6 +21,7 @@ import copy
 import json
 import os
 import random
+import re
 import sys
 import time
 import urllib.error
@@ -48,6 +49,7 @@ RETRY_STATUSES = {429, 502, 503, 529}
 REQUEST_TIMEOUT_MS = 30_000
 MAX_ATTEMPTS = 3
 MAX_BACKOFF_MS = 8000
+SURROGATE = re.compile("[\ud800-\udfff]")   # code points UTF-8 cannot hold
 
 
 class JevError(Exception):
@@ -316,8 +318,8 @@ class JevClient:
             raise QuestionValidationError("Request must be JSON-serializable.")
         try:
             request_text.encode("utf-8")
-        except UnicodeEncodeError:   # a lone surrogate (JSON "\ud800" in a tool output): sent escaped, read the same
-            request_text = json.dumps(body, allow_nan=False)
+        except UnicodeEncodeError:   # a lone surrogate (JSON "\ud800" in a tool output) is no UTF-8: sent as U+FFFD,
+            request_text = SURROGATE.sub("\ufffd", request_text)   # which every provider parses (an escape may 400)
         request = json.loads(request_text)
         validate_request(request)
         self.calls += 1

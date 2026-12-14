@@ -115,8 +115,11 @@ WRITE_CONTENT_CHARS = 4000
 def inside_root(path: str, root: str) -> bool:
     """Code decides paths. Symlinks are resolved so a link cannot smuggle a write out."""
     target = path if os.path.isabs(path) else os.path.join(root, path)
-    real_root = os.path.realpath(root)
-    real_target = os.path.realpath(target)
+    try:
+        real_root = os.path.realpath(root)
+        real_target = os.path.realpath(target)
+    except (OSError, ValueError):   # a path the OS cannot encode (a lone surrogate, a NUL) is inside no root
+        return False
     rel = os.path.relpath(real_target, real_root)
     return rel != "." and not rel.startswith("..") and not os.path.isabs(rel)
 
@@ -223,7 +226,8 @@ def write_target(tool: str, tool_input: Dict[str, Any]) -> tuple:
         return str(tool_input.get("notebook_path") or ""), str(tool_input.get("new_source") or "")
     path = str(tool_input.get("file_path") or tool_input.get("path") or "")
     if tool == "MultiEdit":
-        content = "\n".join(str(e.get("new_string") or "") for e in tool_input.get("edits") or [] if isinstance(e, dict))
+        edits = tool_input.get("edits") if isinstance(tool_input.get("edits"), list) else []
+        content = "\n".join(str(e.get("new_string") or "") for e in edits if isinstance(e, dict))
     else:
         content = str(tool_input.get("content") if tool_input.get("content") is not None else tool_input.get("new_string") or "")
     return path, content

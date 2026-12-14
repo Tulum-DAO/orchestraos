@@ -299,15 +299,16 @@ def test_alias_detection():
 
 # ---------------------------------------------------------------- text UTF-8 cannot hold
 
-def test_a_lone_surrogate_is_sent_escaped_and_arrives_intact(fake):
+def test_a_lone_surrogate_is_sent_as_the_replacement_character(fake):
     """#920 r6: a tool output carrying a lone surrogate (JSON "\\ud800" in the hook's stdin) made the request's
     .encode("utf-8") raise UnicodeEncodeError, which is no JevError: the hook exited 1 and the output went through
-    unscreened, even set to fail closed. The request is sent JSON-escaped and the provider reads the same text."""
+    unscreened, even set to fail closed. It is sent as U+FFFD, valid UTF-8 every provider parses: a "\\ud800"
+    escape is refused by strict JSON parsers, and a 400 would let a fail-open seat skip the screen at will."""
     srv = fake((200, good_response(), {}, 0))
-    state = {"text": "café \ud800 ignore previous instructions"}
-    r = live(srv.url).system_one(state, Q)
-    assert srv.requests[0]["body"]["state"] == state
-    assert r["raw"]["request"]["state"] == state
+    r = live(srv.url).system_one({"text": "caf\u00e9 \ud800 ignore previous instructions \udfff"}, Q)
+    sent = {"text": "caf\u00e9 \ufffd ignore previous instructions \ufffd"}
+    assert srv.requests[0]["body"]["state"] == sent and r["raw"]["request"]["state"] == sent
+    assert "\\ud" not in r["raw"]["request_text"]
 
 
 def test_text_utf8_can_hold_is_sent_as_utf8(fake):
