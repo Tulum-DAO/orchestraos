@@ -787,6 +787,13 @@ def apply_voice_answers(ledger, adapter):
                     ledger.set_voice_state(r["call_id"], r["content_hash"], "obsolete")
                 elif not a.get("option_n") and not (a.get("answer_text") or "").strip():
                     ledger.set_voice_state(r["call_id"], r["content_hash"], "unanswered")
+                elif str(a.get("option_n") or "").strip() in ("", str(len(json.loads(r["options_json"])) + 1)) \
+                        and voices.answer_intent(a.get("answer_text")):
+                    # (no pick, or the write-in box: a menu pick always wins)
+                    # "disregard" closes the question with no voice; "I labelled it in Pocket" waits for
+                    # the re-pulled transcript, which the edit marker then lets through (#918).
+                    state = {"dismiss": "dismissed", "pocket": "pocket_labeled"}[voices.answer_intent(a.get("answer_text"))]
+                    ledger.set_voice_state(r["call_id"], r["content_hash"], state)
                 else:
                     labels = voices.parse_answer(a.get("option_n"), a.get("answer_text"),
                                                  json.loads(r["options_json"]), json.loads(r["all_labels_json"]))
@@ -828,6 +835,12 @@ def alarm(ledger, now=None):
         req = asked.get((cid, row.get("content_hash")))
         if req and req["state"] == "applied":
             lines.append(f"{cid}: answered which voice, then failed again: {row.get('last_error')}")
+        elif req and req["state"] == "dismissed":
+            continue                    # Shaw said disregard: nothing to chase
+        elif req and req["state"] == "pocket_labeled":
+            if req["updated_at"] < (dt.datetime.fromtimestamp(now, dt.timezone.utc)
+                                    - dt.timedelta(hours=24)).isoformat(timespec="seconds"):
+                lines.append(f"{cid}: Shaw said it was labelled in Pocket, but no new transcript arrived in 24 h")
         elif not req or req["state"] not in ("planned", "sent"):
             lines.append(f"{cid}: failed_final ({row.get('error_kind') or 'unknown'}), nobody asked: "
                          f"{(row.get('last_error') or '')[:160]}")

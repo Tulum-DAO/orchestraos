@@ -163,6 +163,25 @@ def batch_payload(rows, *, decide_by):
     return {"title": title, "summary": summary, "questions": [json.loads(r["question_json"]) for r in rows]}
 
 
+# Shaw's answers that are not a voice (gm msg_8119f1c0). A dismissal is the WHOLE answer; "labelled it in
+# Pocket" needs him as the one who did it (I / already / just ...), so "the labeled one is me: A" stays a pick.
+_DISMISS = re.compile(r"^\s*(?:disregard|dismiss|ignore|never\s*mind|skip)(?:\s+(?:it|this|that|these|them|all))?"
+                      r"\s*[.!]*\s*$", re.I)
+_POCKET = re.compile(r"^\s*(?:diari[sz]ed|labell?ed)\s*[.!]*\s*$"
+                     r"|\b(?:i|i'?ve|i\s+have|already|just)\b[^.]*?\b(?:diari[sz]ed|labell?ed)\b", re.I)
+
+
+def answer_intent(answer_text):
+    """'dismiss' for "disregard" and the like, 'pocket' for "I (already) diarized / labelled it in Pocket",
+    else None (read the answer as a voice pick)."""
+    text = (answer_text if isinstance(answer_text, str) else "").strip()
+    if _DISMISS.match(text):
+        return "dismiss"
+    if _POCKET.search(text):
+        return "pocket"
+    return None
+
+
 _SPLIT = re.compile(r"\s*(?:,|&|\+|/|\band\b)\s*", re.I)
 
 

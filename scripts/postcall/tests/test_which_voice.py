@@ -541,3 +541,67 @@ def test_the_edit_marker_and_the_labeled_tag_come_from_meta(tmp_path):
     assert load(owner_edited_at="2026-12-13T23:17:48+00:00") is True
     assert load(tags=["Labeled"]) is True
     assert load(tags=["ad"]) is False and load() is False
+
+
+# --- "disregard" and "I labelled it in Pocket" (gm msg_8119f1c0) -------------------------------------------
+
+def _set_updated(led, iso):
+    with sqlite3.connect(led.path) as c:
+        c.execute("UPDATE voice_requests SET updated_at=?", (iso,))
+
+
+@pytest.mark.parametrize("text", ["disregard", "Dismiss", "ignore this", "never mind.", "nevermind"])
+def test_a_dismissal_closes_the_question_without_a_voice_or_an_alarm(led, world, text):
+    call = mk()
+    ask(led, world, call)
+    answer(world, text=text)
+    pipeline.apply_voice_answers(led, world)
+    assert led.voice_rows()[0]["state"] == "dismissed"
+    assert led.call_row("pocket:v1")["status"] == "failed_final"        # no voice change, no rerun
+    assert any(e.kind == "qack" for e in world.sent)
+    assert pipeline.plan_voice_questions(led, [call]) == []             # never asked again
+    assert pipeline.alarm(led, now=_at_local(9)) == []
+
+
+@pytest.mark.parametrize("text", ["I've just diarized each of these recordings", "already labeled it in Pocket",
+                                  "I labelled the speakers in pocket", "diarised"])
+def test_labelled_in_pocket_waits_for_the_new_transcript_quietly(led, world, text):
+    ask(led, world, mk())
+    answer(world, text=text)
+    pipeline.apply_voice_answers(led, world)
+    assert led.voice_rows()[0]["state"] == "pocket_labeled"
+    _set_updated(led, "2026-12-14T12:00:00+00:00")
+    assert pipeline.alarm(led, now=_at_local(9)) == []                  # the Pocket edit is on its way
+
+
+def test_labelled_in_pocket_with_no_new_transcript_after_a_day_is_alarmed(led, world):
+    ask(led, world, mk())
+    answer(world, text="I already diarized it in Pocket")
+    pipeline.apply_voice_answers(led, world)
+    _set_updated(led, "2026-12-12T12:00:00+00:00")
+    ids = pipeline.alarm(led, now=_at_local(9))
+    assert ids and "labelled in Pocket, but no new transcript" in _notice(led, ids[0])["body"]
+
+
+def test_a_voice_write_in_is_not_mistaken_for_a_dismissal():
+    opts = {"1": {"label": "SPEAKER_00", "display": "Voice A"}, "2": {"label": "Dana", "display": 'Pocket guessed "Dana"'}}
+    assert voices.answer_intent("Voice A") is None
+    assert voices.answer_intent("ignore voice B, I am A") is None
+    assert voices.answer_intent("the labeled one is me: A") is None
+    assert voices.parse_answer(None, "Voice A", opts, ["SPEAKER_00", "Dana"]) == ["SPEAKER_00"]
+
+
+@pytest.mark.parametrize("text,state", [("disregard", "dismissed"), ("I labelled it in Pocket", "pocket_labeled")])
+def test_the_write_in_box_reads_the_same_intents(led, world, text, state):
+    """Grok #926: text typed in the write-in box arrives with the write-in's own number (4 here)."""
+    ask(led, world, mk())
+    answer(world, option_n="4", text=text)
+    pipeline.apply_voice_answers(led, world)
+    assert led.voice_rows()[0]["state"] == state
+
+
+def test_a_menu_pick_wins_over_the_text(led, world):
+    ask(led, world, mk())
+    answer(world, option_n="1", text="disregard")
+    pipeline.apply_voice_answers(led, world)
+    assert led.voice_override("pocket:v1", "h1") == ("SPEAKER_00",)
