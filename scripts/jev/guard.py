@@ -121,11 +121,15 @@ def inside_root(path: str, root: str) -> bool:
         real_root = os.path.realpath(root)
         real_target = os.path.realpath(target)
         # realpath follows a link before "..", as the kernel does; a writer that collapses ".." as text first
-        # (path.resolve) then opens what is left: ws/link/../../x is ws/x one way and ../x the other. Both inside.
-        written = os.path.realpath(os.path.normpath(target))
+        # (path.resolve) then opens what is left: ws/link/../../x is ws/x one way and ../x the other. And a writer
+        # may expand a leading "~" (~/.bashrc is ws/~/.bashrc here, $HOME/.bashrc there). Every reading inside.
+        readings = [real_target, os.path.realpath(os.path.normpath(target))]
+        if path.startswith("~"):
+            home = os.path.expanduser(path)
+            readings += [os.path.realpath(home), os.path.realpath(os.path.normpath(home))] if home != path else []
     except (OSError, ValueError):   # UnicodeEncodeError is a ValueError
         return False
-    return _under(real_target, real_root) and _under(written, real_root)
+    return all(_under(r, real_root) for r in readings)
 
 
 def _under(target: str, root: str) -> bool:
