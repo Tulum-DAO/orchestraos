@@ -8,7 +8,7 @@
 import { testTmpDir } from './testTmp.js';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, writeFileSync } from 'fs';
+import { mkdirSync, statSync, writeFileSync } from 'fs';
 import { join } from 'path';
 
 const dir = testTmpDir('last-preview-');
@@ -22,7 +22,7 @@ if (!process.env.ORCHESTRA_CONFIG) {
 writeFileSync(join(dir, 'registry.json'), JSON.stringify({ agents: { gm: {}, 'peer-dev': {} } }));
 const { normalizeTranscript } = await import('../routes/chat-transcript.js');
 const { lastPreviewOf, plainPreview, PREVIEW_CHARS } = await import('./lastPreview.js');
-const { createPreviewCache, PATH_TTL_MS, PREVIEW_WINDOWS } = await import('../services/last-preview.js');
+const { createPreviewCache, PATH_TTL_MS, PREVIEW_WINDOWS, tooBigLog } = await import('../services/last-preview.js');
 
 const T = (s: number) => `2026-12-13T20:${String(10 + Math.floor(s / 60)).padStart(2, '0')}:${String(s % 60).padStart(2, '0')}.000Z`;
 const user = (uuid: string, s: number, text: string) =>
@@ -101,13 +101,14 @@ test('plainPreview: at most PREVIEW_CHARS, cut at a word', () => {
 // ---------------------------------------------------------------- the cache
 
 function fakeDeps() {
-  const files = new Map<string, { sig: string; items: any[] }>();
+  const files = new Map<string, { sig: string; items: any[]; tooBig?: boolean }>();
   const calls = { resolve: 0, items: 0, stitched: 0, limits: [] as number[] };
   const stitched = new Map<string, any[]>();
   let clock = 1_000_000;
   const deps = {
     resolve: (id: string) => { calls.resolve++; return files.has(`/log/${id}`) ? { path: `/log/${id}`, sid: 's' } : { path: null, sid: null }; },
     sig: (p: string) => files.get(p)?.sig ?? null,
+    tooBig: (p: string) => files.get(p)?.tooBig ?? false,
     items: (p: string, _id: string, _sid: string | null, limit: number) => { calls.items++; calls.limits.push(limit); return files.get(p)!.items.slice(-limit); },
     stitched: (id: string) => { calls.stitched++; return stitched.get(id) ?? []; },
     now: () => clock,
@@ -171,6 +172,18 @@ test('a busy seat whose tail is all work: the window widens until a line qualifi
   assert.equal(f.calls.stitched, 0);
 });
 
+test('a log that can only be parsed whole and is too big: no preview, and no read at all (nor the stitch)', async () => {
+  const f = fakeDeps();
+  const cache = createPreviewCache(f.deps);
+  f.files.set('/log/big', { sig: '1', items: f.reply('said in a huge grok log'), tooBig: true });
+  await cache.refresh(['big']);
+  assert.equal(cache.get('big'), null);
+  assert.equal(f.calls.items + f.calls.stitched, 0);
+  f.files.set('/log/big', { sig: '2', items: f.reply('now small again'), tooBig: false });
+  await cache.refresh(['big']);
+  assert.equal(cache.get('big')?.text, 'now small again');
+});
+
 test('a fresh generation with no line yet: the stitched chat (previous generation) gives the preview', async () => {
   const f = fakeDeps();
   const cache = createPreviewCache(f.deps);
@@ -185,4 +198,21 @@ test('a fleet-mail nudge typed into the pane and a raw JSON reply are never the 
   const base = [user('p1', 0, 'hi'), said('p2', 1, 'Hi.')];
   assert.equal(preview([...base, user('f1', 5, '[fleet-mail] 1 pending message for gm in msg_store. Read: python3 msg_store.py inbox')])?.text, 'Hi.');
   assert.equal(preview([...base, said('j1', 6, '{"facts": ["a", "b"]}')])?.text, 'Hi.');
+});
+
+test('tooBigLog: only a whole-parse grammar (grok, codex) over the cap counts; a Claude log of any size never does', () => {
+  const dir = testTmpDir('preview-big-');
+  {
+    const grok = JSON.stringify({ method: 'session/update', params: { update: { sessionUpdate: 'agent_message_chunk' } } });
+    const codex = JSON.stringify({ timestamp: '2026-12-14T00:00:00Z', ordinal: 0, type: 'session_meta', payload: { id: 'x' } });
+    const claude = JSON.stringify({ type: 'user', uuid: 'u1', message: { role: 'user', content: 'hi' } });
+    const write = (name: string, line: string) => { const p = join(dir, name); writeFileSync(p, (line + '\n').repeat(40)); return p; };
+    const g = write('updates.jsonl', grok), c = write('rollout-x.jsonl', codex), k = write('k.jsonl', claude);
+    const size = statSync(g).size;
+    assert.equal(tooBigLog(g, size - 1), true, 'grok over the cap');
+    assert.equal(tooBigLog(g, size), false, 'grok at the cap');
+    assert.equal(tooBigLog(c, statSync(c).size - 1), true, 'codex over the cap');
+    assert.equal(tooBigLog(k, 1), false, 'a Claude log is read from its tail at any size');
+    assert.equal(tooBigLog(join(dir, 'missing.jsonl'), 1), false);
+  }
 });
