@@ -564,7 +564,8 @@ def test_a_dismissal_closes_the_question_without_a_voice_or_an_alarm(led, world,
 
 
 @pytest.mark.parametrize("text", ["I've just diarized each of these recordings", "already labeled it in Pocket",
-                                  "I labelled the speakers in pocket", "diarised"])
+                                  "I labelled the speakers in pocket", "diarised", "Diarized now",
+                                  "labeled in Pocket", "diarized them all"])
 def test_labelled_in_pocket_waits_for_the_new_transcript_quietly(led, world, text):
     ask(led, world, mk())
     answer(world, text=text)
@@ -588,6 +589,7 @@ def test_a_voice_write_in_is_not_mistaken_for_a_dismissal():
     assert voices.answer_intent("Voice A") is None
     assert voices.answer_intent("ignore voice B, I am A") is None
     assert voices.answer_intent("the labeled one is me: A") is None
+    assert voices.answer_intent("labeled: A") is None and voices.answer_intent("diarized wrong, I am B") is None
     assert voices.parse_answer(None, "Voice A", opts, ["SPEAKER_00", "Dana"]) == ["SPEAKER_00"]
 
 

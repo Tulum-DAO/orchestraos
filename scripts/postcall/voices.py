@@ -167,7 +167,8 @@ def batch_payload(rows, *, decide_by):
 # Pocket" needs him as the one who did it (I / already / just ...), so "the labeled one is me: A" stays a pick.
 _DISMISS = re.compile(r"^\s*(?:disregard|dismiss|ignore|never\s*mind|skip)(?:\s+(?:it|this|that|these|them|all))?"
                       r"\s*[.!]*\s*$", re.I)
-_POCKET = re.compile(r"^\s*(?:diari[sz]ed|labell?ed)\s*[.!]*\s*$"
+_POCKET = re.compile(r"^\s*(?:diari[sz]ed|labell?ed)(?:\s+(?:now|it|them|all|these|those|done|in|on|pocket|the|"
+                     r"speakers?|recordings?))*\s*[.!]*\s*$"
                      r"|\b(?:i|i'?ve|i\s+have|already|just)\b[^.]*?\b(?:diari[sz]ed|labell?ed)\b", re.I)
 
 
