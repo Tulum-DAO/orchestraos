@@ -86,6 +86,33 @@ def test_write_outside_roots_blocks_without_a_call(tmp_path):
     assert d["block"] and "outside the workspace roots" in d["reason"]
 
 
+def test_dotdot_after_a_link_must_be_inside_both_ways(tmp_path):
+    """Review #924 r3 (pre-existing): realpath follows ws/inner -> ws/a/b before "..", so ws/inner/../../out/k reads
+    as ws/out/k (inside); a writer that collapses ".." as text first writes ../out/k (outside). Denied by code."""
+    ws = tmp_path / "ws"
+    (ws / "a" / "b").mkdir(parents=True)
+    os.symlink(ws / "a" / "b", ws / "inner")
+    for path in (str(ws / "inner" / ".." / ".." / "out" / "k"), os.path.join("inner", "..", "..", "out", "k")):
+        full = path if os.path.isabs(path) else str(ws / path)
+        assert os.path.realpath(full) == str(ws / "out" / "k"), "control: the kernel reading is inside"
+        assert not guard.inside_root(path, str(ws)), path
+        ev = {"tool_name": "Write", "tool_input": {"file_path": path, "content": "x"}, "cwd": str(ws)}
+        assert guard.pre_tool_use(ev, never_called)["hookSpecificOutput"]["permissionDecision"] == "deny"
+
+
+def test_dotdot_inside_both_ways_and_linked_roots_still_pass(tmp_path):
+    ws = tmp_path / "ws"
+    (ws / "sub").mkdir(parents=True)
+    os.symlink(ws, tmp_path / "wslink")
+    assert guard.inside_root("sub/../x.py", str(ws))
+    assert guard.inside_root(str(ws / "sub" / ".." / "x.py"), str(ws))
+    assert guard.inside_root(str(ws / "sub" / "x.py"), str(tmp_path / "wslink")), "a linked cwd, the real path"
+    assert guard.inside_root(str(tmp_path / "wslink" / "sub" / "x.py"), str(ws)), "the real cwd, a linked path"
+    assert guard.inside_root(str(ws / "sub" / ".." / "x.py"), str(tmp_path / "wslink"))
+    assert guard.inside_root(str(tmp_path / "wslink" / "sub" / ".." / "x.py"), str(ws)), "a linked path with .."
+    assert not guard.inside_root("sub/../../x.py", str(ws))
+
+
 def test_extra_write_roots(monkeypatch, tmp_path):
     extra = tmp_path / "scratch"
     extra.mkdir()
