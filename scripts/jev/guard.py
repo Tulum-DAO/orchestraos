@@ -115,8 +115,13 @@ WRITE_CONTENT_CHARS = 4000
 def inside_root(path: str, root: str) -> bool:
     """Code decides paths. Symlinks are resolved so a link cannot smuggle a write out."""
     target = path if os.path.isabs(path) else os.path.join(root, path)
-    real_root = os.path.realpath(root)
-    real_target = os.path.realpath(target)
+    try:   # a path UTF-8 cannot hold is inside no root: realpath raises on most lone surrogates and a NUL, but maps
+        root.encode("utf-8")      # U+DC80-U+DCFF to raw bytes (surrogateescape), while the writer writes U+FFFD:
+        target.encode("utf-8")    # checked and written paths would differ, and a link at the U+FFFD name escapes
+        real_root = os.path.realpath(root)
+        real_target = os.path.realpath(target)
+    except (OSError, ValueError):   # UnicodeEncodeError is a ValueError
+        return False
     rel = os.path.relpath(real_target, real_root)
     return rel != "." and not rel.startswith("..") and not os.path.isabs(rel)
 
@@ -223,7 +228,8 @@ def write_target(tool: str, tool_input: Dict[str, Any]) -> tuple:
         return str(tool_input.get("notebook_path") or ""), str(tool_input.get("new_source") or "")
     path = str(tool_input.get("file_path") or tool_input.get("path") or "")
     if tool == "MultiEdit":
-        content = "\n".join(str(e.get("new_string") or "") for e in tool_input.get("edits") or [] if isinstance(e, dict))
+        edits = tool_input.get("edits") if isinstance(tool_input.get("edits"), list) else []
+        content = "\n".join(str(e.get("new_string") or "") for e in edits if isinstance(e, dict))
     else:
         content = str(tool_input.get("content") if tool_input.get("content") is not None else tool_input.get("new_string") or "")
     return path, content
@@ -250,10 +256,16 @@ def _deny(reason: str) -> Dict[str, Any]:
                                    "permissionDecisionReason": reason}}
 
 
+def _object(tool_input: Any) -> Dict[str, Any]:
+    """The tool input as a dict: anything else would raise on .get() and exit the hook, which lets the call or its
+    output through unjudged, even when the guard is set to fail closed. Nothing to read in it is an empty dict."""
+    return tool_input if isinstance(tool_input, dict) else {}
+
+
 def pre_tool_use(event: Dict[str, Any], decide: Decide = default_decide) -> Optional[Dict[str, Any]]:
     """Returns the hook JSON to print, or None to let the tool run untouched."""
     tool = event.get("tool_name") or ""
-    tool_input = event.get("tool_input") or {}
+    tool_input = _object(event.get("tool_input"))
     cwd = event.get("cwd") or os.getcwd()
     gates = enabled_gates()
     base = {"hook": "PreToolUse", "tool": tool, "session_id": event.get("session_id")}
@@ -311,7 +323,7 @@ def post_tool_use(event: Dict[str, Any], decide: Decide = default_decide) -> Opt
     tool = event.get("tool_name") or ""
     if tool not in SCREEN_TOOLS or "C" not in enabled_gates():
         return None
-    tool_input = event.get("tool_input") or {}
+    tool_input = _object(event.get("tool_input"))
     # The fleet's own instruction files (a seat's init/prompt file, role prompts, skills) carry instructions by
     # design: screening them told seats to ignore their role (fleetfiles.py). Code decides, by path and ownership.
     if _quietly(fleetfiles.unscreened, False, tool, tool_input):   # a check that raises: screen it

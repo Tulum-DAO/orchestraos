@@ -56,7 +56,7 @@ def outage_path() -> str:
 
 
 def card_path() -> str:
-    """The open card's id (written only by `alarm.py sync`, under the lock)."""
+    """The open card's id (written only by `python3 -m jev.alarm sync`, under the lock)."""
     return _beside("provider-card.json")
 
 
@@ -241,6 +241,14 @@ def _approval(args: list) -> subprocess.CompletedProcess:
                           stdin=subprocess.DEVNULL)
 
 
+def _whole(since) -> int:
+    """The outage's start as whole seconds for its card's op key; a value that is no number keys as 0."""
+    try:
+        return int(float(since or 0))
+    except (TypeError, ValueError, OverflowError):
+        return 0
+
+
 def sync() -> int:
     """Make the card match the outage: open with no card -> file one; card with no outage -> retire it."""
     import fcntl
@@ -254,7 +262,7 @@ def sync() -> int:
             card = _read_json(card_path())
             if outage is not None and not card.get("id") and who:
                 task, summary = card_text(outage, time.time())
-                op_key = f"jev-provider-outage-{int(float(outage.get('since') or 0))}"
+                op_key = f"jev-provider-outage-{_whole(outage.get('since'))}"
                 try:
                     p = _approval(["human-task", "--from", who, "--task", task, "--op-key", op_key,
                                    "--feature", "jev-provider-outage", "--urgency", "2", "--summary", summary])
