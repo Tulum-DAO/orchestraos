@@ -115,10 +115,12 @@ WRITE_CONTENT_CHARS = 4000
 def inside_root(path: str, root: str) -> bool:
     """Code decides paths. Symlinks are resolved so a link cannot smuggle a write out."""
     target = path if os.path.isabs(path) else os.path.join(root, path)
-    try:
+    try:   # a path UTF-8 cannot hold is inside no root: realpath raises on most lone surrogates and a NUL, but maps
+        root.encode("utf-8")      # U+DC80-U+DCFF to raw bytes (surrogateescape), while the writer writes U+FFFD:
+        target.encode("utf-8")    # checked and written paths would differ, and a link at the U+FFFD name escapes
         real_root = os.path.realpath(root)
         real_target = os.path.realpath(target)
-    except (OSError, ValueError):   # a path the OS cannot encode (a lone surrogate, a NUL) is inside no root
+    except (OSError, ValueError):   # UnicodeEncodeError is a ValueError
         return False
     rel = os.path.relpath(real_target, real_root)
     return rel != "." and not rel.startswith("..") and not os.path.isabs(rel)

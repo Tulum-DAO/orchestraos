@@ -620,7 +620,7 @@ def test_a_tool_input_that_is_not_an_object_does_not_crash_the_gates(tool_input,
 
 @pytest.mark.parametrize("tool, key", [("Write", "file_path"), ("Edit", "file_path"), ("MultiEdit", "file_path"),
                                        ("NotebookEdit", "notebook_path")])
-@pytest.mark.parametrize("name", ["a\ud800.py", "a\x00b.py", "../\ud800/x.py"])
+@pytest.mark.parametrize("name", ["a\ud800.py", "a\x00b.py", "../\ud800/x.py", "a\udc80.py", "\udcff/x.py"])
 def test_a_write_path_the_os_cannot_encode_is_denied_by_code(tmp_path, tool, key, name):
     """Review #924 r1 BLOCK: realpath raised ValueError on a lone surrogate or a NUL in the path, before any Jev call:
     the hook exited 1 and the write ran with neither the credential check nor the outside-the-roots check."""
@@ -628,6 +628,18 @@ def test_a_write_path_the_os_cannot_encode_is_denied_by_code(tmp_path, tool, key
         ev = {"tool_name": tool, "tool_input": {key: path, "content": "x"}, "cwd": str(tmp_path)}
         out = guard.pre_tool_use(ev, never_called)
         assert out["hookSpecificOutput"]["permissionDecision"] == "deny", path
+
+
+def test_a_surrogateescape_path_cannot_reach_a_link_outside_the_roots(tmp_path):
+    """Review #924 r2 BLOCK: realpath maps U+DC80-U+DCFF to raw bytes (b"\\x80") and does not raise, but the writer
+    writes U+FFFD. A link named U+FFFD in the workspace pointing outside would carry the write out, judged as inside."""
+    ws, outside = tmp_path / "ws", tmp_path / "outside"
+    ws.mkdir()
+    outside.mkdir()
+    os.symlink(outside, ws / "\ufffd")
+    assert not guard.inside_root(str(ws / "\ufffd" / "k"), str(ws)), "control: the U+FFFD link itself is outside"
+    ev = {"tool_name": "Write", "tool_input": {"file_path": str(ws / "\udc80" / "k"), "content": "x"}, "cwd": str(ws)}
+    assert guard.pre_tool_use(ev, never_called)["hookSpecificOutput"]["permissionDecision"] == "deny"
 
 
 def test_a_multiedit_with_edits_that_are_not_a_list_is_still_judged(tmp_path):
