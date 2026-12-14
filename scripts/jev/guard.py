@@ -335,7 +335,6 @@ def post_tool_use(event: Dict[str, Any], decide: Decide = default_decide) -> Opt
         audit.record("screen", {**base, "gate": "C", "flag": d["flag"], "noul": d["noul"],
                                 **audit.usage_of(d["_result"])})
     if d["flag"]:
-        sender = _quietly(fleetfiles.mail_sender, None, tool, tool_input, text)
-        banner = fleetfiles.MAIL_BANNER.format(sender=sender) if sender else d["banner"]
+        banner = _quietly(fleetfiles.fleet_banner, None, tool, tool_input, text) or d["banner"]
         return {"hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": banner}}
     return None
