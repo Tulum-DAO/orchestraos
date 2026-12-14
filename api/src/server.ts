@@ -72,7 +72,8 @@ import settingsRouter from './routes/settings.js';
 import settingsAgentsRouter from './routes/settings-agents.js';
 import { ensureAgentReactToken } from './lib/agent-react-token.js';
 import { initActivityStream } from './services/activity-stream.js';
-import { initStatusStream, addStatusSSEClient } from './services/status-stream.js';
+import { initStatusStream, addStatusSSEClient, setPreviewSource } from './services/status-stream.js';
+import { previews } from './services/last-preview.js';
 import { setupTerminalWebSocket } from './routes/terminal.js';
 import { browserIsAuthenticated, isAllowedOrigin, setupVoiceLiveWebSocket, createVoiceLiveReadyRouter } from './routes/voice-live.js';
 import { setupVoiceNativeWebSocket, createVoiceNativeRouter } from './routes/voice-native.js';
@@ -295,6 +296,7 @@ app.use('/uploads', (req, res, next) => {
 }, express.static(join(ORCHESTRA_DIR_PATH, 'state', 'uploads')));
 
 initActivityStream();
+setPreviewSource(previews);   // seat rows on the stream carry last_preview, as GET /api/agents rows do
 initStatusStream();
 
 // The agent react token (lib/agent-react-token.ts): <data dir>/state/agent-react-token, 0600, made now if missing so
