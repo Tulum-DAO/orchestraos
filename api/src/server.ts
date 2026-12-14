@@ -72,7 +72,9 @@ import settingsRouter from './routes/settings.js';
 import settingsAgentsRouter from './routes/settings-agents.js';
 import { ensureAgentReactToken } from './lib/agent-react-token.js';
 import { initActivityStream } from './services/activity-stream.js';
-import { initStatusStream, addStatusSSEClient } from './services/status-stream.js';
+import { initStatusStream, addStatusSSEClient, setPreviewSource } from './services/status-stream.js';
+import { previews } from './services/last-preview.js';
+import { streamScope } from './lib/agent-scope.js';
 import { setupTerminalWebSocket } from './routes/terminal.js';
 import { browserIsAuthenticated, isAllowedOrigin, setupVoiceLiveWebSocket, createVoiceLiveReadyRouter } from './routes/voice-live.js';
 import { setupVoiceNativeWebSocket, createVoiceNativeRouter } from './routes/voice-native.js';
@@ -180,14 +182,15 @@ app.get('/api/health', (_, res) => {
 
 // E4 — same-second agent-status SSE fan-out (read-only view of telemetryd's
 // authoritative realtime/status.json; single-source-of-truth per DEC-1787826639).
-app.get('/api/status/stream', (_req, res) => {
+app.get('/api/status/stream', (req, res) => {
   res.writeHead(200, {
     'Content-Type': 'text/event-stream',
     'Cache-Control': 'no-cache',
     Connection: 'keep-alive',
   });
   res.write('retry: 3000\n\n');
-  addStatusSSEClient(res);
+  // A seat's last_preview goes only to a caller who may see that seat (GET /api/agents' own check).
+  addStatusSSEClient(res, streamScope(principal(req)));
   const heartbeat = setInterval(() => {
     try { res.write(': ping\n\n'); } catch { /* client gone */ }
   }, 25000);
@@ -295,6 +298,7 @@ app.use('/uploads', (req, res, next) => {
 }, express.static(join(ORCHESTRA_DIR_PATH, 'state', 'uploads')));
 
 initActivityStream();
+setPreviewSource(previews);   // seat rows on the stream carry last_preview, as GET /api/agents rows do
 initStatusStream();
 
 // The agent react token (lib/agent-react-token.ts): <data dir>/state/agent-react-token, 0600, made now if missing so

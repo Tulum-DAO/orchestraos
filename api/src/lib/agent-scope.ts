@@ -72,3 +72,27 @@ export function makeAgentScopeParam(resolveTags: (id: string) => unknown = defau
 }
 
 export const agentScopeParam = makeAgentScopeParam();
+
+/** How long a stream client's answer for one id is kept (tags change rarely; a reconnect asks again). */
+export const STREAM_SCOPE_TTL_MS = 60_000;
+
+/**
+ * The same rule for a long-lived stream client (services/status-stream.ts last_preview), asked once per seat event:
+ * the registry is read for tags only when the principal has a client scope (the only case that uses them), and each
+ * id's answer is kept STREAM_SCOPE_TTL_MS. A null principal sees nothing.
+ */
+export function streamScope(
+  p: Principal | null,
+  resolveTags: (id: string) => unknown = defaultResolveTags,
+  now: () => number = Date.now,
+): (id: string) => boolean {
+  const kept = new Map<string, { ok: boolean; at: number }>();
+  return (id) => {
+    const hit = kept.get(id);
+    const t = now();
+    if (hit && t - hit.at < STREAM_SCOPE_TTL_MS) return hit.ok;
+    const ok = canPrincipalSeeAgent(p, { id, tags: p?.clientScope ? resolveTags(id) : undefined });
+    kept.set(id, { ok, at: t });
+    return ok;
+  };
+}

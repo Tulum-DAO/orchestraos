@@ -41,6 +41,7 @@ import { headlessInDev, paneHoldsSupervisor, PANE_IS_SUPERVISOR } from '../lib/p
 import { agentCallGoesToSeat, agentCallSwitch, liveEngine, writeAgentCallSwitch } from '../lib/agentCallGate.js';
 import { recordSettingChange } from '../lib/settingsLog.js';
 import { headlessStep, stepFromProbe, streamStep } from '../services/live-step.js';
+import { previews } from '../services/last-preview.js';
 
 function macSshTarget(): string {
   const cfg = loadConfig();
@@ -604,6 +605,11 @@ router.get('/', async (_req: Request, res: Response) => {
         lastMessage: await lastMessages(), registry: agentDefs as any,
       });
     } catch (e) { console.error(`[agents] identity decoration skipped: ${e}`); }
+
+    // Each seat's newest conversation line for the list's second row (services/last-preview.ts): read from a warm map,
+    // then brought up to date in the background for the next list and the status stream.
+    for (const a of visibleAgents) (a as any).last_preview = previews.get(a.id);
+    void previews.refresh(visibleAgents.map((a) => a.id));
 
     const visibleOnline = visibleAgents.filter((a) => a.tmux_alive).length;
 
