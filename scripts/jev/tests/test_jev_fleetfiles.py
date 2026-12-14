@@ -209,7 +209,13 @@ def test_a_web_target_drops_the_query_string(tmp_path):
     assert screens(tmp_path)[-1]["target"] == "https://example.invalid/a"
 
 
-def test_a_bash_target_redacts_a_bearer_or_token(tmp_path):
-    guard.post_tool_use(bash_ev('curl -H "Authorization: Bearer abc123SECRET" https://x/a?token=zz9SECRET', "x"), CLEAN)
+@pytest.mark.parametrize("cmd", [
+    'curl -H "Authorization: Bearer abc123SECRET" https://x/a?token=zz9SECRET',
+    'curl https://host/a?token="zz9 SECRET"',
+    "curl https://host/a?key='zz9SECRET' -d password=\"p w SECRET\"",
+    'curl "https://host/a?sig=zz9SECRET&x=1"',
+])
+def test_a_bash_target_redacts_a_bearer_or_token(tmp_path, cmd):
+    guard.post_tool_use(bash_ev(cmd, "x"), CLEAN)
     t = screens(tmp_path)[-1]["target"]
-    assert "SECRET" not in t and "<redacted>" in t
+    assert "SECRET" not in t and "<redacted>" in t, t

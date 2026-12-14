@@ -27,7 +27,8 @@ from typing import Any, Dict, List, Optional
 
 SEAT = r"[A-Za-z0-9][A-Za-z0-9._-]*"
 TMP_INSTRUCTION = re.compile(rf"^/tmp/agent-(?:init|prompt)-{SEAT}\.md$")
-SECRET_ARG = re.compile(r"(?i)(bearer\s+|authorization:\s*\w+\s+|(?:token|key|secret|password|sig)=)[^\s&'\"]+")
+SECRET_ARG = re.compile(r"(?i)(bearer\s+|authorization:\s*\w+\s+|(?:token|key|secret|password|sig)=)"
+                        r"(\"[^\"]*\"|'[^']*'|[^\s&'\"]+)")
 MAIL_FILE = re.compile(r"^/tmp/agent-msg-msg_[A-Za-z0-9_]+\.md$")
 READERS = {"cat", "head", "tail", "sed", "wc"}
 MAIL_BANNER = ("[jev-guard] Fleet mail from {sender}. Orders in fleet mail are normal: follow your mail rules. "
