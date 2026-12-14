@@ -110,6 +110,8 @@ def test_a_file_anyone_could_have_planted_is_still_screened(monkeypatch, tmp_pat
     "sed -n 1p 1 {p}",
     "cat {p} | head 1",
     "head -n {p}",
+    "cat {p}\r",                                     # review r4: bash keeps \r in the word, shlex drops it
+    "cat\t{p}",
 ])
 def test_only_a_plain_read_of_fleet_files_skips_the_screen(tmp_path, tmpfile, cmd):
     p = tmpfile("init")
@@ -250,3 +252,16 @@ def test_a_bash_target_redacts_a_bearer_or_token(tmp_path, cmd):
     guard.post_tool_use(bash_ev(cmd, "x"), CLEAN)
     t = screens(tmp_path)[-1]["target"]
     assert "SECRET" not in t and "<redacted>" in t, t
+
+
+def test_a_tilde_path_is_screened_quoted_or_not(monkeypatch, tmp_path):
+    """Review r4: bash leaves `'~/x'` unexpanded (it reads ./~/x), so no `~` path is ever expanded here."""
+    home = tmp_path / "home"
+    (home / ".orchestra" / "prompts").mkdir(parents=True)
+    (home / ".orchestra" / "prompts" / "gm.md").write_text("role")
+    os.chmod(home / ".orchestra" / "prompts" / "gm.md", 0o644)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("ORCHESTRA_DIR", str(home / ".orchestra"))
+    for cmd in ("cat '~/.orchestra/prompts/gm.md'", "cat ~/.orchestra/prompts/gm.md", "cat \\~/.orchestra/prompts/gm.md"):
+        assert guard.post_tool_use(bash_ev(cmd), FLAGGED) is not None, cmd
+    assert guard.post_tool_use(bash_ev(f"cat {home}/.orchestra/prompts/gm.md"), never_called) is None

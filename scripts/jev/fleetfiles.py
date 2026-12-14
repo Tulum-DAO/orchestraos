@@ -98,7 +98,8 @@ def _count_opts(args: List[str]) -> Optional[List[str]]:
 def _plain_read_paths(command: str) -> Optional[List[str]]:
     """The files a command ONLY reads (cat/head/tail/sed -n/wc, optionally `| head ...`), or None for anything else.
     Every operand is a path the caller must accept; only known options are dropped (review r3: a bare `1` is a file)."""
-    if any(c in command for c in (";", "&", "`", "$(", ">", "<", "\n")):
+    # Any whitespace but a plain space (bash keeps \r in a word, shlex splits on it: review r4) refuses the command.
+    if any(c in command for c in (";", "&", "`", "$(", ">", "<", "\n", "\r", "\t", "\v", "\f")):
         return None
     stages = command.split("|")
     if len(stages) > 2:
@@ -126,7 +127,9 @@ def _plain_read_paths(command: str) -> Optional[List[str]]:
         operands = [a for a in args if not a.startswith("-")]
     if not operands:
         return None
-    return [os.path.expanduser(a) for a in operands]
+    # As typed, never `~`-expanded: bash leaves a quoted or escaped `~` alone (review r4), so a `~` path is not absolute
+    # here and is screened. Reads of fleet files are absolute in practice (/tmp/agent-*, the Read tool).
+    return list(operands)
 
 
 def _safe_abs(path: str) -> bool:
