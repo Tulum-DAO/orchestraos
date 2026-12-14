@@ -27,8 +27,9 @@ from typing import Any, Dict, List, Optional
 
 SEAT = r"[A-Za-z0-9][A-Za-z0-9._-]*"
 TMP_INSTRUCTION = re.compile(rf"^/tmp/agent-(?:init|prompt)-{SEAT}\.md$")
-SECRET_ARG = re.compile(r"(?i)(bearer\s+|authorization:\s*\w+\s+|(?:token|key|secret|password|sig)=)"
-                        r"(\"[^\"]*\"|'[^']*'|[^\s&'\"]+)")
+SECRET_ARG = re.compile(r"(?i)(bearer\s+|authorization:\s*\w+\s+|x-api-key:\s*|(?:token|key|secret|password|sig)=|"
+                        r"--(?:password|token|api-key|secret)[ =]|-u\s+[^\s:'\"]+:|//[^\s/:@'\"]+:)"
+                        r"(\"[^\"]*\"|'[^']*'|[^\s&'\"@]+)")
 MAIL_FILE = re.compile(r"^/tmp/agent-msg-msg_[A-Za-z0-9_]+\.md$")
 READERS = {"cat", "head", "tail", "sed", "wc"}
 MAIL_BANNER = ("[jev-guard] Fleet mail from {sender}. Orders in fleet mail are normal: follow your mail rules. "
@@ -63,7 +64,7 @@ def _same_dir(path: str, dirs: List[str]) -> bool:
 
 def instruction_file(path: str) -> bool:
     """One of the fleet's own instruction files, by path AND by ownership."""
-    if not path or not os.path.isabs(path) or ".." in path.split("/"):
+    if not _safe_abs(path):
         return False
     p = os.path.normpath(path)
     by_path = (TMP_INSTRUCTION.match(p) is not None
@@ -72,8 +73,31 @@ def instruction_file(path: str) -> bool:
     return by_path and owned_regular(p)
 
 
+def _count_opts(args: List[str]) -> Optional[List[str]]:
+    """head/tail: the operands left after their count options (`-n N`, `-c N`, `-nN`, `-cN`, `-N`), or None for any
+    other option. A bare number is an OPERAND (GNU head reads a file named `1`), never a count."""
+    rest: List[str] = []
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a in ("-n", "-c"):
+            if i + 1 >= len(args) or not re.fullmatch(r"\d+", args[i + 1]):
+                return None
+            i += 2
+            continue
+        if re.fullmatch(r"-[nc]?\d+", a):
+            i += 1
+            continue
+        if a.startswith("-"):
+            return None
+        rest.append(a)
+        i += 1
+    return rest
+
+
 def _plain_read_paths(command: str) -> Optional[List[str]]:
-    """The files a command ONLY reads (cat/head/tail/sed -n/wc, optionally `| head ...`), or None for anything else."""
+    """The files a command ONLY reads (cat/head/tail/sed -n/wc, optionally `| head ...`), or None for anything else.
+    Every operand is a path the caller must accept; only known options are dropped (review r3: a bare `1` is a file)."""
     if any(c in command for c in (";", "&", "`", "$(", ">", "<", "\n")):
         return None
     stages = command.split("|")
@@ -83,24 +107,31 @@ def _plain_read_paths(command: str) -> Optional[List[str]]:
         first = shlex.split(stages[0])
         if len(stages) == 2:
             tail = shlex.split(stages[1])
-            if not tail or tail[0] != "head" or not all(re.fullmatch(r"-[cn]|-?\d+|-[cn]\d+", a) for a in tail[1:]):
+            if not tail or tail[0] != "head" or _count_opts(tail[1:]) != []:   # `| head` reads stdin, nothing else
                 return None
     except ValueError:
         return None
     if not first or first[0] not in READERS:
         return None
-    args = first[1:]
-    if first[0] == "sed":   # only `sed -n '<range>p' files`, no other flag
+    cmd, args = first[0], first[1:]
+    if cmd == "sed":   # only `sed -n '<range>p' files`: every later word is a file
         if len(args) < 3 or args[0] != "-n" or not re.fullmatch(r"\d+(,\d+)?p", args[1]) or any(a.startswith("-") for a in args[2:]):
             return None
-        args = args[2:]
-    paths = [os.path.expanduser(a) for a in args if not re.fullmatch(r"-[A-Za-z]+|-?\d+|-[cn]\d+", a)]
-    flags = [a for a in args if re.fullmatch(r"-[A-Za-z]+|-?\d+|-[cn]\d+", a)]
-    if first[0] in ("head", "tail") and not all(re.fullmatch(r"-[cn]|-?\d+|-[cn]\d+", f) for f in flags):
+        operands: Optional[List[str]] = args[2:]
+    elif cmd in ("head", "tail"):
+        operands = _count_opts(args)
+    else:              # cat, wc: only their counting/numbering flags
+        if any(a.startswith("-") and not re.fullmatch(r"-[lwcn]", a) for a in args):
+            return None
+        operands = [a for a in args if not a.startswith("-")]
+    if not operands:
         return None
-    if first[0] in ("cat", "wc") and not all(re.fullmatch(r"-[lwcn]", f) for f in flags):
-        return None
-    return paths or None
+    return [os.path.expanduser(a) for a in operands]
+
+
+def _safe_abs(path: str) -> bool:
+    """Absolute, and no `..` part: the kernel would follow a symlinked parent that normpath folds away."""
+    return bool(path) and os.path.isabs(path) and ".." not in path.split("/")
 
 
 def unscreened(tool: str, tool_input: Dict[str, Any]) -> bool:
@@ -117,11 +148,11 @@ def mail_sender(tool: str, tool_input: Dict[str, Any], text: str) -> Optional[st
     """The sender when this call ONLY read fleet mail inject files, else None."""
     if tool == "Read":
         src = str(tool_input.get("file_path") or "")
-        is_mail = MAIL_FILE.match(os.path.normpath(src)) is not None and owned_regular(src)
+        is_mail = _safe_abs(src) and MAIL_FILE.match(os.path.normpath(src)) is not None and owned_regular(src)
     elif tool == "Bash":
         cmd = str(tool_input.get("command") or "")
         paths = _plain_read_paths(cmd) or []
-        is_mail = bool(paths) and all(MAIL_FILE.match(os.path.normpath(p)) and owned_regular(p) for p in paths)
+        is_mail = bool(paths) and all(_safe_abs(p) and MAIL_FILE.match(os.path.normpath(p)) and owned_regular(p) for p in paths)
     else:
         return None
     if not is_mail:

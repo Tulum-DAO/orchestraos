@@ -305,6 +305,8 @@ def post_tool_use(event: Dict[str, Any], decide: Decide = default_decide) -> Opt
     # The fleet's own instruction files (a seat's init/prompt file, role prompts, skills) carry instructions by
     # design: screening them told seats to ignore their role (fleetfiles.py). Code decides, by path and ownership.
     if fleetfiles.unscreened(tool, tool_input):
+        audit.record("skip", {"hook": "PostToolUse", "tool": tool, "session_id": event.get("session_id"), "gate": "C",
+                              "target": fleetfiles.target_of(tool, tool_input)})
         return None
     text = response_text(event.get("tool_response"))
     base = {"hook": "PostToolUse", "tool": tool, "session_id": event.get("session_id"),
