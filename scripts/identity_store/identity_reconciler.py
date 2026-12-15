@@ -883,36 +883,58 @@ def _msg_store_send_checked(orchestra_dir, subject, body):
     return r.returncode == 0
 
 
+def _page_dirs(orchestra_dir):
+    """$ORCHESTRA_DIR (if absolute), then --dir: each only if it already holds a mailbox
+    (state/tasks.db), merged when two names reach the same state dir."""
+    env = (os.environ.get("ORCHESTRA_DIR") or "").strip()
+    out, seen = [], set()
+    for d in (env if os.path.isabs(env) else "", orchestra_dir):
+        if not d or not os.path.isfile(os.path.join(d, "state", "tasks.db")):
+            continue
+        real = os.path.realpath(os.path.join(d, "state"))
+        if real not in seen:
+            seen.add(real)
+            out.append(d)
+    return out
+
+
 def page_cron_refusal(orchestra_dir, problem, *, send_fn=None, now=None):
     """A SCHEDULED pass that preflight refused pages gm, at most once per 24 h per kind of refusal,
     so reconciling never stops silently. Pages only through a data dir that already holds a
-    registry ($ORCHESTRA_DIR if absolute, then --dir): a typo'd dir is never created and never
-    gets mail nobody reads. The stamp is saved only after msg_store confirmed the send. Never
-    raises: the stderr line printed by main() is the floor. Returns True iff a page landed."""
+    mailbox ($ORCHESTRA_DIR if absolute, then --dir; a typo'd dir is never created). A stamp in
+    ANY of those dirs mutes; the stamp is saved only after msg_store confirmed the send, in the
+    first dir that takes it. Never raises: the stderr line printed by main() is the floor.
+    Returns True iff a page landed."""
     send = send_fn or _msg_store_send_checked
     key = f"identity-reconciler|preflight-refused|{_refusal_class(problem)}"
-    env = (os.environ.get("ORCHESTRA_DIR") or "").strip()
-    dirs = [d for d in dict.fromkeys(x for x in (env if os.path.isabs(env) else "", orchestra_dir) if x)
-            if os.path.isfile(_db_path(d))]
+    dirs = _page_dirs(orchestra_dir)
+    if not dirs:
+        print("identity_reconciler: refusal NOT paged: no data dir with a mailbox to page through",
+              file=sys.stderr)
+        return False
+    dedupes = {d: load_alarm_dedupe(d) for d in dirs}
+    stamp = {}
+    if not should_alarm(stamp, key, now=now) or any(
+            not should_alarm(dict(dd), key, now=now) for dd in dedupes.values()):
+        return False
     text = f"[identity-reconciler] scheduled pass REFUSED, nothing reconciled: {problem}"
     for d in dirs:
         try:
-            dedupe = load_alarm_dedupe(d)
-            if not should_alarm(dedupe, key, now=now):
-                return False
-            if not send(d, "identity-reconciler ALARM", text):
-                continue
-            try:
-                save_alarm_dedupe(d, dedupe)
-            except OSError as e:
-                print(f"identity_reconciler: refusal paged via {d} but its dedupe was not saved "
-                      f"({e!r}): the next pass pages again", file=sys.stderr)
-            return True
-        except Exception as e:  # noqa: BLE001 -- try the next dir; stderr is the floor
+            delivered = send(d, "identity-reconciler ALARM", text)
+        except Exception as e:  # noqa: BLE001 -- try the next dir
             print(f"identity_reconciler: refusal page via {d} failed: {e!r}", file=sys.stderr)
-    if not dirs:
-        print("identity_reconciler: refusal NOT paged: no data dir with a registry to page through",
+            continue
+        if not delivered:
+            continue
+        for sd in dirs:
+            try:
+                save_alarm_dedupe(sd, {**dedupes[sd], **stamp})
+                return True
+            except OSError as e:
+                print(f"identity_reconciler: refusal stamp not saved in {sd}: {e!r}", file=sys.stderr)
+        print("identity_reconciler: refusal paged but no dir took the stamp: the next pass pages again",
               file=sys.stderr)
+        return True
     return False
 
 

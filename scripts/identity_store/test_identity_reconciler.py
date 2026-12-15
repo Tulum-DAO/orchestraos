@@ -711,10 +711,17 @@ def test_preflight_refuses_a_relative_or_tilde_orchestra_dir(od, monkeypatch):
 
 
 
-def _refusal_env(monkeypatch, sent, ok=True):
+def _mailbox(d):
+    os.makedirs(os.path.join(str(d), "state"), exist_ok=True)
+    open(os.path.join(str(d), "state", "tasks.db"), "a").close()
+
+
+def _refusal_env(monkeypatch, sent, ok=True, od=None):
     monkeypatch.setattr(identity_reconciler, "_msg_store_send_checked",
                         lambda d, subj, body: sent.append((d, body)) or ok)
     monkeypatch.delenv("ORCHESTRA_DIR", raising=False)
+    if od is not None:
+        _mailbox(od)
 
 
 def _stamps(od):
@@ -723,7 +730,7 @@ def _stamps(od):
 
 def test_a_refused_cron_pass_pages_gm_once_a_day(od, monkeypatch):
     sent = []
-    _refusal_env(monkeypatch, sent)
+    _refusal_env(monkeypatch, sent, od=od)
     assert identity_reconciler.main(["--dir", str(od), "--cron"]) == 2
     assert len(sent) == 1 and "REFUSED" in sent[0][1] and "ORCHESTRA_DIR is not set" in sent[0][1]
     assert sent[0][0] == str(od)
@@ -738,7 +745,7 @@ def test_a_refused_cron_pass_pages_gm_once_a_day(od, monkeypatch):
 
 def test_a_page_that_did_not_land_is_not_stamped(od, monkeypatch):
     sent = []
-    _refusal_env(monkeypatch, sent, ok=False)
+    _refusal_env(monkeypatch, sent, ok=False, od=od)
     identity_reconciler.main(["--dir", str(od), "--cron"])
     assert len(sent) == 1 and _stamps(od) == set()
     identity_reconciler.main(["--dir", str(od), "--cron"])
@@ -747,7 +754,7 @@ def test_a_page_that_did_not_land_is_not_stamped(od, monkeypatch):
 
 def test_a_new_kind_of_refusal_pages_within_the_day(od, monkeypatch):
     sent = []
-    _refusal_env(monkeypatch, sent)
+    _refusal_env(monkeypatch, sent, od=od)
     identity_reconciler.main(["--dir", str(od), "--cron"])                   # env unset
     monkeypatch.setenv("ORCHESTRA_DIR", "~/x")
     identity_reconciler.main(["--dir", str(od), "--cron"])                   # relative env
@@ -764,13 +771,77 @@ def test_a_missing_dir_is_never_created_or_paged(tmp_path, monkeypatch):
 
 def test_a_refused_dry_run_pages_nobody(od, monkeypatch):
     sent = []
-    _refusal_env(monkeypatch, sent)
+    _refusal_env(monkeypatch, sent, od=od)
     assert identity_reconciler.main(["--dir", str(od)]) == 2
     assert sent == []
 
 
 def test_a_raising_sender_does_not_raise(od, monkeypatch):
     monkeypatch.delenv("ORCHESTRA_DIR", raising=False)
+    _mailbox(od)
     assert identity_reconciler.page_cron_refusal(str(od), "ORCHESTRA_DIR is not set",
                                                  send_fn=lambda d, s, b: 1 / 0) is False
     assert _stamps(od) == set()
+
+
+def test_a_missing_registry_still_pages_through_the_mailbox(od, monkeypatch):
+    sent = []
+    _refusal_env(monkeypatch, sent, od=od)
+    os.remove(od / "state" / "orchestra-registry.db")
+    monkeypatch.setenv("ORCHESTRA_DIR", str(od))
+    assert identity_reconciler.main(["--dir", str(od), "--cron"]) == 2
+    assert len(sent) == 1 and "not readable" in sent[0][1]
+
+
+def test_a_valid_env_dir_pages_when_dir_is_bad(od, tmp_path, monkeypatch):
+    sent = []
+    _refusal_env(monkeypatch, sent, od=od)
+    monkeypatch.setenv("ORCHESTRA_DIR", str(od))
+    identity_reconciler.main(["--dir", str(tmp_path / "typo"), "--cron"])
+    assert [d for d, _ in sent] == [str(od)]
+
+
+def test_falls_back_to_the_second_dir_and_merges_two_names(od, tmp_path_factory, monkeypatch):
+    other = tmp_path_factory.mktemp("other")
+    _mailbox(other)
+    calls = []
+    monkeypatch.setattr(identity_reconciler, "_msg_store_send_checked",
+                        lambda d, s, b: calls.append(d) or d == str(other))
+    _mailbox(od)
+    monkeypatch.setenv("ORCHESTRA_DIR", str(od))
+    assert identity_reconciler.page_cron_refusal(str(other), "registry x not readable: y") is True
+    assert calls == [str(od), str(other)]
+    alias = tmp_path_factory.mktemp("alias") / "same"
+    os.symlink(str(od), str(alias))
+    assert identity_reconciler._page_dirs(str(alias)) == [str(od)]
+
+
+def test_a_stamp_that_one_dir_refuses_lands_in_the_other(od, tmp_path_factory, monkeypatch):
+    other = tmp_path_factory.mktemp("other")
+    _mailbox(other)
+    _mailbox(od)
+    monkeypatch.setenv("ORCHESTRA_DIR", str(od))
+    real_save = identity_reconciler.save_alarm_dedupe
+
+    def save(d, data):
+        if d == str(od):
+            raise OSError("read-only")
+        real_save(d, data)
+    monkeypatch.setattr(identity_reconciler, "save_alarm_dedupe", save)
+    sent = []
+    send = lambda d, s, b: sent.append(d) or True
+    assert identity_reconciler.page_cron_refusal(str(other), "ORCHESTRA_DIR is not set", send_fn=send)
+    assert identity_reconciler.page_cron_refusal(str(other), "ORCHESTRA_DIR is not set", send_fn=send) is False
+    assert len(sent) == 1, "the stamp in the second dir mutes the next pass"
+
+
+def test_send_checked_reads_msg_store_exit_code(tmp_path, monkeypatch):
+    code = tmp_path / "code"
+    code.mkdir()
+    data = tmp_path / "data"
+    data.mkdir()
+    monkeypatch.setenv("ORCHESTRA_ROOT", str(code))
+    (code / "msg_store.py").write_text("import sys; sys.exit(0)\n")
+    assert identity_reconciler._msg_store_send_checked(str(data), "s", "b") is True
+    (code / "msg_store.py").write_text("import sys; sys.exit(3)\n")
+    assert identity_reconciler._msg_store_send_checked(str(data), "s", "b") is False
