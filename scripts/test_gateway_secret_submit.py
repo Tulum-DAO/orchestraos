@@ -357,6 +357,14 @@ def test_a_non_ascii_value_is_stored_exactly(env):
     assert ss.read(SEAT, "GHL_PASSWORD") == value
 
 
+def test_a_non_ascii_value_survives_a_latin1_locale(env, monkeypatch):
+    monkeypatch.setenv("PYTHONIOENCODING", "latin-1")
+    value = "p\u00e4ss-\u6f22\u5b57"
+    rid = _card(env)
+    assert _submit(rid, {"value": value})[0] == 200
+    assert ss.read(SEAT, "GHL_PASSWORD") == value
+
+
 def test_an_admin_device_without_approve_is_refused(env, monkeypatch):
     monkeypatch.setitem(TOKENS, "adminonly", {"id": "dev-ao", "label": "x", "scopes": ["read", "admin"]})
     rid = _card(env)

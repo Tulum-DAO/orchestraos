@@ -1879,8 +1879,10 @@ def _run_secret_store(argv, payload: bytes, timeout_s: float):
     import time as _t
     failed = (500, {"error": "store_failed"})
     try:
+        # UTF-8 on the pipe whatever the install's locale: the store reads text stdin, and a Latin-1 locale would
+        # store a non-ASCII value garbled with no error.
         child = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                                 start_new_session=True)
+                                 start_new_session=True, env={**os.environ, "PYTHONIOENCODING": "utf-8"})
     except OSError:
         return failed
 
