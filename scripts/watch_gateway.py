@@ -1229,12 +1229,29 @@ SECRET_SPEC_KEYS = ("name", "kind", "fields", "purpose", "seat", "expires_at")
 
 
 def _secret_menu(r):
-    """menu for a secret_form row: {"secret": <spec>} from known keys only, or None when it has no spec."""
+    """menu for a secret_form row: {"secret": <spec>} from known keys only, or None when it has no well-formed spec.
+    The apps decode the whole pending list strictly, so a hand-written row with a wrong-typed key is never served
+    (one bad row would blank every card)."""
     import secret_store
     spec = secret_store.spec_of(r)
     if spec is None:
         return None
-    return {"secret": {k: spec.get(k) for k in SECRET_SPEC_KEYS}}
+    out = {k: spec.get(k) for k in SECRET_SPEC_KEYS}
+    fields = out["fields"]
+    if not (all(isinstance(out[k], str) for k in ("name", "kind", "purpose", "seat", "expires_at"))
+            and isinstance(fields, list) and 1 <= len(fields) <= 4 and all(isinstance(f, str) for f in fields)):
+        return None
+    return {"secret": out}
+
+
+def _secret_detail_echo(row):
+    """A secure form opened by id (a push tap) on an app that cannot answer it: the question with nothing to press
+    and no form spec, like the multi-part read-only echo (_failsafe_unhydrated_multipart)."""
+    echo = dict(row)
+    echo["options"] = []
+    echo["menu"] = {"read_only": True, "fail_safe": True, "options": [],
+                    "notice": "Secure form: enter it on the dashboard."}
+    return echo
 
 
 def _failsafe_unhydrated_multipart(out_row, capable):
@@ -1319,7 +1336,8 @@ def _pending_rows(request):
     # secret_form -> POST /secret-submit). Any other client, and the attention detector (request None), never gets
     # it: a card they cannot answer would only show buttons that are refused.
     secret_ok = _client_answers_secret_forms(request)
-    rows = [r for r in store.pending_to_notify() if r.get("kind") != "secret_form" or secret_ok]
+    rows = [r for r in store.pending_to_notify()
+            if r.get("kind") != "secret_form" or (secret_ok and _secret_menu(r) is not None)]
     out = [{"id": r["id"], "from_agent": r["from_agent"], "question": r["question"],
             "options": _options_n_str(
                 json.loads(r["options"]) if isinstance(r["options"], str) else r["options"]),
@@ -1540,7 +1558,8 @@ def apply_answer(store, rid, answer, *, text=None, option_n=None,
     # an answer: an Approve, a pick or words here would close it with nothing stored. The card's X still cancels it.
     if _r0 is not None and _r0.get("kind") == "secret_form":
         return {"ok": False, "status": 400, "error": "secret_form_needs_the_form",
-                "why": "Enter it in the secure form on the dashboard, or dismiss the card.", "id": rid}
+                "why": "Enter it in the secure form (the dashboard, or an app that has it), or dismiss the card.",
+                "id": rid}
     if _r0 is not None and answer in ("done", "cant", "snooze"):
         return {"ok": False, "status": 400,
                 "error": "done|cant|snooze are human_task-only verbs", "id": rid}
@@ -1822,7 +1841,7 @@ def _parse_secret_submit(raw: bytes):
     """(card_id, fields, surface) or a refusal code. Shape only: the store checks the values against the card."""
     try:
         body = json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, ValueError):
+    except (UnicodeDecodeError, ValueError, RecursionError):
         return "bad_body"
     if not isinstance(body, dict):
         return "bad_body"
@@ -1839,10 +1858,14 @@ def _parse_secret_submit(raw: bytes):
 
 
 def _secret_store_argv(card_id, by, surface, device):
+    """The store's argv: never a value. `device` is "<id>:<label>"; a label the store would refuse (a curly
+    apostrophe, an emoji) falls back to the device id alone, so the provenance keeps the device."""
     import secret_store
     argv = [sys.executable, SECRET_STORE_SCRIPT, "submit", "--surface", surface]
-    if device and secret_store.DEVICE_RE.match(device):
-        argv += ["--device", device]
+    for d in (device, (device or "").split(":", 1)[0]):
+        if d and secret_store.DEVICE_RE.match(d):
+            argv += ["--device", d]
+            break
     return argv + ["--card", card_id, "--by", by]
 
 
@@ -1873,13 +1896,14 @@ def _run_secret_store(argv, payload: bytes, timeout_s: float):
         except OSError:
             pass                        # it exited before reading: its verdict (or none) decides
         fd, buf, deadline = child.stdout.fileno(), b"", _t.monotonic() + timeout_s
+        poller = select.poll()          # not select.select: that refuses an fd >= 1024 on a busy gateway
+        poller.register(fd, select.POLLIN | select.POLLHUP | select.POLLERR)
         while b"\n" not in buf:
             left = deadline - _t.monotonic()
             if left <= 0:
                 child.terminate()
                 return failed
-            ready, _, _ = select.select([fd], [], [], left)
-            if not ready:
+            if not poller.poll(left * 1000):
                 continue
             chunk = os.read(fd, 65536)
             if not chunk:
@@ -1940,7 +1964,11 @@ async def handle_secret_submit(request):
     if not _is_operator_device(request):
         line("?", "-", "-", "not_admin")        # refused before the body is read
         return _json({"error": "not_admin"}, status=403)
-    raw = await _read_body_capped(request, SECRET_SUBMIT_MAX_BYTES)
+    try:
+        raw = await _read_body_capped(request, SECRET_SUBMIT_MAX_BYTES)
+    except Exception:  # noqa: BLE001 — a cut or malformed transfer: a fixed code, never the parser's text
+        line("?", "?", "-", "bad_body")
+        return _json({"error": "bad_body"}, status=400)
     if raw is None:
         line("?", "?", "-", "too_big")
         return _json({"error": "too_big"}, status=413)
@@ -1952,7 +1980,7 @@ async def handle_secret_submit(request):
     names = list(fields)
     nbytes = ",".join(str(len(fields[n].encode("utf-8"))) for n in names)
     argv = _secret_store_argv(card_id, by, surface, _answer_device(request))
-    payload = json.dumps({"fields": fields}).encode("utf-8")
+    payload = json.dumps({"fields": fields}, ensure_ascii=False).encode("utf-8")   # not 6x \u escapes
     try:
         status, verdict = await asyncio.get_event_loop().run_in_executor(
             None, _run_secret_store, argv, payload, SECRET_STORE_TIMEOUT_S)
@@ -2139,7 +2167,14 @@ async def handle_approval_detail(request):
         except ValueError: pass
     _safe_retired(row, dict(row))
     row["evidence"] = _evidence(row)
+    secret_menu = _secret_menu(row) if row.get("kind") == "secret_form" else None   # from the stored JSON
     row["menu"] = _menu(row)
+    if row.get("kind") == "secret_form":
+        # The same gate as the list: the form's spec (rebuilt from known keys) only to an app that can answer it.
+        if _client_answers_secret_forms(request) and secret_menu is not None:
+            row["menu"] = secret_menu
+        else:
+            row = _secret_detail_echo(row)
     # §1.1(b) condition 3 — CAPABILITY-GATED FAIL-SAFE through the SAME chokepoint
     # as the list (gate_menu_rows_for_client). Without it, a non-capable client's
     # detail screen (GET /approvals/{id}) renders a raw un-hydrated multi-part

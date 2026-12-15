@@ -342,8 +342,95 @@ def test_the_app_and_device_are_recorded_as_where_it_was_typed(env):
     assert audit[-1]["surface"] == "watch"
 
 
-def test_a_label_the_store_would_refuse_is_left_out_not_fatal(env, monkeypatch):
+def test_a_label_the_store_would_refuse_falls_back_to_the_device_id(env, monkeypatch):
     odd = {"id": "dev-odd", "label": "Shaw\u2019s iPhone \U0001F4F1", "scopes": ["read", "approve", "owner"]}
     monkeypatch.setitem(TOKENS, "odd", odd)
     rid = _card(env)
     assert _submit(rid, {"value": "v"}, token="odd")[0] == 200
+    assert env["store"].get(rid)["answer_device"] == "dev-odd"
+
+
+def test_a_non_ascii_value_is_stored_exactly(env):
+    value = "p\u00e4ss\u2019w\u00f6rd-\u6f22\u5b57-\U0001F511"
+    rid = _card(env)
+    assert _submit(rid, {"value": value})[0] == 200
+    assert ss.read(SEAT, "GHL_PASSWORD") == value
+
+
+def test_an_admin_device_without_approve_is_refused(env, monkeypatch):
+    monkeypatch.setitem(TOKENS, "adminonly", {"id": "dev-ao", "label": "x", "scopes": ["read", "admin"]})
+    rid = _card(env)
+    assert _submit(rid, {"value": SENTINEL}, token="adminonly")[0] == 403
+    assert env["store"].get(rid)["status"] == "pending"
+
+
+def test_a_chunked_body_over_64_kb_is_refused(env, capfd):
+    """No Content-Length: the cap inside the read loop is what refuses it."""
+    rid = _card(env)
+    raw = json.dumps({"card_id": rid, "fields": {"value": SENTINEL + "x" * 70000}}).encode()
+
+    async def chunks():
+        for i in range(0, len(raw), 8192):
+            yield raw[i:i + 8192]
+
+    async def go():
+        async with TestClient(TestServer(G.build_app())) as c:
+            r = await c.post("/secret-submit", data=chunks(), headers={"Authorization": "Bearer fleet"})
+            return r.status, await r.json()
+    st, body = asyncio.run(go())
+    assert (st, body) == (413, {"error": "too_big"})
+    assert env["store"].get(rid)["status"] == "pending"
+    _no_sentinel_anywhere(env, capfd, body)
+
+
+def test_a_body_that_cannot_be_read_is_a_fixed_code(env, capfd, monkeypatch):
+    async def broken(request, cap):
+        raise ValueError("Unexpected bytes " + SENTINEL)
+    monkeypatch.setattr(G, "_read_body_capped", broken)
+    st, body = _call("POST", "/secret-submit", body="{}")
+    assert (st, body) == (400, {"error": "bad_body"})
+    _no_sentinel_anywhere(env, capfd, body)
+
+
+def test_a_deeply_nested_body_is_bad_body_not_a_crash(env):
+    st, body = _call("POST", "/secret-submit", body="[" * 50000)
+    assert (st, body) == (400, {"error": "bad_body"})
+
+
+# ---- G1: every other way a card reaches an app -----------------------------------------------------------
+
+def test_opening_a_form_by_id_shows_no_spec_to_an_app_that_cannot_answer_it(env):
+    """A push tap on build 382 opens GET /approvals/<id>: the question, nothing to press, no form."""
+    rid = _card(env)
+    st, body = _call("GET", f"/approvals/{rid}")
+    row = body["approval"]
+    assert st == 200 and row["options"] == [] and row["menu"]["read_only"] is True
+    assert "secret" not in row["menu"] and "GHL_PASSWORD" not in json.dumps(row["menu"])
+
+
+def test_opening_a_form_by_id_gives_a_capable_app_the_rebuilt_spec(env):
+    rid = _card(env)
+    con = sqlite3.connect(env["db"])
+    menu = json.loads(env["store"].get(rid)["menu"])
+    menu["secret"]["value"] = SENTINEL
+    con.execute("UPDATE approval_requests SET menu=? WHERE id=?", (json.dumps(menu), rid))
+    con.commit()
+    con.close()
+    st, body = _call("GET", f"/approvals/{rid}", headers=CAN)
+    assert st == 200 and SENTINEL not in json.dumps(body)
+    assert sorted(body["approval"]["menu"]["secret"]) == sorted(G.SECRET_SPEC_KEYS)
+
+
+@pytest.mark.parametrize("bad", [{"fields": "value"}, {"name": 5}, {"fields": []}, {"expires_at": None}])
+def test_a_malformed_spec_is_never_served_and_does_not_blank_the_list(env, bad):
+    rid = _card(env)
+    other = env["store"].create(from_agent=SEAT, question="Ship it?", worker_kind="pane", options=["Yes", "No"])
+    menu = json.loads(env["store"].get(rid)["menu"])
+    menu["secret"].update(bad)
+    con = sqlite3.connect(env["db"])
+    con.execute("UPDATE approval_requests SET menu=? WHERE id=?", (json.dumps(menu), rid))
+    con.commit()
+    con.close()
+    st, body = _call("GET", "/pending-approvals", headers=CAN)
+    ids = [r["id"] for r in body["pending"]]
+    assert rid not in ids and other in ids
