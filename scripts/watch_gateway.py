@@ -1837,6 +1837,16 @@ def _is_operator_device(request) -> bool:
     return any(s in scopes for s in _OPERATOR_SCOPES)
 
 
+def _utf8_ok(v: str) -> bool:
+    """False for a lone surrogate ("\\ud800" in the JSON): encoding it later would raise with the character in the
+    exception text, which aiohttp logs."""
+    try:
+        v.encode("utf-8")
+        return True
+    except UnicodeEncodeError:
+        return False
+
+
 def _parse_secret_submit(raw: bytes):
     """(card_id, fields, surface) or a refusal code. Shape only: the store checks the values against the card."""
     try:
@@ -1848,7 +1858,7 @@ def _parse_secret_submit(raw: bytes):
     fields = body.get("fields")
     if not isinstance(fields, dict) or not (1 <= len(fields) <= _SECRET_MAX_FIELDS) \
             or not all(isinstance(n, str) and _SECRET_FIELD_RE.match(n) for n in fields) \
-            or not all(isinstance(v, str) and v for v in fields.values()):
+            or not all(isinstance(v, str) and v and _utf8_ok(v) for v in fields.values()):
         return "bad_fields"
     card = body.get("card_id")
     if not isinstance(card, str) or not _SECRET_CARD_RE.match(card):

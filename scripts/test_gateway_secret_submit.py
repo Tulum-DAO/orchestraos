@@ -275,6 +275,7 @@ def test_wrong_field_names_are_refused_with_the_names_wanted(env, capfd):
     (json.dumps({"card_id": "apr_x", "fields": {"Value": SENTINEL}}), "bad_fields"),
     (json.dumps({"card_id": "apr_x", "fields": {"value": ""}}), "bad_fields"),
     (json.dumps({"card_id": "apr_x", "fields": {"value": 5}}), "bad_fields"),
+    ('{"card_id": "apr_x", "fields": {"value": "SENTINEL-5b1e77-do-not-log\\ud800"}}', "bad_fields"),
     (json.dumps({"card_id": "apr_x", "fields": {f"f{i}": SENTINEL for i in range(5)}}), "bad_fields"),
     (json.dumps({"card_id": "../" + SENTINEL, "fields": {"value": SENTINEL}}), "bad_card"),
     (json.dumps({"fields": {"value": SENTINEL}}), "bad_card"),
