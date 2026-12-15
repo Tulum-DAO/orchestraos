@@ -97,6 +97,9 @@ UPLINK_STALL_S = 0.5
 _SILENCE_100MS = bytes(3200)                               # 16 kHz s16 mono
 _WAKE = object()                 # sender-queue token: the caller's words are waiting in NativeCall._fast
 DOWNLINK_WARN_S = float(os.environ.get("ARTURO_NATIVE_DOWNLINK_WARN_S", "2.0"))
+# Over this much queued audio, GPT-Live's ALL-ZERO frames (the silence between replies) are dropped at enqueue, so a
+# backlog drains at the next pause instead of delaying the rest of the call (2026-12-15: 16.7 s still queued at hang-up)
+DOWNLINK_DRAIN_ABOVE_S = float(os.environ.get("ARTURO_NATIVE_DOWNLINK_DRAIN_ABOVE_S", "0.5"))
 # gm's answer to a question a call asked lands in that call's chat thread (services/arturo/gm_answers.py), swept this
 # often; "0" in ARTURO_NATIVE_GM_ANSWERS switches it off. It lives and dies with this service.
 GM_ANSWERS_SWEEP_S = 60.0
@@ -169,10 +172,17 @@ class DownlinkPacer:
     This pacer deliberately moves that backlog to the server.  It never catches
     up faster after a slow send: the next due time starts from the actual send
     time, not an old, overdue deadline.
+
+    Because it never catches up and GPT-Live streams a continuous 1x stream (digital silence between replies), a
+    backlog would otherwise never drain. So while more than ``drain_above_s`` is queued, an all-zero frame is
+    dropped instead of queued (``drains``). A frame with any non-zero sample is always queued: Arturo is never cut.
     """
-    def __init__(self, conversation_id, warn_s=DOWNLINK_WARN_S, clock=None, sleeper=None):
+    def __init__(self, conversation_id, warn_s=DOWNLINK_WARN_S, clock=None, sleeper=None,
+                 drain_above_s=DOWNLINK_DRAIN_ABOVE_S):
         self.conversation_id = conversation_id
         self.warn_s = warn_s
+        self.drain_above_s = drain_above_s
+        self.drained_silence_s = self._stretch_s = 0.0
         self.clock = clock or time.monotonic
         self.sleeper = sleeper or asyncio.sleep
         self.next_due = None
@@ -180,7 +190,22 @@ class DownlinkPacer:
         self.frames = 0
         self._warned = False
 
+    def drains(self, pcm):
+        """True when `pcm` is all-zero silence behind a backlog: it is dropped, never queued or sent."""
+        if self.drain_above_s <= 0 or self.queued_s <= self.drain_above_s or bytes(pcm).strip(b"\x00"):
+            return False
+        self.drained_silence_s += len(pcm) / 32000.0
+        self._stretch_s += len(pcm) / 32000.0
+        return True
+
+    def _end_stretch(self):
+        if self._stretch_s:                          # one line per drain stretch, when it ends (or the call does)
+            log.info("native %s: DOWNLINK-DRAIN dropped %.1f s of silence behind a backlog (queued_s=%.2f)",
+                     self.conversation_id, self._stretch_s, self.queued_s)
+            self._stretch_s = 0.0
+
     def enqueue(self, pcm):
+        self._end_stretch()
         self.queued_s += len(pcm) / 32000.0
         self.max_queued_s = max(self.max_queued_s, self.queued_s)
         if self.warn_s > 0 and self.queued_s >= self.warn_s and not self._warned:
@@ -204,9 +229,11 @@ class DownlinkPacer:
             self._warned = False
 
     def report(self):
+        self._end_stretch()
         return {"queued_audio_s": round(self.queued_s, 3),
                 "max_queued_audio_s": round(self.max_queued_s, 3),
                 "paced_wait_s": round(self.paced_wait_s, 3),
+                "drained_silence_s": round(self.drained_silence_s, 3),
                 "frames": self.frames, "warn_threshold_s": self.warn_s}
 
 
@@ -569,6 +596,8 @@ class NativeCall:
             self.out.put_nowait(_WAKE)                    # an idle sender sends it now
             return
         if isinstance(msg, (bytes, bytearray)):
+            if self.downlink.drains(msg):
+                return
             self.downlink.enqueue(msg)
             from services.arturo import openai_live
             if openai_live.is_speech(msg):                      # the paced backlog plays on after the model stops
