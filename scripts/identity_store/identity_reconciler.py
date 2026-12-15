@@ -861,20 +861,59 @@ def format_dry_run_report(report):
     return "\n".join(out)
 
 
+def _refusal_class(problem):
+    """One dedupe key per KIND of refusal, so a new kind within 24 h still pages."""
+    for needle, cls in (("is not set", "env-unset"), ("not an absolute path", "env-relative"),
+                        ("is not the --dir registry", "mismatch"), ("no generations table", "no-generations"),
+                        ("not readable", "unreadable")):
+        if needle in problem:
+            return cls
+    return "other"
+
+
+def _msg_store_send_checked(orchestra_dir, subject, body):
+    """_default_msg_store_send, but True only when msg_store exited 0 (a page that did not land
+    must not be stamped)."""
+    r = subprocess.run(
+        [sys.executable, os.path.join(os.environ.get("ORCHESTRA_ROOT") or os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "msg_store.py"), "send",
+         "--from", "identity-reconciler", "--to", "gm", "--type", "task",
+         "--subject", subject, "--body", body],
+        cwd=orchestra_dir, capture_output=True, text=True, timeout=30, check=False,
+        env={**os.environ, "ORCHESTRA_DIR": str(orchestra_dir), "ORCH_DIR": str(orchestra_dir)})
+    return r.returncode == 0
+
+
 def page_cron_refusal(orchestra_dir, problem, *, send_fn=None, now=None):
-    """A SCHEDULED pass that preflight refused pages gm through ``orchestra_dir`` (--dir), at most
-    once per 24 h, so reconciling never stops silently. Never raises: --dir itself may be broken."""
-    try:
-        dedupe = load_alarm_dedupe(orchestra_dir)
-        if not should_alarm(dedupe, "identity-reconciler|preflight-refused", now=now):
-            return False
-        loud_alarm(orchestra_dir, f"scheduled pass REFUSED, nothing reconciled: {problem}",
-                   send_fn=send_fn)
-        save_alarm_dedupe(orchestra_dir, dedupe)
-        return True
-    except Exception as e:  # noqa: BLE001 -- the stderr line above is the floor
-        print(f"identity_reconciler: refusal page failed: {e!r}", file=sys.stderr)
-        return False
+    """A SCHEDULED pass that preflight refused pages gm, at most once per 24 h per kind of refusal,
+    so reconciling never stops silently. Pages only through a data dir that already holds a
+    registry ($ORCHESTRA_DIR if absolute, then --dir): a typo'd dir is never created and never
+    gets mail nobody reads. The stamp is saved only after msg_store confirmed the send. Never
+    raises: the stderr line printed by main() is the floor. Returns True iff a page landed."""
+    send = send_fn or _msg_store_send_checked
+    key = f"identity-reconciler|preflight-refused|{_refusal_class(problem)}"
+    env = (os.environ.get("ORCHESTRA_DIR") or "").strip()
+    dirs = [d for d in dict.fromkeys(x for x in (env if os.path.isabs(env) else "", orchestra_dir) if x)
+            if os.path.isfile(_db_path(d))]
+    text = f"[identity-reconciler] scheduled pass REFUSED, nothing reconciled: {problem}"
+    for d in dirs:
+        try:
+            dedupe = load_alarm_dedupe(d)
+            if not should_alarm(dedupe, key, now=now):
+                return False
+            if not send(d, "identity-reconciler ALARM", text):
+                continue
+            try:
+                save_alarm_dedupe(d, dedupe)
+            except OSError as e:
+                print(f"identity_reconciler: refusal paged via {d} but its dedupe was not saved "
+                      f"({e!r}): the next pass pages again", file=sys.stderr)
+            return True
+        except Exception as e:  # noqa: BLE001 -- try the next dir; stderr is the floor
+            print(f"identity_reconciler: refusal page via {d} failed: {e!r}", file=sys.stderr)
+    if not dirs:
+        print("identity_reconciler: refusal NOT paged: no data dir with a registry to page through",
+              file=sys.stderr)
+    return False
 
 
 def main(argv=None):

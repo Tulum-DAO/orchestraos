@@ -710,31 +710,67 @@ def test_preflight_refuses_a_relative_or_tilde_orchestra_dir(od, monkeypatch):
     assert "not an absolute path" in identity_reconciler.preflight(str(od))
 
 
+
+def _refusal_env(monkeypatch, sent, ok=True):
+    monkeypatch.setattr(identity_reconciler, "_msg_store_send_checked",
+                        lambda d, subj, body: sent.append((d, body)) or ok)
+    monkeypatch.delenv("ORCHESTRA_DIR", raising=False)
+
+
+def _stamps(od):
+    return {k for k in identity_reconciler.load_alarm_dedupe(str(od)) if "preflight-refused" in k}
+
+
 def test_a_refused_cron_pass_pages_gm_once_a_day(od, monkeypatch):
     sent = []
-    monkeypatch.setattr(identity_reconciler, "_default_msg_store_send",
-                        lambda od_, subj, body: sent.append(body))
-    monkeypatch.delenv("ORCHESTRA_DIR", raising=False)
+    _refusal_env(monkeypatch, sent)
     assert identity_reconciler.main(["--dir", str(od), "--cron"]) == 2
-    assert len(sent) == 1 and "REFUSED" in sent[0] and "ORCHESTRA_DIR is not set" in sent[0]
+    assert len(sent) == 1 and "REFUSED" in sent[0][1] and "ORCHESTRA_DIR is not set" in sent[0][1]
+    assert sent[0][0] == str(od)
     assert identity_reconciler.main(["--dir", str(od), "--cron"]) == 2
     assert len(sent) == 1, "deduped for 24 h"
     d = identity_reconciler.load_alarm_dedupe(str(od))
-    d["identity-reconciler|preflight-refused"]["ts"] -= 24 * 3600 + 1
+    d["identity-reconciler|preflight-refused|env-unset"]["ts"] -= 24 * 3600 + 1
     identity_reconciler.save_alarm_dedupe(str(od), d)
     identity_reconciler.main(["--dir", str(od), "--cron"])
     assert len(sent) == 2, "pages again after 24 h"
 
 
+def test_a_page_that_did_not_land_is_not_stamped(od, monkeypatch):
+    sent = []
+    _refusal_env(monkeypatch, sent, ok=False)
+    identity_reconciler.main(["--dir", str(od), "--cron"])
+    assert len(sent) == 1 and _stamps(od) == set()
+    identity_reconciler.main(["--dir", str(od), "--cron"])
+    assert len(sent) == 2, "an undelivered page is retried next pass, never muted"
+
+
+def test_a_new_kind_of_refusal_pages_within_the_day(od, monkeypatch):
+    sent = []
+    _refusal_env(monkeypatch, sent)
+    identity_reconciler.main(["--dir", str(od), "--cron"])                   # env unset
+    monkeypatch.setenv("ORCHESTRA_DIR", "~/x")
+    identity_reconciler.main(["--dir", str(od), "--cron"])                   # relative env
+    assert len(sent) == 2
+
+
+def test_a_missing_dir_is_never_created_or_paged(tmp_path, monkeypatch):
+    sent = []
+    _refusal_env(monkeypatch, sent)
+    gone = tmp_path / "typo"
+    assert identity_reconciler.main(["--dir", str(gone), "--cron"]) == 2
+    assert sent == [] and not gone.exists()
+
+
 def test_a_refused_dry_run_pages_nobody(od, monkeypatch):
     sent = []
-    monkeypatch.setattr(identity_reconciler, "_default_msg_store_send",
-                        lambda *a: sent.append(a))
-    monkeypatch.delenv("ORCHESTRA_DIR", raising=False)
+    _refusal_env(monkeypatch, sent)
     assert identity_reconciler.main(["--dir", str(od)]) == 2
     assert sent == []
 
 
-def test_the_refusal_page_never_raises(tmp_path):
-    assert identity_reconciler.page_cron_refusal(
-        str(tmp_path / "missing"), "x", send_fn=lambda s, b: 1 / 0) in (True, False)
+def test_a_raising_sender_does_not_raise(od, monkeypatch):
+    monkeypatch.delenv("ORCHESTRA_DIR", raising=False)
+    assert identity_reconciler.page_cron_refusal(str(od), "ORCHESTRA_DIR is not set",
+                                                 send_fn=lambda d, s, b: 1 / 0) is False
+    assert _stamps(od) == set()
