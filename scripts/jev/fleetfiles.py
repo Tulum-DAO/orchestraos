@@ -199,6 +199,15 @@ def _compound_read_paths(command: str) -> Optional[List[str]]:
         return None
     if "~" in command and any(c in command for c in "'\"\\"):
         return None
+    quote = ""
+    for c in command:                         # shlex drops quotes: a quoted ; & | would read as a separator (r2)
+        if quote:
+            if c == quote:
+                quote = ""
+            elif c in ";&|":
+                return None
+        elif c in "'\"":
+            quote = c
     try:
         lex = shlex.shlex(command, posix=True, punctuation_chars=";&|")
         lex.whitespace_split = True
