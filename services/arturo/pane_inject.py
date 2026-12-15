@@ -32,7 +32,14 @@ _PLACEHOLDERS = ("ask codex to do anything", "type your message", "send a messag
 # An active turn/spinner: Claude's elapsed+token status line, or an explicit interrupt hint on any
 # runtime. Presence of either means the submit fired (a turn is running) => landed.
 _ACTIVE_SUBSTR = ("to interrupt", "to cancel", "esc to stop", "ctrl+c to interrupt")
-_ACTIVE_RE = re.compile(r"\d+\s*m\s*\d+\s*s.*tokens", re.IGNORECASE)
+# Claude's spinner reads "(12s · ↓ 205 tokens)" under a minute and "(3m 33s · ↓ 9.6k tokens)" after; newer
+# builds print no interrupt hint, so the seconds-only form must count too. A finished turn ("Brewed for 15s")
+# carries no token count and stays inactive.
+_ACTIVE_RE = re.compile(r"(\d+\s*m\s*)?\d+\s*s\s*·.*tokens", re.IGNORECASE)
+
+# The composer hint Claude Code shows while submitted messages wait for the running turn: the submit fired
+# and the message is in the seat's queue (it reads it at its next step), so it is delivered, not stranded.
+_QUEUED_HINTS = ("press up to edit queued messages",)
 
 
 def _shell_squote(text):
@@ -98,19 +105,28 @@ def _snippet(message):
     return s[:60] if len(s) <= 60 else s[10:70]
 
 
-def is_landed(pane_text, message):
-    """Did the injected message actually SUBMIT? Keyed off the composer state, never whole-pane
-    visibility (the old false-positive). Active turn OR cleared composer => landed; the message
-    still sitting in the composer => NOT landed; anything ambiguous => NOT landed (caller retries a
-    harmless C-m)."""
-    if turn_active(pane_text):
-        return True
+def landed_state(pane_text, message):
+    """Where did the injected message go? Keyed off the composer state, never whole-pane visibility (the
+    old false-positive):
+      "queued"   - a busy seat took it into its queue (composer shows the queued hint); delivered.
+      "landed"   - a turn is running, or the composer is cleared; submitted.
+      "stranded" - the message still sits in the composer; NOT submitted.
+      "unknown"  - no composer found, or unexpected composer text (caller retries a harmless C-m)."""
     ci = composer_input(pane_text)
-    if ci is None:
-        return False
-    ci_norm = _norm(ci)
+    ci_norm = _norm(ci) if ci is not None else None
+    if ci_norm in _QUEUED_HINTS:
+        return "queued"
+    if turn_active(pane_text):
+        return "landed"
+    if ci_norm is None:
+        return "unknown"
     if not ci_norm or ci_norm in _PLACEHOLDERS:
-        return True                       # composer cleared -> submitted (or idle)
+        return "landed"                   # composer cleared -> submitted (or idle)
     if _snippet(message) in ci_norm:
-        return False                      # stranded in the composer -> NOT landed
-    return False                          # some other unexpected composer text -> unverified
+        return "stranded"                 # stranded in the composer -> NOT landed
+    return "unknown"                      # some other unexpected composer text -> unverified
+
+
+def is_landed(pane_text, message):
+    """Did the injected message actually SUBMIT? Landed or queued => True; stranded or unknown => False."""
+    return landed_state(pane_text, message) in ("landed", "queued")

@@ -145,3 +145,53 @@ def test_message_present_as_completed_turn_but_composer_clear_is_landed():
     # nothing here, but the point is we key off the COMPOSER, not whole-pane visibility)
     pane = "> " + MSG + "\n\n  Done (1 tool use . 3s)\n\n---\n> \n---\n  model . 10%\n"
     assert pi.is_landed(pane, MSG) is True
+
+
+# ---- 4. a busy Claude seat QUEUES the message: that is delivered, not unverified ----------------
+# Real capture (Claude Code 2.1, 80 cols), a message submitted while the seat was 12 s into a turn: the
+# message sits in the queue above the spinner, the composer shows the queued-messages hint, and the
+# spinner has no minutes yet. The old classifier read this as "COULD NOT VERIFY" while the seat's
+# transcript already held the message (queue-operation enqueue at the submit).
+
+QUEUED_MSG = ("[Arturo Voice]: Second note from the owner: please group every question by theme and put "
+              "the newest ones first on the review page, and keep the old order in a collapsed list below.")
+
+CLAUDE_QUEUED = """\
+❯ Use the Bash tool to run exactly this one command: python3 -c 'import time;
+  time.sleep(45)' and then reply done.
+
+  Bash(python3 -c 'import time; time.sleep(45)')
+  ⎿  Running… (10s)
+     (ctrl+b ctrl+b (twice) to run in background)
+
+❯ [Arturo Voice]: Second note from the owner: please group every question by
+  theme and put the newest ones first on the review page, and keep the old
+  order in a collapsed list below.
+  ctrl+x ctrl+s to send now
+
+✶ Gusting… (12s · ↓ 205 tokens)
+
+────────────────────────────────────────────────────────────────────────────────
+❯ Press up to edit queued messages
+────────────────────────────────────────────────────────────────────────────────
+  ⬆ /gsd:update │ Haiku 4.5 │ demo ██░░░░░░░░ 25%
+  ⏵⏵ bypass permissions on (shift+tab to cycle) · ← for agents
+"""
+
+
+def test_queued_on_a_busy_claude_seat_reads_as_queued_and_landed():
+    assert pi.landed_state(CLAUDE_QUEUED, QUEUED_MSG) == "queued"
+    assert pi.is_landed(CLAUDE_QUEUED, QUEUED_MSG) is True
+
+
+def test_spinner_under_a_minute_is_an_active_turn():
+    assert pi.turn_active("✶ Gusting… (12s · ↓ 205 tokens)") is True
+    assert pi.turn_active("✽ Infusing… (3m 33s · ↓ 9.6k tokens)") is True
+    assert pi.turn_active("✻ Brewed for 15s · done 10:19 AM") is False      # a finished turn is not active
+
+
+def test_landed_state_names_each_case():
+    assert pi.landed_state(CLAUDE_ACTIVE, MSG) == "landed"
+    assert pi.landed_state(CLAUDE_IDLE, MSG) == "landed"
+    assert pi.landed_state(CLAUDE_STRANDED, MSG) == "stranded"
+    assert pi.landed_state("no composer here", MSG) == "unknown"

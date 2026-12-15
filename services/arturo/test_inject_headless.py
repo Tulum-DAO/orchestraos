@@ -62,3 +62,23 @@ def test_a_tmux_seat_keeps_the_pane_path(monkeypatch):
         cmds.append(vps) or (True, "\n---\n> \n---\n", "vps"))
     assert "verified landed" in mod.execute_tool("inject_message", {"session_name": "pm-demo", "message": "x"})
     assert any("send-keys" in c for c in cmds)
+
+
+def test_a_busy_tmux_seat_that_queued_it_reads_delivered_not_unverified(monkeypatch):
+    # The 12-15 call: the seat was mid-turn, the submit queued the message (its transcript had it), and the
+    # pane showed the queued hint; Arturo was told "COULD NOT VERIFY ... may be busy". Delivered is delivered.
+    from services.arturo.test_pane_inject import CLAUDE_QUEUED
+    from services.arturo.native.tools import _FAIL_PREFIX
+    mod = _load_proxy()
+    monkeypatch.setattr(GD, "headless_seat", lambda s, orch_dir=None: None)
+    submits = []
+
+    def run(mac, vps, timeout=15, prefer_mac=False):
+        if "C-m" in vps:
+            submits.append(vps)
+        return True, (CLAUDE_QUEUED if "capture-pane" in vps else ""), "vps"
+    mod._run_on_machine = run
+    out = mod.execute_tool("inject_message", {"session_name": "pm-demo", "message": "x"})
+    assert out.startswith("Message injected into 'pm-demo' on vps (verified queued)")
+    assert "COULD NOT VERIFY" not in out and not _FAIL_PREFIX.match(out)
+    assert len(submits) == 1                      # no retry C-m once it is queued
