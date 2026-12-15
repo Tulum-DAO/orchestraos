@@ -225,3 +225,38 @@ def test_short_unrelated_composer_text_under_a_spinner_is_not_called_ours():
     # a stray "ok" in the composer is not our message: a running turn still reads as landed, as on main
     pane = "✽ Infusing… (3m 33s · ↓ 9.6k tokens)\n────\n❯ ok\n────\n  model . 10%\n"
     assert pi.landed_state(pane, "[Arturo Voice]: ok, send the summary to the client now") == "landed"
+
+
+LONG_MSG = ("[Arturo Voice]: Second note from the owner: please group every question by theme and put the newest ones "
+            "first on the review page, keep the old order in a collapsed list below, add a filter for unanswered ones, "
+            "link each question to the call it came from, and send me the page link when it is deployed so I can check "
+            "it on my phone tonight before the client meeting tomorrow morning. Also make the header sticky.")
+
+LONG_STRANDED = """\
+✶ Gusting… (12s · ↓ 205 tokens)
+
+────────────────────────────────────────────────────────────────────────────────
+❯ [Arturo Voice]: Second note from the owner: please group every question by
+  theme and put the newest ones first on the review page, keep the old order in
+  a collapsed list below, add a filter for unanswered ones, link each question
+  to the call it came from, and send me the page link when it is deployed so I
+  can check it on my phone tonight before the client meeting tomorrow morning.
+  Also make the header sticky.
+────────────────────────────────────────────────────────────────────────────────
+  ⬆ /gsd:update │ Haiku 4.5 │ demo ██░░░░░░░░ 25%
+  ⏵⏵ bypass permissions on (shift+tab to cycle) · ← for agents
+"""
+
+
+def test_a_long_message_stranded_past_the_composer_window_is_stranded():
+    # the prompt line is above the 8-line window; the whole composer block is read (final gate)
+    assert pi.landed_state(LONG_STRANDED, LONG_MSG) == "stranded"
+    assert pi.is_landed(LONG_STRANDED, LONG_MSG) is False
+
+
+def test_an_empty_composer_placeholder_is_landed_even_when_the_message_says_it():
+    # "Send a message to ..." contains the placeholder; an empty composer is still empty (final gate)
+    msg = "[Arturo Voice]: Send a message to the client about the invoice"
+    for spin in ("", "✶ Gusting… (12s · ↓ 205 tokens)\n"):
+        assert pi.landed_state(f"{spin}────\n› Send a message\n────\n", msg) == "landed"
+    assert pi.landed_state(CODEX_IDLE, "[Arturo Voice]: Ask Codex to do anything about the build") == "landed"

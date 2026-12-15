@@ -98,6 +98,27 @@ def composer_input(pane_text):
     return None
 
 
+def _is_rule(line):
+    """A composer border: a long run of box-drawing or dash characters (Claude and Gemini draw one above and
+    below the input)."""
+    st = line.strip()
+    return len(st) >= 10 and set(st) <= set("─━═-+") and (st.count("─") + st.count("-") + st.count("━")) >= 10
+
+
+def composer_block(pane_text):
+    """The whole text between the last two border lines, prompt marker dropped, or None if there are not two.
+    A long message wraps past composer_input's bottom window; this still sees it."""
+    lines = (pane_text or "").splitlines()
+    rules = [i for i, ln in enumerate(lines) if _is_rule(ln)]
+    if len(rules) < 2:
+        return None
+    body = " ".join(ln.strip() for ln in lines[rules[-2] + 1:rules[-1]]).strip()
+    for mk in _PROMPT_MARKERS:
+        if body.startswith(mk):
+            return body[len(mk):].strip()
+    return body
+
+
 def _alnum(text):
     """Lowercase letters, digits and single spaces only: how both the message and the composer are compared."""
     s = re.sub(r"[^a-z0-9 ]", "", re.sub(r"\s+", " ", (text or "").lower()))
@@ -133,7 +154,9 @@ def landed_state(pane_text, message):
     ci_norm = _norm(ci) if ci is not None else None
     if ci_norm in _QUEUED_HINTS:
         return "queued"
-    if ci_norm and _ours_in_composer(ci, message):
+    if ci_norm in _PLACEHOLDERS:
+        return "landed"                   # an empty composer, even when the message quotes the placeholder
+    if any(t and _ours_in_composer(t, message) for t in (ci, composer_block(pane_text))):
         return "stranded"                 # still in the composer -> NOT landed, even while a turn runs
     if turn_active(pane_text):
         return "landed"
