@@ -638,3 +638,68 @@ def test_no_session_and_no_spawned_at_keeps_the_alarm(od):
     _seed_fresh(od, "goneseat")
     rep, alarms = _pass_with_session_created(od, "goneseat", None)
     assert rep["unresolved"] == ["goneseat"] and alarms
+
+
+# ---------------------------------------------------------------------------
+# A dry run mails nobody (gm 2026-12-15: a hand dry run paged gm 11 times).
+# ---------------------------------------------------------------------------
+
+def _unresolvable_seat(od):
+    conn = orchestra_db.get_connection(str(od / "state" / "orchestra-registry.db"))
+    _seed_seat(conn, "seatD", status="online", tmux="seatD", sid="stored-sid", runtime="claude")
+    conn.close()
+    return dict(_fns({"seatD"}, {"seatD"}, set()), resolve_registry={"claude": lambda root: None},
+                register_sid_fn=lambda r: None, skip_guards=True)
+
+
+def test_a_dry_run_prints_its_alarms_and_mails_nobody(od, monkeypatch, capsys):
+    mailed = []
+    monkeypatch.setattr(identity_reconciler, "_default_msg_store_send",
+                        lambda *a, **k: mailed.append(a))
+    rep, rc = identity_reconciler.run_pass(str(od), apply=False, **_unresolvable_seat(od))
+    assert rc == 0 and rep["sid"]["unresolved"] == ["seatD"]
+    assert mailed == []
+    assert "[dry-run] NOT mailed to gm" in capsys.readouterr().out
+
+
+def test_a_dry_run_does_not_mute_the_next_real_pass(od, monkeypatch):
+    mailed = []
+    monkeypatch.setattr(identity_reconciler, "_default_msg_store_send",
+                        lambda od_, subj, body: mailed.append(body))
+    fns = _unresolvable_seat(od)
+    identity_reconciler.run_pass(str(od), apply=False, **fns)
+    assert identity_reconciler.load_alarm_dedupe(str(od)) == {}
+    identity_reconciler.run_pass(str(od), apply=True, **fns)
+    assert any("seatD" in b for b in mailed), "the real pass after a dry run still pages"
+
+
+# ---------------------------------------------------------------------------
+# preflight: the pass refuses loudly when the sid resolvers would read another registry.
+# ---------------------------------------------------------------------------
+
+def test_preflight_passes_on_the_real_registry(od):
+    assert identity_reconciler.preflight(str(od)) is None
+
+
+def test_preflight_refuses_without_orchestra_dir(od, monkeypatch, capsys):
+    monkeypatch.delenv("ORCHESTRA_DIR", raising=False)
+    assert "ORCHESTRA_DIR is not set" in identity_reconciler.preflight(str(od))
+    assert identity_reconciler.main(["--dir", str(od)]) == 2
+    err = capsys.readouterr().err.strip().splitlines()
+    assert len(err) == 1 and err[0].startswith("identity_reconciler: refused:")
+
+
+def test_preflight_refuses_a_registry_without_generations(tmp_path, monkeypatch):
+    (tmp_path / "state").mkdir()
+    import sqlite3
+    sqlite3.connect(str(tmp_path / "state" / "orchestra-registry.db")).close()   # empty file
+    monkeypatch.setenv("ORCHESTRA_DIR", str(tmp_path))
+    assert "no generations table" in identity_reconciler.preflight(str(tmp_path))
+
+
+def test_preflight_refuses_when_env_and_dir_differ(od, tmp_path_factory, monkeypatch):
+    other = tmp_path_factory.mktemp("other")
+    (other / "state").mkdir()
+    orchestra_db.init_db(str(other / "state" / "orchestra-registry.db"))
+    monkeypatch.setenv("ORCHESTRA_DIR", str(other))
+    assert "is not the --dir registry" in identity_reconciler.preflight(str(od))
