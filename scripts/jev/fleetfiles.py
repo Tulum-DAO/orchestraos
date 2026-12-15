@@ -76,7 +76,10 @@ def _private_group(gid: int) -> bool:
     import pwd
     try:
         me = pwd.getpwuid(os.getuid()).pw_name
-        if gid != os.getgid() or any(m != me for m in grp.getgrgid(gid).gr_mem):
+        g = grp.getgrgid(gid)
+        # Named after the owner too (the user-private-group convention): getpwall() can miss users under an NSS
+        # backend that does not enumerate, so the membership scan alone could fail open (review #934 r1).
+        if gid != os.getgid() or g.gr_name != me or any(m != me for m in g.gr_mem):
             return False
         return not any(u.pw_gid == gid and u.pw_uid != os.getuid() for u in pwd.getpwall())
     except (KeyError, OSError):
@@ -157,7 +160,8 @@ def _plain_read_paths(command: str) -> Optional[List[str]]:
         return None
     cmd, args = first[0], first[1:]
     if cmd == "sed":   # only `sed -n '<range>p' files`: every later word is a file
-        if len(args) < 3 or args[0] != "-n" or not re.fullmatch(r"\d+(,\d+)?p", args[1]) or any(a.startswith("-") for a in args[2:]):
+        # line 0 is no address (GNU sed exits 1): a read that fails would skip the rest of a && list (review #934 r1)
+        if len(args) < 3 or args[0] != "-n" or not re.fullmatch(r"[1-9]\d*(,\d+)?p", args[1]) or any(a.startswith("-") for a in args[2:]):
             return None
         operands: Optional[List[str]] = args[2:]
     elif cmd in ("head", "tail"):
@@ -203,9 +207,11 @@ def _compound_read_paths(command: str) -> Optional[List[str]]:
     except ValueError:
         return None
     pipelines: List[List[List[str]]] = [[[]]]
+    after: List[Optional[str]] = [None]      # the separator before each pipeline
     for t in toks:
         if t in (";", "&&"):                  # not ||: its right side runs only when the left failed (a failed cd)
             pipelines.append([[]])
+            after.append(t)
         elif t == "|":
             pipelines[-1].append([])
         elif set(t) <= set(";&|"):
@@ -214,7 +220,10 @@ def _compound_read_paths(command: str) -> Optional[List[str]]:
             pipelines[-1][-1].append(t)
     cwd: Optional[str] = None
     paths: List[str] = []
-    for stages in pipelines:
+    for stages, sep in zip(pipelines, after):
+        if any("~" in w and _home_path(w) is None for st in stages for w in st) \
+                or any(w.startswith("=") for st in stages for w in st if st[0] != "echo"):
+            return None                       # ~+ ~- ~user x=~ (bash expands them) and zsh's =cmd: not modelled
         if not stages[0]:
             if len(stages) == 1 and stages is pipelines[-1]:
                 continue                      # a trailing `;`
@@ -228,10 +237,12 @@ def _compound_read_paths(command: str) -> Optional[List[str]]:
         if words[0] == "echo":
             continue
         if words[0] == "cd":
-            if len(words) != 2:
+            # Only a cd that certainly runs: first in its && list (review #934 r1: in `false && cd D; cat x` the cd
+            # is skipped and cat reads the seat's own cwd), into a dir that exists and can be entered.
+            if len(words) != 2 or sep == "&&":
                 return None
             d = _home_path(words[1]) or words[1]
-            if not _safe_abs(d) or not os.path.isdir(d):   # a cd that fails leaves the old cwd: unknown here
+            if not _safe_abs(d) or not os.path.isdir(d) or not os.access(d, os.X_OK):
                 return None
             cwd = os.path.normpath(d)
             continue
