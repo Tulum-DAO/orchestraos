@@ -198,11 +198,14 @@ class DownlinkPacer:
         self._stretch_s += len(pcm) / 32000.0
         return True
 
-    def enqueue(self, pcm):
-        if self._stretch_s:                          # one line per drain stretch, when it ends
+    def _end_stretch(self):
+        if self._stretch_s:                          # one line per drain stretch, when it ends (or the call does)
             log.info("native %s: DOWNLINK-DRAIN dropped %.1f s of silence behind a backlog (queued_s=%.2f)",
                      self.conversation_id, self._stretch_s, self.queued_s)
             self._stretch_s = 0.0
+
+    def enqueue(self, pcm):
+        self._end_stretch()
         self.queued_s += len(pcm) / 32000.0
         self.max_queued_s = max(self.max_queued_s, self.queued_s)
         if self.warn_s > 0 and self.queued_s >= self.warn_s and not self._warned:
@@ -226,6 +229,7 @@ class DownlinkPacer:
             self._warned = False
 
     def report(self):
+        self._end_stretch()
         return {"queued_audio_s": round(self.queued_s, 3),
                 "max_queued_audio_s": round(self.max_queued_s, 3),
                 "paced_wait_s": round(self.paced_wait_s, 3),

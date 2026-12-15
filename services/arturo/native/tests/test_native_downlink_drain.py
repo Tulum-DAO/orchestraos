@@ -188,3 +188,18 @@ def test_a_call_shaped_like_the_bad_one_ends_with_no_backlog(tmp_path, monkeypat
     assert rep["queued_audio_s"] <= srv.DOWNLINK_DRAIN_ABOVE_S + 0.1, rep
     assert rep["drained_silence_s"] > 0, rep
     assert openai_live.is_speech(_pcm(0.1))
+
+
+def test_a_stretch_still_open_at_the_end_is_logged_by_the_report(tmp_path, monkeypatch, caplog):
+    """The call ends inside a drain stretch (no audio enqueued after it): the report closes it with its line."""
+    async def go():
+        call, _ = _call(tmp_path, monkeypatch)
+        for i in range(10):
+            call.emit(_pcm(0.1, seed=i))
+        call.emit(ZERO)
+        return call.downlink.report()
+
+    with caplog.at_level(logging.INFO, logger="arturo-native"):
+        rep = _run(go())
+    lines = [r.getMessage() for r in caplog.records if "DOWNLINK-DRAIN" in r.getMessage()]
+    assert rep["drained_silence_s"] == 0.1 and len(lines) == 1 and "dropped 0.1 s" in lines[0], lines
