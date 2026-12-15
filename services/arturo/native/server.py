@@ -18,6 +18,7 @@ import base64
 import collections
 import json
 import logging
+import math
 import os
 import queue
 import re
@@ -100,6 +101,8 @@ DOWNLINK_WARN_S = float(os.environ.get("ARTURO_NATIVE_DOWNLINK_WARN_S", "2.0"))
 # Over this much queued audio, GPT-Live's ALL-ZERO frames (the silence between replies) are dropped at enqueue, so a
 # backlog drains at the next pause instead of delaying the rest of the call (2026-12-15: 16.7 s still queued at hang-up)
 DOWNLINK_DRAIN_ABOVE_S = float(os.environ.get("ARTURO_NATIVE_DOWNLINK_DRAIN_ABOVE_S", "0.5"))
+if not math.isfinite(DOWNLINK_DRAIN_ABOVE_S):      # nan made every comparison false: EVERY zero frame was dropped
+    DOWNLINK_DRAIN_ABOVE_S = 0.5
 # gm's answer to a question a call asked lands in that call's chat thread (services/arturo/gm_answers.py), swept this
 # often; "0" in ARTURO_NATIVE_GM_ANSWERS switches it off. It lives and dies with this service.
 GM_ANSWERS_SWEEP_S = 60.0
