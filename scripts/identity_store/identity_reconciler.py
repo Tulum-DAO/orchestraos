@@ -861,6 +861,22 @@ def format_dry_run_report(report):
     return "\n".join(out)
 
 
+def page_cron_refusal(orchestra_dir, problem, *, send_fn=None, now=None):
+    """A SCHEDULED pass that preflight refused pages gm through ``orchestra_dir`` (--dir), at most
+    once per 24 h, so reconciling never stops silently. Never raises: --dir itself may be broken."""
+    try:
+        dedupe = load_alarm_dedupe(orchestra_dir)
+        if not should_alarm(dedupe, "identity-reconciler|preflight-refused", now=now):
+            return False
+        loud_alarm(orchestra_dir, f"scheduled pass REFUSED, nothing reconciled: {problem}",
+                   send_fn=send_fn)
+        save_alarm_dedupe(orchestra_dir, dedupe)
+        return True
+    except Exception as e:  # noqa: BLE001 -- the stderr line above is the floor
+        print(f"identity_reconciler: refusal page failed: {e!r}", file=sys.stderr)
+        return False
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--dir", default=os.environ.get(
@@ -876,6 +892,8 @@ def main(argv=None):
     problem = preflight(a.dir)
     if problem:
         print(f"identity_reconciler: refused: {problem}", file=sys.stderr)
+        if a.cron:
+            page_cron_refusal(a.dir, problem)
         return 2
     apply = bool(a.cron)
     report, rc = run_pass(a.dir, apply=apply, local_machine=a.local_machine,
