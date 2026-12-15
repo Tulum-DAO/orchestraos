@@ -195,3 +195,17 @@ def test_landed_state_names_each_case():
     assert pi.landed_state(CLAUDE_IDLE, MSG) == "landed"
     assert pi.landed_state(CLAUDE_STRANDED, MSG) == "stranded"
     assert pi.landed_state("no composer here", MSG) == "unknown"
+
+
+def test_our_text_still_in_the_composer_is_stranded_even_while_a_turn_runs():
+    # a failed submit during a running turn must not read as delivered (codex r1)
+    for spin in ("✶ Gusting… (12s · ↓ 205 tokens)", "✽ Infusing… (3m 33s · ↓ 9.6k tokens)"):
+        pane = f"{spin}\n\n────\n❯ {MSG}\n────\n  model . 10%\n"
+        assert pi.landed_state(pane, MSG) == "stranded"
+        assert pi.is_landed(pane, MSG) is False
+
+
+def test_every_spinner_form_main_knew_is_still_active_without_a_composer():
+    # main read these as active (landed) even when the composer is outside the capture (codex r1)
+    assert pi.turn_active("* Thinking... (9m 25s . down 36.0k tokens)") is True
+    assert pi.landed_state("* Thinking... (9m 25s . down 36.0k tokens)\n", MSG) == "landed"
