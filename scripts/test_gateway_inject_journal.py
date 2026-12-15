@@ -274,13 +274,13 @@ def test_main_reconciles_BEFORE_the_port_binds(monkeypatch):
     monkeypatch.setattr(G, "reconcile_inject_journal", lambda: order.append("reconcile") or [])
     monkeypatch.setattr(G, "_warm_agents_cache", lambda **k: True, raising=False)   # fenced: no real fleet scan
     import types
-    app = types.SimpleNamespace(on_startup=[])          # main() adds its shutdown-deadline hook (#771)
+    app = types.SimpleNamespace(on_startup=[])          # main() adds its shutdown-deadline (#771) + loop-stall hooks
     monkeypatch.setattr(G, "build_app", lambda: order.append("build_app") or app)
     monkeypatch.setattr(web, "run_app", lambda *a, **k: order.append("run_app"))
     monkeypatch.setattr(sys, "argv", ["watch_gateway.py"])
     G.main()
     assert order == ["reconcile", "build_app", "run_app"]
-    assert app.on_startup == [G._install_shutdown_deadline]
+    assert app.on_startup == [G._install_shutdown_deadline, G._install_loop_watchdog]
 
 
 # ------------------------------------------------------------------ clear-own: never strand, never drop
