@@ -7,9 +7,12 @@ orders. So:
 
   instruction_files(...)  the fleet's own instruction files are not screened at all, when they are a regular file
                           (never a symlink), owned by this uid and not group/other-writable. /tmp is world-writable:
-                          the owner check is the real guard. A Bash command counts only when it is ONLY a plain read
-                          of such files (cat/head/tail/sed -n/wc, optionally piped to head); anything chained or any
-                          other path is screened as before.
+                          the owner check is the real guard. Group-writable passes only for the owner's private group
+                          (its primary group, no other member, no other user's primary group). A Bash command counts
+                          only when it is nothing but plain reads of such files (cat/head/tail/sed -n/wc, optionally
+                          piped to head), chained with ; or && and optionally `echo <words>` or `cd <dir>` (gm
+                          msg_17d157b4: a seat's boot "cat FOUNDATION_STATIC.md; echo ===; cat gm.md"). Any other
+                          program or path, a glob, $, a backtick, a redirect or a pipe into anything but head: screened.
   long messages           /tmp/agent-inject-<unix>-<8 hex>.md is the gateway's chip-dodge file (watch_gateway.py
                           chipsafe_text, O_EXCL 0600): any long delivery into a pane is written there and the pane gets
                           one line pointing at it. It carries the operator's long messages (gm msg_7be63845: flagged
@@ -66,13 +69,30 @@ def prompt_dirs() -> List[str]:
     return [os.path.join(_data_dir(), "prompts")] + [p for p in extra if os.path.isabs(p)]   # relative: ignored
 
 
+def _private_group(gid: int) -> bool:
+    """The owner's own group: its primary gid, no listed member but the owner, no other user's primary group. A
+    umask-002 install writes 0664 files; group write there reaches no one else."""
+    import grp
+    import pwd
+    try:
+        me = pwd.getpwuid(os.getuid()).pw_name
+        if gid != os.getgid() or any(m != me for m in grp.getgrgid(gid).gr_mem):
+            return False
+        return not any(u.pw_gid == gid and u.pw_uid != os.getuid() for u in pwd.getpwall())
+    except (KeyError, OSError):
+        return False
+
+
 def owned_regular(path: str) -> bool:
-    """A regular file (lstat: a symlink is refused), owned by this uid, writable by no one else."""
+    """A regular file (lstat: a symlink is refused), owned by this uid, writable by no one else (group write only
+    for the owner's private group)."""
     try:
         st = os.lstat(path)
     except (OSError, ValueError):   # ValueError: a path the OS cannot encode (a lone surrogate) is no fleet file
         return False
-    return stat.S_ISREG(st.st_mode) and st.st_uid == os.getuid() and not (st.st_mode & 0o022)
+    if not (stat.S_ISREG(st.st_mode) and st.st_uid == os.getuid()) or st.st_mode & 0o002:
+        return False
+    return not (st.st_mode & 0o020) or _private_group(st.st_gid)
 
 
 def _same_dir(path: str, dirs: List[str]) -> bool:
@@ -153,6 +173,79 @@ def _plain_read_paths(command: str) -> Optional[List[str]]:
     return list(operands)
 
 
+# A compound command: only these characters. No $ ` > < (expansion, substitution, redirects), no glob or brace
+# (* ? [ {), no # (a comment), no newline or other whitespace but a space, no lone & (background).
+_COMPOUND_OK = re.compile(r"[A-Za-z0-9 ._/=,:+@%~'\"|;&-]*\Z")
+
+
+def _home_path(word: str) -> Optional[str]:
+    """`~` or `~/...` as bash expands it UNQUOTED (the caller has refused any quote or backslash near a `~`)."""
+    if word == "~":
+        return os.path.expanduser("~")
+    return os.path.expanduser(word) if word.startswith("~/") else None
+
+
+def _compound_read_paths(command: str) -> Optional[List[str]]:
+    """The files a compound command ONLY reads, or None. Pipelines joined by ; or &&, each one of:
+      a plain read (cat/head/tail/sed -n/wc, as _plain_read_paths) optionally `| head <counts>`,
+      `echo <words>` (reads nothing), `cd <dir>` (an absolute or ~ dir; later relative operands resolve there).
+    A relative operand with no `cd` before it is refused (the shell's cwd is not known here). `~` is expanded only
+    when the command has no quote or backslash at all: bash leaves a quoted or escaped `~` alone (review r4)."""
+    if not command.strip() or not _COMPOUND_OK.match(command):
+        return None
+    if "~" in command and any(c in command for c in "'\"\\"):
+        return None
+    try:
+        lex = shlex.shlex(command, posix=True, punctuation_chars=";&|")
+        lex.whitespace_split = True
+        lex.commenters = ""
+        toks = list(lex)
+    except ValueError:
+        return None
+    pipelines: List[List[List[str]]] = [[[]]]
+    for t in toks:
+        if t in (";", "&&"):                  # not ||: its right side runs only when the left failed (a failed cd)
+            pipelines.append([[]])
+        elif t == "|":
+            pipelines[-1].append([])
+        elif set(t) <= set(";&|"):
+            return None                       # &, ;;, |&, &| ...
+        else:
+            pipelines[-1][-1].append(t)
+    cwd: Optional[str] = None
+    paths: List[str] = []
+    for stages in pipelines:
+        if not stages[0]:
+            if len(stages) == 1 and stages is pipelines[-1]:
+                continue                      # a trailing `;`
+            return None
+        if len(stages) > 2 or any(not st for st in stages):
+            return None
+        words = stages[0]
+        if len(stages) == 2:
+            if words[0] not in READERS or stages[1][0] != "head" or _count_opts(stages[1][1:]) != []:
+                return None
+        if words[0] == "echo":
+            continue
+        if words[0] == "cd":
+            if len(words) != 2:
+                return None
+            d = _home_path(words[1]) or words[1]
+            if not _safe_abs(d) or not os.path.isdir(d):   # a cd that fails leaves the old cwd: unknown here
+                return None
+            cwd = os.path.normpath(d)
+            continue
+        operands = _plain_read_paths(shlex.join(words))
+        if operands is None:
+            return None
+        for op in operands:
+            p = _home_path(op) or (op if os.path.isabs(op) else (os.path.join(cwd, op) if cwd else ""))
+            if not _safe_abs(p) or ".." in op.split("/"):
+                return None
+            paths.append(os.path.normpath(p))
+    return paths or None
+
+
 def _safe_abs(path: str) -> bool:
     """Absolute, and no `..` part: the kernel would follow a symlinked parent that normpath folds away."""
     return bool(path) and os.path.isabs(path) and ".." not in path.split("/")
@@ -163,7 +256,7 @@ def unscreened(tool: str, tool_input: Dict[str, Any]) -> bool:
     if tool == "Read":
         return instruction_file(str(tool_input.get("file_path") or ""))
     if tool == "Bash":
-        paths = _plain_read_paths(str(tool_input.get("command") or ""))
+        paths = _compound_read_paths(str(tool_input.get("command") or ""))
         return bool(paths) and all(instruction_file(p) for p in paths)
     return False
 
