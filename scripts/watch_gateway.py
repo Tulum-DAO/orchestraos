@@ -14573,6 +14573,112 @@ async def _install_shutdown_deadline(app):
     signal.signal(signal.SIGTERM, _on_term)
 
 
+# ---------------------------------------------------------------------------
+# Loop-stall watchdog (gm msg_8f3f079a: an 8.8 s freeze in an Arturo call, 2026-12-15, with no request in the
+# gap to blame). A heartbeat on the loop stamps the time every LOOP_BEAT_S; a daemon thread checks it, and when the
+# loop has not beaten for LOOP_STALL_S it logs the LOOP THREAD's stack (sys._current_frames: file, line, function
+# and the source line; never a local variable), so the next freeze names the call that held the loop. Again every
+# LOOP_STALL_REDUMP_S while it lasts (at most LOOP_STALL_MAX_DUMPS), then one line when it ends. Logging only.
+# ---------------------------------------------------------------------------
+
+def _loop_stall_s(raw, default=2.0):
+    """Seconds without a beat that count as a stall. 0 (or less) = off; a bad value = the default; 0.5 s floor."""
+    try:
+        v = float(raw)
+    except (TypeError, ValueError):
+        return default
+    if v != v:          # NaN
+        return default
+    if v <= 0:
+        return 0.0
+    return min(60.0, max(0.5, v))
+
+
+LOOP_STALL_S = _loop_stall_s(os.environ.get("WATCH_GATEWAY_LOOP_STALL_S", "2"))
+LOOP_BEAT_S = 0.25
+LOOP_STALL_REDUMP_S = 5.0
+LOOP_STALL_MAX_DUMPS = 3
+LOOP_STACK_FRAMES = 25
+
+
+def _thread_stack(thread_id, limit=LOOP_STACK_FRAMES):
+    """One line naming where a thread is: innermost frame first, "file:line func `source`" joined by " < "."""
+    import traceback
+    frame = sys._current_frames().get(thread_id)
+    if frame is None:
+        return "(thread gone)"
+    frames = traceback.extract_stack(frame)[-limit:]
+    parts = []
+    for f in reversed(frames):
+        src = (f.line or "").strip()
+        parts.append(f"{os.path.basename(f.filename)}:{f.lineno} {f.name}" + (f" `{src[:120]}`" if src else ""))
+    return " < ".join(parts)
+
+
+class LoopWatchdog:
+    """beat() runs on the loop; check() runs on the watchdog thread. Pure apart from the clock and the stack read,
+    so a test drives it with a fake clock."""
+
+    def __init__(self, loop_thread_id, stall_s, clock=None, logger=None):
+        import time as _t
+        self.tid = loop_thread_id
+        self.stall_s = stall_s
+        self.clock = clock or _t.monotonic
+        self.log = logger or log
+        self.last = self.clock()
+        self.stalled_from = None        # the last beat before the stall
+        self.dumps = 0
+        self.next_dump = 0.0
+
+    def beat(self):
+        self.last = self.clock()
+
+    def check(self):
+        now, last = self.clock(), self.last
+        if now - last >= self.stall_s:
+            if self.stalled_from != last:           # a new stall
+                self.stalled_from, self.dumps, self.next_dump = last, 0, now
+            if self.dumps < LOOP_STALL_MAX_DUMPS and now >= self.next_dump:
+                self.dumps += 1
+                self.next_dump = now + LOOP_STALL_REDUMP_S
+                self.log.warning(f"loop-stall: no beat for {now - last:.1f} s (dump {self.dumps}); loop thread at "
+                                 f"{_thread_stack(self.tid)}")
+        elif self.stalled_from is not None:
+            self.log.warning(f"loop-stall: ended, the loop was held {last - self.stalled_from:.1f} s")
+            self.stalled_from = None
+
+
+async def _install_loop_watchdog(app):
+    """Startup hook, wired by main() only (build_app serves the tests). Off when WATCH_GATEWAY_LOOP_STALL_S <= 0."""
+    import asyncio
+    import threading
+    if LOOP_STALL_S <= 0:
+        return
+    wd = LoopWatchdog(threading.get_ident(), LOOP_STALL_S)
+    stop = threading.Event()
+
+    async def heartbeat():
+        while True:
+            wd.beat()
+            await asyncio.sleep(LOOP_BEAT_S)
+
+    def watch():
+        while not stop.wait(LOOP_BEAT_S):
+            try:
+                wd.check()
+            except Exception as e:  # noqa: BLE001 — a diagnosis aid never takes anything down
+                log.warning(f"loop-stall: check failed: {type(e).__name__}")
+
+    task = asyncio.ensure_future(heartbeat())
+    threading.Thread(target=watch, name="loop-stall-watchdog", daemon=True).start()
+
+    async def _stop(_app):
+        stop.set()
+        task.cancel()
+    app.on_cleanup.append(_stop)
+    log.info(f"loop-stall: watchdog on (stall {LOOP_STALL_S:g} s)")
+
+
 def main():
     if "--make-token" in sys.argv:
         make_token(); return
@@ -14594,6 +14700,7 @@ def main():
         print(f"[watch_gateway] inject-journal reconcile failed: {e!r}", file=sys.stderr)
     app = build_app()
     app.on_startup.append(_install_shutdown_deadline)
+    app.on_startup.append(_install_loop_watchdog)
     print(f"[watch_gateway] listening on http://{GATEWAY_HOST}:{GATEWAY_PORT}", file=sys.stderr)
     web.run_app(app, host=GATEWAY_HOST, port=GATEWAY_PORT, print=None)
 
