@@ -110,7 +110,9 @@ def preflight(orchestra_dir):
     if not env:
         return ("ORCHESTRA_DIR is not set: the sid resolvers would read a registry beside the code, "
                 f"not {_db_path(orchestra_dir)}; export it (the cron wrapper and the systemd unit do)")
-    db = _db_path(os.path.expanduser(env))
+    if not os.path.isabs(env):   # the resolvers do not expand "~" or resolve a relative dir
+        return f"ORCHESTRA_DIR {env!r} is not an absolute path"
+    db = _db_path(env)
     try:
         if not os.path.samefile(db, _db_path(orchestra_dir)):
             return f"ORCHESTRA_DIR registry {db} is not the --dir registry {_db_path(orchestra_dir)}"

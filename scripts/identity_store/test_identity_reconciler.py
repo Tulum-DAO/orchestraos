@@ -703,3 +703,8 @@ def test_preflight_refuses_when_env_and_dir_differ(od, tmp_path_factory, monkeyp
     orchestra_db.init_db(str(other / "state" / "orchestra-registry.db"))
     monkeypatch.setenv("ORCHESTRA_DIR", str(other))
     assert "is not the --dir registry" in identity_reconciler.preflight(str(od))
+
+
+def test_preflight_refuses_a_relative_or_tilde_orchestra_dir(od, monkeypatch):
+    monkeypatch.setenv("ORCHESTRA_DIR", "~/somewhere")
+    assert "not an absolute path" in identity_reconciler.preflight(str(od))
