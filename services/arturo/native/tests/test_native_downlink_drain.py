@@ -9,6 +9,9 @@ sample is never dropped: Arturo is never cut while GPT-Live is talking, only the
 import asyncio
 import logging
 import time
+from pathlib import Path
+
+import pytest
 
 from services.arturo import openai_live
 from services.arturo.native import server as srv
@@ -203,3 +206,19 @@ def test_a_stretch_still_open_at_the_end_is_logged_by_the_report(tmp_path, monke
         rep = _run(go())
     lines = [r.getMessage() for r in caplog.records if "DOWNLINK-DRAIN" in r.getMessage()]
     assert rep["drained_silence_s"] == 0.1 and len(lines) == 1 and "dropped 0.1 s" in lines[0], lines
+
+
+@pytest.mark.parametrize("raw", ["nan", "inf", "-inf", "NaN"])
+def test_a_non_finite_drain_line_falls_back_to_the_default(raw):
+    """A nan drain line made every comparison false, so EVERY zero frame was dropped even with an empty queue (final
+    review of the drain). A non-finite setting now loads as the default; a finite one is kept."""
+    import os
+    import subprocess
+    import sys
+    code = "from services.arturo.native import server; print(server.DOWNLINK_DRAIN_ABOVE_S)"
+    root = str(Path(srv.__file__).resolve().parents[3])
+    for value, want in ((raw, "0.5"), ("0.7", "0.7")):
+        env = {**os.environ, "ARTURO_NATIVE_DOWNLINK_DRAIN_ABOVE_S": value}
+        out = subprocess.run([sys.executable, "-c", code], cwd=root, env=env, capture_output=True, text=True, timeout=60)
+        assert out.returncode == 0, out.stderr[-500:]
+        assert out.stdout.strip().splitlines()[-1] == want, (value, out.stdout)
