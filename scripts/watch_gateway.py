@@ -175,6 +175,9 @@ ROUTE_SCOPES: dict[tuple[str, str], str | None] = {
     # --- approve: answers ON THE OPERATOR'S BEHALF ------------------------------------
     ("POST", "/approval-answers"): "approve",
     ("POST", "/approvals/{id}/discard"): "approve",
+    # A secure form's values, typed in the app. `approve` gets a caller here; the handler then lets only an
+    # OPERATOR device through (the fleet bearer, or a device holding owner or admin), never a service token.
+    ("POST", "/secret-submit"): "approve",
     ("PUT", "/questionnaires/{id}/draft"): "approve",
     ("POST", "/questionnaires/{id}/submit"): "approve",
     ("POST", "/questionnaires/{id}/discard"): "approve",
@@ -1198,17 +1201,57 @@ def _reap_absent_instances(present_keys, scanned_sessions, now=None):
         print(f"[watch_gateway] instance reap failed: {e}", file=sys.stderr)
 
 
-def _client_hydrates_multipart(request):
-    """§1.1(b) condition 3: True iff the client advertises multi-part hydration via
-    the X-Client-Capabilities header (comma/space token list containing
-    'hydrates-multipart'). An ABSENT/empty header => False — an old client that
-    never sends it MUST be treated as non-capable (default SAFE)."""
+def _client_capabilities(request):
+    """The tokens of the client's X-Client-Capabilities header (comma/space list, lower-cased). An ABSENT/empty
+    header => the empty set: an old client that never sends it MUST be treated as non-capable (default SAFE)."""
     try:
         cap = request.headers.get("X-Client-Capabilities", "") or ""
     except Exception:  # noqa: BLE001 — a header read failure defaults SAFE
         cap = ""
-    toks = {t.strip().lower() for t in re.split(r"[,\s]+", cap) if t.strip()}
-    return "hydrates-multipart" in toks
+    return {t.strip().lower() for t in re.split(r"[,\s]+", cap) if t.strip()}
+
+
+def _client_hydrates_multipart(request):
+    """§1.1(b) condition 3: True iff the client advertises multi-part hydration via
+    the X-Client-Capabilities header (token 'hydrates-multipart')."""
+    return "hydrates-multipart" in _client_capabilities(request)
+
+
+def _client_answers_secret_forms(request):
+    """True iff the client can answer a secure form (token 'secret_form'): it draws menu.secret as masked fields and
+    sends the values to POST /secret-submit. Build 382 and older send no such token and never see the card."""
+    return request is not None and "secret_form" in _client_capabilities(request)
+
+
+#: The spec keys a secure-form card is served with (secret_store.request writes exactly these). Rebuilt from this
+#: list, so a hand-written row can never carry anything else out on the card.
+SECRET_SPEC_KEYS = ("name", "kind", "fields", "purpose", "seat", "expires_at")
+
+
+def _secret_menu(r):
+    """menu for a secret_form row: {"secret": <spec>} from known keys only, or None when it has no well-formed spec.
+    The apps decode the whole pending list strictly, so a hand-written row with a wrong-typed key is never served
+    (one bad row would blank every card)."""
+    import secret_store
+    spec = secret_store.spec_of(r)
+    if spec is None:
+        return None
+    out = {k: spec.get(k) for k in SECRET_SPEC_KEYS}
+    fields = out["fields"]
+    if not (all(isinstance(out[k], str) for k in ("name", "kind", "purpose", "seat", "expires_at"))
+            and isinstance(fields, list) and 1 <= len(fields) <= 4 and all(isinstance(f, str) for f in fields)):
+        return None
+    return {"secret": out}
+
+
+def _secret_detail_echo(row):
+    """A secure form opened by id (a push tap) on an app that cannot answer it: the question with nothing to press
+    and no form spec, like the multi-part read-only echo (_failsafe_unhydrated_multipart)."""
+    echo = dict(row)
+    echo["options"] = []
+    echo["menu"] = {"read_only": True, "fail_safe": True, "options": [],
+                    "notice": "Secure form: enter it on the dashboard."}
+    return echo
 
 
 def _failsafe_unhydrated_multipart(out_row, capable):
@@ -1289,9 +1332,12 @@ def _pending_rows(request):
     unchanged) and the attention detector. `request` None (the detector): no client capability gate and no
     served-instance bookkeeping, since no client is being served."""
     store = ApprovalStore(); store.migrate()
-    # A secure form (kind 'secret_form') is filled in on the web dashboard only: the native apps cannot take a value
-    # yet, and a card they cannot answer would only show buttons that are refused.
-    rows = [r for r in store.pending_to_notify() if r.get("kind") != "secret_form"]
+    # A secure form (kind 'secret_form') goes only to a client that can answer it (X-Client-Capabilities:
+    # secret_form -> POST /secret-submit). Any other client, and the attention detector (request None), never gets
+    # it: a card they cannot answer would only show buttons that are refused.
+    secret_ok = _client_answers_secret_forms(request)
+    rows = [r for r in store.pending_to_notify()
+            if r.get("kind") != "secret_form" or (secret_ok and _secret_menu(r) is not None)]
     out = [{"id": r["id"], "from_agent": r["from_agent"], "question": r["question"],
             "options": _options_n_str(
                 json.loads(r["options"]) if isinstance(r["options"], str) else r["options"]),
@@ -1299,7 +1345,7 @@ def _pending_rows(request):
             "summary": r.get("summary"), "risk_level": r.get("risk_level"),
             "reversibility": r.get("reversibility"), "feature": r.get("feature"),
             "kind": r.get("kind"), "evidence": _evidence(r),
-            "menu": _menu(r),
+            "menu": _secret_menu(r) if r.get("kind") == "secret_form" else _menu(r),
             # §6.1 human_task feed export (additive via .get -> legacy/unarmed
             # rows emit None; old clients ignore the unknown keys). Without these
             # the client can render neither the block_task text, the blocks_what
@@ -1512,7 +1558,8 @@ def apply_answer(store, rid, answer, *, text=None, option_n=None,
     # an answer: an Approve, a pick or words here would close it with nothing stored. The card's X still cancels it.
     if _r0 is not None and _r0.get("kind") == "secret_form":
         return {"ok": False, "status": 400, "error": "secret_form_needs_the_form",
-                "why": "Enter it in the secure form on the dashboard, or dismiss the card.", "id": rid}
+                "why": "Enter it in the secure form (the dashboard, or an app that has it), or dismiss the card.",
+                "id": rid}
     if _r0 is not None and answer in ("done", "cant", "snooze"):
         return {"ok": False, "status": 400,
                 "error": "done|cant|snooze are human_task-only verbs", "id": rid}
@@ -1759,6 +1806,202 @@ def _http_caller(request):
                                  forwarded_for=request.headers.get("X-Forwarded-For"))
 
 
+# ---------------------------------------------------------------------------
+# POST /secret-submit: a secure form's values, typed in the app (gm GO msg_83030f1d, plan msg_0865ed22).
+#
+# The values go to scripts/secret_store.py over STDIN, the same store (and the same checks: the card is a pending,
+# unexpired secret_form, exactly its fields, 1..16 KB each) behind the dashboard's POST /api/secrets/<id>/submit. Not
+# a proxy to that route: its gate needs an install admin, which a loopback call from here is not, and vouching for
+# the gateway there would be a new trust path into the API.
+#
+# A value must never reach a log, a response or an error: the body is read raw (64 KB cap), parsed in a try, and
+# every failure is a fixed code. The one log line names the card, the field names (only when well formed), the byte
+# counts and the device. Only an OPERATOR device may submit: the fleet bearer (the operator's phone and iPad) or a
+# device holding owner or admin. A service token with approve answers cards, never types a secret for the operator.
+# ---------------------------------------------------------------------------
+
+SECRET_STORE_SCRIPT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "secret_store.py")
+#: Above the store's own worst case (two 30 s sqlite waits + its 10 s lock wait), like the API's 75 s.
+SECRET_STORE_TIMEOUT_S = 75.0
+SECRET_SUBMIT_MAX_BYTES = 64 * 1024
+_SECRET_CARD_RE = re.compile(r"^apr_[A-Za-z0-9_]{1,64}$")
+_SECRET_FIELD_RE = re.compile(r"^[a-z][a-z0-9_]{0,31}$")
+_SECRET_MAX_FIELDS = 4
+_SECRET_STATUSES = (200, 400, 403, 404, 409, 410, 500)
+_OPERATOR_SCOPES = ("*", "owner", "admin")
+
+
+def _is_operator_device(request) -> bool:
+    _, principal = _resolved_principal(request)
+    scopes = (principal or {}).get("scopes") or ()
+    return any(s in scopes for s in _OPERATOR_SCOPES)
+
+
+def _utf8_ok(v: str) -> bool:
+    """False for a lone surrogate ("\\ud800" in the JSON): encoding it later would raise with the character in the
+    exception text, which aiohttp logs."""
+    try:
+        v.encode("utf-8")
+        return True
+    except UnicodeEncodeError:
+        return False
+
+
+def _parse_secret_submit(raw: bytes):
+    """(card_id, fields, surface) or a refusal code. Shape only: the store checks the values against the card."""
+    try:
+        body = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError, RecursionError):
+        return "bad_body"
+    if not isinstance(body, dict):
+        return "bad_body"
+    fields = body.get("fields")
+    if not isinstance(fields, dict) or not (1 <= len(fields) <= _SECRET_MAX_FIELDS) \
+            or not all(isinstance(n, str) and _SECRET_FIELD_RE.match(n) for n in fields) \
+            or not all(isinstance(v, str) and v and _utf8_ok(v) for v in fields.values()):
+        return "bad_fields"
+    card = body.get("card_id")
+    if not isinstance(card, str) or not _SECRET_CARD_RE.match(card):
+        return "bad_card"
+    surface = body.get("surface") if body.get("surface") in ("phone", "watch") else "phone"
+    return card, fields, surface
+
+
+def _secret_store_argv(card_id, by, surface, device):
+    """The store's argv: never a value. `device` is "<id>:<label>"; a label the store would refuse (a curly
+    apostrophe, an emoji) falls back to the device id alone, so the provenance keeps the device."""
+    import secret_store
+    argv = [sys.executable, SECRET_STORE_SCRIPT, "submit", "--surface", surface]
+    for d in (device, (device or "").split(":", 1)[0]):
+        if d and secret_store.DEVICE_RE.match(d):
+            argv += ["--device", d]
+            break
+    return argv + ["--card", card_id, "--by", by]
+
+
+def _run_secret_store(argv, payload: bytes, timeout_s: float):
+    """Run the store with `payload` on stdin; (status, verdict) from its first stdout line, or (500, store_failed).
+    The store prints its verdict BEFORE it resumes the seat, so the answer goes back on that line and the child is
+    left to finish the resume (its own session: a gateway restart does not cut it short), reaped by a thread."""
+    import select
+    import subprocess
+    import threading
+    import time as _t
+    failed = (500, {"error": "store_failed"})
+    try:
+        # UTF-8 on the pipe whatever the install's locale: the store reads text stdin, and a Latin-1 locale would
+        # store a non-ASCII value garbled with no error.
+        child = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                 start_new_session=True, env={**os.environ, "PYTHONIOENCODING": "utf-8"})
+    except OSError:
+        return failed
+
+    def _reap():
+        try:
+            child.wait()
+        finally:
+            child.stdout.close()
+    try:
+        try:
+            child.stdin.write(payload)
+            child.stdin.close()
+        except OSError:
+            pass                        # it exited before reading: its verdict (or none) decides
+        fd, buf, deadline = child.stdout.fileno(), b"", _t.monotonic() + timeout_s
+        poller = select.poll()          # not select.select: that refuses an fd >= 1024 on a busy gateway
+        poller.register(fd, select.POLLIN | select.POLLHUP | select.POLLERR)
+        while b"\n" not in buf:
+            left = deadline - _t.monotonic()
+            if left <= 0:
+                child.terminate()
+                return failed
+            if not poller.poll(left * 1000):
+                continue
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                return failed           # exited with no verdict line (crashed, killed)
+            buf += chunk
+            if len(buf) > SECRET_SUBMIT_MAX_BYTES:
+                return failed
+        try:
+            verdict = json.loads(buf.split(b"\n", 1)[0].decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            return failed
+        if not isinstance(verdict, dict):
+            return failed
+        status = verdict.get("status")
+        return (status if status in _SECRET_STATUSES else 500), verdict
+    finally:
+        threading.Thread(target=_reap, daemon=True).start()
+
+
+def _secret_public_body(card_id, status, verdict):
+    """What the app gets back: the dashboard API's public answer, never anything the store should not echo."""
+    if status == 200:
+        return {"status": "stored", "id": card_id, "name": verdict.get("name"), "stored": verdict.get("stored"),
+                "bytes": verdict.get("bytes")}
+    err = verdict.get("error")
+    out = {"error": err if isinstance(err, str) else "store_failed", "id": card_id}
+    if isinstance(verdict.get("detail"), str) and status != 500:
+        out["detail"] = verdict["detail"]
+    return out
+
+
+async def _read_body_capped(request, cap):
+    """The raw body, or None when it is over `cap` bytes. Never through request.json(): no parser error text."""
+    if (request.content_length or 0) > cap:
+        return None
+    buf = bytearray()
+    while True:
+        chunk = await request.content.read(cap + 1 - len(buf))
+        if not chunk:
+            return bytes(buf)
+        buf += chunk
+        if len(buf) > cap:
+            return None
+
+
+async def handle_secret_submit(request):
+    import asyncio
+    from datetime import datetime as _dt, timezone as _tz
+    _, principal = _resolved_principal(request)
+    by = f"device:{(principal or {}).get('id') or '?'}"
+
+    def line(card, fields, nbytes, result):
+        log.info(f"[secret-submit {_dt.now(_tz.utc).isoformat()}] card={card} fields={fields} bytes={nbytes} "
+                 f"by={by} result={result}")
+    if not _authorized(request):
+        line("?", "-", "-", "unauthenticated")
+        return _json({"error": "unauthenticated"}, status=401)
+    if not _is_operator_device(request):
+        line("?", "-", "-", "not_admin")        # refused before the body is read
+        return _json({"error": "not_admin"}, status=403)
+    try:
+        raw = await _read_body_capped(request, SECRET_SUBMIT_MAX_BYTES)
+    except Exception:  # noqa: BLE001 — a cut or malformed transfer: a fixed code, never the parser's text
+        line("?", "?", "-", "bad_body")
+        return _json({"error": "bad_body"}, status=400)
+    if raw is None:
+        line("?", "?", "-", "too_big")
+        return _json({"error": "too_big"}, status=413)
+    parsed = _parse_secret_submit(raw)
+    if isinstance(parsed, str):
+        line("?", "?", "-", parsed)
+        return _json({"error": parsed}, status=400)
+    card_id, fields, surface = parsed
+    names = list(fields)
+    nbytes = ",".join(str(len(fields[n].encode("utf-8"))) for n in names)
+    argv = _secret_store_argv(card_id, by, surface, _answer_device(request))
+    payload = json.dumps({"fields": fields}, ensure_ascii=False).encode("utf-8")   # not 6x \u escapes
+    try:
+        status, verdict = await asyncio.get_event_loop().run_in_executor(
+            None, _run_secret_store, argv, payload, SECRET_STORE_TIMEOUT_S)
+    except Exception:  # noqa: BLE001 — never echo an exception text: it could quote input
+        status, verdict = 500, {"error": "store_failed"}
+    line(card_id, ",".join(names), nbytes, "stored" if status == 200 else str(verdict.get("error") or "store_failed"))
+    return _json(_secret_public_body(card_id, status, verdict), status=status)
+
+
 async def handle_answer(request):
     if not _authorized(request):
         return _json({"ok": False, "error": "unauthorized"}, status=401)
@@ -1936,7 +2179,14 @@ async def handle_approval_detail(request):
         except ValueError: pass
     _safe_retired(row, dict(row))
     row["evidence"] = _evidence(row)
+    secret_menu = _secret_menu(row) if row.get("kind") == "secret_form" else None   # from the stored JSON
     row["menu"] = _menu(row)
+    if row.get("kind") == "secret_form":
+        # The same gate as the list: the form's spec (rebuilt from known keys) only to an app that can answer it.
+        if _client_answers_secret_forms(request) and secret_menu is not None:
+            row["menu"] = secret_menu
+        else:
+            row = _secret_detail_echo(row)
     # §1.1(b) condition 3 — CAPABILITY-GATED FAIL-SAFE through the SAME chokepoint
     # as the list (gate_menu_rows_for_client). Without it, a non-capable client's
     # detail screen (GET /approvals/{id}) renders a raw un-hydrated multi-part
@@ -13003,6 +13253,9 @@ async def handle_gateway_capabilities(request):
     # upload_fetch: GET/HEAD /upload/<name> exists. An app must work against a gateway that predates the
     # route, so it fetches only when this is advertised, else renders a chip.
     body["features"] = ["menu_submit", "push", "upload_fetch"]
+    # secret_submit: POST /secret-submit exists, and /pending-approvals serves secure forms to a client that sends
+    # X-Client-Capabilities: secret_form.
+    body["features"].append("secret_submit")
     # agent_file: GET /agent-file exists AND the operator has allowlisted at least one [code] root.
     if _code_roots():
         body["features"].append("agent_file")
@@ -14254,6 +14507,7 @@ def build_app():
     app.on_cleanup.append(_stop_attention_detector)
     app.router.add_get("/pending-approvals", handle_pending)
     app.router.add_post("/approval-answers", handle_answer)
+    app.router.add_post("/secret-submit", handle_secret_submit)
     app.router.add_get("/history", handle_history)
     app.router.add_get("/approvals/{id}", handle_approval_detail)
     app.router.add_get("/attention", handle_attention)
