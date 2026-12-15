@@ -861,6 +861,83 @@ def format_dry_run_report(report):
     return "\n".join(out)
 
 
+def _refusal_class(problem):
+    """One dedupe key per KIND of refusal, so a new kind within 24 h still pages."""
+    for needle, cls in (("is not set", "env-unset"), ("not an absolute path", "env-relative"),
+                        ("is not the --dir registry", "mismatch"), ("no generations table", "no-generations"),
+                        ("not readable", "unreadable")):
+        if needle in problem:
+            return cls
+    return "other"
+
+
+def _msg_store_send_checked(orchestra_dir, subject, body):
+    """_default_msg_store_send, but True only when msg_store exited 0 (a page that did not land
+    must not be stamped)."""
+    r = subprocess.run(
+        [sys.executable, os.path.join(os.environ.get("ORCHESTRA_ROOT") or os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "msg_store.py"), "send",
+         "--from", "identity-reconciler", "--to", "gm", "--type", "task",
+         "--subject", subject, "--body", body],
+        cwd=orchestra_dir, capture_output=True, text=True, timeout=30, check=False,
+        env={**os.environ, "ORCHESTRA_DIR": str(orchestra_dir), "ORCH_DIR": str(orchestra_dir)})
+    return r.returncode == 0
+
+
+def _page_dirs(orchestra_dir):
+    """$ORCHESTRA_DIR (if absolute), then --dir: each only if it already holds a mailbox
+    (state/tasks.db), merged when two names reach the same state dir."""
+    env = (os.environ.get("ORCHESTRA_DIR") or "").strip()
+    out, seen = [], set()
+    for d in (env if os.path.isabs(env) else "", orchestra_dir):
+        if not d or not os.path.isfile(os.path.join(d, "state", "tasks.db")):
+            continue
+        real = os.path.realpath(os.path.join(d, "state"))
+        if real not in seen:
+            seen.add(real)
+            out.append(d)
+    return out
+
+
+def page_cron_refusal(orchestra_dir, problem, *, send_fn=None, now=None):
+    """A SCHEDULED pass that preflight refused pages gm, at most once per 24 h per kind of refusal,
+    so reconciling never stops silently. Pages only through a data dir that already holds a
+    mailbox ($ORCHESTRA_DIR if absolute, then --dir; a typo'd dir is never created). A stamp in
+    ANY of those dirs mutes; the stamp is saved only after msg_store confirmed the send, in the
+    first dir that takes it. Never raises: the stderr line printed by main() is the floor.
+    Returns True iff a page landed."""
+    send = send_fn or _msg_store_send_checked
+    key = f"identity-reconciler|preflight-refused|{_refusal_class(problem)}"
+    dirs = _page_dirs(orchestra_dir)
+    if not dirs:
+        print("identity_reconciler: refusal NOT paged: no data dir with a mailbox to page through",
+              file=sys.stderr)
+        return False
+    dedupes = {d: load_alarm_dedupe(d) for d in dirs}
+    stamp = {}
+    if not should_alarm(stamp, key, now=now) or any(
+            not should_alarm(dict(dd), key, now=now) for dd in dedupes.values()):
+        return False
+    text = f"[identity-reconciler] scheduled pass REFUSED, nothing reconciled: {problem}"
+    for d in dirs:
+        try:
+            delivered = send(d, "identity-reconciler ALARM", text)
+        except Exception as e:  # noqa: BLE001 -- try the next dir
+            print(f"identity_reconciler: refusal page via {d} failed: {e!r}", file=sys.stderr)
+            continue
+        if not delivered:
+            continue
+        for sd in dirs:
+            try:
+                save_alarm_dedupe(sd, {**dedupes[sd], **stamp})
+                return True
+            except OSError as e:
+                print(f"identity_reconciler: refusal stamp not saved in {sd}: {e!r}", file=sys.stderr)
+        print("identity_reconciler: refusal paged but no dir took the stamp: the next pass pages again",
+              file=sys.stderr)
+        return True
+    return False
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--dir", default=os.environ.get(
@@ -876,6 +953,8 @@ def main(argv=None):
     problem = preflight(a.dir)
     if problem:
         print(f"identity_reconciler: refused: {problem}", file=sys.stderr)
+        if a.cron:
+            page_cron_refusal(a.dir, problem)
         return 2
     apply = bool(a.cron)
     report, rc = run_pass(a.dir, apply=apply, local_machine=a.local_machine,
