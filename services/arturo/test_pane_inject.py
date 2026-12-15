@@ -260,3 +260,12 @@ def test_an_empty_composer_placeholder_is_landed_even_when_the_message_says_it()
     for spin in ("", "✶ Gusting… (12s · ↓ 205 tokens)\n"):
         assert pi.landed_state(f"{spin}────\n› Send a message\n────\n", msg) == "landed"
     assert pi.landed_state(CODEX_IDLE, "[Arturo Voice]: Ask Codex to do anything about the build") == "landed"
+
+
+def test_our_words_quoted_in_the_transcript_between_dashes_are_not_the_composer():
+    # a borderless composer (Codex): two dashed lines above the prompt are transcript, not the input (final gate r2)
+    msg = "[Arturo Voice]: please rerun the billing tests and report back"
+    pane = ("• Ran cat note.txt\n  └ received:\n    ----------------------------------------\n"
+            f"    {msg}\n    ----------------------------------------\n\n"
+            "• Working (12s • esc to interrupt)\n\n>\n\n  gpt-5.6-terra medium fast . ~/repo\n")
+    assert pi.landed_state(pane, msg) == "landed"

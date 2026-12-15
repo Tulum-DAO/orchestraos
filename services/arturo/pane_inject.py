@@ -112,6 +112,8 @@ def composer_block(pane_text):
     rules = [i for i, ln in enumerate(lines) if _is_rule(ln)]
     if len(rules) < 2:
         return None
+    if composer_input("\n".join(lines[rules[-1] + 1:])) is not None:
+        return None                       # the prompt sits below the last border: that pair is transcript
     body = " ".join(ln.strip() for ln in lines[rules[-2] + 1:rules[-1]]).strip()
     for mk in _PROMPT_MARKERS:
         if body.startswith(mk):
