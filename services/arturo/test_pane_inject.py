@@ -209,3 +209,19 @@ def test_every_spinner_form_main_knew_is_still_active_without_a_composer():
     # main read these as active (landed) even when the composer is outside the capture (codex r1)
     assert pi.turn_active("* Thinking... (9m 25s . down 36.0k tokens)") is True
     assert pi.landed_state("* Thinking... (9m 25s . down 36.0k tokens)\n", MSG) == "landed"
+
+
+def test_the_prefixed_message_stranded_under_a_spinner_is_stranded():
+    # the proxy always prefixes "[Arturo Voice]: "; punctuation must not hide our text in the composer (codex r2)
+    for msg in ("[Arturo Voice]: check status",
+                "[Arturo Voice]: Additional context from the owner: he is calling the client shortly to "
+                "reschedule and does not want to arrive empty-handed, so please have the page ready."):
+        first = msg[:76]                              # an 80-col composer shows only the first wrapped line
+        pane = f"✶ Gusting… (12s · ↓ 205 tokens)\n\n────\n❯ {first}\n  more\n────\n  model . 10%\n"
+        assert pi.landed_state(pane, msg) == "stranded", msg
+
+
+def test_short_unrelated_composer_text_under_a_spinner_is_not_called_ours():
+    # a stray "ok" in the composer is not our message: a running turn still reads as landed, as on main
+    pane = "✽ Infusing… (3m 33s · ↓ 9.6k tokens)\n────\n❯ ok\n────\n  model . 10%\n"
+    assert pi.landed_state(pane, "[Arturo Voice]: ok, send the summary to the client now") == "landed"

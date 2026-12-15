@@ -98,11 +98,28 @@ def composer_input(pane_text):
     return None
 
 
+def _alnum(text):
+    """Lowercase letters, digits and single spaces only: how both the message and the composer are compared."""
+    s = re.sub(r"[^a-z0-9 ]", "", re.sub(r"\s+", " ", (text or "").lower()))
+    return re.sub(r"\s+", " ", s).strip()
+
+
 def _snippet(message):
     """A distinctive normalized run of the message, matching how the handler probes."""
-    s = re.sub(r"[^a-z0-9 ]", "", (message or "").lower())
-    s = re.sub(r"\s+", " ", s).strip()
+    s = _alnum(message)
     return s[:60] if len(s) <= 60 else s[10:70]
+
+
+# A composer line this long that is part of our message is our message (an 80-col composer shows only the first
+# wrapped line); shorter text could be a coincidence like "ok", which must not outrank a running turn.
+_OURS_MIN_CHARS = 12
+
+
+def _ours_in_composer(composer_text, message):
+    cn = _alnum(composer_text)
+    if not cn:
+        return False
+    return _snippet(message) in cn or (len(cn) >= _OURS_MIN_CHARS and cn in _alnum(message))
 
 
 def landed_state(pane_text, message):
@@ -116,7 +133,7 @@ def landed_state(pane_text, message):
     ci_norm = _norm(ci) if ci is not None else None
     if ci_norm in _QUEUED_HINTS:
         return "queued"
-    if ci_norm and _snippet(message) in ci_norm:
+    if ci_norm and _ours_in_composer(ci, message):
         return "stranded"                 # still in the composer -> NOT landed, even while a turn runs
     if turn_active(pane_text):
         return "landed"
