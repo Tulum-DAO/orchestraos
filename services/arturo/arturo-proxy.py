@@ -5364,8 +5364,15 @@ def _execute_tool_raw(name, args, user_turns=None):
                 f"tmux capture-pane -t {session} -p -S -40",
                 timeout=8, prefer_mac=(mach == "mac"))
             if not cok:
-                return False
-            return _pane_inject.is_landed(cout, message)
+                return "unknown"
+            return _pane_inject.landed_state(cout, message)
+
+        def _said(mach, state, how):
+            # A busy seat takes the message into its queue and reads it at its next step: that is delivered.
+            if state == "queued":
+                return (f"Message injected into '{session}' on {mach} (verified queued): it is mid-turn, so it "
+                        f"reads the message at its next step.")
+            return f"Message injected into '{session}' on {mach} ({how})."
 
         # phase 1: literal paste (also resolves which machine the session is on)
         ok, out, machine = _paste("vps")
@@ -5378,14 +5385,17 @@ def _execute_tool_raw(name, args, user_turns=None):
         _t.sleep(_pane_inject.SUBMIT_SETTLE_S)
         _submit(machine)
         _t.sleep(0.6)                       # let the TUI render the submitted turn
-        if _landed(machine):
-            return f"Message injected into '{session}' on {machine} (verified landed)."
+        state = _landed(machine)
+        if state in ("landed", "queued"):
+            return _said(machine, state, "verified landed")
         # retry: send ANOTHER C-m ONLY — never re-paste (that is what duplicated on AGY)
-        log.warning(f"inject_message: '{session}' landing UNVERIFIED on first try — retrying C-m only")
+        log.warning(f"inject_message: '{session}' landing UNVERIFIED ({state}) on first try — retrying C-m only")
         _submit(machine)
         _t.sleep(0.6)
-        if _landed(machine):
-            return f"Message injected into '{session}' on {machine} (verified on retry)."
+        state = _landed(machine)
+        if state in ("landed", "queued"):
+            return _said(machine, state, "verified on retry")
+        log.warning(f"inject_message: '{session}' landing UNVERIFIED ({state}) after retry")
         return (f"Injected into '{session}' on {machine} but COULD NOT VERIFY it landed — "
                 f"the session may be busy. Tell the operator it may not have gone through.")
 
