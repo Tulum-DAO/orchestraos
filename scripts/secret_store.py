@@ -4,7 +4,8 @@ the value lands in a file the agent reads BY REFERENCE. It never travels through
 log line, argv or an error message.
 
   request   secret_request.py files a card of kind 'secret_form' (the spec rides in its `menu` JSON)
-  submit    the API pipes {"fields": {...}} on STDIN to `secret_store.py submit --card <id>` (never argv)
+  submit    the API (dashboard) or the gateway (POST /secret-submit, the apps) pipes {"fields": {...}} on STDIN to
+            `secret_store.py submit --card <id>` (never argv)
   read      secret_read.py / read() hands the value to the agent, in-process or on a pipe
   sweep     retires expired forms and deletes stale one-time codes
 
@@ -45,6 +46,10 @@ FIELD_RE = re.compile(r"^[a-z][a-z0-9_]{0,31}$")
 SEAT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 MAX_FIELDS = 4
 MAX_VALUE_BYTES = 16384
+# Where a value was typed: the dashboard (web, the API's caller) or an app through the gateway (phone / watch).
+SUBMIT_SURFACES = ("web", "phone", "watch")
+# The gateway's "<device_id>:<label>" for a device token (a label is the operator's own words, never a value).
+DEVICE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 ._:@()'-]{0,159}$")
 FORM_TTL = timedelta(hours=24)
 OTP_TTL_S = 600
 # A submit waits this long for the store lock, then refuses (nothing written): with the card read and the answer
@@ -272,7 +277,7 @@ def _resume(card_id: str, store) -> None:
 
 
 def _store_locked(store, card_id: str, seat: str, name: str, want: list[str], values: dict, spec: dict, otp: bool,
-                  submitted_by: str) -> str:
+                  submitted_by: str, surface: str = "web", device: str | None = None) -> str:
     """Files, audit line and answer under the lock, or the full rollback of all three. Returns the fingerprint."""
     d = seat_dir(seat)
     written, moved, parked, audited = [], [], [], False
@@ -300,11 +305,11 @@ def _store_locked(store, card_id: str, seat: str, name: str, want: list[str], va
         audited = True
         audit({"event": "stored", "seat": seat, "name": name, "kind": spec.get("kind"), "card_id": card_id,
                "attempt": attempt, "fields": want, "bytes": [len(values[f]) for f in want], "fp": fp,
-               "submitted_by": submitted_by, "surface": "web"})
+               "submitted_by": submitted_by, "surface": surface})
         text = (f"stored as {name} (fp {fp}): read it with scripts/secret_read.py {name}"
                 f"{' --field <f>' if want != ['value'] else ''}; never echo, commit or mail it")
-        applied = store.record_answer(card_id, "secret_stored", text, surface="web",
-                                      answered_by="operator", secret_stored=True)
+        applied = store.record_answer(card_id, "secret_stored", text, surface=surface,
+                                      answered_by="operator", device=device, secret_stored=True)
         if not applied:
             raise SecretError(409, "not_pending")
         _TERM["committed"] = True
@@ -339,9 +344,10 @@ def _store_locked(store, card_id: str, seat: str, name: str, want: list[str], va
 
 
 def submit(card_id: str, fields: dict, submitted_by: str = "operator", store=None, now: datetime | None = None,
-           resume=True) -> dict:
+           resume=True, surface: str = "web", device: str | None = None) -> dict:
     """Store the values of one secret_form card and mark it answered. Returns {name, stored, bytes, fp}.
-    Raises SecretError; no error message ever carries a value."""
+    `surface` and `device` are provenance stamped by the caller's edge (the API: web; the gateway: the app and the
+    device it resolved). Raises SecretError; no error message ever carries a value."""
     store = store or _store()
     row = store.get(card_id)
     spec = spec_of(row)
@@ -378,7 +384,7 @@ def submit(card_id: str, fields: dict, submitted_by: str = "operator", store=Non
         if held:
             signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM})
         try:
-            fp = _store_locked(store, card_id, seat, name, want, values, spec, otp, submitted_by)
+            fp = _store_locked(store, card_id, seat, name, want, values, spec, otp, submitted_by, surface, device)
         finally:
             if held:                       # a SIGTERM held during the store is delivered here
                 signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGTERM})
@@ -514,12 +520,20 @@ def sweep(store=None, now: datetime | None = None) -> dict:
 
 # ---------------------------------------------------------------------------------------------------- CLI
 
+def _device_arg(v: str) -> str:
+    if not DEVICE_RE.match(v or ""):
+        raise argparse.ArgumentTypeError("bad device")
+    return v
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="secret_store.py")
     sub = ap.add_subparsers(dest="cmd", required=True)
     s = sub.add_parser("submit", help="store a form's values: JSON {\"fields\": {...}} on STDIN")
     s.add_argument("--card", required=True)
     s.add_argument("--by", default="operator")
+    s.add_argument("--surface", choices=SUBMIT_SURFACES, default="web")
+    s.add_argument("--device", type=_device_arg, default=None)
     sub.add_parser("sweep")
     args = ap.parse_args(argv)
     if args.cmd == "sweep":
@@ -535,7 +549,8 @@ def main(argv=None) -> int:
             raise SecretError(400, "bad_body")
         fields = body.get("fields") if isinstance(body, dict) else None
         store = _store()
-        out = submit(args.card, fields, submitted_by=args.by, store=store, resume=False)
+        out = submit(args.card, fields, submitted_by=args.by, store=store, resume=False, surface=args.surface,
+                     device=args.device)
     except SecretError as e:
         print(json.dumps({"ok": False, "status": e.status, "error": e.code, "id": args.card,
                           **({"detail": e.detail} if e.detail else {})}))
