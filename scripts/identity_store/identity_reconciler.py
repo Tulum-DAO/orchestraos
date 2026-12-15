@@ -96,6 +96,42 @@ def _default_msg_store_send(orchestra_dir, subject, body):
         env={**os.environ, "ORCHESTRA_DIR": str(orchestra_dir), "ORCH_DIR": str(orchestra_dir)})
 
 
+def _dry_run_send(subject, body):
+    """A dry run mails nobody: it prints the alarm it would have sent."""
+    print(f"[dry-run] NOT mailed to gm: {subject}: {body.splitlines()[0] if body else ''}", flush=True)
+
+
+def preflight(orchestra_dir):
+    """None when the pass and the sid resolvers will read the same, real registry; else the
+    one-line reason. The resolvers (ctx_adapters) read $ORCHESTRA_DIR and, without it, a
+    registry beside the CODE: a hand run without the env once read an empty file there and
+    paged every live seat of one runtime UNRESOLVABLE."""
+    env = (os.environ.get("ORCHESTRA_DIR") or "").strip()
+    if not env:
+        return ("ORCHESTRA_DIR is not set: the sid resolvers would read a registry beside the code, "
+                f"not {_db_path(orchestra_dir)}; export it (the cron wrapper and the systemd unit do)")
+    if not os.path.isabs(env):   # the resolvers do not expand "~" or resolve a relative dir
+        return f"ORCHESTRA_DIR {env!r} is not an absolute path"
+    db = _db_path(env)
+    try:
+        if not os.path.samefile(db, _db_path(orchestra_dir)):
+            return f"ORCHESTRA_DIR registry {db} is not the --dir registry {_db_path(orchestra_dir)}"
+    except OSError as e:
+        return f"registry not readable: {e}"
+    try:
+        import sqlite3
+        conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+        try:
+            ok = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='generations'").fetchone()
+        finally:
+            conn.close()
+    except Exception as e:  # noqa: BLE001 -- any open/read failure is the loud refusal itself
+        return f"registry {db} not readable: {e}"
+    if not ok:
+        return f"registry {db} has no generations table (an empty or wrong file)"
+    return None
+
+
 def _append_log_line(orchestra_dir, text, *, log_path=None):
     path = log_path or os.path.join(orchestra_dir, _LOG_REL)
     os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -710,6 +746,8 @@ def run_pass(orchestra_dir, *, apply=False, local_machine="vps", wal_dir=None,
             resolve_registry=None, register_sid_fn=None,
             guard_runner=None, send_fn=None, skip_guards=False):
     report = {"applied": bool(apply)}
+    if not apply and send_fn is None:
+        send_fn = _dry_run_send   # a dry run prints its alarms, never mails them
 
     # STEP 0 — gate.
     if not gate_cutover(orchestra_dir, send_fn=send_fn):
@@ -740,7 +778,10 @@ def run_pass(orchestra_dir, *, apply=False, local_machine="vps", wal_dir=None,
     # STEP 3 — sid-resolve.
     sid_rep = sid_resolve_pass(orchestra_dir, apply=apply, wal_dir=wal_dir,
                                live_roots=live_roots, resolve_registry=resolve_registry,
-                               register_sid_fn=register_sid_fn, send_fn=send_fn)
+                               register_sid_fn=register_sid_fn, send_fn=send_fn,
+                               # dry run: an in-memory copy, never saved, so an alarm it only
+                               # printed does not mute the next real pass for 24 h
+                               dedupe_state=None if apply else load_alarm_dedupe(orchestra_dir))
     report["sid"] = sid_rep
 
     # STEP 4 — model (trusts the now-correct sids).
@@ -832,6 +873,10 @@ def main(argv=None):
     ap.add_argument("--skip-guards", action="store_true",
                     help="skip the step-7 fleet-guard self-check (debugging only)")
     a = ap.parse_args(argv)
+    problem = preflight(a.dir)
+    if problem:
+        print(f"identity_reconciler: refused: {problem}", file=sys.stderr)
+        return 2
     apply = bool(a.cron)
     report, rc = run_pass(a.dir, apply=apply, local_machine=a.local_machine,
                           skip_guards=a.skip_guards)
