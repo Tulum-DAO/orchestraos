@@ -14615,6 +14615,22 @@ def _thread_stack(thread_id, limit=LOOP_STACK_FRAMES):
     return " < ".join(parts)
 
 
+def _other_threads(skip, limit=20, frames=3):
+    """Where every OTHER thread is (name: its innermost frames), for the first dump of a stall: a loop waiting on a
+    lock or on the GIL shows only acquire(), and the holder is in another thread."""
+    import threading
+    names = {t.ident: t.name for t in threading.enumerate()}
+    out = []
+    for tid in sorted(sys._current_frames()):
+        if tid in skip:
+            continue
+        if len(out) == limit:
+            out.append("...")
+            break
+        out.append(f"[{names.get(tid, tid)}] {_thread_stack(tid, frames)}")
+    return " | ".join(out)
+
+
 class LoopWatchdog:
     """beat() runs on the loop; check() runs on the watchdog thread. Pure apart from the clock and the stack read,
     so a test drives it with a fake clock."""
@@ -14643,6 +14659,9 @@ class LoopWatchdog:
                 self.next_dump = now + LOOP_STALL_REDUMP_S
                 self.log.warning(f"loop-stall: no beat for {now - last:.1f} s (dump {self.dumps}); loop thread at "
                                  f"{_thread_stack(self.tid)}")
+                if self.dumps == 1:
+                    import threading
+                    self.log.warning(f"loop-stall: other threads: {_other_threads({self.tid, threading.get_ident()})}")
         elif self.stalled_from is not None:
             self.log.warning(f"loop-stall: ended, the loop was held {last - self.stalled_from:.1f} s")
             self.stalled_from = None

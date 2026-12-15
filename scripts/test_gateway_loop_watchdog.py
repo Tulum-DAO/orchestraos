@@ -53,11 +53,24 @@ def test_a_stall_is_dumped_with_the_held_threads_stack_and_never_a_local(held_th
     assert out.lines == []
     now[0] = 2.5
     wd.check()
-    assert len(out.lines) == 1
+    assert [l.split(":")[1].strip()[:7] for l in out.lines] == ["no beat", "other t"]
     line = out.lines[0]
     assert line.startswith("loop-stall: no beat for 2.5 s (dump 1)")
     assert "_held_here" in line and "ev.wait(10)" in line and "test_gateway_loop_watchdog.py" in line
     assert LOCAL_VALUE not in line
+
+
+def test_the_first_dump_also_names_the_other_threads_once(held_thread):
+    """The loop may be waiting on a lock another thread holds: dump 1 lists the others (here the held thread, seen
+    from a watchdog that watches a different, idle thread id)."""
+    now = [0.0]
+    out = _Log()
+    wd = G.LoopWatchdog(-1, 2.0, clock=lambda: now[0], logger=out)
+    for t in (2.5, 7.6):
+        now[0] = t
+        wd.check()
+    others = [l for l in out.lines if l.startswith("loop-stall: other threads: ")]
+    assert len(others) == 1 and "_held_here" in others[0] and LOCAL_VALUE not in others[0]
 
 
 def test_a_long_stall_is_redumped_a_few_times_then_reports_its_end(held_thread):
@@ -69,6 +82,7 @@ def test_a_long_stall_is_redumped_a_few_times_then_reports_its_end(held_thread):
         wd.check()
     dumps = [l for l in out.lines if "no beat" in l]
     assert [l.split("(dump ")[1][0] for l in dumps] == ["1", "2", "3"], out.lines
+    out.lines = [l for l in out.lines if not l.startswith("loop-stall: other threads")]
     now[0] = 61.0
     wd.beat()
     now[0] = 61.2
@@ -92,7 +106,8 @@ def test_a_second_stall_starts_its_own_dumps(held_thread):
     wd.check()
     now[0] = 15.5
     wd.check()
-    assert out.lines[-1].startswith("loop-stall: no beat for 2.5 s (dump 1)")
+    dumps = [l for l in out.lines if "no beat" in l]
+    assert dumps[-1].startswith("loop-stall: no beat for 2.5 s (dump 1)")
 
 
 def _sab_block_loop():
