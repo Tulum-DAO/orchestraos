@@ -33,6 +33,9 @@ class _Store:
             rows.append({"id": "msg_r1", "from_agent": "gm", "type": "reply", "body": self.reply})
         return rows
 
+    def stamp_metadata(self, mid, **kw):                 # the real store's; gm_command marks the reply it spoke
+        self.stamped = getattr(self, "stamped", []) + [(mid, kw)]
+
 
 @pytest.fixture()
 def ask(P, monkeypatch):

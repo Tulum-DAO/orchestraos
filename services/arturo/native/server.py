@@ -106,6 +106,7 @@ if not math.isfinite(DOWNLINK_DRAIN_ABOVE_S):      # nan made every comparison f
 # gm's answer to a question a call asked lands in that call's chat thread (services/arturo/gm_answers.py), swept this
 # often; "0" in ARTURO_NATIVE_GM_ANSWERS switches it off. It lives and dies with this service.
 GM_ANSWERS_SWEEP_S = 60.0
+GM_ANSWERS_LIVE_SWEEP_S = 5.0     # while a call is up: a late gm answer is spoken within ~5 s of arriving
 GM_ANSWERS_FLAG = "ARTURO_NATIVE_GM_ANSWERS"
 
 
@@ -1229,8 +1230,10 @@ class NativeCall:
                     self._post_after_call()
             log.info(f"native {conv}: LATE-RESULT {name} {call_id} ok={ok} "
                      f"{'after the call' if ended else 'queued as a note'}")
+            return True
         except Exception as e:  # noqa: BLE001 — the call already heard "accepted"
             log.warning(f"native {conv}: the late result of {name} could not be queued: {e!r}")
+            return False
 
     @staticmethod
     def _late_notes(name, ok, text):
@@ -1964,7 +1967,19 @@ class NativeServer:
                 sys.path.insert(0, root)
             from msg_store import MessageStore
             store = MessageStore()
-        return gm_answers.post_gm_answers(store, self.thread_store(), live_calls=lambda: set(self.calls))
+        return gm_answers.post_gm_answers(store, self.thread_store(), live_calls=lambda: set(self.calls),
+                                          speak_live=self._speak_gm_live, notify_no_thread=self.after_call_notify)
+
+    def _speak_gm_live(self, call, principal, reply_id, text):
+        """gm answered a call that is still up, after gm_command's wait: the answer goes in through the call's late-note
+        path (fenced, at most once per reply id), only into the call of the caller who asked. False if that call is
+        gone, ended, someone else's, or the note could not be queued (the thread gets it after)."""
+        c = self.calls.get(call)
+        if c is None or getattr(c, "_ended", False):
+            return False
+        if getattr(getattr(c, "binding", None), "principal", None) != principal:
+            return False
+        return c._late(f"gm:{reply_id}", "gm_command", True, text) is not False
 
     async def _gm_answers_loop(self, app):
         """aiohttp cleanup_ctx: the sweep runs for the life of the service."""
@@ -1974,7 +1989,12 @@ class NativeServer:
                     await asyncio.get_running_loop().run_in_executor(self.sweep_pool, self.sweep_gm_answers)
                 except Exception as e:  # noqa: BLE001 — the next sweep tries again
                     log.warning(f"native: gm answers sweep failed: {e!r}")
-                await asyncio.sleep(GM_ANSWERS_SWEEP_S)
+                waited = 0.0                     # 5 s steps: a call that starts mid-wait is swept within ~5 s
+                while waited < GM_ANSWERS_SWEEP_S and not self.calls:
+                    await asyncio.sleep(GM_ANSWERS_LIVE_SWEEP_S)
+                    waited += GM_ANSWERS_LIVE_SWEEP_S
+                if self.calls:
+                    await asyncio.sleep(GM_ANSWERS_LIVE_SWEEP_S)
         task = asyncio.ensure_future(loop()) if os.environ.get(GM_ANSWERS_FLAG, "1") != "0" else None
         yield
         if task is not None:

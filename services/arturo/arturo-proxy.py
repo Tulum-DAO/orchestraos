@@ -3591,6 +3591,11 @@ def _ask_brain(prompt, question):
             log.warning(f"gm_command: reading the reply failed: {e}")
             break
         _gm_ask_sleep(GM_ASK_POLL_S)
+    if conv:
+        try:                    # only now may the native gm_answers sweep speak a later reply in the call: one speaker
+            store.stamp_metadata(mid, promised=True)
+        except Exception as e:  # noqa: BLE001 — unmarked, the reply still reaches the thread after the call
+            log.warning(f"gm_command: could not mark {mid} promised: {e}")
     return promise
 
 
