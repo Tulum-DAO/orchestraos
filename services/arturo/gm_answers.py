@@ -14,11 +14,11 @@ meta), then acked and stamped with what happened. A reply that is not for a voic
 alone; so is one whose question does not say who asked (sent before the question carried it: a hand backfill's job).
 A thread the caller did not start, or a tag that is not a thread at all ("gm chat"), is acked with no line.
 
-While the call is still up, a reply that came after gm_command's own wait is SPOKEN in the call once (speak_live:
-the native call's late-note path), then still lands in the thread after the call as the record (2026-12-15: gm
-answered 40 s after the question, 15 s past the wait, and the call kept saying "still checking" for 8 minutes). A
-reply gm_command already spoke ("gm says:") is stamped spoken_in_call and never spoken twice; a question younger than
-the wait is left to the tool. A call with no thread at all gets the answer by the after-call notice (notify_no_thread:
+While the call is still up, a reply to a question gm_command gave up on (it said the promise and stamped the question
+`promised`) is SPOKEN in the call once (speak_live: the native call's late-note path), then still lands in the thread
+after the call as the record (2026-12-15: gm answered 40 s after the question, 15 s past the wait, and the call kept
+saying "still checking" for 8 minutes). gm_command either returns gm's reply or stamps `promised`, never both, so each
+reply has exactly one speaker; the sweep stamps spoken_in_call so it never speaks one twice. A call with no thread at all gets the answer by the after-call notice (notify_no_thread:
 the operator's own calls only, at most once: marked sending, then sent; a stop mid-send is reported notice_unknown,
 never resent or called delivered), even if it was queued in the call: queued is not heard.
 
@@ -26,15 +26,11 @@ Never raises into its caller: a sweep that cannot read or write leaves the reply
 """
 import json
 import logging
-import time
-from datetime import datetime, timezone
 
 log = logging.getLogger("arturo.gm_answers")
 
 ANSWER_MAX = 4000
 REPLIES_MAX = 500
-PROXY_WAIT_S = 30.0   # gm_command's own wait (GM_ASK_WAIT_S 25 s) plus slack: a younger question is the tool's to speak
-_now = time.time
 TENANT = "operator"   # fallback only: a store without tenancy (tests' fakes). Never another tenant's mail.
 
 
@@ -70,18 +66,6 @@ def _question_of(store, reply, gm, asker):
     return None
 
 
-def _age_s(q, now):
-    """Seconds since the question was sent; None if its time is unreadable (then it is treated as old enough)."""
-    raw = str((q or {}).get("created_at") or "").strip()
-    try:
-        t = datetime.fromisoformat(raw.replace("Z", "+00:00"))
-    except ValueError:
-        return None
-    if t.tzinfo is None:
-        t = t.replace(tzinfo=timezone.utc)
-    return now - t.timestamp()
-
-
 def _question_words(subject):
     """`[voice thread <t> call <c>] <question>` -> the question."""
     s = str(subject or "")
@@ -106,15 +90,14 @@ def _may_write(threads, thread_id, principal):
     return "not_owner"
 
 
-def _speak(store, r, q, call, speak_live, now):
-    """A reply for a call still up: spoken once (after gm_command's own wait), else left for after the call."""
+def _speak(store, r, q, call, principal, speak_live):
+    """A reply for a call still up: spoken once if gm_command gave up on its question, else left for after the call."""
     body = (r.get("body") or "").strip()
     if speak_live is None or not body or _meta(r.get("metadata")).get("spoken_in_call"):
         return "call_live"
-    age = _age_s(q, (now or _now)())
-    if age is not None and age < PROXY_WAIT_S:
-        return "proxy_waiting"
-    if not speak_live(call, r.get("id"), body[:ANSWER_MAX]):
+    if not _meta((q or {}).get("metadata")).get("promised"):
+        return "proxy_waiting"                            # gm_command is still waiting, or spoke this reply itself
+    if not speak_live(call, principal, r.get("id"), body[:ANSWER_MAX]):
         return "call_live"
     store.stamp_metadata(r.get("id"), spoken_in_call=True)
     log.info(f"gm answers: {r.get('id')} (call {call}) -> spoken_live")
@@ -146,10 +129,10 @@ def _notify(store, r, q, thread, principal, body, notify_no_thread):
 
 
 def post_gm_answers(store, threads, live_calls=frozenset, gm="gm", to_agent="arturo", speak_live=None,
-                    notify_no_thread=None, now=None):
+                    notify_no_thread=None):
     """One sweep. `store` = msg_store.MessageStore, `threads` = thread_store.ThreadStore, `live_calls()` = the
-    conversation ids of calls still up, `speak_live(call, reply id, text)` puts an answer into a live call (True if
-    queued), `notify_no_thread(line)` sends the after-call notice (True if sent). Returns [(reply id, state)]."""
+    conversation ids of calls still up, `speak_live(call, principal, reply id, text)` puts an answer into that live
+    call if the same caller asked (True if queued), `notify_no_thread(line)` sends the after-call notice (True if sent). Returns [(reply id, state)]."""
     from services.arturo.call_threads import valid_thread_id
     from services.arturo.relay_live_bridge import journal_call_id
     done = []
@@ -178,7 +161,7 @@ def post_gm_answers(store, threads, live_calls=frozenset, gm="gm", to_agent="art
             if live is None:
                 live = set(live_calls())
             if call in live:
-                done.append((mid, _speak(store, r, q, call, speak_live, now)))
+                done.append((mid, _speak(store, r, q, call, principal, speak_live)))
                 continue
             if not store.claim(mid):
                 done.append((mid, "claimed"))              # another sweep has it

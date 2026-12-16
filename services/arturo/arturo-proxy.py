@@ -3586,16 +3586,16 @@ def _ask_brain(prompt, question):
             for m in store.thread(conv):
                 if m.get("id") != mid and m.get("from_agent") == VOICE_BRAIN_SESSION and (m.get("body") or "").strip():
                     answer = m["body"].strip()
-                    try:                                  # gm_answers' live sweep must never speak it a second time
-                        store.stamp_metadata(m["id"], spoken_in_call=True)
-                    except Exception as e:  # noqa: BLE001 — unmarked, the sweep speaks it (once) instead
-                        log.warning(f"gm_command: could not mark {m.get('id')} spoken, leaving it to the sweep: {e}")
-                        return promise
                     return "gm says:\n" + (answer[:3000] + "\n... (truncated)" if len(answer) > 3000 else answer)
         except Exception as e:  # noqa: BLE001 — the promise still stands
             log.warning(f"gm_command: reading the reply failed: {e}")
             break
         _gm_ask_sleep(GM_ASK_POLL_S)
+    if conv:
+        try:                    # only now may the native gm_answers sweep speak a later reply in the call: one speaker
+            store.stamp_metadata(mid, promised=True)
+        except Exception as e:  # noqa: BLE001 — unmarked, the reply still reaches the thread after the call
+            log.warning(f"gm_command: could not mark {mid} promised: {e}")
     return promise
 
 
