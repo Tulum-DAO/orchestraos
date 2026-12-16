@@ -26,6 +26,7 @@ store.create() write. This project's tests are the contract suite for that
 single classifier.
 """
 
+import copy
 import json
 import os
 import sqlite3
@@ -254,6 +255,26 @@ def _fill_full_question(source_session, capture, payload):
         return
 
 
+def _overlay_structured(source_session, capture, payload):
+    """The card's words from the agent's real question (gm msg_58acf8fd): the AskUserQuestion this card's proven
+    instance names (a multi-part card from a walk: the waiting ask with its parts), laid on by
+    menu_structured.overlay (full question, clean labels, descriptions, previews, Recommended as a flag). Mutates `payload` only, after the instance is stamped; the capture and so op_key keep the
+    pane's text. No instance, an answered ask, a mismatch or any error: the scrape stays, and a question the pane cut
+    at the card's length cap shows the whole question the pane did show (question_full), never an ellipsis."""
+    # A codex/agy card's question IS its screen identity (codex_menu_contract compares it before any key): only a
+    # Claude Code menu takes the agent's words or the whole pane question.
+    if capture.get("menu_family") in ("agy", "codex") or capture.get("kind") == "permission":
+        return False
+    import menu_structured
+    took = menu_structured.overlay_from_log(source_session, payload)   # never raises
+    full = capture.get("question_full")
+    if not took and payload.get("question_partial") and isinstance(full, str) and full.strip() \
+            and payload.get("question") == capture.get("question"):
+        payload["question_visible"] = capture["question"]
+        payload["question"] = full
+    return took
+
+
 def bridge_one(store, source_session, capture, first_seen_ts, now, state,
                debounce_s=DEBOUNCE_S, walk_fn=None, reread_fn=None,
                store_but_mark=False, instance_fn=None):
@@ -300,7 +321,9 @@ def bridge_one(store, source_session, capture, first_seen_ts, now, state,
                 walked = None
             if isinstance(walked, dict) and walked.get("walk_complete") \
                     and walked.get("parts"):
-                payload["parts"] = walked["parts"]
+                # A copy: the overlay rewrites parts in place, and the gateway hands this same walk to
+                # hydrate_menu, which must see the pane's words (fenced review r1 on #942).
+                payload["parts"] = copy.deepcopy(walked["parts"])
                 payload["part_count"] = walked.get("part_count", len(walked["parts"]))
                 payload["walk_complete"] = True
         # else (not on part 0 / gone / error): leave the passive (walk_complete
@@ -344,6 +367,8 @@ def bridge_one(store, source_session, capture, first_seen_ts, now, state,
             inst = None
         if inst:
             payload["instance"] = inst
+    if not _has_pending_card(store, op_key):
+        _overlay_structured(source_session, capture, payload)
     rid = store.create(
         from_agent=source_session,
         question=payload["question"],

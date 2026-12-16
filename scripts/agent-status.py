@@ -507,6 +507,20 @@ def _parse_active(zone_stripped: list[str], zone_raw: list[str]) -> dict | None:
 # ---------------------------------------------------------------------------
 
 _MENU_OPT_RE = re.compile(r'^\s*([❯>])?\s*(\d{1,2})\.\s+(\S.*?)\s*$')
+# An AskUserQuestion with previews draws a preview box to the RIGHT of its options (gm msg_58acf8fd, card
+# apr_5504545f 12-15): each option row then reads "One page, two sections       ┌────┐", its detail
+# "(Recommended)        │ /health │", and the fold "├── ✂ ── 6 lines hidden ──┤". The box starts after a gap of
+# spaces with a box-drawing character or the fold's scissors; everything from there on is the preview, never the
+# option's words. A row that IS box (a preview line under the last option) has no words at all.
+_SIDE_PANE_RE = re.compile(r'\s{2,}[\u2500-\u257F✂].*$')
+_BOX_START_RE = re.compile(r'^\s*[\u2500-\u257F✂]')
+
+
+def _strip_side_pane(text: str) -> str:
+    """The option's own words with any preview box drawn beside them removed; '' for a row of box only."""
+    if _BOX_START_RE.match(text or ''):
+        return ''
+    return _SIDE_PANE_RE.sub('', text or '').rstrip()
 _MENU_TOOL_NAMES = ('Bash', 'Read', 'Write', 'Edit', 'MultiEdit', 'Grep', 'Glob',
                     'Agent', 'Task', 'WebFetch', 'WebSearch', 'NotebookEdit')
 _FOOTER_HINTS = ('shift+tab', 'ctrl-', 'ctrl+', 'esc to', 'press ', '↑↓', '↑/↓', '/plan',
@@ -1038,7 +1052,7 @@ def _parse_pending_menu(stripped: list[str], now: float | None,
         if not m:
             i += 1
             continue
-        label = m.group(3).strip()
+        label = _strip_side_pane(m.group(3)).strip() or m.group(3).strip()
         if any(label.lower().startswith(h) for h in _FOOTER_HINTS):
             i += 1
             continue
@@ -1075,7 +1089,9 @@ def _parse_pending_menu(stripped: list[str], now: float | None,
                 break
             if (len(nxt) - len(nxt.lstrip(' '))) < num_col:  # dedented past number
                 break
-            detail_parts.append(s)
+            s = _strip_side_pane(s)
+            if s:                                  # a row of preview box only is not a detail
+                detail_parts.append(s)
             j += 1
         # Checkbox/multi-select state (gm stuck-menu 2026-08-16): AskUserQuestion
         # multi-select options render "[ ]" / "[✔]". Expose per-option `checked`
@@ -1177,6 +1193,10 @@ def _parse_pending_menu(stripped: list[str], now: float | None,
     # so a fully shown menu's capture is unchanged. Never on a permission prompt (never bridged).
     if kind != 'permission' and (question_partial or shown != (question or '')):
         result['question_partial'] = True
+        if shown != (question or ''):
+            # The whole question the pane did show, past the 200-char card cap: the card's text when the
+            # agent's log has no fill for it (never truncated, gm msg_58acf8fd). Identity stays on `question`.
+            result['question_full'] = question
     # Identity context (what the prompt is about). Additive: absent when empty, so every
     # consumer that ignores it is unchanged.
     if _ctx:
