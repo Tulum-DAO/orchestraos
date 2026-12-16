@@ -147,3 +147,43 @@ def pending_question(session_id, visible, labels, projects=None):
         return waiting[-1] if waiting else None
     except (OSError, ValueError, TypeError, AttributeError):
         return None
+
+
+def pending_ask(session_id, tool_use_id, projects=None):
+    """The `questions` list of the AskUserQuestion with this tool_use id, while it still waits for its answer, or None.
+
+    The structured question a menu card is built from (gm msg_58acf8fd): per question its full text, header,
+    multiSelect and options with label, description and preview, none of which the pane shows whole. The bridge
+    already proves the card's instance (menu_instance) as this tool_use id. Answered (a tool_result for it), not in
+    the log's tail, not a list of question dicts, or any error: None, and the card keeps the pane's text."""
+    if not tool_use_id or not isinstance(tool_use_id, str):
+        return None
+    try:
+        path = session_log(session_id, projects)
+        if not path:
+            return None
+        found = None
+        tid = tool_use_id.encode()
+        for raw in _tail_lines(path):
+            if tid not in raw:
+                continue
+            try:
+                rec = json.loads(raw)
+            except ValueError:
+                continue
+            content = (rec.get("message") or {}).get("content") if isinstance(rec, dict) else None
+            if not isinstance(content, list):
+                continue
+            for part in content:
+                if not isinstance(part, dict):
+                    continue
+                if part.get("type") == "tool_use" and part.get("id") == tool_use_id \
+                        and part.get("name") == "AskUserQuestion":
+                    qs = (part.get("input") or {}).get("questions")
+                    if isinstance(qs, list) and qs and all(isinstance(q, dict) for q in qs):
+                        found = qs
+                elif part.get("type") == "tool_result" and part.get("tool_use_id") == tool_use_id:
+                    return None                  # answered: nothing to build a card from
+        return found
+    except (OSError, ValueError, TypeError, AttributeError):
+        return None
