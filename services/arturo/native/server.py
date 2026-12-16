@@ -396,6 +396,11 @@ class ToolRunner:
         return any(not self._futs[cid].done() and (names is None or n in names)
                    for cid, (n, _, _) in list(self._detached.items()))
 
+    def running_ids(self):
+        """Handed-over calls whose tool has NOT finished. A finished one is finished even if its result was never
+        put into the call (gm's promise after the wait is not repeated)."""
+        return {cid for cid in list(self._detached) if not self._futs[cid].done()}
+
     def handed_over(self):
         return [{"call_id": cid, "name": n, "after_s": round(at, 2)}
                 for cid, (n, _, at) in list(self._detached.items())]
@@ -1741,7 +1746,8 @@ class NativeCall:
         try:
             ran = [t["name"] for t in rep.get("tool_timeline") or []]
             late = getattr(self, "_late_raw", {})
-            running = [h["name"] for h in rep.get("handed_over") or [] if h["call_id"] not in late]
+            ids = getattr(getattr(self.session, "orchestra", None), "running_ids", None)
+            running = still_running(rep.get("handed_over"), late, ids() if callable(ids) else None)
             row = miss_row(self.binding.conversation_id, getattr(self, "last_ask", ""),
                            getattr(self, "said_after_ask", ""), ran, running, len(self.gate.blocks),
                            claims_late_kept=self.gate.late_kept, dead_air=len(getattr(self, "dead_air", [])))
@@ -1786,6 +1792,13 @@ def only_fillers(said):
     """True when nothing in what Arturo said answers anything: every sentence is a filler or a promise to look."""
     parts = [re.sub(r"[^\w' ]", "", p.lower().replace("\u2019", "'")).strip() for p in re.split(r"[.!?:;\n]+", said or "")]
     return all(_FILLER.match(p) or bare_sound(p) for p in parts if p)
+
+
+def still_running(handed_over, late, busy):
+    """Names of handed-over calls still running at hang-up: no late result in the call AND (when the runner can say)
+    its tool not finished. gm's promise after the wait finishes the tool but is never put into the call."""
+    return [h["name"] for h in handed_over or []
+            if h["call_id"] not in late and (busy is None or h["call_id"] in busy)]
 
 
 def miss_row(call_id, ask, said_after, tools, still_running, claims_withdrawn, now=None, claims_late_kept=0,
