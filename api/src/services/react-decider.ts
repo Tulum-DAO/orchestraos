@@ -111,14 +111,14 @@ export function guard(d: Decision | null, text: string, last: (string | null)[] 
   { emoji: string | null; guarded: boolean; why: string | null } {
   if (!d || !d.emoji) return { emoji: null, guarded: false, why: null };
   if (!isEmoji(d.emoji)) return { emoji: null, guarded: true, why: 'not-emoji' };
-  if (d.emoji === '❤') d = { ...d, emoji: '❤️' };   // the same heart without its variation selector
-  if (!ALLOWED.has(d.emoji)) return { emoji: null, guarded: true, why: 'palette' };
+  const emoji = d.emoji === '❤' ? '❤️' : d.emoji;   // the same heart without its variation selector
+  if (!ALLOWED.has(emoji)) return { emoji: null, guarded: true, why: 'palette' };
   if (frustrated(text)) return { emoji: null, guarded: true, why: 'frustrated' };
   if (d.confidence < MIN_CONFIDENCE) return { emoji: null, guarded: true, why: 'unsure' };
-  if (ACK.has(d.emoji) && !bareOk(text)) return { emoji: null, guarded: true, why: 'not-bare-ok' };
-  if (ASK.has(d.emoji) && wordsOf(text).length < ASK_MIN_WORDS) return { emoji: null, guarded: true, why: 'not-big-ask' };
-  if (last.includes(d.emoji)) return { emoji: null, guarded: true, why: 'repeat' };
-  return { emoji: d.emoji, guarded: false, why: null };
+  if (ACK.has(emoji) && !bareOk(text)) return { emoji: null, guarded: true, why: 'not-bare-ok' };
+  if (ASK.has(emoji) && wordsOf(text).length < ASK_MIN_WORDS) return { emoji: null, guarded: true, why: 'not-big-ask' };
+  if (last.includes(emoji)) return { emoji: null, guarded: true, why: 'repeat' };
+  return { emoji, guarded: false, why: null };
 }
 
 /** A message the models must never see (codex-gm on #888): a secret by its shape (lib/redactSecrets.ts), a one-time
