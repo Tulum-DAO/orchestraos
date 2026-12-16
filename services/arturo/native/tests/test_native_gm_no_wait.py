@@ -130,3 +130,26 @@ def test_a_gm_call_held_beside_a_slow_tool_goes_back_once_as_sent(tmp_path, monk
     assert _wait(lambda: out.extend(sess.tick()) or out)
     gm = [json.loads(f["item"]["output"]) for f in out if f.get("item", {}).get("call_id") == "g1"]
     assert gm == [srv.DETACHED]
+
+
+def test_a_handed_over_call_whose_promise_came_back_is_not_still_running():
+    # call 12-15: gm answered after the 25 s wait, the proxy returned its promise (not repeated into the call), and the
+    # miss ledger still said "gm_command still running at hang-up". Finished is finished, whatever it said.
+    notes = []
+    r, gate, clock = _runner("gm has it; the answer comes to your chat. Tell the operator that in a few words and "
+                             "move on.", notes.append)
+    r.execute(_B(), "c1", "gm_command", "{}")
+    clock[0] += srv.DETACH_AFTER_S
+    r.execute(_B(), "c1", "gm_command", "{}")
+    assert r.running_ids() == {"c1"}
+    gate.set()
+    assert _wait(lambda: r.running_ids() == set())
+    assert notes == []
+
+
+def test_the_miss_row_counts_only_handed_over_calls_that_are_really_still_running():
+    handed = [{"call_id": "g1", "name": "gm_command"}, {"call_id": "l1", "name": "list_agents"},
+              {"call_id": "n1", "name": "remember_note"}]
+    late = {"n1": ("remember_note", True, "saved", 0.0)}
+    assert srv.still_running(handed, late, {"l1"}) == ["list_agents"]           # gm's promise came back: finished
+    assert srv.still_running(handed, late, None) == ["gm_command", "list_agents"]  # no runner answer: as before
