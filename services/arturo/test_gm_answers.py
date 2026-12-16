@@ -254,7 +254,7 @@ def test_the_native_service_sweeps_and_a_live_call_waits(store, threads, tmp_pat
     s._thread_store, s.msg_store_factory = threads, lambda: store
     rid = answer(store, ask(store))
     s.calls[CALL] = object()                               # the call that asked is still up
-    assert s.sweep_gm_answers() == [(rid, "call_live")]
+    assert s.sweep_gm_answers() == [(rid, "proxy_waiting")]   # fresh: gm_command's own wait speaks it, not the sweep
     del s.calls[CALL]
     assert s.sweep_gm_answers() == [(rid, "posted")]
     assert len(rows(threads)) == 1
@@ -280,3 +280,115 @@ def test_the_sweep_runs_with_the_service_and_can_be_switched_off(tmp_path, monke
     asyncio.run(life("0"))
     assert ran == [1]
     assert srv.NativeServer.app(s).cleanup_ctx[-1] == s._gm_answers_loop
+
+
+# ---- a late gm answer while the call is still up is SPOKEN in the call, once (call 2026-12-15: gm answered 40 s after
+# the question, 15 s past gm_command's wait, and the call kept saying "still checking" for 8 minutes) --------------
+
+LATER = 10 ** 10                                            # "now" long after the question: the proxy wait is over
+
+
+def live_sweep(store, threads, spoken, live=(CALL,), now=LATER, notify=None):
+    return gm_answers.post_gm_answers(store, threads, live_calls=lambda: set(live), now=lambda: now,
+                                      speak_live=lambda call, mid, text: spoken.append((call, mid, text)) or True,
+                                      notify_no_thread=notify)
+
+
+def test_a_late_answer_while_the_call_is_up_is_spoken_once_and_still_lands_in_the_thread_after(store, threads):
+    spoken = []
+    rid = answer(store, ask(store))
+    assert live_sweep(store, threads, spoken) == [(rid, "spoken_live")]
+    assert spoken == [(CALL, rid, "Latency confirmed from the call record: 10-40 s of dead air after long turns.")]
+    assert live_sweep(store, threads, spoken) == [(rid, "call_live")]      # never twice
+    assert len(spoken) == 1 and store.get(rid)["status"] == "pending"
+    assert sweep(store, threads) == [(rid, "posted")]                      # the thread record after the call
+    assert len(rows(threads)) == 1
+
+
+def test_while_gm_commands_own_wait_still_runs_the_sweep_leaves_it_to_the_tool(store, threads):
+    spoken = []
+    rid = answer(store, ask(store))
+    assert live_sweep(store, threads, spoken, now=0) == [(rid, "proxy_waiting")]
+    assert spoken == []
+
+
+def test_an_answer_the_tool_already_spoke_is_not_spoken_again(store, threads):
+    spoken = []
+    rid = answer(store, ask(store))
+    store.stamp_metadata(rid, spoken_in_call=True)                         # gm_command returned it as "gm says:"
+    assert live_sweep(store, threads, spoken) == [(rid, "call_live")]
+    assert spoken == []
+
+
+def test_a_call_with_no_thread_gets_the_answer_by_the_after_call_notice(store, threads):
+    sent, spoken = [], []
+    rid = answer(store, ask(store, thread=""))
+    assert live_sweep(store, threads, spoken, live=(), notify=lambda line: sent.append(line) or True) == \
+        [(rid, "no_thread_notified")]
+    assert len(sent) == 1 and "10-40 s of dead air" in sent[0] and "why is there latency" in sent[0]
+    assert store.get(rid)["status"] == "acknowledged"
+
+
+def test_a_no_thread_answer_already_spoken_in_the_call_sends_no_notice(store, threads):
+    sent, spoken = [], []
+    rid = answer(store, ask(store, thread=""))
+    store.stamp_metadata(rid, spoken_in_call=True)
+    assert live_sweep(store, threads, spoken, live=(), notify=lambda line: sent.append(line) or True) == \
+        [(rid, "no_thread")]
+    assert sent == []
+
+
+def test_a_no_thread_notice_goes_only_to_the_operators_own_call(store, threads):
+    sent, spoken = [], []
+    rid = answer(store, ask(store, thread="", principal="owner:dev9"))
+    assert live_sweep(store, threads, spoken, live=(), notify=lambda line: sent.append(line) or True) == \
+        [(rid, "no_thread")]
+    assert sent == []
+
+
+def test_the_native_service_speaks_a_late_answer_into_the_live_call(store, threads, tmp_path, monkeypatch):
+    from services.arturo.native import server as srv
+    s = srv.NativeServer(tmp_path / "native", executor=object(), usage_store=object())
+    s._thread_store, s.msg_store_factory = threads, lambda: store
+    monkeypatch.setattr(gm_answers, "_now", lambda: LATER)
+    late = []
+
+    class _Call:
+        _ended = False
+
+        def _late(self, call_id, name, ok, text):
+            late.append((call_id, name, ok, text))
+
+    rid = answer(store, ask(store))
+    s.calls[CALL] = _Call()
+    assert s.sweep_gm_answers() == [(rid, "spoken_live")]
+    assert late == [(f"gm:{rid}", "gm_command", True,
+                     "Latency confirmed from the call record: 10-40 s of dead air after long turns.")]
+    assert s.sweep_gm_answers() == [(rid, "call_live")] and len(late) == 1
+
+
+def test_gm_command_marks_the_reply_it_spoke_so_the_sweep_never_repeats_it(P, monkeypatch):
+    import sys
+    import types
+    stamped = []
+
+    class _S:
+        def send(self, **kw):
+            return "msg_q1"
+
+        def get(self, mid):
+            return {"id": mid, "conversation_id": "conv1"}
+
+        def thread(self, conv):
+            return [{"id": "msg_q1", "from_agent": "arturo", "body": "q"},
+                    {"id": "msg_r1", "from_agent": "gm", "body": "It is the backend."}]
+
+        def stamp_metadata(self, mid, **kw):
+            stamped.append((mid, kw))
+
+    monkeypatch.setitem(sys.modules, "msg_store", types.SimpleNamespace(MessageStore=_S))
+    P._GM_ASKED.clear()
+    monkeypatch.setattr(P, "_gm_ask_now", lambda: 0.0)
+    out = P._as_turn({"principal": "fleet", "voice": True, "conversation_id": CALL, "thread_id": THREAD},
+                     P.execute_tool, "gm_command", {"prompt": "q?"})
+    assert out.startswith("gm says:") and stamped == [("msg_r1", {"spoken_in_call": True})]

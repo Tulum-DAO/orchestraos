@@ -14,15 +14,26 @@ meta), then acked and stamped with what happened. A reply that is not for a voic
 alone; so is one whose question does not say who asked (sent before the question carried it: a hand backfill's job).
 A thread the caller did not start, or a tag that is not a thread at all ("gm chat"), is acked with no line.
 
+While the call is still up, a reply that came after gm_command's own wait is SPOKEN in the call once (speak_live:
+the native call's late-note path), then still lands in the thread after the call as the record (2026-12-15: gm
+answered 40 s after the question, 15 s past the wait, and the call kept saying "still checking" for 8 minutes). A
+reply gm_command already spoke ("gm says:") is stamped spoken_in_call and never spoken twice; a question younger than
+the wait is left to the tool. A call with no thread at all gets the answer by the after-call notice (notify_no_thread:
+the operator's own calls only) unless it was spoken in the call.
+
 Never raises into its caller: a sweep that cannot read or write leaves the reply pending for the next one.
 """
 import json
 import logging
+import time
+from datetime import datetime, timezone
 
 log = logging.getLogger("arturo.gm_answers")
 
 ANSWER_MAX = 4000
 REPLIES_MAX = 500
+PROXY_WAIT_S = 30.0   # gm_command's own wait (GM_ASK_WAIT_S 25 s) plus slack: a younger question is the tool's to speak
+_now = time.time
 TENANT = "operator"   # fallback only: a store without tenancy (tests' fakes). Never another tenant's mail.
 
 
@@ -58,6 +69,18 @@ def _question_of(store, reply, gm, asker):
     return None
 
 
+def _age_s(q, now):
+    """Seconds since the question was sent; None if its time is unreadable (then it is treated as old enough)."""
+    raw = str((q or {}).get("created_at") or "").strip()
+    try:
+        t = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if t.tzinfo is None:
+        t = t.replace(tzinfo=timezone.utc)
+    return now - t.timestamp()
+
+
 def _question_words(subject):
     """`[voice thread <t> call <c>] <question>` -> the question."""
     s = str(subject or "")
@@ -82,9 +105,38 @@ def _may_write(threads, thread_id, principal):
     return "not_owner"
 
 
-def post_gm_answers(store, threads, live_calls=frozenset, gm="gm", to_agent="arturo"):
+def _speak(store, r, q, call, speak_live, now):
+    """A reply for a call still up: spoken once (after gm_command's own wait), else left for after the call."""
+    body = (r.get("body") or "").strip()
+    if speak_live is None or not body or _meta(r.get("metadata")).get("spoken_in_call"):
+        return "call_live"
+    age = _age_s(q, (now or _now)())
+    if age is not None and age < PROXY_WAIT_S:
+        return "proxy_waiting"
+    if not speak_live(call, r.get("id"), body[:ANSWER_MAX]):
+        return "call_live"
+    store.stamp_metadata(r.get("id"), spoken_in_call=True)
+    log.info(f"gm answers: {r.get('id')} (call {call}) -> spoken_live")
+    return "spoken_live"
+
+
+def _notify(r, q, principal, body, notify_no_thread):
+    """A call with no thread: the after-call notice, for the operator's own call, unless the call already heard it."""
+    if notify_no_thread is None or principal != "fleet" or _meta(r.get("metadata")).get("spoken_in_call"):
+        return "no_thread"
+    try:
+        sent = notify_no_thread(answer_line(_question_words(q.get("subject")), body))
+    except Exception as e:  # noqa: BLE001 — the reply is still acked with what happened
+        log.warning(f"gm answers: {r.get('id')} notice failed: {e!r}")
+        sent = False
+    return "no_thread_notified" if sent else "no_thread_notify_failed"
+
+
+def post_gm_answers(store, threads, live_calls=frozenset, gm="gm", to_agent="arturo", speak_live=None,
+                    notify_no_thread=None, now=None):
     """One sweep. `store` = msg_store.MessageStore, `threads` = thread_store.ThreadStore, `live_calls()` = the
-    conversation ids of calls still up. Returns [(reply id, state)] for every reply it looked at."""
+    conversation ids of calls still up, `speak_live(call, reply id, text)` puts an answer into a live call (True if
+    queued), `notify_no_thread(line)` sends the after-call notice (True if sent). Returns [(reply id, state)]."""
     from services.arturo.call_threads import valid_thread_id
     from services.arturo.relay_live_bridge import journal_call_id
     done = []
@@ -113,7 +165,7 @@ def post_gm_answers(store, threads, live_calls=frozenset, gm="gm", to_agent="art
             if live is None:
                 live = set(live_calls())
             if call in live:
-                done.append((mid, "call_live"))
+                done.append((mid, _speak(store, r, q, call, speak_live, now)))
                 continue
             if not store.claim(mid):
                 done.append((mid, "claimed"))              # another sweep has it
@@ -123,7 +175,7 @@ def post_gm_answers(store, threads, live_calls=frozenset, gm="gm", to_agent="art
             if not body:
                 state, seq = "empty", None
             elif not valid_thread_id(thread):
-                state, seq = "no_thread", None
+                state, seq = _notify(r, q, principal, body, notify_no_thread), None
             else:
                 state, seq = _may_write(threads, thread, principal), None
                 if state is None:
