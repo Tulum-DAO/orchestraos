@@ -182,3 +182,40 @@ def test_a_multi_part_card_is_matched_by_its_parts_and_a_walk_never_undoes_the_o
     assert p1["tab_label"] == "Audience" and p1["options"][1]["detail"] == "Clinical research teams."
     assert p1["select"] == "multi" and [o["n"] for o in p1["options"]] == ["1", "2", "3"]
     assert got["options"][0]["detail"] == "All on /health." and got["structured"] is True
+
+
+def test_the_bridge_never_rewrites_the_walk_the_gateway_hands_to_hydrate_menu(monkeypatch, tmp_path):
+    """Fenced review r1: bridge_one put the walk's own part dicts on the payload, the overlay rewrote them in place,
+    and the gateway then gave that same walk to hydrate_menu as the pane's words."""
+    import copy
+    import card_provenance
+    import menu_bridge as M
+    from approval_schema import ApprovalStore
+    monkeypatch.setattr(E, "CLAUDE_PROJECTS", _log(tmp_path, ASK2))
+    monkeypatch.setattr(card_provenance, "source_identity", lambda s: {"provider_session_id": "sess-12345678"})
+    monkeypatch.setenv("APPROVAL_DDL_ARMED", "all")
+    store = ApprovalStore(str(tmp_path / "tasks.db"))
+    store.migrate()
+    walked = _walked()
+    before = copy.deepcopy(walked)
+    w0 = walked["parts"][0]
+    cap = {"kind": "options", "question": w0["question"], "options": [dict(o) for o in w0["options"]],
+           "selected_n": "1", "chrome": "askuserquestion", "captured_at": 1.0, "multipart": True, "part_count": 2,
+           "part_index": 0, "parts": [dict(w0)], "walk_complete": False}
+    rid = M.bridge_one(store, "seat-a", cap, 0.0, 10.0, "idle", debounce_s=0.0, walk_fn=lambda _s: walked,
+                       reread_fn=lambda _s: cap, store_but_mark=False)
+    assert rid is not None
+    assert walked == before                                  # the gateway's walk is still the pane's words
+    got = store.get(rid)["menu"]
+    got = json.loads(got) if isinstance(got, str) else got
+    assert got["parts"][1]["options"][0]["detail"] == "Outpatient clinics."
+
+
+def test_a_hard_broken_word_on_the_pane_keeps_the_panes_question():
+    """The answer path collapses whitespace but never removes it: "ab cd" on screen is not inside "abcd"."""
+    m = _menu()
+    m["question"] = "Should the health page be one page or tw o, given the biggest market is clinical research?"
+    m["parts"][0]["question"] = m["question"]
+    S.overlay(m, ASKED)
+    assert m["question"].endswith("tw o, given the biggest market is clinical research?")
+    assert "question_visible" not in m

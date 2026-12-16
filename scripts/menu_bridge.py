@@ -26,6 +26,7 @@ store.create() write. This project's tests are the contract suite for that
 single classifier.
 """
 
+import copy
 import json
 import os
 import sqlite3
@@ -318,7 +319,9 @@ def bridge_one(store, source_session, capture, first_seen_ts, now, state,
                 walked = None
             if isinstance(walked, dict) and walked.get("walk_complete") \
                     and walked.get("parts"):
-                payload["parts"] = walked["parts"]
+                # A copy: the overlay rewrites parts in place, and the gateway hands this same walk to
+                # hydrate_menu, which must see the pane's words (fenced review r1 on #942).
+                payload["parts"] = copy.deepcopy(walked["parts"])
                 payload["part_count"] = walked.get("part_count", len(walked["parts"]))
                 payload["walk_complete"] = True
         # else (not on part 0 / gone / error): leave the passive (walk_complete

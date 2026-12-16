@@ -31,7 +31,10 @@ def _norm(text):
 
 
 def _q_norm(text):
-    return re.sub(r"\s+", "", str(text or "").replace("…", "")).lower()
+    """The gateway's own normaliser (menu_parse.q_norm, behind _menu_matches and the bridge's fill guard): a full
+    question replaces the pane's text only when the answer path will still find the pane's text inside it."""
+    from menu_parse import q_norm
+    return q_norm(str(text or ""))
 
 
 def _options(screen, asked):
