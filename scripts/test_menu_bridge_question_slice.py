@@ -158,6 +158,11 @@ def test_the_identity_stays_the_visible_capture_so_every_tick_dedups(store, tmp_
 
 
 # ---------------- (b) no match: keep the card, mark the slice ----------------
+def _shown(cap):
+    """The card's text when the log has no fill: the whole question the pane showed (never the 200-char cut)."""
+    return cap.get("question_full") or cap["question"]
+
+
 @pytest.mark.parametrize("records", [
     (),                                                                   # no log at all
     (_ask("t1", question="Something else entirely, with other words?"),),  # no ask contains the slice
@@ -173,7 +178,9 @@ def test_no_matching_pending_ask_keeps_the_visible_text_marked_partial(store, tm
     rows = _rows(store)
     assert len(rows) == 1
     menu = json.loads(rows[0]["menu"])
-    assert menu["question"] == cap["question"] != FULL_Q
+    # No fill from the log: the card shows the whole question the PANE showed (question_full, past the 200-char
+    # card cap; gm msg_58acf8fd: never an ellipsis), and every live-pane check reads the capture (question_visible).
+    assert menu["question"] == _shown(cap) and menu["question_visible"] == cap["question"]
     assert menu["question_partial"] is True
 
 
@@ -187,7 +194,7 @@ def test_a_broken_log_reader_falls_back_to_the_visible_text(store, tmp_path, mon
     monkeypatch.setattr(E, "session_log", boom)
     assert _bridge(store, cap) is not None
     menu = json.loads(_rows(store)[0]["menu"])
-    assert menu["question"] == cap["question"] and menu["question_partial"] is True
+    assert menu["question"] == _shown(cap) and menu["question_partial"] is True
 
 
 def test_no_fill_when_the_answer_path_would_not_see_the_slice_in_it(store, tmp_path):
@@ -201,7 +208,8 @@ def test_no_fill_when_the_answer_path_would_not_see_the_slice_in_it(store, tmp_p
     assert E.pending_question(SID, cap["question"], LABELS) == FULL_Q       # the log lookup finds it...
     _bridge(store, cap)
     menu = json.loads(_rows(store)[0]["menu"])
-    assert menu["question"] == cap["question"] and menu["question_partial"] is True   # ...the bridge keeps the slice
+    assert menu["question"] == _shown(cap) and menu["question_partial"] is True   # ...the bridge keeps the pane's text
+    assert menu["question_visible"] == cap["question"]
 
 
 # ---------------- (c) a question fully on screen is untouched ----------------
