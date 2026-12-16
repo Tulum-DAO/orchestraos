@@ -212,6 +212,23 @@ def test_hydrate_menu_stamps_input_kind_on_an_unstamped_walk_and_leaves_the_walk
     kinds = [[o.get("input_kind") for o in p["options"]] for p in got["parts"]]
     assert kinds[0] == ["direct", "direct", "free_text"], kinds
     assert all(k for ks in kinds for k in ks), kinds
+    # no log at all: the overlay does not take, and the walk is still untouched while the card is stamped
+    monkeypatch.setattr(E, "CLAUDE_PROJECTS", str(tmp_path / "none"))
+    walked2 = _walked()
+    for p in walked2["parts"]:
+        for o in p["options"]:
+            o.pop("input_kind", None)
+    before2 = copy.deepcopy(walked2)
+    rid2 = store.create(from_agent="seat-b", question=w0["question"], worker_kind="pane", kind="menu",
+                        menu={"question": w0["question"], "options": [dict(o) for o in w0["options"]],
+                              "multipart": True, "part_count": 2, "needs_hydration": True, "parts": [dict(w0)]},
+                        options=["One page", "Two pages", "Type something."], op_key="menu:seat-b:ghi",
+                        origin="menu_bridge")
+    assert store.hydrate_menu("seat-b", walked2) == 1
+    assert walked2 == before2
+    got2 = store.get(rid2)["menu"]
+    got2 = json.loads(got2) if isinstance(got2, str) else got2
+    assert "structured" not in got2 and all(o.get("input_kind") for p in got2["parts"] for o in p["options"])
 
 
 def test_the_bridge_never_rewrites_the_walk_the_gateway_hands_to_hydrate_menu(monkeypatch, tmp_path):

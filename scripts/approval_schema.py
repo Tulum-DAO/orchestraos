@@ -1356,7 +1356,7 @@ class ApprovalStore:
                 menu["walk_complete"] = True
                 menu.pop("needs_hydration", None)
                 # legacy flat mirror = part-0 (the walk restores the pane to part 0)
-                p0 = parts[0] if isinstance(parts[0], dict) else {}
+                p0 = row_parts[0] if isinstance(row_parts[0], dict) else {}   # the copy, never the walk's
                 full = menu.get("question") if menu.get("question_visible") else None
                 walked_q, shown_q = q_norm(p0.get("question")), q_norm(menu.get("question_visible"))
                 if full and walked_q and shown_q and (walked_q in shown_q or shown_q in walked_q):
@@ -1374,18 +1374,20 @@ class ApprovalStore:
                     menu["options"] = p0["options"]
                 # The walk is the pane's words: lay the agent's own question back on (menu_structured, gm
                 # msg_58acf8fd), or a walk would undo it. Optional: any failure keeps the walk's words.
-                try:
-                    import menu_structured
-                    menu_structured.overlay_from_log(session, menu)
-                except Exception:  # noqa: BLE001
-                    pass
-                # Every stored option carries its input_kind, from the one live classifier (bridge_one stamps a card
-                # it makes; a walk's parts arrive unstamped). Lazy: the gateway, the only caller, has it loaded.
+                # Every stored option carries its input_kind, from the one live classifier and the pane's labels, as
+                # bridge_one stamps a card it makes (a walk's parts arrive unstamped). Lazy import: hydrate_menu runs
+                # in the gateway, which has that module loaded.
                 try:
                     from watch_gateway import stamp_input_kinds
                     stamp_input_kinds(menu)
                 except Exception:  # noqa: BLE001
                     pass
+                if menu.get("menu_family") not in ("agy", "codex") and menu.get("kind") != "permission":
+                    try:
+                        import menu_structured
+                        menu_structured.overlay_from_log(session, menu)
+                    except Exception:  # noqa: BLE001
+                        pass
                 if isinstance(menu.get("options"), list):
                     opt_col = json.dumps([o.get("label", "") for o in menu["options"]
                                           if isinstance(o, dict)])
