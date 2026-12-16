@@ -545,6 +545,54 @@ def _json(obj, status=200):
     return web.json_response(obj, status=status)
 
 
+# GZIP (gm msg_cab150a4, 12-15: the watch showed "Can't reach the gateway"). GET /pending-approvals went out as 214 KB
+# of plain JSON even with Accept-Encoding: gzip; over the phone relay (~35-40 KB/s) a fetch took 5-6 s and two met the
+# watch's 12 s timeout. A JSON body of GZIP_MIN_BYTES or more is gzipped when the client accepts gzip; a smaller one,
+# a client that does not ask, a stream, a file or a body already encoded goes out exactly as before.
+GZIP_MIN_BYTES = 20 * 1024
+
+
+def _accepts_gzip(header) -> bool:
+    """True when Accept-Encoding names gzip (or *) with a q above 0. "gzip;q=0" is a refusal (RFC 9110 12.5.3)."""
+    for part in str(header or "").split(","):
+        name, _, params = part.strip().partition(";")
+        if name.strip().lower() not in ("gzip", "x-gzip", "*"):
+            continue
+        q = 1.0
+        for p in params.split(";"):
+            k, _, v = p.strip().partition("=")
+            if k.strip().lower() == "q":
+                try:
+                    q = float(v)
+                except ValueError:
+                    q = 0.0
+        if q > 0:
+            return True
+    return False
+
+
+def gzip_middleware_factory():
+    from aiohttp import web
+
+    @web.middleware
+    async def gzip_middleware(request, handler):
+        resp = await handler(request)
+        # Only a whole JSON body not yet sent: never a StreamResponse (SSE, ws), a FileResponse (uploads, byte ranges)
+        # or a response a handler already encoded.
+        if (type(resp) is not web.Response or resp.prepared or resp.content_type != "application/json"
+                or "Content-Encoding" in resp.headers or not isinstance(resp.body, (bytes, bytearray))
+                or len(resp.body) < GZIP_MIN_BYTES):
+            return resp
+        vary = resp.headers.get("Vary", "")
+        if "accept-encoding" not in vary.lower():
+            resp.headers["Vary"] = f"{vary}, Accept-Encoding" if vary else "Accept-Encoding"
+        if _accepts_gzip(request.headers.get("Accept-Encoding")):
+            resp.enable_compression(web.ContentCoding.gzip)
+        return resp
+
+    return gzip_middleware
+
+
 def _evidence(r):
     """Parse the evidence JSON col; None for plain approvals. Dual-use: completion
     rows carry the done-brief (§3.4); commitment human_task rows carry
@@ -14494,7 +14542,7 @@ def build_app():
     # client_max_size MUST cover uploads — aiohttp's default is 1MB and would
     # silently 413 every photo (SPEC_ios-attach §B.1). Cap + small overhead.
     app = web.Application(client_max_size=UPLOAD_MAX_BYTES + 1024 * 1024,
-                          middlewares=[scope_middleware_factory()])
+                          middlewares=[gzip_middleware_factory(), scope_middleware_factory()])
     app[_events_stop_key()] = asyncio.Event()
     app.on_shutdown.append(_events_on_shutdown)
     app.on_shutdown.append(_attention_on_shutdown)
