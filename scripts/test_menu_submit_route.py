@@ -635,3 +635,77 @@ def test_a_replay_that_did_not_deliver_stays_answered_for_the_fallback(env):
                                             resume_fn=lambda *a, **k: {})
     assert ok is True and info["delivered"] is False
     assert env.acked == []
+
+
+# ---- the approvals page and the chat must submit the SAME answer (gm msg_a4b5df12, 12-14) --------
+# The approvals feed served "Type something." as a pickable option (no input_kind stamped), so the
+# page sent the own-words option's number WITH the words: ns ["3"] + text. The chat card hides that
+# option and sends ns [] + text. Same answer, and the page's shape got a 422.
+
+PAGE_SHAPE = [{"part": 0, "ns": ["3"], "text": "only the clinical ones"}, {"part": 1, "ns": ["2", "3"]}]
+CHAT_SHAPE = [{"part": 0, "ns": [], "text": "only the clinical ones"}, {"part": 1, "ns": ["2", "3"]}]
+
+
+def test_own_words_picked_as_an_option_with_words_persists_the_chats_answer(replay, env):
+    status, _ = _post({"session": "gm", "answers": PAGE_SHAPE, "confirm": True, "card_id": "apr_1"})
+    page = env.recorded[-1]["answers"]
+    env.row = _row()
+    _post({"session": "gm", "answers": CHAT_SHAPE, "confirm": True, "card_id": "apr_1"})
+    assert status == 200 and page == env.recorded[-1]["answers"] == CHAT_SHAPE
+
+
+def test_the_page_shape_submits_armed_through_the_real_orchestrator(replay, env):
+    """A 2-part batch with a multiSelect part, armed, the real validator: 200, the CHAT shape persisted + replayed."""
+    status, body = _post({"session": "gm", "answers": PAGE_SHAPE, "confirm": True, "card_id": "apr_1"})
+    assert status == 200 and body["durable"] is True, body
+    assert env.recorded[0]["answers"] == CHAT_SHAPE and replay[0]["answers"] == CHAT_SHAPE
+
+
+def test_agent_key_batch_persists_the_same_answer(replay, env):
+    status, _ = _agent_key({"answers": PAGE_SHAPE, "card_id": "apr_1"})
+    assert status == 200 and env.recorded[-1]["answers"] == CHAT_SHAPE
+
+
+def test_the_route_leaves_the_answer_to_the_orchestrator_and_its_bound_row(spy):
+    """Normalised only on the row the batch is bound to (review r1: the route's own anchor lookup could be a newer
+    card than the one the orchestrator binds)."""
+    _post({"session": "gm", "answers": PAGE_SHAPE, "confirm": True})
+    assert spy[-1]["answers"] == PAGE_SHAPE
+
+
+def test_a_bound_row_whose_option_n_is_a_real_option_is_not_normalised(replay, env):
+    """Same digits, different card: on a row where "3" is a real option, "3" + words is option + words: refused."""
+    menu = json.loads(json.dumps(MENU))
+    menu["parts"][0]["options"] = [{"n": 1, "label": "Yes"}, {"n": 2, "label": "No"}, {"n": 3, "label": "Maybe"},
+                                   {"n": 4, "label": "Type something."}]
+    env.row = {**_row(), "menu": json.dumps(menu)}
+    status, body = _post({"session": "gm", "answers": PAGE_SHAPE, "confirm": True, "card_id": "apr_1"})
+    assert status == 422 and "not both" in body["detail"] and env.recorded == [] and replay == []
+
+
+@pytest.mark.parametrize("answers", [
+    [{"part": 0, "ns": ["1"], "text": "and why"}, {"part": 1, "ns": ["1"]}],          # a REAL option + words
+    [{"part": 0, "ns": ["1", "3"], "text": "x"}, {"part": 1, "ns": ["1"]}],           # more than the own-words pick
+])
+def test_a_real_option_with_words_on_a_single_part_is_still_refused(replay, env, answers):
+    status, body = _post({"session": "gm", "answers": answers, "confirm": True, "card_id": "apr_1"})
+    assert status == 422 and "not both" in body["detail"] and replay == [] and env.recorded == []
+
+
+def test_a_multiselect_part_keeps_its_own_words_pick(spy):
+    """multi takes options AND words; the replay types the words and never toggles the own-words row itself."""
+    answers = [{"part": 0, "ns": ["1"]}, {"part": 1, "ns": ["2", "4"], "text": "and D"}]
+    _post({"session": "gm", "answers": answers, "confirm": True})
+    assert spy[-1]["answers"] == answers
+
+
+def test_own_words_pick_without_words_is_still_refused(spy):
+    status, body = _post({"session": "gm", "answers": [{"part": 0, "ns": ["3"]}, {"part": 1, "ns": ["1"]}],
+                          "confirm": True})
+    assert status == 422 and "part 0" in body["detail"] and spy == []
+
+
+def test_the_audit_records_the_parts_of_the_answer_it_submitted(spy, tmp_path):
+    _post({"session": "gm", "answers": PAGE_SHAPE, "confirm": True})
+    line = json.loads((tmp_path / "audit.jsonl").read_text().splitlines()[-1])
+    assert line["ok"] is True and line["parts"] == [0, 1]

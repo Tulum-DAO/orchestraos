@@ -65,6 +65,7 @@
     {
      "options": [
       {
+       "input_kind": "direct",
        "label": "X",
        "n": "1"
       }
@@ -74,6 +75,7 @@
     {
      "options": [
       {
+       "input_kind": "direct",
        "label": "Y",
        "n": "1"
       }

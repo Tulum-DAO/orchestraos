@@ -1350,7 +1350,32 @@ def gate_menu_rows_for_client(rows, request):
     it. Accepts a list; single-row callers pass [row] and take [0].
     """
     capable = _client_hydrates_multipart(request)
-    return [_failsafe_unhydrated_multipart(r, capable) for r in rows]
+    return [_stamp_served_menu(_failsafe_unhydrated_multipart(r, capable)) for r in rows]
+
+
+def _stamp_served_menu(out_row):
+    """Every option of a served menu, flat and per part, carries the input_kind the chat card's pending_menu gets
+    (stamp_input_kinds' classifier). The stored bridge capture has none; menu_parse defaults the flat ones to
+    "direct" and leaves parts[] bare, which the app also reads as "direct": the approvals page then offered
+    "Type something." / "Chat about this" as pickable options and its answer was refused (gm msg_a4b5df12).
+    Only ever raises a kind to free_text / chat: a producer's own free_text on a label the classifier does not
+    know is kept. Mutates the row's menu (built fresh per request by _menu)."""
+    menu = out_row.get("menu") if isinstance(out_row, dict) else None
+    if not isinstance(menu, dict) or out_row.get("kind") == "permission":
+        return out_row               # a permission prompt's fixed answers are "direct" by contract (_perm_pseudo_row)
+
+    def _stamp(opts):
+        for o in opts if isinstance(opts, list) else []:
+            if isinstance(o, dict):
+                kind = _classify_input_kind(o)
+                if kind != "direct" or not o.get("input_kind"):
+                    o["input_kind"] = kind
+
+    _stamp(menu.get("options"))
+    for part in menu.get("parts") if isinstance(menu.get("parts"), list) else []:
+        if isinstance(part, dict):
+            _stamp(part.get("options"))
+    return out_row
 
 
 def _options_n_str(opts):
@@ -6694,17 +6719,18 @@ def _review_mismatch(menu, expected):
     return None
 
 
-def _free_text_value_present(menu, typed_text):
+def _free_text_value_present(menu, typed_text, row_n=None):
     """Positive-ingest signal: the typed text (head) now appears in the current
     part's option labels — the AUQ renders the entered value on the 'type
-    something' row once it is accepted."""
+    something' row once it is accepted. With `row_n`, ONLY that row counts: words that are also part of another
+    option's label ("All 5" in "All 5 recommended") must not pass for typing that never reached the row."""
     needle = (typed_text or "").strip()[:24].lower()
     if not needle:
         return False
     part = (menu.get("parts") or [None])[0] if isinstance(menu, dict) else None
     opts = (part or {}).get("options") or (menu.get("options") if isinstance(menu, dict) else []) or []
     return any(needle in str(o.get("label", "")).lower()
-               for o in opts if isinstance(o, dict))
+               for o in opts if isinstance(o, dict) and (row_n is None or str(o.get("n")) == str(row_n)))
 
 
 def _nav_cursor_to(target_n, *, read_fn, key_fn, settle_s, max_steps=16):
@@ -6728,6 +6754,35 @@ def _nav_cursor_to(target_n, *, read_fn, key_fn, settle_s, max_steps=16):
         if settle_s:
             _time.sleep(settle_s)
     return False, {"reason": "unverified_focus"}
+
+
+def _answer_single_part_with_words(target_n, text, *, read_fn, key_fn, type_fn, settle_s):
+    """A SINGLE-choice part answered in the person's own words, as Claude Code 2.1.284 takes it (proven on a
+    private lab seat, 2026-12-14): move the cursor onto the own-words row, TYPE (the focused row is the field;
+    no Enter first: Enter on the empty row cancels the whole menu), prove the words are in the row, then Enter
+    (answers the part and moves to the next one). Nothing is typed unless a fresh read shows the menu with the
+    cursor on that row, so words can never land in the agent's composer."""
+    import time as _time
+    # _nav_cursor_to returns True only on a fresh read showing the menu with the cursor on target_n, and no key
+    # is pressed between that read and the typing.
+    ok, info = _nav_cursor_to(target_n, read_fn=read_fn, key_fn=key_fn, settle_s=settle_s)
+    if not ok:
+        return False, {**info, "step": "nav_freetext"}
+    if not type_fn(text):
+        return False, {"reason": "send_failed", "step": "type"}
+    if settle_s:
+        _time.sleep(settle_s)
+    menu = read_fn()
+    if not isinstance(menu, dict):
+        return False, {"reason": "menu_gone", "step": "post_type"}
+    if not _free_text_value_present(menu, text, row_n=target_n):
+        # The words are not in the row: Enter now could submit the empty row, which cancels the menu.
+        return False, {"reason": "free_text_not_ingested", "step": "post_type"}
+    if not key_fn("Enter"):
+        return False, {"reason": "send_failed", "step": "answer"}
+    if settle_s:
+        _time.sleep(settle_s)
+    return True, {"free_text_n": target_n, "answered": True}
 
 
 def _inject_part_free_text(target_n, text, *, read_fn, key_fn, type_fn, settle_s):
@@ -6765,6 +6820,10 @@ def _inject_part_free_text(target_n, text, *, read_fn, key_fn, type_fn, settle_s
         return False, {"reason": "send_failed", "phase": "open_field"}
     if settle_s:
         _time.sleep(settle_s)
+    # Typing into a pane whose menu just closed puts the words in the agent's COMPOSER, where they block every
+    # later delivery as "busy" (12-14: ten minutes). Read first; type only into a live menu.
+    if not isinstance(read_fn(), dict):
+        return False, {"reason": "menu_gone", "phase": "open_field"}
     # (3b) type the answer literally -> lands inline on the row.
     if not type_fn(text):
         return False, {"reason": "send_failed", "phase": "type"}
@@ -7357,17 +7416,22 @@ def menu_batch_submit(session, *, answers, armed=False, read_fn=None, key_fn=Non
                 if text and not (ft_n in _part_current_checked(menu) and _free_text_value_present(menu, text)):
                     return False, {"reason": "free_text_not_on_screen", "part": pi, "phase": f"verify{pi}"}
             else:
-                # SINGLE-SELECT: a digit answers and moves on (auto-advance), so the own words go first
-                # (cursor-nav -> focus-verify -> type -> close + positive close-proof), then the digit.
+                # SINGLE-SELECT: the own words ARE the part's answer (the validator refuses an option with
+                # them), and Claude Code 2.1.284 takes them differently from a multi part: the focused
+                # own-words row IS the field (typed text lands in it), Enter with words answers the part and
+                # moves on, and Enter on the EMPTY row cancels the whole menu ("User declined to answer
+                # questions"). The multi-part sequence (Enter to open, then type) did exactly that to
+                # Shaw's 12-14 answer and typed his words into the seat's composer (gm msg_a4b5df12).
                 if text:
                     if ft_n is None:
                         return False, {"reason": "no_free_text_option", "phase": f"text{pi}"}
-                    ok, info = _inject_part_free_text(
+                    ok, info = _answer_single_part_with_words(
                         ft_n, text, read_fn=read_fn, key_fn=key_fn,
                         type_fn=type_fn, settle_s=settle_s)
                     if not ok:
                         info["phase"] = f"freetext{pi}"
                         return False, info
+                    continue                         # answered + advanced: nothing to toggle here
                 menu = read_fn()
                 if not isinstance(menu, dict):
                     return False, {"reason": "menu_gone", "phase": f"togglepart{pi}"}
@@ -7646,10 +7710,37 @@ def _headless_batch_submit(session, answers, *, store, surface=None, answered_by
                   "id": row["id"], **({} if out.get("delivered") else {"delivery": out.get("reason")})}
 
 
+def _report_undelivered_answer(session, row, replay, outcome):
+    """One high-priority mail to gm: an answer was recorded on the card but did not land on the agent's screen."""
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from msg_store import MessageStore
+    replay = replay if isinstance(replay, dict) else {}
+    outcome = outcome if isinstance(outcome, dict) else {}
+    MessageStore().send(
+        from_agent="watch-gateway", to_agent="gm", type="report", priority="high",
+        subject=f"answer not delivered live: {session} card {row.get('id')} ({replay.get('reason')})",
+        body=(f"The person's answer to card {row.get('id')} (seat {row.get('from_agent')}, pane {session}) is "
+              f"recorded, but the live replay did not land it: reason={replay.get('reason')} "
+              f"phase={replay.get('phase')} step={replay.get('step')}.\n"
+              f"Fallback delivery: injected={outcome.get('injected')} reason={outcome.get('reason')}. "
+              + _fallback_said(outcome)))
+
+
+def _fallback_said(outcome):
+    """What fire_menu_batch_resume actually did, in words (review r2: the alarm claimed a mail it never wrote)."""
+    if outcome.get("injected"):
+        return "The fallback delivered it into the seat's pane."
+    if outcome.get("reason") in ("menu_open", "menu_read_failed"):      # approval_resume._held_reason
+        return ("A menu is still open on the seat, so nothing was written or typed there yet; the watchdog delivers "
+                "it once the menu closes.")
+    return ("The durable mail to the seat was written on its first try; if the seat stays 'busy', its composer may "
+            "hold text.")
+
+
 def durable_first_batch_submit(session, answers, *, store, armed=False,
                                submit_fn=None, resume_fn=None,
                                surface=None, answered_by=None, device=None,
-                               expect_row_id=None, require_identity_gate=False):
+                               expect_row_id=None, require_identity_gate=False, alarm_fn=None):
     """condition-6 orchestrator. Persist the multi-part answer batch to the
     durable approval_requests row FIRST, THEN best-effort live-pane replay.
 
@@ -7736,6 +7827,9 @@ def durable_first_batch_submit(session, answers, *, store, armed=False,
             return False, {"reason": "identity_gate_unavailable", "family": "no_part_questions",
                            "parts": _missing, "id": row.get("id")}
 
+    # The own-words option picked WITH the words, on a single-choice part, is the words answer: normalised on the
+    # row this batch is bound to (both routes, any surface), so the page and the chat persist the same answer.
+    answers = _own_words_pick_as_text(row, answers)
     # 2) validate the batch against the hydrated parts[] BEFORE any write.
     err = _validate_batch_answer(row, answers)
     if err:
@@ -7804,12 +7898,21 @@ def durable_first_batch_submit(session, answers, *, store, armed=False,
     #    best-effort inject into from_agent's live head) and return SUCCESS-WITH-
     #    NOTICE so the client shows "answer landed, the agent will process it".
     delivery = sinfo.get("reason", "not_delivered")
+    outcome = None
     try:
-        resume_fn(row, answers)
+        outcome = resume_fn(row, answers)
     except Exception as e:  # noqa: BLE001 — the answer is durable even if the
         # fallback delivery hiccups; the watchdog re-fires an 'answered' row.
         print(f"[watch_gateway] durable_first: fallback delivery failed "
               f"({row['id']}): {e}", file=sys.stderr)
+        outcome = {"injected": False, "reason": f"fallback raised {type(e).__name__}"}
+    # Never a silent "answered" (gm msg_c49ae8c5, 12-14): the card shows answered while the agent has not got it,
+    # so gm hears of every one, with what the replay and the fallback did. The fallback above also wrote the
+    # durable mail to the seat on its first try.
+    try:
+        (alarm_fn or _report_undelivered_answer)(session, row, sinfo, outcome if isinstance(outcome, dict) else {})
+    except Exception as e:  # noqa: BLE001 — an alarm that cannot send never breaks the submit
+        print(f"[watch_gateway] durable_first: undelivered alarm failed ({row['id']}): {e}", file=sys.stderr)
     if delivery == "menu_gone":
         notice = ("Answer recorded \u2014 the live menu had already closed, so the "
                   "agent will process your answer from the durable record.")
@@ -13002,6 +13105,28 @@ def _free_text_option_without_text(row, answers):
         if ft is not None and str(ft) in [str(n) for n in a.get("ns") or []]:
             return a.get("part")
     return None
+
+
+def _own_words_pick_as_text(row, answers):
+    """A single-choice part answered with ONLY its own-words option plus the words is the words answer: ns -> [].
+    The approvals page sent that shape (it showed "Type something." as an option) while the chat card sends
+    ns [] + text; the validator refuses option + words on a single part, so the same answer got a 422 on one
+    surface and a 200 on the other (gm msg_a4b5df12). A multi part keeps its pick (it takes options and words,
+    and the replay never toggles the own-words row). Needs the hydrated anchor; without one, unchanged."""
+    menu = _menu(row) if isinstance(row, dict) else None
+    parts = (menu or {}).get("parts")
+    if not isinstance(parts, list):
+        return answers
+    by_index = {p.get("index"): p for p in parts if isinstance(p, dict)}
+    out = []
+    for a in answers:
+        part = by_index.get(a.get("part"))
+        if part is not None and a.get("text") and part.get("select") != "multi":
+            ft = _part_free_text_n({"parts": [part]})
+            if ft is not None and [str(n) for n in a.get("ns") or []] == [str(ft)]:
+                a = {**a, "ns": []}
+        out.append(a)
+    return out
 
 
 def _clean_batch_answers(answers):
