@@ -19,7 +19,8 @@ the native call's late-note path), then still lands in the thread after the call
 answered 40 s after the question, 15 s past the wait, and the call kept saying "still checking" for 8 minutes). A
 reply gm_command already spoke ("gm says:") is stamped spoken_in_call and never spoken twice; a question younger than
 the wait is left to the tool. A call with no thread at all gets the answer by the after-call notice (notify_no_thread:
-the operator's own calls only, at most once), even if it was queued in the call: queued is not heard.
+the operator's own calls only, at most once: marked sending, then sent; a stop mid-send is reported notice_unknown,
+never resent or called delivered), even if it was queued in the call: queued is not heard.
 
 Never raises into its caller: a sweep that cannot read or write leaves the reply pending for the next one.
 """
@@ -126,14 +127,21 @@ def _notify(store, r, q, thread, principal, body, notify_no_thread):
     before it is sent, so a failed ack never sends it again."""
     if thread or notify_no_thread is None or principal != "fleet":
         return "no_thread"
-    if _meta(r.get("metadata")).get("notified"):
+    mark = _meta(r.get("metadata")).get("notified")
+    if mark == "sent":
         return "already"
-    store.stamp_metadata(r.get("id"), notified=True)
+    if mark == "failed":
+        return "no_thread_notify_failed"
+    if mark:                                              # "sending" left by a stop mid-send: nobody can confirm it
+        log.warning(f"gm answers: {r.get('id')} notice outcome unknown (stopped mid-send); not sent again")
+        return "notice_unknown"
+    store.stamp_metadata(r.get("id"), notified="sending")
     try:
         sent = notify_no_thread(answer_line(_question_words(q.get("subject")), body))
     except Exception as e:  # noqa: BLE001 — the reply is still acked with what happened
         log.warning(f"gm answers: {r.get('id')} notice failed: {e!r}")
         sent = False
+    store.stamp_metadata(r.get("id"), notified="sent" if sent else "failed")
     return "no_thread_notified" if sent else "no_thread_notify_failed"
 
 

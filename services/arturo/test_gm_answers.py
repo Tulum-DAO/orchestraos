@@ -440,3 +440,21 @@ def test_gm_command_that_cannot_mark_its_answer_leaves_it_to_the_sweep(P, monkey
     out = P._as_turn({"principal": "fleet", "voice": True, "conversation_id": CALL, "thread_id": THREAD},
                      P.execute_tool, "gm_command", {"prompt": "q?"})
     assert out.startswith("gm has it") and "It is the backend" not in out
+
+
+def test_a_notice_cut_off_mid_send_is_reported_unknown_never_delivered_or_resent(store, threads, monkeypatch):
+    # marked "sending" before the send; a crash before "sent" leaves an attempt nobody can confirm (codex r2): it is
+    # acked as notice_unknown with a warning, never called delivered and never sent twice
+    sent, spoken = [], []
+    rid = answer(store, ask(store, thread=""))
+    store.stamp_metadata(rid, notified="sending")                          # the state a crash mid-send leaves
+    assert live_sweep(store, threads, spoken, live=(), notify=lambda line: sent.append(line) or True) == \
+        [(rid, "notice_unknown")]
+    assert sent == [] and json.loads(store.get(rid)["metadata"])["chat_log"] == "notice_unknown"
+
+
+def test_a_sent_notice_is_marked_sent(store, threads):
+    sent, spoken = [], []
+    rid = answer(store, ask(store, thread=""))
+    live_sweep(store, threads, spoken, live=(), notify=lambda line: sent.append(line) or True)
+    assert json.loads(store.get(rid)["metadata"])["notified"] == "sent"
