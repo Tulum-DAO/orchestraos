@@ -184,6 +184,36 @@ def test_a_multi_part_card_is_matched_by_its_parts_and_a_walk_never_undoes_the_o
     assert got["options"][0]["detail"] == "All on /health." and got["structured"] is True
 
 
+def test_hydrate_menu_stamps_input_kind_on_an_unstamped_walk_and_leaves_the_walk_alone(monkeypatch, tmp_path):
+    """Fenced review r2 on #942: a walk's parts arrive without input_kind; the stored card must carry it."""
+    import copy
+    import card_provenance
+    from approval_schema import ApprovalStore
+    monkeypatch.setattr(E, "CLAUDE_PROJECTS", _log(tmp_path, ASK2))
+    monkeypatch.setattr(card_provenance, "source_identity", lambda s: {"provider_session_id": "sess-12345678"})
+    monkeypatch.setenv("APPROVAL_DDL_ARMED", "all")
+    store = ApprovalStore(str(tmp_path / "tasks.db"))
+    store.migrate()
+    walked = _walked()
+    for p in walked["parts"]:
+        for o in p["options"]:
+            o.pop("input_kind", None)
+    before = copy.deepcopy(walked)
+    w0 = walked["parts"][0]
+    rid = store.create(from_agent="seat-a", question=w0["question"], worker_kind="pane", kind="menu",
+                       menu={"question": w0["question"], "options": w0["options"], "multipart": True, "part_count": 2,
+                             "needs_hydration": True, "parts": [w0]},
+                       options=["One page", "Two pages", "Type something."], op_key="menu:seat-a:def",
+                       origin="menu_bridge")
+    assert store.hydrate_menu("seat-a", walked) == 1
+    assert walked == before
+    got = store.get(rid)["menu"]
+    got = json.loads(got) if isinstance(got, str) else got
+    kinds = [[o.get("input_kind") for o in p["options"]] for p in got["parts"]]
+    assert kinds[0] == ["direct", "direct", "free_text"], kinds
+    assert all(k for ks in kinds for k in ks), kinds
+
+
 def test_the_bridge_never_rewrites_the_walk_the_gateway_hands_to_hydrate_menu(monkeypatch, tmp_path):
     """Fenced review r1: bridge_one put the walk's own part dicts on the payload, the overlay rewrote them in place,
     and the gateway then gave that same walk to hydrate_menu as the pane's words."""

@@ -1,4 +1,5 @@
 """approval_requests table + ApprovalStore. The durable, transport-agnostic ledger."""
+import copy
 import sqlite3, json, os, random
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
@@ -1349,7 +1350,7 @@ class ApprovalStore:
                     menu = {}
                 if not isinstance(menu, dict):
                     menu = {}
-                row_parts = list(parts)
+                row_parts = copy.deepcopy(parts)   # never the caller's walk: the overlay below rewrites parts
                 menu["parts"] = row_parts
                 menu["part_count"] = part_count
                 menu["walk_complete"] = True
@@ -1376,6 +1377,13 @@ class ApprovalStore:
                 try:
                     import menu_structured
                     menu_structured.overlay_from_log(session, menu)
+                except Exception:  # noqa: BLE001
+                    pass
+                # Every stored option carries its input_kind, from the one live classifier (bridge_one stamps a card
+                # it makes; a walk's parts arrive unstamped). Lazy: the gateway, the only caller, has it loaded.
+                try:
+                    from watch_gateway import stamp_input_kinds
+                    stamp_input_kinds(menu)
                 except Exception:  # noqa: BLE001
                     pass
                 if isinstance(menu.get("options"), list):
