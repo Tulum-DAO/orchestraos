@@ -131,3 +131,54 @@ def test_the_bridge_overlays_by_the_proven_instance_and_falls_back_to_the_whole_
     payload2 = dict(cap2)
     assert M._overlay_structured("seat-a", cap2, payload2) is False
     assert payload2["question"] == long_q and payload2["question_visible"] == long_q[:200] + "…"
+
+
+ASKED2 = [
+    {"question": "Which page layout do you want for the health section of the site this quarter?", "header": "Layout",
+     "multiSelect": False, "options": [{"label": "One page", "description": "All on /health.", "preview": "/health"},
+                                       {"label": "Two pages", "description": "Split by audience."}]},
+    {"question": "Which audiences should the health section speak to first, in order of priority?", "header": "Audience",
+     "multiSelect": True, "options": [{"label": "Clinics", "description": "Outpatient clinics."},
+                                      {"label": "Researchers", "description": "Clinical research teams."}]},
+]
+ASK2 = {"type": "assistant", "message": {"content": [
+    {"type": "tool_use", "id": "toolu_M", "name": "AskUserQuestion", "input": {"questions": ASKED2}}]}}
+
+
+def _walked():
+    """What a walk of the two-part menu stores: the pane's words (a cut question, labels, no descriptions)."""
+    def part(i, q, labels, select):
+        return {"index": i, "tab_label": None, "question": q, "select": select, "has_free_text": True,
+                "options": [{"n": str(j + 1), "label": lb, "input_kind": "direct"} for j, lb in enumerate(labels)]
+                + [{"n": str(len(labels) + 1), "label": "Type something.", "input_kind": "free_text"}]}
+    return {"walk_complete": True, "part_count": 2, "parts": [
+        part(0, "Which page layout do you want for the health section…", ["One page", "Two pages"], "single"),
+        part(1, "Which audiences should the health section speak to first…", ["Clinics", "Researchers"], "multi")]}
+
+
+def test_a_multi_part_card_is_matched_by_its_parts_and_a_walk_never_undoes_the_overlay(monkeypatch, tmp_path):
+    import card_provenance
+    from approval_schema import ApprovalStore
+    projects = _log(tmp_path, ASK2)
+    assert E.pending_ask_for_parts("sess-12345678", [p["question"] for p in _walked()["parts"]], projects) == ASKED2
+    assert E.pending_ask_for_parts("sess-12345678", ["Which page layout do you want for the health section…"],
+                                   projects) is None                      # one part is not this two-question ask
+    monkeypatch.setattr(E, "CLAUDE_PROJECTS", projects)
+    monkeypatch.setattr(card_provenance, "source_identity", lambda s: {"provider_session_id": "sess-12345678"})
+    monkeypatch.setenv("APPROVAL_DDL_ARMED", "all")
+    store = ApprovalStore(str(tmp_path / "tasks.db"))
+    store.migrate()
+    w = _walked()
+    menu = {"question": w["parts"][0]["question"], "options": w["parts"][0]["options"], "multipart": True,
+            "part_count": 2, "needs_hydration": True, "parts": [w["parts"][0]]}
+    rid = store.create(from_agent="seat-a", question=menu["question"], worker_kind="pane", kind="menu", menu=menu,
+                       options=["One page", "Two pages", "Type something."], op_key="menu:seat-a:abc",
+                       origin="menu_bridge")
+    assert store.hydrate_menu("seat-a", _walked()) == 1
+    got = json.loads(store.get(rid)["menu"]) if isinstance(store.get(rid)["menu"], str) else store.get(rid)["menu"]
+    p0, p1 = got["parts"]
+    assert p0["question"] == ASKED2[0]["question"] and p0["question_visible"].endswith("…")
+    assert p0["options"][0]["detail"] == "All on /health." and p0["options"][0]["preview"] == "/health"
+    assert p1["tab_label"] == "Audience" and p1["options"][1]["detail"] == "Clinical research teams."
+    assert p1["select"] == "multi" and [o["n"] for o in p1["options"]] == ["1", "2", "3"]
+    assert got["options"][0]["detail"] == "All on /health." and got["structured"] is True

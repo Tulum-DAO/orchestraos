@@ -111,3 +111,19 @@ def overlay(payload, questions):
     if took:
         payload["structured"] = True     # the card's words came from the agent's question, not the scrape
     return took
+
+
+def overlay_from_log(session, menu):
+    """overlay() with the questions read from the seat's own log: by the card's proven instance, else (a multi-part
+    card made from a walk has none) the waiting ask whose questions are the card's parts. Any error: False."""
+    try:
+        import card_provenance
+        import menu_answer_evidence as E
+        sid = card_provenance.source_identity(session).get("provider_session_id")
+        qs = E.pending_ask(sid, menu.get("instance")) if menu.get("instance") else None
+        if not qs and isinstance(menu.get("parts"), list) and len(menu["parts"]) > 1:
+            qs = E.pending_ask_for_parts(sid, [p.get("question_visible") or p.get("question")
+                                              for p in menu["parts"] if isinstance(p, dict)])
+        return overlay(menu, qs) if qs else False
+    except Exception:  # noqa: BLE001 -- optional: the walk's words stay
+        return False

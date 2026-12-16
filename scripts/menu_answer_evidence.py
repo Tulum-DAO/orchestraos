@@ -187,3 +187,42 @@ def pending_ask(session_id, tool_use_id, projects=None):
         return found
     except (OSError, ValueError, TypeError, AttributeError):
         return None
+
+
+def pending_ask_for_parts(session_id, part_questions, projects=None):
+    """The `questions` of the newest AskUserQuestion still waiting for its answer that asks exactly these parts, or
+    None. For a card with no proven instance (a multi-part card made from a walk): the ask must have one question per
+    part, in order, each containing the part's pane text (whitespace, case and a trailing "…" ignored, at least
+    MIN_SLICE characters each, like pending_question)."""
+    want = [_norm(re.sub(r"…\s*\Z", "", str(q or "").strip())) for q in part_questions or []]
+    if not want or any(len(w) < MIN_SLICE for w in want):
+        return None
+    try:
+        path = session_log(session_id, projects)
+        if not path:
+            return None
+        found, answered = [], set()
+        for raw in _tail_lines(path):
+            if b"AskUserQuestion" not in raw and b"tool_result" not in raw:
+                continue
+            try:
+                rec = json.loads(raw)
+            except ValueError:
+                continue
+            content = (rec.get("message") or {}).get("content") if isinstance(rec, dict) else None
+            if not isinstance(content, list):
+                continue
+            for part in content:
+                if not isinstance(part, dict):
+                    continue
+                if part.get("type") == "tool_use" and part.get("name") == "AskUserQuestion":
+                    qs = (part.get("input") or {}).get("questions")
+                    if isinstance(qs, list) and len(qs) == len(want) and all(
+                            isinstance(q, dict) and w in _norm(q.get("question")) for q, w in zip(qs, want)):
+                        found.append((part.get("id"), qs))
+                elif part.get("type") == "tool_result":
+                    answered.add(part.get("tool_use_id"))
+        waiting = [qs for tid, qs in found if tid not in answered]
+        return waiting[-1] if waiting else None
+    except (OSError, ValueError, TypeError, AttributeError):
+        return None

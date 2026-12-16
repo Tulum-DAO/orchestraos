@@ -1371,7 +1371,15 @@ class ApprovalStore:
                     menu.pop("question_visible", None)     # the walked text IS what the pane shows
                 if p0.get("options") is not None:
                     menu["options"] = p0["options"]
-                    opt_col = json.dumps([o.get("label", "") for o in p0["options"]
+                # The walk is the pane's words: lay the agent's own question back on (menu_structured, gm
+                # msg_58acf8fd), or a walk would undo it. Optional: any failure keeps the walk's words.
+                try:
+                    import menu_structured
+                    menu_structured.overlay_from_log(session, menu)
+                except Exception:  # noqa: BLE001
+                    pass
+                if isinstance(menu.get("options"), list):
+                    opt_col = json.dumps([o.get("label", "") for o in menu["options"]
                                           if isinstance(o, dict)])
                 else:
                     opt_col = r["options"]
