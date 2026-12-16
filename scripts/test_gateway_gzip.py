@@ -101,9 +101,22 @@ def test_small_bodies_text_streams_files_and_encoded_bodies_are_untouched(tmp_pa
     assert h.get("Content-Encoding") == "gzip" and json.loads(gzip.decompress(raw)) == BIG   # not gzipped twice
 
 
+def test_head_carries_the_gzipped_length_and_no_body(tmp_path):
+    async def go():
+        async with TestClient(TestServer(_mini_app(tmp_path)), auto_decompress=False) as c:
+            g = await c.get("/big", headers=GZ, skip_auto_headers=("Accept-Encoding",))
+            graw = await g.read()
+            h = await c.head("/big", headers=GZ, skip_auto_headers=("Accept-Encoding",))
+            return g.headers, graw, h.status, h.headers, await h.read()
+    gh, graw, st, hh, hraw = asyncio.run(go())
+    assert st == 200 and hh.get("Content-Encoding") == "gzip" and hraw == b""
+    assert int(hh["Content-Length"]) == len(graw) == int(gh["Content-Length"])
+
+
 def test_accepts_gzip():
     yes = ("gzip", "gzip, deflate", "deflate, gzip;q=0.5", "GZIP", "*", "x-gzip", "br, gzip;q=1.0")
-    no = ("", None, "identity", "br", "gzip;q=0", "gzip;q=0.0", "*;q=0", "gzip;q=abc", "gzipx")
+    no = ("", None, "identity", "br", "gzip;q=0", "gzip;q=0.0", "*;q=0", "gzip;q=abc", "gzipx", "gzip;q=0, *",
+          "*, gzip;q=0")
     for v in yes:
         assert G._accepts_gzip(v), v
     for v in no:
@@ -117,6 +130,13 @@ def test_the_live_feed_route_is_gzipped_and_still_scoped(monkeypatch, tmp_path):
         {"id": "dev-read", "label": "watch", "scopes": ["read"]}
         if request.headers.get("Authorization") == "Bearer ok" else None))
     monkeypatch.setattr(G, "_pending_rows", lambda request: BIG["pending"])
+
+    async def _noop(app):
+        return None
+    # build_app's background loops read paths fixed at import (live state): never started here.
+    for hook in ("_start_pending_model_switches", "_start_attention_detector", "_start_supervision",
+                 "_stop_pending_model_switches", "_stop_attention_detector"):
+        monkeypatch.setattr(G, hook, _noop)
     app = G.build_app
     st, h, raw = _get(app, "/pending-approvals", {**GZ, "Authorization": "Bearer ok"})
     assert st == 200 and h.get("Content-Encoding") == "gzip"

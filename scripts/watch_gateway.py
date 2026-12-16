@@ -553,10 +553,13 @@ GZIP_MIN_BYTES = 20 * 1024
 
 
 def _accepts_gzip(header) -> bool:
-    """True when Accept-Encoding names gzip (or *) with a q above 0. "gzip;q=0" is a refusal (RFC 9110 12.5.3)."""
+    """True when Accept-Encoding gives gzip a q above 0: its own entry (gzip or x-gzip) when it names one, else "*".
+    "gzip;q=0" is a refusal even beside "*" (RFC 9110 12.5.3: the specific entry wins)."""
+    named = star = None
     for part in str(header or "").split(","):
         name, _, params = part.strip().partition(";")
-        if name.strip().lower() not in ("gzip", "x-gzip", "*"):
+        name = name.strip().lower()
+        if name not in ("gzip", "x-gzip", "*"):
             continue
         q = 1.0
         for p in params.split(";"):
@@ -566,9 +569,12 @@ def _accepts_gzip(header) -> bool:
                     q = float(v)
                 except ValueError:
                     q = 0.0
-        if q > 0:
-            return True
-    return False
+        if name == "*":
+            star = q
+        else:
+            named = q if named is None else max(named, q)
+    q = named if named is not None else star
+    return q is not None and q > 0
 
 
 def gzip_middleware_factory():
