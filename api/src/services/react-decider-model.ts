@@ -31,21 +31,13 @@ export function systemPrompt(i: DecideInput): string {
 
 Who reacts: ${i.agent} (${personality(i.agent)}).
 `;
-  const palette = `- 🫡 an order or instruction to do something ("do X", "fix Y")
-- 👀 "look at this", a link, a screenshot, a report to check, a question that needs digging
-- 🔥 a win, great news, something impressive
-- 🚀 ship it, launch, go live, deploy
-- 🎯 he nailed it, a precise correction, exactly right
-- 🤝 a deal, an intro, a partnership, an agreement between people
-- 🧠 an idea, a strategy, a clever thought
-- 💯 strong agreement, "exactly", "yes"
-- 🙏 thanks, appreciation
-- ❤️ warmth, something personal or kind
-- 😂 or 💀 a joke, banter, irony, "lol"
-- 🤔 a real open question or a puzzle
-- 🎉 a milestone or celebration
-- ✅ a confirmation ("ok", "approved", "done", "go")
-- 👍 a plain acknowledgment when nothing more specific fits`;
+  const palette = `- 🔥 or 🎉 he shares a win, great news or a milestone ("it worked!", "we closed the deal")
+- 🙏 or ❤️ he thanks the agent, or says something kind or personal
+- 👍 or ✅ a bare "ok", "approved", "go", "sounds good" that needs no words back
+- 😂 or 💀 a joke or banter ("lol", irony), never on anything serious
+- 🫡 or 👀 a BIG new ask that starts a project or a long hunt ("spin up a new agent for X and research Y"), so he knows
+  it was taken on before any words come back. An ordinary instruction ("fix it", "remove the table", "try again",
+  "rebuild it") is NOT a big ask: null.`;
   if (i.reply !== undefined) {
     return `${head}
 The agent first reacted ${i.current} to his message, and has now finished its turn. Decide whether to swap that reaction for one that says how it went, from his message and the first line of the agent's reply:
@@ -55,17 +47,19 @@ Keep ${i.current} (answer null) when the work is not finished, the reply asks hi
 Answer with JSON only: {"emoji": "<one emoji>" or null, "intent": "celebrate" or "none", "confidence": 0.0-1.0}`;
   }
   return `${head}
-React to EVERY message: there is always a reaction, never null. Pick the emoji that fits THIS message's intent and tone:
+Most messages get NO reaction: answer null. The agent replies in words, and an emoji on every message is noise he has
+asked to stop. React only when the emoji says something the words will not, about one message in four or fewer:
 ${palette}
-Use another single emoji only if it clearly fits better than all of these.
 
-When he is angry, frustrated or upset, or reports that something is broken, react in a way that takes it seriously: 🫡 an order received, 👀 on it / looking now, 🙏 heard / sorry, 😬 we messed up. Never a joke or a party there (never 😂/💀/🔥/🎉/🚀/❤️).
-Do not repeat the emoji you used on his previous message (${i.lastEmoji ?? 'none'}) unless it is clearly the only fit.
+Answer null for: any question, a status ask ("where are we", "is X done"), an instruction or a correction the agent will
+act on and answer in words, a complaint ("it's not actually doing it"), anything angry, frustrated, serious or upset, a
+long paste, a report or a screenshot, and any doubt. No emoji outside the list above.
+Never use the emoji he saw last (${i.lastEmoji ?? 'none'}).
 
 Recent messages from him for tone (oldest first), not to react to:
 ${i.recent.length ? i.recent.map((m) => '- ' + m.slice(0, 200)).join('\n') : '- (none)'}
 
-Answer with JSON only: {"emoji": "<one emoji>", "intent": one of "ack","work","celebrate","laugh","agree","empathy","question", "confidence": 0.0-1.0}`;
+Answer with JSON only: {"emoji": "<one emoji>" or null, "intent": one of "ack","work","celebrate","laugh","agree","empathy","question","none", "confidence": 0.0-1.0}`;
 }
 
 export function userText(i: DecideInput): string {

@@ -11,9 +11,10 @@
  * send itself is untouched: a slow model, a dead key or a throw here never delays or fails a delivery.
  *
  * DECIDER: a fast model (gpt-4.1-mini; gemini-3.5-flash-lite hedged in when it is slow) returns
- * {emoji, intent, confidence}. Guards the model cannot override: a frustrated message (shouting, swearing) never gets
- * a joke or a party; the agent's previous emoji is named so it does not repeat; one reaction per message per agent
- * (the store's own key).
+ * {emoji, intent, confidence}. NO REACTION IS THE DEFAULT (the operator 12-15): most messages get words only, and an
+ * emoji lands when it adds meaning (a win he shares, thanks or ok that needs no words, humour, a big new ask). Guards
+ * the model cannot override (guard()): nothing on an angry or upset message, nothing below MIN_CONFIDENCE, never the
+ * emoji he saw last (the seat's or the fleet's), one reaction per message per agent (the store's own key).
  *
  * LIFECYCLE: the first reaction lands at pickup. When the seat's turn ends (the hook's Stop), a second light pass may
  * swap a "working" reaction (👀 🫡 🤔) for an outcome one (✅ 🚀 🎯 🔥 🎉), from the message and the reply's first
@@ -58,8 +59,6 @@ export interface ReactDeciderDeps {
 /** Working reactions a turn's end may swap; the outcomes it may swap them for. */
 const WORKING = new Set(['👀', '🫡', '🤔']);
 const OUTCOMES = new Set(['✅', '🚀', '🎯', '🔥', '🎉', '💯']);
-/** Never on a frustrated message. */
-const PLAYFUL = new Set(['😂', '💀', '🔥', '🎉', '🚀', '❤️', '💯', '😎', '🙌', '🥳', '😭']);
 const MAX_LINE_BYTES = 4 << 20;
 /** On first sight of a transcript, only its last bytes are read (a message is never older than the hook event). */
 const FIRST_READ_BYTES = 256 << 10;
@@ -73,34 +72,64 @@ const ACTIVE_MS = 30 * 60_000;
  *  says. Shouting alone is not frustration ("THERES OUR SIGNAL BABY" is a win, measured on his own messages). */
 export function frustrated(text: string): boolean {
   if (/\b(fuck\w*|wtf|shit\w*|damn|goddamn|ffs|wth|ugh)\b/i.test(text) || /\?{3,}|[?!]{4,}/.test(text)) return true;
+  // A repeated correction is serious in any case ("I've told you that you need to ...", 12-15).
+  if (/\b(i(?:'ve| have)? told you|how many times|you keep\b|i keep (?:telling|saying)|stop (?:doing|using|saying))/i.test(text)) return true;
   const letters = text.replace(/[^A-Za-z]/g, '');
   const upper = letters.replace(/[^A-Z]/g, '').length;
   const shouting = letters.length >= 6 && upper / letters.length >= 0.6;
   return shouting && /\b(no|not|never|why|what|said|stop|again|still|wrong|broken|fix|hate|annoying|wont|won't|doesnt|doesn't|didnt|didn't|cant|can't)\b/i.test(text);
 }
 
-/** Every message gets a reaction (the operator 12-09: "∅ is not viable as a response"). When nothing usable came back. */
-export const FALLBACK = '👀';
-/** A frustrated message is taken seriously: an order 🫡, a question 👀, anything else 🙏 (heard). */
-const SERIOUS: Record<string, string> = { work: '🫡', question: '👀' };
+/** No reaction is the default (the operator 12-15, reversing 12-08/12-09: "you need to be more intentional with emoji
+ *  use, right now you're using it for literally every single message I send you"). A reaction lands only when the model
+ *  says it adds meaning, with at least this confidence. */
+export const MIN_CONFIDENCE = 0.7;
+/** The only emoji a reaction may be: a win, thanks or warmth, a bare ok, a joke, a big new ask taken on. Anything else
+ *  the model offers (🎯 on a correction, 🧠 on a plan, 🤔 on a question) is none. */
+export const ALLOWED = new Set(['🔥', '🎉', '🙏', '❤️', '👍', '✅', '😂', '💀', '🫡', '👀']);
+/** Shape rules, measured on 200 of his real messages (12-15): the model put 👍/✅ on ordinary instructions ("Update",
+ *  "ask for it again") and 🫡 on every order. A bare ok is a few ok-words and nothing else; a big new ask is not short. */
+const ACK = new Set(['👍', '✅']);
+const ASK = new Set(['🫡', '👀']);
+const ACK_WORDS = new Set(['ok', 'okay', 'k', 'kk', 'yes', 'yep', 'yeah', 'yup', 'sure', 'approved', 'approve', 'go',
+  'ahead', 'do', 'it', 'perfect', 'great', 'good', 'nice', 'cool', 'sounds', 'thanks', 'thank', 'you', 'ty', 'done',
+  'lgtm', 'ship', 'alright', 'fine', 'agreed', 'exactly', 'correct', 'right', 'got', 'works', 'for', 'me']);
+export const ACK_MAX_WORDS = 4;
+export const ASK_MIN_WORDS = 12;
+const wordsOf = (text: string) => text.toLowerCase().match(/[\p{L}\p{N}']+/gu) ?? [];
+export function bareOk(text: string): boolean {
+  const w = wordsOf(text);
+  return w.length > 0 && w.length <= ACK_MAX_WORDS && w.every((x) => ACK_WORDS.has(x));
+}
 
-/** The guarded emoji, never null: playful ones never on a frustrated message, and no answer or a bad one is 👀. */
-export function guard(d: Decision | null, text: string): { emoji: string; guarded: boolean } {
-  const upset = frustrated(text);
-  if (!d || !d.emoji || !isEmoji(d.emoji)) {
-    return { emoji: upset ? (SERIOUS[d?.intent ?? ''] ?? '🙏') : FALLBACK, guarded: !!d?.emoji };
-  }
-  if (upset && PLAYFUL.has(d.emoji)) return { emoji: SERIOUS[d.intent] ?? '🙏', guarded: true };
-  return { emoji: d.emoji, guarded: false };
+/** The guarded emoji, or null (no reaction). Null when the model gave none or a bad one, was unsure, when he is angry
+ *  or upset (a serious message gets words, not an emoji), or when it would repeat the emoji he saw last (`last`: the
+ *  seat's previous reaction and the fleet's, either of which he may have just seen). `why` names the guard. */
+export function guard(d: Decision | null, text: string, last: (string | null)[] = []):
+  { emoji: string | null; guarded: boolean; why: string | null } {
+  if (!d || !d.emoji) return { emoji: null, guarded: false, why: null };
+  if (!isEmoji(d.emoji)) return { emoji: null, guarded: true, why: 'not-emoji' };
+  if (!ALLOWED.has(d.emoji)) return { emoji: null, guarded: true, why: 'palette' };
+  if (frustrated(text)) return { emoji: null, guarded: true, why: 'frustrated' };
+  if (d.confidence < MIN_CONFIDENCE) return { emoji: null, guarded: true, why: 'unsure' };
+  if (ACK.has(d.emoji) && !bareOk(text)) return { emoji: null, guarded: true, why: 'not-bare-ok' };
+  if (ASK.has(d.emoji) && wordsOf(text).length < ASK_MIN_WORDS) return { emoji: null, guarded: true, why: 'not-big-ask' };
+  if (last.includes(d.emoji)) return { emoji: null, guarded: true, why: 'repeat' };
+  return { emoji: d.emoji, guarded: false, why: null };
 }
 
 /** A message the models must never see (codex-gm on #888): a secret by its shape (lib/redactSecrets.ts), a one-time
- *  code, or a password or code given in words. It still gets a reaction, 👀, decided here. */
+ *  code, or a password or code given in words. It gets no reaction, decided here. */
 export function sensitive(text: string): boolean {
   if (redactSecrets(text).count > 0) return true;
   if (/\b(?:otp|2fa|mfa|one[- ]time|verification|passcode|pin|code)\b[^\n]{0,24}?\b\d{4,8}\b/i.test(text)) return true;
   return /\b(?:password|passwd|passcode|pwd|pin|secret|api[ _-]?key|token)\b\s*(?:is|:|=|was)\s*\S{3,}/i.test(text);
 }
+
+/** Lines typed into a seat by the fleet that the chat still draws as his: the router's inbox nudge (message-router.py),
+ *  Arturo's call summary and relayed request, and a seat's own self-test probe. Never his words, so never a reaction. */
+const NOT_HIS = [/^Check your inbox:/, /^Voice call ended:/, /^\[Arturo Voice\]:/, /^\[TEST\b/,
+  /\bself-test, no action needed\)/];
 
 /** A person's message the decider may react to: the chat's own operator bubble, never machine input. */
 export function reactable(it: any): boolean {
@@ -108,11 +137,12 @@ export function reactable(it: any): boolean {
   if (it.is_system || it.machine || it.voice_said || it.reaction_wake || it.call_id) return false;
   const t = String(it.text ?? '').trim();
   if (!t || t.startsWith('/') || /^continue\.?$/i.test(t)) return false;       // a command; the fleet's ack "continue"
+  if (NOT_HIS.some((re) => re.test(t))) return false;
   return openerKind(it) === 'person';
 }
 
 interface Tail { offset: number; rest: string; sid: string; agent: string; parser: ReturnType<typeof logParser>;
-  pending: Map<string, { text: string; emoji: string; at: number }>; reply: string; seen: number }
+  pending: Map<string, { text: string; emoji: string; at: number; before: (string | null)[] }>; reply: string; seen: number }
 
 export function startReactDecider(deps: ReactDeciderDeps): { stop: () => void; onPaneEvent: (file: string) => Promise<void>;
   beatOnce: () => void; inflight: () => Promise<void> } {
@@ -124,7 +154,8 @@ export function startReactDecider(deps: ReactDeciderDeps): { stop: () => void; o
   const lastPath = (sid: string) => join(deps.orch, 'state', 'react-decider', 'last', `${sid.replace(/[^A-Za-z0-9_-]/g, '_')}.json`);
   const tails = new Map<string, Tail>();
   const recent = new Map<string, string[]>();       // agent -> the operator's last messages (tone), oldest first
-  const lastEmoji = new Map<string, string>();
+  const lastEmoji = new Map<string, string>();       // agent -> its newest reaction
+  let lastAny: string | null = null;                 // the fleet's newest reaction (he reads every seat)
   const done = new Set<string>();                    // refs already decided (pass 1)
   const sameText = new Map<string, number>();        // agent + words -> when last taken
   const work = new Set<Promise<void>>();
@@ -168,28 +199,30 @@ export function startReactDecider(deps: ReactDeciderDeps): { stop: () => void; o
     if (off()) { log({ kind: 'decision', agent, ref: it.ref, outcome: 'off' }); return; }
     let d: Decision | null = null;
     let why = '';
-    if (secret) why = 'sensitive';                                   // never sent to a model: 👀, decided here
+    if (secret) why = 'sensitive';                                   // never sent to a model: no reaction, decided here
     else {
       try { d = await deps.decide({ agent, text, recent: tone, lastEmoji: lastEmoji.get(agent) ?? null }); }
       catch (e) { why = 'error'; log({ kind: 'decision', agent, ref: it.ref, outcome: 'error', error: String((e as any)?.message || e).slice(0, 120) }); }
       if (!d && !why) why = 'no-answer';
     }
-    const g = guard(d, text);
+    const before = [lastEmoji.get(agent) ?? null, lastAny];
+    const g = guard(d, text, before);
     const row = { kind: 'decision', pass: 1, agent, ref: it.ref, model: d?.model ?? null, model_ms: d?.ms ?? null,
       emoji: g.emoji, raw: d?.emoji ?? null, intent: d?.intent ?? null, confidence: d?.confidence ?? null,
-      guarded: g.guarded, frustrated: frustrated(text), fallback: why || (d && !d.emoji ? 'null' : null) || null,
-      len: text.length };
+      guarded: g.guarded, why: g.why, frustrated: frustrated(text), fallback: why || null, len: text.length };
     if (off()) { log({ ...row, outcome: 'off' }); return; }
+    if (!g.emoji) { log({ ...row, outcome: 'none' }); return; }    // the default: words only
     if (current(agent, it.ref)) { log({ ...row, outcome: 'agent-already-reacted' }); return; }
     put(agent, it.ref, g.emoji);
     lastEmoji.set(agent, g.emoji);
+    lastAny = g.emoji;
     const msgAt = Date.parse(it.ts) || pickedAt;
     log({ ...row, outcome: 'reacted', pickup_ms: now() - pickedAt, e2e_ms: now() - msgAt });
-    if (WORKING.has(g.emoji)) t.pending.set(it.ref, { text, emoji: g.emoji, at: now() });
+    if (WORKING.has(g.emoji)) t.pending.set(it.ref, { text, emoji: g.emoji, at: now(), before });
     hint(t, it.ref, g.emoji);
   }
 
-  async function pass2(t: Tail, ref: string, p: { text: string; emoji: string }): Promise<void> {
+  async function pass2(t: Tail, ref: string, p: { text: string; emoji: string; before: (string | null)[] }): Promise<void> {
     const agent = t.agent;
     if (off() || !t.reply) return;
     if (sensitive(p.text) || sensitive(t.reply)) { log({ kind: 'decision', pass: 2, agent, ref, outcome: 'sensitive-kept' }); return; }
@@ -197,12 +230,14 @@ export function startReactDecider(deps: ReactDeciderDeps): { stop: () => void; o
     let d: Decision | null = null;
     try { d = await deps.decide({ agent, text: p.text, recent: [], lastEmoji: null, reply: t.reply, current: p.emoji }); }
     catch { return; }
-    const swap = d?.emoji && OUTCOMES.has(d.emoji) && !(frustrated(p.text) && PLAYFUL.has(d.emoji)) ? d.emoji : null;
+    // Never the emoji he saw on the message before this one (the same rule as pass 1).
+    const swap = d?.emoji && OUTCOMES.has(d.emoji) && !p.before.includes(d.emoji) ? d.emoji : null;
     const row = { kind: 'decision', pass: 2, agent, ref, model: d?.model, model_ms: d?.ms, raw: d?.emoji ?? null, from: p.emoji };
     if (!swap || swap === p.emoji) { log({ ...row, outcome: 'kept' }); return; }
     if (off() || current(agent, ref) !== p.emoji) { log({ ...row, outcome: 'changed-since' }); return; }
     put(agent, ref, swap);
-    lastEmoji.set(agent, swap);
+    if (lastEmoji.get(agent) === p.emoji) lastEmoji.set(agent, swap);   // still its newest reaction
+    if (lastAny === p.emoji) lastAny = swap;
     hint(t, ref, swap);
     log({ ...row, emoji: swap, outcome: 'swapped' });
   }
