@@ -329,13 +329,35 @@ def test_a_call_with_no_thread_gets_the_answer_by_the_after_call_notice(store, t
     assert store.get(rid)["status"] == "acknowledged"
 
 
-def test_a_no_thread_answer_already_spoken_in_the_call_sends_no_notice(store, threads):
+def test_a_no_thread_answer_queued_in_the_call_still_gets_the_notice(store, threads):
+    # queued is not heard: the caller may hang up before the note goes (codex r1); a repeat beats a loss
     sent, spoken = [], []
     rid = answer(store, ask(store, thread=""))
     store.stamp_metadata(rid, spoken_in_call=True)
     assert live_sweep(store, threads, spoken, live=(), notify=lambda line: sent.append(line) or True) == \
+        [(rid, "no_thread_notified")]
+    assert len(sent) == 1
+
+
+def test_a_tag_that_is_not_a_thread_gets_no_notice(store, threads):
+    # only a call with NO thread gets the notice; a non-thread tag ("gm chat") stays as before (codex r1)
+    sent, spoken = [], []
+    rid = answer(store, ask(store, thread="gm chat"))
+    assert live_sweep(store, threads, spoken, live=(), notify=lambda line: sent.append(line) or True) == \
         [(rid, "no_thread")]
     assert sent == []
+
+
+def test_a_notice_goes_at_most_once_even_if_the_ack_fails(store, threads, monkeypatch):
+    sent, spoken = [], []
+    rid = answer(store, ask(store, thread=""))
+    real_ack = store.acknowledge
+    monkeypatch.setattr(store, "acknowledge", lambda mid: (_ for _ in ()).throw(RuntimeError("db locked")))
+    live_sweep(store, threads, spoken, live=(), notify=lambda line: sent.append(line) or True)
+    monkeypatch.setattr(store, "acknowledge", real_ack)
+    store._conn().execute("UPDATE messages SET status='pending' WHERE id=?", [rid]).connection.commit()
+    live_sweep(store, threads, spoken, live=(), notify=lambda line: sent.append(line) or True)
+    assert len(sent) == 1
 
 
 def test_a_no_thread_notice_goes_only_to_the_operators_own_call(store, threads):
@@ -392,3 +414,29 @@ def test_gm_command_marks_the_reply_it_spoke_so_the_sweep_never_repeats_it(P, mo
     out = P._as_turn({"principal": "fleet", "voice": True, "conversation_id": CALL, "thread_id": THREAD},
                      P.execute_tool, "gm_command", {"prompt": "q?"})
     assert out.startswith("gm says:") and stamped == [("msg_r1", {"spoken_in_call": True})]
+
+
+def test_gm_command_that_cannot_mark_its_answer_leaves_it_to_the_sweep(P, monkeypatch):
+    # an unmarked "gm says:" would be spoken again by the sweep (codex r1): it returns the promise instead
+    import sys
+    import types
+
+    class _S:
+        def send(self, **kw):
+            return "msg_q1"
+
+        def get(self, mid):
+            return {"id": mid, "conversation_id": "conv1"}
+
+        def thread(self, conv):
+            return [{"id": "msg_r1", "from_agent": "gm", "body": "It is the backend."}]
+
+        def stamp_metadata(self, mid, **kw):
+            raise RuntimeError("database is locked")
+
+    monkeypatch.setitem(sys.modules, "msg_store", types.SimpleNamespace(MessageStore=_S))
+    P._GM_ASKED.clear()
+    monkeypatch.setattr(P, "_gm_ask_now", lambda: 0.0)
+    out = P._as_turn({"principal": "fleet", "voice": True, "conversation_id": CALL, "thread_id": THREAD},
+                     P.execute_tool, "gm_command", {"prompt": "q?"})
+    assert out.startswith("gm has it") and "It is the backend" not in out

@@ -3588,8 +3588,9 @@ def _ask_brain(prompt, question):
                     answer = m["body"].strip()
                     try:                                  # gm_answers' live sweep must never speak it a second time
                         store.stamp_metadata(m["id"], spoken_in_call=True)
-                    except Exception as e:  # noqa: BLE001 — the answer still goes back
-                        log.warning(f"gm_command: could not mark {m.get('id')} spoken: {e}")
+                    except Exception as e:  # noqa: BLE001 — unmarked, the sweep speaks it (once) instead
+                        log.warning(f"gm_command: could not mark {m.get('id')} spoken, leaving it to the sweep: {e}")
+                        return promise
                     return "gm says:\n" + (answer[:3000] + "\n... (truncated)" if len(answer) > 3000 else answer)
         except Exception as e:  # noqa: BLE001 — the promise still stands
             log.warning(f"gm_command: reading the reply failed: {e}")

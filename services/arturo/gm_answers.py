@@ -19,7 +19,7 @@ the native call's late-note path), then still lands in the thread after the call
 answered 40 s after the question, 15 s past the wait, and the call kept saying "still checking" for 8 minutes). A
 reply gm_command already spoke ("gm says:") is stamped spoken_in_call and never spoken twice; a question younger than
 the wait is left to the tool. A call with no thread at all gets the answer by the after-call notice (notify_no_thread:
-the operator's own calls only) unless it was spoken in the call.
+the operator's own calls only, at most once), even if it was queued in the call: queued is not heard.
 
 Never raises into its caller: a sweep that cannot read or write leaves the reply pending for the next one.
 """
@@ -120,10 +120,15 @@ def _speak(store, r, q, call, speak_live, now):
     return "spoken_live"
 
 
-def _notify(r, q, principal, body, notify_no_thread):
-    """A call with no thread: the after-call notice, for the operator's own call, unless the call already heard it."""
-    if notify_no_thread is None or principal != "fleet" or _meta(r.get("metadata")).get("spoken_in_call"):
+def _notify(store, r, q, thread, principal, body, notify_no_thread):
+    """A call with NO thread (not a tag that is not one): the after-call notice, for the operator's own call. Sent even
+    if the answer was queued in the call (queued is not heard: a repeat beats a loss), and at most once: marked
+    before it is sent, so a failed ack never sends it again."""
+    if thread or notify_no_thread is None or principal != "fleet":
         return "no_thread"
+    if _meta(r.get("metadata")).get("notified"):
+        return "already"
+    store.stamp_metadata(r.get("id"), notified=True)
     try:
         sent = notify_no_thread(answer_line(_question_words(q.get("subject")), body))
     except Exception as e:  # noqa: BLE001 — the reply is still acked with what happened
@@ -175,7 +180,7 @@ def post_gm_answers(store, threads, live_calls=frozenset, gm="gm", to_agent="art
             if not body:
                 state, seq = "empty", None
             elif not valid_thread_id(thread):
-                state, seq = _notify(r, q, principal, body, notify_no_thread), None
+                state, seq = _notify(store, r, q, thread, principal, body, notify_no_thread), None
             else:
                 state, seq = _may_write(threads, thread, principal), None
                 if state is None:
