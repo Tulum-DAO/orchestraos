@@ -44,6 +44,8 @@ ENABLE_ENV = "ARTURO_SPENDING_TOOLS"                 # "0" = no spending group a
 URL_ENV = "ARTURO_SPENDING_URL"
 TOKEN_FILE_ENV = "ARTURO_SPENDING_TOKEN_FILE"
 DEFAULT_URL = "http://127.0.0.1:8760"
+APP_PORT_ENV = "ARTURO_SPENDING_APP_PORT"           # the tracker's WEB app port, named so "the app on port N" maps here
+DEFAULT_APP_PORT = "8460"
 DEFAULT_TOKEN_FILE = os.path.expanduser("~/apps/spending-tracker/data/agent-token")   # the operator's own tracker; never a literal home
 SOURCE = "arturo"
 SCHEMA_TIMEOUT_S = 2.0
@@ -184,6 +186,7 @@ class SpendingTools:
         if not isinstance(raw, list):
             raise ValueError("tools.json is not a list")
         out = {}
+        app_port = re.sub(r"[^0-9]", "", os.environ.get(APP_PORT_ENV, "")) or DEFAULT_APP_PORT
         for t in raw:
             fn = (t or {}).get("function") if isinstance(t, dict) else None
             if not isinstance(fn, dict):
@@ -206,8 +209,11 @@ class SpendingTools:
             kind = ("READ-ONLY lookup: changes nothing." if read else
                     "CHANGES the spending tracker. If the result asks a question, ask the caller and wait for "
                     "their answer; never confirm on their behalf.")
-            desc = (f"[spending group: the spending tracker's '{remote}' tool, namespaced as {PREFIX}{remote} so it "
-                    f"never collides with Arturo's other tools. {kind}] {str(fn.get('description') or '')[:900]}")
+            desc = (f"[spending group = the owner's FINANCE APP (also called the spending tracker or money app; its web "
+                    f"app is on port {app_port}): accounts, balance, transactions, budgets, bills. A question about "
+                    f"the finance app, money or a balance is answered with these tools directly; never hand it to gm. "
+                    f"This is the tracker's '{remote}' tool, namespaced as {PREFIX}{remote}. {kind}] "
+                    f"{str(fn.get('description') or '')[:900]}")
             out[PREFIX + remote] = {"remote": remote, "description": desc, "parameters": params, "read": read,
                                     "flags": flags}
         return out

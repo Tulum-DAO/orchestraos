@@ -433,3 +433,24 @@ def test_a_spending_tool_nested_in_two_async_tasks_leaks_nothing(SP, tracker, al
     logged = "\n".join(all_logs.lines) + json.dumps(bucket)
     for f in ("1500", "Zanzibar"):
         assert f not in logged, f"{f!r} reached a log line or the call journal"
+
+
+# ---- the spending group IS the finance app (a call asked about "my finance app" and Arturo handed it to gm) ------
+
+@pytest.mark.parametrize("asked", ["finance app", "money app", "spending tracker", "balance"])
+def test_every_spending_tool_says_it_is_the_finance_app_and_answers_directly(asked):
+    built = st.SpendingTools._build(FIXTURE)
+    assert built
+    for name, t in built.items():
+        d = t["description"].lower()
+        assert asked in d, (name, asked)
+        assert "never hand" in d and "gm" in d, name          # answered with these tools, not delegated
+
+
+def test_the_finance_app_names_its_web_port_from_the_install(monkeypatch):
+    monkeypatch.setenv("ARTURO_SPENDING_APP_PORT", "9123")
+    d = next(iter(st.SpendingTools._build(FIXTURE).values()))["description"]
+    assert "port 9123" in d
+    monkeypatch.delenv("ARTURO_SPENDING_APP_PORT")
+    d = next(iter(st.SpendingTools._build(FIXTURE).values()))["description"]
+    assert "port 8460" in d
