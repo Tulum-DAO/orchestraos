@@ -10,6 +10,7 @@ scraped payload, per question/part:
   detail      the option's description
   preview     the option's preview (shown folded on phone and watch)
   tab_label   the question's header
+  notes       true on an option with a preview of a single-question menu: a pick on it may carry a one-line note
 
 What never changes: each option's `n` (the digit the replay presses), the CLI's own rows after the agent's options
 ("Type something.", "Chat about this"), input_kind, select, op_key (computed from the capture before this runs). The
@@ -113,6 +114,14 @@ def overlay(payload, questions):
             took = True
     if took:
         payload["structured"] = True     # the card's words came from the agent's question, not the scrape
+        # Claude Code offers a notes field only on an option that carries a preview, and a card answers it only on a
+        # single-question menu (a multi-part menu is answered as a batch, which types no notes): such an option is
+        # stamped notes:true, and a pick on it may carry one line of note (watch_gateway.menu_resume_note).
+        if len(questions) == 1 and len(parts) <= 1:
+            for holder in [payload] + parts:
+                for o in (holder.get("options") or []) if isinstance(holder, dict) else []:
+                    if isinstance(o, dict) and o.get("preview"):
+                        o["notes"] = True
     return took
 
 

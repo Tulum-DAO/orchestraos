@@ -1,0 +1,3 @@
+auq_notes_*.pane.txt: Claude Code 2.1.284, a lab session (tmux -L lab, hooks off), 2026-12-16. An AskUserQuestion whose
+options carry previews: closed = as drawn (cursor on 1); open = after Down then `n`; typed = after the literal note.
+Enter on the typed screen submitted "Blue" with annotations.notes = "LAB note: darker, please".

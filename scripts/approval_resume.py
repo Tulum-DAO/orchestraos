@@ -511,6 +511,26 @@ def _fire_menu_inject(row, store, msg_send=None, resolve=None, inject=None, via=
     return outcome
 
 
+NOTE_EVIDENCE_WAITS_S = (0.5, 1.0, 1.5)
+
+
+def _note_evidence(row, menu, note):
+    """Did the agent's answer carry `note`? True / False from its log (the AskUserQuestion's tool result,
+    annotations[question].notes, menu_answer_evidence.answered_notes); None when that answer is not in the log within
+    the waits or the card has no session/instance to look it up by (no evidence either way)."""
+    import time as _time
+    import menu_answer_evidence
+    sid, inst = row.get("provider_session_id"), menu.get("instance")
+    if not sid or not inst:
+        return None
+    for wait_s in NOTE_EVIDENCE_WAITS_S:
+        _time.sleep(wait_s)
+        got = menu_answer_evidence.answered_notes(sid, inst)
+        if got is not None:
+            return any(" ".join(str(v).split()) == " ".join(note.split()) for v in got.values())
+    return None
+
+
 def _fire_menu_resume(row, store, *, live_fn=None, msg_send=None,
                       resolve=None, inject=None):
     """kind=='menu': the answer is delivered by ONE of two paths, chosen by
@@ -569,6 +589,20 @@ def _fire_menu_resume(row, store, *, live_fn=None, msg_send=None,
         ok, info = t.menu_resume_free_text(session, key, row.get("answer_text") or "",
                                            expect_question=expect_q)
         lane = "menu_free_text"
+    elif opt.get("notes") is True and (row.get("answer_text") or "").strip() \
+            and menu.get("menu_family") != "codex":
+        # A pick with a note on a Claude preview menu (watch_gateway._validate_option_answer let it through): the note
+        # goes into the option's own notes field and reaches the agent with the pick.
+        note = row["answer_text"].strip()
+        ok, info = t.menu_resume_note(session, key, note, expect_question=expect_q)
+        lane = "menu_note"
+        if ok and _note_evidence(row, menu, note) is False:
+            # The pick landed (the menu left the screen) but the agent's answer carries no such note: delivered,
+            # and the note is reported lost on the lane instead of passing as confirmed.
+            ok, info = False, {"reason": "note_not_in_result", "pick_delivered": True}
+            _log_delivery(row, lane, False, reason="note_not_in_result")
+            store.ack(rid)
+            return
     else:
         # A codex card is checked against its own screen and question again under the send locks.
         extra = {"card_menu": menu} if menu.get("menu_family") == "codex" else {}
