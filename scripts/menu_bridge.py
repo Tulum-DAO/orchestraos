@@ -261,10 +261,12 @@ def _overlay_structured(source_session, capture, payload):
     menu_structured.overlay (full question, clean labels, descriptions, previews, Recommended as a flag). Mutates `payload` only, after the instance is stamped; the capture and so op_key keep the
     pane's text. No instance, an answered ask, a mismatch or any error: the scrape stays, and a question the pane cut
     at the card's length cap shows the whole question the pane did show (question_full), never an ellipsis."""
-    took = False
-    if capture.get("menu_family") not in ("agy", "codex") and capture.get("kind") != "permission":
-        import menu_structured
-        took = menu_structured.overlay_from_log(source_session, payload)   # never raises
+    # A codex/agy card's question IS its screen identity (codex_menu_contract compares it before any key): only a
+    # Claude Code menu takes the agent's words or the whole pane question.
+    if capture.get("menu_family") in ("agy", "codex") or capture.get("kind") == "permission":
+        return False
+    import menu_structured
+    took = menu_structured.overlay_from_log(source_session, payload)   # never raises
     full = capture.get("question_full")
     if not took and payload.get("question_partial") and isinstance(full, str) and full.strip() \
             and payload.get("question") == capture.get("question"):
