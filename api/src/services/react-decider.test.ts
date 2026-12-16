@@ -157,6 +157,7 @@ test('an angry or upset message gets no reaction, whatever the model says', asyn
   assert.ok(!frustrated('THERES OUR SIGNAL BABY')); assert.ok(!frustrated('ASK FRIDAY/MUSE'));
   assert.ok(frustrated('how many times do I have to ask')); assert.ok(frustrated('you keep doing this'));
   assert.ok(!frustrated('I told the team about it'));
+  assert.ok(frustrated('I’ve told you this already')); assert.ok(frustrated('IT STILL CAN’T CONNECT'));
   assert.equal(guard({ emoji: '🔥', intent: 'celebrate', confidence: 1, model: 'x', ms: 1 }, 'THERES OUR SIGNAL BABY').emoji, '🔥');
 });
 
@@ -192,6 +193,8 @@ test('guards the model cannot override: the palette, a bare ok for 👍/✅, a b
   assert.equal(guard(d('🙏'), 'thanks so much', ['🙏', null]).why, 'repeat');
   assert.equal(guard(d('🙏'), 'thanks so much', [null, '🙏']).why, 'repeat');
   assert.ok(bareOk('OK!')); assert.ok(bareOk('yes, do it')); assert.ok(!bareOk('ok now deploy it')); assert.ok(!bareOk(''));
+  assert.ok(!bareOk('done?')); assert.ok(!bareOk('ok?'));
+  assert.equal(guard(d('❤'), 'love it').emoji, '❤️');
 });
 
 test("never the emoji he saw last: the previous one is named to the model, and a repeat is none", async () => {
@@ -278,6 +281,74 @@ test('a turn-end swap never lands the emoji he saw on the message before', async
   await e.event('Stop');
   assert.deepEqual(e.mine(), { [`${SID}~u-1#0`]: ['✅'], [`${SID}~u-2#0`]: ['👀'] });
   assert.equal(e.log().filter((r) => r.pass === 2).at(-1)?.outcome, 'kept');
+});
+
+test('a turn-end swap never lands an emoji that landed after its message (a mid-turn ok, another seat, a sibling swap)', async () => {
+  const BIG = 'spin up a new agent for the billing project and research every provider we could use for it';
+  const BIG2 = 'and then go through the whole API surface and list every route that has no test at all';
+  const answer = (i: DecideInput): Partial<Decision> => i.reply !== undefined ? { emoji: '✅', intent: 'celebrate' }
+    : i.text === 'ok' ? { emoji: '✅', intent: 'ack' } : i.text === BIG2 ? { emoji: '🫡', intent: 'work' } : { emoji: '👀', intent: 'work' };
+  // mid-turn "ok" on the same seat gets ✅; the long ask's swap to ✅ is refused
+  const e = env(answer);
+  await e.event('SessionStart');
+  e.user('u-1', BIG);
+  await e.event('UserPromptSubmit');
+  e.tick(2000);
+  e.queued('q-1', 'ok');
+  e.d.beatOnce(); await e.d.inflight();
+  e.reply('a-1', 'Done: agent up, research in the doc.');
+  await e.event('Stop');
+  assert.deepEqual(e.mine(), { [`${SID}~u-1#0`]: ['👀'], [`${SID}~q-1#0`]: ['✅'] });
+  // another seat's ✅ after the message counts too
+  const x = env(answer, { [SID]: 'gm', 'sess-2222': 'pm-x' });
+  const other = x.seat('sess-2222');
+  await x.event('SessionStart'); await other.event('SessionStart');
+  x.user('u-1', BIG);
+  await x.event('UserPromptSubmit');
+  x.tick(2000);
+  other.user('o-1', 'ok');
+  await other.event('UserPromptSubmit');
+  x.reply('a-1', 'Done.');
+  await x.event('Stop');
+  assert.deepEqual(x.mine(), { [`${SID}~u-1#0`]: ['👀'] });
+  // two working reactions in one turn: one swaps, the other keeps its emoji
+  const y = env(answer);
+  await y.event('SessionStart');
+  y.user('u-1', BIG);
+  await y.event('UserPromptSubmit');
+  y.tick(2000);
+  y.queued('q-2', BIG2);
+  y.d.beatOnce(); await y.d.inflight();
+  y.reply('a-1', 'Both done.');
+  await y.event('Stop');
+  const got = Object.values(y.mine()).map((v) => v[0]);
+  assert.equal(got.filter((v) => v === '✅').length, 1, JSON.stringify(y.mine()));
+});
+
+test('a low-confidence swap keeps the reaction; a model error is one log row; no reaction clears an old hint', async () => {
+  const BIG = 'spin up a new agent for the billing project and research every provider we could use for it';
+  const e = env((i) => (i.reply !== undefined ? { emoji: '✅', intent: 'celebrate', confidence: 0.4 } : { emoji: '👀', intent: 'work' }));
+  await e.event('SessionStart');
+  e.user('u-1', BIG);
+  await e.event('UserPromptSubmit');
+  e.reply('a-1', 'Done.');
+  await e.event('Stop');
+  assert.deepEqual(e.mine(), { [`${SID}~u-1#0`]: ['👀'] });
+  const hintFile = join(e.orch, 'state', 'react-decider', 'last', `${SID}.json`);
+  assert.ok(existsSync(hintFile));
+  const f = env(() => { throw new Error('model down'); });
+  await f.event('SessionStart');
+  f.user('u-1', 'we closed the deal');
+  await f.event('UserPromptSubmit');
+  const rows = f.log().filter((r) => r.kind === 'decision');
+  assert.equal(rows.length, 1); assert.equal(rows[0].outcome, 'none'); assert.equal(rows[0].error, 'model down');
+  // e's next message gets no reaction: the 👀 hint from the last one is gone
+  e.tick(5000);
+  e.user('u-2', 'what time is it there');
+  const before = e.asked.length;
+  await e.event('UserPromptSubmit');
+  assert.equal(e.asked.length, before + 1);
+  assert.ok(!existsSync(hintFile));
 });
 
 test('a message with a secret never reaches the model, nor rides as context, and gets no reaction', async () => {

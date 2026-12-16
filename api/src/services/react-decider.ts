@@ -25,7 +25,7 @@
  * No message text is logged.
  */
 import { closeSync, existsSync, fstatSync, mkdirSync, openSync, appendFileSync, readFileSync, readSync, statSync, watch,
-  writeFileSync, type FSWatcher } from 'fs';
+  rmSync, writeFileSync, type FSWatcher } from 'fs';
 import { join, dirname } from 'path';
 import { logParser, stripPageContext } from '../routes/chat-transcript.js';
 import { stampRefs } from '../lib/messageRef.js';
@@ -73,11 +73,12 @@ const ACTIVE_MS = 30 * 60_000;
 export function frustrated(text: string): boolean {
   if (/\b(fuck\w*|wtf|shit\w*|damn|goddamn|ffs|wth|ugh)\b/i.test(text) || /\?{3,}|[?!]{4,}/.test(text)) return true;
   // A repeated correction is serious in any case ("I've told you that you need to ...", 12-15).
-  if (/\b(i(?:'ve| have)? told you|how many times|you keep\b|i keep (?:telling|saying)|stop (?:doing|using|saying))/i.test(text)) return true;
+  // ['’]: iOS types a curly apostrophe.
+  if (/\b(i(?:['’]ve| have)? told you|how many times|you keep\b|i keep (?:telling|saying)|stop (?:doing|using|saying))/i.test(text)) return true;
   const letters = text.replace(/[^A-Za-z]/g, '');
   const upper = letters.replace(/[^A-Z]/g, '').length;
   const shouting = letters.length >= 6 && upper / letters.length >= 0.6;
-  return shouting && /\b(no|not|never|why|what|said|stop|again|still|wrong|broken|fix|hate|annoying|wont|won't|doesnt|doesn't|didnt|didn't|cant|can't)\b/i.test(text);
+  return shouting && /\b(no|not|never|why|what|said|stop|again|still|wrong|broken|fix|hate|annoying|wont|won['’]t|doesnt|doesn['’]t|didnt|didn['’]t|cant|can['’]t)\b/i.test(text);
 }
 
 /** No reaction is the default (the operator 12-15, reversing 12-08/12-09: "you need to be more intentional with emoji
@@ -98,6 +99,7 @@ export const ACK_MAX_WORDS = 4;
 export const ASK_MIN_WORDS = 12;
 const wordsOf = (text: string) => text.toLowerCase().match(/[\p{L}\p{N}']+/gu) ?? [];
 export function bareOk(text: string): boolean {
+  if (text.includes('?')) return false;              // "done?", "ok?" is a status ask, not an ok
   const w = wordsOf(text);
   return w.length > 0 && w.length <= ACK_MAX_WORDS && w.every((x) => ACK_WORDS.has(x));
 }
@@ -109,6 +111,7 @@ export function guard(d: Decision | null, text: string, last: (string | null)[] 
   { emoji: string | null; guarded: boolean; why: string | null } {
   if (!d || !d.emoji) return { emoji: null, guarded: false, why: null };
   if (!isEmoji(d.emoji)) return { emoji: null, guarded: true, why: 'not-emoji' };
+  if (d.emoji === '❤') d = { ...d, emoji: '❤️' };   // the same heart without its variation selector
   if (!ALLOWED.has(d.emoji)) return { emoji: null, guarded: true, why: 'palette' };
   if (frustrated(text)) return { emoji: null, guarded: true, why: 'frustrated' };
   if (d.confidence < MIN_CONFIDENCE) return { emoji: null, guarded: true, why: 'unsure' };
@@ -142,7 +145,9 @@ export function reactable(it: any): boolean {
 }
 
 interface Tail { offset: number; rest: string; sid: string; agent: string; parser: ReturnType<typeof logParser>;
-  pending: Map<string, { text: string; emoji: string; at: number; before: (string | null)[] }>; reply: string; seen: number }
+  pending: Map<string, Pending>; reply: string; seen: number }
+/** A working reaction waiting for its turn's end: what he saw before it, and its place in `landed`. */
+interface Pending { text: string; emoji: string; at: number; before: (string | null)[]; seq: number }
 
 export function startReactDecider(deps: ReactDeciderDeps): { stop: () => void; onPaneEvent: (file: string) => Promise<void>;
   beatOnce: () => void; inflight: () => Promise<void> } {
@@ -156,6 +161,17 @@ export function startReactDecider(deps: ReactDeciderDeps): { stop: () => void; o
   const recent = new Map<string, string[]>();       // agent -> the operator's last messages (tone), oldest first
   const lastEmoji = new Map<string, string>();       // agent -> its newest reaction
   let lastAny: string | null = null;                 // the fleet's newest reaction (he reads every seat)
+  // Every reaction and swap as it lands, fleet-wide, in order: a turn-end swap must not repeat one that landed after
+  // its message (same seat or another) any more than the one before it (fenced review r1 on #937).
+  const landed: { seq: number; emoji: string }[] = [];
+  let seq = 0;
+  const land = (agent: string, emoji: string): number => {
+    lastEmoji.set(agent, emoji);
+    lastAny = emoji;
+    landed.push({ seq: ++seq, emoji });
+    if (landed.length > 500) landed.splice(0, landed.length - 200);
+    return seq;
+  };
   const done = new Set<string>();                    // refs already decided (pass 1)
   const sameText = new Map<string, number>();        // agent + words -> when last taken
   const work = new Set<Promise<void>>();
@@ -198,31 +214,36 @@ export function startReactDecider(deps: ReactDeciderDeps): { stop: () => void; o
     if (!secret) recent.set(agent, [...tone, text].slice(-3));      // a flagged message never rides as context either
     if (off()) { log({ kind: 'decision', agent, ref: it.ref, outcome: 'off' }); return; }
     let d: Decision | null = null;
-    let why = '';
+    let why = '', error: string | undefined;
     if (secret) why = 'sensitive';                                   // never sent to a model: no reaction, decided here
     else {
       try { d = await deps.decide({ agent, text, recent: tone, lastEmoji: lastEmoji.get(agent) ?? null }); }
-      catch (e) { why = 'error'; log({ kind: 'decision', agent, ref: it.ref, outcome: 'error', error: String((e as any)?.message || e).slice(0, 120) }); }
+      catch (e) { why = 'error'; error = String((e as any)?.message || e).slice(0, 120); }
       if (!d && !why) why = 'no-answer';
     }
     const before = [lastEmoji.get(agent) ?? null, lastAny];
     const g = guard(d, text, before);
     const row = { kind: 'decision', pass: 1, agent, ref: it.ref, model: d?.model ?? null, model_ms: d?.ms ?? null,
       emoji: g.emoji, raw: d?.emoji ?? null, intent: d?.intent ?? null, confidence: d?.confidence ?? null,
-      guarded: g.guarded, why: g.why, frustrated: frustrated(text), fallback: why || null, len: text.length };
+      guarded: g.guarded, why: g.why, frustrated: frustrated(text), fallback: why || null, ...(error ? { error } : {}),
+      len: text.length };
     if (off()) { log({ ...row, outcome: 'off' }); return; }
-    if (!g.emoji) { log({ ...row, outcome: 'none' }); return; }    // the default: words only
+    if (!g.emoji) {                                                  // the default: words only
+      // An older reaction's hint, never used, must not tell the seat it reacted to THIS message (react_hint.py).
+      try { rmSync(lastPath(t.sid), { force: true }); } catch { /* the hint is a courtesy */ }
+      log({ ...row, outcome: 'none' });
+      return;
+    }
     if (current(agent, it.ref)) { log({ ...row, outcome: 'agent-already-reacted' }); return; }
     put(agent, it.ref, g.emoji);
-    lastEmoji.set(agent, g.emoji);
-    lastAny = g.emoji;
+    const mySeq = land(agent, g.emoji);
     const msgAt = Date.parse(it.ts) || pickedAt;
     log({ ...row, outcome: 'reacted', pickup_ms: now() - pickedAt, e2e_ms: now() - msgAt });
-    if (WORKING.has(g.emoji)) t.pending.set(it.ref, { text, emoji: g.emoji, at: now(), before });
+    if (WORKING.has(g.emoji)) t.pending.set(it.ref, { text, emoji: g.emoji, at: now(), before, seq: mySeq });
     hint(t, it.ref, g.emoji);
   }
 
-  async function pass2(t: Tail, ref: string, p: { text: string; emoji: string; before: (string | null)[] }): Promise<void> {
+  async function pass2(t: Tail, ref: string, p: Pending): Promise<void> {
     const agent = t.agent;
     if (off() || !t.reply) return;
     if (sensitive(p.text) || sensitive(t.reply)) { log({ kind: 'decision', pass: 2, agent, ref, outcome: 'sensitive-kept' }); return; }
@@ -230,14 +251,15 @@ export function startReactDecider(deps: ReactDeciderDeps): { stop: () => void; o
     let d: Decision | null = null;
     try { d = await deps.decide({ agent, text: p.text, recent: [], lastEmoji: null, reply: t.reply, current: p.emoji }); }
     catch { return; }
-    // Never the emoji he saw on the message before this one (the same rule as pass 1).
-    const swap = d?.emoji && OUTCOMES.has(d.emoji) && !p.before.includes(d.emoji) ? d.emoji : null;
+    // Never the emoji he saw before this message, nor one that landed after its reaction (this seat or another), and
+    // only with pass 1's confidence. Read after the await, so a swap that finished meanwhile counts.
+    const near = new Set([...p.before, ...landed.filter((x) => x.seq > p.seq).map((x) => x.emoji)]);
+    const swap = d?.emoji && OUTCOMES.has(d.emoji) && !near.has(d.emoji) && d.confidence >= MIN_CONFIDENCE ? d.emoji : null;
     const row = { kind: 'decision', pass: 2, agent, ref, model: d?.model, model_ms: d?.ms, raw: d?.emoji ?? null, from: p.emoji };
     if (!swap || swap === p.emoji) { log({ ...row, outcome: 'kept' }); return; }
     if (off() || current(agent, ref) !== p.emoji) { log({ ...row, outcome: 'changed-since' }); return; }
     put(agent, ref, swap);
-    if (lastEmoji.get(agent) === p.emoji) lastEmoji.set(agent, swap);   // still its newest reaction
-    if (lastAny === p.emoji) lastAny = swap;
+    land(agent, swap);                                   // the newest emoji he sees appear
     hint(t, ref, swap);
     log({ ...row, emoji: swap, outcome: 'swapped' });
   }
