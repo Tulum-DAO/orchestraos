@@ -454,10 +454,14 @@ def apply_register_answers(ledger, adapter):
 
 
 def _apply_one(ledger, adapter, acct, reg, e, rack_id, seq):
-    _, opt = adapter.request_answer(e["external_id"])
-    if opt is None:
-        return
+    status, opt = adapter.request_answer(e["external_id"])
     oid, rid = json.loads(e["payload_json"])["obligation"], e["external_id"]
+    if opt is None:
+        # Shaw dismissed the card: the row is dropped. Only his explicit dismiss ("discarded"); an expired
+        # or retired card never drops anything (gm msg_64eb5218).
+        if status == "discarded" and (acct.get(oid, path=reg) or {}).get("status") in ("open", "offered"):
+            acct.mark_dropped(oid, path=reg)
+        return
     if e["kind"] == "offer":
         row = acct.get(oid, path=reg) or {}
         key, action, item = _offer_dispatch(ledger, oid, row, rid)
@@ -504,6 +508,11 @@ def _offer_dispatch(ledger, oid, row, rid):
     if work is None:            # another source added the offer: its own words, to its owning agent
         seat = row.get("owning_agent") or "gm"
         work = (seat, row.get("offer") or row.get("what"), seat == "gm")
+    # The row's owner as it stands now (owners.route, or a hand re-route) wins over the seat frozen when
+    # the call was recorded, when it is a live seat other than gm (gm msg_64eb5218).
+    owner = row.get("owning_agent")
+    if owner and owner not in ("gm", work[0]) and seats.is_live(owner):
+        work = (owner, work[1], False)
     # ...decided on the first item of this row that is still undecided (a linked restatement is not).
     matched = [p for p in payloads if p.get("offer") and p["offer"] == row.get("offer")]
     for p in matched + [p for p in payloads if p not in matched]:
