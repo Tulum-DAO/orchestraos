@@ -140,6 +140,7 @@ class _Pane:
         self.no_field = False      # a menu that offers no notes field (no Notes line at all)
         self.prose = False         # an agent's "Notes:" text above the menu
         self.sticky = False        # Enter leaves the menu on screen
+        self.narrow = False        # an 80-column pane: a long note is drawn "Notes <head>…" over a bare ":"
 
     def text(self):
         if self.gone:
@@ -153,7 +154,11 @@ class _Pane:
                 if self.no_field:
                     continue
                 body = "press n to add notes" if not self.open else (self.typed or "Add notes on this design…")
-                line = line.split("Notes:")[0] + "Notes: " + body
+                col = line.split("Notes:")[0]
+                if self.narrow and len(body) > 40:
+                    out += [col + "Notes " + body[:44] + "…", col + ":"]
+                    continue
+                line = col + "Notes: " + body
             out.append(line)
         return (PROSE if self.prose else "") + "\n".join(out)
 
@@ -419,3 +424,39 @@ def test_the_field_is_the_last_notes_line_of_the_menu():
     i = next(k for k, line in enumerate(typed) if line.lstrip("❯ ").startswith("2. "))
     typed.insert(i + 1, "     Notes: an option description that starts like the field")
     assert G._notes_line("\n".join(typed)) == NOTE
+
+
+# ---------------- a long note in a narrow pane (web r120 e2e, card apr_fbc6f89d: unverified_note, no Enter) ----------------
+LONG = NOTE + " and make the border a little thicker too"
+
+
+def test_a_long_note_in_a_narrow_pane_is_read_as_the_field_on_the_real_screens():
+    """At 80 columns a note that no longer fits is drawn "Notes <head>…" with the colon alone below it."""
+    short, cut = _fixture("typed_narrow_short"), _fixture("typed_narrow")
+    longest = _fixture("typed_narrow_long")
+    assert G._notes_line(short) == NOTE
+    assert G._notes_line(cut) == "LAB note: darker, please and make the border…"
+    for screen in (cut, longest):
+        assert G._notes_field_open(screen) is True and G._notes_closed(screen) is False
+        assert G._note_on_screen(screen, LONG) is True
+    assert G._note_on_screen(cut, "something else entirely") is False
+
+
+def test_a_notes_word_without_the_colon_below_it_is_not_the_field():
+    """Only the drawn pair counts: a line starting "Notes " needs the bare colon right under it, in its column."""
+    typed = _fixture("typed_narrow").splitlines()
+    i = next(n for n, line in enumerate(typed) if line.lstrip().startswith("Notes "))
+    assert G._notes_line("\n".join(typed[:i + 1] + typed[i + 2:])) is None              # colon line gone
+    moved = typed[:i + 1] + [" " + typed[i + 1]] + typed[i + 2:]                         # colon in another column
+    assert G._notes_line("\n".join(moved)) is None
+    closed = _fixture("closed").splitlines()
+    j = next(n for n, line in enumerate(closed) if "Notes:" in line)
+    closed.insert(j + 1, "  Notes about the blue one")                                 # words below the field
+    assert G._notes_line("\n".join(closed)) == "press n to add notes"
+
+
+def test_a_long_note_in_a_narrow_pane_is_delivered(pane):
+    pane.narrow = True
+    ok, info = G.menu_resume_note("lab-seat", "2", LONG, expect_question=QUESTION)
+    assert ok is True and info.get("note") is True
+    assert pane.keys == ["Down", "n", ("-l", LONG), "Enter"]
