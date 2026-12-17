@@ -6347,17 +6347,25 @@ _NOTES_HINT = "press n to add notes"
 def _notes_line(pane_text):
     """The menu's own notes line: the text after "Notes:" on the LAST line that starts with it (spaces allowed) below
     the menu's first option row, box borders and spacing dropped. None when the menu shows no notes line. Text above
-    the menu (an agent's prose, a "Release notes:" question, a preview body inside the box) is never read."""
+    the menu (an agent's prose, a "Release notes:" question, a preview body inside the box) is never read.
+    A note too long for a narrow pane is drawn "Notes <head>…" with the colon alone on the next line, in the same
+    column (fixtures auq_notes_typed_narrow*); that pair is the field too, its head the text."""
     import re
     lines = (pane_text or "").splitlines()
     first = [i for i, line in enumerate(lines) if re.match(r"^\s*(?:\u276f\s*)?1\.\s", line)]
     if not first:
         return None
     found = None
-    for line in lines[first[-1]:]:
+    tail = lines[first[-1]:]
+    for i, line in enumerate(tail):
         m = re.match(r"^\s*Notes:(.*)$", line)
-        if m:
-            found = re.sub(r"\s+", " ", m.group(1).split("\u2502")[0]).strip()
+        if not m:
+            m = re.match(r"^(\s*)Notes (.*)$", line)
+            colon = tail[i + 1] if i + 1 < len(tail) else ""
+            if not m or colon.rstrip() != m.group(1) + ":":
+                continue
+            m = re.match(r"^\s*Notes (.*)$", line)
+        found = re.sub(r"\s+", " ", m.group(1).split("\u2502")[0]).strip()
     return found
 
 

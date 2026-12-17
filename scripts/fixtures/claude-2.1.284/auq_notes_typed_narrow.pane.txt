@@ -1,0 +1,24 @@
+  notes test: which color?", header "LAB color", multiSelect false, options:
+  {label "Red", description "the red one", preview "RED\nbox"}, {label "Blue",
+  description "the blue one", preview "BLUE\nbox"}. After the answer comes
+  back, print the exact tool result text you received, verbatim, and stop.
+
+────────────────────────────────────────────────────────────────────────────────
+ ☐ LAB color
+
+LAB notes test: which color?
+
+  1. Red                     ┌──────────────────────────────────────────┐
+❯ 2. Blue                    │ BLUE                                     │
+                             ├─── ✂ ─── 1 lines hidden ─────────────────┤
+                             └──────────────────────────────────────────┘
+
+                             Notes LAB note: darker, please and make the border…
+                             :
+
+────────────────────────────────────────────────────────────────────────────────
+  Chat about this
+
+Enter to select · ↑/↓ to navigate · n to add notes · ctrl+g to edit in Vim · Esc
+to cancel
+
