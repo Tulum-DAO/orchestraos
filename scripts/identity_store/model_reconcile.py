@@ -132,7 +132,8 @@ def _set_model_id(display, answered):
     m = _MODEL_ID.fullmatch(d)
     if m:
         return m.group(0)
-    a = re.fullmatch(r"claude-([a-z]+)-(\d+)(?:-(\d+))?(?:-\d{8})?", answered or "")
+    answered = re.sub(r"-\d{8}$", "", answered or "")
+    a = re.fullmatch(r"claude-([a-z]+)-(\d+)(?:-(\d+))?", answered)
     if not a:
         return None
     ver = a.group(2) + (f".{a.group(3)}" if a.group(3) else "")
@@ -143,8 +144,8 @@ def _set_model_id(display, answered):
 
 
 def explicit_switch(path, tail_bytes=TRANSCRIPT_TAIL_BYTES):
-    """The model id of the NEWEST `/model` switch in this transcript, once an assistant answered on it after the
-    line; None when there is none, it is not answered yet, or the answer is on another model."""
+    """(model id, line timestamp) of the NEWEST `/model` switch in this transcript, once an assistant answered on
+    it after the line; None when there is none, it is not answered yet, or the answer is on another model."""
     try:
         with open(str(path), "rb") as f:
             f.seek(0, os.SEEK_END)
@@ -165,7 +166,7 @@ def explicit_switch(path, tail_bytes=TRANSCRIPT_TAIL_BYTES):
         if o.get("type") == "assistant":
             m = (o.get("message") or {}).get("model")
             if answered is None and isinstance(m, str) and m and not m.startswith("<"):
-                answered = m
+                answered = re.sub(r"-\d{8}$", "", m)
             continue
         msg = o.get("message") or {}
         content = msg.get("content") if isinstance(msg, dict) else None
@@ -177,19 +178,64 @@ def explicit_switch(path, tail_bytes=TRANSCRIPT_TAIL_BYTES):
         if answered is None:
             return None                      # switched, not answered on yet: the next pass decides
         mid = _set_model_id(hit[-1], answered)
-        return mid if mid and _base(mid) == _base(answered) else None
+        return (mid, o.get("timestamp")) if mid and _base(mid) == _base(answered) else None
     return None
+
+
+def _transcript_path(sid):
+    """The NEWEST file for this sid (a sid can sit in two project dirs; find_transcript takes the first by name)."""
+    import glob
+    hits = glob.glob(os.path.join(os.path.expanduser("~/.claude/projects"), "*", f"{sid}.jsonl"))
+    if hits:
+        return max(hits, key=lambda h: os.path.getmtime(h))
+    try:
+        from scripts import sid_invariants as SI
+        return SI.find_transcript(sid)
+    except Exception:
+        return None
 
 
 def _switch_in_transcript(sid):
     if not sid:
         return None
-    try:
-        from scripts import sid_invariants as SI
-        path = SI.find_transcript(sid)
-    except Exception:
-        path = None
+    path = _transcript_path(sid)
     return explicit_switch(path) if path and os.path.exists(str(path)) else None
+
+
+def _gateway_switch_at(orchestra_dir, tmux):
+    """When the gateway last SWITCHED this session (agent-model-pending.json 'last', the same file the gateway
+    writes): a Set line older than that is not the seat's current pick (a stored sid lagging its pane)."""
+    p = os.environ.get("AGENT_MODEL_PENDING_FILE") or os.path.join(orchestra_dir, "state", "agent-model-pending.json")
+    try:
+        with open(p) as fh:
+            last = (json.load(fh).get("last") or {}).get(tmux) or {}
+    except (OSError, ValueError, AttributeError):
+        return None
+    return last.get("at") if last.get("outcome") == "switched" else None
+
+
+def _ts(iso):
+    from datetime import datetime
+    try:
+        return datetime.fromisoformat(str(iso).replace("Z", "+00:00")).timestamp()
+    except (TypeError, ValueError):
+        return None
+
+
+def adopt(stored, switch, gateway_at):
+    """The id to store from a transcript switch, or None. The full id counts ([1m] or not), but a 1M seat is
+    never moved to the 200k variant of the same model (not offered to seats: agent_model.NOT_FOR_SEATS)."""
+    if not switch:
+        return None
+    mid, at = switch
+    if mid == stored:
+        return None
+    if _base(mid) == _base(stored) and (stored or "").endswith("[1m]") and not mid.endswith("[1m]"):
+        return None
+    g, t = _ts(gateway_at), _ts(at)
+    if g is not None and (t is None or t <= g):
+        return None
+    return mid
 
 
 def reconcile(orchestra_dir, *, apply=False):
@@ -209,8 +255,9 @@ def reconcile(orchestra_dir, *, apply=False):
     for r in rows:
         if r["model"] not in UNKNOWN:
             if r["runtime"] == "claude" and r["status"] == "online":
-                m = _switch_in_transcript(r["session_id"])
-                if m and _base(m) != _base(r["model"]):
+                m = adopt(r["model"], _switch_in_transcript(r["session_id"]),
+                          _gateway_switch_at(orchestra_dir, r["tmux"] or r["root"]))
+                if m:
                     switched.append({"root": r["root"], "runtime": "claude", "model": m, "from": r["model"],
                                      "reason": "set-model-in-transcript"})
             continue

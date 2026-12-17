@@ -98,3 +98,41 @@ def test_a_green_switch_itself_follows_nothing(fleet):
     r = _put("dev-g2")
     assert r.status == 200 and "greens_following" not in _body(r)
     assert _pending("dev") is None
+
+
+def test_switching_the_blue_back_drops_the_greens_stale_pick(fleet):
+    """A->B queues B for a busy green; back to A before it ran: B must never be typed (review on #946)."""
+    fleet["det"].state["dev-g2"] = "working"
+    _put(model=NEW)
+    assert _pending("dev-g2")["model"] == NEW
+    fleet["cur"]["dev"] = NEW
+    _put(model=OLD)
+    assert _pending("dev-g2") is None
+    fleet["det"].state["dev-g2"] = "idle"
+    G._apply_pending_model_switches()
+    assert [m for _, m in fleet["typed"]] == [NEW, OLD]       # the blue twice, the green never
+
+
+def test_a_pick_waiting_on_a_green_that_was_promoted_follows_it_to_the_root(fleet):
+    """The promote renames '<root>-g<N>' to <root>: the same agent (same sids) gets the pick."""
+    fleet["det"].state["dev-g2"] = "working"
+    _put()
+    fleet["live"].discard("dev-g2")                           # promoted: the pane now answers as 'dev'
+    fleet["cur"]["dev"] = OLD
+    SIDS_BEFORE = dict(SIDS)
+    SIDS["dev"] = ["sid-green"]
+    try:
+        out = dict(G._apply_pending_model_switches())
+        assert out.get("dev-g2") == "carried to dev"
+        assert _pending("dev")["model"] == NEW and _pending("dev-g2") is None
+        out = dict(G._apply_pending_model_switches())
+        assert out.get("dev") == "switched"
+    finally:
+        SIDS.clear(); SIDS.update(SIDS_BEFORE)
+
+
+def test_a_vanished_green_whose_root_is_another_agent_is_closed(fleet):
+    fleet["det"].state["dev-g2"] = "working"
+    _put()
+    fleet["live"].discard("dev-g2")                           # gone; 'dev' still the old blue (other sids)
+    assert dict(G._apply_pending_model_switches()).get("dev-g2", "").startswith("failed")

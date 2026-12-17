@@ -149,14 +149,18 @@ def model_peers(conn, root: str, gid: int) -> list:
     """generation ids that must carry the same stored model as ``gid`` (gm msg_0900e7c2, 12-17: a model switch
     was lost at rotation). A stored model is what the NEXT spawn passes; a promote makes the green's real slot
     canonical, so a switch has to reach every row that can become canonical next:
-      - a write on the canonical root reaches each live green slot of that root (not promoted, not retired, a
-        later generation) and that slot's '<root>-g<N>' alias row: a green prewarmed before the switch would
-        otherwise bring the old model back at promote;
+      - a write on the canonical root reaches the newest live green slot of that root (not promoted, not
+        retired, a later generation) and that slot's '<root>-g<N>' alias row: a green prewarmed before the switch
+        would otherwise bring the old model back at promote;
       - a write on a green alias '<root>-g<N>' reaches the real (root, N) slot while it is still unpromoted.
     """
     peers = []
     m = _GREEN_ALIAS.match(root)
-    if m and conn.execute("SELECT 1 FROM lineages WHERE root=?", (m["base"],)).fetchone():
+    # An alias pseudo-lineage never rotates: its canonical is its generation 1. A lineage that only happens to end
+    # in -g<N> and has rotated on its own (ios-watch-dev-g18) is a seat, written like any other.
+    own = conn.execute("SELECT generation FROM generations WHERE id=?", (gid,)).fetchone()
+    if m and own is not None and own["generation"] == 1 and conn.execute(
+            "SELECT 1 FROM lineages WHERE root=?", (m["base"],)).fetchone():
         r = conn.execute(
             "SELECT g.id FROM generations g LEFT JOIN canonical k ON k.root=g.root AND k.generation_id=g.id "
             "WHERE g.root=? AND g.generation=? AND g.promoted_at IS NULL AND g.retired_at IS NULL "
@@ -164,12 +168,14 @@ def model_peers(conn, root: str, gid: int) -> list:
         if r is not None and r["id"] != gid:
             peers.append(r["id"])
         return peers
-    cur = conn.execute("SELECT generation FROM generations WHERE id=?", (gid,)).fetchone()
-    if cur is None:
+    if own is None:
         return peers
+    # Only the NEWEST live slot: the green a promote would take. An older slot never promoted nor retired is an
+    # orphan of an abandoned prewarm (grok-im-batch g2 since 12-03), not a seat to rewrite (review on #946).
     for r in conn.execute(
             "SELECT id, generation FROM generations WHERE root=? AND id!=? AND generation>? "
-            "AND promoted_at IS NULL AND retired_at IS NULL", (root, gid, cur["generation"])).fetchall():
+            "AND promoted_at IS NULL AND retired_at IS NULL ORDER BY generation DESC LIMIT 1",
+            (root, gid, own["generation"])).fetchall():
         peers.append(r["id"])
         alias = conn.execute("SELECT generation_id FROM canonical WHERE root=?",
                              (f"{root}-g{r['generation']}",)).fetchone()

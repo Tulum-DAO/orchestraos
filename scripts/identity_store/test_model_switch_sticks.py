@@ -118,7 +118,7 @@ from scripts.identity_store import model_reconcile as MR  # noqa: E402
 
 def _line(kind, **kw):
     if kind == "set":
-        return {"type": "user", "message": {"role": "user", "content":
+        return {"type": "user", "timestamp": kw.get("ts", "2026-12-17T03:00:00Z"), "message": {"role": "user", "content":
                 f"<local-command-stdout>Set model to {kw['display']}</local-command-stdout>"}}
     if kind == "answer":
         return {"type": "assistant", "message": {"model": kw["model"], "content": []}}
@@ -142,7 +142,8 @@ def _transcript(tmp_path, *rows):
 def test_an_answered_set_model_line_names_the_id(tmp_path, display, answered, want):
     p = _transcript(tmp_path, _line("answer", model="claude-opus-4-8"), _line("set", display=display),
                     _line("answer", model=answered))
-    assert MR.explicit_switch(p) == want
+    got = MR.explicit_switch(p)
+    assert (got[0] if got else None) == want
 
 
 def test_a_switch_not_yet_answered_on_is_not_taken(tmp_path):
@@ -164,7 +165,7 @@ def test_a_set_line_quoted_in_a_tool_result_is_not_a_switch(tmp_path):
 def test_only_the_newest_switch_counts(tmp_path):
     p = _transcript(tmp_path, _line("set", display=NEW), _line("answer", model="claude-opus-5-5"),
                     _line("set", display=OLD), _line("answer", model="claude-opus-4-8"))
-    assert MR.explicit_switch(p) == OLD
+    assert MR.explicit_switch(p)[0] == OLD
 
 
 def _reconcile_seed(tmp_path, monkeypatch, transcript):
@@ -176,6 +177,7 @@ def _reconcile_seed(tmp_path, monkeypatch, transcript):
     ids = _seed(conn)
     conn.close()
     monkeypatch.setattr(MR, "_switch_in_transcript", lambda sid: MR.explicit_switch(transcript) if sid == "s2" else None)
+    monkeypatch.setenv("AGENT_MODEL_PENDING_FILE", str(tmp_path / "pending.json"))
     writes = []
     monkeypatch.setattr(MR.identity_writer, "update_session", lambda d, root, f: writes.append((root, f)) or True)
     monkeypatch.setattr(MR.identity_writer, "project_now", lambda d: True)
@@ -195,3 +197,64 @@ def test_reconcile_leaves_a_seat_already_on_its_stored_model(tmp_path, monkeypat
     t = _transcript(tmp_path, _line("set", display=OLD), _line("answer", model="claude-opus-4-8"))
     od, _, writes = _reconcile_seed(tmp_path, monkeypatch, t)
     assert MR.reconcile(od, apply=True)["switched"] == [] and writes == []
+
+
+def test_a_dated_answer_matches_its_typed_id(tmp_path):
+    p = _transcript(tmp_path, _line("set", display="claude-sonnet-5-5"),
+                    _line("answer", model="claude-sonnet-5-5-20261101"))
+    assert MR.explicit_switch(p)[0] == "claude-sonnet-5-5"
+
+
+@pytest.mark.parametrize("stored,switch,gw_at,want", [
+    (OLD, (NEW, "2026-12-17T03:00:00Z"), None, NEW),
+    ("claude-opus-5-5", (NEW, "2026-12-17T03:00:00Z"), None, NEW),          # 200k -> 1M: taken (full id)
+    (NEW, ("claude-opus-5-5", "2026-12-17T03:00:00Z"), None, None),          # 1M -> 200k: never for a seat
+    (NEW, (NEW, "2026-12-17T03:00:00Z"), None, None),
+    (OLD, (NEW, "2026-12-17T03:00:00Z"), "2026-12-17T03:05:00+00:00", None),  # the gateway switched later
+    (OLD, (NEW, "2026-12-17T03:10:00Z"), "2026-12-17T03:05:00+00:00", NEW),
+    (OLD, (NEW, None), "2026-12-17T03:05:00+00:00", None),                   # undated vs a gateway record
+])
+def test_adopt(stored, switch, gw_at, want):
+    assert MR.adopt(stored, switch, gw_at) == want
+
+
+def test_reconcile_skips_a_set_line_older_than_the_gateways_last_switch(tmp_path, monkeypatch):
+    t = _transcript(tmp_path, _line("set", display=NEW, ts="2026-12-17T03:00:00Z"), _line("answer", model="claude-opus-5-5"))
+    od, _, writes = _reconcile_seed(tmp_path, monkeypatch, t)
+    (tmp_path / "pending.json").write_text(json.dumps({"pending": {}, "last": {
+        ROOT: {"model": OLD, "at": "2026-12-17T03:30:00+00:00", "outcome": "switched"}}}))
+    assert MR.reconcile(od, apply=True)["switched"] == [] and writes == []
+
+
+# --- review on #946: orphan slots, look-alike lineages, the real lookup -------------------------------------------
+def test_an_orphan_older_green_slot_is_never_rewritten(c):
+    ids = _seed(c)
+    newer = _gen(c, ROOT, 4)
+    c.commit()
+    shims.sessions_update(c, ROOT, {"model": NEW})
+    assert _model(c, newer) == NEW and _model(c, ids["slot"]) == OLD
+
+
+def test_a_rotated_lineage_named_like_an_alias_is_a_seat(c):
+    """'seat-g3' that rotated on its own (gen 2 canonical) is written like any seat, never mapped to 'seat'."""
+    ids = _seed(c)
+    c.execute("UPDATE generations SET promoted_at='t5' WHERE id=?", (ids["alias"],))
+    g2 = _gen(c, f"{ROOT}-g3", 2, sid="s3b", promoted="t6")
+    c.execute("UPDATE canonical SET generation_id=? WHERE root=?", (g2, f"{ROOT}-g3"))
+    c.commit()
+    shims.sessions_update(c, f"{ROOT}-g3", {"model": NEW})
+    assert _model(c, g2) == NEW and _model(c, ids["slot"]) == OLD
+
+
+def test_green_alias_sessions_reads_the_newest_live_slot(tmp_path, monkeypatch):
+    from scripts.identity_store import identity_writer
+    monkeypatch.setenv("IDENTITY_STORE_CUTOVER", "1")
+    (tmp_path / "state").mkdir()
+    dbp = os.path.join(tmp_path, "state", "orchestra-registry.db")
+    orchestra_db.init_db(dbp)
+    conn = orchestra_db.get_connection(dbp)
+    _seed(conn)
+    conn.close()
+    assert identity_writer.green_alias_sessions(str(tmp_path), ROOT) == [f"{ROOT}-g3"]
+    assert identity_writer.green_alias_sessions(str(tmp_path), f"{ROOT}-g3") == []
+    assert identity_writer.green_alias_sessions(str(tmp_path), "nope") == []

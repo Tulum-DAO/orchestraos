@@ -9858,6 +9858,12 @@ def _follow_green_panes(root, model, by):
             with _model_switch_lock(g, MODEL_SWITCH_PASS_LOCK_WAIT_S):
                 _, gmeta, _, gcurrent = _seat_for_session(g)
                 if gcurrent == model:
+                    # Already on it. A pick queued for it by an EARLIER blue switch (A->B, then back to A while the
+                    # green was busy) would otherwise type B later and put the seat on B at promote (review #946).
+                    stale = AMP.get(AMP.state_path(ORCH_DIR), g)
+                    if stale and stale.get("model") != model:
+                        AMP.cancel(AMP.state_path(ORCH_DIR), g)
+                        log.info(f"AGENT-MODEL {g} green of {root}: queued {stale.get('model')} dropped, on {model}")
                     continue
                 sids = _seat_session_ids(g, gmeta)
                 if not sids:
@@ -9929,6 +9935,31 @@ def _settle_applied_unrecorded(f, session):
 _SWITCH_TERMINAL_STATES = {"stopped", "crashed", "offline"}
 
 
+def _carry_pick_across_promote(f, session, e):
+    """A green's pick ('<root>-g<N>') whose pane was promoted while it waited: the promote renames the tmux
+    session to <root>. The same agent (EXACTLY the identity recorded) now answers there, so the pick moves to
+    that name and the next pass applies it; else the promoted pane would run the old model for a whole
+    generation (review on #946). Returns the new name, or None."""
+    from scripts import agent_model_pending as AMP
+    m = re.match(r"^(?P<base>.+)-g\d+$", session)
+    if not m or m["base"] not in _tmux_session_names() or not e.get("sids"):
+        return None
+    try:
+        _, meta, _, current = _seat_for_session(m["base"])
+        if set(_seat_session_ids(m["base"], meta) or ()) != set(e["sids"]):
+            return None
+        if AMP.get(f, m["base"]):
+            return None                # the seat has a pick of its own: the newer one stands
+        AMP.put(f, m["base"], e["model"], current=current, sids=list(e["sids"]), by=e.get("by"),
+                effort=e.get("effort"))
+        AMP.cancel(f, session)
+    except Exception as ex:  # noqa: BLE001 — closed as gone below, said in the log
+        log.error(f"agent-model: carrying {session}'s pick to {m['base']} failed: {ex!r}")
+        return None
+    log.info(f"AGENT-MODEL {session} promoted to {m['base']}: pick {e['model']} carried")
+    return m["base"]
+
+
 def _apply_pending_one(f, session, now):
     """Apply or close one session's pick, under its switch lock (held by the caller). The pick is
     re-read here, so one the operator cancelled or replaced meanwhile is never typed. Returns the
@@ -9958,6 +9989,9 @@ def _apply_pending_one(f, session, now):
             AMP.mark_reported(f, session, since)
         return None
     if session not in _tmux_session_names():
+        carried = _carry_pick_across_promote(f, session, e)
+        if carried:
+            return f"carried to {carried}"
         return close("failed", "the agent is no longer running")
     st = (_agent_status().get_agent_status(session) or {}).get("state")
     if st in _SWITCH_TERMINAL_STATES:

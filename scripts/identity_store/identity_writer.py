@@ -229,7 +229,7 @@ def swap_generation(orchestra_dir, root, green, blue_generation_id=None,
 
 
 def green_alias_sessions(orchestra_dir, root) -> list:
-    """tmux sessions of the live green panes prewarmed for ``root``: the '<root>-g<N>' alias of each slot not yet
+    """tmux session of the live green pane prewarmed for ``root``: the '<root>-g<N>' alias of its newest slot not yet
     promoted or retired, a later generation than the canonical. A model switch on the blue is queued for each of
     them too (gm msg_0900e7c2), so the pane that is promoted runs the model the seat was switched to. [] when the
     cutover is off or the root has no canonical row."""
@@ -242,8 +242,9 @@ def green_alias_sessions(orchestra_dir, root) -> list:
         if cur is None:
             return []
         out = []
+        # The newest live slot only, as shims.model_peers: an older unpromoted, unretired slot is an orphan.
         for r in conn.execute("SELECT generation FROM generations WHERE root=? AND generation>? "
-                              "AND promoted_at IS NULL AND retired_at IS NULL ORDER BY generation",
+                              "AND promoted_at IS NULL AND retired_at IS NULL ORDER BY generation DESC LIMIT 1",
                               (root, cur["generation"])).fetchall():
             a = conn.execute("SELECT tmux_session FROM canonical WHERE root=?",
                              (f"{root}-g{r['generation']}",)).fetchone()
