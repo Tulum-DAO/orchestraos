@@ -7043,6 +7043,19 @@ def _own_words_field_has_keys(pane_text):
         return False
 
 
+def _row_holds_words(menu, target_n, text):
+    """The own-words row itself (option `target_n` of the current part) shows the words' head, and is no longer the
+    "Type something." placeholder. Any other row matching ("No" in "No map") is not evidence."""
+    needle = " ".join((text or "").split())[:24].lower()
+    if not needle or not isinstance(menu, dict):
+        return False
+    part = (menu.get("parts") or [None])[0]
+    opts = (part or {}).get("options") or menu.get("options") or []
+    row = next((o for o in opts if isinstance(o, dict) and str(o.get("n")) == str(target_n)), None)
+    label = " ".join(str((row or {}).get("label", "")).split()).lower()
+    return bool(row) and label.rstrip(".") not in _FREE_TEXT_CLASSES and needle in label
+
+
 def _type_single_select_own_words(pi, target_n, text, *, read_fn, key_fn, type_fn, pane_fn, settle_s):
     """Own words for ONE single-select part (Claude Code 2.1.284, lab 2026-12-17, after a live
     card declined): the cursor on the "Type something." row IS the field, so the words are typed straight in, and
@@ -7050,6 +7063,11 @@ def _type_single_select_own_words(pi, target_n, text, *, read_fn, key_fn, type_f
     whole AskUserQuestion ("User declined to answer questions"), and the typing then lands in the seat's composer:
     so no Enter is pressed before the words, and nothing is typed until the footer shows the field has the keys."""
     import time as _time
+    first = read_fn()
+    if isinstance(first, dict) and (first.get("part_count") or 1) < 2:
+        # One question: the commit Enter would SUBMIT the menu, not move to a next part. Answered over the card's
+        # own route (a pick or words for one question), never this replay.
+        return False, {"reason": "single_part_own_words", "phase": f"freetext{pi}"}
     ok, info = _nav_cursor_to(target_n, read_fn=read_fn, key_fn=key_fn, settle_s=settle_s)
     if not ok:
         return False, {**info, "phase": f"nav_freetext{pi}"}
@@ -7064,7 +7082,7 @@ def _type_single_select_own_words(pi, target_n, text, *, read_fn, key_fn, type_f
     menu = read_fn()
     if not isinstance(menu, dict):
         return False, {"reason": "menu_gone", "phase": f"post_type{pi}"}
-    if _cursor_n(menu) != target_n or not _free_text_value_present(menu, text):
+    if _cursor_n(menu) != target_n or not _row_holds_words(menu, target_n, text):
         return False, {"reason": "free_text_not_ingested", "phase": f"post_type{pi}"}
     q_before = _q_norm(menu.get("question"))
     if not key_fn("Enter"):
@@ -7075,10 +7093,11 @@ def _type_single_select_own_words(pi, target_n, text, *, read_fn, key_fn, type_f
     if not isinstance(menu, dict):
         return False, {"reason": "menu_gone", "phase": f"post_commit{pi}"}
     _ts = menu.get("tab_state") if isinstance(menu.get("tab_state"), list) else []
-    tab_answered = pi < len(_ts) and isinstance(_ts[pi], dict) and _ts[pi].get("answered") is True
+    # Only an explicit unanswered marker counts against it; an ambiguous one (None) is not asserted, as at confirm.
+    tab_unanswered = pi < len(_ts) and isinstance(_ts[pi], dict) and _ts[pi].get("answered") is False
     moved_on = (_menu_is_confirm(menu) or _menu_on_submit_tab(menu)
                 or (menu.get("part_index") or 0) != pi or _q_norm(menu.get("question")) != q_before)
-    if not moved_on or (_ts and not tab_answered):
+    if not moved_on or tab_unanswered:
         # Still on this part, or its tab still reads unanswered: the words did not answer it.
         return False, {"reason": "own_words_not_committed", "phase": f"post_commit{pi}"}
     return True, {"free_text_n": target_n, "committed": True, "commit_key": "Enter"}
@@ -7461,6 +7480,19 @@ def menu_batch_submit(session, *, answers, armed=False, read_fn=None, key_fn=Non
     type_fn = type_fn or (
         lambda txt: _tmux("send-keys", "-t", _st(session), "-l", txt).returncode == 0)
     pane_fn = pane_fn or (lambda: _session_pane_text(session))
+    # Keys that can ANSWER something (Enter, a digit, typed text). Arrows only move; a refusal with none of these
+    # left the menu as it was, and only such a refusal may send the card back to the person (durable_first step 5).
+    _answering = [0]
+    _key_fn, _type_fn = key_fn, type_fn
+
+    def key_fn(k):
+        if k == "Enter" or str(k).isdigit():
+            _answering[0] += 1
+        return _key_fn(k)
+
+    def type_fn(txt):
+        _answering[0] += 1
+        return _type_fn(txt)
     # SHAPE-GATE FIRST: before the family probe, before the lock, before any read --
     # a malformed ns must cost ZERO keypresses on either menu family.
     answers, _bad_ns = _normalize_ns(answers)
@@ -7650,6 +7682,11 @@ def menu_batch_submit(session, *, answers, armed=False, read_fn=None, key_fn=Non
                     if want:
                         return False, {"reason": "own_words_and_pick_on_single_select", "part": pi,
                                        "phase": f"text{pi}"}
+                    if "\n" in text or "\r" in text:
+                        # The field is one line, and a typed line break could commit part of the words and type the
+                        # rest onto the next part: the words go in as one line, and the review must show that line.
+                        text = " ".join(text.split())
+                        expected[pi]["text"] = text
                     ok, info = _type_single_select_own_words(
                         pi, ft_n, text, read_fn=read_fn, key_fn=key_fn, type_fn=type_fn,
                         pane_fn=pane_fn, settle_s=settle_s)
@@ -7746,7 +7783,10 @@ def menu_batch_submit(session, *, answers, armed=False, read_fn=None, key_fn=Non
         return False, {"reason": "unverified_submit", "phase": "submit"}
 
     with _session_send_lock(session):
-        return _run()
+        ok, info = _run()
+    if not ok and isinstance(info, dict):
+        info = {**info, "answer_keys": _answering[0]}
+    return ok, info
 
 
 # --- condition-6: DURABLE-FIRST multi-part SUBMIT (Bug-3 answer-loss fix) ------
@@ -7939,6 +7979,17 @@ BATCH_NOT_SENT = ("Not sent: the agent's screen didn't match your answer, so not
                   "Tap your answer again.")
 
 
+def _anchor_menu_up(session, row):
+    """The card's OWN menu is on the seat's screen: the question up now is one of the anchor's part questions. Another
+    menu (the agent asked something new) or none is not the card's menu."""
+    menu = _current_menu(session)
+    if not isinstance(menu, dict):
+        return False
+    a = _q_norm(menu.get("question"))
+    return bool(a) and any(b and (a in b or b in a)
+                           for b in (_q_norm(q) for q in _anchor_expect_questions(row).values()))
+
+
 def _log_batch_not_sent(row, reason, sinfo):
     """One answer-telemetry line for a batch that went back to the person (lane menu_batch_replay)."""
     try:
@@ -8108,12 +8159,12 @@ def durable_first_batch_submit(session, answers, *, store, armed=False,
     #    best-effort inject into from_agent's live head) and return SUCCESS-WITH-
     #    NOTICE so the client shows "answer landed, the agent will process it".
     delivery = sinfo.get("reason", "not_delivered")
-    if delivery != "menu_gone":
+    if delivery != "menu_gone" and sinfo.get("answer_keys") == 0:
         # The replay stopped with the agent's menu still up and nothing submitted (gm msg_855ab22d, Shaw 12-17): the
         # card waits again, in plain words, for a re-tap. Never a digest typed into the seat while its menu is open,
         # never words left in a composer. A menu that has left the screen keeps the durable delivery below.
         try:
-            still_up = (menu_open_fn or (lambda: isinstance(_current_menu(session), dict)))()
+            still_up = (menu_open_fn or (lambda: _anchor_menu_up(session, row)))()
         except Exception:  # noqa: BLE001 -- an unread screen keeps the durable delivery
             still_up = False
         if still_up and store.return_to_pending(row["id"], row.get("answered_at"), notice=BATCH_NOT_SENT):

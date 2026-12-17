@@ -44,7 +44,7 @@ SESSION = "lab-seat"
 class SingleAUQ:
     """Three single-choice questions, as Claude Code 2.1.284 draws and drives them."""
 
-    def __init__(self, hint=True):
+    def __init__(self, hint=True, lose_typing=False):
         self.pi, self.cursor = 0, 1
         self.answers = {}                  # part -> label or own words
         self.field = {0: "", 1: "", 2: ""}  # own-words row text per part
@@ -53,6 +53,7 @@ class SingleAUQ:
         self.submitted = None
         self.composer = ""
         self.hint = hint                   # False: a build whose footer never says the row holds the keys
+        self.lose_typing = lose_typing     # True: tmux takes the text but the row never shows it
         self.sent = []
 
     def _ft(self):
@@ -146,7 +147,7 @@ class SingleAUQ:
         self.sent.append(("type", text))
         if self.declined or self.submitted is not None:
             self.composer += text
-        elif self.cursor == self._ft():
+        elif self.cursor == self._ft() and not self.lose_typing:
             self.field[self.pi] += text
         return True
 
@@ -202,6 +203,34 @@ def test_a_row_that_does_not_hold_the_keys_is_refused_before_anything_is_typed()
     assert not pane.declined and pane.composer == "" and pane.read() is not None
 
 
+def test_short_words_that_match_another_option_are_not_taken_as_typed():
+    """"No" is inside "No map": the evidence is the own-words row itself, so lost typing never gets the Enter that
+    would decline the menu."""
+    pane = SingleAUQ(lose_typing=True)
+    ok, info = _replay(pane, [{"part": 0, "ns": [], "text": "No"}, {"part": 1, "ns": ["2"]}, {"part": 2, "ns": ["2"]}])
+    assert not ok and info["reason"] == "free_text_not_ingested", info
+    assert "Enter" not in pane.sent and not pane.declined and pane.composer == ""
+
+
+def test_a_line_break_in_the_words_goes_in_as_one_line():
+    pane = SingleAUQ()
+    ok, info = _replay(pane, [{"part": 0, "ns": ["2"]}, {"part": 1, "ns": [], "text": "first line\nsecond line"},
+                              {"part": 2, "ns": ["2"]}])
+    assert ok, info
+    assert pane.submitted[1] == "first line second line" and pane.composer == ""
+
+
+def test_a_one_question_menu_is_refused_before_any_key():
+    menu = {"question": "Q?", "part_count": 1, "part_index": 0, "options": [
+        {"n": "1", "label": "A"}, {"n": "2", "label": "Type something.", "input_kind": "free_text"}],
+        "parts": [{"index": 0, "options": [{"n": "1", "label": "A"},
+                                            {"n": "2", "label": "Type something.", "input_kind": "free_text"}]}]}
+    sent = []
+    ok, info = G._type_single_select_own_words(0, "2", WORDS, read_fn=lambda: menu, key_fn=sent.append,
+                                               type_fn=sent.append, pane_fn=lambda: "", settle_s=0)
+    assert not ok and info["reason"] == "single_part_own_words" and sent == [], info
+
+
 def test_own_words_and_a_pick_on_one_single_choice_part_are_refused():
     pane = SingleAUQ()
     ok, info = _replay(pane, [{"part": 0, "ns": ["1"], "text": WORDS}, {"part": 1, "ns": ["2"]},
@@ -226,12 +255,12 @@ def store(tmp_path):
     return s
 
 
-def _durable(store, pane, menu_open):
+def _durable(store, pane, menu_open, answers=None):
     fallback = []
     replay = lambda session, *, answers, armed, **kw: G.menu_batch_submit(
         session, answers=answers, armed=armed, read_fn=pane.read, key_fn=pane.key, type_fn=pane.type,
         pane_fn=pane.pane, settle_s=0, **kw)
-    answers = [{"part": 0, "ns": [], "text": WORDS}, {"part": 1, "ns": ["2"]}, {"part": 2, "ns": ["2"]}]
+    answers = answers or [{"part": 0, "ns": [], "text": WORDS}, {"part": 1, "ns": ["2"]}, {"part": 2, "ns": ["2"]}]
     ok, info = G.durable_first_batch_submit(SESSION, answers, store=store, armed=True, submit_fn=replay,
                                             resume_fn=lambda row, a: fallback.append(a),
                                             menu_open_fn=lambda: menu_open)
@@ -252,6 +281,36 @@ def test_a_refused_replay_whose_menu_left_keeps_the_durable_delivery(store):
     ok, info, fallback = _durable(store, pane, menu_open=False)
     assert ok and "not_sent" not in info and len(fallback) == 1, info
     assert store.get(info["id"])["status"] == "answered"
+
+
+def test_a_refusal_after_a_part_was_answered_keeps_the_durable_delivery(store):
+    """Part 1's words went in and moved the menu on; part 2 is then refused (no own-words row on that screen). The
+    menu is half answered, so a re-tap could never replay it: the card is not sent back, the durable path runs."""
+    pane = SingleAUQ()
+    real_read = pane.read
+
+    def read():
+        m = real_read()
+        if isinstance(m, dict) and pane.pi == 1:      # part 2 drawn without its own-words row
+            m = {**m, "options": [o for o in m["options"] if o.get("n") != "4"],
+                 "parts": [{**m["parts"][0], "options": [o for o in m["parts"][0]["options"] if o.get("n") != "4"]}]}
+        return m
+    pane.read = read
+    answers = [{"part": 0, "ns": [], "text": WORDS}, {"part": 1, "ns": [], "text": "patients please"},
+               {"part": 2, "ns": ["2"]}]
+    ok, info, fallback = _durable(store, pane, menu_open=True, answers=answers)
+    assert ok and "not_sent" not in info and len(fallback) == 1, info
+    assert info["replay"]["answer_keys"] > 0 and store.get(info["id"])["status"] == "answered"
+
+
+def test_the_default_menu_check_needs_the_cards_own_menu(monkeypatch):
+    row = {"menu": MENU}
+    monkeypatch.setattr(G, "_current_menu", lambda s: {"question": "Something else the agent asked?"})
+    assert G._anchor_menu_up(SESSION, row) is False
+    monkeypatch.setattr(G, "_current_menu", lambda s: {"question": PARTS[1][1]})
+    assert G._anchor_menu_up(SESSION, row) is True
+    monkeypatch.setattr(G, "_current_menu", lambda s: None)
+    assert G._anchor_menu_up(SESSION, row) is False
 
 
 def test_a_delivered_replay_resumes_the_card(store):
