@@ -1103,6 +1103,17 @@ export function writeInOf(raw: unknown): { n: string; text: string } | null | 'b
   return { n: num, text };
 }
 
+/** A pick's note ({key, note}): one line typed into the option's own notes field on a Claude preview menu (the gateway
+ *  replays it with the card's note path, fail-closed). The gateway's own rule (note_is_one_line): some words, no control
+ *  character, no line or paragraph separator; plus no NUL or lone surrogate, which tmux cannot type. null = none. */
+export function noteOf(raw: unknown): string | null | 'bad' {
+  if (raw === undefined || raw === null) return null;
+  if (typeof raw !== 'string' || !raw.trim() || raw.length > WRITE_IN_MAX) return 'bad';
+  if (/[\x00-\x1f\x7f-\x9f\u2028\u2029]/.test(raw)) return 'bad';
+  if (/[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(raw)) return 'bad';
+  return raw;
+}
+
 /** Who answers a menu from the dashboard, as the gateway records it (by + surface web): this API holds the fleet bearer,
  *  which names no person, so the request says who (X-Actor operator:web:<user>, as deliver-now does). A name that is
  *  not printable ASCII is left out whole: fetch refuses a header value above U+00FF (a name must never cost the answer),
@@ -1122,14 +1133,16 @@ export function menuWasAnswered(r: { status: number; body: any }): boolean {
 }
 
 async function gatewayKey(session: string, key: string, confirm: boolean, expect: MenuExpect | null, actor: string,
-                          answer?: 'dismiss', text?: string): Promise<{ status: number; body: any }> {
+                          answer?: 'dismiss', text?: string, note?: string): Promise<{ status: number; body: any }> {
   const token = readGatewayToken();
   if (!token) throw new Error('gateway token unavailable');
   const resp = await fetch(`${GATEWAY_URL}/agent-key`, {
     method: 'POST',
     headers: { 'Authorization': `Bearer ${token}`, 'Content-Type': 'application/json', 'X-Actor': actor },
-    body: JSON.stringify({ session, key, confirm, ...(expect ? { expect } : {}), ...(answer ? { answer } : {}), ...(text ? { text } : {}) }),
-    signal: AbortSignal.timeout(10000),
+    body: JSON.stringify({ session, key, confirm, ...(expect ? { expect } : {}), ...(answer ? { answer } : {}), ...(text ? { text } : {}),
+      ...(note ? { note } : {}) }),
+    // a note is replayed step by step (arrows, n, the words, Enter, each verified): give it longer than a digit
+    signal: AbortSignal.timeout(note ? 30000 : 10000),
   });
   const body: any = await resp.json().catch(() => ({}));
   return { status: resp.status, body };
@@ -1429,6 +1442,9 @@ router.post('/:id/agent-key', async (req: Request, res: Response) => {
   if (writeIn === 'bad') { res.status(400).json({ error: 'write_in must be {n: 1-9, text: non-blank, <= 2000 chars}' }); return; }
   if (writeIn && (key || dismiss)) { res.status(400).json({ error: 'key and write_in are exclusive' }); return; }
   if (!key && !dismiss && !writeIn) { res.status(400).json({ error: 'key required' }); return; }
+  const note = noteOf((req.body || {}).note);
+  if (note === 'bad') { res.status(400).json({ error: 'note must be one line of text, <= 2000 chars' }); return; }
+  if (note && (writeIn || dismiss)) { res.status(400).json({ error: 'a note goes with a key, not with write_in or dismiss' }); return; }
   const expect = menuExpectOf((req.body || {}).expect);
   if (expect === 'bad') { res.status(400).json({ error: 'expect must be {question, context?} strings' }); return; }
 
@@ -1457,7 +1473,8 @@ router.post('/:id/agent-key', async (req: Request, res: Response) => {
     // no name at all is no name (never changedBy's 'unknown').
     const actor = menuAnswerActor(tailscaleLogin(req) ?? principal(req)?.username);
     const r = writeIn ? await gatewayKey(session, writeIn.n, !!confirm, expect, actor, undefined, writeIn.text)
-      : await gatewayKey(session, dismiss ? '' : String(key), !!confirm, expect, actor, dismiss ? 'dismiss' : undefined);
+      : await gatewayKey(session, dismiss ? '' : String(key), !!confirm, expect, actor, dismiss ? 'dismiss' : undefined,
+        undefined, note ?? undefined);
     // The gateway took the answer: the menu leaves the feed now, not after the gateway's next sweep. A dry run (a
     // respond with armed:false) typed nothing, so its menu stays.
     if (menuWasAnswered(r)) noteMenuAnswered(session);
