@@ -16,6 +16,7 @@ not write them directly; they call these shims, which write the DB.
 import json
 import logging
 import os
+import re
 
 from scripts.identity_store import orchestra_db
 
@@ -139,6 +140,44 @@ def registry_update(conn, root: str, fields: dict, now: str = None,
     return {"root": root, "updated": updated}
 
 
+# A green's tmux alias '<root>-g<N>' carries its own pseudo-lineage (canonical row keyed by the alias). The row
+# that becomes canonical at promote is the real (root, N) generation.
+_GREEN_ALIAS = re.compile(r"^(?P<base>.+)-g(?P<gen>\d+)$")
+
+
+def model_peers(conn, root: str, gid: int) -> list:
+    """generation ids that must carry the same stored model as ``gid`` (gm msg_0900e7c2, 12-17: a model switch
+    was lost at rotation). A stored model is what the NEXT spawn passes; a promote makes the green's real slot
+    canonical, so a switch has to reach every row that can become canonical next:
+      - a write on the canonical root reaches each live green slot of that root (not promoted, not retired, a
+        later generation) and that slot's '<root>-g<N>' alias row: a green prewarmed before the switch would
+        otherwise bring the old model back at promote;
+      - a write on a green alias '<root>-g<N>' reaches the real (root, N) slot while it is still unpromoted.
+    """
+    peers = []
+    m = _GREEN_ALIAS.match(root)
+    if m and conn.execute("SELECT 1 FROM lineages WHERE root=?", (m["base"],)).fetchone():
+        r = conn.execute(
+            "SELECT g.id FROM generations g LEFT JOIN canonical k ON k.root=g.root AND k.generation_id=g.id "
+            "WHERE g.root=? AND g.generation=? AND g.promoted_at IS NULL AND g.retired_at IS NULL "
+            "AND k.root IS NULL", (m["base"], int(m["gen"]))).fetchone()
+        if r is not None and r["id"] != gid:
+            peers.append(r["id"])
+        return peers
+    cur = conn.execute("SELECT generation FROM generations WHERE id=?", (gid,)).fetchone()
+    if cur is None:
+        return peers
+    for r in conn.execute(
+            "SELECT id, generation FROM generations WHERE root=? AND id!=? AND generation>? "
+            "AND promoted_at IS NULL AND retired_at IS NULL", (root, gid, cur["generation"])).fetchall():
+        peers.append(r["id"])
+        alias = conn.execute("SELECT generation_id FROM canonical WHERE root=?",
+                             (f"{root}-g{r['generation']}",)).fetchone()
+        if alias is not None and alias["generation_id"] not in (gid, r["id"]):
+            peers.append(alias["generation_id"])
+    return peers
+
+
 def sessions_update(conn, root: str, fields: dict, now: str = None,
                    full_record=None) -> dict:
     """DB shim behind sessions-update.py — write session fields for a lineage's
@@ -171,6 +210,10 @@ def sessions_update(conn, root: str, fields: dict, now: str = None,
                 conn.execute(f"UPDATE generations SET {cols} WHERE id=?",
                              (*mutable.values(), gid))
                 updated += list(mutable)
+                if "model" in mutable:
+                    for peer in model_peers(conn, root, gid):
+                        conn.execute("UPDATE generations SET model=? WHERE id=?", (mutable["model"], peer))
+                        updated.append(f"model@{peer}")
             if full_record is not None:
                 upsert_document(conn, "agent-sessions.json", "session", root,
                                 full_record)

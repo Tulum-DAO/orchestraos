@@ -298,6 +298,7 @@ def gw(monkeypatch, tmp_path):
                                                          (200, {"ok": True, "model": kw["model"], "switching": "switched"})))
     import identity_store.identity_writer as IW
     monkeypatch.setattr(IW, "update_session", lambda d, root, f: seen["stored"].append((root, f)) or True)
+    monkeypatch.setattr(IW, "green_alias_sessions", lambda d, root: [])   # never the live registry
     return seen
 
 

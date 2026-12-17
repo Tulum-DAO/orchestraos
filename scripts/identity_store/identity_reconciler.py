@@ -788,7 +788,8 @@ def run_pass(orchestra_dir, *, apply=False, local_machine="vps", wal_dir=None,
     model_rep = model_reconcile.reconcile(orchestra_dir, apply=apply)
     report["model"] = {"resolved_count": len(model_rep["resolved"]),
                        "unresolved_count": len(model_rep["unresolved"]),
-                       "services_set_na": len(model_rep["services"])}
+                       "services_set_na": len(model_rep["services"]),
+                       "switched": model_rep.get("switched", [])}
 
     # STEP 5 — cross-file (session doc vs canonical status).
     doc_rep = session_doc_reconcile.reconcile(orchestra_dir, apply=apply)

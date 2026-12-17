@@ -228,6 +228,32 @@ def swap_generation(orchestra_dir, root, green, blue_generation_id=None,
     return True
 
 
+def green_alias_sessions(orchestra_dir, root) -> list:
+    """tmux sessions of the live green panes prewarmed for ``root``: the '<root>-g<N>' alias of each slot not yet
+    promoted or retired, a later generation than the canonical. A model switch on the blue is queued for each of
+    them too (gm msg_0900e7c2), so the pane that is promoted runs the model the seat was switched to. [] when the
+    cutover is off or the root has no canonical row."""
+    if not cutover.is_active(orchestra_dir):
+        return []
+    conn = _connect(orchestra_dir)
+    try:
+        cur = conn.execute("SELECT g.generation FROM canonical k JOIN generations g ON g.id=k.generation_id "
+                           "WHERE k.root=?", (root,)).fetchone()
+        if cur is None:
+            return []
+        out = []
+        for r in conn.execute("SELECT generation FROM generations WHERE root=? AND generation>? "
+                              "AND promoted_at IS NULL AND retired_at IS NULL ORDER BY generation",
+                              (root, cur["generation"])).fetchall():
+            a = conn.execute("SELECT tmux_session FROM canonical WHERE root=?",
+                             (f"{root}-g{r['generation']}",)).fetchone()
+            if a is not None:
+                out.append(a["tmux_session"] or f"{root}-g{r['generation']}")
+        return out
+    finally:
+        conn.close()
+
+
 def project_now(orchestra_dir) -> bool:
     """F3 read-your-writes seam (gm ruling msg_2e109091): SYNCHRONOUSLY run
     ``project_faithful`` so an identity write is readable by a LEGACY JSON

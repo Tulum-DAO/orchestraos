@@ -18,6 +18,7 @@ to the mutable set + a write-time assert), then project_now. Dry-run by default;
 import argparse
 import json
 import os
+import re
 import subprocess
 
 from scripts.identity_store import identity_writer, orchestra_db
@@ -109,6 +110,88 @@ def resolve_model(row):
     return None, "model:unresolvable"
 
 
+# A person's own `/model` in the pane (or a gateway switch whose store failed) leaves only the CLI's line in the
+# transcript. Taken as the seat's stored model once the seat ANSWERED on it (gm msg_0900e7c2, 12-17: a switch
+# that is not stored is lost at the next rotation). The CLI's own words, ANSI bold included:
+#   <local-command-stdout>Set model to \x1b[1mclaude-opus-4-8[1m]\x1b[22m</local-command-stdout>
+#   <local-command-stdout>Set model to Opus 5.5 (1M context)</local-command-stdout>
+_SET_LINE = re.compile(r"<local-command-stdout>\s*Set model to\s+(.+?)\s*</local-command-stdout>", re.S)
+_ANSI = re.compile(r"\x1b\[[0-9;]*m")
+_MODEL_ID = re.compile(r"claude-[a-z]+-\d[a-z0-9-]*(?:\[1m\])?")
+TRANSCRIPT_TAIL_BYTES = 1024 * 1024        # every online seat, every 15 min: the newest switch only
+
+
+def _base(model):
+    return re.sub(r"\[[^\]]*\]$", "", model or "")
+
+
+def _set_model_id(display, answered):
+    """The id a "Set model to <display>" line names: the id itself when the CLI printed one, else the model the
+    seat answered on when the display names it (family + version), with [1m] when the display says 1M."""
+    d = _ANSI.sub("", display).strip().strip("`").split(" and saved")[0].split(" for this session")[0].strip()
+    m = _MODEL_ID.fullmatch(d)
+    if m:
+        return m.group(0)
+    a = re.fullmatch(r"claude-([a-z]+)-(\d+)(?:-(\d+))?(?:-\d{8})?", answered or "")
+    if not a:
+        return None
+    ver = a.group(2) + (f".{a.group(3)}" if a.group(3) else "")
+    low = d.lower()
+    if a.group(1) in low and re.search(rf"(?<![\d.]){re.escape(ver)}(?![\d]|\.\d)", low):
+        return answered + ("[1m]" if "1m" in low else "")
+    return None
+
+
+def explicit_switch(path, tail_bytes=TRANSCRIPT_TAIL_BYTES):
+    """The model id of the NEWEST `/model` switch in this transcript, once an assistant answered on it after the
+    line; None when there is none, it is not answered yet, or the answer is on another model."""
+    try:
+        with open(str(path), "rb") as f:
+            f.seek(0, os.SEEK_END)
+            f.seek(max(0, f.tell() - tail_bytes))
+            lines = f.read().splitlines()
+    except OSError:
+        return None
+    answered = None
+    for raw in reversed(lines):
+        if b"Set model to" not in raw and b'"assistant"' not in raw:
+            continue
+        try:
+            o = json.loads(raw)
+        except ValueError:
+            continue
+        if not isinstance(o, dict):
+            continue
+        if o.get("type") == "assistant":
+            m = (o.get("message") or {}).get("model")
+            if answered is None and isinstance(m, str) and m and not m.startswith("<"):
+                answered = m
+            continue
+        msg = o.get("message") or {}
+        content = msg.get("content") if isinstance(msg, dict) else None
+        text = content if isinstance(content, str) else " ".join(
+            c.get("text", "") for c in (content or []) if isinstance(c, dict))
+        hit = _SET_LINE.findall(text or "")
+        if not hit:
+            continue
+        if answered is None:
+            return None                      # switched, not answered on yet: the next pass decides
+        mid = _set_model_id(hit[-1], answered)
+        return mid if mid and _base(mid) == _base(answered) else None
+    return None
+
+
+def _switch_in_transcript(sid):
+    if not sid:
+        return None
+    try:
+        from scripts import sid_invariants as SI
+        path = SI.find_transcript(sid)
+    except Exception:
+        path = None
+    return explicit_switch(path) if path and os.path.exists(str(path)) else None
+
+
 def reconcile(orchestra_dir, *, apply=False):
     conn = orchestra_db.get_connection(_db_path(orchestra_dir))
     try:
@@ -122,9 +205,14 @@ def reconcile(orchestra_dir, *, apply=False):
     finally:
         conn.close()
 
-    resolved, unresolved, services, skipped = [], [], [], []
+    resolved, unresolved, services, skipped, switched = [], [], [], [], []
     for r in rows:
         if r["model"] not in UNKNOWN:
+            if r["runtime"] == "claude" and r["status"] == "online":
+                m = _switch_in_transcript(r["session_id"])
+                if m and _base(m) != _base(r["model"]):
+                    switched.append({"root": r["root"], "runtime": "claude", "model": m, "from": r["model"],
+                                     "reason": "set-model-in-transcript"})
             continue
         rt = r["runtime"]
         if rt == "service":
@@ -150,12 +238,14 @@ def reconcile(orchestra_dir, *, apply=False):
                                            {"model": item["model"]})
         for root in services:
             identity_writer.update_session(orchestra_dir, root, {"model": "n/a"})
-        if resolved or services:
+        for item in switched:
+            identity_writer.update_session(orchestra_dir, item["root"], {"model": item["model"]})
+        if resolved or services or switched:
             identity_writer.project_now(orchestra_dir)
 
     return {"applied": bool(apply), "scanned": len(rows),
             "resolved": resolved, "unresolved": unresolved,
-            "services": services, "skipped_provisional_or_nonllm": skipped}
+            "services": services, "skipped_provisional_or_nonllm": skipped, "switched": switched}
 
 
 def main(argv=None):
@@ -175,6 +265,7 @@ def main(argv=None):
         "unresolved_count": len(rep["unresolved"]),
         "unresolved": rep["unresolved"][:20],
         "services_set_na": len(rep["services"]),
+        "switched": rep["switched"],
         "skipped_provisional_or_nonllm": len(rep["skipped_provisional_or_nonllm"]),
     }, indent=2))
     return 0

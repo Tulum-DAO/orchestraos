@@ -9819,6 +9819,10 @@ def _switch_model_now(session, model, root, meta, runtime, current, catalog, des
         stored = False
     log.info(f"AGENT-MODEL {session} ({root}) {current} -> {model} {body.get('switching')} by {by} stored={stored}")
     body["stored"] = stored
+    if stored:
+        followed = _follow_green_panes(root, model, by)
+        if followed:
+            body["greens_following"] = followed
     if not stored:
         if body.get("switching") != "switched":
             return 502, {"ok": False, "error": "not stored", "model": model, "current": current,
@@ -9830,6 +9834,43 @@ def _switch_model_now(session, model, root, meta, runtime, current, catalog, des
         return eff_result[0], {**eff_result[1], "ok": False, "model": model, "current": model,
                                "effort": effort, "model_switched": True, "stored": stored}
     return 200, body
+
+
+def _follow_green_panes(root, model, by):
+    """A green prewarmed before a switch still runs the old model; promoted as it is, the seat comes back on
+    it (gm msg_0900e7c2, intentmagic-health-page 12-17). The stored model already reached its slot
+    (shims.model_peers); here each live green pane gets the same pick queued, applied by the deferred pass
+    the moment it is idle, through the same locked, confirmed path. Returns the sessions queued."""
+    from scripts import agent_model_pending as AMP
+    try:
+        from identity_store import identity_writer
+        greens = identity_writer.green_alias_sessions(str(ORCH_DIR), root) if root else []
+    except Exception as e:  # noqa: BLE001 — the blue's switch stands; only the green waits for its own
+        log.error(f"agent-model: green lookup failed for {root}: {e!r}")
+        return []
+    live = _tmux_session_names() if greens else set()
+    out = []
+    for g in greens:
+        if g not in live:
+            continue
+        try:
+            # The green's own switch lock (bounded): blue -> green is the only nesting, a green has no greens.
+            with _model_switch_lock(g, MODEL_SWITCH_PASS_LOCK_WAIT_S):
+                _, gmeta, _, gcurrent = _seat_for_session(g)
+                if gcurrent == model:
+                    continue
+                sids = _seat_session_ids(g, gmeta)
+                if not sids:
+                    # As for any deferred pick: never queued blind. Its slot already carries the model, so the
+                    # successor after it spawns right; this pane is said, not guessed at.
+                    log.warning(f"AGENT-MODEL {g} green of {root}: identity unreadable, {model} NOT queued")
+                    continue
+                AMP.put(AMP.state_path(ORCH_DIR), g, model, current=gcurrent, sids=sids, by=f"{by}:follow-blue")
+            out.append(g)
+            log.info(f"AGENT-MODEL {g} green of {root}: {gcurrent} -> {model} queued (follows the blue)")
+        except Exception as e:  # noqa: BLE001 — LockBusy included: a switch for that green is in progress
+            log.error(f"agent-model: could not queue {model} for green {g} of {root}: {e!r}")
+    return out
 
 
 def _report_stale_model_switch(session, entry):
