@@ -121,7 +121,8 @@ def test_words_with_a_pick_on_an_option_without_notes_are_still_refused(store):
     assert store.get(rid)["status"] == "pending"
 
 
-@pytest.mark.parametrize("bad", ["line one\nline two", "tab\there", "cr\rhere", "esc\x1b[1m"])
+@pytest.mark.parametrize("bad", ["line one\nline two", "tab\there", "cr\rhere", "esc\x1b[1m", "nel\x85here",
+                                 "ls\u2028here", "ps\u2029here"])
 def test_a_note_is_one_line(store, bad):
     rid = _row(store)
     r = _answer(store, rid, option_n="1", answer_text=bad)
@@ -136,6 +137,9 @@ class _Pane:
     def __init__(self, cursor=1, opens=True, echoes=True, gone=False):
         self.cursor, self.opens, self.echoes, self.gone = cursor, opens, echoes, gone
         self.open, self.typed, self.keys = False, "", []
+        self.no_field = False      # a menu that offers no notes field (no Notes line at all)
+        self.prose = False         # an agent's "Notes:" text above the menu
+        self.sticky = False        # Enter leaves the menu on screen
 
     def text(self):
         if self.gone:
@@ -146,10 +150,12 @@ class _Pane:
                 n = line.lstrip("❯ ")[0]
                 line = ("❯ " if n == str(self.cursor) else "  ") + line.lstrip("❯ ")
             if "Notes:" in line:
+                if self.no_field:
+                    continue
                 body = "press n to add notes" if not self.open else (self.typed or "Add notes on this design…")
                 line = line.split("Notes:")[0] + "Notes: " + body
             out.append(line)
-        return "\n".join(out)
+        return (PROSE if self.prose else "") + "\n".join(out)
 
     def tmux(self, *args):
         if args[0] == "capture-pane":
@@ -169,7 +175,7 @@ class _Pane:
                         self.cursor = max(1, self.cursor - 1)
                     elif k == "n" and self.opens:
                         self.open = True
-                    elif k == "Enter":
+                    elif k == "Enter" and not self.sticky:
                         self.gone = True
             return types.SimpleNamespace(returncode=0, stdout="")
         return types.SimpleNamespace(returncode=0, stdout="")
@@ -230,8 +236,11 @@ def test_a_menu_already_gone_gets_no_key(pane):
 
 # ---------------- the resume routes a noted pick to the notes path ----------------
 class _Transport(types.SimpleNamespace):
-    def __init__(self):
-        super().__init__(key_calls=[], note_calls=[], text_calls=[])
+    _is_terminal_menu = staticmethod(G._is_terminal_menu)
+    note_is_one_line = staticmethod(G.note_is_one_line)
+
+    def __init__(self, note_result=(True, {})):
+        super().__init__(key_calls=[], note_calls=[], text_calls=[], note_result=note_result)
 
     def menu_resume_keypress(self, session, key, expect_question=None):
         self.key_calls.append(key)
@@ -239,7 +248,7 @@ class _Transport(types.SimpleNamespace):
 
     def menu_resume_note(self, session, key, note, expect_question=None):
         self.note_calls.append((key, note))
-        return True, {}
+        return self.note_result
 
     def menu_resume_free_text(self, session, key, text, expect_question=None):
         self.text_calls.append((key, text))
@@ -321,17 +330,92 @@ def _telemetry(tmp_path):
     return [json.loads(line) for line in p.read_text().splitlines()] if p.exists() else []
 
 
-@pytest.mark.parametrize("logged, event, reason", [
-    (NOTE, "delivery_confirmed", None),
-    ("a different note", "delivery_failed", "note_not_in_result"),
+@pytest.mark.parametrize("logged, event, reason, status", [
+    (NOTE, "delivery_confirmed", None, "resumed"),
+    ("a different note", "delivery_failed", "note_not_in_result", "resume_failed"),   # the card shows the lost note
+    ("NO-LOG", "delivery_failed", "note_unverified", "resumed"),                      # no answer in the log yet
 ])
 def test_the_resume_checks_the_note_in_the_agents_answer(store, transport, tmp_path, monkeypatch,
-                                                          logged, event, reason):
-    monkeypatch.setattr(E, "CLAUDE_PROJECTS", _log(tmp_path, logged))
+                                                          logged, event, reason, status):
+    if logged == "NO-LOG":
+        (tmp_path / "projects").mkdir()
+        monkeypatch.setattr(E, "CLAUDE_PROJECTS", str(tmp_path / "projects"))
+    else:
+        monkeypatch.setattr(E, "CLAUDE_PROJECTS", _log(tmp_path, logged))
     monkeypatch.setattr(approval_resume, "NOTE_EVIDENCE_WAITS_S", (0,))
     rid = _answered_with_session(store, NOTE)
     approval_resume.fire_resume(store.get(rid), store)
     assert transport.note_calls == [("1", NOTE)]
     rows = [r for r in _telemetry(tmp_path) if r.get("id") == rid and r.get("lane") == "menu_note"]
     assert [r["event"] for r in rows] == [event] and rows[0].get("reason") == reason
-    assert store.get(rid)["status"] == "resumed"          # the pick landed either way: never fired again
+    assert store.get(rid)["status"] == status             # never "answered" again: the pick landed, no re-fire
+
+
+# ---------------- review r1 (#943): the menu's own notes line, never text elsewhere on the pane ----------------
+PROSE = "● Notes: release notes for v2 are below\n  Notes: press n to add notes\n"
+
+
+def test_notes_text_above_the_menu_is_never_read_as_its_field():
+    closed, typed = _fixture("closed"), _fixture("typed")
+    assert G._notes_closed(PROSE + closed) is True
+    assert G._notes_line(PROSE + typed) == NOTE
+    # prose alone (no menu below it) is no notes field, open or closed
+    assert G._notes_line(PROSE) is None and not G._notes_closed(PROSE) and not G._notes_field_open(PROSE)
+
+
+def test_a_menu_without_a_notes_field_gets_no_n_and_no_note(pane):
+    pane.no_field = True
+    ok, info = G.menu_resume_note("lab-seat", "2", NOTE, expect_question=QUESTION)
+    assert ok is False and info["reason"] == "no_notes_field"
+    assert pane.keys == ["Down"]                           # never `n`, never the note, never Enter
+
+
+def test_prose_above_a_menu_without_notes_does_not_open_the_way(pane):
+    pane.no_field, pane.prose = True, True
+    ok, info = G.menu_resume_note("lab-seat", "2", NOTE, expect_question=QUESTION)
+    assert ok is False and info["reason"] == "no_notes_field" and "n" not in pane.keys
+
+
+def test_a_menu_that_stays_after_enter_is_unverified_not_delivered(pane):
+    pane.sticky = True
+    ok, info = G.menu_resume_note("lab-seat", "2", NOTE, expect_question=QUESTION)
+    assert ok is False and info["reason"] == "unverified_submit" and info["phase"] == 4
+    assert pane.keys.count("Enter") == 2
+
+
+def test_a_multi_select_question_never_offers_notes():
+    menu = _screen_menu()
+    q = _q({"label": "Red", "preview": "R"}, {"label": "Blue", "preview": "B"})
+    q["multiSelect"] = True
+    S.overlay(menu, [q])
+    assert all("notes" not in o for o in menu["options"])
+
+
+@pytest.mark.parametrize("reason", ["notes_field_closed", "no_notes_field", "unverified_note"])
+def test_a_failed_note_replay_is_a_failed_resume(store, tmp_path, monkeypatch, reason):
+    t = _Transport(note_result=(False, {"reason": reason, "phase": 2}))
+    monkeypatch.setattr(approval_resume, "_menu_transport", lambda: t)
+    monkeypatch.setattr(approval_resume, "_session_is_live", lambda session, live_fn=None: True)
+    monkeypatch.setattr(approval_resume, "_headless_session", lambda session: False)
+    rid = _answered(store, "1", NOTE)
+    approval_resume.fire_resume(store.get(rid), store)
+    row = store.get(rid)
+    assert row["status"] == "resume_failed" and reason in (row.get("resume_error") or "")
+    assert t.key_calls == []                               # never retried as a plain digit
+
+
+def test_a_card_an_agent_posted_is_not_typed_into_a_notes_field(store, transport):
+    menu = dict(MENU, source_session="lab-seat")
+    rid = store.create(from_agent="dev-demo", question=QUESTION, worker_kind="pane", kind="menu", menu=menu,
+                       options=[o["label"] for o in MENU["options"]])        # no menu: key, no bridge origin
+    store.record_answer(rid, "option", NOTE, option_n="1")
+    approval_resume.fire_resume(store.get(rid), store)
+    assert transport.note_calls == [] and transport.key_calls == ["1"]
+
+
+def test_the_field_is_the_last_notes_line_of_the_menu():
+    """An option's own text that starts with "Notes:" sits above the field: the field is the menu's last such line."""
+    typed = _fixture("typed").splitlines()
+    i = next(k for k, line in enumerate(typed) if line.lstrip("❯ ").startswith("2. "))
+    typed.insert(i + 1, "     Notes: an option description that starts like the field")
+    assert G._notes_line("\n".join(typed)) == NOTE

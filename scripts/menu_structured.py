@@ -114,10 +114,11 @@ def overlay(payload, questions):
             took = True
     if took:
         payload["structured"] = True     # the card's words came from the agent's question, not the scrape
-        # Claude Code offers a notes field only on an option that carries a preview, and a card answers it only on a
-        # single-question menu (a multi-part menu is answered as a batch, which types no notes): such an option is
+        # Claude Code offers a notes field only on an option that carries a preview (measured on a single-choice
+        # question), and a card answers it only on a single-question menu (a multi-part menu is answered as a batch,
+        # which types no notes; a multi-select one is not proven): such an option is
         # stamped notes:true, and a pick on it may carry one line of note (watch_gateway.menu_resume_note).
-        if len(questions) == 1 and len(parts) <= 1:
+        if len(questions) == 1 and len(parts) <= 1 and not questions[0].get("multiSelect"):
             for holder in [payload] + parts:
                 for o in (holder.get("options") or []) if isinstance(holder, dict) else []:
                     if isinstance(o, dict) and o.get("preview"):

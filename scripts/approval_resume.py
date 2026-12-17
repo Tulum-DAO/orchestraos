@@ -590,19 +590,27 @@ def _fire_menu_resume(row, store, *, live_fn=None, msg_send=None,
                                            expect_question=expect_q)
         lane = "menu_free_text"
     elif opt.get("notes") is True and (row.get("answer_text") or "").strip() \
-            and menu.get("menu_family") != "codex":
-        # A pick with a note on a Claude preview menu (watch_gateway._validate_option_answer let it through): the note
-        # goes into the option's own notes field and reaches the agent with the pick.
+            and menu.get("menu_family") != "codex" and t._is_terminal_menu(row) \
+            and t.note_is_one_line(row["answer_text"].strip()):
+        # A pick with a note on a Claude preview menu (watch_gateway._validate_option_answer let it through; checked
+        # again here, as this row is what gets typed): the note goes into the option's own notes field and reaches
+        # the agent with the pick.
         note = row["answer_text"].strip()
         ok, info = t.menu_resume_note(session, key, note, expect_question=expect_q)
         lane = "menu_note"
-        if ok and _note_evidence(row, menu, note) is False:
-            # The pick landed (the menu left the screen) but the agent's answer carries no such note: delivered,
-            # and the note is reported lost on the lane instead of passing as confirmed.
-            ok, info = False, {"reason": "note_not_in_result", "pick_delivered": True}
-            _log_delivery(row, lane, False, reason="note_not_in_result")
-            store.ack(rid)
-            return
+        if ok:
+            seen = _note_evidence(row, menu, note)
+            if seen is not True:
+                # The menu left the screen (the pick landed), but the agent's answer does not show the note: not in
+                # it (False) or no answer in its log yet (None). Never passed as confirmed. A note the answer lacks
+                # is a failed resume the card shows; an unread log is reported on the lane and the pick stands.
+                reason = "note_not_in_result" if seen is False else "note_unverified"
+                _log_delivery(row, lane, False, reason=reason)
+                if seen is False:
+                    store.mark_resume_failed(rid, "note_not_in_result (the pick was delivered, its note was not)")
+                else:
+                    store.ack(rid)
+                return
     else:
         # A codex card is checked against its own screen and question again under the send locks.
         extra = {"card_menu": menu} if menu.get("menu_family") == "codex" else {}
