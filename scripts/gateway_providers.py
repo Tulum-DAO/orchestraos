@@ -1,0 +1,358 @@
+"""Gateway providers: OpenAI-compatible API-key endpoints with a daily free quota, a provider class beside the
+subscription logins (config/providers.json). Plumbing only: nothing here sends a request or routes a seat.
+
+Two files, both strict:
+  config/gateway-providers.json            the shipped CATALOG: each provider's endpoint, status, mark, and its free-tier
+                                           models with their quota metadata (daily tokens, the 00:00Z reset, per-request
+                                           caps in and out, when the free listing ends, and promotional: true).
+  <data dir>/state/gateway-accounts.json   this install's ACCOUNTS: N per provider, each {provider, account_id, label,
+                                           key_ref: {seat, name}, status}. key_ref names a secret stored through the
+                                           secure form (scripts/secret_request.py --kind api_key); the value is never
+                                           in this file and this module never reads it.
+
+An account is "enrolled" when its key file exists (checked without opening it), else "not enrolled". A provider
+held in the catalog (status "held") takes no accounts. A refusal names every problem at once, in plain words.
+
+  python3 scripts/gateway_providers.py list [--json]     (also: orchestra gateway list)
+  python3 scripts/gateway_providers.py check [--json]    exit 1 when the catalog or the accounts file is refused
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import stat as _stat
+import sys
+from datetime import date
+from pathlib import Path
+from urllib.parse import urlparse
+
+# The ONE data-dir default is orchestra_cli.settings.data_dir; orchestra_cli lives in this file's checkout,
+# appended (never prepended) so nothing already on the path is shadowed.
+if os.path.dirname(os.path.dirname(os.path.abspath(__file__))) not in sys.path:
+    sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from orchestra_cli.settings import data_dir as _data_dir  # noqa: E402
+
+REPO = Path(__file__).resolve().parent.parent
+CATALOG_PATH = REPO / "config" / "gateway-providers.json"
+ACCOUNTS_FILE = "state/gateway-accounts.json"
+
+PROVIDER_STATUSES = ("open", "held")
+ACCOUNT_STATUSES = ("active", "disabled")
+RESETS = ("00:00Z",)                         # every free tier we carry resets at midnight UTC
+ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,39}$")
+MODEL_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$")
+ACCOUNT_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,39}$")
+# the secure form's own rules (scripts/secret_store.py NAME_RE / SEAT_RE)
+KEY_NAME_RE = re.compile(r"^[A-Z][A-Z0-9_]{1,63}$")
+SEAT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+
+_CATALOG_KEYS = {"$note", "providers"}
+_PROVIDER_REQ = {"id", "label", "status", "base_url", "logo_svg", "models"}
+_PROVIDER_OPT = {"docs_url", "checked"}
+_MODEL_REQ = {"id", "label", "daily_tokens", "reset", "max_in", "max_out", "listing_expires", "promotional", "logo_svg"}
+_ACCOUNTS_KEYS = {"accounts"}
+_ACCOUNT_REQ = {"provider", "account_id", "label", "key_ref", "status"}
+_KEY_REF_REQ = {"seat", "name"}
+
+
+class GatewayConfigError(ValueError):
+    """The catalog or the accounts file was refused; .problems lists every reason."""
+
+    def __init__(self, where: str, problems: list[str]):
+        super().__init__(f"{where}: " + "; ".join(problems))
+        self.where, self.problems = where, problems
+
+
+def mark_problem(svg) -> str | None:
+    """Why a mark can't be drawn inline, or None. A mark is a self-contained SVG: no script, no event handler, no
+    external reference (it is committed once and drawn from the file, never fetched at run time)."""
+    if not isinstance(svg, str) or not svg.lstrip().startswith("<svg") or not svg.rstrip().endswith("</svg>"):
+        return "is not an inline <svg>...</svg>"
+    low = svg.lower()
+    if "<script" in low or re.search(r"\son[a-z]+\s*=", low) or "javascript:" in low:
+        return "carries script"
+    if re.search(r"(href|src)\s*=\s*[\"'](?!#)", low) or "url(http" in low or "<foreignobject" in low:
+        return "references something outside itself"
+    return None
+
+
+def _https_url(v) -> bool:
+    if not isinstance(v, str):
+        return False
+    u = urlparse(v)
+    return u.scheme == "https" and bool(u.hostname) and not u.query and not u.fragment and " " not in v
+
+
+def _iso_date(v) -> bool:
+    if not isinstance(v, str) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", v):
+        return False
+    try:
+        date.fromisoformat(v)
+    except ValueError:
+        return False
+    return True
+
+
+def _pos_int(v) -> bool:
+    return isinstance(v, int) and not isinstance(v, bool) and v > 0
+
+
+def _fields(obj: dict, req: set, opt: set, where: str, out: list[str]) -> None:
+    for k in sorted(set(obj) - req - opt):
+        out.append(f"{where}: unknown field '{k}'")
+    for k in sorted(req - set(obj)):
+        out.append(f"{where}: missing '{k}'")
+
+
+def validate_catalog(cat) -> list[str]:
+    """Every problem with a catalog, in plain words; [] when it is accepted."""
+    p: list[str] = []
+    if not isinstance(cat, dict):
+        return ["the catalog is not a JSON object"]
+    _fields(cat, {"providers"}, _CATALOG_KEYS - {"providers"}, "catalog", p)
+    provs = cat.get("providers")
+    if not isinstance(provs, list):
+        return p + ["catalog: 'providers' is not a list"]
+    seen: set = set()
+    for i, pr in enumerate(provs):
+        if not isinstance(pr, dict):
+            p.append(f"provider {i}: not an object")
+            continue
+        pid = pr.get("id")
+        w = f"provider {pid if isinstance(pid, str) else i}"
+        _fields(pr, _PROVIDER_REQ, _PROVIDER_OPT, w, p)
+        if not (isinstance(pid, str) and ID_RE.match(pid)):
+            p.append(f"{w}: id must be 1-40 lowercase letters, digits or '-'")
+        elif pid in seen:
+            p.append(f"{w}: listed twice")
+        seen.add(pid)
+        if not (isinstance(pr.get("label"), str) and pr["label"].strip()):
+            p.append(f"{w}: label is empty")
+        if pr.get("status") not in PROVIDER_STATUSES:
+            p.append(f"{w}: status must be open or held")
+        if "base_url" in pr and not _https_url(pr["base_url"]):
+            p.append(f"{w}: base_url must be an https URL with no query")
+        if "docs_url" in pr and not _https_url(pr["docs_url"]):
+            p.append(f"{w}: docs_url must be an https URL with no query")
+        if "checked" in pr and not _iso_date(pr["checked"]):
+            p.append(f"{w}: checked must be a YYYY-MM-DD date")
+        if "logo_svg" in pr and (why := mark_problem(pr["logo_svg"])):
+            p.append(f"{w}: logo_svg {why}")
+        models = pr.get("models")
+        if "models" in pr and not isinstance(models, list):
+            p.append(f"{w}: models is not a list")
+            continue
+        if pr.get("status") == "open" and not models:
+            p.append(f"{w}: an open provider needs at least one model")
+        mseen: set = set()
+        for j, m in enumerate(models or []):
+            if not isinstance(m, dict):
+                p.append(f"{w} model {j}: not an object")
+                continue
+            mid = m.get("id")
+            mw = f"{w} model {mid if isinstance(mid, str) else j}"
+            _fields(m, _MODEL_REQ, set(), mw, p)
+            if not (isinstance(mid, str) and MODEL_ID_RE.match(mid)):
+                p.append(f"{mw}: id is not a model id")
+            elif mid in mseen:
+                p.append(f"{mw}: listed twice")
+            mseen.add(mid)
+            if not (isinstance(m.get("label"), str) and m["label"].strip()):
+                p.append(f"{mw}: label is empty")
+            for k in ("daily_tokens", "max_in", "max_out"):
+                if k in m and not _pos_int(m[k]):
+                    p.append(f"{mw}: {k} must be a whole number above 0")
+            if "reset" in m and m["reset"] not in RESETS:
+                p.append(f"{mw}: reset must be 00:00Z")
+            if "listing_expires" in m and m["listing_expires"] is not None and not _iso_date(m["listing_expires"]):
+                p.append(f"{mw}: listing_expires must be a YYYY-MM-DD date or null")
+            if "promotional" in m and m["promotional"] is not True:
+                p.append(f"{mw}: promotional must be true (free capacity is never guaranteed)")
+            if "logo_svg" in m and (why := mark_problem(m["logo_svg"])):
+                p.append(f"{mw}: logo_svg {why}")
+    return p
+
+
+def validate_accounts(acc, catalog: dict) -> list[str]:
+    """Every problem with an accounts file against the catalog, in plain words; [] when it is accepted."""
+    p: list[str] = []
+    if not isinstance(acc, dict):
+        return ["the accounts file is not a JSON object"]
+    _fields(acc, _ACCOUNTS_KEYS, set(), "accounts file", p)
+    rows = acc.get("accounts")
+    if not isinstance(rows, list):
+        return p + ["accounts file: 'accounts' is not a list"]
+    provs = {pr.get("id"): pr for pr in catalog.get("providers", []) if isinstance(pr, dict)}
+    seen: set = set()
+    keys: dict = {}
+    for i, a in enumerate(rows):
+        if not isinstance(a, dict):
+            p.append(f"account {i}: not an object")
+            continue
+        w = f"account {a.get('provider')}/{a.get('account_id')}" if isinstance(a.get("account_id"), str) else f"account {i}"
+        _fields(a, _ACCOUNT_REQ, set(), w, p)
+        pid = a.get("provider")
+        if pid not in provs:
+            p.append(f"{w}: provider is not in the catalog")
+        elif provs[pid].get("status") == "held":
+            p.append(f"{w}: provider {pid} is held and takes no accounts")
+        aid = a.get("account_id")
+        if not (isinstance(aid, str) and ACCOUNT_ID_RE.match(aid)):
+            p.append(f"{w}: account_id must be 1-40 lowercase letters, digits, '_' or '-'")
+        elif (pid, aid) in seen:
+            p.append(f"{w}: listed twice")
+        seen.add((pid, aid))
+        if not (isinstance(a.get("label"), str) and a["label"].strip()):
+            p.append(f"{w}: label is empty")
+        if a.get("status") not in ACCOUNT_STATUSES:
+            p.append(f"{w}: status must be active or disabled")
+        ref = a.get("key_ref")
+        if "key_ref" in a:
+            if not isinstance(ref, dict):
+                p.append(f"{w}: key_ref must be {{seat, name}} (a secret's name, never its value)")
+            else:
+                _fields(ref, _KEY_REF_REQ, set(), f"{w} key_ref", p)
+                if not (isinstance(ref.get("seat"), str) and SEAT_RE.match(ref["seat"])):
+                    p.append(f"{w}: key_ref.seat is not a seat name")
+                if not (isinstance(ref.get("name"), str) and KEY_NAME_RE.match(ref["name"])):
+                    p.append(f"{w}: key_ref.name must be a secret NAME (A-Z, 0-9, _)")
+                else:
+                    k = (ref.get("seat"), ref["name"])
+                    if k in keys:
+                        p.append(f"{w}: uses the same key as account {keys[k]}")
+                    keys[k] = f"{pid}/{aid}"
+    return p
+
+
+def load_catalog(path: Path | str | None = None) -> dict:
+    path = Path(path) if path else CATALOG_PATH
+    try:
+        cat = json.loads(path.read_text())
+    except FileNotFoundError:
+        raise GatewayConfigError(str(path), ["the catalog file is missing"])
+    except json.JSONDecodeError as e:
+        raise GatewayConfigError(str(path), [f"not valid JSON ({e.msg}, line {e.lineno})"])
+    probs = validate_catalog(cat)
+    if probs:
+        raise GatewayConfigError(str(path), probs)
+    return cat
+
+
+def accounts_path(data_dir: str | Path | None = None) -> Path:
+    return Path(data_dir if data_dir is not None else _data_dir()) / ACCOUNTS_FILE
+
+
+def load_accounts(catalog: dict, data_dir: str | Path | None = None) -> list[dict]:
+    """This install's accounts; [] when it has none (no file yet)."""
+    path = accounts_path(data_dir)
+    try:
+        acc = json.loads(path.read_text())
+    except FileNotFoundError:
+        return []
+    except json.JSONDecodeError as e:
+        raise GatewayConfigError(str(path), [f"not valid JSON ({e.msg}, line {e.lineno})"])
+    probs = validate_accounts(acc, catalog)
+    if probs:
+        raise GatewayConfigError(str(path), probs)
+    return acc["accounts"]
+
+
+def key_present(key_ref: dict, data_dir: str | Path | None = None) -> bool:
+    """Whether the secure form has stored this key: the file exists and is a regular file of this user, inside real
+    directories (the secret store's own rule: a symlink is never followed). The value is never opened."""
+    root = Path(data_dir if data_dir is not None else _data_dir()) / "state" / "secrets"
+    seat, name = key_ref.get("seat", ""), key_ref.get("name", "")
+    if not (SEAT_RE.match(seat or "") and KEY_NAME_RE.match(name or "")):
+        return False
+    for level, want_dir in ((root, True), (root / seat, True), (root / seat / name, False)):
+        try:
+            st = os.lstat(level)
+        except OSError:
+            return False
+        ok = _stat.S_ISDIR(st.st_mode) if want_dir else _stat.S_ISREG(st.st_mode)
+        if not ok or st.st_uid != os.getuid():
+            return False
+    return True
+
+
+def providers_view(data_dir: str | Path | None = None, catalog: dict | None = None) -> list[dict]:
+    """One row per catalog provider: its models and quota metadata, and this install's accounts, each marked
+    enrolled (its key is stored and the account is active) or not. Marks are left out (the catalog carries them)."""
+    cat = catalog if catalog is not None else load_catalog()
+    accounts = load_accounts(cat, data_dir)
+    out = []
+    for pr in cat["providers"]:
+        rows = []
+        for a in accounts:
+            if a["provider"] != pr["id"]:
+                continue
+            stored = key_present(a["key_ref"], data_dir)
+            rows.append({"account_id": a["account_id"], "label": a["label"], "status": a["status"],
+                         "key_ref": {"seat": a["key_ref"]["seat"], "name": a["key_ref"]["name"]},
+                         "key_stored": stored, "enrolled": stored and a["status"] == "active"})
+        n = sum(1 for r in rows if r["enrolled"])
+        out.append({
+            "id": pr["id"], "label": pr["label"], "status": pr["status"], "base_url": pr["base_url"],
+            "enrolled_accounts": n, "enrolment": "held" if pr["status"] == "held" else ("enrolled" if n else "not enrolled"),
+            "models": [{k: m[k] for k in ("id", "label", "daily_tokens", "reset", "max_in", "max_out",
+                                          "listing_expires", "promotional")} for m in pr["models"]],
+            "accounts": rows,
+        })
+    return out
+
+
+def _fmt_tokens(n: int) -> str:
+    return f"{n / 1_000_000:g}M" if n >= 1_000_000 else f"{n / 1000:g}K"
+
+
+def render(view: list[dict]) -> str:
+    if not view:
+        return "no gateway providers in the catalog"
+    lines = []
+    for p in view:
+        lines.append(f"{p['label']} ({p['id']}): {p['enrolment']}"
+                     + (f", {p['enrolled_accounts']} of {len(p['accounts'])} accounts" if p["accounts"] else ", no accounts")
+                     + f"  {p['base_url']}")
+        for m in p["models"]:
+            exp = f", free listing ends {m['listing_expires']}" if m["listing_expires"] else ""
+            lines.append(f"  {m['label']} ({m['id']}): {_fmt_tokens(m['daily_tokens'])} tokens/day free, resets "
+                         f"{m['reset']}, up to {_fmt_tokens(m['max_in'])} in / {_fmt_tokens(m['max_out'])} out"
+                         f"{exp} (promotional)")
+        for a in p["accounts"]:
+            state = "enrolled" if a["enrolled"] else ("disabled" if a["status"] == "disabled" else "not enrolled: no key stored")
+            lines.append(f"  account {a['account_id']} \"{a['label']}\": {state}")
+    return "\n".join(lines)
+
+
+def main(argv=None) -> int:
+    import argparse
+    ap = argparse.ArgumentParser(prog="gateway_providers.py", description=__doc__.split("\n")[0])
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    for name in ("list", "check"):
+        s = sub.add_parser(name)
+        s.add_argument("--json", action="store_true")
+    ns = ap.parse_args(argv)
+    return run(ns.cmd, ns.json)
+
+
+def run(cmd: str, as_json: bool) -> int:
+    try:
+        view = providers_view()
+    except GatewayConfigError as e:
+        if as_json:
+            print(json.dumps({"ok": False, "file": e.where, "problems": e.problems}))
+        else:
+            print(f"refused: {e.where}", file=sys.stderr)
+            for pr in e.problems:
+                print(f"  - {pr}", file=sys.stderr)
+        return 1
+    if cmd == "check":
+        print(json.dumps({"ok": True, "providers": len(view)}) if as_json else f"ok: {len(view)} gateway provider(s)")
+        return 0
+    print(json.dumps({"ok": True, "providers": view}, indent=1) if as_json else render(view))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

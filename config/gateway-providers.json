@@ -1,0 +1,38 @@
+{
+ "$note": "Gateway providers: OpenAI-compatible API-key endpoints with a daily free quota (the 'gateway (API key)' class, beside the subscription logins in providers.json). This file is the shipped CATALOG: endpoint, free-tier models, quota metadata and marks, checked by scripts/gateway_providers.py (strict: an unknown field, a bad URL or a non-positive quota is refused). ACCOUNTS (which keys this install holds) live per install in <data dir>/state/gateway-accounts.json, never here. All free capacity is promotional and can change or end: quotas are the provider's published numbers on 'checked', not a guarantee. Marks: provider = the provider's own site mark; model = the model maker's mark (lobehub icons-static-svg 1.107.0, MIT).",
+ "providers": [
+  {
+   "id": "inferway",
+   "label": "Inferway",
+   "status": "open",
+   "base_url": "https://api.inferway.ai/v1",
+   "docs_url": "https://inferway.ai/models",
+   "checked": "2026-12-17",
+   "logo_svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 32 32\" fill=\"none\"><title>Inferway</title><circle cx=\"5\" cy=\"16\" r=\"2.6\" fill=\"#1A56C4\"/><path d=\"M12 8 L20 16 L12 24\" stroke=\"#1A56C4\" stroke-width=\"2.4\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/><path d=\"M21 8 L29 16 L21 24\" stroke=\"#1A56C4\" stroke-width=\"2.4\" stroke-linecap=\"round\" stroke-linejoin=\"round\" opacity=\"0.55\"/></svg>",
+   "models": [
+    {
+     "id": "qwen/qwen4-35b-a3b-uncensored",
+     "label": "Qwen4 35B-A3B Uncensored",
+     "daily_tokens": 2000000,
+     "reset": "00:00Z",
+     "max_in": 1000000,
+     "max_out": 256000,
+     "listing_expires": null,
+     "promotional": true,
+     "logo_svg": "<svg viewBox=\"0 0 24 24\" xmlns=\"http://www.w3.org/2000/svg\"><title>Qwen</title><path d=\"M19.713 2.825h-5.907c0-.251-.066-.503-.196-.728L12.819.728A1.46 1.46 0 0 0 11.559 0h-1.58c-.52 0-1 .275-1.26.728l-2.42 4.19a1.45 1.45 0 0 0 0 1.453l.791 1.37c.26.448.74.727 1.26.727h11.36c.52 0 1-.275 1.26-.728l.79-1.37a1.45 1.45 0 0 0 0-1.451l-.79-1.37a1.46 1.46 0 0 0-1.26-.728zM.195 9.905l2.951 5.115a1.46 1.46 0 0 0-.531.531l-.791 1.37a1.45 1.45 0 0 0 0 1.452l.79 1.37c.26.448.74.727 1.26.727h4.84c.52 0 1-.275 1.26-.728l.79-1.37a1.45 1.45 0 0 0 0-1.451L5.086 7.083a1.46 1.46 0 0 0-1.26-.728h-1.58c-.52 0-1 .276-1.26.728l-.79 1.37a1.45 1.45 0 0 0 0 1.452m15.888 13.367 2.951-5.115c.217.125.469.196.728.196h1.582c.52 0 1-.275 1.26-.728l.79-1.37a1.45 1.45 0 0 0 0-1.451l-2.42-4.191a1.46 1.46 0 0 0-1.259-.728h-1.582c-.52 0-1 .276-1.259.728l-5.678 9.838a1.45 1.45 0 0 0 0 1.452l.79 1.37c.26.448.74.727 1.26.727h1.582c.52 0 1-.275 1.26-.728z\" fill=\"#082dff\"></path></svg>"
+    },
+    {
+     "id": "inferway/qwen3.8-27b-uncensored",
+     "label": "Qwen3.8 27B Uncensored",
+     "daily_tokens": 600000,
+     "reset": "00:00Z",
+     "max_in": 256000,
+     "max_out": 128000,
+     "listing_expires": null,
+     "promotional": true,
+     "logo_svg": "<svg viewBox=\"0 0 24 24\" xmlns=\"http://www.w3.org/2000/svg\"><title>Qwen</title><path d=\"M19.713 2.825h-5.907c0-.251-.066-.503-.196-.728L12.819.728A1.46 1.46 0 0 0 11.559 0h-1.58c-.52 0-1 .275-1.26.728l-2.42 4.19a1.45 1.45 0 0 0 0 1.453l.791 1.37c.26.448.74.727 1.26.727h11.36c.52 0 1-.275 1.26-.728l.79-1.37a1.45 1.45 0 0 0 0-1.451l-.79-1.37a1.46 1.46 0 0 0-1.26-.728zM.195 9.905l2.951 5.115a1.46 1.46 0 0 0-.531.531l-.791 1.37a1.45 1.45 0 0 0 0 1.452l.79 1.37c.26.448.74.727 1.26.727h4.84c.52 0 1-.275 1.26-.728l.79-1.37a1.45 1.45 0 0 0 0-1.451L5.086 7.083a1.46 1.46 0 0 0-1.26-.728h-1.58c-.52 0-1 .276-1.26.728l-.79 1.37a1.45 1.45 0 0 0 0 1.452m15.888 13.367 2.951-5.115c.217.125.469.196.728.196h1.582c.52 0 1-.275 1.26-.728l.79-1.37a1.45 1.45 0 0 0 0-1.451l-2.42-4.191a1.46 1.46 0 0 0-1.259-.728h-1.582c-.52 0-1 .276-1.259.728l-5.678 9.838a1.45 1.45 0 0 0 0 1.452l.79 1.37c.26.448.74.727 1.26.727h1.582c.52 0 1-.275 1.26-.728z\" fill=\"#082dff\"></path></svg>"
+    }
+   ]
+  }
+ ]
+}
