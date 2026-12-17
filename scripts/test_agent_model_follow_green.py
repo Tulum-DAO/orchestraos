@@ -136,3 +136,20 @@ def test_a_vanished_green_whose_root_is_another_agent_is_closed(fleet):
     _put()
     fleet["live"].discard("dev-g2")                           # gone; 'dev' still the old blue (other sids)
     assert dict(G._apply_pending_model_switches()).get("dev-g2", "").startswith("failed")
+
+
+def test_a_carry_waits_while_the_promoted_seat_is_being_switched(fleet, monkeypatch):
+    """Review r2: a person's switch on the promoted seat holds its lock; the carry leaves the pick waiting."""
+    fleet["det"].state["dev-g2"] = "working"
+    _put()
+    fleet["live"].discard("dev-g2")
+    SIDS["dev"], before = ["sid-green"], SIDS["dev"]
+    try:
+        with G._model_switch_lock("dev", 1.0):
+            import threading
+            out = {}
+            t = threading.Thread(target=lambda: out.update(dict(G._apply_pending_model_switches())))
+            t.start(); t.join(20)
+        assert "dev-g2" not in out and _pending("dev-g2") is not None and _pending("dev") is None
+    finally:
+        SIDS["dev"] = before

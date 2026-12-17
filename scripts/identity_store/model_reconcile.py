@@ -110,8 +110,8 @@ def resolve_model(row):
     return None, "model:unresolvable"
 
 
-# A person's own `/model` in the pane (or a gateway switch whose store failed) leaves only the CLI's line in the
-# transcript. Taken as the seat's stored model once the seat ANSWERED on it (gm msg_0900e7c2, 12-17: a switch
+# A person's own `/model` in the pane leaves only the CLI's line in the transcript (a gateway switch is stored by the
+# gateway; its Set line is not newer than its own 'last' record, so it is never re-adopted here). Taken as the seat's stored model once the seat ANSWERED on it (gm msg_0900e7c2, 12-17: a switch
 # that is not stored is lost at the next rotation). The CLI's own words, ANSI bold included:
 #   <local-command-stdout>Set model to \x1b[1mclaude-opus-4-8[1m]\x1b[22m</local-command-stdout>
 #   <local-command-stdout>Set model to Opus 5.5 (1M context)</local-command-stdout>
@@ -185,7 +185,9 @@ def explicit_switch(path, tail_bytes=TRANSCRIPT_TAIL_BYTES):
 def _transcript_path(sid):
     """The NEWEST file for this sid (a sid can sit in two project dirs; find_transcript takes the first by name)."""
     import glob
-    hits = glob.glob(os.path.join(os.path.expanduser("~/.claude/projects"), "*", f"{sid}.jsonl"))
+    root = os.environ.get("SID_PROJECTS") or os.path.join(
+        os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude"), "projects")
+    hits = glob.glob(os.path.join(root, "*", f"{sid}.jsonl"))
     if hits:
         return max(hits, key=lambda h: os.path.getmtime(h))
     try:
@@ -222,6 +224,25 @@ def _ts(iso):
         return None
 
 
+def _pending_sessions(orchestra_dir):
+    """Sessions with a switch still waiting in agent-model-pending.json: their transcript is behind the pick."""
+    p = os.environ.get("AGENT_MODEL_PENDING_FILE") or os.path.join(orchestra_dir, "state", "agent-model-pending.json")
+    try:
+        with open(p) as fh:
+            return set((json.load(fh).get("pending") or {}).keys())
+    except (OSError, ValueError, AttributeError):
+        return set()
+
+
+def _is_green_alias(row, roots):
+    """A green's '<root>-g<N>' pseudo-lineage (generation 1, base a lineage too). Never adopted from: its pane may
+    still be on the old model while the blue's pick waits for it, and its write reaches the real slot the promote
+    takes (shims.model_peers), which would bring the old model back (grok-gm review on #946). A green's own switch
+    goes through the gateway, which stores it."""
+    m = re.match(r"^(?P<base>.+)-g\d+$", row["root"])
+    return bool(m) and row.get("generation") == 1 and m["base"] in roots
+
+
 def adopt(stored, switch, gateway_at):
     """The id to store from a transcript switch, or None. The full id counts ([1m] or not), but a 1M seat is
     never moved to the 200k variant of the same model (not offered to seats: agent_model.NOT_FOR_SEATS)."""
@@ -244,17 +265,20 @@ def reconcile(orchestra_dir, *, apply=False):
         rows = [dict(r) for r in conn.execute(
             "SELECT c.root AS root, c.tmux_session AS tmux, c.status AS status, "
             "l.runtime AS runtime, g.session_id AS session_id, g.model AS model, "
-            "g.note AS declared_model, g.promoted_at AS promoted_at "
+            "g.note AS declared_model, g.promoted_at AS promoted_at, g.generation AS generation "
             "FROM canonical c JOIN generations g ON g.id=c.generation_id "
             "LEFT JOIN lineages l ON l.root=c.root "
             "WHERE g.retired_at IS NULL")]
+        roots = {r["root"] for r in rows}
     finally:
         conn.close()
+    pending = _pending_sessions(orchestra_dir)
 
     resolved, unresolved, services, skipped, switched = [], [], [], [], []
     for r in rows:
         if r["model"] not in UNKNOWN:
-            if r["runtime"] == "claude" and r["status"] == "online":
+            if (r["runtime"] == "claude" and r["status"] == "online" and not _is_green_alias(r, roots)
+                    and (r["tmux"] or r["root"]) not in pending):
                 m = adopt(r["model"], _switch_in_transcript(r["session_id"]),
                           _gateway_switch_at(orchestra_dir, r["tmux"] or r["root"]))
                 if m:

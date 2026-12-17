@@ -258,3 +258,35 @@ def test_green_alias_sessions_reads_the_newest_live_slot(tmp_path, monkeypatch):
     assert identity_writer.green_alias_sessions(str(tmp_path), ROOT) == [f"{ROOT}-g3"]
     assert identity_writer.green_alias_sessions(str(tmp_path), f"{ROOT}-g3") == []
     assert identity_writer.green_alias_sessions(str(tmp_path), "nope") == []
+
+
+
+def test_reconcile_never_adopts_from_a_green_alias(tmp_path, monkeypatch):
+    """grok-gm on #946: blue switched to NEW (slot NEW), the green pane still answers OLD while its pick waits.
+    Adopting its old Set line through the alias would put OLD back on the slot the promote takes."""
+    od = tmp_path / "od"
+    (od / "state").mkdir(parents=True)
+    dbp = str(od / "state" / "orchestra-registry.db")
+    orchestra_db.init_db(dbp)
+    conn = orchestra_db.get_connection(dbp)
+    ids = _seed(conn)
+    shims.sessions_update(conn, ROOT, {"model": NEW})
+    conn.close()
+    t = _transcript(tmp_path, _line("set", display=OLD), _line("answer", model="claude-opus-4-8"))
+    monkeypatch.setattr(MR, "_switch_in_transcript", lambda sid: MR.explicit_switch(t) if sid == "s3" else None)
+    monkeypatch.setenv("AGENT_MODEL_PENDING_FILE", str(tmp_path / "pending.json"))
+    monkeypatch.setenv("IDENTITY_STORE_CUTOVER", "1")             # the real writer, through model_peers
+    monkeypatch.setattr(MR.identity_writer, "project_now", lambda d: True)
+    MR.reconcile(str(od), apply=True)
+    c2 = orchestra_db.get_connection(dbp)
+    try:
+        assert _model(c2, ids["slot"]) == NEW and _model(c2, ids["alias"]) == NEW
+    finally:
+        c2.close()
+
+
+def test_reconcile_waits_while_a_switch_is_pending_for_the_seat(tmp_path, monkeypatch):
+    t = _transcript(tmp_path, _line("set", display=NEW), _line("answer", model="claude-opus-5-5"))
+    od, _, writes = _reconcile_seed(tmp_path, monkeypatch, t)
+    (tmp_path / "pending.json").write_text(json.dumps({"pending": {ROOT: {"model": OLD}}, "last": {}}))
+    assert MR.reconcile(od, apply=True)["switched"] == [] and writes == []

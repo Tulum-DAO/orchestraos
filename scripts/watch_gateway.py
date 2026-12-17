@@ -9945,14 +9945,20 @@ def _carry_pick_across_promote(f, session, e):
     if not m or m["base"] not in _tmux_session_names() or not e.get("sids"):
         return None
     try:
-        _, meta, _, current = _seat_for_session(m["base"])
-        if set(_seat_session_ids(m["base"], meta) or ()) != set(e["sids"]):
-            return None
-        if AMP.get(f, m["base"]):
-            return None                # the seat has a pick of its own: the newer one stands
-        AMP.put(f, m["base"], e["model"], current=current, sids=list(e["sids"]), by=e.get("by"),
-                effort=e.get("effort"))
-        AMP.cancel(f, session)
+        # Under the ROOT's switch lock too (bounded): a person's switch on the promoted seat holds it while it
+        # cancels and types; a carry slipped in between would type the older pick over theirs (review r2).
+        # LockBusy propagates: the pass leaves this pick waiting for the next one.
+        with _model_switch_lock(m["base"], MODEL_SWITCH_PASS_LOCK_WAIT_S):
+            _, meta, _, current = _seat_for_session(m["base"])
+            if set(_seat_session_ids(m["base"], meta) or ()) != set(e["sids"]):
+                return None
+            if AMP.get(f, m["base"]):
+                return None            # the seat has a pick of its own: the newer one stands
+            AMP.put(f, m["base"], e["model"], current=current, sids=list(e["sids"]), by=e.get("by"),
+                    effort=e.get("effort"))
+            AMP.cancel(f, session)
+    except AMP.LockBusy:
+        raise
     except Exception as ex:  # noqa: BLE001 — closed as gone below, said in the log
         log.error(f"agent-model: carrying {session}'s pick to {m['base']} failed: {ex!r}")
         return None
