@@ -391,3 +391,47 @@ def test_a_restatement_retried_after_its_row_closed_records_nothing(led, world, 
     pipeline.file_register(led, world, now=NOW + 30 * 86400)
     assert acct.open_obligations(path=world.register_path) == []
     assert [e for e in world.sent if e.kind == "remind"] == []
+
+
+# --- the row's owner wins; an explicit dismiss drops the row (gm msg_64eb5218) ------------------------
+
+def _offered_row(led, world, monkeypatch):
+    _process(led, world, _two_items(), monkeypatch)
+    pipeline.file_register(led, world, now=NOW)
+    offer = next(e for e in world.sent if e.kind == "offer")
+    row = next(r for r in _rows(world) if r["direction"] == "promised")
+    return offer, row
+
+
+def test_a_yes_goes_to_the_rows_live_owner_not_the_frozen_seat(led, world, monkeypatch):
+    offer, row = _offered_row(led, world, monkeypatch)
+    acct._set(row["id"], path=world.register_path, owning_agent="pm-client")
+    monkeypatch.setattr(pipeline.seats, "is_live", lambda s: s == "pm-client")
+    world.answers[world.find(offer)] = ("resumed", 1)
+    pipeline.apply_register_answers(led, world)
+    (d,) = [e for e in world.sent if e.kind == "dispatch"]
+    assert d.payload["seat"] == "pm-client" and not d.payload.get("route")
+
+
+def test_an_owner_that_is_not_live_keeps_the_frozen_seat(led, world, monkeypatch):
+    offer, row = _offered_row(led, world, monkeypatch)
+    frozen = acct.get(row["id"], path=world.register_path)["owning_agent"]
+    acct._set(row["id"], path=world.register_path, owning_agent="pm-gone")
+    monkeypatch.setattr(pipeline.seats, "is_live", lambda s: False)
+    world.answers[world.find(offer)] = ("resumed", 1)
+    pipeline.apply_register_answers(led, world)
+    (d,) = [e for e in world.sent if e.kind == "dispatch"]
+    assert d.payload["seat"] != "pm-gone" and frozen != "pm-gone"
+
+
+def test_shaws_dismiss_drops_the_row_but_expired_or_retired_do_not(led, world, monkeypatch):
+    offer, row = _offered_row(led, world, monkeypatch)
+    rid = world.find(offer)
+    for status in ("expired", "retired"):
+        world.answers[rid] = (status, None)
+        pipeline.apply_register_answers(led, world)
+        assert acct.get(row["id"], path=world.register_path)["status"] == "offered"
+    world.answers[rid] = ("discarded", None)
+    pipeline.apply_register_answers(led, world)
+    assert acct.get(row["id"], path=world.register_path)["status"] == "dropped"
+    assert not [e for e in world.sent if e.kind == "dispatch"]
