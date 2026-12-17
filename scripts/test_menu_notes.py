@@ -453,7 +453,7 @@ def test_a_multi_select_question_never_offers_notes():
     assert all("notes" not in o for o in menu["options"])
 
 
-@pytest.mark.parametrize("reason", ["notes_field_closed", "no_notes_field", "unverified_note"])
+@pytest.mark.parametrize("reason", ["notes_field_closed", "unverified_note"])   # no_notes_field: waits again (below)
 def test_a_failed_note_replay_is_a_failed_resume(store, tmp_path, monkeypatch, reason):
     t = _Transport(note_result=(False, {"reason": reason, "phase": 2}))
     monkeypatch.setattr(approval_resume, "_menu_transport", lambda: t)
@@ -635,3 +635,49 @@ def test_old_menu_rows_left_under_the_new_composer_are_not_a_field():
     screen = _fixture("submitted_stale")
     assert "ctrl+g to edit in Vim" in screen and "Notes It's" in screen
     assert G._notes_field_focused(screen) is False
+
+
+# ---------------- a refusal before anything was typed: the card waits again and says so (gm msg_63344d82) ----------------
+@pytest.mark.parametrize("info", [{"reason": "unverified_focus", "detail": "cursor/target off-part", "phase": 1},
+                                  {"reason": "no_notes_field", "phase": 2},
+                                  {"reason": "send_failed", "phase": 1}])
+def test_a_note_refused_before_typing_waits_again_in_plain_words_and_a_second_tap_answers(store, transport, info):
+    rid = _answered(store, "1", NOTE)
+    transport.note_result = (False, info)
+    approval_resume.fire_resume(store.get(rid), store)
+    row = store.get(rid)
+    assert row["status"] == "pending" and row["answer_text"] is None and row["option_n"] is None
+    assert row["resume_error"] == approval_resume.NOTE_NOT_SENT
+    assert row["resume_error"].startswith("Not sent:") and "Tap your answer again" in row["resume_error"]
+    assert store.record_answer(rid, "option", NOTE, option_n="1")              # the second tap
+    assert store.get(rid)["resume_error"] is None                              # the notice ends with it
+    transport.note_result = (True, {"attempts": 1, "note": True, "note_seen": True})
+    approval_resume.fire_resume(store.get(rid), store)
+    assert store.get(rid)["status"] == "resumed" and len(transport.note_calls) == 2
+    assert transport.key_calls == []                                           # never retried as a plain digit
+
+
+@pytest.mark.parametrize("info", [{"reason": "notes_field_closed", "phase": 2},     # `n` went to the screen
+                                  {"reason": "unverified_submit", "phase": 4},      # the note was typed
+                                  {"reason": "send_failed", "phase": 3}])
+def test_a_note_refused_after_keys_reached_the_field_is_not_offered_again(store, transport, info):
+    rid = _answered(store, "1", NOTE)
+    transport.note_result = (False, info)
+    approval_resume.fire_resume(store.get(rid), store)
+    assert store.get(rid)["status"] == "resume_failed"
+
+
+def test_the_feeds_carry_the_not_sent_words_on_a_waiting_card_only(store, transport, monkeypatch):
+    rid = _answered(store, "1", NOTE)
+    transport.note_result = (False, {"reason": "unverified_focus", "phase": 1})
+    approval_resume.fire_resume(store.get(rid), store)
+    monkeypatch.setattr(G, "ApprovalStore", lambda: store)                     # never the live store
+    monkeypatch.setattr(G, "QuestionnaireStore", None)                         # the merge fails open: no live read
+    monkeypatch.setattr(G, "_perm_pseudo_rows", lambda: [])
+    rows = {r["id"]: r for r in G._pending_rows(None)}
+    assert rows[rid]["not_sent"] == approval_resume.NOTE_NOT_SENT
+    spec = importlib.util.spec_from_file_location("approval_cli_notes", os.path.join(_HERE, "approval.py"))
+    cli = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(cli)
+    assert cli._feed_row(store.get(rid))["not_sent"] == approval_resume.NOTE_NOT_SENT
+    assert cli._feed_row({**store.get(rid), "status": "resume_failed"})["not_sent"] is None

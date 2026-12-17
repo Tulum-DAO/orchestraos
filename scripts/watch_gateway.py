@@ -1412,6 +1412,9 @@ def _pending_rows(request):
             # subtext/deep-link, nor the snoozed state.
             "block_task": r.get("block_task"), "blocks_what": r.get("blocks_what"),
             "snoozed_until": r.get("snoozed_until"),
+            # The last tap was not sent and why, in plain words (approval_resume.NOTE_NOT_SENT): the card waits
+            # for the same answer again. Additive, and only on such a card: every other row is unchanged.
+            **({"not_sent": r["resume_error"]} if r.get("resume_error") else {}),
             "priority_score": _priority_score(r)} for r in rows]
     # §4.1: pending questionnaires ride the SAME queue as additive pseudo-rows
     # (kind='questionnaire'). Old clients ignore the unknown kind.

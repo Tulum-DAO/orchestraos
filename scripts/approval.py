@@ -239,6 +239,8 @@ def _feed_row(r):
             # §6.1 human_task feed export (additive; None on legacy/unarmed rows).
             "block_task": r.get("block_task"), "blocks_what": r.get("blocks_what"),
             "snoozed_until": r.get("snoozed_until"),
+            # A waiting card whose last tap was not sent, in plain words (additive; None otherwise).
+            "not_sent": r.get("resume_error") if r.get("status") == "pending" else None,
             # The evidence JSON as stored (additive): the web reads evidence.action (the outward-action
             # state) from the same column the phone and watch already decode.
             "evidence": r.get("evidence")}
