@@ -566,12 +566,27 @@ test('anyone may change or reset a look for now, not only an admin', async () =>
 test('bad avatar values are refused before the gateway', async () => {
   const deps = makeDeps({ isAdmin: () => true });
   for (const body of [{ agent: 'arturo', shape: 'triangle' }, { agent: 'arturo', color: '#123456' }, { agent: 'arturo', color: 'red' },
-    { agent: 'arturo', eyeColor: 'green' }, { agent: 'arturo' }, { agent: '../x', shape: 'star' }, { shape: 'star' }]) {
+    { agent: 'arturo', eyeColor: 'green' }, { agent: 'arturo', eyeStyle: 'square' }, { agent: 'arturo', eyeStyle: 3 },
+    { agent: 'arturo' }, { agent: '../x', shape: 'star' }, { shape: 'star' }]) {
     const r = await send(deps, 'PUT', '/api/arturo/avatar', body);
     assert.equal(r.status, 400, JSON.stringify(body));
   }
   assert.equal((await send(deps, 'DELETE', '/api/arturo/avatar')).status, 400);
   assert.deepEqual(deps.urls, []);
+});
+
+test('eyeStyle alone is a change and is forwarded; a bad one is refused with the reason', async () => {
+  const seen: string[] = [];
+  const fetchJson = async (_url: string, init: RequestInit) => { seen.push(String(init.body)); return { status: 200, body: { ok: true } }; };
+  const deps = makeDeps({ isAdmin: () => false, fetchJson });
+  for (const s of ['capsule', 'round', 'dot']) {
+    assert.equal((await send(deps, 'PUT', '/api/arturo/avatar', { agent: 'arturo', eyeStyle: s, extra: 'x' })).status, 200, s);
+  }
+  assert.deepEqual(seen, ['capsule', 'round', 'dot'].map((s) => JSON.stringify({ agent: 'arturo', eyeStyle: s })));
+  const bad = await send(deps, 'PUT', '/api/arturo/avatar', { agent: 'arturo', eyeStyle: 'square' });
+  assert.equal(bad.status, 400);
+  assert.equal(bad.json.error, 'eyeStyle must be capsule, round or dot');
+  assert.equal(seen.length, 3);
 });
 
 test('the allowed avatar values are the dashboard core\'s', async () => {

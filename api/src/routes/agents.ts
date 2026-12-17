@@ -696,7 +696,7 @@ router.get('/:id/identity', async (req: Request, res: Response) => {
   const pick = (o: any, keys: string[]) => (o ? Object.fromEntries(keys.filter((k) => k in o).map((k) => [k, o[k]])) : null);
   res.json({
     ok: true, id: root, builtin, name, full_name: fullName, project, aliases: names.get(root)?.aliases || [],
-    avatar: pick(avatar, ['shape', 'color', 'eyeColor', 'chosen']),
+    avatar: pick(avatar, ['shape', 'color', 'eyeColor', 'eyeStyle', 'chosen']),
     voice: pick(voice, ['vendor', 'voice_id', 'title', 'scope']),
     prefs: readPrefs(dataDir(), who, root),
   });

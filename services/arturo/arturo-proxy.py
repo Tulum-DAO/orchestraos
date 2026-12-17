@@ -8160,7 +8160,7 @@ if _STREAM_RELAY is not None:
         return jsonify({"ok": True, **st}), 200
 
 
-# --- Avatar looks (avatar_choice.py): each agent's saved shape, colour and eye colour, keyed by agent id.
+# --- Avatar looks (avatar_choice.py): each agent's saved shape, colour, eye colour and eye style, keyed by agent id.
 # Loopback-only like /ptt/voice (the gateway holds the Bearer and the scope check); registered with the
 # relay flag on or off, since avatars have nothing to do with the voice relay.
 from services.arturo import avatar_choice as _avatar_choice
@@ -8183,7 +8183,7 @@ def avatar_one():
         agent = str(body.get("agent") or "")
         try:
             st = _avatar_choice.set_avatar(agent, shape=body.get("shape"), color=body.get("color"),
-                                           eye_color=body.get("eyeColor"), by=str(body.get("by", "settings"))[:40],
+                                           eye_color=body.get("eyeColor"), eye_style=body.get("eyeStyle"), by=str(body.get("by", "settings"))[:40],
                                            source=str(request.headers.get("X-Avatar-Source", "settings"))[:40],
                                            device=_writer_device())
         except ValueError as e:

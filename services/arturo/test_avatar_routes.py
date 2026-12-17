@@ -39,6 +39,7 @@ def test_get_put_get_delete_round_trip(client):
     c, tmp = client
     r = c.get("/avatar?agent=arturo", environ_base=LOOP).get_json()
     assert r["ok"] and r["chosen"] is False and r["shape"] == "star" and r["color"] == "ink" and r["eyeColor"] == "auto"
+    assert r["eyeStyle"] == "capsule"
     r = c.put("/avatar", json={"agent": "arturo", "shape": "heart", "color": "#1E6BE6"}, environ_base=LOOP,
               headers={"X-Arturo-Principal": "device:mac-1"})
     assert r.status_code == 200 and r.get_json()["chosen"] is True
@@ -54,12 +55,25 @@ def test_get_put_get_delete_round_trip(client):
 def test_bad_values_and_missing_agent_are_400(client):
     c, _ = client
     for body in ({"agent": "arturo", "shape": "triangle"}, {"agent": "arturo", "color": "#123456"},
-                 {"agent": "arturo", "eyeColor": "green"}, {"agent": "", "shape": "star"}, {"agent": "../x", "shape": "star"},
+                 {"agent": "arturo", "eyeColor": "green"}, {"agent": "arturo", "eyeStyle": "square"}, {"agent": "", "shape": "star"}, {"agent": "../x", "shape": "star"},
                  {"agent": "arturo"}):
         r = c.put("/avatar", json=body, environ_base=LOOP)
         assert r.status_code == 400 and r.get_json()["ok"] is False, body
     assert c.get("/avatar", environ_base=LOOP).status_code == 400
     assert c.delete("/avatar?agent=a%2Fb", environ_base=LOOP).status_code == 400
+
+
+def test_eye_style_put_alone_reads_back_and_a_shape_put_keeps_it(client):
+    c, _ = client
+    r = c.put("/avatar", json={"agent": "arturo", "eyeStyle": "round"}, environ_base=LOOP)
+    assert r.status_code == 200 and r.get_json()["eyeStyle"] == "round"
+    assert c.get("/avatar?agent=arturo", environ_base=LOOP).get_json()["eyeStyle"] == "round"
+    assert c.get("/avatars", environ_base=LOOP).get_json()["avatars"]["arturo"]["eyeStyle"] == "round"
+    r = c.put("/avatar", json={"agent": "arturo", "shape": "heart"}, environ_base=LOOP)
+    assert r.status_code == 200 and r.get_json()["shape"] == "heart" and r.get_json()["eyeStyle"] == "round"
+    r = c.put("/avatar", json={"agent": "arturo", "eyeStyle": "square"}, environ_base=LOOP)
+    assert r.status_code == 400 and r.get_json()["error"] == "eyeStyle must be capsule, round or dot"
+    assert c.get("/avatar?agent=arturo", environ_base=LOOP).get_json()["eyeStyle"] == "round"
 
 
 def test_the_device_is_never_taken_from_the_body(client):

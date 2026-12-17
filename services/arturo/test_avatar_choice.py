@@ -31,14 +31,14 @@ def test_fnv1a_and_the_default_shape_match_the_dashboard_bit_for_bit():
             "pm-sample-advisor": ("flower", 3685175118), "agent-0": ("hexagon", 3830737203), "x": ("pebble", 4245442695)}
     for agent, (shape, h) in want.items():
         assert ac.fnv1a(agent) == h, agent
-        assert ac.default_look(agent) == {"shape": shape, "color": "ink", "eyeColor": "auto"}, agent
+        assert ac.default_look(agent) == {"shape": shape, "color": "ink", "eyeColor": "auto", "eyeStyle": "capsule"}, agent
     assert ac.fnv1a("") == 0x811C9DC5
 
 
 def test_no_record_is_the_default_look_and_not_chosen(store):
     st = store.state("arturo")
     assert st["chosen"] is False
-    assert (st["shape"], st["color"], st["eyeColor"]) == ("star", "ink", "auto")
+    assert (st["shape"], st["color"], st["eyeColor"], st["eyeStyle"]) == ("star", "ink", "auto", "capsule")
     assert store.all() == {}
 
 
@@ -50,18 +50,42 @@ def test_a_pick_persists_per_agent_and_keeps_the_fields_not_given(store, tmp_pat
     assert store.state("gm")["chosen"] is False              # keyed by agent: gm is untouched
     on_disk = json.loads((tmp_path / "a.json").read_text())
     assert set(on_disk) == {"arturo"}
-    assert set(on_disk["arturo"]) == {"shape", "color", "eyeColor", "changed_at", "changed_by", "source"}
+    assert set(on_disk["arturo"]) == {"shape", "color", "eyeColor", "eyeStyle", "changed_at", "changed_by", "source"}
 
 
 def test_bad_values_are_refused_with_a_plain_reason(store):
     for kw, msg in (({"shape": "triangle"}, "shape must be"), ({"color": "#123456"}, "color must be"),
-                    ({"color": "red"}, "color must be"), ({"eye_color": "green"}, "eyeColor must be"), ({}, "nothing to change")):
+                    ({"color": "red"}, "color must be"), ({"eye_color": "green"}, "eyeColor must be"),
+                    ({"eye_style": "square"}, "eyeStyle must be capsule, round or dot"), ({"eye_style": ""}, "eyeStyle must be"),
+                    ({}, "nothing to change")):
         with pytest.raises(ValueError, match=msg):
             store.set("arturo", **kw)
     for bad in ("", "a/b", "../x", "x" * 81, "a b"):
         with pytest.raises(ValueError, match="agent must be"):
             store.set(bad, shape="star")
     assert store.all() == {}
+
+
+def test_eye_style_alone_saves_reads_back_and_survives_a_shape_pick(store):
+    st = store.set("arturo", eye_style="round")
+    assert st["chosen"] and st["eyeStyle"] == "round" and st["shape"] == "star"
+    assert store.state("arturo")["eyeStyle"] == "round" and store.all()["arturo"]["eyeStyle"] == "round"
+    st = store.set("arturo", shape="heart")                   # a pick of another field keeps the saved eye style
+    assert st["shape"] == "heart" and st["eyeStyle"] == "round"
+    assert store.set("arturo", eye_style="dot")["eyeStyle"] == "dot"
+
+
+def test_a_look_saved_before_eye_style_reads_back_capsule(store, tmp_path):
+    (tmp_path / "a.json").write_text(json.dumps({"gm": {"shape": "egg", "color": "ink", "eyeColor": "white"}}))
+    st = store.state("gm")
+    assert st["chosen"] is True and st["eyeStyle"] == "capsule" and st["eyeColor"] == "white"
+    assert store.all()["gm"]["eyeStyle"] == "capsule"
+    assert store.set("gm", color="#E5243B")["eyeStyle"] == "capsule"
+
+
+def test_a_stored_bad_eye_style_falls_back_to_the_default_look(store, tmp_path):
+    (tmp_path / "a.json").write_text(json.dumps({"gm": {"shape": "egg", "color": "ink", "eyeColor": "auto", "eyeStyle": "square"}}))
+    assert store.all() == {} and store.state("gm")["chosen"] is False
 
 
 def test_reset_returns_to_the_default(store):
