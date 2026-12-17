@@ -193,6 +193,14 @@ def answered_notes(session_id, tool_use_id, projects=None):
     """{question: notes} the answer to the AskUserQuestion `tool_use_id` carried (Claude Code records them as the
     tool result's toolUseResult.annotations[question].notes), {} when answered with no note, None when no answer to
     that ask is in the log yet (or any error). The evidence that a pick's note reached the agent (menu_resume_note)."""
+    got = answered_result(session_id, tool_use_id, projects)
+    return None if got is None else got["notes"]
+
+
+def answered_result(session_id, tool_use_id, projects=None):
+    """{"notes": {question: notes}, "answers": {question: the picked label}} of the answer to the AskUserQuestion
+    `tool_use_id` (toolUseResult.annotations / .answers), None when no answer to that ask is in the log yet (or any
+    error). A note sent with no pick reads "(notes only)" as its answer (2.1.284)."""
     if not tool_use_id or not isinstance(tool_use_id, str):
         return None
     try:
@@ -213,10 +221,11 @@ def answered_notes(session_id, tool_use_id, projects=None):
                     isinstance(p, dict) and p.get("type") == "tool_result" and p.get("tool_use_id") == tool_use_id
                     for p in content):
                 continue
-            ann = (rec.get("toolUseResult") or {}).get("annotations") if isinstance(rec.get("toolUseResult"), dict) \
-                else None
-            found = {q: a["notes"] for q, a in (ann or {}).items()
-                     if isinstance(a, dict) and isinstance(a.get("notes"), str)}
+            tur = rec.get("toolUseResult") if isinstance(rec.get("toolUseResult"), dict) else {}
+            ann, ans = tur.get("annotations"), tur.get("answers")
+            found = {"notes": {q: a["notes"] for q, a in (ann if isinstance(ann, dict) else {}).items()
+                               if isinstance(a, dict) and isinstance(a.get("notes"), str)},
+                     "answers": {q: str(a) for q, a in (ans if isinstance(ans, dict) else {}).items()}}
         return found
     except (OSError, ValueError, TypeError, AttributeError):
         return None

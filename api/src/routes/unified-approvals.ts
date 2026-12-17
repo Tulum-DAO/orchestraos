@@ -202,6 +202,8 @@ export interface UnifiedApproval {
   op_key?: string | null;
   /** A snoozed task for you (kind 'human_task'): when it comes back (ISO); null otherwise. */
   snoozed_until?: string | null;
+  /** A waiting card whose last tap was not sent: why, in plain words, and "tap your answer again". Null otherwise. */
+  not_sent?: string | null;
   /** The canonical row's parsed evidence object, when it has one (additive). An outward-action card
    *  carries `evidence.action` = {hash, action, state, reason, updated_at}: the same truth the phone
    *  and watch read from the gateway poll. Absent when the row has no (or invalid) evidence. */
@@ -352,6 +354,8 @@ export function normalizeCanonical(r: CanonicalRow): UnifiedApproval {
     op_key: r.op_key ?? null,
     // A snoozed task for you: when it comes back, so the dashboard can say so and draw it last (as the phone does).
     snoozed_until: r.snoozed_until ?? null,
+    // The last tap was not sent (a pick + note refused before anything was typed): the card says so, a re-tap answers.
+    not_sent: r.not_sent ?? null,
     ...(evidence !== undefined ? { evidence } : {}),
     ...decideBy(r.summary || r.question || '', r.created_at || ''),
   };

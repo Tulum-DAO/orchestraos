@@ -268,7 +268,7 @@ test('the pending list: items carry decide_by / decide_by_at and are otherwise u
   const p = body.items.find((i) => i.id === ids.pending);
   assert.ok(p, 'the pending card is listed');
   assert.deepEqual(Object.keys(p).sort(), ['agent_id', 'created_at', 'decide_by', 'decide_by_at', 'description',
-    'evidence_summary', 'id', 'kind', 'menu', 'onepager_url', 'op_key', 'options', 'qa_verdict', 'risk_level',
+    'evidence_summary', 'id', 'kind', 'menu', 'not_sent', 'onepager_url', 'op_key', 'options', 'qa_verdict', 'risk_level',
     'sandbox_result', 'snoozed_until', 'source', 'status', 'title', 'type', 'updated_at', 'urgency']);
   assert.equal(p.status, 'pending');
   assert.equal(p.title, 'still waiting?');
@@ -276,6 +276,7 @@ test('the pending list: items carry decide_by / decide_by_at and are otherwise u
   assert.equal(p.decide_by, 'Fri Dec 4, 12:00 PM');
   // orchestra.example.toml sets no [operator] timezone, so a time with no zone label names no instant.
   assert.equal(p.decide_by_at, null);
+  assert.equal(p.not_sent, null);                    // only a card whose last tap was refused carries words
   assert.ok(!body.items.some((i) => i.id === ids.approve), 'answered cards stay out of the pending list');
 });
 

@@ -1,0 +1,20 @@
+────────────────────────────────────────────────────────────────────────────────
+ ☐ TEST layout
+
+│ [TEST probe] Which layout should the TEST status page use? (test card, do not
+│ answer)
+
+    One page, two           ┌──────────────────────────────────────────┐
+ 1.sections                 │ [ Status ] [ Logs ]                      │
+   (Recommended)            ├─── ✂ ─── 4 lines hidden ─────────────────┤
+❯ 2. Two tabs               └──────────────────────────────────────────┘
+  3. Status only
+                            Notes TEST note from avatar-dev r120 re-run: I'd li…
+                            :
+
+────────────────────────────────────────────────────────────────────────────────
+  Chat about this
+
+Enter to select · ↑/↓ to navigate · n to add notes · ctrl+g to edit in Vim · Esc
+to cancel
+

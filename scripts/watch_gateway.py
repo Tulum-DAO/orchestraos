@@ -1412,6 +1412,9 @@ def _pending_rows(request):
             # subtext/deep-link, nor the snoozed state.
             "block_task": r.get("block_task"), "blocks_what": r.get("blocks_what"),
             "snoozed_until": r.get("snoozed_until"),
+            # The last tap was not sent and why, in plain words (approval_resume.NOTE_NOT_SENT): the card waits
+            # for the same answer again. Additive, and only on such a card: every other row is unchanged.
+            **({"not_sent": r["resume_error"]} if r.get("resume_error") else {}),
             "priority_score": _priority_score(r)} for r in rows]
     # §4.1: pending questionnaires ride the SAME queue as additive pseudo-rows
     # (kind='questionnaire'). Old clients ignore the unknown kind.
@@ -6344,27 +6347,53 @@ MENU_NAV_SETTLE_S = 0.3
 _NOTES_HINT = "press n to add notes"
 
 
+def _cells(ch):
+    """Terminal cells one character takes: 0 for a combining mark, ZWJ or variation selector, 2 for a wide one."""
+    import unicodedata
+    if unicodedata.category(ch) in ("Mn", "Me", "Cf") or 0xFE00 <= ord(ch) <= 0xFE0F:
+        return 0
+    return 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+
+
+def _from_col(line, col):
+    """The part of `line` drawn from terminal column `col` on; None when no character starts there."""
+    w = 0
+    for i, ch in enumerate(line):
+        if w == col:
+            return line[i:]
+        if w > col:
+            return None
+        w += _cells(ch)
+    return None
+
+
 def _notes_line(pane_text):
-    """The menu's own notes line: the text after "Notes:" on the LAST line that starts with it (spaces allowed) below
-    the menu's first option row, box borders and spacing dropped. None when the menu shows no notes line. Text above
-    the menu (an agent's prose, a "Release notes:" question, a preview body inside the box) is never read.
-    A note too long for a narrow pane is drawn "Notes <head>…" with the colon alone on the next line, in the same
-    column (fixtures auq_notes_typed_narrow*); that pair is the field too, its head the text."""
+    """The menu's own notes field: the text after "Notes:" in the column of the preview box's left edge, on the LAST
+    such line below the box (the menu's last box, so text above the menu is never read: an agent's prose, a "Release
+    notes:" question, a preview body inside the box). Box borders and spacing dropped. None when there is no box or no
+    notes line.
+    Measured shapes (fixtures auq_notes_*): wide panes draw "Notes: <note>"; a note too long for a narrow pane is
+    drawn "Notes <head>…" with the colon alone on the next line in the same column (typed_narrow*), and that pair is
+    the field too; a long note squeezes the option column, so option text can wrap down beside the field, left of its
+    column (typed_squeezed, typed_beside). The field's column is the box's, which is why it is read by column."""
     import re
     lines = (pane_text or "").splitlines()
-    first = [i for i, line in enumerate(lines) if re.match(r"^\s*(?:\u276f\s*)?1\.\s", line)]
-    if not first:
+    bottoms = [i for i, line in enumerate(lines) if "\u2514\u2500" in line]
+    if not bottoms:
         return None
+    b = bottoms[-1]
+    col = sum(_cells(ch) for ch in lines[b][:lines[b].index("\u2514\u2500")])
     found = None
-    tail = lines[first[-1]:]
-    for i, line in enumerate(tail):
-        m = re.match(r"^\s*Notes:(.*)$", line)
+    for i in range(b + 1, len(lines)):
+        rest = _from_col(lines[i], col)
+        if rest is None:
+            continue
+        m = re.match(r"Notes:(.*)$", rest)
         if not m:
-            m = re.match(r"^(\s*)Notes (.*)$", line)
-            colon = tail[i + 1] if i + 1 < len(tail) else ""
-            if not m or colon.rstrip() != m.group(1) + ":":
+            m = re.match(r"Notes (.*)$", rest)
+            below = _from_col(lines[i + 1], col) if i + 1 < len(lines) else None
+            if not m or below is None or below.rstrip() != ":":
                 continue
-            m = re.match(r"^\s*Notes (.*)$", line)
         found = re.sub(r"\s+", " ", m.group(1).split("\u2502")[0]).strip()
     return found
 
@@ -6380,12 +6409,51 @@ def _notes_field_open(pane_text):
     return line is not None and line.lower() != _NOTES_HINT
 
 
-def _note_on_screen(pane_text, note):
-    """The note's head is in the menu's notes field (the box may cut a long note, so its first words are the
-    evidence)."""
+def _note_text_key(text):
+    """Text as compared on screen: no variation selectors, ZWJ or skin-tone modifiers (a terminal may draw or pad
+    them differently), whitespace collapsed."""
     import re
-    head = re.sub(r"\s+", " ", note or "").strip()[:16]
-    return bool(head) and head in (_notes_line(pane_text) or "")
+    text = re.sub("[\ufe00-\ufe0f\u200d\U0001f3fb-\U0001f3ff]", "", text or "")
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def _notes_footer(pane_text):
+    """The menu footer's hints (its last lines, joined, as a narrow pane wraps it), or "" when it is not a preview
+    menu's footer or a composer box is on screen (a menu replaces the composer; tmux can keep an old menu's rows under
+    a new one). An unreadable screen gives ""."""
+    lines = (pane_text or "").splitlines()
+    tail = " ".join(line.strip() for line in lines[-6:] if line.strip())
+    if "n to add notes" not in tail:
+        return ""
+    try:
+        return "" if _agent_status()._find_chrome(lines) else tail
+    except Exception:  # noqa: BLE001 -- unknown screen -> no footer
+        return ""
+
+
+def _notes_field_closed_on_screen(pane_text):
+    """The preview menu is up and its footer says the notes field does NOT hold the typing (no "ctrl+g to edit")."""
+    tail = _notes_footer(pane_text)
+    return bool(tail) and "ctrl+g to edit" not in tail
+
+
+def _notes_field_focused(pane_text):
+    """The menu's notes field has the keys: the menu footer (its last lines, joined, as a narrow pane wraps it)
+    offers both "n to add notes" and the field's own "ctrl+g to edit" hint (2.1.284: the hint shows only while the
+    field holds the typing), and no composer box is on screen. A menu replaces the composer; after a submit tmux can
+    keep the old menu's last rows under the new composer (lab, 80 columns), and those rows are not a field. An
+    unreadable screen is not a field."""
+    return "ctrl+g to edit" in _notes_footer(pane_text)
+
+
+def _note_on_screen(pane_text, note):
+    """The note is in the menu's notes field. Its head on the field line is the evidence (the box may cut a long
+    note); a wide pane wraps a long note under the field until the box and the head scroll off the top, so while the
+    field holds the typing its tail on screen is the evidence too."""
+    key = _note_text_key(note)
+    if key[:16] and key[:16] in _note_text_key(_notes_line(pane_text) or ""):
+        return True
+    return bool(key) and _notes_field_focused(pane_text) and key[-16:] in _note_text_key(pane_text)
 
 
 def note_is_one_line(note):
@@ -6423,10 +6491,33 @@ def _menu_resume_note_locked(session, key, note, expect_question=None):
     def _key(k):
         return _tmux("send-keys", "-t", _st(session), k).returncode == 0
 
-    ok, info = _nav_cursor_to(key, read_fn=lambda: _current_menu(session), key_fn=_key,
+    arrows = []
+
+    def _arrow(k):
+        arrows.append(k)
+        return _key(k)
+
+    ok, info = _nav_cursor_to(key, read_fn=lambda: _current_menu(session), key_fn=_arrow,
                               settle_s=MENU_NAV_SETTLE_S)
     if not ok:
         return False, {**info, "phase": 1}
+    if not arrows:
+        # The cursor STARTED on this option. Claude Code 2.1.284 (lab, gm matrix msg_a3f944bd) sends a note on the
+        # option the cursor started on as "(notes only)", with no pick; an arrow that lands on the option selects it.
+        # So the cursor steps off and back, and must be on the option again.
+        order = _part_option_ns(_current_menu(session) or {})
+        if key not in order or len(order) < 2:
+            return False, {"reason": "unverified_focus", "detail": "no neighbour to step to", "phase": 1}
+        away, back = ("Down", "Up") if order.index(key) < len(order) - 1 else ("Up", "Down")
+        for k in (away, back):
+            if not _key(k):
+                return False, {"reason": "send_failed", "phase": 1}
+            _time.sleep(MENU_NAV_SETTLE_S)
+            if k == away and _cursor_n(_current_menu(session) or {}) == key:
+                # The step off did not land: the way back would leave the option as unselected as before.
+                return False, {"reason": "unverified_focus", "detail": "round trip did not move", "phase": 1}
+        if _cursor_n(_current_menu(session) or {}) != key:
+            return False, {"reason": "unverified_focus", "detail": "round trip", "phase": 1}
     # `n` only where the menu itself offers a notes field (its closed hint below the options): on a screen without
     # one, `n` and the note would be keys for the menu (a digit in the note submits that option) or the composer.
     if not _notes_closed(_session_pane_text(session)):
@@ -6442,15 +6533,27 @@ def _menu_resume_note_locked(session, key, note, expect_question=None):
     if r.returncode != 0:
         return False, {"reason": "send_failed", "phase": 3}
     _time.sleep(INJECT_INGEST_WAIT_S)
-    if not _note_on_screen(_session_pane_text(session), note):
-        return False, {"reason": "unverified_note", "phase": 3}
+    pane = _session_pane_text(session)
+    seen = _note_on_screen(pane, note)
+    if not seen and _notes_field_closed_on_screen(pane):
+        # The menu is up but its footer says the field no longer holds the typing: Enter would submit the pick
+        # without its note (review of #947). Refused; the note's keys reached the screen, so no second try.
+        return False, {"reason": "notes_field_closed", "phase": 3}
+    if not seen and not _notes_field_focused(pane) and not _ledger_menu_matches(session, expect_question):
+        return False, {"reason": "menu_gone", "phase": 3}
+    # A note the field draws in a shape this reader does not know (gm msg_a3f944bd: two such shapes reached a live
+    # seat) is still submitted: the field was seen open before the note was typed and the same menu (or the field
+    # itself, when a long note scrolled the question off the top) is still up, so the note went into the field. Enter
+    # sends pick + note, and note_seen=False tells the caller the screen proved nothing: the note is confirmed only
+    # from the agent's answer (annotations.notes), never assumed. The pick counts as sent only once neither the menu
+    # nor the field is on screen.
     for attempt in (1, 2):
         r = _tmux("send-keys", "-t", _st(session), "Enter")
         if r.returncode != 0:
             return False, {"reason": "send_failed", "phase": 4}
         _time.sleep(0.8 if attempt == 1 else 1.6)
-        if not _ledger_menu_matches(session, expect_question):
-            return True, {"attempts": attempt, "note": True}
+        if not _ledger_menu_matches(session, expect_question) and not _notes_field_focused(_session_pane_text(session)):
+            return True, {"attempts": attempt, "note": True, "note_seen": seen}
     return False, {"reason": "unverified_submit", "phase": 4}
 
 

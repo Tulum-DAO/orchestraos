@@ -5,3 +5,18 @@ typed_narrow*: the same menu in an 80-column pane, 2026-12-17. typed_narrow_shor
 "Notes: <note>"). typed_narrow = that note + " and make the border a little thicker too": the line no longer fits and
 is drawn "Notes <head>…" with the colon alone on the next line. typed_narrow_long = a 160-character note, same shape.
 Enter on typed_narrow_long submitted "Blue" with the WHOLE note in the tool result (the screen cuts only the drawing).
+typed_squeezed: a live TEST seat (80 columns, 2026-12-17) with long labels ("One page, two sections (Recommended)")
+after a 311-character note from the web card was typed. The note squeezes the option column, so option 1 wraps to
+"    One page, two" / " 1.sections" / "   (Recommended)": there is no "1. " row. Enter on this screen submitted "Two tabs"
+with the whole 311-character note in annotations.notes.
+typed_beside: a lab session at 80 columns (2026-12-17) with three long labels, the first "(Recommended)", and a
+311-character note with emoji. Option 3 wraps so that its second line ("    logs") sits beside the field, left of it,
+on the same row. The field starts in the preview box's left-edge column, as on every screen above. tmux pads the VS16
+heart with an extra space. Enter submitted option 3 with the whole note.
+typed_wide_scrolled: the bottom 23 lines of a 100-column lab screen (2026-12-17) after a 1990-character note: it wraps
+under "Notes:" until the question, the box and the note's head are off the top; the field's footer hint
+("ctrl+g to edit in Vim") is still there. Enter submitted the pick with the whole note.
+Option 1 (lab, every width): a note on the option the cursor STARTED on is answered "(notes only)", with no pick;
+Down then Up first records "Red" with the note.
+submitted_stale: an 80-column lab screen after Enter submitted a pick + note: the new composer and status bar are
+drawn, and tmux keeps the old menu's last rows (the field and its footer) below them. They are not a field.

@@ -141,6 +141,10 @@ class _Pane:
         self.prose = False         # an agent's "Notes:" text above the menu
         self.sticky = False        # Enter leaves the menu on screen
         self.narrow = False        # an 80-column pane: a long note is drawn "Notes <head>…" over a bare ":"
+        self.squeeze = False       # ...and the long note squeezes option 1 to " 1.Red" (no "1. " row left)
+        self.vanish_on_type = False  # the menu leaves the screen while the note is typed
+        self.question_off = False  # once a note is typed, it scrolls the question off: the menu reads as not there
+        self.sent_text = False
 
     def text(self):
         if self.gone:
@@ -150,6 +154,8 @@ class _Pane:
             if line.lstrip("❯ ").startswith(("1. ", "2. ")):
                 n = line.lstrip("❯ ")[0]
                 line = ("❯ " if n == str(self.cursor) else "  ") + line.lstrip("❯ ")
+                if self.squeeze and n == "1" and self.open and len(self.typed) > 40:
+                    line = " 1." + line.split("1. ", 1)[1]
             if "Notes:" in line:
                 if self.no_field:
                     continue
@@ -159,6 +165,8 @@ class _Pane:
                     out += [col + "Notes " + body[:44] + "…", col + ":"]
                     continue
                 line = col + "Notes: " + body
+            if self.open and "n to add notes · Esc" in line:
+                line = line.replace("n to add notes · Esc", "n to add notes · ctrl+g to edit in Vim · Esc")
             out.append(line)
         return (PROSE if self.prose else "") + "\n".join(out)
 
@@ -171,6 +179,9 @@ class _Pane:
                 self.keys.append(("-l", rest[1]))
                 if self.open and self.echoes:
                     self.typed += rest[1]
+                self.sent_text = True
+                if self.vanish_on_type:
+                    self.gone = True
             else:
                 for k in rest:
                     self.keys.append(k)
@@ -202,7 +213,7 @@ def pane(monkeypatch):
     monkeypatch.setattr(G, "_tmux_session_names", lambda: ["lab-seat"])
     monkeypatch.setattr(G, "_current_menu",
                         lambda s: None if p.gone else _AS.parse_pending_menu(p.text().splitlines()))
-    monkeypatch.setattr(G, "_ledger_menu_matches", lambda s, q, menu=None: not p.gone)
+    monkeypatch.setattr(G, "_ledger_menu_matches", lambda s, q, menu=None: not p.gone and not (p.question_off and p.sent_text))
     monkeypatch.setattr(G, "_pane_guard", _guard)
     monkeypatch.setattr(G, "_session_send_lock", _lock)
     monkeypatch.setattr(G, "_is_gemini_session", lambda s: False)
@@ -211,9 +222,35 @@ def pane(monkeypatch):
     return p
 
 
+def test_a_note_on_the_option_the_cursor_starts_on_steps_off_and_back_first(pane):
+    """2.1.284 answers a note on the start option as "(notes only)": an arrow landing on it selects it."""
+    ok, info = G.menu_resume_note("lab-seat", "1", NOTE, expect_question=QUESTION)
+    assert ok is True and pane.keys == ["Down", "Up", "n", ("-l", NOTE), "Enter"]
+
+
+def test_the_last_option_steps_up_and_back(pane):
+    pane.cursor = 2
+    ok, info = G.menu_resume_note("lab-seat", "2", NOTE, expect_question=QUESTION)
+    assert ok is True and pane.keys == ["Up", "Down", "n", ("-l", NOTE), "Enter"]
+
+
+def test_a_round_trip_that_does_not_land_back_types_nothing(pane, monkeypatch):
+    real = pane.tmux
+
+    def stuck_up(*args):
+        if args[0] == "send-keys" and "Up" in args[3:]:
+            pane.keys.append("Up")                                     # pressed, but the cursor does not move
+            return types.SimpleNamespace(returncode=0, stdout="")
+        return real(*args)
+    monkeypatch.setattr(G, "_tmux", stuck_up)
+    ok, info = G.menu_resume_note("lab-seat", "1", NOTE, expect_question=QUESTION)
+    assert ok is False and info["reason"] == "unverified_focus" and info["phase"] == 1
+    assert pane.keys == ["Down", "Up"]
+
+
 def test_the_note_is_delivered_by_arrows_n_text_enter_and_never_a_digit(pane):
     ok, info = G.menu_resume_note("lab-seat", "2", NOTE, expect_question=QUESTION)
-    assert ok is True and info.get("note") is True
+    assert ok is True and info.get("note") is True and info.get("note_seen") is True
     assert pane.keys == ["Down", "n", ("-l", NOTE), "Enter"]
     assert not any(k in ("1", "2") for k in pane.keys)
 
@@ -225,10 +262,19 @@ def test_a_field_that_does_not_open_types_nothing_and_presses_no_enter(pane):
     assert pane.keys == ["Down", "n"]
 
 
-def test_a_note_not_on_screen_presses_no_enter(pane):
+def test_a_note_the_screen_does_not_show_is_still_submitted_and_left_to_the_transcript(pane):
+    """gm msg_a3f944bd: the field was seen open and the same menu is up, so the note went into it; a drawing this
+    reader does not know must not strand the agent on its menu. note_seen=False: only the agent's answer confirms."""
     pane.echoes = False
     ok, info = G.menu_resume_note("lab-seat", "2", NOTE, expect_question=QUESTION)
-    assert ok is False and info["reason"] == "unverified_note" and info["phase"] == 3
+    assert ok is True and info["note_seen"] is False
+    assert pane.keys == ["Down", "n", ("-l", NOTE), "Enter"]
+
+
+def test_a_menu_that_left_while_the_note_was_typed_gets_no_enter(pane):
+    pane.vanish_on_type = True
+    ok, info = G.menu_resume_note("lab-seat", "2", NOTE, expect_question=QUESTION)
+    assert ok is False and info["reason"] == "menu_gone" and info["phase"] == 3
     assert "Enter" not in pane.keys
 
 
@@ -298,7 +344,7 @@ SID = "lab-session-notes-0001"
 TOOL = "toolu_test_notes_0001"
 
 
-def _log(tmp_path, notes):
+def _log(tmp_path, notes, picked="Red"):
     """A Claude Code session log holding the ask and its answer, shaped as the lab session wrote it."""
     d = tmp_path / "projects" / "-home-lab"
     d.mkdir(parents=True)
@@ -306,7 +352,7 @@ def _log(tmp_path, notes):
                                     "input": {"questions": [{"question": QUESTION}]}}]}}
     ann = {QUESTION: {"preview": "RED", **({"notes": notes} if notes is not None else {})}}
     res = {"message": {"content": [{"type": "tool_result", "tool_use_id": TOOL, "content": "The user answered"}]},
-           "toolUseResult": {"answers": {QUESTION: "Red"}, "annotations": ann}}
+           "toolUseResult": {"answers": {QUESTION: picked}, "annotations": ann}}
     (d / f"{SID}.jsonl").write_text(json.dumps(ask) + "\n" + json.dumps(res) + "\n")
     return str(tmp_path / "projects")
 
@@ -335,24 +381,35 @@ def _telemetry(tmp_path):
     return [json.loads(line) for line in p.read_text().splitlines()] if p.exists() else []
 
 
-@pytest.mark.parametrize("logged, event, reason, status", [
-    (NOTE, "delivery_confirmed", None, "resumed"),
-    ("a different note", "delivery_failed", "note_not_in_result", "resume_failed"),   # the card shows the lost note
-    ("NO-LOG", "delivery_failed", "note_unverified", "resumed"),                      # no answer in the log yet
+@pytest.mark.parametrize("logged, seen, event, reason, via, status", [
+    (NOTE, True, "delivery_confirmed", None, None, "resumed"),
+    ("a different note", True, "delivery_failed", "note_not_in_result", None, "resume_failed"),  # the lost note shows
+    ("NO-LOG", True, "delivery_failed", "note_unverified", None, "resumed"),                     # no answer logged yet
+    # the note arrived but not the pick: "(notes only)" (a note on the start option) or another label
+    ((NOTE, "(notes only)"), True, "delivery_failed", "pick_not_in_result", None, "resume_failed"),
+    ((NOTE, "Blue"), True, "delivery_failed", "pick_not_in_result", None, "resume_failed"),
+    ((NOTE, "Red (Recommended)"), True, "delivery_confirmed", None, None, "resumed"),   # the tag is not the label
+    # Enter went without the note on screen (gm msg_a3f944bd): the agent's answer alone decides.
+    (NOTE, False, "delivery_confirmed", None, "transcript", "resumed"),
+    ("a different note", False, "delivery_failed", "note_not_in_result", None, "resume_failed"),
+    ("NO-LOG", False, "delivery_failed", "note_unverified_unseen", None, "resumed"),
 ])
 def test_the_resume_checks_the_note_in_the_agents_answer(store, transport, tmp_path, monkeypatch,
-                                                          logged, event, reason, status):
+                                                          logged, seen, event, reason, via, status):
+    transport.note_result = (True, {"attempts": 1, "note": True, "note_seen": seen})
     if logged == "NO-LOG":
         (tmp_path / "projects").mkdir()
         monkeypatch.setattr(E, "CLAUDE_PROJECTS", str(tmp_path / "projects"))
     else:
-        monkeypatch.setattr(E, "CLAUDE_PROJECTS", _log(tmp_path, logged))
+        notes, picked = logged if isinstance(logged, tuple) else (logged, "Red")
+        monkeypatch.setattr(E, "CLAUDE_PROJECTS", _log(tmp_path, notes, picked))
     monkeypatch.setattr(approval_resume, "NOTE_EVIDENCE_WAITS_S", (0,))
     rid = _answered_with_session(store, NOTE)
     approval_resume.fire_resume(store.get(rid), store)
     assert transport.note_calls == [("1", NOTE)]
     rows = [r for r in _telemetry(tmp_path) if r.get("id") == rid and r.get("lane") == "menu_note"]
     assert [r["event"] for r in rows] == [event] and rows[0].get("reason") == reason
+    assert rows[0].get("delivered_via") == via
     assert store.get(rid)["status"] == status             # never "answered" again: the pick landed, no re-fire
 
 
@@ -396,7 +453,7 @@ def test_a_multi_select_question_never_offers_notes():
     assert all("notes" not in o for o in menu["options"])
 
 
-@pytest.mark.parametrize("reason", ["notes_field_closed", "no_notes_field", "unverified_note"])
+@pytest.mark.parametrize("reason", ["notes_field_closed", "unverified_note"])   # no_notes_field: waits again (below)
 def test_a_failed_note_replay_is_a_failed_resume(store, tmp_path, monkeypatch, reason):
     t = _Transport(note_result=(False, {"reason": reason, "phase": 2}))
     monkeypatch.setattr(approval_resume, "_menu_transport", lambda: t)
@@ -460,3 +517,199 @@ def test_a_long_note_in_a_narrow_pane_is_delivered(pane):
     ok, info = G.menu_resume_note("lab-seat", "2", LONG, expect_question=QUESTION)
     assert ok is True and info.get("note") is True
     assert pane.keys == ["Down", "n", ("-l", LONG), "Enter"]
+
+
+# ---------------- a long note that squeezes option 1 (web r120 re-run, card apr_d69b7aab: no "1. " row left) ----------------
+SQUEEZED_HEAD = "TEST note from avatar-dev r120 re-run: I'd li…"
+SQUEEZED_NOTE = ("TEST note from avatar-dev r120 re-run: I'd like \"two tabs\" 👍 ❤️ 👍🏽 — status on the first tab with the "
+                 "health line saying when it was last checked")
+
+
+def test_a_squeezed_option_column_still_finds_the_field_on_the_real_screen():
+    """The live screen: option 1 drawn as "    One page, two" / " 1.sections"; the field is read below the last option."""
+    screen = _fixture("typed_squeezed")
+    assert not any(line.lstrip("❯ ").startswith("1. ") for line in screen.splitlines())
+    assert G._notes_line(screen) == SQUEEZED_HEAD
+    assert G._notes_field_open(screen) is True and G._notes_closed(screen) is False
+    assert G._note_on_screen(screen, SQUEEZED_NOTE) is True
+
+
+def test_numbered_prose_above_the_menu_is_still_never_read():
+    """The anchor is the menu's LAST numbered row: a numbered list with a "Notes:" line above the menu stays out."""
+    above = "● Steps:\n  1. build\n  Notes: release notes for v2\n  2. ship\n"
+    assert G._notes_line(above) is None                                       # above its own last row: not a field
+    assert G._notes_line(above + _fixture("typed_squeezed")) == SQUEEZED_HEAD
+    assert G._notes_line(above + _fixture("closed")) == "press n to add notes"
+    no_field = "\n".join(line for line in _fixture("closed").splitlines() if "Notes:" not in line)
+    assert G._notes_line(above + no_field) is None                            # the list's "Notes:" never opens the way
+
+
+def test_a_long_note_that_squeezes_option_one_is_delivered(pane):
+    pane.narrow = pane.squeeze = True
+    ok, info = G.menu_resume_note("lab-seat", "2", LONG, expect_question=QUESTION)
+    assert ok is True and info.get("note") is True
+    assert pane.keys == ["Down", "n", ("-l", LONG), "Enter"]
+
+
+# ---------------- the field is read in the preview box's column (gm msg_a3f944bd matrix, lab 80 columns) ----------------
+BESIDE_NOTE = ("It's \"fine\" 👍 ❤️ 👍🏽 — keep the status on top, logs below, collapsed; no raw traces for anyone. ")
+
+
+def test_option_text_beside_the_field_does_not_hide_it_on_the_real_screen():
+    """Option 3's wrapped second line sits left of the field on the same row; tmux pads the VS16 heart."""
+    screen = _fixture("typed_beside")
+    row = next(line for line in screen.splitlines() if "Notes " in line)
+    assert not row.lstrip().startswith("Notes")                                # the row starts with option text
+    assert G._notes_line(screen).startswith('It\'s "fine" 👍 ❤️ 👍🏽 — keep the status on top')
+    assert G._notes_field_open(screen) is True and G._note_on_screen(screen, BESIDE_NOTE) is True
+
+
+def test_a_notes_word_off_the_box_column_or_inside_the_box_is_not_the_field():
+    typed = _fixture("typed").splitlines()
+    k = next(i for i, line in enumerate(typed) if "Notes:" in line)
+    moved = list(typed)
+    moved[k] = " " + typed[k]                                                    # one column right of the box edge
+    assert G._notes_line("\n".join(moved)) is None
+    boxed = list(typed)
+    b = next(i for i, line in enumerate(typed) if "\u2514\u2500" in line)
+    edge = typed[b].index("\u2514")
+    boxed.insert(b, " " * edge + "\u2502 Notes: a preview line inside the box \u2502")   # inside the box, above its bottom
+    del boxed[k + 1]                                                             # and no field below the box
+    assert G._notes_line("\n".join(boxed)) is None
+    assert G._notes_line("\n".join(typed[:b])) is None                          # no box bottom: no field
+
+
+@pytest.mark.parametrize("note", ["❤️ first, then words", "👍🏽 skin tone first", "a family 👨‍👩‍👧 here"])
+def test_emoji_the_terminal_draws_differently_still_match(note):
+    """A terminal may drop or pad a variation selector, a skin-tone modifier or a ZWJ: the head is compared without."""
+    typed = _fixture("typed")
+    drawn = note.replace("\ufe0f", "").replace("\U0001f3fd", " ").replace("\u200d", "")
+    assert G._note_on_screen(typed.replace(NOTE, drawn), note) is True
+    assert G._note_on_screen(typed.replace(NOTE, "something else"), note) is False
+
+
+# ---------------- a wide pane: a long note wraps under the field until the question scrolls off (matrix, 100/160) ----------------
+WIDE_BASE = ("It's \"fine\" 👍 ❤️ 👍🏽 — keep the status on top, logs below, collapsed; no raw traces for anyone. "
+             "Shaw's note: make the health line say when it was last checked, and keep it readable on a phone. ")
+WIDE_NOTE = (WIDE_BASE * 12)[:1990].rstrip()
+
+
+def test_the_fields_own_footer_says_it_holds_the_typing_on_the_real_screens():
+    assert G._notes_field_focused(_fixture("closed")) is False
+    assert G._notes_field_focused(_fixture("open")) is True and G._notes_field_focused(_fixture("typed")) is True
+    assert G._notes_field_focused(_fixture("typed_wide_scrolled")) is True
+
+
+def test_a_note_scrolled_past_its_head_is_seen_by_its_tail_while_the_field_has_the_keys():
+    screen = _fixture("typed_wide_scrolled")                     # the bottom of a 100-column lab screen
+    assert G._notes_line(screen) is None                         # no box, no "Notes" line: the head is off the top
+    assert G._note_on_screen(screen, WIDE_NOTE) is True
+    assert G._note_on_screen(screen, WIDE_NOTE + " and one more line") is False
+    closed = screen.replace("ctrl+g to edit in Vim · ", "")     # the field no longer holds the typing
+    assert G._note_on_screen(closed, WIDE_NOTE) is False
+
+
+def test_a_menu_whose_question_scrolled_off_is_still_answered_while_its_field_is_up(pane):
+    pane.question_off = True
+    ok, info = G.menu_resume_note("lab-seat", "2", NOTE, expect_question=QUESTION)
+    assert ok is True and info["note_seen"] is True
+    assert pane.keys == ["Down", "n", ("-l", NOTE), "Enter"]
+
+
+def test_enter_counts_only_once_the_field_is_gone_too(pane):
+    """With the question off the top, the menu check alone would pass the first Enter; the field still holds the keys."""
+    pane.question_off = pane.sticky = True
+    ok, info = G.menu_resume_note("lab-seat", "2", NOTE, expect_question=QUESTION)
+    assert ok is False and info["reason"] == "unverified_submit"
+    assert pane.keys == ["Down", "n", ("-l", NOTE), "Enter", "Enter"]
+
+
+def test_a_field_up_without_the_note_on_screen_still_submits_for_the_transcript(pane):
+    pane.question_off, pane.echoes = True, False
+    ok, info = G.menu_resume_note("lab-seat", "2", NOTE, expect_question=QUESTION)
+    assert ok is True and info["note_seen"] is False
+
+
+def test_old_menu_rows_left_under_the_new_composer_are_not_a_field():
+    """After a submit tmux kept the old menu's last rows (field + footer) under the new composer (lab, 80 columns)."""
+    screen = _fixture("submitted_stale")
+    assert "ctrl+g to edit in Vim" in screen and "Notes It's" in screen
+    assert G._notes_field_focused(screen) is False
+
+
+# ---------------- a refusal before anything was typed: the card waits again and says so (gm msg_63344d82) ----------------
+@pytest.mark.parametrize("info", [{"reason": "unverified_focus", "detail": "cursor/target off-part", "phase": 1},
+                                  {"reason": "no_notes_field", "phase": 2},
+                                  {"reason": "send_failed", "phase": 1}])
+def test_a_note_refused_before_typing_waits_again_in_plain_words_and_a_second_tap_answers(store, transport, info):
+    rid = _answered(store, "1", NOTE)
+    transport.note_result = (False, info)
+    approval_resume.fire_resume(store.get(rid), store)
+    row = store.get(rid)
+    assert row["status"] == "pending" and row["answer_text"] is None and row["option_n"] is None
+    assert row["resume_error"] == approval_resume.NOTE_NOT_SENT
+    assert row["resume_error"].startswith("Not sent:") and "Tap your answer again" in row["resume_error"]
+    assert store.record_answer(rid, "option", NOTE, option_n="1")              # the second tap
+    assert store.get(rid)["resume_error"] is None                              # the notice ends with it
+    transport.note_result = (True, {"attempts": 1, "note": True, "note_seen": True})
+    approval_resume.fire_resume(store.get(rid), store)
+    assert store.get(rid)["status"] == "resumed" and len(transport.note_calls) == 2
+    assert transport.key_calls == []                                           # never retried as a plain digit
+
+
+@pytest.mark.parametrize("info", [{"reason": "notes_field_closed", "phase": 2},     # `n` went to the screen
+                                  {"reason": "unverified_submit", "phase": 4},      # the note was typed
+                                  {"reason": "send_failed", "phase": 3}])
+def test_a_note_refused_after_keys_reached_the_field_is_not_offered_again(store, transport, info):
+    rid = _answered(store, "1", NOTE)
+    transport.note_result = (False, info)
+    approval_resume.fire_resume(store.get(rid), store)
+    assert store.get(rid)["status"] == "resume_failed"
+
+
+def test_the_feeds_carry_the_not_sent_words_on_a_waiting_card_only(store, transport, monkeypatch):
+    rid = _answered(store, "1", NOTE)
+    transport.note_result = (False, {"reason": "unverified_focus", "phase": 1})
+    approval_resume.fire_resume(store.get(rid), store)
+    monkeypatch.setattr(G, "ApprovalStore", lambda: store)                     # never the live store
+    monkeypatch.setattr(G, "QuestionnaireStore", None)                         # the merge fails open: no live read
+    monkeypatch.setattr(G, "_perm_pseudo_rows", lambda: [])
+    rows = {r["id"]: r for r in G._pending_rows(None)}
+    assert rows[rid]["not_sent"] == approval_resume.NOTE_NOT_SENT
+    spec = importlib.util.spec_from_file_location("approval_cli_notes", os.path.join(_HERE, "approval.py"))
+    cli = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(cli)
+    assert cli._feed_row(store.get(rid))["not_sent"] == approval_resume.NOTE_NOT_SENT
+    assert cli._feed_row({**store.get(rid), "status": "resume_failed"})["not_sent"] is None
+
+
+# ---------------- review of #947: never Enter once the footer says the field let go of the typing ----------------
+def test_a_field_that_closed_while_the_note_was_typed_gets_no_enter(pane):
+    """The menu is up, the note is not on screen and the footer has no "ctrl+g to edit": Enter would send the pick alone."""
+    pane.echoes = False
+    real = pane.tmux
+
+    def closes_on_type(*args):
+        out = real(*args)
+        if args[0] == "send-keys" and args[3:4] == ("-l",):
+            pane.open = False                                          # the field let go of the typing
+        return out
+    pane.tmux = closes_on_type
+    G._tmux = closes_on_type
+    ok, info = G.menu_resume_note("lab-seat", "2", NOTE, expect_question=QUESTION)
+    assert ok is False and info["reason"] == "notes_field_closed" and info["phase"] == 3
+    assert "Enter" not in pane.keys
+
+
+def test_a_step_off_that_does_not_move_types_nothing(pane, monkeypatch):
+    real = pane.tmux
+
+    def stuck_down(*args):
+        if args[0] == "send-keys" and "Down" in args[3:]:
+            pane.keys.append("Down")                                   # pressed, but the cursor stays on 1
+            return types.SimpleNamespace(returncode=0, stdout="")
+        return real(*args)
+    monkeypatch.setattr(G, "_tmux", stuck_down)
+    ok, info = G.menu_resume_note("lab-seat", "1", NOTE, expect_question=QUESTION)
+    assert ok is False and info["reason"] == "unverified_focus" and info["detail"] == "round trip did not move"
+    assert pane.keys == ["Down"]

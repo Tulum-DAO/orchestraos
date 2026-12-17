@@ -513,22 +513,43 @@ def _fire_menu_inject(row, store, msg_send=None, resolve=None, inject=None, via=
 
 NOTE_EVIDENCE_WAITS_S = (0.5, 1.0, 1.5)
 
+# A pick + note the replay refused before anything was typed (the cursor did not land, no notes field, a screen it
+# cannot read: gm msg_63344d82, an 80-column repaint can leave stray rows of an old menu). The card waits again,
+# saying so in plain words, and a second tap answers it. `n` or typed text on the screen (notes_field_closed and
+# later) is never undone this way: a second try would type into a field already holding words.
+NOTE_NOT_SENT = "Not sent: the agent's screen didn't match your answer, so nothing was typed. Tap your answer again."
+_NOTE_RETRYABLE = ("unverified_focus", "no_notes_field", "notes_unsupported")
 
-def _note_evidence(row, menu, note):
-    """Did the agent's answer carry `note`? True / False from its log (the AskUserQuestion's tool result,
-    annotations[question].notes, menu_answer_evidence.answered_notes); None when that answer is not in the log within
-    the waits or the card has no session/instance to look it up by (no evidence either way)."""
+
+def _pick_key(label):
+    """A picked label as compared with the agent's answer: no "(Recommended)" tag, whitespace collapsed."""
+    import re
+    return " ".join(re.sub(r"\(\s*recommended\s*\)", " ", str(label or ""), flags=re.I).split()).lower()
+
+
+def _note_evidence(row, menu, note, key=None):
+    """Did the agent's answer carry `note` AND the pick? From its log (the AskUserQuestion's tool result:
+    annotations[question].notes and answers[question], menu_answer_evidence.answered_result): (True, None);
+    (False, "note_not_in_result") when the note is not there; (False, "pick_not_in_result") when the answer names
+    another option or none ("(notes only)": a note on the option the cursor started on, gm matrix msg_a3f944bd);
+    (None, None) when that answer is not in the log within the waits or the card has no session/instance to look it
+    up by (no evidence either way)."""
     import time as _time
     import menu_answer_evidence
     sid, inst = row.get("provider_session_id"), menu.get("instance")
     if not sid or not inst:
-        return None
+        return None, None
     for wait_s in NOTE_EVIDENCE_WAITS_S:
         _time.sleep(wait_s)
-        got = menu_answer_evidence.answered_notes(sid, inst)
+        got = menu_answer_evidence.answered_result(sid, inst)
         if got is not None:
-            return any(" ".join(str(v).split()) == " ".join(note.split()) for v in got.values())
-    return None
+            if not any(" ".join(str(v).split()) == " ".join(note.split()) for v in got["notes"].values()):
+                return False, "note_not_in_result"
+            want = _pick_key(_option_label(menu, key, row)) if key else ""
+            if want and not any(_pick_key(v) == want for v in got["answers"].values()):
+                return False, "pick_not_in_result"
+            return True, None
+    return None, None
 
 
 def _fire_menu_resume(row, store, *, live_fn=None, msg_send=None,
@@ -599,15 +620,22 @@ def _fire_menu_resume(row, store, *, live_fn=None, msg_send=None,
         ok, info = t.menu_resume_note(session, key, note, expect_question=expect_q)
         lane = "menu_note"
         if ok:
-            seen = _note_evidence(row, menu, note)
+            seen, why = _note_evidence(row, menu, note, key)
+            unseen = info.get("note_seen") is False          # Enter went without the note on screen (gm msg_a3f944bd)
+            if seen is True and unseen:
+                _log_delivery(row, lane, True, via="transcript")
+                store.ack(rid)
+                return
             if seen is not True:
                 # The menu left the screen (the pick landed), but the agent's answer does not show the note: not in
                 # it (False) or no answer in its log yet (None). Never passed as confirmed. A note the answer lacks
                 # is a failed resume the card shows; an unread log is reported on the lane and the pick stands.
-                reason = "note_not_in_result" if seen is False else "note_unverified"
+                reason = why if seen is False else ("note_unverified_unseen" if unseen else "note_unverified")
                 _log_delivery(row, lane, False, reason=reason)
                 if seen is False:
-                    store.mark_resume_failed(rid, "note_not_in_result (the pick was delivered, its note was not)")
+                    store.mark_resume_failed(rid, "note_not_in_result (the pick was delivered, its note was not)"
+                                             if why == "note_not_in_result" else
+                                             "pick_not_in_result (the agent's answer names another option or none)")
                 else:
                     store.ack(rid)
                 return
@@ -619,6 +647,10 @@ def _fire_menu_resume(row, store, *, live_fn=None, msg_send=None,
     # R7b telemetry: submit-tap -> menu-disappear for the in-agent-menu lane.
     # This is the measurement that isolates the menu_gone drop class to this lane.
     _log_delivery(row, lane, ok, reason=(None if ok else info.get("reason")))
+    if lane == "menu_note" and not ok and (info.get("reason") in _NOTE_RETRYABLE
+                                           or (info.get("reason") == "send_failed" and info.get("phase") == 1)):
+        store.return_to_pending(rid, row.get("answered_at"), notice=NOTE_NOT_SENT)
+        return
     if not ok and menu.get("menu_family") == "codex" \
             and info.get("reason") in ("answer_in_terminal", "screen_moved", "menu_gone"):
         # A codex card: no key was sent because the live screen no longer matches what was answered (gm

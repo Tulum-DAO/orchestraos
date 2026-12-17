@@ -138,3 +138,12 @@ test('a timeout is a 504 "could not be confirmed" (the answer may be saved), nev
   assert.equal(answerRefusalStatus({ ok: false, error: 'human_task verbs are done|cant|snooze', id: 'apr_1' }), 400);
   assert.equal(answerRefusalStatus({ ok: false, error: 'agent_cannot_answer_gate_card', id: 'apr_1' }), 403);
 });
+
+test('a waiting card whose last tap was not sent carries not_sent to the dashboard', () => {
+  const words = "Not sent: the agent's screen didn't match your answer, so nothing was typed. Tap your answer again.";
+  const row = { id: 'apr_n', from_agent: 'dev', question: 'Which layout?', op_key: 'menu:dev:1', options: ['A', 'B'],
+    status: 'pending', created_at: '2026-12-17T05:00:00Z', kind: 'menu', summary: null, risk_level: null,
+    reversibility: null, feature: null, provider: null, not_sent: words } as CanonicalRow;
+  assert.equal(normalizeCanonical(row).not_sent, words);
+  assert.equal(normalizeCanonical({ ...row, not_sent: undefined }).not_sent, null);
+});

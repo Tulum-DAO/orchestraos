@@ -1,0 +1,20 @@
+────────────────────────────────────────────────────────────────────────────────
+ ☐ LAB matrix
+
+LAB matrix rec-o3-n311-c3: which layout?
+
+    One page, two           ┌──────────────────────────────────────────┐
+ 1.sections                 │ +----------+                             │
+   (Recommended)            │ | LAB 3    |                             │
+  2. Two tabs side by       │ +----------+                             │
+    side                    └──────────────────────────────────────────┘
+❯ 3. Status only, no
+    logs                    Notes It's "fine" 👍 ❤️  👍🏽 — keep the status on top…
+                            :
+
+────────────────────────────────────────────────────────────────────────────────
+  Chat about this
+
+Enter to select · ↑/↓ to navigate · n to add notes · ctrl+g to edit in Vim · Esc
+to cancel
+
