@@ -189,6 +189,39 @@ def pending_ask(session_id, tool_use_id, projects=None):
         return None
 
 
+def answered_notes(session_id, tool_use_id, projects=None):
+    """{question: notes} the answer to the AskUserQuestion `tool_use_id` carried (Claude Code records them as the
+    tool result's toolUseResult.annotations[question].notes), {} when answered with no note, None when no answer to
+    that ask is in the log yet (or any error). The evidence that a pick's note reached the agent (menu_resume_note)."""
+    if not tool_use_id or not isinstance(tool_use_id, str):
+        return None
+    try:
+        path = session_log(session_id, projects)
+        if not path:
+            return None
+        tid = tool_use_id.encode()
+        found = None
+        for raw in _tail_lines(path):
+            if tid not in raw or b"tool_result" not in raw:
+                continue
+            try:
+                rec = json.loads(raw)
+            except ValueError:
+                continue
+            content = (rec.get("message") or {}).get("content") if isinstance(rec, dict) else None
+            if not isinstance(content, list) or not any(
+                    isinstance(p, dict) and p.get("type") == "tool_result" and p.get("tool_use_id") == tool_use_id
+                    for p in content):
+                continue
+            ann = (rec.get("toolUseResult") or {}).get("annotations") if isinstance(rec.get("toolUseResult"), dict) \
+                else None
+            found = {q: a["notes"] for q, a in (ann or {}).items()
+                     if isinstance(a, dict) and isinstance(a.get("notes"), str)}
+        return found
+    except (OSError, ValueError, TypeError, AttributeError):
+        return None
+
+
 def pending_ask_for_parts(session_id, part_questions, projects=None):
     """The `questions` of the newest AskUserQuestion still waiting for its answer that asks exactly these parts, or
     None. For a card with no proven instance (a multi-part card made from a walk): the ask must have one question per

@@ -652,8 +652,14 @@ def _validate_option_answer(row, option_n, answer_text):
     # A menu bridged from an agent's terminal takes a pick OR words: the digit fires the option and only the
     # write-in row carries words, so words sent with another pick would be kept as a note the agent never sees.
     # A card an agent posts itself takes both (its words reach the agent with the answer).
+    # The one exception is an option that takes a NOTE (`notes`, stamped by menu_structured on a Claude preview
+    # menu): the note is typed into that option's own notes field and reaches the agent with the pick
+    # (menu_resume_note). It is one line, because Enter in that field submits the pick.
     if answer_text and input_kind != "free_text" and _is_terminal_menu(row):
-        return "pick an option or type your own answer, not both"
+        if opt.get("notes") is not True:
+            return "pick an option or type your own answer, not both"
+        if not note_is_one_line(answer_text):
+            return "a note is one line of text (no line breaks or control characters)"
     return None
 
 
@@ -6327,6 +6333,117 @@ def _menu_resume_free_text_locked(session, key, text, expect_question=None):
         if not _ledger_menu_matches(session, expect_question):
             return True, {"attempts": attempt}   # menu resolved — submit verified
     return False, {"reason": "unverified_submit", "phase": 3}
+
+
+# A pick WITH a note on a Claude Code preview menu. Measured on 2.1.284 (lab, 2026-12-16): only a menu whose options
+# carry previews offers notes; its side box reads "Notes: press n to add notes" until `n` opens the focused option's
+# field ("Notes: Add notes on this design…"), typed text shows as "Notes: <text>", and Enter submits the pick with the
+# note (the agent's tool result carries it as annotations[question].notes). A digit would submit with no note, so the
+# cursor is moved with arrows.
+MENU_NAV_SETTLE_S = 0.3
+_NOTES_HINT = "press n to add notes"
+
+
+def _notes_line(pane_text):
+    """The menu's own notes line: the text after "Notes:" on the LAST line that starts with it (spaces allowed) below
+    the menu's first option row, box borders and spacing dropped. None when the menu shows no notes line. Text above
+    the menu (an agent's prose, a "Release notes:" question, a preview body inside the box) is never read."""
+    import re
+    lines = (pane_text or "").splitlines()
+    first = [i for i, line in enumerate(lines) if re.match(r"^\s*(?:\u276f\s*)?1\.\s", line)]
+    if not first:
+        return None
+    found = None
+    for line in lines[first[-1]:]:
+        m = re.match(r"^\s*Notes:(.*)$", line)
+        if m:
+            found = re.sub(r"\s+", " ", m.group(1).split("\u2502")[0]).strip()
+    return found
+
+
+def _notes_closed(pane_text):
+    """The menu offers a notes field and it is not open yet: its notes line is the closed hint."""
+    return (_notes_line(pane_text) or "").lower() == _NOTES_HINT
+
+
+def _notes_field_open(pane_text):
+    """`n` opened the field: the menu's notes line is there and is no longer the closed hint."""
+    line = _notes_line(pane_text)
+    return line is not None and line.lower() != _NOTES_HINT
+
+
+def _note_on_screen(pane_text, note):
+    """The note's head is in the menu's notes field (the box may cut a long note, so its first words are the
+    evidence)."""
+    import re
+    head = re.sub(r"\s+", " ", note or "").strip()[:16]
+    return bool(head) and head in (_notes_line(pane_text) or "")
+
+
+def note_is_one_line(note):
+    """A note the notes field can take: some words, on one line. Any control character (C0, DEL, C1) or Unicode line
+    or paragraph separator is refused, since Enter in the field submits the pick."""
+    import unicodedata
+    if not isinstance(note, str) or not note.strip():
+        return False
+    return not any(unicodedata.category(c) in ("Cc", "Zl", "Zp") for c in note)
+
+
+def menu_resume_note(session, key, note, expect_question=None):
+    """Answer option `key` with a note (the card's answer_text) on a Claude preview menu: arrows onto the option,
+    `n` opens its notes field, the note typed literally, Enter submits pick + note. Every step is verified before the
+    next (cursor on the option, field open, note on screen, then the menu gone); any miss is an honest failure with
+    its phase, never a pick without its note. Both send locks are held, pane lock first, as menu_resume_free_text."""
+    with _pane_guard(session) as _pane_held:
+        if not _pane_held:
+            return False, {"reason": "busy", "phase": 0}
+        with _session_send_lock(session):
+            return _menu_resume_note_locked(session, key, note, expect_question)
+
+
+def _menu_resume_note_locked(session, key, note, expect_question=None):
+    import time as _time
+    if session not in _tmux_session_names():
+        return False, {"reason": "no_session", "phase": 0}
+    cur = _current_menu(session)
+    if not _ledger_menu_matches(session, expect_question, menu=cur):
+        return False, {"reason": "menu_gone", "phase": 0}
+    if (not isinstance(cur, dict) or cur.get("menu_family") == "codex"
+            or _is_gemini_session(session) or _is_codex_session(session)):
+        return False, {"reason": "notes_unsupported", "phase": 0}
+
+    def _key(k):
+        return _tmux("send-keys", "-t", _st(session), k).returncode == 0
+
+    ok, info = _nav_cursor_to(key, read_fn=lambda: _current_menu(session), key_fn=_key,
+                              settle_s=MENU_NAV_SETTLE_S)
+    if not ok:
+        return False, {**info, "phase": 1}
+    # `n` only where the menu itself offers a notes field (its closed hint below the options): on a screen without
+    # one, `n` and the note would be keys for the menu (a digit in the note submits that option) or the composer.
+    if not _notes_closed(_session_pane_text(session)):
+        return False, {"reason": "no_notes_field", "phase": 2}
+    if not _key("n"):
+        return False, {"reason": "send_failed", "phase": 2}
+    _time.sleep(MENU_FIELD_OPEN_WAIT_S)
+    if not _ledger_menu_matches(session, expect_question):
+        return False, {"reason": "menu_gone", "phase": 2}
+    if not _notes_field_open(_session_pane_text(session)):
+        return False, {"reason": "notes_field_closed", "phase": 2}
+    r = _tmux("send-keys", "-t", _st(session), "-l", note)
+    if r.returncode != 0:
+        return False, {"reason": "send_failed", "phase": 3}
+    _time.sleep(INJECT_INGEST_WAIT_S)
+    if not _note_on_screen(_session_pane_text(session), note):
+        return False, {"reason": "unverified_note", "phase": 3}
+    for attempt in (1, 2):
+        r = _tmux("send-keys", "-t", _st(session), "Enter")
+        if r.returncode != 0:
+            return False, {"reason": "send_failed", "phase": 4}
+        _time.sleep(0.8 if attempt == 1 else 1.6)
+        if not _ledger_menu_matches(session, expect_question):
+            return True, {"attempts": attempt, "note": True}
+    return False, {"reason": "unverified_submit", "phase": 4}
 
 
 # ---------------------------------------------------------------------------

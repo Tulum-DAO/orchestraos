@@ -23,7 +23,7 @@ import sys
 import json
 from datetime import datetime, timezone
 
-LANES = ("menu_keypress", "menu_free_text", "pane_inject",
+LANES = ("menu_keypress", "menu_free_text", "menu_note", "pane_inject",
          "authored_menu_inject", "coalesce_inject", "qnr_digest_inject")
 
 
