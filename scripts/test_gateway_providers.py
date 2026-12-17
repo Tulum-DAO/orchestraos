@@ -100,6 +100,12 @@ def test_a_good_catalog_has_no_problems():
     (lambda c: c["providers"][0]["models"][0].update(label="two\nlines"), "label must be"),
     (lambda c: c["providers"][0].update(label="x" * 81), "label must be"),
     (lambda c: c["providers"][0].pop("logo_source"), "missing 'logo_source'"),
+    (lambda c: c["providers"][0].update(base_url="https://[api.acme.test/v1"), "base_url must be an https URL"),
+    (lambda c: c["providers"][0].update(docs_url="https://[x"), "docs_url must be an https URL"),
+    (lambda c: c["providers"][0].update(logo_svg="<svg>\ud800</svg>"), "logo_svg is not well-formed XML"),
+    (lambda c: c["providers"][0].update(label="Acme\ud800"), "label must be"),
+    (lambda c: c["providers"][0].update(label="Acme\u202eemcA"), "label must be"),
+    (lambda c: c["providers"][0]["models"][0].update(logo_source="src\u2066x"), "logo_source must say where"),
     (lambda c: c["providers"][0]["models"][0].update(logo_source=""), "logo_source must say where"),
 ])
 def test_the_catalog_is_strict(mutate, reason):
@@ -343,6 +349,15 @@ def test_check_json_on_an_unreadable_accounts_file_is_json(tmp_path):
     os.chmod(tmp_path / "state" / "gateway-accounts.json", 0)
     r = _cli(tmp_path, "check", "--json")
     assert r.returncode == 1 and json.loads(r.stdout)["problems"] == ["could not be read (PermissionError)"]
+
+
+def test_a_surrogate_label_in_the_accounts_file_is_refused_so_list_never_crashes(tmp_path):
+    p = tmp_path / "state" / "gateway-accounts.json"
+    p.parent.mkdir(parents=True)
+    p.write_text('{"accounts": [{"provider": "inferway", "account_id": "a", "label": "x\\ud800", "status": "active",'
+                 ' "key_ref": {"seat": "s", "name": "INF_A"}}]}')
+    r = _cli(tmp_path, "list")
+    assert r.returncode == 1 and "Traceback" not in r.stderr and "label must be" in r.stderr
 
 
 def test_a_copy_of_the_catalog_is_not_mutated_by_the_view(tmp_path):

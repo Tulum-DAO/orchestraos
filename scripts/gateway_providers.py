@@ -74,7 +74,7 @@ class GatewayConfigError(ValueError):
 # on the parsed tree (an allowlist), not by pattern: the browser's HTML parser accepts forms no regex anticipates.
 MARK_TAGS = {"svg", "g", "path", "circle", "ellipse", "rect", "line", "polyline", "polygon", "title", "desc", "defs",
              "linearGradient", "radialGradient", "stop", "clipPath", "mask"}
-MARK_ATTRS = {"xmlns", "viewBox", "width", "height", "fill", "fill-opacity", "fill-rule", "stroke", "stroke-width",
+MARK_ATTRS = {"viewBox", "width", "height", "fill", "fill-opacity", "fill-rule", "stroke", "stroke-width",
               "stroke-linecap", "stroke-linejoin", "stroke-miterlimit", "stroke-opacity", "stroke-dasharray",
               "clip-rule", "opacity", "d", "cx", "cy", "r", "rx", "ry", "x", "y", "x1", "y1", "x2", "y2", "fx", "fy",
               "points", "transform", "id", "offset", "stop-color", "stop-opacity", "gradientUnits",
@@ -96,7 +96,7 @@ def mark_problem(svg) -> str | None:
         return "carries markup declarations, comments or entities"
     try:
         root = ET.fromstring(svg)
-    except ET.ParseError:
+    except (ET.ParseError, ValueError):     # ValueError: a lone surrogate cannot be encoded for the parser
         return "is not well-formed XML"
     for el in root.iter():
         tag = el.tag[len(_SVG_NS):] if el.tag.startswith(_SVG_NS) else el.tag
@@ -105,8 +105,6 @@ def mark_problem(svg) -> str | None:
         for name, value in el.attrib.items():
             if name not in MARK_ATTRS:
                 return f"uses the attribute {name}, which a mark may not"
-            if name == "xmlns" and value != "http://www.w3.org/2000/svg":
-                return "declares a namespace other than SVG"
             low = value.lower()
             if not _SAFE_VALUE.fullmatch(value) or "javascript:" in low or "data:" in low:
                 return f"has an unsafe {name} value"
@@ -120,8 +118,8 @@ def _https_url(v) -> bool:
     control character anywhere (urlparse silently drops some of them)."""
     if not isinstance(v, str) or len(v) > 300 or any(ord(c) <= 0x20 or ord(c) == 0x7F for c in v):
         return False
-    u = urlparse(v)
     try:
+        u = urlparse(v)                      # "https://[host" raises here
         u.port
     except ValueError:
         return False
@@ -129,14 +127,18 @@ def _https_url(v) -> bool:
             and u.username is None and u.password is None)
 
 
+def _printable(v: str) -> bool:
+    """No control character, no lone surrogate (it cannot be printed), no bidi override (it can disguise text)."""
+    return not any(ord(c) < 0x20 or 0x7F <= ord(c) < 0xA0 or 0xD800 <= ord(c) <= 0xDFFF
+                   or 0x202A <= ord(c) <= 0x202E or 0x2066 <= ord(c) <= 0x2069 or c in "\u200e\u200f\u061c" for c in v)
+
+
 def _label_ok(v) -> bool:
-    return (isinstance(v, str) and bool(v.strip()) and len(v) <= LABEL_MAX
-            and not any(ord(c) < 0x20 or 0x7F <= ord(c) < 0xA0 for c in v))
+    return isinstance(v, str) and bool(v.strip()) and len(v) <= LABEL_MAX and _printable(v)
 
 
 def _source_ok(v) -> bool:
-    return (isinstance(v, str) and bool(v.strip()) and len(v) <= SOURCE_MAX
-            and not any(ord(c) < 0x20 or 0x7F <= ord(c) < 0xA0 for c in v))
+    return isinstance(v, str) and bool(v.strip()) and len(v) <= SOURCE_MAX and _printable(v)
 
 
 def _id_ok(rx, v) -> bool:
