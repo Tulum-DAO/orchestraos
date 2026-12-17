@@ -1,10 +1,10 @@
-"""Each agent's saved avatar look (shape, colour, eye colour), keyed by agent id.
+"""Each agent's saved avatar look (shape, colour, eye colour, eye style), keyed by agent id.
 
 Same pattern as voice_choice.py: one JSON file, read on every request (never cached at boot), so a pick
 from any surface shows everywhere at once with no restart; atomic tmp-replace writes under a lock; an
 append-only audit log that names the writing device. An agent with no record has the default look: its
 shape from the FNV-1a hash of its id (the same hash the dashboard's avatarCore.ts uses), theme-aware ink,
-and auto eyes. Keyed by agent id, not global, so every agent (and later every person's assistant) has its own.
+and auto capsule eyes. Keyed by agent id, not global, so every agent (and later every person's assistant) has its own.
 
 The allowed values mirror the dashboard's avatarCore.ts (SHAPES order, the Bold palette); the test reads
 that file so the two cannot drift apart.
@@ -34,9 +34,10 @@ BOLD = ("#E5243B", "#FF7A1A", "#FFC61A", "#1FA855", "#00A6A0", "#1E6BE6",
         "#4B3FD8", "#8B2FE0", "#D61F8C", "#FF4F8B", "#2C2E3B")
 COLORS = ("ink",) + BOLD               # the swatches: theme-aware ink first, then Bold
 EYE_COLORS = ("auto", "black", "white")
-DEFAULT_COLOR, DEFAULT_EYES = "ink", "auto"
+EYE_STYLES = ("capsule", "round", "dot")   # capsule is the avatar-2.0 eye; a look saved before eyeStyle reads back capsule
+DEFAULT_COLOR, DEFAULT_EYES, DEFAULT_EYE_STYLE = "ink", "auto", "capsule"
 AGENT_ID_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,80}$")
-_FIELDS = ("shape", "color", "eyeColor")
+_FIELDS = ("shape", "color", "eyeColor", "eyeStyle")
 
 
 def fnv1a(s):
@@ -50,7 +51,8 @@ def fnv1a(s):
 
 
 def default_look(agent_id):
-    return {"shape": SHAPES[fnv1a(str(agent_id)) % len(SHAPES)], "color": DEFAULT_COLOR, "eyeColor": DEFAULT_EYES}
+    return {"shape": SHAPES[fnv1a(str(agent_id)) % len(SHAPES)], "color": DEFAULT_COLOR, "eyeColor": DEFAULT_EYES,
+            "eyeStyle": DEFAULT_EYE_STYLE}
 
 
 def valid_agent_id(agent_id):
@@ -62,7 +64,7 @@ def _norm_color(c):
     return "ink" if c.lower() == "ink" else c.upper()
 
 
-def validate(shape=None, color=None, eye_color=None):
+def validate(shape=None, color=None, eye_color=None, eye_style=None):
     """The look fields given, checked and normalised; raises ValueError with a plain reason."""
     out = {}
     if shape is not None:
@@ -78,11 +80,15 @@ def validate(shape=None, color=None, eye_color=None):
         if eye_color not in EYE_COLORS:
             raise ValueError(f"eyeColor must be one of: {', '.join(EYE_COLORS)}")
         out["eyeColor"] = eye_color
+    if eye_style is not None:
+        if eye_style not in EYE_STYLES:
+            raise ValueError("eyeStyle must be capsule, round or dot")
+        out["eyeStyle"] = eye_style
     return out
 
 
 class AvatarChoiceStore:
-    """{"<agentId>": {shape, color, eyeColor, changed_at, changed_by, source}}. Only saved looks are stored;
+    """{"<agentId>": {shape, color, eyeColor, eyeStyle, changed_at, changed_by, source}}. Only saved looks are stored;
     a reset removes the agent's record, so it falls back to the default look."""
 
     def __init__(self, path=DEFAULT_PATH, log_path=DEFAULT_LOG):
@@ -102,7 +108,7 @@ class AvatarChoiceStore:
             if not (valid_agent_id(agent) and isinstance(rec, dict)):
                 continue
             try:
-                look = validate(rec.get("shape"), rec.get("color"), rec.get("eyeColor"))
+                look = validate(rec.get("shape"), rec.get("color"), rec.get("eyeColor"), rec.get("eyeStyle"))
             except ValueError:
                 continue                               # a hand-edited bad record: the default look instead
             out[agent] = {**default_look(agent), **look,
@@ -129,13 +135,13 @@ class AvatarChoiceStore:
         return {"agent": agent_id, "chosen": False, **default_look(agent_id),
                 "changed_at": None, "changed_by": None, "source": None}
 
-    def set(self, agent_id, shape=None, color=None, eye_color=None, by="settings", source="settings", device=None):
+    def set(self, agent_id, shape=None, color=None, eye_color=None, eye_style=None, by="settings", source="settings", device=None):
         """Save a look. Fields left out keep the agent's current look (saved, else default)."""
         if not valid_agent_id(agent_id):
             raise ValueError("agent must be 1-80 letters, digits, '.', '_', ':' or '-'")
-        look = validate(shape, color, eye_color)
+        look = validate(shape, color, eye_color, eye_style)
         if not look:
-            raise ValueError("nothing to change: give shape, color or eyeColor")
+            raise ValueError("nothing to change: give shape, color, eyeColor or eyeStyle")
         stamp = {"changed_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
                  "changed_by": str(by)[:40], "source": str(source)[:40]}
         with self._lock:

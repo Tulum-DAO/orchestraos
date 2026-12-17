@@ -17,7 +17,7 @@
  * DELETE /api/arturo/ptt/voice ?vendor=&agent=           -> gateway /arturo/ptt/voice   (that agent back to the install's voice)
  * GET  /api/arturo/avatars                              -> gateway /arturo/avatars     (every saved avatar look)
  * GET  /api/arturo/avatar      ?agent=                  -> gateway /arturo/avatar      (one agent's look, or its default)
- * PUT  /api/arturo/avatar      {agent, shape?, color?, eyeColor?} -> gateway /arturo/avatar
+ * PUT  /api/arturo/avatar      {agent, shape?, color?, eyeColor?, eyeStyle?} -> gateway /arturo/avatar
  * DELETE /api/arturo/avatar    ?agent=                  -> gateway /arturo/avatar      (back to the default)
  * GET  /api/arturo/name                                 -> gateway /arturo/assistant/name (what the assistant is called)
  * PUT  /api/arturo/name        {name}                   -> gateway /arturo/assistant/name (the server validates it)
@@ -603,15 +603,16 @@ export const AVATAR_SHAPES = ['circle', 'square', 'pill', 'hexagon', 'heart', 'd
 export const AVATAR_COLORS = ['ink', '#E5243B', '#FF7A1A', '#FFC61A', '#1FA855', '#00A6A0', '#1E6BE6',
   '#4B3FD8', '#8B2FE0', '#D61F8C', '#FF4F8B', '#2C2E3B'] as const;
 export const AVATAR_EYES = ['auto', 'black', 'white'] as const;
+export const AVATAR_EYE_STYLES = ['capsule', 'round', 'dot'] as const;
 const AVATAR_AGENT_RE = /^[A-Za-z0-9_.:-]{1,80}$/;
 
-export type AvatarPick = { ok: true; value: { agent: string; shape?: string; color?: string; eyeColor?: string } } | { ok: false; error: string };
+export type AvatarPick = { ok: true; value: { agent: string; shape?: string; color?: string; eyeColor?: string; eyeStyle?: string } } | { ok: false; error: string };
 export function pickAvatar(raw: unknown): AvatarPick {
   if (!raw || typeof raw !== 'object') return { ok: false, error: 'a JSON body is required' };
   const r = raw as Record<string, unknown>;
   const agent = typeof r.agent === 'string' ? r.agent : '';
   if (!AVATAR_AGENT_RE.test(agent)) return { ok: false, error: 'agent required' };
-  const out: { agent: string; shape?: string; color?: string; eyeColor?: string } = { agent };
+  const out: { agent: string; shape?: string; color?: string; eyeColor?: string; eyeStyle?: string } = { agent };
   if (r.shape !== undefined) {
     if (typeof r.shape !== 'string' || !(AVATAR_SHAPES as readonly string[]).includes(r.shape)) return { ok: false, error: 'unknown shape' };
     out.shape = r.shape;
@@ -625,7 +626,11 @@ export function pickAvatar(raw: unknown): AvatarPick {
     if (typeof r.eyeColor !== 'string' || !(AVATAR_EYES as readonly string[]).includes(r.eyeColor)) return { ok: false, error: 'eyeColor must be auto, black or white' };
     out.eyeColor = r.eyeColor;
   }
-  if (!out.shape && !out.color && !out.eyeColor) return { ok: false, error: 'nothing to change' };
+  if (r.eyeStyle !== undefined) {
+    if (typeof r.eyeStyle !== 'string' || !(AVATAR_EYE_STYLES as readonly string[]).includes(r.eyeStyle)) return { ok: false, error: 'eyeStyle must be capsule, round or dot' };
+    out.eyeStyle = r.eyeStyle;
+  }
+  if (!out.shape && !out.color && !out.eyeColor && !out.eyeStyle) return { ok: false, error: 'nothing to change' };
   return { ok: true, value: out };
 }
 
