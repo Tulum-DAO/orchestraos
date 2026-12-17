@@ -681,3 +681,35 @@ def test_the_feeds_carry_the_not_sent_words_on_a_waiting_card_only(store, transp
     spec.loader.exec_module(cli)
     assert cli._feed_row(store.get(rid))["not_sent"] == approval_resume.NOTE_NOT_SENT
     assert cli._feed_row({**store.get(rid), "status": "resume_failed"})["not_sent"] is None
+
+
+# ---------------- review of #947: never Enter once the footer says the field let go of the typing ----------------
+def test_a_field_that_closed_while_the_note_was_typed_gets_no_enter(pane):
+    """The menu is up, the note is not on screen and the footer has no "ctrl+g to edit": Enter would send the pick alone."""
+    pane.echoes = False
+    real = pane.tmux
+
+    def closes_on_type(*args):
+        out = real(*args)
+        if args[0] == "send-keys" and args[3:4] == ("-l",):
+            pane.open = False                                          # the field let go of the typing
+        return out
+    pane.tmux = closes_on_type
+    G._tmux = closes_on_type
+    ok, info = G.menu_resume_note("lab-seat", "2", NOTE, expect_question=QUESTION)
+    assert ok is False and info["reason"] == "notes_field_closed" and info["phase"] == 3
+    assert "Enter" not in pane.keys
+
+
+def test_a_step_off_that_does_not_move_types_nothing(pane, monkeypatch):
+    real = pane.tmux
+
+    def stuck_down(*args):
+        if args[0] == "send-keys" and "Down" in args[3:]:
+            pane.keys.append("Down")                                   # pressed, but the cursor stays on 1
+            return types.SimpleNamespace(returncode=0, stdout="")
+        return real(*args)
+    monkeypatch.setattr(G, "_tmux", stuck_down)
+    ok, info = G.menu_resume_note("lab-seat", "1", NOTE, expect_question=QUESTION)
+    assert ok is False and info["reason"] == "unverified_focus" and info["detail"] == "round trip did not move"
+    assert pane.keys == ["Down"]

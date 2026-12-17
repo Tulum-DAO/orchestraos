@@ -6417,20 +6417,33 @@ def _note_text_key(text):
     return re.sub(r"\s+", " ", text).strip()
 
 
+def _notes_footer(pane_text):
+    """The menu footer's hints (its last lines, joined, as a narrow pane wraps it), or "" when it is not a preview
+    menu's footer or a composer box is on screen (a menu replaces the composer; tmux can keep an old menu's rows under
+    a new one). An unreadable screen gives ""."""
+    lines = (pane_text or "").splitlines()
+    tail = " ".join(line.strip() for line in lines[-6:] if line.strip())
+    if "n to add notes" not in tail:
+        return ""
+    try:
+        return "" if _agent_status()._find_chrome(lines) else tail
+    except Exception:  # noqa: BLE001 -- unknown screen -> no footer
+        return ""
+
+
+def _notes_field_closed_on_screen(pane_text):
+    """The preview menu is up and its footer says the notes field does NOT hold the typing (no "ctrl+g to edit")."""
+    tail = _notes_footer(pane_text)
+    return bool(tail) and "ctrl+g to edit" not in tail
+
+
 def _notes_field_focused(pane_text):
     """The menu's notes field has the keys: the menu footer (its last lines, joined, as a narrow pane wraps it)
     offers both "n to add notes" and the field's own "ctrl+g to edit" hint (2.1.284: the hint shows only while the
     field holds the typing), and no composer box is on screen. A menu replaces the composer; after a submit tmux can
     keep the old menu's last rows under the new composer (lab, 80 columns), and those rows are not a field. An
     unreadable screen is not a field."""
-    lines = (pane_text or "").splitlines()
-    tail = " ".join(line.strip() for line in lines[-6:] if line.strip())
-    if not ("n to add notes" in tail and "ctrl+g to edit" in tail):
-        return False
-    try:
-        return not _agent_status()._find_chrome(lines)
-    except Exception:  # noqa: BLE001 -- unknown screen -> not proof of a field
-        return False
+    return "ctrl+g to edit" in _notes_footer(pane_text)
 
 
 def _note_on_screen(pane_text, note):
@@ -6500,6 +6513,9 @@ def _menu_resume_note_locked(session, key, note, expect_question=None):
             if not _key(k):
                 return False, {"reason": "send_failed", "phase": 1}
             _time.sleep(MENU_NAV_SETTLE_S)
+            if k == away and _cursor_n(_current_menu(session) or {}) == key:
+                # The step off did not land: the way back would leave the option as unselected as before.
+                return False, {"reason": "unverified_focus", "detail": "round trip did not move", "phase": 1}
         if _cursor_n(_current_menu(session) or {}) != key:
             return False, {"reason": "unverified_focus", "detail": "round trip", "phase": 1}
     # `n` only where the menu itself offers a notes field (its closed hint below the options): on a screen without
@@ -6519,6 +6535,10 @@ def _menu_resume_note_locked(session, key, note, expect_question=None):
     _time.sleep(INJECT_INGEST_WAIT_S)
     pane = _session_pane_text(session)
     seen = _note_on_screen(pane, note)
+    if not seen and _notes_field_closed_on_screen(pane):
+        # The menu is up but its footer says the field no longer holds the typing: Enter would submit the pick
+        # without its note (review of #947). Refused; the note's keys reached the screen, so no second try.
+        return False, {"reason": "notes_field_closed", "phase": 3}
     if not seen and not _notes_field_focused(pane) and not _ledger_menu_matches(session, expect_question):
         return False, {"reason": "menu_gone", "phase": 3}
     # A note the field draws in a shape this reader does not know (gm msg_a3f944bd: two such shapes reached a live
