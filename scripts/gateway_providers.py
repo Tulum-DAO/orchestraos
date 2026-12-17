@@ -116,8 +116,8 @@ def mark_problem(svg) -> str | None:
 def _https_url(v) -> bool:
     """An https URL with a host, no credentials, no query or fragment, a numeric port if any, and no whitespace or
     control character anywhere (urlparse silently drops some of them)."""
-    if not isinstance(v, str) or len(v) > 300 or any(ord(c) <= 0x20 or ord(c) == 0x7F for c in v):
-        return False
+    if not isinstance(v, str) or len(v) > 300 or not v.isascii() or any(ord(c) <= 0x20 or ord(c) == 0x7F for c in v):
+        return False                         # ASCII only: no surrogate, C1 control or bidi mark can hide in an endpoint
     try:
         u = urlparse(v)                      # "https://[host" raises here
         u.port
@@ -159,9 +159,13 @@ def _pos_int(v) -> bool:
     return isinstance(v, int) and not isinstance(v, bool) and 0 < v <= MAX_TOKENS
 
 
+_FIELD_NAME = re.compile(r"[A-Za-z0-9_$-]{1,40}")
+
+
 def _fields(obj: dict, req: set, opt: set, where: str, out: list[str]) -> None:
     for k in sorted(set(obj) - req - opt):
-        out.append(f"{where}: unknown field '{k}'")
+        # a field name is echoed only when it looks like one (a pasted value used as a key is not printed back)
+        out.append(f"{where}: unknown field '{k}'" if _FIELD_NAME.fullmatch(k) else f"{where}: an unknown field")
     for k in sorted(req - set(obj)):
         out.append(f"{where}: missing '{k}'")
 
