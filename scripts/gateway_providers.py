@@ -23,6 +23,7 @@ import os
 import re
 import stat as _stat
 import sys
+import xml.etree.ElementTree as ET
 from datetime import date
 from pathlib import Path
 from urllib.parse import urlparse
@@ -40,17 +41,22 @@ ACCOUNTS_FILE = "state/gateway-accounts.json"
 PROVIDER_STATUSES = ("open", "held")
 ACCOUNT_STATUSES = ("active", "disabled")
 RESETS = ("00:00Z",)                         # every free tier we carry resets at midnight UTC
-ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,39}$")
-MODEL_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$")
-ACCOUNT_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,39}$")
-# the secure form's own rules (scripts/secret_store.py NAME_RE / SEAT_RE)
-KEY_NAME_RE = re.compile(r"^[A-Z][A-Z0-9_]{1,63}$")
-SEAT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+ID_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,39}")
+MODEL_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}")
+ACCOUNT_ID_RE = re.compile(r"[a-z0-9][a-z0-9_-]{0,39}")
+# the secure form's own rules (scripts/secret_store.py NAME_RE / SEAT_RE). Every pattern here is used with
+# fullmatch: a trailing newline is never part of an id.
+KEY_NAME_RE = re.compile(r"[A-Z][A-Z0-9_]{1,63}")
+SEAT_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
+MAX_TOKENS = 10 ** 12                        # far above any real quota or cap; keeps a typo'd 400-digit number out
+LABEL_MAX = 80
+SOURCE_MAX = 200
 
 _CATALOG_KEYS = {"$note", "providers"}
-_PROVIDER_REQ = {"id", "label", "status", "base_url", "logo_svg", "models"}
+_PROVIDER_REQ = {"id", "label", "status", "base_url", "logo_svg", "logo_source", "models"}
 _PROVIDER_OPT = {"docs_url", "checked"}
-_MODEL_REQ = {"id", "label", "daily_tokens", "reset", "max_in", "max_out", "listing_expires", "promotional", "logo_svg"}
+_MODEL_REQ = {"id", "label", "daily_tokens", "reset", "max_in", "max_out", "listing_expires", "promotional", "logo_svg",
+              "logo_source"}
 _ACCOUNTS_KEYS = {"accounts"}
 _ACCOUNT_REQ = {"provider", "account_id", "label", "key_ref", "status"}
 _KEY_REF_REQ = {"seat", "name"}
@@ -64,24 +70,77 @@ class GatewayConfigError(ValueError):
         self.where, self.problems = where, problems
 
 
+# What a mark may contain: plain shapes, gradients and clips, nothing that runs or reaches outside the file. Checked
+# on the parsed tree (an allowlist), not by pattern: the browser's HTML parser accepts forms no regex anticipates.
+MARK_TAGS = {"svg", "g", "path", "circle", "ellipse", "rect", "line", "polyline", "polygon", "title", "desc", "defs",
+             "linearGradient", "radialGradient", "stop", "clipPath", "mask"}
+MARK_ATTRS = {"xmlns", "viewBox", "width", "height", "fill", "fill-opacity", "fill-rule", "stroke", "stroke-width",
+              "stroke-linecap", "stroke-linejoin", "stroke-miterlimit", "stroke-opacity", "stroke-dasharray",
+              "clip-rule", "opacity", "d", "cx", "cy", "r", "rx", "ry", "x", "y", "x1", "y1", "x2", "y2", "fx", "fy",
+              "points", "transform", "id", "offset", "stop-color", "stop-opacity", "gradientUnits",
+              "gradientTransform", "spreadMethod", "clip-path", "mask", "maskUnits", "clipPathUnits"}
+_SVG_NS = "{http://www.w3.org/2000/svg}"
+_SAFE_VALUE = re.compile(r"[^<>\"'`\\]*")
+_URL_REF = re.compile(r"url\(\s*#[A-Za-z][\w.-]*\s*\)")
+
+
 def mark_problem(svg) -> str | None:
-    """Why a mark can't be drawn inline, or None. A mark is a self-contained SVG: no script, no event handler, no
-    external reference (it is committed once and drawn from the file, never fetched at run time)."""
+    """Why a mark can't be drawn inline, or None. A mark is a self-contained SVG made only of MARK_TAGS and
+    MARK_ATTRS: no script, no event handler, no style, no link, no outside reference (it is committed once and
+    drawn from the file, never fetched at run time). A url() may only point inside the mark (url(#id))."""
     if not isinstance(svg, str) or not svg.lstrip().startswith("<svg") or not svg.rstrip().endswith("</svg>"):
         return "is not an inline <svg>...</svg>"
-    low = svg.lower()
-    if "<script" in low or re.search(r"\son[a-z]+\s*=", low) or "javascript:" in low:
-        return "carries script"
-    if re.search(r"(href|src)\s*=\s*[\"'](?!#)", low) or "url(http" in low or "<foreignobject" in low:
-        return "references something outside itself"
+    if len(svg) > 65536:
+        return "is larger than 64 KB"
+    if "<!" in svg or "<?" in svg or "&" in svg:
+        return "carries markup declarations, comments or entities"
+    try:
+        root = ET.fromstring(svg)
+    except ET.ParseError:
+        return "is not well-formed XML"
+    for el in root.iter():
+        tag = el.tag[len(_SVG_NS):] if el.tag.startswith(_SVG_NS) else el.tag
+        if tag not in MARK_TAGS:                     # another namespace keeps its {ns} prefix: never listed
+            return f"uses <{tag}>, which a mark may not"
+        for name, value in el.attrib.items():
+            if name not in MARK_ATTRS:
+                return f"uses the attribute {name}, which a mark may not"
+            if name == "xmlns" and value != "http://www.w3.org/2000/svg":
+                return "declares a namespace other than SVG"
+            low = value.lower()
+            if not _SAFE_VALUE.fullmatch(value) or "javascript:" in low or "data:" in low:
+                return f"has an unsafe {name} value"
+            if "url(" in low and _URL_REF.sub("", value).lower().count("url(") > 0:
+                return "references something outside itself"
     return None
 
 
 def _https_url(v) -> bool:
-    if not isinstance(v, str):
+    """An https URL with a host, no credentials, no query or fragment, a numeric port if any, and no whitespace or
+    control character anywhere (urlparse silently drops some of them)."""
+    if not isinstance(v, str) or len(v) > 300 or any(ord(c) <= 0x20 or ord(c) == 0x7F for c in v):
         return False
     u = urlparse(v)
-    return u.scheme == "https" and bool(u.hostname) and not u.query and not u.fragment and " " not in v
+    try:
+        u.port
+    except ValueError:
+        return False
+    return (u.scheme == "https" and bool(u.hostname) and not u.query and not u.fragment
+            and u.username is None and u.password is None)
+
+
+def _label_ok(v) -> bool:
+    return (isinstance(v, str) and bool(v.strip()) and len(v) <= LABEL_MAX
+            and not any(ord(c) < 0x20 or 0x7F <= ord(c) < 0xA0 for c in v))
+
+
+def _source_ok(v) -> bool:
+    return (isinstance(v, str) and bool(v.strip()) and len(v) <= SOURCE_MAX
+            and not any(ord(c) < 0x20 or 0x7F <= ord(c) < 0xA0 for c in v))
+
+
+def _id_ok(rx, v) -> bool:
+    return isinstance(v, str) and rx.fullmatch(v) is not None
 
 
 def _iso_date(v) -> bool:
@@ -95,7 +154,7 @@ def _iso_date(v) -> bool:
 
 
 def _pos_int(v) -> bool:
-    return isinstance(v, int) and not isinstance(v, bool) and v > 0
+    return isinstance(v, int) and not isinstance(v, bool) and 0 < v <= MAX_TOKENS
 
 
 def _fields(obj: dict, req: set, opt: set, where: str, out: list[str]) -> None:
@@ -120,15 +179,16 @@ def validate_catalog(cat) -> list[str]:
             p.append(f"provider {i}: not an object")
             continue
         pid = pr.get("id")
-        w = f"provider {pid if isinstance(pid, str) else i}"
+        w = f"provider {pid}" if _id_ok(ID_RE, pid) else f"provider {i}"     # a refused value is never echoed
         _fields(pr, _PROVIDER_REQ, _PROVIDER_OPT, w, p)
-        if not (isinstance(pid, str) and ID_RE.match(pid)):
+        if not _id_ok(ID_RE, pid):
             p.append(f"{w}: id must be 1-40 lowercase letters, digits or '-'")
         elif pid in seen:
             p.append(f"{w}: listed twice")
-        seen.add(pid)
-        if not (isinstance(pr.get("label"), str) and pr["label"].strip()):
-            p.append(f"{w}: label is empty")
+        else:
+            seen.add(pid)
+        if not _label_ok(pr.get("label")):
+            p.append(f"{w}: label must be 1-{LABEL_MAX} printable characters")
         if pr.get("status") not in PROVIDER_STATUSES:
             p.append(f"{w}: status must be open or held")
         if "base_url" in pr and not _https_url(pr["base_url"]):
@@ -139,6 +199,8 @@ def validate_catalog(cat) -> list[str]:
             p.append(f"{w}: checked must be a YYYY-MM-DD date")
         if "logo_svg" in pr and (why := mark_problem(pr["logo_svg"])):
             p.append(f"{w}: logo_svg {why}")
+        if "logo_source" in pr and not _source_ok(pr["logo_source"]):
+            p.append(f"{w}: logo_source must say where the mark came from and its licence (1-{SOURCE_MAX} characters)")
         models = pr.get("models")
         if "models" in pr and not isinstance(models, list):
             p.append(f"{w}: models is not a list")
@@ -151,18 +213,19 @@ def validate_catalog(cat) -> list[str]:
                 p.append(f"{w} model {j}: not an object")
                 continue
             mid = m.get("id")
-            mw = f"{w} model {mid if isinstance(mid, str) else j}"
+            mw = f"{w} model {mid}" if _id_ok(MODEL_ID_RE, mid) else f"{w} model {j}"
             _fields(m, _MODEL_REQ, set(), mw, p)
-            if not (isinstance(mid, str) and MODEL_ID_RE.match(mid)):
+            if not _id_ok(MODEL_ID_RE, mid):
                 p.append(f"{mw}: id is not a model id")
             elif mid in mseen:
                 p.append(f"{mw}: listed twice")
-            mseen.add(mid)
-            if not (isinstance(m.get("label"), str) and m["label"].strip()):
-                p.append(f"{mw}: label is empty")
+            else:
+                mseen.add(mid)
+            if not _label_ok(m.get("label")):
+                p.append(f"{mw}: label must be 1-{LABEL_MAX} printable characters")
             for k in ("daily_tokens", "max_in", "max_out"):
                 if k in m and not _pos_int(m[k]):
-                    p.append(f"{mw}: {k} must be a whole number above 0")
+                    p.append(f"{mw}: {k} must be a whole number from 1 to {MAX_TOKENS}")
             if "reset" in m and m["reset"] not in RESETS:
                 p.append(f"{mw}: reset must be 00:00Z")
             if "listing_expires" in m and m["listing_expires"] is not None and not _iso_date(m["listing_expires"]):
@@ -171,6 +234,8 @@ def validate_catalog(cat) -> list[str]:
                 p.append(f"{mw}: promotional must be true (free capacity is never guaranteed)")
             if "logo_svg" in m and (why := mark_problem(m["logo_svg"])):
                 p.append(f"{mw}: logo_svg {why}")
+            if "logo_source" in m and not _source_ok(m["logo_source"]):
+                p.append(f"{mw}: logo_source must say where the mark came from and its licence (1-{SOURCE_MAX} characters)")
     return p
 
 
@@ -190,21 +255,24 @@ def validate_accounts(acc, catalog: dict) -> list[str]:
         if not isinstance(a, dict):
             p.append(f"account {i}: not an object")
             continue
-        w = f"account {a.get('provider')}/{a.get('account_id')}" if isinstance(a.get("account_id"), str) else f"account {i}"
+        pid, aid = a.get("provider"), a.get("account_id")
+        # named by its row, plus its ids only when they are valid ids: a key pasted into a field is never echoed
+        w = f"account {i}" + (f" ({pid}/{aid})" if _id_ok(ID_RE, pid) and _id_ok(ACCOUNT_ID_RE, aid) else "")
         _fields(a, _ACCOUNT_REQ, set(), w, p)
-        pid = a.get("provider")
-        if pid not in provs:
+        if not (_id_ok(ID_RE, pid) and pid in provs):
             p.append(f"{w}: provider is not in the catalog")
         elif provs[pid].get("status") == "held":
             p.append(f"{w}: provider {pid} is held and takes no accounts")
-        aid = a.get("account_id")
-        if not (isinstance(aid, str) and ACCOUNT_ID_RE.match(aid)):
+        if not _id_ok(ACCOUNT_ID_RE, aid):
             p.append(f"{w}: account_id must be 1-40 lowercase letters, digits, '_' or '-'")
+        elif not _id_ok(ID_RE, pid):
+            pass                                     # already refused above; not hashable for the duplicate check
         elif (pid, aid) in seen:
             p.append(f"{w}: listed twice")
-        seen.add((pid, aid))
-        if not (isinstance(a.get("label"), str) and a["label"].strip()):
-            p.append(f"{w}: label is empty")
+        else:
+            seen.add((pid, aid))
+        if not _label_ok(a.get("label")):
+            p.append(f"{w}: label must be 1-{LABEL_MAX} printable characters")
         if a.get("status") not in ACCOUNT_STATUSES:
             p.append(f"{w}: status must be active or disabled")
         ref = a.get("key_ref")
@@ -213,15 +281,17 @@ def validate_accounts(acc, catalog: dict) -> list[str]:
                 p.append(f"{w}: key_ref must be {{seat, name}} (a secret's name, never its value)")
             else:
                 _fields(ref, _KEY_REF_REQ, set(), f"{w} key_ref", p)
-                if not (isinstance(ref.get("seat"), str) and SEAT_RE.match(ref["seat"])):
+                seat_ok, name_ok = _id_ok(SEAT_RE, ref.get("seat")), _id_ok(KEY_NAME_RE, ref.get("name"))
+                if not seat_ok:
                     p.append(f"{w}: key_ref.seat is not a seat name")
-                if not (isinstance(ref.get("name"), str) and KEY_NAME_RE.match(ref["name"])):
+                if not name_ok:
                     p.append(f"{w}: key_ref.name must be a secret NAME (A-Z, 0-9, _)")
-                else:
-                    k = (ref.get("seat"), ref["name"])
+                if seat_ok and name_ok:
+                    k = (ref["seat"], ref["name"])
                     if k in keys:
-                        p.append(f"{w}: uses the same key as account {keys[k]}")
-                    keys[k] = f"{pid}/{aid}"
+                        p.append(f"{w}: uses the same key as {keys[k]}")
+                    else:
+                        keys[k] = w
     return p
 
 
@@ -233,6 +303,8 @@ def load_catalog(path: Path | str | None = None) -> dict:
         raise GatewayConfigError(str(path), ["the catalog file is missing"])
     except json.JSONDecodeError as e:
         raise GatewayConfigError(str(path), [f"not valid JSON ({e.msg}, line {e.lineno})"])
+    except (OSError, UnicodeDecodeError, ValueError, RecursionError) as e:
+        raise GatewayConfigError(str(path), [f"could not be read ({type(e).__name__})"])
     probs = validate_catalog(cat)
     if probs:
         raise GatewayConfigError(str(path), probs)
@@ -252,6 +324,8 @@ def load_accounts(catalog: dict, data_dir: str | Path | None = None) -> list[dic
         return []
     except json.JSONDecodeError as e:
         raise GatewayConfigError(str(path), [f"not valid JSON ({e.msg}, line {e.lineno})"])
+    except (OSError, UnicodeDecodeError, ValueError, RecursionError) as e:
+        raise GatewayConfigError(str(path), [f"could not be read ({type(e).__name__})"])
     probs = validate_accounts(acc, catalog)
     if probs:
         raise GatewayConfigError(str(path), probs)
@@ -263,7 +337,7 @@ def key_present(key_ref: dict, data_dir: str | Path | None = None) -> bool:
     directories (the secret store's own rule: a symlink is never followed). The value is never opened."""
     root = Path(data_dir if data_dir is not None else _data_dir()) / "state" / "secrets"
     seat, name = key_ref.get("seat", ""), key_ref.get("name", "")
-    if not (SEAT_RE.match(seat or "") and KEY_NAME_RE.match(name or "")):
+    if not (_id_ok(SEAT_RE, seat) and _id_ok(KEY_NAME_RE, name)):
         return False
     for level, want_dir in ((root, True), (root / seat, True), (root / seat / name, False)):
         try:

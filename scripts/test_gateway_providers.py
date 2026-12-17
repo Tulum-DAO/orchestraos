@@ -1,6 +1,7 @@
 """Gateway providers (scripts/gateway_providers.py): a strict catalog, N accounts per provider, enrolment = a stored
 key (never read), and a mark on every provider and model anywhere a model can be picked."""
 import copy
+import io
 import json
 import os
 import subprocess
@@ -19,10 +20,11 @@ SVG = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 8 8"><path d="M0 0h8
 def _cat():
     return {"providers": [{
         "id": "acme", "label": "Acme", "status": "open", "base_url": "https://api.acme.test/v1", "logo_svg": SVG,
-        "models": [{"id": "acme/m1", "label": "M1", "daily_tokens": 1000, "reset": "00:00Z", "max_in": 100,
-                    "max_out": 50, "listing_expires": "2027-01-31", "promotional": True, "logo_svg": SVG}]},
+        "logo_source": "test mark", "models": [{
+            "id": "acme/m1", "label": "M1", "daily_tokens": 1000, "reset": "00:00Z", "max_in": 100, "max_out": 50,
+            "listing_expires": "2027-01-31", "promotional": True, "logo_svg": SVG, "logo_source": "test mark"}]},
         {"id": "later", "label": "Later", "status": "held", "base_url": "https://later.test/v1", "logo_svg": SVG,
-         "models": []}]}
+         "logo_source": "test mark", "models": []}]}
 
 
 def _acct(**kw):
@@ -71,12 +73,12 @@ def test_a_good_catalog_has_no_problems():
     (lambda c: c["providers"][0].update(base_url="https://api.acme.test/v1?key=x"), "base_url must be an https URL"),
     (lambda c: c["providers"][0].update(base_url="not a url"), "base_url must be an https URL"),
     (lambda c: c["providers"][0].update(base_url=None), "base_url must be an https URL"),
-    (lambda c: c["providers"][0]["models"][0].update(daily_tokens=0), "daily_tokens must be a whole number above 0"),
-    (lambda c: c["providers"][0]["models"][0].update(daily_tokens=-5), "daily_tokens must be a whole number above 0"),
-    (lambda c: c["providers"][0]["models"][0].update(daily_tokens=True), "daily_tokens must be a whole number above 0"),
-    (lambda c: c["providers"][0]["models"][0].update(daily_tokens="1000"), "daily_tokens must be a whole number above 0"),
-    (lambda c: c["providers"][0]["models"][0].update(max_in=1.5), "max_in must be a whole number above 0"),
-    (lambda c: c["providers"][0]["models"][0].update(max_out=0), "max_out must be a whole number above 0"),
+    (lambda c: c["providers"][0]["models"][0].update(daily_tokens=0), "daily_tokens must be a whole number from 1"),
+    (lambda c: c["providers"][0]["models"][0].update(daily_tokens=-5), "daily_tokens must be a whole number from 1"),
+    (lambda c: c["providers"][0]["models"][0].update(daily_tokens=True), "daily_tokens must be a whole number from 1"),
+    (lambda c: c["providers"][0]["models"][0].update(daily_tokens="1000"), "daily_tokens must be a whole number from 1"),
+    (lambda c: c["providers"][0]["models"][0].update(max_in=1.5), "max_in must be a whole number from 1"),
+    (lambda c: c["providers"][0]["models"][0].update(max_out=0), "max_out must be a whole number from 1"),
     (lambda c: c["providers"][0]["models"][0].update(reset="00:00"), "reset must be 00:00Z"),
     (lambda c: c["providers"][0]["models"][0].update(listing_expires="2027-02-30"), "listing_expires must be"),
     (lambda c: c["providers"][0]["models"][0].update(promotional=False), "promotional must be true"),
@@ -87,6 +89,18 @@ def test_a_good_catalog_has_no_problems():
     (lambda c: c["providers"][0].update(models=[]), "an open provider needs at least one model"),
     (lambda c: c["providers"][0].pop("base_url"), "missing 'base_url'"),
     (lambda c: c["providers"][0].update(checked="yesterday"), "checked must be a YYYY-MM-DD date"),
+    (lambda c: c["providers"][0].update(base_url="https://user:pass@api.acme.test/v1"), "base_url must be an https URL"),
+    (lambda c: c["providers"][0].update(base_url="https://api.acme.test/v1\n"), "base_url must be an https URL"),
+    (lambda c: c["providers"][0].update(base_url="\x01https://api.acme.test/v1"), "base_url must be an https URL"),
+    (lambda c: c["providers"][0].update(base_url="https://api.acme.test:abc/v1"), "base_url must be an https URL"),
+    (lambda c: c["providers"][0].update(id="acme\n"), "id must be"),
+    (lambda c: c["providers"][0]["models"][0].update(id="acme/m1\n"), "id is not a model id"),
+    (lambda c: c["providers"][0]["models"][0].update(daily_tokens=10 ** 400), "daily_tokens must be a whole number"),
+    (lambda c: c["providers"][0].update(label="Acme\x1b[31m"), "label must be"),
+    (lambda c: c["providers"][0]["models"][0].update(label="two\nlines"), "label must be"),
+    (lambda c: c["providers"][0].update(label="x" * 81), "label must be"),
+    (lambda c: c["providers"][0].pop("logo_source"), "missing 'logo_source'"),
+    (lambda c: c["providers"][0]["models"][0].update(logo_source=""), "logo_source must say where"),
 ])
 def test_the_catalog_is_strict(mutate, reason):
     c = _cat()
@@ -109,24 +123,65 @@ def test_every_problem_is_named_at_once_and_load_refuses(tmp_path):
         GP.load_catalog(f)
 
 
+@pytest.mark.parametrize("mutate", [
+    lambda c: c["providers"][0].update(id=[]), lambda c: c["providers"][0].update(id={}),
+    lambda c: c["providers"][0]["models"][0].update(id=["x"]), lambda c: c["providers"][0].update(models={"a": 1}),
+    lambda c: c["providers"][0].update(label=None), lambda c: c["providers"].append("acme"),
+    lambda c: c["providers"][0]["models"].append(None),
+])
+def test_odd_types_are_named_not_crashed_on(mutate):
+    c = _cat()
+    mutate(c)
+    assert GP.validate_catalog(c)
+
+
+def test_an_unreadable_or_absurd_file_is_a_refusal_not_a_traceback(tmp_path):
+    f = tmp_path / "cat.json"
+    f.write_text('{"providers": [' + "1" * 5000 + "]}")          # int() refuses over 4300 digits
+    with pytest.raises(GP.GatewayConfigError, match="could not be read"):
+        GP.load_catalog(f)
+    f.write_bytes(b"\xff\xfe{")
+    with pytest.raises(GP.GatewayConfigError, match="could not be read"):
+        GP.load_catalog(f)
+
+
 # ------------------------------------------------------------------------------------------------ marks
 
-@pytest.mark.parametrize("svg, why", [
-    (None, "is not an inline"), ("", "is not an inline"), ("<img src='x.png'>", "is not an inline"),
-    ('<svg><script>alert(1)</script></svg>', "carries script"),
-    ('<svg onload="x()"><path/></svg>', "carries script"),
-    ('<svg><a href="javascript:x"><path/></a></svg>', "carries script"),
-    ('<svg><image href="https://cdn.example/logo.png"/></svg>', "outside itself"),
-    ('<svg><use xlink:href="https://x/s.svg#a"/></svg>', "outside itself"),
-    ('<svg><path style="fill:url(http://x/p)"/></svg>', "outside itself"),
-    ('<svg><foreignObject><div/></foreignObject></svg>', "outside itself"),
+NS = 'xmlns="http://www.w3.org/2000/svg"'
+
+
+@pytest.mark.parametrize("svg", [
+    None, "", "<img src='x.png'>",
+    "<svg><script>alert(1)</script></svg>",
+    '<svg onload="x()"><path/></svg>',
+    "<svg><img/src/onerror=alert(1)></svg>",                                     # HTML-parser forms
+    "<svg/onload=alert(1)></svg>",
+    f'<svg {NS}><a><set attributeName="href" to="javas&#99;ript:x"/></a></svg>',  # entity-hidden javascript:
+    f'<svg {NS}><path fill="url(\'https://x/p\')"/></svg>',
+    f'<svg {NS}><path fill="url(//evil/p)"/></svg>',
+    f'<svg {NS}><path fill="url(#g) url(https://x/p)"/></svg>',
+    f'<svg {NS}><style>@import "//evil/x.css"</style></svg>',
+    "<svg><use href=https://x/s.svg#a/></svg>",
+    f'<svg {NS}><use href="#a"/></svg>',
+    f'<svg {NS}><object data="x"/></svg>',
+    f'<svg {NS}><image href="https://cdn.example/logo.png"/></svg>',
+    f'<svg {NS} xmlns:xlink="http://www.w3.org/1999/xlink"><path xlink:href="https://x"/></svg>',
+    f'<svg {NS}><title><![CDATA[<img src=x onerror=a()>]]></title></svg>',
+    f'<svg {NS}><!-- x --><path d="M0 0"/></svg>',
+    f'<svg {NS}><path d="M0 0" fill="&#x23;fff"/></svg>',                     # any entity: XML and HTML read them apart
+    f'<svg {NS}><path style="fill:red"/></svg>',
+    f'<svg {NS}><foreignObject><div/></foreignObject></svg>',
+    f'<svg {NS}><path d="M0 0" fill="data:x"/></svg>',
+    '<svg xmlns="http://www.w3.org/1999/xhtml"><path d="M0 0"/></svg>',
+    f'<svg {NS}><path d="M0 0"/>' + " " * 70000 + "</svg>",
 ])
-def test_a_mark_must_be_a_self_contained_svg(svg, why):
-    assert why in (GP.mark_problem(svg) or "")
+def test_a_mark_must_be_a_self_contained_svg(svg):
+    assert GP.mark_problem(svg)
 
 
 def test_an_internal_reference_inside_a_mark_is_fine():
-    assert GP.mark_problem('<svg><defs><linearGradient id="g"/></defs><path fill="url(#g)"/><use href="#g"/></svg>') is None
+    assert GP.mark_problem(f'<svg {NS}><defs><linearGradient id="g"><stop offset="0" stop-color="#fff"/>'
+                           f'</linearGradient></defs><path d="M0 0h8v8z" fill="url(#g)"/></svg>') is None
 
 
 def test_a_gateway_provider_or_model_without_a_mark_is_refused():
@@ -181,25 +236,24 @@ def test_n_accounts_per_provider_each_enrolled_only_by_its_stored_key(tmp_path):
     assert 'account second "Acme 2": not enrolled: no key stored' in text and 'account off "Acme off": disabled' in text
 
 
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads a mode-000 file")
 def test_the_key_value_is_never_read_or_shown(tmp_path, monkeypatch):
     _write_accounts(tmp_path, [_acct()])
     key = _store_key(tmp_path, "orchestraos-builder", "ACME_KEY_MAIN", "sk-SENTINEL-value")
-    real_open = open
+    os.chmod(key, 0)                       # any read of the value now raises: enrolment must come from lstat alone
+    seen = []
+    for target, name in ((io, "open"), (os, "open"), (Path, "open")):
+        real = getattr(target, name)
 
-    def guarded_open(f, *a, **kw):
-        assert Path(f) != key, "the key file was opened"
-        return real_open(f, *a, **kw)
-    real_os_open = os.open
-
-    def guarded_os_open(f, *a, **kw):
-        assert Path(f) != key, "the key file was opened"
-        return real_os_open(f, *a, **kw)
-    with monkeypatch.context() as m:
-        m.setattr("builtins.open", guarded_open)
-        m.setattr(os, "open", guarded_os_open)
-        view = GP.providers_view(tmp_path, catalog=_cat())
+        def guard(f, *a, _real=real, **kw):
+            seen.append(str(f))
+            return _real(f, *a, **kw)
+        monkeypatch.setattr(target, name, guard)
+    view = GP.providers_view(tmp_path, catalog=_cat())
+    monkeypatch.undo()
     out = json.dumps(view) + GP.render(view)
-    assert "SENTINEL" not in out and view[0]["accounts"][0]["enrolled"] is True
+    assert view[0]["accounts"][0]["enrolled"] is True
+    assert "SENTINEL" not in out and str(key) not in seen
 
 
 def test_a_symlinked_key_or_seat_dir_is_not_enrolled(tmp_path):
@@ -217,11 +271,19 @@ def test_a_symlinked_key_or_seat_dir_is_not_enrolled(tmp_path):
     assert GP.providers_view(tmp_path, catalog=_cat())[0]["accounts"][0]["key_stored"] is False
 
 
+def test_a_refusal_never_echoes_a_value_pasted_into_a_field():
+    pasted = "sk-live-PASTED0123456789"  # pragma: allowlist secret (a fake value)
+    probs = GP.validate_accounts({"accounts": [_acct(provider=pasted), _acct(account_id=pasted, label="x")]}, _cat())
+    assert probs and not any("PASTED" in p for p in probs)
+    probs = GP.validate_catalog({"providers": [dict(_cat()["providers"][0], id=pasted)]})
+    assert probs and not any("PASTED" in p for p in probs)
+
+
 @pytest.mark.parametrize("rows, reason", [
     ([_acct(provider="nope")], "provider is not in the catalog"),
     ([_acct(provider="later")], "is held and takes no accounts"),
     ([_acct(), _acct()], "listed twice"),
-    ([_acct(), _acct(account_id="b")], "uses the same key as account acme/main"),
+    ([_acct(), _acct(account_id="b")], "uses the same key as account 0 (acme/main)"),
     ([_acct(account_id="Main Account")], "account_id must be"),
     ([_acct(status="enrolled")], "status must be active or disabled"),
     ([_acct(key_ref="sk-live-abc123")], "key_ref must be {seat, name}"),
@@ -229,7 +291,11 @@ def test_a_symlinked_key_or_seat_dir_is_not_enrolled(tmp_path):
     ([_acct(key_ref={"seat": "../x", "name": "ACME_KEY"})], "key_ref.seat is not a seat name"),
     ([_acct(key_ref={"seat": "s", "name": "ACME_KEY", "value": "sk"})], "unknown field 'value'"),
     ([_acct(api_key="sk-x")], "unknown field 'api_key'"),  # pragma: allowlist secret (a fake value)
-    ([_acct(label=" ")], "label is empty"),
+    ([_acct(label=" ")], "label must be"),
+    ([_acct(provider=["acme"])], "provider is not in the catalog"),
+    ([_acct(account_id={"a": 1})], "account_id must be"),
+    ([_acct(key_ref={"seat": ["s"], "name": "ACME_KEY"})], "key_ref.seat is not a seat name"),
+    ([_acct(account_id="main\n")], "account_id must be"),
 ])
 def test_the_accounts_file_is_strict(tmp_path, rows, reason):
     probs = GP.validate_accounts({"accounts": rows}, _cat())
@@ -269,6 +335,14 @@ def test_orchestra_gateway_check_refuses_a_bad_accounts_file_with_every_reason(t
     j = json.loads(_cli(tmp_path, "check", "--json").stdout)
     assert j["ok"] is False and len(j["problems"]) == 2
     assert _cli(tmp_path, "list").returncode == 1
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads a mode-000 file")
+def test_check_json_on_an_unreadable_accounts_file_is_json(tmp_path):
+    _write_accounts(tmp_path, [])
+    os.chmod(tmp_path / "state" / "gateway-accounts.json", 0)
+    r = _cli(tmp_path, "check", "--json")
+    assert r.returncode == 1 and json.loads(r.stdout)["problems"] == ["could not be read (PermissionError)"]
 
 
 def test_a_copy_of_the_catalog_is_not_mutated_by_the_view(tmp_path):
