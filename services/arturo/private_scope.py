@@ -203,6 +203,49 @@ def purge_turn(unified_path, live_path, cid, since, user_text=None, now=None):
     return removed
 
 
+def purge_call(call_id, unified_path, trace_path, live_path, user_texts=(), recall_db=None):
+    """S4 for a relay CALL that turned private mid-way: every line any of its turns wrote, by its call id stamp (the
+    unified log, the call trace), the live-call file if it is this call's, and the recall-query rows its caller's own
+    words made. Returns what was removed."""
+    import json
+    from pathlib import Path
+
+    from services.arturo import thread_delete as _td
+    if not call_id:
+        return 0
+    removed = 0
+    for path in (Path(unified_path), Path(trace_path)):
+        if not path.exists():
+            continue
+        with _td._locked(path):
+            keep, n = [], 0
+            for line in path.read_text().splitlines(keepends=True):
+                try:
+                    e = json.loads(line)
+                except ValueError:
+                    keep.append(line)
+                    continue
+                if isinstance(e, dict) and e.get("call_id") == call_id:
+                    n += 1
+                else:
+                    keep.append(line)
+            if n:
+                _td._replace(path, "".join(keep))
+                removed += n
+    lp = Path(live_path)
+    try:
+        live = json.loads(lp.read_text())
+    except (OSError, ValueError):
+        live = None
+    if isinstance(live, dict) and live.get("call_id") == call_id:
+        lp.unlink(missing_ok=True)
+        removed += 1
+    texts = [t for t in user_texts or () if isinstance(t, str) and t.strip()]
+    if texts and recall_db:
+        removed += _td.purge_recall_queries(recall_db, {"messages": [{"role": "user", "content": t} for t in texts]})
+    return removed
+
+
 # ---- private CALLS across processes: an id-only marker -------------------------------------------------------------
 # The native voice server, the relay and the gateway are separate processes; a call that is private in one must be
 # private in the others (its journal, its gm digest, its card). They share this file: journal ids only, never words.

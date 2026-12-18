@@ -3222,21 +3222,36 @@ def _keeps_sessions(b=None):
     return getattr(b, "kind", "") == "runtime" and getattr(b, "runtime", "") in _SESSION_KEEPING_RUNTIMES
 
 
-def _forget_call_so_far(cid):
-    """S4 for a relay call that turned private mid-way: its lines already in its thread and its raw uplink tap go now
-    (the journal is reduced at hang-up, _privatize_journal)."""
+def _forget_call_so_far(cid, user_texts=()):
+    """S4 for a relay call that turned private mid-way: what it already wrote goes now - its lines in its thread (and
+    the brain's cached copy of them), the shared files' lines stamped with its call id (unified log, call trace, live
+    file), the recall queries its caller's words made, and its raw uplink tap (the journal is reduced at hang-up,
+    _privatize_journal)."""
     try:
         th = _CALL_THREADS.thread(cid) if _CALL_THREADS is not None else None
         if th:
             n = _THREADS.delete_lines_since(th, _CALL_THREADS.since(cid))
+            _TEXT_HISTORY.forget(th)          # refilled from the thread, which no longer has those lines (S3)
             log.info(f"PRIVATE-CALL {cid[:8]}: {n} earlier line(s) removed from its thread")
     except Exception as e:  # noqa: BLE001
         log.warning(f"PRIVATE-CALL {cid[:8]}: thread lines not removed: {type(e).__name__}")
+    try:
+        n = _private_scope.purge_call(cid, ARTURO_STATE / "unified-conversation.jsonl", VOICE_CALL_LOG,
+                                      ARTURO_STATE / "voice-live-call.json", user_texts, _semantic_db_path())
+        log.info(f"PRIVATE-CALL {cid[:8]}: {n} shared line(s) removed")
+    except Exception as e:  # noqa: BLE001
+        log.warning(f"PRIVATE-CALL {cid[:8]}: shared lines not removed: {type(e).__name__}")
     try:
         from services.arturo import stream_relay as _sr
         _sr.drop_uplink_tap(cid)
     except Exception as e:  # noqa: BLE001
         log.warning(f"PRIVATE-CALL {cid[:8]}: uplink tap not removed: {type(e).__name__}")
+
+
+def _voice_call_of_turn():
+    """The relay call id of the current voice turn ('' for a typed turn)."""
+    t = _TEAM_TURN.get()
+    return (t.get("conversation_id") or "") if t and t.get("voice") else ""
 
 
 def _turn_private(turn=None):
@@ -3255,7 +3270,7 @@ def _go_private(turn, why):
     if turn.get("voice") and cid:
         # a call: the other processes (the native server, the gateway's call-ended writer) must know too
         _private_scope.mark_calls_sure([cid, _private_scope.journal_id(cid)], why, log)
-        _forget_call_so_far(cid)
+        _forget_call_so_far(cid, turn.get("user_texts") or ())
     log.info(f"PRIVATE-TURN {cid or '-'} why={why}")             # ids and the reason only, never words
     try:
         n = _private_scope.purge_turn(ARTURO_STATE / "unified-conversation.jsonl", ARTURO_STATE / "voice-live-call.json",
@@ -6967,6 +6982,9 @@ def capture_mid_call_turns(messages, calling_channel="voice"):
         _live_conv = _current_thread()
         if _live_conv:
             live_data["conversation_id"] = _live_conv     # deleting the chat removes this file (thread_delete.py)
+        _vcall = _voice_call_of_turn()
+        if _vcall:
+            live_data["call_id"] = _vcall                 # a call that turns private removes it (private_scope.purge_call)
         live_file.write_text(json.dumps(live_data, indent=2))
 
         # Log new turns to unified conversation log
@@ -6990,6 +7008,8 @@ def capture_mid_call_turns(messages, calling_channel="voice"):
                 }
                 if _conv:
                     entry["conversation_id"] = _conv      # deleting the chat removes its lines (thread_delete.py)
+                if _vcall:
+                    entry["call_id"] = _vcall             # a call that turns private removes them (purge_call)
                 _thread_delete.append_jsonl(unified_log_file, entry)
             capture_mid_call_turns._prev_turn_count = current_count
     except Exception as e:
@@ -7023,13 +7043,15 @@ def _log_voice_turn(user_msg: str, assistant_msg: str, tool_calls: list, tool_re
             )),
             "tools_actually_called": len(tool_calls) > 0,
         }
+        _vcall = _voice_call_of_turn()
+        if _vcall:
+            entry["call_id"] = _vcall                     # a call that turns private removes it (purge_call)
         # Flag hallucinated execution: claimed action but no tool fired
         if entry["tools_claimed"] and not entry["tools_actually_called"]:
             entry["HALLUCINATED_EXECUTION"] = True
             log.warning(f"HALLUCINATED TOOL EXECUTION: Jarvis said '{assistant_msg[:80]}' but no tool was called")
 
-        with open(VOICE_CALL_LOG, "a") as f:
-            f.write(json.dumps(entry) + "\n")
+        _thread_delete.append_jsonl(VOICE_CALL_LOG, entry)      # under the trace lock: a purge never loses it
 
         # Rotate: keep last 500 entries
         try:
@@ -7118,7 +7140,8 @@ def chat_completions():
                 _PRIVATE.mark(_voice_call_id, "app")
                 _private_scope.mark_calls_sure([_voice_call_id, _conv_id, _private_scope.journal_id(_conv_id)
                                                 if _conv_id else ""], "app", log)
-                _forget_call_so_far(_voice_call_id)
+                _forget_call_so_far(_voice_call_id, [m.get("content") for m in messages
+                                                     if m.get("role") == "user" and isinstance(m.get("content"), str)])
             _TEAM_TURN.set(_vt)
         else:
             _lost_notice = _call_lost_notice(_voice_call_id or _conv_id, consume=False)
@@ -7277,6 +7300,11 @@ def chat_completions():
     # (hardcoded tmux sessions, task counts, agent lists from when the prompt was last synced).
     # The proxy's build_context() provides fresh, live data instead.
     non_system = [m for m in messages if m.get("role") != "system"]
+    _tt = _TEAM_TURN.get()
+    if _tt and _tt.get("voice"):
+        # the call's caller words so far: if this turn goes private, the recall queries they made are removed
+        _tt["user_texts"] = [m.get("content") for m in non_system
+                             if m.get("role") == "user" and isinstance(m.get("content"), str)][-40:]
     # PARALLEL RECALL (gm msg_5dd2ce28, audit #1): the model is ~0.75 s of the p50 1.61 s; the rest
     # was this serial pre-model work. Start both recalls NOW, alongside build_context, and collect
     # them below in the SAME order under ONE shared deadline; a late block is omitted, never awaited.

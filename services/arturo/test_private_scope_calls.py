@@ -130,3 +130,37 @@ def test_a_relay_call_private_in_this_process_only_is_private_to_the_relay_logs(
     assert SR.said("relay-local", FAKE) == "[private]"
     SR._TAP_CHECKED.clear()
     assert SR.said("relay-ordinary", FAKE) == repr(FAKE[:60])
+
+
+def test_a_relay_call_that_turns_private_mid_way_loses_every_shared_line_it_wrote(C, tmp_path, monkeypatch):
+    import sqlite3
+    db = tmp_path / "semantic-memory.db"
+    with sqlite3.connect(db) as c:
+        c.execute("CREATE TABLE queries_log (query_text TEXT)")
+        c.execute("INSERT INTO queries_log VALUES (?)", (f"first {FAKE}",))
+        c.execute("INSERT INTO queries_log VALUES (?)", ("someone else asked this",))
+    monkeypatch.setattr(C, "_semantic_db_path", lambda: db)
+    store = ThreadStore(tmp_path / "calls-threads.db")
+    ct = CT.CallThreads(store, skip=lambda cid: C._call_private(cid))
+    monkeypatch.setattr(C, "_CALL_THREADS", ct)
+    monkeypatch.setattr(C, "_THREADS", store)
+    ct.bind("relay-m1", "th-m1")
+    C._TEXT_HISTORY.append("th-m1", "user", f"first {FAKE}")
+    t1 = C._voice_turn("relay-m1", "fleet", "iphone")             # a phone call: no thread stamp on shared lines
+    tok = C._TEAM_TURN.set(t1)
+    try:
+        msgs = [{"role": "user", "content": f"first {FAKE}"}, {"role": "assistant", "content": "ok"}]
+        C.capture_mid_call_turns(msgs)
+        C._log_voice_turn(f"first {FAKE}", "ok", [], [], "stop")
+    finally:
+        C._TEAM_TURN.reset(tok)
+    hits = _sweep(tmp_path)                                       # the control: what an ordinary turn writes
+    assert {"unified-conversation.jsonl", "voice-call-trace.jsonl", "voice-live-call.json",
+            "semantic-memory.db"} <= {h.rsplit("/", 1)[-1] for h in hits}, hits
+    t2 = C._voice_turn("relay-m1", "fleet", "iphone")
+    t2["user_texts"] = [f"first {FAKE}", "now mark direction away"]
+    C._go_private(t2, "tool")
+    assert _sweep(tmp_path) == []
+    assert not C._TEXT_HISTORY.get("th-m1")                      # the cached copy goes with the thread lines
+    with sqlite3.connect(db) as c:
+        assert [r[0] for r in c.execute("SELECT query_text FROM queries_log")] == ["someone else asked this"]
