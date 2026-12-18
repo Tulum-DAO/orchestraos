@@ -419,9 +419,13 @@ class NativeSession:
     def _record_claim(self):
         task_ids = [o.get("task_id") for o in self.tool_outputs.values() if o.get("task_id")]
         tid = task_ids[-1] if task_ids else None
-        self.claims.append((self.turn_text[-160:], tid))
+        tools = getattr(self.orchestra, "tools", None)
+        private = bool(tools is not None and getattr(tools, "is_private", None)
+                       and tools.is_private(self.binding.conversation_id))
+        said = "" if private else self.turn_text[-160:]          # a private call's words are never kept
+        self.claims.append((said, tid))
         if tid:
-            self.orchestra.ledger.note_model_claim(tid, "completed", self.turn_text[-160:])
+            self.orchestra.ledger.note_model_claim(tid, "completed", said)
         self.turn_text = ""
 
     def delivery_frames(self):

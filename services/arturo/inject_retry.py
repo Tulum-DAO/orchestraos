@@ -43,6 +43,8 @@ def should_attempt(journal, now, cap=INJECT_ATTEMPT_CAP, max_age_s=INJECT_MAX_AG
     attempt cap, and its next-attempt time has arrived."""
     if journal.get("source") != "client":
         return False
+    if journal.get("private") or journal.get("private_hold"):    # private_scope.py: never to gm
+        return False
     if journal.get("status") != "ended":
         return False
     if journal.get("gm_injected"):

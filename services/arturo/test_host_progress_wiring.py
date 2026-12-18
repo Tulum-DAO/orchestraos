@@ -29,18 +29,15 @@ def test_a_progress_text_turn_names_the_page_and_nothing_it_shows(P, monkeypatch
 
 
 def test_a_streamed_progress_turn_too(P, monkeypatch):
+    # A Progress turn is private (private_scope.py): /text/stream serves it whole through text_turn, in memory only,
+    # never through the streaming session. The brain still sees the app and page by name, never the page text.
     asked = _no_snapshot(P, monkeypatch)
-    seen = {}
-
-    def fake_stream_turn(**kw):
-        seen["messages"] = kw["messages"]
-        yield {"event": "turn.end", "data": {"turn_id": "t", "conversation_id": "pg2", "reply_text": "ok",
-                                             "tools_called": [], "brain": {}}}
-    monkeypatch.setattr(P._text_stream, "stream_turn", fake_stream_turn)
+    streamed = []
+    monkeypatch.setattr(P._text_stream, "stream_turn", lambda **kw: streamed.append(1) or iter(()))
     with P.app.test_client() as c:
         c.post("/text/stream", json={"text": "what is this", "conversation_id": "pg2", "context": CTX}).get_data()
-    sent = _all_text(seen["messages"])
-    assert "his private Progress app" in sent and FAKE_LINE not in sent and asked == []
+    sent = _all_text(P._test.calls["global_messages"])
+    assert streamed == [] and "his private Progress app" in sent and FAKE_LINE not in sent and asked == []
 
 
 def test_a_progress_call_tells_the_voice_brain_no_page_text(P, monkeypatch):

@@ -35,6 +35,7 @@ import inspect
 import json
 import logging
 import re
+import threading
 import time
 import uuid
 
@@ -154,6 +155,7 @@ class RelayLiveSession:
         self._page = None            # (route, focusedEntity) the browser last reported
         self._cards = None           # the cards on screen with that page (None: none sent)
         self._host = None            # {app, route, page} when the call is made from inside another app
+        self._private = False        # the call was made from inside a private app (private_scope.py)
 
     def _note_page(self, text):
         """A TEXT frame: the hello or a mid-call {event:"context"} carries the page; anything else is ignored."""
@@ -180,6 +182,19 @@ class RelayLiveSession:
         if self._host is not None and self._host["app"] in host_page.NO_PAGE_TEXT_APPS:
             # Progress: where he is (ids) and nothing the page shows; the gateway writes `host` to disk.
             self._host = host_page.from_frame(msg)
+        if self._host is not None and self._host.get("app") in host_page.private_apps() and not self._private:
+            # A call from inside a private app is private from this frame on, in every process (the relay's logs,
+            # journal and tap; the call-ended writer): the private header on its audio posts, and the id-only marker.
+            self._private = True
+            # every audio post from now on says so: the relay is private for this call from its next chunk, before
+            # any word of it is logged (the header can only make a call MORE private)
+            self.headers["X-Arturo-Private"] = "1"
+            from services.arturo import private_scope
+            ids = [self.cid, private_scope.journal_id(self.cid)]
+            # the marker, for the other processes: off the event loop (a busy lock waits up to LOCK_WAIT_S per try);
+            # the call's finalize runs only after call-ended
+            threading.Thread(target=private_scope.mark_calls_sure, args=(ids, "app", log), daemon=True,
+                             name=f"private-mark-{self.cid[:8]}").start()
         self._stamp_page()
 
     def _stamp_page(self):
