@@ -638,7 +638,7 @@ def _journal_append(call_id, role, text=None, tool=None, args=None, **extra):
 
 
 _PRIVATE_JOURNAL_KEEP = ("call_id", "conversation_id", "conv_id", "source", "origin", "started_at", "ended_at", "status",
-                         "superseded_by")
+                         "superseded_by", "received_at")
 
 
 def _call_state(*ids, started=None):
@@ -687,8 +687,8 @@ def _redrive_private_holds(now=None):
                     _atomic_write(p, d)
                 except Exception:
                     continue
-            out[p.stem] = "finished"
-            log.info(f"PRIVATE-CALL {p.stem}: hold dropped (finished by another path)")
+            out[p.stem] = "private" if _privatize_journal(p) is True else "finished"   # reduced if it reads private
+            log.info(f"PRIVATE-CALL {p.stem}: hold dropped (finished by another path; {out[p.stem]})")
             continue
         state = _call_state(d.get("call_id") or "", d.get("conversation_id") or "", d.get("conv_id") or "", p.stem,
                             started=d.get("started_at"))
@@ -749,6 +749,8 @@ def _privatize_journal(path, *ids):
         state = "private" if d.get("private") is True else _call_state(
             d.get("call_id") or "", d.get("conversation_id") or "", d.get("conv_id") or "", path.stem, *ids,
             started=d.get("started_at"))
+        if state == "ordinary" and d.get("private_hold"):
+            return "held"                 # a hold (ours or the gateway's) is lifted only by _redrive_private_holds
         if state == "ordinary" or (state in ("unknown", "expired") and _journal_finished(d)):
             return False
         if state == "expired":
@@ -772,9 +774,14 @@ def _privatize_journal(path, *ids):
         turns = d.get("turns") or []
         out = {k: d[k] for k in _PRIVATE_JOURNAL_KEEP if k in d}
         out.update(private=True, status="ended", ended_at=d.get("ended_at") or time.time(),
-                   turn_count=sum(1 for t in turns if isinstance(t, dict) and t.get("role") in ("user", "arturo")),
+                   turn_count=(sum(1 for t in turns if isinstance(t, dict) and t.get("role") in ("user", "arturo"))
+                               if "turns" in d else d.get("turn_count", 0)),
                    gm_inject_skipped="private")
         _atomic_write(path, out)
+        try:
+            path.with_suffix(".surface.jsonl").unlink(missing_ok=True)   # its screen routes (name the private app)
+        except OSError:
+            pass
     log.info(f"PRIVATE-CALL {path.stem}: journal reduced to times and ids; no gm digest, card or thread lines")
     return True
 
