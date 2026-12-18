@@ -151,17 +151,44 @@ def test_two_processes_marking_at_once_lose_no_entry(tmp_path):
 
 
 def test_a_corrupt_marker_is_unknown_kept_aside_and_never_makes_an_older_call_ordinary(tmp_path, caplog):
+    import time as _t
     p = tmp_path / "private-calls.json"
     p.write_text("{not json")
     assert ps.call_state(["vc_client_any"], path=str(p)) == "unknown" and ps.call_marked(["vc_client_any"], path=str(p))
-    assert ps.mark_calls(["vc_client_x"], "app", path=str(p), now=5_000.0)          # a write moves it aside
-    assert [f.name for f in tmp_path.glob("private-calls.json.corrupt-*")] == ["private-calls.json.corrupt-5000"]
+    now = _t.time()
+    assert ps.mark_calls(["vc_client_x"], "app", path=str(p), now=now)               # a write keeps a copy aside
+    asides = list(tmp_path.glob("private-calls.json.corrupt-*"))
+    assert len(asides) == 1 and asides[0].read_text() == "{not json"
     assert ps.call_state(["vc_client_x"], path=str(p)) == "private"
-    assert ps.call_state(["vc_client_y"], started=4_000.0, path=str(p)) == "unknown"     # maybe private before
-    assert ps.call_state(["vc_client_y"], path=str(p)) == "unknown"
-    assert ps.call_state(["vc_client_y"], started=6_000.0, path=str(p)) == "ordinary"    # started after: ordinary
+    assert ps.call_state(["vc_client_y"], started=now - 60, path=str(p)) == "unknown"    # maybe private before
+    assert ps.call_state(["vc_client_y"], started=now + 60, path=str(p)) == "ordinary"   # started after
+    assert ps.call_state(["vc_client_y"], path=str(p)) == "ordinary"                     # no start: never destroys
     assert ps.call_state(["vc_client_x"], path=str(tmp_path / "absent.json")) == "ordinary"
     assert "PRIVATE-MARKER-CORRUPT" in caplog.text
+
+
+def test_the_recovery_window_ends_with_the_marker_keep(tmp_path):
+    import json as _j
+    import time as _t
+    p = tmp_path / "private-calls.json"
+    old = _t.time() - ps.MARKER_KEEP_S - 10
+    p.write_text(_j.dumps({ps.RECOVERED_KEY: {"since": old, "why": "corrupt"}}))
+    assert ps.call_state(["vc_client_y"], started=old - 60, path=str(p)) == "ordinary"
+
+
+def test_a_failed_copy_aside_leaves_the_corrupt_marker_in_place(tmp_path, monkeypatch):
+    import shutil
+    p = tmp_path / "private-calls.json"
+    p.write_text("{not json")
+    monkeypatch.setattr(shutil, "copyfile", lambda a, b: (_ for _ in ()).throw(OSError("no space")))
+    assert ps.mark_calls(["vc_client_x"], "app", path=str(p)) is False
+    assert p.read_text() == "{not json" and ps.call_state(["vc_client_x"], path=str(p)) == "unknown"
+
+
+def test_a_failed_mark_is_retried_until_it_lands(tmp_path, monkeypatch):
+    calls = []
+    monkeypatch.setattr(ps, "mark_calls", lambda ids, why: calls.append(1) or len(calls) >= 3)
+    assert ps._mark_later(["vc_client_r"], "app", None, sleep=lambda s: None) is True and len(calls) == 3
 
 
 def test_an_unreadable_marker_is_unknown_and_never_overwritten(tmp_path):

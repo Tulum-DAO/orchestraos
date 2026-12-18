@@ -184,12 +184,15 @@ class RelayLiveSession:
             self._host = host_page.from_frame(msg)
         if self._host is not None and self._host.get("app") in host_page.private_apps() and not self._private:
             # A call from inside a private app is private from this frame on, in every process (the relay's logs,
-            # journal and tap; the call-ended writer): the id-only marker, written before any word is posted.
+            # journal and tap; the call-ended writer): the private header on its audio posts, and the id-only marker.
             self._private = True
+            # every audio post from now on says so: the relay is private for this call from its next chunk, before
+            # any word of it is logged (the header can only make a call MORE private)
+            self.headers["X-Arturo-Private"] = "1"
             from services.arturo import private_scope
             ids = [self.cid, private_scope.journal_id(self.cid)]
-            # off the event loop (a busy marker lock waits up to LOCK_WAIT_S per try): milliseconds, and the call's
-            # finalize runs only after call-ended
+            # the marker, for the other processes: off the event loop (a busy lock waits up to LOCK_WAIT_S per try);
+            # the call's finalize runs only after call-ended
             threading.Thread(target=private_scope.mark_calls_sure, args=(ids, "app", log), daemon=True,
                              name=f"private-mark-{self.cid[:8]}").start()
         self._stamp_page()

@@ -19,6 +19,7 @@ import contextlib
 import fcntl
 import logging
 import os
+import shutil
 import threading
 import time
 
@@ -345,10 +346,10 @@ def mark_calls(ids, why, path=None, now=None):
             old = _read_marker(path)
             if old is _UNREADABLE:
                 return False
+            aside = None
             if old is _CORRUPT:
                 aside = f"{path}.corrupt-{int(now)}"
-                os.replace(path, aside)
-                _log.error(f"PRIVATE-MARKER-CORRUPT moved aside to {os.path.basename(aside)}; earlier calls UNKNOWN")
+                shutil.copyfile(path, aside)      # kept for a person FIRST; a failed copy leaves the corrupt file
                 old = {RECOVERED_KEY: {"since": now, "why": "corrupt"}}
             d = {k: v for k, v in old.items()
                  if isinstance(v, dict) and now - float(v.get("since") or 0) < MARKER_KEEP_S}
@@ -358,7 +359,9 @@ def mark_calls(ids, why, path=None, now=None):
             fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
             with os.fdopen(fd, "w") as f:
                 json.dump(d, f)
-            os.replace(tmp, path)
+            os.replace(tmp, path)                 # the new marker replaces the corrupt one only once it is written
+            if aside:
+                _log.error(f"PRIVATE-MARKER-CORRUPT kept as {os.path.basename(aside)}; calls started before UNKNOWN")
         return True
     except (OSError, ValueError, TypeError):
         return False
@@ -372,7 +375,26 @@ def mark_calls_sure(ids, why, log=None, tries=3):
             return True
         time.sleep(0.05 * (n + 1))
     if log is not None:
-        log.error(f"PRIVATE-MARK-FAILED ids={[i for i in ids if isinstance(i, str) and i]} why={why}")
+        log.error(f"PRIVATE-MARK-FAILED ids={[i for i in ids if isinstance(i, str) and i]} why={why}: retrying")
+    threading.Thread(target=_mark_later, args=(list(ids), why, log), daemon=True, name="private-mark-retry").start()
+    return False
+
+
+MARK_RETRY_S, MARK_RETRY_FOR_S = 5.0, 24 * 3600.0
+
+
+def _mark_later(ids, why, log, sleep=time.sleep):
+    """A mark that failed is retried in the background until it lands (a day at most), so another process never
+    finalizes that call as ordinary once the marker reads again."""
+    end = time.monotonic() + MARK_RETRY_FOR_S
+    while time.monotonic() < end:
+        sleep(MARK_RETRY_S)
+        if mark_calls(ids, why):
+            if log is not None:
+                log.info(f"PRIVATE-MARK retried ok ids={[i for i in ids if isinstance(i, str) and i]}")
+            return True
+    if log is not None:
+        log.error(f"PRIVATE-MARK-GAVE-UP ids={[i for i in ids if isinstance(i, str) and i]}")
     return False
 
 
@@ -386,9 +408,12 @@ def call_state(ids, started=None, path=None):
     if any(isinstance(i, str) and i and i != RECOVERED_KEY and i in d for i in ids):
         return "private"
     rec = d.get(RECOVERED_KEY)
-    if isinstance(rec, dict):
+    if isinstance(rec, dict) and started is not None:
+        # Only a call that STARTED before the recovery (its id may have been in the lost file), and only for as long
+        # as any id is kept. A caller with no start time (a turn, a webhook) is ordinary: nothing it does destroys.
         try:
-            if started is None or float(started) <= float(rec.get("since") or 0):
+            since = float(rec.get("since") or 0)
+            if time.time() - since < MARKER_KEEP_S and float(started) <= since:
                 return "unknown"
         except (TypeError, ValueError):
             return "unknown"

@@ -299,6 +299,11 @@ class ToolLedger:
                            (conversation_id,)).rowcount or 0
             n += c.execute("UPDATE call_outcomes SET result_json = '{}' WHERE conversation_id = ?",
                            (conversation_id,)).rowcount or 0
+            tasks = "SELECT task_id FROM tool_calls WHERE conversation_id = ? AND task_id IS NOT NULL"
+            n += c.execute(f"UPDATE model_claims SET text = '' WHERE task_id IN ({tasks})",
+                           (conversation_id,)).rowcount or 0
+            n += c.execute(f"UPDATE receipts SET evidence = '' WHERE task_id IN ({tasks})",
+                           (conversation_id,)).rowcount or 0
             c.execute("COMMIT")
             try:
                 c.execute("PRAGMA wal_checkpoint(TRUNCATE)")

@@ -651,6 +651,57 @@ def _call_state(*ids, started=None):
                                      started=started)
 
 
+_HOLD_LOG_AT = [0.0]
+
+
+def _hold_log(msg):
+    """An ERROR for a held journal, at most once a minute (a long marker outage would otherwise log per journal)."""
+    now = time.monotonic()
+    if now - _HOLD_LOG_AT[0] >= 60.0:
+        _HOLD_LOG_AT[0] = now
+        log.error(msg)
+
+
+def _redrive_private_holds(now=None):
+    """From the inject sweeper: a journal HELD while the marker could not be read is finished once it can. Private ->
+    reduced like any private call's; ordinary -> the hold is lifted and it is finalized as usual (a client journal
+    through finalize_from_client: merge, card, thread lines, gm digest; a server shard by the watchdog's next pass).
+    Still unknown -> left held. Returns {path stem: outcome}."""
+    import json as _json
+    from services.arturo.call_journal import _atomic_write
+    out = {}
+    for p in VOICE_CALLS_DIR.glob("vc_*.json"):
+        try:
+            d = _json.loads(p.read_text())
+        except Exception:
+            continue
+        if not isinstance(d, dict) or not d.get("private_hold"):
+            continue
+        state = _call_state(d.get("call_id") or "", d.get("conversation_id") or "", d.get("conv_id") or "", p.stem,
+                            started=d.get("started_at"))
+        if state == "unknown":
+            out[p.stem] = "held"
+            continue
+        with _JOURNALS_LOCK:
+            try:
+                d = _json.loads(p.read_text())
+            except Exception:
+                continue
+            d.pop("private_hold", None)
+            if state == "private":
+                d["private"] = True
+            _atomic_write(p, d)
+        if state == "private":
+            _privatize_journal(p)
+            out[p.stem] = "private"
+        else:
+            if d.get("source") == "client":
+                finalize_from_client(client_call_id=d.get("call_id") or "", conv_id=d.get("conv_id") or "")
+            out[p.stem] = "ordinary"
+        log.info(f"PRIVATE-CALL {p.stem}: hold lifted ({out[p.stem]})")
+    return out
+
+
 def _call_private(*ids):
     """True for a private call, and for one whose status cannot be known now: a write that would be SKIPPED fails
     closed. Anything that would DESTROY data asks _call_state and holds on 'unknown' instead."""
@@ -677,10 +728,14 @@ def _privatize_journal(path, *ids):
             return False
         if state == "unknown":
             # The marker cannot be read (or was recovered from a corrupt file): never strip an ordinary call's words
-            # on that alone, and never send them anywhere either. The journal is HELD as it is, for a later pass.
-            log.error(f"PRIVATE-CALL {path.stem}: private status UNKNOWN (marker unreadable): journal held, "
-                      "no gm digest or card, words kept")
-            return True
+            # on that alone, and never send them anywhere either. The journal is HELD (private_hold: the inject
+            # sweeper and the watchdog leave it), and _redrive_private_holds finishes it once the marker reads.
+            if not d.get("private_hold"):
+                d["private_hold"] = True
+                _atomic_write(path, d)
+                _hold_log(f"PRIVATE-CALL {path.stem}: private status UNKNOWN (marker unreadable): journal held, "
+                          "no gm digest or card, words kept")
+            return "held"
         turns = d.get("turns") or []
         out = {k: d[k] for k in _PRIVATE_JOURNAL_KEEP if k in d}
         out.update(private=True, status="ended", ended_at=d.get("ended_at") or time.time(),
@@ -702,7 +757,10 @@ def _finalize_journal_file(path):
     # UNDER _JOURNALS_LOCK, so a concurrent finalize_from_client that stamps superseded_by is seen
     # here (closes the watchdog TOCTOU: watchdog can't inject a server shard the merge just claimed).
     # The off-thread inject stays OUTSIDE the lock (it can block ~60s on 409-park-and-retry).
-    if _privatize_journal(path):
+    _pv = _privatize_journal(path)
+    if _pv == "held":
+        return True                       # held until the marker reads (_redrive_private_holds); nothing else now
+    if _pv:
         # A private call: nothing to inject, ever. Its relay conversation still ends (the cid-reuse guard below).
         try:
             _pconv = _json.loads(path.read_text()).get("conv_id") or ""
@@ -1181,6 +1239,12 @@ def _attempt_gm_inject(cpath):
     if not _GM_INJECT_ENABLED:
         return False                      # defense-in-depth: never inject with the kill-switch off,
                                           # even if a future caller forgets to gate (reviewer note)
+    try:
+        _pj = _json.loads(cpath.read_text())
+        if _pj.get("private") or _pj.get("private_hold"):
+            return False                  # a private (or held) call never reaches gm, not even as "a call happened"
+    except Exception:
+        pass
     key = cpath.name
     with _INJECT_INFLIGHT_LOCK:
         if key in _INJECT_INFLIGHT:
@@ -1292,6 +1356,14 @@ def _start_inject_retry_sweeper(interval_s=15):
                             _attempt_gm_inject(p)
             except Exception as _we:
                 log.error(f"inject-retry-sweeper error: {_we}")
+            try:
+                _redrive_pending_purges()  # calls that hung up while private status was unknown; late recall rows
+            except Exception as _pe:
+                log.error(f"private purge redrive error: {type(_pe).__name__}")
+            try:
+                _redrive_private_holds()  # journals held while the private marker could not be read
+            except Exception as _he:
+                log.error(f"private-hold redrive error: {type(_he).__name__}")
             try:
                 _retry_owed_cards()       # not an inject: runs with the kill switch off too
             except Exception as _ce:
@@ -3239,25 +3311,28 @@ def _keeps_sessions(b=None):
 _PURGED_CALLS = {}       # relay call id -> the caller's words its purge used (run again at hang-up for late writers)
 
 
-def _forget_call_so_far(cid, user_texts=()):
+def _forget_call_so_far(cid, user_texts=(), thread=None, since=None, keep=True):
     """S4 for a relay call that turned private mid-way: what it already wrote goes now - its lines in its thread (and
     the brain's cached copy of them), the shared files' lines stamped with its call id (unified log, call trace, live
     file), the recall queries its caller's words made, and its raw uplink tap (the journal is reduced at hang-up,
-    _privatize_journal)."""
+    _privatize_journal). `thread`/`since` for a call already unbound (a later pass); keep=False forgets the words."""
     texts = list(dict.fromkeys(list(_PURGED_CALLS.get(cid, ())) + [t for t in user_texts or () if t]))[-80:]
-    _PURGED_CALLS[cid] = texts
-    user_texts = texts
+    if keep:
+        _PURGED_CALLS[cid] = texts
+    else:
+        _PURGED_CALLS.pop(cid, None)
     try:
-        th = _CALL_THREADS.thread(cid) if _CALL_THREADS is not None else None
+        th = thread or (_CALL_THREADS.thread(cid) if _CALL_THREADS is not None else None)
+        at = since if thread else (_CALL_THREADS.since(cid) if _CALL_THREADS is not None else None)
         if th:
-            n = _THREADS.delete_lines_since(th, _CALL_THREADS.since(cid))
+            n = _THREADS.delete_lines_since(th, at)
             _TEXT_HISTORY.forget(th)          # refilled from the thread, which no longer has those lines (S3)
             log.info(f"PRIVATE-CALL {cid[:8]}: {n} earlier line(s) removed from its thread")
     except Exception as e:  # noqa: BLE001
         log.warning(f"PRIVATE-CALL {cid[:8]}: thread lines not removed: {type(e).__name__}")
     try:
         n = _private_scope.purge_call(cid, ARTURO_STATE / "unified-conversation.jsonl", VOICE_CALL_LOG,
-                                      ARTURO_STATE / "voice-live-call.json", user_texts, _semantic_db_path())
+                                      ARTURO_STATE / "voice-live-call.json", texts, _semantic_db_path())
         log.info(f"PRIVATE-CALL {cid[:8]}: {n} shared line(s) removed")
     except Exception as e:  # noqa: BLE001
         log.warning(f"PRIVATE-CALL {cid[:8]}: shared lines not removed: {type(e).__name__}")
@@ -3266,6 +3341,35 @@ def _forget_call_so_far(cid, user_texts=()):
         _sr.drop_uplink_tap(cid)
     except Exception as e:  # noqa: BLE001
         log.warning(f"PRIVATE-CALL {cid[:8]}: uplink tap not removed: {type(e).__name__}")
+
+
+_PENDING_PURGES = {}     # relay call id -> {thread, since, texts, at, recall_at}: hung up private-or-unknown
+PENDING_PURGE_RECALL_S = 120.0   # a recall worker started before the purge logs within its own budget: purge again
+
+
+def _redrive_pending_purges(now=None):
+    """From the inject sweeper: a call that hung up while its private status was UNKNOWN is purged once it reads
+    private (dropped once it reads ordinary); a private call's recall queries are purged once more after
+    PENDING_PURGE_RECALL_S (a worker that started before the hang-up purge). Entries go after the marker's keep."""
+    now = now or time.time()
+    for cid, e in list(_PENDING_PURGES.items()):
+        state = _call_state(cid)
+        if state == "unknown" and now - e["at"] < _private_scope.MARKER_KEEP_S:
+            continue
+        if state == "private" and e.get("unknown"):
+            _forget_call_so_far(cid, e["texts"], thread=e["thread"], since=e["since"], keep=False)
+            e["unknown"] = False
+            e["recall_at"] = now + PENDING_PURGE_RECALL_S
+            continue
+        if state == "private" and now < e.get("recall_at", 0):
+            continue
+        if state == "private" and e["texts"]:
+            try:
+                _thread_delete.purge_recall_queries(_semantic_db_path(),
+                                                    {"messages": [{"role": "user", "content": t} for t in e["texts"]]})
+            except Exception as ex:  # noqa: BLE001
+                log.warning(f"PRIVATE-CALL {cid[:8]}: late recall rows not removed: {type(ex).__name__}")
+        _PENDING_PURGES.pop(cid, None)
 
 
 def _voice_call_of_turn():
@@ -3282,9 +3386,10 @@ def _turn_private(turn=None):
 def _go_private(turn, why):
     """Mark a turn (and its conversation) private. The FIRST time a turn turns private (a private tool in a turn that
     began as an ordinary one), what that turn already wrote to the shared stores is removed."""
-    if not turn or turn.get("private"):
+    if not turn or (turn.get("private") and not turn.get("private_unknown")):
         return
     turn["private"] = True
+    turn.pop("private_unknown", None)            # now KNOWN private (a private tool ran): marked and purged below
     cid = turn.get("conversation_id")
     _PRIVATE.mark(cid, why)
     if cid and not turn.get("voice"):
@@ -7167,7 +7272,14 @@ def chat_completions():
             _vt = _voice_turn(_voice_call_id, _rec_principal, _surf)
             if _conv_id and _conv_id != _voice_call_id:
                 _vt["vendor_conv_id"] = _conv_id     # the vendor's id (ElevenLabs posts the transcript under it)
-            if _call_private(_voice_call_id) or _private_scope.private_context(
+            _cstate = _call_state(_voice_call_id)
+            if _cstate == "unknown" and not _private_scope.private_context(
+                    _host_page.surface_host(ARTURO_STATE / "active-surface.json") if _surf == "web" else None):
+                # the marker cannot be read now: this turn writes nothing, but nothing is marked or removed either
+                # (an ordinary call must not lose its words to a blip)
+                _vt["private"] = True
+                _vt["private_unknown"] = True
+            elif _cstate == "private" or _private_scope.private_context(
                     _host_page.surface_host(ARTURO_STATE / "active-surface.json") if _surf == "web" else None):
                 _vt["private"] = True                # a call in (or already touched by) a private app
                 _PRIVATE.mark(_voice_call_id, "app")
@@ -8249,6 +8361,15 @@ if _STREAM_RELAY is not None:
         _ok_caller, _claimed = _bind_call(cid, _caller, claim=True)
         if not _ok_caller:
             return jsonify({"ok": False, "error": "not this call's caller"}), 403
+        if request.headers.get("X-Arturo-Private") == "1" and not _PRIVATE.has(cid):
+            # the gateway saw a private app's frame on this call: private here from this chunk on, before any word
+            # of it is logged or tapped (the marker for the other processes is written by the gateway too)
+            _PRIVATE.mark(cid, "app")
+            try:
+                from services.arturo import stream_relay as _sr
+                _sr._TAP_CHECKED.pop(cid, None)
+            except Exception:  # noqa: BLE001
+                pass
         r = _STREAM_RELAY.feed_audio(cid, pcm, surface_device=surface_device, agent=_agent)
         if _claimed and not r.get("ok"):
             _unclaim_call(cid)
@@ -8805,8 +8926,11 @@ def text_turn(text, conversation_id, brain=None, context=None, principal=None, t
         return refusal
     operator_text = text                     # before the page context: what the operator sent
     # A turn from inside a private app, or in a conversation that already touched one, is private from the start.
-    private = (private is True or _private_scope.private_context(page_ctx) or _call_private(conversation_id)
-               or _turn_private())
+    _tt0 = _TEAM_TURN.get()
+    known = (private is True or _private_scope.private_context(page_ctx)
+             or (_turn_private() and not (_tt0 or {}).get("private_unknown"))
+             or _call_state(conversation_id) == "private")
+    private = known or _call_private(conversation_id)    # unknown (marker unreadable): memory only, nothing marked
     if private and _keeps_sessions(chosen or _turn_brain()):
         log.info(f"PRIVATE-TURN {conversation_id}: a brain that keeps sessions is not used; the default answers")
         chosen, chosen_id = None, None
@@ -8885,7 +9009,8 @@ def text_turn(text, conversation_id, brain=None, context=None, principal=None, t
     team_turn["screen_refs"] = _screen_cards.refs(screen)
     if private:
         team_turn["private"] = True
-        _PRIVATE.mark(conversation_id, "app")
+        if known:
+            _PRIVATE.mark(conversation_id, "app")
     strict_tok = _brain.STRICT_TURN.set(not record)      # right before the try: its finally always resets it
     try:
         _res = _brain_reply(messages, conversation_id)
@@ -9601,10 +9726,16 @@ def text_stream_endpoint():
         # the fallback), and published to the threads that run its tools.
         _team_turn = _begin_team_turn(conversation_id, _onb_step_of(text_in),
                                       _stamped_principal(request), _operator_text_of(text_in))
-        if data.get("private") is True or _private_scope.private_context(page_ctx) or _call_private(conversation_id):
-            # Private from the start: served whole by text_turn (below), which keeps it in memory only.
+        _known = (data.get("private") is True or _private_scope.private_context(page_ctx)
+                  or _call_state(conversation_id) == "private")
+        if _known or _call_private(conversation_id):
+            # Private from the start: served whole by text_turn (below), which keeps it in memory only. Marked only
+            # when known (an unreadable marker alone never makes a conversation private for good).
             _team_turn["private"] = True
-            _PRIVATE.mark(conversation_id, "app")
+            if _known:
+                _PRIVATE.mark(conversation_id, "app")
+            else:
+                _team_turn["private_unknown"] = True
         version = _THREADS.turn_count(conversation_id)          # before the history: see prewarm
         history = [] if _team_turn.get("private") else _conversation_history(conversation_id)
         effective = _effective_brain(turn_brain)
@@ -10287,7 +10418,14 @@ def _wire_call_threads(relay):
         return out
 
     def _end(conversation_id):
-        if _call_state(conversation_id) == "private":
+        _st = _call_state(conversation_id)
+        if _st == "unknown":
+            # cannot tell now: nothing is removed; what to remove is kept (ids, the thread and when the call bound to
+            # it, the caller's words for the recall rows) and finished by _redrive_pending_purges once it can tell
+            _PENDING_PURGES[conversation_id] = {
+                "thread": _CALL_THREADS.thread(conversation_id), "since": _CALL_THREADS.since(conversation_id),
+                "texts": _PURGED_CALLS.pop(conversation_id, []), "at": time.time(), "unknown": True}
+        elif _st == "private":
             # A call that went private by a page frame alone (GPT-Live answering itself: no model request after it)
             # loses here what it wrote before; the vendor's id (ElevenLabs posts the transcript later) is marked too.
             try:
@@ -10296,7 +10434,11 @@ def _wire_call_threads(relay):
                     _private_scope.mark_calls_sure(vendor + [_private_scope.journal_id(v) for v in vendor], "app", log)
             except Exception as e:  # noqa: BLE001
                 log.warning(f"PRIVATE-CALL {conversation_id[:8]}: vendor id not marked: {type(e).__name__}")
-            _forget_call_so_far(conversation_id, _PURGED_CALLS.pop(conversation_id, ()))
+            _texts = _PURGED_CALLS.get(conversation_id, [])
+            _forget_call_so_far(conversation_id, (), keep=False)
+            if _texts:                                    # once more for a recall worker still running
+                _PENDING_PURGES[conversation_id] = {"thread": None, "since": None, "texts": _texts, "at": time.time(),
+                                                    "unknown": False, "recall_at": time.time() + PENDING_PURGE_RECALL_S}
         else:
             _PURGED_CALLS.pop(conversation_id, None)
         try:

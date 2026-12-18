@@ -121,6 +121,7 @@ def test_a_gpt_live_call_from_inside_progress_logs_and_journals_no_words(C, tmp_
             break
         time.sleep(0.01)
     assert ps.call_marked([s.cid]) and ps.call_marked([ps.journal_id(s.cid)])     # the gateway told the others
+    assert s.headers.get("X-Arturo-Private") == "1"                  # and every audio post says so
     C._openai_journal(s.cid, "user", FAKE)                           # a turn GPT-Live answered itself
     C._openai_journal(s.cid, "arturo", f"Noted: {FAKE}")
     assert SR.said(s.cid, FAKE) == "[private]"
@@ -210,16 +211,49 @@ def test_call_threads_check_privacy_only_for_lines_it_would_write(tmp_path):
 
 
 def test_an_unreadable_marker_holds_an_ordinary_journal_and_never_strips_it(C, tmp_path):
+    from services.arturo import inject_retry
     marker = tmp_path / "arturo" / "private-calls.json"
     marker.parent.mkdir(parents=True, exist_ok=True)
     marker.write_text("{broken")
     p = _client_journal(C, "conv-held")
     C.finalize_from_client(conv_id="conv-held")
     d = json.loads(p.read_text())
-    assert FAKE in p.read_text() and C._injected == [] and "summary" not in d and not d.get("private")   # held
+    assert FAKE in p.read_text() and C._injected == [] and "summary" not in d and d.get("private_hold") is True
+    assert not inject_retry.should_attempt(d, time.time())           # the sweeper leaves it
+    monkey_enabled = C._GM_INJECT_ENABLED
+    C._GM_INJECT_ENABLED = True
+    try:
+        assert C._attempt_gm_inject(p) is False and C._injected == []
+    finally:
+        C._GM_INJECT_ENABLED = monkey_enabled
+    assert C._redrive_private_holds() == {p.stem: "held"}             # still unknown: still held
     marker.unlink()                                                  # readable again: an ordinary call
-    C.finalize_from_client(conv_id="conv-held")
-    assert FAKE in p.read_text() and "summary" in json.loads(p.read_text())   # finalized as usual now
+    assert C._redrive_private_holds() == {p.stem: "ordinary"}
+    d = json.loads(p.read_text())
+    assert FAKE in p.read_text() and "summary" in d and "private_hold" not in d   # finalized as usual now
+
+
+def test_a_held_journal_that_reads_private_later_is_reduced(C, tmp_path):
+    marker = tmp_path / "arturo" / "private-calls.json"
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    marker.write_text("{broken")
+    p = _client_journal(C, "conv-held2")
+    C.finalize_from_client(conv_id="conv-held2")
+    marker.unlink()
+    ps.mark_calls([ps.journal_id("conv-held2")], "app")
+    assert C._redrive_private_holds() == {p.stem: "private"}
+    assert FAKE not in p.read_text() and C._injected == []
+
+
+def test_an_unreadable_marker_never_makes_a_typed_conversation_private_for_good(C, tmp_path):
+    marker = tmp_path / "arturo" / "private-calls.json"
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    marker.write_text("{broken")
+    code, _ = C.text_turn(f"blip {FAKE}", "ord1", principal="fleet")
+    assert code == 200 and not C._PRIVATE.has("ord1") and marker.read_text() == "{broken"   # nothing marked
+    marker.unlink()
+    C.text_turn(f"after {FAKE}", "ord1", principal="fleet")
+    assert "threads.db" in " ".join(_sweep(tmp_path))                # ordinary again: recorded
 
 
 def test_the_post_call_webhook_asks_for_a_retry_while_privacy_is_unknown(C, tmp_path, monkeypatch):
@@ -244,3 +278,36 @@ def test_a_gpt_live_call_made_private_by_a_frame_alone_loses_its_thread_lines_at
     relay.end("relay-g1")
     assert ended == ["relay-g1"] and _sweep(tmp_path) == [] and not C._TEXT_HISTORY.get("th-g1")
     assert ps.call_marked(["el_x9"])                                 # ElevenLabs' later post finds it private
+
+
+def test_a_call_that_hangs_up_while_privacy_is_unknown_is_purged_once_it_reads_private(C, tmp_path, monkeypatch):
+    store = ThreadStore(tmp_path / "calls-threads.db")
+    monkeypatch.setattr(C, "_THREADS", store)
+    relay = NS(buffer=NS(put=lambda cid, ev: None), end=lambda cid: None, _el_map={})
+    C._wire_call_threads(relay)
+    C._CALL_THREADS.bind("relay-u1", "th-u1")
+    relay.buffer.put("relay-u1", {"type": "user_transcript", "text": f"before {FAKE}"})
+    marker = tmp_path / "arturo" / "private-calls.json"
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    marker.write_text("{broken")
+    relay.end("relay-u1")
+    assert _sweep(tmp_path)                                          # unknown: nothing removed yet
+    C._redrive_pending_purges()
+    assert _sweep(tmp_path)                                          # still unknown: still kept
+    marker.unlink()
+    ps.mark_calls(["relay-u1"], "app")
+    C._redrive_pending_purges()
+    assert _sweep(tmp_path) == []
+
+
+def test_a_private_call_keeps_no_words_in_memory_after_hang_up(C, tmp_path, monkeypatch):
+    relay = NS(buffer=NS(put=lambda cid, ev: None), end=lambda cid: None, _el_map={})
+    monkeypatch.setattr(C, "_THREADS", ThreadStore(tmp_path / "t.db"))
+    C._wire_call_threads(relay)
+    C._PURGED_CALLS["relay-k1"] = [FAKE]
+    ps.mark_calls(["relay-k1"], "app")
+    relay.end("relay-k1")
+    assert "relay-k1" not in C._PURGED_CALLS
+    assert C._PENDING_PURGES["relay-k1"]["recall_at"] > time.time()  # one more recall-row pass, then gone
+    C._redrive_pending_purges(now=time.time() + C.PENDING_PURGE_RECALL_S + 1)
+    assert "relay-k1" not in C._PENDING_PURGES
