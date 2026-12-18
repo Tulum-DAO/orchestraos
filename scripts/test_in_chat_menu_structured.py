@@ -236,7 +236,7 @@ def test_a_pick_with_a_note_rides_the_note_replay_never_a_bare_digit(keyed, tmp_
     assert keyed["note"] == [(SESSION, "1", NOTE, PANE_Q)] and keyed["tmux"] == []
     assert keyed["resolved"] == 1
     row = json.loads((tmp_path / "menu-answers.jsonl").read_text().splitlines()[-1])
-    assert row["option_n"] == "1" and row["note"] == NOTE and row["text"] is None
+    assert row["option_n"] == "1" and row["note"] == NOTE and row["text"] is None and row["note_seen"] is True
 
 
 @pytest.mark.parametrize("reason", ["unverified_focus", "no_notes_field", "notes_unsupported"])
@@ -273,10 +273,26 @@ def test_a_note_for_a_different_menu_is_refused_like_any_pick(keyed):
     assert status == 409 and body["reason"] == "instance_mismatch" and keyed["note"] == []
 
 
-def test_note_seen_false_is_passed_through(keyed):
+def test_note_seen_false_is_passed_through_and_recorded(keyed, tmp_path):
     keyed["result"] = (True, {"attempts": 1, "note": True, "note_seen": False})
     status, body = _pick({"key": "1", "note": NOTE})
     assert status == 200 and body["note_seen"] is False
+    # the lasting decision line says the note is unconfirmed, not that it landed
+    row = json.loads((tmp_path / "menu-answers.jsonl").read_text().splitlines()[-1])
+    assert row["note"] == NOTE and row["note_seen"] is False
+
+
+def test_a_pick_without_a_note_records_no_note_seen(keyed, tmp_path):
+    # the record itself: a pick with no note carries note_seen None, never False (False = an unconfirmed note)
+    G._record_menu_answer(_KeyReq({}), SESSION, _live(), option_n="2")
+    row = json.loads((tmp_path / "menu-answers.jsonl").read_text().splitlines()[-1])
+    assert row["option_n"] == "2" and row["note"] is None and row["note_seen"] is None
+
+
+def test_a_note_on_a_multi_select_menu_is_423_with_nothing_typed(keyed, screen):
+    screen["menu"]["checkbox"] = True
+    status, body = _pick({"key": "1", "note": NOTE})
+    assert status == 423 and body["reason"] == "multi_select" and keyed["note"] == [] and keyed["tmux"] == []
 
 
 @pytest.mark.parametrize("change", [
@@ -290,11 +306,11 @@ def test_a_note_where_no_card_would_take_one_is_409_with_nothing_typed(keyed, sc
     assert keyed["note"] == [] and keyed["tmux"] == []
 
 
-def test_a_note_on_option_2_without_a_preview_is_refused(keyed, screen):
+def test_a_note_on_an_option_without_a_preview_is_refused(keyed, screen):
     screen["menu"]["options"].insert(2, {"n": "3", "label": "Plain"})
     screen["menu"]["options"][3]["n"] = "4"
     status, body = _pick({"key": "3", "note": NOTE})
-    assert status == 409 and keyed["note"] == []
+    assert status == 409 and body["reason"] == "notes_unsupported" and keyed["note"] == []
 
 
 def test_a_note_still_needs_the_confirm_and_a_lone_surrogate_is_refused(keyed):
