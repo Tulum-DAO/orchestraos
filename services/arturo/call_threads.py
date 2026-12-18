@@ -13,6 +13,7 @@ spoken, then sees the call). Never raises into the call: a lost line is logged, 
 import logging
 import re
 import threading
+import time
 
 log = logging.getLogger("arturo.call_threads")
 
@@ -29,7 +30,7 @@ def valid_thread_id(tid):
 
 
 class CallThreads:
-    def __init__(self, store, on_line=None, end_marker=None, tool_turns=None):
+    def __init__(self, store, on_line=None, end_marker=None, tool_turns=None, skip=None):
         self.store = store
         self.on_line = on_line              # (thread_id, role, brain_content) -> None
         self.end_marker = end_marker        # (cid) -> (text, meta) for the call's end row
@@ -38,6 +39,8 @@ class CallThreads:
         self._by_call = {}                  # relay cid -> thread id
         self._by_thread = {}                # thread id -> relay cid (the live call in that thread)
         self._principal = {}                # relay cid -> who started it (the thread's owner if it is new)
+        self._bound_at = {}                 # relay cid -> when its first line could land (bind)
+        self.skip = skip                    # (cid) -> True for a private call: none of its lines are archived
         self.archived = (0, False)          # archive's last call: (lines that landed, whether its card landed)
 
     def bind(self, cid, thread_id, principal=None):
@@ -50,12 +53,18 @@ class CallThreads:
             self._by_call[cid] = thread_id
             self._by_thread[thread_id] = cid
             self._principal[cid] = principal
+            self._bound_at[cid] = time.time()
         log.info(f"call {cid[:8]} is in thread {thread_id[:24]}")
         return True
 
     def thread(self, cid):
         with self._lock:
             return self._by_call.get(cid)
+
+    def since(self, cid):
+        """When this call's lines started landing in its thread (None for an unbound call)."""
+        with self._lock:
+            return self._bound_at.get(cid)
 
     def call(self, thread_id):
         """The live call in this thread, or None."""
@@ -82,6 +91,8 @@ class CallThreads:
         thread_id = self.thread(cid)
         if thread_id is None or not isinstance(ev, dict):
             return
+        if self.skip is not None and self.skip(cid):
+            return
         t = ev.get("type")
         text = (ev.get("text") or "").strip()
         if not text:
@@ -100,7 +111,9 @@ class CallThreads:
                 del self._by_thread[thread_id]
         if thread_id is None:
             return False
-        if self.end_marker is not None:
+        with self._lock:
+            self._bound_at.pop(cid, None)
+        if self.end_marker is not None and not (self.skip is not None and self.skip(cid)):
             try:
                 text, meta = self.end_marker(cid)
                 self._write(cid, thread_id, "assistant", text, meta=meta)

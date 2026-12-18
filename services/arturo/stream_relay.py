@@ -70,6 +70,26 @@ UPLINK_TAP_FLAG = "ARTURO_UPLINK_TAP"          # diagnostic: raw uplink capture,
 UPLINK_TAP_MAX_BYTES = 10 * 1024 * 1024        # per-conversation cap (~5.5 min of 16k s16le)
 
 
+def _private_tap_block(conversation_id):
+    """A call another process marked private (the id-only marker): checked at most once a second per call."""
+    now = time.monotonic()
+    hit = _TAP_CHECKED.get(conversation_id)
+    if hit is not None and now - hit[0] < 1.0:
+        return hit[1]
+    try:
+        from services.arturo import private_scope as _ps
+        private = _ps.call_marked([str(conversation_id), _ps.journal_id(conversation_id)])
+    except Exception:  # noqa: BLE001 - never break the uplink
+        private = False
+    _TAP_CHECKED[conversation_id] = (now, private)
+    if private:
+        drop_uplink_tap(conversation_id)
+    return private
+
+
+_TAP_CHECKED = {}
+
+
 def _uplink_tap(conversation_id, pcm):
     """Diagnostic tap (ios msg_58d8b8af): append the raw uplink PCM exactly as it arrived —
     vendor-independent, BEFORE any gating — to state/uplink-tap/<cid>.pcm so a wrist-audio
@@ -86,6 +106,23 @@ def _uplink_tap(conversation_id, pcm):
             f.write(pcm)
     except Exception:
         pass
+
+
+def _tap_path(conversation_id):
+    safe = "".join(c if (c.isalnum() or c in "-_.") else "_" for c in str(conversation_id))[:120]
+    return ORCHESTRA_DIR / "state" / "uplink-tap" / f"{safe}.pcm"
+
+
+def drop_uplink_tap(conversation_id):
+    """A call that turned private (private_scope.py): its raw audio goes, and no more is kept."""
+    _NO_TAP.add(str(conversation_id))
+    try:
+        _tap_path(conversation_id).unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+_NO_TAP = set()                                  # conversations whose uplink is never tapped (private calls)
 
 
 def idle_close_enabled():
@@ -2378,7 +2415,8 @@ class RelayManager:
         # An ENDED conversation must never be resurrected by a late uplink callback (build-206
         # kept POSTing ~43s past End). Reject the tombstoned id outright -> route 410 (hard stop)
         # rather than re-claiming the slot and re-creating a holder that sole_live() then trips on.
-        if os.environ.get(UPLINK_TAP_FLAG, "") == "1":
+        if os.environ.get(UPLINK_TAP_FLAG, "") == "1" and str(conversation_id) not in _NO_TAP \
+                and not _private_tap_block(conversation_id):
             _uplink_tap(conversation_id, pcm)     # before ANY gating: exactly what arrived
         if self._tombstoned(conversation_id):
             return {"ok": False, "error": "ended"}

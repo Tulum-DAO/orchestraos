@@ -1,0 +1,100 @@
+"""private_scope.py's own rules: which apps and tools are private (config, not literals), the private-id registry and
+the in-memory private conversation store (TTL after the last turn; nothing on disk)."""
+import json
+import os
+
+import pytest
+
+from services.arturo import private_scope as ps
+
+
+class Clock:
+    def __init__(self):
+        self.t = 1000.0
+
+    def __call__(self):
+        return self.t
+
+
+def test_progress_is_private_by_default_and_the_set_is_config(monkeypatch):
+    monkeypatch.delenv(ps.APPS_ENV, raising=False)
+    monkeypatch.delenv(ps.TOOL_PREFIXES_ENV, raising=False)
+    assert ps.private_app("progress") and not ps.private_app("spending-tracker") and not ps.private_app(None)
+    assert ps.private_tool("progress_log_answer") and not ps.private_tool("spending_month_summary")
+    monkeypatch.setenv(ps.APPS_ENV, "progress, spending-tracker")
+    monkeypatch.setenv(ps.TOOL_PREFIXES_ENV, "progress_,spending_")
+    assert ps.private_app("spending-tracker") and ps.private_tool("spending_month_summary")
+
+
+def test_a_context_or_frame_in_a_private_app_is_private():
+    assert ps.private_context({"route": "/progress/checkin", "app": "progress"})
+    assert ps.private_context({"type": "context", "app": "progress", "host": {"route": "/p"}})
+    assert ps.private_context({"host": {"app": "progress"}})
+    assert not ps.private_context({"route": "/approvals"}) and not ps.private_context(None)
+
+
+@pytest.mark.parametrize("raw, want", [("60", 60.0), ("0", ps.DEFAULT_TTL_S), ("-5", ps.DEFAULT_TTL_S),
+                                       ("nan", ps.DEFAULT_TTL_S), ("inf", ps.DEFAULT_TTL_S), ("x", ps.DEFAULT_TTL_S)])
+def test_the_ttl_is_config_and_a_bad_value_keeps_the_default(monkeypatch, raw, want):
+    monkeypatch.setenv(ps.TTL_ENV, raw)
+    assert ps.ttl_s() == want
+
+
+def test_the_registry_marks_once_stays_private_while_used_and_forgets_after_the_ttl():
+    c = Clock()
+    r = ps.Registry(clock=c, ttl=100)
+    assert r.mark("c1", "tool") is True and r.mark("c1", "app") is False and r.why("c1") == "tool"
+    c.t += 90
+    assert r.has("c1")                        # touched: the clock restarts
+    c.t += 90
+    assert r.has("c1")
+    c.t += 101
+    assert not r.has("c1") and not r.has("") and r.mark("", "app") is False
+
+
+def test_ephemeral_threads_keep_the_last_turns_in_memory_and_drop_them_after_the_ttl(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    c = Clock()
+    e = ps.EphemeralThreads(clock=c, ttl=100, max_turns=3)
+    for i in range(5):
+        e.append("c1", "user", f"turn {i}")
+    assert [r["content"] for r in e.history("c1")] == ["turn 2", "turn 3", "turn 4"]
+    assert [r["content"] for r in e.history("c1", 1)] == ["turn 4"]
+    e.append("c1", "assistant", "  ")                    # nothing to keep
+    assert len(e.history("c1")) == 3
+    c.t += 101
+    assert e.history("c1") == [] and e.ids() == set()
+    assert os.listdir(tmp_path) == []                    # nothing was written anywhere
+
+
+def test_the_call_marker_holds_ids_only_with_mode_600_and_prunes_old_entries(tmp_path):
+    p = str(tmp_path / "private-calls.json")
+    assert ps.mark_calls(["vc_client_abc", ""], "tool", path=p, now=1_000.0)
+    assert ps.call_marked(["nope", "vc_client_abc"], path=p) and not ps.call_marked(["nope"], path=p)
+    assert oct(os.stat(p).st_mode & 0o777) == "0o600"
+    ps.mark_calls(["vc_client_new"], "app", path=p, now=1_000.0 + ps.MARKER_KEEP_S + 1)
+    assert not ps.call_marked(["vc_client_abc"], path=p) and ps.call_marked(["vc_client_new"], path=p)
+    assert ps.journal_id("conv-1").startswith("vc_client_") and len(ps.journal_id("conv-1")) == 22
+
+
+def test_strip_words_keeps_numbers_and_ids_and_drops_anything_said():
+    rep = {"conversation_id": "conv-1", "billed_s": 12.5, "ok": True, "claims": [["I saved it for you", None]],
+           "last_ask": "mark it away", "model": "gpt-live-1.1", "nested": {"said": "two words", "n": 3}}
+    out = ps.strip_words(rep)
+    assert out == {"conversation_id": "conv-1", "billed_s": 12.5, "ok": True, "claims": [[None]],
+                   "model": "gpt-live-1.1", "nested": {"n": 3}}
+
+
+def test_a_deleted_chat_leaves_the_call_trace_and_the_service_log_too(tmp_path):
+    from services.arturo import thread_delete as td
+    said = "the lighthouse keeper in Oaxaca owes me nine blue kites"
+    gone = {"id": "c1", "messages": [{"role": "user", "content": said}, {"role": "assistant", "content": "ok"}]}
+    trace = tmp_path / "voice-call-trace.jsonl"
+    trace.write_text(json.dumps({"user": said, "assistant": "x"}) + "\n" + json.dumps({"user": "other", "assistant": "y"}) + "\n")
+    assert td.purge_trace_log(trace, gone) == 1 and said not in trace.read_text() and "other" in trace.read_text()
+    svc = tmp_path / "arturo.log"
+    svc.write_text(f"INFO EXECUTING TOOL: remember_note({{'note': '{said}'}})\nINFO ok\nINFO keep me\n")
+    ino = os.stat(svc).st_ino
+    assert td.scrub_text_log(svc, gone) == 1
+    assert said not in svc.read_text() and "keep me" in svc.read_text()
+    assert os.stat(svc).st_ino == ino                     # rewritten in place: the service keeps appending to it

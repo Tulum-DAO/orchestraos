@@ -30,7 +30,7 @@ from aiohttp import WSMsgType, web
 
 from . import call_context, claim_gate, native_config, protocol, spend
 from .. import endcall, gm_answers, spelling
-from .. import host_page, tracker_snapshot
+from .. import host_page, private_scope, tracker_snapshot
 from .offline import LocalTransport, OfflineTools
 from .session import RUNNING, Driver, NativeSession, TransportDown
 from .tool_ledger import ToolLedger
@@ -806,10 +806,11 @@ class NativeCall:
                     base = self.arturo_text[:len(self.arturo_text) - len(prior)] if self.arturo_text.endswith(prior) else ""
                     self.arturo_text = base + kept + " "
                     log.warning(f"native {self.binding.conversation_id}: CLAIM-UNBACKED-LATE kept {len(kept)} chars, "
-                                f"dropped {self.gate.blocked_text[len(kept):][-120:]!r}")
+                                f"dropped {'[private]' if self._private() else self.gate.blocked_text[len(kept):][-120:]!r}")
                     self.emit({"type": "transcript", "who": "arturo", "text": self.arturo_text.strip(), "new": False})
                 else:
-                    log.warning(f"native {self.binding.conversation_id}: CLAIM-UNBACKED {self.gate.blocked_text[-120:]!r}")
+                    log.warning(f"native {self.binding.conversation_id}: CLAIM-UNBACKED "
+                                f"{'[private]' if self._private() else repr(self.gate.blocked_text[-120:])}")
                     self.emit({"type": "transcript", "who": "arturo", "text": "", "new": False, "withdrawn": True})
             if not self.gate.blocked:
                 self._mark("first_transcript_s")
@@ -1121,6 +1122,9 @@ class NativeCall:
         """ios msg_c99d78df: {type: context, page, agent, device, build} from the app (on start and on tab changes).
         Only allowlisted values reach GPT-Live, as app-sourced context, never as Shaw's words or new rules. Off unless
         ARTURO_NATIVE_CONTEXT=1 (review r3 #3: whether GPT-Live voices a null-id instructions.append is unmeasured)."""
+        if private_scope.private_context(d):
+            # a call from inside a private app (the Progress app) is private from here on, context feed or not
+            self.server.tools.mark_private(self.binding.conversation_id, "app")
         if not CONTEXT_ENABLED or self.mode != "live":
             return
         if d.get("app") is not None:
@@ -1290,8 +1294,18 @@ class NativeCall:
             log.info(f"native {conv}: LATE-RESULT {name} {cid} after the call: {state}"
                      + (f" (thread {target[:24]})" if target else ""))
 
+    def _private(self):
+        tools = getattr(self.server, "tools", None)
+        return bool(tools is not None and getattr(tools, "is_private", None)
+                    and tools.is_private(self.binding.conversation_id))
+
     def _end_late(self, sent_since):
-        """The call ended: late results from now on go to its thread; what is still pending goes there now."""
+        """The call ended: late results from now on go to its thread; what is still pending goes there now. A private
+        call's go nowhere (private_scope.py): no thread line, no after-call answer, no Telegram."""
+        if self._private():
+            with self._late_lock:
+                self._ended = True
+            return
         try:
             with self._late_lock:
                 self._ended = True
@@ -1727,7 +1741,8 @@ class NativeCall:
                            "opening_tokens": self.opening_tokens, "feed_sent": self.feed_sent,
                            **self.opening_info})
         try:
-            self.server.write_report(self.binding.conversation_id, rep)
+            self.server.write_report(self.binding.conversation_id,
+                                     private_scope.strip_words(rep) if self._private() else rep)
         except Exception as e:  # noqa: BLE001 — release capacity even if disk reporting fails
             log.error(f"native {self.binding.conversation_id}: report write failed: {e!r}")
         finally:
@@ -1751,7 +1766,7 @@ class NativeCall:
             late = getattr(self, "_late_raw", {})
             ids = getattr(getattr(self.session, "orchestra", None), "running_ids", None)
             running = still_running(rep.get("handed_over"), late, ids() if callable(ids) else None)
-            row = miss_row(self.binding.conversation_id, getattr(self, "last_ask", ""),
+            row = None if self._private() else miss_row(self.binding.conversation_id, getattr(self, "last_ask", ""),
                            getattr(self, "said_after_ask", ""), ran, running, len(self.gate.blocks),
                            claims_late_kept=self.gate.late_kept, dead_air=len(getattr(self, "dead_air", [])))
             if row:
@@ -1759,7 +1774,7 @@ class NativeCall:
                 log.info(f"native {self.binding.conversation_id}: MISS {row['why']}")
         except Exception as e:  # noqa: BLE001 — the ledger never holds the teardown
             log.warning(f"native {self.binding.conversation_id}: miss row not written: {e!r}")
-        if getattr(self, "_answer_owns_ask", False):          # late results were already superseded: it must run
+        if getattr(self, "_answer_owns_ask", False) and not self._private():   # superseded late results: it must run
             try:
                 self.server.connect_pool.submit(self._answer_after_call, self.last_ask)   # never holds the teardown
             except Exception as e:  # noqa: BLE001

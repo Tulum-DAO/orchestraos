@@ -166,6 +166,56 @@ def purge_recall_queries(dbpath, gone: dict) -> int:
         conn.close()
 
 
+def _said(gone: dict, min_len: int = 0) -> set:
+    return {(m.get("content") or "").strip() for m in gone.get("messages") or []
+            if len((m.get("content") or "").strip()) >= max(1, min_len)}
+
+
+def purge_trace_log(path, gone: dict) -> int:
+    """Remove the deleted chat's turns from the call trace (logs/arturo/voice-call-trace.jsonl). Its lines carry no
+    conversation id, so a line goes when its user or assistant text is one of the chat's own messages."""
+    path = Path(path)
+    said = _said(gone)
+    if not path.exists() or not said:
+        return 0
+    keep, removed = [], 0
+    for line in path.read_text().splitlines(keepends=True):
+        try:
+            e = json.loads(line)
+        except ValueError:
+            keep.append(line)
+            continue
+        if isinstance(e, dict) and ((e.get("user") or "").strip() in said or (e.get("assistant") or "").strip() in said):
+            removed += 1
+        else:
+            keep.append(line)
+    if removed:
+        _replace(path, "".join(keep))
+    return removed
+
+
+TEXT_LOG_MIN = 24                    # a shorter message ("yes", "ok") would match unrelated log lines
+
+
+def scrub_text_log(path, gone: dict, min_len: int = TEXT_LOG_MIN) -> int:
+    """Remove the log lines (the service log, e.g. logs/arturo.log) that quote one of the chat's own messages of at least
+    `min_len` characters. Rewritten IN PLACE (truncate + write), never replaced: the service's stdout keeps appending to
+    the same file. A line appended between the read and the write can be lost; a delete is rare."""
+    path = Path(path)
+    said = _said(gone, min_len)
+    if not path.exists() or not said:
+        return 0
+    with open(path, "r+", encoding="utf-8", errors="replace") as f:
+        lines = f.readlines()
+        keep = [ln for ln in lines if not any(s in ln for s in said)]
+        removed = len(lines) - len(keep)
+        if removed:
+            f.seek(0)
+            f.writelines(keep)
+            f.truncate()
+    return removed
+
+
 def _load_json(path: Path) -> dict | None:
     try:
         data = json.loads(path.read_text())

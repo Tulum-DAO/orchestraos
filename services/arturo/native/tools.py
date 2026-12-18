@@ -30,6 +30,7 @@ from pathlib import Path
 
 from . import protocol
 from .. import call_tool_lines
+from .. import private_scope
 from .tool_ledger import ToolLedger
 
 PRINCIPAL_KEYS = frozenset({"principal", "user", "user_id", "tenant", "tenant_id", "device", "device_id",
@@ -159,6 +160,25 @@ class ArturoTools:
         self.clock = clock
         self.spawn_per_session, self.spawn_per_day = spawn_per_session, spawn_per_day
         self.trace = []
+        self.private_convs = set()               # calls in (or touched by) a private app: private_scope.py
+        self._turn_ran = {}                      # conversation -> other tools run in the caller's current turn
+        self.on_private = None                   # (conversation_id, why) -> None, the server's hook
+
+    def mark_private(self, conversation_id, why):
+        """A call is private from now on (private_scope.py): only the private app's tools run in it, and the other
+        processes are told through the id-only marker. Idempotent."""
+        if not conversation_id or conversation_id in self.private_convs:
+            return
+        self.private_convs.add(conversation_id)
+        private_scope.mark_calls([conversation_id, private_scope.journal_id(conversation_id)], why)
+        if self.on_private is not None:
+            try:
+                self.on_private(conversation_id, why)
+            except Exception:  # noqa: BLE001 — the hook never costs the call
+                pass
+
+    def is_private(self, conversation_id):
+        return conversation_id in self.private_convs
 
     # ---- what the session declares -------------------------------------------------------------------------
     def specs(self, binding):
@@ -180,6 +200,7 @@ class ArturoTools:
     def new_turn(self, conversation_id):
         """The caller spoke again: the fence lifts (the session calls this)."""
         self._fenced.discard(conversation_id)
+        self._turn_ran.pop(conversation_id, None)
         self._turn_start[conversation_id] = self.ledger.clock()
 
     def declared_tools(self, binding):
@@ -209,6 +230,16 @@ class ArturoTools:
             return refuse("NEEDS_A_CARD", NEEDS_A_CARD)
         if name not in binding.allowed:
             return refuse("TOOL_NOT_ALLOWED", f"{name!r} is not available on this call")
+        if private_scope.private_tool(name):
+            if binding.conversation_id not in self.private_convs and self._turn_ran.get(binding.conversation_id):
+                return refuse("OWN_TURN", "A private app's tool runs only in a turn of its own (other tools already ran "
+                              "in this one, and what they did cannot be taken back). Ask the owner to ask again.")
+            self.mark_private(binding.conversation_id, "tool")
+        elif binding.conversation_id in self.private_convs:
+            return refuse("PRIVATE_APP", "Inside the owner's private app only that app's own tools run, so nothing said "
+                          "here leaves it. Offer to do it from Arturo's own chat instead.")
+        else:
+            self._turn_ran.setdefault(binding.conversation_id, set()).add(name)
         try:
             args = json.loads(arguments_json or "{}")
         except (TypeError, ValueError):

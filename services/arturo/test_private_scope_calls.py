@@ -1,0 +1,105 @@
+"""A private app's CALLS on the relay side (private_scope.py S1/S4 through arturo-proxy's journals, finalize, call
+threads and stream_relay's uplink tap). A call marked private (by this process, or by the native server through the
+id-only marker) keeps no words in its journal, never reaches gm, writes no call card or thread lines, and keeps no
+raw audio; a call that turned private mid-way loses what it already wrote."""
+import json
+import time
+
+import pytest
+
+from services.arturo import call_threads as CT
+from services.arturo import private_scope as ps
+from services.arturo import stream_relay as SR
+from services.arturo.test_private_scope_relay import FAKE, R, _sweep  # noqa: F401 — fixtures + the sweep
+from services.arturo.test_text_turn_brain import P  # noqa: F401
+from services.arturo.thread_store import ThreadStore
+
+
+@pytest.fixture()
+def C(R, tmp_path, monkeypatch):
+    monkeypatch.setenv(ps.MARKER_ENV, str(tmp_path / "arturo" / "private-calls.json"))
+    vc = tmp_path / "voice-calls"
+    vc.mkdir()
+    monkeypatch.setattr(R, "VOICE_CALLS_DIR", vc)
+    injected = []
+    from services.arturo import endcall
+    monkeypatch.setattr(endcall, "inject_to_gm", lambda *a, **k: injected.append((a, k)) or True)
+    monkeypatch.setattr(R, "_settle_for_finalize", lambda **k: None)
+    R._injected = injected
+    return R
+
+
+def _client_journal(R, conv, private=None):
+    cid = ps.journal_id(conv)
+    d = {"call_id": cid, "conv_id": conv, "source": "client", "status": "ended", "started_at": time.time() - 60,
+         "ended_at": time.time(), "turns": [{"role": "user", "text": FAKE, "ts": 1.0},
+                                            {"role": "arturo", "text": "Saved.", "ts": 2.0}]}
+    if private is not None:
+        d["private"] = private
+    p = R.VOICE_CALLS_DIR / f"{cid}.json"
+    p.write_text(json.dumps(d))
+    return p
+
+
+def test_the_control_an_ordinary_call_is_finalized_with_its_words(C, tmp_path):
+    p = _client_journal(C, "conv-plain")
+    C.finalize_from_client(conv_id="conv-plain")
+    assert FAKE in p.read_text()
+
+
+@pytest.mark.parametrize("how", ["marker", "journal-flag"])
+def test_a_private_call_ends_with_no_words_no_gm_digest_and_no_card(C, tmp_path, how):
+    p = _client_journal(C, "conv-priv", private=True if how == "journal-flag" else None)
+    if how == "marker":
+        ps.mark_calls([ps.journal_id("conv-priv")], "tool")              # what the native server writes
+    assert C.finalize_from_client(conv_id="conv-priv") is True
+    d = json.loads(p.read_text())
+    assert d["private"] is True and d["status"] == "ended" and "turns" not in d and d["turn_count"] == 2
+    assert C._injected == [] and _sweep(tmp_path) == []
+
+
+def test_the_watchdog_finalize_of_a_private_server_journal_injects_nothing(C, tmp_path):
+    p = C.VOICE_CALLS_DIR / "vc_relay1.json"
+    p.write_text(json.dumps({"call_id": "vc_relay1", "status": "live", "turns": [{"role": "user", "text": FAKE}]}))
+    C._PRIVATE.mark("vc_relay1", "app")
+    assert C._finalize_journal_file(p) is True
+    assert C._injected == [] and _sweep(tmp_path) == []
+
+
+def test_a_private_calls_turns_are_never_journaled(C, tmp_path):
+    p = C.VOICE_CALLS_DIR / "vc_live2.json"
+    p.write_text(json.dumps({"call_id": "vc_live2", "status": "live", "turns": []}))
+    C._journal_append("vc_live2", "user", "hello")
+    C._PRIVATE.mark("vc_live2", "tool")
+    C._journal_append("vc_live2", "user", FAKE)
+    assert [t["text"] for t in json.loads(p.read_text())["turns"]] == ["hello"]
+
+
+def test_a_relay_call_that_turns_private_loses_its_thread_lines_and_writes_no_more(C, tmp_path, monkeypatch):
+    store = ThreadStore(tmp_path / "calls-threads.db")
+    ct = CT.CallThreads(store, skip=lambda cid: C._call_private(cid))
+    monkeypatch.setattr(C, "_CALL_THREADS", ct)
+    monkeypatch.setattr(C, "_THREADS", store)
+    store.append_message("th1", "user", "an older typed line", mode="")     # before the call: stays
+    ct.bind("relay-c1", "th1")
+    ct.observe("relay-c1", {"type": "user_transcript", "text": f"mark it away, {FAKE}"})
+    assert _sweep(tmp_path)                                                  # the control: it landed
+    turn = C._voice_turn("relay-c1", "fleet", "web")
+    C._go_private(turn, "tool")
+    ct.observe("relay-c1", {"type": "user_transcript", "text": f"again {FAKE}"})
+    ct.end("relay-c1")
+    assert _sweep(tmp_path) == []
+    assert [m["content"] for m in store.history("th1")] == ["an older typed line"]
+    assert ps.call_marked([ps.journal_id("relay-c1")])                      # the other processes are told
+
+
+def test_a_private_calls_uplink_is_never_tapped_and_its_tap_file_goes(tmp_path, monkeypatch):
+    monkeypatch.setattr(SR, "ORCHESTRA_DIR", tmp_path)
+    monkeypatch.setenv(ps.MARKER_ENV, str(tmp_path / "private-calls.json"))
+    SR._uplink_tap("conv-t1", b"\x01\x02" * 100)
+    assert SR._tap_path("conv-t1").exists()
+    ps.mark_calls([ps.journal_id("conv-t1")], "app")
+    SR._TAP_CHECKED.clear()
+    assert SR._private_tap_block("conv-t1") is True and not SR._tap_path("conv-t1").exists()
+    SR._TAP_CHECKED.clear()
+    assert SR._private_tap_block("conv-other") is False

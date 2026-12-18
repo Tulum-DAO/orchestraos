@@ -1,0 +1,281 @@
+"""private_scope.py — a turn or a call in one of the owner's PRIVATE apps (his Progress app) leaves no words behind.
+
+A turn is PRIVATE when its host app is a private app (the page context says app="progress") OR it calls a private
+app's tool (progress_*). A conversation or call is private from its first private turn on, and stays private.
+
+What "private" means, on every path (relay text, relay call, native call), each with a test:
+  S1  NOT IN THE SHARED STORES: no line in threads.db, the unified conversation log, voice memory, the
+      voice-transcripts store, a call journal's words, the semantic-recall query log, or a fact/note extraction.
+  S2  MEMORY ONLY: the conversation is kept in this process's memory (EphemeralThreads) so the next turn can follow
+      on, for PRIVATE_TTL_S after its last turn (default 2 h), and is gone on a restart. It is never written to disk.
+  S3  NO CROSS-APP RECALL: nothing private is offered to another conversation, app or call as context.
+  S4  A CALL THAT TURNS PRIVATE MID-WAY stops writing at once; what it wrote before is removed at hang-up
+      (thread_delete's purge functions).
+Which apps and tools are private, and the TTL, are configuration (ARTURO_PRIVATE_APPS, ARTURO_PRIVATE_TOOL_PREFIXES,
+ARTURO_PRIVATE_TTL_S), never a literal at a call site, so a later separation (another OS user with its own store)
+changes config and the store behind EphemeralThreads, not the callers.
+"""
+import os
+import threading
+import time
+
+APPS_ENV = "ARTURO_PRIVATE_APPS"
+TOOL_PREFIXES_ENV = "ARTURO_PRIVATE_TOOL_PREFIXES"
+TTL_ENV = "ARTURO_PRIVATE_TTL_S"
+DEFAULT_APPS = "progress"
+DEFAULT_TOOL_PREFIXES = "progress_"
+DEFAULT_TTL_S = 2 * 3600.0
+HISTORY_MAX = 40                     # turns kept per private conversation (the brain sees the last few)
+
+
+def _csv(env, default):
+    return tuple(x.strip() for x in (os.environ.get(env) or default).split(",") if x.strip())
+
+
+def apps():
+    return frozenset(_csv(APPS_ENV, DEFAULT_APPS))
+
+
+def tool_prefixes():
+    return _csv(TOOL_PREFIXES_ENV, DEFAULT_TOOL_PREFIXES)
+
+
+def ttl_s():
+    try:
+        v = float(os.environ.get(TTL_ENV) or DEFAULT_TTL_S)
+    except ValueError:
+        return DEFAULT_TTL_S
+    return v if v > 0 and v == v and v != float("inf") else DEFAULT_TTL_S
+
+
+def private_app(app):
+    return isinstance(app, str) and app in apps()
+
+
+def private_tool(name):
+    return isinstance(name, str) and any(name.startswith(p) for p in tool_prefixes())
+
+
+def private_context(ctx):
+    """A text turn's context (or a call frame / host record) says the owner is in a private app."""
+    if not isinstance(ctx, dict):
+        return False
+    host = ctx.get("host") if isinstance(ctx.get("host"), dict) else {}
+    return private_app(ctx.get("app")) or private_app(host.get("app"))
+
+
+class Registry:
+    """Conversation / call ids that are private (S1-S4). An id stays private for ttl after its last touch; a private
+    conversation that is touched again (a new turn) stays private. In memory: a restart forgets the ids, and the
+    words were never written anywhere to be found again."""
+
+    def __init__(self, clock=time.monotonic, ttl=None):
+        self._clock, self._ttl = clock, ttl
+        self._mu = threading.Lock()
+        self._at = {}                    # id -> last touch
+        self._why = {}                   # id -> "app" | "tool" (for a log line: never words)
+
+    def _gc(self, now):
+        ttl = self._ttl if self._ttl is not None else ttl_s()
+        for k in [k for k, t in self._at.items() if now - t >= ttl]:
+            self._at.pop(k, None)
+            self._why.pop(k, None)
+
+    def mark(self, cid, why):
+        """Returns True when `cid` was not private before (the first private turn: the caller purges what the
+        conversation already wrote, S4)."""
+        if not cid:
+            return False
+        with self._mu:
+            now = self._clock()
+            self._gc(now)
+            new = cid not in self._at
+            self._at[cid] = now
+            self._why.setdefault(cid, why)
+            return new
+
+    def has(self, cid):
+        if not cid:
+            return False
+        with self._mu:
+            self._gc(self._clock())
+            if cid in self._at:
+                self._at[cid] = self._clock()
+                return True
+            return False
+
+    def why(self, cid):
+        with self._mu:
+            return self._why.get(cid)
+
+
+class EphemeralThreads:
+    """A private conversation's turns, in memory only (S2): enough for the next turn to follow on, dropped
+    PRIVATE_TTL_S after the last turn, gone on restart. Same shape as thread_store's history rows."""
+
+    def __init__(self, clock=time.monotonic, ttl=None, max_turns=HISTORY_MAX):
+        self._clock, self._ttl, self._max = clock, ttl, max_turns
+        self._mu = threading.Lock()
+        self._rows = {}                  # id -> [{"role", "content", "ts"}]
+        self._at = {}
+
+    def _gc(self, now):
+        ttl = self._ttl if self._ttl is not None else ttl_s()
+        for k in [k for k, t in self._at.items() if now - t >= ttl]:
+            self._at.pop(k, None)
+            self._rows.pop(k, None)
+
+    def append(self, cid, role, text):
+        if not cid or not isinstance(text, str) or not text.strip():
+            return
+        with self._mu:
+            now = self._clock()
+            self._gc(now)
+            rows = self._rows.setdefault(cid, [])
+            rows.append({"role": role, "content": text, "ts": time.time()})
+            del rows[:-self._max]
+            self._at[cid] = now
+
+    def history(self, cid, n=None):
+        with self._mu:
+            self._gc(self._clock())
+            rows = list(self._rows.get(cid) or [])
+        return rows if n is None else rows[-n:]
+
+    def drop(self, cid):
+        with self._mu:
+            self._rows.pop(cid, None)
+            self._at.pop(cid, None)
+
+    def ids(self):
+        with self._mu:
+            self._gc(self._clock())
+            return set(self._rows)
+
+
+CONTENT_MAX = 300                    # arturo-proxy capture_mid_call_turns keeps this much of a message
+SLACK_S = 2.0
+
+
+def purge_turn(unified_path, live_path, cid, since, user_text=None, now=None):
+    """S4 for one turn that turned private mid-way: remove what it already wrote to the shared stores - the unified
+    log's lines of this conversation since the turn began (or, for an unstamped line, this turn's own words in that
+    window) and the live-call file when it is this conversation's (or holds these words). Returns lines removed."""
+    import json
+    from pathlib import Path
+
+    from services.arturo import thread_delete as _td
+    since = (float(since) if since else (now or time.time()) - 600.0) - SLACK_S
+    said = (user_text or "").strip()[:CONTENT_MAX]
+    removed = 0
+    up = Path(unified_path)
+    if up.exists():
+        with _td._locked(up):
+            keep = []
+            for line in up.read_text().splitlines(keepends=True):
+                try:
+                    e = json.loads(line)
+                except ValueError:
+                    keep.append(line)
+                    continue
+                t = _td._epoch(e.get("ts")) if isinstance(e, dict) else None
+                mine = isinstance(e, dict) and t is not None and t >= since and (
+                    (cid and e.get("conversation_id") == cid)
+                    or ("conversation_id" not in e and said and (e.get("content") or "").strip() == said))
+                if mine:
+                    removed += 1
+                else:
+                    keep.append(line)
+            if removed:
+                _td._replace(up, "".join(keep))
+    lp = Path(live_path)
+    try:
+        live = json.loads(lp.read_text())
+    except (OSError, ValueError):
+        live = None
+    if isinstance(live, dict):
+        texts = {(t.get("text") or "").strip() for t in live.get("turns") or [] if isinstance(t, dict)}
+        if (cid and live.get("conversation_id") == cid) or (said and said in texts):
+            lp.unlink(missing_ok=True)
+            removed += 1
+    return removed
+
+
+# ---- private CALLS across processes: an id-only marker -------------------------------------------------------------
+# The native voice server, the relay and the gateway are separate processes; a call that is private in one must be
+# private in the others (its journal, its gm digest, its card). They share this file: journal ids only, never words.
+#   {"<journal id vc_client_<sha1(conv)[:12]> or a call id>": {"since": <epoch>, "why": "app"|"tool"}}
+MARKER_ENV = "ARTURO_PRIVATE_CALLS_FILE"
+MARKER_KEEP_S = 24 * 3600.0
+
+
+def marker_path():
+    p = os.environ.get(MARKER_ENV)
+    if p:
+        return p
+    root = os.environ.get("ORCHESTRA_DIR") or os.path.expanduser("~/.orchestra")
+    return os.path.join(root, "state", "arturo", "private-calls.json")
+
+
+def journal_id(conversation_id):
+    """The id a call's journal carries (relay_live_bridge.journal_call_id; the gateway computes the same)."""
+    import hashlib
+    return "vc_client_" + hashlib.sha1(str(conversation_id).encode()).hexdigest()[:12]
+
+
+_MARKER_LOCK = threading.Lock()
+
+
+def _read_marker(path):
+    import json
+    try:
+        with open(path, encoding="utf-8") as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def mark_calls(ids, why, path=None, now=None):
+    """Mark call / journal ids private (idempotent; the first `since` stays). Never raises."""
+    import json
+    ids = [i for i in ids if isinstance(i, str) and i]
+    if not ids:
+        return False
+    path = path or marker_path()
+    now = now or time.time()
+    try:
+        with _MARKER_LOCK:
+            d = {k: v for k, v in _read_marker(path).items()
+                 if isinstance(v, dict) and now - float(v.get("since") or 0) < MARKER_KEEP_S}
+            for i in ids:
+                d.setdefault(i, {"since": now, "why": why})
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            tmp = f"{path}.{os.getpid()}.tmp"
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w") as f:
+                json.dump(d, f)
+            os.replace(tmp, path)
+        return True
+    except OSError:
+        return False
+
+
+def call_marked(ids, path=None):
+    d = _read_marker(path or marker_path())
+    return any(isinstance(i, str) and i in d for i in ids)
+
+
+_TOKEN_MAX = 64
+
+
+def strip_words(obj):
+    """A report with every string that could be words removed: numbers, booleans, None and short single tokens (ids,
+    reasons, model names) stay; anything with a space or longer goes. For a private call's report (S1)."""
+    if isinstance(obj, dict):
+        return {k: strip_words(v) for k, v in obj.items()
+                if not (isinstance(v, str) and (len(v) > _TOKEN_MAX or any(c.isspace() for c in v)))}
+    if isinstance(obj, (list, tuple)):
+        return [strip_words(v) for v in obj
+                if not (isinstance(v, str) and (len(v) > _TOKEN_MAX or any(c.isspace() for c in v)))]
+    return obj

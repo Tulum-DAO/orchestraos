@@ -280,8 +280,9 @@ def _recall_pool():
 
 
 def _start_recalls(non_system, calling_channel):
-    """Submit the enabled recalls, in the serial path's order: [(name, future, t0)]."""
-    if calling_channel != "voice":
+    """Submit the enabled recalls, in the serial path's order: [(name, future, t0)]. None for a private turn (its
+    words are never a recall query, which the recall store logs)."""
+    if calling_channel != "voice" or _turn_private():
         return []
     futs = []
     t0 = time.time()
@@ -400,6 +401,7 @@ from services.arturo import live_steps as _live_steps     # the dashboard's "wha
 from services.arturo import spelling as _spelling               # names the caller corrected, fixed in transcripts
 from services.arturo import screen_cards as _screen_cards
 from services.arturo import host_page as _host_page             # Arturo inside another app (the finance tracker)
+from services.arturo import private_scope as _private_scope     # a private app's turns leave no words behind
 from services.arturo import tracker_snapshot as _tracker_snapshot
 from services.arturo import card_answers as _card_answers   # a choice card answered by the turn that answers it   # the cards on the operator's screen, per text turn
 # The assistant's name on this install (assistant_name.py: "Arturo" until renamed; the id stays "arturo").
@@ -612,6 +614,8 @@ def _journal_append(call_id, role, text=None, tool=None, args=None, **extra):
     # stale in-memory handle across restarts). Best-effort; never breaks the SSE stream.
     if not call_id:
         return
+    if _call_private(call_id) or _turn_private():
+        return                            # a private call's words are never journaled
     import json as _json
     from services.arturo.call_journal import _atomic_write
     with _JOURNALS_LOCK:
@@ -633,6 +637,46 @@ def _journal_append(call_id, role, text=None, tool=None, args=None, **extra):
         _atomic_write(p, d)
 
 
+_PRIVATE_JOURNAL_KEEP = ("call_id", "conversation_id", "conv_id", "source", "origin", "started_at", "ended_at", "status",
+                         "superseded_by")
+
+
+def _call_private(*ids):
+    """A call (relay or native, by call id, conversation id or journal id) that is private: in this process's
+    registry, or in the shared id-only marker another process (the native server) wrote."""
+    ids = [i for i in ids if isinstance(i, str) and i]
+    if any(_PRIVATE.has(i) for i in ids):
+        return True
+    return _private_scope.call_marked(ids + [_private_scope.journal_id(i) for i in ids
+                                             if not i.startswith("vc_")])
+
+
+def _privatize_journal(path, *ids):
+    """A private call's journal at hang-up: its words go, its times and ids stay, and it is marked ended + private, so
+    no finalize path (gm digest, call card, thread lines, the watchdog) ever reads words from it. True when the
+    journal was private (handled here; the caller does nothing else with it)."""
+    import json as _json
+    from services.arturo.call_journal import _atomic_write
+    with _JOURNALS_LOCK:
+        try:
+            d = _json.loads(path.read_text())
+        except Exception:
+            return False
+        if not isinstance(d, dict):
+            return False
+        if not (d.get("private") is True or _call_private(d.get("call_id") or "", d.get("conversation_id") or "",
+                                                          d.get("conv_id") or "", path.stem, *ids)):
+            return False
+        turns = d.get("turns") or []
+        out = {k: d[k] for k in _PRIVATE_JOURNAL_KEEP if k in d}
+        out.update(private=True, status="ended", ended_at=d.get("ended_at") or time.time(),
+                   turn_count=sum(1 for t in turns if isinstance(t, dict) and t.get("role") in ("user", "arturo")),
+                   gm_inject_skipped="private")
+        _atomic_write(path, out)
+    log.info(f"PRIVATE-CALL {path.stem}: journal reduced to times and ids; no gm digest, card or thread lines")
+    return True
+
+
 def _finalize_journal_file(path):
     # Finalize ONE live journal on disk: build a 2-line summary from its turns, flip
     # status→ended + ended_at (what flips the app UI to the ended toast), and inject the
@@ -644,6 +688,15 @@ def _finalize_journal_file(path):
     # UNDER _JOURNALS_LOCK, so a concurrent finalize_from_client that stamps superseded_by is seen
     # here (closes the watchdog TOCTOU: watchdog can't inject a server shard the merge just claimed).
     # The off-thread inject stays OUTSIDE the lock (it can block ~60s on 409-park-and-retry).
+    if _privatize_journal(path):
+        # A private call: nothing to inject, ever. Its relay conversation still ends (the cid-reuse guard below).
+        try:
+            _pconv = _json.loads(path.read_text()).get("conv_id") or ""
+            if _pconv and _STREAM_RELAY is not None:
+                _STREAM_RELAY.end(_pconv)
+        except Exception as _re:  # noqa: BLE001
+            log.error(f"finalize (private): relay end failed: {type(_re).__name__}")
+        return True
     with _JOURNALS_LOCK:
         try:
             d = _json.loads(path.read_text())
@@ -936,6 +989,16 @@ def finalize_from_client(client_call_id="", conv_id=""):
     if cpath is None or not cpath.exists():
         log.warning(f"finalize_from_client: no client journal for call_id={client_call_id!r} conv={conv_id!r}")
         return False
+    if _privatize_journal(cpath, client_call_id, conv_id):
+        # A private call: no merge, no gm digest, no card. Its server shard (a relay call's) goes the same way.
+        for _shard in VOICE_CALLS_DIR.glob("vc_*.json"):
+            if _shard != cpath:
+                try:
+                    if conv_id and conv_id in _shard.read_text()[:4000]:
+                        _privatize_journal(_shard, conv_id)
+                except OSError:
+                    pass
+        return True
 
     # settle BEFORE taking the lock (poll-sleep holds no lock)
     _settle_for_finalize(conv_id=conv_id)
@@ -3127,6 +3190,68 @@ _TEAM_OFFERS_LOCK = _threading.Lock()
 _TEAM_OFFER_TTL_S = 1800
 _TEAM_TURN = _contextvars.ContextVar("arturo_team_turn", default=None)
 
+# PRIVATE APPS (private_scope.py): a turn whose host app is private (the Progress app) or that calls a private app's
+# tool is marked on its turn record ("private": True), and its conversation / call id in _PRIVATE. Such a turn is kept
+# in _PRIVATE_THREADS (memory only, never threads.db), skips every shared store (unified log, live-call file, call
+# trace, recall, conversation log), sees no other conversation, and runs only the private app's own tools.
+_PRIVATE = _private_scope.Registry()
+_PRIVATE_THREADS = _private_scope.EphemeralThreads()
+_NOT_IN_PRIVATE = ("NOT RUN: {name} is not available inside a private app (the owner's Progress app). Only that app's "
+                   "own tools run here, so nothing said here leaves it; offer to do it from Arturo's own chat instead.")
+
+
+# Brains that keep a conversation on disk (agy saves every one, prompt included): never for a private turn.
+_SESSION_KEEPING_RUNTIMES = frozenset({"agy"})
+
+
+def _keeps_sessions(b=None):
+    b = b if b is not None else _turn_brain()
+    return getattr(b, "kind", "") == "runtime" and getattr(b, "runtime", "") in _SESSION_KEEPING_RUNTIMES
+
+
+def _forget_call_so_far(cid):
+    """S4 for a relay call that turned private mid-way: its lines already in its thread and its raw uplink tap go now
+    (the journal is reduced at hang-up, _privatize_journal)."""
+    try:
+        th = _CALL_THREADS.thread(cid) if _CALL_THREADS is not None else None
+        if th:
+            n = _THREADS.delete_lines_since(th, _CALL_THREADS.since(cid))
+            log.info(f"PRIVATE-CALL {cid[:8]}: {n} earlier line(s) removed from its thread")
+    except Exception as e:  # noqa: BLE001
+        log.warning(f"PRIVATE-CALL {cid[:8]}: thread lines not removed: {type(e).__name__}")
+    try:
+        from services.arturo import stream_relay as _sr
+        _sr.drop_uplink_tap(cid)
+    except Exception as e:  # noqa: BLE001
+        log.warning(f"PRIVATE-CALL {cid[:8]}: uplink tap not removed: {type(e).__name__}")
+
+
+def _turn_private(turn=None):
+    t = _TEAM_TURN.get() if turn is None else turn
+    return bool(t) and bool(t.get("private"))
+
+
+def _go_private(turn, why):
+    """Mark a turn (and its conversation) private. The FIRST time a turn turns private (a private tool in a turn that
+    began as an ordinary one), what that turn already wrote to the shared stores is removed."""
+    if not turn or turn.get("private"):
+        return
+    turn["private"] = True
+    cid = turn.get("conversation_id")
+    _PRIVATE.mark(cid, why)
+    if turn.get("voice") and cid:
+        # a call: the other processes (the native server, the gateway's call-ended writer) must know too
+        _private_scope.mark_calls([cid, _private_scope.journal_id(cid)], why)
+        _forget_call_so_far(cid)
+    log.info(f"PRIVATE-TURN {cid or '-'} why={why}")             # ids and the reason only, never words
+    try:
+        n = _private_scope.purge_turn(ARTURO_STATE / "unified-conversation.jsonl", ARTURO_STATE / "voice-live-call.json",
+                                      cid, turn.get("started"), turn.get("operator_text"))
+        if n:
+            log.info(f"PRIVATE-TURN {cid or '-'} removed {n} shared line(s) this turn had written")
+    except Exception as e:  # noqa: BLE001 — logged by type; the turn goes on private either way
+        log.warning(f"PRIVATE-TURN purge failed: {type(e).__name__}")
+
 
 def _onb_step_of(text):
     from services.arturo import onboarding as _onb
@@ -3223,7 +3348,8 @@ def _begin_team_turn(conversation_id, step, principal=None, text=None):
                                source_thread=conversation_id)
         except (ValueError, OSError) as e:
             log.warning(f"devices fact not stored: {e}")
-    return {"conversation_id": conversation_id, "step": step, "principal": principal,
+    return {"conversation_id": conversation_id, "step": step, "principal": principal, "started": now,
+            "operator_text": text,
             "onboarding": step in _onb.ONBOARDING_STEPS, "opener": step == "onboarding_open",
             "offered": fleet and made is not None and now - made[0] < _TEAM_OFFER_TTL_S and made[1] == principal,
             "devices_answer": answering, "devices_options": card[1] if answering else (),
@@ -3623,9 +3749,19 @@ def _agent_chat_for_turn(agent_id):
 
 def _bound_tools(turn=None, use_current=True):
     """The tools a turn is OFFERED. A non-fleet turn is never shown the rest; execute_tool refuses them
-    as well."""
+    as well. A private turn is offered only the private app's own tools (nothing said there can be sent anywhere
+    else); a brain that saves its conversations is never offered a private app's tools."""
     if use_current and turn is None:
         turn = _TEAM_TURN.get()
+    tools = _offered_tools(turn)
+    if _turn_private(turn):
+        return [t for t in tools if _private_scope.private_tool(t["function"]["name"])]
+    if _keeps_sessions():
+        return [t for t in tools if not _private_scope.private_tool(t["function"]["name"])]
+    return tools
+
+
+def _offered_tools(turn):
     if _is_deep(turn):
         return [t for t in TOOLS if t["function"]["name"] in _DEEP_ALLOWED]
     if _is_fleet(turn):
@@ -3666,11 +3802,19 @@ def _log_args(name, args):
     """What a log line may show of a tool's arguments: spending_* (direct, or named by an async_task) -> name, class
     and arg KEYS only (no amount, merchant, note or date, nor the task's summary); any other tool exactly as before."""
     target, target_args = _spending_target(name, args)
-    return _SPENDING.log_args(target, target_args) if target else None
+    if target:
+        return _SPENDING.log_args(target, target_args)
+    if _turn_private() or _private_scope.private_tool(name):     # a private turn's words never reach a log line
+        return f"[private {name}] arg_keys={sorted(args) if isinstance(args, dict) else []}"
+    return None
 
 
 def _log_result(name, result):
-    return _SPENDING.log_result(name, result) if _SPENDING.owns(name) else None
+    if _SPENDING.owns(name):
+        return _SPENDING.log_result(name, result)
+    if _turn_private() or _private_scope.private_tool(name):
+        return f"[private {name}] outcome={'error' if str(result or '').startswith(('ERROR', 'error', 'NOT RUN')) else 'ok'}"
+    return None
 
 
 def _spending_execute(name, args, user_turns, turn):
@@ -3915,6 +4059,7 @@ def _call_lost_notice(cid, consume=True):
 def _voice_turn(cid, principal, surface=None):
     """The turn record of one voice-call turn (`surface` = the relay's device: "web" is the dashboard)."""
     return {"conversation_id": cid, "step": None, "principal": principal, "voice": True, "surface": surface,
+            "started": time.time(),
             "onboarding": False, "opener": False, "offered": False, "devices_answer": False,
             "devices_options": (), "declined": False, "choices": None, "pair_card": None,
             "finished": False, "fenced": False}
@@ -5087,6 +5232,20 @@ def _execute_tool_raw(name, args, user_turns=None):
     _refused = _non_fleet_refusal(name, _turn)
     if _refused:
         return _refused
+    if _private_scope.private_tool(name) and _keeps_sessions():
+        return f"NOT RUN: {name} is a private app's tool and this brain keeps its conversations; ask on the default brain."
+    if _turn is not None and _private_scope.private_tool(name) and not _turn_private(_turn):
+        _ran = [t.get("tool") for t in (_TOOLS_THIS_TURN.get() or [])
+                if not _private_scope.private_tool(t.get("tool"))]
+        if _ran:
+            # what those tools already did (a note saved, a message sent) cannot be taken back: a private app's tool
+            # runs only in a turn of its own
+            return (f"NOT RUN: {name} belongs to a private app and runs only in a turn of its own (other tools already "
+                    f"ran in this one). Tell the owner and ask him to ask again.")
+    if _turn is not None and _private_scope.private_tool(name):
+        _go_private(_turn, "tool")                 # from here on this turn and its conversation are private
+    if _turn_private(_turn) and not _private_scope.private_tool(name):
+        return _NOT_IN_PRIVATE.format(name=name)
     if _turn is not None and _turn.get("devices_answer") and (
             name not in _DEVICES_ANSWER_ALLOWED
             or (name == "set_operator_fact" and (args or {}).get("field") != "devices")):
@@ -6740,7 +6899,9 @@ def make_sse_done():
 def capture_mid_call_turns(messages, calling_channel="voice"):
     """Save the latest user/assistant turns incrementally during a live call.
     This means voice memory stays warm even if the post-call webhook never fires.
-    Also logs to unified conversation log for cross-channel awareness."""
+    Also logs to unified conversation log for cross-channel awareness. A private turn writes neither."""
+    if _turn_private():
+        return
     try:
         user_turns = [m for m in messages if m.get("role") == "user" and m.get("content")]
         assistant_turns = [m for m in messages if m.get("role") == "assistant" and m.get("content")]
@@ -6791,11 +6952,18 @@ def capture_mid_call_turns(messages, calling_channel="voice"):
         log.error(f"Mid-call capture error: {e}")
 
 
+def _service_log_path():
+    """Where this service's stdout lands (orchestra up): ARTURO_SERVICE_LOG, else <ORCHESTRA_DIR>/logs/arturo.log."""
+    return Path(os.environ.get("ARTURO_SERVICE_LOG") or (ORCHESTRA_DIR / "logs" / "arturo.log"))
+
+
 VOICE_CALL_LOG = ARTURO_LOGS / "voice-call-trace.jsonl"  # ARTURO-namespaced (periodic full-rewrite)
 
 def _log_voice_turn(user_msg: str, assistant_msg: str, tool_calls: list, tool_results: list, finish_reason: str):
     """Write a structured log entry pairing each voice turn with its tool calls and results.
-    One JSONL file, one line per turn. This is the authoritative record for debugging."""
+    One JSONL file, one line per turn. This is the authoritative record for debugging. Not for a private turn."""
+    if _turn_private():
+        return
     try:
         VOICE_CALL_LOG.parent.mkdir(parents=True, exist_ok=True)
         entry = {
@@ -6899,7 +7067,15 @@ def chat_completions():
                 _surf = _STREAM_RELAY.surface(_voice_call_id) if _STREAM_RELAY is not None else None
             except Exception:  # noqa: BLE001
                 _surf = None
-            _TEAM_TURN.set(_voice_turn(_voice_call_id, _rec_principal, _surf))
+            _vt = _voice_turn(_voice_call_id, _rec_principal, _surf)
+            if _PRIVATE.has(_voice_call_id) or _private_scope.private_context(
+                    _host_page.surface_host(ARTURO_STATE / "active-surface.json") if _surf == "web" else None):
+                _vt["private"] = True                # a call in (or already touched by) a private app
+                _PRIVATE.mark(_voice_call_id, "app")
+                _private_scope.mark_calls([_voice_call_id, _conv_id, _private_scope.journal_id(_conv_id)
+                                           if _conv_id else ""], "app")
+                _forget_call_so_far(_voice_call_id)
+            _TEAM_TURN.set(_vt)
         else:
             _lost_notice = _call_lost_notice(_voice_call_id or _conv_id, consume=False)
 
@@ -7092,7 +7268,8 @@ def chat_completions():
     # channel, keeps local traffic inert). Every failure inside degrades to no-preamble.
     if _recall_futs is not None:
         context += _collect_recalls(_recall_futs)
-    if _recall_futs is None and os.environ.get("ARTURO_SEMANTIC_RECALL") == "1" and calling_channel == "voice":
+    if _recall_futs is None and os.environ.get("ARTURO_SEMANTIC_RECALL") == "1" and calling_channel == "voice" \
+            and not _turn_private():
         try:
             from services.arturo import semantic_recall as _semrec
             _rp = _semrec.recall_preamble(_semrec.latest_user_text(non_system))
@@ -7106,7 +7283,8 @@ def chat_completions():
     # and separately gated from semantic recall above; appends a <=250-token FACTS block alongside
     # (never replaces/reranks it). Read-only (mode=ro), bounded (top-K over a recency window behind
     # a budget wall + single-flight), degrades to no-block on any failure. Voice channel only.
-    if _recall_futs is None and os.environ.get("ARTURO_FACTS_RECALL") == "1" and calling_channel == "voice":
+    if _recall_futs is None and os.environ.get("ARTURO_FACTS_RECALL") == "1" and calling_channel == "voice" \
+            and not _turn_private():
         try:
             from services.arturo import facts_recall as _factrec
             _fp = _factrec.facts_preamble(_factrec.latest_user_text(non_system))
@@ -7198,7 +7376,7 @@ def chat_completions():
             break
 
     # Log to unified conversation log
-    if _conv_log and _user_msg:
+    if _conv_log and _user_msg and not _turn_private():
         try:
             _conv_log(channel=calling_channel, direction="inbound", from_id="operator", to_id="jarvis", text=_user_msg)
         except Exception:
@@ -7660,7 +7838,8 @@ def chat_completions():
                 content, _n_fillers = _voice_guards.strip_leading_fillers(content)
                 if _n_fillers:
                     log.info(f"filler-sanitizer: stripped {_n_fillers} model-authored leading filler(s) (no-tool path)")
-                log.info(f"No tool call. finish_reason={choice.finish_reason}. Response: {content[:100]}")
+                log.info(f"No tool call. finish_reason={choice.finish_reason}. "
+                         f"Response: {'[private]' if _turn_private() else content[:100]}")
 
                 # VQ-9 (the operator complained TWICE): during a pause the model fills the turn with a bare
                 # re-engagement keep-alive ("Is there anything specific you'd like me to help with?").
@@ -8464,7 +8643,7 @@ def _onboarding_progress_ctx():
 
 
 def text_turn(text, conversation_id, brain=None, context=None, principal=None, turn_id=None, card_answer=None,
-              record=True, brain_said=True, text_default=False):
+              record=True, brain_said=True, text_default=False, private=False):
     """Returns (http_status, {ok, reply_text, conversation_id, brain, tools_called}).
     `brain` = {provider, model} names this turn's brain (None = the default); `context` = the
     web client's ArturoContext {route, entityKind?, entityId?, hint?} (None = none).
@@ -8519,7 +8698,14 @@ def text_turn(text, conversation_id, brain=None, context=None, principal=None, t
     if refusal:
         return refusal
     operator_text = text                     # before the page context: what the operator sent
-    _note_page_project(conversation_id, page_ctx)
+    # A turn from inside a private app, or in a conversation that already touched one, is private from the start.
+    private = (private is True or _private_scope.private_context(page_ctx) or _PRIVATE.has(conversation_id)
+               or _turn_private())
+    if private and _keeps_sessions(chosen or _turn_brain()):
+        log.info(f"PRIVATE-TURN {conversation_id}: a brain that keeps sessions is not used; the default answers")
+        chosen, chosen_id = None, None
+    if not private:
+        _note_page_project(conversation_id, page_ctx)
     if page_ctx is not None:
         # After split_marker (the marker is anchored to the first line), and stored exactly as
         # the client-prepended line was, so model input and history stay byte-identical.
@@ -8564,9 +8750,9 @@ def text_turn(text, conversation_id, brain=None, context=None, principal=None, t
             # What the page showed when it reopened is not in the history (it is never stored): the
             # operator is answering THIS.
             context = f"{context}\n\n{_aname()} last said, when the page reopened (the operator is answering it): {last}"
-    history = _conversation_history(conversation_id)
+    history = _PRIVATE_THREADS.history(conversation_id) if private else _conversation_history(conversation_id)
     effective = _effective_brain(chosen)
-    if not _team_step:
+    if not _team_step and not private:          # a private turn sees no other conversation (and none sees it)
         # B + C: the older part of this thread (summarized) and the operator's other recent conversations.
         _tc = _thread_context(conversation_id, principal or "fleet",
                               window=min(len(history), _ptt.DEFAULT_MAX_HISTORY))
@@ -8591,6 +8777,9 @@ def text_turn(text, conversation_id, brain=None, context=None, principal=None, t
         team_turn = _begin_team_turn(conversation_id, step, principal, operator_text)
         team_tok = _TEAM_TURN.set(team_turn)
     team_turn["screen_refs"] = _screen_cards.refs(screen)
+    if private:
+        team_turn["private"] = True
+        _PRIVATE.mark(conversation_id, "app")
     strict_tok = _brain.STRICT_TURN.set(not record)      # right before the try: its finally always resets it
     try:
         _res = _brain_reply(messages, conversation_id)
@@ -8623,6 +8812,14 @@ def text_turn(text, conversation_id, brain=None, context=None, principal=None, t
                          "conversation_id": conversation_id}
     if not record:
         pass                                 # the caller posts the reply itself, once
+    elif team_turn.get("private"):
+        # Private (from the start, or a private tool ran this turn): kept in memory only, never in the thread
+        # store. A conversation that turned private just now carries its earlier turns over (memory only too).
+        if not private and not _PRIVATE_THREADS.history(conversation_id):
+            for _h in history or []:
+                _PRIVATE_THREADS.append(conversation_id, _h.get("role"), _h.get("content"))
+        _PRIVATE_THREADS.append(conversation_id, "user", operator_text)
+        _PRIVATE_THREADS.append(conversation_id, "assistant", reply)
     elif returning:
         # Never stored: a reload must not grow the thread (or the brain's history window). Held for
         # the operator's next turn instead (above).
@@ -8639,6 +8836,8 @@ def text_turn(text, conversation_id, brain=None, context=None, principal=None, t
     body.update(_turn_extras(team_turn, _team_step))
     if returning:
         body["resumed"] = True
+    if team_turn.get("private"):
+        body["private"] = True                   # the API and the page keep nothing of it either
     if _team_step and principal == "fleet" and not onboarded():
         try:
             body["onboarding_conversation"] = (_progress.pin_conversation(ARTURO_STATE, conversation_id)
@@ -8835,7 +9034,9 @@ def thread_delete_endpoint(conversation_id):
                 ("call journals", lambda: _thread_delete.purge_call_journals(VOICE_CALLS_DIR, gone)),
                 ("voice memory", lambda: _thread_delete.purge_voice_memory(VOICE_MEMORY_FILE, VOICE_TRANSCRIPTS_DIR,
                                                                             conversation_id)),
-                ("live call file", lambda: _thread_delete.purge_live_call(ARTURO_STATE / "voice-live-call.json", gone))):
+                ("live call file", lambda: _thread_delete.purge_live_call(ARTURO_STATE / "voice-live-call.json", gone)),
+                ("call trace", lambda: _thread_delete.purge_trace_log(VOICE_CALL_LOG, gone)),
+                ("service log", lambda: _thread_delete.scrub_text_log(_service_log_path(), gone))):
             try:
                 clear()
             except Exception as e:  # noqa: BLE001
@@ -9294,8 +9495,12 @@ def text_stream_endpoint():
         # the fallback), and published to the threads that run its tools.
         _team_turn = _begin_team_turn(conversation_id, _onb_step_of(text_in),
                                       _stamped_principal(request), _operator_text_of(text_in))
+        if data.get("private") is True or _private_scope.private_context(page_ctx) or _PRIVATE.has(conversation_id):
+            # Private from the start: served whole by text_turn (below), which keeps it in memory only.
+            _team_turn["private"] = True
+            _PRIVATE.mark(conversation_id, "app")
         version = _THREADS.turn_count(conversation_id)          # before the history: see prewarm
-        history = _conversation_history(conversation_id)
+        history = [] if _team_turn.get("private") else _conversation_history(conversation_id)
         effective = _effective_brain(turn_brain)
         body_text = f"{_context_line(page_ctx)}\n{text_in}" if page_ctx is not None else text_in
         # The authoritative context — who Arturo is and what is live on this box — is built by
@@ -9407,6 +9612,14 @@ def text_stream_endpoint():
             return _WARM_POOL.turn(warm_key, new_text, argv=argv, env=env, version=v)
 
         def _record(**kw):
+            if _team_turn.get("private"):
+                # A private tool ran in this streamed turn: memory only, never the thread store (text_turn's twin).
+                if not _PRIVATE_THREADS.history(conversation_id):
+                    for _h in history or []:
+                        _PRIVATE_THREADS.append(conversation_id, _h.get("role"), _h.get("content"))
+                _PRIVATE_THREADS.append(conversation_id, "user", _team_turn.get("operator_text") or text_in)
+                _PRIVATE_THREADS.append(conversation_id, "assistant", kw.get("reply") or "")
+                return
             _record_text_turn(**kw, effective=effective, turn_id=tid, principal=principal, card=_team_turn.get("choices"),
                               card_answer=card_answer, keep_last_brain="brain" not in data)
             _WARM_POOL.sync(warm_key, _THREADS.turn_count(conversation_id))
@@ -9438,6 +9651,8 @@ def text_stream_endpoint():
             # A streamed turn's cards: the record is the endpoint's own dict, shared with the tool threads.
             for key, value in _turn_extras(_team_turn, _team_turn.get("onboarding")).items():
                 data.setdefault(key, value)
+            if _team_turn.get("private"):
+                data["private"] = True           # the API and the page keep nothing of it either
             return {**event, "data": data}
 
         def _kept(event):
@@ -9473,7 +9688,7 @@ def text_stream_endpoint():
             # loop, until they have a streaming loop of their own.
             _no_stream_loop = (getattr(turn_brain, "kind", "") == "runtime"
                                and getattr(turn_brain, "runtime", "") not in _cli_events.WARM_RUNTIMES)
-            if _onboarding_step or _no_stream_loop:
+            if _onboarding_step or _no_stream_loop or _team_turn.get("private"):
                 # Only text_turn knows the onboarding marker and its directive, so the step runs
                 # there, whole, and arrives as one reply.
                 turn = _text_stream.whole_turn(conversation_id, turn_brain, _fallback, turn_id=tid,
@@ -9551,7 +9766,7 @@ def text_endpoint():
                                      brain=data.get("brain"), context=data.get("context"),
                                      principal=principal, **({"turn_id": tid} if tid else {}),
                                      card_answer=data.get("card_answer"), brain_said="brain" in data,
-                                     text_default=True)
+                                     text_default=True, private=data.get("private") is True)
         finally:
             if turn is not None:
                 _TURN_DEDUP.reset(ledger_tok)
@@ -9942,7 +10157,8 @@ _CALL_THREADS = None
 def _wire_call_threads(relay):
     """Every event the relay buffers for a browser also reaches the call's thread; every end closes it."""
     global _CALL_THREADS
-    _CALL_THREADS = _call_threads.CallThreads(_THREADS, on_line=_call_line_to_memory, end_marker=_call_end_marker)
+    _CALL_THREADS = _call_threads.CallThreads(_THREADS, on_line=_call_line_to_memory, end_marker=_call_end_marker,
+                                              skip=lambda cid: _call_private(cid))
     put, end = relay.buffer.put, relay.end
 
     def _put(conversation_id, event):

@@ -460,6 +460,44 @@ class ThreadStore:
             if conn is not None:
                 conn.close()
 
+    def delete_lines_since(self, conversation_id, since, mode="voice"):
+        """Remove one stretch of a thread: its `mode` lines from `since` (epoch) on, with secure_delete and the WAL
+        folded back, so the freed pages hold no words. The thread, its other turns and its title stay; its summary goes
+        (it may quote the stretch; it is rebuilt). For a call that turned private mid-way (private_scope.py S4).
+        Returns how many lines went."""
+        if not self.usable or not conversation_id or since is None:
+            return 0
+        conn = None
+        try:
+            conn = self._connect()
+            conn.execute("PRAGMA secure_delete = ON")
+            with conn:
+                gone = [r["content"] for r in conn.execute(
+                    "SELECT content FROM turns WHERE thread_id = ? AND mode = ? AND ts >= ? AND role = 'user'",
+                    (conversation_id, mode, float(since)))]
+                n = conn.execute("DELETE FROM turns WHERE thread_id = ? AND mode = ? AND ts >= ?",
+                                 (conversation_id, mode, float(since))).rowcount or 0
+                if n:
+                    # The list row's words go too: the snippet becomes the last line left, a title taken from a removed
+                    # line is cleared, and the summaries (gist, summary) are rebuilt later. `turns` stays: it is the
+                    # next seq, and lowering it would overwrite a kept line.
+                    conn.execute("DELETE FROM summaries WHERE thread_id = ?", (conversation_id,))
+                    last = conn.execute("SELECT content FROM turns WHERE thread_id = ? ORDER BY seq DESC LIMIT 1",
+                                        (conversation_id,)).fetchone()
+                    conn.execute("UPDATE threads SET snippet = ?, gist = '' WHERE id = ?",
+                                 ((last["content"] if last else "")[:SNIPPET_MAX], conversation_id))
+                    row = conn.execute("SELECT title FROM threads WHERE id = ?", (conversation_id,)).fetchone()
+                    if row is not None and row["title"] and row["title"] in {derive_title(c) for c in gone}:
+                        conn.execute("UPDATE threads SET title = '' WHERE id = ?", (conversation_id,))
+            try:
+                conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            except sqlite3.Error:
+                pass
+            return n
+        finally:
+            if conn is not None:
+                conn.close()
+
     # --- outside content (the lethal trifecta's "untrusted content" leg) ---------------------------
     def mark_untrusted(self, conversation_id):
         """Outside content (a web page, an image) is entering this thread from its current position on. Kept as
