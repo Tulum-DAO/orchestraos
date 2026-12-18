@@ -12852,7 +12852,8 @@ def _web_actor(request, device):
     return device is None and _cls == "operator" and (_name or "").split(":", 1)[0] == "web"
 
 
-def _record_menu_answer(request, session, menu, *, option_n=None, dismissed=False, text=None, note=None):
+def _record_menu_answer(request, session, menu, *, option_n=None, dismissed=False, text=None, note=None,
+                        note_seen=None):
     """Append one line per answered or dismissed in-agent menu: what was asked and what was chosen.
     A live menu leaves no line in the agent's transcript, so without this the conversation forgets the
     question once it is answered; the dashboard reads this back as a lasting line in the chat
@@ -12872,6 +12873,9 @@ def _record_menu_answer(request, session, menu, *, option_n=None, dismissed=Fals
                "dismissed": bool(dismissed), "option_n": option_n,
                "label": (opt or {}).get("label"), "text": (text or "")[:500] or None,
                "note": (note or "")[:500] or None,          # a pick's note (its notes field), additive
+               # whether that note was read on screen before Enter (False: the pick landed, the note is unconfirmed);
+               # None when the answer carried no note. Additive, like "note".
+               "note_seen": bool(note_seen) if note else None,
                # An agent answering (X-Actor interactive/automation:<name>) is named; so is the person the API names.
                "by": _name if _cls in ("interactive", "automation") and _name else web_user,
                # Which device answered, from the principal (never the body); None = the fleet bearer (the
@@ -13258,7 +13262,8 @@ async def handle_agent_key(request):
         ok, info = await asyncio.get_event_loop().run_in_executor(
             None, menu_resume_note, session, key, note, menu.get("question"))
         if ok:
-            _record_menu_answer(request, session, menu, option_n=key, note=note)
+            _record_menu_answer(request, session, menu, option_n=key, note=note,
+                                note_seen=bool(info.get("note_seen")))
             try:                                      # its mirror card clears now, not at the next reconcile
                 _ast = ApprovalStore(); _ast.migrate(); _ast.resolve_pending_menus_for_session(session)
             except Exception as _re:  # noqa: BLE001 — the pick + note landed
