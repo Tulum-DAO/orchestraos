@@ -435,3 +435,47 @@ def test_a_held_journal_some_other_path_finished_loses_its_hold(C, tmp_path):
     p.write_text(json.dumps(d))
     assert C._redrive_private_holds() == {p.stem: "finished"}
     assert "private_hold" not in json.loads(p.read_text()) and C._injected == []
+
+
+def test_a_held_journal_finished_elsewhere_that_reads_private_is_reduced(C, tmp_path):
+    _recovered(tmp_path, time.time())
+    p = _client_journal(C, "conv-fp")
+    C.finalize_from_client(conv_id="conv-fp")
+    d = json.loads(p.read_text())
+    d["gm_injected"] = True
+    p.write_text(json.dumps(d))
+    ps.mark_calls([ps.journal_id("conv-fp")], "app")
+    assert C._redrive_private_holds() == {p.stem: "private"}
+    assert FAKE not in p.read_text()
+
+
+def test_a_held_journal_that_reads_ordinary_is_finalized_only_by_the_redrive(C, tmp_path, monkeypatch):
+    p = _client_journal(C, "conv-gh")
+    d = json.loads(p.read_text())
+    d["private_hold"] = True                                         # the gateway held it (unknown at call-ended)
+    p.write_text(json.dumps(d))
+    runs = []
+    orig = C._settle_for_finalize
+    monkeypatch.setattr(C, "_settle_for_finalize", lambda **k: runs.append(1) or orig(**k))
+    assert C.finalize_from_client(conv_id="conv-gh") is True and runs == []          # held: no merge, no card
+    assert json.loads(p.read_text()).get("private_hold") is True
+    assert C._redrive_private_holds() == {p.stem: "ordinary"} and runs == [1]        # one finalize
+
+
+def test_a_private_calls_screen_sidecar_goes_with_its_words(C, tmp_path):
+    p = _client_journal(C, "conv-sc")
+    side = p.with_suffix(".surface.jsonl")
+    side.write_text(json.dumps({"ts": 1.0, "device": "iphone", "focused": "progress", "stack": ["/progress"]}) + "\n")
+    ps.mark_calls([ps.journal_id("conv-sc")], "app")
+    assert C.finalize_from_client(conv_id="conv-sc") is True and not side.exists()
+
+
+def test_a_private_journal_without_turns_keeps_its_turn_count(C, tmp_path):
+    cid = ps.journal_id("conv-tc")
+    p = C.VOICE_CALLS_DIR / f"{cid}.json"
+    p.write_text(json.dumps({"call_id": cid, "conv_id": "conv-tc", "source": "client", "status": "ended",
+                             "started_at": time.time() - 60, "turn_count": 7, "received_at": time.time(),
+                             "private": True}))
+    C.finalize_from_client(conv_id="conv-tc")
+    d = json.loads(p.read_text())
+    assert d["turn_count"] == 7 and "received_at" in d

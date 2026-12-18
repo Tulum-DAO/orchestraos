@@ -314,6 +314,17 @@ def _marker_locked(path, wait_s=LOCK_WAIT_S):
         _MARKER_LOCK.release()
 
 
+def _a_mark(v):
+    """A marker entry is {"since": <finite epoch>, ...}; anything else makes the whole file corrupt (set aside)."""
+    if not isinstance(v, dict):
+        return False
+    t = v.get("since")
+    try:
+        return isinstance(t, (int, float)) and not isinstance(t, bool) and abs(float(t)) < float("inf")
+    except OverflowError:
+        return False
+
+
 def _read_marker(path):
     """{} for no file; _UNREADABLE when it could not be read now; _CORRUPT when it is not a marker. Logged."""
     import json
@@ -327,9 +338,9 @@ def _read_marker(path):
         return _UNREADABLE
     try:
         d = json.loads(raw.decode("utf-8"))   # bytes that are not UTF-8 are a corrupt marker too (ValueError)
-    except ValueError:
+    except (ValueError, RecursionError):
         d = None
-    if not isinstance(d, dict):
+    if not isinstance(d, dict) or not all(_a_mark(v) for v in d.values()):
         _error("PRIVATE-MARKER-CORRUPT: private status of calls is UNKNOWN until it is set aside (recover_corrupt)")
         return _CORRUPT
     return d

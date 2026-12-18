@@ -314,3 +314,13 @@ def test_a_failed_copy_aside_leaves_no_empty_aside_file(tmp_path, monkeypatch):
     monkeypatch.setattr(shutil, "copyfile", half)
     assert ps.recover_corrupt(str(p)) is False
     assert list(tmp_path.glob("private-calls.json.corrupt-*")) == []
+
+
+@pytest.mark.parametrize("raw", ['{"a": {"since": "soon"}}', '{"a": true}', "[" * 100000 + "]" * 100000,
+                                 '{"a": {"since": 1' + "0" * 400 + '}}'])
+def test_a_marker_whose_entries_are_not_marks_is_corrupt_and_repaired(tmp_path, raw):
+    p = tmp_path / "private-calls.json"
+    p.write_text(raw)
+    assert ps.call_state(["vc_client_q"], path=str(p)) == "ordinary"                  # repaired, never raises
+    assert ps.mark_calls(["vc_client_q"], "app", path=str(p)) is True
+    assert ps.call_state(["vc_client_q"], path=str(p)) == "private"
