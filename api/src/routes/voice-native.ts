@@ -143,7 +143,7 @@ const CONV_ID_RE = /^native-[A-Za-z0-9_-]{1,64}$/;
 export const THREAD_ID_RE = /^[A-Za-z0-9_.:-]{1,80}$/;
 
 export interface CallEndedTurn { role: 'user' | 'arturo'; text: string; ts: number | null }
-export interface CallEndedBody { started_at: number; ended_at: number; turns: CallEndedTurn[]; conv_id: string; thread_id?: string }
+export interface CallEndedBody { started_at: number; ended_at: number; turns: CallEndedTurn[]; conv_id: string; thread_id?: string; private?: true }
 
 /** The body as the gateway gets it, or the reason it is refused (400, or 413 when too big). */
 export function validateCallEnded(body: unknown, nowS = Date.now() / 1000): { ok: true; body: CallEndedBody } | { ok: false; status: number; error: string } {
@@ -175,7 +175,9 @@ export function validateCallEnded(body: unknown, nowS = Date.now() / 1000): { ok
     turns.push({ role, text: Array.from(text).slice(0, MAX_TEXT).join(''), ts: fin(ts) ? ts : null });
   }
   return { ok: true, body: { started_at: b.started_at, ended_at: b.ended_at, turns, conv_id: b.conv_id,
-    ...(typeof b.thread_id === 'string' ? { thread_id: b.thread_id } : {}) } };
+    ...(typeof b.thread_id === 'string' ? { thread_id: b.thread_id } : {}),
+    // A call from inside a private app: the gateway keeps no words of it (only `true` counts; anything else is none).
+    ...(b.private === true ? { private: true as const } : {}) } };
 }
 
 /** conv_ids already journaled by this process, for CONV_TTL_MS: a repeat post is a 409, never a second journal. A

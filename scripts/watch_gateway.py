@@ -12662,10 +12662,45 @@ async def handle_presence(request):
 VOICE_THREAD_ID_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,80}\Z")
 
 
+def _call_privacy(conv_id, call_id, started_at=None, said_private=False):
+    """'private' / 'ordinary' / 'unknown' for a call (services/arturo/private_scope.py): the page's own word, else the
+    id-only marker. Blocking (a file read, a bounded lock on a corrupt marker): call it off the event loop. Anything
+    that fails reads 'unknown' (held, never sent), never ordinary; a tree without the module has no private calls."""
+    if said_private:
+        return "private"
+    try:
+        from services.arturo import private_scope
+    except ImportError:
+        return "ordinary"
+    try:
+        ids = [i for i in (conv_id, call_id) if isinstance(i, str) and i]
+        if conv_id:
+            ids.append(private_scope.journal_id(conv_id))
+        return private_scope.call_state(ids, started=started_at)
+    except Exception as e:  # noqa: BLE001
+        log.error(f"private status of {call_id}: unreadable ({type(e).__name__}): treated as UNKNOWN")
+        return "unknown"
+
+
+def _mark_call_private(conv_id, call_id):
+    """Record a call the page called private in the shared marker (ids only), for the processes that only read it.
+    Blocking: off the event loop."""
+    try:
+        from services.arturo import private_scope
+    except ImportError:
+        return                                   # a tree without the module has no marker to write
+    try:
+        ids = [i for i in (conv_id, call_id) if isinstance(i, str) and i]
+        private_scope.mark_calls_sure(ids, "client", log)
+    except Exception as e:  # noqa: BLE001
+        log.error(f"private mark of {call_id} failed: {type(e).__name__}")
+
+
 async def handle_voice_call_ended(request):
     """POST /voice-call-ended — iOS posts the authoritative transcript the moment
     the operator ends the call.  Kills the 120s-silence guessing window.
     Journal written here is client-authoritative: status ended, source client."""
+    import asyncio
     import hashlib, time as _time
     if not _authorized(request):
         return _json({"ok": False, "error": "unauthorized"}, status=401)
@@ -12756,6 +12791,28 @@ async def handle_voice_call_ended(request):
         # under it and refuses a thread this caller may not write to (a device writes only its own threads)
         journal["thread_principal"] = _arturo_principal_headers(request).get("X-Arturo-Principal")
 
+    # --- a private call (services/arturo/private_scope.py) leaves no words here ---
+    # Private on any of: the page said so (`private: true`, the widget inside a private app), or the id-only marker
+    # holds the call (the live bridge or the native server marked it). Private: the journal keeps ids, times and a
+    # turn count, never a turn, and the page's sidecar for the call goes. Status UNKNOWN (the marker cannot be read
+    # now): the turns are kept but HELD (private_hold) - the proxy's sweeper and this file's fallback never send a
+    # held journal, and the proxy finishes it once the marker reads.
+    privacy = await asyncio.to_thread(_call_privacy, conv_id, call_id, float(started_at), data.get("private") is True)
+    if privacy == "private":
+        if data.get("private") is True:
+            # the other processes (the relay's late shard, the ElevenLabs webhook) learn it from the marker
+            await asyncio.to_thread(_mark_call_private, conv_id, call_id)
+        journal = {k: journal[k] for k in ("call_id", "started_at", "ended_at", "page", "status", "source",
+                                           "received_at", "playback", "conv_id") if k in journal}
+        journal.update(private=True, turn_count=len(sanitized), summary="Private call.")
+        try:
+            (VOICE_CALLS_DIR / f"{call_id}.surface.jsonl").unlink()
+        except OSError:
+            pass
+    elif privacy == "unknown":
+        journal["private_hold"] = True
+        log.error(f"voice-call-ended {call_id}: private status UNKNOWN (marker unreadable): journal held")
+
     # --- atomic write (idempotent: same call_id → overwrite is fine) ---
     VOICE_CALLS_DIR.mkdir(parents=True, exist_ok=True)
     dest = VOICE_CALLS_DIR / f"{call_id}.json"
@@ -12773,7 +12830,7 @@ async def handle_voice_call_ended(request):
     except Exception as _ne:
         log.warning(f"notify_arturo_finalize failed ({call_id}): {_ne}")
     
-    if not notified:
+    if not notified and privacy == "ordinary":
         try:
             await _fallback_direct_inject_voice_call(call_id)
         except Exception as _fe:
@@ -12809,6 +12866,13 @@ async def _fallback_direct_inject_voice_call(call_id):
                 return
             d = json.loads(dest.read_text())
             if d.get("gm_injected") or d.get("gm_inject_suppressed"):
+                return
+            # A private call, or one whose status cannot be read now, never reaches gm from here (private_scope.py):
+            # only a call the marker says is ordinary is sent.
+            if d.get("private") or d.get("private_hold"):
+                return
+            if _call_privacy(d.get("conv_id"), call_id, d.get("started_at")) != "ordinary":
+                log.info(f"fallback_direct_inject_voice_call: {call_id} is not known to be ordinary: not sent")
                 return
             turns = d.get("turns") or []
             summary = d.get("summary") or f"Client transcript: {len(turns)} turns."
@@ -14131,6 +14195,26 @@ async def handle_surface_post(request):
     return _json({"ok": True})
 
 
+_SURFACE_PRIVATE_CONVS = {}   # conv_id -> when it was found private: a call never goes back to ordinary
+
+
+def _surface_call_private(conv_id):
+    """True when a live call's page must not be kept (private, or its status unknown now). A private answer is
+    remembered for the call (one marker read per page frame until then); the call-ended writer removes any line
+    a frame wrote before the marker said so."""
+    import time
+    if conv_id in _SURFACE_PRIVATE_CONVS:
+        return True
+    state = _call_privacy(conv_id, None)
+    if state == "private":
+        now = time.time()
+        for k, at in list(_SURFACE_PRIVATE_CONVS.items()):
+            if now - at > 6 * 3600:
+                _SURFACE_PRIVATE_CONVS.pop(k, None)
+        _SURFACE_PRIVATE_CONVS[conv_id] = now
+    return state != "ordinary"
+
+
 def _record_surface(device, route, hint, stack, focused, conv_id=None, cards=None):
     """Write one device's slot of active-surface.json (+ the call's sidecar). Shared by POST /surface
     and the browser's live call, which reports its page over the call socket. `cards`, already
@@ -14157,7 +14241,8 @@ def _record_surface(device, route, hint, stack, focused, conv_id=None, cards=Non
     # the ElevenLabs conv_id; events append to the sidecar keyed like the
     # client journal (vc_client_<sha1[:12]>) — the mid-call buffer, folded into
     # the record at finalize. Bad conv_id -> surface still recorded, no sidecar.
-    if conv_id and stack and _CONV_ID_RE.match(str(conv_id)):
+    # A private call (private_scope.py) keeps no sidecar: its pages are not folded into any record. Unknown skips too.
+    if conv_id and stack and _CONV_ID_RE.match(str(conv_id)) and not _surface_call_private(str(conv_id)):
         key = hashlib.sha1(str(conv_id).encode()).hexdigest()[:12]
         side = VOICE_CALLS_DIR / f"vc_client_{key}.surface.jsonl"
         try:

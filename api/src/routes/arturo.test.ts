@@ -710,3 +710,12 @@ test("DELETE /threads/:id passes on who asked (a plain login only), for Arturo's
     `${GATEWAY_URL}/arturo/threads/c1`,
   ]);
 });
+
+test('POST /text/stream carries private:true to the gateway; anything but true is no flag', async () => {
+  const bodies: any[] = [];
+  const deps = makeDeps({ pipeStream: async (_u: string, _h: any, body: string) => { bodies.push(JSON.parse(body)); return sseUpstream([]).up; } });
+  await postSse(deps, '/api/arturo/text/stream', { text: 'hi', private: true });
+  await postSse(deps, '/api/arturo/text/stream', { text: 'hi', private: 'true' });
+  assert.equal(bodies[0].private, true);
+  assert.equal('private' in bodies[1], false);
+});
