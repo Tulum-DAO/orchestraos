@@ -36,6 +36,10 @@ def _call(monkeypatch, snapshot=lambda: None):
     c._host = c._host_pending = None
     c._host_sends = 0
     c._snapshot = None
+    marked = []
+    c.server = types.SimpleNamespace(tools=types.SimpleNamespace(mark_private=lambda conv, why: marked.append(conv)))
+    c.binding = types.SimpleNamespace(conversation_id="conv-host")
+    c.marked_private = marked
     return c
 
 

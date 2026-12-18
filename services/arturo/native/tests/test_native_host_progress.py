@@ -26,3 +26,4 @@ def test_a_progress_frame_names_the_page_and_sends_no_page_text(monkeypatch):
     assert "/progress/checkin (item chk_1, revision 2)" in text and "progress_" in text
     assert FAKE_LINE not in str(c.driver.sent) and "UNTRUSTED" not in text and len(text) <= host_page.NATIVE_MAX
     assert asked == [] and c._snapshot is None
+    assert c.marked_private == ["conv-host"]                 # a call from inside Progress is private (#956)
