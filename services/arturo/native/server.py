@@ -381,9 +381,12 @@ class ToolRunner:
         return out
 
     def holds(self, name):
-        """True for a tool that is never handed over (HOLD_TOOLS, the spending group)."""
-        spending = getattr(self.tools, "spending", None)
-        return name in HOLD_TOOLS or (spending is not None and spending.owns(name))
+        """True for a tool that is never handed over (HOLD_TOOLS, the app groups: spending, progress)."""
+        app_of = getattr(self.tools, "app_of", None)
+        if app_of is None:                       # a tools stand-in with only the spending group
+            spending = getattr(self.tools, "spending", None)
+            return name in HOLD_TOOLS or (spending is not None and spending.owns(name))
+        return name in HOLD_TOOLS or app_of(name) is not None
 
     def fence(self, conversation_id):
         """A late result was just put into the call: what it says cannot steer an action until the caller speaks."""
@@ -1926,7 +1929,8 @@ def _after_call_line(name, ok, text):
 
 # ---- the service -------------------------------------------------------------------------------------------------
 class NativeServer:
-    def __init__(self, state_dir, executor=None, transport_factory=None, usage_store=None, verify=None, spending=None):
+    def __init__(self, state_dir, executor=None, transport_factory=None, usage_store=None, verify=None, spending=None,
+                 apps=()):
         self.state_dir = Path(state_dir)
         self.state_dir.mkdir(parents=True, exist_ok=True)
         self.ledger = ToolLedger(self.state_dir)
@@ -1934,7 +1938,7 @@ class NativeServer:
         from concurrent.futures import ThreadPoolExecutor
         self.pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="native-tool")
         self.connect_pool = ThreadPoolExecutor(max_workers=MAX_CALLS + 2, thread_name_prefix="native-connect")
-        self.tools = ArturoTools(self.ledger, executor=executor, spoken_fn=self._spoken, spending=spending)
+        self.tools = ArturoTools(self.ledger, executor=executor, spoken_fn=self._spoken, spending=spending, apps=apps)
         self.tools.user_fn = self._user_words
         self.tools.thread_fn = self._thread_of
         self.offline_tools = OfflineTools(ToolLedger(self.state_dir / "offline"))
@@ -2070,9 +2074,11 @@ def main(argv=None):
     ap.add_argument("--port", type=int, default=DEFAULT_PORT)
     a = ap.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s %(message)s")
-    # The spending group loads from the tracker in the background: a tracker that is down never delays or stops this.
-    from services.arturo import spending_tools
-    srv = NativeServer(ORCHESTRA_DIR / "state" / "arturo" / "native", spending=spending_tools.SpendingTools().arm())
+    # The app groups load in the background: an app that is down never delays or stops this. Progress stays empty
+    # unless ARTURO_PROGRESS_TOOLS=1 (progress_tools P1).
+    from services.arturo import progress_tools, spending_tools
+    srv = NativeServer(ORCHESTRA_DIR / "state" / "arturo" / "native", spending=spending_tools.SpendingTools().arm(),
+                       apps=(progress_tools.ProgressTools().arm(),))
     log.info(f"native GPT-Live on 127.0.0.1:{a.port} (enabled={native_config.enabled()}, "
              f"claim_gate={native_config.claim_gate_enabled()}, live={protocol.MODEL}, backend={native_config.BACKEND_MODEL})")
     web.run_app(srv.app(), host="127.0.0.1", port=a.port, print=None)

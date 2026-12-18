@@ -2481,6 +2481,19 @@ if os.environ.get("ARTURO_DISPATCHER") == "1":
 # lazily in the background. Verified fleet/owner turns only; a fenced voice turn keeps its lookups, not its writes.
 from services.arturo import spending_tools as _spending_tools
 _SPENDING = _spending_tools.SpendingTools()
+# The "progress" group (progress_tools.py): the owner's private Progress app, the same way. OFF unless
+# ARTURO_PROGRESS_TOOLS=1 (it stays empty and never fetches); writes carry an idempotency key Arturo fills itself.
+from services.arturo import progress_tools as _progress_tools
+_PROGRESS = _progress_tools.ProgressTools()
+
+
+def _app_groups():
+    """Every app group (read at call time, so a test that swaps one in is seen)."""
+    return (_SPENDING, _PROGRESS)
+
+
+def _app_group(name):
+    return next((g for g in _app_groups() if g.owns(name)), None)
 
 # Telegram config — token/chat id come from env only, never a literal here.
 # orchestra.toml's notify.telegram.bot_token_env names which env var to read.
@@ -3777,20 +3790,20 @@ def _spending_principal(turn):
 
 
 def _with_spending(tools, turn):
-    """The spending group for a verified fleet/owner turn: all of it, or only its lookups once the turn is fenced.
-    Never for a non-fleet or deep turn. `tools` comes back unchanged when there is nothing to add."""
+    """The app groups (spending, progress) for a verified fleet/owner turn: all of each, or only its lookups once the
+    turn is fenced. Never for a non-fleet or deep turn. `tools` comes back unchanged when there is nothing to add."""
     if not _spending_principal(turn):
         return tools
-    extra = _SPENDING.openai_tools(reads_only=bool(turn.get("fenced")))
+    extra = [t for g in _app_groups() for t in g.openai_tools(reads_only=bool(turn.get("fenced")))]
     have = {t["function"]["name"] for t in tools}
     extra = [t for t in extra if t["function"]["name"] not in have]
     return list(tools) + extra if extra else tools
 
 
 def _spending_target(name, args):
-    """(spending tool, its args) a call reaches: the tool itself, or the one an async_task names; else (None, None)."""
+    """(app-group tool, its args) a call reaches: the tool itself, or the one an async_task names; else (None, None)."""
     for _ in range(8):                   # async_task inside async_task: follow the wrapping, bounded
-        if _SPENDING.owns(name):
+        if _app_group(name) is not None:
             return name, args
         if name != "async_task" or not isinstance(args, dict):
             return None, None
@@ -3803,15 +3816,16 @@ def _log_args(name, args):
     and arg KEYS only (no amount, merchant, note or date, nor the task's summary); any other tool exactly as before."""
     target, target_args = _spending_target(name, args)
     if target:
-        return _SPENDING.log_args(target, target_args)
+        return _app_group(target).log_args(target, target_args)
     if _turn_private() or _private_scope.private_tool(name):     # a private turn's words never reach a log line
         return f"[private {name}] arg_keys={sorted(args) if isinstance(args, dict) else []}"
     return None
 
 
 def _log_result(name, result):
-    if _SPENDING.owns(name):
-        return _SPENDING.log_result(name, result)
+    g = _app_group(name)
+    if g is not None:
+        return g.log_result(name, result)
     if _turn_private() or _private_scope.private_tool(name):
         return f"[private {name}] outcome={'error' if str(result or '').startswith(('ERROR', 'error', 'NOT RUN')) else 'ok'}"
     return None
@@ -3824,7 +3838,10 @@ def _spending_execute(name, args, user_turns, turn):
     conv = (turn or {}).get("conversation_id") or _CALLER_CONV.get()
     scope = f"{(turn or {}).get('principal') or ''}|{conv}" if conv else None
     turn_key = hashlib.sha256(json.dumps(words[-5:]).encode()).hexdigest() if words else None
-    out = _SPENDING.call(name, args, scope=scope, turn_key=turn_key, caller_words=words[-1] if words else "")
+    group = _app_group(name)
+    out = group.call(name, args, scope=scope, turn_key=turn_key, caller_words=words[-1] if words else "")
+    if group is _PROGRESS:
+        return _progress_tools.render_text(out)
     return _spending_tools.render_text(out)
 
 
@@ -3844,10 +3861,12 @@ def _unverified_via(turn):
 
 
 def _non_fleet_refusal(name, turn):
-    if _SPENDING.owns(name) and _spending_principal(turn) and turn.get("fenced"):
-        if _SPENDING.is_read(name):
+    _group = _app_group(name)
+    if _group is not None and _spending_principal(turn) and turn.get("fenced"):
+        if _group.is_read(name):
             return None
-        return (f"NOT RUN: {name} changes the spending tracker. After a lookup in this turn, changes wait for the "
+        _what = "the spending tracker" if _group is _SPENDING else "the Progress app"
+        return (f"NOT RUN: {name} changes {_what}. After a lookup in this turn, changes wait for the "
                 f"operator's next words: tell them what you found and ask.")
     if _is_deep(turn):
         if name not in _DEEP_ALLOWED:
@@ -5257,11 +5276,11 @@ def _execute_tool_raw(name, args, user_turns=None):
     if _bucket is not None:
         try:
             _target, _target_args = _spending_target(name, args)
-            _bucket.append({"tool": name, "args": _SPENDING.ledger_args(_target_args) if _target else args})
+            _bucket.append({"tool": name, "args": _app_group(_target).ledger_args(_target_args) if _target else args})
         except Exception:
             pass
 
-    if _SPENDING.owns(name):
+    if _app_group(name) is not None:
         return _spending_execute(name, args, user_turns, _turn)
 
     if name == "knowledge":
@@ -6078,7 +6097,7 @@ def _execute_tool_raw(name, args, user_turns=None):
         if not tool_name:
             return "No tool_name provided."
         if _spending_target(name, args)[0]:
-            # never background work (nested or not): a spending write runs only through its own guard
+            # never background work (nested or not): an app-group write runs only through its own guard
             return f"NOT RUN: {_spending_target(name, args)[0]} is never background work. Call it itself."
         if _current_thread() and _JOBS is not None and not _is_deep(_TEAM_TURN.get()):
             # In an Arturo conversation, background work is a job in the drawer: its step shows live, and its
@@ -10371,6 +10390,7 @@ if __name__ == "__main__":
     except Exception as e:  # noqa: BLE001 — housekeeping must never stop the proxy starting
         log.warning(f"startup pairing sweep failed: {e}")
     _SPENDING.arm()                    # background fetch of the spending group; a down tracker never blocks startup
+    _PROGRESS.arm()                    # the same for progress; a no-op unless ARTURO_PROGRESS_TOOLS=1
     try:
         # Onboarding decided at boot, before a seat can appear (orchestra-builder D-7): an upgrade with
         # evidence is flagged upgrade-inferred, a fresh install is marked a first run.

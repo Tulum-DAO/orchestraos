@@ -40,6 +40,8 @@ import uuid
 
 import numpy as np
 
+from services.arturo import host_page
+
 log = logging.getLogger("relay_live_bridge")
 
 _THREAD_ID_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,200}$")      # call_threads.THREAD_ID_RE
@@ -175,6 +177,9 @@ class RelayLiveSession:
         # Same rule for the host app's page: a frame without `app` means the call is not in one (now).
         self._host = ({"app": msg.get("app"), "route": route, "page": msg.get("page")}
                       if isinstance(msg.get("app"), str) else None)
+        if self._host is not None and self._host["app"] in host_page.NO_PAGE_TEXT_APPS:
+            # Progress: where he is (ids) and nothing the page shows; the gateway writes `host` to disk.
+            self._host = host_page.from_frame(msg)
         self._stamp_page()
 
     def _stamp_page(self):

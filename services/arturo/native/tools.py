@@ -148,9 +148,11 @@ class ProxyExecutor:
 
 class ArturoTools:
     def __init__(self, ledger: ToolLedger, executor=None, spoken_fn=None, clock=time.time,
-                 spawn_per_session=SPAWN_PER_SESSION, spawn_per_day=SPAWN_PER_DAY, spending=None):
+                 spawn_per_session=SPAWN_PER_SESSION, spawn_per_day=SPAWN_PER_DAY, spending=None, apps=()):
         self.ledger = ledger
         self.spending = spending                 # spending_tools.SpendingTools, or None (no spending group)
+        # every app group (agent_app_tools.AgentAppTools: spending, progress): the same rules for each
+        self.apps = tuple(g for g in (spending, *apps) if g is not None)
         self.executor = executor or ProxyExecutor()
         self.spoken_fn = spoken_fn or (lambda conversation_id: "")
         self.user_fn = lambda conversation_id: ""
@@ -184,14 +186,20 @@ class ArturoTools:
     def specs(self, binding):
         out = {n: s for n, s in self.executor.specs(binding.fleet).items()
                if n not in REFUSED_TOOLS and n not in NOT_ON_VOICE and not _KILL_NAME.search(n)}
-        if self.spending is not None and binding.fleet:
-            # private finances: verified fleet/owner callers only. A name the proxy already has is never shadowed.
-            out.update({n: s for n, s in self.spending.specs().items()
+        for group in self.apps if binding.fleet else ():
+            # private apps (finances, Progress): verified fleet/owner callers only. A name the proxy already has is
+            # never shadowed.
+            out.update({n: s for n, s in group.specs().items()
                         if n not in out and not _KILL_NAME.search(n)})
         return out
 
+    def app_of(self, name):
+        """The app group (spending, progress) that owns a tool name, or None."""
+        return next((g for g in self.apps if g.owns(name)), None)
+
     def _spending_read(self, name):
-        return self.spending is not None and self.spending.owns(name) and self.spending.is_read(name)
+        g = self.app_of(name)
+        return g is not None and g.is_read(name)
 
     def fence(self, conversation_id):
         """A tool's text just reached the call (a late result's note): only lookups until the caller speaks (I5)."""
@@ -255,7 +263,7 @@ class ArturoTools:
         if fenced and name not in self.executor.non_fleet and not self._spending_read(name):
             return refuse("FENCED", "After a lookup in this turn, actions wait for Shaw's next words. Tell him what you "
                           "found and ask.")
-        if self.spending is not None and self.spending.owns(name):
+        if self.app_of(name) is not None:
             return self._spending_execute(binding, tool_call_id, name, args)
         if name in SPAWN_TOOLS:
             why = self._spawn_soft_refusal(binding, args)
@@ -293,22 +301,24 @@ class ArturoTools:
         return result
 
     def _spending_execute(self, binding, tool_call_id, name, args):
-        """One spending tool, at most once per call_id (the ledger). The confirmation scope is this call + principal;
-        the turn is the caller's current turn (new_turn), so a guard's question is answered on a later turn only."""
+        """One app-group tool (spending, progress), at most once per call_id (the ledger). The confirmation scope is
+        this call + principal; the turn is the caller's current turn (new_turn), so a guard's question is answered on
+        a later turn only. The tool-call id goes along as the app's idempotency key (progress_tools P2)."""
+        group = self.app_of(name)
         conv = binding.conversation_id
         turn = self._turn_start.get(conv)
 
         live = {}
 
         def effect():
-            live["out"] = self.spending.call(name, args, scope=f"{binding.principal}|{conv}",
-                                             turn_key=("turn", turn), caller_words=self.user_fn(conv))
-            # The ledger row keeps no amount, merchant, note or date: arg keys and the outcome only (G6). A repeated
-            # call_id gets this stored stub back; the model already has the full result from the first run.
-            return self.spending.ledger_result(live["out"]), None
+            live["out"] = group.call(name, args, scope=f"{binding.principal}|{conv}",
+                                     turn_key=("turn", turn), caller_words=self.user_fn(conv), call_id=tool_call_id)
+            # The ledger row keeps no amount, merchant, note, answer or date: arg keys and the outcome only (G6). A
+            # repeated call_id gets this stored stub back; the model already has the full result from the first run.
+            return group.ledger_result(live["out"]), None
 
         result, dup = self.ledger.run_once_external(tool_call_id, conv, binding.principal, name,
-                                                    self.spending.ledger_args(args), effect)
+                                                    group.ledger_args(args), effect)
         self._fenced.add(conv)
         self.trace.append({"call_id": tool_call_id, "name": name, "decision": "duplicate" if dup else "executed",
                            "ok": result.get("ok"), "conversation_id": conv})
@@ -364,7 +374,7 @@ class ArturoTools:
                              (conversation_id, since)).fetchall()
         ok = {r["name"] for r in rows if json.loads(r["result_json"]).get("ok")}
         if kind and kind[0] == "action":
-            if kind[1] in SPENDING_BACKS and self.spending is not None and any(self.spending.is_write(n) for n in ok):
+            if kind[1] in SPENDING_BACKS and any(g.is_write(n) for g in self.apps for n in ok):
                 return True
             if kind[1:] == ("message", "ask") and self._gm_reached(conversation_id, since):
                 return True

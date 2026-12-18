@@ -1,0 +1,70 @@
+[
+ {
+  "type": "function",
+  "function": {
+   "name": "get_today",
+   "x-read-only": true,
+   "description": "Today's direction, active action, pending check-ins and score parts. Never journal text.",
+   "parameters": {
+    "type": "object",
+    "properties": {},
+    "additionalProperties": false
+   }
+  }
+ },
+ {
+  "type": "function",
+  "function": {
+   "name": "list_pending",
+   "x-read-only": true,
+   "description": "Check-ins waiting for an answer today, with prompt id and version.",
+   "parameters": {
+    "type": "object",
+    "properties": {
+     "limit": {
+      "type": "integer"
+     }
+    },
+    "additionalProperties": false
+   }
+  }
+ },
+ {
+  "type": "function",
+  "function": {
+   "name": "log_answer",
+   "description": "Record the owner's answer to one check-in. Use only when the owner himself says toward or away.",
+   "parameters": {
+    "type": "object",
+    "properties": {
+     "prompt_id": {
+      "type": "string"
+     },
+     "choice": {
+      "type": "string",
+      "enum": [
+       "toward",
+       "away"
+      ]
+     },
+     "note": {
+      "type": "string"
+     },
+     "expected_version": {
+      "type": "integer"
+     },
+     "idempotency_key": {
+      "type": "string",
+      "description": "Unique per logical write; reuse it on retry."
+     }
+    },
+    "required": [
+     "prompt_id",
+     "choice",
+     "idempotency_key"
+    ],
+    "additionalProperties": false
+   }
+  }
+ }
+]
