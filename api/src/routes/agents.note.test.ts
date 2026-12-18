@@ -33,5 +33,5 @@ test('the route forwards the note with its key and never with write_in or dismis
   const src = readFileSync(new URL('./agents.ts', import.meta.url), 'utf8');
   assert.match(src, /\.\.\.\(note \? \{ note \} : \{\}\)/);
   assert.match(src, /a note goes with a key, not with write_in or dismiss/);
-  assert.match(src, /AbortSignal\.timeout\(note \? 30000 : 10000\)/);
+  assert.match(src, /AbortSignal\.timeout\(note \? 25000 : 10000\)/);
 });

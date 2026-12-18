@@ -135,15 +135,23 @@ CAP_ASK = [
 def test_the_capture_response_is_structured_but_the_stored_walk_is_not(box, monkeypatch):
     monkeypatch.setattr(MS, "overlay_from_log",
                         lambda s, m: MS.overlay(m, copy.deepcopy(CAP_ASK)) if s == CAP_SESSION else False)
+    from approval_schema import ApprovalStore
+    handed = []
+    real_hydrate = ApprovalStore.hydrate_menu
+
+    def hydrate(self, session, walk, *a, **kw):
+        handed.append((walk, copy.deepcopy(walk)))        # the walk object, and what it held when handed over
+        return real_hydrate(self, session, walk, *a, **kw)
+    monkeypatch.setattr(ApprovalStore, "hydrate_menu", hydrate)
     status, body = read(box)
     assert status == 200 and body["structured"] is True
     assert [p["question"] for p in body["parts"]] == [q["question"] for q in CAP_ASK]
     assert [p["tab_label"] for p in body["parts"]] == ["Colour", "Sizes", "Finish"]
     assert body["parts"][1]["options"][1]["detail"] == "A3."
-    stored = rows(box)[0]["menu"]
-    # the row's own hydrate overlay is what the Approvals card shows; here the walk handed to the store is checked:
-    # no part of it was rewritten in place by the response's overlay
-    assert stored.get("parts") and all(p.get("question") for p in stored["parts"])
+    # the walk handed to the store is never rewritten afterwards by the response's overlay (hydrate_menu lays the row's
+    # own overlay on its own copy)
+    assert handed and all(walk == snap for walk, snap in handed)
+    assert [p["question"] for p in handed[0][0]["parts"]] == ["Which colour? (a)", "Which sizes? (a)", "Which finish? (a)"]
 
 
 def test_the_capture_response_falls_back_to_the_walk(box, monkeypatch):
@@ -224,7 +232,7 @@ NOTE = "Keep the logs short, it's for the 7am check \"only\" 👍🏽"
 
 def test_a_pick_with_a_note_rides_the_note_replay_never_a_bare_digit(keyed, tmp_path):
     status, body = _pick({"key": "1", "note": NOTE, "expect": {"question": FULL_Q}})
-    assert status == 200 and body == {"ok": True, "sent": "1", "note_len": len(NOTE)}
+    assert status == 200 and body == {"ok": True, "sent": "1", "note_len": len(NOTE), "note_seen": True}
     assert keyed["note"] == [(SESSION, "1", NOTE, PANE_Q)] and keyed["tmux"] == []
     assert keyed["resolved"] == 1
     row = json.loads((tmp_path / "menu-answers.jsonl").read_text().splitlines()[-1])
@@ -263,3 +271,34 @@ def test_a_note_the_field_cannot_take_is_refused_before_any_key(keyed, payload, 
 def test_a_note_for_a_different_menu_is_refused_like_any_pick(keyed):
     status, body = _pick({"key": "1", "note": NOTE, "expect": {"question": "Some other question?"}})
     assert status == 409 and body["reason"] == "instance_mismatch" and keyed["note"] == []
+
+
+def test_note_seen_false_is_passed_through(keyed):
+    keyed["result"] = (True, {"attempts": 1, "note": True, "note_seen": False})
+    status, body = _pick({"key": "1", "note": NOTE})
+    assert status == 200 and body["note_seen"] is False
+
+
+@pytest.mark.parametrize("change", [
+    lambda st: st.update(instance=None),                                        # no structured match: no notes flag
+    lambda st: st["menu"].update(part_count=2),                                  # a multi-part menu
+])
+def test_a_note_where_no_card_would_take_one_is_409_with_nothing_typed(keyed, screen, change):
+    change(screen)
+    status, body = _pick({"key": "1", "note": NOTE})
+    assert status == 409 and body["reason"] == "notes_unsupported" and body["not_sent"]
+    assert keyed["note"] == [] and keyed["tmux"] == []
+
+
+def test_a_note_on_option_2_without_a_preview_is_refused(keyed, screen):
+    screen["menu"]["options"].insert(2, {"n": "3", "label": "Plain"})
+    screen["menu"]["options"][3]["n"] = "4"
+    status, body = _pick({"key": "3", "note": NOTE})
+    assert status == 409 and keyed["note"] == []
+
+
+def test_a_note_still_needs_the_confirm_and_a_lone_surrogate_is_refused(keyed):
+    resp = asyncio.run(G.handle_agent_key(_KeyReq({"session": SESSION, "key": "1", "note": NOTE})))
+    assert resp.status == 428 and keyed["note"] == []
+    status, body = _pick({"key": "1", "note": "half \ud800 pair"})
+    assert status == 400 and keyed["note"] == []

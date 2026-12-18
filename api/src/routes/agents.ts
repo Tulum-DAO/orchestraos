@@ -1141,8 +1141,9 @@ async function gatewayKey(session: string, key: string, confirm: boolean, expect
     headers: { 'Authorization': `Bearer ${token}`, 'Content-Type': 'application/json', 'X-Actor': actor },
     body: JSON.stringify({ session, key, confirm, ...(expect ? { expect } : {}), ...(answer ? { answer } : {}), ...(text ? { text } : {}),
       ...(note ? { note } : {}) }),
-    // a note is replayed step by step (arrows, n, the words, Enter, each verified): give it longer than a digit
-    signal: AbortSignal.timeout(note ? 30000 : 10000),
+    // a note is replayed step by step (arrows, n, the words, Enter, each verified): longer than a digit, and under the
+    // dashboard proxy's 30 s idle timeout so the person sees this answer, not a proxy error
+    signal: AbortSignal.timeout(note ? 25000 : 10000),
   });
   const body: any = await resp.json().catch(() => ({}));
   return { status: resp.status, body };

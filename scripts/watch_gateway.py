@@ -6488,7 +6488,7 @@ def note_is_one_line(note):
     import unicodedata
     if not isinstance(note, str) or not note.strip():
         return False
-    return not any(unicodedata.category(c) in ("Cc", "Zl", "Zp") for c in note)
+    return not any(unicodedata.category(c) in ("Cc", "Cs", "Zl", "Zp") for c in note)   # Cs: tmux cannot type it
 
 
 def menu_resume_note(session, key, note, expect_question=None):
@@ -13002,7 +13002,8 @@ async def handle_agent_key(request):
         if not isinstance(menu, dict):
             return _json({"ok": False, "reason": "menu_gone", "error": "menu no longer on screen"},
                          status=409)
-        seen_ok, seen_reason = _could_have_seen(request, session, menu, expect_key=_expect)
+        seen_ok, seen_reason = await asyncio.get_event_loop().run_in_executor(  # may read the agent's log
+            None, lambda: _could_have_seen(request, session, menu, expect_key=_expect))
         if not seen_ok:
             return _json({"ok": False, "reason": seen_reason,
                           "error": _COULD_NOT_HAVE_SEEN[seen_reason]}, status=409)
@@ -13213,7 +13214,8 @@ async def handle_agent_key(request):
     # three-phase (digit -> literal text -> Enter) — never a bare digit that
     # strands an open TUI field (the operator live-finding 07:27).
     menu = stamp_input_kinds(dict(st["pending_menu"]))
-    seen_ok, seen_reason = _could_have_seen(request, session, menu, expect_key=_expect)
+    seen_ok, seen_reason = await asyncio.get_event_loop().run_in_executor(      # may read the agent's log
+        None, lambda: _could_have_seen(request, session, menu, expect_key=_expect))
     if not seen_ok:
         return _json({"ok": False, "reason": seen_reason,
                       "error": _COULD_NOT_HAVE_SEEN[seen_reason]}, status=409)
@@ -13245,6 +13247,14 @@ async def handle_agent_key(request):
         # as this option's notes field refuses BEFORE anything is typed: the person is told plainly and taps again.
         if not opt or opt.get("input_kind") in ("free_text", "chat"):
             return _json({"ok": False, "error": "a note goes with one of the options"}, status=400)
+        # Only where a card takes one (menu_structured stamps notes:true): a preview option on a single-question menu.
+        # On a multi-part menu Enter would move to the next part, and the replay could read that as done.
+        sm = await asyncio.get_event_loop().run_in_executor(None, _structured_menu, session, menu)
+        sopt = next((o for o in ((sm or {}).get("options") or []) if isinstance(o, dict) and o.get("n") == key), None)
+        if (menu.get("part_count") or 1) > 1 or not sopt or sopt.get("notes") is not True:
+            from approval_resume import NOTE_NOT_SENT
+            return _json({"ok": False, "reason": "notes_unsupported", "not_sent": NOTE_NOT_SENT,
+                          "error": "This option takes no note here. Nothing was typed."}, status=409)
         ok, info = await asyncio.get_event_loop().run_in_executor(
             None, menu_resume_note, session, key, note, menu.get("question"))
         if ok:
@@ -13253,7 +13263,8 @@ async def handle_agent_key(request):
                 _ast = ApprovalStore(); _ast.migrate(); _ast.resolve_pending_menus_for_session(session)
             except Exception as _re:  # noqa: BLE001 — the pick + note landed
                 print(f"[watch_gateway] note pick: mirror resolve failed ({session}): {_re}", file=sys.stderr)
-            return _json({"ok": True, "sent": key, "note_len": len(note)})
+            # note_seen: the note was read on screen before Enter (False = the pick landed; the note is unconfirmed)
+            return _json({"ok": True, "sent": key, "note_len": len(note), "note_seen": bool(info.get("note_seen"))})
         reason = info.get("reason") or "unknown"
         if reason in ("unverified_focus", "no_notes_field", "notes_unsupported"):     # nothing was typed
             from approval_resume import NOTE_NOT_SENT
