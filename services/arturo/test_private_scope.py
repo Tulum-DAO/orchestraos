@@ -77,6 +77,26 @@ def test_the_call_marker_holds_ids_only_with_mode_600_and_prunes_old_entries(tmp
     assert ps.journal_id("conv-1").startswith("vc_client_") and len(ps.journal_id("conv-1")) == 22
 
 
+def test_a_marker_outlives_a_late_call_ended_post_by_days(tmp_path):
+    # iOS can post call-ended late (offline queue, retry): a pruned marker would let that post write the words.
+    p = str(tmp_path / "private-calls.json")
+    ps.mark_calls(["vc_client_old"], "tool", path=p, now=1_000.0)
+    ps.mark_calls(["vc_client_new"], "app", path=p, now=1_000.0 + 3 * 24 * 3600)
+    assert ps.call_marked(["vc_client_old"], path=p)
+    assert ps.MARKER_KEEP_S >= 7 * 24 * 3600
+
+
+def test_one_private_app_list_lives_in_host_page_and_private_scope_reads_it(monkeypatch):
+    from services.arturo import host_page
+    monkeypatch.delenv(host_page.PRIVATE_APPS_ENV, raising=False)
+    assert host_page.private_apps() == frozenset({"progress"}) == ps.apps()
+    monkeypatch.setenv(host_page.PRIVATE_APPS_ENV, "progress, fin")
+    assert host_page.private_apps() == frozenset({"progress", "fin"}) == ps.apps()
+    assert ps.APPS_ENV == host_page.PRIVATE_APPS_ENV
+    monkeypatch.setattr(host_page, "private_apps", lambda: frozenset({"only-this"}))
+    assert ps.private_app("only-this") and not ps.private_app("progress")
+
+
 def test_strip_words_keeps_numbers_and_ids_and_drops_anything_said():
     rep = {"conversation_id": "conv-1", "billed_s": 12.5, "ok": True, "claims": [["I saved it for you", None]],
            "last_ask": "mark it away", "model": "gpt-live-1.1", "nested": {"said": "two words", "n": 3}}

@@ -19,10 +19,9 @@ import os
 import threading
 import time
 
-APPS_ENV = "ARTURO_PRIVATE_APPS"
+APPS_ENV = "ARTURO_PRIVATE_APPS"        # read by host_page.private_apps(), the one list
 TOOL_PREFIXES_ENV = "ARTURO_PRIVATE_TOOL_PREFIXES"
 TTL_ENV = "ARTURO_PRIVATE_TTL_S"
-DEFAULT_APPS = "progress"
 DEFAULT_TOOL_PREFIXES = "progress_"
 DEFAULT_TTL_S = 2 * 3600.0
 HISTORY_MAX = 40                     # turns kept per private conversation (the brain sees the last few)
@@ -33,7 +32,8 @@ def _csv(env, default):
 
 
 def apps():
-    return frozenset(_csv(APPS_ENV, DEFAULT_APPS))
+    from services.arturo import host_page
+    return host_page.private_apps()
 
 
 def tool_prefixes():
@@ -206,7 +206,7 @@ def purge_turn(unified_path, live_path, cid, since, user_text=None, now=None):
 # private in the others (its journal, its gm digest, its card). They share this file: journal ids only, never words.
 #   {"<journal id vc_client_<sha1(conv)[:12]> or a call id>": {"since": <epoch>, "why": "app"|"tool"}}
 MARKER_ENV = "ARTURO_PRIVATE_CALLS_FILE"
-MARKER_KEEP_S = 24 * 3600.0
+MARKER_KEEP_S = 7 * 24 * 3600.0      # iOS can post call-ended days late (offline queue, retry)
 
 
 def marker_path():
