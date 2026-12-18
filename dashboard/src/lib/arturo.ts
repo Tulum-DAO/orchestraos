@@ -30,7 +30,10 @@ export interface ScreenCardAnswer { card: string; picks: string[]; words?: strin
 export interface ArturoReply { answer?: { picks?: string[]; words?: string }; answer_card?: ScreenCardAnswer; replayed?: boolean; turn_id?: string; resumed?: boolean; switch?: boolean; onboarding_conversation?: string; choices?: ChoiceCard; pair_card?: PairCard; paired?: string[]; onboarding?: { done: boolean }; operator?: OperatorFacts; ok: boolean; status?: number; reply_text?: string; conversation_id?: string; brain?: ArturoBrain; tools_called?: string[]; spawned?: string[]; error?: string; detail?: unknown; provider?: string; model?: string; reason?: string; field?: string }
 export interface ArturoContext { route: string; entityKind?: string; entityId?: string; hint?: string;
   /** The cards on screen (lib/screenCards.ts screenPayload): the focused card in full, the rest one line each. */
-  cards?: import('./screenCards').ScreenPayload }
+  cards?: import('./screenCards').ScreenPayload;
+  /** Arturo used from inside another app (lib/arturoHost.ts): that app, the pane's own route (`route` is then the host
+   *  page's), and what the host page shows. Absent in the dashboard itself. */
+  app?: string; widgetRoute?: string; page?: { title?: string; summary?: string } }
 export interface RuntimeRow { id: string; label?: string; cli?: string; installed: boolean; authed: boolean | 'unverified'; auth_reason?: string | null }
 
 export function contextLine(ctx?: ArturoContext | null): string {

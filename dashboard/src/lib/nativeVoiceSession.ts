@@ -120,8 +120,13 @@ export class NativeVoiceSession implements CallSession {
         else this.cb.onPartial?.(e.text, e.who);
       }
     };
-    const sendContext = (route: string) => {
-      const f = contextFrame(route);
+    // The page as last reported (the start page until a change): a change before the server's `state` is kept and
+    // sent with it, not lost. `host`: the app Arturo is used from (lib/arturoHost.ts), whose page is the context.
+    let want: { route: string; host: VoiceSessionStartOptions['host'] } = { route: opts.route, host: opts.host ?? null };
+    const sendContext = (route: string, host?: VoiceSessionStartOptions['host']) => {
+      want = { route, host: host ?? null };
+      if (!wentLive) return;
+      const f = contextFrame(route, host ?? null);
       if (!f || f === lastContext || ws.readyState !== WebSocket.OPEN) return;
       lastContext = f;
       try { ws.send(f); } catch { /* closing */ }
@@ -191,7 +196,7 @@ export class NativeVoiceSession implements CallSession {
               this.setState('live');
               if (convId) this.cb.onConnected?.(convId);
             }
-            sendContext(opts.route);
+            sendContext(want.route, want.host);
           }
           return;
         case 'transcript': case 'audio_end': {
@@ -271,11 +276,11 @@ export class NativeVoiceSession implements CallSession {
     };
   }
 
-  private contextSender: ((route: string) => void) | null = null;
+  private contextSender: ((route: string, host?: VoiceSessionStartOptions['host']) => void) | null = null;
   private hangupHook: (() => void) | null = null;
 
   sendContext(opts: VoiceSessionStartOptions): void {
-    this.contextSender?.(opts.route);
+    this.contextSender?.(opts.route, opts.host);
   }
 
   setMuted(muted: boolean): void {
