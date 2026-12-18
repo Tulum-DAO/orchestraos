@@ -38,3 +38,31 @@ def test_a_bad_page_is_ignored(tmp_path, monkeypatch):
     assert not sp.exists()
     G._record_web_call_surface("/", "garbage")
     assert json.loads(sp.read_text())["current"]["focused"] is None
+
+
+# ---- a private call (services/arturo/private_scope.py) keeps no page sidecar ---------------------------------------
+def test_a_private_call_keeps_no_sidecar_but_the_screen_still_reads(tmp_path, monkeypatch):
+    import os
+    import pytest
+    PS = pytest.importorskip("services.arturo.private_scope")
+    sp = _paths(tmp_path, monkeypatch)
+    monkeypatch.setattr(G, "_SURFACE_PRIVATE_CONVS", {})
+    cid = "00000000-0000-4000-8000-0000000000cc"
+    PS.mark_calls([cid, PS.journal_id(cid)], "app")
+    assert G._record_web_call_surface("/agents", "agents:ops-1", cid)
+    assert json.loads(sp.read_text())["current"]["route"] == "/agents"     # the live screen readout is unchanged
+    assert not list((tmp_path / "voice-calls").glob("vc_client_*.surface.jsonl"))
+    os.unlink(PS.marker_path())                                              # private stays private for the call
+    G._record_web_call_surface("/agents", "agents:ops-1", cid)
+    assert not list((tmp_path / "voice-calls").glob("vc_client_*.surface.jsonl"))
+
+
+def test_an_unreadable_marker_writes_no_sidecar(tmp_path, monkeypatch):
+    import os
+    import pytest
+    PS = pytest.importorskip("services.arturo.private_scope")
+    _paths(tmp_path, monkeypatch)
+    monkeypatch.setattr(G, "_SURFACE_PRIVATE_CONVS", {})
+    os.mkdir(PS.marker_path())
+    G._record_web_call_surface("/agents", "agents:ops-1", "00000000-0000-4000-8000-0000000000dd")
+    assert not list((tmp_path / "voice-calls").glob("vc_client_*.surface.jsonl"))

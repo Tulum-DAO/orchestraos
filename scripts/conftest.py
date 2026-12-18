@@ -133,3 +133,11 @@ def _notify_policy_hermetic(monkeypatch, tmp_path_factory):
     empty = tmp_path_factory.mktemp("notify-prefs")
     monkeypatch.setattr(notify_policy, "_data_dir", lambda: empty)
     monkeypatch.setattr(notify_policy, "_config", lambda: {"operator": {"id": "operator", "timezone": ""}})
+
+
+# The private-call marker (services/arturo/private_scope.py): the gateway's call-ended writer and page sidecar read it.
+# Without this a test would read (and on a corrupt file, repair) the box's own state/arturo/private-calls.json. Each
+# test gets its own empty one; a test of the marker itself sets ARTURO_PRIVATE_CALLS_FILE again.
+@pytest.fixture(autouse=True)
+def _private_marker_hermetic(monkeypatch, tmp_path_factory):
+    monkeypatch.setenv("ARTURO_PRIVATE_CALLS_FILE", str(tmp_path_factory.mktemp("private-marker") / "private-calls.json"))

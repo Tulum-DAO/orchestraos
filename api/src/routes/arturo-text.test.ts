@@ -198,3 +198,13 @@ test('no brain field stays absent, so the thread keeps the brain it remembers', 
   await post(deps, { text: 'hi', conversation_id: 'c' });
   assert.ok(!('brain' in sent[0].body));
 });
+
+test('a turn from inside a private app carries private:true to the gateway; anything but true is no flag', async () => {
+  const { deps, sent } = makeDeps();
+  await post(deps, { text: 'hi', conversation_id: 'c1', private: true });
+  assert.equal(sent[0].body.private, true);
+  for (const flag of ['true', 1, false, null, { a: 1 }]) {
+    await post(deps, { text: 'hi', conversation_id: 'c1', private: flag });
+    assert.equal('private' in sent[sent.length - 1].body, false, `private=${JSON.stringify(flag)} must not ride along`);
+  }
+});
