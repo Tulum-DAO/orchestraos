@@ -216,10 +216,10 @@ def fresh_retry(monkeypatch):
 def test_a_failed_mark_joins_one_retry_worker_and_lands(monkeypatch, fresh_retry):
     calls = []
     ok = [False]
-    monkeypatch.setattr(ps, "mark_calls", lambda ids, why: calls.append(list(ids)) or ok[0])
+    monkeypatch.setattr(ps, "mark_calls", lambda ids, why, path=None: calls.append(list(ids)) or ok[0])
     for _ in range(5):                                       # a private call marks on every turn
         assert ps.mark_calls_sure(["vc_client_r", "conv-r"], "app") is False
-    assert len(fresh_retry) == 1 and set(ps._PENDING) == {"vc_client_r", "conv-r"}
+    assert len(fresh_retry) == 1 and {i for _p, i in ps._PENDING} == {"vc_client_r", "conv-r"}
     assert len(calls) == 3                                    # later turns wait for the worker, no inline marks
     ok[0] = True
     assert ps._retry_pass() == 0 and ps._PENDING == {}
@@ -229,7 +229,7 @@ def test_a_failed_mark_joins_one_retry_worker_and_lands(monkeypatch, fresh_retry
 
 def test_a_mark_waiting_past_the_retry_window_is_given_up(monkeypatch, fresh_retry, caplog):
     import logging
-    monkeypatch.setattr(ps, "mark_calls", lambda ids, why: False)
+    monkeypatch.setattr(ps, "mark_calls", lambda ids, why, path=None: False)
     lg = logging.getLogger("t-retry")
     ps.mark_calls_sure(["vc_client_g"], "app", lg)
     assert ps._retry_pass(now=ps.time.monotonic() + ps.MARK_RETRY_FOR_S + 1) == 0

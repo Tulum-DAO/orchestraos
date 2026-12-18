@@ -403,14 +403,14 @@ def mark_calls(ids, why, path=None, now=None):
 MARK_RETRY_S, MARK_RETRY_FOR_S = 5.0, 24 * 3600.0
 RECORDED_S = 60.0                    # an id this process marked is not marked again inline for this long
 _SURE_MU = threading.Lock()
-_RECORDED = {}                       # id -> monotonic time this process last recorded it
-_PENDING = {}                        # id -> [why, monotonic first failure, log]: the ONE retry worker's queue
+_RECORDED = {}                       # (marker path, id) -> monotonic time this process last recorded it there
+_PENDING = {}                        # (marker path, id) -> [why, monotonic first failure, log]: the ONE worker's queue
 _WORKER = [None]
 
 
-def _note_recorded(ids, now):
+def _note_recorded(ids, now, path):
     for i in ids:
-        _RECORDED[i] = now
+        _RECORDED[(path, i)] = now
     for k in [k for k, t in _RECORDED.items() if now - t >= RECORDED_S]:
         _RECORDED.pop(k, None)
 
@@ -423,16 +423,17 @@ def mark_calls_sure(ids, why, log=None, tries=3):
     ids = [i for i in ids if isinstance(i, str) and i]
     if not ids:
         return False
+    path = marker_path()
     with _SURE_MU:
         now = time.monotonic()
-        if all(now - _RECORDED.get(i, -RECORDED_S) < RECORDED_S for i in ids):
+        if all(now - _RECORDED.get((path, i), -RECORDED_S) < RECORDED_S for i in ids):
             return True
-        if all(i in _PENDING for i in ids):
+        if all((path, i) in _PENDING for i in ids):
             return False
     for n in range(tries):
-        if mark_calls(ids, why):
+        if mark_calls(ids, why, path=path):
             with _SURE_MU:
-                _note_recorded(ids, time.monotonic())
+                _note_recorded(ids, time.monotonic(), path)
             return True
         time.sleep(0.05 * (n + 1))
     if log is not None:
@@ -440,7 +441,7 @@ def mark_calls_sure(ids, why, log=None, tries=3):
     with _SURE_MU:
         now = time.monotonic()
         for i in ids:
-            _PENDING.setdefault(i, [why, now, log])
+            _PENDING.setdefault((path, i), [why, now, log])
         if _WORKER[0] is None or not _WORKER[0].is_alive():
             _WORKER[0] = threading.Thread(target=_retry_worker, daemon=True, name="private-mark-retry")
             _WORKER[0].start()
@@ -452,23 +453,23 @@ def _retry_pass(now=None):
     than MARK_RETRY_FOR_S is given up with an ERROR. Returns how many are still pending."""
     now = time.monotonic() if now is None else now
     with _SURE_MU:
-        snap = {i: list(v) for i, v in _PENDING.items()}
-    for i, (why, at, log) in list(snap.items()):
+        snap = {k: list(v) for k, v in _PENDING.items()}
+    for k, (why, at, log) in list(snap.items()):
         if now - at >= MARK_RETRY_FOR_S:
             with _SURE_MU:
-                _PENDING.pop(i, None)
-            snap.pop(i)
+                _PENDING.pop(k, None)
+            snap.pop(k)
             if log is not None:
-                log.error(f"PRIVATE-MARK-GAVE-UP ids={[i]}")
+                log.error(f"PRIVATE-MARK-GAVE-UP ids={[k[1]]}")
     groups = {}
-    for i, (why, _at, log) in snap.items():
-        groups.setdefault(why, ([], log))[0].append(i)
-    for why, (ids, log) in groups.items():
-        if mark_calls(ids, why):
+    for (path, i), (why, _at, log) in snap.items():
+        groups.setdefault((path, why), ([], log))[0].append(i)
+    for (path, why), (ids, log) in groups.items():
+        if mark_calls(ids, why, path=path):
             with _SURE_MU:
                 for i in ids:
-                    _PENDING.pop(i, None)
-                _note_recorded(ids, time.monotonic())
+                    _PENDING.pop((path, i), None)
+                _note_recorded(ids, time.monotonic(), path)
             if log is not None:
                 log.info(f"PRIVATE-MARK retried ok ids={ids}")
     with _SURE_MU:
