@@ -94,6 +94,10 @@ class ProgressTools(_app.AgentAppTools):
             return self._out(False, name, "Those arguments weren't understood.", error="BAD_ARGUMENTS")
         body = {k: v for k, v in args.items() if k != IDEMPOTENCY_ARG}         # never the model's own key
         if t.get("keyed"):
+            if not call_id and (scope is None or turn_key is None):
+                # no call id, conversation or caller words to key it on: a fixed key would replay an old receipt
+                return self._out(False, name, "I can't save that safely from here; nothing was changed.",
+                                 error="NO_KEY")
             body[IDEMPOTENCY_ARG] = (_key("call", call_id) if call_id else
                                      _key(scope, turn_key, t["remote"], body))
         status, data = self._post(t["remote"], body)

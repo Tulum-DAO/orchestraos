@@ -108,7 +108,9 @@ class AgentAppTools:
     @classmethod
     def enabled(cls):
         v = os.environ.get(cls.ENABLE_ENV)
-        return cls.DEFAULT_ENABLED if v is None else v != "0"
+        if v is None:
+            return cls.DEFAULT_ENABLED
+        return v != "0" if cls.DEFAULT_ENABLED else v == "1"     # a default-off group needs exactly "1"
 
     @classmethod
     def base_url(cls):

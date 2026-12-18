@@ -274,3 +274,19 @@ def test_a_model_made_key_never_reaches_a_tool_that_takes_none(PG, app):
     assert out.startswith("One check-in is waiting")
     (_, _, _, body), = app.posts("list_pending")
     assert body == {}
+
+
+@pytest.mark.parametrize("env", ["", "yes", "true"])
+def test_only_exactly_1_turns_the_group_on(P, app, monkeypatch, env):
+    monkeypatch.setenv(pt.ENABLE_ENV, env)
+    g = pt.ProgressTools(clock=Clock()).arm(background=False)
+    assert not g.armed and g.names() == set() and app.requests == []
+
+
+def test_a_keyed_write_with_no_conversation_or_words_is_refused_not_given_a_fixed_key(PG, app):
+    g = PG._PROGRESS
+    for scope, turn_key in ((None, "t1"), ("fleet|c1", None), (None, None)):
+        out = g.call("progress_log_answer", {"prompt_id": "pr_15", "choice": "away"}, scope=scope, turn_key=turn_key)
+        assert out["ok"] is False and out["error"] == "NO_KEY"
+    assert app.posts("log_answer") == []
+    assert g.call("progress_list_pending", {}, scope=None, turn_key=None)["ok"]     # a read needs no key
