@@ -304,15 +304,51 @@ def call_marked(ids, path=None):
 
 
 _TOKEN_MAX = 64
+# A private call's report keeps only what is KNOWN to be telemetry, by key (an allowlist; anything else goes, even a
+# single word, a number or a flag: "mood": "anxious", "weight": 82.4, "took_it": true are the caller's words).
+REPORT_TOKEN_KEYS = frozenset({"conversation_id", "call_id", "thread_id", "task_id", "name", "tool", "model",
+                               "live_model", "close_reason", "start", "decision", "error", "outcome", "status",
+                               "principal", "device", "mode", "why", "kind", "source", "chat", "brain", "runtime",
+                               "guard"})
+REPORT_NUMBER_SUFFIXES = ("_s", "_ms", "_usd", "_tokens", "_frames", "_hits", "_count", "_at", "_n")
+REPORT_NUMBER_KEYS = frozenset({"frames", "stalls", "forced_barges", "feed_sent", "budget"})
+REPORT_FLAG_KEYS = frozenset({"ok", "private", "backend_rejected", "backend_fallback", "no_input", "dup", "short",
+                              "reread", "started", "ended"})
 
 
-def strip_words(obj):
-    """A report with every string that could be words removed: numbers, booleans, None and short single tokens (ids,
-    reasons, model names) stay; anything with a space or longer goes. For a private call's report (S1)."""
+def _keep_scalar(key, v):
+    if v is None:
+        return True
+    if isinstance(v, bool):
+        return key in REPORT_FLAG_KEYS
+    if isinstance(v, (int, float)):
+        return key in REPORT_NUMBER_KEYS or key.endswith(REPORT_NUMBER_SUFFIXES)
+    if isinstance(v, str):
+        return key in REPORT_TOKEN_KEYS and len(v) <= _TOKEN_MAX and not any(c.isspace() for c in v)
+    return False
+
+
+def strip_words(obj, key=""):
+    """A private call's report with only known telemetry left (ids, timings, counts, known flags), by key; a dict or
+    list that is left empty goes too. For a private call's report (S1)."""
     if isinstance(obj, dict):
-        return {k: strip_words(v) for k, v in obj.items()
-                if not (isinstance(v, str) and (len(v) > _TOKEN_MAX or any(c.isspace() for c in v)))}
+        out = {}
+        for k, v in obj.items():
+            if isinstance(v, (dict, list, tuple)):
+                v = strip_words(v, str(k))
+                if v:
+                    out[k] = v
+            elif _keep_scalar(str(k), v):
+                out[k] = v
+        return out
     if isinstance(obj, (list, tuple)):
-        return [strip_words(v) for v in obj
-                if not (isinstance(v, str) and (len(v) > _TOKEN_MAX or any(c.isspace() for c in v)))]
-    return obj
+        out = []
+        for v in obj:
+            if isinstance(v, (dict, list, tuple)):
+                v = strip_words(v, key)
+                if v:
+                    out.append(v)
+            elif v is not None and _keep_scalar(key, v):
+                out.append(v)
+        return out
+    return obj if _keep_scalar(key, obj) else None

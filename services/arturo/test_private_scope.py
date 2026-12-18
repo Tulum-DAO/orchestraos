@@ -99,10 +99,22 @@ def test_one_private_app_list_lives_in_host_page_and_private_scope_reads_it(monk
 
 def test_strip_words_keeps_numbers_and_ids_and_drops_anything_said():
     rep = {"conversation_id": "conv-1", "billed_s": 12.5, "ok": True, "claims": [["I saved it for you", None]],
-           "last_ask": "mark it away", "model": "gpt-live-1.1", "nested": {"said": "two words", "n": 3}}
+           "last_ask": "mark it away", "model": "gpt-live-1.1", "nested": {"said": "two words", "frames": 3}}
     out = ps.strip_words(rep)
-    assert out == {"conversation_id": "conv-1", "billed_s": 12.5, "ok": True, "claims": [[None]],
-                   "model": "gpt-live-1.1", "nested": {"n": 3}}
+    assert out == {"conversation_id": "conv-1", "billed_s": 12.5, "ok": True, "model": "gpt-live-1.1",
+                   "nested": {"frames": 3}}
+
+
+def test_strip_words_drops_single_words_numbers_and_flags_it_does_not_know():
+    said = {"mood": "anxious", "med": "sertraline", "weight": 82.4, "took_it": True, "steps": 4}
+    rep = {"conversation_id": "conv-1", "tool_calls": [{"name": "progress_log", "args": said, "ok": True}],
+           **said, "reason": "the caller said bye", "close_reason": "hangup", "uplink": {"stalls": 2, "audio_s": 9.5}}
+    out = ps.strip_words(rep)
+    blob = json.dumps(out)
+    for w in ("anxious", "sertraline", "82.4", "took_it", "mood", "med", "weight", "steps", "bye"):
+        assert w not in blob
+    assert out["tool_calls"] == [{"name": "progress_log", "ok": True}] and out["close_reason"] == "hangup"
+    assert out["uplink"] == {"stalls": 2, "audio_s": 9.5}
 
 
 def test_a_deleted_chat_leaves_the_call_trace_and_the_service_log_too(tmp_path):

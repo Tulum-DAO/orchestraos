@@ -385,8 +385,8 @@ class ToolRunner:
         app_of = getattr(self.tools, "app_of", None)
         if app_of is None:                       # a tools stand-in with only the spending group
             spending = getattr(self.tools, "spending", None)
-            return name in HOLD_TOOLS or (spending is not None and spending.owns(name))
-        return name in HOLD_TOOLS or app_of(name) is not None
+            return name in HOLD_TOOLS or (spending is not None and spending.owns(name)) or private_scope.private_tool(name)
+        return name in HOLD_TOOLS or app_of(name) is not None or private_scope.private_tool(name)
 
     def fence(self, conversation_id):
         """A late result was just put into the call: what it says cannot steer an action until the caller speaks."""
@@ -1221,8 +1221,15 @@ class NativeCall:
         the deliveries table (one row per note, at most once per call id) and the Driver sends it as a note; once the
         call ended it becomes a line in the call's thread (_post_after_call)."""
         conv = self.binding.conversation_id
+        private = self._private()
+        if private:
+            # a private call keeps no words on disk (the deliveries table) and posts nothing after it (S1): a
+            # word-free note only. A private app's own tools are never handed over (ToolRunner.holds).
+            text = ""
+            notes = [f"The {name} handed over earlier in this call " + ("finished." if ok else "ended without finishing.")]
         try:
-            notes = self._late_notes(name, ok, text)
+            if not private:
+                notes = self._late_notes(name, ok, text)
         except Exception as e:  # noqa: BLE001 — a stamp/timezone failure must not lose the result
             log.warning(f"native {conv}: the late note for {name} could not be built: {e!r}")
             notes = [f"The {name} you handed over earlier in this call just "
@@ -1233,7 +1240,7 @@ class NativeCall:
                 for i, note in enumerate(notes):
                     self.session.delivery.queue(f"{call_id}#{i}", conv, note)
                 ended = self._ended
-                if ended:
+                if ended and not private:
                     self._post_after_call()
             log.info(f"native {conv}: LATE-RESULT {name} {call_id} ok={ok} "
                      f"{'after the call' if ended else 'queued as a note'}")
@@ -1894,6 +1901,8 @@ def _text_arturo_answer(ask, thread_id, principal):
     body = body or {}
     if status != 200 or body.get("ok") is False or body.get("error"):
         return ""                                   # a failed turn's apology is never posted as an answer
+    if body.get("private"):
+        return ""                                   # it used a private app: nothing is posted or sent (private_scope.py)
     return body.get("reply_text") or ""
 
 

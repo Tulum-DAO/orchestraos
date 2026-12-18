@@ -119,3 +119,58 @@ def test_a_private_tool_never_runs_in_a_turn_where_other_tools_already_ran(tmp_p
     assert t.execute(b, "c2", "progress_get_today", "{}")["error"] == "OWN_TURN" and not t.is_private("conv-n6")
     t.new_turn("conv-n6")
     assert t.execute(b, "c3", "progress_get_today", "{}")["ok"] and t.is_private("conv-n6")
+
+
+def test_a_private_tools_ledger_row_keeps_arg_keys_and_the_outcome_only(tmp_path, marker):
+    t = _tools(tmp_path)
+    class Worded(Fake):
+        def __call__(self, name, args, principal, **k):
+            return f"Logged: {FAKE}"
+    t.executor = Worded()
+    b = t.bind("fleet", "iphone", "conv-n7")
+    out = t.execute(b, "c1", "progress_get_today", json.dumps({"note": FAKE, "mood": "anxious"}))
+    assert out["ok"] and FAKE in out["result"]                       # the model still hears the result in the call
+    rows = t.ledger.calls_for("conv-n7", 12)
+    assert rows and all(FAKE not in r["args_json"] + r["result_json"] for r in rows)
+    assert all("anxious" not in r["args_json"] for r in rows)
+    assert json.loads(rows[0]["args_json"]) == {"arg_keys": ["mood", "note"]}
+    blob = b"".join(p.read_bytes() for p in (tmp_path / "led").rglob("*") if p.is_file())
+    assert FAKE.encode() not in blob and b"anxious" not in blob
+    out2 = t.execute(b, "c1", "progress_get_today", json.dumps({"note": FAKE}))       # a repeated id: the stub
+    assert FAKE not in json.dumps(out2)
+
+
+def test_a_private_tool_is_never_handed_over(tmp_path):
+    runner = srv.ToolRunner.__new__(srv.ToolRunner)
+    runner.tools = types.SimpleNamespace(app_of=lambda name: None)          # the app group switched off
+    assert runner.holds("progress_get_today") and not runner.holds("list_agents")
+
+
+class _Delivery:
+    def __init__(self):
+        self.rows = []
+
+    def queue(self, task_id, conv, note):
+        self.rows.append(note)
+
+
+@pytest.mark.parametrize("ended", [False, True])
+def test_a_late_result_in_a_private_call_keeps_no_words_and_posts_nothing(tmp_path, marker, ended):
+    t = _tools(tmp_path)
+    c = _call(tmp_path, t)
+    t.mark_private("conv-n3", "app")
+    c._late_raw = {}
+    c._ended = ended
+    c.session = types.SimpleNamespace(delivery=_Delivery())
+    c._post_after_call = lambda **k: (_ for _ in ()).throw(AssertionError("nothing is posted for a private call"))
+    assert c._late("t1", "list_agents", True, f"Result: {FAKE}")
+    assert c.session.delivery.rows and all(FAKE not in n for n in c.session.delivery.rows)
+    assert all(FAKE not in json.dumps(v) for v in c._late_raw.values())
+
+
+def test_an_after_call_answer_that_turned_private_is_never_posted(monkeypatch):
+    mod = types.SimpleNamespace(text_turn=lambda *a, **k: (200, {"reply_text": FAKE, "private": True}))
+    monkeypatch.setitem(srv._PROXY, "mod", mod)
+    assert srv._text_arturo_answer("what did I log today?", "web_t1", "fleet") == ""
+    mod.text_turn = lambda *a, **k: (200, {"reply_text": "Two agents are running."})
+    assert srv._text_arturo_answer("who is running?", "web_t1", "fleet") == "Two agents are running."

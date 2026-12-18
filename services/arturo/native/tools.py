@@ -276,12 +276,20 @@ class ArturoTools:
             return refuse("CONFIRM_FIRST", "Stage the choice first (confirm=false), read it back to Shaw, and confirm "
                           "only after he says yes in his next turn.")
 
+        # A private app's tool (or any tool in a private call) keeps arg KEYS and the outcome in the ledger, never its
+        # words; the model still gets the full text for this call (private_scope.py S1).
+        private = private_scope.private_tool(name) or self.is_private(binding.conversation_id)
+        live = {}
+
         def effect():
             text = str(self.executor(name, args, binding.principal, fenced=fenced,
                                      user_turns=[self.user_fn(binding.conversation_id)],
                                      call={"conversation_id": binding.conversation_id,
                                            "thread_id": self.thread_fn(binding.conversation_id)}))
             ok = action_ok(name, text)
+            if private:
+                live["out"] = {"ok": ok, "result": text[:4000]}
+                return {"ok": ok, "outcome": "ok" if ok else "error"}, None
             seat = args.get("session_name") if (name == "spawn_agent" and ok) else None
             # one receipt per spawn: a seat name can be reused (killed last week, spawned again today)
             task_id = f"{seat}#{tool_call_id}" if seat else None
@@ -293,7 +301,8 @@ class ArturoTools:
 
         precheck = (lambda conn: self._spawn_cap_refusal(conn, binding)) if name in SPAWN_TOOLS else None
         result, dup = self.ledger.run_once_external(tool_call_id, binding.conversation_id, binding.principal, name,
-                                                    args, effect, precheck=precheck)
+                                                    {"arg_keys": sorted(args)} if private else args, effect,
+                                                    precheck=precheck)
         if result.get("error") in ("SPAWN_CAP",):
             self.trace.append({"call_id": tool_call_id, "name": name, "decision": "refused", "error": "SPAWN_CAP",
                                "conversation_id": binding.conversation_id})
@@ -301,7 +310,7 @@ class ArturoTools:
         self._fenced.add(binding.conversation_id)        # a result is in this turn now (G1')
         self.trace.append({"call_id": tool_call_id, "name": name, "decision": "duplicate" if dup else "executed",
                            "ok": result.get("ok"), "conversation_id": binding.conversation_id})
-        return result
+        return live.get("out", result)
 
     def _spending_execute(self, binding, tool_call_id, name, args):
         """One app-group tool (spending, progress), at most once per call_id (the ledger). The confirmation scope is
