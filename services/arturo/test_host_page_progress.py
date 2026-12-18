@@ -87,3 +87,17 @@ def test_a_relay_call_frame_hands_the_gateway_ids_only_never_page_text():
     assert route == "/progress/checkin"
     assert kw == {"host": {"app": "progress", "route": "/progress/checkin", "resource_id": "chk_1", "revision": "2"}}
     assert H.surface_host.__name__ and FAKE_LINE not in json.dumps(kw)
+
+
+@pytest.mark.parametrize("rev", ["²", "٣", "12\n", " 3"])
+def test_a_revision_that_is_not_plain_ascii_digits_is_left_out_and_never_crashes(rev):
+    host = H.pick("progress", "/progress/today", {"resource_id": "ok_id", "revision": rev})
+    assert host == {"app": "progress", "route": "/progress/today", "resource_id": "ok_id"}
+
+
+def test_a_trailing_newline_never_slips_an_app_or_an_id_past_the_rules():
+    # "$" matches before a final newline: "progress\n" must not read as some other app that keeps page text
+    assert H.pick("progress\n", "/progress/today", {"summary": FAKE_LINE}) is None
+    assert H.from_frame({"app": "progress\n", "route": "/p", "page": {"summary": FAKE_LINE}}) is None
+    host = H.pick("progress", "/progress/today", {"resource_id": "abc\n", "revision": 2})
+    assert host == {"app": "progress", "route": "/progress/today", "revision": "2"}

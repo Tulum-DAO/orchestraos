@@ -31,7 +31,8 @@ ROUTE_MAX = 200
 TITLE_MAX = 120
 SUMMARY_MAX = 1500
 NATIVE_MAX = 1500            # one session.instructions.append is <= 500 tokens (native protocol._append)
-ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,79}$")
+ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,79}")      # fullmatch: "$" would let a final newline through
+_DIGITS = re.compile(r"[0-9]{1,12}")
 REVISION_MAX = 10 ** 12
 STALE_S = 120                # services/arturo/surface.STALE_S: an older web slot is not "the screen now"
 
@@ -73,10 +74,10 @@ def _ids(*sources):
         if not isinstance(src, dict):
             continue
         rid, rev = src.get("resource_id"), src.get("revision")
-        if "resource_id" not in out and isinstance(rid, str) and ID_RE.match(rid):
+        if "resource_id" not in out and isinstance(rid, str) and ID_RE.fullmatch(rid):
             out["resource_id"] = rid
         if "revision" not in out:
-            if isinstance(rev, str) and rev.isdigit() and len(rev) <= 12:
+            if isinstance(rev, str) and _DIGITS.fullmatch(rev):            # ASCII only: "²".isdigit() is True
                 out["revision"] = str(int(rev))
             elif isinstance(rev, int) and not isinstance(rev, bool) and 0 <= rev <= REVISION_MAX:
                 out["revision"] = str(rev)
@@ -88,7 +89,7 @@ def pick(app, route, page, outer=None):
     frame, route). A bad app slug or a route that is not a path drops the whole record. For a NO-PAGE-TEXT app the
     record is {app, route, resource_id, revision} only (ids from `page`, else from `outer`, the frame or context
     the page sat in); its title and summary are never kept."""
-    if not isinstance(app, str) or not APP_RE.match(app):
+    if not isinstance(app, str) or not APP_RE.fullmatch(app):
         return None
     page = page if isinstance(page, dict) else {}
     route = route if isinstance(route, str) else page.get("route")
