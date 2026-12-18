@@ -210,11 +210,24 @@ def test_call_threads_check_privacy_only_for_lines_it_would_write(tmp_path):
     assert checked == ["relay-p1"]
 
 
-def test_an_unreadable_marker_holds_an_ordinary_journal_and_never_strips_it(C, tmp_path):
-    from services.arturo import inject_retry
+def _unreadable(tmp_path):
+    """A marker that cannot be read now (reading it raises an OSError, like EMFILE); rmdir() makes it readable."""
+    marker = tmp_path / "arturo" / "private-calls.json"
+    marker.mkdir(parents=True)
+    return marker
+
+
+def _recovered(tmp_path, since):
+    """A marker that was corrupt and set aside at `since` (what recover_corrupt writes)."""
     marker = tmp_path / "arturo" / "private-calls.json"
     marker.parent.mkdir(parents=True, exist_ok=True)
-    marker.write_text("{broken")
+    marker.write_text(json.dumps({ps.RECOVERED_KEY: {"since": since, "why": "corrupt"}}))
+    return marker
+
+
+def test_an_unreadable_marker_holds_an_ordinary_journal_and_never_strips_it(C, tmp_path):
+    from services.arturo import inject_retry
+    marker = _unreadable(tmp_path)
     p = _client_journal(C, "conv-held")
     C.finalize_from_client(conv_id="conv-held")
     d = json.loads(p.read_text())
@@ -227,39 +240,33 @@ def test_an_unreadable_marker_holds_an_ordinary_journal_and_never_strips_it(C, t
     finally:
         C._GM_INJECT_ENABLED = monkey_enabled
     assert C._redrive_private_holds() == {p.stem: "held"}             # still unknown: still held
-    marker.unlink()                                                  # readable again: an ordinary call
+    marker.rmdir()                                                   # readable again: an ordinary call
     assert C._redrive_private_holds() == {p.stem: "ordinary"}
     d = json.loads(p.read_text())
     assert FAKE in p.read_text() and "summary" in d and "private_hold" not in d   # finalized as usual now
 
 
 def test_a_held_journal_that_reads_private_later_is_reduced(C, tmp_path):
-    marker = tmp_path / "arturo" / "private-calls.json"
-    marker.parent.mkdir(parents=True, exist_ok=True)
-    marker.write_text("{broken")
+    marker = _unreadable(tmp_path)
     p = _client_journal(C, "conv-held2")
     C.finalize_from_client(conv_id="conv-held2")
-    marker.unlink()
+    marker.rmdir()
     ps.mark_calls([ps.journal_id("conv-held2")], "app")
     assert C._redrive_private_holds() == {p.stem: "private"}
     assert FAKE not in p.read_text() and C._injected == []
 
 
 def test_an_unreadable_marker_never_makes_a_typed_conversation_private_for_good(C, tmp_path):
-    marker = tmp_path / "arturo" / "private-calls.json"
-    marker.parent.mkdir(parents=True, exist_ok=True)
-    marker.write_text("{broken")
+    marker = _unreadable(tmp_path)
     code, _ = C.text_turn(f"blip {FAKE}", "ord1", principal="fleet")
-    assert code == 200 and not C._PRIVATE.has("ord1") and marker.read_text() == "{broken"   # nothing marked
-    marker.unlink()
+    assert code == 200 and not C._PRIVATE.has("ord1") and marker.is_dir()   # nothing marked
+    marker.rmdir()
     C.text_turn(f"after {FAKE}", "ord1", principal="fleet")
     assert "threads.db" in " ".join(_sweep(tmp_path))                # ordinary again: recorded
 
 
 def test_the_post_call_webhook_asks_for_a_retry_while_privacy_is_unknown(C, tmp_path, monkeypatch):
-    marker = tmp_path / "arturo" / "private-calls.json"
-    marker.parent.mkdir(parents=True, exist_ok=True)
-    marker.write_text("{broken")
+    marker = _unreadable(tmp_path)
     assert _post_call(C, monkeypatch, tmp_path, "el_any1").status_code == 503
     assert _sweep(tmp_path) == []
 
@@ -287,14 +294,12 @@ def test_a_call_that_hangs_up_while_privacy_is_unknown_is_purged_once_it_reads_p
     C._wire_call_threads(relay)
     C._CALL_THREADS.bind("relay-u1", "th-u1")
     relay.buffer.put("relay-u1", {"type": "user_transcript", "text": f"before {FAKE}"})
-    marker = tmp_path / "arturo" / "private-calls.json"
-    marker.parent.mkdir(parents=True, exist_ok=True)
-    marker.write_text("{broken")
+    marker = _unreadable(tmp_path)
     relay.end("relay-u1")
     assert _sweep(tmp_path)                                          # unknown: nothing removed yet
     C._redrive_pending_purges()
     assert _sweep(tmp_path)                                          # still unknown: still kept
-    marker.unlink()
+    marker.rmdir()
     ps.mark_calls(["relay-u1"], "app")
     C._redrive_pending_purges()
     assert _sweep(tmp_path) == []
@@ -311,3 +316,87 @@ def test_a_private_call_keeps_no_words_in_memory_after_hang_up(C, tmp_path, monk
     assert C._PENDING_PURGES["relay-k1"]["recall_at"] > time.time()  # one more recall-row pass, then gone
     C._redrive_pending_purges(now=time.time() + C.PENDING_PURGE_RECALL_S + 1)
     assert "relay-k1" not in C._PENDING_PURGES
+
+
+def test_a_corrupt_marker_never_leaves_ordinary_turns_or_posts_unknown(C, tmp_path, monkeypatch):
+    marker = tmp_path / "arturo" / "private-calls.json"
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    marker.write_text("{broken")                                     # nothing marks a call after this
+    p = _client_journal(C, "conv-before")                            # started before the repair
+    code, body = C.text_turn(f"typed {FAKE}", "ord-c1", principal="fleet")
+    assert code == 200 and "private" not in body and "private_unknown" not in body
+    assert "threads.db" in " ".join(_sweep(tmp_path))                # stored like any turn
+    assert _post_call(C, monkeypatch, tmp_path, "el_any_c").status_code == 200
+    assert ps.RECOVERED_KEY in json.loads(marker.read_text())
+    C.finalize_from_client(conv_id="conv-before")
+    assert json.loads(p.read_text()).get("private_hold") is True and C._injected == []   # may have been private
+
+
+def test_a_recovery_never_holds_a_journal_some_finalize_already_finished(C, tmp_path):
+    _recovered(tmp_path, time.time())
+    done = []
+    for conv, extra in (("conv-inj", {"gm_injected": True, "merged_server": "s1"}),
+                        ("conv-off", {"gm_injected": False, "merged_server": None, "summary": "x"}),
+                        ("conv-gave", {"gm_inject_gaveup": True})):
+        p = _client_journal(C, conv)
+        d = json.loads(p.read_text())
+        d.update(extra)
+        if conv == "conv-off":
+            d["merged_server"] = "s2"                                 # finalized while gm inject was switched off
+        p.write_text(json.dumps(d))
+        done.append(p)
+    shard = C.VOICE_CALLS_DIR / "vc_server1.json"
+    shard.write_text(json.dumps({"call_id": "vc_server1", "status": "ended", "started_at": time.time() - 99,
+                                 "turns": [{"role": "user", "text": FAKE}]}))
+    done.append(shard)
+    C._finalize_stale_calls(now=time.time() + 10 ** 6, idle_secs=0)
+    for p in done:
+        assert "private_hold" not in json.loads(p.read_text()), p.name
+    assert C._redrive_private_holds() == {} and C._injected == []
+
+
+def test_a_hold_past_the_marker_keep_ends_with_nothing_sent(C, tmp_path):
+    from services.arturo import inject_retry
+    now = time.time()
+    p = _client_journal(C, "conv-exp")
+    d = json.loads(p.read_text())
+    d["started_at"] = now - ps.MARKER_KEEP_S - 100
+    p.write_text(json.dumps(d))
+    _recovered(tmp_path, now - 10)
+    C.finalize_from_client(conv_id="conv-exp")
+    assert json.loads(p.read_text()).get("private_hold") is True
+    _recovered(tmp_path, now - ps.MARKER_KEEP_S - 10)                # the keep runs out with nothing known
+    assert C._redrive_private_holds() == {p.stem: "suppressed"}
+    d = json.loads(p.read_text())
+    assert d["status"] == "ended" and d["gm_inject_suppressed"] and "private_hold" not in d and "summary" not in d
+    assert C._injected == [] and _sweep(tmp_path) == [f"voice-calls/{p.name}"]   # only its own journal keeps words
+    assert not inject_retry.should_attempt(d, time.time())
+    C._GM_INJECT_ENABLED, was = True, C._GM_INJECT_ENABLED
+    try:
+        assert C._attempt_gm_inject(p) is False and C._injected == []
+        assert C.finalize_from_client(conv_id="conv-exp") is True and C._injected == []   # a late post too
+    finally:
+        C._GM_INJECT_ENABLED = was
+
+
+@pytest.mark.parametrize("state", ["private", "unknown"])
+def test_the_inject_sweeper_asks_the_marker_before_sending_an_unstamped_journal(C, tmp_path, state):
+    p = _client_journal(C, f"conv-n4{state}")                        # the gateway wrote it; no finalize ran yet
+    if state == "private":
+        ps.mark_calls([ps.journal_id(f"conv-n4{state}")], "app")
+    else:
+        _unreadable(tmp_path)
+    C._GM_INJECT_ENABLED, was = True, C._GM_INJECT_ENABLED
+    try:
+        assert C._attempt_gm_inject(p) is False and C._injected == []
+    finally:
+        C._GM_INJECT_ENABLED = was
+    d = json.loads(p.read_text())
+    assert (FAKE not in p.read_text() and d["private"] is True) if state == "private" else d["private_hold"] is True
+
+
+def test_an_unknown_typed_turn_says_private_unknown_never_private(C, tmp_path):
+    marker = _unreadable(tmp_path)
+    code, body = C.text_turn(f"blip {FAKE}", "ord-n6", principal="fleet")
+    assert code == 200 and body.get("private_unknown") is True and "private" not in body
+    marker.rmdir()

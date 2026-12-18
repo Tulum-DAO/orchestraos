@@ -4,6 +4,7 @@ import json
 import os
 
 import pytest
+from types import SimpleNamespace as NS
 
 from services.arturo import private_scope as ps
 
@@ -152,30 +153,43 @@ def test_two_processes_marking_at_once_lose_no_entry(tmp_path):
     assert len(json.load(open(p))) == 300
 
 
-def test_a_corrupt_marker_is_unknown_kept_aside_and_never_makes_an_older_call_ordinary(tmp_path, caplog):
+def test_a_corrupt_marker_repairs_itself_at_the_first_read_without_waiting_for_a_mark(tmp_path, caplog):
     import time as _t
     p = tmp_path / "private-calls.json"
     p.write_text("{not json")
-    assert ps.call_state(["vc_client_any"], path=str(p)) == "unknown" and ps.call_marked(["vc_client_any"], path=str(p))
-    now = _t.time()
-    assert ps.mark_calls(["vc_client_x"], "app", path=str(p), now=now)               # a write keeps a copy aside
+    before = _t.time() - 60
+    assert ps.call_state(["vc_client_any"], path=str(p)) == "ordinary"                # a turn: ordinary at once
     asides = list(tmp_path.glob("private-calls.json.corrupt-*"))
-    assert len(asides) == 1 and asides[0].read_text() == "{not json"
+    assert len(asides) == 1 and asides[0].read_text() == "{not json"                  # kept for a person
+    assert ps.RECOVERED_KEY in json.loads(p.read_text())
+    assert ps.call_state(["vc_client_y"], started=before, path=str(p)) == "unknown"   # maybe private before
+    assert ps.call_state(["vc_client_y"], started=_t.time() + 60, path=str(p)) == "ordinary"   # started after
+    assert ps.mark_calls(["vc_client_x"], "app", path=str(p))
     assert ps.call_state(["vc_client_x"], path=str(p)) == "private"
-    assert ps.call_state(["vc_client_y"], started=now - 60, path=str(p)) == "unknown"    # maybe private before
-    assert ps.call_state(["vc_client_y"], started=now + 60, path=str(p)) == "ordinary"   # started after
-    assert ps.call_state(["vc_client_y"], path=str(p)) == "ordinary"                     # no start: never destroys
     assert ps.call_state(["vc_client_x"], path=str(tmp_path / "absent.json")) == "ordinary"
     assert "PRIVATE-MARKER-CORRUPT" in caplog.text
 
 
-def test_the_recovery_window_ends_with_the_marker_keep(tmp_path):
+def test_recover_corrupt_repairs_only_a_corrupt_marker(tmp_path):
+    p = tmp_path / "private-calls.json"
+    assert ps.recover_corrupt(str(p)) is False and not p.exists()                     # none: nothing to repair
+    p.write_text(json.dumps({"vc_client_a": {"since": 1.0, "why": "app"}}))
+    assert ps.recover_corrupt(str(p)) is False and "vc_client_a" in p.read_text()     # a good one is left alone
+    p.write_text("[1, 2]")
+    assert ps.recover_corrupt(str(p)) is True and ps.RECOVERED_KEY in json.loads(p.read_text())
+
+
+def test_the_recovery_never_expires_into_ordinary(tmp_path):
     import json as _j
     import time as _t
     p = tmp_path / "private-calls.json"
     old = _t.time() - ps.MARKER_KEEP_S - 10
     p.write_text(_j.dumps({ps.RECOVERED_KEY: {"since": old, "why": "corrupt"}}))
-    assert ps.call_state(["vc_client_y"], started=old - 60, path=str(p)) == "ordinary"
+    assert ps.call_state(["vc_client_y"], started=old - 60, path=str(p)) == "expired"
+    assert ps.call_state(["vc_client_y"], started=old + 60, path=str(p)) == "ordinary"
+    assert ps.mark_calls(["vc_client_z"], "app", path=str(p))                         # a write never prunes it
+    assert ps.RECOVERED_KEY in _j.loads(p.read_text())
+    assert ps.call_state(["vc_client_y"], started=old - 60, path=str(p)) == "expired"
 
 
 def test_a_failed_copy_aside_leaves_the_corrupt_marker_in_place(tmp_path, monkeypatch):
@@ -187,10 +201,47 @@ def test_a_failed_copy_aside_leaves_the_corrupt_marker_in_place(tmp_path, monkey
     assert p.read_text() == "{not json" and ps.call_state(["vc_client_x"], path=str(p)) == "unknown"
 
 
-def test_a_failed_mark_is_retried_until_it_lands(tmp_path, monkeypatch):
+@pytest.fixture()
+def fresh_retry(monkeypatch):
+    monkeypatch.setattr(ps, "_PENDING", {})
+    monkeypatch.setattr(ps, "_RECORDED", {})
+    monkeypatch.setattr(ps, "_WORKER", [None])
+    monkeypatch.setattr(ps.time, "sleep", lambda s: None)
+    started = []
+    monkeypatch.setattr(ps.threading, "Thread", lambda **k: started.append(k) or NS(start=lambda: None,
+                                                                                    is_alive=lambda: True))
+    return started
+
+
+def test_a_failed_mark_joins_one_retry_worker_and_lands(monkeypatch, fresh_retry):
     calls = []
-    monkeypatch.setattr(ps, "mark_calls", lambda ids, why: calls.append(1) or len(calls) >= 3)
-    assert ps._mark_later(["vc_client_r"], "app", None, sleep=lambda s: None) is True and len(calls) == 3
+    ok = [False]
+    monkeypatch.setattr(ps, "mark_calls", lambda ids, why: calls.append(list(ids)) or ok[0])
+    for _ in range(5):                                       # a private call marks on every turn
+        assert ps.mark_calls_sure(["vc_client_r", "conv-r"], "app") is False
+    assert len(fresh_retry) == 1 and set(ps._PENDING) == {"vc_client_r", "conv-r"}
+    assert len(calls) == 3                                    # later turns wait for the worker, no inline marks
+    ok[0] = True
+    assert ps._retry_pass() == 0 and ps._PENDING == {}
+    n = len(calls)
+    assert ps.mark_calls_sure(["vc_client_r", "conv-r"], "app") is True and len(calls) == n   # just recorded
+
+
+def test_a_mark_waiting_past_the_retry_window_is_given_up(monkeypatch, fresh_retry, caplog):
+    import logging
+    monkeypatch.setattr(ps, "mark_calls", lambda ids, why: False)
+    lg = logging.getLogger("t-retry")
+    ps.mark_calls_sure(["vc_client_g"], "app", lg)
+    assert ps._retry_pass(now=ps.time.monotonic() + ps.MARK_RETRY_FOR_S + 1) == 0
+    assert "PRIVATE-MARK-GAVE-UP" in caplog.text
+
+
+def test_a_writer_in_this_process_never_waits_long_for_another(tmp_path):
+    import time as _t
+    with ps._MARKER_LOCK:
+        t0 = _t.monotonic()
+        assert ps.mark_calls(["vc_client_l"], "app", path=str(tmp_path / "m.json")) is False
+        assert _t.monotonic() - t0 < ps.LOCK_WAIT_S + 0.5
 
 
 def test_an_unreadable_marker_is_unknown_and_never_overwritten(tmp_path):

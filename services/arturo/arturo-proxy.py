@@ -666,7 +666,8 @@ def _redrive_private_holds(now=None):
     """From the inject sweeper: a journal HELD while the marker could not be read is finished once it can. Private ->
     reduced like any private call's; ordinary -> the hold is lifted and it is finalized as usual (a client journal
     through finalize_from_client: merge, card, thread lines, gm digest; a server shard by the watchdog's next pass).
-    Still unknown -> left held. Returns {path stem: outcome}."""
+    Still unknown -> left held. Expired (held past the marker keep) -> ended with nothing sent. Returns
+    {path stem: outcome}."""
     import json as _json
     from services.arturo.call_journal import _atomic_write
     out = {}
@@ -681,6 +682,9 @@ def _redrive_private_holds(now=None):
                             started=d.get("started_at"))
         if state == "unknown":
             out[p.stem] = "held"
+            continue
+        if state == "expired":
+            out[p.stem] = "suppressed" if _privatize_journal(p) == "suppressed" else "held"
             continue
         with _JOURNALS_LOCK:
             try:
@@ -708,6 +712,15 @@ def _call_private(*ids):
     return _call_state(*ids) != "ordinary"
 
 
+def _journal_finished(d):
+    """A journal some finalize already finished: holding it protects nothing (its words went where they were going
+    then), and lifting a hold on it later would finalize it a second time."""
+    if d.get("source") == "client":
+        return bool(d.get("gm_injected") or d.get("gm_inject_gaveup") or d.get("gm_inject_suppressed")
+                    or d.get("merged_server") is not None)
+    return d.get("status") == "ended" or bool(d.get("superseded_by"))
+
+
 def _privatize_journal(path, *ids):
     """A private call's journal at hang-up: its words go, its times and ids stay, and it is marked ended + private, so
     no finalize path (gm digest, call card, thread lines, the watchdog) ever reads words from it. True when the
@@ -724,8 +737,16 @@ def _privatize_journal(path, *ids):
         state = "private" if d.get("private") is True else _call_state(
             d.get("call_id") or "", d.get("conversation_id") or "", d.get("conv_id") or "", path.stem, *ids,
             started=d.get("started_at"))
-        if state == "ordinary":
+        if state == "ordinary" or (state in ("unknown", "expired") and _journal_finished(d)):
             return False
+        if state == "expired":
+            # Held past the marker keep: still not known to be ordinary, so it ends with NOTHING sent (no gm digest,
+            # no card, no thread lines). Its words stay on disk, as they did while it was held.
+            d.pop("private_hold", None)
+            d.update(status="ended", ended_at=d.get("ended_at") or time.time(), gm_inject_suppressed="private_unknown")
+            _atomic_write(path, d)
+            log.error(f"PRIVATE-CALL {path.stem}: private status still UNKNOWN after the marker keep: ended, nothing sent")
+            return "suppressed"
         if state == "unknown":
             # The marker cannot be read (or was recovered from a corrupt file): never strip an ordinary call's words
             # on that alone, and never send them anywhere either. The journal is HELD (private_hold: the inject
@@ -758,8 +779,8 @@ def _finalize_journal_file(path):
     # here (closes the watchdog TOCTOU: watchdog can't inject a server shard the merge just claimed).
     # The off-thread inject stays OUTSIDE the lock (it can block ~60s on 409-park-and-retry).
     _pv = _privatize_journal(path)
-    if _pv == "held":
-        return True                       # held until the marker reads (_redrive_private_holds); nothing else now
+    if _pv in ("held", "suppressed"):
+        return True                       # held until the marker reads (_redrive_private_holds), or ended unsent
     if _pv:
         # A private call: nothing to inject, ever. Its relay conversation still ends (the cid-reuse guard below).
         try:
@@ -1243,6 +1264,10 @@ def _attempt_gm_inject(cpath):
         _pj = _json.loads(cpath.read_text())
         if _pj.get("private") or _pj.get("private_hold"):
             return False                  # a private (or held) call never reaches gm, not even as "a call happened"
+        if _call_state(_pj.get("call_id") or "", _pj.get("conversation_id") or "", _pj.get("conv_id") or "",
+                       cpath.stem, started=_pj.get("started_at")) != "ordinary":
+            _privatize_journal(cpath)     # a journal not yet stamped (proxy down at hang-up): reduce or hold it now
+            return False
     except Exception:
         pass
     key = cpath.name
@@ -1356,6 +1381,10 @@ def _start_inject_retry_sweeper(interval_s=15):
                             _attempt_gm_inject(p)
             except Exception as _we:
                 log.error(f"inject-retry-sweeper error: {_we}")
+            try:
+                _private_scope.recover_corrupt()   # a corrupt marker is set aside at once, not at the next mark
+            except Exception as _rc:
+                log.error(f"private marker repair error: {type(_rc).__name__}")
             try:
                 _redrive_pending_purges()  # calls that hung up while private status was unknown; late recall rows
             except Exception as _pe:
@@ -9011,6 +9040,9 @@ def text_turn(text, conversation_id, brain=None, context=None, principal=None, t
         team_turn["private"] = True
         if known:
             _PRIVATE.mark(conversation_id, "app")
+            team_turn.pop("private_unknown", None)
+        else:
+            team_turn["private_unknown"] = True
     strict_tok = _brain.STRICT_TURN.set(not record)      # right before the try: its finally always resets it
     try:
         _res = _brain_reply(messages, conversation_id)
@@ -9068,7 +9100,9 @@ def text_turn(text, conversation_id, brain=None, context=None, principal=None, t
     if returning:
         body["resumed"] = True
     if team_turn.get("private"):
-        body["private"] = True                   # the API and the page keep nothing of it either
+        # the API and the page keep nothing of it either; an UNKNOWN turn says so apart, so a client that echoes
+        # the flag back never turns an ordinary conversation private
+        body["private_unknown" if team_turn.get("private_unknown") else "private"] = True
     if _team_step and principal == "fleet" and not onboarded():
         try:
             body["onboarding_conversation"] = (_progress.pin_conversation(ARTURO_STATE, conversation_id)
@@ -9889,7 +9923,7 @@ def text_stream_endpoint():
             for key, value in _turn_extras(_team_turn, _team_turn.get("onboarding")).items():
                 data.setdefault(key, value)
             if _team_turn.get("private"):
-                data["private"] = True           # the API and the page keep nothing of it either
+                data["private_unknown" if _team_turn.get("private_unknown") else "private"] = True   # kept by nothing
             return {**event, "data": data}
 
         def _kept(event):

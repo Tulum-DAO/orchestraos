@@ -293,20 +293,25 @@ def _error(msg):
 def _marker_locked(path, wait_s=LOCK_WAIT_S):
     """The marker's cross-process lock (path + '.lock', fcntl), waited for at most wait_s (OSError past that)."""
     os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-    with _MARKER_LOCK, open(path + ".lock", "a") as fh:
-        end = time.monotonic() + wait_s
-        while True:
+    end = time.monotonic() + wait_s
+    if not _MARKER_LOCK.acquire(timeout=wait_s):          # this process's other writers are bounded too
+        raise OSError("private marker lock busy")
+    try:
+        with open(path + ".lock", "a") as fh:
+            while True:
+                try:
+                    fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= end:
+                        raise OSError("private marker lock busy")
+                    time.sleep(0.01)
             try:
-                fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                break
-            except BlockingIOError:
-                if time.monotonic() >= end:
-                    raise OSError("private marker lock busy")
-                time.sleep(0.01)
-        try:
-            yield
-        finally:
-            fcntl.flock(fh, fcntl.LOCK_UN)
+                yield
+            finally:
+                fcntl.flock(fh, fcntl.LOCK_UN)
+    finally:
+        _MARKER_LOCK.release()
 
 
 def _read_marker(path):
@@ -325,17 +330,51 @@ def _read_marker(path):
     except ValueError:
         d = None
     if not isinstance(d, dict):
-        _error("PRIVATE-MARKER-CORRUPT: private status of calls is UNKNOWN (journals held) until the next mark")
+        _error("PRIVATE-MARKER-CORRUPT: private status of calls is UNKNOWN until it is set aside (recover_corrupt)")
         return _CORRUPT
     return d
+
+
+def _write_marker(path, d):
+    import json
+    tmp = f"{path}.{os.getpid()}.tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        json.dump(d, f)
+    os.replace(tmp, path)                     # a new marker replaces the old one only once it is written
+
+
+def _set_aside(path, now):
+    """A corrupt marker, under the lock: copied aside for a person FIRST (a failed copy raises and leaves it), and
+    the fresh marker it is replaced with says every call from before is UNKNOWN (held, never stripped or sent)."""
+    aside = f"{path}.corrupt-{int(now)}"
+    shutil.copyfile(path, aside)
+    return aside, {RECOVERED_KEY: {"since": now, "why": "corrupt"}}
+
+
+def recover_corrupt(path=None, now=None, wait_s=LOCK_WAIT_S):
+    """A corrupt marker is repaired at once, without waiting for a call to be marked: set aside and replaced with
+    one that holds only the calls started before now. Turns and calls from then on read their real state. True
+    when it repaired one. Never raises."""
+    path = path or marker_path()
+    now = now or time.time()
+    try:
+        with _marker_locked(path, wait_s):
+            if _read_marker(path) is not _CORRUPT:
+                return False
+            aside, fresh = _set_aside(path, now)
+            _write_marker(path, fresh)
+        _log.error(f"PRIVATE-MARKER-CORRUPT kept as {os.path.basename(aside)}; calls started before UNKNOWN")
+        return True
+    except (OSError, ValueError, TypeError):
+        return False
 
 
 def mark_calls(ids, why, path=None, now=None):
     """Mark call / journal ids private (idempotent; the first `since` stays). Never raises; False = NOT recorded
     (the caller must then treat the call as private itself and say so in its log). A marker that cannot be read now
-    is never overwritten; a corrupt one is moved aside (kept for a person) and the fresh one says that every call
-    from before is UNKNOWN (held, never stripped and never finalized with words)."""
-    import json
+    is never overwritten; a corrupt one is set aside (_set_aside) first. The recovery entry is never pruned: a call
+    from before it stays unknown, then 'expired', never ordinary."""
     ids = [i for i in ids if isinstance(i, str) and i]
     if not ids:
         return False
@@ -348,18 +387,12 @@ def mark_calls(ids, why, path=None, now=None):
                 return False
             aside = None
             if old is _CORRUPT:
-                aside = f"{path}.corrupt-{int(now)}"
-                shutil.copyfile(path, aside)      # kept for a person FIRST; a failed copy leaves the corrupt file
-                old = {RECOVERED_KEY: {"since": now, "why": "corrupt"}}
+                aside, old = _set_aside(path, now)
             d = {k: v for k, v in old.items()
-                 if isinstance(v, dict) and now - float(v.get("since") or 0) < MARKER_KEEP_S}
+                 if isinstance(v, dict) and (k == RECOVERED_KEY or now - float(v.get("since") or 0) < MARKER_KEEP_S)}
             for i in ids:
                 d.setdefault(i, {"since": now, "why": why})
-            tmp = f"{path}.{os.getpid()}.tmp"
-            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-            with os.fdopen(fd, "w") as f:
-                json.dump(d, f)
-            os.replace(tmp, path)                 # the new marker replaces the corrupt one only once it is written
+            _write_marker(path, d)
             if aside:
                 _log.error(f"PRIVATE-MARKER-CORRUPT kept as {os.path.basename(aside)}; calls started before UNKNOWN")
         return True
@@ -367,54 +400,115 @@ def mark_calls(ids, why, path=None, now=None):
         return False
 
 
+MARK_RETRY_S, MARK_RETRY_FOR_S = 5.0, 24 * 3600.0
+RECORDED_S = 60.0                    # an id this process marked is not marked again inline for this long
+_SURE_MU = threading.Lock()
+_RECORDED = {}                       # id -> monotonic time this process last recorded it
+_PENDING = {}                        # id -> [why, monotonic first failure, log]: the ONE retry worker's queue
+_WORKER = [None]
+
+
+def _note_recorded(ids, now):
+    for i in ids:
+        _RECORDED[i] = now
+    for k in [k for k, t in _RECORDED.items() if now - t >= RECORDED_S]:
+        _RECORDED.pop(k, None)
+
+
 def mark_calls_sure(ids, why, log=None, tries=3):
-    """mark_calls, retried; on a final failure an ERROR line (ids only) so the miss is seen, never silent. The
-    caller's own process keeps the call private either way; only the OTHER processes could miss it."""
+    """mark_calls, retried; on a final failure an ERROR line (ids only) and the ids join the process's ONE retry
+    worker (_retry_pass), so the miss is seen, never silent. An id this process just recorded, or one already
+    waiting for the worker, is not marked again inline (a private call marks on every turn). The caller's own
+    process keeps the call private either way; only the OTHER processes could miss it."""
+    ids = [i for i in ids if isinstance(i, str) and i]
+    if not ids:
+        return False
+    with _SURE_MU:
+        now = time.monotonic()
+        if all(now - _RECORDED.get(i, -RECORDED_S) < RECORDED_S for i in ids):
+            return True
+        if all(i in _PENDING for i in ids):
+            return False
     for n in range(tries):
         if mark_calls(ids, why):
+            with _SURE_MU:
+                _note_recorded(ids, time.monotonic())
             return True
         time.sleep(0.05 * (n + 1))
     if log is not None:
-        log.error(f"PRIVATE-MARK-FAILED ids={[i for i in ids if isinstance(i, str) and i]} why={why}: retrying")
-    threading.Thread(target=_mark_later, args=(list(ids), why, log), daemon=True, name="private-mark-retry").start()
+        log.error(f"PRIVATE-MARK-FAILED ids={ids} why={why}: retrying")
+    with _SURE_MU:
+        now = time.monotonic()
+        for i in ids:
+            _PENDING.setdefault(i, [why, now, log])
+        if _WORKER[0] is None or not _WORKER[0].is_alive():
+            _WORKER[0] = threading.Thread(target=_retry_worker, daemon=True, name="private-mark-retry")
+            _WORKER[0].start()
     return False
 
 
-MARK_RETRY_S, MARK_RETRY_FOR_S = 5.0, 24 * 3600.0
-
-
-def _mark_later(ids, why, log, sleep=time.sleep):
-    """A mark that failed is retried in the background until it lands (a day at most), so another process never
-    finalizes that call as ordinary once the marker reads again."""
-    end = time.monotonic() + MARK_RETRY_FOR_S
-    while time.monotonic() < end:
-        sleep(MARK_RETRY_S)
-        if mark_calls(ids, why):
+def _retry_pass(now=None):
+    """One pass of the retry worker: every pending id is tried again (one mark per reason), and an id waiting longer
+    than MARK_RETRY_FOR_S is given up with an ERROR. Returns how many are still pending."""
+    now = time.monotonic() if now is None else now
+    with _SURE_MU:
+        snap = {i: list(v) for i, v in _PENDING.items()}
+    for i, (why, at, log) in list(snap.items()):
+        if now - at >= MARK_RETRY_FOR_S:
+            with _SURE_MU:
+                _PENDING.pop(i, None)
+            snap.pop(i)
             if log is not None:
-                log.info(f"PRIVATE-MARK retried ok ids={[i for i in ids if isinstance(i, str) and i]}")
-            return True
-    if log is not None:
-        log.error(f"PRIVATE-MARK-GAVE-UP ids={[i for i in ids if isinstance(i, str) and i]}")
-    return False
+                log.error(f"PRIVATE-MARK-GAVE-UP ids={[i]}")
+    groups = {}
+    for i, (why, _at, log) in snap.items():
+        groups.setdefault(why, ([], log))[0].append(i)
+    for why, (ids, log) in groups.items():
+        if mark_calls(ids, why):
+            with _SURE_MU:
+                for i in ids:
+                    _PENDING.pop(i, None)
+                _note_recorded(ids, time.monotonic())
+            if log is not None:
+                log.info(f"PRIVATE-MARK retried ok ids={ids}")
+    with _SURE_MU:
+        return len(_PENDING)
+
+
+def _retry_worker(sleep=time.sleep):
+    """The process's one retry worker: a mark that failed is retried every MARK_RETRY_S until it lands, so another
+    process never finalizes that call as ordinary once the marker reads again. Ends when nothing is pending."""
+    while True:
+        sleep(MARK_RETRY_S)
+        if _retry_pass() == 0:
+            with _SURE_MU:
+                if not _PENDING:
+                    _WORKER[0] = None
+                    return
 
 
 def call_state(ids, started=None, path=None):
-    """'private' (an id is marked), 'ordinary', or 'unknown': the marker cannot be read now, or was recovered from a
-    corrupt file and this call (started at `started`, or of unknown start) may be from before that. A caller that
-    would SKIP a write treats 'unknown' as private; one that would DESTROY data (reduce a journal) holds instead."""
-    d = _read_marker(path or marker_path())
+    """'private' (an id is marked), 'ordinary', 'unknown' or 'expired'. Unknown: the marker cannot be read now, or
+    this call (started at `started`) began before a corrupt marker was set aside, so its id may have been lost.
+    Expired: such a call once MARKER_KEEP_S has passed; time running out is no evidence the call was ordinary, so it
+    is finished with nothing sent. A caller that would SKIP a write treats anything but 'ordinary' as private; one
+    that would DESTROY data (reduce a journal) holds instead. A corrupt marker is repaired here (recover_corrupt)."""
+    path = path or marker_path()
+    d = _read_marker(path)
+    if d is _CORRUPT and recover_corrupt(path, wait_s=0.05):
+        d = _read_marker(path)
     if d is _UNREADABLE or d is _CORRUPT:
         return "unknown"
     if any(isinstance(i, str) and i and i != RECOVERED_KEY and i in d for i in ids):
         return "private"
     rec = d.get(RECOVERED_KEY)
     if isinstance(rec, dict) and started is not None:
-        # Only a call that STARTED before the recovery (its id may have been in the lost file), and only for as long
-        # as any id is kept. A caller with no start time (a turn, a webhook) is ordinary: nothing it does destroys.
+        # Only a call that STARTED before the recovery (its id may have been in the lost file). A caller with no start
+        # time (a turn, a webhook) is ordinary: nothing it does destroys, and the words it keeps are its own.
         try:
             since = float(rec.get("since") or 0)
-            if time.time() - since < MARKER_KEEP_S and float(started) <= since:
-                return "unknown"
+            if float(started) <= since:
+                return "unknown" if time.time() - since < MARKER_KEEP_S else "expired"
         except (TypeError, ValueError):
             return "unknown"
     return "ordinary"
