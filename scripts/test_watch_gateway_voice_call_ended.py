@@ -112,3 +112,141 @@ def test_anything_else_in_playback_is_dropped_never_a_400(gw, bad):
     assert all(isinstance(v, (int, float)) or (isinstance(v, list) and all(isinstance(x, (int, float)) for x in v))
                or (k == "engine" and isinstance(v, str) and len(v) <= 40) for k, v in pb.items())
     assert "tap_at" not in pb and "extra" not in pb and "note" not in pb
+
+
+# ---- a private call (services/arturo/private_scope.py) leaves no words here ----------------------------------------
+# The marker tests need services/arturo/private_scope.py (#956); on a tree without it they skip, and the page's own
+# flag and the ordinary paths still run.
+import hashlib  # noqa: E402
+
+
+@pytest.fixture
+def PS():
+    return pytest.importorskip("services.arturo.private_scope")
+
+
+def _journal(d, out):
+    return json.loads((d / f"{out['call_id']}.json").read_text())
+
+
+def _jid(conv):
+    return "vc_client_" + hashlib.sha1(conv.encode()).hexdigest()[:12]
+
+
+def test_a_call_the_page_calls_private_keeps_no_turn(gw):
+    d, hops = gw
+    side = d / f"{_jid('native-abc')}.surface.jsonl"
+    side.write_text('{"ts": 1, "stack": []}\n')            # a frame written before the marker said so
+    status, out = _post(_body(private=True, thread_id="web_k3j9x2ab", playback={"tap_at": 1.0}))
+    assert status == 200 and out["ok"]
+    j = _journal(d, out)
+    assert j["private"] is True and j["turn_count"] == 1
+    assert "turns" not in j and "thread_id" not in j and "thread_principal" not in j
+    assert "hi" not in json.dumps(j)
+    assert j["playback"] == {"tap_at": 1.0} and j["conv_id"] == "native-abc"
+    assert not side.exists()
+    assert hops == [("native-abc", out["call_id"])]           # the proxy still ends the call (it reduces, never sends)
+
+
+def test_a_call_the_page_calls_private_is_marked_for_the_other_processes(gw, PS):
+    d, _ = gw
+    status, out = _post(_body(private=True))
+    assert PS.call_state(["native-abc"]) == "private" and PS.call_state([out["call_id"]]) == "private"
+
+
+@pytest.mark.parametrize("flag", ["true", 1, "yes", {"x": 1}])
+def test_only_true_makes_a_call_private(gw, flag):
+    d, _ = gw
+    status, out = _post(_body(private=flag))
+    j = _journal(d, out)
+    assert j["turns"][0]["text"] == "hi" and "private" not in j and "private_hold" not in j
+
+
+@pytest.mark.parametrize("which", ["conv", "journal"])
+def test_a_call_the_marker_holds_keeps_no_turn(gw, PS, which):
+    d, _ = gw
+    PS.mark_calls(["native-abc" if which == "conv" else PS.journal_id("native-abc")], "app")
+    status, out = _post(_body())
+    j = _journal(d, out)
+    assert j["private"] is True and "turns" not in j and "hi" not in json.dumps(j)
+
+
+def test_an_unreadable_marker_holds_the_turns_and_sends_nothing(gw, PS, monkeypatch):
+    d, hops = gw
+    os.mkdir(PS.marker_path())                               # a directory: OSError on every read
+    sent = []
+    monkeypatch.setattr(G, "_notify_arturo_finalize", lambda c, i: asyncio.sleep(0, result=False))  # proxy down
+    monkeypatch.setattr(G, "_fallback_direct_inject_voice_call", lambda call_id: sent.append(call_id) or asyncio.sleep(0))
+    status, out = _post(_body())
+    j = _journal(d, out)
+    assert j["private_hold"] is True and j["turns"][0]["text"] == "hi"     # kept, never stripped on unknown
+    assert "private" not in j and sent == []
+
+
+def test_an_ordinary_call_with_the_proxy_down_still_falls_back(gw, monkeypatch):
+    d, _ = gw
+    sent = []
+    monkeypatch.setattr(G, "_notify_arturo_finalize", lambda c, i: asyncio.sleep(0, result=False))
+    monkeypatch.setattr(G, "_fallback_direct_inject_voice_call", lambda call_id: sent.append(call_id) or asyncio.sleep(0))
+    status, out = _post(_body())
+    assert sent == [out["call_id"]] and "private_hold" not in _journal(d, out)
+
+
+def test_a_marker_read_that_raises_reads_unknown_never_ordinary(gw, PS, monkeypatch):
+    monkeypatch.setattr(PS, "call_state", lambda *a, **k: (_ for _ in ()).throw(RecursionError("deep")))
+    assert G._call_privacy("native-abc", "vc_client_x", 1.0) == "unknown"
+
+
+def test_a_marker_that_is_not_utf8_holds_a_call_from_before(gw, PS):
+    with open(PS.marker_path(), "wb") as f:
+        f.write(b"\xff\xfe{")                               # repaired as corrupt: calls from before are UNKNOWN
+    assert G._call_privacy("native-abc", "vc_client_x", 1.0) == "unknown"
+
+
+# ---- the proxy-down fallback never sends a call not known to be ordinary ------------------------------------------
+@pytest.fixture
+def fallback(gw, monkeypatch):
+    d, _ = gw
+    from services.arturo import endcall
+    sent = []
+    monkeypatch.setattr(endcall, "inject_to_gm", lambda session, summary, marker, transcript=None:
+                        (sent.append(transcript), (True, None))[1])
+
+    def run(journal):
+        cid = journal["call_id"]
+        (d / f"{cid}.json").write_text(json.dumps(journal))
+        asyncio.run(G._fallback_direct_inject_voice_call(cid))
+        return sent
+    return run
+
+
+def _j(**extra):
+    return {"call_id": _jid("native-abc"), "conv_id": "native-abc", "started_at": 1_800_000_000.0,
+            "status": "ended", "source": "client", "turns": [{"role": "user", "text": "secret words", "ts": None}],
+            **extra}
+
+
+def test_fallback_sends_an_ordinary_call(fallback):
+    assert len(fallback(_j())) == 1
+
+
+@pytest.mark.parametrize("extra", [{"private": True}, {"private_hold": True}])
+def test_fallback_never_sends_a_private_or_held_journal(fallback, extra):
+    assert fallback(_j(**extra)) == []
+
+
+def test_fallback_never_sends_a_call_the_marker_holds(fallback, PS):
+    PS.mark_calls(["native-abc"], "app")
+    assert fallback(_j()) == []
+
+
+def test_fallback_never_sends_when_the_marker_cannot_be_read(fallback, PS):
+    os.mkdir(PS.marker_path())
+    assert fallback(_j()) == []
+
+
+def test_fallback_never_sends_a_call_from_before_a_corrupt_recovery(fallback, PS):
+    with open(PS.marker_path(), "w") as f:
+        f.write("{broken")
+    assert PS.recover_corrupt() is True                      # every call started before now is UNKNOWN
+    assert fallback(_j(started_at=1.0)) == []

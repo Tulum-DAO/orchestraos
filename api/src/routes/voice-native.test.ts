@@ -462,3 +462,14 @@ test('POST /call-ended: forwards the cleaned body with the fleet bearer; a repea
     assert.equal(retry.status, 200);
   } finally { postStatus = 200; s2.close(); }
 });
+
+test('validateCallEnded: a call from inside a private app keeps private:true for the gateway; anything else is none', { timeout: 8000 }, () => {
+  const yes = validateCallEnded({ ...goodBody(), private: true }) as unknown as { ok: true; body: Record<string, unknown> };
+  assert.equal(yes.ok, true);
+  assert.equal(yes.body.private, true);
+  for (const flag of ['true', 1, false, null]) {
+    const r = validateCallEnded({ ...goodBody(), private: flag }) as unknown as { ok: true; body: Record<string, unknown> };
+    assert.equal(r.ok, true);
+    assert.equal('private' in r.body, false);
+  }
+});

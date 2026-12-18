@@ -946,6 +946,28 @@ def _menu_key(session, menu):
 _EXPECT_MAX = 64 * 1024   # far above what the detector captures (120 lines of a pane)
 
 
+def _structured_menu(session, menu):
+    """A deep copy of a live Claude Code menu with the agent's own words laid on (menu_structured: the full
+    question, clean labels, details, previews, Recommended as a flag, notes), or None when nothing matched or it
+    is a codex/agy/permission menu (their question IS their screen identity). Never raises; never touches `menu`.
+    Shaw 2026-12-17 (via ios-watch-dev msg_1e4c5239): the card INSIDE an agent's chat must read like the
+    Approvals card, so /agent-screen and /agent-menu-capture serve this, and /agent-key accepts either text."""
+    if not isinstance(menu, dict) or menu.get("menu_family") in ("agy", "codex") or menu.get("kind") == "permission":
+        return None
+    try:
+        import copy
+        import menu_structured
+        m = copy.deepcopy(menu)
+        if not m.get("instance"):
+            inst = _menu_hook_instance(session, menu)
+            if inst:
+                m["instance"] = inst
+        return m if menu_structured.overlay_from_log(session, m) else None
+    except Exception as e:  # noqa: BLE001 — the scrape is served as before
+        print(f"[watch_gateway] structured menu ({session}) skipped: {e}", file=sys.stderr)
+        return None
+
+
 def _expect_key(session, expect):
     """The menu key of a client's `expect` {question, context?} (the menu it rendered), or None
     when it sent none or a malformed one."""
@@ -980,7 +1002,11 @@ def _could_have_seen(request, session, menu, now=None, expect_key=None):
     if expect_key is not None:
         current = _menu_key(session, menu)
         if current != expect_key:
-            return _refuse_or_log(session, "instance_mismatch", fkey, ("expect", expect_key), current)
+            # A chat card drawn from the structured menu rendered the agent's FULL question (_structured_menu): the
+            # same menu, so its key is the overlaid one. Any other mismatch is still refused.
+            sm = _structured_menu(session, menu)
+            if sm is None or _menu_key(session, sm) != expect_key:
+                return _refuse_or_log(session, "instance_mismatch", fkey, ("expect", expect_key), current)
         if menu.get("kind") != "permission":
             return True, None
         current = _current_instance_id(session, menu)   # also a sighting
@@ -6462,7 +6488,7 @@ def note_is_one_line(note):
     import unicodedata
     if not isinstance(note, str) or not note.strip():
         return False
-    return not any(unicodedata.category(c) in ("Cc", "Zl", "Zp") for c in note)
+    return not any(unicodedata.category(c) in ("Cc", "Cs", "Zl", "Zp") for c in note)   # Cs: tmux cannot type it
 
 
 def menu_resume_note(session, key, note, expect_question=None):
@@ -10661,6 +10687,11 @@ async def handle_agent_menu_capture(request):
         _inst = await asyncio.get_event_loop().run_in_executor(None, _menu_hook_instance, session, out)
         if _inst:
             resp["instance"] = _inst
+        # The chat's multi-part pager gets the agent's own words too (a deep copy: `out` was written to the store
+        # as walked, and the batch replays by option number, never by label).
+        sm = await asyncio.get_event_loop().run_in_executor(None, _structured_menu, session, resp)
+        if sm is not None:
+            resp = sm
     return _json(resp)
 
 
@@ -10723,6 +10754,11 @@ async def handle_agent_screen(request):
         _key = _menu_card_key(session, st["pending_menu"])
         if _key:
             pm["op_key"] = _key             # the same op_key as this menu's card row (/api/approvals/unified)
+        # The agent's own words on the chat card (full question, clean labels, details, previews, Recommended,
+        # notes), as on its Approvals card. op_key and the instance ledger keep the pane's text; no match = the scrape.
+        sm = await loop.run_in_executor(None, _structured_menu, session, pm)
+        if sm is not None:
+            pm = sm
         out["pending_menu"] = pm
     elif isinstance(st, dict):
         await loop.run_in_executor(None, _menu_hook_instance, session, None)   # no menu: reset the memo
@@ -12626,10 +12662,45 @@ async def handle_presence(request):
 VOICE_THREAD_ID_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,80}\Z")
 
 
+def _call_privacy(conv_id, call_id, started_at=None, said_private=False):
+    """'private' / 'ordinary' / 'unknown' for a call (services/arturo/private_scope.py): the page's own word, else the
+    id-only marker. Blocking (a file read, a bounded lock on a corrupt marker): call it off the event loop. Anything
+    that fails reads 'unknown' (held, never sent), never ordinary; a tree without the module has no private calls."""
+    if said_private:
+        return "private"
+    try:
+        from services.arturo import private_scope
+    except ImportError:
+        return "ordinary"
+    try:
+        ids = [i for i in (conv_id, call_id) if isinstance(i, str) and i]
+        if conv_id:
+            ids.append(private_scope.journal_id(conv_id))
+        return private_scope.call_state(ids, started=started_at)
+    except Exception as e:  # noqa: BLE001
+        log.error(f"private status of {call_id}: unreadable ({type(e).__name__}): treated as UNKNOWN")
+        return "unknown"
+
+
+def _mark_call_private(conv_id, call_id):
+    """Record a call the page called private in the shared marker (ids only), for the processes that only read it.
+    Blocking: off the event loop."""
+    try:
+        from services.arturo import private_scope
+    except ImportError:
+        return                                   # a tree without the module has no marker to write
+    try:
+        ids = [i for i in (conv_id, call_id) if isinstance(i, str) and i]
+        private_scope.mark_calls_sure(ids, "client", log)
+    except Exception as e:  # noqa: BLE001
+        log.error(f"private mark of {call_id} failed: {type(e).__name__}")
+
+
 async def handle_voice_call_ended(request):
     """POST /voice-call-ended — iOS posts the authoritative transcript the moment
     the operator ends the call.  Kills the 120s-silence guessing window.
     Journal written here is client-authoritative: status ended, source client."""
+    import asyncio
     import hashlib, time as _time
     if not _authorized(request):
         return _json({"ok": False, "error": "unauthorized"}, status=401)
@@ -12720,6 +12791,28 @@ async def handle_voice_call_ended(request):
         # under it and refuses a thread this caller may not write to (a device writes only its own threads)
         journal["thread_principal"] = _arturo_principal_headers(request).get("X-Arturo-Principal")
 
+    # --- a private call (services/arturo/private_scope.py) leaves no words here ---
+    # Private on any of: the page said so (`private: true`, the widget inside a private app), or the id-only marker
+    # holds the call (the live bridge or the native server marked it). Private: the journal keeps ids, times and a
+    # turn count, never a turn, and the page's sidecar for the call goes. Status UNKNOWN (the marker cannot be read
+    # now): the turns are kept but HELD (private_hold) - the proxy's sweeper and this file's fallback never send a
+    # held journal, and the proxy finishes it once the marker reads.
+    privacy = await asyncio.to_thread(_call_privacy, conv_id, call_id, float(started_at), data.get("private") is True)
+    if privacy == "private":
+        if data.get("private") is True:
+            # the other processes (the relay's late shard, the ElevenLabs webhook) learn it from the marker
+            await asyncio.to_thread(_mark_call_private, conv_id, call_id)
+        journal = {k: journal[k] for k in ("call_id", "started_at", "ended_at", "page", "status", "source",
+                                           "received_at", "playback", "conv_id") if k in journal}
+        journal.update(private=True, turn_count=len(sanitized), summary="Private call.")
+        try:
+            (VOICE_CALLS_DIR / f"{call_id}.surface.jsonl").unlink()
+        except OSError:
+            pass
+    elif privacy == "unknown":
+        journal["private_hold"] = True
+        log.error(f"voice-call-ended {call_id}: private status UNKNOWN (marker unreadable): journal held")
+
     # --- atomic write (idempotent: same call_id → overwrite is fine) ---
     VOICE_CALLS_DIR.mkdir(parents=True, exist_ok=True)
     dest = VOICE_CALLS_DIR / f"{call_id}.json"
@@ -12737,7 +12830,7 @@ async def handle_voice_call_ended(request):
     except Exception as _ne:
         log.warning(f"notify_arturo_finalize failed ({call_id}): {_ne}")
     
-    if not notified:
+    if not notified and privacy == "ordinary":
         try:
             await _fallback_direct_inject_voice_call(call_id)
         except Exception as _fe:
@@ -12773,6 +12866,13 @@ async def _fallback_direct_inject_voice_call(call_id):
                 return
             d = json.loads(dest.read_text())
             if d.get("gm_injected") or d.get("gm_inject_suppressed"):
+                return
+            # A private call, or one whose status cannot be read now, never reaches gm from here (private_scope.py):
+            # only a call the marker says is ordinary is sent.
+            if d.get("private") or d.get("private_hold"):
+                return
+            if _call_privacy(d.get("conv_id"), call_id, d.get("started_at")) != "ordinary":
+                log.info(f"fallback_direct_inject_voice_call: {call_id} is not known to be ordinary: not sent")
                 return
             turns = d.get("turns") or []
             summary = d.get("summary") or f"Client transcript: {len(turns)} turns."
@@ -12816,7 +12916,8 @@ def _web_actor(request, device):
     return device is None and _cls == "operator" and (_name or "").split(":", 1)[0] == "web"
 
 
-def _record_menu_answer(request, session, menu, *, option_n=None, dismissed=False, text=None):
+def _record_menu_answer(request, session, menu, *, option_n=None, dismissed=False, text=None, note=None,
+                        note_seen=None):
     """Append one line per answered or dismissed in-agent menu: what was asked and what was chosen.
     A live menu leaves no line in the agent's transcript, so without this the conversation forgets the
     question once it is answered; the dashboard reads this back as a lasting line in the chat
@@ -12835,6 +12936,10 @@ def _record_menu_answer(request, session, menu, *, option_n=None, dismissed=Fals
                "kind": menu.get("kind"), "question": (menu.get("question") or "")[:500],
                "dismissed": bool(dismissed), "option_n": option_n,
                "label": (opt or {}).get("label"), "text": (text or "")[:500] or None,
+               "note": (note or "")[:500] or None,          # a pick's note (its notes field), additive
+               # whether that note was read on screen before Enter (False: the pick landed, the note is unconfirmed);
+               # None when the answer carried no note. Additive, like "note".
+               "note_seen": bool(note_seen) if note else None,
                # An agent answering (X-Actor interactive/automation:<name>) is named; so is the person the API names.
                "by": _name if _cls in ("interactive", "automation") and _name else web_user,
                # Which device answered, from the principal (never the body); None = the fleet bearer (the
@@ -12875,6 +12980,13 @@ async def handle_agent_key(request):
     confirm = bool(data.get("confirm"))
     text = data.get("text")
     text = str(text).strip() if text is not None else None
+    # A pick's NOTE (Claude preview menus: the option's own notes field), from the chat card. One line, typed as is.
+    note = data.get("note")
+    if note is not None and (not isinstance(note, str) or len(note) > ANSWER_TEXT_MAX or not note_is_one_line(note)):
+        return _json({"ok": False, "error": "a note is one line of text (no line breaks or control characters)"},
+                     status=400)
+    if note is not None and text:
+        return _json({"ok": False, "error": "a note goes with a pick, not with your own words"}, status=400)
     if data.get("expect") is not None and _expect_key(session, data.get("expect")) is None:
         return _json({"ok": False, "error": "expect must be {question, context?} strings"},
                      status=400)
@@ -12958,7 +13070,8 @@ async def handle_agent_key(request):
         if not isinstance(menu, dict):
             return _json({"ok": False, "reason": "menu_gone", "error": "menu no longer on screen"},
                          status=409)
-        seen_ok, seen_reason = _could_have_seen(request, session, menu, expect_key=_expect)
+        seen_ok, seen_reason = await asyncio.get_event_loop().run_in_executor(  # may read the agent's log
+            None, lambda: _could_have_seen(request, session, menu, expect_key=_expect))
         if not seen_ok:
             return _json({"ok": False, "reason": seen_reason,
                           "error": _COULD_NOT_HAVE_SEEN[seen_reason]}, status=409)
@@ -13169,7 +13282,8 @@ async def handle_agent_key(request):
     # three-phase (digit -> literal text -> Enter) — never a bare digit that
     # strands an open TUI field (the operator live-finding 07:27).
     menu = stamp_input_kinds(dict(st["pending_menu"]))
-    seen_ok, seen_reason = _could_have_seen(request, session, menu, expect_key=_expect)
+    seen_ok, seen_reason = await asyncio.get_event_loop().run_in_executor(      # may read the agent's log
+        None, lambda: _could_have_seen(request, session, menu, expect_key=_expect))
     if not seen_ok:
         return _json({"ok": False, "reason": seen_reason,
                       "error": _COULD_NOT_HAVE_SEEN[seen_reason]}, status=409)
@@ -13195,6 +13309,45 @@ async def handle_agent_key(request):
         return _json({"ok": False,
                       "error": f"free-text submit failed: {info.get('reason', 'unknown')}{phase}"},
                      status=502)
+    if note is not None:
+        # The same replay a card's note uses (approval_resume -> menu_resume_note): arrows onto the option, `n`, the
+        # note typed literally, Enter, each step verified; it takes both send locks itself. A screen it cannot read
+        # as this option's notes field refuses BEFORE anything is typed: the person is told plainly and taps again.
+        if not opt or opt.get("input_kind") in ("free_text", "chat"):
+            return _json({"ok": False, "error": "a note goes with one of the options"}, status=400)
+        # Only where a card takes one (menu_structured stamps notes:true): a preview option on a single-question menu.
+        # On a multi-part menu Enter would move to the next part, and the replay could read that as done.
+        sm = await asyncio.get_event_loop().run_in_executor(None, _structured_menu, session, menu)
+        sopt = next((o for o in ((sm or {}).get("options") or []) if isinstance(o, dict) and o.get("n") == key), None)
+        if (menu.get("part_count") or 1) > 1 or not sopt or sopt.get("notes") is not True:
+            from approval_resume import NOTE_NOT_SENT
+            return _json({"ok": False, "reason": "notes_unsupported", "not_sent": NOTE_NOT_SENT,
+                          "error": "This option takes no note here. Nothing was typed."}, status=409)
+        ok, info = await asyncio.get_event_loop().run_in_executor(
+            None, menu_resume_note, session, key, note, menu.get("question"))
+        if ok:
+            _record_menu_answer(request, session, menu, option_n=key, note=note,
+                                note_seen=bool(info.get("note_seen")))
+            try:                                      # its mirror card clears now, not at the next reconcile
+                _ast = ApprovalStore(); _ast.migrate(); _ast.resolve_pending_menus_for_session(session)
+            except Exception as _re:  # noqa: BLE001 — the pick + note landed
+                print(f"[watch_gateway] note pick: mirror resolve failed ({session}): {_re}", file=sys.stderr)
+            # note_seen: the note was read on screen before Enter (False = the pick landed; the note is unconfirmed)
+            return _json({"ok": True, "sent": key, "note_len": len(note), "note_seen": bool(info.get("note_seen"))})
+        reason = info.get("reason") or "unknown"
+        if reason in ("unverified_focus", "no_notes_field", "notes_unsupported"):     # nothing was typed
+            from approval_resume import NOTE_NOT_SENT
+            return _json({"ok": False, "reason": reason, "not_sent": NOTE_NOT_SENT, "error": NOTE_NOT_SENT},
+                         status=409)
+        if reason == "menu_gone":
+            return _json({"ok": False, "reason": reason, "error": "menu no longer on screen"}, status=409)
+        if reason == "busy":
+            return _json({"ok": False, "reason": "busy",
+                          "error": "another sender is typing into this pane; nothing was sent"}, status=409)
+        phase = f" (phase {info['phase']})" if info.get("phase") else ""
+        return _json({"ok": False, "reason": reason,
+                      "error": f"the pick and note could not be confirmed: {reason}{phase}. "
+                               "Look at the agent's screen before trying again."}, status=502)
     if opt and opt.get("input_kind") == "free_text":
         # The write-in digit ALONE opens an empty text field and leaves it open in the pane. Words that strip to
         # nothing (only U+001C-U+001F or U+0085, which a client may not count as blank) used to fall through to here
@@ -14042,6 +14195,26 @@ async def handle_surface_post(request):
     return _json({"ok": True})
 
 
+_SURFACE_PRIVATE_CONVS = {}   # conv_id -> when it was found private: a call never goes back to ordinary
+
+
+def _surface_call_private(conv_id):
+    """True when a live call's page must not be kept (private, or its status unknown now). A private answer is
+    remembered for the call (one marker read per page frame until then); the call-ended writer removes any line
+    a frame wrote before the marker said so."""
+    import time
+    if conv_id in _SURFACE_PRIVATE_CONVS:
+        return True
+    state = _call_privacy(conv_id, None)
+    if state == "private":
+        now = time.time()
+        for k, at in list(_SURFACE_PRIVATE_CONVS.items()):
+            if now - at > 6 * 3600:
+                _SURFACE_PRIVATE_CONVS.pop(k, None)
+        _SURFACE_PRIVATE_CONVS[conv_id] = now
+    return state != "ordinary"
+
+
 def _record_surface(device, route, hint, stack, focused, conv_id=None, cards=None):
     """Write one device's slot of active-surface.json (+ the call's sidecar). Shared by POST /surface
     and the browser's live call, which reports its page over the call socket. `cards`, already
@@ -14068,7 +14241,8 @@ def _record_surface(device, route, hint, stack, focused, conv_id=None, cards=Non
     # the ElevenLabs conv_id; events append to the sidecar keyed like the
     # client journal (vc_client_<sha1[:12]>) — the mid-call buffer, folded into
     # the record at finalize. Bad conv_id -> surface still recorded, no sidecar.
-    if conv_id and stack and _CONV_ID_RE.match(str(conv_id)):
+    # A private call (private_scope.py) keeps no sidecar: its pages are not folded into any record. Unknown skips too.
+    if conv_id and stack and _CONV_ID_RE.match(str(conv_id)) and not _surface_call_private(str(conv_id)):
         key = hashlib.sha1(str(conv_id).encode()).hexdigest()[:12]
         side = VOICE_CALLS_DIR / f"vc_client_{key}.surface.jsonl"
         try:
