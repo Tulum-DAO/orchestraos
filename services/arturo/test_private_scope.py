@@ -159,3 +159,18 @@ def test_an_unreadable_marker_reads_as_private_and_a_failed_write_says_so(tmp_pa
     assert not ps.call_marked(["vc_client_x"], path=str(tmp_path / "absent.json"))
     (tmp_path / "ro").mkdir(mode=0o500)
     assert ps.mark_calls(["vc_client_z"], "app", path=str(tmp_path / "ro" / "m.json")) is False
+
+
+def test_a_short_reply_never_matches_another_calls_lines(tmp_path):
+    from services.arturo import thread_delete as td
+    trace = tmp_path / "voice-call-trace.jsonl"
+    trace.write_text(json.dumps({"user": "yes", "assistant": "Done."}) + "\n"
+                     + json.dumps({"user": "move my dentist to Friday", "assistant": "ok"}) + "\n")
+    gone = {"messages": [{"role": "user", "content": "yes"}, {"role": "user", "content": "move my dentist to Friday"}]}
+    assert td.purge_trace_log(trace, gone) == 1 and '"yes"' in trace.read_text()
+    live = tmp_path / "voice-live-call.json"
+    live.write_text(json.dumps({"turns": [{"role": "user", "text": "yes"}]}))
+    unified = tmp_path / "unified.jsonl"
+    unified.write_text(json.dumps({"ts": "2026-12-18T00:00:00+00:00", "role": "operator", "content": "yes"}) + "\n")
+    assert ps.purge_turn(unified, live, "conv-x", 0.0, "yes", now=1.0) == 0
+    assert live.exists() and "yes" in unified.read_text()

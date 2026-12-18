@@ -169,6 +169,8 @@ def purge_turn(unified_path, live_path, cid, since, user_text=None, now=None):
     from services.arturo import thread_delete as _td
     since = (float(since) if since else (now or time.time()) - 600.0) - SLACK_S
     said = (user_text or "").strip()[:CONTENT_MAX]
+    if len(said) < _td.MATCH_MIN:
+        said = ""                    # "yes" is anyone's: an unstamped line or another call's live file is not ours
     removed = 0
     up = Path(unified_path)
     if up.exists():

@@ -192,3 +192,14 @@ def test_the_elevenlabs_post_call_of_a_call_that_went_private_saves_no_transcrip
     monkeypatch.setattr(C, "_PRIVATE", ps.Registry())                # another process (or a restart): the marker
     assert _post_call(C, monkeypatch, tmp_path, "el_priv1").status_code == 200
     assert _sweep(tmp_path) == []
+
+
+def test_call_threads_check_privacy_only_for_lines_it_would_write(tmp_path):
+    checked = []
+    ct = CT.CallThreads(ThreadStore(tmp_path / "t.db"), skip=lambda cid: checked.append(cid) or False)
+    ct.bind("relay-p1", "th-p1")
+    for ev in ({"type": "audio", "audio": "AAAA"}, {"type": "agent_response", "text": ""}, {"type": "ping"}):
+        ct.observe("relay-p1", ev)
+    assert checked == []
+    ct.observe("relay-p1", {"type": "user_transcript", "text": "hello"})
+    assert checked == ["relay-p1"]

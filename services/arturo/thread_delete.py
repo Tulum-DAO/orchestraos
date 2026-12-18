@@ -175,23 +175,28 @@ def purge_trace_log(path, gone: dict) -> int:
     """Remove the deleted chat's turns from the call trace (logs/arturo/voice-call-trace.jsonl). Its lines carry no
     conversation id, so a line goes when its user or assistant text is one of the chat's own messages."""
     path = Path(path)
-    said = _said(gone)
+    said = _said(gone, MATCH_MIN)
     if not path.exists() or not said:
         return 0
-    keep, removed = [], 0
-    for line in path.read_text().splitlines(keepends=True):
-        try:
-            e = json.loads(line)
-        except ValueError:
-            keep.append(line)
-            continue
-        if isinstance(e, dict) and ((e.get("user") or "").strip() in said or (e.get("assistant") or "").strip() in said):
-            removed += 1
-        else:
-            keep.append(line)
-    if removed:
-        _replace(path, "".join(keep))
+    with _locked(path):                  # the proxy appends under the same lock (append_jsonl): no line is lost
+        keep, removed = [], 0
+        for line in path.read_text().splitlines(keepends=True):
+            try:
+                e = json.loads(line)
+            except ValueError:
+                keep.append(line)
+                continue
+            if isinstance(e, dict) and ((e.get("user") or "").strip() in said
+                                        or (e.get("assistant") or "").strip() in said):
+                removed += 1
+            else:
+                keep.append(line)
+        if removed:
+            _replace(path, "".join(keep))
     return removed
+
+
+MATCH_MIN = 12                       # an unstamped line is matched by its words only from this length ("yes" is anyone's)
 
 
 TEXT_LOG_MIN = 24                    # a shorter message ("yes", "ok") would match unrelated log lines

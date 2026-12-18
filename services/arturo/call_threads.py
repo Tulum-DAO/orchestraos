@@ -91,11 +91,13 @@ class CallThreads:
         thread_id = self.thread(cid)
         if thread_id is None or not isinstance(ev, dict):
             return
-        if self.skip is not None and self.skip(cid):
-            return
         t = ev.get("type")
+        if t not in ("user_transcript", "agent_response"):
+            return                              # audio and the rest: no privacy check (a marker read) per chunk
         text = (ev.get("text") or "").strip()
         if not text:
+            return
+        if self.skip is not None and self.skip(cid):
             return
         if t == "user_transcript":
             self._write(cid, thread_id, "user", text)
