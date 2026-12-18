@@ -272,6 +272,48 @@ class ToolLedger:
                                                " rowid DESC LIMIT ?", (conversation_id, limit))]
         return rows[::-1]
 
+    def redact_conversation(self, conversation_id):
+        """A call that turned private (private_scope.py S4): the tools it ran BEFORE keep their arg keys and outcome
+        only, its queued notes keep no text, and the deleted text is not left in free pages or the WAL. Returns the
+        rows changed."""
+        c = self._connect()
+        try:
+            c.execute("PRAGMA secure_delete = ON")
+            n = 0
+            c.execute("BEGIN IMMEDIATE")
+            for r in c.execute("SELECT tool_call_id, args_json, result_json FROM tool_calls WHERE conversation_id = ?",
+                               (conversation_id,)).fetchall():
+                try:
+                    args = json.loads(r["args_json"])
+                    res = json.loads(r["result_json"])
+                except ValueError:
+                    args, res = {}, {}
+                keys = args.get("arg_keys") if isinstance(args, dict) and set(args) == {"arg_keys"} else (
+                    sorted(args) if isinstance(args, dict) else [])
+                ok = res.get("ok") if isinstance(res, dict) else None
+                c.execute("UPDATE tool_calls SET args_json = ?, result_json = ? WHERE tool_call_id = ?",
+                          (json.dumps({"arg_keys": keys}),
+                           json.dumps({"ok": ok, "outcome": "ok" if ok else "error"}), r["tool_call_id"]))
+                n += 1
+            n += c.execute("UPDATE deliveries SET text = '' WHERE conversation_id = ? AND text != ''",
+                           (conversation_id,)).rowcount or 0
+            n += c.execute("UPDATE call_outcomes SET result_json = '{}' WHERE conversation_id = ?",
+                           (conversation_id,)).rowcount or 0
+            c.execute("COMMIT")
+            try:
+                c.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            except sqlite3.Error:
+                pass
+            return n
+        except Exception:
+            try:
+                c.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
+            raise
+        finally:
+            c.close()
+
     def calls(self):
         with self._connect() as c:
             return [dict(r) for r in c.execute("SELECT * FROM tool_calls ORDER BY created, rowid")]

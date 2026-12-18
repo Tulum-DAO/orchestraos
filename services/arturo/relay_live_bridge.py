@@ -35,6 +35,7 @@ import inspect
 import json
 import logging
 import re
+import threading
 import time
 import uuid
 
@@ -186,7 +187,11 @@ class RelayLiveSession:
             # journal and tap; the call-ended writer): the id-only marker, written before any word is posted.
             self._private = True
             from services.arturo import private_scope
-            private_scope.mark_calls_sure([self.cid, private_scope.journal_id(self.cid)], "app", log)
+            ids = [self.cid, private_scope.journal_id(self.cid)]
+            # off the event loop (a busy marker lock waits up to LOCK_WAIT_S per try): milliseconds, and the call's
+            # finalize runs only after call-ended
+            threading.Thread(target=private_scope.mark_calls_sure, args=(ids, "app", log), daemon=True,
+                             name=f"private-mark-{self.cid[:8]}").start()
         self._stamp_page()
 
     def _stamp_page(self):

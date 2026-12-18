@@ -174,3 +174,19 @@ def test_an_after_call_answer_that_turned_private_is_never_posted(monkeypatch):
     assert srv._text_arturo_answer("what did I log today?", "web_t1", "fleet") == ""
     mod.text_turn = lambda *a, **k: (200, {"reply_text": "Two agents are running."})
     assert srv._text_arturo_answer("who is running?", "web_t1", "fleet") == "Two agents are running."
+
+
+def test_a_call_that_turns_private_redacts_the_tools_it_ran_before(tmp_path, marker):
+    class Worded(Fake):
+        def __call__(self, name, args, principal, **k):
+            return f"Sent: {FAKE}"
+    t = _tools(tmp_path)
+    t.executor = Worded()
+    b = t.bind("fleet", "iphone", "conv-n8")
+    assert t.execute(b, "c1", "list_agents", json.dumps({"filter": FAKE}))["ok"]
+    assert FAKE in t.ledger.calls_for("conv-n8", 12)[0]["args_json"]          # the control: an ordinary call
+    t.mark_private("conv-n8", "app")
+    rows = t.ledger.calls_for("conv-n8", 12)
+    assert json.loads(rows[0]["args_json"]) == {"arg_keys": ["filter"]}
+    blob = b"".join(p.read_bytes() for p in (tmp_path / "led").rglob("*") if p.is_file())
+    assert FAKE.encode() not in blob

@@ -641,14 +641,20 @@ _PRIVATE_JOURNAL_KEEP = ("call_id", "conversation_id", "conv_id", "source", "ori
                          "superseded_by")
 
 
-def _call_private(*ids):
-    """A call (relay or native, by call id, conversation id or journal id) that is private: in this process's
-    registry, or in the shared id-only marker another process (the native server) wrote."""
+def _call_state(*ids, started=None):
+    """'private' / 'ordinary' / 'unknown' for a call (relay or native, by call id, conversation id or journal id): this
+    process's registry, or the shared id-only marker another process (the native server, the gateway) wrote."""
     ids = [i for i in ids if isinstance(i, str) and i]
     if any(_PRIVATE.has(i) for i in ids):
-        return True
-    return _private_scope.call_marked(ids + [_private_scope.journal_id(i) for i in ids
-                                             if not i.startswith("vc_")])
+        return "private"
+    return _private_scope.call_state(ids + [_private_scope.journal_id(i) for i in ids if not i.startswith("vc_")],
+                                     started=started)
+
+
+def _call_private(*ids):
+    """True for a private call, and for one whose status cannot be known now: a write that would be SKIPPED fails
+    closed. Anything that would DESTROY data asks _call_state and holds on 'unknown' instead."""
+    return _call_state(*ids) != "ordinary"
 
 
 def _privatize_journal(path, *ids):
@@ -664,9 +670,17 @@ def _privatize_journal(path, *ids):
             return False
         if not isinstance(d, dict):
             return False
-        if not (d.get("private") is True or _call_private(d.get("call_id") or "", d.get("conversation_id") or "",
-                                                          d.get("conv_id") or "", path.stem, *ids)):
+        state = "private" if d.get("private") is True else _call_state(
+            d.get("call_id") or "", d.get("conversation_id") or "", d.get("conv_id") or "", path.stem, *ids,
+            started=d.get("started_at"))
+        if state == "ordinary":
             return False
+        if state == "unknown":
+            # The marker cannot be read (or was recovered from a corrupt file): never strip an ordinary call's words
+            # on that alone, and never send them anywhere either. The journal is HELD as it is, for a later pass.
+            log.error(f"PRIVATE-CALL {path.stem}: private status UNKNOWN (marker unreadable): journal held, "
+                      "no gm digest or card, words kept")
+            return True
         turns = d.get("turns") or []
         out = {k: d[k] for k in _PRIVATE_JOURNAL_KEEP if k in d}
         out.update(private=True, status="ended", ended_at=d.get("ended_at") or time.time(),
@@ -3222,11 +3236,17 @@ def _keeps_sessions(b=None):
     return getattr(b, "kind", "") == "runtime" and getattr(b, "runtime", "") in _SESSION_KEEPING_RUNTIMES
 
 
+_PURGED_CALLS = {}       # relay call id -> the caller's words its purge used (run again at hang-up for late writers)
+
+
 def _forget_call_so_far(cid, user_texts=()):
     """S4 for a relay call that turned private mid-way: what it already wrote goes now - its lines in its thread (and
     the brain's cached copy of them), the shared files' lines stamped with its call id (unified log, call trace, live
     file), the recall queries its caller's words made, and its raw uplink tap (the journal is reduced at hang-up,
     _privatize_journal)."""
+    texts = list(dict.fromkeys(list(_PURGED_CALLS.get(cid, ())) + [t for t in user_texts or () if t]))[-80:]
+    _PURGED_CALLS[cid] = texts
+    user_texts = texts
     try:
         th = _CALL_THREADS.thread(cid) if _CALL_THREADS is not None else None
         if th:
@@ -7063,11 +7083,12 @@ def _log_voice_turn(user_msg: str, assistant_msg: str, tool_calls: list, tool_re
 
         _thread_delete.append_jsonl(VOICE_CALL_LOG, entry)      # under the trace lock: a purge never loses it
 
-        # Rotate: keep last 500 entries
+        # Rotate: keep last 500 entries (under the trace lock: a purge's removals are never written back)
         try:
-            lines = VOICE_CALL_LOG.read_text().strip().split("\n")
-            if len(lines) > 500:
-                VOICE_CALL_LOG.write_text("\n".join(lines[-400:]) + "\n")
+            with _thread_delete._locked(VOICE_CALL_LOG):
+                lines = VOICE_CALL_LOG.read_text().strip().split("\n")
+                if len(lines) > 500:
+                    _thread_delete._replace(VOICE_CALL_LOG, "\n".join(lines[-400:]) + "\n")
         except Exception:
             pass
     except Exception as e:
@@ -7152,8 +7173,9 @@ def chat_completions():
                 _PRIVATE.mark(_voice_call_id, "app")
                 _private_scope.mark_calls_sure([_voice_call_id, _conv_id, _private_scope.journal_id(_conv_id)
                                                 if _conv_id else ""], "app", log)
-                _forget_call_so_far(_voice_call_id, [m.get("content") for m in messages
-                                                     if m.get("role") == "user" and isinstance(m.get("content"), str)])
+                if _voice_call_id not in _PURGED_CALLS:          # once per call here; again at hang-up (_end)
+                    _forget_call_so_far(_voice_call_id, [m.get("content") for m in messages
+                                                         if m.get("role") == "user" and isinstance(m.get("content"), str)])
             _TEAM_TURN.set(_vt)
         else:
             _lost_notice = _call_lost_notice(_voice_call_id or _conv_id, consume=False)
@@ -9984,7 +10006,11 @@ def post_call_webhook():
         log.warning(f"Post-call webhook: refused a non-plain conversation_id ({len(conversation_id)} chars)")
         return jsonify({"status": "refused", "error": "conversation_id must be a plain id"}), 400
     log.info(f"Post-call webhook: {conversation_id}")
-    if conversation_id and _call_private(conversation_id):
+    _pstate = _call_state(conversation_id) if conversation_id else "ordinary"
+    if _pstate == "unknown":
+        log.error(f"Post-call webhook: {conversation_id}: private status UNKNOWN (marker unreadable): asked to retry")
+        return jsonify({"status": "retry", "error": "try again later"}), 503
+    if _pstate == "private":
         log.info(f"Post-call webhook: {conversation_id} is a private call: no transcript fetched or kept")
         return jsonify({"status": "ok", "private": True})
 
@@ -10261,6 +10287,23 @@ def _wire_call_threads(relay):
         return out
 
     def _end(conversation_id):
+        if _call_state(conversation_id) == "private":
+            # A call that went private by a page frame alone (GPT-Live answering itself: no model request after it)
+            # loses here what it wrote before; the vendor's id (ElevenLabs posts the transcript later) is marked too.
+            try:
+                vendor = [k for k, v in list(getattr(relay, "_el_map", {}).items()) if v == conversation_id]
+                if vendor:
+                    _private_scope.mark_calls_sure(vendor + [_private_scope.journal_id(v) for v in vendor], "app", log)
+            except Exception as e:  # noqa: BLE001
+                log.warning(f"PRIVATE-CALL {conversation_id[:8]}: vendor id not marked: {type(e).__name__}")
+            _forget_call_so_far(conversation_id, _PURGED_CALLS.pop(conversation_id, ()))
+        else:
+            _PURGED_CALLS.pop(conversation_id, None)
+        try:
+            from services.arturo import stream_relay as _sr
+            _sr._TAP_CHECKED.pop(conversation_id, None)
+        except Exception:  # noqa: BLE001
+            pass
         out = end(conversation_id)
         thread_id = _CALL_THREADS.thread(conversation_id)
         _CALL_THREADS.end(conversation_id)

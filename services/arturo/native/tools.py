@@ -176,6 +176,10 @@ class ArturoTools:
             return
         self.private_convs.add(conversation_id)
         private_scope.mark_calls_sure([conversation_id, private_scope.journal_id(conversation_id)], why, log)
+        try:
+            self.ledger.redact_conversation(conversation_id)     # the tools it ran before it turned private (S4)
+        except Exception as e:  # noqa: BLE001 — logged by type; the call is private either way
+            log.error(f"PRIVATE-CALL {conversation_id}: ledger not redacted: {type(e).__name__}")
         if self.on_private is not None:
             try:
                 self.on_private(conversation_id, why)

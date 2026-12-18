@@ -116,6 +116,10 @@ def test_a_gpt_live_call_from_inside_progress_logs_and_journals_no_words(C, tmp_
         p.unlink()
     s = RelayLiveSession(None, "http://127.0.0.1:1/ptt/stream", {})
     s._note_page(json.dumps({"route": "/progress/checkin", "app": "progress", "resource_id": "chk_1"}))
+    for _ in range(200):                                             # written off the event loop
+        if ps.call_marked([s.cid]):
+            break
+        time.sleep(0.01)
     assert ps.call_marked([s.cid]) and ps.call_marked([ps.journal_id(s.cid)])     # the gateway told the others
     C._openai_journal(s.cid, "user", FAKE)                           # a turn GPT-Live answered itself
     C._openai_journal(s.cid, "arturo", f"Noted: {FAKE}")
@@ -203,3 +207,40 @@ def test_call_threads_check_privacy_only_for_lines_it_would_write(tmp_path):
     assert checked == []
     ct.observe("relay-p1", {"type": "user_transcript", "text": "hello"})
     assert checked == ["relay-p1"]
+
+
+def test_an_unreadable_marker_holds_an_ordinary_journal_and_never_strips_it(C, tmp_path):
+    marker = tmp_path / "arturo" / "private-calls.json"
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    marker.write_text("{broken")
+    p = _client_journal(C, "conv-held")
+    C.finalize_from_client(conv_id="conv-held")
+    d = json.loads(p.read_text())
+    assert FAKE in p.read_text() and C._injected == [] and "summary" not in d and not d.get("private")   # held
+    marker.unlink()                                                  # readable again: an ordinary call
+    C.finalize_from_client(conv_id="conv-held")
+    assert FAKE in p.read_text() and "summary" in json.loads(p.read_text())   # finalized as usual now
+
+
+def test_the_post_call_webhook_asks_for_a_retry_while_privacy_is_unknown(C, tmp_path, monkeypatch):
+    marker = tmp_path / "arturo" / "private-calls.json"
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    marker.write_text("{broken")
+    assert _post_call(C, monkeypatch, tmp_path, "el_any1").status_code == 503
+    assert _sweep(tmp_path) == []
+
+
+def test_a_gpt_live_call_made_private_by_a_frame_alone_loses_its_thread_lines_at_hang_up(C, tmp_path, monkeypatch):
+    store = ThreadStore(tmp_path / "calls-threads.db")
+    monkeypatch.setattr(C, "_THREADS", store)
+    ended = []
+    relay = NS(buffer=NS(put=lambda cid, ev: None), end=lambda cid: ended.append(cid), _el_map={"el_x9": "relay-g1"})
+    C._wire_call_threads(relay)
+    C._CALL_THREADS.bind("relay-g1", "th-g1")
+    C._TEXT_HISTORY.append("th-g1", "user", f"before {FAKE}")
+    relay.buffer.put("relay-g1", {"type": "user_transcript", "text": f"before {FAKE}"})
+    assert _sweep(tmp_path)                                          # the control: the line landed
+    ps.mark_calls(["relay-g1", ps.journal_id("relay-g1")], "app")    # what the gateway bridge writes on the frame
+    relay.end("relay-g1")
+    assert ended == ["relay-g1"] and _sweep(tmp_path) == [] and not C._TEXT_HISTORY.get("th-g1")
+    assert ps.call_marked(["el_x9"])                                 # ElevenLabs' later post finds it private

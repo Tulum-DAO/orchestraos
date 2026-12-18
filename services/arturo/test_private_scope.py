@@ -150,15 +150,38 @@ def test_two_processes_marking_at_once_lose_no_entry(tmp_path):
     assert len(json.load(open(p))) == 300
 
 
-def test_an_unreadable_marker_reads_as_private_and_a_failed_write_says_so(tmp_path):
+def test_a_corrupt_marker_is_unknown_kept_aside_and_never_makes_an_older_call_ordinary(tmp_path, caplog):
     p = tmp_path / "private-calls.json"
     p.write_text("{not json")
-    assert ps.call_marked(["vc_client_any"], path=str(p))            # fail closed: words dropped, never written
-    assert ps.mark_calls(["vc_client_x"], "app", path=str(p))        # a write repairs it
-    assert ps.call_marked(["vc_client_x"], path=str(p)) and not ps.call_marked(["vc_client_y"], path=str(p))
-    assert not ps.call_marked(["vc_client_x"], path=str(tmp_path / "absent.json"))
+    assert ps.call_state(["vc_client_any"], path=str(p)) == "unknown" and ps.call_marked(["vc_client_any"], path=str(p))
+    assert ps.mark_calls(["vc_client_x"], "app", path=str(p), now=5_000.0)          # a write moves it aside
+    assert [f.name for f in tmp_path.glob("private-calls.json.corrupt-*")] == ["private-calls.json.corrupt-5000"]
+    assert ps.call_state(["vc_client_x"], path=str(p)) == "private"
+    assert ps.call_state(["vc_client_y"], started=4_000.0, path=str(p)) == "unknown"     # maybe private before
+    assert ps.call_state(["vc_client_y"], path=str(p)) == "unknown"
+    assert ps.call_state(["vc_client_y"], started=6_000.0, path=str(p)) == "ordinary"    # started after: ordinary
+    assert ps.call_state(["vc_client_x"], path=str(tmp_path / "absent.json")) == "ordinary"
+    assert "PRIVATE-MARKER-CORRUPT" in caplog.text
+
+
+def test_an_unreadable_marker_is_unknown_and_never_overwritten(tmp_path):
+    p = tmp_path / "private-calls.json"
+    p.mkdir()                                                        # reading it raises (an OSError, like EMFILE)
+    assert ps.call_state(["vc_client_any"], path=str(p)) == "unknown"
+    assert ps.mark_calls(["vc_client_z"], "app", path=str(p)) is False and p.is_dir()
     (tmp_path / "ro").mkdir(mode=0o500)
     assert ps.mark_calls(["vc_client_z"], "app", path=str(tmp_path / "ro" / "m.json")) is False
+
+
+def test_a_writer_never_waits_long_for_the_lock(tmp_path):
+    import fcntl
+    import time as _t
+    p = str(tmp_path / "private-calls.json")
+    with open(p + ".lock", "a") as held:
+        fcntl.flock(held, fcntl.LOCK_EX)
+        t0 = _t.monotonic()
+        assert ps.mark_calls(["vc_client_l"], "app", path=p) is False
+        assert _t.monotonic() - t0 < ps.LOCK_WAIT_S + 0.5
 
 
 def test_a_short_reply_never_matches_another_calls_lines(tmp_path):

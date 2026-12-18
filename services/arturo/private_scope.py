@@ -17,6 +17,7 @@ changes config and the store behind EphemeralThreads, not the callers.
 """
 import contextlib
 import fcntl
+import logging
 import os
 import threading
 import time
@@ -271,15 +272,36 @@ def journal_id(conversation_id):
 
 
 _MARKER_LOCK = threading.Lock()
-_UNREADABLE = object()
+_UNREADABLE = object()               # the file is there but could not be read now (EMFILE, permissions): transient
+_CORRUPT = object()                  # the file was read but is not a marker
+RECOVERED_KEY = "__unknown_before__"  # set when a corrupt marker was moved aside: older calls are UNKNOWN, not ordinary
+LOCK_WAIT_S = 0.5                    # a writer never blocks longer than this (the gateway writes on its event loop)
+_log = logging.getLogger("arturo.private_scope")
+_ERR_AT = [0.0]
+
+
+def _error(msg):
+    """An ERROR line, at most once a minute (a broken marker would otherwise log on every turn). Never words."""
+    now = time.monotonic()
+    if now - _ERR_AT[0] >= 60.0:
+        _ERR_AT[0] = now
+        _log.error(msg)
 
 
 @contextlib.contextmanager
-def _marker_locked(path):
-    """The marker's cross-process lock (path + '.lock', fcntl): native, relay and the gateway all write the file."""
+def _marker_locked(path, wait_s=LOCK_WAIT_S):
+    """The marker's cross-process lock (path + '.lock', fcntl), waited for at most wait_s (OSError past that)."""
     os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
     with _MARKER_LOCK, open(path + ".lock", "a") as fh:
-        fcntl.flock(fh, fcntl.LOCK_EX)
+        end = time.monotonic() + wait_s
+        while True:
+            try:
+                fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= end:
+                    raise OSError("private marker lock busy")
+                time.sleep(0.01)
         try:
             yield
         finally:
@@ -287,21 +309,31 @@ def _marker_locked(path):
 
 
 def _read_marker(path):
-    """{} for no file; _UNREADABLE for a file that exists but cannot be read or parsed (callers fail CLOSED)."""
+    """{} for no file; _UNREADABLE when it could not be read now; _CORRUPT when it is not a marker. Logged."""
     import json
     try:
         with open(path, encoding="utf-8") as f:
-            d = json.load(f)
+            raw = f.read()
     except FileNotFoundError:
         return {}
-    except (OSError, ValueError):
+    except OSError as e:
+        _error(f"PRIVATE-MARKER-UNREADABLE {type(e).__name__}: private status of calls is UNKNOWN (journals held)")
         return _UNREADABLE
-    return d if isinstance(d, dict) else _UNREADABLE
+    try:
+        d = json.loads(raw)
+    except ValueError:
+        d = None
+    if not isinstance(d, dict):
+        _error("PRIVATE-MARKER-CORRUPT: private status of calls is UNKNOWN (journals held) until the next mark")
+        return _CORRUPT
+    return d
 
 
 def mark_calls(ids, why, path=None, now=None):
     """Mark call / journal ids private (idempotent; the first `since` stays). Never raises; False = NOT recorded
-    (the caller must then treat the call as private itself and say so in its log)."""
+    (the caller must then treat the call as private itself and say so in its log). A marker that cannot be read now
+    is never overwritten; a corrupt one is moved aside (kept for a person) and the fresh one says that every call
+    from before is UNKNOWN (held, never stripped and never finalized with words)."""
     import json
     ids = [i for i in ids if isinstance(i, str) and i]
     if not ids:
@@ -312,7 +344,12 @@ def mark_calls(ids, why, path=None, now=None):
         with _marker_locked(path):
             old = _read_marker(path)
             if old is _UNREADABLE:
-                old = {}                 # a corrupt file is replaced; until then every reader treated it as private
+                return False
+            if old is _CORRUPT:
+                aside = f"{path}.corrupt-{int(now)}"
+                os.replace(path, aside)
+                _log.error(f"PRIVATE-MARKER-CORRUPT moved aside to {os.path.basename(aside)}; earlier calls UNKNOWN")
+                old = {RECOVERED_KEY: {"since": now, "why": "corrupt"}}
             d = {k: v for k, v in old.items()
                  if isinstance(v, dict) and now - float(v.get("since") or 0) < MARKER_KEEP_S}
             for i in ids:
@@ -339,13 +376,28 @@ def mark_calls_sure(ids, why, log=None, tries=3):
     return False
 
 
-def call_marked(ids, path=None):
-    """True when any id is marked, or when the marker exists but cannot be read (fail closed: words are dropped,
-    never written)."""
+def call_state(ids, started=None, path=None):
+    """'private' (an id is marked), 'ordinary', or 'unknown': the marker cannot be read now, or was recovered from a
+    corrupt file and this call (started at `started`, or of unknown start) may be from before that. A caller that
+    would SKIP a write treats 'unknown' as private; one that would DESTROY data (reduce a journal) holds instead."""
     d = _read_marker(path or marker_path())
-    if d is _UNREADABLE:
-        return True
-    return any(isinstance(i, str) and i in d for i in ids)
+    if d is _UNREADABLE or d is _CORRUPT:
+        return "unknown"
+    if any(isinstance(i, str) and i and i != RECOVERED_KEY and i in d for i in ids):
+        return "private"
+    rec = d.get(RECOVERED_KEY)
+    if isinstance(rec, dict):
+        try:
+            if started is None or float(started) <= float(rec.get("since") or 0):
+                return "unknown"
+        except (TypeError, ValueError):
+            return "unknown"
+    return "ordinary"
+
+
+def call_marked(ids, path=None):
+    """True when any id is marked, or when that cannot be known (fail closed for a write that would be skipped)."""
+    return call_state(ids, path=path) != "ordinary"
 
 
 _TOKEN_MAX = 64
