@@ -3811,13 +3811,34 @@ def _spending_target(name, args):
     return None, None
 
 
+def _inner_tool(name, args):
+    """The tool a call finally reaches: itself, or the one an async_task (inside async_task ...) names."""
+    for _ in range(8):
+        if name != "async_task" or not isinstance(args, dict):
+            return name, args
+        name, args = args.get("tool_name"), args.get("tool_args")
+    return name, args
+
+
+def _args_summary(name, args):
+    """The 200-char args shown on a tool card / job step; a private turn's or private tool's: its keys only."""
+    if _turn_private() or _private_scope.private_tool(_inner_tool(name, args)[0]):
+        return json.dumps({"arg_keys": sorted(args) if isinstance(args, dict) else []})
+    return json.dumps(args or {}, ensure_ascii=False)[:200]
+
+
+def _wraps_private(name, args):
+    """An async_task naming a private app's tool: refused before any log line, job or screen event shows its args."""
+    return name == "async_task" and _private_scope.private_tool(_inner_tool(name, args)[0])
+
+
 def _log_args(name, args):
     """What a log line may show of a tool's arguments: spending_* (direct, or named by an async_task) -> name, class
     and arg KEYS only (no amount, merchant, note or date, nor the task's summary); any other tool exactly as before."""
     target, target_args = _spending_target(name, args)
     if target:
         return _app_group(target).log_args(target, target_args)
-    if _turn_private() or _private_scope.private_tool(name):     # a private turn's words never reach a log line
+    if _turn_private() or _private_scope.private_tool(_inner_tool(name, args)[0]):   # never a private turn's words
         return f"[private {name}] arg_keys={sorted(args) if isinstance(args, dict) else []}"
     return None
 
@@ -4949,6 +4970,10 @@ def execute_tool(name, args, user_turns=None):
     """A voice call's tool runs show live on the caller's screen: a `tool` event into the relay's downlink at
     the start and the end (the same name / 200-char args / 200-char result as the text chat's tool cards).
     A nested dispatch (ask_gm's own async_task) is the outer tool's work and shows nothing of its own."""
+    if _wraps_private(name, args):
+        log.info(f"TOOL-REFUSED async_task -> private tool ({_log_args(name, args)})")
+        return (f"NOT RUN: {_inner_tool(name, args)[0]} belongs to a private app; call it directly, never through "
+                "async_task (nothing said there goes to a background job).")
     # Every tool run (a typed turn, a background job, a call) is Arturo's current step: the dashboard's
     # working line, pushed over its live status stream (live_steps.py; a plain phrase, never the args).
     if not _NESTED_DISPATCH.get():
@@ -4971,7 +4996,7 @@ def execute_tool(name, args, user_turns=None):
         job["steps"] += 1
         sid = f"d{job['steps']}"
         job["step"]({"phase": "start", "call_id": sid, "name": name,
-                     "args_summary": json.dumps(args or {}, ensure_ascii=False)[:200]})
+                     "args_summary": _args_summary(name, args)})
         out = None
         try:
             out = _execute_tool_impl(name, args, user_turns)
@@ -4987,7 +5012,7 @@ def execute_tool(name, args, user_turns=None):
         call_id = f"v{next(_VOICE_TOOL_SEQ)}"
         try:
             _STREAM_RELAY.buffer.put(rid, {"type": "tool", "phase": "start", "call_id": call_id, "name": name,
-                                           "args_summary": json.dumps(args or {}, ensure_ascii=False)[:200]})
+                                           "args_summary": _args_summary(name, args)})
         except Exception as _e:  # noqa: BLE001 — display only; never breaks the tool
             log.warning(f"voice tool event (start) failed: {_e}")
     result = None

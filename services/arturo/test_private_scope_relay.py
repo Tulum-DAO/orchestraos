@@ -39,7 +39,21 @@ def R(P, tmp_path, monkeypatch):
     P.brain = types.SimpleNamespace(kind="test", model="default", complete=complete,
                                     describe=lambda: {"kind": "test", "model": "default"})
     P._seen = seen
-    return P
+    # the service log is a sink too: written to a file under tmp_path so the sweep reads it (arturo.log in production)
+    import logging
+    (tmp_path / "logs").mkdir(parents=True, exist_ok=True)
+    fh = logging.FileHandler(tmp_path / "logs" / "arturo.log")
+    fh.setLevel(logging.DEBUG)
+    loggers = [P.log, logging.getLogger()]
+    old_levels = [lg.level for lg in loggers]
+    for lg in loggers:
+        lg.addHandler(fh)
+        lg.setLevel(logging.DEBUG)
+    yield P
+    for lg, lv in zip(loggers, old_levels):
+        lg.removeHandler(fh)
+        lg.setLevel(lv)
+    fh.close()
 
 
 def _call(name, args, cid="c1"):
@@ -165,3 +179,35 @@ def test_a_private_tool_never_runs_in_a_turn_where_other_tools_already_ran(R, tm
                          R._brain.make_response("ok", None, "stop")]
     R.text_turn("who is working, and mark direction away", "mix1", principal="fleet")
     assert "runs only in a turn of its own" in R._seen["messages"][-1] and not R._PRIVATE.has("mix1")
+
+
+def test_the_sweep_reads_the_service_log(R, tmp_path):
+    R.execute_tool("knowledge", {"query": FAKE})
+    assert "logs/arturo.log" in _sweep(tmp_path)
+
+
+@pytest.mark.parametrize("tool", ["progress_log_answer", "diary_add"])   # an app group's, and a configured prefix's
+def test_an_async_task_naming_a_private_tool_is_refused_before_any_log_or_job(R, tmp_path, monkeypatch, tool):
+    monkeypatch.setenv("ARTURO_PRIVATE_TOOL_PREFIXES", "progress_,diary_")
+    wrapped = {"tool_name": tool, "tool_args": {"note": FAKE}, "summary": f"log {FAKE}"}
+    R._seen["script"] = [R._brain.make_response(None, [_call("async_task", wrapped, "w1")]),
+                         R._brain.make_response("ok", None, "stop")]
+    R.text_turn("mark it", "wrap1", principal="fleet")
+    assert "NOT RUN" in R._seen["messages"][-1]
+    assert _sweep(tmp_path) == []
+    nested = {"tool_name": "async_task", "tool_args": wrapped, "summary": "x"}
+    assert R.execute_tool("async_task", nested).startswith("NOT RUN") and _sweep(tmp_path) == []
+
+
+def test_a_private_tools_card_on_the_callers_screen_shows_arg_keys_only(R, tmp_path, monkeypatch):
+    monkeypatch.setenv("ARTURO_PRIVATE_TOOL_PREFIXES", "progress_,diary_")
+    got = []
+    monkeypatch.setattr(R, "_voice_call_relay_id", lambda: "relay-1")
+    monkeypatch.setattr(R, "_STREAM_RELAY", NS(buffer=NS(put=lambda rid, ev: got.append(ev))))
+    tok = R._TEAM_TURN.set(R._voice_turn("relay-1", "fleet", "web"))
+    try:
+        R.execute_tool("diary_add", {"note": FAKE})
+    finally:
+        R._TEAM_TURN.reset(tok)
+    assert got and all(FAKE not in json.dumps(ev) for ev in got)
+    assert _sweep(tmp_path) == []
