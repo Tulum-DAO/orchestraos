@@ -15,6 +15,8 @@ Which apps and tools are private, and the TTL, are configuration (ARTURO_PRIVATE
 ARTURO_PRIVATE_TTL_S), never a literal at a call site, so a later separation (another OS user with its own store)
 changes config and the store behind EphemeralThreads, not the callers.
 """
+import contextlib
+import fcntl
 import os
 import threading
 import time
@@ -224,20 +226,37 @@ def journal_id(conversation_id):
 
 
 _MARKER_LOCK = threading.Lock()
+_UNREADABLE = object()
+
+
+@contextlib.contextmanager
+def _marker_locked(path):
+    """The marker's cross-process lock (path + '.lock', fcntl): native, relay and the gateway all write the file."""
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    with _MARKER_LOCK, open(path + ".lock", "a") as fh:
+        fcntl.flock(fh, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(fh, fcntl.LOCK_UN)
 
 
 def _read_marker(path):
+    """{} for no file; _UNREADABLE for a file that exists but cannot be read or parsed (callers fail CLOSED)."""
     import json
     try:
         with open(path, encoding="utf-8") as f:
             d = json.load(f)
-        return d if isinstance(d, dict) else {}
-    except (OSError, ValueError):
+    except FileNotFoundError:
         return {}
+    except (OSError, ValueError):
+        return _UNREADABLE
+    return d if isinstance(d, dict) else _UNREADABLE
 
 
 def mark_calls(ids, why, path=None, now=None):
-    """Mark call / journal ids private (idempotent; the first `since` stays). Never raises."""
+    """Mark call / journal ids private (idempotent; the first `since` stays). Never raises; False = NOT recorded
+    (the caller must then treat the call as private itself and say so in its log)."""
     import json
     ids = [i for i in ids if isinstance(i, str) and i]
     if not ids:
@@ -245,24 +264,42 @@ def mark_calls(ids, why, path=None, now=None):
     path = path or marker_path()
     now = now or time.time()
     try:
-        with _MARKER_LOCK:
-            d = {k: v for k, v in _read_marker(path).items()
+        with _marker_locked(path):
+            old = _read_marker(path)
+            if old is _UNREADABLE:
+                old = {}                 # a corrupt file is replaced; until then every reader treated it as private
+            d = {k: v for k, v in old.items()
                  if isinstance(v, dict) and now - float(v.get("since") or 0) < MARKER_KEEP_S}
             for i in ids:
                 d.setdefault(i, {"since": now, "why": why})
-            os.makedirs(os.path.dirname(path), exist_ok=True)
             tmp = f"{path}.{os.getpid()}.tmp"
             fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
             with os.fdopen(fd, "w") as f:
                 json.dump(d, f)
             os.replace(tmp, path)
         return True
-    except OSError:
+    except (OSError, ValueError, TypeError):
         return False
 
 
+def mark_calls_sure(ids, why, log=None, tries=3):
+    """mark_calls, retried; on a final failure an ERROR line (ids only) so the miss is seen, never silent. The
+    caller's own process keeps the call private either way; only the OTHER processes could miss it."""
+    for n in range(tries):
+        if mark_calls(ids, why):
+            return True
+        time.sleep(0.05 * (n + 1))
+    if log is not None:
+        log.error(f"PRIVATE-MARK-FAILED ids={[i for i in ids if isinstance(i, str) and i]} why={why}")
+    return False
+
+
 def call_marked(ids, path=None):
+    """True when any id is marked, or when the marker exists but cannot be read (fail closed: words are dropped,
+    never written)."""
     d = _read_marker(path or marker_path())
+    if d is _UNREADABLE:
+        return True
     return any(isinstance(i, str) and i in d for i in ids)
 
 

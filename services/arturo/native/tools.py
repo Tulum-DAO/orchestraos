@@ -22,6 +22,7 @@ On top of the existing layer (each has a test and a sabotage):
 """
 import importlib.util
 import json
+import logging
 import re
 import time
 import uuid
@@ -32,6 +33,8 @@ from . import protocol
 from .. import call_tool_lines
 from .. import private_scope
 from .tool_ledger import ToolLedger
+
+log = logging.getLogger("arturo-native")
 
 PRINCIPAL_KEYS = frozenset({"principal", "user", "user_id", "tenant", "tenant_id", "device", "device_id",
                             "as_user", "on_behalf_of", "owner", "caller", "identity", "scope", "scopes"})
@@ -172,7 +175,7 @@ class ArturoTools:
         if not conversation_id or conversation_id in self.private_convs:
             return
         self.private_convs.add(conversation_id)
-        private_scope.mark_calls([conversation_id, private_scope.journal_id(conversation_id)], why)
+        private_scope.mark_calls_sure([conversation_id, private_scope.journal_id(conversation_id)], why, log)
         if self.on_private is not None:
             try:
                 self.on_private(conversation_id, why)

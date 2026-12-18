@@ -118,3 +118,32 @@ def test_a_deleted_chat_leaves_the_call_trace_and_the_service_log_too(tmp_path):
     assert td.scrub_text_log(svc, gone) == 1
     assert said not in svc.read_text() and "keep me" in svc.read_text()
     assert os.stat(svc).st_ino == ino                     # rewritten in place: the service keeps appending to it
+
+
+def _mark_many(path, tag, n):
+    from services.arturo import private_scope as ps2
+    for i in range(n):
+        ps2.mark_calls([f"vc_{tag}_{i}"], "tool", path=path)
+
+
+def test_two_processes_marking_at_once_lose_no_entry(tmp_path):
+    import multiprocessing
+    p = str(tmp_path / "private-calls.json")
+    ctx = multiprocessing.get_context("fork")
+    procs = [ctx.Process(target=_mark_many, args=(p, t, 150)) for t in ("a", "b")]
+    for pr in procs:
+        pr.start()
+    for pr in procs:
+        pr.join(60)
+    assert len(json.load(open(p))) == 300
+
+
+def test_an_unreadable_marker_reads_as_private_and_a_failed_write_says_so(tmp_path):
+    p = tmp_path / "private-calls.json"
+    p.write_text("{not json")
+    assert ps.call_marked(["vc_client_any"], path=str(p))            # fail closed: words dropped, never written
+    assert ps.mark_calls(["vc_client_x"], "app", path=str(p))        # a write repairs it
+    assert ps.call_marked(["vc_client_x"], path=str(p)) and not ps.call_marked(["vc_client_y"], path=str(p))
+    assert not ps.call_marked(["vc_client_x"], path=str(tmp_path / "absent.json"))
+    (tmp_path / "ro").mkdir(mode=0o500)
+    assert ps.mark_calls(["vc_client_z"], "app", path=str(tmp_path / "ro" / "m.json")) is False

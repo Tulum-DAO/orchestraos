@@ -3254,7 +3254,7 @@ def _go_private(turn, why):
     _PRIVATE.mark(cid, why)
     if turn.get("voice") and cid:
         # a call: the other processes (the native server, the gateway's call-ended writer) must know too
-        _private_scope.mark_calls([cid, _private_scope.journal_id(cid)], why)
+        _private_scope.mark_calls_sure([cid, _private_scope.journal_id(cid)], why, log)
         _forget_call_so_far(cid)
     log.info(f"PRIVATE-TURN {cid or '-'} why={why}")             # ids and the reason only, never words
     try:
@@ -7091,8 +7091,8 @@ def chat_completions():
                     _host_page.surface_host(ARTURO_STATE / "active-surface.json") if _surf == "web" else None):
                 _vt["private"] = True                # a call in (or already touched by) a private app
                 _PRIVATE.mark(_voice_call_id, "app")
-                _private_scope.mark_calls([_voice_call_id, _conv_id, _private_scope.journal_id(_conv_id)
-                                           if _conv_id else ""], "app")
+                _private_scope.mark_calls_sure([_voice_call_id, _conv_id, _private_scope.journal_id(_conv_id)
+                                                if _conv_id else ""], "app", log)
                 _forget_call_so_far(_voice_call_id)
             _TEAM_TURN.set(_vt)
         else:
