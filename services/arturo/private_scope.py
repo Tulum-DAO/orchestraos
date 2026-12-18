@@ -401,39 +401,28 @@ def mark_calls(ids, why, path=None, now=None):
 
 
 MARK_RETRY_S, MARK_RETRY_FOR_S = 5.0, 24 * 3600.0
-RECORDED_S = 60.0                    # an id this process marked is not marked again inline for this long
 _SURE_MU = threading.Lock()
-_RECORDED = {}                       # (marker path, id) -> monotonic time this process last recorded it there
 _PENDING = {}                        # (marker path, id) -> [why, monotonic first failure, log]: the ONE worker's queue
 _WORKER = [None]
 
 
-def _note_recorded(ids, now, path):
-    for i in ids:
-        _RECORDED[(path, i)] = now
-    for k in [k for k, t in _RECORDED.items() if now - t >= RECORDED_S]:
-        _RECORDED.pop(k, None)
-
-
 def mark_calls_sure(ids, why, log=None, tries=3):
     """mark_calls, retried; on a final failure an ERROR line (ids only) and the ids join the process's ONE retry
-    worker (_retry_pass), so the miss is seen, never silent. An id this process just recorded, or one already
-    waiting for the worker, is not marked again inline (a private call marks on every turn). The caller's own
+    worker (_retry_pass), so the miss is seen, never silent. Ids the marker already holds (a read, no lock), or ones
+    already waiting for the worker, are not marked again inline (a private call marks on every turn). The caller's own
     process keeps the call private either way; only the OTHER processes could miss it."""
     ids = [i for i in ids if isinstance(i, str) and i]
     if not ids:
         return False
     path = marker_path()
+    held = _read_marker(path)
+    if isinstance(held, dict) and all(i in held for i in ids):
+        return True
     with _SURE_MU:
-        now = time.monotonic()
-        if all(now - _RECORDED.get((path, i), -RECORDED_S) < RECORDED_S for i in ids):
-            return True
         if all((path, i) in _PENDING for i in ids):
             return False
     for n in range(tries):
         if mark_calls(ids, why, path=path):
-            with _SURE_MU:
-                _note_recorded(ids, time.monotonic(), path)
             return True
         time.sleep(0.05 * (n + 1))
     if log is not None:
@@ -469,7 +458,6 @@ def _retry_pass(now=None):
             with _SURE_MU:
                 for i in ids:
                     _PENDING.pop((path, i), None)
-                _note_recorded(ids, time.monotonic(), path)
             if log is not None:
                 log.info(f"PRIVATE-MARK retried ok ids={ids}")
     with _SURE_MU:

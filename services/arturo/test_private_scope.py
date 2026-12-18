@@ -202,9 +202,9 @@ def test_a_failed_copy_aside_leaves_the_corrupt_marker_in_place(tmp_path, monkey
 
 
 @pytest.fixture()
-def fresh_retry(monkeypatch):
+def fresh_retry(monkeypatch, tmp_path):
+    monkeypatch.setenv(ps.MARKER_ENV, str(tmp_path / "private-calls.json"))
     monkeypatch.setattr(ps, "_PENDING", {})
-    monkeypatch.setattr(ps, "_RECORDED", {})
     monkeypatch.setattr(ps, "_WORKER", [None])
     monkeypatch.setattr(ps.time, "sleep", lambda s: None)
     started = []
@@ -213,7 +213,7 @@ def fresh_retry(monkeypatch):
     return started
 
 
-def test_a_failed_mark_joins_one_retry_worker_and_lands(monkeypatch, fresh_retry):
+def test_a_failed_mark_joins_one_retry_worker_and_lands(monkeypatch, fresh_retry, tmp_path):
     calls = []
     ok = [False]
     monkeypatch.setattr(ps, "mark_calls", lambda ids, why, path=None: calls.append(list(ids)) or ok[0])
@@ -223,8 +223,9 @@ def test_a_failed_mark_joins_one_retry_worker_and_lands(monkeypatch, fresh_retry
     assert len(calls) == 3                                    # later turns wait for the worker, no inline marks
     ok[0] = True
     assert ps._retry_pass() == 0 and ps._PENDING == {}
+    (tmp_path / "private-calls.json").write_text(json.dumps({"vc_client_r": {}, "conv-r": {}}))   # what it wrote
     n = len(calls)
-    assert ps.mark_calls_sure(["vc_client_r", "conv-r"], "app") is True and len(calls) == n   # just recorded
+    assert ps.mark_calls_sure(["vc_client_r", "conv-r"], "app") is True and len(calls) == n   # held: no lock taken
 
 
 def test_a_mark_waiting_past_the_retry_window_is_given_up(monkeypatch, fresh_retry, caplog):
