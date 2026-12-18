@@ -42,8 +42,16 @@ export function pageForRoute(route: string): { page: NativePage; agent?: string 
   return null;
 }
 
-/** {"type":"context","page",agent?} for a route, or null (unmapped page). A browser sends no `device`. */
-export function contextFrame(route: string): string | null {
+/** {"type":"context","page",agent?} for a route, or null (unmapped page). A browser sends no `device`.
+ *  Inside another app (`host`, lib/arturoHost.ts) the frame is {"type":"context","app","host":{route,title?,summary?}}
+ *  instead: the host page is not one of the dashboard's tabs (the native server reads it, services/arturo/host_page.py). */
+export function contextFrame(route: string, host?: { app: string; route: string; title?: string; summary?: string } | null): string | null {
+  if (host) {
+    const h: { route: string; title?: string; summary?: string } = { route: host.route };
+    if (host.title) h.title = host.title;
+    if (host.summary) h.summary = host.summary;
+    return JSON.stringify({ type: 'context', app: host.app, host: h });
+  }
   const p = pageForRoute(route);
   if (!p) return null;
   return JSON.stringify(p.agent ? { type: 'context', page: p.page, agent: p.agent } : { type: 'context', page: p.page });

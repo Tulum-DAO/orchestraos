@@ -30,6 +30,7 @@
  */
 
 import { startDictation, DICTATION_UNAVAILABLE, isTier1DeadError, type DictationHandle } from './dictation.ts';
+import { hostCallFields, type HostPage } from './arturoHost.ts';
 
 // ── pure helpers (unit-testable without any real mic/WS) ───────────────────
 
@@ -177,6 +178,9 @@ export interface VoiceSessionStartOptions {
   /** The agent this call is for (its page's call): sent as `agent=<id>` so the server uses that agent's voice and
    *  context. Arturo's own call sends none. */
   agentId?: string | null;
+  /** Arturo used from inside another app (lib/arturoHost.ts): its page rides in the hello and each context frame as
+   *  {app, page: {title, summary}} (`route` is then the host page's). Absent in the dashboard. */
+  host?: HostPage | null;
 }
 
 /** The live call's socket URL: the voice, and the agent when the call is for one (never for Arturo's own call). */
@@ -230,7 +234,7 @@ export class VoiceSession {
     if (!ws || ws.readyState !== WebSocket.OPEN) return;
     try {
       ws.send(JSON.stringify({ event: 'context', route: opts.route, focusedEntity: opts.focusedEntity ?? null,
-                               ...(opts.cards ? { cards: opts.cards } : {}) }));
+                               ...(opts.cards ? { cards: opts.cards } : {}), ...hostCallFields(opts.host) }));
     } catch { /* a closing socket: the call is ending anyway */ }
   }
 
@@ -300,7 +304,7 @@ export class VoiceSession {
 
     ws.addEventListener('open', () => {
       ws.send(JSON.stringify({ route: opts.route, focusedEntity: opts.focusedEntity ?? null,
-                               ...(opts.threadId ? { threadId: opts.threadId } : {}) }));
+                               ...(opts.threadId ? { threadId: opts.threadId } : {}), ...hostCallFields(opts.host) }));
       this.setState('live');
       this.startMicCapture();
     });

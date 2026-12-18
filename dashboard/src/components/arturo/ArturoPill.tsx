@@ -50,6 +50,7 @@ import {
   type ThreadTurn,
 } from '../../lib/arturoThreads';
 import { useHandsFreeCall } from '../../hooks/useHandsFreeCall';
+import { getArturoHost, hostCardLabel, subscribeArturoHost, withHost } from '../../lib/arturoHost';
 import { callUnavailableReason, refreshHealthUntilReady } from '../../lib/handsFreeHealth';
 import SpawnedAgentCard from './SpawnedAgentCard';
 import ModelPicker from '../kit/ModelPicker';
@@ -173,6 +174,9 @@ export function ArturoPill() {
   // carries them (the focused card in full, the rest one line each), and a call hears them as they change.
   const screen = useSyncExternalStore(subscribeScreen, getScreen, getScreen);
   const cardsLabel = screenLabel(screen);
+  // Arturo inside another app (lib/arturoHost.ts; the finance tracker's widget): its open page is the context. Never set
+  // in the dashboard itself, so there `host` is null and nothing below changes.
+  const host = useSyncExternalStore(subscribeArturoHost, getArturoHost, getArturoHost);
   // Provider logos for the brain chip (static marks from config/providers.json via the probe).
   const [logos, setLogos] = useState<Record<string, { svg: string; label: string }>>({});
   useEffect(() => {
@@ -229,7 +233,9 @@ export function ArturoPill() {
   }, [callState, inCall]);
   async function toggleCall() {
     const focused = ctx.entityKind && ctx.entityId ? `${ctx.entityKind}:${ctx.entityId}` : null;
-    await call.toggle({ route: ctx.route, focusedEntity: focused, threadId: convId });
+    // callHost (below): the host page, unless the page-context card was deleted (the same switch as a typed turn)
+    await call.toggle({ route: callHost ? callHost.route : ctx.route, focusedEntity: focused, threadId: convId,
+                        ...(callHost ? { host: callHost } : {}) });
   }
   const routeCtx = contextFromLocation(location.pathname, params as Record<string, string | undefined>, location.search);
   const ctx = focus
@@ -241,9 +247,11 @@ export function ArturoPill() {
   const { setContext: setCallContext } = call;
   const callCards = screenPayload(screen)?.payload ?? null;
   const callCardsKey = callCards ? JSON.stringify(callCards) : '';
+  const callHost = ctxOn ? host : null;
   useEffect(() => {
-    if (inCall) setCallContext({ route: ctx.route, focusedEntity: callFocused, ...(callCards ? { cards: callCards } : {}) });
-  }, [inCall, ctx.route, callFocused, callCardsKey]); // eslint-disable-line react-hooks/exhaustive-deps
+    if (inCall) setCallContext({ route: callHost ? callHost.route : ctx.route, focusedEntity: callFocused,
+                                 ...(callCards ? { cards: callCards } : {}), ...(callHost ? { host: callHost } : {}) });
+  }, [inCall, ctx.route, callFocused, callCardsKey, callHost]); // eslint-disable-line react-hooks/exhaustive-deps
 
   /** Pull this thread's turns from the server, so reopening the pill resumes it exactly. */
   // A reload that resolves AFTER the user has already sent something must not overwrite the local
@@ -332,7 +340,7 @@ export function ArturoPill() {
     // time (DEC-1791518421640932).
     // The cards on screen as this message leaves, and which card each ref stands for (an answer Arturo hands back
     // names its card by ref).
-    const turnCtx = contextForTurn(convId, ctx);
+    const turnCtx = withHost(contextForTurn(convId, ctx), host);
     const onScreen = turnCtx ? screenPayload(getScreen()) : null;
     const r = await arturoTurn(body, convId, turnCtx && onScreen ? { ...turnCtx, cards: onScreen.payload } : turnCtx, {
       onSent: () => setState('sent'), brain: turnBrain, ...(answer ? { cardAnswer: answer } : {}),
@@ -538,10 +546,10 @@ export function ArturoPill() {
             <button className="circle-btn" aria-label="Attach a file" title="Attach a file"
                     onClick={() => fileInput.current?.click()} disabled={uploading}><Plus size={18} /></button>
             {ctxOn ? (
-              <span className="arturo-context-chip" title={`Looking at ${contextCardLabel(ctx, cardsLabel)}`} aria-label={`Looking at ${contextCardLabel(ctx, cardsLabel)}`}
+              <span className="arturo-context-chip" title={`Looking at ${(hostCardLabel(host) ?? contextCardLabel(ctx, cardsLabel))}`} aria-label={`Looking at ${(hostCardLabel(host) ?? contextCardLabel(ctx, cardsLabel))}`}
                     data-context-card={focusOf(screen) ? 'card' : 'page'}>
                 <Focus size={12} />
-                <span className="cc-label"><b>{contextCardLabel(ctx, cardsLabel)}</b></span>
+                <span className="cc-label"><b>{(hostCardLabel(host) ?? contextCardLabel(ctx, cardsLabel))}</b></span>
                 <button className="cc-x" onClick={toggleContextCard}
                         aria-label="Stop focusing on this page" title="Stop focusing on this page"><X size={12} /></button>
               </span>
