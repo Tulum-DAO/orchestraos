@@ -400,3 +400,38 @@ def test_an_unknown_typed_turn_says_private_unknown_never_private(C, tmp_path):
     code, body = C.text_turn(f"blip {FAKE}", "ord-n6", principal="fleet")
     assert code == 200 and body.get("private_unknown") is True and "private" not in body
     marker.rmdir()
+
+
+def test_a_marker_that_is_not_utf8_never_lets_the_sweeper_send(C, tmp_path):
+    marker = tmp_path / "arturo" / "private-calls.json"
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    marker.write_bytes(b"\xff\xfe{")
+    p = _client_journal(C, "conv-utf")                               # unstamped, started before the repair
+    C._GM_INJECT_ENABLED, was = True, C._GM_INJECT_ENABLED
+    try:
+        assert C._attempt_gm_inject(p) is False and C._injected == []
+    finally:
+        C._GM_INJECT_ENABLED = was
+    assert json.loads(p.read_text()).get("private_hold") is True
+
+
+def test_the_inject_sweeper_fails_closed_when_the_privacy_check_raises(C, tmp_path, monkeypatch):
+    p = _client_journal(C, "conv-raise")
+    monkeypatch.setattr(C, "_call_state", lambda *a, **k: (_ for _ in ()).throw(ValueError("boom")))
+    C._GM_INJECT_ENABLED, was = True, C._GM_INJECT_ENABLED
+    try:
+        assert C._attempt_gm_inject(p) is False and C._injected == []
+    finally:
+        C._GM_INJECT_ENABLED = was
+
+
+def test_a_held_journal_some_other_path_finished_loses_its_hold(C, tmp_path):
+    _recovered(tmp_path, time.time())
+    p = _client_journal(C, "conv-fin")
+    C.finalize_from_client(conv_id="conv-fin")
+    d = json.loads(p.read_text())
+    assert d["private_hold"] is True
+    d["gm_injected"] = True                                          # the gateway's fallback sent it
+    p.write_text(json.dumps(d))
+    assert C._redrive_private_holds() == {p.stem: "finished"}
+    assert "private_hold" not in json.loads(p.read_text()) and C._injected == []

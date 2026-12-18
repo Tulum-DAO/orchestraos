@@ -318,7 +318,7 @@ def _read_marker(path):
     """{} for no file; _UNREADABLE when it could not be read now; _CORRUPT when it is not a marker. Logged."""
     import json
     try:
-        with open(path, encoding="utf-8") as f:
+        with open(path, "rb") as f:
             raw = f.read()
     except FileNotFoundError:
         return {}
@@ -326,7 +326,7 @@ def _read_marker(path):
         _error(f"PRIVATE-MARKER-UNREADABLE {type(e).__name__}: private status of calls is UNKNOWN (journals held)")
         return _UNREADABLE
     try:
-        d = json.loads(raw)
+        d = json.loads(raw.decode("utf-8"))   # bytes that are not UTF-8 are a corrupt marker too (ValueError)
     except ValueError:
         d = None
     if not isinstance(d, dict):
@@ -348,7 +348,12 @@ def _set_aside(path, now):
     """A corrupt marker, under the lock: copied aside for a person FIRST (a failed copy raises and leaves it), and
     the fresh marker it is replaced with says every call from before is UNKNOWN (held, never stripped or sent)."""
     aside = f"{path}.corrupt-{int(now)}"
-    shutil.copyfile(path, aside)
+    try:
+        shutil.copyfile(path, aside)
+    except OSError:
+        with contextlib.suppress(OSError):
+            os.unlink(aside)                  # a half copy (disk full) is not left behind, one per retry
+        raise
     return aside, {RECOVERED_KEY: {"since": now, "why": "corrupt"}}
 
 
@@ -406,6 +411,14 @@ _PENDING = {}                        # (marker path, id) -> [why, monotonic firs
 _WORKER = [None]
 
 
+def _fresh(entry):
+    """A marker entry another mark will not prune yet (a private conversation's own turn refreshes an old one)."""
+    try:
+        return isinstance(entry, dict) and time.time() - float(entry.get("since") or 0) < MARKER_KEEP_S
+    except (TypeError, ValueError):
+        return False
+
+
 def mark_calls_sure(ids, why, log=None, tries=3):
     """mark_calls, retried; on a final failure an ERROR line (ids only) and the ids join the process's ONE retry
     worker (_retry_pass), so the miss is seen, never silent. Ids the marker already holds (a read, no lock), or ones
@@ -416,7 +429,7 @@ def mark_calls_sure(ids, why, log=None, tries=3):
         return False
     path = marker_path()
     held = _read_marker(path)
-    if isinstance(held, dict) and all(i in held for i in ids):
+    if isinstance(held, dict) and all(_fresh(held.get(i)) for i in ids):
         return True
     with _SURE_MU:
         if all((path, i) in _PENDING for i in ids):

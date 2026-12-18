@@ -678,6 +678,18 @@ def _redrive_private_holds(now=None):
             continue
         if not isinstance(d, dict) or not d.get("private_hold"):
             continue
+        if _journal_finished(d) and not d.get("private"):
+            # Finished meanwhile by another path (the gateway's fallback inject): the hold protects nothing now.
+            with _JOURNALS_LOCK:
+                try:
+                    d = _json.loads(p.read_text())
+                    d.pop("private_hold", None)
+                    _atomic_write(p, d)
+                except Exception:
+                    continue
+            out[p.stem] = "finished"
+            log.info(f"PRIVATE-CALL {p.stem}: hold dropped (finished by another path)")
+            continue
         state = _call_state(d.get("call_id") or "", d.get("conversation_id") or "", d.get("conv_id") or "", p.stem,
                             started=d.get("started_at"))
         if state == "unknown":
@@ -1268,8 +1280,9 @@ def _attempt_gm_inject(cpath):
                        cpath.stem, started=_pj.get("started_at")) != "ordinary":
             _privatize_journal(cpath)     # a journal not yet stamped (proxy down at hang-up): reduce or hold it now
             return False
-    except Exception:
-        pass
+    except Exception as _pe:  # noqa: BLE001 — privacy not known: never sent (fail closed); the sweeper tries again
+        _hold_log(f"_attempt_gm_inject {cpath.name}: privacy check failed ({type(_pe).__name__}): not sent")
+        return False
     key = cpath.name
     with _INJECT_INFLIGHT_LOCK:
         if key in _INJECT_INFLIGHT:

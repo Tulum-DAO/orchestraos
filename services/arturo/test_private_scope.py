@@ -223,7 +223,9 @@ def test_a_failed_mark_joins_one_retry_worker_and_lands(monkeypatch, fresh_retry
     assert len(calls) == 3                                    # later turns wait for the worker, no inline marks
     ok[0] = True
     assert ps._retry_pass() == 0 and ps._PENDING == {}
-    (tmp_path / "private-calls.json").write_text(json.dumps({"vc_client_r": {}, "conv-r": {}}))   # what it wrote
+    import time as _t
+    fresh = {"since": _t.time(), "why": "app"}
+    (tmp_path / "private-calls.json").write_text(json.dumps({"vc_client_r": fresh, "conv-r": fresh}))   # it wrote
     n = len(calls)
     assert ps.mark_calls_sure(["vc_client_r", "conv-r"], "app") is True and len(calls) == n   # held: no lock taken
 
@@ -278,3 +280,37 @@ def test_a_short_reply_never_matches_another_calls_lines(tmp_path):
     unified.write_text(json.dumps({"ts": "2026-12-18T00:00:00+00:00", "role": "operator", "content": "yes"}) + "\n")
     assert ps.purge_turn(unified, live, "conv-x", 0.0, "yes", now=1.0) == 0
     assert live.exists() and "yes" in unified.read_text()
+
+
+def test_a_marker_that_is_not_utf8_is_corrupt_and_repaired_never_raises(tmp_path, monkeypatch):
+    import time as _t
+    p = tmp_path / "private-calls.json"
+    monkeypatch.setenv(ps.MARKER_ENV, str(p))
+    p.write_bytes(b"\xff\xfe{")
+    assert ps.call_state(["vc_client_u"], started=_t.time() - 60) == "unknown"        # repaired; started before
+    assert ps.RECOVERED_KEY in json.loads(p.read_text())
+    p.write_bytes(b"\xff\xfe{")
+    assert ps.mark_calls_sure(["vc_client_u"], "app") is True and "vc_client_u" in json.loads(p.read_text())
+
+
+def test_an_inline_mark_refreshes_an_entry_past_the_marker_keep(tmp_path, monkeypatch):
+    import time as _t
+    p = tmp_path / "private-calls.json"
+    monkeypatch.setenv(ps.MARKER_ENV, str(p))
+    old = _t.time() - ps.MARKER_KEEP_S - 5
+    p.write_text(json.dumps({"conv-old": {"since": old, "why": "app"}}))
+    assert ps.mark_calls_sure(["conv-old"], "app") is True
+    assert json.loads(p.read_text())["conv-old"]["since"] > old                       # pruned and marked anew
+
+
+def test_a_failed_copy_aside_leaves_no_empty_aside_file(tmp_path, monkeypatch):
+    import shutil
+    p = tmp_path / "private-calls.json"
+    p.write_text("{not json")
+
+    def half(a, b):
+        open(b, "w").close()
+        raise OSError("no space")
+    monkeypatch.setattr(shutil, "copyfile", half)
+    assert ps.recover_corrupt(str(p)) is False
+    assert list(tmp_path.glob("private-calls.json.corrupt-*")) == []
