@@ -111,3 +111,11 @@ def fleet_stamp(monkeypatch, tmp_path):
         from scripts import arturo_stamp
         return {"X-Arturo-Principal": "fleet", arturo_stamp.HEADER: arturo_stamp.ensure(data)}
     return make
+
+
+
+@_pytest.fixture(autouse=True)
+def _private_calls_marker(tmp_path, monkeypatch):
+    """The private-call marker (private_scope.marker_path) is per test: a test never marks a real call or conversation
+    private, and an id one test marked never makes another test's call private."""
+    monkeypatch.setenv("ARTURO_PRIVATE_CALLS_FILE", str(tmp_path / "private-calls-marker.json"))

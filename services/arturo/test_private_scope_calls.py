@@ -4,6 +4,7 @@ id-only marker) keeps no words in its journal, never reaches gm, writes no call 
 raw audio; a call that turned private mid-way loses what it already wrote."""
 import json
 import time
+from types import SimpleNamespace as NS
 
 import pytest
 
@@ -164,3 +165,30 @@ def test_a_relay_call_that_turns_private_mid_way_loses_every_shared_line_it_wrot
     assert not C._TEXT_HISTORY.get("th-m1")                      # the cached copy goes with the thread lines
     with sqlite3.connect(db) as c:
         assert [r[0] for r in c.execute("SELECT query_text FROM queries_log")] == ["someone else asked this"]
+
+
+def _post_call(C, monkeypatch, tmp_path, conv):
+    from services.arturo import postcall_auth
+    import requests
+    monkeypatch.setattr(postcall_auth, "check", lambda raw, header: (True, None))
+    monkeypatch.setattr(C, "secrets", {"ELEVENLABS_API_KEY": "k"})
+    monkeypatch.setattr(C, "VOICE_TRANSCRIPTS_DIR", tmp_path / "voice-transcripts-arturo")
+    monkeypatch.setattr(C, "VOICE_MEMORY_FILE", tmp_path / "voice-memory.json")
+    body = {"transcript": [{"role": "user", "message": FAKE}, {"role": "agent", "message": "Noted."}]}
+    monkeypatch.setattr(requests, "get", lambda *a, **k: NS(status_code=200, json=lambda: body))
+    with C.app.test_client() as c:
+        return c.post("/webhook/post-call", json={"conversation_id": conv})
+
+
+def test_the_elevenlabs_post_call_of_a_call_that_went_private_saves_no_transcript(C, tmp_path, monkeypatch):
+    assert _post_call(C, monkeypatch, tmp_path, "el_plain1").status_code == 200
+    assert _sweep(tmp_path)                                          # the control: an ordinary call is saved
+    for p in (tmp_path / "voice-transcripts-arturo").iterdir():
+        p.unlink()
+    (tmp_path / "voice-memory.json").unlink()
+    turn = C._voice_turn("relay-el1", "fleet", "iphone")
+    turn["vendor_conv_id"] = "el_priv1"                              # the ElevenLabs id of this call
+    C._go_private(turn, "tool")
+    monkeypatch.setattr(C, "_PRIVATE", ps.Registry())                # another process (or a restart): the marker
+    assert _post_call(C, monkeypatch, tmp_path, "el_priv1").status_code == 200
+    assert _sweep(tmp_path) == []

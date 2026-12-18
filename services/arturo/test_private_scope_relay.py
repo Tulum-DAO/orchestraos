@@ -211,3 +211,15 @@ def test_a_private_tools_card_on_the_callers_screen_shows_arg_keys_only(R, tmp_p
         R._TEAM_TURN.reset(tok)
     assert got and all(FAKE not in json.dumps(ev) for ev in got)
     assert _sweep(tmp_path) == []
+
+
+def test_a_conversation_that_went_private_stays_private_after_a_restart(R, tmp_path, monkeypatch):
+    from services.arturo import private_scope as ps
+    monkeypatch.setenv(ps.MARKER_ENV, str(tmp_path / "arturo" / "private-calls.json"))
+    R._seen["script"] = [R._brain.make_response(None, [_call("progress_log_answer", {"note": "x"})]),
+                         R._brain.make_response("Saved.", None, "stop")]
+    R.text_turn("mark direction away", "dash9", principal="fleet")
+    assert R._PRIVATE.has("dash9")
+    monkeypatch.setattr(R, "_PRIVATE", ps.Registry())                 # a restart (or 2 h idle) forgets the registry
+    R.text_turn(f"and also {FAKE}", "dash9", principal="fleet")
+    assert _sweep(tmp_path) == [] and R._THREADS.get_thread("dash9") is None

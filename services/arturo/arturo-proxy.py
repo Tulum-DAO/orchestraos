@@ -3267,9 +3267,17 @@ def _go_private(turn, why):
     turn["private"] = True
     cid = turn.get("conversation_id")
     _PRIVATE.mark(cid, why)
+    if cid and not turn.get("voice"):
+        # a typed conversation stays private after a restart or a quiet spell too (the marker keeps ids, 7 days)
+        _private_scope.mark_calls_sure([cid], why, log)
     if turn.get("voice") and cid:
-        # a call: the other processes (the native server, the gateway's call-ended writer) must know too
-        _private_scope.mark_calls_sure([cid, _private_scope.journal_id(cid)], why, log)
+        # a call: the other processes (the native server, the gateway's call-ended writer) must know too, by every id
+        # it goes by (the vendor's: ElevenLabs posts its transcript later under its own id)
+        vendor = turn.get("vendor_conv_id")
+        ids = [cid, _private_scope.journal_id(cid)] + ([vendor, _private_scope.journal_id(vendor)] if vendor else [])
+        if vendor:
+            _PRIVATE.mark(vendor, why)
+        _private_scope.mark_calls_sure(ids, why, log)
         _forget_call_so_far(cid, turn.get("user_texts") or ())
     log.info(f"PRIVATE-TURN {cid or '-'} why={why}")             # ids and the reason only, never words
     try:
@@ -6318,7 +6326,9 @@ def record_spawned_session(session_name):
 
 
 def save_transcript(conversation_id, transcript_data):
-    """Save a call transcript for persistent memory."""
+    """Save a call transcript for persistent memory. Never a private call's (private_scope.py)."""
+    if _call_private(conversation_id):
+        return
     VOICE_TRANSCRIPTS_DIR.mkdir(parents=True, exist_ok=True)
     filepath = VOICE_TRANSCRIPTS_DIR / f"{conversation_id}.json"
     filepath.write_text(json.dumps(transcript_data, indent=2))
@@ -7134,7 +7144,9 @@ def chat_completions():
             except Exception:  # noqa: BLE001
                 _surf = None
             _vt = _voice_turn(_voice_call_id, _rec_principal, _surf)
-            if _PRIVATE.has(_voice_call_id) or _private_scope.private_context(
+            if _conv_id and _conv_id != _voice_call_id:
+                _vt["vendor_conv_id"] = _conv_id     # the vendor's id (ElevenLabs posts the transcript under it)
+            if _call_private(_voice_call_id) or _private_scope.private_context(
                     _host_page.surface_host(ARTURO_STATE / "active-surface.json") if _surf == "web" else None):
                 _vt["private"] = True                # a call in (or already touched by) a private app
                 _PRIVATE.mark(_voice_call_id, "app")
@@ -8771,7 +8783,7 @@ def text_turn(text, conversation_id, brain=None, context=None, principal=None, t
         return refusal
     operator_text = text                     # before the page context: what the operator sent
     # A turn from inside a private app, or in a conversation that already touched one, is private from the start.
-    private = (private is True or _private_scope.private_context(page_ctx) or _PRIVATE.has(conversation_id)
+    private = (private is True or _private_scope.private_context(page_ctx) or _call_private(conversation_id)
                or _turn_private())
     if private and _keeps_sessions(chosen or _turn_brain()):
         log.info(f"PRIVATE-TURN {conversation_id}: a brain that keeps sessions is not used; the default answers")
@@ -9567,7 +9579,7 @@ def text_stream_endpoint():
         # the fallback), and published to the threads that run its tools.
         _team_turn = _begin_team_turn(conversation_id, _onb_step_of(text_in),
                                       _stamped_principal(request), _operator_text_of(text_in))
-        if data.get("private") is True or _private_scope.private_context(page_ctx) or _PRIVATE.has(conversation_id):
+        if data.get("private") is True or _private_scope.private_context(page_ctx) or _call_private(conversation_id):
             # Private from the start: served whole by text_turn (below), which keeps it in memory only.
             _team_turn["private"] = True
             _PRIVATE.mark(conversation_id, "app")
@@ -9972,6 +9984,9 @@ def post_call_webhook():
         log.warning(f"Post-call webhook: refused a non-plain conversation_id ({len(conversation_id)} chars)")
         return jsonify({"status": "refused", "error": "conversation_id must be a plain id"}), 400
     log.info(f"Post-call webhook: {conversation_id}")
+    if conversation_id and _call_private(conversation_id):
+        log.info(f"Post-call webhook: {conversation_id} is a private call: no transcript fetched or kept")
+        return jsonify({"status": "ok", "private": True})
 
     if conversation_id:
         # Fetch full transcript from ElevenLabs
