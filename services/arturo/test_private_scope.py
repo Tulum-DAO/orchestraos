@@ -135,7 +135,9 @@ def test_a_deleted_chat_leaves_the_call_trace_and_the_service_log_too(tmp_path):
 def _mark_many(path, tag, n):
     from services.arturo import private_scope as ps2
     for i in range(n):
-        ps2.mark_calls([f"vc_{tag}_{i}"], "tool", path=path)
+        for _ in range(50):                  # the lock wait is bounded (LOCK_WAIT_S): a busy lock is a retry, as in
+            if ps2.mark_calls([f"vc_{tag}_{i}"], "tool", path=path):     # mark_calls_sure
+                break
 
 
 def test_two_processes_marking_at_once_lose_no_entry(tmp_path):
