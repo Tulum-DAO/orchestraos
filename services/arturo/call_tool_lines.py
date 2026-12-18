@@ -18,6 +18,8 @@ log = logging.getLogger("arturo.call_tool_lines")
 KIND = "call_tool"
 GIST_MAX = 120
 SPENDING_PREFIX = "spending_"          # services/arturo/spending_tools.py PREFIX
+PROGRESS_PREFIX = "progress_"          # services/arturo/progress_tools.py PREFIX
+APP_PREFIXES = (SPENDING_PREFIX, PROGRESS_PREFIX)   # app groups: a thread line names the tool, never its arguments
 # The argument that says what was asked, first one present wins.
 ASK_KEYS = ("prompt", "question", "query", "message", "task", "text", "title", "agent_id", "name", "url", "target")
 # Ledger rows this long before the call's first timed line or after its last still belong to it (a tool started as the
@@ -87,7 +89,7 @@ def outcome(name, result):
 def tool_line(name, args, result):
     name = str(name or "tool")
     ok, word = outcome(name, result)
-    if name.startswith(SPENDING_PREFIX):
+    if name.startswith(APP_PREFIXES):
         return f"{name} · {word}"
     gist = _gist(_args(args))
     if name == "gm_command":

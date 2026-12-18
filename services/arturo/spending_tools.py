@@ -26,16 +26,15 @@ One file, the same in both trees (services/arturo/spending_tools.py). What it gu
       plainly and never retried; month_summary / search_transactions include pending bank rows unflagged, so their
       sentence says the figures may include pending charges.
 """
-import copy
 import hashlib
 import json
 import logging
 import os
 import re
-import threading
 import time
-import urllib.error
-import urllib.request
+
+from services.arturo import agent_app_tools as _app
+from services.arturo.agent_app_tools import outcome, text_outcome  # noqa: F401 - this module's public names
 
 log = logging.getLogger("arturo.spending")
 
@@ -47,7 +46,7 @@ DEFAULT_URL = "http://127.0.0.1:8760"
 APP_PORT_ENV = "ARTURO_SPENDING_APP_PORT"           # the tracker's WEB app port, named so "the app on port N" maps here
 DEFAULT_APP_PORT = "8460"
 DEFAULT_TOKEN_FILE = os.path.expanduser("~/apps/spending-tracker/data/agent-token")   # the operator's own tracker; never a literal home
-SOURCE = "arturo"
+SOURCE = _app.SOURCE
 SCHEMA_TIMEOUT_S = 2.0
 CALL_TIMEOUT_S = 5.0
 RETRY_S = (10.0, 30.0, 120.0, 300.0)                 # lazy retry backoff while the tracker is down
@@ -55,8 +54,7 @@ REFRESH_S = 600.0                                    # re-read tools.json this o
 RAW_MAX = 1200                                       # bound on the raw JSON handed to the model
 CONFIRM_TTL_S = 180.0
 KNOWN_READS = frozenset({"list_upcoming", "month_summary", "search_transactions", "list_options"})
-_NAME_RE = re.compile(r"^[a-z][a-z0-9_]{0,47}$")     # the tracker's name goes into a URL path
-_GUARD_RE = re.compile(r"^(confirm|allow_|force)", re.I)
+_GUARD_RE = _app.GUARD_RE
 _YES_RE = re.compile(r"\b(yes|yeah|yep|yup|sure|correct|confirm(?:ed)?|go ahead|do it|save it|that'?s right|"
                      r"ok(?:ay)?|absolutely|definitely|please do|s[ií])\b", re.I)
 _NO_START_RE = re.compile(r"^\W*(no|nope|nah|don'?t|do not|never|cancel|stop|wait|hold on)\b", re.I)
@@ -65,24 +63,20 @@ _MONEY_RE = re.compile(r"\$[\d,]+(?:\.\d+)?")
 
 
 def enabled():
-    return os.environ.get(ENABLE_ENV, "1") != "0"
+    return SpendingTools.enabled()
 
 
 def base_url():
-    return (os.environ.get(URL_ENV) or DEFAULT_URL).rstrip("/")
+    return SpendingTools.base_url()
 
 
 def token_file():
-    return os.environ.get(TOKEN_FILE_ENV) or DEFAULT_TOKEN_FILE
+    return SpendingTools.token_file()
 
 
 def _read_token():
     """Read at call time, every call (rotation takes effect on the next call). Never logged."""
-    try:
-        with open(token_file(), encoding="utf-8") as f:
-            return f.read().strip() or None
-    except OSError:
-        return None
+    return _app.read_token(token_file())
 
 
 def _sha(obj):
@@ -102,157 +96,52 @@ def said_yes(words):
     return bool(w) and bool(_YES_RE.search(w)) and not _NO_START_RE.match(w) and not _NO_ANY_RE.search(w)
 
 
-class SpendingTools:
+class SpendingTools(_app.AgentAppTools):
+    """G1, G2, G5, G6 come from agent_app_tools.AgentAppTools (A1-A4); the guards (G4), the tracker's quirks (G7) and
+    the spoken results (G3) are this class's own."""
+    PREFIX = PREFIX
+    ENABLE_ENV = ENABLE_ENV
+    URL_ENV = URL_ENV
+    TOKEN_FILE_ENV = TOKEN_FILE_ENV
+    DEFAULT_URL = DEFAULT_URL
+    DEFAULT_TOKEN_FILE = DEFAULT_TOKEN_FILE
+    KNOWN_READS = KNOWN_READS
+    LOG_TAG = "spending"
+    UNAVAILABLE_LOG = "spending tracker tools unavailable"
+    LOADED_LOG = "spending tools loaded from tracker"
+    log = log
+    SCHEMA_TIMEOUT_S, CALL_TIMEOUT_S, RETRY_S, REFRESH_S = SCHEMA_TIMEOUT_S, CALL_TIMEOUT_S, RETRY_S, REFRESH_S
+
     def __init__(self, clock=time.time, schema_timeout=SCHEMA_TIMEOUT_S, call_timeout=CALL_TIMEOUT_S,
                  retry_s=RETRY_S, refresh_s=REFRESH_S, confirm_ttl_s=CONFIRM_TTL_S):
-        self.clock = clock
-        self.schema_timeout, self.call_timeout = schema_timeout, call_timeout
-        self.retry_s, self.refresh_s, self.confirm_ttl_s = tuple(retry_s), refresh_s, confirm_ttl_s
-        self.armed = False
-        self._lock = threading.Lock()
-        self._tools = {}                 # spending_<name> -> {"remote", "description", "parameters", "read", "flags"}
-        self._loaded_at = None
-        self._next_try = 0.0
-        self._failures = 0
-        self._down_logged = False
-        self._refreshing = False
+        super().__init__(clock=clock, schema_timeout=schema_timeout, call_timeout=call_timeout, retry_s=retry_s,
+                         refresh_s=refresh_s)
+        self.confirm_ttl_s = confirm_ttl_s
         self._pending = {}               # (scope, remote, args_sha) -> {"flags", "turn", "exp", "guard"}
-        self.trace = []                  # (name, decision) for tests/diagnostics; never args or the token
 
-    # ---- generation (G1) ------------------------------------------------------------------------------------
-    def arm(self, background=True):
-        """Start using the tracker. background=True never blocks the caller (Arturo's startup)."""
-        if not enabled():
-            log.info("spending tools off (%s=0)", ENABLE_ENV)
-            return self
-        self.armed = True
-        if background:
-            self._kick()
-        else:
-            self.refresh()
-        return self
-
-    def _due(self):
-        now = self.clock()
-        if now < self._next_try:         # backing off after a failed try (loaded or not)
-            return False
-        return self._loaded_at is None or now - self._loaded_at >= self.refresh_s
-
-    def _kick(self):
-        with self._lock:
-            if self._refreshing:
-                return
-            self._refreshing = True
-        threading.Thread(target=self._refresh_bg, name="spending-tools-refresh", daemon=True).start()
-
-    def _refresh_bg(self):
-        try:
-            self.refresh()
-        except Exception as e:  # noqa: BLE001 - a refresh never takes a turn down
-            log.warning("spending tools refresh failed: %s", type(e).__name__)
-        finally:
-            with self._lock:
-                self._refreshing = False
-
-    def refresh(self):
-        """Fetch tools.json and rebuild the group. True on success. On failure the group keeps what it had (empty at
-        startup) and the next try is scheduled with a backoff; the first failure is logged once."""
-        url = base_url() + "/api/agent/tools.json"
-        try:
-            req = urllib.request.Request(url, method="GET", headers={"Accept": "application/json"})
-            with urllib.request.urlopen(req, timeout=self.schema_timeout) as r:
-                raw = json.loads(r.read() or b"[]")
-            built = self._build(raw)
-        except (urllib.error.URLError, OSError, ValueError, TypeError) as e:
-            with self._lock:
-                self._next_try = self.clock() + self.retry_s[min(self._failures, len(self.retry_s) - 1)]
-                self._failures += 1
-                first = not self._down_logged
-                self._down_logged = True
-            if first:
-                log.warning("spending tracker tools unavailable (%s at %s): the spending group is %s; retrying lazily",
-                            type(e).__name__, base_url(), "kept as loaded" if self._tools else "off for now")
-            return False
-        with self._lock:
-            was = set(self._tools)
-            self._tools, self._loaded_at = built, self.clock()
-            self._failures, self._down_logged = 0, False
-        if set(built) != was:
-            log.info("spending tools loaded from tracker: %s", sorted(built))
-        return True
-
-    @staticmethod
-    def _build(raw):
-        if not isinstance(raw, list):
-            raise ValueError("tools.json is not a list")
-        out = {}
+    @classmethod
+    def describe(cls, remote, fn, entry):
+        props = entry["parameters"].get("properties") if isinstance(entry["parameters"].get("properties"), dict) else {}
+        for f in entry["flags"]:
+            props[f] = dict(props[f], description=(
+                "Only after the caller said yes to the question this tool asked on an earlier turn; set any other "
+                "time it is ignored. " + str(props[f].get("description") or "")).strip())
         app_port = re.sub(r"[^0-9]", "", os.environ.get(APP_PORT_ENV, "")) or DEFAULT_APP_PORT
-        for t in raw:
-            fn = (t or {}).get("function") if isinstance(t, dict) else None
-            if not isinstance(fn, dict):
-                continue
-            remote = fn.get("name")
-            if not isinstance(remote, str) or not _NAME_RE.match(remote):
-                continue
-            params = fn.get("parameters") if isinstance(fn.get("parameters"), dict) else {"type": "object",
-                                                                                             "properties": {}}
-            params = copy.deepcopy(params)
-            props = params.get("properties") if isinstance(params.get("properties"), dict) else {}
-            flags = frozenset(k for k, v in props.items()
-                              if _GUARD_RE.match(k) and isinstance(v, dict) and v.get("type") == "boolean")
-            marked_ro = fn.get("x-read-only") is True or (fn.get("annotations") or {}).get("readOnlyHint") is True
-            read = (remote in KNOWN_READS or marked_ro) and not flags
-            for f in flags:
-                props[f] = dict(props[f], description=(
-                    "Only after the caller said yes to the question this tool asked on an earlier turn; set any other "
-                    "time it is ignored. " + str(props[f].get("description") or "")).strip())
-            kind = ("READ-ONLY lookup: changes nothing." if read else
-                    "CHANGES the spending tracker. If the result asks a question, ask the caller and wait for "
-                    "their answer; never confirm on their behalf.")
-            desc = (f"[spending group = the owner's FINANCE APP (also called the spending tracker or money app; its web "
-                    f"app is on port {app_port}): accounts, balance, transactions, budgets, bills. A question about "
-                    f"the finance app, money or a balance is answered with these tools directly; never hand it to gm. "
-                    f"This is the tracker's '{remote}' tool, namespaced as {PREFIX}{remote}. {kind}] "
-                    f"{str(fn.get('description') or '')[:900]}")
-            out[PREFIX + remote] = {"remote": remote, "description": desc, "parameters": params, "read": read,
-                                    "flags": flags}
-        return out
-
-    # ---- what a path declares ---------------------------------------------------------------------------------
-    def _snapshot(self):
-        if self.armed and self._due():
-            self._kick()                 # lazy retry / refresh in the background: this turn never waits on it
-        with self._lock:
-            return dict(self._tools)
-
-    def owns(self, name):
-        return isinstance(name, str) and name.startswith(PREFIX)
-
-    def names(self):
-        return set(self._snapshot())
-
-    def is_read(self, name):
-        t = self._tools.get(name)
-        return bool(t and t["read"])
-
-    def is_write(self, name):
-        return self.owns(name) and not self.is_read(name)
-
-    def specs(self, reads_only=False):
-        """{name: (description, parameters)} (the native boundary's shape)."""
-        return {n: (t["description"], copy.deepcopy(t["parameters"])) for n, t in sorted(self._snapshot().items())
-                if t["read"] or not reads_only}
-
-    def openai_tools(self, reads_only=False):
-        """OpenAI function-calling entries (the relay proxy's TOOLS shape)."""
-        return [{"type": "function", "function": {"name": n, "description": d, "parameters": p}}
-                for n, (d, p) in self.specs(reads_only).items()]
+        kind = ("READ-ONLY lookup: changes nothing." if entry["read"] else
+                "CHANGES the spending tracker. If the result asks a question, ask the caller and wait for "
+                "their answer; never confirm on their behalf.")
+        return (f"[spending group = the owner's FINANCE APP (also called the spending tracker or money app; its web "
+                f"app is on port {app_port}): accounts, balance, transactions, budgets, bills. A question about "
+                f"the finance app, money or a balance is answered with these tools directly; never hand it to gm. "
+                f"This is the tracker's '{remote}' tool, namespaced as {PREFIX}{remote}. {kind}] "
+                f"{str(fn.get('description') or '')[:900]}")
 
     # ---- one call (G2-G4) ---------------------------------------------------------------------------------------
-    def call(self, name, args, scope=None, turn_key=None, caller_words=None):
+    def call(self, name, args, scope=None, turn_key=None, caller_words=None, call_id=None):
         """Run one spending tool. scope = the call/conversation (+ principal) a confirmation is bound to; turn_key =
         the caller's current turn (a confirmation is honoured only on a LATER turn than the one that asked);
-        caller_words = the caller's own words this turn (must say yes). Returns a compact dict, never raises."""
+        caller_words = the caller's own words this turn (must say yes); call_id is not used by the tracker. Returns
+        a compact dict, never raises."""
         t = self._tools.get(name)
         if t is None:
             self.trace.append((name, "unknown"))
@@ -278,30 +167,6 @@ class SpendingTools:
         log.info(self.log_line(name, args, out))
         return self._scrub(out)
 
-    # ---- what may be logged / stored (G6) --------------------------------------------------------------------
-    def kind(self, name):
-        return "read" if self.is_read(name) else "write"
-
-    def log_args(self, name, args):
-        keys = sorted(args) if isinstance(args, dict) else []
-        return f"[spending {name} {self.kind(name)}] arg_keys={keys}"
-
-    def log_line(self, name, args, out):
-        return f"{self.log_args(name, args)} outcome={outcome(out)}"
-
-    def log_result(self, name, text):
-        return f"[spending {name} {self.kind(name)}] outcome={text_outcome(text)}"
-
-    @staticmethod
-    def ledger_args(args):
-        return {"arg_keys": sorted(args) if isinstance(args, dict) else []}
-
-    @staticmethod
-    def ledger_result(out):
-        r = {k: out[k] for k in ("ok", "tool", "needs_answer", "guard", "wrote", "error") if k in out}
-        r["outcome"] = outcome(out)
-        return r
-
     def _redeem(self, key, asked, turn_key, caller_words):
         scope = key[0]
         with self._lock:
@@ -320,26 +185,6 @@ class SpendingTools:
             return
         with self._lock:
             self._pending[key] = {"flags": frozenset(flags), "turn": turn_key, "exp": self.clock() + self.confirm_ttl_s}
-
-    def _post(self, remote, body):
-        tok = _read_token()
-        if not tok:
-            return -1, {"error": "no access key"}
-        req = urllib.request.Request(base_url() + "/api/agent/tools/" + remote, method="POST",
-                                     data=json.dumps(body).encode(),
-                                     headers={"Content-Type": "application/json", "Authorization": "Bearer " + tok,
-                                              "X-Agent-Source": SOURCE})
-        del tok
-        try:
-            with urllib.request.urlopen(req, timeout=self.call_timeout) as r:
-                return r.status, json.loads(r.read() or b"{}")
-        except urllib.error.HTTPError as e:
-            try:
-                return e.code, json.loads(e.read() or b"{}")
-            except ValueError:
-                return e.code, {"error": str(e.reason)}
-        except (urllib.error.URLError, OSError, ValueError) as e:
-            return 0, {"error": type(e).__name__}
 
     def _result(self, name, t, key, granted, status, data, turn_key):
         if not isinstance(data, (dict, list)):
@@ -396,32 +241,6 @@ class SpendingTools:
         return {"ok": False, "tool": name, "needs_answer": True, "guard": guard, "question": q, "say": q,
                 "numbers": {k: v for k, v in numbers.items() if v is not None},
                 "next": "Ask the caller this question and stop. Call again only after they say yes, on their next turn."}
-
-    @staticmethod
-    def _scrub(out):
-        tok = _read_token()
-        if not tok:
-            return out
-        s = json.dumps(out)
-        return json.loads(s.replace(tok, "[redacted]")) if tok in s else out
-
-
-def outcome(out):
-    if out.get("needs_answer"):
-        return f"{out.get('guard')}-asked"
-    return "ok" if out.get("ok") else f"error:{out.get('error') or 'failed'}"
-
-
-def text_outcome(text):
-    """The outcome of a relay-rendered result (render_text), for a log line that must not carry its numbers."""
-    t = str(text or "")
-    if t.startswith("ASK FIRST:"):
-        return "duplicate-asked" if "already logged" in t else "confirm-asked"
-    if t.startswith(("ERROR", "error")):
-        return "error"
-    if t.startswith("NOT RUN"):
-        return "refused"
-    return "ok"
 
 
 PENDING_NOTE = " These figures may include pending charges."
