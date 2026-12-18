@@ -103,3 +103,30 @@ def test_a_private_calls_uplink_is_never_tapped_and_its_tap_file_goes(tmp_path, 
     assert SR._private_tap_block("conv-t1") is True and not SR._tap_path("conv-t1").exists()
     SR._TAP_CHECKED.clear()
     assert SR._private_tap_block("conv-other") is False
+
+
+def test_a_gpt_live_call_from_inside_progress_logs_and_journals_no_words(C, tmp_path):
+    from services.arturo.relay_live_bridge import RelayLiveSession
+    SR._TAP_CHECKED.clear()
+    plain = "conv-plain-relay"
+    C._openai_journal(plain, "user", f"control {FAKE}")
+    assert _sweep(tmp_path)                                          # the control: an ordinary call journals words
+    for p in C.VOICE_CALLS_DIR.iterdir():
+        p.unlink()
+    s = RelayLiveSession(None, "http://127.0.0.1:1/ptt/stream", {})
+    s._note_page(json.dumps({"route": "/progress/checkin", "app": "progress", "resource_id": "chk_1"}))
+    assert ps.call_marked([s.cid]) and ps.call_marked([ps.journal_id(s.cid)])     # the gateway told the others
+    C._openai_journal(s.cid, "user", FAKE)                           # a turn GPT-Live answered itself
+    C._openai_journal(s.cid, "arturo", f"Noted: {FAKE}")
+    assert SR.said(s.cid, FAKE) == "[private]"
+    C.log.info(f"relay {s.cid}: OPENAI-NONDELEGATED user={SR.said(s.cid, FAKE)}")
+    assert _sweep(tmp_path) == []
+    assert list(C.VOICE_CALLS_DIR.iterdir()) == []                  # no journal was even created
+
+
+def test_a_relay_call_private_in_this_process_only_is_private_to_the_relay_logs(C, tmp_path):
+    SR._TAP_CHECKED.clear()
+    C._PRIVATE.mark("relay-local", "tool")
+    assert SR.said("relay-local", FAKE) == "[private]"
+    SR._TAP_CHECKED.clear()
+    assert SR.said("relay-ordinary", FAKE) == repr(FAKE[:60])

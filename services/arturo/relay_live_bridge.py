@@ -154,6 +154,7 @@ class RelayLiveSession:
         self._page = None            # (route, focusedEntity) the browser last reported
         self._cards = None           # the cards on screen with that page (None: none sent)
         self._host = None            # {app, route, page} when the call is made from inside another app
+        self._private = False        # the call was made from inside a private app (private_scope.py)
 
     def _note_page(self, text):
         """A TEXT frame: the hello or a mid-call {event:"context"} carries the page; anything else is ignored."""
@@ -180,6 +181,12 @@ class RelayLiveSession:
         if self._host is not None and self._host["app"] in host_page.NO_PAGE_TEXT_APPS:
             # Progress: where he is (ids) and nothing the page shows; the gateway writes `host` to disk.
             self._host = host_page.from_frame(msg)
+        if self._host is not None and self._host.get("app") in host_page.private_apps() and not self._private:
+            # A call from inside a private app is private from this frame on, in every process (the relay's logs,
+            # journal and tap; the call-ended writer): the id-only marker, written before any word is posted.
+            self._private = True
+            from services.arturo import private_scope
+            private_scope.mark_calls_sure([self.cid, private_scope.journal_id(self.cid)], "app", log)
         self._stamp_page()
 
     def _stamp_page(self):

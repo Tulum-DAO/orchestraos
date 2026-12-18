@@ -70,18 +70,36 @@ UPLINK_TAP_FLAG = "ARTURO_UPLINK_TAP"          # diagnostic: raw uplink capture,
 UPLINK_TAP_MAX_BYTES = 10 * 1024 * 1024        # per-conversation cap (~5.5 min of 16k s16le)
 
 
-def _private_tap_block(conversation_id):
-    """A call another process marked private (the id-only marker): checked at most once a second per call."""
+PRIVATE_HOOK = None          # the proxy's own registry check (cid -> bool), set by arturo-proxy; the marker is shared
+
+
+def relay_private(conversation_id):
+    """A call that is private (private_scope.py): this process's registry, or the id-only marker another process
+    (the gateway on a private app's frame, the native server) wrote. Checked at most once a second per call; once
+    private, always private. A failed check reads as private (fail closed: words dropped, never written)."""
     now = time.monotonic()
     hit = _TAP_CHECKED.get(conversation_id)
-    if hit is not None and now - hit[0] < 1.0:
+    if hit is not None and (hit[1] or now - hit[0] < 1.0):
         return hit[1]
     try:
         from services.arturo import private_scope as _ps
-        private = _ps.call_marked([str(conversation_id), _ps.journal_id(conversation_id)])
+        private = bool((PRIVATE_HOOK is not None and PRIVATE_HOOK(str(conversation_id)))
+                       or _ps.call_marked([str(conversation_id), _ps.journal_id(conversation_id)]))
     except Exception:  # noqa: BLE001 - never break the uplink
-        private = False
+        private = True
     _TAP_CHECKED[conversation_id] = (now, private)
+    return private
+
+
+def said(conversation_id, text, n=60):
+    """What a log line may show of words said on a call: the first n characters, or nothing on a private call."""
+    if relay_private(conversation_id):
+        return "[private]"
+    return repr((text or "")[:n])
+
+
+def _private_tap_block(conversation_id):
+    private = relay_private(conversation_id)
     if private:
         drop_uplink_tap(conversation_id)
     return private
@@ -1426,7 +1444,7 @@ class _Holder:
             self.m.buffer.put(self.cid, {"type": "assistant_end"})
             return
         if text and _ACK_RE.search(text):
-            log.info(f"relay {self.cid}: OPENAI-ACK {text[:80]!r}")
+            log.info(f"relay {self.cid}: OPENAI-ACK {said(self.cid, text, 80)}")
         if self.agent_mode:
             # the agent's words were read out: those sentences are done. The caller's line is never committed here
             # (it would be logged as answered without the agent); the force timer gives it to the agent.
@@ -1643,7 +1661,7 @@ class _Holder:
         talk). Without the client event, the live caption was cleared and never committed. `shown`: the
         client already has it (_oa_show_user_final), so only the journal and history are written."""
         self.oa_nondelegated += 1
-        log.info(f"relay {self.cid}: OPENAI-NONDELEGATED user={user_pending[:60]!r} reply={reply[:60]!r}")
+        log.info(f"relay {self.cid}: OPENAI-NONDELEGATED user={said(self.cid, user_pending)} reply={said(self.cid, reply)}")
         with self._lock:
             if not shown:
                 self._oa_user = ""
@@ -1735,7 +1753,7 @@ class _Holder:
         self._oa_hold, self._oa_hold_quiet = "talkover", 0.0
         if self.agent_mode:
             self._oa_gate = None
-        log.info(f"relay {self.cid}: OPENAI-OVERLAP cut (talking over the caller) {text[:60]!r}")
+        log.info(f"relay {self.cid}: OPENAI-OVERLAP cut (talking over the caller) {said(self.cid, text)}")
         if text:
             text = heard_part(text, span_t0, span_pcm, now)
             if self.m.surface(self.cid) == "web":
@@ -1791,7 +1809,7 @@ class _Holder:
         self.m.buffer.put(self.cid, {"type": "barge_in"})
         if ans and self._last_agent_audio_ts >= ans["sent_at"]:
             self._oa_answer = None
-            log.info(f"relay {self.cid}: OPENAI-INTERRUPTED answer for {ans['q'][:60]!r}"
+            log.info(f"relay {self.cid}: OPENAI-INTERRUPTED answer for {said(self.cid, ans['q'])}"
                      + (" (cut-off marked, not posted: web)" if web else " posted to transcript"))
             if not web:
                 self.m.buffer.put(self.cid, {"type": "agent_response", "interrupted": True, "partial": False,
@@ -1931,7 +1949,7 @@ class _Holder:
                     self._dispatch_openai(e, sock)
                 return True
             self._oa_mute([e for e in self._oa_gate_ev if e.get("type") == "session.output_transcript.delta"])
-            log.info(f"relay {self.cid}: AGENT-MUTED GPT-Live's own words {' '.join(words)[:60]!r}")
+            log.info(f"relay {self.cid}: AGENT-MUTED GPT-Live's own words {said(self.cid, ' '.join(words))}")
             return True
         # muted: dropped. Its words are still read: a queued agent sentence starting inside it switches it to heard
         if not audio:
@@ -2024,7 +2042,7 @@ class _Holder:
         if not early:
             self.m.replay_log(self.cid).add("user", q)
             self.m.buffer.put(self.cid, {"type": "user_transcript", "text": q, "turn": turn})
-        log.info(f"relay {self.cid}: AGENT-FORCED {q[:60]!r}")
+        log.info(f"relay {self.cid}: AGENT-FORCED {said(self.cid, q)}")
         threading.Thread(target=self._oa_agent_turn, args=(self.sock, None, q), daemon=True,
                          name=f"agent-turn-{self.cid[:8]}").start()
 

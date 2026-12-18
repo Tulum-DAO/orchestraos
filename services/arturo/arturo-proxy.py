@@ -10060,7 +10060,7 @@ def _openai_delegate(cid, messages):
         except Exception as e:  # noqa: BLE001 — the call's own history still answers
             log.warning(f"voice turn on thread {thread_id[:24]}: history unavailable ({e!r}); call history used")
     answer = _sse_text(_OPENAI_POST(cid, messages))
-    if thread_id and answer.strip() and _CALL_THREADS.thread(cid) is None:
+    if thread_id and answer.strip() and _CALL_THREADS.thread(cid) is None and not _call_private(cid):
         # The call ended while this turn was still being worked on ("yeah, do that" ... hang up): nobody hears
         # the answer, so it lands in the conversation instead of vanishing (2026-10-24).
         try:
@@ -10077,6 +10077,8 @@ def _openai_journal(cid, role, text, **meta):
     the same call journal, flagged. A call answered by an agent's own session (agent=<id>) also journals its turns
     here, and its call file says whose call it is: "agent" (the API lists it in that agent's chat)."""
     agent = meta.pop("agent", None)
+    if _call_private(cid):
+        return                            # a private call: no journal is created or written from its words
     call_id = _find_live_by_conv_id(cid)
     if not call_id:
         call_id = _resolve_or_create([{"role": "assistant", "content": "(GPT-Live call)"},
@@ -10112,6 +10114,11 @@ def _wire_openai(relay):
 
 if _STREAM_RELAY is not None:
     _wire_openai(_STREAM_RELAY)
+try:
+    from services.arturo import stream_relay as _stream_relay_mod
+    _stream_relay_mod.PRIVATE_HOOK = lambda cid: _PRIVATE.has(cid)
+except Exception as _srm:  # noqa: BLE001 — the marker still answers
+    log.warning(f"stream_relay private hook not set: {_srm!r}")
 
 
 # --- a call lives in its Arturo thread (call_threads.py) ---
