@@ -174,10 +174,14 @@ test('install role on the combo-proxy path: a verified stamp + combo admin is ad
       assert.equal(installRole(combo({ 'x-orchestra-user': '', 'x-orchestra-proxy-auth': 'the-secret', 'x-orchestra-tailnet-login': 'sam@x.net' }), USERS), 'member', 'no x-orchestra-user');
       // a forged x-orchestra-user alone, with no secret, is nobody
       assert.equal(installRole(combo({ 'x-orchestra-user': 'sam', 'x-orchestra-tailnet-login': 'sam@x.net' }), USERS), 'member', 'forged user, no secret');
+      // Funnel shape with an unnamed stamp: not vouched; a blank tailnet login reads as none (combo strips client copies)
+      assert.equal(installRole(combo({ 'x-orchestra-user': '', 'x-orchestra-proxy-auth': 'the-secret' }), USERS), 'member', 'Funnel: no x-orchestra-user');
+      assert.equal(installRole(combo({ 'x-orchestra-proxy-auth': 'the-secret', 'x-orchestra-tailnet-login': '   ' }), USERS), 'admin', 'Funnel: blank tailnet login = none');
     });
     // a secret file others can read is ignored
     chmodSync(file, 0o644);
     untrusted(() => assert.equal(installRole(combo({ 'x-orchestra-proxy-auth': 'the-secret', 'x-orchestra-tailnet-login': 'sam@x.net' }), USERS), 'member', 'world-readable secret'));
+    untrusted(() => assert.equal(installRole(combo({ 'x-orchestra-proxy-auth': 'the-secret' }), USERS), 'member', 'Funnel shape, world-readable secret'));
   } finally {
     if (prev === undefined) delete process.env.ORCHESTRA_PROXY_AUTH_FILE; else process.env.ORCHESTRA_PROXY_AUTH_FILE = prev;
   }
