@@ -1,12 +1,19 @@
 """Register peer API: an external peer (friday; later grok-bot) reads and writes the obligations register.
 
-Contract: .workspace/proposals/register-peer-api-spec.md rev 2 (congruence DEC-1797701730669262, gm GO
-msg_1e194bac). Pure functions, no transport: the watch gateway calls each one with the token's principal
-and returns its (status, dict) as JSON. Every function refuses a principal outside PEERS.
+Contracts: .workspace/proposals/register-peer-api-spec.md rev 2 (congruence DEC-1797701730669262, gm GO
+msg_1e194bac) and peer-api-read-profiles.md rev 3 (DEC-1797705195435238). Pure functions, no transport: the
+watch gateway calls each one with the token's principal and returns its (status, dict) as JSON. Every function
+refuses a principal outside PEERS.
 
-Never returned or logged: items.text, evidence.excerpt, card summaries, email bodies, classification
-reasons, counterpart phone numbers or emails, anything from Progress/Fin or journal stores. Reads return
-allow-listed fields only, never a whole row.
+Read profiles. A principal in READ_PROFILE as "full" (friday: the owner answered "Everything" on the read-scope
+card, read literally) also gets message text: evidence excerpts from intake, call-recording postcall rows and
+its own rows; raw intake items; every pending card's summary. Each text is capped at EXCERPT_CAP, and one
+response spends at most RESPONSE_BUDGET characters of text. Every other peer is "narrow": no message text
+ever (items.text, evidence.excerpt, card summaries).
+Never returned or logged in either profile: classification reasons, evidence source_ref, item thread/url/
+meta/source_id, contact-shaped senders, text from any other evidence source, postcall text from a recording
+that is not a call (or is unknown, or deny-listed), anything from Progress/Fin or journal stores. The ledger
+carries no private marker: keeping private text out of the register is upstream's job (private_scope).
 
 A commission dedupes against OPEN rows like an intake or postcall sighting: a match attaches its evidence and
 files no card, unless nobody was ever offered that row or the owner declined it before, in which case his
@@ -24,6 +31,7 @@ import sqlite3
 import subprocess
 import sys
 import time
+from types import MappingProxyType
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from accountability import ledger
@@ -38,10 +46,18 @@ PEER_STATUSES = {"handed": ledger.mark_handed, "done": ledger.mark_done, "droppe
 OBLIGATION_FIELDS = ("id", "person", "what", "direction", "kind", "by_when", "status", "owning_agent",
                      "card_id", "result_card_id", "updated_at")
 CARD_FIELDS = ("id", "from_agent", "question", "created_at")
-READ_FNS = ("open_obligations", "pending_cards", "ingest_summary", "check")
+READ_FNS = ("open_obligations", "pending_cards", "ingest_summary", "check", "obligation", "item")
 COMMISSIONS_PER_DAY = 100
 FINAL_STATUSES = ("done", "dropped")
 AUDIT_TAIL_BYTES = 2_000_000
+READ_PROFILE = MappingProxyType({"friday": "full"})
+EXCERPT_CAP = 2000
+RESPONSE_BUDGET = 60000
+EXCERPTS_PER_ROW = 3
+SERVED_CATEGORIES = ("pitch-inbound",)          # plus every call-* category
+ITEM_FIELDS = ("id", "source", "ts")
+DEFAULT_POCKET_DIR = "~/pocket-recordings"
+DEFAULT_DENYLIST = "~/.orchestra/state/peer-api/recording-denylist.txt"
 GIST_LIMIT = 200
 DEFAULT_AUDIT_LOG = "~/.orchestra/logs/register-peer-api.log"
 DEFAULT_INTAKE_STORE = "~/.orchestra/state/message-intake/intake-store.db"
@@ -52,6 +68,7 @@ _OBL_ID = re.compile(r"^obl_[0-9a-f]{12}$")
 _EMAIL = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
 _PHONEISH = re.compile(r"\+?\d[\d\s().-]{5,}\d")
 _DATE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_POCKET_REF = re.compile(r"^pocket:([0-9a-fA-F-]{36})")
 _HEAD = re.compile(r"^Decide by:\s*(?P<by>.*?)\s*·\s*If no answer:\s*(?P<default>.*?)\s*(?:·|$)")
 
 Result = Tuple[int, Dict[str, Any]]
@@ -63,13 +80,18 @@ def _audit_path() -> str:
     return os.path.expanduser(os.environ.get("REGISTER_PEER_AUDIT_LOG") or DEFAULT_AUDIT_LOG)
 
 
-def _audit(principal: str, fn: str, status: int, ids: Optional[List[str]] = None, card: bool = False) -> None:
-    """One line per call: who, which function, which rows, what status. Never payload text."""
+def _audit(principal: str, fn: str, status: int, ids: Optional[List[str]] = None, card: bool = False,
+           text: bool = False) -> None:
+    """One line per call: who, which function, which rows, what status, whether message text went out.
+    Never the text itself."""
     p = _audit_path()
     os.makedirs(os.path.dirname(p), exist_ok=True)
-    line = {"ts": int(time.time()), "principal": principal, "fn": fn, "ids": ids or [], "status": status}
+    line = {"ts": int(time.time()), "principal": principal, "fn": fn, "ids": ids or [], "status": status,
+            "profile": profile_of(principal)}
     if card:
         line["card"] = True
+    if text:
+        line["text"] = True
     with open(p, "a") as f:
         f.write(json.dumps(line) + "\n")
 
@@ -109,9 +131,135 @@ def _gate(principal: str, fn: str, read: bool = False) -> Optional[Result]:
     return None
 
 
-def _done(principal: str, fn: str, result: Result, ids: Optional[List[str]] = None, card: bool = False) -> Result:
-    _audit(principal, fn, result[0], ids, card)
+def _done(principal: str, fn: str, result: Result, ids: Optional[List[str]] = None, card: bool = False,
+          text: bool = False) -> Result:
+    _audit(principal, fn, result[0], ids, card, text)
     return result
+
+
+def profile_of(principal: str) -> str:
+    return READ_PROFILE.get(principal, "narrow")
+
+
+# --------------------------------------------------------------------------- text release (full profile)
+
+class _Budget:
+    """Characters of message text one response may still carry."""
+
+    def __init__(self) -> None:
+        self.left = RESPONSE_BUDGET
+        self.cut = False
+
+    def take(self, text: str) -> Optional[Tuple[str, bool]]:
+        """(text capped at EXCERPT_CAP, truncated) or None when the budget is spent."""
+        capped = text[:EXCERPT_CAP]
+        if len(capped) > self.left:
+            self.cut = True
+            return None
+        self.left -= len(capped)
+        return capped, len(text) > EXCERPT_CAP
+
+
+def _budget_note(budget: _Budget) -> str:
+    return "response text budget reached: later entries carry metadata only" if budget.cut else ""
+
+
+_RECORDINGS: Dict[str, Tuple[float, Optional[str], Optional[str]]] = {}   # meta path -> (mtime, id, category)
+
+
+def _recording_categories() -> Dict[str, List[Optional[str]]]:
+    """recording id -> the category of every folder carrying it. Each meta.json is re-read when its own mtime
+    changes, so a recategorised call drops out on the next call."""
+    root = os.path.expanduser(os.environ.get("POCKET_RECORDINGS_DIR") or DEFAULT_POCKET_DIR)
+    seen, out = set(), {}
+    try:
+        entries = list(os.scandir(root))
+    except OSError:
+        return {}
+    for e in entries:
+        meta = os.path.join(e.path, "meta.json")
+        try:
+            mtime = os.stat(meta).st_mtime
+        except OSError:
+            continue
+        seen.add(meta)
+        hit = _RECORDINGS.get(meta)
+        if hit is None or hit[0] != mtime:
+            try:
+                m = json.load(open(meta))
+                hit = (mtime, m.get("recording_id"), m.get("category"))
+            except (OSError, ValueError):
+                hit = (mtime, None, None)
+            _RECORDINGS[meta] = hit
+        if hit[1]:
+            out.setdefault(hit[1], []).append(hit[2])
+    for gone in set(_RECORDINGS) - seen:
+        del _RECORDINGS[gone]
+    return out
+
+
+def _denylist() -> set:
+    p = os.path.expanduser(os.environ.get("PEER_API_DENYLIST") or DEFAULT_DENYLIST)
+    try:
+        return {l.strip().lower() for l in open(p) if l.strip() and not l.lstrip().startswith("#")}
+    except OSError:
+        return set()
+
+
+def _served_category(c: Optional[str]) -> bool:
+    return bool(c) and (c.startswith("call-") or c in SERVED_CATEGORIES)
+
+
+def _recording_served(source_ref: str, cats: Dict[str, List[Optional[str]]], deny: set) -> bool:
+    """Fail closed: unknown recording, unknown category, any non-call copy, or deny-listed means withheld."""
+    m = _POCKET_REF.match(source_ref or "")
+    if not m:
+        return False
+    rid = m.group(1).lower()
+    copies = cats.get(rid) or cats.get(m.group(1))
+    return bool(copies) and rid not in deny and all(_served_category(c) for c in copies)
+
+
+def _excerpt_source_allowed(source: str, principal: str) -> bool:
+    return (source.startswith("intake:") or source == "postcall" or source.startswith("postcall:")
+            or source == principal)
+
+
+def _evidence_view(con: sqlite3.Connection, oid: str, principal: str, budget: _Budget, ctx: Dict[str, Any],
+                   limit: Optional[int] = None) -> Tuple[List[Dict[str, Any]], int]:
+    """Newest first. Never source_ref. Text only where the source and recording allow it."""
+    rows = con.execute("SELECT source, source_ref, sender, label, ts, added_at, excerpt FROM evidence"
+                       " WHERE obligation_id=? ORDER BY COALESCE(ts, added_at) DESC, id DESC", (oid,)).fetchall()
+    out = []
+    for r in rows[:limit] if limit else rows:
+        e: Dict[str, Any] = {"source": r["source"], "ts": r["ts"] or r["added_at"]}
+        sender = _sender_name(r["sender"])
+        if sender:
+            e["sender"] = sender
+        allowed = _excerpt_source_allowed(r["source"], principal)
+        if allowed and r["source"].startswith("postcall"):
+            if "cats" not in ctx:
+                ctx["cats"], ctx["deny"] = _recording_categories(), _denylist()
+            if not _recording_served(r["source_ref"], ctx["cats"], ctx["deny"]):
+                e.update(excerpt_withheld=True, reason="recording category")
+                out.append(e)            # no label: it carries the recording title
+                continue
+        if r["label"]:
+            e["label"] = r["label"]
+        if not allowed:
+            e["excerpt_withheld"] = True
+        elif r["excerpt"]:
+            got = budget.take(r["excerpt"])
+            if got is None:
+                e["excerpt_withheld"] = True
+                e["reason"] = "response budget"
+            else:
+                e["excerpt"] = got[0]
+                if got[1]:
+                    e["truncated"] = True
+                ctx["text"] = True
+        out.append(e)
+    return out, len(rows)
 
 
 def _prior(con: sqlite3.Connection, person: str, what: str, direction: str) -> Optional[Dict[str, Any]]:
@@ -141,6 +289,8 @@ def open_obligations(principal: str) -> Result:
     if denied:
         return denied
     rows = ledger.open_obligations()
+    full = profile_of(principal) == "full"
+    budget, ctx = _Budget(), {}
     con = ledger.connect()
     try:
         out = []
@@ -149,9 +299,42 @@ def open_obligations(principal: str) -> Result:
             o["person"], o["what"] = _person(o["person"]), _redact(o["what"])
             o["source"] = _first_source(con, r["id"])
             out.append(o)
+        if full:   # spend the text budget newest row first, whatever the list order
+            for o in sorted(out, key=lambda o: o.get("updated_at") or 0, reverse=True):
+                o["evidence"], o["evidence_count"] = _evidence_view(con, o["id"], principal, budget, ctx,
+                                                                    limit=EXCERPTS_PER_ROW)
     finally:
         con.close()
-    return _done(principal, "open_obligations", (200, {"obligations": out}), [o["id"] for o in out][:50])
+    body: Dict[str, Any] = {"obligations": out}
+    if full:
+        body["note"] = _budget_note(budget)
+    return _done(principal, "open_obligations", (200, body), [o["id"] for o in out][:50], text=bool(ctx.get("text")))
+
+
+def obligation(principal: str, oid: str) -> Result:
+    """One row. Full: with all its evidence (text where allowed, budgeted). Narrow: no evidence key at all."""
+    denied = _gate(principal, "obligation", read=True)
+    if denied:
+        return denied
+    if not isinstance(oid, str) or not oid or len(oid) > 64:
+        return _done(principal, "obligation", (400, {"error": "id is required"}))
+    row = ledger.get(oid)
+    if row is None:
+        return _done(principal, "obligation", (404, {"error": "no such obligation"}), [oid])
+    o = {k: row.get(k) for k in OBLIGATION_FIELDS}
+    o["person"], o["what"] = _person(o["person"]), _redact(o["what"])
+    budget, ctx = _Budget(), {}
+    con = ledger.connect()
+    try:
+        o["source"] = _first_source(con, oid)
+        if profile_of(principal) == "full":
+            o["evidence"], o["evidence_count"] = _evidence_view(con, oid, principal, budget, ctx)
+    finally:
+        con.close()
+    body: Dict[str, Any] = {"obligation": o}
+    if profile_of(principal) == "full":
+        body["note"] = _budget_note(budget)
+    return _done(principal, "obligation", (200, body), [oid], text=bool(ctx.get("text")))
 
 
 class CardsUnavailable(Exception):
@@ -182,12 +365,14 @@ def _decide_by_and_default(summary: str) -> Tuple[Optional[str], Optional[str]]:
 
 
 def pending_cards(principal: str, cards_reader: Optional[Callable[[], List[Dict[str, Any]]]] = None) -> Result:
-    """Pending cards linked to a register row, or authored by the caller. Never the summary body:
-    only the decide-by and default parsed from its first line."""
+    """Narrow: pending cards linked to a register row or authored by the caller, never the summary (only the
+    decide-by and default from its first line). Full: every pending card, each with its summary (capped,
+    budgeted newest first): Friday may answer any card by voice and must be able to read it back."""
     denied = _gate(principal, "pending_cards", read=True)
     if denied:
         return denied
-    out = []
+    full = profile_of(principal) == "full"
+    out, summaries = [], {}
     try:
         cards = (cards_reader or _live_cards)()
     except CardsUnavailable:
@@ -196,14 +381,27 @@ def pending_cards(principal: str, cards_reader: Optional[Callable[[], List[Dict[
         if c.get("status", "pending") != "pending":
             continue
         row = ledger.by_card(c["id"]) if c.get("id") else None
-        if row is None and c.get("from_agent") != principal:
+        if not full and row is None and c.get("from_agent") != principal:
             continue
         card = {k: c.get(k) for k in CARD_FIELDS}
         card["question"] = _redact(card["question"])
         card["decide_by"], card["default"] = _decide_by_and_default(c.get("summary") or "")
         card["obligation_id"] = row["id"] if row else None
         out.append(card)
-    return _done(principal, "pending_cards", (200, {"cards": out}), [c["id"] for c in out][:50])
+        summaries[c.get("id")] = c.get("summary") or ""
+    body: Dict[str, Any] = {"cards": out}
+    budget, sent = _Budget(), False
+    if full:
+        for card in sorted(out, key=lambda c: c.get("created_at") or "", reverse=True):
+            got = budget.take(summaries.get(card["id"], ""))
+            if got is None:
+                continue
+            card["summary"] = got[0]
+            sent = sent or bool(got[0])
+            if got[1]:
+                card["truncated"] = True
+        body["note"] = _budget_note(budget)
+    return _done(principal, "pending_cards", (200, body), [c["id"] for c in out][:50], text=sent)
 
 
 def _is_phone(m: "re.Match") -> bool:
@@ -243,13 +441,11 @@ def ingest_summary(principal: str, hours: int = 24, store_path: Optional[str] = 
         hours = max(1, min(int(hours), 24 * 7))
     except (TypeError, ValueError):
         return _done(principal, "ingest_summary", (400, {"error": "hours must be a number"}))
-    path = os.path.expanduser(store_path or os.environ.get("INTAKE_STORE_DB") or DEFAULT_INTAKE_STORE)
     since = int(time.time()) - hours * 3600
-    con = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
-    con.row_factory = sqlite3.Row
+    con = _intake(store_path)
     try:
         rows = con.execute(
-            "SELECT i.source, i.sender, i.ts, i.summary,"
+            "SELECT i.id, i.source, i.sender, i.ts, i.summary, i.text,"
             " (SELECT c.klass FROM classification c WHERE c.item_id=i.id"
             "  ORDER BY c.classified_at DESC LIMIT 1) AS klass"
             " FROM items i WHERE i.ts >= ? ORDER BY i.ts DESC", (since,)).fetchall()
@@ -273,7 +469,67 @@ def ingest_summary(principal: str, hours: int = 24, store_path: Optional[str] = 
         gists = gists[:GIST_LIMIT]
     body = {"window_hours": hours, "counts": {"by_source": by_source, "by_class": by_class},
             "gists": gists, "without_summary": without, "note": note}
-    return _done(principal, "ingest_summary", (200, body))
+    sent = False
+    if profile_of(principal) == "full":   # every item in the window, newest first, text capped + budgeted
+        budget, items = _Budget(), []
+        for r in rows:
+            it = _item_view(r, full=True)
+            got = budget.take(r["text"] or "")
+            if got is not None:
+                it["text"] = got[0]
+                sent = sent or bool(got[0])
+                if got[1]:
+                    it["truncated"] = True
+            items.append(it)
+        body["items"] = items
+        if budget.cut:
+            body["note"] = (note + "; " if note else "") + _budget_note(budget)
+    return _done(principal, "ingest_summary", (200, body), text=sent)
+
+
+def _intake(store_path: Optional[str]) -> sqlite3.Connection:
+    path = os.path.expanduser(store_path or os.environ.get("INTAKE_STORE_DB") or DEFAULT_INTAKE_STORE)
+    con = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+    con.row_factory = sqlite3.Row
+    return con
+
+
+def _item_view(r: Any, full: bool) -> Dict[str, Any]:
+    """Allow-listed fields only: never thread, url, meta, source_id or the classification reason."""
+    it = {k: r[k] for k in ITEM_FIELDS}
+    it["klass"], it["gist"] = r["klass"], _redact(r["summary"])
+    if full:
+        sender = _sender_name(r["sender"])
+        if sender:
+            it["sender"] = sender
+    return it
+
+
+def item(principal: str, item_id: str, store_path: Optional[str] = None) -> Result:
+    """One ingested message. Full: with its text (capped). Narrow: metadata and the gist, never text."""
+    denied = _gate(principal, "item", read=True)
+    if denied:
+        return denied
+    if not isinstance(item_id, str) or not item_id or len(item_id) > 200:
+        return _done(principal, "item", (400, {"error": "id is required"}))
+    con = _intake(store_path)
+    try:
+        r = con.execute("SELECT i.id, i.source, i.sender, i.ts, i.summary, i.text,"
+                        " (SELECT c.klass FROM classification c WHERE c.item_id=i.id"
+                        "  ORDER BY c.classified_at DESC LIMIT 1) AS klass"
+                        " FROM items i WHERE i.id=?", (item_id,)).fetchone()
+    finally:
+        con.close()
+    if r is None:
+        return _done(principal, "item", (404, {"error": "no such item"}), [item_id[:64]])
+    full = profile_of(principal) == "full"
+    it = _item_view(r, full)
+    if full and r["text"]:
+        got = _Budget().take(r["text"])
+        it["text"] = got[0]
+        if got[1]:
+            it["truncated"] = True
+    return _done(principal, "item", (200, {"item": it}), [item_id[:64]], text=bool(full and r["text"]))
 
 
 def _capped(body: Dict[str, Any], fields) -> Optional[str]:

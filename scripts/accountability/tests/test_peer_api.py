@@ -28,8 +28,12 @@ def fence(tmp_path, monkeypatch):
 
 
 @pytest.fixture
-def api():
+def api(monkeypatch):
+    """These tests pin the NARROW guarantees (and the writes), so friday is pinned narrow here. The full
+    profile has its own suite: test_peer_api_profiles.py."""
+    from types import MappingProxyType
     from accountability import peer_api
+    monkeypatch.setattr(peer_api, "READ_PROFILE", MappingProxyType({}))
     return peer_api
 
 
