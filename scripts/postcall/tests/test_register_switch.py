@@ -435,3 +435,46 @@ def test_shaws_dismiss_drops_the_row_but_expired_or_retired_do_not(led, world, m
     pipeline.apply_register_answers(led, world)
     assert acct.get(row["id"], path=world.register_path)["status"] == "dropped"
     assert not [e for e in world.sent if e.kind == "dispatch"]
+
+
+def test_each_register_row_carries_the_recordings_category(led, world, monkeypatch):
+    # gm msg_53488c41: peer_api withholds excerpts from non-call recordings; the stamp is the stored provenance.
+    import dataclasses
+    _calls.verified(monkeypatch)
+    call, ex = _calls.call(_two_items())
+    pipeline.process(dataclasses.replace(call, category="call-client"), ledger=led, extractor=ex, effects=world)
+    rows = _rows(world)
+    assert len(rows) == 2
+    for r in rows:
+        assert [e["source_category"] for e in acct.evidence(r["id"], path=world.register_path)] == ["call-client"]
+
+
+def test_an_obligation_planned_before_the_stamp_still_records(led, world, monkeypatch):
+    # An effect planned by the old code has no source_category in its payload: it records with NULL.
+    import json
+    _calls.verified(monkeypatch)
+    call, ex = _calls.call(_two_items()[:1])
+    real_plan = led.plan
+
+    def old_plan(eff, **kw):
+        if eff.kind == "obligation":
+            eff = effects.Effect(eff.effect_id, eff.kind,
+                                 {k: v for k, v in eff.payload.items() if k != "source_category"})
+        return real_plan(eff, **kw)
+
+    monkeypatch.setattr(led, "plan", old_plan)
+    pipeline.process(call, ledger=led, extractor=ex, effects=world)
+    (row,) = _rows(world)
+    assert [e["source_category"] for e in acct.evidence(row["id"], path=world.register_path)] == [None]
+    assert all("source_category" not in json.loads(e["payload_json"]) for e in led.effects())
+
+
+def test_a_recording_pocket_gave_no_category_stamps_null(led, world, monkeypatch):
+    # meta.json without a category loads as "uncategorized" (a conversation, so it runs); the stamp keeps
+    # Pocket's own answer, none, so peer_api's "none" stays withheld.
+    import dataclasses
+    _calls.verified(monkeypatch)
+    call, ex = _calls.call(_two_items()[:1])
+    pipeline.process(dataclasses.replace(call, category="uncategorized"), ledger=led, extractor=ex, effects=world)
+    (row,) = _rows(world)
+    assert [e["source_category"] for e in acct.evidence(row["id"], path=world.register_path)] == [None]
