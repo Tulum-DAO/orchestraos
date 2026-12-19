@@ -71,7 +71,7 @@ _SEAT = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
 _OBL_ID = re.compile(r"^obl_[0-9a-f]{12}$")
 _EMAIL = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
 _PHONEISH = re.compile(r"\+?\d[\d\s().-]{5,}\d")
-_DATE = re.compile(r"\d{4}-\d{2}-\d{2}|\b\d{1,2}[./]\d{1,2}[./]\d{4}\b")
+_DATE = re.compile(r"(?<!\d)\d{4}-\d{2}-\d{2}(?!\d)|\b\d{1,2}[./]\d{1,2}[./]\d{4}\b")
 _POCKET_REF = re.compile(r"^pocket:([0-9a-fA-F-]{36})")
 _HEAD = re.compile(r"^Decide by:\s*(?P<by>.*?)\s*·\s*If no answer:\s*(?P<default>.*?)\s*(?:·|$)")
 
@@ -176,37 +176,26 @@ def _budget_note(budget: _Budget) -> str:
     return "response text budget reached: later entries carry metadata only" if budget.cut else ""
 
 
-_RECORDINGS: Dict[str, Tuple[float, Optional[str], Optional[str]]] = {}   # meta path -> (mtime, id, category)
-
-
 def _recording_categories() -> Dict[str, List[Optional[str]]]:
-    """recording id -> the category of every folder carrying it. Each meta.json is re-read when its own mtime
-    changes, so a recategorised call drops out on the next call."""
+    """Lowercased recording id -> the category of every folder carrying it. Every meta.json is re-read on every
+    call (797 small files, ~30 ms), so a recategorise drops out on the next read even when a sync or copy kept
+    the old mtime. An unreadable or malformed meta.json, or a non-string id or category, counts as no category."""
     root = os.path.expanduser(os.environ.get("POCKET_RECORDINGS_DIR") or DEFAULT_POCKET_DIR)
-    seen, out = set(), {}
+    out: Dict[str, List[Optional[str]]] = {}
     try:
         entries = list(os.scandir(root))
     except OSError:
         return {}
     for e in entries:
-        meta = os.path.join(e.path, "meta.json")
         try:
-            mtime = os.stat(meta).st_mtime
-        except OSError:
+            with open(os.path.join(e.path, "meta.json")) as f:
+                m = json.load(f)
+        except (OSError, ValueError):
             continue
-        seen.add(meta)
-        hit = _RECORDINGS.get(meta)
-        if hit is None or hit[0] != mtime:
-            try:
-                m = json.load(open(meta))
-                hit = (mtime, m.get("recording_id"), m.get("category"))
-            except (OSError, ValueError):
-                hit = (mtime, None, None)
-            _RECORDINGS[meta] = hit
-        if hit[1]:
-            out.setdefault(hit[1], []).append(hit[2])
-    for gone in set(_RECORDINGS) - seen:
-        del _RECORDINGS[gone]
+        if not isinstance(m, dict) or not isinstance(m.get("recording_id"), str) or not m["recording_id"].strip():
+            continue
+        cat = m.get("category")
+        out.setdefault(m["recording_id"].strip().lower(), []).append(cat if isinstance(cat, str) else None)
     return out
 
 
@@ -219,7 +208,7 @@ def _denylist() -> set:
 
 
 def _served_category(c: Optional[str]) -> bool:
-    return bool(c) and (c.startswith("call-") or c in SERVED_CATEGORIES)
+    return isinstance(c, str) and bool(c) and (c.startswith("call-") or c in SERVED_CATEGORIES)
 
 
 def _recording_served(source_ref: str, category: Optional[str], cats: Dict[str, List[Optional[str]]],
@@ -232,7 +221,7 @@ def _recording_served(source_ref: str, category: Optional[str], cats: Dict[str, 
     if not m or not _served_category(category):
         return False
     rid = m.group(1).lower()
-    copies = cats.get(rid) or cats.get(m.group(1))
+    copies = cats.get(rid)
     return bool(copies) and rid not in deny and all(_served_category(c) for c in copies)
 
 
@@ -291,6 +280,11 @@ def _prior(con: sqlite3.Connection, person: str, what: str, direction: str) -> O
         if s >= ledger.MATCH_RATIO and s > best_score:
             best, best_score = {"id": r["id"], "status": r["status"]}, s
     return best
+
+
+def _first_ref(con: sqlite3.Connection, oid: str) -> Optional[str]:
+    r = con.execute("SELECT source_ref FROM evidence WHERE obligation_id=? ORDER BY id LIMIT 1", (oid,)).fetchone()
+    return r[0] if r else None
 
 
 def _first_source(con: sqlite3.Connection, oid: str) -> Optional[str]:
@@ -422,7 +416,7 @@ def pending_cards(principal: str, cards_reader: Optional[Callable[[], List[Dict[
 
 def _is_phone(m: "re.Match") -> bool:
     t = m.group(0)
-    return sum(ch.isdigit() for ch in t) >= 7 and not _DATE.search(t)
+    return sum(ch.isdigit() for ch in _DATE.sub("", t)) >= 7
 
 
 def _has_contact(text: str) -> bool:
@@ -659,8 +653,10 @@ def _card_step(principal: str, oid: str, body: Dict[str, Any], out: Dict[str, An
     """File the row's card --from the peer, then mark it offered. Held (row open, no card) on the daily cap
     or a filing failure; a retry of the same ref re-runs this step, and the same op_key makes approval.py
     hand back the card it already filed."""
+    # A held open row retries on the same ref; a declined row is re-carded only by a NEW ref (item 5).
+    retry = "resend with a new ref to retry" if expect_status == "declined" else "resend the same ref to retry"
     if _audit_count(principal, now - 86400, ("commission",), card=True) >= CARDS_PER_DAY:
-        out["note"] = "card held: daily cap"
+        out["note"] = f"card held: daily cap; {retry}"
         return _done(principal, "commission", (201, out), [oid])
     seat = body["owner_seat"]
     what, person = body["what"].strip(), body["person"].strip()
@@ -675,13 +671,16 @@ def _card_step(principal: str, oid: str, body: Dict[str, Any], out: Dict[str, An
     except Exception:
         cid = None
     if not cid:
-        out["note"] = "card held: filing failed, the row is recorded and open; resend the same ref to retry"
+        out["note"] = f"card held: filing failed, the row is recorded; {retry}"
         return _done(principal, "commission", (201, out), [oid])
     try:
         linked = _offer_if(oid, offer, seat, cid, expect_status, expect_card)
     except Exception:
         linked = False
     out["card_id"] = cid
+    if not linked and (ledger.get(oid) or {}).get("card_id") == cid:
+        # A same-ref resend inside approval.py got the same card (op_key dedupe) and linked it first: it is ours.
+        return _done(principal, "commission", (201, out), [oid, cid], card=True)
     if not linked:   # someone else carded it meanwhile: take ours back off the owner's surface
         out["note"] = "card filed but the row changed meanwhile; our card was withdrawn"
         try:
@@ -717,13 +716,14 @@ def commission(principal: str, body: Dict[str, Any], card_filer: Optional[Callab
         # so a better-scoring finished row can never push the commission past an open one.
         m = None if seen else ledger.find_match(con, person, what, direction, ts=None)
         prior = None if seen or m else _prior(con, person, what, direction)
-        first = _first_source(con, seen[0]) if seen else None
+        first = _first_ref(con, seen[0]) if seen else None
     finally:
         con.close()
     if seen:   # the same ref again: a no-op, except that a held row of ours retries its card
         row = ledger.get(seen[0]) or {}
-        out = {"id": seen[0], "attached": first != principal, "card_id": row.get("card_id")}
-        if _needs_our_card(row):
+        out = {"id": seen[0], "attached": first != source_ref, "card_id": row.get("card_id")}
+        held = row.get("status") == "open" and not row.get("card_id") and not row.get("offer")
+        if held:   # only a HELD card retries; a declined row is re-carded only by a NEW ref (the attach path)
             return _card_step(principal, seen[0], body, out, now, card_filer, source_ref,
                               expect_status=row["status"], expect_card=row.get("card_id"), card_closer=card_closer)
         return _done(principal, "commission", (200, out), [seen[0]])

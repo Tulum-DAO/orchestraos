@@ -41,7 +41,6 @@ def world(tmp_path, monkeypatch):
     monkeypatch.setenv("ACCOUNTABILITY_DB", str(acc))
     for path in (str(root), str(people), str(deny), str(audit), str(acc)):
         _fence(path)
-    peer_api._RECORDINGS.clear()
     ledger.connect(str(acc)).close()
     con = sqlite3.connect(people)
     con.execute("CREATE TABLE people (name TEXT, aliases TEXT, recording_ids TEXT, tenant_id TEXT,"
@@ -66,7 +65,6 @@ def _add(world, folder, recording_id, category, title, summary, turns, **meta):
            "share_token": TOKEN, "source_link": LINK, "audioUrl": AUDIO}
     (folder_path / "meta.json").write_text(json.dumps(doc))
     (folder_path / "transcript.md").write_text(_md(title, summary, turns))
-    peer_api._RECORDINGS.clear()
     return recording_id
 
 
@@ -244,7 +242,6 @@ def test_untimestamped_turns_are_null_and_span_skips_them(world):
         "recording_id": bare, "title": "No headers", "created_at": "2026-06-04T00:00:00Z",
         "duration": 10, "category": "call-client"}))
     (folder / "transcript.md").write_text("# No headers\n\n## Summary\n\n\n## Transcript\njust words and no header\n")
-    peer_api._RECORDINGS.clear()
     pulled = api.pull("friday", bare, mode="full")
     assert pulled[1]["turns"] == [{"i": 0, "speaker": "", "at": None, "text": "just words and no header"}]
 
@@ -258,7 +255,6 @@ def test_missing_summary_falls_back_to_the_first_turns(world):
         "duration": 10, "category": "call-client"}))
     (folder / "transcript.md").write_text(
         "# No summary\n\n## Transcript\n**SPEAKER_00** _[00:01]_\n" + ("fallback words " * 80) + "\n")
-    peer_api._RECORDINGS.clear()
     gist = api.pull("friday", rid, mode="gist")
     assert gist[0] == 200 and gist[1]["gist"].startswith("fallback words")
     assert len(gist[1]["gist"]) <= 600
