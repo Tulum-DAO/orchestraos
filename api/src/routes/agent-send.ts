@@ -114,6 +114,11 @@ export interface SendBody {
   /** The person's "now": Escape first when the seat is mid-turn and the last look is safe (the gateway decides
    *  whether this caller may interrupt at all). */
   interrupt?: boolean;
+  /** "Clear it and send mine" (only with force:true): the gateway empties the agent's input box first and types the
+   *  words only into a box that reads empty. `draft` is the box's text the person saw (the 409's composer_text): a box
+   *  holding anything else is not touched. */
+  clear_draft?: boolean;
+  draft?: string;
 }
 
 // The quiet page line: one tag at the end of the text the agent receives. One line, so a pane delivery is not turned
@@ -198,6 +203,12 @@ export interface GatewayInjectResult {
   escape_sent?: boolean;
   /** With escape_sent: whether the turn was seen to stop within the wait. */
   turn_stopped?: boolean;
+  /** On a composer hold: whether this seat's input box can be cleared from here (clear_draft). */
+  can_clear?: boolean;
+  /** A clear_draft send: the text the gateway removed from the box. */
+  cleared_draft?: string;
+  /** A clear_draft refusal: the box could not be read (a menu open), so what it holds is unknown (never ''). */
+  box_unreadable?: boolean;
 }
 
 /** What happened to an accepted send, as the gateway said it. */
@@ -224,7 +235,8 @@ export interface AgentSendDeps {
   resolveSession(agentId: string): string;
   /** Calls watch_gateway.py POST /agent-message. Never throws — network/auth
    * failures come back as {unreachable:true}. */
-  gatewayInject(session: string, text: string, force?: boolean, interrupt?: boolean): Promise<GatewayInjectResult>;
+  gatewayInject(session: string, text: string, force?: boolean, interrupt?: boolean,
+    clear?: { draft?: string }): Promise<GatewayInjectResult>;
   /** Durable-first fallback: python3 msg_store.py send --body-file <tmp>. */
   msgStoreSend(params: { fromAgent: string; toAgent: string; body: string; reason: string }): Promise<MsgStoreSendResult>;
   /** A "voice"-mode call with this seat is live (voiceCallLive). Optional: absent = never. */
@@ -254,8 +266,9 @@ function realResolveSession(agentId: string): string {
  *  next boundary (a held_message row). The reaction wake passes hold:false: a busy pane answers 409 and NOTHING is
  *  stored (spec "Agent wake": no force, no store). `actor` is the X-Actor header. */
 export async function postAgentMessage(session: string, text: string,
-  opts: { force?: boolean; hold?: boolean; actor?: string; interrupt?: boolean } = {}): Promise<GatewayInjectResult> {
-  const { force = false, hold = true, actor = 'operator:web', interrupt = false } = opts;
+  opts: { force?: boolean; hold?: boolean; actor?: string; interrupt?: boolean; clear?: { draft?: string } } = {}):
+  Promise<GatewayInjectResult> {
+  const { force = false, hold = true, actor = 'operator:web', interrupt = false, clear } = opts;
   let token = '';
   try { token = readFileSync(GATEWAY_TOKEN_FILE, 'utf-8').trim(); } catch { /* no token provisioned */ }
   if (!token) return { httpStatus: 0, ok: false, unreachable: true, error: 'gateway token unavailable' };
@@ -271,7 +284,9 @@ export async function postAgentMessage(session: string, text: string,
       // interrupt:true = the person's "now": the gateway sends Escape first when the seat is mid-turn and the last
       // look is safe, then types; absent = today's queued steer. Only a person's surface may ask (the gateway checks).
       body: JSON.stringify({ session, text, ...(hold ? { accepts: ['held'] } : {}), ...(force ? { force: true } : {}),
-                             ...(interrupt ? { interrupt: true } : {}) }),
+                             ...(interrupt ? { interrupt: true } : {}),
+                             // clear_draft rides only with force (the gateway refuses it alone)
+                             ...(force && clear ? { clear_draft: true, ...(typeof clear.draft === 'string' ? { draft: clear.draft } : {}) } : {}) }),
       signal: AbortSignal.timeout(25000),
     });
     const body: any = await resp.json().catch(() => ({}));
@@ -296,6 +311,9 @@ export async function postAgentMessage(session: string, text: string,
       interrupt_failed: typeof body.interrupt_failed === 'string' ? body.interrupt_failed : undefined,
       escape_sent: body.escape_sent === true ? true : undefined,
       turn_stopped: body.escape_sent === true ? body.turn_stopped === true : undefined,
+      can_clear: typeof body.can_clear === 'boolean' ? body.can_clear : undefined,
+      cleared_draft: typeof body.cleared_draft === 'string' ? body.cleared_draft : undefined,
+      box_unreadable: body.box_unreadable === true ? true : undefined,
     };
   } catch (err: any) {
     const timedOut = err?.name === 'TimeoutError' || err?.name === 'AbortError';
@@ -305,8 +323,9 @@ export async function postAgentMessage(session: string, text: string,
 
 /** The web send's gateway call: held accepted, force only when the person asked for it. Body unchanged from before
  *  postAgentMessage existed ({session, text, accepts} or {session, text, accepts, force:true}). */
-function realGatewayInject(session: string, text: string, force = false, interrupt = false): Promise<GatewayInjectResult> {
-  return postAgentMessage(session, text, { force, interrupt });
+function realGatewayInject(session: string, text: string, force = false, interrupt = false,
+  clear?: { draft?: string }): Promise<GatewayInjectResult> {
+  return postAgentMessage(session, text, { force, interrupt, ...(clear ? { clear } : {}) });
 }
 
 async function realMsgStoreSend(params: { fromAgent: string; toAgent: string; body: string; reason: string }): Promise<MsgStoreSendResult> {
@@ -442,6 +461,13 @@ export async function handleAgentSend(deps: AgentSendDeps, req: Request, res: Re
     return;
   }
 
+  // "Clear it and send mine" empties the agent's box only of the text the person saw: without that text, refused.
+  if (body.force === true && body.clear_draft === true && typeof body.draft !== 'string') {
+    const err = 'clear_draft needs draft (the input box text you saw)';
+    res.status(400).json(capable ? { error: err } : { ok: false, error: err });
+    return;
+  }
+
   if (!deps.agentExists(agentId)) {
     res.status(404).json({ ok: false, error: 'unknown agent', agent: agentId });
     return;
@@ -490,7 +516,12 @@ export async function handleAgentSend(deps: AgentSendDeps, req: Request, res: Re
   // literal "1" counts; the gateway decides whether this caller may interrupt at all.
   const qi = (req.query as any)?.interrupt;
   const interrupt = body.interrupt === true || String((Array.isArray(qi) ? qi[0] : qi) ?? '').trim() === '1';
-  const gw = await deps.gatewayInject(session, deliveredText, body.force === true, interrupt);
+  // clear_draft: only an explicit boolean true together with force:true, and always with the box text the person saw
+  // (`draft`, a string; checked at the top: a clear without it is a 400, never a blind clear).
+  const clear = body.force === true && body.clear_draft === true ? { draft: body.draft as string } : undefined;
+  const gw = clear
+    ? await deps.gatewayInject(session, deliveredText, true, interrupt, clear)
+    : await deps.gatewayInject(session, deliveredText, body.force === true, interrupt);
 
   const shape = (state: SendState, extra: Record<string, unknown> = {}) =>
     capable ? { state, ...extra } : { ok: state === 'delivered' || state === 'queued' || state === 'held', ...extra };
@@ -508,6 +539,8 @@ export async function handleAgentSend(deps: AgentSendDeps, req: Request, res: Re
     ...(gw.interrupted ? { interrupted: true } : {}),
     ...(gw.interrupt_failed ? { interrupt_failed: gw.interrupt_failed } : {}),
     ...(gw.escape_sent ? { escape_sent: true, turn_stopped: gw.turn_stopped === true } : {}),
+    // what a "Clear it and send mine" removed from the agent's box
+    ...(typeof gw.cleared_draft === 'string' ? { cleared: gw.cleared_draft } : {}),
   };
 
   // Delivered — the parser-confirmed submit landed. agent_state says whether the agent was
@@ -530,9 +563,11 @@ export async function handleAgentSend(deps: AgentSendDeps, req: Request, res: Re
     const reason = gw.timedOut ? 'gateway_timeout' : 'unverified_submit';
     // An Escape that went before the unconfirmed Enter is still a fact the person should see.
     const esc = gw.escape_sent ? { escape_sent: true, turn_stopped: gw.turn_stopped === true } : {};
+    // ...and so is a "Clear it and send mine" that emptied the box before the words went in.
+    const cleared = typeof gw.cleared_draft === 'string' ? { cleared: gw.cleared_draft } : {};
     res.status(502).json(capable
-      ? { state: 'unknown', reason, ...pointer, ...esc }
-      : { ok: false, delivery: 'unknown', reason, ...pointer, ...esc });
+      ? { state: 'unknown', reason, ...pointer, ...esc, ...cleared }
+      : { ok: false, delivery: 'unknown', reason, ...pointer, ...esc, ...cleared });
     return;
   }
 
@@ -542,13 +577,15 @@ export async function handleAgentSend(deps: AgentSendDeps, req: Request, res: Re
     keepReplyTo(typeof gw.message_id === 'string' ? gw.message_id : undefined);
     res.status(200).json(shape('held', { message_id: gw.message_id, reason: 'busy_working',
                                          outcome: 'held', ...(gw.escape_sent ? { escape_sent: true, turn_stopped: gw.turn_stopped === true } : {}),
+                                         ...(typeof gw.cleared_draft === 'string' ? { cleared: gw.cleared_draft } : {}),
                                          ...pointer }));
     return;
   }
 
   // D4 — composer-hold: the operator's own unsubmitted typed text, or a stranded
-  // composer. NEVER queue on top of this; echo the payload for a force retry.
-  if (gw.composer_text || gw.stranded) {
+  // composer. NEVER queue on top of this; echo the payload for a force retry. A clear_draft the gateway could not
+  // verify (reason clear_unverified: nothing typed) answers the same way, with what the box still holds.
+  if (gw.composer_text || gw.stranded || gw.reason === 'clear_unverified') {
     const legacy = {
       busy: true,
       reason: gw.reason,
@@ -556,6 +593,12 @@ export async function handleAgentSend(deps: AgentSendDeps, req: Request, res: Re
       activity: gw.activity,
       composer_text: gw.composer_text,
       stranded: gw.stranded,
+      // The box could not be read (a menu open): what it holds is unknown, never read as empty.
+      ...(gw.box_unreadable ? { box_unreadable: true } : {}),
+      // "Clear it and send mine" is offered only when the gateway says this seat's box can be cleared.
+      can_clear: gw.can_clear === true,
+      // A refusal after the box WAS emptied (a menu opened before the words): the person sees what went.
+      ...(typeof gw.cleared_draft === 'string' ? { cleared: gw.cleared_draft } : {}),
       // An interrupt whose look after Escape found text: Escape went, nothing was typed.
       ...(gw.escape_sent ? { escape_sent: true, turn_stopped: gw.turn_stopped === true } : {}),
     };
@@ -609,6 +652,8 @@ export async function handleAgentSend(deps: AgentSendDeps, req: Request, res: Re
     outcome: 'held',
     // An interrupt refusal the gateway could not hold (a stranded chip after Escape): the Escape still went.
     ...(gw.escape_sent ? { escape_sent: true, turn_stopped: gw.turn_stopped === true } : {}),
+    // A clear that emptied the box before a later step failed (journal, keys): the words are stored, the box is empty.
+    ...(typeof gw.cleared_draft === 'string' ? { cleared: gw.cleared_draft } : {}),
     sent_text: messageText,
     reason: isMenuOrPrompt
       ? 'agent pane is showing a menu/permission prompt'
