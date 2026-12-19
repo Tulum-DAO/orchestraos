@@ -68,7 +68,18 @@ Before filing, one writer per source should call `needing_card()` only from its 
 ## Privacy
 
 `what` and `offer` are short paraphrases any reader may show. `evidence.excerpt` holds the real
-message or transcript text and is for the owner's own card only; no other reader quotes it.
+message or transcript text. Its readers, and no others:
+
+- the owner's own cards (offer and result);
+- the brief file handed to the owning agent when the owner says yes (0600, never quoted into other mail);
+- friday's read-only peer API (decision 2026-12-19, card qnr_854f8242: the owner answered "Everything", so
+  friday reads every row, card, gist and excerpt, intake and postcall included, capped at 2,000 chars, on a
+  scoped token). This supersedes "excerpts never leave peer_api". Grok Bot gets the same read only as the
+  owner's own bot principal, never a client bot, and only once per-bot isolation on the shared bot VM is
+  proven; until then the Grok Bot read leg is held.
+
+Still excluded from every reader other than the owner's own cards until the owner lifts them: anything
+under the private-app marker, voice-assistant calls, and personal post-call recordings.
 
 ## Schema
 
