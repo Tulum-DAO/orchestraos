@@ -61,7 +61,7 @@ def _cards():
              "question": "Ship PR #94?", "summary": "Decide by: today · If no answer: wait · Cost of waiting: none"},
             {"id": "apr_1", "from_agent": "intake-dev", "status": "pending", "created_at": "2026-12-19T10:00:00Z",
              "question": "Dana: want an agent to draft the deck?",
-             "summary": f"Decide by: Mon Dec 21, 12:00 Tulum · If no answer: nothing is sent · Cost of waiting: Dana waits\n\nHe wrote: {SENTINEL}"}]
+             "summary": f"Decide by: Mon Dec 21, 12:00 ZoneX · If no answer: nothing is sent · Cost of waiting: Dana waits\n\nHe wrote: {SENTINEL}"}]
 
 
 def _seed_intake_row():
@@ -93,7 +93,7 @@ def test_cards_carry_decide_by_and_default_not_the_summary(api):
     assert [c["id"] for c in body["cards"]] == ["apr_1"]   # other projects' cards never show
     c = body["cards"][0]
     assert c["obligation_id"] == seed["id"]
-    assert c["decide_by"] == "Mon Dec 21, 12:00 Tulum"
+    assert c["decide_by"] == "Mon Dec 21, 12:00 ZoneX"
     assert c["default"] == "nothing is sent"
     assert "summary" not in c
 
@@ -113,7 +113,7 @@ def test_commission_matching_an_intake_row_attaches_and_files_no_card(api):
     filed = []
     code, body = api.commission("friday", {
         "person": "Dana Reyes", "what": "send Dana the pitch deck", "direction": "promised", "kind": "work",
-        "owner_seat": "pm-dana", "decide_by": "Mon Dec 21, 12:00 Tulum", "default": "nothing happens",
+        "owner_seat": "pm-dana", "decide_by": "Mon Dec 21, 12:00 ZoneX", "default": "nothing happens",
         "ref": "msg_f1"}, card_filer=lambda **kw: filed.append(kw) or "apr_x")
     assert code == 200
     assert body["id"] == seed["id"] and body["attached"] is True and body["card_id"] is None
@@ -123,10 +123,11 @@ def test_commission_matching_an_intake_row_attaches_and_files_no_card(api):
 
 def test_same_ref_twice_is_one_row(api):
     b = {"person": "Ann Lee", "what": "book the venue walk-through", "direction": "promised", "kind": "work",
-         "owner_seat": "gm", "decide_by": "Tue Dec 22, 12:00 Tulum", "default": "nothing happens", "ref": "msg_f2"}
+         "owner_seat": "gm", "decide_by": "Tue Dec 22, 12:00 ZoneX", "default": "nothing happens", "ref": "msg_f2"}
     c1, r1 = api.commission("friday", b, card_filer=lambda **kw: "apr_a")
-    c2, r2 = api.commission("friday", b, card_filer=lambda **kw: "apr_b")
-    assert r1["id"] == r2["id"]
+    second = []
+    c2, r2 = api.commission("friday", b, card_filer=lambda **kw: second.append(kw) or "apr_b")
+    assert r1["id"] == r2["id"] and r2["card_id"] == "apr_a" and second == []
     assert len(ledger.open_obligations()) == 1
 
 
@@ -134,11 +135,11 @@ def test_new_commission_files_one_card_from_the_caller_and_marks_offered(api):
     filed = []
     code, body = api.commission("friday", {
         "person": "Ann Lee", "what": "book the venue walk-through", "direction": "promised", "kind": "work",
-        "owner_seat": "gm", "decide_by": "Tue Dec 22, 12:00 Tulum", "default": "nothing happens",
+        "owner_seat": "gm", "decide_by": "Tue Dec 22, 12:00 ZoneX", "default": "nothing happens",
         "ref": "msg_f3"}, card_filer=lambda **kw: filed.append(kw) or "apr_new")
     assert code == 201 and body["card_id"] == "apr_new" and body["attached"] is False
     assert len(filed) == 1 and filed[0]["from_agent"] == "friday"
-    assert filed[0]["summary"].startswith("Decide by: Tue Dec 22, 12:00 Tulum · If no answer: nothing happens")
+    assert filed[0]["summary"].startswith("Decide by: Tue Dec 22, 12:00 ZoneX · If no answer: nothing happens")
     row = ledger.get(body["id"])
     assert row["status"] == "offered" and row["card_id"] == "apr_new" and row["owning_agent"] == "gm"
     assert ledger.evidence(body["id"])[0]["source"] == "friday"
@@ -161,7 +162,7 @@ def test_status_on_a_row_friday_did_not_file_is_refused(api):
 def test_status_on_own_row_moves_it(api):
     _, body = api.commission("friday", {
         "person": "Ann Lee", "what": "book the venue walk-through", "direction": "promised", "kind": "work",
-        "owner_seat": "gm", "decide_by": "Tue Dec 22, 12:00 Tulum", "default": "nothing happens", "ref": "msg_f4"},
+        "owner_seat": "gm", "decide_by": "Tue Dec 22, 12:00 ZoneX", "default": "nothing happens", "ref": "msg_f4"},
         card_filer=lambda **kw: "apr_c")
     code, _ = api.set_status("friday", {"id": body["id"], "status": "handed", "note": "gm has it"})
     assert code == 200 and ledger.get(body["id"])["status"] == "handed"
@@ -194,7 +195,7 @@ def test_every_call_is_audited_without_payload_text(api, store):
 def test_attaching_never_grants_ownership(api):
     seed = _seed_intake_row()
     api.commission("friday", {"person": "Dana Reyes", "what": "send Dana the pitch deck", "direction": "promised",
-                              "kind": "work", "owner_seat": "pm-dana", "decide_by": "Mon Dec 21, 12:00 Tulum",
+                              "kind": "work", "owner_seat": "pm-dana", "decide_by": "Mon Dec 21, 12:00 ZoneX",
                               "default": "nothing happens", "ref": "msg_f5"}, card_filer=lambda **kw: "apr_q")
     code, _ = api.set_status("friday", {"id": seed["id"], "status": "dropped", "note": ""})
     assert code == 403 and ledger.get(seed["id"])["status"] == "open"
@@ -204,13 +205,13 @@ def test_a_finished_match_is_not_absorbed(api):
     seed = _seed_intake_row()
     ledger.mark_delivered(seed["id"], "apr_res", result_ref="link"); ledger.mark_reply_offered(seed["id"])
     code, body = api.commission("friday", {"person": "Dana Reyes", "what": "send Dana the pitch deck", "direction": "promised",
-                                           "kind": "work", "owner_seat": "pm-dana", "decide_by": "Mon Dec 21, 12:00 Tulum",
+                                           "kind": "work", "owner_seat": "pm-dana", "decide_by": "Mon Dec 21, 12:00 ZoneX",
                                            "default": "nothing happens", "ref": "msg_f6"}, card_filer=lambda **kw: "apr_n")
     assert code == 201 and body["id"] != seed["id"] and body["prior"] == {"id": seed["id"], "status": "reply_offered"}
 
 
 def test_unknown_id_is_404(api):
-    assert api.set_status("friday", {"id": "obl_nope", "status": "done"})[0] == 404
+    assert api.set_status("friday", {"id": "obl_000000000000", "status": "done"})[0] == 404
 
 
 def test_card_is_filed_without_tmux_pane_as_node(api, monkeypatch):
@@ -230,7 +231,7 @@ def test_card_is_filed_without_tmux_pane_as_node(api, monkeypatch):
 
 def test_field_caps_and_bad_dates_are_400(api):
     base = {"person": "Ann Lee", "what": "x" * 301, "direction": "promised", "kind": "work", "owner_seat": "gm",
-            "decide_by": "Tue Dec 22, 12:00 Tulum", "default": "nothing happens", "ref": "msg_f7"}
+            "decide_by": "Tue Dec 22, 12:00 ZoneX", "default": "nothing happens", "ref": "msg_f7"}
     assert api.commission("friday", base, card_filer=lambda **kw: "apr")[0] == 400
     base.update(what="book it", by_when="next-ish")
     assert api.commission("friday", base, card_filer=lambda **kw: "apr")[0] == 400
@@ -239,7 +240,7 @@ def test_field_caps_and_bad_dates_are_400(api):
 def test_new_cards_over_the_daily_cap_are_held_not_lost(api, monkeypatch):
     monkeypatch.setattr(api, "CARDS_PER_DAY", 1)
     mk = lambda r: {"person": f"P{r}", "what": f"task number {r} for the venue", "direction": "promised", "kind": "work",
-                    "owner_seat": "gm", "decide_by": "Tue Dec 22, 12:00 Tulum", "default": "nothing happens", "ref": f"msg_c{r}"}
+                    "owner_seat": "gm", "decide_by": "Tue Dec 22, 12:00 ZoneX", "default": "nothing happens", "ref": f"msg_c{r}"}
     c1, b1 = api.commission("friday", mk(1), card_filer=lambda **kw: "apr_1c")
     c2, b2 = api.commission("friday", mk(2), card_filer=lambda **kw: "apr_2c")
     assert b1["card_id"] == "apr_1c" and b2["card_id"] is None and "held" in b2["note"]
@@ -257,7 +258,7 @@ def test_card_filing_failure_leaves_a_held_row_not_a_lost_one(api):
     def boom(**kw):
         raise RuntimeError("approval store down")
     code, body = api.commission("friday", {"person": "Ann Lee", "what": "book the venue walk-through", "direction": "promised",
-                                           "kind": "work", "owner_seat": "gm", "decide_by": "Tue Dec 22, 12:00 Tulum",
+                                           "kind": "work", "owner_seat": "gm", "decide_by": "Tue Dec 22, 12:00 ZoneX",
                                            "default": "nothing happens", "ref": "msg_f8"}, card_filer=boom)
     assert code == 201 and body["card_id"] is None and "held" in body["note"]
     assert ledger.get(body["id"])["status"] == "open" and not ledger.get(body["id"])["card_id"]
@@ -271,8 +272,178 @@ def test_a_recent_finished_match_is_not_absorbed(api):
                          excerpt=f"I'll send it {SENTINEL}", offer="want an agent to draft the deck?", owning_agent="pm-dana")
     ledger.mark_delivered(seed["id"], "apr_res2", result_ref="link")
     code, body = api.commission("friday", {"person": "Dana Reyes", "what": "send Dana the pitch deck", "direction": "promised",
-                                           "kind": "work", "owner_seat": "pm-dana", "decide_by": "Mon Dec 21, 12:00 Tulum",
+                                           "kind": "work", "owner_seat": "pm-dana", "decide_by": "Mon Dec 21, 12:00 ZoneX",
                                            "default": "nothing happens", "ref": "msg_f9"}, card_filer=lambda **kw: "apr_r")
     assert code == 201 and body["id"] != seed["id"] and body["attached"] is False
     assert body["prior"] == {"id": seed["id"], "status": "delivered"}
     assert len(ledger.evidence(seed["id"])) == 1
+
+
+# ---------------------------------------------------------------- code review findings (PR #963)
+
+def _body(ref, **kw):
+    b = {"person": "Ann Lee", "what": "book the venue walk-through", "direction": "promised", "kind": "work",
+         "owner_seat": "gm", "decide_by": "Tue Dec 22, 12:00 ZoneX", "default": "nothing happens", "ref": ref}
+    b.update(kw)
+    return b
+
+
+def test_contacts_never_leave_in_person_what_gist_or_sender(api, store):
+    ledger.record(person="+1 555 010 0199", what="call back at jo@example.com or tel:+15550100199 by 2026-12-21",
+                  direction="promised", source="message", source_ref="message:x", excerpt="e")
+    code, body = api.open_obligations("friday")
+    row = body["obligations"][0]
+    assert row["person"] == "a contact"
+    assert "jo@example.com" not in row["what"] and "5550100199" not in row["what"] and "2026-12-21" in row["what"]
+    con = sqlite3.connect(store)
+    con.execute("INSERT INTO items (id, source, sender, from_me, ts, text, summary) VALUES"
+                " ('whatsapp:t','whatsapp','Dana (+1 555 123 4567)',0,?,'x','ring me at 555-123-4567')",
+                (int(time.time()),))
+    con.commit(); con.close()
+    code, body = api.ingest_summary("friday", hours=24, store_path=store)
+    blob = _blob(body)
+    assert "555-123-4567" not in blob and "555 123 4567" not in blob
+
+
+def test_open_match_wins_over_a_better_scoring_finished_row(api):
+    open_row = ledger.record(person="Dana Reyes", what="send Dana the deck", direction="promised",
+                             source="message", source_ref="message:o", excerpt="e")
+    ledger.mark_offered(open_row["id"], "apr_open")
+    done = ledger.record(person="Dana Reyes", what="send Dana the pitch deck v2", direction="promised",
+                         source="message", source_ref="message:d", excerpt="e", similar=False)
+    ledger.mark_delivered(done["id"], "apr_res", result_ref="link")
+    filed = []
+    code, body = api.commission("friday", _body("msg_r1", person="Dana Reyes", what="send Dana the pitch deck",
+                                                owner_seat="pm-dana"), card_filer=lambda **kw: filed.append(kw) or "apr_dup")
+    assert body["attached"] is True and body["id"] == open_row["id"] and filed == []
+
+
+def test_held_card_retries_on_the_same_ref(api):
+    def boom(**kw):
+        raise RuntimeError("down")
+    c1, b1 = api.commission("friday", _body("msg_h1"), card_filer=boom)
+    assert b1["card_id"] is None and "held" in b1["note"]
+    c2, b2 = api.commission("friday", _body("msg_h1"), card_filer=lambda **kw: "apr_retry")
+    assert b2["id"] == b1["id"] and b2["card_id"] == "apr_retry"
+    assert ledger.get(b1["id"])["status"] == "offered" and ledger.get(b1["id"])["card_id"] == "apr_retry"
+
+
+def test_card_filing_runs_while_the_row_is_invisible_to_needing_card(api):
+    seen = []
+    def filer(**kw):
+        seen.append(ledger.needing_card())
+        return "apr_race"
+    api.commission("friday", _body("msg_n1"), card_filer=filer)
+    assert seen == [[]]
+
+
+def test_a_row_carded_meanwhile_is_not_overwritten(api):
+    def filer(**kw):
+        oid = ledger.open_obligations()[0]["id"]
+        ledger.mark_offered(oid, "apr_other_filer")
+        return "apr_mine"
+    code, body = api.commission("friday", _body("msg_c1"), card_filer=filer)
+    assert code == 409 and ledger.get(body["id"])["card_id"] == "apr_other_filer"
+
+
+def test_write_audit_lines_carry_no_payload(api):
+    api.commission("friday", _body("msg_a1", what=f"book it {SENTINEL}"), card_filer=lambda **kw: "apr_x")
+    assert api.set_status("friday", {"id": f"obl_{SENTINEL}", "status": "done"})[0] == 400
+    log = open(os.environ["REGISTER_PEER_AUDIT_LOG"]).read()
+    assert SENTINEL not in log
+
+
+def test_summary_first_line_cannot_carry_quoted_text(api):
+    seed = _seed_intake_row(); ledger.mark_offered(seed["id"], "apr_q")
+    cards = lambda: [{"id": "apr_q", "from_agent": "intake-dev", "status": "pending", "created_at": "x",
+                      "question": "q?", "summary": f"Decide by: Mon · If no answer: nothing. He wrote: {SENTINEL}"}]
+    code, body = api.pending_cards("friday", cards_reader=cards)
+    assert SENTINEL not in _blob(body) and body["cards"][0]["default"] == "nothing"
+
+
+def test_unreadable_card_store_is_503(api):
+    def broken():
+        raise api.CardsUnavailable("rc 1")
+    assert api.pending_cards("friday", cards_reader=broken)[0] == 503
+
+
+def test_question_cannot_inject_options(api, monkeypatch):
+    seen = {}
+    def fake_run(argv, env=None, **kw):
+        seen["argv"] = argv
+        class R: returncode = 0; stdout = "apr_ok\n"; stderr = ""
+        return R()
+    monkeypatch.setattr(api.subprocess, "run", fake_run)
+    api.file_card_live(from_agent="friday", question="--from=gm", summary="s")
+    assert seen["argv"][-2:] == ["--", "--from=gm"]
+
+
+def test_final_rows_cannot_be_reopened(api):
+    _, body = api.commission("friday", _body("msg_f10"), card_filer=lambda **kw: "apr_f")
+    assert api.set_status("friday", {"id": body["id"], "status": "done"}, card_closer=lambda *a: True)[0] == 200
+    assert api.set_status("friday", {"id": body["id"], "status": "handed"})[0] == 409
+
+
+def test_commissions_per_day_are_capped(api, monkeypatch):
+    monkeypatch.setattr(api, "COMMISSIONS_PER_DAY", 1)
+    assert api.commission("friday", _body("msg_d1"), card_filer=lambda **kw: "apr_d")[0] == 201
+    assert api.commission("friday", _body("msg_d2", person="Bo Chan"), card_filer=lambda **kw: "apr_e")[0] == 429
+
+
+# ---------------------------------------------------------------- intake-dev review (PR #963)
+
+def _uncarded_intake_row(person="Dana Reyes", what="send Dana the deck"):
+    return ledger.record(person=person, what=what, direction="promised", source="intake:whatsapp",
+                         source_ref="intake:whatsapp:u", excerpt="e")   # no offer: nobody was ever offered it
+
+
+def test_commission_cards_a_matching_row_nobody_was_offered(api):
+    seed = _uncarded_intake_row()
+    filed = []
+    code, body = api.commission("friday", _body("msg_b2", person="Dana Reyes", what="send Dana the deck",
+                                                owner_seat="pm-dana"), card_filer=lambda **kw: filed.append(kw) or "apr_b2")
+    assert body["id"] == seed["id"] and body["attached"] is True and body["card_id"] == "apr_b2"
+    assert len(filed) == 1 and filed[0]["from_agent"] == "friday"
+    row = ledger.get(seed["id"])
+    assert row["status"] == "offered" and row["card_id"] == "apr_b2" and row["owning_agent"] == "pm-dana"
+
+
+def test_commission_re_cards_a_declined_row(api):
+    seed = _seed_intake_row(); ledger.mark_offered(seed["id"], "apr_old"); ledger.mark_declined(seed["id"])
+    code, body = api.commission("friday", _body("msg_b2d", person="Dana Reyes", what="send Dana the pitch deck",
+                                                owner_seat="pm-dana"), card_filer=lambda **kw: "apr_new")
+    assert body["card_id"] == "apr_new" and ledger.get(seed["id"])["status"] == "offered"
+
+
+def test_friday_may_move_a_row_whose_card_it_filed(api):
+    seed = _uncarded_intake_row()
+    api.commission("friday", _body("msg_b2o", person="Dana Reyes", what="send Dana the deck", owner_seat="pm-dana"),
+                   card_filer=lambda **kw: "apr_own")
+    authors = {"apr_own": "friday"}
+    code, _ = api.set_status("friday", {"id": seed["id"], "status": "handed"}, card_author=authors.get)
+    assert code == 200 and ledger.get(seed["id"])["status"] == "handed"
+
+
+def test_done_closes_the_pending_card_friday_filed(api):
+    _, body = api.commission("friday", _body("msg_b3"), card_filer=lambda **kw: "apr_b3")
+    closed = []
+    code, out = api.set_status("friday", {"id": body["id"], "status": "dropped"},
+                               card_closer=lambda cid, who, why: closed.append((cid, who)) or True)
+    assert code == 200 and closed == [("apr_b3", "friday")] and out["card_closed"] is True
+
+
+def test_same_ref_landing_mid_commission_files_no_second_card(api, monkeypatch):
+    real = ledger.record
+    def racing(**kw):
+        real(**kw)            # the identical ref lands first
+        return real(**kw)     # ours is then a no-op: new_evidence False
+    monkeypatch.setattr(api.ledger, "record", racing)
+    filed = []
+    code, body = api.commission("friday", _body("msg_race"), card_filer=lambda **kw: filed.append(kw) or "apr_r")
+    assert code == 200 and filed == []
+
+
+def test_a_card_author_alone_does_not_grant_a_row(api):
+    seed = _uncarded_intake_row(); ledger.mark_offered(seed["id"], "apr_forged")
+    code, _ = api.set_status("friday", {"id": seed["id"], "status": "done"}, card_author=lambda cid: "friday")
+    assert code == 403   # no friday evidence on the row: a card claiming friday as author is not enough

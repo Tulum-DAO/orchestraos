@@ -8,8 +8,10 @@ Never returned or logged: items.text, evidence.excerpt, card summaries, email bo
 reasons, counterpart phone numbers or emails, anything from Progress/Fin or journal stores. Reads return
 allow-listed fields only, never a whole row.
 
-A commission dedupes exactly like an intake or postcall sighting: an open match attaches its evidence and
-files no card; a finished match is not absorbed (the new row names it as `prior`). A new row is recorded
+A commission dedupes against OPEN rows like an intake or postcall sighting: a match attaches its evidence and
+files no card, unless nobody was ever offered that row or the owner declined it before, in which case his
+explicit commission cards it now. Unlike a sighting, a finished match is never absorbed as a follow-up (an
+explicit new ask is new work): the new row names it as `prior`. A new row is recorded
 with no offer, so the intake cron's needing_card cannot card it, then its card is filed --from the
 principal, then one write marks it offered. A peer moves only rows whose FIRST evidence is its own.
 """
@@ -37,13 +39,19 @@ OBLIGATION_FIELDS = ("id", "person", "what", "direction", "kind", "by_when", "st
                      "card_id", "result_card_id", "updated_at")
 CARD_FIELDS = ("id", "from_agent", "question", "created_at")
 READ_FNS = ("open_obligations", "pending_cards", "ingest_summary", "check")
+COMMISSIONS_PER_DAY = 100
+FINAL_STATUSES = ("done", "dropped")
+AUDIT_TAIL_BYTES = 2_000_000
 GIST_LIMIT = 200
 DEFAULT_AUDIT_LOG = "~/.orchestra/logs/register-peer-api.log"
 DEFAULT_INTAKE_STORE = "~/.orchestra/state/message-intake/intake-store.db"
 APPROVAL = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "approval.py")
 
 _SEAT = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
-_CONTACT = re.compile(r"@|^\+?[\d\s().-]{6,}$")
+_OBL_ID = re.compile(r"^obl_[0-9a-f]{12}$")
+_EMAIL = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
+_PHONEISH = re.compile(r"\+?\d[\d\s().-]{5,}\d")
+_DATE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _HEAD = re.compile(r"^Decide by:\s*(?P<by>.*?)\s*·\s*If no answer:\s*(?P<default>.*?)\s*(?:·|$)")
 
 Result = Tuple[int, Dict[str, Any]]
@@ -67,12 +75,18 @@ def _audit(principal: str, fn: str, status: int, ids: Optional[List[str]] = None
 
 
 def _audit_count(principal: str, since: int, fns, card: bool = False) -> int:
+    """Counts from the audit log's tail only (a day of lines is far under AUDIT_TAIL_BYTES)."""
     try:
-        f = open(_audit_path())
+        f = open(_audit_path(), "rb")
     except FileNotFoundError:
         return 0
     n = 0
     with f:
+        f.seek(0, 2)
+        size = f.tell()
+        f.seek(max(0, size - AUDIT_TAIL_BYTES))
+        if size > AUDIT_TAIL_BYTES:
+            f.readline()     # drop the partial first line
         for raw in f:
             try:
                 e = json.loads(raw)
@@ -132,6 +146,7 @@ def open_obligations(principal: str) -> Result:
         out = []
         for r in rows:
             o = {k: r.get(k) for k in OBLIGATION_FIELDS}
+            o["person"], o["what"] = _person(o["person"]), _redact(o["what"])
             o["source"] = _first_source(con, r["id"])
             out.append(o)
     finally:
@@ -139,15 +154,31 @@ def open_obligations(principal: str) -> Result:
     return _done(principal, "open_obligations", (200, {"obligations": out}), [o["id"] for o in out][:50])
 
 
+class CardsUnavailable(Exception):
+    pass
+
+
 def _live_cards() -> List[Dict[str, Any]]:
     proc = subprocess.run([sys.executable, APPROVAL, "pending", "--json"], capture_output=True, text=True,
                           timeout=60, env=_child_env())
-    return json.loads(proc.stdout or "[]")
+    try:
+        cards = json.loads(proc.stdout or "")
+    except ValueError:
+        cards = None
+    if proc.returncode != 0 or not isinstance(cards, list):
+        raise CardsUnavailable(f"approval.py pending rc {proc.returncode}")
+    return cards
 
 
 def _decide_by_and_default(summary: str) -> Tuple[Optional[str], Optional[str]]:
+    """Only the two short fields of the fleet's first line, capped like a commission's, cut at the first
+    sentence end: a summary line that runs on into quoted text never comes along."""
     m = _HEAD.match((summary or "").splitlines()[0] if summary else "")
-    return (m.group("by"), m.group("default")) if m else (None, None)
+    if not m:
+        return None, None
+    by = _redact(m.group("by").split(". ")[0][:CAPS["decide_by"]])
+    default = _redact(m.group("default").split(". ")[0][:CAPS["default"]])
+    return by, default
 
 
 def pending_cards(principal: str, cards_reader: Optional[Callable[[], List[Dict[str, Any]]]] = None) -> Result:
@@ -157,22 +188,49 @@ def pending_cards(principal: str, cards_reader: Optional[Callable[[], List[Dict[
     if denied:
         return denied
     out = []
-    for c in (cards_reader or _live_cards)():
+    try:
+        cards = (cards_reader or _live_cards)()
+    except CardsUnavailable:
+        return _done(principal, "pending_cards", (503, {"error": "the card store could not be read"}))
+    for c in cards:
         if c.get("status", "pending") != "pending":
             continue
         row = ledger.by_card(c["id"]) if c.get("id") else None
         if row is None and c.get("from_agent") != principal:
             continue
         card = {k: c.get(k) for k in CARD_FIELDS}
+        card["question"] = _redact(card["question"])
         card["decide_by"], card["default"] = _decide_by_and_default(c.get("summary") or "")
         card["obligation_id"] = row["id"] if row else None
         out.append(card)
     return _done(principal, "pending_cards", (200, {"cards": out}), [c["id"] for c in out][:50])
 
 
+def _is_phone(m: "re.Match") -> bool:
+    t = m.group(0)
+    return sum(ch.isdigit() for ch in t) >= 7 and not _DATE.match(t.strip())
+
+
+def _has_contact(text: str) -> bool:
+    return "@" in text or any(_is_phone(m) for m in _PHONEISH.finditer(text))
+
+
+def _redact(text: Optional[str]) -> Optional[str]:
+    """Phone numbers (7+ digits, not a YYYY-MM-DD date) and emails become [contact]."""
+    if not text:
+        return text
+    text = _EMAIL.sub("[contact]", text)
+    return _PHONEISH.sub(lambda m: "[contact]" if _is_phone(m) else m.group(0), text)
+
+
+def _person(name: Optional[str]) -> Optional[str]:
+    """A counterpart shown by name only: a phone- or email-shaped name becomes "a contact"."""
+    return "a contact" if name and _has_contact(name) else name
+
+
 def _sender_name(sender: Optional[str]) -> Optional[str]:
     s = (sender or "").strip()
-    return None if not s or _CONTACT.search(s) else s[:80]
+    return None if not s or _has_contact(s) else s[:80]
 
 
 def ingest_summary(principal: str, hours: int = 24, store_path: Optional[str] = None) -> Result:
@@ -206,7 +264,7 @@ def ingest_summary(principal: str, hours: int = 24, store_path: Optional[str] = 
         by_class[k] = by_class.get(k, 0) + 1
         if r["summary"]:
             gists.append({"source": r["source"], "sender_name": _sender_name(r["sender"]), "klass": r["klass"],
-                          "gist": r["summary"], "ts": r["ts"]})
+                          "gist": _redact(r["summary"]), "ts": r["ts"]})
         else:
             without += 1
     note = f"{without} more without a summary" if without else ""
@@ -261,7 +319,7 @@ def file_card_live(*, from_agent: str, question: str, summary: str, options: Opt
             "--reversibility", "easy", "--feature", "obligations", "--summary", summary]
     if op_key:
         argv += ["--op-key", op_key]
-    proc = subprocess.run(argv + [question], capture_output=True, text=True, timeout=60, env=_child_env())
+    proc = subprocess.run(argv + ["--", question], capture_output=True, text=True, timeout=60, env=_child_env())
     for line in reversed((proc.stdout or "").splitlines()):
         if line.strip().startswith("apr_"):
             return line.strip()
@@ -289,44 +347,33 @@ def _commission_error(body: Dict[str, Any]) -> Optional[str]:
     return None
 
 
-def commission(principal: str, body: Dict[str, Any], card_filer: Optional[Callable[..., str]] = None) -> Result:
-    """File a commission Shaw gave the peer. Returns {"id", "attached", "card_id"} (+ "prior", "note")."""
-    denied = _gate(principal, "commission")
-    if denied:
-        return denied
-    body = body if isinstance(body, dict) else {}
-    err = _commission_error(body)
-    if err:
-        return _done(principal, "commission", (400, {"error": err}))
-    person, what, direction = body["person"].strip(), body["what"].strip(), body["direction"]
-    source_ref = f"{principal}:{body['ref'].strip()}"
-    now = int(time.time())
+def _offer_if(oid: str, offer: str, seat: str, cid: str, expect_status: str = "open",
+              expect_card: Optional[str] = None) -> bool:
+    """Mark the row offered ONLY if it is still in the state the card was filed for (by default open with
+    no card). New rows are recorded with no offer, so the intake cron cannot see them; this guard covers any
+    other filer racing us."""
     con = ledger.connect()
     try:
-        seen = con.execute("SELECT obligation_id FROM evidence WHERE source_ref=?", (source_ref,)).fetchone()
-        m = None if seen else ledger.find_match(con, person, what, direction, ts=now)
-        prior = None if seen or (m and m["row"]["status"] in ledger.MATCHABLE_STATUSES) \
-            else _prior(con, person, what, direction)
+        with con:
+            n = con.execute("UPDATE obligations SET offer=?, owning_agent=?, card_id=?, status='offered',"
+                            " updated_at=? WHERE id=? AND status=? AND card_id IS ?",
+                            (offer, seat, cid, int(time.time()), oid, expect_status, expect_card)).rowcount
+        return n == 1
     finally:
         con.close()
-    if seen:   # the same ref again is a no-op
-        row = ledger.get(seen[0]) or {}
-        return _done(principal, "commission", (200, {"id": seen[0], "attached": False,
-                                                     "card_id": row.get("card_id")}), [seen[0]])
-    common = dict(person=person, what=what, direction=direction, source=principal, source_ref=source_ref,
-                  ts=now, label=f"commissioned via {principal}", kind=body["kind"], by_when=body.get("by_when"))
-    if m and m["row"]["status"] in ledger.MATCHABLE_STATUSES:
-        res = ledger.record(match_id=m["row"]["id"], similar=False, **common)   # attach: no offer, no card
-        return _done(principal, "commission", (200, {"id": res["id"], "attached": True, "card_id": None}), [res["id"]])
-    res = ledger.record(similar=False, **common)
-    oid = res["id"]
-    out: Dict[str, Any] = {"id": oid, "attached": False, "card_id": None}
-    if prior:
-        out["prior"] = prior
+
+
+def _card_step(principal: str, oid: str, body: Dict[str, Any], out: Dict[str, Any], now: int,
+               card_filer: Optional[Callable[..., str]], source_ref: str, expect_status: str = "open",
+               expect_card: Optional[str] = None) -> Result:
+    """File the row's card --from the peer, then mark it offered. Held (row open, no card) on the daily cap
+    or a filing failure; a retry of the same ref re-runs this step, and the same op_key makes approval.py
+    hand back the card it already filed."""
     if _audit_count(principal, now - 86400, ("commission",), card=True) >= CARDS_PER_DAY:
         out["note"] = "card held: daily cap"
         return _done(principal, "commission", (201, out), [oid])
     seat = body["owner_seat"]
+    what, person = body["what"].strip(), body["person"].strip()
     offer = f"want {seat} to {what}?"
     question = f"{person}: {offer}"
     cost = (body.get("cost") or "").strip() or "the work waits"
@@ -338,14 +385,98 @@ def commission(principal: str, body: Dict[str, Any], card_filer: Optional[Callab
     except Exception:
         cid = None
     if not cid:
-        out["note"] = "card held: filing failed, the row is recorded and open"
+        out["note"] = "card held: filing failed, the row is recorded and open; resend the same ref to retry"
         return _done(principal, "commission", (201, out), [oid])
-    ledger._set(oid, offer=offer, owning_agent=seat, card_id=cid, status="offered")
+    try:
+        linked = _offer_if(oid, offer, seat, cid, expect_status, expect_card)
+    except Exception:
+        linked = False
     out["card_id"] = cid
+    if not linked:
+        out["note"] = "card filed but the row changed meanwhile and was not linked to it"
+        return _done(principal, "commission", (409, out), [oid, cid], card=True)
     return _done(principal, "commission", (201, out), [oid, cid], card=True)
 
 
-def set_status(principal: str, body: Dict[str, Any]) -> Result:
+def commission(principal: str, body: Dict[str, Any], card_filer: Optional[Callable[..., str]] = None) -> Result:
+    """File a commission Shaw gave the peer. Returns {"id", "attached", "card_id"} (+ "prior", "note")."""
+    denied = _gate(principal, "commission")
+    if denied:
+        return denied
+    body = body if isinstance(body, dict) else {}
+    err = _commission_error(body)
+    if err:
+        return _done(principal, "commission", (400, {"error": err}))
+    now = int(time.time())
+    if _audit_count(principal, now - 86400, ("commission",)) >= COMMISSIONS_PER_DAY:
+        return _done(principal, "commission", (429, {"error": f"over {COMMISSIONS_PER_DAY} commissions per day"}))
+    person, what, direction = body["person"].strip(), body["what"].strip(), body["direction"]
+    source_ref = f"{principal}:{body['ref'].strip()}"
+    con = ledger.connect()
+    try:
+        seen = con.execute("SELECT obligation_id FROM evidence WHERE source_ref=?", (source_ref,)).fetchone()
+        # Attach only to an OPEN row: with no ts, find_match's _can_absorb accepts matchable statuses only,
+        # so a better-scoring finished row can never push the commission past an open one.
+        m = None if seen else ledger.find_match(con, person, what, direction, ts=None)
+        prior = None if seen or m else _prior(con, person, what, direction)
+        first = _first_source(con, seen[0]) if seen else None
+    finally:
+        con.close()
+    if seen:   # the same ref again: a no-op, except that a held row of ours retries its card
+        row = ledger.get(seen[0]) or {}
+        out = {"id": seen[0], "attached": False, "card_id": row.get("card_id")}
+        if (first == principal and row.get("status") == "open" and not row.get("card_id")
+                and not row.get("offer")):
+            return _card_step(principal, seen[0], body, out, now, card_filer, source_ref)
+        return _done(principal, "commission", (200, out), [seen[0]])
+    common = dict(person=person, what=what, direction=direction, source=principal, source_ref=source_ref,
+                  ts=now, label=f"commissioned via {principal}", kind=body["kind"], by_when=body.get("by_when"))
+    res = ledger.record(match_id=m["row"]["id"], similar=False, **common) if m \
+        else ledger.record(similar=False, **common)
+    if not res["new_evidence"]:   # the same ref landed between our check and record(): a no-op
+        row = ledger.get(res["id"]) or {}
+        return _done(principal, "commission", (200, {"id": res["id"], "attached": False,
+                                                     "card_id": row.get("card_id")}), [res["id"]])
+    oid = res["id"]
+    if res["attached"]:
+        row = ledger.get(oid) or {}
+        uncarded = row.get("status") == "open" and not row.get("card_id") and not row.get("offer")
+        if not (uncarded or row.get("status") == "declined"):   # someone is already on it, or its card is out
+            return _done(principal, "commission", (200, {"id": oid, "attached": True, "card_id": None}), [oid])
+        # Nobody was ever offered this row, or the owner said no earlier: his explicit commission cards it now.
+        out = {"id": oid, "attached": True, "card_id": None}
+        return _card_step(principal, oid, body, out, now, card_filer, source_ref,
+                          expect_status=row["status"], expect_card=row.get("card_id"))
+    out: Dict[str, Any] = {"id": oid, "attached": False, "card_id": None}
+    if prior:
+        out["prior"] = prior
+    return _card_step(principal, oid, body, out, now, card_filer, source_ref)
+
+
+def _card_author_live(card_id: str) -> Optional[str]:
+    proc = subprocess.run([sys.executable, APPROVAL, "get", card_id], capture_output=True, text=True,
+                          timeout=60, env=_child_env())
+    try:
+        d = json.loads(proc.stdout or "")
+    except ValueError:
+        return None
+    d = d.get("row", d) if isinstance(d, dict) else {}
+    return d.get("from_agent")
+
+
+def _close_card_live(card_id: str, principal: str, reason: str) -> bool:
+    """The author takes its own pending card off the owner's surface: close-menu for a menu row, retire
+    otherwise."""
+    for verb in ("close-menu", "retire"):
+        proc = subprocess.run([sys.executable, APPROVAL, verb, "--id", card_id, "--from", principal,
+                               "--reason", reason], capture_output=True, text=True, timeout=60, env=_child_env())
+        if proc.returncode == 0:
+            return True
+    return False
+
+
+def set_status(principal: str, body: Dict[str, Any], card_author: Optional[Callable[[str], Optional[str]]] = None,
+               card_closer: Optional[Callable[[str, str, str], bool]] = None) -> Result:
     """Move a row the peer filed (its FIRST evidence is the peer's). An attach never grants this.
     The note is accepted for the caller's record and stored nowhere a read returns."""
     denied = _gate(principal, "set_status")
@@ -353,21 +484,39 @@ def set_status(principal: str, body: Dict[str, Any]) -> Result:
         return denied
     body = body if isinstance(body, dict) else {}
     oid, status = body.get("id"), body.get("status")
-    if not isinstance(oid, str) or not oid:
-        return _done(principal, "set_status", (400, {"error": "id is required"}))
+    if not isinstance(oid, str) or not _OBL_ID.match(oid):   # checked before the id can reach the audit log
+        return _done(principal, "set_status", (400, {"error": "id must be an obligation id"}))
     if status not in PEER_STATUSES:
         return _done(principal, "set_status", (400, {"error": "status must be handed, done or dropped"}), [oid])
     bad = _capped(body, ("note",))
     if bad:
         return _done(principal, "set_status", (400, {"error": bad}), [oid])
-    if ledger.get(oid) is None:
+    row = ledger.get(oid)
+    if row is None:
         return _done(principal, "set_status", (404, {"error": "no such obligation"}), [oid])
     con = ledger.connect()
     try:
         first = _first_source(con, oid)
+        own_evidence = con.execute("SELECT 1 FROM evidence WHERE obligation_id=? AND source=? LIMIT 1",
+                                   (oid, principal)).fetchone() is not None
     finally:
         con.close()
-    if first != principal:
+    # Ours = we filed the row, or our commission carded it (an uncarded or declined row). The second needs BOTH
+    # our own evidence on the row and the card's author being us: an author field alone could be forged by an
+    # off-pane caller of approval.py.
+    mine_card = bool(row.get("card_id")) and (
+        first == principal
+        or (own_evidence and (card_author or _card_author_live)(row["card_id"]) == principal))
+    if first != principal and not mine_card:
         return _done(principal, "set_status", (403, {"error": "only rows you filed"}), [oid])
+    if row["status"] in FINAL_STATUSES:
+        return _done(principal, "set_status", (409, {"error": f"the row is already {row['status']}"}), [oid])
     PEER_STATUSES[status](oid)
-    return _done(principal, "set_status", (200, {"id": oid, "status": status}), [oid])
+    out: Dict[str, Any] = {"id": oid, "status": status}
+    if status in FINAL_STATUSES and mine_card and row["status"] in ("offered", "declined"):
+        try:
+            out["card_closed"] = bool((card_closer or _close_card_live)(row["card_id"], principal,
+                                                                        f"marked {status} by {principal}"))
+        except Exception:
+            out["card_closed"] = False
+    return _done(principal, "set_status", (200, out), [oid])
