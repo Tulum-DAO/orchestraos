@@ -21,7 +21,9 @@ handed = the owner said yes and the owning agent has the task; delivered = the r
 Nothing here acts as the owner.
 
 Privacy: `what` / `offer` are short paraphrases any reader may show. `evidence.excerpt` holds the
-real message or transcript text for the owner's own card ONLY; other readers never quote it.
+real message or transcript text for the owner's own card, the brief handed to the agent he said yes to,
+and friday's read-only peer API (the owner's answer 2026-12-19: friday reads everything, excerpts capped at
+2,000 chars). No other reader quotes it.
 The file is 0600 in a 0700 directory. Paths are read from the environment at call time.
 """
 from __future__ import annotations
