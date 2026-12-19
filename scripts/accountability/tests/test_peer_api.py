@@ -512,3 +512,44 @@ def test_resending_the_same_ref_never_re_cards_a_declined_row(api):
     filed = []
     code, b2 = api.commission("friday", _body("msg_dec"), card_filer=lambda **kw: filed.append(kw) or "apr_2")
     assert code == 200 and filed == [] and ledger.get(body["id"])["status"] == "declined"
+
+
+# ---------------------------------------------------------------- code review round 4 (PR #963)
+
+def test_a_resend_that_shares_our_card_does_not_withdraw_it(api):
+    closed, inner = [], {}
+    def filer_a(**kw):   # the same ref resent while the first call is still inside approval.py: same card id
+        inner["b"] = api.commission("friday", _body("msg_race2"), card_filer=lambda **k: "apr_1",
+                                    card_closer=lambda c, p, r: closed.append(c) or True)
+        return "apr_1"
+    code, body = api.commission("friday", _body("msg_race2"), card_filer=filer_a,
+                                card_closer=lambda c, p, r: closed.append(c) or True)
+    row = ledger.get(body["id"])
+    assert closed == [] and code == 201 and row["status"] == "offered" and row["card_id"] == "apr_1"
+
+
+def test_a_held_card_on_a_declined_row_says_to_use_a_new_ref(api):
+    _, b1 = api.commission("friday", _body("msg_hd1"), card_filer=lambda **kw: "apr_1")
+    ledger.mark_declined(b1["id"])
+    code, b2 = api.commission("friday", _body("msg_hd2"), card_filer=lambda **kw: None)
+    assert b2["id"] == b1["id"] and "new ref" in b2["note"] and "same ref" not in b2["note"]
+    _, b3 = api.commission("friday", _body("msg_hd3"), card_filer=lambda **kw: "apr_3")
+    assert b3["card_id"] == "apr_3" and ledger.get(b1["id"])["status"] == "offered"
+
+
+def test_a_held_card_on_an_open_row_says_to_resend_the_same_ref(api):
+    code, b = api.commission("friday", _body("msg_ho1"), card_filer=lambda **kw: None)
+    assert "same ref" in b["note"]
+
+
+def test_dash_grouped_phones_are_redacted(api):
+    for s in ("ring 0171-12-34567", "ring 1234-56-7890"):
+        assert "34567" not in api._redact(s) and "7890" not in api._redact(s)
+    assert "2026-12-21" in api._redact("meet 2026-12-21")
+
+
+def test_attached_keeps_its_value_on_a_resend(api):
+    api.commission("friday", _body("msg_at1"), card_filer=lambda **kw: "apr_at")
+    _, r1 = api.commission("friday", _body("msg_at2"), card_filer=lambda **kw: "apr_no")
+    _, r2 = api.commission("friday", _body("msg_at2"), card_filer=lambda **kw: "apr_no")
+    assert r1["attached"] is True and r2["attached"] is True and r1["id"] == r2["id"]
