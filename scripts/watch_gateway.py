@@ -5334,6 +5334,11 @@ def verified_inject(session, text, force=False, idle_only=False, source="mail", 
         # A person's /compact is our switch, never the CLI's own; until it is turned on for a seat, nothing is sent
         # anywhere: not to the pane, not to the supervisor.
         return False, {"reason": "compact_refused", "detail": COMPACT_OFF}
+    if clear_draft and source != "person":
+        # Only a person's own surface may empty an input box; a mail caller asking for it is refused, never sent with
+        # force alone (that would append to the draft).
+        return False, {"reason": "clear_unverified", "activity": "Only a person's own app can clear an agent's "
+                       "input box; nothing was typed.", "can_clear": False}
     if hl_seat and clear_draft:
         # No input box to clear: its words go to a supervisor, not a pane.
         return False, {"reason": "clear_unverified", "state": "headless", "headless": True,
@@ -5639,6 +5644,7 @@ def _verified_inject_locked(session, text, force=False, idle_only=False, strict_
     # concurrent /agent-suggest (two-phase Tab->Enter) or /agent-key on the
     # same pane so their keystrokes can't interleave.
     mid_turn = st.get("state") in (MID_TURN_STATES | STALLED_STATES)
+    force_look = force        # the typed-text licence of the looks below (a verified clear_draft turns it off)
     with _send_lock_held(session) as _send_held:
         if not _send_held:
             return False, {"reason": "busy", "state": "busy", "activity": SEND_LOCK_BUSY_WORDS}
@@ -5659,30 +5665,48 @@ def _verified_inject_locked(session, text, force=False, idle_only=False, strict_
             # The person asked for the box to be emptied first. `draft` (what they saw) must match what is there now:
             # words typed since then are never cleared. Nothing of theirs is typed unless the box then reads empty.
             seen = _typed_on_prompt_line(_capture_pane(session, lines=0, ansi=True) or "")
-            if draft is not None and (seen or "") != draft.strip():
+            if seen is None:
+                return False, {"reason": "clear_unverified", "state": state, "activity": CLEAR_UNREADABLE_WORDS,
+                               "box_unreadable": True, "can_clear": True}
+            if draft is None or seen != draft.strip():
                 return False, {"reason": "clear_unverified", "state": state, "activity": CLEAR_CHANGED_WORDS,
-                               "composer_text": seen or "", "can_clear": True}
-            removed, left = _clear_composer(session)
+                               "composer_text": seen, "can_clear": True}
+            removed, left, why = _clear_composer(session, seen)
             if left != "":
-                log.info(f"inject {session}: clear_draft not verified ({len(left or '')} chars left), nothing typed")
-                return False, {"reason": "clear_unverified", "state": state, "activity": CLEAR_UNVERIFIED_WORDS,
-                               "composer_text": left or "", "can_clear": True}
+                log.info(f"inject {session}: clear_draft not verified ({why}; "
+                         f"{'box unreadable' if left is None else f'{len(left)} chars left'}), nothing typed")
+                out = {"reason": "clear_unverified", "state": state, "can_clear": True,
+                       "activity": {"changed": CLEAR_CHANGED_WORDS, "grew": CLEAR_STOPPED_WORDS,
+                                    "unreadable": CLEAR_UNREADABLE_WORDS}.get(why, CLEAR_UNVERIFIED_WORDS)}
+                if left is None:
+                    out["box_unreadable"] = True       # never '' : the draft may still be there
+                else:
+                    out["composer_text"] = left
+                if removed:
+                    out["cleared_draft"] = removed     # keys DID land: what they took out
+                return False, out
             if isinstance(_left, dict):
                 inject_journal.clear(session)      # an earlier gateway's typed-not-entered text was in that box
             cleared_draft = removed or ""
+            # force was the licence for the draft the person saw, and it is gone: every look from here on runs with
+            # the typed-text check ON, so text that appears after the clear is never appended to.
+            force_look = False
             log.info(f"inject {session}: clear_draft emptied the box ({len(cleared_draft)} chars)")
         try:
             inject_journal.record(session, text, marker)
         except OSError as e:   # FAIL CLOSED: an unjournaled inject is unrecoverable if the process
             # dies before Enter, so nothing is typed.
             print(f"[watch_gateway] inject journal write failed for {session}: {e}", file=sys.stderr)
-            return False, {"reason": "journal_unwritable", "state": state, "detail": str(e)}
+            out = {"reason": "journal_unwritable", "state": state, "detail": str(e)}
+            if cleared_draft is not None:
+                out["cleared_draft"] = cleared_draft       # the box WAS emptied; nothing of theirs typed
+            return False, out
         interrupted, interrupt_failed, typed_on_idle = False, None, False
         esc_sent, esc_stopped = False, False
         if strict_mid_turn and (mid_turn or turn_already_running):
             # The LAST look, as late as it can be: after the journal row (its mkdir and write took time a person
             # at the pane could have used to type) and immediately before the keys. A refusal clears the row.
-            unsafe = _mid_turn_recheck(session, force=force)
+            unsafe = _mid_turn_recheck(session, force=force_look)
             if unsafe:
                 inject_journal.clear(session)                          # nothing was typed
                 out = {"reason": "busy", "state": state, "recheck": unsafe["why"],
@@ -5701,7 +5725,7 @@ def _verified_inject_locked(session, text, force=False, idle_only=False, strict_
                 raw_look = _capture_pane(session, lines=0, ansi=True)
                 strict = _mid_turn_recheck(session, force=False, raw=raw_look if raw_look is not None else "")
                 plain_look = _strip_ansi(raw_look or "")
-                if strict and (strict["why"] != "composer_text" or not force):
+                if strict and (strict["why"] != "composer_text" or not force_look):
                     # A menu, a permission, a chip, or (without force) text that appeared since the recheck above:
                     # the operator's own text is sacred, so nothing is typed, and no Escape.
                     inject_journal.clear(session)
@@ -5765,10 +5789,32 @@ def _verified_inject_locked(session, text, force=False, idle_only=False, strict_
                         interrupt_failed = f"the turn did not stop within {INTERRUPT_WAIT_S:g} s after Escape"
                     else:
                         interrupt_failed = "the Escape keystroke did not reach the pane"
+        if cleared_draft is not None:
+            # After a clear the words go only into a box that reads empty, on EVERY path (idle and stranded had no
+            # read between the clear and the keys): one more look immediately before them, typed-text check ON.
+            refill = _mid_turn_recheck(session, force=False)
+            if refill:
+                inject_journal.clear(session)                          # nothing was typed
+                out = {"reason": "clear_unverified", "state": state, "recheck": refill["why"], "can_clear": True,
+                       "cleared_draft": cleared_draft,                 # the box WAS emptied; nothing of theirs typed
+                       "activity": (CLEAR_REFILLED_WORDS if refill["why"] == "composer_text"
+                                    else MID_TURN_RECHECK_WORDS.get(refill["why"], refill["why"]))}
+                if refill.get("composer_text"):
+                    out["composer_text"] = refill["composer_text"]
+                if refill["why"] == "no_composer":
+                    out["box_unreadable"] = True
+                if esc_sent:
+                    out["escape_sent"] = True
+                    out["turn_stopped"] = esc_stopped
+                log.info(f"inject {session}: box not empty after clear_draft ({refill['why']}), nothing typed")
+                return False, out
         r = _tmux("send-keys", "-t", _st(session), "-l", text)
         if r.returncode != 0:
             inject_journal.clear(session)          # nothing was typed
-            return False, {"reason": "send_failed", "state": state}
+            out = {"reason": "send_failed", "state": state}
+            if cleared_draft is not None:
+                out["cleared_draft"] = cleared_draft       # the box WAS emptied; nothing of theirs typed
+            return False, out
         try:
             inject_journal.mark_typed(session)     # only now may a next-start reconcile press Enter
         except OSError as e:
@@ -5894,26 +5940,64 @@ CLEAR_WAIT_S = 0.5                          # after C-u, before the composer is 
 #: A person's "clear it and send mine" (clear_draft): the keys that empty a Claude Code input box, one at a time, each
 #: followed by a fresh read of the box. Measured on Claude Code 2.1.284 (lab pane, 2026-12-19): C-u empties one
 #: SCREEN row (a 344-character draft at 120 columns took 3); on a multi-line draft C-u at an empty row does nothing
-#: and BSpace joins it to the row above; a "/login" draft (its slash menu open) is gone after one C-u. Escape is never
+#: and BSpace joins it to the row above; a "/login" draft (its slash menu open) is gone after one C-u; C-u on a draft
+#: typed during a running turn empties it and the turn keeps running ("esc to interrupt" still drawn). Escape is never
 #: used: twice it clears the box too, but on a running turn it interrupts it.
 CLEAR_DRAFT_RUNTIMES = frozenset({"claude"})
 CLEAR_DRAFT_STEP_WAIT_S = 0.2               # after each key, before the box is read again
-CLEAR_DRAFT_MAX_KEYS = 60                   # ~2000 characters at 80 columns; past it the clear is not verified
-CLEAR_DRAFT_BUDGET_S = 5.0                  # under the pane lock: a concurrent sender waits PANE_LOCK_WAIT_S
+#: The 5 s budget ends the loop first: at 0.2 s per key plus a capture it allows about 24 C-u (about 12 C-u/BSpace
+#: pairs), a few hundred characters at 120 columns. A longer draft is refused as not verified, never typed onto.
+CLEAR_DRAFT_MAX_KEYS = 60
+CLEAR_DRAFT_STALL_ROUNDS = 4                # C-u + BSpace rounds in a row that change nothing (each empty row costs one)
+#: Held under the pane lock: a clear_draft send can hold it for about 5.4 (clear) + 1 (ingest) + 4.5 (submit witness)
+#: + 0.75 (overhead) = ~11.7 s, over PANE_LOCK_WAIT_S (8 s). A concurrent sender then times out as busy (a person's
+#: send is held as pane_lock, mail is retried): accepted for a rare person action.
+CLEAR_DRAFT_BUDGET_S = 5.0
 CLEAR_UNVERIFIED_WORDS = ("Couldn't clear the agent's input box, so nothing was typed. "
                           "It still holds the text shown.")
 CLEAR_CHANGED_WORDS = ("The agent's input box changed since you looked, so nothing was cleared or typed. "
                        "It now holds the text shown.")
+CLEAR_STOPPED_WORDS = ("The agent's input box changed while it was being cleared (someone may be typing there), "
+                       "so clearing stopped and nothing was typed. It now holds the text shown.")
+CLEAR_UNREADABLE_WORDS = ("Couldn't read the agent's input box (a menu may be open), so nothing was typed. "
+                          "Your text may still be in it.")
+CLEAR_REFILLED_WORDS = ("The agent's input box was emptied, but text appeared in it before your words went in, "
+                        "so nothing was typed. It now holds the text shown.")
 CLEAR_UNSUPPORTED_WORDS = "This agent's input box can't be cleared from here, so nothing was typed."
+CLEARED_THEN_HELD_WORDS = "The agent's input box was emptied first."
 
 
-def _clear_composer(session):
-    """Empty the live composer for a person who asked for it (clear_draft). Returns (removed, left): the text the box
-    held before, and what it holds after ('' = verified empty; None = no input box on screen to read). Caller holds
-    the pane lock and the send lock. Only C-u and BSpace are sent, one key per read, and only while an input box is
-    on screen: a menu that opens half way stops it."""
+def _flat_text(v) -> str:
+    """Whitespace-blind form of a box read: a wrapped draft comes back with row breaks where the screen wrapped it."""
+    return "".join(str(v or "").split())
+
+
+def _raw_tail_after(seen, n_flat):
+    """The part of `seen` after its first n_flat non-whitespace characters: what a clear removed when the box now
+    holds a whitespace-blind prefix of n_flat characters."""
+    count = 0
+    for i, ch in enumerate(seen):
+        if count == n_flat:
+            return seen[i:].strip()
+        if not ch.isspace():
+            count += 1
+    return ""
+
+
+def _clear_composer(session, seen):
+    """Empty the live composer for a person who asked for it (clear_draft). `seen` is the box's text the caller just
+    matched against the person's draft. Returns (removed, left, why):
+      - left == ''   : verified empty; removed is everything that was there (== seen).
+      - left is None : no input box on screen to read (a menu opened); why 'unreadable'.
+      - else         : the box still holds `left`; why 'changed' (the first read was not `seen`: no key was sent),
+                       'grew' (a read was not a shrinking prefix of the one before: someone typing; no further key),
+                       or 'budget' (too long to clear in the budget).
+    removed is the part of `seen` the keys took out ('' when none did). Caller holds the pane lock and the send lock.
+    Only C-u and BSpace are sent, one key per read, and only while each read is a whitespace-blind prefix of the read
+    before it: the clear never removes a character the person did not see."""
     import time as _time
     deadline = _time.monotonic() + CLEAR_DRAFT_BUDGET_S
+    seen = seen or ""
 
     def _read():
         raw = _capture_pane(session, lines=0, ansi=True) or ""
@@ -5921,27 +6005,48 @@ def _clear_composer(session):
             return None
         return _typed_on_prompt_line(raw) or ""
 
+    def _removed(now):
+        # what of `seen` is gone: everything after the longest whitespace-blind prefix the box still shares with it
+        # (a read with new text after a kept prefix, or new text where the draft was, both count from the prefix)
+        a, b = _flat_text(seen), _flat_text(now)
+        n = 0
+        while n < min(len(a), len(b)) and a[n] == b[n]:
+            n += 1
+        return _raw_tail_after(seen, n)
+
     now = _read()
-    removed = now
+    if now is None:
+        return "", None, "unreadable"
+    if _flat_text(now) != _flat_text(seen):
+        return "", now, "changed"            # text landed since the person's draft was matched: nothing sent
     if not now:
-        return (removed or ""), now
+        return "", "", None
+    stalled = 0
     for _ in range(CLEAR_DRAFT_MAX_KEYS):
         if _time.monotonic() >= deadline:
             break
-        _tmux("send-keys", "-t", _st(session), "C-u")
-        _time.sleep(CLEAR_DRAFT_STEP_WAIT_S)
-        after = _read()
-        if after is None or after == "":
-            return removed, after
-        if after == now:
-            # C-u at the start of an empty row of a multi-line draft does nothing: join the row to the one above.
-            _tmux("send-keys", "-t", _st(session), "BSpace")
+        changed = False
+        for key in ("C-u", "BSpace"):
+            _tmux("send-keys", "-t", _st(session), key)
             _time.sleep(CLEAR_DRAFT_STEP_WAIT_S)
             after = _read()
-            if after is None or after == "":
-                return removed, after
-        now = after
-    return removed, now
+            if after is None:
+                return _removed(now), None, "unreadable"      # at least this much went (the last read we had)
+            if not _flat_text(now).startswith(_flat_text(after)):
+                return _removed(after), after, "grew"
+            if after == "":
+                return seen.strip(), "", None
+            if after != now:
+                now, changed = after, True
+                break                        # C-u took a row: C-u again
+            # C-u at the start of an empty row of a multi-line draft does nothing: BSpace joins it to the row above
+            # (the box reads the same: its rows are read joined), and the next C-u takes the row it joined.
+        stalled = 0 if changed else stalled + 1
+        if stalled >= CLEAR_DRAFT_STALL_ROUNDS:
+            break                            # the keys stopped changing the box: not verified, stop rather than spin
+    return _removed(now), now, "budget"
+
+
 LOCK_OVERHEAD_S = 0.75                      # ~20 tmux forks under the lock (measured 14 ms each on the dev box, 2026-11-25:
 #                                             ~0.3 s), two detector reads and the journal I/O; the rest is margin. A single
 #                                             tmux call that hangs to its own 5 s timeout blows the budget whatever this says.
@@ -8906,6 +9011,9 @@ async def handle_agent_message(request):
     draft = data.get("draft") if isinstance(data.get("draft"), str) else None
     if clear_draft and not force:
         return _json({"ok": False, "error": "clear_draft needs force"}, status=400)
+    if clear_draft and draft is None:
+        # The box is cleared only of the text the person saw: without it there is nothing to compare against.
+        return _json({"ok": False, "error": "clear_draft needs draft (the input box text you saw)"}, status=400)
     # Who is sending: a person's surface (the dashboard, the phone, the watch) unless the caller says it is mail
     # (the lineage daemon's deliveries do). Only a person's /compact starts a switch.
     source = "mail" if data.get("source") == "mail" else "person"
@@ -9022,8 +9130,12 @@ async def handle_agent_message(request):
                       # An interrupt whose second look refused: the agent's step WAS stopped, the words are held.
                       **({"escape_sent": True, "turn_stopped": bool(info.get("turn_stopped"))}
                          if info.get("escape_sent") else {}),
+                      # A "clear it and send mine" whose box WAS emptied before the refusal: say what went.
+                      **({"cleared_draft": info["cleared_draft"]} if isinstance(info.get("cleared_draft"), str) else {}),
                       "activity": (IDLE_ONLY_HOLD_WORDS if idle_only
-                                   else f"{info.get('activity') or hold_class}; {HELD_FOR_BOUNDARY_WORDS}")},
+                                   else f"{info.get('activity') or hold_class}; {HELD_FOR_BOUNDARY_WORDS}"
+                                   + (f" {CLEARED_THEN_HELD_WORDS}" if isinstance(info.get("cleared_draft"), str)
+                                      else ""))},
                      status=PERSON_HOLD_STATUS)
     if not ok and info.get("reason") == "busy":
         # §9.6 P0: ONLY the pure mid-turn 'working' refusal converts to hold.
@@ -9073,6 +9185,8 @@ async def handle_agent_message(request):
                 await _record_operator_message(request, session, text)
                 return _json({"ok": True, "delivered": False, "held": True, "cleared": True, "outcome": "held",
                               "state": "held_for_boundary", "message_id": msg_id,
+                              **({"cleared_draft": info["cleared_draft"]}
+                                 if isinstance(info.get("cleared_draft"), str) else {}),
                               **({"escape_sent": True, "turn_stopped": bool(info.get("turn_stopped"))}
                                  if info.get("escape_sent") else {})}, status=200)
             except Exception as e:  # noqa: BLE001 — the durable write only; text_returned still goes back

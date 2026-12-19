@@ -207,6 +207,8 @@ export interface GatewayInjectResult {
   can_clear?: boolean;
   /** A clear_draft send: the text the gateway removed from the box. */
   cleared_draft?: string;
+  /** A clear_draft refusal: the box could not be read (a menu open), so what it holds is unknown (never ''). */
+  box_unreadable?: boolean;
 }
 
 /** What happened to an accepted send, as the gateway said it. */
@@ -311,6 +313,7 @@ export async function postAgentMessage(session: string, text: string,
       turn_stopped: body.escape_sent === true ? body.turn_stopped === true : undefined,
       can_clear: typeof body.can_clear === 'boolean' ? body.can_clear : undefined,
       cleared_draft: typeof body.cleared_draft === 'string' ? body.cleared_draft : undefined,
+      box_unreadable: body.box_unreadable === true ? true : undefined,
     };
   } catch (err: any) {
     const timedOut = err?.name === 'TimeoutError' || err?.name === 'AbortError';
@@ -458,6 +461,13 @@ export async function handleAgentSend(deps: AgentSendDeps, req: Request, res: Re
     return;
   }
 
+  // "Clear it and send mine" empties the agent's box only of the text the person saw: without that text, refused.
+  if (body.force === true && body.clear_draft === true && typeof body.draft !== 'string') {
+    const err = 'clear_draft needs draft (the input box text you saw)';
+    res.status(400).json(capable ? { error: err } : { ok: false, error: err });
+    return;
+  }
+
   if (!deps.agentExists(agentId)) {
     res.status(404).json({ ok: false, error: 'unknown agent', agent: agentId });
     return;
@@ -506,9 +516,9 @@ export async function handleAgentSend(deps: AgentSendDeps, req: Request, res: Re
   // literal "1" counts; the gateway decides whether this caller may interrupt at all.
   const qi = (req.query as any)?.interrupt;
   const interrupt = body.interrupt === true || String((Array.isArray(qi) ? qi[0] : qi) ?? '').trim() === '1';
-  // clear_draft: only an explicit boolean true together with force:true; draft only as a string.
-  const clear = body.force === true && body.clear_draft === true
-    ? (typeof body.draft === 'string' ? { draft: body.draft } : {}) : undefined;
+  // clear_draft: only an explicit boolean true together with force:true, and always with the box text the person saw
+  // (`draft`, a string; checked at the top: a clear without it is a 400, never a blind clear).
+  const clear = body.force === true && body.clear_draft === true ? { draft: body.draft as string } : undefined;
   const gw = clear
     ? await deps.gatewayInject(session, deliveredText, true, interrupt, clear)
     : await deps.gatewayInject(session, deliveredText, body.force === true, interrupt);
@@ -553,9 +563,11 @@ export async function handleAgentSend(deps: AgentSendDeps, req: Request, res: Re
     const reason = gw.timedOut ? 'gateway_timeout' : 'unverified_submit';
     // An Escape that went before the unconfirmed Enter is still a fact the person should see.
     const esc = gw.escape_sent ? { escape_sent: true, turn_stopped: gw.turn_stopped === true } : {};
+    // ...and so is a "Clear it and send mine" that emptied the box before the words went in.
+    const cleared = typeof gw.cleared_draft === 'string' ? { cleared: gw.cleared_draft } : {};
     res.status(502).json(capable
-      ? { state: 'unknown', reason, ...pointer, ...esc }
-      : { ok: false, delivery: 'unknown', reason, ...pointer, ...esc });
+      ? { state: 'unknown', reason, ...pointer, ...esc, ...cleared }
+      : { ok: false, delivery: 'unknown', reason, ...pointer, ...esc, ...cleared });
     return;
   }
 
@@ -565,6 +577,7 @@ export async function handleAgentSend(deps: AgentSendDeps, req: Request, res: Re
     keepReplyTo(typeof gw.message_id === 'string' ? gw.message_id : undefined);
     res.status(200).json(shape('held', { message_id: gw.message_id, reason: 'busy_working',
                                          outcome: 'held', ...(gw.escape_sent ? { escape_sent: true, turn_stopped: gw.turn_stopped === true } : {}),
+                                         ...(typeof gw.cleared_draft === 'string' ? { cleared: gw.cleared_draft } : {}),
                                          ...pointer }));
     return;
   }
@@ -580,6 +593,8 @@ export async function handleAgentSend(deps: AgentSendDeps, req: Request, res: Re
       activity: gw.activity,
       composer_text: gw.composer_text,
       stranded: gw.stranded,
+      // The box could not be read (a menu open): what it holds is unknown, never read as empty.
+      ...(gw.box_unreadable ? { box_unreadable: true } : {}),
       // "Clear it and send mine" is offered only when the gateway says this seat's box can be cleared.
       can_clear: gw.can_clear === true,
       // A refusal after the box WAS emptied (a menu opened before the words): the person sees what went.
@@ -637,6 +652,8 @@ export async function handleAgentSend(deps: AgentSendDeps, req: Request, res: Re
     outcome: 'held',
     // An interrupt refusal the gateway could not hold (a stranded chip after Escape): the Escape still went.
     ...(gw.escape_sent ? { escape_sent: true, turn_stopped: gw.turn_stopped === true } : {}),
+    // A clear that emptied the box before a later step failed (journal, keys): the words are stored, the box is empty.
+    ...(typeof gw.cleared_draft === 'string' ? { cleared: gw.cleared_draft } : {}),
     sent_text: messageText,
     reason: isMenuOrPrompt
       ? 'agent pane is showing a menu/permission prompt'
