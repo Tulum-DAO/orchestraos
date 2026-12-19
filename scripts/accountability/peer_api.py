@@ -48,7 +48,8 @@ PEER_STATUSES = {"handed": ledger.mark_handed, "done": ledger.mark_done, "droppe
 OBLIGATION_FIELDS = ("id", "person", "what", "direction", "kind", "by_when", "status", "owning_agent",
                      "card_id", "result_card_id", "updated_at")
 CARD_FIELDS = ("id", "from_agent", "question", "created_at")
-READ_FNS = ("open_obligations", "pending_cards", "ingest_summary", "check", "obligation", "item")
+READ_FNS = ("open_obligations", "pending_cards", "ingest_summary", "check", "obligation", "item",
+            "find", "pull")
 COMMISSIONS_PER_DAY = 100
 SET_STATUS_PER_DAY = 300
 FINAL_STATUSES = ("done", "dropped")
@@ -84,9 +85,10 @@ def _audit_path() -> str:
 
 
 def _audit(principal: str, fn: str, status: int, ids: Optional[List[str]] = None, card: bool = False,
-           text: bool = False) -> None:
+           text: bool = False, mode: Optional[str] = None, span: Optional[Dict[str, Any]] = None,
+           filters: Optional[List[str]] = None) -> None:
     """One line per call: who, which function, which rows, what status, whether message text went out.
-    Never the text itself."""
+    Never the text itself. filters are kinds only (person, topic), never the search words."""
     p = _audit_path()
     os.makedirs(os.path.dirname(p), exist_ok=True)
     line = {"ts": int(time.time()), "principal": principal, "fn": fn, "ids": ids or [], "status": status,
@@ -95,6 +97,12 @@ def _audit(principal: str, fn: str, status: int, ids: Optional[List[str]] = None
         line["card"] = True
     if text:
         line["text"] = True
+    if mode:
+        line["mode"] = mode
+    if span:
+        line["span"] = span
+    if filters:
+        line["filters"] = filters
     with open(p, "a") as f:
         f.write(json.dumps(line) + "\n")
 
@@ -135,8 +143,9 @@ def _gate(principal: str, fn: str, read: bool = False) -> Optional[Result]:
 
 
 def _done(principal: str, fn: str, result: Result, ids: Optional[List[str]] = None, card: bool = False,
-          text: bool = False) -> Result:
-    _audit(principal, fn, result[0], ids, card, text)
+          text: bool = False, mode: Optional[str] = None, span: Optional[Dict[str, Any]] = None,
+          filters: Optional[List[str]] = None) -> Result:
+    _audit(principal, fn, result[0], ids, card, text, mode=mode, span=span, filters=filters)
     return result
 
 
