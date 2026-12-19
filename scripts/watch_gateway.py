@@ -5947,7 +5947,7 @@ CLEAR_DRAFT_RUNTIMES = frozenset({"claude"})
 CLEAR_DRAFT_STEP_WAIT_S = 0.2               # after each key, before the box is read again
 #: The 5 s budget ends the loop first: at 0.2 s per key plus a capture it allows about 24 C-u (about 12 C-u/BSpace
 #: pairs), a few hundred characters at 120 columns. A longer draft is refused as not verified, never typed onto.
-CLEAR_DRAFT_MAX_KEYS = 60
+CLEAR_DRAFT_MAX_KEYS = 60                   # rounds of C-u (+ BSpace when C-u changed nothing), not single keys
 CLEAR_DRAFT_STALL_ROUNDS = 4                # C-u + BSpace rounds in a row that change nothing (each empty row costs one)
 #: Held under the pane lock: a clear_draft send can hold it for about 5.4 (clear) + 1 (ingest) + 4.5 (submit witness)
 #: + 0.75 (overhead) = ~11.7 s, over PANE_LOCK_WAIT_S (8 s). A concurrent sender then times out as busy (a person's
@@ -9101,6 +9101,10 @@ async def handle_agent_message(request):
         log.info(f"AGENT-MESSAGE person -> {session}: typed now, no Escape ({info['interrupt_failed']}; "
                  f"state was {info.get('state')}) {_caller_desc(request)}")
     hold_class = _person_hold_class(info) if (instant and not ok and not is_slash) else None
+    if hold_class and clear_draft and not isinstance(info.get("cleared_draft"), str):
+        # "Clear it and send mine" refused BEFORE the clear (a busy lock, a menu, a starting CLI): the draft is still
+        # in the box, so a held row would only wait behind it. The live answer instead: nothing cleared, nothing typed.
+        hold_class = None
     if hold_class:
         # A person's send is not bounced for a cause that clears on its own (_person_hold_class): the words are
         # kept durably and the router types them at the seat's next safe moment (the Stop hook and the gateway

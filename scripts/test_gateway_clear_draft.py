@@ -446,3 +446,18 @@ def test_http_a_held_send_after_the_clear_says_the_box_was_emptied(env, http, mo
     assert out.get("held") is True, out
     assert out["cleared_draft"] == "/login" and G.CLEARED_THEN_HELD_WORDS in out["activity"]
     assert _typed(pane) == []
+
+
+def test_http_a_clear_refused_before_it_ran_is_never_held(env, http, monkeypatch):
+    # a starting CLI (held for a plain send) refuses before the clear: the draft is still there, so a held row would
+    # only wait behind it. The live answer: nothing cleared, nothing typed.
+    pane = env("/login")
+    monkeypatch.setattr(G, "_hold_for_boundary", lambda *a, **k: pytest.fail("never held"))
+    monkeypatch.setattr(G, "_agent_status", lambda: types.SimpleNamespace(
+        get_agent_status=lambda s: {"state": "stranded_input", "process": {"runtime": "claude"},
+                                    "stranded": {"text": "/login", "age_s": 30}},
+        get_process_uptime_s=lambda s: 3))
+    status, out = http({"session": "tgt", "text": "ABCD", "force": True, "clear_draft": True, "draft": "/login",
+                        "accepts": ["held"]})
+    assert status != 200 and not out.get("held") and "cleared_draft" not in out, out
+    assert pane.keys == []
