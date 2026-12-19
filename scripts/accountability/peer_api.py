@@ -604,22 +604,6 @@ def _commission_error(body: Dict[str, Any]) -> Optional[str]:
     return None
 
 
-def _offer_if(oid: str, offer: str, seat: str, cid: str, expect_status: str = "open",
-              expect_card: Optional[str] = None) -> bool:
-    """Mark the row offered ONLY if it is still in the state the card was filed for (by default open with
-    no card). New rows are recorded with no offer, so the intake cron cannot see them; this guard covers any
-    other filer racing us."""
-    con = ledger.connect()
-    try:
-        with con:
-            n = con.execute("UPDATE obligations SET offer=?, owning_agent=?, card_id=?, status='offered',"
-                            " updated_at=? WHERE id=? AND status=? AND card_id IS ?",
-                            (offer, seat, cid, int(time.time()), oid, expect_status, expect_card)).rowcount
-        return n == 1
-    finally:
-        con.close()
-
-
 def _log_replaced_card(oid: str, principal: str, old_card: str) -> None:
     con = ledger.connect()
     try:
@@ -665,7 +649,8 @@ def _card_step(principal: str, oid: str, body: Dict[str, Any], out: Dict[str, An
         out["note"] = f"card held: filing failed, the row is recorded; {retry}"
         return _done(principal, "commission", (201, out), [oid])
     try:
-        linked = _offer_if(oid, offer, seat, cid, expect_status, expect_card)
+        linked = ledger.mark_offered_if(oid, cid, offer=offer, owning_agent=seat, expect_status=expect_status,
+                                        expect_card=expect_card)
     except Exception:
         linked = False
     out["card_id"] = cid
