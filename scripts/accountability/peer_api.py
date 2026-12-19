@@ -213,10 +213,14 @@ def _served_category(c: Optional[str]) -> bool:
     return bool(c) and (c.startswith("call-") or c in SERVED_CATEGORIES)
 
 
-def _recording_served(source_ref: str, cats: Dict[str, List[Optional[str]]], deny: set) -> bool:
-    """Fail closed: unknown recording, unknown category, any non-call copy, or deny-listed means withheld."""
+def _recording_served(source_ref: str, category: Optional[str], cats: Dict[str, List[Optional[str]]],
+                      deny: set) -> bool:
+    """Fail closed, the stricter of two checks (gm ruling): the category postcall stamped on the sighting
+    (evidence.source_category) AND the live meta.json category of every folder carrying the recording must both be
+    call categories, so a recategorise takes effect at once. A missing stamp, an unknown recording, any non-call
+    copy, or a deny-listed recording means withheld."""
     m = _POCKET_REF.match(source_ref or "")
-    if not m:
+    if not m or not _served_category(category):
         return False
     rid = m.group(1).lower()
     copies = cats.get(rid) or cats.get(m.group(1))
@@ -231,7 +235,7 @@ def _excerpt_source_allowed(source: str, principal: str) -> bool:
 def _evidence_view(con: sqlite3.Connection, oid: str, principal: str, budget: _Budget, ctx: Dict[str, Any],
                    limit: Optional[int] = None) -> Tuple[List[Dict[str, Any]], int]:
     """Newest first. Never source_ref. Text only where the source and recording allow it."""
-    rows = con.execute("SELECT source, source_ref, sender, label, ts, added_at, excerpt FROM evidence"
+    rows = con.execute("SELECT source, source_ref, sender, label, ts, added_at, excerpt, source_category FROM evidence"
                        " WHERE obligation_id=? ORDER BY COALESCE(ts, added_at) DESC, id DESC", (oid,)).fetchall()
     out = []
     for r in rows[:limit] if limit else rows:
@@ -243,7 +247,7 @@ def _evidence_view(con: sqlite3.Connection, oid: str, principal: str, budget: _B
         if allowed and r["source"].startswith("postcall"):
             if "cats" not in ctx:
                 ctx["cats"], ctx["deny"] = _recording_categories(), _denylist()
-            if not _recording_served(r["source_ref"], ctx["cats"], ctx["deny"]):
+            if not _recording_served(r["source_ref"], r["source_category"], ctx["cats"], ctx["deny"]):
                 e.update(excerpt_withheld=True, reason="recording category")
                 out.append(e)            # no label: it carries the recording title
                 continue
