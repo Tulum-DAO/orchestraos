@@ -342,8 +342,11 @@ def test_a_row_carded_meanwhile_is_not_overwritten(api):
         oid = ledger.open_obligations()[0]["id"]
         ledger.mark_offered(oid, "apr_other_filer")
         return "apr_mine"
-    code, body = api.commission("friday", _body("msg_c1"), card_filer=filer)
+    closed = []
+    code, body = api.commission("friday", _body("msg_c1"), card_filer=filer,
+                                card_closer=lambda cid, who, why: closed.append(cid) or True)
     assert code == 409 and ledger.get(body["id"])["card_id"] == "apr_other_filer"
+    assert closed == ["apr_mine"] and body["card_closed"] is True
 
 
 def test_write_audit_lines_carry_no_payload(api):
@@ -445,5 +448,58 @@ def test_same_ref_landing_mid_commission_files_no_second_card(api, monkeypatch):
 
 def test_a_card_author_alone_does_not_grant_a_row(api):
     seed = _uncarded_intake_row(); ledger.mark_offered(seed["id"], "apr_forged")
-    code, _ = api.set_status("friday", {"id": seed["id"], "status": "done"}, card_author=lambda cid: "friday")
+    code, _ = api.set_status("friday", {"id": seed["id"], "status": "handed"}, card_author=lambda cid: "friday")
     assert code == 403   # no friday evidence on the row: a card claiming friday as author is not enough
+
+
+# ---------------------------------------------------------------- second code review (PR #963)
+
+def test_friday_cannot_close_an_intake_row_it_carded(api):
+    seed = _uncarded_intake_row()
+    api.commission("friday", _body("msg_s1", person="Dana Reyes", what="send Dana the deck", owner_seat="pm-dana"),
+                   card_filer=lambda **kw: "apr_s1")
+    authors = {"apr_s1": "friday"}
+    for status in ("done", "dropped"):
+        code, _ = api.set_status("friday", {"id": seed["id"], "status": status}, card_author=authors.get,
+                                 card_closer=lambda *a: True)
+        assert code == 403
+    assert ledger.get(seed["id"])["status"] == "offered"
+
+
+def test_held_card_on_an_attached_row_retries_and_stays_attached(api):
+    seed = _uncarded_intake_row()
+    def boom(**kw):
+        raise RuntimeError("down")
+    b = _body("msg_s2", person="Dana Reyes", what="send Dana the deck", owner_seat="pm-dana")
+    c1, r1 = api.commission("friday", b, card_filer=boom)
+    assert r1["attached"] is True and r1["card_id"] is None
+    c2, r2 = api.commission("friday", b, card_filer=lambda **kw: "apr_s2")
+    assert r2["attached"] is True and r2["card_id"] == "apr_s2" and r2["id"] == seed["id"]
+
+
+def test_recarding_a_declined_row_keeps_the_old_card_findable(api):
+    seed = _seed_intake_row(); ledger.mark_offered(seed["id"], "apr_old"); ledger.mark_declined(seed["id"])
+    api.commission("friday", _body("msg_s3", person="Dana Reyes", what="send Dana the pitch deck",
+                                   owner_seat="pm-dana"), card_filer=lambda **kw: "apr_new")
+    log = ledger.attach_log(seed["id"])
+    assert any(e["method"] == "recard" and e["source_ref"] == "card:apr_old" for e in log)
+
+
+def test_status_calls_are_capped(api, monkeypatch):
+    monkeypatch.setattr(api, "SET_STATUS_PER_DAY", 2)
+    for _ in range(2):
+        api.set_status("friday", {"id": "bad", "status": "done"})
+    assert api.set_status("friday", {"id": "obl_000000000000", "status": "done"})[0] == 429
+
+
+def test_dates_are_not_redacted_as_phones(api):
+    ledger.record(person="Bo Chan", what="meet 2026-12-21 10:00 or 19.12.2026, ring 555 010 0199",
+                  direction="promised", source="message", source_ref="message:dt", excerpt="e")
+    what = api.open_obligations("friday")[1]["obligations"][0]["what"]
+    assert "2026-12-21 10:00" in what and "19.12.2026" in what and "555 010 0199" not in what
+
+
+def test_handed_on_a_row_friday_neither_filed_nor_carded_is_refused(api):
+    seed = _seed_intake_row()
+    code, _ = api.set_status("friday", {"id": seed["id"], "status": "handed"}, card_author=lambda cid: None)
+    assert code == 403 and ledger.get(seed["id"])["status"] == "open"
