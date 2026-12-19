@@ -25,6 +25,7 @@ GIST_CAP = 2000
 TURN_BUDGET = peer_api.RESPONSE_BUDGET
 FIND_LIMIT_CAP = 50
 AROUND_CAP = 900
+DEFAULT_PEOPLE_DB = "~/.orchestra/state/tasks.db"
 _UUID = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
 _TURN_HEAD = re.compile(
     r"^\*\*(?P<speaker>.*?)\*\*(?:\s+_\[(?P<ts>\d{1,2}:\d{2}(?::\d{2})?)\]_)?\s*$"
@@ -113,8 +114,55 @@ def _sections(md: str) -> Dict[str, str]:
     return out
 
 
-def _headings(md: str) -> List[str]:
-    return [line[3:].strip() for line in md.splitlines() if line.startswith("## ")]
+def _overview(path: str) -> Tuple[str, List[str]]:
+    """Summary text and ## headings. Stops at the Transcript section, so a find does not read its body."""
+    summary: List[str] = []
+    headings: List[str] = []
+    in_summary = False
+    try:
+        with open(path) as f:
+            for line in f:
+                line = line.rstrip("\n")
+                if line.startswith("## "):
+                    if in_summary:
+                        in_summary = False
+                    heading = line[3:].strip()
+                    headings.append(heading)
+                    if heading == "Transcript":
+                        break
+                    in_summary = heading == "Summary"
+                    if in_summary:
+                        summary = []
+                    continue
+                if in_summary:
+                    summary.append(line)
+    except OSError:
+        return "", []
+    return "\n".join(summary).strip(), headings
+
+
+def _chunks(text: str, budget: int) -> List[str]:
+    """Pieces of at most `budget` characters. Prefer a line boundary. A longer line is cut at the budget."""
+    if len(text) <= budget:
+        return [text]
+    chunks: List[str] = []
+    rest = text
+    while rest:
+        if len(rest) <= budget:
+            chunks.append(rest)
+            break
+        window = rest[:budget]
+        cut = window.rfind("\n")
+        if cut > 0:
+            piece = window[:cut]
+        elif cut == 0:
+            later = window.find("\n", 1)
+            piece = window[:later] if later > 0 else window
+        else:
+            piece = window
+        chunks.append(piece)
+        rest = rest[len(piece):]
+    return chunks
 
 
 def _turns(md: str) -> List[Dict[str, Any]]:
@@ -151,17 +199,17 @@ def _turns(md: str) -> List[Dict[str, Any]]:
         text = body.strip()
         if text:
             turns.append({"speaker": "", "at": None, "text": text})
-    for i, turn in enumerate(turns):
+    split: List[Dict[str, Any]] = []
+    for turn in turns:
+        chunks = _chunks(turn["text"], TURN_BUDGET)
+        if len(chunks) == 1:
+            split.append({"speaker": turn["speaker"], "at": turn["at"], "text": chunks[0]})
+        else:
+            for number, chunk in enumerate(chunks, start=1):
+                split.append({"speaker": turn["speaker"], "at": turn["at"], "text": chunk, "part": number})
+    for i, turn in enumerate(split):
         turn["i"] = i
-    return turns
-
-
-def _summary(md: str, turns: List[Dict[str, Any]]) -> str:
-    summary = _sections(md).get("Summary", "").strip()
-    if summary:
-        return summary
-    joined = "\n".join(t["text"] for t in turns if t.get("text"))
-    return joined[:GIST_FALLBACK_CAP]
+    return split
 
 
 def _served_ids(cats: Dict[str, List[Optional[str]]], deny: set) -> set:
@@ -199,15 +247,10 @@ def _recordings() -> List[Dict[str, Any]]:
         rid = str(meta.get("recording_id") or "").lower()
         if rid not in served:
             continue
-        md = _read_text(os.path.join(entry.path, "transcript.md"))
+        summary, headings = _overview(os.path.join(entry.path, "transcript.md"))
         created = str(meta.get("created_at") or "")
         date_m = _DATE.match(created)
         duration = meta.get("duration")
-        turns = _turns(md)
-        # Topic search and the snippet use the Summary section only. A missing section
-        # falls back for the gist, and that fallback is transcript text, so it is not searchable.
-        summary = _sections(md).get("Summary", "").strip()
-        gist = summary[:GIST_CAP] if summary else _summary(md, turns)[:GIST_CAP]
         rows.append({
             "recording_id": rid,
             "folder": entry.name,
@@ -216,9 +259,7 @@ def _recordings() -> List[Dict[str, Any]]:
             "duration_s": duration if isinstance(duration, (int, float)) and not isinstance(duration, bool) else None,
             "category": str(meta.get("category") or ""),
             "summary": summary,
-            "gist": gist,
-            "headings": _headings(md),
-            "turns": turns,
+            "headings": headings,
             "created": created,
         })
     rows.sort(key=lambda r: r["created"], reverse=True)
@@ -234,10 +275,13 @@ def _recordings() -> List[Dict[str, Any]]:
     return list(merged.values())
 
 
+def _people_db() -> str:
+    """The env var is the test override. Production reads the live tasks database."""
+    return os.path.expanduser(os.environ.get("PEOPLE_DB") or DEFAULT_PEOPLE_DB)
+
+
 def _people() -> List[Dict[str, Any]]:
-    path = os.environ.get("PEOPLE_DB")
-    if not path:
-        return []
+    path = _people_db()
     try:
         con = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
         con.row_factory = sqlite3.Row
@@ -295,7 +339,13 @@ def _public(row: Dict[str, Any], people: List[Dict[str, Any]], *, snippet: Optio
     if gist is not None:
         body["gist"] = gist
     if turns is not None:
-        body["turns"] = [{"i": t["i"], "speaker": t["speaker"], "at": t["at"], "text": t["text"]} for t in turns]
+        shown = []
+        for t in turns:
+            item = {"i": t["i"], "speaker": t["speaker"], "at": t["at"], "text": t["text"]}
+            if "part" in t:
+                item["part"] = t["part"]
+            shown.append(item)
+        body["turns"] = shown
     return body
 
 
@@ -388,10 +438,8 @@ def _page(turns: List[Dict[str, Any]], start: int) -> Tuple[List[Dict[str, Any]]
     i = max(0, start)
     while i < len(turns):
         size = len(turns[i].get("text") or "")
-        if out and used + size > TURN_BUDGET:
+        if used + size > TURN_BUDGET:
             return out, True, i
-        if not out and size > TURN_BUDGET:
-            return [turns[i]], True, i + 1 if i + 1 < len(turns) else None
         out.append(turns[i])
         used += size
         i += 1
@@ -422,33 +470,58 @@ def pull(principal: str, ref: str, mode: str = "gist", at: Any = None, around_s:
     row = _resolve(ref, _recordings())
     if row is None:
         return peer_api._done(principal, "pull", (404, {"error": NOT_FOUND}), mode=mode)
+    _load_turns(row)
     people = _people()
     text_out = mode in ("full", "span")
+    try:
+        start = int(from_turn)
+    except (TypeError, ValueError):
+        start = 0
+    if start < 0:
+        start = 0
     if mode == "gist":
         body = _public(row, people, gist=row["gist"])
         return peer_api._done(principal, "pull", (200, body), [row["recording_id"]], text=False, mode=mode)
     if mode == "full":
-        try:
-            start = int(from_turn)
-        except (TypeError, ValueError):
-            start = 0
         turns, truncated, nxt = _page(row["turns"], start)
         body = _public(row, people, turns=turns)
         if truncated:
             body["truncated"] = True
             body["next_turn"] = nxt
         return peer_api._done(principal, "pull", (200, body), [row["recording_id"]], text=text_out, mode=mode)
-    kept, skipped = [], False
+    kept, used, nxt = [], 0, None
+    skipped = any(_stamp_seconds(turn.get("at")) is None for turn in row["turns"])
     for turn in row["turns"]:
         stamp = _stamp_seconds(turn.get("at"))
         if stamp is None:
-            skipped = True
             continue
-        if center - window <= stamp <= center + window:
-            kept.append(turn)
+        if not (center - window <= stamp <= center + window) or turn["i"] < start:
+            continue
+        size = len(turn.get("text") or "")
+        if used + size > TURN_BUDGET:
+            nxt = turn["i"]
+            break
+        kept.append(turn)
+        used += size
     body = _public(row, people, turns=kept)
     if skipped:
         body["note"] = SPAN_SKIP_NOTE
+    if nxt is not None:
+        body["truncated"] = True
+        body["next_turn"] = nxt
     span = {"at": center, "around_s": window}
     return peer_api._done(principal, "pull", (200, body), [row["recording_id"]], text=True, mode=mode,
                            span=span)
+
+
+def _load_turns(row: Dict[str, Any]) -> None:
+    """Parse the one resolved transcript. Find never does this."""
+    md = _read_text(os.path.join(_root(), row["folder"], "transcript.md"))
+    turns = _turns(md)
+    if row["summary"]:
+        gist = row["summary"][:GIST_CAP]
+    else:
+        joined = "\n".join(t["text"] for t in turns if t.get("text"))
+        gist = joined[:GIST_FALLBACK_CAP]
+    row["turns"] = turns
+    row["gist"] = gist

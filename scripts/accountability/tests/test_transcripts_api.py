@@ -201,6 +201,8 @@ def test_full_pages_on_turn_boundaries_without_overlap(world):
     status, first = api.pull("friday", rid, mode="full", from_turn=0)
     assert status == 200 and first["truncated"] is True and first["next_turn"] == 6
     assert [t["i"] for t in first["turns"]] == [0, 1, 2, 3, 4, 5]
+    assert all("part" not in t for t in first["turns"])
+    assert sum(len(t["text"]) for t in first["turns"]) <= 60000
     status, second = api.pull("friday", rid, mode="full", from_turn=first["next_turn"])
     assert [t["i"] for t in second["turns"]] == [6]
     assert "truncated" not in second
@@ -362,11 +364,61 @@ def test_pull_by_obligation_and_card_and_dates_and_a_long_turn(world):
     assert [r["recording_id"] for r in both[1]["results"]] == [late, rid]
     status, paged = api.pull("friday", late, mode="full")
     assert status == 200 and paged["truncated"] is True and paged["next_turn"] == 1
-    assert len(paged["turns"]) == 1 and len(paged["turns"][0]["text"]) == 60001
-    rest = api.pull("friday", late, mode="full", from_turn=1)
-    assert rest[1]["turns"][0]["text"] == "after the long turn"
-    assert "truncated" not in rest[1]
+    assert len(paged["turns"]) == 1 and paged["turns"][0]["part"] == 1
+    assert len(paged["turns"][0]["text"]) == 60000
+    assert set(paged["turns"][0]) == {"i", "speaker", "at", "text", "part"}
+    rest = api.pull("friday", late, mode="full", from_turn=paged["next_turn"])
+    assert rest[1]["turns"][0]["part"] == 2 and rest[1]["turns"][0]["text"] == "y"
+    assert rest[1]["turns"][1]["text"] == "after the long turn" and "part" not in rest[1]["turns"][1]
+    assert paged["turns"][0]["text"] + rest[1]["turns"][0]["text"] == "y" * 60001
+    assert sum(len(t["text"]) for t in paged["turns"]) <= 60000
+    assert sum(len(t["text"]) for t in rest[1]["turns"]) <= 60000
+def test_people_db_defaults_to_the_tasks_db(monkeypatch):
+    monkeypatch.delenv("PEOPLE_DB", raising=False)
+    assert api._people_db() == os.path.expanduser("~/.orchestra/state/tasks.db")
+
+
+def test_span_budget_continues_inside_the_window(world):
+    rid = "19191919-1919-1919-1919-191919191919"
+    turns = []
+    for i in range(7):
+        turns += [f"**SPEAKER_00** _[02:0{i}]_", "s" * 10000]
+    turns += ["**SPEAKER_00**", "untimed words", "**SPEAKER_00** _[20:00]_", "outside the window"]
+    _add(world, "2026-08-01-sample-call", rid, "call-client", "Wide span", "span summary", turns)
+    status, first = api.pull("friday", rid, mode="span", at="02:00", around_s=900)
+    assert status == 200 and first["truncated"] is True and first["next_turn"] == 6
+    assert [t["i"] for t in first["turns"]] == [0, 1, 2, 3, 4, 5]
+    assert sum(len(t["text"]) for t in first["turns"]) <= 60000
+    assert "untimed" not in _blob(first) and "outside" not in _blob(first)
+    assert first["note"] == "turns without a timestamp were skipped"
+    status, second = api.pull("friday", rid, mode="span", at="02:00", around_s=900, from_turn=first["next_turn"])
+    assert status == 200
+    assert [t["text"][:1] for t in second["turns"]] == ["s"]
+    assert second["turns"][0]["i"] == 6
+    assert "truncated" not in second
+    assert "untimed" not in _blob(second) and "outside" not in _blob(second)
+
+
+def test_a_long_turn_splits_on_a_line_boundary(world):
+    rid = "20202020-2020-2020-2020-202020202020"
+    line_a = "a" * 40000
+    line_b = "b" * 40000
+    _add(world, "2026-08-02-sample-call", rid, "call-client", "Lines", "line summary",
+         ["**SPEAKER_00** _[00:01]_", line_a, line_b])
+    status, first = api.pull("friday", rid, mode="full")
+    assert status == 200 and first["truncated"] is True
+    assert first["turns"][0]["text"] == line_a and first["turns"][0]["part"] == 1
+    second = api.pull("friday", rid, mode="full", from_turn=first["next_turn"])
+    assert second[1]["turns"][0]["part"] == 2
+    assert first["turns"][0]["text"] + second[1]["turns"][0]["text"] == line_a + "\n" + line_b
+    assert len(second[1]["turns"][0]["text"]) <= 60000
+
+
+def test_pull_refuses_a_span_without_at_before_lookup(world):
+    served = "21212121-2121-2121-2121-212121212121"
+    _add(world, "2026-08-03-sample-call", served, "call-client", "Present", "summary",
+         ["**SPEAKER_00** _[00:01]_", "here"])
     missing_span = api.pull("friday", "18181818-1818-1818-1818-181818181818", mode="span")
-    excluded_span = api.pull("friday", rid, mode="span", at=None)
-    assert missing_span[0] == 400 and excluded_span[0] == 400
-    assert missing_span[1] == excluded_span[1]
+    present_span = api.pull("friday", served, mode="span", at=None)
+    assert missing_span[0] == 400 and present_span[0] == 400
+    assert missing_span[1] == present_span[1]
