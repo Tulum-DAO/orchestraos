@@ -140,7 +140,7 @@ test('install role in trusted mode follows the proxy role and never defaults to 
   });
 });
 
-test('install role on the combo-proxy path: a verified stamp + combo admin + a listed admin login is admin, nothing less', async () => {
+test('install role on the combo-proxy path: a verified stamp + combo admin is admin (a stamped tailnet login must be a listed admin), nothing less', async () => {
   const { writeFileSync, chmodSync } = await import('node:fs');
   const { join } = await import('node:path');
   const { testTmpDir } = await import('./testTmp.js');
@@ -155,7 +155,13 @@ test('install role on the combo-proxy path: a verified stamp + combo admin + a l
       assert.equal(installRole(combo({ 'x-orchestra-proxy-auth': 'the-secret', 'x-orchestra-tailnet-login': 'Sam@X.net' }), USERS), 'admin');
       assert.equal(installRole(combo({ 'x-orchestra-proxy-auth': 'the-secret', 'x-orchestra-tailnet-login': 'mo@y.net' }), USERS), 'member', 'a listed member');
       assert.equal(installRole(combo({ 'x-orchestra-proxy-auth': 'the-secret', 'x-orchestra-tailnet-login': 'who@z.net' }), USERS), 'member', 'unlisted');
-      assert.equal(installRole(combo({ 'x-orchestra-proxy-auth': 'the-secret' }), USERS), 'member', 'no login');
+      // the public hostname (Funnel): no Tailscale identity exists; combo's password session vouches for its admin
+      assert.equal(installRole(combo({ 'x-orchestra-proxy-auth': 'the-secret' }), USERS), 'admin', 'Funnel: vouched admin session');
+      assert.equal(installRole(combo({ 'x-orchestra-proxy-auth': 'the-secret', 'x-orchestra-role': 'member' }), USERS), 'member', 'Funnel: vouched member session');
+      assert.equal(installRole(combo({ 'x-orchestra-proxy-auth': 'the-secret', 'x-orchestra-role': 'partner' }), USERS), 'member', 'Funnel: partner session');
+      assert.equal(installRole(combo({}), USERS), 'member', 'Funnel shape without the secret');
+      assert.equal(installRole(combo({ 'x-orchestra-proxy-auth': 'guess' }), USERS), 'member', 'Funnel shape, wrong secret');
+      assert.equal(installRole(combo({ 'x-orchestra-proxy-auth': 'the-secret' }, '100.64.0.9'), USERS), 'member', 'Funnel shape, not loopback');
       assert.equal(installRole(combo({ 'x-orchestra-proxy-auth': 'the-secret', 'x-orchestra-tailnet-login': 'sam@x.net', 'x-orchestra-role': 'member' }), USERS), 'member', 'combo says member');
       // forged: the login header without the secret, with a wrong secret, or from off the box
       assert.equal(installRole(combo({ 'x-orchestra-tailnet-login': 'sam@x.net' }), USERS), 'member', 'no secret');
