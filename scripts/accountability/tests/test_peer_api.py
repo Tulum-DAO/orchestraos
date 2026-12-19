@@ -1,0 +1,278 @@
+"""Register peer API (friday): scoped read/write of the obligations register.
+
+Written before the module (gm GO msg_1e194bac). The rules under test: no message text ever
+leaves (items.text, evidence.excerpt, card summaries), a commission dedupes exactly like
+intake/postcall sightings, a peer touches only rows it filed, unknown callers get nothing.
+"""
+import json
+import os
+import sqlite3
+import time
+
+import pytest
+
+from accountability import ledger
+
+SENTINEL = "ZZ-SENTINEL-BODY-7731"
+
+
+@pytest.fixture(autouse=True)
+def fence(tmp_path, monkeypatch):
+    """Live stores are never touched: register, approvals and the push channel all point at scratch."""
+    monkeypatch.setenv("ACCOUNTABILITY_DB", str(tmp_path / "acct" / "obligations.db"))
+    monkeypatch.setenv("APPROVAL_DB_PATH", str(tmp_path / "approvals.db"))
+    monkeypatch.setenv("NTFY_TOKEN_FILE", str(tmp_path / "no-such-ntfy-token"))
+    monkeypatch.setenv("REGISTER_PEER_AUDIT_LOG", str(tmp_path / "audit.log"))
+    assert "/.orchestra/state/accountability/" not in os.environ["ACCOUNTABILITY_DB"]
+    assert not os.path.exists(os.environ["NTFY_TOKEN_FILE"])
+
+
+@pytest.fixture
+def api():
+    from accountability import peer_api
+    return peer_api
+
+
+@pytest.fixture
+def store(tmp_path):
+    """A minimal intake store: two items with gists, one without, all carrying the sentinel body."""
+    p = str(tmp_path / "intake-store.db")
+    con = sqlite3.connect(p)
+    con.executescript("""
+      CREATE TABLE items (id TEXT PRIMARY KEY, source TEXT, thread TEXT, sender TEXT, from_me INTEGER,
+        ts INTEGER, text TEXT, url TEXT, meta TEXT, source_id TEXT, summary TEXT, due TEXT, ingested_at INTEGER);
+      CREATE TABLE classification (item_id TEXT, klass TEXT, confidence REAL, reason TEXT, stage TEXT,
+        card_eligible INTEGER, classified_at INTEGER);
+    """)
+    now = int(time.time())
+    rows = [("whatsapp:a", "whatsapp", "t1", "Dana", 0, now - 600, f"body {SENTINEL}", "Dana asks for the deck by Friday"),
+            ("imessage:b", "imessage", "t2", "Mom", 0, now - 1200, f"body {SENTINEL}", "Mom asks about Christmas plans"),
+            ("imessage:c", "imessage", "t3", "Sam", 0, now - 1800, f"body {SENTINEL}", None),
+            ("whatsapp:old", "whatsapp", "t4", "Old", 0, now - 3 * 86400, f"body {SENTINEL}", "too old to count")]
+    for r in rows:
+        con.execute("INSERT INTO items (id, source, thread, sender, from_me, ts, text, summary) VALUES (?,?,?,?,?,?,?,?)", r)
+    con.execute("INSERT INTO classification VALUES ('whatsapp:a','client',0.9,?, 'jev', 1, ?)", (f"reason {SENTINEL}", now))
+    con.commit(); con.close()
+    return p
+
+
+def _cards():
+    return [{"id": "apr_other", "from_agent": "pm-intentmagic", "status": "pending", "created_at": "2026-12-19T09:00:00Z",
+             "question": "Ship PR #94?", "summary": "Decide by: today · If no answer: wait · Cost of waiting: none"},
+            {"id": "apr_1", "from_agent": "intake-dev", "status": "pending", "created_at": "2026-12-19T10:00:00Z",
+             "question": "Dana: want an agent to draft the deck?",
+             "summary": f"Decide by: Mon Dec 21, 12:00 Tulum · If no answer: nothing is sent · Cost of waiting: Dana waits\n\nHe wrote: {SENTINEL}"}]
+
+
+def _seed_intake_row():
+    return ledger.record(person="Dana Reyes", what="send Dana the pitch deck", direction="promised",
+                         source="message", source_ref="message:whatsapp:a", excerpt=f"I'll send it {SENTINEL}",
+                         offer="want an agent to draft the deck?", owning_agent="pm-dana")
+
+
+def _blob(x):
+    return json.dumps(x, default=str)
+
+
+# ---------------------------------------------------------------- 1. no message text leaves
+
+def test_no_message_text_in_any_read(api, store):
+    _seed_intake_row()
+    outs = [api.open_obligations("friday"),
+            api.pending_cards("friday", cards_reader=_cards),
+            api.ingest_summary("friday", hours=24, store_path=store),
+            api.check("friday", person="Dana Reyes", what="send Dana the pitch deck")]
+    for code, body in outs:
+        assert code == 200
+        assert SENTINEL not in _blob(body)
+
+
+def test_cards_carry_decide_by_and_default_not_the_summary(api):
+    seed = _seed_intake_row(); ledger.mark_offered(seed["id"], "apr_1")
+    code, body = api.pending_cards("friday", cards_reader=_cards)
+    assert [c["id"] for c in body["cards"]] == ["apr_1"]   # other projects' cards never show
+    c = body["cards"][0]
+    assert c["obligation_id"] == seed["id"]
+    assert c["decide_by"] == "Mon Dec 21, 12:00 Tulum"
+    assert c["default"] == "nothing is sent"
+    assert "summary" not in c
+
+
+def test_ingest_counts_and_says_how_many_have_no_gist(api, store):
+    code, body = api.ingest_summary("friday", hours=24, store_path=store)
+    assert body["counts"]["by_source"] == {"whatsapp": 1, "imessage": 2}
+    assert len(body["gists"]) == 2
+    assert body["without_summary"] == 1
+    assert "1 more without a summary" in body["note"]
+
+
+# ---------------------------------------------------------------- 2. dedupe like intake/postcall
+
+def test_commission_matching_an_intake_row_attaches_and_files_no_card(api):
+    seed = _seed_intake_row()
+    filed = []
+    code, body = api.commission("friday", {
+        "person": "Dana Reyes", "what": "send Dana the pitch deck", "direction": "promised", "kind": "work",
+        "owner_seat": "pm-dana", "decide_by": "Mon Dec 21, 12:00 Tulum", "default": "nothing happens",
+        "ref": "msg_f1"}, card_filer=lambda **kw: filed.append(kw) or "apr_x")
+    assert code == 200
+    assert body["id"] == seed["id"] and body["attached"] is True and body["card_id"] is None
+    assert filed == []
+    assert len(ledger.open_obligations()) == 1
+
+
+def test_same_ref_twice_is_one_row(api):
+    b = {"person": "Ann Lee", "what": "book the venue walk-through", "direction": "promised", "kind": "work",
+         "owner_seat": "gm", "decide_by": "Tue Dec 22, 12:00 Tulum", "default": "nothing happens", "ref": "msg_f2"}
+    c1, r1 = api.commission("friday", b, card_filer=lambda **kw: "apr_a")
+    c2, r2 = api.commission("friday", b, card_filer=lambda **kw: "apr_b")
+    assert r1["id"] == r2["id"]
+    assert len(ledger.open_obligations()) == 1
+
+
+def test_new_commission_files_one_card_from_the_caller_and_marks_offered(api):
+    filed = []
+    code, body = api.commission("friday", {
+        "person": "Ann Lee", "what": "book the venue walk-through", "direction": "promised", "kind": "work",
+        "owner_seat": "gm", "decide_by": "Tue Dec 22, 12:00 Tulum", "default": "nothing happens",
+        "ref": "msg_f3"}, card_filer=lambda **kw: filed.append(kw) or "apr_new")
+    assert code == 201 and body["card_id"] == "apr_new" and body["attached"] is False
+    assert len(filed) == 1 and filed[0]["from_agent"] == "friday"
+    assert filed[0]["summary"].startswith("Decide by: Tue Dec 22, 12:00 Tulum · If no answer: nothing happens")
+    row = ledger.get(body["id"])
+    assert row["status"] == "offered" and row["card_id"] == "apr_new" and row["owning_agent"] == "gm"
+    assert ledger.evidence(body["id"])[0]["source"] == "friday"
+
+
+def test_commission_rejects_missing_fields(api):
+    code, body = api.commission("friday", {"person": "Ann Lee", "what": "x"}, card_filer=lambda **kw: "apr_z")
+    assert code == 400 and "ref" in body["error"]
+
+
+# ---------------------------------------------------------------- 3. own rows only
+
+def test_status_on_a_row_friday_did_not_file_is_refused(api):
+    seed = _seed_intake_row()
+    code, body = api.set_status("friday", {"id": seed["id"], "status": "done", "note": "done"})
+    assert code == 403
+    assert ledger.get(seed["id"])["status"] == "open"
+
+
+def test_status_on_own_row_moves_it(api):
+    _, body = api.commission("friday", {
+        "person": "Ann Lee", "what": "book the venue walk-through", "direction": "promised", "kind": "work",
+        "owner_seat": "gm", "decide_by": "Tue Dec 22, 12:00 Tulum", "default": "nothing happens", "ref": "msg_f4"},
+        card_filer=lambda **kw: "apr_c")
+    code, _ = api.set_status("friday", {"id": body["id"], "status": "handed", "note": "gm has it"})
+    assert code == 200 and ledger.get(body["id"])["status"] == "handed"
+    code, _ = api.set_status("friday", {"id": body["id"], "status": "open", "note": ""})
+    assert code == 400
+
+
+# ---------------------------------------------------------------- 4. unknown callers
+
+@pytest.mark.parametrize("who", ["", "grok-bot", "gm", "intake-dev"])
+def test_unknown_principal_gets_403_everywhere(api, store, who):
+    calls = [lambda: api.open_obligations(who),
+             lambda: api.pending_cards(who, cards_reader=_cards),
+             lambda: api.ingest_summary(who, hours=24, store_path=store),
+             lambda: api.check(who, person="a", what="b"),
+             lambda: api.commission(who, {}, card_filer=lambda **kw: "apr"),
+             lambda: api.set_status(who, {"id": "obl_x", "status": "done"})]
+    for c in calls:
+        assert c()[0] == 403
+
+
+def test_every_call_is_audited_without_payload_text(api, store):
+    api.check("friday", person="Ann Lee", what=f"x {SENTINEL}")
+    log = open(os.environ["REGISTER_PEER_AUDIT_LOG"]).read()
+    assert "friday" in log and "check" in log and SENTINEL not in log
+
+
+# ---------------------------------------------------------------- revision 2 (review findings)
+
+def test_attaching_never_grants_ownership(api):
+    seed = _seed_intake_row()
+    api.commission("friday", {"person": "Dana Reyes", "what": "send Dana the pitch deck", "direction": "promised",
+                              "kind": "work", "owner_seat": "pm-dana", "decide_by": "Mon Dec 21, 12:00 Tulum",
+                              "default": "nothing happens", "ref": "msg_f5"}, card_filer=lambda **kw: "apr_q")
+    code, _ = api.set_status("friday", {"id": seed["id"], "status": "dropped", "note": ""})
+    assert code == 403 and ledger.get(seed["id"])["status"] == "open"
+
+
+def test_a_finished_match_is_not_absorbed(api):
+    seed = _seed_intake_row()
+    ledger.mark_delivered(seed["id"], "apr_res", result_ref="link"); ledger.mark_reply_offered(seed["id"])
+    code, body = api.commission("friday", {"person": "Dana Reyes", "what": "send Dana the pitch deck", "direction": "promised",
+                                           "kind": "work", "owner_seat": "pm-dana", "decide_by": "Mon Dec 21, 12:00 Tulum",
+                                           "default": "nothing happens", "ref": "msg_f6"}, card_filer=lambda **kw: "apr_n")
+    assert code == 201 and body["id"] != seed["id"] and body["prior"] == {"id": seed["id"], "status": "reply_offered"}
+
+
+def test_unknown_id_is_404(api):
+    assert api.set_status("friday", {"id": "obl_nope", "status": "done"})[0] == 404
+
+
+def test_card_is_filed_without_tmux_pane_as_node(api, monkeypatch):
+    monkeypatch.setenv("TMUX_PANE", "%9")
+    seen = {}
+    def fake_run(argv, env=None, **kw):
+        seen["argv"], seen["env"] = argv, env
+        class R: returncode = 0; stdout = "apr_live_1\n"; stderr = ""
+        return R()
+    monkeypatch.setattr(api.subprocess, "run", fake_run)
+    cid = api.file_card_live(from_agent="friday", question="q?", summary="Decide by: x · If no answer: y · Cost of waiting: z")
+    assert cid == "apr_live_1"
+    assert isinstance(seen["argv"], list) and "--from" in seen["argv"] and seen["argv"][seen["argv"].index("--from") + 1] == "friday"
+    assert seen["argv"][seen["argv"].index("--worker-kind") + 1] == "node"
+    assert "TMUX_PANE" not in seen["env"]
+
+
+def test_field_caps_and_bad_dates_are_400(api):
+    base = {"person": "Ann Lee", "what": "x" * 301, "direction": "promised", "kind": "work", "owner_seat": "gm",
+            "decide_by": "Tue Dec 22, 12:00 Tulum", "default": "nothing happens", "ref": "msg_f7"}
+    assert api.commission("friday", base, card_filer=lambda **kw: "apr")[0] == 400
+    base.update(what="book it", by_when="next-ish")
+    assert api.commission("friday", base, card_filer=lambda **kw: "apr")[0] == 400
+
+
+def test_new_cards_over_the_daily_cap_are_held_not_lost(api, monkeypatch):
+    monkeypatch.setattr(api, "CARDS_PER_DAY", 1)
+    mk = lambda r: {"person": f"P{r}", "what": f"task number {r} for the venue", "direction": "promised", "kind": "work",
+                    "owner_seat": "gm", "decide_by": "Tue Dec 22, 12:00 Tulum", "default": "nothing happens", "ref": f"msg_c{r}"}
+    c1, b1 = api.commission("friday", mk(1), card_filer=lambda **kw: "apr_1c")
+    c2, b2 = api.commission("friday", mk(2), card_filer=lambda **kw: "apr_2c")
+    assert b1["card_id"] == "apr_1c" and b2["card_id"] is None and "held" in b2["note"]
+    assert ledger.get(b2["id"])["status"] == "open"
+
+
+def test_reads_are_rate_limited(api, monkeypatch):
+    monkeypatch.setattr(api, "READS_PER_HOUR", 2)
+    assert api.check("friday", person="a", what="b")[0] == 200
+    assert api.check("friday", person="a", what="b")[0] == 200
+    assert api.check("friday", person="a", what="b")[0] == 429
+
+
+def test_card_filing_failure_leaves_a_held_row_not_a_lost_one(api):
+    def boom(**kw):
+        raise RuntimeError("approval store down")
+    code, body = api.commission("friday", {"person": "Ann Lee", "what": "book the venue walk-through", "direction": "promised",
+                                           "kind": "work", "owner_seat": "gm", "decide_by": "Tue Dec 22, 12:00 Tulum",
+                                           "default": "nothing happens", "ref": "msg_f8"}, card_filer=boom)
+    assert code == 201 and body["card_id"] is None and "held" in body["note"]
+    assert ledger.get(body["id"])["status"] == "open" and not ledger.get(body["id"])["card_id"]
+
+
+def test_a_recent_finished_match_is_not_absorbed(api):
+    """Inside the 14-day follow-up window find_match DOES return a finished row; commission must still
+    open a new row and only name the old one as prior."""
+    seed = ledger.record(person="Dana Reyes", what="send Dana the pitch deck", direction="promised",
+                         source="message", source_ref="message:whatsapp:r", ts=int(time.time()) - 3600,
+                         excerpt=f"I'll send it {SENTINEL}", offer="want an agent to draft the deck?", owning_agent="pm-dana")
+    ledger.mark_delivered(seed["id"], "apr_res2", result_ref="link")
+    code, body = api.commission("friday", {"person": "Dana Reyes", "what": "send Dana the pitch deck", "direction": "promised",
+                                           "kind": "work", "owner_seat": "pm-dana", "decide_by": "Mon Dec 21, 12:00 Tulum",
+                                           "default": "nothing happens", "ref": "msg_f9"}, card_filer=lambda **kw: "apr_r")
+    assert code == 201 and body["id"] != seed["id"] and body["attached"] is False
+    assert body["prior"] == {"id": seed["id"], "status": "delivered"}
+    assert len(ledger.evidence(seed["id"])) == 1
