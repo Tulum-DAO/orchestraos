@@ -28,7 +28,7 @@ def fence(tmp_path, monkeypatch):
     monkeypatch.setenv("POCKET_RECORDINGS_DIR", str(tmp_path / "pocket"))
     monkeypatch.setenv("PEER_API_DENYLIST", str(tmp_path / "denylist.txt"))
     assert "/.orchestra/state/accountability/" not in os.environ["ACCOUNTABILITY_DB"]
-    assert "/home/shaw/pocket-recordings" not in os.environ["POCKET_RECORDINGS_DIR"]
+    assert os.path.expanduser("~/pocket-recordings") != os.environ["POCKET_RECORDINGS_DIR"]
     assert not os.path.exists(os.environ["NTFY_TOKEN_FILE"])
     _recording(tmp_path, "2026-12-01-call", CALL_ID, "call-client")
     _recording(tmp_path, "2026-12-02-frag", FRAG_ID, "fragment")
