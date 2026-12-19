@@ -243,6 +243,8 @@ def _obligation_payload(call, ci, tz, match_key=None, offer_ok=True):
             "source": "postcall", "source_ref": f"{call.call_id}#{ci.key}", "ts": int(_epoch(call.created_at)),
             "excerpt": f'"{ci.quote}" ({ci.citation})', "sender": "You" if ci.owner == "shaw" else person,
             "label": f"Call: {call.title}", "by_when": by_when, "offer": offer,
+            # Provenance for peer_api's excerpt rule (gm msg_53488c41): Pocket's own category; none stays NULL.
+            "source_category": None if call.category == "uncategorized" else call.category,
             "owning_agent": ci.seat if offer else None, "match_key": match_key,
             **({"any_person": True} if unknown else {}),
             "dispatch": {"key": ci.key, "seat": ci.seat, "agent_work": ci.agent_work, "route": ci.route,

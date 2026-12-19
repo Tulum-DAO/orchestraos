@@ -81,12 +81,18 @@ message or transcript text. Its readers, and no others:
 Still excluded from every reader other than the owner's own cards until the owner lifts them: anything
 under the private-app marker, voice-assistant calls, and personal post-call recordings.
 
+A personal post-call recording is a test on the stored value: an evidence row with `source='postcall'`
+whose `source_category` is not a call category, that is `fragment`, `media`, `ad`, or NULL (Pocket gave
+none). Pocket's meta.json has no "personal" category: the values seen are call-external, call-internal,
+call-prospect, call-client, pitch-inbound, fragment, media, ad and none. Postcall writes every row as
+`kind='work'`, so `kind` cannot carry it.
+
 ## Schema
 
 `obligations(id, person, person_key, what, direction promised|asked|owed, kind, by_when, owning_agent, offer, status,
 card_id, result_card_id, result_ref, last_reminded_at, created_at, updated_at)` (a register made
 before `owed` is rebuilt in place on first connect, keeping every row and column);
-`evidence(obligation_id, source, source_ref UNIQUE, sender, label, ts, excerpt, added_at)`;
+`evidence(obligation_id, source, source_ref UNIQUE, sender, label, ts, excerpt, added_at, source_category)`;
 `attach_log(obligation_id, source, source_ref, method explicit|similarity, score, at)`.
 
 ## Return contract (binding fleet-wide, gm 2026-12-01)

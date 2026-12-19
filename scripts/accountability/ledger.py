@@ -23,7 +23,9 @@ Nothing here acts as the owner.
 Privacy: `what` / `offer` are short paraphrases any reader may show. `evidence.excerpt` holds the
 real message or transcript text for the owner's own card, the brief handed to the agent he said yes to,
 and friday's read-only peer API (the owner's answer 2026-12-19: friday reads everything, excerpts capped at
-2,000 chars). No other reader quotes it.
+2,000 chars). No other reader quotes it. Excluded from every reader but the owner's own cards: anything
+under the private-app marker, voice-assistant calls, and personal post-call recordings (`source='postcall'`
+evidence whose `source_category` is fragment / media / ad / NULL; docs/DESIGN_obligations-ledger.md Privacy).
 The file is 0600 in a 0700 directory. Paths are read from the environment at call time.
 """
 from __future__ import annotations
@@ -94,7 +96,8 @@ CREATE TABLE IF NOT EXISTS evidence (
   label         TEXT,
   ts            INTEGER,
   excerpt       TEXT,
-  added_at      INTEGER NOT NULL
+  added_at      INTEGER NOT NULL,
+  source_category TEXT
 );
 CREATE TABLE IF NOT EXISTS attach_log (
   id            INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -136,8 +139,21 @@ def connect(path: Optional[str] = None) -> sqlite3.Connection:
         con.execute("ALTER TABLE obligations ADD COLUMN last_reminded_at INTEGER")
     if "event" not in have:
         con.execute("ALTER TABLE obligations ADD COLUMN event INTEGER NOT NULL DEFAULT 0")
+    if "source_category" not in {r[1] for r in con.execute("PRAGMA table_info(evidence)")}:
+        _add_column(con, "evidence", "source_category", "TEXT")
     _widen_direction(con)
     return con
+
+
+def _add_column(con: sqlite3.Connection, table: str, column: str, decl: str) -> None:
+    """ALTER TABLE ADD COLUMN that a concurrent first connect may have won: intake, postcall,
+    client_brief and friday's peer API all open this file, so two of them can both see the column
+    missing. The loser's "duplicate column name" is the column being there."""
+    try:
+        con.execute(f"ALTER TABLE {table} ADD COLUMN {column} {decl}")
+    except sqlite3.OperationalError as e:
+        if "duplicate column name" not in str(e):
+            raise
 
 
 def _widen_direction(con: sqlite3.Connection) -> None:
@@ -279,7 +295,8 @@ def record(*, person: str, what: str, direction: str, source: str, source_ref: s
            owning_agent: Optional[str] = None, offer: Optional[str] = None,
            match_id: Optional[str] = None, now: Optional[int] = None,
            path: Optional[str] = None, similar: bool = True,
-           replace_person: bool = False, event: bool = False) -> Dict[str, Any]:
+           replace_person: bool = False, event: bool = False,
+           source_category: Optional[str] = None) -> Dict[str, Any]:
     """Record one sighting of an obligation. Returns {"id", "attached", "new_evidence"}.
 
     The same `source_ref` twice is a no-op. A sighting that matches an open row (explicit
@@ -287,7 +304,9 @@ def record(*, person: str, what: str, direction: str, source: str, source_ref: s
     logged in attach_log; otherwise it becomes a new row. `similar=False` skips the same-person
     fallback: the caller already chose (`match_id` or a new row). Attaching replaces
     `UNKNOWN_PERSON` when this sighting names someone, and `person_key` follows. A real name
-    stays unless `replace_person` (the caller is the authority for that counterpart)."""
+    stays unless `replace_person` (the caller is the authority for that counterpart).
+    `source_category` is the source recording's category (postcall: Pocket's meta.json value) and is
+    stored on this sighting's evidence row only; message sources pass nothing (NULL)."""
     if direction not in DIRECTIONS:
         raise ValueError(f"direction must be one of {DIRECTIONS}, not {direction!r}")
     if direction == "owed":
@@ -346,8 +365,9 @@ def record(*, person: str, what: str, direction: str, source: str, source_ref: s
                             " VALUES (?,?,?,?,?,?)", (oid, source, source_ref, method, score, now))
                 attached = True
             con.execute("INSERT INTO evidence (obligation_id, source, source_ref, sender, label, ts,"
-                        " excerpt, added_at) VALUES (?,?,?,?,?,?,?,?)",
-                        (oid, source, source_ref, sender or person, label, ts, excerpt or "", now))
+                        " excerpt, added_at, source_category) VALUES (?,?,?,?,?,?,?,?,?)",
+                        (oid, source, source_ref, sender or person, label, ts, excerpt or "", now,
+                         source_category))
         return {"id": oid, "attached": attached, "new_evidence": True}
     finally:
         con.close()
@@ -570,10 +590,13 @@ def _card_rank(row: Dict[str, Any]):
 
 
 def evidence(oid: str, path: Optional[str] = None) -> List[Dict[str, Any]]:
-    """Card-filer only: includes the real excerpt."""
+    """Every sighting of a row, with the real excerpt and its `source_category` (the source recording's
+    category; NULL for message sources). Readers: the owner's own cards, the brief handed to the agent on
+    a yes, and friday's read-only peer API, which filters personal post-call recordings on the stored
+    `source_category` (module docstring, Privacy). No other reader quotes the excerpt."""
     con = connect(path)
     try:
-        rows = con.execute("SELECT source, source_ref, sender, label, ts, excerpt FROM evidence"
+        rows = con.execute("SELECT source, source_ref, sender, label, ts, excerpt, source_category FROM evidence"
                            " WHERE obligation_id=? ORDER BY COALESCE(ts, added_at), id", (oid,))
         return [dict(r) for r in rows]
     finally:
