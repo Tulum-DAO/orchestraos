@@ -79,8 +79,8 @@ def _cards():
 
 
 def _seed(source="intake:whatsapp", ref="intake:whatsapp:a", excerpt=None, sender="Dana", what="send Dana the deck",
-          person="Dana Reyes"):
-    return ledger.record(person=person, what=what, direction="promised", source=source, source_ref=ref,
+          person="Dana Reyes", category=None):
+    return ledger.record(source_category=category, person=person, what=what, direction="promised", source=source, source_ref=ref,
                          excerpt=excerpt if excerpt is not None else f"I'll send it {SENTINEL}", sender=sender,
                          label="Call: secret title" if source.startswith("postcall") else None)
 
@@ -135,23 +135,26 @@ def test_contact_shaped_sender_is_dropped(api):
 
 
 def test_postcall_call_excerpt_released_fragment_withheld(api):
-    call = _seed(source="postcall", ref=f"pocket:{CALL_ID}#src_1", excerpt=f"call words {SENTINEL}", what="book the call")
+    call = _seed(source="postcall", ref=f"pocket:{CALL_ID}#src_1", excerpt=f"call words {SENTINEL}", what="book the call",
+                 category="call-client")
     frag = _seed(source="postcall", ref=f"pocket:{FRAG_ID}#src_1", excerpt=f"private words {SENTINEL}", what="think about it",
-                 person="Lee Park")
+                 person="Lee Park", category="fragment")
     ec = api.obligation("friday", call["id"])[1]["obligation"]["evidence"][0]
     ef = api.obligation("friday", frag["id"])[1]["obligation"]["evidence"][0]
     assert SENTINEL in ec["excerpt"]
     assert ef["excerpt_withheld"] is True and "excerpt" not in ef and "label" not in ef
 
 
-def test_unknown_recording_is_withheld(api):
-    seed = _seed(source="postcall", ref="pocket:99999999-9999-4999-8999-999999999999#src_1", what="unknown rec")
+def test_unstamped_recording_is_withheld(api):
+    seed = _seed(source="postcall", ref="pocket:99999999-9999-4999-8999-999999999999#src_1", what="unknown rec",
+                 category=None)
     ev = api.obligation("friday", seed["id"])[1]["obligation"]["evidence"][0]
     assert ev["excerpt_withheld"] is True
 
 
 def test_recategorised_call_drops_at_once(api, tmp_path):
-    seed = _seed(source="postcall", ref=f"pocket:{CALL_ID}#src_1", what="book the call")
+    """Live half of the stricter rule: the stamp still says call, the recording's meta.json now says fragment."""
+    seed = _seed(source="postcall", ref=f"pocket:{CALL_ID}#src_1", what="book the call", category="call-client")
     assert "excerpt" in api.obligation("friday", seed["id"])[1]["obligation"]["evidence"][0]
     time.sleep(0.01)
     meta = tmp_path / "pocket" / "2026-12-01-call" / "meta.json"
@@ -160,8 +163,27 @@ def test_recategorised_call_drops_at_once(api, tmp_path):
     assert api.obligation("friday", seed["id"])[1]["obligation"]["evidence"][0]["excerpt_withheld"] is True
 
 
+def test_stamped_call_with_no_live_recording_is_withheld(api):
+    """Live half, missing: a call stamp on a recording no folder carries stays withheld."""
+    seed = _seed(source="postcall", ref="pocket:99999999-9999-4999-8999-999999999999#src_1", what="gone rec",
+                 category="call-external")
+    assert api.obligation("friday", seed["id"])[1]["obligation"]["evidence"][0]["excerpt_withheld"] is True
+
+
+def test_non_call_stamp_on_live_call_recording_is_withheld(api):
+    """Stamp half: meta.json says call, the stamp says fragment; the stricter one wins."""
+    seed = _seed(source="postcall", ref=f"pocket:{CALL_ID}#src_2", what="stamp says no", category="fragment")
+    assert api.obligation("friday", seed["id"])[1]["obligation"]["evidence"][0]["excerpt_withheld"] is True
+
+
+def test_any_non_call_copy_is_withheld(api, tmp_path):
+    seed = _seed(source="postcall", ref=f"pocket:{CALL_ID}#src_3", what="two copies", category="call-client")
+    _recording(tmp_path, "2026-12-03-copy", CALL_ID, "media")
+    assert api.obligation("friday", seed["id"])[1]["obligation"]["evidence"][0]["excerpt_withheld"] is True
+
+
 def test_denylisted_call_is_withheld(api, tmp_path):
-    seed = _seed(source="postcall", ref=f"pocket:{CALL_ID}#src_1", what="book the call")
+    seed = _seed(source="postcall", ref=f"pocket:{CALL_ID}#src_1", what="book the call", category="call-client")
     (tmp_path / "denylist.txt").write_text(f"# owner said no\n{CALL_ID}\n")
     assert api.obligation("friday", seed["id"])[1]["obligation"]["evidence"][0]["excerpt_withheld"] is True
 
@@ -239,3 +261,12 @@ def test_full_reads_are_audited_as_text_without_text(api):
     lines = [json.loads(l) for l in open(os.environ["REGISTER_PEER_AUDIT_LOG"])]
     assert lines[-1]["text"] is True and lines[-1]["profile"] == "full"
     assert SENTINEL not in open(os.environ["REGISTER_PEER_AUDIT_LOG"]).read()
+
+
+@pytest.mark.parametrize("cat,released", [("call-external", True), ("call-client", True), ("pitch-inbound", True),
+                                          ("fragment", False), ("media", False), ("ad", False), (None, False)])
+def test_postcall_category_stamp_decides(api, cat, released):
+    seed = _seed(source="postcall", ref=f"pocket:{CALL_ID}#src_9", excerpt=f"w {SENTINEL}", what="cat check",
+                 category=cat)
+    ev = api.obligation("friday", seed["id"])[1]["obligation"]["evidence"][0]
+    assert ("excerpt" in ev) is released and (ev.get("excerpt_withheld") is True) is (not released)
