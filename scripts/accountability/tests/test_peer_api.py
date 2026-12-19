@@ -493,13 +493,22 @@ def test_status_calls_are_capped(api, monkeypatch):
 
 
 def test_dates_are_not_redacted_as_phones(api):
-    ledger.record(person="Bo Chan", what="meet 2026-12-21 10:00 or 19.12.2026, ring 555 010 0199",
+    ledger.record(person="Bo Chan", what="meet 2026-12-21 10:00 or 19.12.2026, ring 555 010 0199, 2026-12-22 555 123 4567",
                   direction="promised", source="message", source_ref="message:dt", excerpt="e")
     what = api.open_obligations("friday")[1]["obligations"][0]["what"]
     assert "2026-12-21 10:00" in what and "19.12.2026" in what and "555 010 0199" not in what
+    assert "555 123 4567" not in what
 
 
 def test_handed_on_a_row_friday_neither_filed_nor_carded_is_refused(api):
     seed = _seed_intake_row()
     code, _ = api.set_status("friday", {"id": seed["id"], "status": "handed"}, card_author=lambda cid: None)
     assert code == 403 and ledger.get(seed["id"])["status"] == "open"
+
+
+def test_resending_the_same_ref_never_re_cards_a_declined_row(api):
+    _, body = api.commission("friday", _body("msg_dec"), card_filer=lambda **kw: "apr_1")
+    ledger.mark_declined(body["id"])
+    filed = []
+    code, b2 = api.commission("friday", _body("msg_dec"), card_filer=lambda **kw: filed.append(kw) or "apr_2")
+    assert code == 200 and filed == [] and ledger.get(body["id"])["status"] == "declined"

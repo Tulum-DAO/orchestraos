@@ -211,7 +211,7 @@ def pending_cards(principal: str, cards_reader: Optional[Callable[[], List[Dict[
 
 def _is_phone(m: "re.Match") -> bool:
     t = m.group(0)
-    return sum(ch.isdigit() for ch in t) >= 7 and not _DATE.search(t)
+    return sum(ch.isdigit() for ch in _DATE.sub("", t)) >= 7
 
 
 def _has_contact(text: str) -> bool:
@@ -454,7 +454,8 @@ def commission(principal: str, body: Dict[str, Any], card_filer: Optional[Callab
     if seen:   # the same ref again: a no-op, except that a held row of ours retries its card
         row = ledger.get(seen[0]) or {}
         out = {"id": seen[0], "attached": first != principal, "card_id": row.get("card_id")}
-        if _needs_our_card(row):
+        held = row.get("status") == "open" and not row.get("card_id") and not row.get("offer")
+        if held:   # only a HELD card retries; a declined row is re-carded only by a NEW ref (the attach path)
             return _card_step(principal, seen[0], body, out, now, card_filer, source_ref,
                               expect_status=row["status"], expect_card=row.get("card_id"), card_closer=card_closer)
         return _done(principal, "commission", (200, out), [seen[0]])
