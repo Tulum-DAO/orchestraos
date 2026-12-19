@@ -310,6 +310,8 @@ def test_audit_records_the_id_and_never_the_text(world):
          ["**SPEAKER_00** _[00:01]_", SENTINEL])
     assert api.pull("friday", rid, mode="full")[0] == 200
     assert api.find("friday", person="Nobody Example", topic=SENTINEL)[0] == 200
+    found = api.find("friday", topic=SENTINEL)
+    assert found[0] == 200 and [r["recording_id"] for r in found[1]["results"]] == [rid]
     log = world["audit"].read_text()
     assert rid in log
     assert SENTINEL not in log
