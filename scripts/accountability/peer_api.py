@@ -167,37 +167,26 @@ def _budget_note(budget: _Budget) -> str:
     return "response text budget reached: later entries carry metadata only" if budget.cut else ""
 
 
-_RECORDINGS: Dict[str, Tuple[float, Optional[str], Optional[str]]] = {}   # meta path -> (mtime, id, category)
-
-
 def _recording_categories() -> Dict[str, List[Optional[str]]]:
-    """recording id -> the category of every folder carrying it. Each meta.json is re-read when its own mtime
-    changes, so a recategorised call drops out on the next call."""
+    """Lowercased recording id -> the category of every folder carrying it. Every meta.json is re-read on every
+    call (797 small files, ~30 ms), so a recategorise drops out on the next read even when a sync or copy kept
+    the old mtime. An unreadable or malformed meta.json, or a non-string id or category, counts as no category."""
     root = os.path.expanduser(os.environ.get("POCKET_RECORDINGS_DIR") or DEFAULT_POCKET_DIR)
-    seen, out = set(), {}
+    out: Dict[str, List[Optional[str]]] = {}
     try:
         entries = list(os.scandir(root))
     except OSError:
         return {}
     for e in entries:
-        meta = os.path.join(e.path, "meta.json")
         try:
-            mtime = os.stat(meta).st_mtime
-        except OSError:
+            with open(os.path.join(e.path, "meta.json")) as f:
+                m = json.load(f)
+        except (OSError, ValueError):
             continue
-        seen.add(meta)
-        hit = _RECORDINGS.get(meta)
-        if hit is None or hit[0] != mtime:
-            try:
-                m = json.load(open(meta))
-                hit = (mtime, m.get("recording_id"), m.get("category"))
-            except (OSError, ValueError):
-                hit = (mtime, None, None)
-            _RECORDINGS[meta] = hit
-        if hit[1]:
-            out.setdefault(hit[1], []).append(hit[2])
-    for gone in set(_RECORDINGS) - seen:
-        del _RECORDINGS[gone]
+        if not isinstance(m, dict) or not isinstance(m.get("recording_id"), str) or not m["recording_id"].strip():
+            continue
+        cat = m.get("category")
+        out.setdefault(m["recording_id"].strip().lower(), []).append(cat if isinstance(cat, str) else None)
     return out
 
 
@@ -210,7 +199,7 @@ def _denylist() -> set:
 
 
 def _served_category(c: Optional[str]) -> bool:
-    return bool(c) and (c.startswith("call-") or c in SERVED_CATEGORIES)
+    return isinstance(c, str) and bool(c) and (c.startswith("call-") or c in SERVED_CATEGORIES)
 
 
 def _recording_served(source_ref: str, category: Optional[str], cats: Dict[str, List[Optional[str]]],
@@ -223,7 +212,7 @@ def _recording_served(source_ref: str, category: Optional[str], cats: Dict[str, 
     if not m or not _served_category(category):
         return False
     rid = m.group(1).lower()
-    copies = cats.get(rid) or cats.get(m.group(1))
+    copies = cats.get(rid)
     return bool(copies) and rid not in deny and all(_served_category(c) for c in copies)
 
 

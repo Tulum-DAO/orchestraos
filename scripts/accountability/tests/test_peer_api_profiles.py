@@ -270,3 +270,55 @@ def test_postcall_category_stamp_decides(api, cat, released):
                  category=cat)
     ev = api.obligation("friday", seed["id"])[1]["obligation"]["evidence"][0]
     assert ("excerpt" in ev) is released and (ev.get("excerpt_withheld") is True) is (not released)
+
+
+# ---------------------------------------------------------------- code review (PR #966)
+
+UPPER_ID = "AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA"
+
+
+def test_copies_that_differ_only_in_id_case_are_one_recording(api, tmp_path):
+    _recording(tmp_path, "lower-call", UPPER_ID.lower(), "call-client")
+    _recording(tmp_path, "upper-frag", UPPER_ID, "fragment")
+    s = _seed(source="postcall", ref=f"pocket:{UPPER_ID}#src_1", excerpt=f"w {SENTINEL}", what="case split",
+              category="call-client")
+    ev = api.obligation("friday", s["id"])[1]["obligation"]["evidence"][0]
+    assert ev.get("excerpt_withheld") is True and SENTINEL not in json.dumps(ev)
+
+
+def test_a_recategorise_that_keeps_the_mtime_still_drops_at_once(api, tmp_path):
+    s = _seed(source="postcall", ref=f"pocket:{CALL_ID}#src_1", what="mtime kept", category="call-client")
+    assert "excerpt" in api.obligation("friday", s["id"])[1]["obligation"]["evidence"][0]
+    meta = tmp_path / "pocket" / "2026-12-01-call" / "meta.json"
+    st = os.stat(meta)
+    m = json.loads(meta.read_text()); m["category"] = "fragment-xx"; meta.write_text(json.dumps(m))   # same length as call-client
+    os.utime(meta, ns=(st.st_atime_ns, st.st_mtime_ns))
+    assert api.obligation("friday", s["id"])[1]["obligation"]["evidence"][0].get("excerpt_withheld") is True
+
+
+@pytest.mark.parametrize("content", ["[]", '"x"', '{"recording_id": 7}', '{"recording_id": "%s", "category": 5}' % CALL_ID])
+def test_a_malformed_meta_json_fails_closed_without_breaking_reads(api, tmp_path, content):
+    d = tmp_path / "pocket" / "weird"; d.mkdir(parents=True)
+    (d / "meta.json").write_text(content)
+    s = _seed(source="postcall", ref=f"pocket:{CALL_ID}#src_1", what="malformed", category="call-client")
+    code, body = api.obligation("friday", s["id"])
+    assert code == 200
+    ev = body["obligation"]["evidence"][0]
+    if "category" in content:   # a second copy of the call with a non-string category withholds it
+        assert ev.get("excerpt_withheld") is True
+    else:
+        assert "excerpt" in ev
+
+
+def test_card_summaries_spend_the_response_budget(api, monkeypatch):
+    monkeypatch.setattr(api, "RESPONSE_BUDGET", 120)
+    code, body = api.pending_cards("friday", cards_reader=_cards)
+    shown = sum(len(c.get("summary", "")) for c in body["cards"])
+    assert 0 < shown <= 120 and any("summary" not in c for c in body["cards"]) and "budget" in body["note"]
+
+
+def test_ingest_items_spend_the_response_budget(api, store, monkeypatch):
+    monkeypatch.setattr(api, "RESPONSE_BUDGET", 100)
+    code, body = api.ingest_summary("friday", hours=24, store_path=store)
+    shown = sum(len(i.get("text", "")) for i in body["items"])
+    assert 0 < shown <= 100 and any("text" not in i for i in body["items"]) and "budget" in body["note"]
