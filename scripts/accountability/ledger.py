@@ -390,6 +390,23 @@ def mark_offered(oid: str, card_id: str, path: Optional[str] = None) -> None:
     _set(oid, path, status="offered", card_id=card_id)
 
 
+def mark_offered_if(oid: str, card_id: str, *, offer: str, owning_agent: str,
+                    expect_status: str = "open", expect_card: Optional[str] = None,
+                    path: Optional[str] = None) -> bool:
+    """Link a card ONLY if the row is still in the state the card was filed for (default: open, no
+    card). False when another filer got there first or the row moved: the caller retires its card."""
+    con = connect(path)
+    try:
+        with con:
+            n = con.execute("UPDATE obligations SET offer=?, owning_agent=?, card_id=?, status='offered',"
+                            " updated_at=? WHERE id=? AND status=? AND card_id IS ?",
+                            (offer, owning_agent, card_id, int(time.time()), oid, expect_status,
+                             expect_card)).rowcount
+        return n == 1
+    finally:
+        con.close()
+
+
 def mark_declined(oid: str, path: Optional[str] = None) -> None:
     _set(oid, path, status="declined")
 

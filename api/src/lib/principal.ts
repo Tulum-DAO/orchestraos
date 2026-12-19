@@ -120,11 +120,14 @@ export function tailscaleLogin(req: Request): string | null {
  * The caller's role on this INSTALL (Settings: Everyone rows are admin-only). Separate from `role` above, which
  * drives tenant scoping: a member must keep seeing every agent, only the install-wide settings are locked.
  *   trusted proxy  -> its asserted role ('admin' or not; absent is never admin)
+ *   combo-proxy    -> a verified vouch (secret, loopback) whose combo role is admin: with a tailnet login stamped,
+ *                     that login's role in tailscale-users; with none (the public hostname), admin
  *   otherwise      -> the Tailscale login's role in tailscale-users (a listed login with no role = admin); a login
  *                     not in the file, or a request with no login at all, is a member ("Always
  *                     member"). No exception for local callers: nothing in this repo calls an admin-gated route
  *                     (PUT /api/settings/*, PUT /api/agents/:id/takes-calls, PUT /api/arturo/ptt/voice without an
- *                     agent) except the dashboard, which always arrives through Serve with a login.
+ *                     agent) except the dashboard, which arrives through Serve with a login, or through combo
+ *                     (above) on the public hostname, where combo admits only a password session without one.
  */
 export function installRole(req: Request, users?: TailscaleUser[]): InstallRole {
   if (trustsIdentityHeaders()) return principal(req)?.role === 'admin' ? 'admin' : 'member';
@@ -132,11 +135,17 @@ export function installRole(req: Request, users?: TailscaleUser[]): InstallRole 
   if (login) return tailscaleRole(login, users ?? tailscaleUsers());
   // The combo-proxy path (2026-11-21: the owner read as member there): combo authenticates the tailnet caller and
   // stamps x-orchestra-tailnet-login with its shared secret. Only a request whose secret verifies (lib/combo-vouch.ts,
-  // loopback, timing-safe) and whose combo role is admin counts, and then only for a login listed as admin in
-  // tailscale-users. A bare or forged header without the secret stays a member.
-  const comboLogin = comboProxyAdmin(req) ? header(req, 'x-orchestra-tailnet-login').toLowerCase() : '';
-  if (comboLogin && tailscaleRole(comboLogin, users ?? tailscaleUsers()) === 'admin') return 'admin';
-  return 'member';
+  // loopback, timing-safe) and whose combo role is admin counts. A stamped tailnet login must then be listed as admin
+  // in tailscale-users; with none stamped (the public hostname) see below. A bare or forged header without the secret
+  // stays a member.
+  if (!comboProxyAdmin(req)) return 'member';
+  const comboLogin = header(req, 'x-orchestra-tailnet-login').toLowerCase();
+  if (comboLogin) return tailscaleRole(comboLogin, users ?? tailscaleUsers()) === 'admin' ? 'admin' : 'member';
+  // The public hostname (Funnel) carries no Tailscale identity at all (2026-12-19: the owner read as member on his
+  // phone there, and "Connect Claude" told him to ask an admin). Combo signed him in with his own password session and
+  // vouches for it with the shared secret: a verified vouch whose combo role is admin is the owner's word, never a
+  // client header (a bare or forged role without the secret stays a member, above).
+  return 'admin';
 }
 
 /** Who to name in "Changed by …": the Tailscale login when there is one, else the principal. */
