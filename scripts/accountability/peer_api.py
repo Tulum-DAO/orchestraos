@@ -20,7 +20,9 @@ files no card, unless nobody was ever offered that row or the owner declined it 
 explicit commission cards it now. Unlike a sighting, a finished match is never absorbed as a follow-up (an
 explicit new ask is new work): the new row names it as `prior`. A new row is recorded
 with no offer, so the intake cron's needing_card cannot card it, then its card is filed --from the
-principal, then one write marks it offered. A peer moves only rows whose FIRST evidence is its own.
+principal, then one conditional write marks it offered. A peer moves rows whose FIRST evidence is its own;
+on a row someone else logged that its commission carded, it may only mark the row handed (closing it is the
+owner's call). Contract: register-peer-api-spec.md revision 3.
 """
 from __future__ import annotations
 
@@ -48,6 +50,7 @@ OBLIGATION_FIELDS = ("id", "person", "what", "direction", "kind", "by_when", "st
 CARD_FIELDS = ("id", "from_agent", "question", "created_at")
 READ_FNS = ("open_obligations", "pending_cards", "ingest_summary", "check", "obligation", "item")
 COMMISSIONS_PER_DAY = 100
+SET_STATUS_PER_DAY = 300
 FINAL_STATUSES = ("done", "dropped")
 AUDIT_TAIL_BYTES = 2_000_000
 READ_PROFILE = MappingProxyType({"friday": "full"})
@@ -67,7 +70,7 @@ _SEAT = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
 _OBL_ID = re.compile(r"^obl_[0-9a-f]{12}$")
 _EMAIL = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
 _PHONEISH = re.compile(r"\+?\d[\d\s().-]{5,}\d")
-_DATE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_DATE = re.compile(r"\d{4}-\d{2}-\d{2}|\b\d{1,2}[./]\d{1,2}[./]\d{4}\b")
 _POCKET_REF = re.compile(r"^pocket:([0-9a-fA-F-]{36})")
 _HEAD = re.compile(r"^Decide by:\s*(?P<by>.*?)\s*·\s*If no answer:\s*(?P<default>.*?)\s*(?:·|$)")
 
@@ -406,7 +409,7 @@ def pending_cards(principal: str, cards_reader: Optional[Callable[[], List[Dict[
 
 def _is_phone(m: "re.Match") -> bool:
     t = m.group(0)
-    return sum(ch.isdigit() for ch in t) >= 7 and not _DATE.match(t.strip())
+    return sum(ch.isdigit() for ch in t) >= 7 and not _DATE.search(t)
 
 
 def _has_contact(text: str) -> bool:
@@ -619,9 +622,27 @@ def _offer_if(oid: str, offer: str, seat: str, cid: str, expect_status: str = "o
         con.close()
 
 
+def _log_replaced_card(oid: str, principal: str, old_card: str) -> None:
+    con = ledger.connect()
+    try:
+        with con:
+            con.execute("INSERT INTO attach_log (obligation_id, source, source_ref, method, score, at)"
+                        " VALUES (?,?,?,?,NULL,?)", (oid, principal, f"card:{old_card}", "recard", int(time.time())))
+    finally:
+        con.close()
+
+
+def _needs_our_card(row: Dict[str, Any]) -> bool:
+    """Open with no offer and no card (nobody was ever offered it), or declined (the owner's explicit
+    commission now overrides his earlier no)."""
+    return ((row.get("status") == "open" and not row.get("card_id") and not row.get("offer"))
+            or row.get("status") == "declined")
+
+
 def _card_step(principal: str, oid: str, body: Dict[str, Any], out: Dict[str, Any], now: int,
                card_filer: Optional[Callable[..., str]], source_ref: str, expect_status: str = "open",
-               expect_card: Optional[str] = None) -> Result:
+               expect_card: Optional[str] = None,
+               card_closer: Optional[Callable[[str, str, str], bool]] = None) -> Result:
     """File the row's card --from the peer, then mark it offered. Held (row open, no card) on the daily cap
     or a filing failure; a retry of the same ref re-runs this step, and the same op_key makes approval.py
     hand back the card it already filed."""
@@ -648,13 +669,21 @@ def _card_step(principal: str, oid: str, body: Dict[str, Any], out: Dict[str, An
     except Exception:
         linked = False
     out["card_id"] = cid
-    if not linked:
-        out["note"] = "card filed but the row changed meanwhile and was not linked to it"
+    if not linked:   # someone else carded it meanwhile: take ours back off the owner's surface
+        out["note"] = "card filed but the row changed meanwhile; our card was withdrawn"
+        try:
+            out["card_closed"] = bool((card_closer or _close_card_live)(cid, principal,
+                                                                         "superseded: the row was carded meanwhile"))
+        except Exception:
+            out["card_closed"] = False
         return _done(principal, "commission", (409, out), [oid, cid], card=True)
+    if expect_card:   # a declined row re-carded: keep the replaced card findable in the attach log
+        _log_replaced_card(oid, principal, expect_card)
     return _done(principal, "commission", (201, out), [oid, cid], card=True)
 
 
-def commission(principal: str, body: Dict[str, Any], card_filer: Optional[Callable[..., str]] = None) -> Result:
+def commission(principal: str, body: Dict[str, Any], card_filer: Optional[Callable[..., str]] = None,
+               card_closer: Optional[Callable[[str, str, str], bool]] = None) -> Result:
     """File a commission Shaw gave the peer. Returns {"id", "attached", "card_id"} (+ "prior", "note")."""
     denied = _gate(principal, "commission")
     if denied:
@@ -680,10 +709,10 @@ def commission(principal: str, body: Dict[str, Any], card_filer: Optional[Callab
         con.close()
     if seen:   # the same ref again: a no-op, except that a held row of ours retries its card
         row = ledger.get(seen[0]) or {}
-        out = {"id": seen[0], "attached": False, "card_id": row.get("card_id")}
-        if (first == principal and row.get("status") == "open" and not row.get("card_id")
-                and not row.get("offer")):
-            return _card_step(principal, seen[0], body, out, now, card_filer, source_ref)
+        out = {"id": seen[0], "attached": first != principal, "card_id": row.get("card_id")}
+        if _needs_our_card(row):
+            return _card_step(principal, seen[0], body, out, now, card_filer, source_ref,
+                              expect_status=row["status"], expect_card=row.get("card_id"), card_closer=card_closer)
         return _done(principal, "commission", (200, out), [seen[0]])
     common = dict(person=person, what=what, direction=direction, source=principal, source_ref=source_ref,
                   ts=now, label=f"commissioned via {principal}", kind=body["kind"], by_when=body.get("by_when"))
@@ -696,17 +725,16 @@ def commission(principal: str, body: Dict[str, Any], card_filer: Optional[Callab
     oid = res["id"]
     if res["attached"]:
         row = ledger.get(oid) or {}
-        uncarded = row.get("status") == "open" and not row.get("card_id") and not row.get("offer")
-        if not (uncarded or row.get("status") == "declined"):   # someone is already on it, or its card is out
+        if not _needs_our_card(row):   # someone is already on it, or its card is out
             return _done(principal, "commission", (200, {"id": oid, "attached": True, "card_id": None}), [oid])
         # Nobody was ever offered this row, or the owner said no earlier: his explicit commission cards it now.
         out = {"id": oid, "attached": True, "card_id": None}
         return _card_step(principal, oid, body, out, now, card_filer, source_ref,
-                          expect_status=row["status"], expect_card=row.get("card_id"))
+                          expect_status=row["status"], expect_card=row.get("card_id"), card_closer=card_closer)
     out: Dict[str, Any] = {"id": oid, "attached": False, "card_id": None}
     if prior:
         out["prior"] = prior
-    return _card_step(principal, oid, body, out, now, card_filer, source_ref)
+    return _card_step(principal, oid, body, out, now, card_filer, source_ref, card_closer=card_closer)
 
 
 def _card_author_live(card_id: str) -> Optional[str]:
@@ -733,11 +761,15 @@ def _close_card_live(card_id: str, principal: str, reason: str) -> bool:
 
 def set_status(principal: str, body: Dict[str, Any], card_author: Optional[Callable[[str], Optional[str]]] = None,
                card_closer: Optional[Callable[[str, str, str], bool]] = None) -> Result:
-    """Move a row the peer filed (its FIRST evidence is the peer's). An attach never grants this.
-    The note is accepted for the caller's record and stored nowhere a read returns."""
+    """Move a row the peer filed (its FIRST evidence is the peer's): handed, done or dropped. On a row someone
+    else logged that the peer's commission carded (its evidence on the row AND it authored the current card),
+    only handed. An attach alone never grants anything. The note is accepted and stored nowhere a read
+    returns."""
     denied = _gate(principal, "set_status")
     if denied:
         return denied
+    if _audit_count(principal, int(time.time()) - 86400, ("set_status",)) >= SET_STATUS_PER_DAY:
+        return _done(principal, "set_status", (429, {"error": f"over {SET_STATUS_PER_DAY} status calls per day"}))
     body = body if isinstance(body, dict) else {}
     oid, status = body.get("id"), body.get("status")
     if not isinstance(oid, str) or not _OBL_ID.match(oid):   # checked before the id can reach the audit log
@@ -765,6 +797,8 @@ def set_status(principal: str, body: Dict[str, Any], card_author: Optional[Calla
         or (own_evidence and (card_author or _card_author_live)(row["card_id"]) == principal))
     if first != principal and not mine_card:
         return _done(principal, "set_status", (403, {"error": "only rows you filed"}), [oid])
+    if first != principal and status != "handed":   # a row intake/postcall logged is the owner's to close
+        return _done(principal, "set_status", (403, {"error": "only handed on a row you did not file"}), [oid])
     if row["status"] in FINAL_STATUSES:
         return _done(principal, "set_status", (409, {"error": f"the row is already {row['status']}"}), [oid])
     PEER_STATUSES[status](oid)
