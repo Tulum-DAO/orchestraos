@@ -23,9 +23,14 @@ with no offer, so the intake cron's needing_card cannot card it, then its card i
 principal, then one conditional write marks it offered. A peer moves rows whose FIRST evidence is its own;
 on a row someone else logged that its commission carded, it may only mark the row handed (closing it is the
 owner's call). Contract: register-peer-api-spec.md revision 3.
+
+Phase 1b (decide, obligation_action, card; DECIDERS only): see the section at the end of this module.
 """
 from __future__ import annotations
 
+import contextlib
+import fcntl
+import hashlib
 import json
 import os
 import re
@@ -33,6 +38,7 @@ import sqlite3
 import subprocess
 import sys
 import time
+from datetime import datetime
 from types import MappingProxyType
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -41,6 +47,7 @@ from accountability import ledger
 PEERS = frozenset({"friday"})
 READS_PER_HOUR = 120
 CARDS_PER_DAY = 25
+CARD_FNS = ("commission", "card")   # one daily card budget: commission cards and decision cards
 CAPS = {"person": 80, "what": 300, "default": 200, "decide_by": 60, "note": 300, "cost": 200,
         "ref": 120, "owner_seat": 64}
 COMMISSION_REQUIRED = ("person", "what", "direction", "kind", "owner_seat", "decide_by", "default", "ref")
@@ -65,6 +72,8 @@ DEFAULT_DENYLIST = "~/.orchestra/state/peer-api/recording-denylist.txt"
 GIST_LIMIT = 200
 DEFAULT_AUDIT_LOG = "~/.orchestra/logs/register-peer-api.log"
 DEFAULT_INTAKE_STORE = "~/.orchestra/state/message-intake/intake-store.db"
+DEFAULT_STATE_DIR = "~/.orchestra/state/peer-api"
+DEFAULT_REGISTRY_DB = "~/.orchestra/state/orchestra-registry.db"
 APPROVAL = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "approval.py")
 
 _SEAT = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
@@ -86,9 +95,10 @@ def _audit_path() -> str:
 
 def _audit(principal: str, fn: str, status: int, ids: Optional[List[str]] = None, card: bool = False,
            text: bool = False, mode: Optional[str] = None, span: Optional[Dict[str, Any]] = None,
-           filters: Optional[List[str]] = None) -> None:
+           filters: Optional[List[str]] = None, extra: Optional[Dict[str, Any]] = None) -> None:
     """One line per call: who, which function, which rows, what status, whether message text went out.
-    Never the text itself. filters are kinds only (person, topic), never the search words."""
+    Never the text itself. filters are kinds only (person, topic), never the search words. extra carries a
+    voice route's hashes and references (never a quote, never a card summary)."""
     p = _audit_path()
     os.makedirs(os.path.dirname(p), exist_ok=True)
     line = {"ts": int(time.time()), "principal": principal, "fn": fn, "ids": ids or [], "status": status,
@@ -103,6 +113,8 @@ def _audit(principal: str, fn: str, status: int, ids: Optional[List[str]] = None
         line["span"] = span
     if filters:
         line["filters"] = filters
+    if extra:
+        line.update({k: v for k, v in extra.items() if k not in line})
     with open(p, "a") as f:
         f.write(json.dumps(line) + "\n")
 
@@ -144,8 +156,8 @@ def _gate(principal: str, fn: str, read: bool = False) -> Optional[Result]:
 
 def _done(principal: str, fn: str, result: Result, ids: Optional[List[str]] = None, card: bool = False,
           text: bool = False, mode: Optional[str] = None, span: Optional[Dict[str, Any]] = None,
-          filters: Optional[List[str]] = None) -> Result:
-    _audit(principal, fn, result[0], ids, card, text, mode=mode, span=span, filters=filters)
+          filters: Optional[List[str]] = None, extra: Optional[Dict[str, Any]] = None) -> Result:
+    _audit(principal, fn, result[0], ids, card, text, mode=mode, span=span, filters=filters, extra=extra)
     return result
 
 
@@ -397,6 +409,8 @@ def pending_cards(principal: str, cards_reader: Optional[Callable[[], List[Dict[
         card["question"] = _redact(card["question"])
         card["decide_by"], card["default"] = _decide_by_and_default(c.get("summary") or "")
         card["obligation_id"] = row["id"] if row else None
+        if full:   # friday reads a card back before deciding it: its kind and option labels, nothing more
+            card["kind"], card["options"] = c.get("kind"), _card_labels(c)
         out.append(card)
         summaries[c.get("id")] = c.get("summary") or ""
     body: Dict[str, Any] = {"cards": out}
@@ -639,7 +653,7 @@ def _card_step(principal: str, oid: str, body: Dict[str, Any], out: Dict[str, An
     hand back the card it already filed."""
     # A held open row retries on the same ref; a declined row is re-carded only by a NEW ref (item 5).
     retry = "resend with a new ref to retry" if expect_status == "declined" else "resend the same ref to retry"
-    if _audit_count(principal, now - 86400, ("commission",), card=True) >= CARDS_PER_DAY:
+    if _audit_count(principal, now - 86400, CARD_FNS, card=True) >= CARDS_PER_DAY:
         out["note"] = f"card held: daily cap; {retry}"
         return _done(principal, "commission", (201, out), [oid])
     seat = body["owner_seat"]
@@ -808,3 +822,765 @@ def set_status(principal: str, body: Dict[str, Any], card_author: Optional[Calla
         except Exception:
             out["card_closed"] = False
     return _done(principal, "set_status", (200, out), [oid])
+
+
+# --------------------------------------------------------------------------- phase 1b: decide, rows, cards
+#
+# Contract: phase-1b contract revision 3 (16 items; congruence with friday-bridge-claude-review and grok-gm).
+# friday relays the owner's spoken decision: it answers any card he asked it to (decide), moves any register row
+# he decided by voice (obligation_action), and puts a decision to him on a card (card). Only DECIDERS may call
+# these. The quote itself is stored only by the core (--quote on the answer row); this module logs its hash.
+# Order of checks on all three routes (item 16): 403 unknown principal -> 403 not a decider -> rate counters ->
+# 400 input -> (a durable ref replay) -> 422 quote/said_at -> 404 -> 409 -> 403 card class -> 503 core not
+# ready -> the core call. Every card check runs on the card as re-read now, never on what friday cached.
+
+DECIDERS = frozenset({"friday"})
+DECIDES_PER_HOUR = 20
+DECIDES_PER_DAY = 60
+OBLIGATION_ACTIONS_PER_DAY = 50
+QUOTE_CAP = 500
+SAID_AT_MAX_AGE_S = 600
+SAID_AT_SKEW_S = 60
+VOICE_SURFACE = "friday_voice"
+CARD_REQUIRED = ("question", "decide_by", "default", "cost_of_waiting", "ref")
+CARD_CAPS = {"question": 200, "decide_by": 60, "default": 200, "cost_of_waiting": 200, "ref": 64}
+OPTION_CAP = 60
+DEFAULT_OPTIONS = ("Yes, go ahead", "No")      # file_card_live's default: a Yes/No menu (plus the write-in)
+# approval.py request's own write-in test (a label it treats as free text gets no appended write-in), plus "...".
+FREE_TEXT_CLASSES = ("type something", "write-in", "write in", "custom answer", "other")
+DECISIONS = ("approve", "deny", "hold")
+OBLIGATION_ACTIONS = ("done", "dropped", "reassign", "set_by_when")
+VOICE_KINDS = ("approval", "menu")             # every other card kind is refused (fail closed)
+REF_CAP = 64
+UTTERANCE_CAP = 128
+DECIDE_KEYS = ("card_id", "option_n", "option_label", "answer", "text", "shaw_quote", "said_at", "utterance_id")
+OBLIGATION_KEYS = ("id", "action", "value", "shaw_quote", "said_at", "utterance_id")
+CARD_REFS = "card-refs.json"
+DECIDE_REFS = "decide-refs.json"
+
+_CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]")
+_CARD_ID = re.compile(r"^[a-z]{2,8}_[0-9A-Za-z_-]{1,64}$")
+_SENDS = re.compile(r"\b(send|sends|sending|reply)\b", re.I)
+
+
+class StateUnreadable(Exception):
+    pass
+
+
+def _sha(text: str) -> str:
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+def _norm(text: str) -> str:
+    return " ".join(text.casefold().split())
+
+
+def _state_path(name: str) -> str:
+    return os.path.join(os.path.expanduser(os.environ.get("REGISTER_PEER_STATE_DIR") or DEFAULT_STATE_DIR), name)
+
+
+@contextlib.contextmanager
+def _locked(name: str):
+    """One writer at a time per state file (the gateway may serve two calls at once)."""
+    p = _state_path(name + ".lock")
+    os.makedirs(os.path.dirname(p), mode=0o700, exist_ok=True)
+    fd = os.open(p, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+
+
+def _load(name: str) -> Dict[str, Any]:
+    """A state file that exists but cannot be read means a used ref or quote cannot be ruled out: refuse."""
+    try:
+        with open(_state_path(name)) as f:
+            d = json.load(f)
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError) as e:
+        raise StateUnreadable(name) from e
+    if not isinstance(d, dict):
+        raise StateUnreadable(name)
+    return d
+
+
+def _save(name: str, data: Dict[str, Any]) -> None:
+    p = _state_path(name)
+    tmp = p + ".tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        json.dump(data, f)
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, p)
+
+
+def _json_field(v: Any) -> Any:
+    if isinstance(v, str):
+        try:
+            return json.loads(v)
+        except ValueError:
+            return None
+    return v
+
+
+def _menu_options(row: Dict[str, Any]) -> Optional[List[Any]]:
+    m = _json_field(row.get("menu"))
+    opts = m.get("options") if isinstance(m, dict) else None
+    return opts if isinstance(opts, list) else None
+
+
+def _card_labels(row: Dict[str, Any]) -> Optional[List[str]]:
+    """A card's option labels as stored: the menu's when it has one, else the flat options column."""
+    mo = _menu_options(row)
+    if mo is not None:
+        return [str(o.get("label", "")) if isinstance(o, dict) else str(o) for o in mo]
+    flat = _json_field(row.get("options"))
+    return [str(x) for x in flat] if isinstance(flat, list) else None
+
+
+def _looks_free_text(label: str) -> bool:
+    low = label.strip().rstrip(".").lower()
+    return (any(low.startswith(c) for c in FREE_TEXT_CLASSES) or "write-in" in low or "write in" in low
+            or label.strip().endswith("...") or "\u2026" in label)
+
+
+def _parse_iso(v: Any) -> Optional[float]:
+    """Epoch seconds for an ISO-8601 time WITH a zone; None for anything else (a naive time is ambiguous)."""
+    if not isinstance(v, str) or not v.strip() or len(v) > 64:
+        return None
+    try:
+        d = datetime.fromisoformat(v.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if d.tzinfo is None or d.utcoffset() is None:
+        return None
+    return d.timestamp()
+
+
+def _decider(principal: str, fn: str) -> Optional[Result]:
+    if principal not in DECIDERS:
+        return _done(principal, fn, (403, {"error": "only a decider may call this"}))
+    return None
+
+
+def _rate(principal: str, fn: str) -> Optional[Result]:
+    now = int(time.time())
+    if fn == "card":
+        caps = [(86400, CARDS_PER_DAY, CARD_FNS, True, "cards per day")]
+    elif fn == "decide":
+        caps = [(3600, DECIDES_PER_HOUR, ("decide",), False, "decisions per hour"),
+                (86400, DECIDES_PER_DAY, ("decide",), False, "decisions per day")]
+    else:
+        caps = [(86400, OBLIGATION_ACTIONS_PER_DAY, ("obligation_action",), False, "row actions per day")]
+    for window, cap, fns, card_only, what in caps:
+        if _audit_count(principal, now - window, fns, card=card_only) >= cap:
+            return _done(principal, fn, (429, {"error": f"over {cap} {what}"}))
+    return None
+
+
+def _id_error(body: Dict[str, Any]) -> Optional[str]:
+    """ref (friday's idempotency key) and utterance_id (its transcript reference): required, one line, capped."""
+    for f, cap in (("ref", REF_CAP), ("utterance_id", UTTERANCE_CAP)):
+        v = body.get(f)
+        if not isinstance(v, str) or not v.strip():
+            return f"missing: {f}"
+        if len(v) > cap:
+            return f"{f} is longer than {cap} characters"
+        if _CONTROL.search(v):
+            return f"{f} may not hold line breaks or control characters"
+    return None
+
+
+def _quote_error(body: Dict[str, Any]) -> Optional[str]:
+    """422: the owner's words and when he said them (items 5 and 12)."""
+    q = body.get("shaw_quote")
+    if not isinstance(q, str) or not q.strip() or len(q) > QUOTE_CAP or _CONTROL.search(q):
+        return f"shaw_quote is required: 1..{QUOTE_CAP} characters of Shaw's own words, on one line"
+    t = _parse_iso(body.get("said_at"))
+    if t is None:
+        return "said_at must be an ISO-8601 time with a zone"
+    now = time.time()
+    if t > now + SAID_AT_SKEW_S:
+        return "said_at is in the future"
+    if t < now - SAID_AT_MAX_AGE_S:
+        return "said_at is more than 10 minutes old: read it back to Shaw again"
+    text = body.get("text")
+    if isinstance(text, str) and _norm(text) not in _norm(q):
+        return "a free-text answer must be Shaw's own words, inside shaw_quote"
+    return None
+
+
+def _voice_extra(principal: str, route: str, target: Optional[str], choice: str,
+                 body: Dict[str, Any]) -> Dict[str, Any]:
+    """What a voice route logs (item 10): hashes and references, never the quote and never a card's text."""
+    q, said = body.get("shaw_quote"), body.get("said_at")
+    extra: Dict[str, Any] = {"route": route, "choice": choice, "relayed_by": principal,
+                             "utterance_id": body.get("utterance_id")}
+    if isinstance(said, str) and _parse_iso(said) is not None:
+        extra["said_at"] = said
+    if isinstance(q, str) and q:
+        extra["quote_sha256"] = _sha(q)
+        extra["verify_sha256"] = _sha(f"{target}|{choice}|{said}|{q}")
+    return extra
+
+
+def _ref_hit(state: Dict[str, Any], principal: str, ref: str, route: str, target: str, req: str) -> Optional[Result]:
+    """Item 13: the same ref, target and request -> the first result, no second call; the same ref on another
+    target or with another request -> 409, never the first answer reported as this one."""
+    e = (state.get("refs") or {}).get(f"{principal}:{ref}")
+    if not e:
+        return None
+    if e.get("route") != route or e.get("target") != target or e.get("req") != req:
+        return 409, {"error": "this ref was used for a different request; nothing was done"}
+    return int(e["status"]), dict(e["body"])
+
+
+def _quote_used(state: Dict[str, Any], quote: str) -> bool:
+    """One spoken quote decides ONE thing, across decide and obligation_action (a replay returned earlier)."""
+    return _sha(_norm(quote)) in (state.get("quotes") or {})
+
+
+def _remember(state: Dict[str, Any], principal: str, body: Dict[str, Any], route: str, target: str, req: str,
+              result: Optional[Result]) -> None:
+    """Binds the quote to this target (and the ref to its result when there is one) and writes the file."""
+    key = f"{principal}:{body['ref']}"
+    state.setdefault("quotes", {})[_sha(_norm(body["shaw_quote"]))] = {"route": route, "target": target,
+                                                                         "ref": key, "at": int(time.time())}
+    if route == "decide":
+        state.setdefault("answered", {})[target] = key
+    if result is not None:
+        state.setdefault("refs", {})[key] = {"route": route, "target": target, "req": req, "status": result[0],
+                                             "body": result[1], "at": int(time.time())}
+    _save(DECIDE_REFS, state)
+
+
+# ---------------------------------------------------------------- live seams (approval.py and the fleet registry)
+
+def _get_card_live(card_id: str) -> Optional[Dict[str, Any]]:
+    """`approval.py get <id>` (positional). None = not found; CardsUnavailable = the store could not be read."""
+    proc = subprocess.run([sys.executable, APPROVAL, "get", card_id], capture_output=True, text=True,
+                          timeout=60, env=_child_env())
+    try:
+        d = json.loads(proc.stdout or "")
+    except ValueError:
+        raise CardsUnavailable(f"approval.py get rc {proc.returncode}") from None
+    if isinstance(d, dict) and d.get("error") == "not found":
+        return None
+    if proc.returncode != 0 or not isinstance(d, dict):
+        raise CardsUnavailable(f"approval.py get rc {proc.returncode}")
+    return d
+
+
+def _answer_live(card_id: str, *, answer: str, option_n: Optional[str] = None, answer_text: Optional[str] = None,
+                 surface: str, answered_by: str, quote: str) -> bool:
+    """The core's one answer path. Free text rides as --flag=value so a leading '-' is never read as a flag."""
+    argv = [sys.executable, APPROVAL, "answer", "--id", card_id, "--answer", answer, "--surface", surface,
+            "--answered-by", answered_by, f"--quote={quote}"]
+    if option_n is not None:
+        argv += ["--option-n", str(option_n)]
+    if answer_text is not None:
+        argv.append(f"--answer-text={answer_text}")
+    proc = subprocess.run(argv, capture_output=True, text=True, timeout=60, env=_child_env())
+    return proc.returncode == 0
+
+
+def _core_ready_live() -> bool:
+    """Item 11: the core takes --quote and knows the friday_voice surface, or nothing is answered."""
+    try:
+        proc = subprocess.run([sys.executable, APPROVAL, "answer", "--help"], capture_output=True, text=True,
+                              timeout=60, env=_child_env())
+    except Exception:
+        return False
+    h = proc.stdout or ""
+    return proc.returncode == 0 and "--quote" in h and VOICE_SURFACE in h
+
+
+def _seat_in_fleet_live(seat: str) -> bool:
+    """Read-only: the seat is a lineage root in the fleet registry."""
+    p = os.path.expanduser(os.environ.get("ORCHESTRA_REGISTRY_DB") or DEFAULT_REGISTRY_DB)
+    con = sqlite3.connect(f"file:{p}?mode=ro", uri=True)
+    try:
+        return con.execute("SELECT 1 FROM canonical WHERE root=?", (seat,)).fetchone() is not None
+    finally:
+        con.close()
+
+
+# ---------------------------------------------------------------- card()
+
+def _card_error(body: Dict[str, Any]) -> Tuple[Optional[str], List[str]]:
+    missing = [f for f in CARD_REQUIRED if not (isinstance(body.get(f), str) and body[f].strip())]
+    if missing:
+        return "missing: " + ", ".join(missing), []
+    for f in CARD_REQUIRED:
+        v = body[f]
+        if len(v) > CARD_CAPS[f]:
+            return f"{f} is longer than {CARD_CAPS[f]} characters", []
+        if _CONTROL.search(v):
+            return f"{f} may not hold line breaks or control characters", []
+        if f != "ref" and "·" in v:
+            return f"{f} may not hold '·' (it separates the card's first line)", []
+    opts = body.get("options")
+    if opts is None:
+        sent = list(DEFAULT_OPTIONS)
+    else:
+        if not isinstance(opts, list):
+            return "options must be a JSON list of labels, never text", []
+        if not 2 <= len(opts) <= 6:
+            return "options must hold 2 to 6 labels", []
+        sent = []
+        for o in opts:
+            if not isinstance(o, str) or not o.strip():
+                return "each option must be non-empty text", []
+            if len(o) > OPTION_CAP:
+                return f"each option must be at most {OPTION_CAP} characters", []
+            if _CONTROL.search(o):
+                return "an option may not hold line breaks or control characters", []
+            if _looks_free_text(o):
+                return "an option may not look like a write-in: the card gets one write-in of its own", []
+            sent.append(o.strip())
+        if len({o.casefold() for o in sent}) != len(sent):
+            return "options must be distinct", []
+    oid = body.get("obligation_id")
+    if oid is not None and (not isinstance(oid, str) or not _OBL_ID.match(oid)):
+        return "obligation_id must be an obligation id", []
+    return None, sent
+
+
+def _options_read_back(row: Dict[str, Any], sent: List[str]) -> bool:
+    """Item 14: the stored labels are the sent labels in order, plus exactly one trailing write-in (the core
+    appends it to a custom list). Both the menu and the flat column must say so."""
+    labels = _card_labels(row)
+    if row.get("kind") != "menu" or labels is None or len(labels) != len(sent) + 1:
+        return False
+    if labels[:-1] != list(sent) or not _looks_free_text(labels[-1]):
+        return False
+    flat = _json_field(row.get("options"))
+    if isinstance(flat, list) and [str(x) for x in flat] != labels:
+        return False
+    kinds = [o.get("input_kind") if isinstance(o, dict) else None for o in (_menu_options(row) or [])]
+    return kinds[-1:] == ["free_text"] and "free_text" not in kinds[:-1]
+
+
+def card(principal: str, body: Dict[str, Any], card_filer: Optional[Callable[..., str]] = None,
+         card_getter: Optional[Callable[[str], Optional[Dict[str, Any]]]] = None,
+         card_closer: Optional[Callable[[str, str, str], bool]] = None) -> Result:
+    """Put a decision to the owner on a card he asked friday to file. 201 {card_id, options}."""
+    fn = "card"
+    denied = _gate(principal, fn) or _decider(principal, fn) or _rate(principal, fn)
+    if denied:
+        return denied
+    body = body if isinstance(body, dict) else {}
+    err, sent = _card_error(body)
+    if err:
+        return _done(principal, fn, (400, {"error": err}))
+    oid = body.get("obligation_id")
+    if oid is not None and ledger.get(oid) is None:
+        return _done(principal, fn, (404, {"error": "no such obligation"}), [oid])
+    q, by, default, cost, ref = (body[f].strip() for f in CARD_REQUIRED)
+    content = _sha(json.dumps([q, by, default, cost, sent, oid]))
+    key = f"{principal}:{ref}"
+    try:
+        with _locked(CARD_REFS):
+            refs = _load(CARD_REFS)
+            seen = refs.get(key)
+            if seen and seen.get("content") != content:
+                return _done(principal, fn, (409, {"error": "this ref was used for a different card"}))
+            if seen:
+                return _done(principal, fn, (200, {"card_id": seen["card_id"], "options": seen["options"]}),
+                             [seen["card_id"]])
+            summary = (f"Decide by: {by} · If no answer: {default} · Cost of waiting: {cost}\n\n"
+                       f"Shaw asked {principal} to put this to him." + (f" About {oid}." if oid else ""))
+            try:
+                cid = (card_filer or file_card_live)(from_agent=principal, question=q, summary=summary,
+                                                     options=list(sent), op_key=f"peer-card:{principal}:{ref}")
+            except Exception:
+                cid = None
+            if not cid:
+                return _done(principal, fn, (502, {"error": "the card could not be filed"}), [oid] if oid else None)
+            ids = [cid] + ([oid] if oid else [])
+            try:
+                row = (card_getter or _get_card_live)(cid)
+            except Exception:
+                row = None
+            if row is None or not _options_read_back(row, sent):
+                # Withdrawn as its author. A card that reads back as someone else's is never touched; one that
+                # cannot be read at all is closed --from us, which the core refuses on anyone else's card.
+                if row is None or row.get("from_agent") == principal:
+                    try:
+                        (card_closer or _close_card_live)(cid, principal, "withdrawn: its options did not read back")
+                    except Exception:
+                        pass
+                return _done(principal, fn, (502, {"error": "options did not read back"}), ids, card=True)
+            labels = _card_labels(row) or []
+            refs[key] = {"content": content, "card_id": cid, "options": labels, "at": int(time.time())}
+            _save(CARD_REFS, refs)
+    except StateUnreadable:
+        return _done(principal, fn, (503, {"error": "the card refs could not be read"}))
+    return _done(principal, fn, (201, {"card_id": cid, "options": labels}), ids, card=True)
+
+
+# ---------------------------------------------------------------- decide()
+
+def _decide_error(b: Dict[str, Any]) -> Optional[str]:
+    cid = b.get("card_id")
+    if not isinstance(cid, str) or not _CARD_ID.match(cid):
+        return "card_id must be a card id"
+    err = _id_error(b)
+    if err:
+        return err
+    picks = [k for k in ("option_n", "answer", "text") if b.get(k) is not None]
+    if len(picks) != 1:
+        return "exactly one of option_n, answer or text"
+    if picks == ["option_n"]:
+        n, label = b["option_n"], b.get("option_label")
+        if not isinstance(n, int) or isinstance(n, bool):
+            return "option_n must be a whole number"
+        if not isinstance(label, str) or not label.strip():
+            return "option_label is required with option_n: the label read back to Shaw"
+        if len(label) > OPTION_CAP or _CONTROL.search(label):
+            return "option_label is not an option label"
+    elif b.get("option_label") is not None:
+        return "option_label goes with option_n only"
+    if picks == ["answer"] and b["answer"] not in DECISIONS:
+        return "answer must be approve, deny or hold"
+    if picks == ["text"]:
+        t = b["text"]
+        if not isinstance(t, str) or not t.strip() or len(t) > QUOTE_CAP or _CONTROL.search(t):
+            return f"text must be 1..{QUOTE_CAP} characters on one line"
+    return None
+
+
+def _choice(b: Dict[str, Any]) -> str:
+    if b.get("option_n") is not None:
+        return f"option:{b['option_n']}"
+    return b["answer"] if b.get("answer") is not None else "text"
+
+
+def _chosen_label(row: Dict[str, Any], b: Dict[str, Any]) -> Optional[str]:
+    n, opts = b.get("option_n"), _menu_options(row) or []
+    if isinstance(n, int) and not isinstance(n, bool) and 1 <= n <= len(opts) and isinstance(opts[n - 1], dict):
+        return str(opts[n - 1].get("label", ""))
+    return None
+
+
+def _is_gate_card(row: Dict[str, Any]) -> bool:
+    kind = str(row.get("kind") or "").lower()
+    if row.get("origin") == "gate" or str(row.get("id") or "").startswith("perm:"):
+        return True
+    if any(w in kind for w in ("gate", "grant", "permission")):
+        return True
+    m = _json_field(row.get("menu"))
+    b = m.get("bridge") if isinstance(m, dict) else None
+    return isinstance(b, dict) and any(w in str(b.get("kind") or "").lower() for w in ("gate", "grant"))
+
+
+def _is_send_card(row: Dict[str, Any], b: Dict[str, Any]) -> bool:
+    kind = str(row.get("kind") or "").lower()
+    if "send" in kind or "reply" in kind:
+        return True
+    ev = _json_field(row.get("evidence"))
+    if isinstance(ev, dict) and (ev.get("send") is not None or ev.get("send_approval") is not None):
+        return True
+    label = _chosen_label(row, b)
+    return bool(label and _SENDS.search(label))
+
+
+def _reopened(row: Dict[str, Any], state: Dict[str, Any]) -> bool:
+    """Reopened after a voice answer: the core's marker, or a card this module answered that is pending again."""
+    if any(row.get(k) for k in ("reopened_at", "reopened_by", "reopen")):
+        return True
+    ev = _json_field(row.get("evidence"))
+    if isinstance(ev, dict) and any("reopen" in str(k).lower() for k in ev):
+        return True
+    return row.get("id") in (state.get("answered") or {})
+
+
+def _refused_class(principal: str, row: Dict[str, Any], b: Dict[str, Any], state: Dict[str, Any]) -> Optional[str]:
+    """Item 3 + 4: the cards this module refuses (the gateway is not an agent, so the core's person-only
+    checks cannot be relied on here)."""
+    kind = row.get("kind") or "approval"
+    if kind == "secret_form":
+        return "a secret is entered in the secure form, never answered by voice"
+    if kind == "human_task":
+        return "an offline task is done by Shaw, not answered by voice"
+    if kind == "completion":
+        return "a completion card is Shaw's to accept by tap"
+    if _is_gate_card(row):
+        return "a permission or grant card is answered by a person's tap"
+    if _is_send_card(row, b):
+        return "a card that sends to someone is answered by tap"
+    if kind not in VOICE_KINDS:
+        return f"a {kind} card is not answered by voice"
+    if str(row.get("from_agent") or "").strip().lower() == principal.lower():
+        return f"{principal} may not decide a card it filed"
+    if _reopened(row, state):
+        return "Shaw reopened this card after a voice answer: it is his to answer by tap"
+    return None
+
+
+def _resolve(row: Dict[str, Any], b: Dict[str, Any]) -> Tuple[Optional[Result], Tuple[str, Optional[str], Optional[str]]]:
+    """(refusal, (answer, option_n, answer_text)) against the card as stored now."""
+    kind = row.get("kind") or "approval"
+    none = ("", None, None)
+    if b.get("answer") is not None:
+        if kind != "approval":
+            return (400, {"error": "this card is a menu: answer with option_n and option_label"}), none
+        return None, (b["answer"], None, None)
+    if kind != "menu":
+        return (400, {"error": "this card takes approve, deny or hold"}), none
+    opts = _menu_options(row) or []
+    if b.get("text") is not None:
+        n = next((o.get("n") for o in opts if isinstance(o, dict) and o.get("input_kind") == "free_text"), None)
+        if n is None:
+            return (400, {"error": "this card has no write-in: pick one of its options"}), none
+        return None, ("option", str(n), b["text"].strip())
+    n = b["option_n"]
+    if not 1 <= n <= len(opts) or not isinstance(opts[n - 1], dict):
+        return (400, {"error": f"option_n must be 1..{len(opts)} on this card as it stands now"}), none
+    o = opts[n - 1]
+    if (o.get("input_kind") or "direct") == "free_text":
+        return (400, {"error": "the write-in takes text, not option_n"}), none
+    if str(o.get("n", n)) != str(n) or str(o.get("label", "")).strip() != b["option_label"].strip():
+        return (409, {"error": "the option at option_n is not the label Shaw heard: read the card back again"}), none
+    return None, ("option", str(n), None)
+
+
+def _answered_as(row: Dict[str, Any]) -> Dict[str, Any]:
+    out: Dict[str, Any] = {"answer": row.get("answer"), "option_n": row.get("option_n")}
+    n = row.get("option_n")
+    for o in _menu_options(row) or []:
+        if isinstance(o, dict) and n is not None and str(o.get("n")) == str(n):
+            out["label"] = o.get("label")
+    return out
+
+
+def decide(principal: str, body: Dict[str, Any],
+           card_getter: Optional[Callable[[str], Optional[Dict[str, Any]]]] = None,
+           card_answerer: Optional[Callable[..., bool]] = None,
+           core_probe: Optional[Callable[[], bool]] = None) -> Result:
+    """Answer a card with the owner's spoken decision. 200 {card_id, answered_as}."""
+    fn = "decide"
+    denied = _gate(principal, fn) or _decider(principal, fn) or _rate(principal, fn)
+    if denied:
+        return denied
+    body = body if isinstance(body, dict) else {}
+    err = _decide_error(body)
+    if err:
+        ok_id = isinstance(body.get("card_id"), str) and _CARD_ID.match(body["card_id"])
+        return _done(principal, fn, (400, {"error": err}), [body["card_id"]] if ok_id else None)
+    cid, q = body["card_id"], body.get("shaw_quote")
+    choice = _choice(body)
+    extra = _voice_extra(principal, "/register/decide", cid, choice, body)
+    req = _sha(json.dumps({k: body.get(k) for k in DECIDE_KEYS}, sort_keys=True))
+
+    def done(result: Result) -> Result:
+        return _done(principal, fn, result, [cid], extra=extra)
+
+    try:
+        with _locked(DECIDE_REFS):
+            state = _load(DECIDE_REFS)
+            hit = _ref_hit(state, principal, body["ref"], fn, cid, req)
+            if hit:
+                return done(hit)
+            bad = _quote_error(body)
+            if bad:
+                return done((422, {"error": bad}))
+            getter = card_getter or _get_card_live
+            try:
+                row = getter(cid)
+            except CardsUnavailable:
+                return done((503, {"error": "the card store could not be read"}))
+            if row is None:
+                return done((404, {"error": "no such card"}))
+            created = _parse_iso(row.get("created_at"))
+            if created is None or _parse_iso(body["said_at"]) <= created:
+                return done((422, {"error": "said_at is not after the card was asked"}))
+            if row.get("status") != "pending":
+                return done((409, {"error": f"the card is already {row.get('status')}"}))
+            if cid.startswith("qnr_"):
+                return done((409, {"error": "a questionnaire is not answered by voice yet: answer this one by tap"}))
+            if _quote_used(state, q):
+                return done((409, {"error": "this quote already decided something else"}))
+            why = _refused_class(principal, row, body, state)
+            if why:
+                return done((403, {"error": why}))
+            refusal, (answer, option_n, answer_text) = _resolve(row, body)
+            if refusal:
+                return done(refusal)
+            if not (core_probe or _core_ready_live)():
+                return done((503, {"error": "voice answers not available yet"}))
+            try:
+                ok = bool((card_answerer or _answer_live)(cid, answer=answer, option_n=option_n,
+                                                          answer_text=answer_text, surface=VOICE_SURFACE,
+                                                          answered_by="operator", quote=q))
+            except Exception:
+                ok = False
+            try:
+                after = getter(cid)
+            except Exception:
+                after = None
+            # Item 15: a call that did not land is never reported answered, and is not the ref's first result.
+            if after is None:
+                return done((502, {"error": "the card could not be read back after the answer"}))
+            if after.get("status") == "pending":
+                return done((403, {"error": "the core refused this answer; the card is still waiting for Shaw"}))
+            if after.get("answer_surface") != VOICE_SURFACE:
+                return done((409, {"error": "the card was answered on another surface first"}))
+            answered_as = _answered_as(after)
+            if not ok:
+                _remember(state, principal, body, fn, cid, req, None)
+                return done((502, {"error": "the core reported a failure, yet the card reads answered by voice",
+                                   "card_id": cid, "answered_as": answered_as}))
+            stored = after.get("answer_quote", after.get("quote"))
+            if stored != q:
+                result: Result = (502, {"error": "answered, but surface friday_voice and the quote did not read back",
+                                        "card_id": cid, "answered_as": answered_as})
+            else:
+                result = (200, {"card_id": cid, "answered_as": answered_as})
+            _remember(state, principal, body, fn, cid, req, result)
+            return done(result)
+    except StateUnreadable:
+        return done((503, {"error": "the decision refs could not be read"}))
+
+
+# ---------------------------------------------------------------- obligation_action()
+
+def _obligation_error(b: Dict[str, Any]) -> Optional[str]:
+    oid = b.get("id")
+    if not isinstance(oid, str) or not _OBL_ID.match(oid):
+        return "id must be an obligation id"
+    if b.get("action") not in OBLIGATION_ACTIONS:
+        return "action must be done, dropped, reassign or set_by_when"
+    err = _id_error(b)
+    if err:
+        return err
+    action, value = b["action"], b.get("value")
+    if action == "reassign":
+        if not isinstance(value, str) or not _SEAT.match(value):
+            return "value must be a seat name"
+    elif action == "set_by_when":
+        try:
+            ledger._require_due_date(value)
+        except ValueError:
+            return "value must be YYYY-MM-DD"
+    elif value is not None:
+        return f"{action} takes no value"
+    return None
+
+
+def _reassign(oid: str, seat: str, expect_card: Optional[str]) -> bool:
+    """Conditional: only a row still open and still holding the card we checked.
+    TODO(intake-dev): move into ledger.reassign(oid, seat) once the register owner adds it (spec mailed)."""
+    marks = ",".join("?" * len(ledger.OPEN_STATUSES))
+    con = ledger.connect()
+    try:
+        with con:
+            n = con.execute(f"UPDATE obligations SET owning_agent=?, updated_at=? WHERE id=? AND status IN ({marks})"
+                            " AND card_id IS ?", (seat, int(time.time()), oid, *ledger.OPEN_STATUSES,
+                                                  expect_card)).rowcount
+        return n == 1
+    finally:
+        con.close()
+
+
+def obligation_action(principal: str, body: Dict[str, Any],
+                      card_getter: Optional[Callable[[str], Optional[Dict[str, Any]]]] = None,
+                      card_closer: Optional[Callable[[str, str, str], bool]] = None,
+                      seat_checker: Optional[Callable[[str], bool]] = None) -> Result:
+    """Move ANY register row the owner decided by voice: done, dropped, reassign or set_by_when. 200 {id, status}."""
+    fn = "obligation_action"
+    denied = _gate(principal, fn) or _decider(principal, fn) or _rate(principal, fn)
+    if denied:
+        return denied
+    body = body if isinstance(body, dict) else {}
+    err = _obligation_error(body)
+    ok_id = isinstance(body.get("id"), str) and _OBL_ID.match(body["id"])
+    if err:
+        return _done(principal, fn, (400, {"error": err}), [body["id"]] if ok_id else None)
+    oid, action, value = body["id"], body["action"], body.get("value")
+    choice = f"{action}:{value}" if value is not None else action
+    extra = _voice_extra(principal, "/register/obligation", oid, choice, body)
+
+    def done(result: Result) -> Result:
+        return _done(principal, fn, result, [oid], extra=extra)
+
+    if action == "reassign":
+        try:
+            in_fleet = (seat_checker or _seat_in_fleet_live)(value)
+        except Exception:
+            return done((503, {"error": "the fleet registry could not be read"}))
+        if not in_fleet:
+            return done((400, {"error": "value must be a seat in the fleet registry"}))
+    req = _sha(json.dumps({k: body.get(k) for k in OBLIGATION_KEYS}, sort_keys=True))
+    try:
+        with _locked(DECIDE_REFS):
+            state = _load(DECIDE_REFS)
+            hit = _ref_hit(state, principal, body["ref"], fn, oid, req)
+            if hit:
+                return done(hit)
+            bad = _quote_error(body)
+            if bad:
+                return done((422, {"error": bad}))
+            row = ledger.get(oid)
+            if row is None:
+                return done((404, {"error": "no such obligation"}))
+            if row["status"] not in ledger.OPEN_STATUSES:
+                return done((409, {"error": f"the row is already {row['status']}"}))
+            if _quote_used(state, body["shaw_quote"]):
+                return done((409, {"error": "this quote already decided something else"}))
+            getter = card_getter or _get_card_live
+            out: Dict[str, Any] = {"id": oid}
+            if action == "reassign":
+                if row.get("card_id"):
+                    try:
+                        c = getter(row["card_id"])
+                    except Exception:
+                        c = None
+                    if c is None or c.get("status") == "pending":
+                        return done((409, {"error": "the row's offer card is still waiting for its owner"}))
+                if not _reassign(oid, value, row.get("card_id")):
+                    return done((409, {"error": "the row changed meanwhile; nothing was done"}))
+            elif action == "set_by_when":
+                if not ledger.update_due(oid, value, evidence=f"by voice via {principal}"):
+                    out["note"] = "the date was already set"
+            else:
+                (ledger.mark_done if action == "done" else ledger.mark_dropped)(oid)
+                _close_own_card(principal, oid, row, action, getter, card_closer, out)
+            out["status"] = (ledger.get(oid) or {}).get("status")
+            result: Result = (200, out)
+            _remember(state, principal, body, fn, oid, req, result)
+            return done(result)
+    except StateUnreadable:
+        return done((503, {"error": "the decision refs could not be read"}))
+
+
+def _close_own_card(principal: str, oid: str, row: Dict[str, Any], action: str, getter: Callable,
+                    card_closer: Optional[Callable[[str, str, str], bool]], out: Dict[str, Any]) -> None:
+    """A finished row's pending card is closed only when friday authored it AND has its own evidence on the row
+    (an author field alone could be forged); any other author's card is left for that author."""
+    cid = row.get("card_id")
+    if not cid:
+        return
+    try:
+        c = getter(cid)
+    except Exception:
+        c = None
+    if not c or c.get("status") != "pending":
+        return
+    con = ledger.connect()
+    try:
+        own_evidence = con.execute("SELECT 1 FROM evidence WHERE obligation_id=? AND source=? LIMIT 1",
+                                   (oid, principal)).fetchone() is not None
+    finally:
+        con.close()
+    if c.get("from_agent") == principal and own_evidence:
+        try:
+            out["card_closed"] = bool((card_closer or _close_card_live)(cid, principal,
+                                                                        f"marked {action} by voice via {principal}"))
+        except Exception:
+            out["card_closed"] = False
+    else:
+        out["note"] = "the row's card was filed by another author; it is left for its author"
