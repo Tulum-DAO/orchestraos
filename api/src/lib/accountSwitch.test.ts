@@ -15,7 +15,7 @@ import { testTmpDir } from './testTmp.js';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
-  CODEX_TERMS_LINE, codexAccountsView, codexUsageNote, codexRefusalWords, loadCodexAccountsView, TERMS_LINE,
+  CODEX_TERMS_LINE, GROK_TERMS_LINE, codexAccountsView, codexUsageNote, codexRefusalWords, grokRefusalWords, loadCodexAccountsView, loadGrokAccountsView, TERMS_LINE,
   accountsView, displacedWords, displayName, loadAccountsView, refusalWords, recordSwitchBy, shawZone, timeText, parseCliLine, readHolders, recordTermsAck, runCli, switchAllAgents, switchAnswer,
   termsAcknowledged, type CliResult, type RunCli,
 } from './accountSwitch.js';
@@ -522,6 +522,7 @@ test('terms are acknowledged per provider: Codex has its own, Claude\'s file and
   recordTermsAck(h.od, 'dashboard');
   assert.equal(termsAcknowledged(h.od), true);
   assert.equal(termsAcknowledged(h.od, 'codex'), false, 'a Claude ack is not a Codex ack');
+  assert.equal(termsAcknowledged(h.od, 'grok'), false, 'a Claude ack is not a Grok ack');
   recordTermsAck(h.od, 'dashboard', new Date(), 'codex');
   assert.equal(termsAcknowledged(h.od, 'codex'), true);
   assert.equal(JSON.parse(readFileSync(join(h.od, 'state', 'account_terms_ack_codex.json'), 'utf8')).text, CODEX_TERMS_LINE);
@@ -558,6 +559,55 @@ test('Codex switch: args, switched/noop words, refusals say Codex, unknown token
     assert.doesNotMatch(a.body.message, /Claude|\/home\//, t);
   }
   assert.match(switchAnswer('shaw', cli(2, { status: 'refused', reason: 'brand-new-code' }), {}, 'codex').body.message, /^Not switched \(brand-new-code\)\. Nothing was changed\.$/);
+});
+
+test('Grok switch: args, words, its own terms file, and refusals do not say Codex or Claude', async () => {
+  let args: string[] = [];
+  const run: RunCli = async (_p, a) => { args = a; return cli(0, { status: 'switched', from: 'work', to: 'personal', displaced_to: 'vault' }); };
+  const sw = await switchAllAgents('personal', { dataDir: '/nonexistent', cli: '/x/s.py', run, provider: 'grok', names: { personal: 'Personal', work: 'Work' } });
+  assert.deepEqual(args, ['/x/s.py', '--provider', 'grok', '--shared', 'personal']);
+  assert.equal(sw.body.message, 'New Grok processes use Personal from now on. Ones already running keep Work until they restart. '
+    + 'Work is parked; press its card to switch back.');
+  const no = switchAnswer('work', cli(0, { status: 'noop' }), { work: 'Work' }, 'grok');
+  assert.equal(no.body.message, 'Work is already the login all Grok processes read.');
+  const tokens = ['account-not-enrolled', 'login-missing', 'login-unreadable', 'login-empty', 'outgoing-login-blank', 'shared-login-unnamed',
+    'vault-slot-occupied', 'registry-lock-busy', 'symlink-refused', 'not-a-regular-file', 'pending-switch', 'registry-unreadable'];
+  assert.deepEqual(tokens.filter((t) => !grokRefusalWords('Personal', 'personal')[t]), []);
+  for (const t of tokens) {
+    const a = switchAnswer('personal', cli(2, { status: 'refused', reason: t, detail: '/home/operator/.grok/auth.json' }), {}, 'grok');
+    assert.equal(a.http, t === 'registry-lock-busy' ? 503 : 409, t);
+    assert.match(a.body.message, /Grok/, t);
+    assert.doesNotMatch(a.body.message, /Claude|Codex|\/home\//, t);
+  }
+  const h = new Host();
+  recordTermsAck(h.od, 'dashboard', new Date(), 'grok');
+  assert.equal(JSON.parse(readFileSync(join(h.od, 'state', 'account_terms_ack_grok.json'), 'utf8')).text, GROK_TERMS_LINE);
+  assert.equal(existsSync(join(h.od, 'state', 'account_terms_ack.json')), false);
+  const v = await loadGrokAccountsView({ dataDir: h.od, cli: '/x/s.py', run: async () => cli(0, {
+    work: { where: 'shared', email: 'a@example.com', name: 'Work', agents: 0 },
+    personal: { where: 'vault', email: 'b@example.com', name: 'Personal', agents: 0 },
+  }) });
+  assert.equal(v?.provider, 'grok');
+  assert.equal(v?.terms_ack, true);
+  assert.equal(v?.accounts.find((a) => a.where === 'shared')?.whyNot, 'This is the login new Grok processes read.');
+  assert.equal(v?.switching, undefined);
+});
+
+test('Grok cards: when --holders cannot answer, enrolled Codex profiles never stand in as Grok cards', async () => {
+  const h = new Host();
+  writeFileSync(join(h.od, 'state', 'claude_profiles.json'), JSON.stringify({ profiles: [
+    { id: 'cx1', provider: 'codex', config_dir: '~/.codex', enrolled: true },
+    { id: 'cx2', provider: 'codex', config_dir: '~/.codex-2', enrolled: true }] }));
+  const down: RunCli = async () => cli(1, {});
+  const codex = await loadCodexAccountsView({ dataDir: h.od, cli: '/x/s.py', run: down });
+  assert.deepEqual(codex?.accounts.map((a) => a.id), ['cx1', 'cx2'], 'the Codex fallback still lists them');
+  assert.equal(await loadGrokAccountsView({ dataDir: h.od, cli: '/x/s.py', run: down }), null);
+  writeFileSync(join(h.od, 'state', 'claude_profiles.json'), JSON.stringify({ profiles: [
+    { id: 'cx1', provider: 'codex', config_dir: '~/.codex', enrolled: true },
+    { id: 'gk1', provider: 'grok', config_dir: '~/.grok', enrolled: true },
+    { id: 'gk2', provider: 'grok', config_dir: '~/.grok-2', enrolled: true }] }));
+  const g = await loadGrokAccountsView({ dataDir: h.od, cli: '/x/s.py', run: down });
+  assert.deepEqual(g?.accounts.map((a) => [a.id, a.canUse]), [['gk1', false], ['gk2', false]]);
 });
 
 test('Codex usage note: a window at 90% or more says so with its reset in Shaw\'s zone; under 90% or no file is null; canUse unchanged', () => {
