@@ -143,3 +143,11 @@ export function decideByAt(text: string | null | undefined, createdAt: string | 
   const w = { y: day.getUTCFullYear(), mo: day.getUTCMonth() + 1, d: day.getUTCDate(), h, mi };
   return iso(w, instantOf(w, zone).off);
 }
+
+/** Both fields for a card whose description (summary, else question) was written at `createdAt`: the approvals list,
+ *  the chat's decisions feed and a card opened by reference all read them from here. */
+export function decideByFields(description: string | null | undefined, createdAt: string | null | undefined,
+  zones: DecideByZones): { decide_by: string | null; decide_by_at: string | null } {
+  const text = decideByText(description);
+  return { decide_by: text, decide_by_at: text ? decideByAt(text, createdAt, zones) : null };
+}
