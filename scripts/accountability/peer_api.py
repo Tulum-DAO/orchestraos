@@ -1572,9 +1572,9 @@ def obligation_action(principal: str, body: Dict[str, Any],
                         c = None
                     if c is None or c.get("status") == "pending":
                         return done((409, {"error": "the row's offer card is still waiting for its owner"}))
-                # ledger.reassign (#969) is conditional on the card we checked; our pre-checks above already
-                # refused handed and finished rows, which it would allow or refuse on its own terms.
-                if not ledger.reassign(oid, value, expect_card=row.get("card_id")):
+                # ledger.reassign is conditional on the card we checked AND on REASSIGN_STATUSES (#971), so a row
+                # that turns handed between our read and the write is not re-pointed.
+                if not ledger.reassign(oid, value, expect_card=row.get("card_id"), statuses=REASSIGN_STATUSES):
                     return done((409, {"error": "the row changed meanwhile; nothing was done"}))
             elif action == "set_by_when":
                 try:

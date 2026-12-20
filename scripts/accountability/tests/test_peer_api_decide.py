@@ -1306,7 +1306,7 @@ def test_obligation_reassign_goes_through_ledger_reassign(api, core, monkeypatch
     orig = ledger.reassign
     monkeypatch.setattr(ledger, "reassign", lambda o, s, **k: calls.append((o, s, k)) or orig(o, s, **k))
     code, _ = _obl(api, core, _obl_body(oid, action="reassign", value="pm-alpha"))
-    assert code == 200 and calls == [(oid, "pm-alpha", {"expect_card": cid})]
+    assert code == 200 and calls == [(oid, "pm-alpha", {"expect_card": cid, "statuses": api.REASSIGN_STATUSES})]
     assert ledger.get(oid)["owning_agent"] == "pm-alpha"
 
 
@@ -1316,3 +1316,14 @@ def test_obligation_done_on_a_handed_row_says_who_was_on_it(api, core):
     code, body = _obl(api, core, _obl_body(oid, action="done", shaw_quote="Call it finished"))
     assert code == 200 and ledger.get(oid)["status"] == "done"
     assert "pm-dana was already on it" in body["note"]
+
+
+def test_a_row_handed_between_the_read_and_the_write_is_not_reassigned(api, core, monkeypatch):
+    oid = _intake_row()
+    orig = ledger.reassign
+    def handed_meanwhile(o, s, **k):
+        ledger.mark_handed(o)
+        return orig(o, s, **k)
+    monkeypatch.setattr(ledger, "reassign", handed_meanwhile)
+    code, body = _obl(api, core, _obl_body(oid, action="reassign", value="pm-alpha"))
+    assert code == 409 and ledger.get(oid)["owning_agent"] != "pm-alpha"
