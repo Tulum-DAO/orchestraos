@@ -1308,3 +1308,11 @@ def test_obligation_reassign_goes_through_ledger_reassign(api, core, monkeypatch
     code, _ = _obl(api, core, _obl_body(oid, action="reassign", value="pm-alpha"))
     assert code == 200 and calls == [(oid, "pm-alpha", {"expect_card": cid})]
     assert ledger.get(oid)["owning_agent"] == "pm-alpha"
+
+
+def test_obligation_done_on_a_handed_row_says_who_was_on_it(api, core):
+    oid = _intake_row()
+    ledger._set(oid, None, status="handed", owning_agent="pm-dana")
+    code, body = _obl(api, core, _obl_body(oid, action="done", shaw_quote="Call it finished"))
+    assert code == 200 and ledger.get(oid)["status"] == "done"
+    assert "pm-dana was already on it" in body["note"]

@@ -1635,5 +1635,8 @@ def _close_own_cards(principal: str, oid: str, row: Dict[str, Any], action: str,
                 out[out_key] = False
         else:
             notes.append(other_note)
+    if row.get("status") == "handed" and row.get("owning_agent"):
+        # No stop path yet: the seat keeps working until told, so friday says who was on it.
+        notes.append(f"{row['owning_agent']} was already on it")
     if notes:
         out["note"] = "; ".join(notes)
