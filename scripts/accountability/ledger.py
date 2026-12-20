@@ -407,6 +407,23 @@ def mark_offered_if(oid: str, card_id: str, *, offer: str, owning_agent: str,
         con.close()
 
 
+def reassign(oid: str, seat: str, *, expect_card: Optional[str] = None,
+             path: Optional[str] = None) -> bool:
+    """Move a row to another owning seat ONLY if it still carries the card the caller read and its
+    work is not finished (open / offered / declined / handed). False when the row moved meanwhile.
+    The stored `offer` text is left as it is; a caller that re-cards writes a new one."""
+    marks = ",".join("?" * len(MATCHABLE_STATUSES))
+    con = connect(path)
+    try:
+        with con:
+            n = con.execute(f"UPDATE obligations SET owning_agent=?, updated_at=? WHERE id=?"
+                            f" AND status IN ({marks}) AND card_id IS ?",
+                            (seat, int(time.time()), oid, *MATCHABLE_STATUSES, expect_card)).rowcount
+        return n == 1
+    finally:
+        con.close()
+
+
 def mark_declined(oid: str, path: Optional[str] = None) -> None:
     _set(oid, path, status="declined")
 
