@@ -137,6 +137,18 @@ def load_stores(orch: Path = None):
 
 
 # ---------------------------------------------------------------- transcripts
+def _enrolled_projects_roots() -> list:
+    """The other enrolled accounts' transcript roots (profile_switcher's pool); [] when the pool
+    is unreadable or has one account."""
+    try:
+        sys.path.insert(0, str(Path(__file__).resolve().parent)) if str(Path(__file__).resolve().parent) not in sys.path else None
+        from profile_switcher import claude_projects_roots
+        return [r for r in claude_projects_roots(str(ORCH))
+                if os.path.realpath(r) != os.path.realpath(str(PROJECTS_ROOT))]
+    except Exception:  # noqa: BLE001 — the pool is optional; the default root was searched
+        return []
+
+
 def find_transcript(
     sid: str,
     projects_root: Path = None,
@@ -151,6 +163,13 @@ def find_transcript(
     hits = sorted(glob.glob(str(root / "*" / f"{sid}.jsonl")))
     if hits:
         return hits[0]
+    if projects_root is None and not os.environ.get("SID_PROJECTS"):
+        # An account switch at a handover puts the successor's transcript under ANOTHER config
+        # dir (<that dir>/projects). Searching only ours would call it a false death.
+        for other in _enrolled_projects_roots():
+            hits = sorted(glob.glob(str(Path(other) / "*" / f"{sid}.jsonl")))
+            if hits:
+                return hits[0]
     g_root = Path(gemini_brain_root or os.environ.get("GEMINI_BRAIN_ROOT", os.path.expanduser("~/.gemini/antigravity-cli/brain")))
     gemini_hit = g_root / sid / ".system_generated" / "logs" / "transcript.jsonl"
     if gemini_hit.is_file():

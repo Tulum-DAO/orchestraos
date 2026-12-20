@@ -183,6 +183,31 @@ def account_label(config_dir: str | None) -> str:
     return name if name and _ACCOUNT_RE.match(name) else "default"
 
 
+def login_ledger(data_dir) -> dict:
+    """state/account_locations.json, the account switch's ledger: {"accounts": {id: {"where":
+    "shared"|"seat"|"vault"|"dead", "path": <its .credentials.json>, "at"}}}. An account with no row is at
+    its registry home dir. {} when absent or unreadable. Paths and labels only: no login is ever read here."""
+    try:
+        d = json.loads((Path(data_dir) / "state" / "account_locations.json").read_text())
+    except (OSError, ValueError, TypeError):
+        return {}
+    acc = d.get("accounts") if isinstance(d, dict) else None
+    return {k: v for k, v in acc.items() if isinstance(k, str) and _ACCOUNT_RE.match(k) and isinstance(v, dict)} \
+        if isinstance(acc, dict) else {}
+
+
+def account_holding(config_dir: str | None, data_dir) -> str | None:
+    """The account whose login a config dir holds NOW, by the switch's ledger: after "Use this account for
+    all agents" the fleet's ~/.claude holds another account than "default", so its usage belongs to that
+    one. None when the ledger names no holder for the dir (then account_label's name stands)."""
+    d = os.path.realpath(os.path.expanduser(config_dir or "~/.claude"))
+    for acct, row in login_ledger(data_dir).items():
+        p = row.get("path")
+        if row.get("where") in ("shared", "seat") and isinstance(p, str) and os.path.dirname(os.path.realpath(p)) == d:
+            return acct
+    return None
+
+
 def claude_account() -> str:
     """This process's Claude login label: account_label($CLAUDE_CONFIG_DIR)."""
     return account_label(os.environ.get("CLAUDE_CONFIG_DIR", ""))
