@@ -147,6 +147,8 @@ def parse_args(argv=None) -> argparse.Namespace:
     _add_update(sub)
     from .gate_cmd import add_parsers as _add_gate
     _add_gate(sub)
+    from .gateway_cmd import add_parser as _add_gateway
+    _add_gateway(sub)
     s = sub.add_parser("status", help="show the supervisor's process table")
     s.add_argument("--json", action="store_true")
     return p.parse_args(argv)
@@ -284,13 +286,14 @@ def main(argv=None) -> int:
     from .react_cmd import cmd_react
     from .update_cmd import cmd_update
     from .gate_cmd import cmd_gate, cmd_grant
+    from .gateway_cmd import cmd_gateway
     from .tailscale_users import cmd_tailscale_users
     return {"init": cmd_init, "doctor": cmd_doctor, "up": cmd_up, "down": cmd_down, "status": cmd_status,
             "spawn": cmd_spawn, "retire": cmd_retire, "starter": cmd_starter, "agent": cmd_agent, "rotate": cmd_rotate, "upgrade": cmd_upgrade,
             "pair": run_pair, "devices": run_devices,
             "rotate-gateway-token": run_rotate_fleet_token, "install-unit": cmd_install_unit,
             "identity": cmd_identity, "memory": cmd_memory, "react": cmd_react,
-            "update": cmd_update, "grant": cmd_grant, "gate": cmd_gate,
+            "update": cmd_update, "grant": cmd_grant, "gate": cmd_gate, "gateway": cmd_gateway,
             "tailscale-users": cmd_tailscale_users}[ns.command](ns)
 
 
