@@ -58,3 +58,17 @@ def test_finished_work_is_not_reassigned(db):
 def test_an_unknown_row_is_false(db):
     _row()
     assert ledger.reassign("obl_nope", "pm-sam") is False
+
+
+def test_a_caller_can_exclude_handed_rows(db):
+    oid = _row()
+    ledger.mark_offered(oid, "apr_1")
+    ledger.mark_handed(oid)
+    assert not ledger.reassign(oid, "pm-sam", expect_card="apr_1", statuses=("open", "offered", "declined"))
+    assert ledger.get(oid)["owning_agent"] == "pm-dana"
+
+
+def test_statuses_can_never_widen_to_finished_work(db):
+    oid = _row()
+    with pytest.raises(ValueError):
+        ledger.reassign(oid, "pm-sam", statuses=("open", "delivered"))

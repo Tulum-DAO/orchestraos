@@ -408,17 +408,21 @@ def mark_offered_if(oid: str, card_id: str, *, offer: str, owning_agent: str,
 
 
 def reassign(oid: str, seat: str, *, expect_card: Optional[str] = None,
-             path: Optional[str] = None) -> bool:
+             statuses: tuple = MATCHABLE_STATUSES, path: Optional[str] = None) -> bool:
     """Move a row to another owning seat ONLY if it still carries the card the caller read and its
-    work is not finished (open / offered / declined / handed). False when the row moved meanwhile.
+    status is one of `statuses` (default: work not finished, open / offered / declined / handed; a
+    caller may narrow it, never widen it). False when the row moved meanwhile.
     The stored `offer` text is left as it is; a caller that re-cards writes a new one."""
-    marks = ",".join("?" * len(MATCHABLE_STATUSES))
+    statuses = tuple(statuses)
+    if not statuses or not set(statuses) <= set(MATCHABLE_STATUSES):
+        raise ValueError(f"statuses must be a subset of {MATCHABLE_STATUSES}, not {statuses!r}")
+    marks = ",".join("?" * len(statuses))
     con = connect(path)
     try:
         with con:
             n = con.execute(f"UPDATE obligations SET owning_agent=?, updated_at=? WHERE id=?"
                             f" AND status IN ({marks}) AND card_id IS ?",
-                            (seat, int(time.time()), oid, *MATCHABLE_STATUSES, expect_card)).rowcount
+                            (seat, int(time.time()), oid, *statuses, expect_card)).rowcount
         return n == 1
     finally:
         con.close()
