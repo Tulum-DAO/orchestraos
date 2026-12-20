@@ -83,9 +83,9 @@ class FakeCore:
     def file(self, *, from_agent, question, summary, options=None, op_key=None):
         self.filed.append({"from_agent": from_agent, "question": question, "summary": summary,
                            "options": options, "op_key": op_key})
-        if self.dedupe:
+        if self.dedupe:   # like approval_schema.create: any recent same-op_key card, WHATEVER its status
             for r in self.rows.values():
-                if r["op_key"] == op_key and r["from_agent"] == from_agent and r["status"] == "pending":
+                if r["op_key"] == op_key and r["from_agent"] == from_agent:
                     return r["id"]
         assert options is None or isinstance(options, list), "options must reach the core as a list"
         sent = list(options or ["Yes, go ahead", "No"])
@@ -126,7 +126,7 @@ class FakeCore:
         r.update(status="answered", answer=answer, option_n=option_n, answer_text=answer_text,
                  answer_surface=surface, answered_by=answered_by)
         if self.store_quote:
-            r["answer_quote"] = quote
+            r["quote"] = quote            # the core's field name (orchestraos-builder, Tue PR)
         return not self.fail_after_apply
 
     def probe(self):
@@ -1044,3 +1044,254 @@ def test_pending_cards_narrow_unchanged(api, monkeypatch):
     code, body = api.pending_cards("friday", cards_reader=_feed)
     assert [c["id"] for c in body["cards"]] == ["apr_p1"]
     assert "kind" not in body["cards"][0] and "options" not in body["cards"][0]
+
+
+# ============================================================================ review round (6bd40501) + intake-dev
+
+def _menu_set(core, cid, **menu_extra):
+    r = core.rows[cid]
+    m = json.loads(r["menu"])
+    m.update(menu_extra)
+    r["menu"] = json.dumps(m)
+
+
+@pytest.mark.parametrize("variant", ["headless_full", "headless_origin_only", "bridge_permission_only",
+                                     "perm_shaped_only"])
+def test_decide_permission_cards_are_403(api, core, variant):
+    """headless_cards.py (origin headless, bridge {kind: headless, permission: true}, perm_shaped) and a pane
+    'Do you want to proceed?' menu (perm_shaped, no bridge): each marker alone is enough."""
+    if variant == "perm_shaped_only":
+        cid = core.add(from_agent="pm-alpha", labels=("Yes", "Yes, and don't ask again", "No"), write_in=False)
+        _menu_set(core, cid, perm_shaped=True)
+        b = _decide_body(cid, option_n=2, option_label="Yes, and don't ask again", shaw_quote="Yes and don't ask")
+    else:
+        cid = core.add(from_agent="pm-alpha", labels=("Allow", "Deny"), write_in=False,
+                       origin="headless" if variant.startswith("headless") else None)
+        if variant == "headless_full":
+            _menu_set(core, cid, perm_shaped=True, bridge={"kind": "headless", "permission": True})
+        elif variant == "bridge_permission_only":
+            _menu_set(core, cid, bridge={"kind": "attention", "permission": True})
+        b = _decide_body(cid, option_n=1, option_label="Allow", shaw_quote="Allow it")
+    code, body = _decide(api, core, b)
+    assert code == 403 and "permission" in body["error"] and core.answers == []
+
+
+def test_card_withdrawn_card_is_never_resurrected(api, core):
+    """approval_schema.create hands back a RECENT same-op_key card whatever its status: a card we withdrew is
+    never reported filed (201) on the retry; the caller is told to use a new ref."""
+    flaky = {"n": 0}
+
+    def get(cid):
+        flaky["n"] += 1
+        if flaky["n"] == 1:
+            raise RuntimeError("transient read failure")
+        return core.get(cid)
+    c1, _ = api.card("friday", _card_body(), card_filer=core.file, card_getter=get, card_closer=core.close)
+    cid = list(core.rows)[0]
+    assert c1 == 502 and core.rows[cid]["status"] == "retired"
+    c2, b2 = api.card("friday", _card_body(), card_filer=core.file, card_getter=get, card_closer=core.close)
+    assert c2 == 502 and "new ref" in b2["error"] and len(core.rows) == 1
+
+
+def test_card_someone_elses_card_is_never_reported_filed(api, core):
+    def getter(cid):
+        r = core.get(cid)
+        r["from_agent"] = "pm-other"
+        return r
+    code, body = api.card("friday", _card_body(), card_filer=core.file, card_getter=getter, card_closer=core.close)
+    assert code == 502 and "new ref" in body["error"] and core.closed == []
+
+
+@pytest.mark.parametrize("variant", ["Hold it, not this week\u200b", "hold it -- NOT this week!",
+                                     "\uff28old it, not this week", "Hold\u00a0it not this week",
+                                     "Hold it, not\u2060 this week."])
+def test_decide_quote_normalised_for_one_quote_rule(api, core, variant):
+    a, b = core.add(), core.add()
+    assert _decide(api, core, _decide_body(a, shaw_quote="Hold it, not this week", ref="r1"))[0] == 200
+    code, body = _decide(api, core, _decide_body(b, shaw_quote=variant, ref="r2"))
+    assert code == 409 and len(core.answers) == 1, (code, body)
+
+
+def test_decide_free_text_check_uses_the_same_normaliser(api, core):
+    cid = core.add()
+    b = _decide_body(cid, option_n=None, option_label=None, text="the blue\u200b one",
+                     shaw_quote="Tell them: the BLUE one!")
+    assert _decide(api, core, b)[0] == 200
+
+
+def test_decide_state_save_failure_after_answer_is_200_not_500(api, core, monkeypatch, tmp_path):
+    cid = core.add()
+
+    def boom(name, data):
+        raise OSError("disk full")
+    monkeypatch.setattr(api, "_save", boom)
+    code, body = _decide(api, core, _decide_body(cid))
+    assert code == 200 and body["state_saved"] is False and body["card_id"] == cid
+    last = _audit_lines(tmp_path)[-1]
+    assert last["fn"] == "decide" and last["status"] == 200 and last["state_saved"] is False
+
+
+def test_obligation_and_card_state_save_failure_is_not_500(api, core, monkeypatch, tmp_path):
+    oid = _intake_row()
+
+    def boom(name, data):
+        raise OSError("disk full")
+    monkeypatch.setattr(api, "_save", boom)
+    code, body = _obl(api, core, _obl_body(oid))
+    assert code == 200 and body["state_saved"] is False and ledger.get(oid)["status"] == "dropped"
+    assert _audit_lines(tmp_path)[-1]["state_saved"] is False
+    code, body = _file(api, core, _card_body())
+    assert code == 201 and body["state_saved"] is False
+    assert _audit_lines(tmp_path)[-1]["state_saved"] is False
+
+
+def _race(api, core, bodies):
+    import threading
+    orig = core.answer
+
+    def slow(card_id, **kw):
+        time.sleep(0.3)               # both calls are inside the module at once
+        return orig(card_id, **kw)
+    results = []
+
+    def run(b):
+        results.append(api.decide("friday", b, card_getter=core.get, card_answerer=slow, core_probe=core.probe))
+    ts = [threading.Thread(target=run, args=(b,)) for b in bodies]
+    for t in ts:
+        t.start()
+    for t in ts:
+        t.join()
+    return sorted(r[0] for r in results)
+
+
+def test_decide_concurrent_same_quote_two_cards_one_wins(api, core):
+    c1, c2 = core.add(), core.add()
+    codes = _race(api, core, [_decide_body(c1, ref="utt-t1"), _decide_body(c2, ref="utt-t2")])
+    assert codes == [200, 409] and len(core.answers) == 1
+
+
+def test_decide_concurrent_same_ref_one_core_call(api, core):
+    cid = core.add()
+    b = _decide_body(cid)
+    codes = _race(api, core, [b, dict(b)])
+    assert codes == [200, 200] and len(core.answers) == 1
+
+
+@pytest.mark.parametrize("field,value", [("card_id", "apr_f0001\n")])
+def test_decide_trailing_newline_ids_are_400(api, core, field, value):
+    core.add()
+    code, _ = _decide(api, core, _decide_body("apr_f0001", **{field: value}))
+    assert code == 400 and core.gets == [] and core.answers == []
+
+
+def test_obligation_and_card_trailing_newline_ids_are_400(api, core):
+    oid = _intake_row()
+    code, _ = _obl(api, core, _obl_body(oid + "\n"))
+    assert code == 400
+    code, _ = _obl(api, core, _obl_body(oid, action="reassign", value="pm-alpha\n"))
+    assert code == 400 and ledger.get(oid)["owning_agent"] == "pm-dana"
+    code, _ = _file(api, core, _card_body(obligation_id=oid + "\n"))
+    assert code == 400 and core.filed == []
+
+
+def test_decide_reads_the_core_quote_field_with_fallback(api, core):
+    cid = core.add()
+    assert _decide(api, core, _decide_body(cid))[0] == 200
+    assert core.rows[cid]["quote"] == "Hold it, not this week" and "answer_quote" not in core.rows[cid]
+    cid2 = core.add()
+    orig = core.answer
+
+    def old_name(card_id, **kw):
+        ok = orig(card_id, **kw)
+        core.rows[card_id]["answer_quote"] = core.rows[card_id].pop("quote")
+        return ok
+    code, _ = api.decide("friday", _decide_body(cid2, ref="utt-q2", shaw_quote="Ship the other"),
+                         card_getter=core.get, card_answerer=old_name, core_probe=core.probe)
+    assert code == 200
+
+
+def test_decide_reopened_from_surface_is_403(api, core):
+    cid = core.add(reopened_from_surface="friday_voice")
+    code, body = _decide(api, core, _decide_body(cid))
+    assert code == 403 and "reopened" in body["error"] and core.answers == []
+
+
+# ---------------------------------------------------------------- intake-dev A-D
+
+def test_obligation_reassign_handed_is_409(api, core):
+    oid = _intake_row()
+    ledger.mark_handed(oid)
+    code, body = _obl(api, core, _obl_body(oid, action="reassign", value="pm-alpha"))
+    assert code == 409 and body["error"] == "already handed; reassign by tap or ask gm"
+    assert ledger.get(oid)["owning_agent"] == "pm-dana"
+
+
+@pytest.mark.parametrize("status", ["delivered", "reply_offered"])
+def test_obligation_reassign_finished_work_is_409(api, core, status):
+    oid = _intake_row()
+    ledger._set(oid, None, status=status)
+    code, body = _obl(api, core, _obl_body(oid, action="reassign", value="pm-alpha"))
+    assert code == 409 and "never re-pointed" in body["error"] and ledger.get(oid)["owning_agent"] == "pm-dana"
+
+
+@pytest.mark.parametrize("status", ["open", "offered", "declined"])
+def test_obligation_reassign_allowed_statuses(api, core, status):
+    oid = _intake_row()
+    ledger._set(oid, None, status=status)
+    code, _ = _obl(api, core, _obl_body(oid, action="reassign", value="pm-alpha"))
+    assert code == 200 and ledger.get(oid)["owning_agent"] == "pm-alpha"
+
+
+@pytest.mark.parametrize("seat", ["gm", "gm-gen4", "intake-dev", "friday", "friday-bridge", "lineage-daemon",
+                                  "orchestraos-builder", "approval-loop", "bg-beat"])
+def test_obligation_reassign_to_infra_seat_is_400(api, core, seat):
+    oid = _intake_row()
+    code, body = _obl(api, core, _obl_body(oid, action="reassign", value=seat), seats={seat, "pm-alpha"} | FLEET)
+    assert code == 400 and body["error"] == "not a working seat" and ledger.get(oid)["owning_agent"] == "pm-dana"
+
+
+def _reply_offered_row(api, core, author):
+    oid = _intake_row()
+    offer = core.add(from_agent="intake-dev", status="answered")
+    result = core.add(from_agent=author)
+    ledger._set(oid, None, status="reply_offered", card_id=offer, result_card_id=result)
+    return oid, result
+
+
+def test_obligation_done_reply_offered_result_card_of_another_author_notes_it(api, core):
+    oid, result = _reply_offered_row(api, core, "intake-dev")
+    code, body = _obl(api, core, _obl_body(oid, action="done", shaw_quote="It is done"))
+    assert code == 200 and ledger.get(oid)["status"] == "done"
+    assert body["note"] == "the result card is still on your phone"
+    assert core.rows[result]["status"] == "pending" and core.closed == []
+
+
+def test_obligation_done_reply_offered_friday_result_card_is_closed(api, core):
+    oid, result = _reply_offered_row(api, core, "friday")
+    con = ledger.connect()                    # friday's own evidence on the row (its commission attached here)
+    with con:
+        con.execute("INSERT INTO evidence (obligation_id, source, source_ref, sender, label, ts, excerpt, added_at)"
+                    " VALUES (?, 'friday', 'friday:own-ev', 'Dana Reyes', NULL, ?, '', ?)",
+                    (oid, int(time.time()), int(time.time())))
+    con.close()
+    code, body = _obl(api, core, _obl_body(oid, action="dropped", shaw_quote="Drop that one"))
+    assert code == 200 and body.get("result_card_closed") is True and core.rows[result]["status"] == "retired"
+    assert "note" not in body
+
+
+def test_obligation_set_by_when_refused_by_update_due_is_409(api, core, monkeypatch):
+    oid = _intake_row()
+
+    def refuse(o, v, **k):        # the row finished after our read: update_due refuses it
+        ledger._set(o, None, status="done")
+        return False
+    monkeypatch.setattr(ledger, "update_due", refuse)
+    code, body = _obl(api, core, _obl_body(oid, action="set_by_when", value="2027-05-01"))
+    assert code == 409
+
+
+def test_obligation_set_by_when_same_date_is_200_with_note(api, core):
+    oid = _intake_row()
+    ledger.update_due(oid, "2027-05-01")
+    code, body = _obl(api, core, _obl_body(oid, action="set_by_when", value="2027-05-01"))
+    assert code == 200 and body["note"] == "the date was already set"
