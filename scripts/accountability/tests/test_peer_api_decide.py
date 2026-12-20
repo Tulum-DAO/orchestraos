@@ -1243,7 +1243,7 @@ def test_obligation_reassign_allowed_statuses(api, core, status):
 
 
 @pytest.mark.parametrize("seat", ["gm", "gm-gen4", "intake-dev", "friday", "friday-bridge", "lineage-daemon",
-                                  "orchestraos-builder", "approval-loop", "bg-beat"])
+                                  "orchestraos-builder", "approval-loop", "bg-beat", "questionnaire-loop"])
 def test_obligation_reassign_to_infra_seat_is_400(api, core, seat):
     oid = _intake_row()
     code, body = _obl(api, core, _obl_body(oid, action="reassign", value=seat), seats={seat, "pm-alpha"} | FLEET)
@@ -1295,3 +1295,16 @@ def test_obligation_set_by_when_same_date_is_200_with_note(api, core):
     ledger.update_due(oid, "2027-05-01")
     code, body = _obl(api, core, _obl_body(oid, action="set_by_when", value="2027-05-01"))
     assert code == 200 and body["note"] == "the date was already set"
+
+
+def test_obligation_reassign_goes_through_ledger_reassign(api, core, monkeypatch):
+    """The register owner's helper (#969), conditional on the card friday checked."""
+    oid = _intake_row()
+    cid = core.add(from_agent="intake-dev", status="answered")
+    ledger.mark_offered(oid, cid)
+    calls = []
+    orig = ledger.reassign
+    monkeypatch.setattr(ledger, "reassign", lambda o, s, **k: calls.append((o, s, k)) or orig(o, s, **k))
+    code, _ = _obl(api, core, _obl_body(oid, action="reassign", value="pm-alpha"))
+    assert code == 200 and calls == [(oid, "pm-alpha", {"expect_card": cid})]
+    assert ledger.get(oid)["owning_agent"] == "pm-alpha"

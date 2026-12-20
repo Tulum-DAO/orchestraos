@@ -854,7 +854,8 @@ OBLIGATION_ACTIONS = ("done", "dropped", "reassign", "set_by_when")
 REASSIGN_STATUSES = ("open", "offered", "declined")   # finished work is never re-pointed; handed is gm's or a tap
 # Seats that are not working seats: never a reassign target (intake-dev, register owner). Plus every "gm-" root.
 INFRA_SEATS = frozenset({"gm", "lineage-daemon", "identity-store", "card-hygiene", "bg-beat", "approval-loop",
-                         "orchestraos-builder", "intake-dev", "postcall-dev", "friday", "friday-bridge"})
+                         "orchestraos-builder", "intake-dev", "postcall-dev", "friday", "friday-bridge",
+                         "questionnaire-loop"})
 RESULT_CARD_NOTE = "the result card is still on your phone"
 VOICE_KINDS = ("approval", "menu")             # every other card kind is refused (fail closed)
 REF_CAP = 64
@@ -1510,21 +1511,6 @@ def _obligation_error(b: Dict[str, Any]) -> Optional[str]:
     return None
 
 
-def _reassign(oid: str, seat: str, expect_card: Optional[str]) -> bool:
-    """Conditional: only a row still open/offered/declined and still holding the card we checked.
-    TODO(intake-dev): swap to ledger.reassign(oid, seat) once PR #969 merges (the register owner's helper)."""
-    marks = ",".join("?" * len(REASSIGN_STATUSES))
-    con = ledger.connect()
-    try:
-        with con:
-            n = con.execute(f"UPDATE obligations SET owning_agent=?, updated_at=? WHERE id=? AND status IN ({marks})"
-                            " AND card_id IS ?", (seat, int(time.time()), oid, *REASSIGN_STATUSES,
-                                                  expect_card)).rowcount
-        return n == 1
-    finally:
-        con.close()
-
-
 def obligation_action(principal: str, body: Dict[str, Any],
                       card_getter: Optional[Callable[[str], Optional[Dict[str, Any]]]] = None,
                       card_closer: Optional[Callable[[str, str, str], bool]] = None,
@@ -1586,7 +1572,9 @@ def obligation_action(principal: str, body: Dict[str, Any],
                         c = None
                     if c is None or c.get("status") == "pending":
                         return done((409, {"error": "the row's offer card is still waiting for its owner"}))
-                if not _reassign(oid, value, row.get("card_id")):
+                # ledger.reassign (#969) is conditional on the card we checked; our pre-checks above already
+                # refused handed and finished rows, which it would allow or refuse on its own terms.
+                if not ledger.reassign(oid, value, expect_card=row.get("card_id")):
                     return done((409, {"error": "the row changed meanwhile; nothing was done"}))
             elif action == "set_by_when":
                 try:
