@@ -26,21 +26,25 @@ from zoneinfo import ZoneInfo
 
 def operator_zone():
     """(IANA zone, label) the operator reads times in. $ORCHESTRA_OPERATOR_TZ (+ _LABEL) wins; else
-    the JSON file at $ORCHESTRA_OPERATOR_LOCATION_FILE or <data dir>/state/operator-location.json
-    ({"tz": ..., "label": ...}), re-read on every call so a move takes effect at once; else the
-    host's zone."""
+    the first readable JSON file ({"tz": ..., "label": ...}) of $ORCHESTRA_OPERATOR_LOCATION_FILE,
+    <data dir>/state/operator-location.json and <data dir>/state/shaw-location.json (the file the
+    API's operatorZone and jev's alarm read), re-read on every call so a move takes effect at once;
+    else the host's zone."""
     tz = os.environ.get("ORCHESTRA_OPERATOR_TZ", "").strip()
     if tz:
         return tz, os.environ.get("ORCHESTRA_OPERATOR_TZ_LABEL", "").strip() or tz
-    path = os.environ.get("ORCHESTRA_OPERATOR_LOCATION_FILE") or os.path.join(
-        os.path.expanduser(os.environ.get("ORCHESTRA_DIR") or "~/.orchestra"), "state", "operator-location.json")
-    try:
-        with open(path) as f:
-            loc = json.load(f)
-        ZoneInfo(loc["tz"])
-        return loc["tz"], loc.get("label") or loc["tz"]
-    except (OSError, ValueError, KeyError, TypeError, Exception):  # noqa: BLE001 — any bad file => host zone
-        pass
+    state = os.path.join(os.path.expanduser(os.environ.get("ORCHESTRA_DIR") or "~/.orchestra"), "state")
+    for path in (os.environ.get("ORCHESTRA_OPERATOR_LOCATION_FILE"), os.path.join(state, "operator-location.json"),
+                 os.path.join(state, "shaw-location.json")):
+        if not path:
+            continue
+        try:
+            with open(path) as f:
+                loc = json.load(f)
+            ZoneInfo(loc["tz"])
+            return loc["tz"], loc.get("label") or loc["tz"]
+        except Exception:  # noqa: BLE001 — a missing or bad file: try the next, then the host zone
+            continue
     host = datetime.now().astimezone()
     return getattr(host.tzinfo, "key", None) or "UTC", host.strftime("%Z") or "local"
 

@@ -19,7 +19,7 @@ import shlex
 import subprocess
 import sys
 import time
-from datetime import datetime, timezone
+from datetime import datetime
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -123,7 +123,15 @@ def notify(text):
 
 
 def local_when(t):
-    return datetime.fromtimestamp(t, timezone.utc).strftime("%a %d %b %H:%M UTC")
+    """That time in the operator's own zone, labelled ("Wed 23 Dec 04:28 ET"): never UTC in what a person reads."""
+    from zoneinfo import ZoneInfo
+    import limit_event
+    tz, label = limit_event.operator_zone()
+    try:
+        return datetime.fromtimestamp(t, ZoneInfo(tz)).strftime("%a %d %b %H:%M ") + label
+    except Exception:  # noqa: BLE001 — an unusable zone name: the host's local time, still labelled
+        d = datetime.fromtimestamp(t).astimezone()
+        return d.strftime("%a %d %b %H:%M ") + (d.strftime("%Z") or "local")
 
 
 def card_menu(phase, state, ref):

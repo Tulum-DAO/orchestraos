@@ -290,3 +290,14 @@ def test_describe_names_the_model():
 ])
 def test_f6_model_limit_needs_a_model_name_and_no_quote(text):
     assert LE.from_text(text, now=NOW_PM) is None
+
+
+def test_operator_zone_reads_the_fleet_location_file_after_the_operator_one(tmp_path, monkeypatch):
+    monkeypatch.delenv("ORCHESTRA_OPERATOR_TZ")
+    monkeypatch.delenv("ORCHESTRA_OPERATOR_LOCATION_FILE", raising=False)
+    monkeypatch.setenv("ORCHESTRA_DIR", str(tmp_path))
+    (tmp_path / "state").mkdir()
+    (tmp_path / "state" / "shaw-location.json").write_text('{"tz": "America/New_York", "label": "ET"}')
+    assert LE.operator_zone() == ("America/New_York", "ET")
+    (tmp_path / "state" / "operator-location.json").write_text('{"tz": "America/Cancun", "label": "Tulum"}')
+    assert LE.operator_zone() == ("America/Cancun", "Tulum"), "the install's own file wins"
