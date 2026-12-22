@@ -11528,12 +11528,13 @@ async def _peer_route(request, call, *, body=False):
 
 
 def _peer_api():
-    from scripts.accountability import peer_api
+    # `accountability.*`, as the modules import each other (scripts/ is on sys.path): one module copy, not two
+    from accountability import peer_api
     return peer_api
 
 
 def _transcripts_api():
-    from scripts.accountability import transcripts_api
+    from accountability import transcripts_api
     return transcripts_api
 
 

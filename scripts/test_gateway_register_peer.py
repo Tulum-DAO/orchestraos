@@ -204,3 +204,11 @@ def test_concurrent_mints_of_a_peer_label_make_one_device(tmp_path):
 
 def test_hours_is_read_only_by_the_ingest_route(box):
     assert _call(box, "GET", "/register/check", params={"hours": "x", "person": "Ana"})[0] == 200
+
+
+def test_the_real_modules_load_as_one_copy():
+    """The routes import accountability.* the way the modules import each other (scripts/ on sys.path)."""
+    import importlib
+    pa = importlib.import_module("accountability.peer_api")
+    ta = importlib.import_module("accountability.transcripts_api")
+    assert G._peer_api() is pa and G._transcripts_api() is ta
