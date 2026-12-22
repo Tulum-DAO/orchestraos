@@ -1563,6 +1563,12 @@ def _sign_send_tap(store, row, caller=None):
         return False
 
 
+def _voice_words(surface, quote):
+    """record_answer's voice kwarg: the person's own words ride with a friday_voice answer on EVERY record_answer path
+    (the human_task branch included), and nowhere else."""
+    return {"voice_words": quote} if quote is not None and surface == "friday_voice" else {}
+
+
 def apply_answer(store, rid, answer, *, text=None, option_n=None,
                  answer_text=None, fire=True, surface=None, answered_by=None, device=None,
                  caller=None, handed_to=None, quote=None):
@@ -1620,6 +1626,14 @@ def apply_answer(store, rid, answer, *, text=None, option_n=None,
     # snoozed_until (status stays 'pending', NO resume). Symmetric guard below:
     # these three verbs are human_task-ONLY — on a normal row they'd otherwise
     # fall through to record_answer as a bogus answer.
+    # A voice answer is the register peer's relay of the person's words (Shaw's apr_9eb1c247 ruling; gm msg_216f2ff5):
+    # it arrives only through the gateway's /register/decide route (verb decide, held by the friday device alone),
+    # which shells this core from the gateway process. Any agent in the caller chain is refused, whatever it claims.
+    if surface == "friday_voice":
+        why = _voice_caller_refusal(caller)
+        if why:
+            return {"ok": False, "status": 403, "error": "friday_voice_only_from_the_register_route", "why": why,
+                    "id": rid}
     _r0 = store.get(rid)
     gate_ok = False
     if _r0 is not None and _is_gate_row(_r0):
@@ -1636,7 +1650,8 @@ def apply_answer(store, rid, answer, *, text=None, option_n=None,
             store.snooze(rid)
             return {"ok": True, "status": 200, "applied": False, "snoozed": True, "id": rid}
         applied = store.record_answer(rid, answer, text, surface=surface,
-                                      answered_by=answered_by, device=device)
+                                      answered_by=answered_by, device=device,
+                                      **_voice_words(surface, quote))
         if applied and fire:
             try:
                 approval_resume.fire_resume(store.get(rid), store)
@@ -1733,14 +1748,10 @@ def apply_answer(store, rid, answer, *, text=None, option_n=None,
     # answered_by are provenance-only (audit/forensics) — record_answer never
     # branches on them; a missing tag defaults to surface='unknown' (back-compat).
     # A voice answer (surface friday_voice) carries the person's own words: written in the same update as the answer.
-    _vline = None
-    if quote is not None and surface == "friday_voice":
-        from approval_schema import voice_line, _now as _schema_now
-        _vline = voice_line(_schema_now(), quote)
     applied = store.record_answer(rid, answer, text, option_n=resolved_option_n,
                                   surface=surface, answered_by=answered_by,
                                   device=device, gate_checked=gate_ok,
-                                  **({"history_line": _vline} if _vline else {}))  # id-bound + answer-once
+                                  **_voice_words(surface, quote))  # id-bound + answer-once
     resume_row = None
     send_signed = None
     if applied:
@@ -1837,6 +1848,33 @@ def _gate_answer_refusal(store, row, caller=None, handed_to=None):
         return answer_caller.gate_refusal(_gate_owners(store, row), c, handed_to=handed_to)
     except Exception as e:  # noqa: BLE001
         print(f"[watch_gateway] gate caller check failed for {row.get('id')}: {e}", file=sys.stderr)
+        return "caller_unknown"
+
+
+def _voice_caller_refusal(caller=None):
+    """Why a friday_voice answer is refused by who is calling, else None. Refused: any HTTP peer (the API bridge
+    passes one; a voice answer never comes that way), an agent id in the chain, an agent runtime (claude, codex, ...)
+    below the nearest OrchestraOS service (a seat launched without ORCHESTRA_AGENT_ID still runs under one), or a
+    chain that cannot be read (fail closed). The register route runs this core from the gateway process, a service
+    with no runtime below it. Never raises."""
+    try:
+        import answer_caller
+        peer = caller() if callable(caller) else caller
+        if peer is not None:
+            return "http_peer"
+        c = answer_caller.self_caller()
+        if c.agents:
+            return f"agent:{c.agents[0]}"
+        if c.unknown:
+            return f"caller_unknown:{c.via}"
+        rt = answer_caller.runtime_above()
+        if rt is None:
+            return "caller_unknown:runtime_chain"
+        if rt:
+            return f"agent_runtime:{rt}"
+        return None
+    except Exception as e:  # noqa: BLE001
+        print(f"[watch_gateway] voice caller check failed: {e}", file=sys.stderr)
         return "caller_unknown"
 
 

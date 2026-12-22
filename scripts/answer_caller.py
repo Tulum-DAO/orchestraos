@@ -277,6 +277,36 @@ def of_process(pid=None, proc: Proc | None = None) -> Caller:
     return Caller(agents, False, "process" if agents else "")
 
 
+def runtime_above(pid=None, proc: Proc | None = None):
+    """The agent runtime (claude, codex, ...) this process runs under, found walking up the chain before any
+    OrchestraOS service, or "" when the chain reaches a service or init without one. It reads command lines, not
+    ORCHESTRA_AGENT_ID, so it also sees a seat launched without that variable. None when the chain cannot be read
+    (or without /proc): callers fail closed."""
+    proc = proc or PROC
+    if not proc.available():
+        return None
+    p, seen = (pid if pid is not None else os.getpid()), set()
+    while p and p not in seen and len(seen) < _MAX_CHAIN:
+        seen.add(p)
+        cmd = proc.cmdline(p)
+        if cmd is None:
+            if proc.owner(p) == proc.uid():
+                return None
+            cmd = []
+        if is_service(cmd):
+            return ""
+        exe = proc.exe(p)
+        if is_runtime(cmd, exe):
+            return os.path.basename((cmd or [exe])[0]) or "runtime"
+        if p == 1:
+            return ""
+        nxt = proc.ppid(p)
+        if nxt is None:
+            return None
+        p = nxt
+    return "" if p == 0 else None
+
+
 def self_caller() -> Caller:
     """This process's own chain (the core calls it for every gate-card answer; tests replace it)."""
     try:

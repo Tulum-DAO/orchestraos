@@ -713,8 +713,8 @@ def main(argv=None):
     pan.add_argument("--surface", default="agent_cli",
                      help="answering surface: web|phone|watch|gateway|agent_cli|friday_voice")
     pan.add_argument("--quote", default=None,
-                     help="friday_voice only, required there: the person's own words, as said (one line on the "
-                          "card's history; over 2000 characters it is cut with a visible '…')")
+                     help="friday_voice only, required there: the person's own words, kept exactly as given (over 2000 "
+                          "characters cut with a visible '…'); `get` reads them back as answer_quote")
     pan.add_argument("--answered-by", dest="answered_by", default=None,
                      help="principal: 'operator' (authenticated edges) | '<agent_id>' "
                           "(self-authored gates)")
@@ -1179,9 +1179,9 @@ def main(argv=None):
             print(json.dumps({"error": "not found", "id": args.id}))
             return 1
         from approval_schema import voice_quote
-        q = voice_quote(row.get("summary"))
+        q = voice_quote(row)
         if q is not None:
-            row = {**row, "answer_quote": q}     # the newest voice line's words (friday re-reads them)
+            row = {**row, "answer_quote": q}     # this answer's own voice words, exactly as kept (friday re-reads them)
         print(json.dumps(row, indent=2, default=str))
         return 0
     if args.cmd == "ack":
@@ -1380,9 +1380,9 @@ def main(argv=None):
         # friday_voice (the register peer relays the person's spoken answer): his own words ride with it, or nothing
         # is answered; a quote on any other surface is refused rather than silently dropped.
         from approval_schema import VOICE_SURFACE
-        quote = (args.quote or "").strip()
+        quote = args.quote          # kept byte-for-byte: friday compares its read-back exactly
         if args.surface == VOICE_SURFACE:
-            if not quote:
+            if not (quote or "").strip():
                 print(json.dumps({"ok": False, "error": "friday_voice needs --quote (the person's own words)"}))
                 return 2
             if args.answered_by != "operator":
