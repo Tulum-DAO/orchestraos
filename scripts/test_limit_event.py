@@ -322,5 +322,5 @@ def test_orch_dir_is_the_data_dir_when_orchestra_dir_is_unset(tmp_path, monkeypa
     monkeypatch.delenv("ORCHESTRA_DIR", raising=False)
     monkeypatch.setenv("ORCH_DIR", str(tmp_path))
     (tmp_path / "state").mkdir()
-    (tmp_path / "state" / "shaw-location.json").write_text('{"tz": "America/Cancun", "label": "Tulum"}')
-    assert LE.operator_zone() == ("America/Cancun", "Tulum")
+    (tmp_path / "state" / "shaw-location.json").write_text('{"tz": "Europe/Berlin", "label": "Berlin"}')
+    assert LE.operator_zone() == ("Europe/Berlin", "Berlin")        # a zone no live file names: host-independent
