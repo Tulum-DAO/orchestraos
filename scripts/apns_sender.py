@@ -209,6 +209,9 @@ def summary_payload(n: int, *, quiet: bool) -> dict:
 # the card row, by allow-list: anything not certain is card.open (the banner opens the card; no answer from the banner).
 CATEGORY_APPROVE, CATEGORY_OPTIONS, CATEGORY_WORDS = "card.approve", "card.options", "card.words"
 CATEGORY_TASK, CATEGORY_OPEN = "card.task", "card.open"
+# The receipt after the register peer (friday) answered a card by voice: one action, Reopen, which posts to
+# /approvals/{id}/reopen. An app that does not know this category shows the banner with no buttons.
+CATEGORY_VOICE_RECEIPT = "card.voice_receipt"
 _MENU_KEYS = {"options", "question"}            # a card an agent filed with --options: nothing captured from a screen
 
 
@@ -299,6 +302,22 @@ def card_from_approval(row: dict) -> dict:
         body = f"Secure form: {body}"
     return {"id": row["id"], "kind": kind, "agent": agent, "title": agent, "body": body,
             "category": category, "options": options, "free_text": words}
+
+
+def card_from_voice_receipt(row: dict) -> dict:
+    """The receipt push for a card answered by voice: "Friday answered" / "<question>: <what was picked>". Sent with the
+    card's own id as collapse id (send_card), so on the device it replaces that card's banner, now answered."""
+    picked = str(row.get("answer") or "")
+    try:
+        _, options, _ = card_category({**row, "status": "pending"})
+        picked = next((o["label"] for o in options if str(o.get("n")) == str(row.get("option_n"))), picked)
+    except Exception:  # noqa: BLE001 — the receipt still says what was answered, by verb
+        pass
+    if row.get("answer_text"):
+        picked = f"{picked} ({row['answer_text']})" if picked else str(row["answer_text"])
+    return {"id": row["id"], "kind": "voice_receipt", "agent": str(row.get("from_agent") or ""),
+            "title": "Friday answered", "body": f"{row.get('question') or ''}: {picked}".strip(": "),
+            "category": CATEGORY_VOICE_RECEIPT, "options": [], "free_text": False}
 
 
 def card_from_questionnaire(row: dict) -> dict:

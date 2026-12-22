@@ -737,6 +737,12 @@ def main(argv=None):
     ro.add_argument("--id", required=True)
     ro.add_argument("--from", dest="from_agent", required=True)
     ro.add_argument("--reason", required=True, help="plain words: why the retire was wrong")
+    rv = sub.add_parser("reopen-voice")  # reopen a card friday answered by voice: the person's own act only
+    rv.add_argument("--id", required=True)
+    rv.add_argument("--why", default=None, help="plain words: why the voice answer was wrong (one line)")
+    rv.add_argument("--peer", default=None, help=argparse.SUPPRESS)
+    rv.add_argument("--forwarded-peer", dest="forwarded_peer", default=None, help=argparse.SUPPRESS)
+    rv.add_argument("--forwarded-for", dest="forwarded_for", default=None, help=argparse.SUPPRESS)
     rp = sub.add_parser("repush")  # the SAME card again, in place, new title: overdue reminders (gm msg_ac992165)
     rp.add_argument("--id", required=True)
     rp.add_argument("--from", dest="from_agent", required=True)
@@ -1111,6 +1117,14 @@ def main(argv=None):
             return 0
         print(f"REFUSED: {why}", file=sys.stderr)
         return 4
+    if args.cmd == "reopen-voice":
+        # A card the register peer (friday) answered by voice goes back to pending and its author is told to undo
+        # what it started. The person's act: the API bridge passes his session's --peer, and any agent caller (an id
+        # or a runtime in the chain) is refused in watch_gateway.voice_reopen.
+        _wg = _import_gateway()            # its import banners must not reach stdout: the API bridge parses it whole
+        out = _wg.voice_reopen(store, args.id, args.why, caller=lambda: _peer_caller(args))
+        print(json.dumps({k: v for k, v in out.items()}, default=str))
+        return 0 if out.get("ok") else 4
     if args.cmd == "repush":
         # Same row, new title, pending again (an answered + resumed card keeps its answer in the history), then
         # one push per (card, seq). Exit 0 = pushed now or before, or the card was answered since (nothing to
@@ -1182,6 +1196,10 @@ def main(argv=None):
         q = voice_quote(row)
         if q is not None:
             row = {**row, "answer_quote": q}     # this answer's own voice words, exactly as kept (friday re-reads them)
+        from approval_schema import reopened_from_surface
+        rf = reopened_from_surface(row)
+        if rf is not None:
+            row = {**row, "reopened_from_surface": rf}   # reopened after a voice answer: friday never decides it again
         print(json.dumps(row, indent=2, default=str))
         return 0
     if args.cmd == "ack":

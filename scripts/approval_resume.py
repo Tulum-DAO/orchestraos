@@ -840,6 +840,18 @@ def deliver_discarded(row, store, dismissed=None):
                       subject=f"Approval {row['id']} discarded",
                       body=body, priority="normal", metadata={"approval_id": row["id"]})
 
+def deliver_voice_reopened(row, why):
+    """The author's notice when the person reopens a card the register peer (friday) answered by voice: the answer
+    it acted on was wrong, so it undoes what it started; the card is pending again and his own answer follows."""
+    said = f" ('{row.get('answer_text')}')" if row.get("answer_text") else ""
+    body = (f"[APPROVAL REOPENED {row['id']}] Shaw reopened your request '{row['question']}': the voice answer "
+            f"'{row.get('answer')}'{said}, relayed by Friday, was wrong ({why}). Undo anything you started on it. "
+            f"The card is pending again; his own answer will come the usual way.")
+    _msg_store().send(from_agent="approval-loop", to_agent=row["from_agent"], type="approval_reopened",
+                      subject=f"Approval {row['id']} reopened: the voice answer was wrong",
+                      body=body, priority="high", metadata={"approval_id": row["id"]})
+
+
 def escalate(row, store, cheap=False):
     """Alert the operator (DEC-1786690995 wording caveat): cheap=True -> undeliverable
     (target busy / no live head for the stuck window, still retrying every

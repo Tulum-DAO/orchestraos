@@ -175,6 +175,7 @@ ROUTE_SCOPES: dict[tuple[str, str], str | None] = {
     # --- approve: answers ON THE OPERATOR'S BEHALF ------------------------------------
     ("POST", "/approval-answers"): "approve",
     ("POST", "/approvals/{id}/discard"): "approve",
+    ("POST", "/approvals/{id}/reopen"): "approve",        # reopen a card friday answered by voice: a person's tap
     # A secure form's values, typed in the app. `approve` gets a caller here; the handler then lets only an
     # OPERATOR device through (the fleet bearer, or a device holding owner or admin), never a service token.
     ("POST", "/secret-submit"): "approve",
@@ -1895,6 +1896,108 @@ def _voice_caller_refusal(caller=None):
         return "caller_unknown"
 
 
+def _person_caller_refusal(caller=None):
+    """Why a person-only act (reopening a voice answer) is refused by who is calling, else None. An HTTP peer the API
+    bridge describes must be a person (no agent, not unknown); with no peer, this process's own chain must hold no
+    agent id and no agent runtime below the nearest service (answer_caller.runtime_above). Never raises."""
+    try:
+        import answer_caller
+        # This process's own chain ALWAYS (a --peer is the caller's own word: an agent could name any remote peer),
+        # then the peer the API bridge describes, when there is one.
+        c = answer_caller.self_caller()
+        if c.agents:
+            return f"agent:{c.agents[0]}"
+        if c.unknown:
+            return f"caller_unknown:{c.via}"
+        rt = answer_caller.runtime_above()
+        if rt is None:
+            return "caller_unknown:runtime_chain"
+        if rt:
+            return f"agent_runtime:{rt}"
+        peer = caller() if callable(caller) else caller
+        if isinstance(peer, answer_caller.Caller):
+            if peer.agents:
+                return f"agent:{peer.agents[0]}"
+            if peer.unknown:
+                return f"caller_unknown:{peer.via}"
+        return None
+    except Exception as e:  # noqa: BLE001
+        print(f"[watch_gateway] person caller check failed: {e}", file=sys.stderr)
+        return "caller_unknown"
+
+
+def _ledger_has_card(rid):
+    """True | False for an outward-action ledger row naming this card; None when the ledger cannot be read."""
+    try:
+        import outward_ledger
+        c = outward_ledger._conn()
+        try:
+            return c.execute("SELECT 1 FROM outward_actions WHERE card_id=? LIMIT 1", [rid]).fetchone() is not None
+        finally:
+            c.close()
+    except Exception:  # noqa: BLE001 — could not tell = refuse
+        return None
+
+
+def voice_reopen(store, rid, why=None, *, caller=None, person_edge=False):
+    """Reopen a card the register peer answered by voice (approval_schema.reopen_voice_answer), then tell its author
+    to undo what it started. person_edge=True only from an edge that authenticated a person's device (the gateway
+    route, behind scope approve); every other caller goes through _person_caller_refusal. 404 no card; 403 not a
+    person; 423 refused (not a voice answer, a gate card, superseded, the ledger settled it, a tap landed first:
+    423, not 409, which a client reads as "already answered"); 200 reopened."""
+    if not person_edge:
+        who = _person_caller_refusal(caller)
+        if who:
+            return {"ok": False, "status": 403, "error": "Only you can reopen a voice answer, from your own device.",
+                    "why": who, "id": rid}
+    ok, reason, before = store.reopen_voice(rid, why, ledger_has_card=_ledger_has_card)
+    if not ok:
+        return {"ok": False, "status": 404 if before is None and str(reason).startswith("no card") else 423,
+                "error": reason, "id": rid}
+    try:
+        import approval_schema as _AS
+        approval_resume.deliver_voice_reopened(before, " ".join(str(why or "").split())[:500]
+                                               or _AS.VOICE_REOPEN_DEFAULT_WHY)
+        told = True
+    except Exception as e:  # noqa: BLE001 — the reopen is durable; the author notice is best effort, and said so
+        print(f"[watch_gateway] voice reopen notice for {rid} failed: {e}", file=sys.stderr)
+        told = False
+    return {"ok": True, "status": 200, "id": rid, "reopened_from_surface": "friday_voice", "author_told": told}
+
+
+def _migrated_store():
+    store = ApprovalStore(); store.migrate()
+    return store
+
+
+async def handle_approval_reopen(request):
+    """POST /approvals/{id}/reopen {why?}: the person reopens a card the register peer answered by voice (the receipt
+    push's Reopen action, the card's Reopen button). Scope approve; a peer label (friday) is refused even if it
+    somehow held approve: the voice relay never reopens its own answer."""
+    if not _authorized(request):
+        return _json({"ok": False, "error": "unauthorized"}, status=401)
+    _, principal = _resolved_principal(request)
+    from scripts.device_tokens import PEER_LABELS
+    if principal and str(principal.get("label") or "").strip() in PEER_LABELS:
+        return _json({"ok": False, "error": "A voice relay cannot reopen its own answer."}, status=403)
+    # The fleet bearer is not a person's device (every agent on this host can read it): it reopens only from the
+    # phone or watch app, the same person signals the send-now path trusts (_person_surface). A paired device token
+    # (Mac, Quest, a per-device phone token) is a person's device.
+    if (not principal or principal.get("id") == "legacy") and not _person_surface(request):
+        return _json({"ok": False, "error": "Only you can reopen a voice answer, from your own device."}, status=403)
+    try:
+        body = await request.json() if request.can_read_body else {}
+    except Exception:  # noqa: BLE001 — no body or not JSON: reopen with the default why
+        body = {}
+    why = body.get("why") if isinstance(body, dict) and isinstance(body.get("why"), str) else None
+    rid = request.match_info["id"]
+    import asyncio
+    out = await asyncio.get_event_loop().run_in_executor(
+        None, lambda: voice_reopen(_migrated_store(), rid, why, person_edge=True))
+    status = out.pop("status")
+    return _json(out, status=status)
+
+
 def _gate_card_kind(store, rid):
     """'gate' / 'gate_grant' for a safety-gate card, else None (never raises)."""
     b = _gate_bridge(store, rid)
@@ -2328,6 +2431,11 @@ async def handle_approval_detail(request):
         try: row["options"] = json.loads(row["options"])
         except ValueError: pass
     _safe_retired(row, dict(row))
+    # Read from the stored evidence JSON, so before it is parsed below: the person's own words of a voice answer,
+    # and friday_voice once that answer was reopened (the same two fields approval.py get prints).
+    from approval_schema import voice_quote, reopened_from_surface
+    row["answer_quote"] = voice_quote(row)
+    row["reopened_from_surface"] = reopened_from_surface(row)
     row["evidence"] = _evidence(row)
     secret_menu = _secret_menu(row) if row.get("kind") == "secret_form" else None   # from the stored JSON
     row["menu"] = _menu(row)
@@ -11615,10 +11723,76 @@ async def handle_register_get(request):
 
 async def handle_register_post(request):
     api = _peer_api()
+    path = request.match_info.route.resource.canonical
     fn = {"/register/commission": api.commission, "/register/status": api.set_status, "/register/card": api.card,
-          "/register/decide": api.decide, "/register/obligation": api.obligation_action}[
-        request.match_info.route.resource.canonical]
-    return await _peer_route(request, lambda p, b: fn(p, b), body=True)
+          "/register/decide": api.decide, "/register/obligation": api.obligation_action}[path]
+    got = {}
+
+    def call(p, b):
+        got["r"] = fn(p, b)
+        return got["r"]
+    resp = await _peer_route(request, call, body=True)
+    r = got.get("r")
+    if path == "/register/decide" and isinstance(r, tuple) and int(r[0]) == 200 and isinstance(r[1], dict) \
+            and r[1].get("card_id"):
+        import asyncio
+        asyncio.get_event_loop().run_in_executor(None, _voice_receipt_blocking, str(r[1]["card_id"]))
+    return resp
+
+
+# (card id, answered_at) of every voice receipt that reached a device from this gateway: a replayed decide (same ref)
+# answers 200 again but the person hears about one answer once. A receipt in flight is held in the second set, so two
+# replays at once send one; a receipt that reached nothing is not recorded, so the next replay tries again.
+_VOICE_RECEIPTS_SENT: set = set()
+_VOICE_RECEIPTS_INFLIGHT: set = set()
+
+
+def _voice_receipt_blocking(card_id):
+    """One push per voice answer: "Friday answered <question>: <picked>" with a Reopen action (Shaw's apr_9eb1c247
+    ruling). Sent only for a card whose CURRENT answer is a stamped friday_voice answer (approval_schema.voice_quote),
+    from this process (the APNs provider token lives here). Never raises; logs what happened."""
+    try:
+        import scripts.apns_sender as A
+        from approval_schema import voice_quote
+        row = ApprovalStore().get(card_id)
+        if not row or voice_quote(row) is None:
+            log.info(f"voice receipt: {card_id} is not a voice answer now; no push")
+            return
+        key = (card_id, row.get("answered_at"))
+        with _APNS_LOCK:
+            if key in _VOICE_RECEIPTS_SENT or key in _VOICE_RECEIPTS_INFLIGHT:
+                return
+            _VOICE_RECEIPTS_INFLIGHT.add(key)
+        try:
+            got = _voice_receipt_send(A, A.card_from_voice_receipt(row))
+            if got.get("sent", 0) >= 1:
+                with _APNS_LOCK:
+                    _VOICE_RECEIPTS_SENT.add(key)
+        finally:
+            with _APNS_LOCK:
+                _VOICE_RECEIPTS_INFLIGHT.discard(key)
+    except Exception as e:  # noqa: BLE001 — a receipt fault never touches the answer, which already landed
+        log.warning(f"voice receipt: {card_id} failed: {type(e).__name__}")
+
+
+def _voice_receipt_send(A, card) -> dict:
+    """The receipt itself, never a burst summary: a summary has no Reopen action, and this push is the person's one
+    way to undo a voice answer from the banner. So it skips the burst cap (one per voice answer, not a flood)."""
+    cfg = A.load_config()
+    problem = cfg.problem()
+    if problem:
+        log.info(f"voice receipt: {card['id']} not pushed ({problem})")
+        return {"sent": 0, "reason": problem}
+    provider, post, _cap = _apns_state(cfg)
+    targets = A.choose_targets(push_targets())
+    if not targets:
+        log.info(f"voice receipt: {card['id']} not pushed (no_tokens)")
+        return {"sent": 0, "reason": "no_tokens"}
+    got = A.send_card(card, targets, provider=provider, post=post, unregister=_push_store().remove_unregistered)
+    log.info("push/send " + json.dumps({"card": card["id"], "kind": card["kind"], "verdict": "voice_receipt",
+                                        "category": got.get("category"), "sent": got["sent"],
+                                        "failed": got["failed"], "results": got["results"]}))
+    return got
 
 
 async def handle_transcripts(request):
@@ -14344,7 +14518,8 @@ async def handle_gateway_capabilities(request):
     # Additive feature flags: a client shows a control only when its route exists here.
     # upload_fetch: GET/HEAD /upload/<name> exists. An app must work against a gateway that predates the
     # route, so it fetches only when this is advertised, else renders a chip.
-    body["features"] = ["menu_submit", "push", "upload_fetch"]
+    # voice_reopen: POST /approvals/{id}/reopen exists (reopen a card the register peer answered by voice).
+    body["features"] = ["menu_submit", "push", "upload_fetch", "voice_reopen"]
     # secret_submit: POST /secret-submit exists, and /pending-approvals serves secure forms to a client that sends
     # X-Client-Capabilities: secret_form.
     body["features"].append("secret_submit")
@@ -15654,6 +15829,7 @@ def build_app():
     app.router.add_get("/gate/log", handle_gate_log)
     app.router.add_get("/gate/holds/{id}", handle_gate_hold)
     app.router.add_post("/approvals/{id}/discard", handle_approval_discard)
+    app.router.add_post("/approvals/{id}/reopen", handle_approval_reopen)
     app.router.add_get("/agents", handle_agents)
     app.router.add_get("/terminal/ws", handle_terminal_ws)
     app.router.add_get("/held", handle_held)

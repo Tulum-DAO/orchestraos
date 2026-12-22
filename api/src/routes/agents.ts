@@ -1686,6 +1686,19 @@ export function snoozedUntilSelect(query: (sql: string) => unknown[]): string {
   return snoozedUntilColumn((query(`SELECT name FROM pragma_table_info('approval_requests')`) as { name: string }[]).map((c) => c.name));
 }
 
+/** "friday_voice" when the owner reopened this card after Friday answered it by voice (evidence.voice_reopened, written
+ *  by approval_schema.reopen_voice_answer; it stays after a later answer), else null. The raw evidence never leaves
+ *  the server. Pure, for the decisions feed and its test. */
+export function reopenedFromSurface(evidence: unknown): string | null {
+  try {
+    const ev = typeof evidence === 'string' && evidence ? JSON.parse(evidence) : null;
+    const v = ev && typeof ev === 'object' ? (ev as any).voice_reopened : null;
+    return v && typeof v === 'object' && typeof v.from_surface === 'string' ? v.from_surface : null;
+  } catch {
+    return null;
+  }
+}
+
 router.get('/:id/decisions', async (req: Request, res: Response) => {
   // Loaded here, not at the top: lib/db opens tasks.db on import, and this router is imported by tests.
   const { queryDb } = await import('../lib/db.js');
@@ -1695,10 +1708,13 @@ router.get('/:id/decisions', async (req: Request, res: Response) => {
   const seat = registry?.agents?.[id] ? id : id.replace(/^unregistered:/, '');
   try {
     const snoozed = snoozedUntilSelect(queryDb);
+    // evidence only when the column exists (a missing column empties the whole SELECT, as for snoozed_until)
+    const evidenceCol = (queryDb(`SELECT name FROM pragma_table_info('approval_requests')`) as { name: string }[])
+      .some((c) => c.name === 'evidence') ? ', evidence' : '';
     const rows = queryDb(
       `SELECT id, from_agent, kind, status, question, summary, options, menu, risk_level, reversibility, answer,
               answer_text, option_n, answered_by, answer_surface, answer_device, created_at, answered_at,
-              expires_at, retired_at, superseded_by, resumed_at, resume_acked_at${snoozed}
+              expires_at, retired_at, superseded_by, resumed_at, resume_acked_at${evidenceCol}${snoozed}
          FROM approval_requests
         WHERE from_agent = ? AND (op_key IS NULL OR op_key NOT LIKE 'menu:%') AND COALESCE(origin, '') != 'menu_bridge'
           AND created_at >= ?
@@ -1710,7 +1726,10 @@ router.get('/:id/decisions', async (req: Request, res: Response) => {
       let menu: unknown = null;
       try { options = JSON.parse(r.options || '[]'); } catch { options = []; }
       try { menu = r.menu ? JSON.parse(r.menu) : null; } catch { menu = null; }
-      return { ...r, options, menu, state: decisionStatus(r, now), delivery: decisionDelivery(r) };
+      const { evidence, ...row } = r;
+      const reopened = reopenedFromSurface(evidence);
+      return { ...row, options, menu, state: decisionStatus(r, now), delivery: decisionDelivery(r),
+               ...(reopened ? { reopened_from_surface: reopened } : {}) };
     });
     let answered: any[] = [];
     try {
