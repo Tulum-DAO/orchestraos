@@ -4,7 +4,9 @@ CLI."""
 import json
 import sys
 import time
+from datetime import datetime
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -204,6 +206,26 @@ def test_quiet_warnings_card_at_72h_text_at_24h_and_2h_once_each(store, data):
     assert len(sent) == 1
     assert run(store, data, 0, at=NOW + 99 * 3600)[1] == []
     assert len(cards(store)) == 1
+
+
+def test_texts_and_the_card_give_the_time_in_the_operators_zone_never_utc(store, data, monkeypatch):
+    monkeypatch.delenv("ORCHESTRA_OPERATOR_TZ", raising=False)
+    monkeypatch.delenv("ORCHESTRA_OPERATOR_LOCATION_FILE", raising=False)
+    (data / "state" / "shaw-location.json").write_text('{"tz": "America/Cancun", "label": "Tulum"}')
+    login(data, 20)
+    did, sent = run(store, data, 20)
+    want = datetime.fromtimestamp(NOW + 20 * 3600, ZoneInfo("America/Cancun")).strftime("%a %d %b %H:%M Tulum")
+    assert len(sent) == 1 and want in sent[0] and "UTC" not in sent[0], sent
+    summary = cards(store)[0]["summary"]
+    assert want in summary and "UTC" not in summary, summary
+
+
+def test_a_checkout_without_the_zone_lookup_still_warns_labelled(store, data, monkeypatch):
+    monkeypatch.setitem(sys.modules, "limit_event", None)         # import limit_event now raises ImportError
+    login(data, 20)
+    did, sent = run(store, data, 20)
+    want = datetime.fromtimestamp(NOW + 20 * 3600).astimezone()
+    assert len(sent) == 1 and want.strftime("%a %d %b %H:%M ") + (want.strftime("%Z") or "local") in sent[0], sent
 
 
 def test_a_late_first_look_sends_one_text_not_two(store, data):
