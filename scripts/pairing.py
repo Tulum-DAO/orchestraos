@@ -21,6 +21,7 @@ redeems share them without a database or a running process between them.
 import base64
 import hashlib
 import json
+import math
 import os
 import re
 import secrets
@@ -31,6 +32,15 @@ from urllib.parse import urlsplit
 DEFAULT_TTL_S = 600          # ten minutes, per the contract
 CODE_BYTES = 12              # ~19 chars of urlsafe base64: unguessable inside the window
 PAIR_TOKEN_PREFIX = "orc1_"  # versions the one-paste token; a client tells it from a bare code
+
+
+def _expires_at(payload):
+    """A code file's expiry as a finite number; anything else (text, null, Infinity, NaN) raises ValueError, so a
+    damaged file is never a code that lives forever."""
+    t = float(payload.get("expires_at", 0))
+    if not math.isfinite(t):
+        raise ValueError("expires_at is not a finite number")
+    return t
 
 
 class PairingStore:
@@ -84,7 +94,7 @@ class PairingStore:
         for path in self.dir.glob("*.json"):
             try:
                 payload = json.loads(path.read_text())
-                if float(payload.get("expires_at", 0)) >= self._now() and isinstance(payload.get("mint"), dict):
+                if _expires_at(payload) >= self._now() and isinstance(payload.get("mint"), dict):
                     out.append(str(payload["mint"].get("label") or ""))
             except (OSError, ValueError, TypeError, AttributeError):
                 continue
@@ -101,7 +111,7 @@ class PairingStore:
             return None
         try:
             raw = path.read_text()      # by digest only: a file's NAME is never a code (no raw-name fallback)
-        except OSError:
+        except (OSError, ValueError):   # unreadable or not UTF-8: no code
             return None
         # Unlink FIRST: a concurrent second exchange must lose, even if what follows throws.
         try:
@@ -110,7 +120,7 @@ class PairingStore:
             return None
         try:
             payload = json.loads(raw)
-            if not isinstance(payload, dict) or float(payload.get("expires_at", 0)) < self._now():
+            if not isinstance(payload, dict) or _expires_at(payload) < self._now():
                 return None
         except (ValueError, TypeError):
             return None                              # a damaged file is no code (never a 500)
@@ -127,7 +137,7 @@ class PairingStore:
         for path in self.dir.glob("*.json"):
             try:
                 payload = json.loads(path.read_text())
-                if float(payload.get("expires_at", 0)) < self._now():
+                if _expires_at(payload) < self._now():
                     path.unlink()
                     dropped += 1
             except (OSError, ValueError, TypeError, AttributeError):

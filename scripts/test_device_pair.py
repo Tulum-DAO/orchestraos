@@ -96,7 +96,8 @@ def test_an_expired_code_mints_nothing(lab, monkeypatch):
 def test_only_the_shape_this_module_makes_is_minted(lab):
     good = {"label": DP.ADMIN_PHONE_LABEL, "scopes": list(DP.ADMIN_PHONE_SCOPES), "minted_by": DP.MINTED_BY}
     for bad in ({**good, "scopes": ["*"]}, {**good, "scopes": ["read", "admin", "inject"]}, {**good, "label": "x"},
-                {**good, "minted_by": "someone"}, None, "x"):
+                {**good, "minted_by": "someone"}, {**good, "scopes": 5}, {**good, "scopes": "read,approve,message,admin"},
+                {**good, "scopes": None}, None, "x"):
         assert DP.redeem_mint({"base_url": BASE, "mint": bad}) == (None, "pairing failed"), bad
     assert phones(lab) == []
 
@@ -245,13 +246,15 @@ def test_a_flood_of_clients_never_resets_a_live_counter(lab, monkeypatch):
 
 def test_a_damaged_code_file_is_no_code_and_never_a_500(lab):
     store = DP.pairing()
-    for bad in ('{"base_url": "x", "expires_at": "soon", "mint": {}}', '["not", "a", "dict"]', '{"expires_at": null}'):
+    far = '{"base_url": "x", "expires_at": %s, "mint": {"label": "tablet", "scopes": ["read"], "minted_by": "w"}}'
+    for bad in ('{"base_url": "x", "expires_at": "soon", "mint": {}}', '["not", "a", "dict"]', '{"expires_at": null}',
+                far % "Infinity", far % "NaN", b"\xff\xfe not utf-8"):
         code, _ = store.mint_deferred(BASE, "tablet", ("read",), "web-admin")
-        store._path(code).write_text(bad)
+        (store._path(code).write_bytes if isinstance(bad, bytes) else store._path(code).write_text)(bad)
         assert "tablet" not in store.pending_mints()
         assert store.redeem(code) is None, bad
         code2, _ = store.mint_deferred(BASE, "tablet", ("read",), "web-admin")
-        store._path(code2).write_text(bad)
+        (store._path(code2).write_bytes if isinstance(bad, bytes) else store._path(code2).write_text)(bad)
         store.sweep()
         assert not store._path(code2).exists(), bad
     assert DP.admin_code("owner@example.com")["status"] == 200, "a damaged file never blocks the next code"
@@ -370,6 +373,8 @@ def test_the_revoke_receipt_route_serves_only_the_api_for_a_device_just_revoked_
                      (None, True)):
         _api_peer(gw, monkeypatch, lab, principal=who, api=api)
         assert call({"device_id": did}).status == 403, (who, api)
+        assert call({"device_id": "0123456789abcdef"}).status == 403, "refused before any lookup: no 404 oracle"
+        assert call({"device_id": "../x"}).status == 403
     monkeypatch.setattr(gw, "_authorized", lambda r: False, raising=False)
     assert call({"device_id": did}).status == 401
     assert sent == [], "a refused caller pushes nothing"
@@ -445,3 +450,22 @@ def test_a_real_agent_chain_can_neither_mint_nor_revoke(lab):
     assert rc == 4 and out["why"].startswith("caller_unknown"), "an unreadable peer is never a person"
     rc, out = _cli(lab, "revoke", "--id", did, "--login=x")
     assert rc == 0 and out["revoked"] is True, "the API service itself, with no agent anywhere"
+
+
+def test_a_device_label_in_a_receipt_is_short_and_printable(lab):
+    text = DP.revoked_text("x" * 500 + "\n\x1b[31mEVIL")
+    label = text[text.index("(") + 1:text.index(")")]
+    assert len(label) == 40 and label.endswith("…") and "\n" not in text and "\x1b" not in text, label
+    assert "(shaw-iphone)" in DP.revoked_text("shaw-iphone")
+    assert "(unnamed)" in DP.revoked_text("\n")
+
+
+def test_a_code_that_cannot_be_spent_is_never_redeemed(lab, monkeypatch):
+    """Single use rests on the unlink: a redeem returns the code's contents only after its file is gone, so of two
+    redeemers only the one whose unlink succeeded mints (an unlink that fails, e.g. lost to the other, gives None)."""
+    out = DP.admin_code("owner@example.com")
+    store = DP.pairing()
+    with monkeypatch.context() as m:
+        m.setattr(pathlib.Path, "unlink", lambda self, *a, **k: (_ for _ in ()).throw(FileNotFoundError(self)))
+        assert store.redeem(code_of(out)) is None
+    assert store.redeem(code_of(out))["mint"]["label"] == DP.ADMIN_PHONE_LABEL, "the file was still there"

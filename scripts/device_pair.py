@@ -124,8 +124,15 @@ def paired_text():
             "Settings > Server > Devices.")
 
 
+def _label_text(label, cap=40):
+    """A device label as push text: printable characters only, at most `cap` of them (a label is set by whoever
+    minted the device, so it never writes the owner a paragraph)."""
+    text = "".join(ch for ch in str(label or "") if ch.isprintable()).strip() or "unnamed"
+    return text if len(text) <= cap else text[:cap - 1] + "…"
+
+
 def revoked_text(label):
-    return (f"A device ({label}) was revoked at {_when()}. Not you? Check Settings > Server > Devices "
+    return (f"A device ({_label_text(label)}) was revoked at {_when()}. Not you? Check Settings > Server > Devices "
             "on the dashboard.")
 
 
@@ -161,8 +168,9 @@ def redeem_mint(got):
     """/pair/exchange for a deferred code: mint its device now. (token, None) or (None, refusal). Only the shape
     this module makes is minted; anything else in a code file is refused."""
     m = got.get("mint") if isinstance(got, dict) else None
+    scopes = m.get("scopes") if isinstance(m, dict) else None
     if not isinstance(m, dict) or m.get("label") != ADMIN_PHONE_LABEL or m.get("minted_by") != MINTED_BY \
-            or tuple(m.get("scopes") or ()) != ADMIN_PHONE_SCOPES:
+            or not isinstance(scopes, list) or tuple(scopes) != ADMIN_PHONE_SCOPES:
         return None, "pairing failed"
     store = devices()
     with _label_lock():

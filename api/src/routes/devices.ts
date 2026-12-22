@@ -52,15 +52,18 @@ export function runDevicePair(args: string[], script: string = DEVICE_PAIR): Pro
 
 /** POST gateway /device/revoked with the server bearer (the gateway takes it only from this API process). The push
  *  runs in the gateway, which caches the APNs provider token (a token per revoke here would trip Apple's limit). */
-export async function notifyRevoked(id: string): Promise<void> {
-  const token = readGatewayToken();
+export async function notifyRevoked(
+  id: string,
+  opts: { token?: () => string; url?: () => string; timeoutMs?: number } = {},
+): Promise<void> {
+  const token = (opts.token ?? readGatewayToken)();
   if (!token) { console.error('[devices] revoke receipt not asked: gateway token unavailable'); return; }
   try {
-    const r = await fetch(`${gatewayUrl()}/device/revoked`, {
+    const r = await fetch(`${(opts.url ?? (() => gatewayUrl()))()}/device/revoked`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
       body: JSON.stringify({ device_id: id }),
-      signal: AbortSignal.timeout(5000),
+      signal: AbortSignal.timeout(opts.timeoutMs ?? 5000),
     });
     if (r.status !== 202) console.error(`[devices] revoke receipt not queued: gateway ${r.status}`);
   } catch {
@@ -69,7 +72,7 @@ export async function notifyRevoked(id: string): Promise<void> {
 }
 
 export function defaultDevicesDeps(): DevicesDeps {
-  return { principal: defaultPrincipal, role: (req) => installRole(req), run: runDevicePair, notifyRevoked };
+  return { principal: defaultPrincipal, role: (req) => installRole(req), run: runDevicePair, notifyRevoked: (id) => notifyRevoked(id) };
 }
 
 /** The core's argv for a person's act: their login (audit only) and the HTTP peer, always (a missing socket reads as

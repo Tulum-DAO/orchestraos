@@ -7,10 +7,10 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import express from 'express';
 import http from 'node:http';
-import { mkdtempSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { createDevicesRouter, personArgs, runDevicePair, NOT_OWNER, type DevicesDeps } from './devices.js';
+import { testTmpDir } from '../lib/testTmp.js';
+import { createDevicesRouter, personArgs, runDevicePair, notifyRevoked, NOT_OWNER, type DevicesDeps } from './devices.js';
 
 const ADMIN = { username: 'operator', role: 'admin', allowedAgents: '*', clientScope: null, trusted: false };
 const MEMBER = { username: 'member', role: 'member', allowedAgents: ['gm'], clientScope: null, trusted: true };
@@ -131,7 +131,7 @@ test('personArgs: a missing socket is "unknown" (never a person) and a login sta
 });
 
 test('runDevicePair: a half-printed token with a failing exit is a plain 502 that carries and logs no token', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'devpair-'));
+  const dir = testTmpDir('devpair-');
   const script = join(dir, 'core.py');
   writeFileSync(script, 'import sys\nsys.stdout.write(\'{"ok": true, "status": 200, "pair_token": "orc1_SECRET\')\nsys.exit(3)\n');
   const logged: string[] = [];
@@ -148,4 +148,36 @@ test('runDevicePair: a half-printed token with a failing exit is a plain 502 tha
   const ok = join(dir, 'ok.py');
   writeFileSync(ok, 'print(\'{"ok": true, "status": 200, "devices": []}\')\n');
   assert.deepEqual(await runDevicePair(['list'], ok), { ok: true, status: 200, devices: [] });
+});
+
+test('notifyRevoked posts the id with the server bearer, logs only a status, and never throws', async () => {
+  const seen: Array<{ method?: string; url?: string; auth?: string; body: string }> = [];
+  let status = 202;
+  const server = http.createServer((rq, rs) => {
+    let body = '';
+    rq.on('data', (c) => { body += c; });
+    rq.on('end', () => { seen.push({ method: rq.method, url: rq.url, auth: rq.headers.authorization, body }); rs.statusCode = status; rs.end('{}'); });
+  });
+  await new Promise<void>((r) => server.listen(0, '127.0.0.1', () => r()));
+  const url = `http://127.0.0.1:${(server.address() as any).port}`;
+  const logged: string[] = [];
+  const saved = console.error;
+  console.error = (...a: unknown[]) => { logged.push(a.map(String).join(' ')); };
+  try {
+    await notifyRevoked('0123456789abcdef', { token: () => 'tok-SECRET', url: () => url });
+    assert.deepEqual(seen, [{ method: 'POST', url: '/device/revoked', auth: 'Bearer tok-SECRET', body: '{"device_id":"0123456789abcdef"}' }]);
+    assert.equal(logged.length, 0, 'a 202 logs nothing');
+    status = 409;
+    await notifyRevoked('0123456789abcdef', { token: () => 'tok-SECRET', url: () => url });
+    assert.match(logged[0], /not queued: gateway 409/);
+    await notifyRevoked('0123456789abcdef', { token: () => '', url: () => url });
+    assert.equal(seen.length, 2, 'no token: no request');
+    await new Promise<void>((r) => server.close(() => r()));
+    await notifyRevoked('0123456789abcdef', { token: () => 'tok-SECRET', url: () => url, timeoutMs: 2000 });
+    assert.match(logged[logged.length - 1], /gateway unreachable/);
+    assert.ok(logged.every((l) => !l.includes('SECRET')), 'the bearer is never logged');
+  } finally {
+    console.error = saved;
+    server.close();
+  }
 });
