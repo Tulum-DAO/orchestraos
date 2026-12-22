@@ -19,6 +19,7 @@ Codes live as one file each under the data dir, so the CLI that mints and the ga
 redeems share them without a database or a running process between them.
 """
 import base64
+import hashlib
 import json
 import os
 import re
@@ -41,11 +42,17 @@ class PairingStore:
         return time.time()
 
     def _path(self, code):
-        # codes are urlsafe base64; refuse anything that could escape the directory
+        """Where a code's file lives: named by the code's SHA-256, so finding it compares fixed-length digests and
+        no lookup time says how much of a guessed code was right."""
         safe = "".join(ch for ch in str(code) if ch.isalnum() or ch in "-_")
         if not safe:
             return None
-        return self.dir / f"{safe}.json"
+        return self.dir / f"{hashlib.sha256(safe.encode()).hexdigest()}.json"
+
+    def _legacy_path(self, code):
+        # a code written before files were named by digest (an `orchestra pair` from an older install, still live)
+        safe = "".join(ch for ch in str(code) if ch.isalnum() or ch in "-_")
+        return self.dir / f"{safe}.json" if safe else None
 
     def mint(self, base_url, token):
         """Create a code that can be exchanged ONCE for {base_url, token}."""
@@ -99,7 +106,13 @@ class PairingStore:
         try:
             raw = path.read_text()
         except OSError:
-            return None
+            path = self._legacy_path(parsed["code"])
+            try:
+                raw = path.read_text() if path is not None else None
+            except OSError:
+                raw = None
+            if raw is None:
+                return None
         # Unlink FIRST: a concurrent second exchange must lose, even if what follows throws.
         try:
             path.unlink()

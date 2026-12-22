@@ -177,3 +177,49 @@ def test_an_old_style_code_still_hands_back_its_token(lab, monkeypatch):
     code = store.mint(base_url=BASE, token="test-token")
     r = asyncio.run(gw.handle_pair_exchange(_PostReq({"code": code})))
     assert r.status == 200 and json.loads(r.body.decode()) == {"ok": True, "base_url": BASE, "token": "test-token"}
+
+
+def test_ten_bad_codes_from_one_client_then_429_and_a_wrong_code_never_mints(lab, monkeypatch):
+    gw = _gateway()
+    monkeypatch.setattr(gw, "_pairing_store", DP.pairing, raising=False)
+    monkeypatch.setattr(gw, "_pair_failures", {}, raising=False)
+    out = DP.admin_code("owner@example.com")
+    for i in range(gw.PAIR_FAIL_LIMIT):
+        r = asyncio.run(gw.handle_pair_exchange(_PostReq({"code": f"wrong-{i}"})))
+        assert r.status == 400
+    assert phones(lab) == [], "no wrong code minted anything"
+    r = asyncio.run(gw.handle_pair_exchange(_PostReq({"code": out["pair_token"]})))
+    assert r.status == 429, "even the right code waits out the window"
+    assert phones(lab) == []
+    monkeypatch.setattr(gw, "_pair_failures", {"someone-else": [time.time()] * 3}, raising=False)
+    r = asyncio.run(gw.handle_pair_exchange(_PostReq({"code": out["pair_token"]})))
+    assert r.status == 200, "another client (or the window passing) is not limited"
+
+
+def test_the_client_is_the_forwarded_address_only_behind_a_loopback_proxy(lab):
+    gw = _gateway()
+
+    class _T:
+        def __init__(self, ip):
+            self.ip = ip
+
+        def get_extra_info(self, k):
+            return (self.ip, 5555) if k == "peername" else None
+
+    req = _PostReq({})
+    req.headers = {"X-Forwarded-For": "1.1.1.1, 100.64.0.9"}
+    req.transport = _T("127.0.0.1")
+    assert gw._pair_client(req) == "100.64.0.9"
+    req.transport = _T("100.64.0.7")
+    assert gw._pair_client(req) == "100.64.0.7", "a direct caller cannot pick its own key with a header"
+
+
+def test_code_files_are_named_by_digest_and_an_old_raw_name_still_redeems(lab):
+    store = DP.pairing()
+    code, _ = store.mint_deferred(BASE, DP.ADMIN_PHONE_LABEL, DP.ADMIN_PHONE_SCOPES, DP.MINTED_BY)
+    names = [p.name for p in (lab / "state" / "pairing").glob("*.json")]
+    assert names and all(code not in n for n in names) and all(len(n) == len("x" * 64 + ".json") for n in names)
+    legacy = lab / "state" / "pairing" / "oldstyleCode123.json"
+    legacy.write_text(json.dumps({"base_url": BASE, "token": "t", "expires_at": time.time() + 60}))
+    assert store.redeem("oldstyleCode123") == {"base_url": BASE, "token": "t"}
+    assert not legacy.exists()

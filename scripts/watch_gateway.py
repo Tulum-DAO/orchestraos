@@ -14804,6 +14804,45 @@ async def handle_device_upgrade(request):
                   "replaced": replaced})
 
 
+#: Bad pairing codes per client before /pair/exchange answers 429 for the rest of the window (gm msg_63d4be01): a
+#: code is unguessable inside ten minutes, and this keeps anyone from trying.
+PAIR_FAIL_LIMIT = 10
+PAIR_FAIL_WINDOW_S = 600
+_pair_failures: dict = {}
+
+
+def _pair_client(request) -> str:
+    """Who is trying codes: the last X-Forwarded-For entry when the socket is loopback (Tailscale Serve / Funnel
+    proxy from 127.0.0.1 and append the real client), else the socket's own address."""
+    try:
+        tr = request.transport
+        peer = (tr.get_extra_info("peername") or ("",))[0] if tr is not None else ""
+    except Exception:  # noqa: BLE001
+        peer = ""
+    xff = (request.headers.get("X-Forwarded-For", "") or "").split(",")[-1].strip()
+    if xff and str(peer) in ("127.0.0.1", "::1", "::ffff:127.0.0.1"):
+        return xff
+    return str(peer or xff or "unknown")
+
+
+def _pair_limited(client, now=None) -> bool:
+    import time as _time
+    now = _time.time() if now is None else now
+    recent = [t for t in _pair_failures.get(client, ()) if now - t < PAIR_FAIL_WINDOW_S]
+    if recent:
+        _pair_failures[client] = recent
+    else:
+        _pair_failures.pop(client, None)
+    return len(recent) >= PAIR_FAIL_LIMIT
+
+
+def _pair_failed(client, now=None):
+    import time as _time
+    _pair_failures.setdefault(client, []).append(_time.time() if now is None else now)
+    if len(_pair_failures) > 10000:                  # a flood of distinct clients never grows this without bound
+        _pair_failures.clear()
+
+
 async def handle_pair_exchange(request):
     """POST /pair/exchange {code} -> {base_url, token}.
 
@@ -14813,12 +14852,16 @@ async def handle_pair_exchange(request):
     Every refusal is the SAME refusal. A spent code, an expired one and one that never
     existed all return an identical 400, so nothing here tells someone guessing which half
     of their guess was right."""
+    client = _pair_client(request)
+    if _pair_limited(client):
+        return _json({"ok": False, "error": "too many tries; wait ten minutes"}, status=429)
     try:
         data = await request.json()
     except Exception:  # noqa: BLE001 — a malformed body is just a bad request
         data = {}
     code = str((data or {}).get("code") or "").strip()
     if not code:
+        _pair_failed(client)
         return _json({"ok": False, "error": "pairing failed"}, status=400)
     store = _pairing_store()
     try:
@@ -14827,6 +14870,7 @@ async def handle_pair_exchange(request):
         log.warning(f"pair/exchange: sweep failed: {e}")
     got = store.redeem(code)
     if not got:
+        _pair_failed(client)
         return _json({"ok": False, "error": "pairing failed"}, status=400)
     if got.get("mint") is not None:
         # A code from the web panel's "pair this phone as admin" (scripts/device_pair.py): its device is minted NOW,
