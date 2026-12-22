@@ -220,6 +220,14 @@ def test_texts_and_the_card_give_the_time_in_the_operators_zone_never_utc(store,
     assert want in summary and "UTC" not in summary, summary
 
 
+def test_a_checkout_without_the_zone_lookup_still_warns_labelled(store, data, monkeypatch):
+    monkeypatch.setitem(sys.modules, "limit_event", None)         # import limit_event now raises ImportError
+    login(data, 20)
+    did, sent = run(store, data, 20)
+    want = datetime.fromtimestamp(NOW + 20 * 3600).astimezone()
+    assert len(sent) == 1 and want.strftime("%a %d %b %H:%M ") + (want.strftime("%Z") or "local") in sent[0], sent
+
+
 def test_a_late_first_look_sends_one_text_not_two(store, data):
     login(data, 1)
     did, sent = run(store, data, 1)
