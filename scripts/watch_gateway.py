@@ -13259,10 +13259,30 @@ async def handle_arturo_assistant_name(request):
         return _json({"ok": False, "error": "arturo unreachable"}, status=502)
 
 
+#: The API caps a page cursor at this many characters (chat-transcript.ts); the gateway passes no more.
+TRANSCRIPT_CURSOR_MAX = 300
+
+
+def _user_audience_only(body):
+    """The page with every item the chat folds away (audience "agent": tool calls and results, thinking, the turns
+    mail or a hook opened) left out of items and render_items. has_older and oldest_id stay the API's, so the next
+    page is read from the same cursor: a page can come back short or empty while older pages still hold messages."""
+    if not isinstance(body, dict):
+        return body
+    out = dict(body)
+    for key in ("items", "render_items"):
+        if isinstance(body.get(key), list):
+            out[key] = [it for it in body[key] if not (isinstance(it, dict) and it.get("audience") == "agent")]
+    return out
+
+
 async def handle_transcript(request):
-    """GET /transcript?agent=&limit= — thin proxy to the web API's committed
+    """GET /transcript?agent=&limit=&before=&audience= — thin proxy to the web API's committed
     transcript router (api/src/routes/chat-transcript.ts), so iOS renders the
-    SAME chat grammar as web from the funnel without a second implementation."""
+    SAME chat grammar as web from the funnel without a second implementation.
+    before=<oldest_id of the page shown> reads the next older page (the API pages: has_older + oldest_id).
+    audience=user leaves out what the chat folds away (_user_audience_only), so a small client (the watch) gets
+    the conversation in a small body. Without either, the answer is exactly the API's newest page, as before."""
     if not _authorized(request):
         return _json({"ok": False, "error": "unauthorized"}, status=401)
     agent = request.query.get("agent", "").strip()
@@ -13272,14 +13292,19 @@ async def handle_transcript(request):
         limit = max(1, min(500, int(request.query.get("limit", 120))))
     except (TypeError, ValueError):
         limit = 120
+    params = {"limit": str(limit)}
+    before = request.query.get("before", "")
+    if before:
+        params["before"] = before[:TRANSCRIPT_CURSOR_MAX]
+    user_only = request.query.get("audience", "") == "user"
     import aiohttp
     try:
         async with aiohttp.ClientSession() as s:
             async with s.get(f"{API_URL}/api/agents/{agent}/transcript",
-                             params={"limit": str(limit)},
+                             params=params,
                              timeout=aiohttp.ClientTimeout(total=15)) as r:
                 body = await r.json(content_type=None)
-                return _json(body, status=r.status)
+                return _json(_user_audience_only(body) if user_only and r.status == 200 else body, status=r.status)
     except Exception as e:  # noqa: BLE001 — surface cleanly to the app
         return _json({"ok": False, "error": f"api unreachable: {e}"}, status=502)
 
