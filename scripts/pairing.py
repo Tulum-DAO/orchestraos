@@ -37,7 +37,10 @@ PAIR_TOKEN_PREFIX = "orc1_"  # versions the one-paste token; a client tells it f
 def _expires_at(payload):
     """A code file's expiry as a finite number; anything else (text, null, Infinity, NaN) raises ValueError, so a
     damaged file is never a code that lives forever."""
-    t = float(payload.get("expires_at", 0))
+    try:
+        t = float(payload.get("expires_at", 0))
+    except OverflowError as e:                       # a whole number too big for a float
+        raise ValueError("expires_at is out of range") from e
     if not math.isfinite(t):
         raise ValueError("expires_at is not a finite number")
     return t

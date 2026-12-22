@@ -248,7 +248,7 @@ def test_a_damaged_code_file_is_no_code_and_never_a_500(lab):
     store = DP.pairing()
     far = '{"base_url": "x", "expires_at": %s, "mint": {"label": "tablet", "scopes": ["read"], "minted_by": "w"}}'
     for bad in ('{"base_url": "x", "expires_at": "soon", "mint": {}}', '["not", "a", "dict"]', '{"expires_at": null}',
-                far % "Infinity", far % "NaN", b"\xff\xfe not utf-8"):
+                far % "Infinity", far % "NaN", far % ("9" * 400), b"\xff\xfe not utf-8"):
         code, _ = store.mint_deferred(BASE, "tablet", ("read",), "web-admin")
         (store._path(code).write_bytes if isinstance(bad, bytes) else store._path(code).write_text)(bad)
         assert "tablet" not in store.pending_mints()
