@@ -274,7 +274,7 @@ def test_an_unexpected_error_mid_sign_in_ends_the_episode(lab, monkeypatch):
     monkeypatch.setattr(s, "_advanced", lambda ep: 1 / 0)     # raises inside the wait, before any other kill
     st, body = s.code(ep, CODE)
     assert st == 422 and "ZeroDivisionError" in body["reason"] and CODE not in json.dumps(body), body
-    assert runner.exited() is not None and s.status()["state"] == "failed"
+    assert runner.closed and runner.exited() is not None and s.status()["state"] == "failed"   # closed: only kill()
     monkeypatch.setattr(s, "_advanced", CA.SignIn._advanced.__get__(s))
     assert s.start()[1]["episode"] != ep
     s.close()
