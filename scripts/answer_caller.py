@@ -314,8 +314,8 @@ def with_runtime(c: Caller, pid=None, proc: Proc | None = None) -> Caller:
     """`c` for process `pid`, plus the agent runtime it runs under when `c` names no agent: a seat launched without
     ORCHESTRA_AGENT_ID (a green, a rotation, a respawn) still runs below claude/codex/... (runtime_above). That
     runtime counts as an agent ("runtime:claude"); a chain that cannot be read is unknown (fail closed)."""
-    if c.agents or c.unknown:
-        return c
+    if c.agents or c.unknown or not (proc or PROC).available():
+        return c                                       # without /proc (macOS) a caller is a person, as of_process says
     rt = runtime_above(pid, proc)
     if rt is None:
         return Caller((), True, "+".join(v for v in (c.via, "runtime_chain") if v))

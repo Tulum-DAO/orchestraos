@@ -411,6 +411,16 @@ def test_core_a_handed_agent_with_its_id_still_answers(ss, ledger, data, monkeyp
     assert G._gate_answer_refusal(ledger, ledger.get(rid), None, handed_to=None) == "agent_not_handed"
 
 
+@pytest.mark.real_caller
+def test_with_runtime_without_proc_keeps_the_person():
+    """No /proc (macOS): of_process already calls the caller a person; the runtime check must not turn that into
+    unknown and refuse every answer (review r1)."""
+    class NoProc(AC.Proc):
+        def available(self):
+            return False
+    assert AC.with_runtime(AC.Caller((), False, "no_proc"), proc=NoProc()) == AC.Caller((), False, "no_proc")
+
+
 def test_core_an_unreadable_owner_still_refuses_the_author(ss, ledger, data, monkeypatch):
     import watch_gateway as G
     _, rid = gate_card(ss, ledger)
