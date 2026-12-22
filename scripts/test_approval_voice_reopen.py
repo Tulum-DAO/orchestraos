@@ -448,3 +448,27 @@ def test_a_resume_that_lands_after_the_reopen_does_not_stamp_the_card(data, stor
     store.mark_resumed_fired(rid)                       # the watchdog's fire that was already in flight
     row = store.get(rid)
     assert row["status"] == "pending" and row["resumed_at"] is None and row["resume_attempts"] == 0
+
+
+async def test_the_detail_route_shows_the_words_then_the_reopen(data, store, gw, monkeypatch):
+    WG, sent = gw
+    monkeypatch.setattr(WG, "_authorized", lambda r: True)
+
+    async def detail(rid):
+        r = await WG.handle_approval_detail(_Req(rid, None))
+        assert r.status == 200, r.body
+        return json.loads(r.body)["approval"]
+
+    rid = voiced(data, store, quote="yes, send it")
+    a = await detail(rid)
+    assert a["answer_quote"] == "yes, send it" and a["reopened_from_surface"] is None
+    assert isinstance(a["evidence"], dict), "the evidence column is still parsed for the app"
+    rc, out, p = cli(data, "reopen-voice", "--id", rid, "--why=not that")
+    assert rc == 0 and out["ok"], p.stderr
+    a = await detail(rid)
+    assert a["answer_quote"] is None and a["reopened_from_surface"] == "friday_voice"
+    tap = store.create("dev", "Book the room?", "pane", options=["Yes", "No"])
+    rc, out, p = cli(data, "answer", "--id", tap, "--answer", "approve", "--surface", "phone")
+    assert rc == 0, p.stderr
+    a = await detail(tap)
+    assert a["answer_quote"] is None and a["reopened_from_surface"] is None

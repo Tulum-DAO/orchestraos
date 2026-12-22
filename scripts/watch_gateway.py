@@ -2428,6 +2428,11 @@ async def handle_approval_detail(request):
         try: row["options"] = json.loads(row["options"])
         except ValueError: pass
     _safe_retired(row, dict(row))
+    # Read from the stored evidence JSON, so before it is parsed below: the person's own words of a voice answer,
+    # and friday_voice once that answer was reopened (the same two fields approval.py get prints).
+    from approval_schema import voice_quote, reopened_from_surface
+    row["answer_quote"] = voice_quote(row)
+    row["reopened_from_surface"] = reopened_from_surface(row)
     row["evidence"] = _evidence(row)
     secret_menu = _secret_menu(row) if row.get("kind") == "secret_form" else None   # from the stored JSON
     row["menu"] = _menu(row)
