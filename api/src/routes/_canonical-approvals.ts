@@ -382,6 +382,40 @@ export function canonicalAnswer(
   }
 }
 
+/** The approval.py argv to reopen a card friday answered by voice. Words in the --flag=value form (a reason that starts
+ *  with "-" stays a value); always a --peer (a missing socket reads as unknown, never as a person). */
+export function voiceReopenArgv(id: string, why: unknown, peer?: AnswerPeer): string[] {
+  const args = [APPROVAL_CLI, 'reopen-voice', '--id', id];
+  if (typeof why === 'string' && why.trim()) args.push(`--why=${why}`);
+  args.push('--peer', peer?.peer || 'unknown');
+  if (peer?.forwardedPeer) args.push('--forwarded-peer', peer.forwardedPeer);
+  if (peer?.forwardedFor) args.push('--forwarded-for', peer.forwardedFor);
+  return args;
+}
+
+/** Reopen a card friday answered by voice through the ONE core (watch_gateway.voice_reopen): its verdict carries its
+ *  own HTTP status (404 / 403 / 423 / 200). A crash or a timeout is a plain 502 that says to check the card. */
+export function canonicalVoiceReopen(id: string, why: unknown, peer?: AnswerPeer): { status: number; body: Record<string, unknown> } {
+  try {
+    const out = execFileSync('python3', voiceReopenArgv(id, why, peer), { timeout: 15000, encoding: 'utf-8' });
+    invalidateCanonicalPendingCache();
+    const v = JSON.parse(out.trim());
+    const { status, ...body } = v;
+    return { status: Number(status) || 200, body };
+  } catch (err: any) {
+    try {
+      const v = JSON.parse(((err?.stdout ?? '') as string).toString().trim());
+      if (v && typeof v === 'object' && !Array.isArray(v)) {
+        invalidateCanonicalPendingCache();
+        const { status, ...body } = v;
+        return { status: Number(status) || 502, body };
+      }
+    } catch { /* not a verdict */ }
+    console.error(`[approvals] voice reopen for ${id} failed: ${err?.message || err}`);
+    return { status: 502, body: { ok: false, error: 'The reopen could not be confirmed: check the card before trying again.', id } };
+  }
+}
+
 /**
  * A failed `approval.py answer` as the answer's result. A refusal prints its JSON verdict to stdout and exits
  * non-zero: that verdict is the result (a 400 / 403). A timeout is not a refusal: the answer is saved before the

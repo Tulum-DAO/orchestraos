@@ -28,6 +28,7 @@ import {
   readCanonicalPendingOrNull,
   canonicalAnswer,
   answerPeer,
+  canonicalVoiceReopen,
   answerRefusalStatus,
   readCanonicalHistory,
   type CanonicalRow,
@@ -1061,6 +1062,22 @@ export function taskVerbOf(body: unknown): { verb: (typeof TASK_VERBS)[number]; 
   const text = typeof b.answer_text === 'string' && b.answer_text.trim() ? b.answer_text.trim() : undefined;
   return { verb: verb as (typeof TASK_VERBS)[number], ...(text ? { text } : {}) };
 }
+
+// ---------------------------------------------------------------------------
+// POST /api/approvals/unified/:id/reopen — reopen a card friday answered by voice ({ why? }). The person's act: an
+// admin of the install only (a partner or member never reopens the owner's answer). The core refuses a tap answer,
+// a gate card, a settled ledger row and any agent caller; its 423 is never 409 ("already answered" on the web).
+// ---------------------------------------------------------------------------
+
+router.post('/:id/reopen', (req: Request, res: Response) => {
+  const id = String(req.params.id);
+  if (!(isUnscopedAdmin(principal(req)) && installRole(req) === 'admin')) {
+    res.status(403).json({ error: 'Only the owner can reopen a voice answer.', id });
+    return;
+  }
+  const out = canonicalVoiceReopen(id, req.body?.why, answerPeer(req));
+  res.status(out.status).json(out.body);
+});
 
 router.post('/:id/answer', (req: Request, res: Response) => {
   const id = String(req.params.id);

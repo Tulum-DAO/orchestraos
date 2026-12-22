@@ -276,3 +276,35 @@ def test_runtime_above_reads_the_chain_up_to_the_nearest_service():
     started_by_seat = {**seat, 50: (30, gw), 60: (50, ["python3", "scripts/approval.py", "answer"])}
     assert A.runtime_above(60, _FakeProc(started_by_seat)) == "", "the service acts for its own callers"
     assert A.runtime_above(40, _FakeProc({40: (30, ["python3"])})) is None, "an unreadable chain is unknown"
+
+
+@pytest.mark.parametrize("ev", [None, "", "{}", json.dumps({"assist": {"k": 1}})])
+def test_every_object_shaped_evidence_carries_the_words(data, store, ev):
+    rid = card(store)
+    _sql(data, "UPDATE approval_requests SET evidence=? WHERE id=?", [ev, rid])
+    assert cli(data, *voice(rid, quote="yes"))[0] == 0
+    assert _get(data, rid)["answer_quote"] == "yes"
+
+
+@pytest.mark.parametrize("ev", ["not json", '"a string"', "42", "[1]"])
+def test_evidence_that_is_not_an_object_refuses_and_leaves_the_card_pending(data, store, ev):
+    rid = card(store)
+    _sql(data, "UPDATE approval_requests SET evidence=? WHERE id=?", [ev, rid])
+    cli(data, *voice(rid, quote="yes"))
+    assert store.get(rid)["status"] == "pending" and store.get(rid)["evidence"] == ev
+
+
+def test_a_quote_that_starts_with_a_dash_in_the_peers_form(data, store):
+    rid = card(store)
+    argv = ["answer", "--id", rid, "--answer", "approve", "--surface", "friday_voice", "--answered-by", "operator",
+            "--quote=-- no, the other one"]
+    rc, out, p = cli(data, *argv)
+    assert rc == 0 and out.get("applied") is True, p.stderr
+    assert _get(data, rid)["answer_quote"] == "-- no, the other one"
+
+
+def test_runtime_above_a_plain_chain_to_init_is_empty():
+    import answer_caller as A
+    chain = {1: (0, ["/sbin/init"]), 2: (1, ["/usr/sbin/cron"]), 3: (2, ["/bin/sh", "-c", "x"]),
+             4: (3, ["python3", "scripts/approval.py"])}
+    assert A.runtime_above(4, _FakeProc(chain)) == "", "a detached or cron chain reads as no runtime (the seatbelt's limit)"

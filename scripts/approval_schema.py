@@ -242,6 +242,74 @@ def reopen_card(c, rid, caller, reason, reg, now_iso=None, ledger_has_card=None)
     return True, None
 
 
+VOICE_REOPEN_FROM = ("answered", "resumed")
+VOICE_REOPEN_DEFAULT_WHY = "the voice answer was wrong"
+# Cleared on a voice reopen so the next answer is a first answer (the repush list, minus the notify columns: the
+# person reopening it is looking at it, so it is never pushed to him again).
+_VOICE_REOPEN_CLEAR = ("answer", "answer_text", "option_n", "answered_at", "resumed_at", "resume_acked_at",
+                       "last_attempt_at", "escalated_at", "resume_error", "answer_surface", "answered_by",
+                       "answer_device")
+VOICE_REOPENED_KEY = "voice_reopened"
+
+
+def reopen_voice_answer(c, rid, why=None, now_iso=None, ledger_has_card=None):
+    """THE one reopen of an ANSWERED card: only a card answered by voice (friday_voice, its words stamped to this
+    answer), on the person's own tap (the edges check who is calling; this core never sees a token). answered or
+    resumed -> pending; the answer columns cleared; one history line "— RE-OPENED <utc> by operator (voice answer):
+    <why>"; evidence.voice_reopened {from_surface, at, answer_was, option_n_was, quote_was, why} so `get` shows
+    reopened_from_surface and the register peer never re-decides it. Same refusals as reopen_card: a safety-gate
+    card, a superseded card, a card the outward-action ledger settled (or cannot tell). Compare-and-set on THIS
+    answer's answered_at: a tap landing in between wins. Returns (ok, reason, row_before)."""
+    why = " ".join(str(why or "").split())[:500] or VOICE_REOPEN_DEFAULT_WHY
+    cols = _cols(c, "approval_requests")
+    if not {"answer_surface", "evidence"} <= cols:
+        return False, "the answer-surface column is not armed: a voice answer cannot be told from a tap", None
+    row = c.execute("SELECT * FROM approval_requests WHERE id=?", [rid]).fetchone()
+    if not row:
+        return False, f"no card {rid}", None
+    row = dict(row)
+    if row["status"] not in VOICE_REOPEN_FROM:
+        return False, f"{rid} is {row['status']}: only an answered card can be reopened", row
+    if row.get("answer_surface") != VOICE_SURFACE or voice_quote(row) is None:
+        return False, f"{rid} was not answered by voice: only a voice answer is reopened (a tap is the person's own)", row
+    if is_gate_row(row):
+        return False, f"{rid} is a safety-gate card: the gate settled it; it is never reopened", row
+    if row.get("superseded_by"):
+        return False, f"{rid} was superseded by {row['superseded_by']}: that card is the live question", row
+    held = ledger_has_card(rid) if ledger_has_card else False
+    if held is None:
+        return False, f"{rid}: the outward-action ledger cannot be read, so reopen is refused", row
+    if held:
+        return False, (f"{rid} has an outward-action ledger row: what the answer sent cannot be unsent; "
+                       f"file a new card instead"), row
+    stamp = now_iso or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    was = {"from_surface": VOICE_SURFACE, "at": stamp, "answer_was": row.get("answer"),
+           "option_n_was": row.get("option_n"), "quote_was": voice_quote(row), "why": why}
+    clear = [f"{k}=NULL" for k in _VOICE_REOPEN_CLEAR if k in cols]
+    res = c.execute(
+        f"UPDATE approval_requests SET status='pending', {', '.join(clear)}, "
+        f"evidence=json_set(evidence, '$.{VOICE_REOPENED_KEY}', json(?)), "
+        "summary=COALESCE(summary, question, '') || ? "
+        "WHERE id=? AND status IN ('answered', 'resumed') AND answered_at=? AND answer_surface=?",
+        [json.dumps(was), f"\n\n— RE-OPENED {stamp} by operator (voice answer): {why}", rid,
+         row["answered_at"], VOICE_SURFACE])
+    c.commit()
+    if res.rowcount != 1:
+        return False, f"{rid} changed under us: not reopened", row
+    return True, None, row
+
+
+def reopened_from_surface(row):
+    """friday_voice when this card was reopened after a voice answer (it stays on the row: the register peer refuses
+    to decide such a card again), else None."""
+    try:
+        ev = json.loads((row or {}).get("evidence") or "{}")
+    except (TypeError, ValueError):
+        return None
+    vr = ev.get(VOICE_REOPENED_KEY) if isinstance(ev, dict) else None
+    return vr.get("from_surface") if isinstance(vr, dict) else None
+
+
 REPUSH_FROM = ("pending", "resumed")
 # Cleared on a repush so the next answer is a first answer: a left-over resumed_at/last_attempt_at skips the
 # answer's inbox row, a resume_acked_at hides it from the watchdog, resume_attempts would escalate it.
@@ -1055,6 +1123,14 @@ class ApprovalStore:
         try:
             return reopen_card(c, rid, caller, reason, seat_identity.registry_beside(self.db_path), now_iso,
                                ledger_has_card=ledger_has_card)
+        finally:
+            c.close()
+
+    def reopen_voice(self, rid, why=None, now_iso=None, ledger_has_card=None):
+        """See reopen_voice_answer. Returns (ok, reason, row_before)."""
+        c = self._conn()
+        try:
+            return reopen_voice_answer(c, rid, why, now_iso, ledger_has_card=ledger_has_card)
         finally:
             c.close()
 
