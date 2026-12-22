@@ -44,6 +44,7 @@ def _everything_under_tmp(tmp_path, monkeypatch):
     monkeypatch.setenv("WATCH_GATEWAY_INJECT_JOURNAL_DIR", str(tmp_path / "journal"))
     monkeypatch.setenv("PANE_LOCK_DIR", str(tmp_path / "locks"))
     monkeypatch.delenv("TMUX", raising=False)
+    monkeypatch.setattr(G, "STEER_WATCH_S", 3600.0)       # the delivery watcher never marks a row mid-test
 
 
 def test_the_ledger_under_test_is_inside_tmp(tmp_path, box):

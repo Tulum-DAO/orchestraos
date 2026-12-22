@@ -18,6 +18,7 @@
  *   event: step     data: { seat, text, ts }               — what the seat is doing now ('' = nothing)
  *   event: setting  data: { key, value, changedBy, changedAt }  — an Everyone setting changed (routes/settings.ts)
  *   event: send     data: { seat, client_send_id, state, ts }     — a named send finished (routes/agent-send.ts; no words)
+ *                   + { message_id, delivered_at } when a queued (delivered-steer) send went into the agent
  *
  * HEADLESS SEATS are left out (<data dir>/state/headless-seats.json, scripts/headless_switch.py): telemetryd
  * reads a seat from its pane, and a headless seat's pane holds its supervisor, not the agent, so its words
@@ -291,6 +292,7 @@ async function pollGatewayOnce(): Promise<void> {
     if (!map) { gatewayOk = false; return; }
     gatewayOk = true;
     const now = Date.now();
+    noteSteerDelivered(map, now);
 
     const toRefresh: string[] = [];
     for (const [session, st] of map) {
@@ -601,7 +603,32 @@ export function broadcastSetting(change: SettingChangeEvent): void {
 
 export interface SendEvent { seat: string; client_send_id: string; state: string; ts: string;
   /** A send-now pressed while the send was being typed (routes/agent-send.ts): what it did once it fired. */
-  send_now?: string }
+  send_now?: string;
+  /** A queued (delivered-steer) send went into the agent: its id and when (ISO). The Queued chip under it goes. */
+  message_id?: string; delivered_at?: string }
+
+type SteerListener = (session: string, messageId: string, at: number) => void;
+const steerListeners: SteerListener[] = [];
+/** Queued messages already handed on, so each goes out once (message_id -> when it was seen, ms). */
+const steerSeen = new Map<string, number>();
+const STEER_SEEN_KEEP_MS = 10 * 60 * 1000;
+
+/** Called once per queued message the gateway reports gone (its /agents steer_delivered), from the stream's poll. */
+export function onSteerDelivered(fn: SteerListener): void { steerListeners.push(fn); }
+
+/** Hands each new steer_delivered entry in this poll to the listeners (exported for tests). */
+export function noteSteerDelivered(map: Map<string, DetectorStatus>, now: number = Date.now()): void {
+  for (const [id, at] of steerSeen) if (now - at > STEER_SEEN_KEEP_MS) steerSeen.delete(id);
+  for (const [session, st] of map) {
+    for (const d of st?.steer_delivered ?? []) {
+      if (steerSeen.has(d.message_id)) continue;
+      steerSeen.set(d.message_id, now);
+      for (const fn of steerListeners) {
+        try { fn(session, d.message_id, d.at); } catch { /* one listener never stops the others or the poll */ }
+      }
+    }
+  }
+}
 
 /** A named send's outcome (lib/send-ledger.ts): the chat's Queued bubble resolves from this, never from a timeout.
  *  The words never ride the stream; a client fetches GET /api/agents/:id/send/:client_send_id for the full answer. */

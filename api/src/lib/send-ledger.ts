@@ -139,6 +139,15 @@ export class SendLedger {
     return r ? entry(r) : null;
   }
 
+  /** The newest send whose answer carries this message_id (a delivered-steer id is unique: stq_ + 16 random hex), or
+   *  null. Read-only: a finished row is never rewritten. */
+  findByMessageId(messageId: string): SendLedgerEntry | null {
+    const r = this.db.prepare(
+      `SELECT * FROM sends WHERE json_extract(result, '$.message_id') = ? ORDER BY created_at DESC LIMIT 1`,
+    ).get(messageId) as Row | undefined;
+    return r ? entry(r) : null;
+  }
+
   close(): void {
     this.db.close();
   }

@@ -181,3 +181,11 @@ def unsent_for(data_dir, session, now=None):
     now = time.time() if now is None else now
     return [r for r in _read(ledger_path(data_dir))
             if r.get("session") == str(session) and not r.get("sent_at") and now - float(r.get("at") or 0) <= MAX_AGE_S]
+
+
+def unsent_recent(data_dir, max_age_s, now=None):
+    """Every seat's rows whose message is not known to be sent and whose keys no send-now has pressed, written within
+    the last max_age_s, oldest first: what the gateway's delivery watcher looks for in each seat's transcript."""
+    now = time.time() if now is None else now
+    return [r for r in _read(ledger_path(data_dir))
+            if not r.get("sent_at") and not r.get("chorded_at") and now - float(r.get("at") or 0) <= max_age_s]
