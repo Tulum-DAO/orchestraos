@@ -29,11 +29,12 @@ def operator_zone():
     the first readable JSON file ({"tz": ..., "label": ...}) of $ORCHESTRA_OPERATOR_LOCATION_FILE,
     <data dir>/state/operator-location.json and <data dir>/state/shaw-location.json (the file the
     API's operatorZone and jev's alarm read), re-read on every call so a move takes effect at once;
-    else the host's zone."""
+    else the host's zone (host_zone). The data dir is $ORCHESTRA_DIR, else $ORCH_DIR, else ~/.orchestra."""
     tz = os.environ.get("ORCHESTRA_OPERATOR_TZ", "").strip()
     if tz:
         return tz, os.environ.get("ORCHESTRA_OPERATOR_TZ_LABEL", "").strip() or tz
-    state = os.path.join(os.path.expanduser(os.environ.get("ORCHESTRA_DIR") or "~/.orchestra"), "state")
+    data = os.environ.get("ORCHESTRA_DIR") or os.environ.get("ORCH_DIR") or "~/.orchestra"
+    state = os.path.join(os.path.expanduser(data), "state")
     for path in (os.environ.get("ORCHESTRA_OPERATOR_LOCATION_FILE"), os.path.join(state, "operator-location.json"),
                  os.path.join(state, "shaw-location.json")):
         if not path:
@@ -45,8 +46,28 @@ def operator_zone():
             return loc["tz"], loc.get("label") or loc["tz"]
         except Exception:  # noqa: BLE001 — a missing or bad file: try the next, then the host zone
             continue
-    host = datetime.now().astimezone()
-    return getattr(host.tzinfo, "key", None) or "UTC", host.strftime("%Z") or "local"
+    return host_zone()
+
+
+def host_zone():
+    """(IANA zone, label) of the host: $TZ, else the zone /etc/localtime links to. A zone name it cannot find is
+    ("UTC", "UTC"), never the host's abbreviation on a UTC time (astimezone() gives a fixed offset with no name)."""
+    for name in (os.environ.get("TZ", "").lstrip(":"), _localtime_key()):
+        try:
+            if name:
+                z = ZoneInfo(name)
+                return name, datetime.now(z).strftime("%Z") or name
+        except Exception:  # noqa: BLE001 — not a zone name: try the next
+            continue
+    return "UTC", "UTC"
+
+
+def _localtime_key():
+    try:
+        target = os.path.realpath("/etc/localtime")
+    except OSError:
+        return ""
+    return target.split("/zoneinfo/", 1)[1] if "/zoneinfo/" in target else ""
 
 WINDOWS = ("5-hour", "weekly", "monthly-spend", "credits", "unknown")
 

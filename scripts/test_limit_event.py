@@ -240,6 +240,7 @@ def test_operator_zone_follows_the_location_file_when_no_env(tmp_path, monkeypat
     assert LE.reset_label(1795641600) == "resets Wed 11-25 16:20 ET"
     loc.write_text('{"tz": "America/Cancun", "label": "Local"}')      # a move: no restart needed
     assert LE.reset_label(1795641600) == "resets Wed 11-25 16:20 Local"
+    monkeypatch.setenv("ORCHESTRA_DIR", str(tmp_path))                # never the live data dir's files
     loc.write_text("not json")
     assert LE.operator_zone()[0]                                       # host zone, never a crash
 
@@ -301,3 +302,25 @@ def test_operator_zone_reads_the_fleet_location_file_after_the_operator_one(tmp_
     assert LE.operator_zone() == ("America/New_York", "ET")
     (tmp_path / "state" / "operator-location.json").write_text('{"tz": "America/Cancun", "label": "Tulum"}')
     assert LE.operator_zone() == ("America/Cancun", "Tulum"), "the install's own file wins"
+
+
+def test_the_host_zone_is_named_never_a_utc_time_under_the_hosts_label(tmp_path, monkeypatch):
+    monkeypatch.delenv("ORCHESTRA_OPERATOR_TZ")
+    monkeypatch.delenv("ORCHESTRA_OPERATOR_LOCATION_FILE", raising=False)
+    monkeypatch.setenv("ORCHESTRA_DIR", str(tmp_path))                # no location file anywhere
+    monkeypatch.setenv("TZ", "America/New_York")
+    tz, label = LE.operator_zone()
+    assert tz == "America/New_York" and label in ("EST", "EDT")
+    monkeypatch.setenv("TZ", "Not/AZone")
+    monkeypatch.setattr(LE, "_localtime_key", lambda: "")
+    assert LE.operator_zone() == ("UTC", "UTC"), "an unknown host zone is plain UTC, labelled UTC"
+
+
+def test_orch_dir_is_the_data_dir_when_orchestra_dir_is_unset(tmp_path, monkeypatch):
+    monkeypatch.delenv("ORCHESTRA_OPERATOR_TZ")
+    monkeypatch.delenv("ORCHESTRA_OPERATOR_LOCATION_FILE", raising=False)
+    monkeypatch.delenv("ORCHESTRA_DIR", raising=False)
+    monkeypatch.setenv("ORCH_DIR", str(tmp_path))
+    (tmp_path / "state").mkdir()
+    (tmp_path / "state" / "shaw-location.json").write_text('{"tz": "America/Cancun", "label": "Tulum"}')
+    assert LE.operator_zone() == ("America/Cancun", "Tulum")
