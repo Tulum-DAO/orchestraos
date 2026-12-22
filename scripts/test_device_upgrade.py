@@ -200,3 +200,12 @@ def test_a_device_holding_admin_still_cannot_mint(tmp_path, monkeypatch):
     resp = _run(G.handle_device_upgrade(_Req(admin_device, {"label": "x", "scopes": ["read"]})))
     assert resp.status == 403 and "may not mint" in json.loads(resp.body.decode())["error"]
     assert st.list() == []
+
+
+def test_an_upgrade_never_touches_a_peer_label(tmp_path, monkeypatch):
+    """friday is minted on the host; an HTTP upgrade naming its label is refused BEFORE any revoke."""
+    st = _store(tmp_path, monkeypatch)
+    fid, _ = st.mint("friday", ["register"])
+    resp = _run(G.handle_device_upgrade(_Req(FLEET, {"label": "friday", "scopes": ["read"]})))
+    assert resp.status == 403
+    assert not st._read_by_id(fid).get("revoked_at"), "the live friday device must survive"
