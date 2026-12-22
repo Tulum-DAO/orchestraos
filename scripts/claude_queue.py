@@ -14,7 +14,9 @@ Transcript rows (the witness; file order, not timestamp order, is the truth):
   are never drawn on screen.
 
 Screen (the cross-check): each queued message is a row "❯ " + text in gray (SGR 38;5;246), wrapped rows are two
-spaces + gray text, and the block sits directly above the hint row "ctrl+x ctrl+s to send now".
+spaces + gray text, and the block sits directly above the hint row "ctrl+x ctrl+s to send now". The CLI wraps at a
+space (dropping it) OR inside a word, e.g. at a hyphen in a URL ("…/made-in" / "-example/…", measured 2026-12-22 at
+80 columns): only at a row boundary may a space be missing, never inside a row.
 
 Pure functions over rows and screen text, so tests feed fixtures.
 """
@@ -42,6 +44,25 @@ def same_text(content, text) -> bool:
     "to get her" is not "together". A word the screen breaks mid-word reads as two words and fails (closed)."""
     a = _norm(content)
     return bool(a) and a == _norm(text)
+
+
+def same_wrapped(rows, text) -> bool:
+    """The screen rows of ONE queued message (screen_queue_rows) show exactly `text`: each row, whitespace runs
+    collapsed, is the next piece of the text, and between two rows the text may have one space (a wrap at a space,
+    which the CLI drops) or none (a wrap inside a word). Inside a row nothing is forgiven: "to get her" is still not
+    "together", and every character of the text must be on screen, in order."""
+    a = _norm(text)
+    pieces = [_norm(r) for r in rows or ()]
+    if not a or not pieces or not all(pieces):
+        return False
+    pos = 0
+    for i, piece in enumerate(pieces):
+        if i and a.startswith(" ", pos):
+            pos += 1                            # the space the CLI dropped at this wrap
+        if not a.startswith(piece, pos):
+            return False
+        pos += len(piece)
+    return pos == len(a)
 
 
 def kind_of(content) -> str:
@@ -182,8 +203,16 @@ def _is_prompt_row(r) -> bool:
 
 
 def screen_queue(raw):
-    """The queued messages drawn above the send-now hint, as text (wrapped rows joined), or None when no hint is
-    on screen. `raw` is a capture WITH escapes: the gray is what tells a queued row from a submitted one."""
+    """The queued messages drawn above the send-now hint, as text (wrapped rows joined with a space), or None when no
+    hint is on screen. `raw` is a capture WITH escapes: the gray is what tells a queued row from a submitted one. To
+    compare with a message, use screen_queue_rows + same_wrapped: a join cannot tell a wrap inside a word."""
+    rows = screen_queue_rows(raw)
+    return None if rows is None else [" ".join(r).strip() for r in rows]
+
+
+def screen_queue_rows(raw):
+    """Like screen_queue, but each queued message as its screen rows (stripped), so a comparison can tell where the
+    CLI wrapped. None when no hint is on screen."""
     lines = (raw or "").splitlines()
     plain = [_ANSI.sub("", ln) for ln in lines]
     hint = [i for i, p in enumerate(plain) if p.strip() == HINT]
@@ -202,12 +231,12 @@ def screen_queue(raw):
         if not p.strip() and not cont and out and i > 0 and (queued_row(i - 1) or cont_row(i - 1)):
             continue                            # the blank row the CLI draws between two queued messages
         if queued_row(i):
-            out.append(" ".join([p[2:].strip()] + list(reversed(cont))).strip())
+            out.append([p[2:].strip()] + list(reversed(cont)))
             cont = []
         elif cont_row(i):
             cont.append(p.strip())
         else:
             break
     if cont:
-        out.append(" ".join(reversed(cont)))    # gray rows with no queue row above them: counted, never dropped
+        out.append(list(reversed(cont)))        # gray rows with no queue row above them: counted, never dropped
     return list(reversed(out))

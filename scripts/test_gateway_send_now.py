@@ -821,3 +821,73 @@ def test_Q4b_after_an_unconfirmed_chord_the_other_message_never_gets_the_keys_ev
     status, body = _send_now(box, {"session": "seat", "message_id": a})
     assert status == 502 and body["state"] == "unknown", body
     assert seat.keys().count("C-s") == 1, "the other message got the keys a second time"
+
+
+# ------------------------------------------------------------------ wrapped queue rows (Shaw 2026-12-22, gm msg_b01b1ac9)
+# The CLI wraps a queued message inside a word (at a hyphen in a URL) as well as at a space. Joining rows with a space
+# then read "made-in -example" and refused BOTH queued sends with queue-unclear. The fixture is a real 80-column screen.
+WRAP_FIXTURE = os.path.join(os.path.dirname(__file__), "fixtures", "claude-2.1.284", "send_now_wrapped_queue_80col.ansi.txt")
+W_LONG = ("[LONG-MSG chip-dodge] Jess says “thing like this: https://example.com/made-in-example/website/"
+          "webdev-for-you-daily-interaction-133 https://exa… — FULL TEXT (172 chars): read "
+          "/tmp/agent-inject-1700000000-0a1b2c3d.md")
+W_ATTACHED = ('this one wants a longer heading and maybe a few bold words too;\n[attached: "Photo Jan01 10.00.00.jpg" '
+              '/home/user/.orchestra/state/uploads/1700000000_abcdef.jpg (jpg, 93 KB)]')
+
+
+def _wrap_screen():
+    with open(WRAP_FIXTURE, encoding="utf-8") as fh:
+        return fh.read()
+
+
+def test_W1_the_real_screen_shows_both_queued_messages_with_a_wrap_inside_a_word():
+    rows = Q.screen_queue_rows(_wrap_screen())
+    assert len(rows) == 2 and rows[0][0].endswith("/made-in") and rows[0][1].startswith("-example/"), rows
+    assert Q.same_wrapped(rows[0], W_LONG) and Q.same_wrapped(rows[1], W_ATTACHED)
+    assert not Q.same_text(Q.screen_queue(_wrap_screen())[0], W_LONG), "the old join reads 'made-in -example'"
+
+
+def test_W1_send_now_submits_both_wrapped_messages(box, monkeypatch, tmp_path):
+    a, b, seat = _two_queued(monkeypatch, tmp_path, first=W_LONG, second=W_ATTACHED, screen=_wrap_screen())
+    status, body = _send_now(box, {"session": "seat", "message_id": b})
+    assert status == 200 and body["outcome"] == "delivered-now" and body["also_submitted"] == [a], body
+    assert seat.keys() == ["C-x", "C-s"]
+
+
+def test_W1_on_the_real_screen_a_different_or_missing_message_still_refuses(box, monkeypatch, tmp_path):
+    changed = W_LONG.replace("webdev-for-you", "webdev-for-me")
+    a, b, seat = _two_queued(monkeypatch, tmp_path, first=changed, second=W_ATTACHED, screen=_wrap_screen())
+    status, body = _send_now(box, {"session": "seat", "message_id": b})
+    assert status == 409 and body["reason"] == "queue-unclear" and seat.keys() == [], body
+
+
+def test_W1_on_the_real_screen_a_message_the_transcript_does_not_hold_refuses(box, monkeypatch, tmp_path):
+    mid = _steered(W_ATTACHED)
+    seat = _seat(monkeypatch, tmp_path, _wrap_screen(), [prompt("run the suite"), enq(W_ATTACHED)])
+    status, body = _send_now(box, {"session": "seat", "message_id": mid})
+    assert status == 409 and body["reason"] == "queue-unclear" and seat.keys() == [], "two on screen, one queued"
+
+
+@pytest.mark.parametrize("rows,text,want", [
+    (["look at https://example.test/made-in", "-example/page now"], "look at https://example.test/made-in-example/page now", True),
+    (["look at the failing", "test first"], "look at the failing test first", True),       # a wrap at a space
+    (["look at the failing", "test first"], "look at the failingtest first", True),        # or inside a word
+    # the one ambiguity, accepted on purpose: whether one space sits exactly at a wrap point (the transcript holds the
+    # CLI's own record of the queue, so this never admits a draft or an unqueued message)
+    (["see https://example.test/made-in", "-example/page"], "see https://example.test/made-in -example/page", True),
+    (["to get her"], "together", False),                    # inside a row, a space is never forgiven
+    (["toget", "her"], "to get her", False),                # nor a missing one
+    (["look at the", "failing"], "look at the failing test first", False),       # the tail is not on screen
+    (["look at the failing test first", "and more"], "look at the failing test first", False),   # extra on screen
+    (["Please send…"], "Please send the report", False),   # a row the CLI cut short
+    (["look  at", "the\ttest"], "look at\nthe test", True),
+    ([], "x", False), (["x"], "", False), (["x", ""], "x", False),
+])
+def test_W2_same_wrapped_forgives_a_space_only_at_a_row_boundary(rows, text, want):
+    assert Q.same_wrapped(rows, text) is want
+
+
+def test_W2_screen_queue_keeps_its_joined_text_for_other_readers():
+    wrapped = queued_pane("word0 word1").replace("word1\x1b[39m", f"word1\n  {GRAY}word2 word3\x1b[39m")
+    assert Q.screen_queue_rows(wrapped) == [["word0 word1", "word2 word3"]]
+    assert Q.screen_queue(wrapped) == ["word0 word1 word2 word3"]
+    assert Q.screen_queue_rows(queued_pane(WORDS, hint=False)) is None
