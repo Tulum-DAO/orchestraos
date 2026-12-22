@@ -17,6 +17,7 @@ The harness of test_gateway_send_now (tmux, the detector and the CLI's transcrip
 """
 import asyncio
 import json
+import os
 import time
 
 import pytest
@@ -178,6 +179,27 @@ def test_W3_an_unchanged_seat_is_read_again_only_when_a_queue_row_lands(box, mon
     seat.write([rem(WORDS)])
     seat.screen = queued_pane(hint=False)
     assert G._steer_watch_tick() == [mid] and len(reads) == 2
+
+
+def test_W3_rows_searched_once_are_not_searched_again(box, monkeypatch, tmp_path):
+    _steered()
+    seat = _seat(monkeypatch, tmp_path, queued_pane(WORDS), [enq(WORDS)])
+    G._steer_watch_tick()
+    seat.write([tool_result()])
+    G._steer_watch_tick()
+    assert G._steer_watch_seen["seat"]["end"] == os.path.getsize(seat.path), "the scanned rows are behind the mark"
+
+
+def test_W3_a_queue_row_during_a_long_retry_wait_is_read_at_once(box, monkeypatch, tmp_path):
+    mid = _steered()
+    seat = _seat(monkeypatch, tmp_path, MENU_SCREEN, [enq(WORDS), enq(OTHER), rem(WORDS)])
+    t = time.time()
+    G._steer_watch_tick(now=t)
+    assert G._steer_watch_seen["seat"]["retry_at"] > t + 1
+    seat.screen = queued_pane(OTHER)
+    seat.write([tool_result(), rem(OTHER)])                # a new queue row, long before the retry is due
+    seat.screen = queued_pane(hint=False)
+    assert G._steer_watch_tick(now=t + 1) == [mid]
 
 
 def test_W3_a_partial_last_row_is_read_again_once_it_is_whole(box, monkeypatch, tmp_path):

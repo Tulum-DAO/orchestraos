@@ -9984,6 +9984,7 @@ def _steer_watch_tick(now=None):
         if prev and prev["path"] == str(path) and prev["ids"] == ids and size >= prev["end"]:
             retry = prev["retry_at"] is not None and now >= prev["retry_at"]
             if not retry and not _steer_new_queue_rows(path, prev["end"], size):
+                prev["end"] = _line_end_at(path, size)  # those rows hold no queue row: never searched again
                 continue
         end = _line_end_at(path, size)
         tx = Q.read_rows(path, tail_bytes=STEER_WATCH_TAIL_BYTES)
