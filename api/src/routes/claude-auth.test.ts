@@ -110,6 +110,13 @@ test('a malformed code body never reaches a JSON parser error (which would quote
   assert.equal(member.status, 403, 'the admin check comes before the body is read');
 });
 
+test('server.ts mounts /api/auth before the global JSON parser (its parse error would quote the code)', () => {
+  const server = readFileSync(join(dirname(fileURLToPath(import.meta.url)), '..', 'server.ts'), 'utf8');
+  const mount = server.indexOf("app.use('/api/auth', createClaudeAuthRouter())");
+  const json = server.indexOf('app.use(express.json(');
+  assert.ok(mount > 0 && json > 0 && mount < json, `mount ${mount} json ${json}`);
+});
+
 test('the web feed serves a sign-in card with nothing to tap, its spec from known keys only', () => {
   const row: any = { id: 'apr_1', kind: 'claude_auth', options: ['Sign in'],
     menu: { claude_auth: { phase: 'outage', state: 'expired', refresh_expires_at: 'z', episode: null, extra: 'x' } } };

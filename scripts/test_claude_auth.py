@@ -265,6 +265,20 @@ def test_an_exit_seen_after_the_pty_closed_is_still_reaped(lab, monkeypatch):
     assert st == 422 and "no new login" in body["reason"], body
 
 
+def test_an_unexpected_error_mid_sign_in_ends_the_episode(lab, monkeypatch):
+    """signing_in has no expiry: a crash inside it must still end the episode, or every later Start is refused."""
+    cfg, env = lab
+    s = signin(env)
+    ep = s.start()[1]["episode"]
+    runner = s.ep["runner"]
+    monkeypatch.setattr(s, "verify", lambda ep: 1 / 0)
+    st, body = s.code(ep, CODE)
+    assert st == 422 and "ZeroDivisionError" in body["reason"] and CODE not in json.dumps(body), body
+    assert runner.exited() is not None and s.status()["state"] == "failed"
+    monkeypatch.undo()
+    assert s.start()[1]["episode"] != ep
+
+
 def test_a_backslash_or_control_char_link_is_refused():
     assert not CA.allowed_url("https://evil.example\\@claude.ai/x")
     assert not CA.allowed_url("https://claude.ai/x\x07y")

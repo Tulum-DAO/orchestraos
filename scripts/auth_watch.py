@@ -12,6 +12,7 @@ dashboard link, never a code. Telegram goes through a configured command (AUTH_W
 scripts/tg-notify.sh when $ORCHESTRA_DIR/.env.telegram exists), so it works when cards and gm are down.
 """
 import json
+import math
 import os
 import re
 import shlex
@@ -168,9 +169,10 @@ def close_cards(store, line="SIGNED IN again (verified by the server)"):
 def _num(v, default=0.0):
     """A number from the state file, or `default` for anything else (a hand-edited or half-written value)."""
     try:
-        return float(v)
+        f = float(v)
     except (TypeError, ValueError):
         return default
+    return f if math.isfinite(f) else default                # "nan"/"inf" parse as floats and break int()
 
 
 def _send_once(st, key, now, send, text, did, label):

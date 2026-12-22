@@ -2064,8 +2064,10 @@ def _api_parent():
 def _peer_is_api(request) -> bool:
     """True when the other end of this loopback connection is THE API service: a node/python process of this user
     whose program is this checkout's api/dist/server.js (the real path, not a name that merely ends like it) and
-    which runs under the same supervisor as the gateway. A copy at another path, or one an agent started itself,
-    is not it."""
+    which runs under the same supervisor as the gateway. Defence in depth, not a boundary: every local process runs
+    as this user (it could run `claude auth login` itself, or name the real file in a command line that never runs
+    it); what the check adds is the parent, and only a supervisor that agents cannot add children to makes that
+    hold (`orchestra up`). The boundary is the admin device token and the install-admin web session."""
     import answer_caller
     try:
         tr = request.transport

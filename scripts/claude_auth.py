@@ -25,6 +25,7 @@ from urllib.parse import urlsplit
 EPISODE_TTL_S = 600
 URL_WAIT_S = 30
 CODE_WAIT_S = 90
+SETTLE_S = 5                     # after a new login lands, how long the CLI may take to exit on its own
 VERIFY_TIMEOUT_S = 90
 # The link the server hands out must point at Claude's own sign-in hosts; any other host is refused rather than
 # shown (a changed CLI or a tampered binary never gets a link onto the phone).
@@ -276,6 +277,14 @@ class SignIn:
             ep["state"] = "signing_in"
             runner = ep["runner"]
         try:
+            return self._sign_in(ep, runner, code)
+        except Exception as e:  # noqa: BLE001 — never leave the episode in signing_in: it would block every Start
+            runner.kill()
+            return self._end(ep, "failed", 422, f"The sign-in stopped unexpectedly ({type(e).__name__}). Tap Start again.")
+
+    def _sign_in(self, ep, runner, code):
+        """Type the code, wait for a NEW login, verify it. Runs outside the lock; `ep` is in signing_in."""
+        try:
             runner.write(str(code).strip() + "\r")      # one write + CR: the real CLI submits it (lab 12-22, out2)
         except OSError:
             runner.kill()
@@ -293,8 +302,10 @@ class SignIn:
                 return self._end(ep, "failed", 422, failure_words(tail))
             if rc is not None or not alive:
                 break
-            if self._advanced(ep):
-                time.sleep(0.5)                                       # the NEW login is on disk: let it settle
+            if self._advanced(ep):                                    # the NEW login is on disk: let the CLI finish
+                t3 = time.monotonic() + SETTLE_S
+                while runner.exited() is None and time.monotonic() < t3:
+                    runner.read(0.2)
                 break
         t2 = time.monotonic() + 2
         while rc is None and not alive and time.monotonic() < t2:    # the pty closed first: reap the exit

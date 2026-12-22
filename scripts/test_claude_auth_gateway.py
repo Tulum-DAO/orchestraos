@@ -287,6 +287,8 @@ def test_a_bad_state_file_never_stops_the_watch(store, data):
     (data / "state" / "auth-watch.json").write_text(json.dumps({"key": "x", "probe_at": "nope", "log_offsets": 3}))
     did, sent = run(store, data, 20)
     assert len(sent) == 1 and len(cards(store)) == 1
+    (data / "state" / "auth-watch.json").write_text('{"key": "nan", "probe_at": "inf", "card": "nan"}')
+    run(store, data, 20)                                  # "nan" parses as a float; int() of it would throw every beat
 
 
 def _accepted_pair(connect):
