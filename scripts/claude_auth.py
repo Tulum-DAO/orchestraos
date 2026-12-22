@@ -305,7 +305,8 @@ class SignIn:
             if self._advanced(ep):                                    # the NEW login is on disk: let the CLI finish
                 t3 = time.monotonic() + SETTLE_S
                 while runner.exited() is None and time.monotonic() < t3:
-                    runner.read(0.2)
+                    if not runner.read(0.2):
+                        time.sleep(0.05)                              # pty closed: no busy spin until the reap
                 break
         t2 = time.monotonic() + 2
         while rc is None and not alive and time.monotonic() < t2:    # the pty closed first: reap the exit
