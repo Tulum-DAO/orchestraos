@@ -7,7 +7,10 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import express from 'express';
 import http from 'node:http';
-import { createDevicesRouter, personArgs, NOT_OWNER, type DevicesDeps } from './devices.js';
+import { mkdtempSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { createDevicesRouter, personArgs, runDevicePair, NOT_OWNER, type DevicesDeps } from './devices.js';
 
 const ADMIN = { username: 'operator', role: 'admin', allowedAgents: '*', clientScope: null, trusted: false };
 const MEMBER = { username: 'member', role: 'member', allowedAgents: ['gm'], clientScope: null, trusted: true };
@@ -15,14 +18,17 @@ const SCOPED_ADMIN = { username: 'client-admin', role: 'admin', allowedAgents: '
 
 function deps(over: Partial<DevicesDeps> = {}, verdict: Record<string, unknown> = { ok: true, status: 200 }) {
   const runs: string[][] = [];
+  const notified: string[] = [];
   const d: any = {
     principal: () => ADMIN,
     role: () => 'admin',
     run: async (args: string[]) => { runs.push(args); return verdict; },
+    notifyRevoked: async (id: string) => { notified.push(id); },
     ...over,
   };
   d.runs = runs;
-  return d as DevicesDeps & { runs: string[][] };
+  d.notified = notified;
+  return d as DevicesDeps & { runs: string[][]; notified: string[] };
 }
 
 async function req(d: DevicesDeps, method: string, path: string) {
@@ -93,8 +99,53 @@ test('revoke takes only a device id shape and carries the peer; the list is a pl
   assert.deepEqual(d.runs[1], ['list']);
 });
 
+test('a 200 revoke asks the gateway for its receipt once; a refused revoke asks nothing', async () => {
+  const d = deps();
+  await req(d, 'POST', '/api/devices/0123456789abcdef/revoke');
+  assert.deepEqual(d.notified, ['0123456789abcdef']);
+  for (const status of [403, 404, 409, 502]) {
+    const r = deps({}, { ok: false, status, error: 'x' });
+    await req(r, 'POST', '/api/devices/0123456789abcdef/revoke');
+    assert.deepEqual(r.notified, [], `status ${status}`);
+  }
+  const list = deps();
+  await req(list, 'GET', '/api/devices');
+  await req(list, 'POST', '/api/devices/pair-code');
+  assert.deepEqual(list.notified, [], 'only a revoke is receipted here (the pair receipt is the gateway redeem)');
+});
+
+test('the revoke answers without waiting on the receipt, and a failing one never breaks it', async () => {
+  const hung = deps({ notifyRevoked: () => new Promise<void>(() => undefined) });
+  const r = await req(hung, 'POST', '/api/devices/0123456789abcdef/revoke');
+  assert.equal(r.status, 200, 'a gateway that never answers does not hold the revoke');
+  const failing = deps({ notifyRevoked: async () => { throw new Error('boom'); } });
+  const r2 = await req(failing, 'POST', '/api/devices/0123456789abcdef/revoke');
+  assert.equal(r2.status, 200);
+  assert.equal((await req(failing, 'GET', '/api/devices')).status, 200, 'the server is still up');
+});
+
 test('personArgs: a missing socket is "unknown" (never a person) and a login starting with "-" stays a value', () => {
   assert.deepEqual(personArgs('-x', {}), ['--login=-x', '--peer', 'unknown']);
   assert.deepEqual(personArgs('o', { peer: '1.2.3.4|5|6', forwardedPeer: '7.7.7.7|1|2', forwardedFor: '8.8.8.8' }),
     ['--login=o', '--peer', '1.2.3.4|5|6', '--forwarded-peer', '7.7.7.7|1|2', '--forwarded-for', '8.8.8.8']);
+});
+
+test('runDevicePair: a half-printed token with a failing exit is a plain 502 that carries and logs no token', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'devpair-'));
+  const script = join(dir, 'core.py');
+  writeFileSync(script, 'import sys\nsys.stdout.write(\'{"ok": true, "status": 200, "pair_token": "orc1_SECRET\')\nsys.exit(3)\n');
+  const logged: string[] = [];
+  const saved = console.error;
+  console.error = (...a: unknown[]) => { logged.push(a.map(String).join(' ')); };
+  try {
+    const v = await runDevicePair(['admin-code'], script);
+    assert.deepEqual(v, { ok: false, status: 502, error: 'The device service did not answer. Try again.' });
+  } finally {
+    console.error = saved;
+  }
+  assert.equal(logged.length, 1);
+  assert.ok(!logged[0].includes('SECRET'), logged[0]);
+  const ok = join(dir, 'ok.py');
+  writeFileSync(ok, 'print(\'{"ok": true, "status": 200, "devices": []}\')\n');
+  assert.deepEqual(await runDevicePair(['list'], ok), { ok: true, status: 200, devices: [] });
 });

@@ -129,17 +129,6 @@ def revoked_text(label):
             "on the dashboard.")
 
 
-def receipt(text):
-    """The gateway's device_receipt, from this process (the API's revoke runs here, not in the gateway)."""
-    saved = sys.stdout
-    try:
-        sys.stdout = sys.stderr
-        import watch_gateway as wg
-    finally:
-        sys.stdout = saved
-    return wg.device_receipt(text)
-
-
 def admin_code(login, caller=None):
     """{status, ...}: 200 {pair_token, expires_at, label, scopes} | 403 not a person | 409 a live phone or code |
     503 no address a phone can reach."""
@@ -207,10 +196,8 @@ def revoke(device_id, login, caller=None):
     if not devices().revoke(device_id):
         return {"ok": False, "status": 409, "error": "Already revoked."}
     audit("revoke", device_id=device_id, label=rec.get("label"), login=login)
-    try:
-        receipt(revoked_text(rec.get("label")))
-    except Exception:  # noqa: BLE001 — the revoke is done; the receipt is best effort
-        pass
+    # The receipt is the gateway's (POST /device/revoked, asked by the API after this 200): pushes sign in the one
+    # process that caches the APNs provider token, and a slow APNs never holds this answer.
     return {"ok": True, "status": 200, "id": device_id, "revoked": True}
 
 

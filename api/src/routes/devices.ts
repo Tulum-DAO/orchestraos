@@ -5,7 +5,8 @@
  *
  *   GET  /api/devices            -> {devices: [{id, label, scopes, minted_by, created_at, last_seen_at, revoked_at}]}
  *   POST /api/devices/pair-code  -> 200 {pair_token, expires_at, label, scopes} | 403 | 409 (a phone or code is live)
- *   POST /api/devices/:id/revoke -> 200 {id, revoked} | 403 | 404 | 409
+ *   POST /api/devices/:id/revoke -> 200 {id, revoked} | 403 | 404 | 409; after a 200 it asks the gateway for the
+ *                                   plain-words receipt (POST /device/revoked), without waiting for it
  *
  * Install admin only (an unscoped principal AND installRole admin): a member, partner or client-scoped caller is
  * refused here and the core never runs. The core (scripts/device_pair.py) then refuses any agent: its own process
@@ -16,6 +17,8 @@ import { execFile } from 'child_process';
 import { join } from 'path';
 import { Router, type Request, type Response } from 'express';
 import { CODE_ROOT } from '../lib/codeRoot.js';
+import { readGatewayToken } from '../lib/gateway-token.js';
+import { gatewayUrl } from '../lib/gateway-url.js';
 import { principal as defaultPrincipal, installRole, type InstallRole, type Principal } from '../lib/principal.js';
 import { isUnscopedAdmin } from '../lib/approval-scope.js';
 import { answerPeer, type AnswerPeer } from './_canonical-approvals.js';
@@ -29,11 +32,13 @@ export interface DevicesDeps {
   role: (req: Request) => InstallRole;
   /** Run the core with these args; resolves its JSON verdict ({status, ...}). */
   run: (args: string[]) => Promise<Record<string, unknown>>;
+  /** Ask the gateway for the revoke receipt. Never throws; the revoke's answer never waits on it. */
+  notifyRevoked: (id: string) => Promise<void>;
 }
 
-export function runDevicePair(args: string[]): Promise<Record<string, unknown>> {
+export function runDevicePair(args: string[], script: string = DEVICE_PAIR): Promise<Record<string, unknown>> {
   return new Promise((resolve) => {
-    execFile('python3', [DEVICE_PAIR, ...args], { timeout: 20000, encoding: 'utf-8' }, (err, stdout) => {
+    execFile('python3', [script, ...args], { timeout: 20000, encoding: 'utf-8' }, (err, stdout) => {
       try {
         const v = JSON.parse(String(stdout || '').trim());
         if (v && typeof v === 'object' && !Array.isArray(v)) { resolve(v); return; }
@@ -45,8 +50,26 @@ export function runDevicePair(args: string[]): Promise<Record<string, unknown>> 
   });
 }
 
+/** POST gateway /device/revoked with the server bearer (the gateway takes it only from this API process). The push
+ *  runs in the gateway, which caches the APNs provider token (a token per revoke here would trip Apple's limit). */
+export async function notifyRevoked(id: string): Promise<void> {
+  const token = readGatewayToken();
+  if (!token) { console.error('[devices] revoke receipt not asked: gateway token unavailable'); return; }
+  try {
+    const r = await fetch(`${gatewayUrl()}/device/revoked`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      body: JSON.stringify({ device_id: id }),
+      signal: AbortSignal.timeout(5000),
+    });
+    if (r.status !== 202) console.error(`[devices] revoke receipt not queued: gateway ${r.status}`);
+  } catch {
+    console.error('[devices] revoke receipt not asked: gateway unreachable');
+  }
+}
+
 export function defaultDevicesDeps(): DevicesDeps {
-  return { principal: defaultPrincipal, role: (req) => installRole(req), run: runDevicePair };
+  return { principal: defaultPrincipal, role: (req) => installRole(req), run: runDevicePair, notifyRevoked };
 }
 
 /** The core's argv for a person's act: their login (audit only) and the HTTP peer, always (a missing socket reads as
@@ -91,7 +114,9 @@ export function createDevicesRouter(deps: DevicesDeps = defaultDevicesDeps()): R
     if (!p) return;
     const id = String(req.params.id);
     if (!DEVICE_ID.test(id)) { res.status(404).json({ ok: false, error: 'No such device.' }); return; }
-    send(res, await deps.run(['revoke', '--id', id, ...personArgs(p.username, answerPeer(req))]));
+    const v = await deps.run(['revoke', '--id', id, ...personArgs(p.username, answerPeer(req))]);
+    send(res, v);
+    if (Number(v.status) === 200 && v.ok === true) void deps.notifyRevoked(id).catch(() => undefined);
   });
 
   return router;

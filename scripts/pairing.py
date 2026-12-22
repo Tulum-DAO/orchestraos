@@ -86,7 +86,7 @@ class PairingStore:
                 payload = json.loads(path.read_text())
                 if float(payload.get("expires_at", 0)) >= self._now() and isinstance(payload.get("mint"), dict):
                     out.append(str(payload["mint"].get("label") or ""))
-            except (OSError, ValueError, TypeError):
+            except (OSError, ValueError, TypeError, AttributeError):
                 continue
         return out
 
@@ -110,10 +110,10 @@ class PairingStore:
             return None
         try:
             payload = json.loads(raw)
-        except ValueError:
-            return None
-        if float(payload.get("expires_at", 0)) < self._now():
-            return None
+            if not isinstance(payload, dict) or float(payload.get("expires_at", 0)) < self._now():
+                return None
+        except (ValueError, TypeError):
+            return None                              # a damaged file is no code (never a 500)
         out = {"base_url": payload.get("base_url"), "token": payload.get("token")}
         if isinstance(payload.get("mint"), dict):
             out["mint"] = payload["mint"]            # a deferred code: the redeemer mints (device_pair.redeem_mint)
@@ -130,7 +130,7 @@ class PairingStore:
                 if float(payload.get("expires_at", 0)) < self._now():
                     path.unlink()
                     dropped += 1
-            except (OSError, ValueError):
+            except (OSError, ValueError, TypeError, AttributeError):
                 try:
                     path.unlink()
                     dropped += 1

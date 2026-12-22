@@ -212,6 +212,79 @@ def test_the_client_is_the_forwarded_address_only_behind_a_loopback_proxy(lab):
     assert gw._pair_client(req) == "100.64.0.9"
     req.transport = _T("100.64.0.7")
     assert gw._pair_client(req) == "100.64.0.7", "a direct caller cannot pick its own key with a header"
+    for ip in ("::1", "::ffff:127.0.0.1"):
+        req.transport = _T(ip)
+        assert gw._pair_client(req) == "100.64.0.9", f"{ip} is loopback too"
+    req.headers = {}
+    req.transport = _T("127.0.0.1")
+    assert gw._pair_client(req) == "127.0.0.1", "a loopback caller with no header is keyed as itself"
+    req.transport = _T("::ffff:100.64.0.7")
+    assert gw._pair_client(req) == "100.64.0.7", "an IPv4-mapped peer is its IPv4"
+    req.transport = _T("2001:db8:1:2:aaaa::1")
+    a = gw._pair_client(req)
+    req.transport = _T("2001:db8:1:2:bbbb::9")
+    assert gw._pair_client(req) == a == "2001:db8:1:2::/64", "one /64 is one client"
+    req.transport = _T("2001:db8:1:3::1")
+    assert gw._pair_client(req) != a
+    req.headers = {"X-Forwarded-For": "2001:db8:9:9::5"}
+    req.transport = _T("127.0.0.1")
+    assert gw._pair_client(req) == "2001:db8:9:9::/64"
+
+
+def test_a_flood_of_clients_never_resets_a_live_counter(lab, monkeypatch):
+    gw = _gateway()
+    now = time.time()
+    stale = {f"10.0.{i // 250}.{i % 250}": [now - gw.PAIR_FAIL_WINDOW_S - 1] for i in range(10000)}
+    monkeypatch.setattr(gw, "_pair_failures", {**stale, "203.0.113.5": [now] * (gw.PAIR_FAIL_LIMIT - 1)}, raising=False)
+    gw._pair_failed("198.51.100.1", now=now)
+    assert gw._pair_limited("203.0.113.5", now=now) is False
+    gw._pair_failed("203.0.113.5", now=now)
+    assert gw._pair_limited("203.0.113.5", now=now) is True, "the live counter survived the flood"
+    assert len(gw._pair_failures) == 2
+
+
+def test_a_damaged_code_file_is_no_code_and_never_a_500(lab):
+    store = DP.pairing()
+    for bad in ('{"base_url": "x", "expires_at": "soon", "mint": {}}', '["not", "a", "dict"]', '{"expires_at": null}'):
+        code, _ = store.mint_deferred(BASE, "tablet", ("read",), "web-admin")
+        store._path(code).write_text(bad)
+        assert "tablet" not in store.pending_mints()
+        assert store.redeem(code) is None, bad
+        code2, _ = store.mint_deferred(BASE, "tablet", ("read",), "web-admin")
+        store._path(code2).write_text(bad)
+        store.sweep()
+        assert not store._path(code2).exists(), bad
+    assert DP.admin_code("owner@example.com")["status"] == 200, "a damaged file never blocks the next code"
+
+
+def test_two_exchanges_of_one_code_at_once_mint_one_phone(lab, monkeypatch):
+    gw = _gateway()
+    monkeypatch.setattr(gw, "_pairing_store", DP.pairing, raising=False)
+    monkeypatch.setattr(gw, "_pair_failures", {}, raising=False)
+    monkeypatch.setattr(gw, "device_receipt", lambda text: {"sent": 0}, raising=False)
+    out = DP.admin_code("owner@example.com")
+
+    async def both():
+        return await asyncio.gather(gw.handle_pair_exchange(_PostReq({"code": out["pair_token"]})),
+                                    gw.handle_pair_exchange(_PostReq({"code": out["pair_token"]})))
+    got = sorted(r.status for r in asyncio.run(both()))
+    assert got == [200, 400], got
+    assert len(phones(lab)) == 1
+
+
+def test_a_successful_exchange_logs_neither_the_code_nor_the_token(lab, monkeypatch, caplog):
+    import logging
+    gw = _gateway()
+    monkeypatch.setattr(gw, "_pairing_store", DP.pairing, raising=False)
+    monkeypatch.setattr(gw, "_pair_failures", {}, raising=False)
+    monkeypatch.setattr(gw, "device_receipt", lambda text: {"sent": 0}, raising=False)
+    out = DP.admin_code("owner@example.com")
+    with caplog.at_level(logging.DEBUG):
+        r = asyncio.run(gw.handle_pair_exchange(_PostReq({"code": out["pair_token"]})))
+    token = json.loads(r.body.decode())["token"]
+    assert r.status == 200 and "a pairing code was redeemed" in caplog.text, caplog.text
+    for secret in (token, code_of(out), out["pair_token"]):
+        assert secret not in caplog.text
 
 
 def test_code_files_are_named_by_digest_and_a_file_name_is_never_a_code(lab):
@@ -259,19 +332,71 @@ def test_a_receipt_in_plain_words_on_redeem_and_on_revoke_never_the_code_or_toke
     r = asyncio.run(gw.handle_pair_exchange(_PostReq({"code": out["pair_token"]})))
     token = json.loads(r.body.decode())["token"]
     assert len(sent) == 1 and sent[0].startswith("A new admin phone was paired at ") and " ET." in sent[0], sent
-    revoked = []
-    monkeypatch.setattr(DP, "receipt", lambda text: revoked.append(text))
     did = phones(lab)[0]["id"]
     assert DP.revoke(did, "owner@example.com")["status"] == 200
-    assert len(revoked) == 1 and DP.ADMIN_PHONE_LABEL in revoked[0] and " ET." in revoked[0], revoked
-    for text in sent + revoked:
+    assert len(sent) == 1, "the core's revoke pushes nothing itself: the API asks the gateway (/device/revoked)"
+    _api_peer(gw, monkeypatch, lab)
+    r = asyncio.run(gw.handle_device_revoked(_PostReq({"device_id": did})))
+    assert r.status == 202, r.body
+    assert len(sent) == 2 and DP.ADMIN_PHONE_LABEL in sent[1] and " ET." in sent[1], sent
+    for text in sent:
         assert token not in text and code_of(out) not in text and out["pair_token"] not in text
 
 
-def test_a_failed_receipt_never_fails_the_revoke(lab, monkeypatch):
+LEGACY_P = {"id": "legacy", "label": "legacy-fleet-token", "scopes": ["*"]}
+
+
+def _api_peer(gw, monkeypatch, lab, principal=LEGACY_P, api=True):
+    monkeypatch.setattr(gw, "_authorized", lambda r: True, raising=False)
+    monkeypatch.setattr(gw, "_resolved_principal", lambda r: (None, principal), raising=False)
+    monkeypatch.setattr(gw, "_peer_is_api", lambda r: api, raising=False)
+    monkeypatch.setattr(gw, "_device_store", lambda: DeviceStore(lab / "state" / "devices"), raising=False)
+
+
+def test_the_revoke_receipt_route_serves_only_the_api_for_a_device_just_revoked_once(lab, monkeypatch):
+    gw = _gateway()
+    sent = []
+    monkeypatch.setattr(gw, "device_receipt", lambda text: sent.append(text) or {"sent": 1}, raising=False)
+    store = DeviceStore(lab / "state" / "devices")
+    did, _ = store.mint("tablet", ["read"])
+
+    def call(body):
+        return asyncio.run(gw.handle_device_revoked(_PostReq(body)))
+
+    _api_peer(gw, monkeypatch, lab)
+    assert call({"device_id": did}).status == 409, "not revoked: nothing to receipt"
+    store.revoke(did)
+    for who, api in ((LEGACY_P, False), ({"id": "d1", "label": "shaw-iphone", "scopes": ["admin"]}, True),
+                     (None, True)):
+        _api_peer(gw, monkeypatch, lab, principal=who, api=api)
+        assert call({"device_id": did}).status == 403, (who, api)
+    monkeypatch.setattr(gw, "_authorized", lambda r: False, raising=False)
+    assert call({"device_id": did}).status == 401
+    assert sent == [], "a refused caller pushes nothing"
+    _api_peer(gw, monkeypatch, lab)
+    assert call({"device_id": "../x"}).status == 400
+    assert call(["x"]).status == 400
+    assert call({"device_id": "0123456789abcdef"}).status == 404
+    assert call({"device_id": did}).status == 202
+    assert len(sent) == 1 and "(tablet)" in sent[0], sent
+    assert call({"device_id": did}).status == 409, "once per device"
+    assert len(sent) == 1
+    old, _ = store.mint("old", ["read"])
+    store.revoke(old)
+    rec = store._read_by_id(old)
+    rec["revoked_at"] = time.time() - gw.REVOKED_RECEIPT_WINDOW_S - 5
+    store._write(rec)
+    assert call({"device_id": old}).status == 409, "a revoke long ago is not receipted again"
+    assert len(sent) == 1
+
+
+def test_the_revoke_receipt_route_needs_the_admin_scope_and_the_core_revoke_pushes_nothing(lab, monkeypatch):
+    gw = _gateway()
+    assert gw.ROUTE_SCOPES[("POST", "/device/revoked")] == "admin"
     did, _ = DeviceStore(lab / "state" / "devices").mint("tablet", ["read"])
-    monkeypatch.setattr(DP, "receipt", lambda text: 1 / 0)
+    monkeypatch.setattr(gw, "device_receipt", lambda text: 1 / 0, raising=False)
     assert DP.revoke(did, "owner@example.com")["status"] == 200
+    assert not hasattr(DP, "receipt"), "the in-process receipt is gone (one APNs token per revoke)"
 
 
 def test_device_receipt_says_why_nothing_went_out_and_never_raises(lab, monkeypatch):

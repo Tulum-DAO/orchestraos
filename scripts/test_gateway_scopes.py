@@ -465,7 +465,7 @@ def test_PIN_the_multi_verb_map_and_the_admin_ptt_voice_rows_exactly():
                              "DELETE /arturo/threads/{conversation_id}", "GET /agents/new/parents", "GET /auth/status",
                              "GET /gate/log", "GET /terminal/ws", "POST /agents/new", "POST /auth/code",
                              "POST /auth/start",
-                             "POST /device/upgrade",
+                             "POST /device/revoked", "POST /device/upgrade",
                              "POST /red-alert/report", "POST /runtimes/available/refresh",
                              "POST /telemetry", "PUT /arturo/assistant/name", "PUT /arturo/avatar",
                              "PUT /arturo/ptt/vendor", "PUT /arturo/ptt/voice", "PUT /gate/mode"]
