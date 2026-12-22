@@ -616,6 +616,29 @@ def _ledger_answer_hook(rid, answer, option_n=None, answer_text=None):
               file=sys.stderr)
 
 
+#: A person's spoken answer relayed by the register peer (friday): the surface it is stamped with, the cap on the quote
+#: kept with it, and the ONE history line that carries the quote (no new column: every column is a gated migration the
+#: operator arms, and this must work without one). `approval.py get` reads the newest line back as answer_quote.
+VOICE_SURFACE = "friday_voice"
+VOICE_QUOTE_MAX = 500
+VOICE_LINE_PREFIX = "— ANSWERED BY VOICE "
+
+
+def voice_line(now, quote):
+    """"— ANSWERED BY VOICE <utc> via friday_voice: "<quote>"": one line (newlines in the quote become spaces)."""
+    q = " ".join(str(quote or "").split())[:VOICE_QUOTE_MAX]
+    return f'{VOICE_LINE_PREFIX}{now[:19]}Z via {VOICE_SURFACE}: "{q}"'
+
+
+def voice_quote(summary):
+    """The quote of the NEWEST voice line in a card's summary, or None."""
+    found = None
+    for ln in str(summary or "").splitlines():
+        if ln.startswith(VOICE_LINE_PREFIX) and ': "' in ln and ln.endswith('"'):
+            found = ln.split(': "', 1)[1][:-1]
+    return found
+
+
 def dismiss_line(now, surface=None, by=None, reason=None):
     """The ONE history line a dismiss with where/who/why leaves: "— DISMISSED <utc> via <surface> by <who>: <reason>".
     mark_discarded appends it to the summary; the gateway hands the same string to approval_resume.deliver_discarded
@@ -1083,7 +1106,7 @@ class ApprovalStore:
             c.close()
     def record_answer(self, rid, answer, answer_text, option_n=None,
                       surface=None, answered_by=None, device=None, gate_checked=False,
-                      secret_stored=False):
+                      secret_stored=False, history_line=None):
         """Id-bound + answer-once: only a still-'pending' row accepts an answer.
         option_n (menu rows, answer=='option'): the captured option index the
         resume path will inject as a keypress.
@@ -1119,6 +1142,10 @@ class ApprovalStore:
             sets = ["answer=?", "answer_text=?", "option_n=?",
                     "status='answered'", "answered_at=?"]
             vals = [answer, answer_text, option_n, _now()]
+            if history_line:
+                # in the SAME update as the answer (a voice answer's quote: voice_line): never an answer without it
+                sets.append("summary=COALESCE(summary, question, '') || ?")
+                vals.append("\n\n" + history_line)
             if "answer_surface" in cols and "answered_by" in cols:
                 sets += ["answer_surface=?", "answered_by=?"]
                 vals += [surface or "unknown", answered_by]

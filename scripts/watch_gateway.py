@@ -1565,7 +1565,7 @@ def _sign_send_tap(store, row, caller=None):
 
 def apply_answer(store, rid, answer, *, text=None, option_n=None,
                  answer_text=None, fire=True, surface=None, answered_by=None, device=None,
-                 caller=None, handed_to=None):
+                 caller=None, handed_to=None, quote=None):
     """The ONE answer state machine, shared by EVERY transport (SPEC
     all-model-parity §5: validation lives in one place, consumed not
     re-implemented). `handle_answer` (the gateway /approval-answers HTTP
@@ -1732,9 +1732,15 @@ def apply_answer(store, rid, answer, *, text=None, option_n=None,
     # R7d: the edge's provenance tag rides through to the ONE core. surface/
     # answered_by are provenance-only (audit/forensics) — record_answer never
     # branches on them; a missing tag defaults to surface='unknown' (back-compat).
+    # A voice answer (surface friday_voice) carries the person's own words: written in the same update as the answer.
+    _vline = None
+    if quote is not None and surface == "friday_voice":
+        from approval_schema import voice_line, _now as _schema_now
+        _vline = voice_line(_schema_now(), quote)
     applied = store.record_answer(rid, answer, text, option_n=resolved_option_n,
                                   surface=surface, answered_by=answered_by,
-                                  device=device, gate_checked=gate_ok)  # id-bound + answer-once
+                                  device=device, gate_checked=gate_ok,
+                                  **({"history_line": _vline} if _vline else {}))  # id-bound + answer-once
     resume_row = None
     send_signed = None
     if applied:

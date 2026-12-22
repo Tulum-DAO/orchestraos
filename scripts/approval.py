@@ -711,7 +711,10 @@ def main(argv=None):
     # shells this same verb with `--surface web --answered-by operator`; a bare agent
     # self-ack defaults to the self-authored 'agent_cli' edge.
     pan.add_argument("--surface", default="agent_cli",
-                     help="answering surface: web|phone|watch|gateway|agent_cli")
+                     help="answering surface: web|phone|watch|gateway|agent_cli|friday_voice")
+    pan.add_argument("--quote", default=None,
+                     help="friday_voice only, required there: the person's own words, as said (<=500 chars), "
+                          "kept on the card's history line")
     pan.add_argument("--answered-by", dest="answered_by", default=None,
                      help="principal: 'operator' (authenticated edges) | '<agent_id>' "
                           "(self-authored gates)")
@@ -1175,6 +1178,10 @@ def main(argv=None):
         if row is None:
             print(json.dumps({"error": "not found", "id": args.id}))
             return 1
+        from approval_schema import voice_quote
+        q = voice_quote(row.get("summary"))
+        if q is not None:
+            row = {**row, "answer_quote": q}     # the newest voice line's words (friday re-reads them)
         print(json.dumps(row, indent=2, default=str))
         return 0
     if args.cmd == "ack":
@@ -1370,11 +1377,30 @@ def main(argv=None):
         # plane as `from_agent` (spec §4.1): an agent may pass any principal, so
         # this value MUST NEVER be read as authenticated. It binds to a verified
         # seat identity only at R8; until then it is audit provenance, never authz.
+        # friday_voice (the register peer relays the person's spoken answer): his own words ride with it, or nothing
+        # is answered; a quote on any other surface is refused rather than silently dropped.
+        from approval_schema import VOICE_SURFACE, VOICE_QUOTE_MAX
+        quote = (args.quote or "").strip()
+        if args.surface == VOICE_SURFACE:
+            if not quote:
+                print(json.dumps({"ok": False, "error": "friday_voice needs --quote (the person's own words)"}))
+                return 2
+            if len(quote) > VOICE_QUOTE_MAX:
+                print(json.dumps({"ok": False, "error": f"--quote is longer than {VOICE_QUOTE_MAX} characters"}))
+                return 2
+            if args.answered_by != "operator":
+                print(json.dumps({"ok": False, "error": "friday_voice relays the operator's answer: "
+                                                        "--answered-by operator"}))
+                return 2
+        elif args.quote is not None:
+            print(json.dumps({"ok": False, "error": "--quote is for --surface friday_voice only"}))
+            return 2
         result = _wg.apply_answer(store, args.rid, args.answer, text=args.text,
                                   option_n=args.option_n, answer_text=args.answer_text,
                                   fire=True, surface=args.surface,
                                   answered_by=args.answered_by,
-                                  caller=lambda: _peer_caller(args))
+                                  caller=lambda: _peer_caller(args),
+                                  **({"quote": quote} if args.surface == VOICE_SURFACE else {}))
         result.pop("resume_row", None)   # not JSON-relevant to the caller
         print(json.dumps(result, default=str))
         if result.get("error") == "agent_cannot_answer_gate_card":
