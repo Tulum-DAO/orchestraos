@@ -248,7 +248,7 @@ def test_a_damaged_code_file_is_no_code_and_never_a_500(lab):
     store = DP.pairing()
     far = '{"base_url": "x", "expires_at": %s, "mint": {"label": "tablet", "scopes": ["read"], "minted_by": "w"}}'
     for bad in ('{"base_url": "x", "expires_at": "soon", "mint": {}}', '["not", "a", "dict"]', '{"expires_at": null}',
-                far % "Infinity", far % "NaN", far % ("9" * 400), b"\xff\xfe not utf-8"):
+                far % "Infinity", far % "NaN", far % ("9" * 400), "[" * 100000, b"\xff\xfe not utf-8"):
         code, _ = store.mint_deferred(BASE, "tablet", ("read",), "web-admin")
         (store._path(code).write_bytes if isinstance(bad, bytes) else store._path(code).write_text)(bad)
         assert "tablet" not in store.pending_mints()
@@ -458,6 +458,7 @@ def test_a_device_label_in_a_receipt_is_short_and_printable(lab):
     assert len(label) == 40 and label.endswith("…") and "\n" not in text and "\x1b" not in text, label
     assert "(shaw-iphone)" in DP.revoked_text("shaw-iphone")
     assert "(unnamed)" in DP.revoked_text("\n")
+    assert "(abc)" in DP.revoked_text("a\x1bb\u202ec\u200b"), "control, bidi and zero-width characters are dropped"
 
 
 def test_a_code_that_cannot_be_spent_is_never_redeemed(lab, monkeypatch):

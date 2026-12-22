@@ -99,7 +99,7 @@ class PairingStore:
                 payload = json.loads(path.read_text())
                 if _expires_at(payload) >= self._now() and isinstance(payload.get("mint"), dict):
                     out.append(str(payload["mint"].get("label") or ""))
-            except (OSError, ValueError, TypeError, AttributeError):
+            except (OSError, ValueError, TypeError, AttributeError, RecursionError):
                 continue
         return out
 
@@ -125,7 +125,7 @@ class PairingStore:
             payload = json.loads(raw)
             if not isinstance(payload, dict) or _expires_at(payload) < self._now():
                 return None
-        except (ValueError, TypeError):
+        except (ValueError, TypeError, RecursionError):
             return None                              # a damaged file is no code (never a 500)
         out = {"base_url": payload.get("base_url"), "token": payload.get("token")}
         if isinstance(payload.get("mint"), dict):
@@ -143,7 +143,7 @@ class PairingStore:
                 if _expires_at(payload) < self._now():
                     path.unlink()
                     dropped += 1
-            except (OSError, ValueError, TypeError, AttributeError):
+            except (OSError, ValueError, TypeError, AttributeError, RecursionError):
                 try:
                     path.unlink()
                     dropped += 1
