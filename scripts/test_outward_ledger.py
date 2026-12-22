@@ -601,6 +601,7 @@ def test_V6_escalate_is_untouched(env, monkeypatch):
     assert "outward_ledger" not in src and "claim_direct" not in src
     monkeypatch.setattr("urllib.request.urlopen", lambda *a, **k: None)
     rid = _card(env)
+    env.record_answer(rid, "approve", None)          # the watchdog escalates answered rows only (answered_unacked)
     row = dict(env.get(rid), resume_attempts=3)
     R.escalate(row, env)
     assert env.get(rid)["escalated_at"]

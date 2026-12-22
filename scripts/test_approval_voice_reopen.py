@@ -472,3 +472,12 @@ async def test_the_detail_route_shows_the_words_then_the_reopen(data, store, gw,
     assert rc == 0, p.stderr
     a = await detail(tap)
     assert a["answer_quote"] is None and a["reopened_from_surface"] is None
+
+
+def test_a_cheap_retry_or_escalation_after_the_reopen_does_not_stamp_the_card(data, store):
+    rid = voiced(data, store)
+    assert cli(data, "reopen-voice", "--id", rid)[0] == 0
+    store.stamp_retry(rid)                              # the in-flight fire found the pane busy
+    store.mark_escalated(rid)                           # the stuck-answer backstop fired in the same window
+    row = store.get(rid)
+    assert row["status"] == "pending" and row["last_attempt_at"] is None and row["escalated_at"] is None

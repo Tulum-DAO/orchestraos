@@ -1389,7 +1389,8 @@ class ApprovalStore:
         stamp only, never counts toward escalation (SLA spec 2026-08-14)."""
         c = self._conn()
         try:
-            c.execute("UPDATE approval_requests SET last_attempt_at=? WHERE id=?",
+            # never on a pending row (a reopened card): its next answer would skip its first delivery (mark_resumed_fired)
+            c.execute("UPDATE approval_requests SET last_attempt_at=? WHERE id=? AND status!='pending'",
                       [_now(), rid]); c.commit()
         finally:
             c.close()
@@ -1397,7 +1398,8 @@ class ApprovalStore:
         """Escalation fired: throttle re-escalation (no attempt increment)."""
         c = self._conn()
         try:
-            c.execute("UPDATE approval_requests SET escalated_at=?, last_attempt_at=? WHERE id=?",
+            # never on a pending row (a reopened card): a leftover escalated_at mutes its next answer's escalation
+            c.execute("UPDATE approval_requests SET escalated_at=?, last_attempt_at=? WHERE id=? AND status!='pending'",
                       [_now(), _now(), rid]); c.commit()
         finally:
             c.close()
