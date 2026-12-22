@@ -121,6 +121,10 @@ def run_pair(args, settings=None, store=None, out=print, clear_after_s=60):
         out("  admin    file red-alert reports, post telemetry")
         out("  usage    nothing yet: reserved for reading usage later, so a device paired now needs no re-pair")
         out("  code     open files in the working folders of agents you allowlisted ([code] roots), secrets refused")
+        out("  register     a register peer (friday): read the obligations register")
+        out("  commission   a register peer: write its own register rows and file cards")
+        out("  decide       a register peer: relay your spoken answer to a card or a register row")
+        out("  transcripts  a register peer: find and pull call recordings")
         out("")
         out("  A read-only phone:   orchestra pair --scopes read")
         out("  A headset that approves:  orchestra pair --scopes read,approve,message")
@@ -136,6 +140,9 @@ def run_pair(args, settings=None, store=None, out=print, clear_after_s=60):
     label = (getattr(args, "label", None) or "paired-device").strip()
     try:
         device_id, token = devices.mint(label, verbs)
+    except ScopeError as e:        # a peer label (e.g. "friday") already names a live device
+        out(f"Not minted: {e}")
+        return 2
     except OSError as e:
         out(f"Could not write the device record: {e}")
         return 2

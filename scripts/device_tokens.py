@@ -63,12 +63,21 @@ TOKEN_BYTES = 32
 #: `code` reads files in the working folders of agents whose roots the operator allowlisted
 #: (GET /agent-file). Separate from `read` on purpose: it reaches the filesystem, not the fleet's
 #: own records. Not in HTTP_MINTABLE: only the host CLI can grant it.
-VERBS = ("read", "approve", "message", "inject", "ptt", "voice", "admin", "usage", "owner", "code")
+#: The register peer's verbs (friday; gm GO msg_1e194bac, phase 1b contract c3161a19): `register` reads the
+#: obligations register, `commission` writes the peer's own rows and cards, `decide` relays the owner's spoken
+#: answer to a card or a register row, `transcripts` finds and pulls call recordings. Device-only, never over HTTP.
+PEER_VERBS = ("register", "commission", "decide", "transcripts")
+VERBS = ("read", "approve", "message", "inject", "ptt", "voice", "admin", "usage", "owner", "code") + PEER_VERBS
 
 #: Verbs the legacy fleet bearer ('*') does NOT get (gm ruling 2026-10-09): `code` reaches the
 #: filesystem, and the fleet bearer is the one credential pending rotation that once sat on public
 #: surfaces. Only a paired device token minted with the verb holds it. Revisit only after rotation.
-DEVICE_ONLY_VERBS = ("code",)
+DEVICE_ONLY_VERBS = ("code",) + PEER_VERBS
+
+#: Labels a peer is known by: the gateway hands the register routes the token's LABEL as the principal, and
+#: peer_api keys its peers, read profiles and deciders on it. So at most ONE live device may carry such a label: a
+#: second "friday" token would be a second friday. Re-minting one means revoking the old device first.
+PEER_LABELS = ("friday",)
 
 #: The one remaining all-powerful credential. The fleet token resolves to this so Shaw's
 #: phone and watch keep working unchanged; it is NAMED in listings rather than hidden, so
@@ -122,6 +131,11 @@ class DeviceStore:
         rotation mean rotation: rotating a credential must be able to revoke everything it
         issued, or the old key outlives its own revocation through its children."""
         verbs = normalize_scopes(scopes)
+        want = str(label or "").strip()
+        if want in PEER_LABELS and any(str(r.get("label") or "").strip() == want and not r.get("revoked_at")
+                                       for r in self._all()):
+            raise ScopeError(f"a live device is already labelled {want!r}: a peer label names one device; "
+                             f"revoke it first")
         self.dir.mkdir(parents=True, exist_ok=True)
         token = secrets.token_urlsafe(TOKEN_BYTES)
         device_id = secrets.token_hex(8)

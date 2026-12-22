@@ -202,3 +202,11 @@ def test_pair_with_no_address_anywhere_says_what_to_run(monkeypatch, tmp_path):
     rc, said = _lines(monkeypatch, tmp_path, _Args(scopes="read", base_url=None))
     assert rc == 2 and "tailscale serve" in said and "--base-url https://" in said and "orc1_" not in said
     assert not list((tmp_path / "state" / "devices").glob("*.json")), "no device minted"
+
+
+def test_a_second_live_peer_device_is_not_minted(monkeypatch, tmp_path):
+    """A peer label names ONE device (the gateway hands its label to peer_api as the principal)."""
+    rc, said = _lines(monkeypatch, tmp_path, _Args(scopes="register", label="friday"))
+    assert rc == 0, said
+    rc, said = _lines(monkeypatch, tmp_path, _Args(scopes="register", label="friday"))
+    assert rc == 2 and "Not minted" in said and "friday" in said

@@ -253,6 +253,20 @@ ROUTE_SCOPES: dict[tuple[str, str], str | None] = {
     ("HEAD", "/upload/{name}"): "read",
     # --- code: a file from an allowlisted agent's working folder (scripts/agent_file.py) ---
     ("GET", "/agent-file"): "code",
+    # --- the register peer (friday): device-only verbs, tailnet only (handlers refuse Funnel and other peers) -----
+    ("GET", "/register/open"): "register",
+    ("GET", "/register/cards"): "register",
+    ("GET", "/register/ingest"): "register",
+    ("GET", "/register/check"): "register",
+    ("GET", "/register/obligation/{id}"): "register",
+    ("GET", "/register/item/{id}"): "register",
+    ("POST", "/register/commission"): "commission",
+    ("POST", "/register/status"): "commission",
+    ("POST", "/register/card"): "commission",
+    ("POST", "/register/decide"): "decide",
+    ("POST", "/register/obligation"): "decide",
+    ("GET", "/transcripts/find"): "transcripts",
+    ("GET", "/transcripts/pull"): "transcripts",
     ("HEAD", "/agent-file"): "code",
 
     # --- inject: PRESSES KEYS IN A LIVE PANE ------------------------------------------
@@ -11477,6 +11491,112 @@ def _agent_file_device_hashes() -> frozenset:
         return frozenset()
 
 
+# ---- the register peer (friday): thin routes over scripts/accountability/peer_api.py + transcripts_api.py ----------
+# Each calls ONE pure function (status, dict) in an executor (they block on sqlite and subprocesses) with the token's
+# LABEL as the principal: peer_api keys its peers, read profiles and deciders on it ("friday"), and the mint refuses a
+# second live device with a peer label (device_tokens.PEER_LABELS). Tailnet only: a Funnel request or a peer outside
+# loopback/tailnet is a 404. Bodies are never logged.
+def _peer_label(request) -> str:
+    try:
+        return str((request.get("principal") or {}).get("label") or "")
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+async def _peer_route(request, call, *, body=False):
+    import asyncio
+    if request.headers.get("Tailscale-Funnel-Request") or not _agent_file_peer_ok(_agent_file_peer(request)):
+        return _json({"ok": False, "error": "not found"}, status=404)
+    principal = _peer_label(request)
+    data = {}
+    if body:
+        try:
+            data = await request.json()
+        except Exception:  # noqa: BLE001 — bad JSON: the function answers 400 on {}
+            data = {}
+        if not isinstance(data, dict):
+            data = {}
+    try:
+        status, out = await asyncio.get_event_loop().run_in_executor(None, lambda: call(principal, data))
+    except Exception as e:  # noqa: BLE001 — never a stack trace or a body in the answer
+        log.warning(f"peer route {request.method} {request.path} failed for {principal or '-'}: {type(e).__name__}")
+        return _json({"ok": False, "error": "internal error"}, status=500)
+    log.info(f"peer route {request.method} {request.path} {principal or '-'} -> {status}")
+    return _json(out if isinstance(out, dict) else {"result": out}, status=int(status))
+
+
+def _peer_api():
+    from scripts.accountability import peer_api
+    return peer_api
+
+
+def _transcripts_api():
+    from scripts.accountability import transcripts_api
+    return transcripts_api
+
+
+def _int_query(request, name, default):
+    raw = request.query.get(name)
+    if raw is None or raw == "":
+        return default
+    return int(raw)        # ValueError -> the route answers 400
+
+
+async def handle_register_get(request):
+    q, mi = request.query, request.match_info
+    path = request.match_info.route.resource.canonical
+    api = _peer_api()
+    try:
+        calls = {
+            "/register/open": lambda p, _: api.open_obligations(p),
+            "/register/cards": lambda p, _: api.pending_cards(p),
+            "/register/ingest": (lambda hours: lambda p, _: api.ingest_summary(p, hours=hours))(
+                _int_query(request, "hours", 24)),
+            "/register/check": lambda p, _: api.check(p, person=q.get("person", ""), what=q.get("what", ""),
+                                                     direction=q.get("direction", "promised")),
+            "/register/obligation/{id}": lambda p, _: api.obligation(p, mi.get("id", "")),
+            "/register/item/{id}": lambda p, _: api.item(p, mi.get("id", "")),
+        }
+    except ValueError:
+        return _json({"ok": False, "error": "hours must be a whole number"}, status=400)
+    return await _peer_route(request, calls[path])
+
+
+async def handle_register_post(request):
+    api = _peer_api()
+    fn = {"/register/commission": api.commission, "/register/status": api.set_status, "/register/card": api.card,
+          "/register/decide": api.decide, "/register/obligation": api.obligation_action}[
+        request.match_info.route.resource.canonical]
+    return await _peer_route(request, lambda p, b: fn(p, b), body=True)
+
+
+async def handle_transcripts(request):
+    q = request.query
+    api = _transcripts_api()
+    if request.match_info.route.resource.canonical == "/transcripts/find":
+        try:
+            limit = _int_query(request, "limit", None)
+        except ValueError:
+            return _json({"ok": False, "error": "limit must be a whole number"}, status=400)
+        kw = {k: q[k] for k in ("person", "date_from", "date_to", "topic") if q.get(k)}
+        if limit is not None:
+            kw["limit"] = limit
+        return await _peer_route(request, lambda p, _: api.find(p, **kw))
+    try:
+        around = _int_query(request, "around_s", None)
+        from_turn = _int_query(request, "from_turn", None)
+    except ValueError:
+        return _json({"ok": False, "error": "around_s and from_turn must be whole numbers"}, status=400)
+    kw = {"mode": q.get("mode", "gist")}
+    if q.get("at"):
+        kw["at"] = q["at"]
+    if around is not None:
+        kw["around_s"] = around
+    if from_turn is not None:
+        kw["from_turn"] = from_turn
+    return await _peer_route(request, lambda p, _: api.pull(p, ref=q.get("ref", ""), **kw))
+
+
 async def handle_agent_file(request):
     import asyncio
     import time as _t
@@ -14163,7 +14283,10 @@ async def handle_gateway_capabilities(request):
         # effective verbs and no client has to special-case a wildcard. `all_scopes` stays as
         # the honest signal that this credential is the unscoped one.
         raw = list(principal.get("scopes") or [])
-        body["scopes"] = list(_ALL_VERBS) if "*" in raw else raw
+        # the fleet bearer's EFFECTIVE verbs: every verb but the device-only ones (code, the register peer's), which
+        # scopes_allow never grants to '*'
+        from scripts.device_tokens import DEVICE_ONLY_VERBS as _DEV_ONLY
+        body["scopes"] = [v for v in _ALL_VERBS if v not in _DEV_ONLY] if "*" in raw else raw
         body["all_scopes"] = "*" in raw
         body["device"] = {"id": principal.get("id"), "label": principal.get("label")}
     body["verbs"] = list(_ALL_VERBS)
@@ -15502,6 +15625,14 @@ def build_app():
     app.router.add_post("/menu-submit", handle_menu_submit)
     app.router.add_get("/agent-screen", handle_agent_screen)
     app.router.add_get("/agent-file", handle_agent_file)          # + HEAD (aiohttp allow_head)
+    for _p in ("/register/open", "/register/cards", "/register/ingest", "/register/check", "/register/obligation/{id}",
+               "/register/item/{id}"):
+        app.router.add_get(_p, handle_register_get, allow_head=False)
+    for _p in ("/register/commission", "/register/status", "/register/card", "/register/decide",
+               "/register/obligation"):
+        app.router.add_post(_p, handle_register_post)
+    app.router.add_get("/transcripts/find", handle_transcripts, allow_head=False)
+    app.router.add_get("/transcripts/pull", handle_transcripts, allow_head=False)
     app.router.add_get("/transcript", handle_transcript)
     app.router.add_get("/agent-tree", handle_agent_tree)
     app.router.add_get("/subagent-transcript", handle_subagent_transcript)

@@ -407,7 +407,8 @@ def test_capabilities_expands_the_wildcard_so_a_client_never_special_cases_it(mo
     resp = asyncio.new_event_loop().run_until_complete(G.handle_gateway_capabilities(req))
     body = json.loads(resp.body.decode())
     assert "*" not in body["scopes"]
-    assert set(body["scopes"]) == set(VERBS)
+    from scripts.device_tokens import DEVICE_ONLY_VERBS
+    assert set(body["scopes"]) == set(VERBS) - set(DEVICE_ONLY_VERBS), "effective verbs: never a device-only one"
     assert body["all_scopes"] is True, "but it must still be identifiable as the unscoped one"
 
 
