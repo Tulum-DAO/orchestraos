@@ -19,7 +19,9 @@ Codes live as one file each under the data dir, so the CLI that mints and the ga
 redeems share them without a database or a running process between them.
 """
 import base64
+import hashlib
 import json
+import math
 import os
 import re
 import secrets
@@ -32,6 +34,18 @@ CODE_BYTES = 12              # ~19 chars of urlsafe base64: unguessable inside t
 PAIR_TOKEN_PREFIX = "orc1_"  # versions the one-paste token; a client tells it from a bare code
 
 
+def _expires_at(payload):
+    """A code file's expiry as a finite number; anything else (text, null, Infinity, NaN) raises ValueError, so a
+    damaged file is never a code that lives forever."""
+    try:
+        t = float(payload.get("expires_at", 0))
+    except OverflowError as e:                       # a whole number too big for a float
+        raise ValueError("expires_at is out of range") from e
+    if not math.isfinite(t):
+        raise ValueError("expires_at is not a finite number")
+    return t
+
+
 class PairingStore:
     def __init__(self, directory, ttl_s=DEFAULT_TTL_S):
         self.dir = Path(directory)
@@ -41,11 +55,13 @@ class PairingStore:
         return time.time()
 
     def _path(self, code):
-        # codes are urlsafe base64; refuse anything that could escape the directory
+        """Where a code's file lives: named by the code's SHA-256, so finding it compares fixed-length digests and
+        no lookup time says how much of a guessed code was right."""
         safe = "".join(ch for ch in str(code) if ch.isalnum() or ch in "-_")
         if not safe:
             return None
-        return self.dir / f"{safe}.json"
+        return self.dir / f"{hashlib.sha256(safe.encode()).hexdigest()}.json"
+
 
     def mint(self, base_url, token):
         """Create a code that can be exchanged ONCE for {base_url, token}."""
@@ -59,6 +75,34 @@ class PairingStore:
             json.dump(payload, fh)
         return code
 
+    def mint_deferred(self, base_url, label, scopes, minted_by, ttl_s=None):
+        """A code that MINTS its device when redeemed (scripts/device_pair.py): the file holds what to mint
+        ({label, scopes, minted_by}) and NO token, so no credential exists until a device redeems it, and an
+        expired or unused code leaves nothing behind."""
+        self.dir.mkdir(parents=True, exist_ok=True)
+        code = secrets.token_urlsafe(CODE_BYTES)
+        expires_at = self._now() + (self.ttl_s if ttl_s is None else int(ttl_s))
+        payload = {"base_url": base_url, "mint": {"label": str(label), "scopes": list(scopes),
+                                                  "minted_by": str(minted_by)}, "expires_at": expires_at}
+        fd = os.open(str(self._path(code)), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w") as fh:
+            json.dump(payload, fh)
+        return code, expires_at
+
+    def pending_mints(self):
+        """The labels of unexpired deferred codes (a second code for a label is refused while one is live)."""
+        out = []
+        if not self.dir.exists():
+            return out
+        for path in self.dir.glob("*.json"):
+            try:
+                payload = json.loads(path.read_text())
+                if _expires_at(payload) >= self._now() and isinstance(payload.get("mint"), dict):
+                    out.append(str(payload["mint"].get("label") or ""))
+            except (OSError, ValueError, TypeError, AttributeError, RecursionError):
+                continue
+        return out
+
     def redeem(self, code):
         """Exchange a code for {base_url, token}, or None. Destroys the code either way it
         was valid — spent, expired and never-existed all return None."""
@@ -69,8 +113,8 @@ class PairingStore:
         if path is None:
             return None
         try:
-            raw = path.read_text()
-        except OSError:
+            raw = path.read_text()      # by digest only: a file's NAME is never a code (no raw-name fallback)
+        except (OSError, ValueError):   # unreadable or not UTF-8: no code
             return None
         # Unlink FIRST: a concurrent second exchange must lose, even if what follows throws.
         try:
@@ -79,11 +123,14 @@ class PairingStore:
             return None
         try:
             payload = json.loads(raw)
-        except ValueError:
-            return None
-        if float(payload.get("expires_at", 0)) < self._now():
-            return None
-        return {"base_url": payload.get("base_url"), "token": payload.get("token")}
+            if not isinstance(payload, dict) or _expires_at(payload) < self._now():
+                return None
+        except (ValueError, TypeError, RecursionError):
+            return None                              # a damaged file is no code (never a 500)
+        out = {"base_url": payload.get("base_url"), "token": payload.get("token")}
+        if isinstance(payload.get("mint"), dict):
+            out["mint"] = payload["mint"]            # a deferred code: the redeemer mints (device_pair.redeem_mint)
+        return out
 
     def sweep(self):
         """Drop expired codes so the directory does not grow without bound."""
@@ -93,10 +140,10 @@ class PairingStore:
         for path in self.dir.glob("*.json"):
             try:
                 payload = json.loads(path.read_text())
-                if float(payload.get("expires_at", 0)) < self._now():
+                if _expires_at(payload) < self._now():
                     path.unlink()
                     dropped += 1
-            except (OSError, ValueError):
+            except (OSError, ValueError, TypeError, AttributeError, RecursionError):
                 try:
                     path.unlink()
                     dropped += 1

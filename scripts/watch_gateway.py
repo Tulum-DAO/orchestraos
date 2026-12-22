@@ -358,6 +358,7 @@ ROUTE_SCOPES: dict[tuple[str, str], str | None] = {
     # The handler ALSO refuses any principal that is not the fleet bearer (condition d, no chains),
     # so a device granted `admin` by hand still cannot mint. Two gates, stated in two places.
     ("POST", "/device/upgrade"): "admin",
+    ("POST", "/device/revoked"): "admin",                # the API asks for the revoke receipt (API peer only)
 }
 
 
@@ -11957,6 +11958,76 @@ def _voice_receipt_send(A, card) -> dict:
     return got
 
 
+def device_receipt(text) -> dict:
+    """A plain-words security receipt to the owner's paired devices (gm msg_63d4be01): an admin phone was paired, or a
+    device revoked. No code, no token and no action buttons; it never raises (the act it reports is already done)."""
+    try:
+        import time as _time
+        import scripts.apns_sender as A
+        cfg = A.load_config()
+        problem = cfg.problem()
+        if problem:
+            log.info(f"device receipt: not pushed ({problem})")
+            return {"sent": 0, "reason": problem}
+        provider, post, _cap = _apns_state(cfg)
+        targets = A.choose_targets(push_targets())
+        if not targets:
+            log.info("device receipt: not pushed (no_tokens)")
+            return {"sent": 0, "reason": "no_tokens"}
+        payload = {"aps": {"alert": {"title": "Orchestra", "body": str(text)}, "sound": "default",
+                           "thread-id": "orchestra-devices"}, "deep_link": "orchestra://settings"}
+        got = A.send_payload(payload, f"device-{int(_time.time() * 1000)}", targets, provider=provider, post=post,
+                             unregister=_push_store().remove_unregistered)
+        log.info("push/send " + json.dumps({"verdict": "device_receipt", "sent": got["sent"], "failed": got["failed"],
+                                            "results": got["results"]}))
+        return got
+    except Exception as e:  # noqa: BLE001
+        log.warning(f"device receipt: failed: {type(e).__name__}")
+        return {"sent": 0, "reason": type(e).__name__}
+
+
+#: A revoke is receipted only this soon after it happened, and once per device (gateway memory: the window is short).
+REVOKED_RECEIPT_WINDOW_S = 120
+_revoked_receipted: set = set()
+
+
+async def handle_device_revoked(request):
+    """POST /device/revoked {device_id} -> 202 queued | 400 | 403 | 404 | 409. The web panel's revoke runs in the API
+    (scripts/device_pair.py); the API then asks HERE for the plain-words receipt, so pushes sign in the one process
+    that caches the APNs provider token, and a slow APNs never holds the revoke's answer. Only the API service with the
+    fleet bearer (as /auth/*); only for a device revoked in the last REVOKED_RECEIPT_WINDOW_S; once per device. The
+    push runs after the answer, in the executor."""
+    import asyncio
+    import time as _time
+    if not _authorized(request):
+        return _json({"ok": False, "error": "unauthorized"}, status=401)
+    _, principal = _resolved_principal(request)
+    if not (principal and principal.get("id") == "legacy" and _peer_is_api(request)):
+        return _json({"ok": False, "error": "Only the API service reports a revoke."}, status=403)
+    try:
+        body = await request.json()
+    except Exception:  # noqa: BLE001
+        body = None
+    device_id = str((body or {}).get("device_id") or "") if isinstance(body, dict) else ""
+    if not re.fullmatch(r"[0-9a-f]{16}", device_id):
+        return _json({"ok": False, "error": "device_id must be a device id"}, status=400)
+    rec = next((r for r in _device_store().list() if r.get("id") == device_id), None)
+    if rec is None:
+        return _json({"ok": False, "error": "No such device."}, status=404)
+    try:
+        revoked_at = float(rec.get("revoked_at") or 0)
+    except (TypeError, ValueError):
+        revoked_at = 0.0
+    if not revoked_at or _time.time() - revoked_at > REVOKED_RECEIPT_WINDOW_S:
+        return _json({"ok": False, "error": "That device was not just revoked."}, status=409)
+    if device_id in _revoked_receipted:
+        return _json({"ok": False, "error": "Already sent."}, status=409)
+    _revoked_receipted.add(device_id)
+    from scripts import device_pair
+    asyncio.get_event_loop().run_in_executor(None, device_receipt, device_pair.revoked_text(rec.get("label")))
+    return _json({"ok": True, "queued": True}, status=202)
+
+
 async def handle_transcripts(request):
     q = request.query
     api = _transcripts_api()
@@ -14786,6 +14857,12 @@ async def handle_device_upgrade(request):
     if not ok:
         return _json({"ok": False, "error": why}, status=403)
     from scripts.device_tokens import PEER_LABELS, ScopeError
+    from scripts.device_pair import ADMIN_PHONE_LABEL
+    if label == ADMIN_PHONE_LABEL:
+        # The owner's admin phone is paired and revoked from their own web session only (scripts/device_pair.py): an
+        # upgrade would revoke it with no person check, no audit and no receipt. Refused BEFORE any revoke.
+        return _json({"ok": False, "error": f"{label!r} is the owner's admin phone: pair it from the dashboard"},
+                     status=403)
     if label in PEER_LABELS:
         # A peer label names one device minted on the host; an upgrade would revoke it and mint a token that cannot
         # call the peer's routes. Refused BEFORE any revoke.
@@ -14804,6 +14881,64 @@ async def handle_device_upgrade(request):
                   "replaced": replaced})
 
 
+#: Bad pairing codes per client before /pair/exchange answers 429 for the rest of the window (gm msg_63d4be01): a
+#: code is unguessable inside ten minutes, and this keeps anyone from trying.
+PAIR_FAIL_LIMIT = 10
+PAIR_FAIL_WINDOW_S = 600
+_pair_failures: dict = {}
+
+
+def _pair_client(request) -> str:
+    """Who is trying codes: the last X-Forwarded-For entry when the socket is loopback (Tailscale Serve / Funnel
+    proxy from 127.0.0.1 and append the real client), else the socket's own address."""
+    try:
+        tr = request.transport
+        peer = (tr.get_extra_info("peername") or ("",))[0] if tr is not None else ""
+    except Exception:  # noqa: BLE001
+        peer = ""
+    xff = (request.headers.get("X-Forwarded-For", "") or "").split(",")[-1].strip()
+    if xff and str(peer) in ("127.0.0.1", "::1", "::ffff:127.0.0.1"):
+        return _pair_key(xff)
+    return _pair_key(str(peer or "unknown"))
+
+
+def _pair_key(addr) -> str:
+    """One limiter key per client: an IPv4-mapped address is its IPv4, and an IPv6 address counts by its /64 (one
+    host's whole allocation), so rotating addresses inside it buys no fresh tries."""
+    import ipaddress
+    try:
+        ip = ipaddress.ip_address(str(addr).strip().strip("[]"))
+    except ValueError:
+        return str(addr)
+    if ip.version == 6 and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    if ip.version == 6:
+        return str(ipaddress.ip_network(f"{ip}/64", strict=False))
+    return str(ip)
+
+
+def _pair_limited(client, now=None) -> bool:
+    import time as _time
+    now = _time.time() if now is None else now
+    recent = [t for t in _pair_failures.get(client, ()) if now - t < PAIR_FAIL_WINDOW_S]
+    if recent:
+        _pair_failures[client] = recent
+    else:
+        _pair_failures.pop(client, None)
+    return len(recent) >= PAIR_FAIL_LIMIT
+
+
+def _pair_failed(client, now=None):
+    import time as _time
+    _pair_failures.setdefault(client, []).append(_time.time() if now is None else now)
+    if len(_pair_failures) > 10000:                  # a flood of distinct clients never grows this without bound
+        now = _time.time() if now is None else now
+        for k in [k for k, ts in _pair_failures.items() if not ts or now - max(ts) >= PAIR_FAIL_WINDOW_S]:
+            _pair_failures.pop(k, None)              # drop the stale first, so a flood cannot reset live counters
+        if len(_pair_failures) > 10000:
+            _pair_failures.clear()
+
+
 async def handle_pair_exchange(request):
     """POST /pair/exchange {code} -> {base_url, token}.
 
@@ -14813,12 +14948,16 @@ async def handle_pair_exchange(request):
     Every refusal is the SAME refusal. A spent code, an expired one and one that never
     existed all return an identical 400, so nothing here tells someone guessing which half
     of their guess was right."""
+    client = _pair_client(request)
+    if _pair_limited(client):
+        return _json({"ok": False, "error": "too many tries; wait ten minutes"}, status=429)
     try:
         data = await request.json()
     except Exception:  # noqa: BLE001 — a malformed body is just a bad request
         data = {}
     code = str((data or {}).get("code") or "").strip()
     if not code:
+        _pair_failed(client)
         return _json({"ok": False, "error": "pairing failed"}, status=400)
     store = _pairing_store()
     try:
@@ -14827,7 +14966,18 @@ async def handle_pair_exchange(request):
         log.warning(f"pair/exchange: sweep failed: {e}")
     got = store.redeem(code)
     if not got:
+        _pair_failed(client)
         return _json({"ok": False, "error": "pairing failed"}, status=400)
+    if got.get("mint") is not None:
+        # A code from the web panel's "pair this phone as admin" (scripts/device_pair.py): its device is minted NOW,
+        # so no admin credential existed while the code was waiting. A second live phone is refused here too.
+        import asyncio
+        from scripts import device_pair
+        token, why = await asyncio.get_event_loop().run_in_executor(None, device_pair.redeem_mint, got)
+        if not token:
+            return _json({"ok": False, "error": why}, status=409 if why != "pairing failed" else 400)
+        got = {"base_url": got.get("base_url"), "token": token}
+        asyncio.get_event_loop().run_in_executor(None, device_receipt, device_pair.paired_text())   # best effort
     log.info("pair/exchange: a pairing code was redeemed")   # never log the code or token
     # Redeeming is the device's first use: mark it seen, so a newer code for the same device never
     # treats a phone that just paired (and has not called anything else yet) as unused.
@@ -16089,6 +16239,7 @@ def build_app():
     app.router.add_get("/menu-instance", handle_menu_instance)
     app.router.add_post("/pair/exchange", handle_pair_exchange)
     app.router.add_post("/device/upgrade", handle_device_upgrade)
+    app.router.add_post("/device/revoked", handle_device_revoked)
     app.router.add_post("/surface", handle_surface_post)
     app.router.add_get("/live", handle_gemini_live)
     app.router.add_post("/telemetry", handle_telemetry)

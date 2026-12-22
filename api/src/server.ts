@@ -48,6 +48,7 @@ import questionnairesRouter from './routes/questionnaires.js';
 import { createAttentionRouter } from './routes/attention.js';
 import { createSupervisionRouter } from './routes/supervision.js';
 import { createClaudeAuthRouter } from './routes/claude-auth.js';
+import { createDevicesRouter } from './routes/devices.js';
 import unifiedApprovalsRouter from './routes/unified-approvals.js';
 import { createSecretsRouter } from './routes/secrets.js';
 import tokenAuthRouter from './routes/token-auth.js';
@@ -239,6 +240,7 @@ app.use('/api/agents', agentTreeRouter); // /:id/tree + /:id/tree/stream (the su
 app.use('/api/agents', agentSendRouter); // /:id/send (B1 send bridge, falls through from agentsRouter)
 app.use('/api/tasks', tasksRouter);
 app.use('/api/red-alert', redAlertRouter); // the report button = ticket gateway (docs/RED_ALERT.md)
+app.use('/api/devices', createDevicesRouter()); // paired devices + pair the phone as admin (owner only)
 app.use('/api/activity', activityRouter);
 app.use('/api/system', systemRouter);
 app.use('/api/memory', memoryRouter);
