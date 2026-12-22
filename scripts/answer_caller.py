@@ -307,6 +307,23 @@ def runtime_above(pid=None, proc: Proc | None = None):
     return "" if p == 0 else None
 
 
+RUNTIME_AGENT = "runtime:"     # a pseudo agent id (no seat id has a colon): an agent runtime with no agent id
+
+
+def with_runtime(c: Caller, pid=None, proc: Proc | None = None) -> Caller:
+    """`c` for process `pid`, plus the agent runtime it runs under when `c` names no agent: a seat launched without
+    ORCHESTRA_AGENT_ID (a green, a rotation, a respawn) still runs below claude/codex/... (runtime_above). That
+    runtime counts as an agent ("runtime:claude"); a chain that cannot be read is unknown (fail closed)."""
+    if c.agents or c.unknown or not (proc or PROC).available():
+        return c                                       # without /proc (macOS) a caller is a person, as of_process says
+    rt = runtime_above(pid, proc)
+    if rt is None:
+        return Caller((), True, "+".join(v for v in (c.via, "runtime_chain") if v))
+    if rt:
+        return Caller((RUNTIME_AGENT + rt,), False, "+".join(v for v in (c.via, "runtime") if v))
+    return c
+
+
 def self_caller() -> Caller:
     """This process's own chain (the core calls it for every gate-card answer; tests replace it)."""
     try:
@@ -395,7 +412,7 @@ def of_peer(ip, port, server_port, *, forwarded_peer=None, forwarded_for=None, p
             Caller((), False, "proxy"))
     if is_service(cmd):
         return Caller((), True, "service_peer")       # it may be forwarding anyone; it does not say whom
-    return of_process(pid, proc)
+    return with_runtime(of_process(pid, proc), pid, proc)
 
 
 def of_peer_spec(spec, *, forwarded_peer=None, forwarded_for=None, proc: Proc | None = None) -> Caller:

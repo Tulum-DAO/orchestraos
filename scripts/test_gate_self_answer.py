@@ -8,6 +8,7 @@ not by forging a gate card. Agents here are REAL subprocesses started with ORCHE
 
 A seatbelt, not a sandbox (same Unix user); the limits are in the plan. These tests pin the ordinary paths."""
 import asyncio
+import functools
 import json
 import os
 import socket
@@ -35,9 +36,13 @@ RES = GP.Resolved("watch_closely", (), 0, "rS", "agent", {"level": "role"}, True
 CLI = str(HERE / "approval.py")
 
 
+@functools.lru_cache(maxsize=None)                    # read once, at collection: conftest swaps the reader per test
 def _runner_is_an_agent() -> bool:
-    return bool(AC.of_process().agents)
+    return bool(AC.with_runtime(AC.of_process()).agents) or AC.runtime_above() is None
 
+
+# An unknown peer, as the CLI sees it: run from inside a seat, the CLI's own chain is that seat (an agent) and wins.
+_UNKNOWN = ("caller_unknown", "agent_not_handed") if _runner_is_an_agent() else ("caller_unknown",)
 
 needs_person_runner = pytest.mark.skipif(
     _runner_is_an_agent(),
@@ -144,6 +149,25 @@ def test_cli_stripping_the_variable_does_not_help(ss, ledger, data):
     assert_untouched(ss, ledger, rid, hid=hid)
 
 
+def _as_runtime(tmp_path, argv, name="claude"):
+    """argv run as the child of a process named like an agent runtime (`python3 .../claude argv...`), as a seat
+    launched without ORCHESTRA_AGENT_ID runs its Bash tool."""
+    rt = tmp_path / "rt" / name
+    rt.parent.mkdir(exist_ok=True)
+    rt.write_text("import subprocess, sys\nsys.exit(subprocess.call(sys.argv[1:]))\n")
+    return [sys.executable, str(rt), *argv]
+
+
+def test_cli_a_seat_without_the_variable_is_refused_by_its_runtime(ss, ledger, data, tmp_path):
+    """gm msg_ffe09664 (b): 0 of 44 live seats carried ORCHESTRA_AGENT_ID; the runtime above still names them."""
+    hid, rid = gate_card(ss, ledger)
+    for name in ("claude", "codex"):
+        p = run_as(data, None, _as_runtime(tmp_path, answer_argv(rid, "3"), name))
+        assert p.returncode == 4, p.stderr
+        assert out_json(p)["why"] == "agent_not_handed", p.stdout
+    assert_untouched(ss, ledger, rid, hid=hid)
+
+
 def test_cli_the_proposer_cannot_confirm_its_own_grant(ss, ledger, data):
     gid, rid = grant_card(ss, ledger)
     p = run_as(data, "dev", answer_argv(rid, "1"))
@@ -241,6 +265,14 @@ def test_api_hop_an_agent_peer_is_refused(ss, ledger, data, lines):
     assert_untouched(ss, ledger, rid, hid=hid)
 
 
+def test_api_hop_a_seat_peer_without_the_variable_is_refused(ss, ledger, data, lines):
+    hid, rid = gate_card(ss, ledger)
+    peer = lines().connect(data, agent=None, script_name="claude")   # `curl localhost:8888/...` from an unstamped seat
+    p = run_as(data, None, answer_argv(rid, "3", "--peer", peer))
+    assert p.returncode == 4 and out_json(p)["why"] == "agent_not_handed", p.stderr
+    assert_untouched(ss, ledger, rid, hid=hid)
+
+
 @needs_person_runner
 def test_api_hop_a_person_peer_is_applied(ss, ledger, data, lines):
     hid, rid = gate_card(ss, ledger)
@@ -253,7 +285,7 @@ def test_api_hop_a_missing_or_bad_peer_is_unknown(ss, ledger, data):
     hid, rid = gate_card(ss, ledger)
     for bad in ("unknown", "127.0.0.1|1|1"):                  # what the API sends with no socket; nothing there
         p = run_as(data, None, answer_argv(rid, "1", "--peer", bad))
-        assert p.returncode == 4 and out_json(p)["why"] in ("caller_unknown",), (bad, p.stdout)
+        assert p.returncode == 4 and out_json(p)["why"] in _UNKNOWN, (bad, p.stdout)
     assert_untouched(ss, ledger, rid, hid=hid)
 
 
@@ -265,7 +297,7 @@ def test_proxy_hop_the_proxys_client_is_followed(ss, ledger, data, lines):
     p = run_as(data, None, answer_argv(rid, "3", "--peer", proxy_conn, "--forwarded-peer", agent_conn))
     assert p.returncode == 4 and out_json(p)["why"] == "own_card", p.stderr
     p = run_as(data, None, answer_argv(rid, "3", "--peer", proxy_conn))             # proxy sent no header
-    assert p.returncode == 4 and out_json(p)["why"] == "caller_unknown"
+    assert p.returncode == 4 and out_json(p)["why"] in _UNKNOWN
     assert_untouched(ss, ledger, rid, hid=hid)
 
 
@@ -348,6 +380,45 @@ def test_core_reads_its_own_process_chain(ss, ledger, data, monkeypatch):
     res = G.apply_answer(ledger, rid, "option", option_n="1", handed_to="dev")
     assert res["why"] == "own_card"
     assert_untouched(ss, ledger, rid, hid=hid)
+
+
+@pytest.mark.real_caller
+def test_core_an_agent_runtime_with_no_agent_id_is_refused(ss, ledger, data, monkeypatch):
+    """The core in a seat's own process (a script that imports it): no agent id, but claude above it."""
+    import watch_gateway as G
+    hid, rid = gate_card(ss, ledger)
+    monkeypatch.setattr(AC, "self_caller", lambda: AC.PERSON)
+    monkeypatch.setattr(AC, "runtime_above", lambda pid=None, proc=None: "claude")
+    res = G.apply_answer(ledger, rid, "option", option_n="1", surface="web", answered_by="operator")
+    assert res["status"] == 403 and res["why"] == "agent_not_handed"
+    monkeypatch.setattr(AC, "runtime_above", lambda pid=None, proc=None: None)       # unreadable: fail closed
+    res = G.apply_answer(ledger, rid, "option", option_n="1", surface="web", answered_by="operator")
+    assert res["status"] == 403 and res["why"] == "caller_unknown"
+    assert_untouched(ss, ledger, rid, hid=hid)
+    monkeypatch.setattr(AC, "runtime_above", lambda pid=None, proc=None: "")         # the gateway chain: a service
+    res = G.apply_answer(ledger, rid, "option", option_n="1", fire=False, surface="web", answered_by="operator")
+    assert res["ok"] and res["applied"]
+
+
+@pytest.mark.real_caller
+def test_core_a_handed_agent_with_its_id_still_answers(ss, ledger, data, monkeypatch):
+    """The runtime check only fills in when no agent id is seen: a stamped seat a rule handed the card keeps it."""
+    import watch_gateway as G
+    hid, rid = gate_card(ss, ledger)
+    monkeypatch.setattr(AC, "self_caller", lambda: AC.Caller(("pm",), False, "process"))
+    monkeypatch.setattr(AC, "runtime_above", lambda pid=None, proc=None: "claude")
+    assert G._gate_answer_refusal(ledger, ledger.get(rid), None, handed_to="pm") is None
+    assert G._gate_answer_refusal(ledger, ledger.get(rid), None, handed_to=None) == "agent_not_handed"
+
+
+@pytest.mark.real_caller
+def test_with_runtime_without_proc_keeps_the_person():
+    """No /proc (macOS): of_process already calls the caller a person; the runtime check must not turn that into
+    unknown and refuse every answer (review r1)."""
+    class NoProc(AC.Proc):
+        def available(self):
+            return False
+    assert AC.with_runtime(AC.Caller((), False, "no_proc"), proc=NoProc()) == AC.Caller((), False, "no_proc")
 
 
 def test_core_an_unreadable_owner_still_refuses_the_author(ss, ledger, data, monkeypatch):

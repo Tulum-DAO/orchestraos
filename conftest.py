@@ -184,6 +184,8 @@ def _answer_caller_is_a_person(request, monkeypatch):
                 except Exception:  # noqa: BLE001 — a checkout without it has nothing to isolate
                     continue
             monkeypatch.setattr(mod, "self_caller", lambda _m=mod: _m.PERSON)
+            if hasattr(mod, "with_runtime"):              # nor is the runtime (claude) a seat runs pytest under
+                monkeypatch.setattr(mod, "with_runtime", lambda c, pid=None, proc=None: c)
     yield
 
 
