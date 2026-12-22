@@ -176,6 +176,9 @@ ROUTE_SCOPES: dict[tuple[str, str], str | None] = {
     ("POST", "/approval-answers"): "approve",
     ("POST", "/approvals/{id}/discard"): "approve",
     ("POST", "/approvals/{id}/reopen"): "approve",        # reopen a card friday answered by voice: a person's tap
+    ("GET", "/auth/status"): "admin",                    # sign in to Claude again from the phone (admin device only)
+    ("POST", "/auth/start"): "admin",
+    ("POST", "/auth/code"): "admin",
     # A secure form's values, typed in the app. `approve` gets a caller here; the handler then lets only an
     # OPERATOR device through (the fleet bearer, or a device holding owner or admin), never a service token.
     ("POST", "/secret-submit"): "approve",
@@ -1397,7 +1400,35 @@ def gate_menu_rows_for_client(rows, request):
     it. Accepts a list; single-row callers pass [row] and take [0].
     """
     capable = _client_hydrates_multipart(request)
-    return [_failsafe_unhydrated_multipart(r, capable) for r in rows]
+    signs_in = request is not None and "claude_auth" in _client_capabilities(request)
+    return [_claude_auth_row(_failsafe_unhydrated_multipart(r, capable), signs_in) for r in rows]
+
+
+#: The keys a sign-in card (kind 'claude_auth') is served with; rebuilt from this list, never the stored blob.
+CLAUDE_AUTH_KEYS = ("phase", "state", "refresh_expires_at", "episode")
+
+
+def _claude_auth_row(row, capable):
+    """A sign-in card: menu.claude_auth (known keys only) and nothing to tap for a client that draws the sign-in sheet
+    (X-Client-Capabilities: claude_auth); a read-only notice for any other client (a tap could not sign anyone in).
+    Other rows pass through untouched."""
+    if not isinstance(row, dict) or row.get("kind") != "claude_auth":
+        return row
+    raw = row.get("menu")
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except ValueError:
+            raw = None
+    spec = (raw or {}).get("claude_auth") if isinstance(raw, dict) else None
+    out = dict(row)
+    out["options"] = []
+    if capable and isinstance(spec, dict):
+        out["menu"] = {"claude_auth": {k: spec.get(k) for k in CLAUDE_AUTH_KEYS}, "options": []}
+    else:
+        out["menu"] = {"read_only": True, "fail_safe": True, "options": [],
+                       "notice": "Sign in to Claude again on the dashboard (Settings > Server)."}
+    return out
 
 
 def _options_n_str(opts):
@@ -1995,6 +2026,110 @@ async def handle_approval_reopen(request):
     out = await asyncio.get_event_loop().run_in_executor(
         None, lambda: voice_reopen(_migrated_store(), rid, why, person_edge=True))
     status = out.pop("status")
+    return _json(out, status=status)
+
+
+# ---------------------------------------------------------------------------
+# Sign in to Claude again from the phone (gm GO msg_1f198542; claude_auth.SignIn does the work). Admin only and
+# default-deny: a paired device token that carries 'admin' itself (the fleet bearer's '*' does not count: every agent
+# on this host can read it), or the API service on loopback, which has already checked install admin for the web.
+# The code is never logged: the access log records the path only, and these handlers never print a body.
+# ---------------------------------------------------------------------------
+
+_SIGNIN = None
+
+
+def _signin():
+    global _SIGNIN
+    if _SIGNIN is None:
+        import claude_auth
+        _SIGNIN = claude_auth.SignIn()
+    return _SIGNIN
+
+
+def _peer_is_api(request) -> bool:
+    """True when the other end of this loopback connection is the API service process (api/dist/server.js)."""
+    import answer_caller
+    try:
+        tr = request.transport
+        peer = tr.get_extra_info("peername") if tr is not None else None
+        sock = tr.get_extra_info("sockname") if tr is not None else None
+        proc = answer_caller.PROC
+        if not peer or not sock or not proc.available() or not answer_caller.is_local_address(peer[0]):
+            return False
+        row = next((r for r in proc.tcp_rows() if r[0] == answer_caller._norm_ip(peer[0]) and r[1] == int(peer[1])
+                    and r[3] == int(sock[1])), None)
+        if row is None or row[4] != proc.uid():
+            return False
+        pid = proc.socket_owner(row[5])
+        return pid is not None and answer_caller._script_arg(proc.cmdline(pid) or [], ("api/dist/server.js",))
+    except Exception:  # noqa: BLE001 — unreadable: not the API
+        return False
+
+
+def _auth_refusal(request):
+    """None when this caller may run the sign-in, else the 403 response."""
+    if not _authorized(request):
+        return _json({"ok": False, "error": "unauthorized"}, status=401)
+    _, principal = _resolved_principal(request)
+    from scripts.device_tokens import PEER_LABELS
+    if principal and principal.get("id") != "legacy" \
+            and str(principal.get("label") or "").strip() not in PEER_LABELS \
+            and "admin" in (principal.get("scopes") or []):
+        return None
+    if principal and principal.get("id") == "legacy" and _peer_is_api(request):
+        return None
+    return _json({"ok": False, "error": "This device can't do this; use an admin device.",
+                  "needed_scope": "admin"}, status=403)
+
+
+async def _signin_call(fn):
+    import asyncio
+    return await asyncio.get_event_loop().run_in_executor(None, fn)
+
+
+async def handle_auth_status(request):
+    """GET /auth/status: {state, refresh_expires_at, episode?, url?, expires_at?, reason?}."""
+    refused = _auth_refusal(request)
+    if refused is not None:
+        return refused
+    return _json(await _signin_call(_signin().status))
+
+
+async def handle_auth_start(request):
+    """POST /auth/start: runs `claude auth login` on this server -> {episode, url, expires_at}."""
+    refused = _auth_refusal(request)
+    if refused is not None:
+        return refused
+    status, body = await _signin_call(_signin().start)
+    return _json(body, status=status)
+
+
+async def handle_auth_code(request):
+    """POST /auth/code {episode, code} -> 200 signed_in | 409 not_sent | 422 failed. On a verified sign-in the open
+    sign-in card is closed by the server."""
+    refused = _auth_refusal(request)
+    if refused is not None:
+        return refused
+    try:
+        body = await request.json()
+    except Exception:  # noqa: BLE001
+        body = None
+    if not isinstance(body, dict):
+        return _json({"result": "failed", "reason": "Send the episode and the code."}, status=422)
+    episode, code = body.get("episode"), body.get("code")
+    body = None                                                    # noqa: F841 — the code is not kept
+    status, out = await _signin_call(lambda: _signin().code(episode, code))
+    code = None                                                    # noqa: F841
+    if status == 200:
+        try:
+            import auth_watch
+            closed = await _signin_call(lambda: auth_watch.close_cards(_migrated_store()))
+            log.info(f"claude sign-in verified; closed sign-in cards {closed}")
+        except Exception as e:  # noqa: BLE001 — the sign-in stands; the watcher closes the card next beat
+            log.warning(f"claude sign-in verified; closing the card failed: {type(e).__name__}")
+    else:
+        log.info(f"claude sign-in code: {status} {out.get('result')}")
     return _json(out, status=status)
 
 
@@ -14519,7 +14654,7 @@ async def handle_gateway_capabilities(request):
     # upload_fetch: GET/HEAD /upload/<name> exists. An app must work against a gateway that predates the
     # route, so it fetches only when this is advertised, else renders a chip.
     # voice_reopen: POST /approvals/{id}/reopen exists (reopen a card the register peer answered by voice).
-    body["features"] = ["menu_submit", "push", "upload_fetch", "voice_reopen"]
+    body["features"] = ["menu_submit", "push", "upload_fetch", "voice_reopen", "claude_auth"]
     # secret_submit: POST /secret-submit exists, and /pending-approvals serves secure forms to a client that sends
     # X-Client-Capabilities: secret_form.
     body["features"].append("secret_submit")
@@ -15830,6 +15965,9 @@ def build_app():
     app.router.add_get("/gate/holds/{id}", handle_gate_hold)
     app.router.add_post("/approvals/{id}/discard", handle_approval_discard)
     app.router.add_post("/approvals/{id}/reopen", handle_approval_reopen)
+    app.router.add_get("/auth/status", handle_auth_status, allow_head=False)
+    app.router.add_post("/auth/start", handle_auth_start)
+    app.router.add_post("/auth/code", handle_auth_code)
     app.router.add_get("/agents", handle_agents)
     app.router.add_get("/terminal/ws", handle_terminal_ws)
     app.router.add_get("/held", handle_held)
