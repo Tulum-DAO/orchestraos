@@ -180,6 +180,39 @@ def test_W1_a_later_page_that_fails_returns_what_was_read(box, api):
     assert status == 200 and [i["uuid"] for i in body["items"]] == ["p0u0"] and body["oldest_id"] == "c1"
 
 
+def test_W1_an_error_envelope_on_a_later_page_never_reads_as_the_start_of_the_chat(box, api):
+    # review r1 B1: the API answers errors 200 {error, has_older: false, oldest_id: null}
+    err = {"agent_id": "gm", "items": [], "render_items": [], "error": "unknown cursor", "has_older": False,
+           "oldest_id": None}
+    _chain(api, 4, override={"c1": (200, err, 0)})
+    status, body, _ = _get(box, api, {"agent": "gm", "audience": "user", "limit": "3"})
+    assert status == 200 and body["has_older"] is True and body["oldest_id"] == "c1"
+    assert [i["uuid"] for i in body["items"]] == ["p0u0"]
+
+
+def test_W1_a_later_page_that_is_not_json_returns_what_was_read(box, api):
+    seen, answer, make_app = api
+
+    def make_bad():
+        async def html(request):
+            seen.append(dict(request.query))
+            if request.query.get("before") == "c1":
+                return web.Response(text="<html>500</html>", status=200, content_type="text/html")
+            return web.json_response(_page(0, True, "c1"))
+        bad = web.Application()
+        bad.router.add_get("/api/agents/{id}/transcript", html)
+        return bad
+    status, body, _ = _get(box, (seen, answer, make_bad), {"agent": "gm", "audience": "user", "limit": "3"})
+    assert status == 200 and body["oldest_id"] == "c1" and [i["uuid"] for i in body["items"]] == ["p0u0"]
+
+
+def test_W1_a_first_page_slower_than_the_budget_is_still_answered(box, api, monkeypatch):
+    monkeypatch.setattr(G, "TRANSCRIPT_USER_BUDGET_S", 0.2)
+    _chain(api, 3, override={"": (200, _page(0, True, "c1"), 0.5)})
+    status, body, seen = _get(box, api, {"agent": "gm", "audience": "user", "limit": "3"})
+    assert status == 200 and len(seen) == 1 and body["oldest_id"] == "c1"
+
+
 def test_W1_an_unknown_cursor_page_ends_the_walk(box, api):
     _chain(api, 1, override={"": (200, {**_page(0, True, "c1"), "error": "unknown cursor"}, 0)})
     _, body, seen = _get(box, api, {"agent": "gm", "audience": "user", "limit": "9"})

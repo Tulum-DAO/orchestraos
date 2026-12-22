@@ -13344,10 +13344,19 @@ async def handle_transcript(request):
                         raise
                     break                       # what was read so far, with its own cursor
                 # A full page is large (hundreds of KB): parsed off the event loop.
-                body = await loop.run_in_executor(None, lambda b=raw: json.loads(b or b"null"))
+                try:
+                    body = await loop.run_in_executor(None, lambda b=raw: json.loads(b or b"null"))
+                except ValueError:
+                    if not pages:
+                        raise                   # the first page: the 502 it always was
+                    break
                 if status != 200 or not isinstance(body, dict):
                     if not pages:
                         return _json(body, status=status)
+                    break
+                if pages and body.get("error"):
+                    # The API answers its errors 200 with has_older false (chat-transcript.ts paged()): from a later
+                    # page that would read as the start of the chat. The last good page's cursor stands.
                     break
                 page = _user_audience_only(body)
                 pages.append(page)
