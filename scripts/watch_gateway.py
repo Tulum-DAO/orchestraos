@@ -14828,6 +14828,15 @@ async def handle_pair_exchange(request):
     got = store.redeem(code)
     if not got:
         return _json({"ok": False, "error": "pairing failed"}, status=400)
+    if got.get("mint") is not None:
+        # A code from the web panel's "pair this phone as admin" (scripts/device_pair.py): its device is minted NOW,
+        # so no admin credential existed while the code was waiting. A second live phone is refused here too.
+        import asyncio
+        from scripts import device_pair
+        token, why = await asyncio.get_event_loop().run_in_executor(None, device_pair.redeem_mint, got)
+        if not token:
+            return _json({"ok": False, "error": why}, status=409 if why != "pairing failed" else 400)
+        got = {"base_url": got.get("base_url"), "token": token}
     log.info("pair/exchange: a pairing code was redeemed")   # never log the code or token
     # Redeeming is the device's first use: mark it seen, so a newer code for the same device never
     # treats a phone that just paired (and has not called anything else yet) as unused.

@@ -1,0 +1,179 @@
+"""Pair the owner's phone as an ADMIN device from the web panel (scripts/device_pair.py, gm msg_3b38a0a9).
+
+The code mints nothing until the phone redeems it; only a person makes one; one live phone; the code and the token
+never reach the audit file; the device list carries no token material; revoke is the person's act too."""
+import asyncio
+import importlib.util
+import json
+import pathlib
+import time
+
+import pytest
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+
+from scripts import device_pair as DP  # noqa: E402
+from scripts.device_tokens import DeviceStore, LEGACY_LABEL  # noqa: E402
+from scripts.pairing import PairingStore, parse_pair_input  # noqa: E402
+
+BASE = "https://gw.example:8890"
+
+
+@pytest.fixture
+def lab(tmp_path, monkeypatch):
+    monkeypatch.setenv("ORCHESTRA_DIR", str(tmp_path))
+    monkeypatch.setenv("ORCHESTRA_PUBLIC_URL", BASE)
+    monkeypatch.setattr(DP, "_person_refusal", lambda caller: None)       # a person, unless a test says otherwise
+    return tmp_path
+
+
+def code_of(out):
+    return parse_pair_input(out["pair_token"])["code"]
+
+
+def phones(lab):
+    return [d for d in DeviceStore(lab / "state" / "devices").list() if d["label"] == DP.ADMIN_PHONE_LABEL]
+
+
+def audit_text(lab):
+    p = lab / "state" / "audit" / "device-pairing.jsonl"
+    return p.read_text() if p.exists() else ""
+
+
+def test_a_person_gets_a_code_that_mints_nothing_until_redeemed(lab):
+    out = DP.admin_code("owner@example.com")
+    assert out["status"] == 200 and out["pair_token"].startswith("orc1_"), out
+    assert out["scopes"] == ["read", "approve", "message", "admin"] and out["label"] == DP.ADMIN_PHONE_LABEL
+    assert phones(lab) == [], "no device exists while the code waits"
+    files = list((lab / "state" / "pairing").glob("*.json"))
+    assert len(files) == 1 and "token" not in json.loads(files[0].read_text()), "the code file holds no token"
+    assert oct(files[0].stat().st_mode & 0o777) == "0o600"
+    got = DP.pairing().redeem(code_of(out))
+    token, why = DP.redeem_mint(got)
+    assert token and why is None
+    rec = DeviceStore(lab / "state" / "devices").resolve(token)
+    assert rec["label"] == DP.ADMIN_PHONE_LABEL and rec["scopes"] == ["read", "approve", "message", "admin"]
+    assert rec["minted_by"] == DP.MINTED_BY
+    assert DP.pairing().redeem(code_of(out)) is None, "single use"
+
+
+def test_an_agent_or_unknown_caller_is_refused_and_nothing_is_made(lab, monkeypatch):
+    for who in ("agent:some-seat", "agent_runtime:claude", "caller_unknown:peer"):
+        monkeypatch.setattr(DP, "_person_refusal", lambda caller, w=who: w)
+        out = DP.admin_code("owner@example.com")
+        assert out["status"] == 403 and out["why"] == who, out
+    assert not (lab / "state" / "pairing").exists() or not list((lab / "state" / "pairing").glob("*.json"))
+    assert phones(lab) == []
+    assert '"kind": "refused"' in audit_text(lab)
+
+
+def test_one_live_phone_and_one_open_code(lab):
+    first = DP.admin_code("owner@example.com")
+    again = DP.admin_code("owner@example.com")
+    assert again["status"] == 409 and "still open" in again["error"], "a second code while one is open"
+    DP.redeem_mint(DP.pairing().redeem(code_of(first)))
+    third = DP.admin_code("owner@example.com")
+    assert third["status"] == 409 and "Revoke it first" in third["error"], "a second phone while one is live"
+    assert len(phones(lab)) == 1
+
+
+def test_a_code_redeemed_after_another_phone_was_paired_mints_nothing(lab):
+    out = DP.admin_code("owner@example.com")
+    DeviceStore(lab / "state" / "devices").mint(DP.ADMIN_PHONE_LABEL, ["read", "admin"], minted_by="cli")
+    token, why = DP.redeem_mint(DP.pairing().redeem(code_of(out)))
+    assert token is None and "Revoke it first" in why
+    assert len(phones(lab)) == 1
+
+
+def test_an_expired_code_mints_nothing(lab, monkeypatch):
+    out = DP.admin_code("owner@example.com")
+    store = DP.pairing()
+    monkeypatch.setattr(store, "_now", lambda: time.time() + DP.TTL_S + 5)
+    assert store.redeem(code_of(out)) is None
+    assert phones(lab) == []
+
+
+def test_only_the_shape_this_module_makes_is_minted(lab):
+    good = {"label": DP.ADMIN_PHONE_LABEL, "scopes": list(DP.ADMIN_PHONE_SCOPES), "minted_by": DP.MINTED_BY}
+    for bad in ({**good, "scopes": ["*"]}, {**good, "scopes": ["read", "admin", "inject"]}, {**good, "label": "x"},
+                {**good, "minted_by": "someone"}, None, "x"):
+        assert DP.redeem_mint({"base_url": BASE, "mint": bad}) == (None, "pairing failed"), bad
+    assert phones(lab) == []
+
+
+def test_the_code_and_the_token_never_reach_the_audit_file(lab):
+    out = DP.admin_code("owner@example.com")
+    token, _ = DP.redeem_mint(DP.pairing().redeem(code_of(out)))
+    text = audit_text(lab)
+    assert code_of(out) not in text and out["pair_token"] not in text and token not in text
+    kinds = [json.loads(line)["kind"] for line in text.splitlines()]
+    assert kinds == ["code", "redeem"], kinds
+
+
+def test_the_list_carries_no_token_material_and_revoke_is_the_persons(lab, monkeypatch):
+    store = DeviceStore(lab / "state" / "devices")
+    did, token = store.mint("tablet", ["read"])
+    legacy, _ = store.mint(LEGACY_LABEL, ["*"])
+    listed = DP.list_devices()
+    assert listed["status"] == 200 and {d["id"] for d in listed["devices"]} == {did, legacy}
+    assert token not in json.dumps(listed) and "token_sha256" not in json.dumps(listed)
+    monkeypatch.setattr(DP, "_person_refusal", lambda caller: "agent:some-seat")
+    assert DP.revoke(did, "owner@example.com")["status"] == 403
+    assert store.resolve(token) is not None
+    monkeypatch.setattr(DP, "_person_refusal", lambda caller: None)
+    assert DP.revoke(legacy, "owner@example.com")["status"] == 403, "the fleet key is rotated, not revoked here"
+    assert DP.revoke("0123456789abcdef", "owner@example.com")["status"] == 404
+    assert DP.revoke(did, "owner@example.com") == {"ok": True, "status": 200, "id": did, "revoked": True}
+    assert store.resolve(token) is None
+    assert DP.revoke(did, "owner@example.com")["status"] == 409
+
+
+def test_the_cli_prints_one_json_verdict(lab, capsys):
+    rc = DP.main(["admin-code", "--login=owner@example.com", "--peer", "unknown"])
+    out = json.loads(capsys.readouterr().out)
+    assert rc == 0 and out["status"] == 200 and out["pair_token"].startswith("orc1_")
+
+
+# ---------------------------------------------------------------- the gateway's /pair/exchange
+
+
+def _gateway():
+    spec = importlib.util.spec_from_file_location("watch_gateway", ROOT / "scripts" / "watch_gateway.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+class _PostReq:
+    def __init__(self, payload):
+        self.headers, self.match_info, self.query = {}, {}, {}
+        self._payload = payload
+
+    async def json(self):
+        return self._payload
+
+
+def test_the_exchange_mints_the_phone_and_refuses_a_second(lab, monkeypatch):
+    gw = _gateway()
+    monkeypatch.setattr(gw, "_pairing_store", DP.pairing, raising=False)
+    monkeypatch.setattr(gw, "_device_store", lambda: DeviceStore(lab / "state" / "devices"), raising=False)
+    out = DP.admin_code("owner@example.com")
+    r = asyncio.run(gw.handle_pair_exchange(_PostReq({"code": out["pair_token"]})))
+    body = json.loads(r.body.decode())
+    assert r.status == 200 and body["ok"] and body["base_url"] == BASE, body
+    assert DeviceStore(lab / "state" / "devices").resolve(body["token"])["scopes"] == list(DP.ADMIN_PHONE_SCOPES)
+    # a code made before the phone redeemed, redeemed after: refused, nothing minted
+    store = DP.pairing()
+    code, _ = store.mint_deferred(BASE, DP.ADMIN_PHONE_LABEL, DP.ADMIN_PHONE_SCOPES, DP.MINTED_BY)
+    r2 = asyncio.run(gw.handle_pair_exchange(_PostReq({"code": code})))
+    assert r2.status == 409 and "Revoke it first" in json.loads(r2.body.decode())["error"]
+    assert len(phones(lab)) == 1
+
+
+def test_an_old_style_code_still_hands_back_its_token(lab, monkeypatch):
+    gw = _gateway()
+    store = PairingStore(lab / "state" / "pairing")
+    monkeypatch.setattr(gw, "_pairing_store", lambda: store, raising=False)
+    code = store.mint(base_url=BASE, token="test-token")
+    r = asyncio.run(gw.handle_pair_exchange(_PostReq({"code": code})))
+    assert r.status == 200 and json.loads(r.body.decode()) == {"ok": True, "base_url": BASE, "token": "test-token"}

@@ -59,6 +59,34 @@ class PairingStore:
             json.dump(payload, fh)
         return code
 
+    def mint_deferred(self, base_url, label, scopes, minted_by, ttl_s=None):
+        """A code that MINTS its device when redeemed (scripts/device_pair.py): the file holds what to mint
+        ({label, scopes, minted_by}) and NO token, so no credential exists until a device redeems it, and an
+        expired or unused code leaves nothing behind."""
+        self.dir.mkdir(parents=True, exist_ok=True)
+        code = secrets.token_urlsafe(CODE_BYTES)
+        expires_at = self._now() + (self.ttl_s if ttl_s is None else int(ttl_s))
+        payload = {"base_url": base_url, "mint": {"label": str(label), "scopes": list(scopes),
+                                                  "minted_by": str(minted_by)}, "expires_at": expires_at}
+        fd = os.open(str(self._path(code)), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w") as fh:
+            json.dump(payload, fh)
+        return code, expires_at
+
+    def pending_mints(self):
+        """The labels of unexpired deferred codes (a second code for a label is refused while one is live)."""
+        out = []
+        if not self.dir.exists():
+            return out
+        for path in self.dir.glob("*.json"):
+            try:
+                payload = json.loads(path.read_text())
+                if float(payload.get("expires_at", 0)) >= self._now() and isinstance(payload.get("mint"), dict):
+                    out.append(str(payload["mint"].get("label") or ""))
+            except (OSError, ValueError, TypeError):
+                continue
+        return out
+
     def redeem(self, code):
         """Exchange a code for {base_url, token}, or None. Destroys the code either way it
         was valid — spent, expired and never-existed all return None."""
@@ -83,7 +111,10 @@ class PairingStore:
             return None
         if float(payload.get("expires_at", 0)) < self._now():
             return None
-        return {"base_url": payload.get("base_url"), "token": payload.get("token")}
+        out = {"base_url": payload.get("base_url"), "token": payload.get("token")}
+        if isinstance(payload.get("mint"), dict):
+            out["mint"] = payload["mint"]            # a deferred code: the redeemer mints (device_pair.redeem_mint)
+        return out
 
     def sweep(self):
         """Drop expired codes so the directory does not grow without bound."""
