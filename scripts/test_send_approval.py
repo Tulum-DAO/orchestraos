@@ -151,7 +151,7 @@ def _request(cli, options, payload, summary=None):
 
 def _runner_is_an_agent() -> bool:
     import answer_caller
-    return bool(answer_caller.of_process().agents)
+    return bool(answer_caller.with_runtime(answer_caller.of_process()).agents) or answer_caller.runtime_above() is None
 
 
 def test_a_reply_card_needs_the_send_option_and_a_valid_payload(cli):

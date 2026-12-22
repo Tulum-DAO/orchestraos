@@ -1859,7 +1859,10 @@ def _gate_answer_refusal(store, row, caller=None, handed_to=None):
     try:
         import answer_caller
         c = caller() if callable(caller) else caller
-        c = answer_caller.self_caller().merged(c if isinstance(c, answer_caller.Caller) else None)
+        # This process's own chain: a seat launched without ORCHESTRA_AGENT_ID is still an agent by its runtime
+        # (gm msg_ffe09664 (b)); the gateway and the API are services with no runtime below them.
+        me = answer_caller.with_runtime(answer_caller.self_caller())
+        c = me.merged(c if isinstance(c, answer_caller.Caller) else None)
         return answer_caller.gate_refusal(_gate_owners(store, row), c, handed_to=handed_to)
     except Exception as e:  # noqa: BLE001
         print(f"[watch_gateway] gate caller check failed for {row.get('id')}: {e}", file=sys.stderr)
