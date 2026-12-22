@@ -1052,6 +1052,12 @@ def _ref_hit(state: Dict[str, Any], principal: str, ref: str, route: str, target
     return int(e["status"]), dict(e["body"])
 
 
+def _core_quote_form(quote: str) -> str:
+    """The quote as the core stores it (#974 approval_schema.voice_line): ONE line, whitespace runs as one space, a
+    double quote as a single one. QUOTE_CAP is far under the core's 2000 cut, so no "…" here."""
+    return " ".join(quote.split()).replace('"', "'")
+
+
 def _quote_used(state: Dict[str, Any], quote: str) -> bool:
     """One spoken quote decides ONE thing, across decide and obligation_action (a replay returned earlier)."""
     return _sha(_norm(quote)) in (state.get("quotes") or {})
@@ -1473,7 +1479,7 @@ def decide(principal: str, body: Dict[str, Any],
                 return done((502, {"error": "the core reported a failure, yet the card reads answered by voice",
                                    "card_id": cid, "answered_as": answered_as}))
             stored = after.get("quote") if after.get("quote") is not None else after.get("answer_quote")
-            if stored != q:
+            if stored != _core_quote_form(q):
                 result: Result = (502, {"error": "answered, but surface friday_voice and the quote did not read back",
                                         "card_id": cid, "answered_as": answered_as})
             else:

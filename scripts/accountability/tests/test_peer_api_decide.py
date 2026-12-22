@@ -126,7 +126,8 @@ class FakeCore:
         r.update(status="answered", answer=answer, option_n=option_n, answer_text=answer_text,
                  answer_surface=surface, answered_by=answered_by)
         if self.store_quote:
-            r["quote"] = quote            # the core's field name (orchestraos-builder, Tue PR)
+            # the core's one-line form (#974 voice_line): whitespace runs -> one space, a double quote -> single
+            r["quote"] = " ".join(quote.split()).replace('"', "'")
         return not self.fail_after_apply
 
     def probe(self):
@@ -1208,6 +1209,32 @@ def test_decide_reads_the_core_quote_field_with_fallback(api, core):
     code, _ = api.decide("friday", _decide_body(cid2, ref="utt-q2", shaw_quote="Ship the other"),
                          card_getter=core.get, card_answerer=old_name, core_probe=core.probe)
     assert code == 200
+
+
+def test_decide_quote_readback_matches_the_cores_one_line_form(api, core):
+    """#974 stores the quote as ONE line: whitespace runs become one space and a double quote a single one. A quote
+    Shaw said with a double quote or a double space still reads back as his: 200, not a false 502."""
+    orig = core.answer
+
+    def core_974(card_id, **kw):
+        ok = orig(card_id, **kw)
+        q = core.rows[card_id].pop("quote")
+        core.rows[card_id]["answer_quote"] = " ".join(q.split()).replace('"', "'")
+        return ok
+    for i, said in enumerate(('Go with "the short one"', "Hold it,  not this week")):
+        cid = core.add()
+        code, body = api.decide("friday", _decide_body(cid, ref=f"utt-974-{i}", shaw_quote=said),
+                                card_getter=core.get, card_answerer=core_974, core_probe=core.probe)
+        assert code == 200, body
+    cid = core.add()
+
+    def core_other(card_id, **kw):
+        ok = orig(card_id, **kw)
+        core.rows[card_id]["quote"] = "something else entirely"
+        return ok
+    code, body = api.decide("friday", _decide_body(cid, ref="utt-974-x", shaw_quote="Ship the other"),
+                            card_getter=core.get, card_answerer=core_other, core_probe=core.probe)
+    assert code == 502 and "did not read back" in body["error"]
 
 
 def test_decide_reopened_from_surface_is_403(api, core):
