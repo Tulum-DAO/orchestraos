@@ -41,7 +41,7 @@ def test_process_table_default_shape(tmp_path):
     assert by["arturo"].port == 5071 and by["arturo"].argv[-1].endswith("services/arturo/run.sh")
     beats = {e.name: e.interval for e in table if e.kind == "beat"}
     assert beats == {"bus_beat": 60, "boundary_delivery": 60, "cron_beat": 900, "router": 60, "approval_resume": 60,
-                     "db_checkpoint": 300,
+                     "auth_watch": 120, "db_checkpoint": 300,
                      "red_alert_watch": 60,
                      "menu_bridge": 60, "identity_regenerator": 60}
     assert by["identity_regenerator"].argv[-3:] == ["-m", "scripts.identity_store.regenerator", "start-if-armed"]
