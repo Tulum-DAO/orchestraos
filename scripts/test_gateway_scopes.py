@@ -462,8 +462,9 @@ def test_PIN_the_multi_verb_map_and_the_admin_ptt_voice_rows_exactly():
     def rows(verb):
         return sorted(f"{m} {p}" for (m, p), v in G.ROUTE_SCOPES.items() if v == verb)
     assert rows("admin") == ["DELETE /arturo/assistant/name", "DELETE /arturo/avatar", "DELETE /arturo/ptt/voice",
-                             "DELETE /arturo/threads/{conversation_id}", "GET /agents/new/parents", "GET /gate/log",
-                             "GET /terminal/ws", "POST /agents/new",
+                             "DELETE /arturo/threads/{conversation_id}", "GET /agents/new/parents", "GET /auth/status",
+                             "GET /gate/log", "GET /terminal/ws", "POST /agents/new", "POST /auth/code",
+                             "POST /auth/start",
                              "POST /device/upgrade",
                              "POST /red-alert/report", "POST /runtimes/available/refresh",
                              "POST /telemetry", "PUT /arturo/assistant/name", "PUT /arturo/avatar",
