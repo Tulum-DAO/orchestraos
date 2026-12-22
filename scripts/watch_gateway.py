@@ -250,6 +250,8 @@ ROUTE_SCOPES: dict[tuple[str, str], str | None] = {
     # Submitting a person's message the CLI already holds in its queue (ctrl+x ctrl+s) sends it, the same verb.
     # A person's surface only, checked in the handler.
     ("POST", "/agent-send-now"): "message",
+    # Whether a queued message has gone (ids and a time, never words): the fallback a client reads once on reconnect.
+    ("GET", "/agent-message-state"): "read",
     ("POST", "/upload"): "message",
     # Read a sent file back for chat previews. HEAD is its own method to the middleware, so it is
     # declared too, or it would 403 as "route declares no scope".
@@ -4804,6 +4806,15 @@ async def handle_agents(request):
         rows = overlay_hook_events(rows, _read_newer_hook_event, _pending_cards_cache.get("counts") or {})
     except Exception:  # noqa: BLE001 — serve the sweep as it is
         pass
+    _seq, went = _steer_delivered_since()
+    if went:
+        # The queued messages that went in the last STEER_DELIVERED_SHOW_S, on their seat's row (ids and times only):
+        # the API turns these into its status-stream `send` event. Copies: the cached rows are shared.
+        per = {}
+        for it in went:
+            per.setdefault(it["session"], []).append({"message_id": it["message_id"], "at": it["at"]})
+        rows = [{**r, "steer_delivered": per[r.get("tmux_session")]}
+                if isinstance(r, dict) and r.get("tmux_session") in per else r for r in rows]
     body = {"ok": True, "agents": rows, "as_of": _agents_cache["at"]}
     # The same rows as GET /usage, for a caller that holds the usage verb: /agents itself is a
     # read route, and read alone does not show plan usage.
@@ -9704,6 +9715,7 @@ def _send_now(session, message_id):
                 delivered = item is not None and Q.left_as_delivery(item)
                 if delivered:
                     SS.mark_sent(ORCH_DIR, message_id)
+                    _steer_delivered_note(session, [message_id])
                 else:
                     SS.drop(ORCH_DIR, message_id)
                 return 200, {"ok": True, "outcome": "already-sent" if delivered else "not-queued",
@@ -9780,6 +9792,7 @@ def _send_now(session, message_id):
                             SS.mark_sent(ORCH_DIR, [message_id] + went_ids)
                         except OSError as e:                # the messages went: the answer says so all the same
                             log.warning(f"SEND-NOW {session} {message_id}: ledger mark failed ({type(e).__name__})")
+                        _steer_delivered_note(session, [message_id] + went_ids)
                         return 200, {"ok": True, "outcome": "delivered-now", "message_id": message_id,
                                      "step_ended": Q.step_ended(rows, now["item"], since=keys_at - 1.0),
                                      "also_submitted": went_ids, "also_submitted_kinds": kinds}
@@ -9824,6 +9837,269 @@ async def handle_agent_send_now(request):
     log.info(f"SEND-NOW person -> {session} {message_id}: {body.get('outcome')} {body.get('reason') or ''} "
              f"{body.get('step_ended') or ''} {_caller_desc(request)}")
     return _json(body, status=status)
+
+
+# ── A queued message reached the agent: the delivered event (gm msg_87f564c9, 2026-12-22) ─────────────────────────
+# A delivered-steer message waits in the CLI's queue until the turn absorbs it or ends. The person's bubble shows a
+# Queued chip until then, and nothing told the app or the web when it went. The watcher below reads each seat that has
+# an unsent steered row, marks the row sent when the transcript shows the message leave the queue BY BEING SENT and
+# the screen no longer draws it, and keeps a short ring of those deliveries. The ring rides on what clients already
+# listen to: GET /events (the app) carries "delivered", and GET /agents carries each seat's steer_delivered (the API
+# turns it into its status-stream `send` event for the web). Never a poll for UI state: GET /agent-message-state is the
+# read-only fallback a client calls ONCE on reconnect or foreground. No words ever leave here, only ids and times.
+
+STEER_WATCH_S = 2.0
+#: A row older than this is not looked for any more (it keeps its chip until a send-now or the day-old prune).
+STEER_WATCH_MAX_AGE_S = 30 * 60
+#: How much of the transcript's end the watcher reads (queue rows are recent; an enqueue older than this is not found,
+#: and its row is left unsent: closed, never a guess).
+STEER_WATCH_TAIL_BYTES = 2 * 1024 * 1024
+#: Deliveries kept in memory, and how far back a reader is shown.
+STEER_DELIVERED_KEEP_S = 600
+STEER_DELIVERED_SHOW_S = 120
+
+_steer_delivered = {"seq": 0, "items": []}       # items: {seq, session, message_id, at}
+_steer_delivered_lock = _threading.Lock()
+#: session -> the last read that marked nothing: {path, end (a row boundary), ids, retry_at}.
+_steer_watch_seen = {}
+
+
+def _steer_delivered_note(session, message_ids, at=None):
+    """Record that these queued messages went (each id once; a later note for the same id is ignored)."""
+    import time as _time
+    at = _time.time() if at is None else at
+    with _steer_delivered_lock:
+        known = {it["message_id"] for it in _steer_delivered["items"]}
+        for mid in message_ids:
+            if mid in known:
+                continue
+            known.add(mid)
+            _steer_delivered["seq"] += 1
+            _steer_delivered["items"].append({"seq": _steer_delivered["seq"], "session": str(session),
+                                              "message_id": mid, "at": at})
+        cut = at - STEER_DELIVERED_KEEP_S
+        _steer_delivered["items"] = [it for it in _steer_delivered["items"] if it["at"] >= cut]
+
+
+def _steer_delivered_since(after_seq=0, now=None, session=None):
+    """(newest seq, the deliveries shown now that came after after_seq), optionally for one session."""
+    import time as _time
+    now = _time.time() if now is None else now
+    with _steer_delivered_lock:
+        seq = _steer_delivered["seq"]
+        items = [dict(it) for it in _steer_delivered["items"]
+                 if it["seq"] > after_seq and now - it["at"] <= STEER_DELIVERED_SHOW_S
+                 and (session is None or it["session"] == session)]
+    return seq, items
+
+
+def _steer_screen_agrees(session, gone, still_open):
+    """The rows the transcript says went, less any the screen still draws, or None when the screen cannot be trusted:
+    unreadable, a menu or permission dialog over the queue, or a queued row on screen that is none of the messages the
+    transcript still holds (a row cut short, or a tail that misread the queue). Positive evidence only."""
+    from scripts import claude_queue as Q
+    raw = _capture_pane(session, lines=0, ansi=True)
+    if raw is None:
+        return None
+    unsafe = _mid_turn_recheck(session, force=False, raw=raw)
+    if unsafe and unsafe["why"] in ("no_composer", "permission_pending"):
+        return None
+    shown = Q.screen_queue_rows(raw) or []
+    if any(not any(Q.same_wrapped(s, o["content"]) for o in still_open) for s in shown):
+        return None
+    return [r for r in gone if not any(Q.same_wrapped(s, r.get("text") or "") for s in shown)]
+
+
+def _line_end_at(path, size):
+    """The offset just after the last newline at or before `size` (0 when there is none in the last 4 MB): where a
+    later read can start on a whole row."""
+    try:
+        with open(path, "rb") as fh:
+            pos = size
+            while pos > 0 and size - pos < 4 * 1024 * 1024:
+                start = max(0, pos - 65536)
+                fh.seek(start)
+                block = fh.read(pos - start)
+                i = block.rfind(b"\n")
+                if i >= 0:
+                    return start + i + 1
+                pos = start
+    except OSError:
+        pass
+    return 0
+
+
+def _steer_new_queue_rows(path, start, size):
+    """True when the bytes written since `start` (a row boundary) hold a queue row, or cannot be read: only a queue
+    row (a dequeue, a remove) can say a queued message went."""
+    if size - start > STEER_WATCH_TAIL_BYTES:
+        return True
+    try:
+        with open(path, "rb") as fh:
+            fh.seek(start)
+            return b'"queue-operation"' in fh.read(size - start)
+    except OSError:
+        return True
+
+
+#: A screen that could not be trusted (a dialog over the queue, a row cut short) or that still draws a message the
+#: transcript says went (it redraws a moment after the row is written) is looked at again this soon.
+STEER_SCREEN_RETRY_S = 5.0
+
+
+def _steer_watch_tick(now=None):
+    """One pass: every seat with an unsent steered row. Returns the ids marked sent. A seat whose rows are unchanged is
+    read again only when its transcript gained a queue row since the last read (or a screen it could not trust is due
+    another look): a running turn grows the transcript every second, and reading its tail that often is not free."""
+    import time as _time
+    from scripts import claude_queue as Q
+    from scripts import steered_sends as SS
+    now = _time.time() if now is None else now
+    rows = SS.unsent_recent(ORCH_DIR, STEER_WATCH_MAX_AGE_S, now=now)
+    by = {}
+    for r in rows:
+        by.setdefault(r.get("session") or "", []).append(r)
+    for s in list(_steer_watch_seen):
+        if s not in by:
+            _steer_watch_seen.pop(s, None)
+    if not by:
+        return []
+    reg = _load_json(ORCH_DIR / "registry.json") or {}
+    metas = _resolve_sess_meta(reg.get("agents", {}) if isinstance(reg, dict) else {})
+    marked = []
+    for session, rs in by.items():
+        path = _seat_transcript_path(session, metas.get(session, (session, {}))[1])
+        if not path:
+            continue
+        try:
+            size = os.path.getsize(path)
+        except OSError:
+            continue
+        ids = tuple(r["id"] for r in rs)
+        prev = _steer_watch_seen.get(session)
+        if prev and prev["path"] == str(path) and prev["ids"] == ids and size >= prev["end"]:
+            retry = prev["retry_at"] is not None and now >= prev["retry_at"]
+            if not retry and not _steer_new_queue_rows(path, prev["end"], size):
+                continue
+        end = _line_end_at(path, size)
+        tx = Q.read_rows(path, tail_bytes=STEER_WATCH_TAIL_BYTES)
+        gone = []
+        for r in rs:
+            at = float(r.get("at") or 0)
+            pic = Q.find(tx, r.get("text") or "", since=at - SEND_NOW_SINCE_SLACK_S, until=at + SEND_NOW_UNTIL_SLACK_S)
+            if pic["matches"] == 1 and pic["item"] and Q.left_as_delivery(pic["item"]):
+                gone.append(r)
+        retry_at = None
+        if gone:
+            still_open = [it for it in Q.queue_items(tx) if it["left"] is None and it["kind"] == "person"]
+            agreed = _steer_screen_agrees(session, gone, still_open)
+            if agreed is None or len(agreed) < len(gone):
+                retry_at = now + STEER_SCREEN_RETRY_S   # the screen may not have redrawn yet: look again soon
+            gone = agreed or []
+        if not gone:
+            _steer_watch_seen[session] = {"path": str(path), "end": end, "ids": ids, "retry_at": retry_at}
+            continue
+        mids = [r["id"] for r in gone]
+        try:
+            SS.mark_sent(ORCH_DIR, mids, now=now)
+        except OSError as e:
+            log.warning(f"STEER-DELIVERED {session}: ledger mark failed ({type(e).__name__})")
+            continue
+        _steer_delivered_note(session, mids, at=now)
+        log.info(f"STEER-DELIVERED {session}: {' '.join(mids)}")
+        marked += mids
+    return marked
+
+
+_STEER_STOP_KEY = None
+_STEER_TASK_KEY = None
+
+
+def _steer_keys():
+    global _STEER_STOP_KEY, _STEER_TASK_KEY
+    if _STEER_STOP_KEY is None:
+        import asyncio
+        from aiohttp import web
+        _STEER_STOP_KEY = web.AppKey("steer_watch_stop", asyncio.Event)
+        _STEER_TASK_KEY = web.AppKey("steer_watch_task", asyncio.Task)
+    return _STEER_STOP_KEY, _STEER_TASK_KEY
+
+
+async def _steer_watch_loop(app):
+    import asyncio
+    stop = app[_steer_keys()[0]]
+    loop = asyncio.get_event_loop()
+    failed = None
+    while not stop.is_set():
+        try:
+            await asyncio.wait_for(stop.wait(), STEER_WATCH_S)
+            break
+        except asyncio.TimeoutError:
+            pass
+        try:
+            await loop.run_in_executor(None, _steer_watch_tick)
+            failed = None
+        except Exception as e:  # noqa: BLE001 — the next pass tries again; logged once per kind of failure
+            if type(e).__name__ != failed:
+                failed = type(e).__name__
+                log.warning(f"steer-delivered watcher pass failed: {failed}")
+
+
+async def _start_steer_watch(app):
+    import asyncio
+    stop_key, task_key = _steer_keys()
+    app[stop_key] = asyncio.Event()
+    app[task_key] = asyncio.ensure_future(_steer_watch_loop(app))
+
+
+async def _stop_steer_watch(app):
+    import asyncio
+    stop_key, task_key = _steer_keys()
+    if app.get(stop_key) is not None:
+        app[stop_key].set()
+    task = app.get(task_key)
+    if task is None or task.done():
+        return
+    try:
+        await asyncio.wait_for(asyncio.shield(task), 5)
+    except (asyncio.TimeoutError, asyncio.CancelledError):
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+#: GET /agent-message-state answers, from the steered-sends ledger. A row dropped (pulled back from the queue, or
+#: older than a day) reads unknown: the ledger keeps no record of it.
+MESSAGE_STATES = ("queued", "sent", "unknown")
+
+
+def _message_state(session, message_id):
+    from scripts import steered_sends as SS
+    row = SS.get(ORCH_DIR, message_id)
+    if row is None or row.get("session") != session:
+        return {"state": "unknown"}
+    if row.get("sent_at"):
+        return {"state": "sent", "sent_at": float(row["sent_at"])}
+    return {"state": "queued"}
+
+
+async def handle_agent_message_state(request):
+    """GET /agent-message-state?session=&message_id= -> {session, message_id, state: queued | sent | unknown, sent_at?}
+    for a delivered-steer message. Read-only (never marks the ledger, never reads a screen). The fallback a client
+    calls ONCE on reconnect or foreground to settle a Queued chip; the live answer is the delivered event."""
+    import asyncio
+    from scripts import steered_sends as SS
+    if not _authorized(request):
+        return _json({"ok": False, "error": "unauthorized"}, status=401)
+    session = str(request.query.get("session", "")).strip()
+    message_id = str(request.query.get("message_id", "")).strip()
+    if not session or not SS.valid_id(message_id):
+        return _json({"ok": False, "error": "session and a message_id from a delivered-steer send are required"},
+                     status=400)
+    refusal = _protected_refusal(request, session)
+    if refusal is not None:
+        return _json(refusal, status=403)
+    st = await asyncio.get_event_loop().run_in_executor(None, lambda: _message_state(session, message_id))
+    return _json({"ok": True, "session": session, "message_id": message_id, **st})
 
 
 async def _record_operator_message(request, session, text):
@@ -15363,20 +15639,29 @@ async def handle_events(request):
 
     last = None
     last_beat = 0.0
+    seen_seq = 0                                  # the first frame carries the deliveries still shown
     try:
         while not (stop is not None and stop.is_set()):
             digest = await until_stop(asyncio.get_event_loop().run_in_executor(None, _events_digest, store))
             now = time.time()
-            if digest != last:
+            seq, went = _steer_delivered_since(seen_seq, now=now)
+            if digest != last or went:
+                changed = digest != last
                 last = digest
+                seen_seq = seq
                 pending_n = digest.split("|", 1)[0]
                 n = len(pending_n.split(",")) if pending_n else 0
                 try:
                     attention_rev = int(digest.split("|")[3])
                 except (IndexError, ValueError):
                     attention_rev = 0          # an older digest shape: fail-open
-                payload = {'changed': True, 'pending': n, 'ts': now, 'attention_rev': attention_rev}
+                payload = {'changed': changed, 'pending': n, 'ts': now, 'attention_rev': attention_rev}
+                if went:
+                    # Queued messages that went (ids and times, never words): the Queued chip under each goes.
+                    payload['delivered'] = [{"session": it["session"], "message_id": it["message_id"], "at": it["at"]}
+                                            for it in went]
                 await until_stop(resp.write(f"data: {json.dumps(payload)}\n\n".encode()))
+                last_beat = now
             elif now - last_beat >= EVENTS_KEEPALIVE_S:
                 await until_stop(resp.write(b": keepalive\n\n"))
                 last_beat = now
@@ -16111,9 +16396,11 @@ def build_app():
     app.on_shutdown.append(_gptlive_on_shutdown)
     app.on_startup.append(_start_pending_model_switches)
     app.on_startup.append(_start_attention_detector)
+    app.on_startup.append(_start_steer_watch)
     app.on_startup.append(_start_supervision)
     app.on_cleanup.append(_stop_pending_model_switches)
     app.on_cleanup.append(_stop_attention_detector)
+    app.on_cleanup.append(_stop_steer_watch)
     app.router.add_get("/pending-approvals", handle_pending)
     app.router.add_post("/approval-answers", handle_answer)
     app.router.add_post("/secret-submit", handle_secret_submit)
@@ -16161,6 +16448,7 @@ def build_app():
     app.router.add_get("/voice-memory", handle_voice_memory)
     app.router.add_post("/agent-message", handle_agent_message)
     app.router.add_post("/agent-send-now", handle_agent_send_now)
+    app.router.add_get("/agent-message-state", handle_agent_message_state)
     app.router.add_post("/agent-interrupt", handle_agent_interrupt)
     app.router.add_post("/agent-dev", handle_agent_dev)
     app.router.add_get("/agent-model", handle_agent_model)

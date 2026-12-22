@@ -32,6 +32,8 @@ export interface DetectorStatus {
   /** Where the gateway took the state from: 'hook' when a hook event newer than its sweep set it. */
   state_source?: string;
   stranded?: { text: string; age_s: number };
+  /** Queued (delivered-steer) messages the gateway saw go into the agent lately: {message_id, at (epoch s)}. */
+  steer_delivered?: { message_id: string; at: number }[];
   process?: { pid: number | null; cpu: number; rss_mb: number; uptime: string };
   [key: string]: unknown;
 }
@@ -149,6 +151,15 @@ export function gatewayRowToStatus(row: any): DetectorStatus | null {
   if (row.stranded_text) st.stranded = { text: String(row.stranded_text), age_s: Number(row.stranded_age_s) || 0 };
   if (row.has_pending_menu) st.has_pending_menu = true;
   if (row.state_source) st.state_source = String(row.state_source);
+  // The queued messages that went in the gateway's last two minutes (ids and times, never words): status-stream turns
+  // each new one into a `send` event (routes/agent-send.ts onSteerDelivered).
+  if (Array.isArray(row.steer_delivered)) {
+    const went = row.steer_delivered
+      .filter((d: any) => d && typeof d.message_id === 'string' && /^stq_[0-9a-f]{16}$/.test(d.message_id)
+        && typeof d.at === 'number' && Number.isFinite(d.at))
+      .map((d: any) => ({ message_id: d.message_id as string, at: d.at as number }));
+    if (went.length) st.steer_delivered = went;
+  }
   return st;
 }
 

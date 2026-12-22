@@ -64,7 +64,7 @@ import { gatewayUrl } from '../lib/gateway-url.js';
 import { sanitizeDisplayName } from '../lib/displayName.js';
 import { replyToStore, validateReplyTo, type ReplyTo, type SentReply } from '../lib/reply-to-store.js';
 import { CLIENT_SEND_ID_RE, sendLedger, stateOf, type SendLedger, type SendLedgerEntry } from '../lib/send-ledger.js';
-import { broadcastSend, type SendEvent } from '../services/status-stream.js';
+import { broadcastSend, onSteerDelivered, type SendEvent } from '../services/status-stream.js';
 
 const ORCHESTRA_DIR = process.env.ORCHESTRA_DIR || loadConfig().dataDir;   // the same rule as lib/db.ts
 const UPLOADS_DIR = join(ORCHESTRA_DIR, 'state', 'uploads');
@@ -829,11 +829,30 @@ export async function handleAgentSendNow(deps: AgentSendNowDeps, req: Request, r
 export const ACCEPT_WAIT_MS = 1500;
 
 export interface SendLedgerDeps {
-  ledger(): Pick<SendLedger, 'claim' | 'finish' | 'get'>;
+  ledger(): Pick<SendLedger, 'claim' | 'finish' | 'get'> & Partial<Pick<SendLedger, 'findByMessageId'>>;
   publish?(ev: SendEvent): void;
   acceptWaitMs?: number;
   /** A parked send's mail row (msg_store): {status, delivered_at}, or null. May throw; the status then stays as stored. */
   messageDelivery?(agent: string, messageId: string): { status: string; delivered_at: string | null } | null;
+  /** When a queued (delivered-steer) message went into the agent, epoch s, or null when it has not (or nobody can
+   *  say): the gateway's GET /agent-message-state. Never throws. */
+  steerSentAt?(agent: string, messageId: string): Promise<number | null>;
+}
+
+/** GET /agent-message-state on the watch gateway: the steered-sends ledger's word on one queued message. */
+export async function getSteerSentAt(session: string, messageId: string,
+  opts: { tokenFile?: () => string } = {}): Promise<number | null> {
+  let token = '';
+  try { token = (opts.tokenFile ? opts.tokenFile() : readFileSync(GATEWAY_TOKEN_FILE, 'utf-8')).trim(); } catch { /* none */ }
+  if (!token) return null;
+  try {
+    const q = new URLSearchParams({ session, message_id: messageId });
+    const resp = await fetch(`${GATEWAY_URL}/agent-message-state?${q}`, {
+      headers: { Authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(3000),
+    });
+    const body: any = resp.ok ? await resp.json().catch(() => null) : null;
+    return body?.state === 'sent' && typeof body.sent_at === 'number' && Number.isFinite(body.sent_at) ? body.sent_at : null;
+  } catch { return null; }
 }
 
 export const defaultSendLedgerDeps: SendLedgerDeps = {
@@ -841,7 +860,42 @@ export const defaultSendLedgerDeps: SendLedgerDeps = {
   publish: (ev) => broadcastSend(ev),
   messageDelivery: (_agent, messageId) =>
     readMessageDelivery(join(process.env.ORCHESTRA_DIR || loadConfig().dataDir, 'state', 'tasks.db'), messageId),
+  steerSentAt: (agent, messageId) => getSteerSentAt(realResolveSession(agent), messageId),
 };
+
+// ── a queued send went into the agent: its Queued chip goes everywhere (gm msg_87f564c9) ───────────────────────────
+// The gateway watches each seat's transcript for a queued (delivered-steer) message leaving the queue by being sent and
+// reports it on /agents (steer_delivered). The status-stream poll hands each new one here once; a named send that
+// carries that message_id goes out as a `send` event with message_id + delivered_at. The ledger row is never rewritten:
+// GET /:id/send/:sendId reads the delivery from steerDelivered, or asks the gateway once (a restarted API forgot it).
+
+/** message_id -> when it went (epoch s). Capped; the gateway's own ledger is the durable record. */
+const steerDelivered = new Map<string, number>();
+const STEER_DELIVERED_MAX = 2000;
+
+function rememberSteerDelivered(messageId: string, at: number): void {
+  steerDelivered.delete(messageId);
+  steerDelivered.set(messageId, at);
+  while (steerDelivered.size > STEER_DELIVERED_MAX) steerDelivered.delete(steerDelivered.keys().next().value as string);
+}
+
+/** One queued message went: remember it and publish the named send that carries it (none: nothing to publish). */
+export function handleSteerDelivered(ld: SendLedgerDeps, messageId: string, at: number): void {
+  if (!STEER_ID.test(messageId) || !Number.isFinite(at)) return;
+  rememberSteerDelivered(messageId, at);
+  let e: SendLedgerEntry | null = null;
+  try { e = ld.ledger().findByMessageId?.(messageId) ?? null; } catch { return; }
+  if (!e || (e.result as any)?.outcome !== 'delivered-steer') return;
+  try {
+    ld.publish?.({ seat: e.agent, client_send_id: e.client_send_id, state: 'delivered', message_id: messageId,
+                   delivered_at: new Date(at * 1000).toISOString(), ts: new Date().toISOString() });
+  } catch { /* a stream hiccup: the GET has it */ }
+}
+
+/** Tests only. */
+export function resetSteerDelivered(): void { steerDelivered.clear(); }
+
+onSteerDelivered((_session, messageId, at) => handleSteerDelivered(defaultSendLedgerDeps, messageId, at));
 
 const DELIVERED_MAIL = new Set(['delivered', 'acknowledged']);
 
@@ -957,14 +1011,25 @@ export async function handleNamedSend(deps: AgentSendDeps, ld: SendLedgerDeps, r
   res.status(202).json({ state: 'accepted', client_send_id: id });
 }
 
-/** GET /api/agents/:id/send/:client_send_id: a named send's state, and the route's full answer once it is final. */
-export function handleSendStatus(ld: SendLedgerDeps, req: Request, res: Response): void {
+/** GET /api/agents/:id/send/:client_send_id: a named send's state, and the route's full answer once it is final. A
+ *  queued (delivered-steer) send that has gone into the agent since reads as delivered with delivered_at, and its
+ *  outcome and message_id go, so the Queued chip goes (asked of the gateway once when this process did not see it). */
+export async function handleSendStatus(ld: SendLedgerDeps, req: Request, res: Response): Promise<void> {
   const agent = String(req.params.id || '').trim();
   const id = String(req.params.sendId || '').trim();
   if (!CLIENT_SEND_ID_RE.test(id)) { res.status(400).json({ error: 'bad client_send_id' }); return; }
   const e = ld.ledger().get(agent, id);
   if (!e) { res.status(404).json({ error: 'unknown send', client_send_id: id }); return; }
-  const deliveredAt = deliveredSince(ld, agent, e);
+  let deliveredAt = deliveredSince(ld, agent, e);
+  const steerId = (e.result as any)?.outcome === 'delivered-steer' ? (e.result as any)?.message_id : undefined;
+  if (!deliveredAt && typeof steerId === 'string' && STEER_ID.test(steerId)) {
+    let at = steerDelivered.get(steerId) ?? null;
+    if (at === null && ld.steerSentAt) {
+      at = await ld.steerSentAt(agent, steerId).catch(() => null);
+      if (at !== null) rememberSteerDelivered(steerId, at);
+    }
+    if (at !== null) deliveredAt = new Date(at * 1000).toISOString();
+  }
   // The result says it too: a client that spreads result over state (dashboard sendAccepted.ts rowAnswer) reads it
   // there, and keys its chip on outcome before state (pendingSends.ts kindFor: "held" is the Queued chip), so the
   // parked "held" goes. Which pane state the mail met is not on the row, so no new outcome is claimed for it. Its
@@ -1154,11 +1219,10 @@ router.post('/:id/send', (req: Request, res: Response) => {
 });
 
 router.get('/:id/send/:sendId', (req: Request, res: Response) => {
-  try { handleSendStatus(defaultSendLedgerDeps, req, res); }
-  catch (err) {
+  handleSendStatus(defaultSendLedgerDeps, req, res).catch((err) => {
     console.error('[agent-send] send status failed:', err);
-    res.status(500).json({ error: 'internal error' });
-  }
+    if (!res.headersSent) res.status(500).json({ error: 'internal error' });
+  });
 });
 
 router.post('/:id/send-now', (req: Request, res: Response) => {
