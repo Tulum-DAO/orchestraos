@@ -1,0 +1,24 @@
+  Martin approached the city with a proposal. He wanted to clean it up, to
+  create a garden. The bureaucratic process took months. Forms were filled out
+  in triplicate. Insurance was debated. Someone worried about liability. Someone
+  else worried about precedent. But eventually, permission was granted.
+
+  The first year was the hardest. Martin came alone with wheelbarrows and
+  gloves, hauling away the detritus of urban abandonment. His back protested.
+  His hands blistered. His wife, Patricia, would sometimes bring him coffee and
+  sit on the fence, watching. She didn't understand the drive, exactly, but she
+
+[38;5;239m[48;5;237m❯ [38;5;246m[LONG-MSG chip-dodge] Jess says “thing like this: https://example.com/made-in[39m
+  [38;5;246m-example/website/webdev-for-you-daily-interaction-133 https://exa… — FULL [39m
+  [38;5;246mTEXT (172 chars): read /tmp/agent-inject-1700000000-0a1b2c3d.md[39m
+
+[38;5;239m❯ [38;5;246mthis one wants a longer heading and maybe a few bold words too;[39m
+  [38;5;246m[attached: "Photo Jan01 10.00.00.jpg" [39m
+  [38;5;246m/home/user/.orchestra/state/uploads/1700000000_abcdef.jpg (jpg, 93 KB)][39m
+[49m  [38;5;246mctrl+x ctrl+s to send now[39m
+
+[38;5;244m────────────────────────────────────────────────────────────────────────────────
+[38;5;246m❯ [2m[39mPress up to edit queued messages[0m
+[38;5;244m────────────────────────────────────────────────────────────────────────────────
+[39m  [38;5;246m⏸[39m [38;5;246mmanual[39m [38;5;246mmode[39m [38;5;246mon[39m [38;5;246m·[39m [38;5;246mesc[39m [38;5;246mto[39m [38;5;246minterrupt[39m [38;5;246m·[39m [38;5;246m←[39m [38;5;246mfor[39m [38;5;246magents[39m
+

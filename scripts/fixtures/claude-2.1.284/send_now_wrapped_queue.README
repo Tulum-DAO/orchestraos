@@ -1,0 +1,9 @@
+send_now_wrapped_queue_80col.ansi.txt: a real Claude Code 2.1.284 screen (tmux capture-pane -p -e, an 80x24 lab pane,
+2026-12-22) with two person messages queued mid-turn, typed the way the gateway types them (send-keys -l, then Enter):
+
+  1. a chip-dodge banner whose URL the CLI wraps INSIDE the word, at a hyphen: ".../made-in" / "-example/..."
+  2. a message with a second line, "[attached: ...]", wrapped at spaces
+
+The words are made up (same lengths as the field report of 2026-12-22, so the wraps fall in the same places); the
+story above the queue is the lab model's own output. Send-now refused both with queue-unclear before the wrap-aware
+compare (claude_queue.same_wrapped).

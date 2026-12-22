@@ -9599,10 +9599,11 @@ def _send_now_refused(reason, status=None, **extra):
     return status, {"ok": False, "outcome": "refused", "reason": reason, "error": SEND_NOW_REFUSALS[reason], **extra}
 
 
-def _screen_shows(screen_text, text) -> bool:
-    """The whole message, never a prefix: a row the CLI cut short ("…") cannot say which message it is."""
+def _screen_shows(screen_rows, text) -> bool:
+    """The whole message, never a prefix: a row the CLI cut short ("…") cannot say which message it is. `screen_rows`
+    are the message's rows as drawn (a wrap inside a word, e.g. at a hyphen in a URL, is no space)."""
     from scripts import claude_queue as Q
-    return Q.same_text(screen_text, text)
+    return Q.same_wrapped(screen_rows, text)
 
 
 def _pair_queued(session, message_id, people):
@@ -9735,7 +9736,7 @@ def _send_now(session, message_id):
                 return _send_now_refused("terminal-attached")
             # THE LAST LOOK before the keys (measured: the chord submits a typed draft with the queue).
             raw = _capture_pane(session, lines=0, ansi=True)
-            shown = Q.screen_queue(raw or "")
+            shown = Q.screen_queue_rows(raw or "")
             unsafe = _mid_turn_recheck(session, force=False, raw=raw if raw is not None else "")
             if unsafe:
                 return _send_now_refused(_RECHECK_TO_REFUSAL.get(unsafe["why"], "prompt-open"))
