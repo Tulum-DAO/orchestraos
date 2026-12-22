@@ -853,10 +853,27 @@ def test_W1_send_now_submits_both_wrapped_messages(box, monkeypatch, tmp_path):
     assert seat.keys() == ["C-x", "C-s"]
 
 
+def test_W1_on_the_real_screen_a_different_or_missing_message_still_refuses(box, monkeypatch, tmp_path):
+    changed = W_LONG.replace("webdev-for-you", "webdev-for-me")
+    a, b, seat = _two_queued(monkeypatch, tmp_path, first=changed, second=W_ATTACHED, screen=_wrap_screen())
+    status, body = _send_now(box, {"session": "seat", "message_id": b})
+    assert status == 409 and body["reason"] == "queue-unclear" and seat.keys() == [], body
+
+
+def test_W1_on_the_real_screen_a_message_the_transcript_does_not_hold_refuses(box, monkeypatch, tmp_path):
+    mid = _steered(W_ATTACHED)
+    seat = _seat(monkeypatch, tmp_path, _wrap_screen(), [prompt("run the suite"), enq(W_ATTACHED)])
+    status, body = _send_now(box, {"session": "seat", "message_id": mid})
+    assert status == 409 and body["reason"] == "queue-unclear" and seat.keys() == [], "two on screen, one queued"
+
+
 @pytest.mark.parametrize("rows,text,want", [
     (["look at https://example.test/made-in", "-example/page now"], "look at https://example.test/made-in-example/page now", True),
     (["look at the failing", "test first"], "look at the failing test first", True),       # a wrap at a space
     (["look at the failing", "test first"], "look at the failingtest first", True),        # or inside a word
+    # the one ambiguity, accepted on purpose: whether one space sits exactly at a wrap point (the transcript holds the
+    # CLI's own record of the queue, so this never admits a draft or an unqueued message)
+    (["see https://example.test/made-in", "-example/page"], "see https://example.test/made-in -example/page", True),
     (["to get her"], "together", False),                    # inside a row, a space is never forgiven
     (["toget", "her"], "to get her", False),                # nor a missing one
     (["look at the", "failing"], "look at the failing test first", False),       # the tail is not on screen
