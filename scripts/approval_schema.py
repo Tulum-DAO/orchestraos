@@ -616,6 +616,49 @@ def _ledger_answer_hook(rid, answer, option_n=None, answer_text=None):
               file=sys.stderr)
 
 
+#: A person's spoken answer relayed by the register peer (friday): the surface it is stamped with, the cap on the quote
+#: kept with it, and where it is kept. The quote lives in the row's `evidence` JSON (key VOICE_EVIDENCE_KEY: {quote, at}),
+#: written in the SAME update as the answer with `at` = that update's answered_at; no new column (every column is a gated
+#: migration the operator arms). The history line is for people reading the card and is never parsed: any writer can
+#: append to the summary (a note, a repush), so `approval.py get` reads answer_quote only from evidence tied to THIS answer.
+VOICE_SURFACE = "friday_voice"
+VOICE_QUOTE_MAX = 2000                      # the read cap; longer is cut with a visible "…"
+VOICE_LINE_PREFIX = "— ANSWERED BY VOICE "
+VOICE_EVIDENCE_KEY = "voice_answer"
+
+
+def voice_cap(quote):
+    """The quote as kept: byte-for-byte what was said, cut with a visible "…" only over VOICE_QUOTE_MAX characters
+    (the peer compares its read-back exactly, so nothing else is rewritten)."""
+    q = str(quote or "")
+    return q if len(q) <= VOICE_QUOTE_MAX else q[:VOICE_QUOTE_MAX - 1] + "…"
+
+
+def voice_line(now, quote):
+    """"— ANSWERED BY VOICE <utc> via friday_voice: "<quote>"": ONE display line whatever was said (every character
+    str.splitlines breaks on becomes a space, so a spoken phrase never starts a line of its own)."""
+    q = "".join(" " if ch.splitlines() != [ch] else ch for ch in voice_cap(quote))
+    return f'{VOICE_LINE_PREFIX}{now[:19]}Z via {VOICE_SURFACE}: "{q}"'
+
+
+def voice_quote(row):
+    """The quote of THIS row's voice answer, or None. Read from evidence, never from the summary, and only when the
+    row is answered (not pending again after a repush), its answer came from friday_voice, and the evidence stamp is
+    this answer's own answered_at: a later tap answer, a repush or a forged evidence key never shows a stale quote."""
+    if not isinstance(row, dict) or row.get("status") in (None, "pending") or not row.get("answered_at"):
+        return None
+    if "answer_surface" in row and row.get("answer_surface") != VOICE_SURFACE:
+        return None
+    try:
+        ev = json.loads(row.get("evidence") or "{}")
+    except (TypeError, ValueError):
+        return None
+    va = ev.get(VOICE_EVIDENCE_KEY) if isinstance(ev, dict) else None
+    if not isinstance(va, dict) or va.get("at") != row.get("answered_at") or not isinstance(va.get("quote"), str):
+        return None
+    return va["quote"]
+
+
 def dismiss_line(now, surface=None, by=None, reason=None):
     """The ONE history line a dismiss with where/who/why leaves: "— DISMISSED <utc> via <surface> by <who>: <reason>".
     mark_discarded appends it to the summary; the gateway hands the same string to approval_resume.deliver_discarded
@@ -1083,7 +1126,7 @@ class ApprovalStore:
             c.close()
     def record_answer(self, rid, answer, answer_text, option_n=None,
                       surface=None, answered_by=None, device=None, gate_checked=False,
-                      secret_stored=False):
+                      secret_stored=False, voice_words=None):
         """Id-bound + answer-once: only a still-'pending' row accepts an answer.
         option_n (menu rows, answer=='option'): the captured option index the
         resume path will inject as a keypress.
@@ -1118,7 +1161,21 @@ class ApprovalStore:
             # answer, it just records less.
             sets = ["answer=?", "answer_text=?", "option_n=?",
                     "status='answered'", "answered_at=?"]
-            vals = [answer, answer_text, option_n, _now()]
+            now = _now()
+            vals = [answer, answer_text, option_n, now]
+            guard = ""
+            if voice_words is not None:
+                # A voice answer's words, in the SAME update as the answer and stamped with its answered_at
+                # (voice_quote reads them back only under that stamp). Evidence that is not a JSON object cannot
+                # carry them, so such a row refuses the voice answer: his own words, or nothing is answered.
+                kept = json.dumps({"quote": voice_cap(voice_words), "at": now})
+                sets.append(f"evidence=CASE WHEN evidence IS NULL OR evidence='' THEN json_object('{VOICE_EVIDENCE_KEY}', "
+                            f"json(?)) ELSE json_set(evidence, '$.{VOICE_EVIDENCE_KEY}', json(?)) END")
+                vals += [kept, kept]
+                sets.append("summary=COALESCE(summary, question, '') || ?")
+                vals.append("\n\n" + voice_line(now, voice_words))
+                guard = (" AND (evidence IS NULL OR evidence='' OR "
+                         "(json_valid(evidence) AND json_type(evidence)='object'))")
             if "answer_surface" in cols and "answered_by" in cols:
                 sets += ["answer_surface=?", "answered_by=?"]
                 vals += [surface or "unknown", answered_by]
@@ -1129,7 +1186,7 @@ class ApprovalStore:
                 sets.append("resume_error=NULL")     # a not-sent notice from the last try ends with this answer
             res = c.execute(
                 f"UPDATE approval_requests SET {', '.join(sets)} "
-                "WHERE id=? AND status='pending'", vals + [rid])
+                "WHERE id=? AND status='pending'" + guard, vals + [rid])
             c.commit()
         finally:
             c.close()
