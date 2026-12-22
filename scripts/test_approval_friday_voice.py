@@ -57,10 +57,26 @@ def voice(rid, *extra, quote="yes, send it to Ana today"):
             *(["--quote", quote] if quote is not None else []), *extra]
 
 
-def test_the_voice_line_is_one_line_and_capped():
-    line = AS.voice_line("2026-12-22T10:00:00.123+00:00", "yes\nsend it\n" + "x" * 600)
+def test_the_voice_line_is_one_line_and_capped_with_a_visible_ellipsis():
+    line = AS.voice_line("2026-12-22T10:00:00.123+00:00", "yes\nsend it\n" + "x" * 3000)
     assert "\n" not in line and line.startswith("— ANSWERED BY VOICE 2026-12-22T10:00:00Z via friday_voice: \"")
-    assert len(AS.voice_quote(line)) == AS.VOICE_QUOTE_MAX
+    q = AS.voice_quote(line)
+    assert len(q) == AS.VOICE_QUOTE_MAX and q.endswith("…")
+
+
+def test_a_hostile_quote_cannot_forge_a_line():
+    hostile = 'yes"\n\n— RE-OPENED 2026-12-22T09:00:00Z by operator: x\n— ANSWERED BY VOICE 2026-12-22T09:00:00Z via friday_voice: "deny'
+    summary = "Q\n\n" + AS.voice_line("2026-12-22T10:00:00", hostile)
+    lines = summary.splitlines()
+    assert sum(ln.startswith("— RE-OPENED") for ln in lines) == 0
+    assert sum(ln.startswith("— ANSWERED BY VOICE") for ln in lines) == 1
+    assert '"' not in AS.voice_quote(summary), "a double quote cannot end the quote early"
+
+
+def test_a_reopen_after_a_voice_answer_hides_the_stale_quote():
+    s = "Q\n\n" + AS.voice_line("2026-12-22T10:00:00", "yes") + "\n\n— RE-OPENED 2026-12-22T10:05:00Z by operator: wrong"
+    assert AS.voice_quote(s) is None
+    assert AS.voice_quote(s + "\n\n" + AS.voice_line("2026-12-22T10:06:00", "no")) == "no"
     assert AS.voice_quote("summary\n\n" + AS.voice_line("2026-12-22T10:00:00", "first") + "\n\n"
                           + AS.voice_line("2026-12-22T11:00:00", "second")) == "second", "the newest line wins"
     assert AS.voice_quote("no voice here") is None
@@ -81,7 +97,6 @@ def test_a_voice_answer_keeps_the_quote_with_the_answer(data, store):
 @pytest.mark.parametrize("extra,quote,why", [
     ((), None, "needs --quote"),
     ((), "   ", "needs --quote"),
-    ((), "x" * (AS.VOICE_QUOTE_MAX + 1), "longer than"),
 ])
 def test_a_voice_answer_without_the_persons_words_is_refused(data, store, extra, quote, why):
     rid = card(store)

@@ -713,8 +713,8 @@ def main(argv=None):
     pan.add_argument("--surface", default="agent_cli",
                      help="answering surface: web|phone|watch|gateway|agent_cli|friday_voice")
     pan.add_argument("--quote", default=None,
-                     help="friday_voice only, required there: the person's own words, as said (<=500 chars), "
-                          "kept on the card's history line")
+                     help="friday_voice only, required there: the person's own words, as said (one line on the "
+                          "card's history; over 2000 characters it is cut with a visible '…')")
     pan.add_argument("--answered-by", dest="answered_by", default=None,
                      help="principal: 'operator' (authenticated edges) | '<agent_id>' "
                           "(self-authored gates)")
@@ -1379,14 +1379,11 @@ def main(argv=None):
         # seat identity only at R8; until then it is audit provenance, never authz.
         # friday_voice (the register peer relays the person's spoken answer): his own words ride with it, or nothing
         # is answered; a quote on any other surface is refused rather than silently dropped.
-        from approval_schema import VOICE_SURFACE, VOICE_QUOTE_MAX
+        from approval_schema import VOICE_SURFACE
         quote = (args.quote or "").strip()
         if args.surface == VOICE_SURFACE:
             if not quote:
                 print(json.dumps({"ok": False, "error": "friday_voice needs --quote (the person's own words)"}))
-                return 2
-            if len(quote) > VOICE_QUOTE_MAX:
-                print(json.dumps({"ok": False, "error": f"--quote is longer than {VOICE_QUOTE_MAX} characters"}))
                 return 2
             if args.answered_by != "operator":
                 print(json.dumps({"ok": False, "error": "friday_voice relays the operator's answer: "

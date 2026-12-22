@@ -620,21 +620,29 @@ def _ledger_answer_hook(rid, answer, option_n=None, answer_text=None):
 #: kept with it, and the ONE history line that carries the quote (no new column: every column is a gated migration the
 #: operator arms, and this must work without one). `approval.py get` reads the newest line back as answer_quote.
 VOICE_SURFACE = "friday_voice"
-VOICE_QUOTE_MAX = 500
+VOICE_QUOTE_MAX = 2000                      # the read cap; longer is cut with a visible "…"
 VOICE_LINE_PREFIX = "— ANSWERED BY VOICE "
 
 
 def voice_line(now, quote):
-    """"— ANSWERED BY VOICE <utc> via friday_voice: "<quote>"": one line (newlines in the quote become spaces)."""
-    q = " ".join(str(quote or "").split())[:VOICE_QUOTE_MAX]
+    """"— ANSWERED BY VOICE <utc> via friday_voice: "<quote>"": ONE line whatever was said. Every whitespace run
+    (newlines included) becomes one space and a double quote becomes a single one, so a spoken phrase can never end
+    the quote early or start a line of its own (a forged "— RE-OPENED" or "ANSWERED BY VOICE" line). Over
+    VOICE_QUOTE_MAX it is cut with a visible "…"."""
+    q = " ".join(str(quote or "").split()).replace('"', "'")
+    if len(q) > VOICE_QUOTE_MAX:
+        q = q[:VOICE_QUOTE_MAX - 1] + "…"
     return f'{VOICE_LINE_PREFIX}{now[:19]}Z via {VOICE_SURFACE}: "{q}"'
 
 
 def voice_quote(summary):
-    """The quote of the NEWEST voice line in a card's summary, or None."""
+    """The quote of the NEWEST voice line after the last RE-OPENED line, or None: a card reopened after a voice answer
+    and then answered by a tap never shows the stale voice quote."""
     found = None
     for ln in str(summary or "").splitlines():
-        if ln.startswith(VOICE_LINE_PREFIX) and ': "' in ln and ln.endswith('"'):
+        if ln.startswith("— RE-OPENED "):
+            found = None
+        elif ln.startswith(VOICE_LINE_PREFIX) and ': "' in ln and ln.endswith('"'):
             found = ln.split(': "', 1)[1][:-1]
     return found
 
