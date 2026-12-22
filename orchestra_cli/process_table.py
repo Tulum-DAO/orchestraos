@@ -115,6 +115,10 @@ def build_process_table(st: Settings) -> list:
         # cards never expire on their own (operator ruling).
         ProcEntry("approval_resume", "beat", [py, str(root / "scripts" / "approval_resume.py")], cwd,
                   env={"EXPIRE_PENDING": "0"}, interval=60, note="deliver answered approvals to their seat"),
+        # The host's Claude login: a quiet "Sign in to Claude again" card 72 h before it runs out (Telegram at 24 h
+        # and 2 h), an outage card when it has run out. Does nothing on a host with no Claude login.
+        ProcEntry("auth_watch", "beat", [py, str(root / "scripts" / "auth_watch.py")], cwd,
+                  interval=120, note="Claude login expiry watch (sign in again from the phone)"),
         ProcEntry("db_checkpoint", "beat", [py, str(root / "scripts" / "db_checkpoint.py")], cwd,
                   interval=st.db_checkpoint_interval, enabled=st.db_checkpoint_enabled,
                   note="SQLite WAL checkpoint under the data dir ([db_checkpoint]; default on, every 5 min)"),

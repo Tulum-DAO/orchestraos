@@ -167,7 +167,20 @@ export function failsafeUnhydratedMultipart(row: CanonicalRow, capable: boolean)
 
 export function gateMenuRowsForClient(rows: CanonicalRow[], req: Request): CanonicalRow[] {
   const capable = clientHydratesMultipart(req);
-  return rows.map((r) => failsafeUnhydratedMultipart(r, capable));
+  return rows.map((r) => claudeAuthRow(failsafeUnhydratedMultipart(r, capable)));
+}
+
+/** A sign-in card (kind 'claude_auth', scripts/auth_watch.py): nothing to tap on the web feed, it closes itself once
+ *  the sign-in is verified. The web's sign-in panel reads /api/auth/status, not this row; the spec keys are rebuilt
+ *  from a fixed list, as the gateway does (_claude_auth_row). */
+export function claudeAuthRow(r: CanonicalRow): CanonicalRow {
+  if (!r || r.kind !== 'claude_auth') return r;
+  const spec = r.menu && typeof r.menu === 'object' ? (r.menu as any).claude_auth : null;
+  const keep = spec && typeof spec === 'object'
+    ? { phase: spec.phase ?? null, state: spec.state ?? null, refresh_expires_at: spec.refresh_expires_at ?? null,
+        episode: spec.episode ?? null }
+    : null;
+  return { ...r, options: [], menu: { options: [], ...(keep ? { claude_auth: keep } : { read_only: true }) } };
 }
 
 // ---------------------------------------------------------------------------

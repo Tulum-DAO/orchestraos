@@ -1249,6 +1249,11 @@ class ApprovalStore:
                 k = c.execute("SELECT kind FROM approval_requests WHERE id=?", [rid]).fetchone()
                 if k is not None and k[0] == "secret_form":
                     return False
+            # A sign-in card (kind 'claude_auth') is never answered by a tap: the server closes it once the sign-in
+            # is verified (resolve_server_card). An Approve on it would only hide the warning with nobody signed in.
+            k = c.execute("SELECT kind FROM approval_requests WHERE id=?", [rid]).fetchone()
+            if k is not None and k[0] == "claude_auth":
+                return False
             # Each provenance column rides its own arming gate, so compose the SET clause
             # from what actually exists rather than branching on every combination. Same
             # fail-open rule as before: a column that is not armed yet never blocks an
@@ -1409,6 +1414,21 @@ class ApprovalStore:
             res = c.execute(
                 "UPDATE approval_requests SET resume_acked_at=?, status='resumed' "
                 "WHERE id=? AND status='answered'", [_now(), rid])
+            c.commit()
+            return res.rowcount > 0
+        finally:
+            c.close()
+    def resolve_server_card(self, rid, kind, line):
+        """A card the server itself settles (a 'claude_auth' sign-in card once the sign-in is verified): pending ->
+        resolved_elsewhere, terminal, so no resume is ever delivered for it, with one history line. Only that kind,
+        only while pending; True when this call closed it."""
+        c = self._conn()
+        try:
+            now = datetime.now(timezone.utc).isoformat()
+            res = c.execute(
+                "UPDATE approval_requests SET status='resolved_elsewhere', answered_at=?, "
+                "summary=COALESCE(summary, question, '') || ? WHERE id=? AND kind=? AND status='pending'",
+                [now, f"\n\n— {line} {now[:19]}Z", rid, kind])
             c.commit()
             return res.rowcount > 0
         finally:
