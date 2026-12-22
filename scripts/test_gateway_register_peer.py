@@ -182,3 +182,25 @@ def test_a_second_live_friday_device_cannot_be_minted(box):
     box["store"].mint("friday", ["register"])          # after revoking the old one, a re-mint works
     box["store"].mint("phone", ["read"])               # ordinary labels may repeat, as before
     box["store"].mint("phone", ["read"])
+
+
+def test_concurrent_mints_of_a_peer_label_make_one_device(tmp_path):
+    import threading
+    st = DeviceStore(tmp_path / "devices")
+    made, refused = [], []
+
+    def go():
+        try:
+            made.append(st.mint("friday", ["register"]))
+        except ScopeError:
+            refused.append(1)
+    ts = [threading.Thread(target=go) for _ in range(8)]
+    for t in ts:
+        t.start()
+    for t in ts:
+        t.join()
+    assert len(made) == 1 and len(refused) == 7
+
+
+def test_hours_is_read_only_by_the_ingest_route(box):
+    assert _call(box, "GET", "/register/check", params={"hours": "x", "person": "Ana"})[0] == 200

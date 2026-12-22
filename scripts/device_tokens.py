@@ -132,11 +132,19 @@ class DeviceStore:
         issued, or the old key outlives its own revocation through its children."""
         verbs = normalize_scopes(scopes)
         want = str(label or "").strip()
-        if want in PEER_LABELS and any(str(r.get("label") or "").strip() == want and not r.get("revoked_at")
-                                       for r in self._all()):
-            raise ScopeError(f"a live device is already labelled {want!r}: a peer label names one device; "
-                             f"revoke it first")
         self.dir.mkdir(parents=True, exist_ok=True)
+        if want in PEER_LABELS:
+            # check-then-create under one lock, so two concurrent mints cannot both make a "friday"
+            import fcntl
+            with open(self.dir / ".peer-mint.lock", "a") as lk:
+                fcntl.flock(lk, fcntl.LOCK_EX)
+                if any(str(r.get("label") or "").strip() == want and not r.get("revoked_at") for r in self._all()):
+                    raise ScopeError(f"a live device is already labelled {want!r}: a peer label names one device; "
+                                     f"revoke it first")
+                return self._mint(want, verbs, minted_by)
+        return self._mint(label, verbs, minted_by)
+
+    def _mint(self, label, verbs, minted_by):
         token = secrets.token_urlsafe(TOKEN_BYTES)
         device_id = secrets.token_hex(8)
         rec = {

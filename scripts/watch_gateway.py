@@ -11519,9 +11519,11 @@ async def _peer_route(request, call, *, body=False):
     try:
         status, out = await asyncio.get_event_loop().run_in_executor(None, lambda: call(principal, data))
     except Exception as e:  # noqa: BLE001 — never a stack trace or a body in the answer
-        log.warning(f"peer route {request.method} {request.path} failed for {principal or '-'}: {type(e).__name__}")
+        log.warning(f"peer route {request.method} {request.match_info.route.resource.canonical} failed for "
+                    f"{principal or '-'}: {type(e).__name__}")
         return _json({"ok": False, "error": "internal error"}, status=500)
-    log.info(f"peer route {request.method} {request.path} {principal or '-'} -> {status}")
+    # the route's pattern, never the raw path: an obligation or item id stays out of the log
+    log.info(f"peer route {request.method} {request.match_info.route.resource.canonical} {principal or '-'} -> {status}")
     return _json(out if isinstance(out, dict) else {"result": out}, status=int(status))
 
 
@@ -11546,19 +11548,20 @@ async def handle_register_get(request):
     q, mi = request.query, request.match_info
     path = request.match_info.route.resource.canonical
     api = _peer_api()
-    try:
-        calls = {
-            "/register/open": lambda p, _: api.open_obligations(p),
-            "/register/cards": lambda p, _: api.pending_cards(p),
-            "/register/ingest": (lambda hours: lambda p, _: api.ingest_summary(p, hours=hours))(
-                _int_query(request, "hours", 24)),
-            "/register/check": lambda p, _: api.check(p, person=q.get("person", ""), what=q.get("what", ""),
-                                                     direction=q.get("direction", "promised")),
-            "/register/obligation/{id}": lambda p, _: api.obligation(p, mi.get("id", "")),
-            "/register/item/{id}": lambda p, _: api.item(p, mi.get("id", "")),
-        }
-    except ValueError:
-        return _json({"ok": False, "error": "hours must be a whole number"}, status=400)
+    if path == "/register/ingest":
+        try:
+            hours = _int_query(request, "hours", 24)      # only this route reads hours
+        except ValueError:
+            return _json({"ok": False, "error": "hours must be a whole number"}, status=400)
+        return await _peer_route(request, lambda p, _: api.ingest_summary(p, hours=hours))
+    calls = {
+        "/register/open": lambda p, _: api.open_obligations(p),
+        "/register/cards": lambda p, _: api.pending_cards(p),
+        "/register/check": lambda p, _: api.check(p, person=q.get("person", ""), what=q.get("what", ""),
+                                                 direction=q.get("direction", "promised")),
+        "/register/obligation/{id}": lambda p, _: api.obligation(p, mi.get("id", "")),
+        "/register/item/{id}": lambda p, _: api.item(p, mi.get("id", "")),
+    }
     return await _peer_route(request, calls[path])
 
 
@@ -14397,10 +14400,18 @@ async def handle_device_upgrade(request):
     ok, why = http_mintable(scopes)
     if not ok:
         return _json({"ok": False, "error": why}, status=403)
+    from scripts.device_tokens import PEER_LABELS, ScopeError
+    if label in PEER_LABELS:
+        # A peer label names one device minted on the host; an upgrade would revoke it and mint a token that cannot
+        # call the peer's routes. Refused BEFORE any revoke.
+        return _json({"ok": False, "error": f"{label!r} is a peer's label: mint it on the host"}, status=403)
 
     store = _device_store()
     replaced = store.revoke_label(label)            # (e)
-    device_id, token = store.mint(label, scopes, minted_by=FLEET_MINTER_ID)   # (b)
+    try:
+        device_id, token = store.mint(label, scopes, minted_by=FLEET_MINTER_ID)   # (b)
+    except ScopeError as e:
+        return _json({"ok": False, "error": str(e)}, status=409)
     log.info(f"device/upgrade: minted {device_id} ({label}) "
              f"replacing {len(replaced)} previous token(s)")   # never log the token
     return _json({"ok": True, "device_id": device_id, "token": token,
