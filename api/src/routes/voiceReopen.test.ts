@@ -28,3 +28,14 @@ test('the route is admin-only and answers with the core status', () => {
   assert.match(body, /canonicalVoiceReopen\(id, req\.body\?\.why, answerPeer\(req\)\)/);
   assert.match(body, /res\.status\(out\.status\)\.json\(out\.body\)/);
 });
+
+test('the decisions feed says a card was reopened after a voice answer, and never ships the raw evidence', async () => {
+  const { reopenedFromSurface } = await import('./agents.js');
+  assert.equal(reopenedFromSurface(JSON.stringify({ voice_reopened: { from_surface: 'friday_voice', at: 'x' } })), 'friday_voice');
+  assert.equal(reopenedFromSurface(JSON.stringify({ voice_answer: { quote: 'yes' } })), null);
+  assert.equal(reopenedFromSurface('not json'), null);
+  assert.equal(reopenedFromSurface(null), null);
+  const SRC_AGENTS = readFileSync(join(dirname(fileURLToPath(import.meta.url)), 'agents.ts'), 'utf-8');
+  assert.match(SRC_AGENTS, /const \{ evidence, \.\.\.row \} = r;/);
+  assert.match(SRC_AGENTS, /return \{ \.\.\.row, options, menu,/);
+});

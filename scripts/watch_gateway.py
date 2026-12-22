@@ -1899,11 +1899,8 @@ def _person_caller_refusal(caller=None):
     agent id and no agent runtime below the nearest service (answer_caller.runtime_above). Never raises."""
     try:
         import answer_caller
-        peer = caller() if callable(caller) else caller
-        if isinstance(peer, answer_caller.Caller):
-            if peer.agents:
-                return f"agent:{peer.agents[0]}"
-            return f"caller_unknown:{peer.via}" if peer.unknown else None
+        # This process's own chain ALWAYS (a --peer is the caller's own word: an agent could name any remote peer),
+        # then the peer the API bridge describes, when there is one.
         c = answer_caller.self_caller()
         if c.agents:
             return f"agent:{c.agents[0]}"
@@ -1912,7 +1909,15 @@ def _person_caller_refusal(caller=None):
         rt = answer_caller.runtime_above()
         if rt is None:
             return "caller_unknown:runtime_chain"
-        return f"agent_runtime:{rt}" if rt else None
+        if rt:
+            return f"agent_runtime:{rt}"
+        peer = caller() if callable(caller) else caller
+        if isinstance(peer, answer_caller.Caller):
+            if peer.agents:
+                return f"agent:{peer.agents[0]}"
+            if peer.unknown:
+                return f"caller_unknown:{peer.via}"
+        return None
     except Exception as e:  # noqa: BLE001
         print(f"[watch_gateway] person caller check failed: {e}", file=sys.stderr)
         return "caller_unknown"
@@ -1972,6 +1977,11 @@ async def handle_approval_reopen(request):
     from scripts.device_tokens import PEER_LABELS
     if principal and str(principal.get("label") or "").strip() in PEER_LABELS:
         return _json({"ok": False, "error": "A voice relay cannot reopen its own answer."}, status=403)
+    # The fleet bearer is not a person's device (every agent on this host can read it): it reopens only from the
+    # phone or watch app, the same person signals the send-now path trusts (_person_surface). A paired device token
+    # (Mac, Quest, a per-device phone token) is a person's device.
+    if (not principal or principal.get("id") == "legacy") and not _person_surface(request):
+        return _json({"ok": False, "error": "Only you can reopen a voice answer, from your own device."}, status=403)
     try:
         body = await request.json() if request.can_read_body else {}
     except Exception:  # noqa: BLE001 — no body or not JSON: reopen with the default why
@@ -11722,9 +11732,11 @@ async def handle_register_post(request):
     return resp
 
 
-# (card id, answered_at) of every voice receipt sent by this gateway: a replayed decide (same ref) answers 200 again
-# but the person hears about one answer once.
+# (card id, answered_at) of every voice receipt that reached a device from this gateway: a replayed decide (same ref)
+# answers 200 again but the person hears about one answer once. A receipt in flight is held in the second set, so two
+# replays at once send one; a receipt that reached nothing is not recorded, so the next replay tries again.
 _VOICE_RECEIPTS_SENT: set = set()
+_VOICE_RECEIPTS_INFLIGHT: set = set()
 
 
 def _voice_receipt_blocking(card_id):
@@ -11740,17 +11752,39 @@ def _voice_receipt_blocking(card_id):
             return
         key = (card_id, row.get("answered_at"))
         with _APNS_LOCK:
-            if key in _VOICE_RECEIPTS_SENT:
+            if key in _VOICE_RECEIPTS_SENT or key in _VOICE_RECEIPTS_INFLIGHT:
                 return
-            _VOICE_RECEIPTS_SENT.add(key)
-        cfg = A.load_config()
-        problem = cfg.problem()
-        if problem:
-            log.info(f"voice receipt: {card_id} not pushed ({problem})")
-            return
-        _push_send_blocking(A.card_from_voice_receipt(row), cfg)
+            _VOICE_RECEIPTS_INFLIGHT.add(key)
+        try:
+            got = _voice_receipt_send(A, A.card_from_voice_receipt(row))
+            if got.get("sent", 0) >= 1:
+                with _APNS_LOCK:
+                    _VOICE_RECEIPTS_SENT.add(key)
+        finally:
+            with _APNS_LOCK:
+                _VOICE_RECEIPTS_INFLIGHT.discard(key)
     except Exception as e:  # noqa: BLE001 — a receipt fault never touches the answer, which already landed
         log.warning(f"voice receipt: {card_id} failed: {type(e).__name__}")
+
+
+def _voice_receipt_send(A, card) -> dict:
+    """The receipt itself, never a burst summary: a summary has no Reopen action, and this push is the person's one
+    way to undo a voice answer from the banner. So it skips the burst cap (one per voice answer, not a flood)."""
+    cfg = A.load_config()
+    problem = cfg.problem()
+    if problem:
+        log.info(f"voice receipt: {card['id']} not pushed ({problem})")
+        return {"sent": 0, "reason": problem}
+    provider, post, _cap = _apns_state(cfg)
+    targets = A.choose_targets(push_targets())
+    if not targets:
+        log.info(f"voice receipt: {card['id']} not pushed (no_tokens)")
+        return {"sent": 0, "reason": "no_tokens"}
+    got = A.send_card(card, targets, provider=provider, post=post, unregister=_push_store().remove_unregistered)
+    log.info("push/send " + json.dumps({"card": card["id"], "kind": card["kind"], "verdict": "voice_receipt",
+                                        "category": got.get("category"), "sent": got["sent"],
+                                        "failed": got["failed"], "results": got["results"]}))
+    return got
 
 
 async def handle_transcripts(request):

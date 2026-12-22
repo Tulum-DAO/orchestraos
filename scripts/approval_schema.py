@@ -274,6 +274,15 @@ def reopen_voice_answer(c, rid, why=None, now_iso=None, ledger_has_card=None):
         return False, f"{rid} was not answered by voice: only a voice answer is reopened (a tap is the person's own)", row
     if is_gate_row(row):
         return False, f"{rid} is a safety-gate card: the gate settled it; it is never reopened", row
+    try:
+        menu = json.loads(row.get("menu") or "null")
+    except (TypeError, ValueError):
+        menu = None
+    menu = menu if isinstance(menu, dict) else {}
+    if row.get("origin") in ("menu_bridge", "headless") or menu.get("source_session") or "bridge" in menu \
+            or str(row.get("op_key") or "").startswith("menu:"):
+        return False, (f"{rid} is a pane-bridged or headless card: no live menu stands behind it now, so a new "
+                       f"answer could not reach the agent the usual way"), row
     if row.get("superseded_by"):
         return False, f"{rid} was superseded by {row['superseded_by']}: that card is the live question", row
     held = ledger_has_card(rid) if ledger_has_card else False
@@ -286,13 +295,22 @@ def reopen_voice_answer(c, rid, why=None, now_iso=None, ledger_has_card=None):
     was = {"from_surface": VOICE_SURFACE, "at": stamp, "answer_was": row.get("answer"),
            "option_n_was": row.get("option_n"), "quote_was": voice_quote(row), "why": why}
     clear = [f"{k}=NULL" for k in _VOICE_REOPEN_CLEAR if k in cols]
+    if "resume_attempts" in cols:
+        clear.append("resume_attempts=0")   # a left-over count would escalate the next answer instead of delivering it
+    vals_extra = []
+    if "expires_at" in cols:
+        # asked anew, so the pending-expiry clock restarts (as on a repush); the TTL is the card's own
+        created, expires = _iso(row.get("created_at")), _iso(row.get("expires_at"))
+        ttl = (expires - created) if created and expires and expires > created else timedelta(hours=EXPIRY_HOURS)
+        clear.append("expires_at=?")
+        vals_extra.append((datetime.now(timezone.utc) + ttl).isoformat())
     res = c.execute(
         f"UPDATE approval_requests SET status='pending', {', '.join(clear)}, "
         f"evidence=json_set(evidence, '$.{VOICE_REOPENED_KEY}', json(?)), "
         "summary=COALESCE(summary, question, '') || ? "
         "WHERE id=? AND status IN ('answered', 'resumed') AND answered_at=? AND answer_surface=?",
-        [json.dumps(was), f"\n\n— RE-OPENED {stamp} by operator (voice answer): {why}", rid,
-         row["answered_at"], VOICE_SURFACE])
+        vals_extra + [json.dumps(was), f"\n\n— RE-OPENED {stamp} by operator (voice answer): {why}", rid,
+                      row["answered_at"], VOICE_SURFACE])
     c.commit()
     if res.rowcount != 1:
         return False, f"{rid} changed under us: not reopened", row
@@ -1349,8 +1367,10 @@ class ApprovalStore:
         """REAL delivery attempt (SLA spec 2026-08-14): counts toward escalation."""
         c = self._conn()
         try:
+            # never on a pending row: a card reopened while its resume was in flight must not wake up stamped as
+            # resumed (its next answer would then skip its first delivery); the author's reopen notice covers the fire
             c.execute("UPDATE approval_requests SET resumed_at=?, last_attempt_at=?, "
-                      "resume_attempts=resume_attempts+1 WHERE id=?",
+                      "resume_attempts=resume_attempts+1 WHERE id=? AND status!='pending'",
                       [_now(), _now(), rid]); c.commit()
         finally:
             c.close()

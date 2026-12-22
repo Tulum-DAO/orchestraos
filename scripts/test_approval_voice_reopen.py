@@ -56,6 +56,8 @@ def cli(data, *argv, as_agent=None):
                       mail=str(data / "mail.jsonl"))
     p = subprocess.run([sys.executable, "-c", code, *argv], env=_env(data), capture_output=True, text=True,
                        timeout=60)
+    if argv and argv[0] == "reopen-voice":
+        return p.returncode, json.loads(p.stdout), p    # WHOLE stdout: the API bridge parses it whole (no banner)
     lines = p.stdout.strip().splitlines()
     return p.returncode, (json.loads(lines[-1]) if lines and lines[-1].startswith("{") else {}), p
 
@@ -228,9 +230,23 @@ class _Req:
         return self._body
 
 
+async def test_the_fleet_bearer_reopens_only_from_the_person_app(data, store, gw, monkeypatch):
+    WG, sent = gw
+    monkeypatch.setattr(WG, "_authorized", lambda r: True)
+    legacy = {"id": "legacy", "label": "fleet", "scopes": ["*"]}
+    rid = voiced(data, store)
+    monkeypatch.setattr(WG, "_person_surface", lambda r: False)
+    r = await WG.handle_approval_reopen(_Req(rid, legacy))
+    assert r.status == 403 and store.get(rid)["status"] in ("answered", "resumed"), "an agent curling the fleet bearer"
+    monkeypatch.setattr(WG, "_person_surface", lambda r: True)
+    r = await WG.handle_approval_reopen(_Req(rid, legacy))
+    assert r.status == 200 and store.get(rid)["status"] == "pending", "the phone/watch app on the fleet bearer"
+
+
 async def test_the_route_reopens_for_a_device_and_refuses_friday(data, store, gw, monkeypatch):
     WG, sent = gw
     monkeypatch.setattr(WG, "_authorized", lambda r: True)
+    monkeypatch.setattr(WG, "_person_surface", lambda r: False)       # a paired device token needs no app signal
     rid = voiced(data, store)
     r = await WG.handle_approval_reopen(_Req(rid, {"id": "f1", "label": "friday", "scopes": ["approve"]}))
     assert r.status == 403 and store.get(rid)["status"] in ("answered", "resumed")
@@ -257,6 +273,10 @@ def test_who_may_reopen(monkeypatch):
     monkeypatch.setattr(A, "runtime_above", lambda pid=None, proc=None: "")
     assert WG._person_caller_refusal(None) is None, "the person's own shell / a service"
     assert WG._person_caller_refusal(lambda: A.Caller((), False, "peer")) is None, "the API bridge's person peer"
+    monkeypatch.setattr(A, "runtime_above", lambda pid=None, proc=None: "claude")
+    assert WG._person_caller_refusal(lambda: A.Caller((), False, "remote")) == "agent_runtime:claude", \
+        "a seat naming a remote --peer is still a seat"
+    monkeypatch.setattr(A, "runtime_above", lambda pid=None, proc=None: "")
     assert WG._person_caller_refusal(lambda: A.Caller(("dev",), False, "peer")) == "agent:dev"
     assert WG._person_caller_refusal(lambda: A.Caller((), True, "peer")).startswith("caller_unknown")
     monkeypatch.setattr(A, "runtime_above", lambda pid=None, proc=None: "codex")
@@ -287,10 +307,10 @@ def test_one_receipt_per_voice_answer_and_none_for_a_tap(data, store, monkeypatc
     import watch_gateway as WG
     import scripts.apns_sender as A          # the module the gateway imports (scripts.* path)
     monkeypatch.setattr(WG, "ApprovalStore", lambda *a, **k: ApprovalStore(db_path=store.db_path))
-    monkeypatch.setattr(A, "load_config", lambda *a, **k: type("C", (), {"problem": lambda self: None})())
     sent = []
-    monkeypatch.setattr(WG, "_push_send_blocking", lambda card, cfg: sent.append(card) or {"sent": 1})
+    monkeypatch.setattr(WG, "_voice_receipt_send", lambda A_, card: sent.append(card) or {"sent": 1})
     monkeypatch.setattr(WG, "_VOICE_RECEIPTS_SENT", set())
+    monkeypatch.setattr(WG, "_VOICE_RECEIPTS_INFLIGHT", set())
     row = _voice_row(store, data)
     WG._voice_receipt_blocking(row["id"])
     WG._voice_receipt_blocking(row["id"])                    # a replayed decide (same ref): no second push
@@ -339,3 +359,92 @@ def test_a_retired_or_discarded_voice_card_is_not_reopened(data, store):
         rc, out, _ = cli(data, "reopen-voice", "--id", rid)
         assert rc == 4 and out["status"] == 423 and "only an answered card" in out["error"], (status, out)
         assert store.get(rid)["status"] == status
+
+
+
+def test_a_receipt_that_reached_nothing_is_tried_again_on_the_next_replay(data, store, monkeypatch):
+    import watch_gateway as WG
+    monkeypatch.setattr(WG, "ApprovalStore", lambda *a, **k: ApprovalStore(db_path=store.db_path))
+    tries = []
+    outcomes = iter([{"sent": 0, "reason": "no_tokens"}, {"sent": 1}, {"sent": 1}])
+    monkeypatch.setattr(WG, "_voice_receipt_send", lambda A_, card: tries.append(card["id"]) or next(outcomes))
+    monkeypatch.setattr(WG, "_VOICE_RECEIPTS_SENT", set())
+    monkeypatch.setattr(WG, "_VOICE_RECEIPTS_INFLIGHT", set())
+    row = _voice_row(store, data)
+    for _ in range(3):
+        WG._voice_receipt_blocking(row["id"])
+    assert tries == [row["id"], row["id"]], "nothing reached: tried again; reached once: never again"
+
+
+def test_the_receipt_is_never_swapped_for_a_burst_summary(monkeypatch):
+    import watch_gateway as WG
+    import scripts.apns_sender as A
+    cfg = type("C", (), {"problem": lambda self: None})()
+    monkeypatch.setattr(A, "load_config", lambda *a, **k: cfg)
+
+    class Cap:
+        def decide(self, now=None):
+            raise AssertionError("the burst cap must not decide a voice receipt")
+    monkeypatch.setattr(WG, "_apns_state", lambda c: ("prov", "post", Cap()))
+    monkeypatch.setattr(WG, "push_targets", lambda: [{"token": "t", "platform": "ios", "env": "prod"}])
+    monkeypatch.setattr(A, "choose_targets", lambda toks: toks)
+    monkeypatch.setattr(WG, "_push_store", lambda: type("S", (), {"remove_unregistered": lambda self, t: None})())
+    got = {}
+
+    def send_card(card, targets, **kw):
+        got["card"] = card
+        return {"sent": 1, "failed": 0, "results": [], "category": card["category"]}
+    monkeypatch.setattr(A, "send_card", send_card)
+    out = WG._voice_receipt_send(A, {"id": "apr_r", "kind": "voice_receipt", "category": A.CATEGORY_VOICE_RECEIPT})
+    assert out["sent"] == 1 and got["card"]["category"] == "card.voice_receipt"
+
+
+def test_a_reopen_resets_the_resume_count(data, store):
+    rid = voiced(data, store)
+    c = sqlite3.connect(store.db_path)
+    c.execute("UPDATE approval_requests SET resume_attempts=4 WHERE id=?", [rid])
+    c.commit()
+    c.close()
+    assert cli(data, "reopen-voice", "--id", rid)[0] == 0
+    assert store.get(rid)["resume_attempts"] == 0, "a left-over count would escalate the next answer"
+
+
+
+def test_an_agent_seat_naming_a_remote_peer_cannot_reopen(data, store):
+    rid = voiced(data, store)
+    rc, out, _ = cli(data, "reopen-voice", "--id", rid, "--peer", "8.8.8.8:1:1", as_agent="dev")
+    assert rc == 4 and out["status"] == 403 and out["why"] == "agent:dev"
+
+
+def test_a_reopen_restarts_the_expiry_clock(data, store):
+    rid = voiced(data, store)
+    c = sqlite3.connect(store.db_path)
+    c.execute("UPDATE approval_requests SET created_at='2026-01-01T00:00:00+00:00', "
+              "expires_at='2026-01-02T00:00:00+00:00' WHERE id=?", [rid])
+    c.commit()
+    c.close()
+    assert cli(data, "reopen-voice", "--id", rid)[0] == 0
+    from datetime import datetime, timezone, timedelta
+    exp = datetime.fromisoformat(store.get(rid)["expires_at"])
+    assert exp > datetime.now(timezone.utc) + timedelta(hours=23), "the card's own 24 h TTL, from now"
+
+
+def test_a_pane_bridged_menu_is_not_reopened(store):
+    c = sqlite3.connect(store.db_path)
+    c.row_factory = sqlite3.Row
+    rid = store.create("dev", "Q?", "pane", options=["Yes", "No"])
+    now = AS._now()
+    c.execute("UPDATE approval_requests SET status='answered', answer='approve', answered_at=?, origin='menu_bridge', "
+              "answer_surface='friday_voice', evidence=? WHERE id=?",
+              [now, json.dumps({AS.VOICE_EVIDENCE_KEY: {"quote": "yes", "at": now}}), rid])
+    c.commit()
+    ok, reason, _ = AS.reopen_voice_answer(c, rid)
+    assert not ok and "pane-bridged" in reason
+
+
+def test_a_resume_that_lands_after_the_reopen_does_not_stamp_the_card(data, store):
+    rid = voiced(data, store)
+    assert cli(data, "reopen-voice", "--id", rid)[0] == 0
+    store.mark_resumed_fired(rid)                       # the watchdog's fire that was already in flight
+    row = store.get(rid)
+    assert row["status"] == "pending" and row["resumed_at"] is None and row["resume_attempts"] == 0

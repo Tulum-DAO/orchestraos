@@ -1121,7 +1121,7 @@ def main(argv=None):
         # A card the register peer (friday) answered by voice goes back to pending and its author is told to undo
         # what it started. The person's act: the API bridge passes his session's --peer, and any agent caller (an id
         # or a runtime in the chain) is refused in watch_gateway.voice_reopen.
-        import watch_gateway as _wg
+        _wg = _import_gateway()            # its import banners must not reach stdout: the API bridge parses it whole
         out = _wg.voice_reopen(store, args.id, args.why, caller=lambda: _peer_caller(args))
         print(json.dumps({k: v for k, v in out.items()}, default=str))
         return 0 if out.get("ok") else 4
