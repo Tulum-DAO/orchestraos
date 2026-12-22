@@ -214,15 +214,35 @@ def test_the_client_is_the_forwarded_address_only_behind_a_loopback_proxy(lab):
     assert gw._pair_client(req) == "100.64.0.7", "a direct caller cannot pick its own key with a header"
 
 
-def test_code_files_are_named_by_digest_and_an_old_raw_name_still_redeems(lab):
+def test_code_files_are_named_by_digest_and_a_file_name_is_never_a_code(lab):
     store = DP.pairing()
     code, _ = store.mint_deferred(BASE, DP.ADMIN_PHONE_LABEL, DP.ADMIN_PHONE_SCOPES, DP.MINTED_BY)
-    names = [p.name for p in (lab / "state" / "pairing").glob("*.json")]
-    assert names and all(code not in n for n in names) and all(len(n) == len("x" * 64 + ".json") for n in names)
-    legacy = lab / "state" / "pairing" / "oldstyleCode123.json"
-    legacy.write_text(json.dumps({"base_url": BASE, "token": "t", "expires_at": time.time() + 60}))
-    assert store.redeem("oldstyleCode123") == {"base_url": BASE, "token": "t"}
-    assert not legacy.exists()
+    files = list((lab / "state" / "pairing").glob("*.json"))
+    assert files and all(code not in p.name for p in files) and all(len(p.stem) == 64 for p in files)
+    assert store.redeem(files[0].stem) is None, "whoever can list the folder cannot redeem by the file's name"
+    assert files[0].exists() and phones(lab) == []
+    assert store.redeem(code)["mint"]["label"] == DP.ADMIN_PHONE_LABEL
+
+
+def test_the_fleet_bearer_upgrade_route_cannot_touch_the_admin_phone(lab, monkeypatch):
+    gw = _gateway()
+    store = DeviceStore(lab / "state" / "devices")
+    monkeypatch.setattr(gw, "_device_store", lambda: store, raising=False)
+    did, token = store.mint(DP.ADMIN_PHONE_LABEL, DP.ADMIN_PHONE_SCOPES, minted_by=DP.MINTED_BY)
+    req = _PostReq({"label": DP.ADMIN_PHONE_LABEL, "scopes": ["read"]})
+    req.get = lambda k, d=None: {"id": "legacy", "label": "legacy-fleet-token", "scopes": ["*"]} if k == "principal" else d
+    r = asyncio.run(gw.handle_device_upgrade(req))
+    assert r.status == 403 and "admin phone" in json.loads(r.body.decode())["error"]
+    assert store.resolve(token) is not None, "not revoked"
+    assert [d["id"] for d in phones(lab)] == [did]
+
+
+def test_a_read_only_device_named_like_the_phone_blocks_nothing(lab):
+    DeviceStore(lab / "state" / "devices").mint(DP.ADMIN_PHONE_LABEL, ["read"], minted_by="cli")
+    out = DP.admin_code("owner@example.com")
+    assert out["status"] == 200
+    token, why = DP.redeem_mint(DP.pairing().redeem(code_of(out)))
+    assert token and why is None
 
 
 def test_a_receipt_in_plain_words_on_redeem_and_on_revoke_never_the_code_or_token(lab, monkeypatch):

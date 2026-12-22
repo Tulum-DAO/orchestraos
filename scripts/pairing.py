@@ -49,10 +49,6 @@ class PairingStore:
             return None
         return self.dir / f"{hashlib.sha256(safe.encode()).hexdigest()}.json"
 
-    def _legacy_path(self, code):
-        # a code written before files were named by digest (an `orchestra pair` from an older install, still live)
-        safe = "".join(ch for ch in str(code) if ch.isalnum() or ch in "-_")
-        return self.dir / f"{safe}.json" if safe else None
 
     def mint(self, base_url, token):
         """Create a code that can be exchanged ONCE for {base_url, token}."""
@@ -104,15 +100,9 @@ class PairingStore:
         if path is None:
             return None
         try:
-            raw = path.read_text()
+            raw = path.read_text()      # by digest only: a file's NAME is never a code (no raw-name fallback)
         except OSError:
-            path = self._legacy_path(parsed["code"])
-            try:
-                raw = path.read_text() if path is not None else None
-            except OSError:
-                raw = None
-            if raw is None:
-                return None
+            return None
         # Unlink FIRST: a concurrent second exchange must lose, even if what follows throws.
         try:
             path.unlink()

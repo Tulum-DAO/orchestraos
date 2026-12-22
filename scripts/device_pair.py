@@ -77,7 +77,9 @@ def _label_lock():
 
 
 def _live_phone(store):
-    return [r for r in store.list() if str(r.get("label") or "").strip() == ADMIN_PHONE_LABEL and not r.get("revoked_at")]
+    """The live ADMIN phone: the label AND the admin scope (a read-only device someone else named alike blocks nothing)."""
+    return [r for r in store.list() if str(r.get("label") or "").strip() == ADMIN_PHONE_LABEL
+            and not r.get("revoked_at") and "admin" in (r.get("scopes") or [])]
 
 
 def _person_refusal(caller):

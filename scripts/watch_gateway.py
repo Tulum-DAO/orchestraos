@@ -14814,6 +14814,12 @@ async def handle_device_upgrade(request):
     if not ok:
         return _json({"ok": False, "error": why}, status=403)
     from scripts.device_tokens import PEER_LABELS, ScopeError
+    from scripts.device_pair import ADMIN_PHONE_LABEL
+    if label == ADMIN_PHONE_LABEL:
+        # The owner's admin phone is paired and revoked from their own web session only (scripts/device_pair.py): an
+        # upgrade would revoke it with no person check, no audit and no receipt. Refused BEFORE any revoke.
+        return _json({"ok": False, "error": f"{label!r} is the owner's admin phone: pair it from the dashboard"},
+                     status=403)
     if label in PEER_LABELS:
         # A peer label names one device minted on the host; an upgrade would revoke it and mint a token that cannot
         # call the peer's routes. Refused BEFORE any revoke.
