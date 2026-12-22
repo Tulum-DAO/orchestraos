@@ -113,6 +113,31 @@ def test_W2_a_tail_that_starts_mid_queue_never_reads_a_still_queued_message_as_s
     assert G._steer_watch_tick() == [] and not SS.get(G.ORCH_DIR, mid).get("sent_at")
 
 
+def test_W2_a_queued_row_the_tail_never_saw_makes_the_screen_untrusted(box, monkeypatch, tmp_path):
+    # review r1: an older message enqueued before the rows read is still drawn; the tail's dequeue may be its, so
+    # "ours went" cannot be told from these rows: nothing is marked
+    mid = _steered()
+    _seat(monkeypatch, tmp_path, queued_pane("an older message the tail never saw"), [enq(WORDS), deq()])
+    assert G._steer_watch_tick() == [] and not SS.get(G.ORCH_DIR, mid).get("sent_at")
+
+
+def test_W2_a_screen_that_still_cannot_say_is_looked_at_less_often(box, monkeypatch, tmp_path):
+    _steered()
+    _seat(monkeypatch, tmp_path, MENU_SCREEN, [enq(WORDS), rem(WORDS)])
+    looks = []
+    real = G._steer_screen_agrees
+    monkeypatch.setattr(G, "_steer_screen_agrees", lambda *a: looks.append(1) or real(*a))
+    t, gaps = time.time(), []
+    G._steer_watch_tick(now=t)
+    for _ in range(5):
+        gap = G._steer_watch_seen["seat"]["wait"]
+        gaps.append(gap)
+        assert G._steer_watch_tick(now=t + gap - 0.5) == [] and len(looks) == len(gaps), "not due yet"
+        t += gap + 0.1
+        G._steer_watch_tick(now=t)
+    assert gaps == [5.0, 10.0, 20.0, 40.0, 60.0] and len(looks) == 6
+
+
 def test_W2_the_same_words_queued_twice_in_the_window_are_left_alone(box, monkeypatch, tmp_path):
     _steered()
     _seat(monkeypatch, tmp_path, queued_pane(hint=False), [enq(WORDS), enq(WORDS), rem(WORDS), rem(WORDS)])

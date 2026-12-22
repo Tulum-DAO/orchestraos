@@ -9851,16 +9851,17 @@ async def handle_agent_send_now(request):
 STEER_WATCH_S = 2.0
 #: A row older than this is not looked for any more (it keeps its chip until a send-now or the day-old prune).
 STEER_WATCH_MAX_AGE_S = 30 * 60
-#: How much of the transcript's end the watcher reads (queue rows are recent; an enqueue older than this is not found,
-#: and its row is left unsent: closed, never a guess).
-STEER_WATCH_TAIL_BYTES = 2 * 1024 * 1024
+#: How much of the transcript's end the watcher reads: send-now's own tail (claude_queue.TAIL_BYTES), so the two never
+#: disagree about what a tail shows. An enqueue older than this is not found, and its row is left unsent (closed, never a
+#: guess). A full read happens only when a queue row lands or a screen retry is due.
+STEER_WATCH_TAIL_BYTES = 8 * 1024 * 1024
 #: Deliveries kept in memory, and how far back a reader is shown.
 STEER_DELIVERED_KEEP_S = 600
 STEER_DELIVERED_SHOW_S = 120
 
 _steer_delivered = {"seq": 0, "items": []}       # items: {seq, session, message_id, at}
 _steer_delivered_lock = _threading.Lock()
-#: session -> the last read that marked nothing: {path, end (a row boundary), ids, retry_at}.
+#: session -> the last read that marked nothing: {path, end (a row boundary), ids, retry_at, wait (the retry gap)}.
 _steer_watch_seen = {}
 
 
@@ -9943,8 +9944,11 @@ def _steer_new_queue_rows(path, start, size):
 
 
 #: A screen that could not be trusted (a dialog over the queue, a row cut short) or that still draws a message the
-#: transcript says went (it redraws a moment after the row is written) is looked at again this soon.
+#: transcript says went (it redraws a moment after the row is written) is looked at again this soon, then twice as long
+#: after each look that still cannot say, up to STEER_SCREEN_RETRY_MAX_S (a dialog left open for half an hour is not
+#: a full transcript read every few seconds).
 STEER_SCREEN_RETRY_S = 5.0
+STEER_SCREEN_RETRY_MAX_S = 60.0
 
 
 def _steer_watch_tick(now=None):
@@ -9989,15 +9993,18 @@ def _steer_watch_tick(now=None):
             pic = Q.find(tx, r.get("text") or "", since=at - SEND_NOW_SINCE_SLACK_S, until=at + SEND_NOW_UNTIL_SLACK_S)
             if pic["matches"] == 1 and pic["item"] and Q.left_as_delivery(pic["item"]):
                 gone.append(r)
-        retry_at = None
+        retry_at, wait = None, None
         if gone:
             still_open = [it for it in Q.queue_items(tx) if it["left"] is None and it["kind"] == "person"]
             agreed = _steer_screen_agrees(session, gone, still_open)
             if agreed is None or len(agreed) < len(gone):
-                retry_at = now + STEER_SCREEN_RETRY_S   # the screen may not have redrawn yet: look again soon
+                # the screen may not have redrawn yet: look again soon, and less often while it still cannot say
+                same = prev and prev["path"] == str(path) and prev["ids"] == ids and prev.get("wait")
+                wait = min(prev["wait"] * 2, STEER_SCREEN_RETRY_MAX_S) if same else STEER_SCREEN_RETRY_S
+                retry_at = now + wait
             gone = agreed or []
         if not gone:
-            _steer_watch_seen[session] = {"path": str(path), "end": end, "ids": ids, "retry_at": retry_at}
+            _steer_watch_seen[session] = {"path": str(path), "end": end, "ids": ids, "retry_at": retry_at, "wait": wait}
             continue
         mids = [r["id"] for r in gone]
         try:
