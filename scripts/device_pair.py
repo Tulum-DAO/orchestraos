@@ -103,6 +103,41 @@ def _base_url():
     return public_url.resolve(config_value=config_value, gateway_port=port)
 
 
+def _when(t=None):
+    """Now (or t) in the operator's zone, labelled ("Tue 22 Dec 10:42 ET"); the host's local time if no zone."""
+    from datetime import datetime
+    t = time.time() if t is None else t
+    try:
+        from zoneinfo import ZoneInfo
+        import limit_event
+        tz, label = limit_event.operator_zone()
+        return datetime.fromtimestamp(t, ZoneInfo(tz)).strftime("%a %d %b %H:%M ") + label
+    except Exception:  # noqa: BLE001
+        d = datetime.fromtimestamp(t).astimezone()
+        return d.strftime("%a %d %b %H:%M ") + (d.strftime("%Z") or "local")
+
+
+def paired_text():
+    return (f"A new admin phone was paired at {_when()}. Not you? Revoke it in the dashboard: "
+            "Settings > Server > Devices.")
+
+
+def revoked_text(label):
+    return (f"A device ({label}) was revoked at {_when()}. Not you? Check Settings > Server > Devices "
+            "on the dashboard.")
+
+
+def receipt(text):
+    """The gateway's device_receipt, from this process (the API's revoke runs here, not in the gateway)."""
+    saved = sys.stdout
+    try:
+        sys.stdout = sys.stderr
+        import watch_gateway as wg
+    finally:
+        sys.stdout = saved
+    return wg.device_receipt(text)
+
+
 def admin_code(login, caller=None):
     """{status, ...}: 200 {pair_token, expires_at, label, scopes} | 403 not a person | 409 a live phone or code |
     503 no address a phone can reach."""
@@ -170,6 +205,10 @@ def revoke(device_id, login, caller=None):
     if not devices().revoke(device_id):
         return {"ok": False, "status": 409, "error": "Already revoked."}
     audit("revoke", device_id=device_id, label=rec.get("label"), login=login)
+    try:
+        receipt(revoked_text(rec.get("label")))
+    except Exception:  # noqa: BLE001 — the revoke is done; the receipt is best effort
+        pass
     return {"ok": True, "status": 200, "id": device_id, "revoked": True}
 
 

@@ -11957,6 +11957,34 @@ def _voice_receipt_send(A, card) -> dict:
     return got
 
 
+def device_receipt(text) -> dict:
+    """A plain-words security receipt to the owner's paired devices (gm msg_63d4be01): an admin phone was paired, or a
+    device revoked. No code, no token and no action buttons; it never raises (the act it reports is already done)."""
+    try:
+        import time as _time
+        import scripts.apns_sender as A
+        cfg = A.load_config()
+        problem = cfg.problem()
+        if problem:
+            log.info(f"device receipt: not pushed ({problem})")
+            return {"sent": 0, "reason": problem}
+        provider, post, _cap = _apns_state(cfg)
+        targets = A.choose_targets(push_targets())
+        if not targets:
+            log.info("device receipt: not pushed (no_tokens)")
+            return {"sent": 0, "reason": "no_tokens"}
+        payload = {"aps": {"alert": {"title": "Orchestra", "body": str(text)}, "sound": "default",
+                           "thread-id": "orchestra-devices"}, "deep_link": "orchestra://settings"}
+        got = A.send_payload(payload, f"device-{int(_time.time() * 1000)}", targets, provider=provider, post=post,
+                             unregister=_push_store().remove_unregistered)
+        log.info("push/send " + json.dumps({"verdict": "device_receipt", "sent": got["sent"], "failed": got["failed"],
+                                            "results": got["results"]}))
+        return got
+    except Exception as e:  # noqa: BLE001
+        log.warning(f"device receipt: failed: {type(e).__name__}")
+        return {"sent": 0, "reason": type(e).__name__}
+
+
 async def handle_transcripts(request):
     q = request.query
     api = _transcripts_api()
@@ -14881,6 +14909,7 @@ async def handle_pair_exchange(request):
         if not token:
             return _json({"ok": False, "error": why}, status=409 if why != "pairing failed" else 400)
         got = {"base_url": got.get("base_url"), "token": token}
+        asyncio.get_event_loop().run_in_executor(None, device_receipt, device_pair.paired_text())   # best effort
     log.info("pair/exchange: a pairing code was redeemed")   # never log the code or token
     # Redeeming is the device's first use: mark it seen, so a newer code for the same device never
     # treats a phone that just paired (and has not called anything else yet) as unused.

@@ -223,3 +223,80 @@ def test_code_files_are_named_by_digest_and_an_old_raw_name_still_redeems(lab):
     legacy.write_text(json.dumps({"base_url": BASE, "token": "t", "expires_at": time.time() + 60}))
     assert store.redeem("oldstyleCode123") == {"base_url": BASE, "token": "t"}
     assert not legacy.exists()
+
+
+def test_a_receipt_in_plain_words_on_redeem_and_on_revoke_never_the_code_or_token(lab, monkeypatch):
+    (lab / "state").mkdir(exist_ok=True)
+    (lab / "state" / "shaw-location.json").write_text('{"tz": "America/New_York", "label": "ET"}')
+    monkeypatch.delenv("ORCHESTRA_OPERATOR_TZ", raising=False)
+    monkeypatch.delenv("ORCHESTRA_OPERATOR_LOCATION_FILE", raising=False)
+    gw = _gateway()
+    sent = []
+    monkeypatch.setattr(gw, "_pairing_store", DP.pairing, raising=False)
+    monkeypatch.setattr(gw, "_pair_failures", {}, raising=False)
+    monkeypatch.setattr(gw, "device_receipt", lambda text: sent.append(text) or {"sent": 1}, raising=False)
+    out = DP.admin_code("owner@example.com")
+    r = asyncio.run(gw.handle_pair_exchange(_PostReq({"code": out["pair_token"]})))
+    token = json.loads(r.body.decode())["token"]
+    assert len(sent) == 1 and sent[0].startswith("A new admin phone was paired at ") and " ET." in sent[0], sent
+    revoked = []
+    monkeypatch.setattr(DP, "receipt", lambda text: revoked.append(text))
+    did = phones(lab)[0]["id"]
+    assert DP.revoke(did, "owner@example.com")["status"] == 200
+    assert len(revoked) == 1 and DP.ADMIN_PHONE_LABEL in revoked[0] and " ET." in revoked[0], revoked
+    for text in sent + revoked:
+        assert token not in text and code_of(out) not in text and out["pair_token"] not in text
+
+
+def test_a_failed_receipt_never_fails_the_revoke(lab, monkeypatch):
+    did, _ = DeviceStore(lab / "state" / "devices").mint("tablet", ["read"])
+    monkeypatch.setattr(DP, "receipt", lambda text: 1 / 0)
+    assert DP.revoke(did, "owner@example.com")["status"] == 200
+
+
+def test_device_receipt_says_why_nothing_went_out_and_never_raises(lab, monkeypatch):
+    gw = _gateway()
+    import scripts.apns_sender as A
+
+    class _Cfg:
+        def problem(self):
+            return "not_configured"
+    monkeypatch.setattr(A, "load_config", lambda: _Cfg())
+    assert gw.device_receipt("x") == {"sent": 0, "reason": "not_configured"}
+    monkeypatch.setattr(A, "load_config", lambda: 1 / 0)
+    assert gw.device_receipt("x")["sent"] == 0
+
+
+# The CLI with answer_caller's chain readers replaced (as #976's reopen-voice tests do): as the API service (no agent)
+# or as an agent seat, whatever seat runs pytest. Everything below it is the REAL refusal path.
+_AS_CALLER = ("import sys, runpy; sys.path.insert(0, {here!r}); import answer_caller as A; "
+              "A.self_caller = lambda: A.Caller({agents!r}, False, 'test'); "
+              "A.runtime_above = lambda pid=None, proc=None: {runtime!r}; "
+              "sys.argv = [{cli!r}] + sys.argv[1:]; runpy.run_path({cli!r}, run_name='__main__')")
+
+
+def _cli(lab, *argv, agents=(), runtime=""):
+    import os
+    import subprocess
+    import sys
+    here = str(ROOT / "scripts")
+    code = _AS_CALLER.format(here=here, cli=str(ROOT / "scripts" / "device_pair.py"), agents=tuple(agents),
+                             runtime=runtime)
+    env = {k: v for k, v in os.environ.items() if k not in ("ORCHESTRA_AGENT_ID", "TMUX_PANE")}
+    env.update(ORCHESTRA_DIR=str(lab), ORCHESTRA_PUBLIC_URL=BASE)
+    p = subprocess.run([sys.executable, "-c", code, *argv], env=env, capture_output=True, text=True, timeout=60)
+    return p.returncode, json.loads(p.stdout)
+
+
+def test_a_real_agent_chain_can_neither_mint_nor_revoke(lab):
+    did, token = DeviceStore(lab / "state" / "devices").mint("tablet", ["read"])
+    for agents, runtime, why in ((("dev",), "", "agent:dev"), ((), "claude", "agent_runtime:claude")):
+        rc, out = _cli(lab, "admin-code", "--login=x", agents=agents, runtime=runtime)
+        assert rc == 4 and out["status"] == 403 and out["why"] == why, out
+        rc, out = _cli(lab, "revoke", "--id", did, "--login=x", agents=agents, runtime=runtime)
+        assert rc == 4 and out["status"] == 403 and out["why"] == why, out
+    assert DeviceStore(lab / "state" / "devices").resolve(token) is not None
+    rc, out = _cli(lab, "admin-code", "--login=x", "--peer", "unknown")
+    assert rc == 4 and out["why"].startswith("caller_unknown"), "an unreadable peer is never a person"
+    rc, out = _cli(lab, "revoke", "--id", did, "--login=x")
+    assert rc == 0 and out["revoked"] is True, "the API service itself, with no agent anywhere"
