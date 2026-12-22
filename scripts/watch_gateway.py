@@ -13261,12 +13261,18 @@ async def handle_arturo_assistant_name(request):
 
 #: The API caps a page cursor at this many characters (chat-transcript.ts); the gateway passes no more.
 TRANSCRIPT_CURSOR_MAX = 300
+#: audience=user walks back the API's pages until it holds `limit` messages, at most this many pages and this long
+#: (gm 2026-12-22: the wrist must not page through screens of folded work one request at a time). Each page asked of
+#: the API is this many items: tool-heavy seats hold about one message per hundred items.
+TRANSCRIPT_USER_MAX_PAGES = 5
+TRANSCRIPT_USER_BUDGET_S = 2.0
+TRANSCRIPT_USER_PAGE_ITEMS = 300
 
 
 def _user_audience_only(body):
     """The page with every item the chat folds away (audience "agent": tool calls and results, thinking, the turns
     mail or a hook opened) left out of items and render_items. has_older and oldest_id stay the API's, so the next
-    page is read from the same cursor: a page can come back short or empty while older pages still hold messages."""
+    page is read from the same cursor."""
     if not isinstance(body, dict):
         return body
     out = dict(body)
@@ -13276,13 +13282,29 @@ def _user_audience_only(body):
     return out
 
 
+def _user_pages_merged(pages):
+    """Pages read newest first (each already _user_audience_only), as one page in time order: the newest page's
+    fields, every page's items and render_items oldest first, and the OLDEST page's has_older + oldest_id, so the next
+    request reads from where this walk stopped (nothing skipped, nothing repeated)."""
+    out = dict(pages[0])
+    for key in ("items", "render_items"):
+        if any(isinstance(p.get(key), list) for p in pages):
+            out[key] = [it for p in reversed(pages) for it in (p.get(key) if isinstance(p.get(key), list) else [])]
+    out["has_older"], out["oldest_id"] = pages[-1].get("has_older"), pages[-1].get("oldest_id")
+    return out
+
+
 async def handle_transcript(request):
     """GET /transcript?agent=&limit=&before=&audience= — thin proxy to the web API's committed
     transcript router (api/src/routes/chat-transcript.ts), so iOS renders the
     SAME chat grammar as web from the funnel without a second implementation.
     before=<oldest_id of the page shown> reads the next older page (the API pages: has_older + oldest_id).
-    audience=user leaves out what the chat folds away (_user_audience_only), so a small client (the watch) gets
-    the conversation in a small body. Without either, the answer is exactly the API's newest page, as before."""
+    audience=user answers the conversation only (_user_audience_only), walking back the API's pages until it holds
+    `limit` messages, the start of the chat, or TRANSCRIPT_USER_MAX_PAGES / TRANSCRIPT_USER_BUDGET_S, whichever comes
+    first; its has_older + oldest_id are where the walk stopped. A short or empty answer with has_older true means the
+    cap was hit. Without either parameter, the answer is exactly the API's newest page, as before."""
+    import asyncio
+    import time as _time
     if not _authorized(request):
         return _json({"ok": False, "error": "unauthorized"}, status=401)
     agent = request.query.get("agent", "").strip()
@@ -13292,19 +13314,48 @@ async def handle_transcript(request):
         limit = max(1, min(500, int(request.query.get("limit", 120))))
     except (TypeError, ValueError):
         limit = 120
-    params = {"limit": str(limit)}
-    before = request.query.get("before", "")
-    if before:
-        params["before"] = before[:TRANSCRIPT_CURSOR_MAX]
+    before = request.query.get("before", "")[:TRANSCRIPT_CURSOR_MAX]
     user_only = request.query.get("audience", "") == "user"
     import aiohttp
+    url = f"{API_URL}/api/agents/{agent}/transcript"
     try:
         async with aiohttp.ClientSession() as s:
-            async with s.get(f"{API_URL}/api/agents/{agent}/transcript",
-                             params=params,
-                             timeout=aiohttp.ClientTimeout(total=15)) as r:
-                body = await r.json(content_type=None)
-                return _json(_user_audience_only(body) if user_only and r.status == 200 else body, status=r.status)
+            if not user_only:
+                params = {"limit": str(limit), **({"before": before} if before else {})}
+                async with s.get(url, params=params, timeout=aiohttp.ClientTimeout(total=15)) as r:
+                    body = await r.json(content_type=None)
+                    return _json(body, status=r.status)
+            loop = asyncio.get_event_loop()
+            deadline = _time.monotonic() + TRANSCRIPT_USER_BUDGET_S
+            pages, cursor, n = [], before, 0
+            while len(pages) < TRANSCRIPT_USER_MAX_PAGES:
+                params = {"limit": str(TRANSCRIPT_USER_PAGE_ITEMS), **({"before": cursor} if cursor else {})}
+                left = deadline - _time.monotonic()
+                if pages and left <= 0:
+                    break
+                try:
+                    # The first page waits as long as today's proxy; a later one only within the budget.
+                    async with s.get(url, params=params,
+                                     timeout=aiohttp.ClientTimeout(total=15 if not pages else left)) as r:
+                        raw = await r.read()
+                        status = r.status
+                except (asyncio.TimeoutError, aiohttp.ClientError):
+                    if not pages:
+                        raise
+                    break                       # what was read so far, with its own cursor
+                # A full page is large (hundreds of KB): parsed off the event loop.
+                body = await loop.run_in_executor(None, lambda b=raw: json.loads(b or b"null"))
+                if status != 200 or not isinstance(body, dict):
+                    if not pages:
+                        return _json(body, status=status)
+                    break
+                page = _user_audience_only(body)
+                pages.append(page)
+                n += len(page.get("items") or [])
+                cursor = body.get("oldest_id")
+                if n >= limit or not body.get("has_older") or not cursor or body.get("error"):
+                    break
+            return _json(_user_pages_merged(pages))
     except Exception as e:  # noqa: BLE001 — surface cleanly to the app
         return _json({"ok": False, "error": f"api unreachable: {e}"}, status=502)
 

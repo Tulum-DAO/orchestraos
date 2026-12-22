@@ -5,12 +5,15 @@
   A1  audience=user leaves out every item and render_item the chat folds away (audience "agent") and keeps
       has_older / oldest_id, so the next page reads from the same cursor
   D1  without audience=user (or with any other value) the body is the API's, byte for byte as today
+  W1  audience=user walks back the API's pages until it holds `limit` messages, the start of the chat, or the page /
+      time cap, and answers in time order with the cursor where the walk stopped (gm: no wrist chatter)
   E1  an API error passes through unfiltered; the route still needs a token and an agent
 
 A fake API on a real socket stands in for api/src/routes/chat-transcript.ts.
 """
 import asyncio
 import json
+import time
 
 import pytest
 from aiohttp import web
@@ -41,10 +44,15 @@ PAGE = {
 @pytest.fixture
 def api(monkeypatch):
     """A fake API: records each query, answers PAGE (or what the test sets)."""
-    seen, answer = [], {"status": 200, "body": PAGE}
+    seen, answer = [], {"status": 200, "body": PAGE, "pages": None}
 
     async def transcript(request):
         seen.append({"agent": request.match_info["id"], **dict(request.query)})
+        if answer["pages"] is not None:                 # {cursor or "": (status, body, delay_s)}
+            status, body, delay = answer["pages"][request.query.get("before", "")]
+            if delay:
+                await asyncio.sleep(delay)
+            return web.json_response(body, status=status)
         return web.json_response(answer["body"], status=answer["status"])
 
     def make_app():                                     # one per call: an app is bound to the loop that ran it
@@ -95,7 +103,7 @@ def test_P1_a_cursor_with_url_characters_arrives_intact(box, api):
 
 # ------------------------------------------------------------------ A1: the conversation only
 def test_A1_audience_user_keeps_the_conversation_and_the_cursor(box, api):
-    status, body, _ = _get(box, api, {"agent": "gm", "audience": "user"})
+    status, body, _ = _get(box, api, {"agent": "gm", "audience": "user", "limit": "3"})
     assert status == 200
     assert [i["uuid"] for i in body["items"]] == ["u1", "u6", "u7", "u8"]
     assert [r["kind"] for r in body["render_items"]] == ["user", "assistant"]
@@ -104,19 +112,82 @@ def test_A1_audience_user_keeps_the_conversation_and_the_cursor(box, api):
         {k: v for k, v in PAGE.items() if k not in ("items", "render_items")}
 
 
-def test_A1_audience_is_never_sent_to_the_api(box, api):
-    _get(box, api, {"agent": "gm", "audience": "user", "before": "c"})
-    assert api[0] == [{"agent": "gm", "limit": "120", "before": "c"}]
+def test_A1_audience_is_never_sent_to_the_api_and_pages_are_read_whole(box, api):
+    api[1]["body"] = {**PAGE, "has_older": False}
+    _get(box, api, {"agent": "gm", "audience": "user", "before": "c", "limit": "2"})
+    assert api[0] == [{"agent": "gm", "limit": str(G.TRANSCRIPT_USER_PAGE_ITEMS), "before": "c"}]
 
 
-def test_A1_a_page_of_work_only_comes_back_empty_with_older_pages_named(box, api):
-    api[1]["body"] = {**PAGE, "items": [i for i in PAGE["items"] if i.get("audience") == "agent"], "render_items": []}
-    status, body, _ = _get(box, api, {"agent": "gm", "audience": "user"})
-    assert status == 200 and body["items"] == [] and body["has_older"] is True and body["oldest_id"] == "a35b~@75"
+# ------------------------------------------------------------------ W1: the server walks back for the wrist
+def _page(n, older, cursor, users=1, work=3):
+    """API page n: `work` folded items then `users` messages, oldest first; its oldest_id names page n+1."""
+    items = [{"uuid": f"p{n}w{k}", "audience": "agent", "kind": "tool_use"} for k in range(work)]
+    items += [{"uuid": f"p{n}u{k}", "audience": "user", "kind": "text"} for k in range(users)]
+    return {"agent_id": "gm", "page": n, "has_older": older, "oldest_id": cursor, "items": items,
+            "render_items": [{"kind": "tool", "audience": "agent"}] + [{"kind": f"r{n}", "audience": "user"}]}
+
+
+def _chain(api, n, last_older=True, users=1, override=None):
+    pages = {}
+    for k in range(n):
+        older = k < n - 1 or last_older
+        pages["" if k == 0 else f"c{k}"] = (200, _page(k, older, f"c{k + 1}" if older else None, users), 0)
+    pages.update(override or {})
+    api[1]["pages"] = pages
+
+
+def test_W1_it_walks_back_until_it_holds_limit_messages(box, api):
+    _chain(api, 8)
+    status, body, seen = _get(box, api, {"agent": "gm", "audience": "user", "limit": "3"})
+    assert status == 200 and len(seen) == 3 and [q.get("before", "") for q in seen] == ["", "c1", "c2"]
+    assert [i["uuid"] for i in body["items"]] == ["p2u0", "p1u0", "p0u0"], "time order: the oldest page first"
+    assert [r["kind"] for r in body["render_items"]] == ["r2", "r1", "r0"]
+    assert body["has_older"] is True and body["oldest_id"] == "c3", "the next request starts where the walk stopped"
+    assert body["page"] == 0, "the newest page's other fields"
+
+
+def test_W1_a_page_that_already_holds_limit_is_one_call(box, api):
+    _chain(api, 8, users=5)
+    _, body, seen = _get(box, api, {"agent": "gm", "audience": "user", "limit": "3"})
+    assert len(seen) == 1 and len(body["items"]) == 5 and body["oldest_id"] == "c1"
+
+
+def test_W1_the_start_of_the_chat_ends_the_walk(box, api):
+    _chain(api, 2, last_older=False)
+    _, body, seen = _get(box, api, {"agent": "gm", "audience": "user", "limit": "50"})
+    assert len(seen) == 2 and len(body["items"]) == 2 and body["has_older"] is False and body["oldest_id"] is None
+
+
+def test_W1_at_most_max_pages(box, api):
+    _chain(api, 20, users=0)
+    _, body, seen = _get(box, api, {"agent": "gm", "audience": "user", "limit": "3"})
+    assert len(seen) == G.TRANSCRIPT_USER_MAX_PAGES
+    assert body["items"] == [] and body["has_older"] is True and body["oldest_id"] == f"c{G.TRANSCRIPT_USER_MAX_PAGES}"
+
+
+def test_W1_a_later_page_past_the_budget_returns_what_was_read(box, api, monkeypatch):
+    monkeypatch.setattr(G, "TRANSCRIPT_USER_BUDGET_S", 0.4)
+    _chain(api, 4, users=0, override={"c2": (200, _page(2, True, "c3"), 2.0)})
+    t0 = time.monotonic()
+    status, body, seen = _get(box, api, {"agent": "gm", "audience": "user", "limit": "3"})
+    assert status == 200 and time.monotonic() - t0 < 1.8
+    assert body["oldest_id"] == "c2", "the cursor of the last page read: page 2 is read next time"
+
+
+def test_W1_a_later_page_that_fails_returns_what_was_read(box, api):
+    _chain(api, 4, override={"c1": (500, {"error": "boom"}, 0)})
+    status, body, _ = _get(box, api, {"agent": "gm", "audience": "user", "limit": "3"})
+    assert status == 200 and [i["uuid"] for i in body["items"]] == ["p0u0"] and body["oldest_id"] == "c1"
+
+
+def test_W1_an_unknown_cursor_page_ends_the_walk(box, api):
+    _chain(api, 1, override={"": (200, {**_page(0, True, "c1"), "error": "unknown cursor"}, 0)})
+    _, body, seen = _get(box, api, {"agent": "gm", "audience": "user", "limit": "9"})
+    assert len(seen) == 1 and body["error"] == "unknown cursor"
 
 
 def test_A1_the_body_shrinks(box, api):
-    big = {**PAGE, "items": PAGE["items"] * 60}
+    big = {**PAGE, "has_older": False, "items": PAGE["items"] * 60}
     api[1]["body"] = big
     _, full, _ = _get(box, api, {"agent": "gm"})
     _, user, _ = _get(box, api, {"agent": "gm", "audience": "user"})
