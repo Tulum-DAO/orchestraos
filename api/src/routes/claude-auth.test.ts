@@ -7,7 +7,11 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import express from 'express';
 import http from 'node:http';
+import { readFileSync } from 'node:fs';
+import { join, dirname } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { createClaudeAuthRouter, NOT_ADMIN, type ClaudeAuthDeps } from './claude-auth.js';
+import { claudeAuthRow } from './unified-approvals.js';
 
 type Call = { url: string; init: RequestInit; timeoutMs: number };
 
@@ -29,20 +33,22 @@ function deps(over: Partial<ClaudeAuthDeps> = {}, reply = { status: 200, body: {
   return d as ClaudeAuthDeps & { calls: Call[] };
 }
 
-async function req(d: ClaudeAuthDeps, method: string, path: string, body?: unknown) {
+async function req(d: ClaudeAuthDeps, method: string, path: string, body?: unknown, raw?: string) {
   const a = express();
+  a.use('/api/auth', createClaudeAuthRouter(d));       // as server.ts: BEFORE the global JSON parser
   a.use(express.json());
-  a.use('/api/auth', createClaudeAuthRouter(d));
+  const errors: string[] = [];
+  a.use((err: any, _q: any, r: any, _n: any) => { errors.push(String(err?.message ?? err)); r.status(400).json({}); });
   const server = a.listen(0);
   const port = (server.address() as any).port;
   try {
-    return await new Promise<{ status: number; json: any }>((resolve, reject) => {
-      const data = body === undefined ? undefined : JSON.stringify(body);
+    return await new Promise<{ status: number; json: any; errors: string[] }>((resolve, reject) => {
+      const data = raw !== undefined ? raw : body === undefined ? undefined : JSON.stringify(body);
       const r = http.request({ host: '127.0.0.1', port, path, method,
         headers: data ? { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(data) } : {} }, (res) => {
         let out = '';
         res.on('data', (c) => { out += c; });
-        res.on('end', () => resolve({ status: res.statusCode || 0, json: out ? JSON.parse(out) : null }));
+        res.on('end', () => resolve({ status: res.statusCode || 0, json: out ? JSON.parse(out) : null, errors } as any));
       });
       r.on('error', reject);
       if (data) r.write(data);
@@ -91,4 +97,34 @@ test('no token or a gateway that is down is a 502', async () => {
   const r = await req(down, 'POST', '/api/auth/start', {});
   assert.equal(r.status, 502);
   assert.deepEqual(r.json, { ok: false, error: 'gateway unreachable' });
+});
+
+test('a malformed code body never reaches a JSON parser error (which would quote the code into the log)', async () => {
+  const d = deps();
+  const r: any = await req(d, 'POST', '/api/auth/code', undefined, '{"episode":"ep_1","code":"SECRET-CODE-abc#');
+  assert.equal(r.status, 422);
+  assert.deepEqual(r.json, { result: 'failed', reason: 'Send the episode and the code.' });
+  assert.deepEqual(r.errors, [], 'no parser error raised, so nothing for the default handler to print');
+  assert.equal(d.calls.length, 0);
+  const member: any = await req(deps({ principal: () => MEMBER } as any), 'POST', '/api/auth/code', undefined, '{bad');
+  assert.equal(member.status, 403, 'the admin check comes before the body is read');
+});
+
+test('the web feed serves a sign-in card with nothing to tap, its spec from known keys only', () => {
+  const row: any = { id: 'apr_1', kind: 'claude_auth', options: ['Sign in'],
+    menu: { claude_auth: { phase: 'outage', state: 'expired', refresh_expires_at: 'z', episode: null, extra: 'x' } } };
+  const out: any = claudeAuthRow(row);
+  assert.deepEqual(out.options, []);
+  assert.deepEqual(out.menu, { options: [], claude_auth: { phase: 'outage', state: 'expired', refresh_expires_at: 'z', episode: null } });
+  assert.deepEqual((claudeAuthRow({ ...row, menu: null }) as any).menu, { options: [], read_only: true });
+  const other: any = { id: 'apr_2', kind: null, options: ['Yes'], menu: null };
+  assert.equal(claudeAuthRow(other), other);
+});
+
+test('the dashboard proxy waits longer than the API for the sign-in (never a 502 for a code still landing)', () => {
+  const proxy = readFileSync(join(dirname(fileURLToPath(import.meta.url)), '..', '..', '..', 'dashboard-proxy.js'), 'utf8');
+  const code = Number(proxy.match(/AUTH_CODE_PROXY_TIMEOUT_MS=(\d+)/)?.[1]);
+  const start = Number(proxy.match(/AUTH_START_PROXY_TIMEOUT_MS=(\d+)/)?.[1]);
+  assert.ok(code > 200000 && start > 45000, `${code} ${start}`);
+  assert.match(proxy, /isAuthCode\(req\)\?AUTH_CODE_PROXY_TIMEOUT_MS:isAuthStart\(req\)\?AUTH_START_PROXY_TIMEOUT_MS:undefined\)/);
 });

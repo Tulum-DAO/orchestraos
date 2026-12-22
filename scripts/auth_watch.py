@@ -31,6 +31,7 @@ CARD_AT_S = 72 * 3600
 TG_AT_S = (24 * 3600, 2 * 3600)
 OUTAGE_AGAIN_S = 2 * 3600
 PROBE_EVERY_S = 600
+RETRY_S = 600
 TAIL_BYTES = 64 * 1024
 # What a Claude call prints when the login is gone (dream.log 10:49Z and the arturo canary on 12-19).
 FAILURE_RE = re.compile(r"OAuth session expired|OAuth token has expired|Please run /login|"
@@ -68,20 +69,26 @@ def watched_logs():
     return sorted((data_dir() / "logs").glob("*.log"))
 
 
-def failure_in_logs(since):
-    """True when a watched log changed after `since` and its tail carries a failure line."""
+def failure_in_logs(offsets):
+    """True when a failure line was written to a watched log since the last look. `offsets` ({path: bytes read}) is
+    updated in place, so a line is looked at once, never again while it sits in the tail of a busy log. A first look
+    at a file reads only its last TAIL_BYTES; a file that shrank (rotated) is read from its start."""
+    hit = False
     for p in watched_logs():
         try:
-            st = p.stat()
-            if st.st_mtime < since:
-                continue
-            with p.open("rb") as f:
-                f.seek(max(0, st.st_size - TAIL_BYTES))
-                if FAILURE_RE.search(f.read().decode("utf-8", "replace")):
-                    return True
-        except OSError:
+            size = p.stat().st_size
+            prev = offsets.get(str(p))
+            start = size - TAIL_BYTES if prev is None else (0 if size < prev else prev)
+            start = max(0, start)
+            if size > start:
+                with p.open("rb") as f:
+                    f.seek(start)
+                    if FAILURE_RE.search(f.read(size - start).decode("utf-8", "replace")):
+                        hit = True
+            offsets[str(p)] = size
+        except (OSError, TypeError, ValueError):
             continue
-    return False
+    return hit
 
 
 def probe_fails(env=None):
@@ -89,8 +96,7 @@ def probe_fails(env=None):
     is not an outage)."""
     env = dict(os.environ if env is None else env)
     try:
-        p = subprocess.run(CA._resolved(["claude", "-p", "Reply with the single word OK."], env), env=env,
-                           capture_output=True, text=True, timeout=120, stdin=subprocess.DEVNULL)
+        p = CA.run_probe(["claude", "-p", "Reply with the single word OK."], env, 120)   # the login only
     except (OSError, subprocess.TimeoutExpired):
         return False
     return p.returncode != 0 and bool(FAILURE_RE.search((p.stdout or "") + (p.stderr or "")))
@@ -159,6 +165,28 @@ def close_cards(store, line="SIGNED IN again (verified by the server)"):
     return [r["id"] for r in open_cards(store) if store.resolve_server_card(r["id"], KIND, line)]
 
 
+def _num(v, default=0.0):
+    """A number from the state file, or `default` for anything else (a hand-edited or half-written value)."""
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return default
+
+
+def _send_once(st, key, now, send, text, did, label):
+    """Send `text` unless `key` is done. A failed send is tried again after RETRY_S, never every beat: a notifier that
+    delivered but reported a failure must not text every two minutes."""
+    if st.get(key):
+        return
+    if now - _num(st.get(key + "_tried")) < RETRY_S:
+        return
+    ok = send(text)
+    st[key + "_tried"] = now
+    if ok:
+        st[key] = now
+    did.append(f"telegram {label} sent={ok}")
+
+
 def tick(store=None, now=None, env=None, probe=probe_fails, send=notify):
     """One beat. Returns what it did (for the log and the tests)."""
     from approval_schema import ApprovalStore
@@ -166,23 +194,28 @@ def tick(store=None, now=None, env=None, probe=probe_fails, send=notify):
     now = time.time() if now is None else now
     env = dict(os.environ if env is None else env)
     st = load_state()
+    if not isinstance(st, dict):
+        st = {}
     state, ref = CA.login_state(now, CA.creds_path(env))
     if ref is None:
         return []                                         # no Claude login on this host: nothing to watch
     key = int(ref)
     did = []
-    if st.get("key") is not None and key > int(st.get("key") or 0) and state == "ok":
+    offsets = st.get("log_offsets") if isinstance(st.get("log_offsets"), dict) else {}
+    if st.get("key") is not None and key > int(_num(st.get("key"))) and state != "expired":
         closed = close_cards(store)                       # the login moved forward: signed in again
         did.append(f"signed in again; closed {closed}")
         st = {}
     if st.get("key") != key:
         st = {"key": key}
-    outage = state == "expired"
-    if not outage and st.get("probe_failed_key") == key:
-        outage = True
-    if not outage and state in ("ok", "expiring") and now - float(st.get("probe_at") or 0) >= PROBE_EVERY_S \
-            and failure_in_logs(float(st.get("probe_at") or 0) or now - PROBE_EVERY_S):
+    st["log_offsets"] = offsets                           # kept across logins: a line is looked at once
+    outage = state == "expired" or st.get("probe_failed_key") == key
+    seen = failure_in_logs(offsets)
+    if seen:
+        st["failure_seen"] = now
+    if not outage and st.get("failure_seen") and now - _num(st.get("probe_at")) >= PROBE_EVERY_S:
         st["probe_at"] = now
+        st.pop("failure_seen", None)
         if probe(env):
             st["probe_failed_key"] = key
             outage = True
@@ -196,26 +229,23 @@ def tick(store=None, now=None, env=None, probe=probe_fails, send=notify):
         if not o.get("card"):
             o["card"] = file_card(store, "outage", "expired", ref); did.append(f"outage card {o['card']}")
         if not o.get("tg_first"):
-            o["tg_first"] = now if send("Claude's login on the server has run out: agents that use Claude are stuck. "
-                                        "Open the 'Sign in to Claude again' card on your phone." + tail) else None
-            did.append(f"telegram outage sent={bool(o['tg_first'])}")
-        elif not o.get("tg_again") and now - float(o["tg_first"]) >= OUTAGE_AGAIN_S:
-            o["tg_again"] = now if send("Still signed out of Claude on the server (2 h). Open the 'Sign in to Claude "
-                                        "again' card on your phone." + tail) else None
-            did.append(f"telegram outage again sent={bool(o['tg_again'])}")
-    elif ref is not None:
+            _send_once(o, "tg_first", now, send, "Claude's login on the server has run out: agents that use Claude "
+                       "are stuck. Open the 'Sign in to Claude again' card on your phone." + tail, did, "outage")
+        elif now - _num(o.get("tg_first"), now) >= OUTAGE_AGAIN_S:
+            _send_once(o, "tg_again", now, send, "Still signed out of Claude on the server (2 h). Open the 'Sign in "
+                       "to Claude again' card on your phone." + tail, did, "outage again")
+    else:
         left = ref - now
         if left <= CARD_AT_S and not st.get("card"):
             st["card"] = file_card(store, "warning", state, ref); did.append(f"warning card {st['card']}")
         for at in sorted(TG_AT_S):                        # the nearest threshold first; one text per beat
             k = f"tg_{at // 3600}h"
             if left <= at and not st.get(k):
-                ok = send(f"Claude's login on the server runs out {local_when(ref)}. Sign in again from the "
-                          "'Sign in to Claude again' card on your phone." + tail)
-                st[k] = now if ok else None
-                for bigger in (a for a in TG_AT_S if a > at):
-                    st.setdefault(f"tg_{bigger // 3600}h", "skipped")   # a later text covers an earlier one
-                did.append(f"telegram {at // 3600}h sent={ok}")
+                _send_once(st, k, now, send, f"Claude's login on the server runs out {local_when(ref)}. Sign in "
+                           "again from the 'Sign in to Claude again' card on your phone." + tail, did, f"{at // 3600}h")
+                if st.get(k):
+                    for bigger in (a for a in TG_AT_S if a > at):
+                        st.setdefault(f"tg_{bigger // 3600}h", "skipped")   # a later text covers an earlier one
                 break
     save_state(st)
     return did

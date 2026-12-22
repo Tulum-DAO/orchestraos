@@ -1427,7 +1427,7 @@ def _claude_auth_row(row, capable):
         out["menu"] = {"claude_auth": {k: spec.get(k) for k in CLAUDE_AUTH_KEYS}, "options": []}
     else:
         out["menu"] = {"read_only": True, "fail_safe": True, "options": [],
-                       "notice": "Sign in to Claude again on the dashboard (Settings > Server)."}
+                       "notice": "Sign in to Claude again from the dashboard."}
     return out
 
 
@@ -1710,6 +1710,11 @@ def apply_answer(store, rid, answer, *, text=None, option_n=None,
         return {"ok": False, "status": 400, "error": "secret_form_needs_the_form",
                 "why": "Enter it in the secure form (the dashboard, or an app that has it), or dismiss the card.",
                 "id": rid}
+    # A sign-in card is closed by the server once the sign-in is verified (/auth/code), never by an answer: a tap
+    # would only hide the warning with nobody signed in. 423, never 409 (the web reads 409 as "already answered").
+    if _r0 is not None and _r0.get("kind") == "claude_auth":
+        return {"ok": False, "status": 423, "error": "Sign in to Claude from the card's Start button or the dashboard: "
+                "this card closes itself once you are signed in.", "id": rid}
     if _r0 is not None and answer in ("done", "cant", "snooze"):
         return {"ok": False, "status": 400,
                 "error": "done|cant|snooze are human_task-only verbs", "id": rid}
@@ -2047,8 +2052,20 @@ def _signin():
     return _SIGNIN
 
 
+#: The API service's own entry file, from this checkout (the gateway and the API ship together).
+_API_ENTRY = Path(__file__).resolve().parent.parent / "api" / "dist" / "server.js"
+
+
+def _api_parent():
+    """The supervisor both services run under: the gateway's own parent process."""
+    return os.getppid()
+
+
 def _peer_is_api(request) -> bool:
-    """True when the other end of this loopback connection is the API service process (api/dist/server.js)."""
+    """True when the other end of this loopback connection is THE API service: a node/python process of this user
+    whose program is this checkout's api/dist/server.js (the real path, not a name that merely ends like it) and
+    which runs under the same supervisor as the gateway. A copy at another path, or one an agent started itself,
+    is not it."""
     import answer_caller
     try:
         tr = request.transport
@@ -2062,7 +2079,15 @@ def _peer_is_api(request) -> bool:
         if row is None or row[4] != proc.uid():
             return False
         pid = proc.socket_owner(row[5])
-        return pid is not None and answer_caller._script_arg(proc.cmdline(pid) or [], ("api/dist/server.js",))
+        cmd = proc.cmdline(pid) if pid is not None else None
+        if not cmd or not answer_caller._script_arg(cmd, ("api/dist/server.js",)):
+            return False
+        script = next(t for t in cmd[1:] if not t.startswith("-"))
+        if not os.path.isabs(script):
+            script = os.path.join(os.readlink(f"/proc/{pid}/cwd"), script)
+        if os.path.realpath(script) != str(_API_ENTRY.resolve()):
+            return False
+        return proc.ppid(pid) == _api_parent()
     except Exception:  # noqa: BLE001 — unreadable: not the API
         return False
 

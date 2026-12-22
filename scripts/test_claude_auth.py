@@ -22,8 +22,9 @@ FAKE = r'''#!/usr/bin/env python3
 import json, os, sys, time
 cfg = os.environ["CLAUDE_CONFIG_DIR"]; mode = os.environ.get("FAKE_MODE", "ok")
 if sys.argv[1:2] == ["-p"]:
-    if os.environ.get("FAKE_VERIFY") == "fail":
-        sys.exit(1)
+    if os.environ.get("FAKE_VERIFY") == "fail" or os.environ.get("ANTHROPIC_API_KEY") \
+            or os.path.exists(os.path.join(os.getcwd(), ".claude")):
+        sys.exit(1)                     # an API key or a project's settings would answer without the login
     print("OK"); sys.exit(0)
 url = os.environ.get("FAKE_URL", "")
 if mode == "nourl":
@@ -37,6 +38,10 @@ if mode == "reject":
     print("Login failed: Request failed with status code 400", flush=True); time.sleep(60); sys.exit(0)
 if mode == "nosave":
     print("Login successful", flush=True); sys.exit(0)
+if mode == "rewrite":                   # another seat refreshes its access token: same login, same expiry
+    d = json.load(open(os.path.join(cfg, ".credentials.json")))
+    d["claudeAiOauth"]["accessToken"] = "refreshed-elsewhere"
+    json.dump(d, open(os.path.join(cfg, ".credentials.json"), "w")); time.sleep(60); sys.exit(0)
 if mode == "stale":
     exp = int((time.time() - 3600) * 1000)
 else:
@@ -174,6 +179,10 @@ def test_nothing_saved_or_an_old_login_or_no_answer_is_not_signed_in(lab):
         env["FAKE_MODE"] = mode
         if verify:
             env["FAKE_VERIFY"] = verify
+        if mode == "stale":             # a login that expired before Start: the new one is later, but still past
+            gone = int((time.time() - 7200) * 1000)
+            (cfg / ".credentials.json").write_text(json.dumps({"claudeAiOauth": {"refreshTokenExpiresAt": gone,
+                                                                                  "expiresAt": gone}}))
         s = signin(env)
         ep = s.start()[1]["episode"]
         st, body = s.code(ep, CODE)
@@ -207,3 +216,55 @@ def test_url_allowlist():
         assert not CA.allowed_url(bad), bad
     raw = "visit: \x1b]8;;" + GOOD_URL + "\x07\x1b[94m" + GOOD_URL + "\x1b[39m\x1b]8;;\x07\r\nPaste code here if prompted > "
     assert CA.extract_url(raw) == GOOD_URL
+
+
+def test_a_rewrite_of_the_same_login_is_not_a_sign_in(lab):
+    cfg, env = lab
+    env["FAKE_MODE"] = "rewrite"
+    s = signin(env)
+    ep = s.start()[1]["episode"]
+    st, body = s.code(ep, CODE)
+    assert st == 422 and body["result"] == "failed", body
+
+
+def test_the_test_question_runs_with_the_login_only(lab, tmp_path, monkeypatch):
+    cfg, env = lab
+    env["ANTHROPIC_API_KEY"] = "sk-test-not-real"  # pragma: allowlist secret
+    (tmp_path / "proj" / ".claude").mkdir(parents=True)
+    monkeypatch.chdir(tmp_path / "proj")
+    s = signin(env)
+    ep = s.start()[1]["episode"]
+    assert s.code(ep, CODE) == (200, {"result": "signed_in"}), "no API key and not this project's directory"
+
+
+def test_a_failed_write_ends_the_process(lab, monkeypatch):
+    cfg, env = lab
+    s = signin(env)
+    ep = s.start()[1]["episode"]
+    runner = s.ep["runner"]
+    monkeypatch.setattr(runner, "write", lambda t: (_ for _ in ()).throw(OSError("pty gone")))
+    st, body = s.code(ep, CODE)
+    assert st == 422 and runner.closed and runner.exited() is not None
+
+
+def test_an_exit_seen_after_the_pty_closed_is_still_reaped(lab, monkeypatch):
+    """The pty can hit EOF before the process is reaped: the outcome is read from the exit, not "did not finish"."""
+    cfg, env = lab
+    env["FAKE_MODE"] = "nosave"
+    s = signin(env)
+    ep = s.start()[1]["episode"]
+    runner = s.ep["runner"]
+    real, calls = runner.exited, []
+
+    def late():                         # the first looks see no exit yet, as when EOF wins the race
+        calls.append(1)
+        return None if len(calls) <= 3 else real()
+    monkeypatch.setattr(runner, "read", lambda wait: False)
+    monkeypatch.setattr(runner, "exited", late)
+    st, body = s.code(ep, CODE)
+    assert st == 422 and "no new login" in body["reason"], body
+
+
+def test_a_backslash_or_control_char_link_is_refused():
+    assert not CA.allowed_url("https://evil.example\\@claude.ai/x")
+    assert not CA.allowed_url("https://claude.ai/x\x07y")

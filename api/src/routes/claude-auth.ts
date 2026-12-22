@@ -4,11 +4,13 @@
  * The gateway does the work (GET /auth/status, POST /auth/start, POST /auth/code: it runs `claude auth login` itself
  * and types the code into that process). This router is the web's way in: an install admin only (an unscoped
  * principal AND installRole admin, as every admin-only route here), forwarded with the server bearer, which the
- * gateway accepts on /auth/* only from this API process. The code is never logged: bodies are passed through, never
- * printed. Errors: not an admin 403 (no gateway call, so no sign-in starts); gateway down 502; the gateway's own
+ * gateway accepts on /auth/* only from this API process. The code is never logged: this router is mounted BEFORE the
+ * app's global express.json (whose error on a malformed body quotes part of it into api.log, see routes/secrets.ts),
+ * reads the code body raw after the admin check, parses it in a try, and passes only {episode, code} on. Errors: not
+ * an admin 403 (no gateway call, so no sign-in starts); a bad body 422; gateway down 502; the gateway's own
  * 200/409/422 bodies pass through unchanged.
  */
-import { Router, type Request, type Response } from 'express';
+import express, { Router, type Request, type Response } from 'express';
 import { readGatewayToken } from '../lib/gateway-token.js';
 import { gatewayUrl } from '../lib/gateway-url.js';
 import { principal as defaultPrincipal, installRole, type InstallRole, type Principal } from '../lib/principal.js';
@@ -75,9 +77,13 @@ export function createClaudeAuthRouter(deps: ClaudeAuthDeps = defaultClaudeAuthD
       TIMEOUT_MS.start);
   });
 
-  router.post('/code', async (req, res) => {
-    if (!admin(req, res)) return;
-    const b = (req.body && typeof req.body === 'object') ? req.body : {};
+  const raw = express.raw({ type: () => true, limit: '8kb' });
+  router.post('/code', (req, res, next) => { if (admin(req, res)) next(); }, raw, async (req, res) => {
+    let b: any = null;
+    try { b = JSON.parse((Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0)).toString('utf8')); } catch { b = null; }
+    if (!b || typeof b !== 'object') {
+      res.status(422).json({ result: 'failed', reason: 'Send the episode and the code.' }); return;
+    }
     const body = JSON.stringify({ episode: typeof b.episode === 'string' ? b.episode : '',
                                   code: typeof b.code === 'string' ? b.code : '' });
     await gateway(res, '/auth/code', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body },

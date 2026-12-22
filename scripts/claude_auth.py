@@ -16,7 +16,6 @@ import os
 import re
 import secrets
 import select
-import signal
 import subprocess
 import threading
 import time
@@ -75,6 +74,12 @@ def creds_fingerprint(path=None):
         return None
 
 
+def login_mark(path=None):
+    """The login's own expiry: refreshTokenExpiresAt, else expiresAt for a CLI that writes no refresh expiry."""
+    ref, acc = login_times(path)
+    return ref if ref is not None else acc
+
+
 def login_state(now=None, path=None):
     """ok | expiring (within 72 h) | expired, from the refresh expiry alone (the watcher adds log evidence)."""
     now = time.time() if now is None else now
@@ -107,6 +112,8 @@ def allowed_url(url):
     except ValueError:
         return False
     host = (u.hostname or "").lower()
+    if "\\" in url or any(ord(ch) < 33 for ch in url):
+        return False                               # a backslash or control char parses differently in a browser
     return u.scheme == "https" and any(host == h or host.endswith("." + h) for h in ALLOWED_HOSTS)
 
 
@@ -134,15 +141,22 @@ class Runner:
     """The real process side: a pty running the login command. Replaced in tests only by PATH (a fake `claude`)."""
 
     def __init__(self, argv, env):
-        import pty
-        self.pid, self.fd = pty.fork()
-        if self.pid == 0:                          # child
-            try:
-                os.execvpe(argv[0], argv, env)
-            finally:
-                os._exit(127)
+        # openpty + Popen, not pty.fork: the gateway calls this from an executor thread, and a fork() in a threaded
+        # process can deadlock the child before exec (Popen's fork_exec is C-level and safe). The CLI needs no
+        # controlling terminal: lab 12-22 (CLI 2.1.284) printed the link and the prompt on a pty without one.
+        master, slave = os.openpty()
+        try:
+            self.proc = subprocess.Popen(argv, env=env, stdin=slave, stdout=slave, stderr=slave,
+                                         start_new_session=True, close_fds=True)
+        except OSError:
+            os.close(master)
+            raise
+        finally:
+            os.close(slave)
+        self.pid, self.fd = self.proc.pid, master
         self.buf = ""
         self._lock = threading.Lock()
+        self.closed = False
 
     def read(self, wait):
         """Read what is there within `wait` s; returns False once the process side is closed."""
@@ -166,25 +180,23 @@ class Runner:
         os.write(self.fd, text.encode())
 
     def exited(self):
-        try:
-            p, st = os.waitpid(self.pid, os.WNOHANG)
-        except ChildProcessError:
-            return 0
-        return os.waitstatus_to_exitcode(st) if p else None
+        return self.proc.poll()                    # Popen reaps once and never signals a reused pid after
 
     def kill(self):
-        for sig in (signal.SIGTERM, signal.SIGKILL):
+        for stop in (self.proc.terminate, self.proc.kill):
+            if self.proc.poll() is not None:
+                break
+            stop()
             try:
-                os.kill(self.pid, sig)
-            except ProcessLookupError:
-                break
-            time.sleep(0.2)
-            if self.exited() is not None:
-                break
-        try:
-            os.close(self.fd)
-        except OSError:
-            pass
+                self.proc.wait(0.5)
+            except subprocess.TimeoutExpired:
+                pass
+        if not self.closed:
+            self.closed = True
+            try:
+                os.close(self.fd)
+            except OSError:
+                pass
 
 
 class SignIn:
@@ -231,8 +243,9 @@ class SignIn:
             while time.monotonic() < t1 and not (url and prompt):
                 if not runner.read(0.3):
                     break
-                url = url or extract_url(runner.buf)
                 prompt = PROMPT_MARK in runner.buf
+                if prompt:                                 # the whole link is printed before the prompt
+                    url = extract_url(runner.buf.split(PROMPT_MARK)[0])
             if not url:
                 host_seen = bool(re.search(r"https://", clean(runner.buf)))
                 runner.kill()
@@ -241,7 +254,11 @@ class SignIn:
             now = self.clock()
             self.ep = {"id": "ep_" + secrets.token_hex(6), "url": url, "started": now,
                        "expires": now + EPISODE_TTL_S, "runner": runner, "state": "awaiting_code",
-                       "reason": None, "ended": None, "fp_before": creds_fingerprint(creds_path(self.env))}
+                       "reason": None, "ended": None, "fp_before": creds_fingerprint(creds_path(self.env)),
+                       "mark_before": login_mark(creds_path(self.env))}
+            sweep = threading.Timer(EPISODE_TTL_S + 1, self._sweep)    # an abandoned sign-in ends on time too
+            sweep.daemon = True
+            sweep.start()
             return 200, {"episode": self.ep["id"], "url": url, "expires_at": _iso(self.ep["expires"])}
 
     def code(self, episode, code):
@@ -259,8 +276,9 @@ class SignIn:
             ep["state"] = "signing_in"
             runner = ep["runner"]
         try:
-            runner.write(str(code).strip() + "\r")
+            runner.write(str(code).strip() + "\r")      # one write + CR: the real CLI submits it (lab 12-22, out2)
         except OSError:
+            runner.kill()
             return self._end(ep, "failed", 422, "The sign-in stopped before the code reached it. Tap Start again.")
         code = None                                                    # noqa: F841 — not kept past the write
         mark = len(runner.buf)
@@ -275,29 +293,40 @@ class SignIn:
                 return self._end(ep, "failed", 422, failure_words(tail))
             if rc is not None or not alive:
                 break
-            if creds_fingerprint(creds_path(self.env)) not in (None, ep["fp_before"]):
-                time.sleep(0.5)                                       # the new login is on disk: let it settle
+            if self._advanced(ep):
+                time.sleep(0.5)                                       # the NEW login is on disk: let it settle
                 break
-        if rc is None and creds_fingerprint(creds_path(self.env)) in (None, ep["fp_before"]):
+        t2 = time.monotonic() + 2
+        while rc is None and not alive and time.monotonic() < t2:    # the pty closed first: reap the exit
+            time.sleep(0.05)
+            rc = runner.exited()
+        if rc is None and not self._advanced(ep):
             runner.kill()                                             # still running, nothing saved: give up
             return self._end(ep, "failed", 422, "Claude did not finish the sign-in in time. Tap Start again.")
         runner.kill()
-        ok, why = self.verify(ep["fp_before"])
+        ok, why = self.verify(ep)
         if not ok:
             return self._end(ep, "failed", 422, why)
         return self._end(ep, "signed_in", 200, None)
 
-    def verify(self, fp_before):
-        """By effect: the credentials changed, their login is good for the future, and a real Claude answer."""
+    def _advanced(self, ep):
+        """The credentials file holds a NEW login: it changed AND its expiry moved past the one at Start. A rewrite
+        with the same expiry (another seat refreshing its access token mid-sign-in) is not a sign-in."""
         path = creds_path(self.env)
-        if creds_fingerprint(path) in (None, fp_before):
+        if creds_fingerprint(path) in (None, ep["fp_before"]):
+            return False
+        mark = login_mark(path)
+        return mark is not None and (ep["mark_before"] is None or mark > ep["mark_before"])
+
+    def verify(self, ep):
+        """By effect: a new login (later expiry than at Start), good for the future, and a real Claude answer."""
+        path = creds_path(self.env)
+        if not self._advanced(ep):
             return False, "The sign-in finished but no new login was saved. Tap Start again."
-        ref, _ = login_times(path)
-        if ref is None or ref <= self.clock():
+        if (login_mark(path) or 0) <= self.clock():
             return False, "The new login is already out of date. Tap Start again."
         try:
-            p = subprocess.run(_resolved(self.verify_argv, self.env), env=self.env, capture_output=True, text=True,
-                               timeout=VERIFY_TIMEOUT_S, stdin=subprocess.DEVNULL)
+            p = run_probe(self.verify_argv, self.env, VERIFY_TIMEOUT_S)
         except (OSError, subprocess.TimeoutExpired):
             return False, "The new login was saved, but Claude did not answer a test question. Tap Start again."
         if p.returncode != 0 or not (p.stdout or "").strip():
@@ -321,6 +350,10 @@ class SignIn:
             return status, {"result": "signed_in"}
         return status, {"result": "failed", "reason": reason}
 
+    def _sweep(self):
+        with self._lock:
+            self._expire()
+
     def _expire(self):
         ep = self.ep
         if ep and ep["state"] == "awaiting_code" and self.clock() >= ep["expires"]:
@@ -328,6 +361,25 @@ class SignIn:
                 ep["runner"].kill()
             ep["state"], ep["ended"], ep["runner"] = "failed", self.clock(), None
             ep["reason"] = "The sign-in timed out. Tap Start again."
+
+
+#: Credentials that would let `claude -p` answer without the login being checked: never passed to the test call.
+_OTHER_CREDS = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_USE_BEDROCK",
+                "CLAUDE_CODE_USE_VERTEX")
+
+
+def login_only_env(env):
+    """The env for a `claude -p` that must prove the LOGIN works: no API key, token or cloud provider switch."""
+    return {k: v for k, v in env.items() if k not in _OTHER_CREDS}
+
+
+def run_probe(argv, env, timeout):
+    """`claude -p` with the login only, from an empty directory (no project's hooks or settings)."""
+    import tempfile
+    e = login_only_env(env)
+    with tempfile.TemporaryDirectory(prefix="claude-auth-") as d:
+        return subprocess.run(_resolved(argv, e), env=e, cwd=d, capture_output=True, text=True, timeout=timeout,
+                              stdin=subprocess.DEVNULL)
 
 
 def _resolved(argv, env):

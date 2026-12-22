@@ -163,6 +163,14 @@ def test_a_tap_never_answers_the_sign_in_card(store):
     assert store.resolve_server_card(other, "claude_auth", "x") is False, "only that kind"
 
 
+def test_an_answer_on_the_sign_in_card_is_423_in_words(store):
+    import watch_gateway as WG
+    rid = AW.file_card(store, "warning", "expiring", NOW)
+    out = WG.apply_answer(store, rid, "approve")
+    assert out["status"] == 423 and out["ok"] is False and "closes itself" in out["error"]
+    assert store.get(rid)["status"] == "pending"
+
+
 def test_one_open_card_at_a_time(store):
     a = AW.file_card(store, "warning", "expiring", NOW)
     b = AW.file_card(store, "outage", "expired", NOW)
@@ -229,14 +237,32 @@ def test_a_failure_line_counts_only_when_the_probe_confirms(store, data, monkeyp
     log.write_text("...\nFailed to authenticate: OAuth session expired and could not be refreshed\n")
     monkeypatch.setenv("AUTH_WATCH_LOGS", str(log))
     login(data, 30 * 24)
-    did, sent = run(store, data, 0, at=time.time(), probe=lambda env: False)
-    assert cards(store) == [] and sent == [] and any("not an outage" in d for d in did)
-    did, sent = run(store, data, 0, at=time.time() + AW.PROBE_EVERY_S + 1, probe=lambda env: True)
-    assert cards(store) == [], "the same old line is not looked at twice"
-    time.sleep(0.05)
-    log.write_text(log.read_text() + "Please run /login\n")      # a new failure line after the last probe
-    did, sent = run(store, data, 0, at=time.time() + 2 * AW.PROBE_EVERY_S + 2, probe=lambda env: True)
-    assert len(cards(store)) == 1 and len(sent) == 1
+    probes = []
+    def probe(ok):
+        return lambda env: probes.append(1) or ok
+    did, sent = run(store, data, 0, at=NOW, probe=probe(False))
+    assert cards(store) == [] and sent == [] and any("not an outage" in d for d in did) and len(probes) == 1
+    for k in range(1, 6):                                       # a busy log: lines keep coming, none is a failure
+        log.write_text(log.read_text() + f"working {k}\n")
+        run(store, data, 0, at=NOW + k * (AW.PROBE_EVERY_S + 1), probe=probe(False))
+    assert len(probes) == 1, "the old line in the tail is looked at once, never probed again"
+    log.write_text(log.read_text() + "Please run /login\n")      # a NEW failure line
+    did, sent = run(store, data, 0, at=NOW + 7 * (AW.PROBE_EVERY_S + 1), probe=probe(True))
+    assert len(probes) == 2 and len(cards(store)) == 1 and len(sent) == 1
+
+
+def test_a_new_line_inside_the_probe_window_waits_for_it(store, data, monkeypatch):
+    log = data / "arturo.log"
+    log.write_text("OAuth token has expired\n")
+    monkeypatch.setenv("AUTH_WATCH_LOGS", str(log))
+    login(data, 30 * 24)
+    probes = []
+    run(store, data, 0, at=NOW, probe=lambda env: probes.append(1) or False)
+    log.write_text(log.read_text() + "OAuth token has expired\n")
+    run(store, data, 0, at=NOW + 60, probe=lambda env: probes.append(1) or True)
+    assert len(probes) == 1 and cards(store) == [], "at most one probe per 10 min"
+    run(store, data, 0, at=NOW + AW.PROBE_EVERY_S + 1, probe=lambda env: probes.append(1) or True)
+    assert len(probes) == 2 and len(cards(store)) == 1, "the line seen inside the window is probed when it opens"
 
 
 def test_no_claude_login_on_the_host_is_left_alone(store, data):
@@ -244,9 +270,79 @@ def test_no_claude_login_on_the_host_is_left_alone(store, data):
     assert cards(store) == []
 
 
-def test_a_failed_text_is_tried_again_next_beat(store, data):
+def test_a_failed_text_is_tried_again_after_10_min_not_every_beat(store, data):
     login(data, 20)
     assert AW.tick(store, now=NOW, probe=lambda e: False, send=lambda t: False)
     sent = []
     AW.tick(store, now=NOW + 120, probe=lambda e: False, send=lambda t: sent.append(t) or True)
+    assert sent == []
+    AW.tick(store, now=NOW + AW.RETRY_S + 1, probe=lambda e: False, send=lambda t: sent.append(t) or True)
     assert len(sent) == 1
+    AW.tick(store, now=NOW + 2 * AW.RETRY_S + 2, probe=lambda e: False, send=lambda t: sent.append(t) or True)
+    assert len(sent) == 1
+
+
+def test_a_bad_state_file_never_stops_the_watch(store, data):
+    login(data, 20)
+    (data / "state" / "auth-watch.json").write_text(json.dumps({"key": "x", "probe_at": "nope", "log_offsets": 3}))
+    did, sent = run(store, data, 20)
+    assert len(sent) == 1 and len(cards(store)) == 1
+
+
+def _accepted_pair(connect):
+    """A real loopback connection: (request double whose transport is the server side, cleanup). `connect(port)`
+    makes the client side (this process, or a child)."""
+    import socket
+    srv = socket.socket(); srv.bind(("127.0.0.1", 0)); srv.listen(1)
+    port = srv.getsockname()[1]
+    child = connect(port)
+    conn, _ = srv.accept()
+
+    class _T:
+        def get_extra_info(self, k):
+            return {"peername": conn.getpeername(), "sockname": conn.getsockname()}.get(k)
+    r = _Req(LEGACY)
+    r.transport = _T()
+
+    def done():
+        conn.close(); srv.close()
+        if child is not None:
+            child.kill(); child.wait()
+    return r, done
+
+
+def test_the_api_peer_is_read_from_the_process_on_the_socket(tmp_path, monkeypatch):
+    import os
+    import socket
+    import subprocess
+    import watch_gateway as WG
+    held = []
+    r, done = _accepted_pair(lambda port: held.append(socket.create_connection(("127.0.0.1", port))))
+    try:
+        assert WG._peer_is_api(r) is False, "this test process is not the API"
+    finally:
+        done(); held[0].close()
+
+    def child_at(path):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("import socket, sys, time\ns = socket.create_connection(('127.0.0.1', int(sys.argv[1])))\n"
+                        "time.sleep(30)\n")
+        return lambda port: subprocess.Popen([sys.executable, str(path), str(port)])
+
+    real = tmp_path / "checkout" / "api" / "dist" / "server.js"
+    copy = tmp_path / "elsewhere" / "api" / "dist" / "server.js"
+    monkeypatch.setattr(WG, "_API_ENTRY", real)
+    monkeypatch.setattr(WG, "_api_parent", lambda: os.getpid())      # the child's parent is this test process
+    for path, want, why in ((real, True, "the checkout's own entry, under the same parent"),
+                            (copy, False, "a file that only ends in api/dist/server.js")):
+        r, done = _accepted_pair(child_at(path))
+        try:
+            assert WG._peer_is_api(r) is want, why
+        finally:
+            done()
+    monkeypatch.setattr(WG, "_api_parent", lambda: 1)
+    r, done = _accepted_pair(child_at(real))
+    try:
+        assert WG._peer_is_api(r) is False, "the real file started by someone else (another parent)"
+    finally:
+        done()

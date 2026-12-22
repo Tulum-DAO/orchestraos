@@ -168,6 +168,8 @@ app.use(apiCompression());
 // The secure form's submit route reads its own raw body BEFORE the global JSON parser: that parser's error on a
 // malformed body quotes part of it, and the default error handler would print a secret to api.log (routes/secrets.ts).
 app.use('/api/secrets', createSecretsRouter());
+// The Claude sign-in code is a secret too: the same reason, its own raw parse (routes/claude-auth.ts).
+app.use('/api/auth', createClaudeAuthRouter());
 app.use(express.json({ limit: '10mb' }));
 
 app.get('/health', (_, res) => res.json({ status: 'ok', service: 'orchestraOS-api' }));
@@ -269,7 +271,6 @@ app.use('/api/learning', learningRouter);
 app.use('/api/questionnaires', questionnairesRouter);
 app.use('/api/attention', createAttentionRouter());
 app.use('/api/supervision', createSupervisionRouter());
-app.use('/api/auth', createClaudeAuthRouter());
 app.use('/api/auth', tokenAuthRouter);
 app.use('/api/v2/tasks', tasksV2Router);
 app.use('/api/north-stars', northStarsRouter);

@@ -64,8 +64,15 @@ function isMenuSubmit(req){return req.method==="POST"&&/^\/api\/agents\/[^/?]+\/
 // refusal, never a 502 for a value that is still landing.
 const SECRET_SUBMIT_PROXY_TIMEOUT_MS=90000;
 function isSecretSubmit(req){return req.method==="POST"&&/^\/api\/secrets\/[^/?]+\/submit(\?|$)/.test(req.url||"");}
+// POST /api/auth/code waits for the Claude sign-in to finish and for a real Claude answer (the API waits 200 s,
+// api/src/routes/claude-auth.ts), and POST /api/auth/start for the sign-in link (45 s): wait longer than the API, so
+// the sign-in panel hears signed_in or the reason, never a 502 for a sign-in that is still landing.
+const AUTH_CODE_PROXY_TIMEOUT_MS=210000;
+const AUTH_START_PROXY_TIMEOUT_MS=50000;
+function isAuthCode(req){return req.method==="POST"&&(req.url||"").split("?")[0]==="/api/auth/code";}
+function isAuthStart(req){return req.method==="POST"&&(req.url||"").split("?")[0]==="/api/auth/start";}
 function isStatusStream(req){return req.method==="GET"&&(req.url||"").split("?")[0]==="/api/status/stream";}
-function proxyToLocal(req,res){if(isStatusStream(req))return proxyTo(VPS_API,req,res,0);proxyTo(VPS_API,req,res,isModelPut(req)?MODEL_PUT_PROXY_TIMEOUT_MS:isSecretSubmit(req)?SECRET_SUBMIT_PROXY_TIMEOUT_MS:isMenuSubmit(req)?MENU_SUBMIT_PROXY_TIMEOUT_MS:isWake(req)?WAKE_PROXY_TIMEOUT_MS:undefined);}
+function proxyToLocal(req,res){if(isStatusStream(req))return proxyTo(VPS_API,req,res,0);proxyTo(VPS_API,req,res,isModelPut(req)?MODEL_PUT_PROXY_TIMEOUT_MS:isSecretSubmit(req)?SECRET_SUBMIT_PROXY_TIMEOUT_MS:isMenuSubmit(req)?MENU_SUBMIT_PROXY_TIMEOUT_MS:isWake(req)?WAKE_PROXY_TIMEOUT_MS:isAuthCode(req)?AUTH_CODE_PROXY_TIMEOUT_MS:isAuthStart(req)?AUTH_START_PROXY_TIMEOUT_MS:undefined);}
 
 const server = http.createServer((req,res)=>{
   // Exact only: do not turn the dashboard into a generic unauthenticated gateway proxy.
