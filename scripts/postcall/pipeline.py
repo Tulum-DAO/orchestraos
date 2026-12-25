@@ -10,7 +10,7 @@ import time
 
 from . import calendar_ics, card, deadlines, dedupe, extract, participants, seats, sources
 from .effects import Effect
-from .ledger import _parse as ledger_parse
+from .ledger import MAX_CALL_ATTEMPTS, _parse as ledger_parse
 
 # A timeframe that means "before our next meeting" (design §3 rule 3).
 _NEXT_CALL = re.compile(r"\bnext\s+(?:call|meeting|sync)\b|\bbefore\s+we\s+talk\b|\bnext\s+time\s+we\s+talk\b",
@@ -89,6 +89,13 @@ def process(call, *, ledger, extractor, effects):
     try:
         items = extract.ground(call, extraction, stats)
     except extract.AttributionError as e:
+        kept = _kept_on_reingest(ledger, call, prior, existing)
+        if kept:
+            ledger.set_call_status(call.call_id, "carded" if ledger.has_card(call.call_id) else "recorded",
+                                   content_hash=call.content_hash, error=f"{kept}; {e}"[:500],
+                                   error_kind="kept_on_reingest")
+            ledger.run_pending(effects)
+            return Result("kept_on_reingest", reason=str(e))
         ledger.set_call_status(call.call_id, "failed_retry", content_hash=call.content_hash, error=str(e),
                                error_kind="attribution", candidates=len((extraction.raw or {}).get("items") or []))
         return Result("failed_retry", reason=str(e))
@@ -143,6 +150,26 @@ def process(call, *, ledger, extractor, effects):
     ledger.set_call_status(call.call_id, "carded", content_hash=call.content_hash)
     ledger.run_pending(effects)
     return Result("carded", items=items, dupes=dupes)
+
+
+def _kept_on_reingest(ledger, call, prior, existing):
+    """Why a re-ingest that failed attribution keeps the call as it was, or None (gm GO msg_ce55cfb8). Only
+    a call that already produced occurrences, on the try that would otherwise make it failed_final (the
+    earlier tries still retry, so a re-pull that adds items gets its chances), when every earlier quote is
+    still in the new transcript (locate_quote's normalization, the one grounding uses) and Shaw has not
+    answered "which voice" for this transcript. A Pocket folder move re-pulls a recording with a new hash
+    and generic labels; nothing it said changed, so it is not a failure. A missing quote fails as before."""
+    if not prior or not existing:
+        return None
+    same = prior["status"] == "failed_retry" and prior["content_hash"] == call.content_hash
+    tries = (prior.get("attempts") or 0) if same else 0
+    if tries + 1 < MAX_CALL_ATTEMPTS:
+        return None
+    if ledger.voice_override(call.call_id, call.content_hash):
+        return None
+    if not all(o.get("quote") and extract.locate_quote(o["quote"], call.transcript) for o in existing):
+        return None
+    return f"kept_on_reingest: all {len(existing)} earlier quote(s) found in the new transcript"
 
 
 # --- the obligations register (DESIGN_postcall-register-switch.md) ------------------------------------
