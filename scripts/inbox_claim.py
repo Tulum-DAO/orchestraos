@@ -57,11 +57,15 @@ PRIORITY_ORDER = ("CASE priority WHEN 'critical' THEN 0 WHEN 'high' THEN 1 WHEN 
                   "WHEN 'low' THEN 3 ELSE 4 END")
 COLS = "rowid AS rowid, *"
 
+# No migration path: this table exists nowhere live yet (nothing calls inbox_claim before rollout), so a column
+# added before rollout goes straight into the CREATE.
 LEASE_DDL = """CREATE TABLE IF NOT EXISTS inbox_leases(
     agent TEXT PRIMARY KEY, worker TEXT NOT NULL, token TEXT NOT NULL,
     acquired_at TEXT NOT NULL, expires_at TEXT NOT NULL,
     floor_rowid INTEGER NOT NULL,           -- MAX(rowid) when THIS token took the lease
     batch_json TEXT,                        -- the open batch: [msg ids], oldest first, one sender
+    batch_base_rowid INTEGER,               -- min(batch rowid)-1 when the batch was BUILT; kept through acks
+                                            -- and takeovers, cleared when the batch empties
     seen_json TEXT NOT NULL DEFAULT '{}',   -- {sender: highest rowid SHOWN to this token (batch + read_only)}
     replied_id TEXT)"""
 
@@ -251,6 +255,7 @@ def _claim_txn(conn, agent, worker, sender, ttl):
         seen = {}
     open_ids = json.loads(row["batch_json"]) if row is not None and row["batch_json"] else []
     replied_id = row["replied_id"] if row is not None else None
+    batch_base = row["batch_base_rowid"] if open_ids else None
 
     previous, batch, read_only, more = [], [], [], 0
     resumed = grew = sender_ignored = False
@@ -265,12 +270,16 @@ def _claim_txn(conn, agent, worker, sender, ttl):
                 previous.append({"msg_id": mid, "status": r["status"] if r is not None else "missing"})
     if batch:                                  # RESUME the open batch
         S = batch[0]["from_agent"]
-        base = seen.get(S, min(r["rowid"] for r in batch) - 1)  # unseen (takeover): from the oldest batch row
+        oldest_open = min(r["rowid"] for r in batch) - 1
+        takeover_base = batch_base if batch_base is not None else oldest_open  # where the batch BEGAN
+        base = seen.get(S, takeover_base)    # unseen (takeover): the whole batch span, despite partial acks
         grown, read_only, more = _collect(conn, agent, S, base, exclude={r["id"] for r in batch},
                                           unseen=S not in seen)
         batch = batch + grown
         resumed, grew = True, bool(grown)
-        sender_ignored = sender is not None
+        sender_ignored = sender is not None and sender != S
+        if batch_base is None:
+            batch_base = oldest_open
     else:                                      # NEW batch
         replied_id = None
         S = sender
@@ -280,6 +289,7 @@ def _claim_txn(conn, agent, worker, sender, ttl):
         if S is not None:
             base = seen.get(S, floor)
             batch, read_only, more = _collect(conn, agent, S, base, every_actionable=True, unseen=S not in seen)
+        batch_base = min(r["rowid"] for r in batch) - 1 if batch else None
 
     if S is not None:                          # the SEEN rule: the highest rowid shown in this response
         mark = max([r["rowid"] for r in batch + read_only], default=None)
@@ -292,16 +302,15 @@ def _claim_txn(conn, agent, worker, sender, ttl):
     batch_ids = [r["id"] for r in batch]
     conn.execute(
         "INSERT OR REPLACE INTO inbox_leases (agent, worker, token, acquired_at, expires_at, floor_rowid,"
-        " batch_json, seen_json, replied_id) VALUES (?,?,?,?,?,?,?,?,?)",
+        " batch_json, batch_base_rowid, seen_json, replied_id) VALUES (?,?,?,?,?,?,?,?,?,?)",
         (agent, worker, token, acquired, expires_at, floor, json.dumps(batch_ids) if batch_ids else None,
-         json.dumps(seen, sort_keys=True), replied_id))
+         batch_base if batch_ids else None, json.dumps(seen, sort_keys=True), replied_id))
 
     replied_since, thread = [], []
     if batch:
-        oldest = min(r["rowid"] for r in batch)
         replied_since = _rows(conn, "SELECT rowid AS rowid, id, subject, body, created_at FROM messages "
                                     "WHERE from_agent=? AND to_agent=? AND rowid > ? ORDER BY rowid",
-                              (agent, S, oldest))
+                              (agent, S, batch_base))
         convs = sorted({r["conversation_id"] for r in batch if r["conversation_id"]})
         if convs:
             thread = _rows(conn, f"SELECT {COLS} FROM messages WHERE conversation_id IN "
@@ -367,7 +376,8 @@ def ack(token, message_id=None, agent=None, db_path=None, busy_ms=None):
         if left:
             conn.execute("UPDATE inbox_leases SET batch_json=? WHERE agent=?", (json.dumps(left), who))
         else:
-            conn.execute("UPDATE inbox_leases SET batch_json=NULL, replied_id=NULL WHERE agent=?", (who,))
+            conn.execute("UPDATE inbox_leases SET batch_json=NULL, batch_base_rowid=NULL, replied_id=NULL "
+                         "WHERE agent=?", (who,))
         return {"acknowledged": acked, "not_acknowledged": not_acked, "batch": left}
     return _run(db_path, busy_ms, fn)
 

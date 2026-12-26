@@ -743,6 +743,8 @@ def test_05b_sender_ignored_when_batch_open(bus, clock):
     assert c["sender"] == "pm-x" and c["sender_ignored"] is False
     c2 = claim(bus, sender="pm-y")
     assert c2["resumed"] is True and c2["sender"] == "pm-x" and c2["sender_ignored"] is True
+    c2b = claim(bus, sender="pm-x")                  # naming the open batch's own sender ignores nothing
+    assert c2b["resumed"] is True and c2b["sender"] == "pm-x" and c2b["sender_ignored"] is False
     assert claim(bus)["sender_ignored"] is False
 
 
@@ -809,3 +811,24 @@ def test_07f_guard_checks_the_resolved_recipient(bus, clock, monkeypatch):
     sent = send(bus, c2["token"], "Pee Em")
     assert q1(bus.db, "SELECT to_agent FROM messages WHERE id=?", (sent["id"],))[0] == "pm-x"
     assert lease(bus.db)["replied_id"] == sent["id"]
+
+
+def test_08d_partial_ack_then_takeover_keeps_batch_base(bus, clock):
+    # The takeover base is where the batch BEGAN, not its oldest still-open row: ack --message-id shrinks
+    # the batch, and a row shown inside the old span must still be shown to the next worker.
+    r1 = put(bus.db, "pm-x")
+    ca = claim(bus)
+    early = send(bus, ca["token"], "pm-x", body="worker-a's early reply")
+    mid = put(bus.db, "pm-x")
+    assert bus.store.acknowledge(mid)                # acked by the main chat, outside the lease
+    r3 = put(bus.db, "pm-x")
+    ca2 = claim(bus)
+    assert ids(ca2["batch"]) == [r1, r3] and ids(ca2["read_only"]) == [mid]
+    ic.ack(ca2["token"], message_id=r1, db_path=bus.db)   # partial ack, then worker-a crashes
+    clock.advance(601)
+    cb = claim(bus, worker="worker-b")
+    assert cb["resumed"] is True and ids(cb["batch"]) == [r3]
+    assert ids(cb["read_only"]) == [r1, mid]         # r1 (acked by worker-a) shown as context, and mid
+    assert cb["replied_id"] == early["id"]
+    assert early["id"] in [r["id"] for r in cb["replied_since"]]
+    send(bus, cb["token"], "pm-x")
