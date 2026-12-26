@@ -2138,7 +2138,9 @@ def main():
     p.add_argument("--subject-file", default=None,
                    help="read the subject from PATH verbatim. Mutually "
                         "exclusive with --subject.")
-    p.add_argument("--priority", default="medium")
+    p.add_argument("--priority", default=None,
+                   help="default: [messages] default_priority in orchestra.toml "
+                        "($ORCHESTRA_MSG_DEFAULT_PRIORITY overrides), else medium")
     p.add_argument("--task-id", default=None)
     p.add_argument("--source", default="cli")
     p.add_argument("--closes-thread", action="store_true", default=False)
@@ -2245,7 +2247,8 @@ def main():
             msg_id = store.send(
                 from_agent=args.from_agent, to_agent=args.to_agent,
                 type=args.type, subject=subject, body=body,
-                priority=args.priority, task_id=args.task_id, source=args.source,
+                priority=args.priority or _settings.message_default_priority(),
+                task_id=args.task_id, source=args.source,
                 closes_thread=args.closes_thread,
                 reason=args.reason, contributes_to=args.contributes_to,
                 tenant_id=args.tenant,
