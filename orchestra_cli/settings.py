@@ -327,6 +327,37 @@ def message_also_read_from(raw: dict | None) -> list:
     return out
 
 
+MESSAGE_PRIORITIES = ("low", "medium", "high", "critical")
+
+
+def message_default_priority_from(raw: dict | None) -> str:
+    """The priority `msg_store.py send` gives a message sent with no --priority.
+
+    Precedence: $ORCHESTRA_MSG_DEFAULT_PRIORITY > [messages] default_priority > "medium". A value that is
+    not one of MESSAGE_PRIORITIES is ignored (the next source decides), so a typo never writes a
+    priority the inbox cannot order. Low and medium mail can wait for the recipient's next turn; an
+    install that wants every unflagged send delivered at once sets "high"."""
+    env = os.environ.get("ORCHESTRA_MSG_DEFAULT_PRIORITY", "").strip().lower()
+    if env in MESSAGE_PRIORITIES:
+        return env
+    v = str(_get(raw or {}, "messages", "default_priority", "") or "").strip().lower()
+    return v if v in MESSAGE_PRIORITIES else "medium"
+
+
+def message_default_priority(repo_root: Path | None = None, config_path: Path | None = None) -> str:
+    """message_default_priority_from this install's orchestra.toml ALONE (as message_tenancy): an
+    unreadable config resolves from the environment, then "medium"."""
+    root = Path(repo_root or repo_root_from_env()).resolve()
+    path = Path(config_path or config_path_for(root))
+    raw: dict = {}
+    try:
+        if path.exists():
+            raw = read_toml(path)
+    except Exception:  # noqa: BLE001 - never stop mail over a config parse error
+        raw = {}
+    return message_default_priority_from(raw)
+
+
 def message_tenancy(repo_root: Path | None = None, config_path: Path | None = None) -> tuple:
     """(tenant, read_tenants) for this install, read from orchestra.toml ALONE, so an unrelated bad
     setting (a non-numeric port) can never change who owns a message. read_tenants = the tenant

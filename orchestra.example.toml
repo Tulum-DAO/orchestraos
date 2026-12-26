@@ -141,6 +141,10 @@ tenant = ""
 # Readers read exactly `tenant` + these, never any other tenant; pending mail under any other
 # tenant is reported by count on stderr, never shown. $ORCHESTRA_TENANT_ALSO_READ (comma list) overrides.
 also_read = []
+# The priority `msg_store.py send` gives a message sent without --priority. low/medium mail can wait
+# for the recipient's next turn; "high" delivers every unflagged send at once. One of low, medium,
+# high, critical (anything else is ignored). $ORCHESTRA_MSG_DEFAULT_PRIORITY overrides.
+default_priority = "medium"
 
 [machines]
 # The dashboard's Mac+VPS status view (api/src/routes/system.ts) is still
