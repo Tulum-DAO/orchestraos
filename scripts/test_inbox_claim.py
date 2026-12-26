@@ -696,17 +696,17 @@ def test_16_hook_runs_guard_inside_immediate_txn(bus, monkeypatch):
     stmts = _traced(s, monkeypatch)
     seen_in_txn = []
 
-    def guard(conn):
-        seen_in_txn.append(conn.in_transaction)
+    def guard(conn, to_agent):
+        seen_in_txn.append((conn.in_transaction, to_agent))
     mid = s.send("pm-x", "pm-y", "message", subject="s", body="guarded body", pre_insert_guard=guard)
-    assert seen_in_txn == [True]
+    assert seen_in_txn == [(True, "pm-y")]
     assert any(x.strip().upper() == "BEGIN IMMEDIATE" for x in stmts)
     assert status(bus.db, mid) == "pending"
 
     class Nope(Exception):
         pass
 
-    def deny(conn):
+    def deny(conn, to_agent):
         conn.execute("CREATE TABLE IF NOT EXISTS scratch_probe (x)")
         raise Nope("refused")
     n = count(bus.db)
@@ -714,3 +714,98 @@ def test_16_hook_runs_guard_inside_immediate_txn(bus, monkeypatch):
         s.send("pm-x", "pm-y", "message", subject="s2", body="never written", pre_insert_guard=deny)
     assert count(bus.db) == n
     assert q1(bus.db, "SELECT count(*) FROM sqlite_master WHERE name='scratch_probe'")[0] == 0
+
+
+# ---------------------------------------------------------------- review fixes on abee7cc5 (BUILD-NOTES item 8)
+
+def test_02b_note_to_other_seat_keeps_reply_owed(bus, clock):
+    # no open batch: a send writes no replied_id
+    c0 = claim(bus)
+    send(bus, c0["token"], "pm-q", body="a note with nothing open")
+    assert lease(bus.db)["replied_id"] is None
+    r0 = put(bus.db, "pm-x")
+    ca = claim(bus)
+    assert ids(ca["batch"]) == [r0]
+    send(bus, ca["token"], "pm-q", body="a note to another seat")
+    assert lease(bus.db)["replied_id"] is None
+    clock.advance(601)
+    cb = claim(bus, worker="worker-b")
+    assert cb["resumed"] is True and ids(cb["batch"]) == [r0]
+    assert cb["replied_id"] is None                  # pm-x is still owed its reply
+    sent = send(bus, cb["token"], "pm-x")
+    assert lease(bus.db)["replied_id"] == sent["id"]
+
+
+def test_05b_sender_ignored_when_batch_open(bus, clock):
+    put(bus.db, "pm-x")
+    put(bus.db, "pm-y")
+    c = claim(bus)
+    assert c["sender"] == "pm-x" and c["sender_ignored"] is False
+    c2 = claim(bus, sender="pm-y")
+    assert c2["resumed"] is True and c2["sender"] == "pm-x" and c2["sender_ignored"] is True
+    assert claim(bus)["sender_ignored"] is False
+
+
+@pytest.mark.parametrize("kind", ["processing", "held_pending", "held_delivered", "with_batch"])
+def test_07d_unseen_sender_unacked_below_floor_shown(bus, clock, kind):
+    if kind == "processing":
+        z = put(bus.db, "pm-z", status="processing")
+    elif kind == "held_pending":
+        z = put(bus.db, "pm-z", type="held_message")
+    elif kind == "held_delivered":
+        z = put(bus.db, "pm-z", type="held_message", status="delivered")
+    else:
+        z = put(bus.db, "pm-z", status="processing")
+        act = put(bus.db, "pm-z")
+    c = claim(bus) if kind != "with_batch" else claim(bus, sender="pm-x")
+    assert c["batch"] == []
+    assert rowid(bus.db, z) <= lease(bus.db)["floor_rowid"]
+    p = refused(send, bus, c["token"], "pm-z")
+    assert z in p["blocking"]
+    c2 = claim(bus, sender="pm-z")
+    assert ids(c2["batch"]) == ([] if kind != "with_batch" else [act])
+    assert ids(c2["read_only"]) == [z]
+    send(bus, c2["token"], "pm-z")
+
+
+def test_07e_unseen_guard_ignores_retracted_and_expired(bus, clock):
+    c = claim(bus)
+    put(bus.db, "pm-r", status="retracted")
+    put(bus.db, "pm-r", status="expired")
+    send(bus, c["token"], "pm-r")
+
+
+def test_08c_takeover_shows_row_acked_inside_old_batch(bus, clock):
+    r1 = put(bus.db, "pm-x")
+    claim(bus)
+    mid = put(bus.db, "pm-x")
+    assert bus.store.acknowledge(mid)                # acked by the main chat, outside the lease
+    r3 = put(bus.db, "pm-x")
+    ca2 = claim(bus)
+    assert ids(ca2["batch"]) == [r1, r3] and ids(ca2["read_only"]) == [mid]
+    clock.advance(601)
+    cb = claim(bus, worker="worker-b")               # never saw `mid`
+    assert ids(cb["batch"]) == [r1, r3]
+    assert ids(cb["read_only"]) == [mid]
+    assert seen(bus.db)["pm-x"] >= rowid(bus.db, mid)
+    send(bus, cb["token"], "pm-x")
+
+
+def test_07f_guard_checks_the_resolved_recipient(bus, clock, monkeypatch):
+    # msg_store is the only resolver: a display name becomes the seat id before the INSERT, and the guard
+    # must judge that id, not the caller's string.
+    monkeypatch.setattr(ms, "_seat_resolution", lambda t: (
+        {"kind": "deliver", "seat": {"id": "pm-x", "via": "name"}} if t == "Pee Em" else None))
+    r1 = put(bus.db, "pm-x")
+    c = claim(bus)
+    r2 = put(bus.db, "pm-x")
+    n = count(bus.db)
+    by_id = refused(send, bus, c["token"], "pm-x")
+    by_name = refused(send, bus, c["token"], "Pee Em")
+    assert by_name["blocking"] == by_id["blocking"] == [r2]
+    assert count(bus.db) == n
+    c2 = claim(bus)
+    assert ids(c2["batch"]) == [r1, r2]
+    sent = send(bus, c2["token"], "Pee Em")
+    assert q1(bus.db, "SELECT to_agent FROM messages WHERE id=?", (sent["id"],))[0] == "pm-x"
+    assert lease(bus.db)["replied_id"] == sent["id"]

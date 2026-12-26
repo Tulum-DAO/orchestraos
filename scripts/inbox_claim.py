@@ -69,7 +69,7 @@ LEASE_DDL = """CREATE TABLE IF NOT EXISTS inbox_leases(
 GUARD_SEEN_SQL = ("SELECT id FROM messages WHERE from_agent=? AND to_agent=? AND rowid > ? AND "
                   + NOT_GONE + " ORDER BY rowid")
 GUARD_UNSEEN_SQL = ("SELECT id FROM messages WHERE from_agent=? AND to_agent=? AND (" + UNACKED
-                    + " OR rowid > ?) ORDER BY rowid")
+                    + " OR rowid > ?) AND " + NOT_GONE + " ORDER BY rowid")
 
 LOST = "lease lost: claim again"
 
@@ -90,9 +90,9 @@ class _NoWrite(Exception):
 
 
 class _GuardRefusal(Exception):
-    def __init__(self, reason, blocking):
+    def __init__(self, reason, blocking, to=None):
         super().__init__(reason)
-        self.reason, self.blocking = reason, blocking
+        self.reason, self.blocking, self.to = reason, blocking, to
 
 
 def _utcnow():
@@ -198,11 +198,13 @@ def _inbox_order(conn, agent):
                        f"ORDER BY {PRIORITY_ORDER}, created_at ASC, rowid ASC", (agent,))
 
 
-def _collect(conn, agent, sender, base, exclude=(), every_actionable=False):
+def _collect(conn, agent, sender, base, exclude=(), every_actionable=False, unseen=False):
     """(actionable rows, read_only rows, more) from `sender`, in rowid order.
 
     New batch: every actionable row (any rowid). Grow: actionable rows past `base` not already in the batch.
-    read_only: every other row past `base` that the guard would count (any status but retracted/expired).
+    read_only: every other row past `base` that the guard would count (any status but retracted/expired);
+    for a sender this token was never shown (`unseen`), ALSO its unacknowledged rows at or below `base`
+    (processing, held_message), which the unseen-sender guard counts too, so none stops blocking unshown.
     At most CAP actionable rows; when the cap is hit read_only stops at the same rowid, and the rest stay
     unseen (they keep blocking until a later claim returns them)."""
     sql = f"SELECT {COLS} FROM messages WHERE to_agent=? AND from_agent=? AND {ACTIONABLE}"
@@ -211,7 +213,8 @@ def _collect(conn, agent, sender, base, exclude=(), every_actionable=False):
         sql += " AND rowid > ?"
         args.append(base)
     acts = [r for r in _rows(conn, sql + " ORDER BY rowid", args) if r["id"] not in exclude]
-    ro = _rows(conn, f"SELECT {COLS} FROM messages WHERE to_agent=? AND from_agent=? AND rowid > ? "
+    ro_where = f"(rowid > ? OR {UNACKED})" if unseen else "rowid > ?"  # unseen: unacked rows below the base too
+    ro = _rows(conn, f"SELECT {COLS} FROM messages WHERE to_agent=? AND from_agent=? AND {ro_where} "
                      f"AND {NOT_GONE} AND NOT ({ACTIONABLE}) ORDER BY rowid", (agent, sender, base))
     more = 0
     if len(acts) > CAP:
@@ -250,7 +253,7 @@ def _claim_txn(conn, agent, worker, sender, ttl):
     replied_id = row["replied_id"] if row is not None else None
 
     previous, batch, read_only, more = [], [], [], 0
-    resumed = grew = False
+    resumed = grew = sender_ignored = False
     if open_ids:
         got = {r["id"]: r for r in _rows(
             conn, f"SELECT {COLS} FROM messages WHERE id IN ({','.join('?' * len(open_ids))})", open_ids)}
@@ -262,10 +265,12 @@ def _claim_txn(conn, agent, worker, sender, ttl):
                 previous.append({"msg_id": mid, "status": r["status"] if r is not None else "missing"})
     if batch:                                  # RESUME the open batch
         S = batch[0]["from_agent"]
-        base = seen.get(S, max(r["rowid"] for r in batch))
-        grown, read_only, more = _collect(conn, agent, S, base, exclude={r["id"] for r in batch})
+        base = seen.get(S, min(r["rowid"] for r in batch) - 1)  # unseen (takeover): from the oldest batch row
+        grown, read_only, more = _collect(conn, agent, S, base, exclude={r["id"] for r in batch},
+                                          unseen=S not in seen)
         batch = batch + grown
         resumed, grew = True, bool(grown)
+        sender_ignored = sender is not None
     else:                                      # NEW batch
         replied_id = None
         S = sender
@@ -274,7 +279,7 @@ def _claim_txn(conn, agent, worker, sender, ttl):
             S = first[0]["from_agent"] if first else None
         if S is not None:
             base = seen.get(S, floor)
-            batch, read_only, more = _collect(conn, agent, S, base, every_actionable=True)
+            batch, read_only, more = _collect(conn, agent, S, base, every_actionable=True, unseen=S not in seen)
 
     if S is not None:                          # the SEEN rule: the highest rowid shown in this response
         mark = max([r["rowid"] for r in batch + read_only], default=None)
@@ -307,6 +312,7 @@ def _claim_txn(conn, agent, worker, sender, ttl):
     return {"token": token, "agent": agent, "worker": worker, "expires_at": expires_at, "sender": S,
             "batch": batch, "read_only": read_only, "replied_since": replied_since, "resumed": resumed,
             "grew": grew, "replied_id": replied_id, "previous": previous, "more": more,
+            "sender_ignored": sender_ignored,
             "pending_from_others": others, "thread": thread}
 
 
@@ -404,26 +410,33 @@ def _log_refusal(db_path, frm, to, token, reason, blocking, body):
         return str(e)
 
 
-def _guard(from_agent, to_agent, token, msg_id):
-    def g(conn):
+def _guard(from_agent, caller_to, token, msg_id):
+    def g(conn, resolved_to):
+        to_agent = resolved_to  # msg_store resolved the name: judge the seat id the row will carry
         conn.execute(LEASE_DDL)
         row = _lease_row(conn, from_agent)
         if row is None:
-            raise _GuardRefusal("claim first: no inbox lease", [])
+            raise _GuardRefusal("claim first: no inbox lease", [], to_agent)
         if row["token"] != token or not _live(row, _utcnow()):
-            raise _GuardRefusal(LOST, [])
+            raise _GuardRefusal(LOST, [], to_agent)
         seen = json.loads(row["seen_json"] or "{}")
         if to_agent in seen:
             mark = seen[to_agent]  # this sender's own mark
             blocking = [r[0] for r in conn.execute(GUARD_SEEN_SQL, (to_agent, from_agent, mark))]
             if blocking:
-                raise _GuardRefusal(f"thread moved, re-read: newer mail from {to_agent}", blocking)
+                raise _GuardRefusal(f"thread moved, re-read: newer mail from {to_agent}", blocking, to_agent)
         else:
             blocking = [r[0] for r in conn.execute(GUARD_UNSEEN_SQL, (to_agent, from_agent, row["floor_rowid"]))]
             if blocking:
                 raise _GuardRefusal(f"mail from {to_agent} you have not read: claim --sender {to_agent} first",
-                                    blocking)
-        conn.execute("UPDATE inbox_leases SET replied_id=? WHERE agent=?", (msg_id, from_agent))
+                                    blocking, to_agent)
+        # replied_id only for a reply to the open batch's sender (BUILD-NOTES 8): a note to another seat
+        # must not suppress the reply still owed after a takeover.
+        open_ids = json.loads(row["batch_json"]) if row["batch_json"] else []
+        owner = (conn.execute("SELECT from_agent FROM messages WHERE id=?", (open_ids[0],)).fetchone()
+                 if open_ids else None)
+        if owner is not None and owner[0] == to_agent:  # replied_id: batch sender only
+            conn.execute("UPDATE inbox_leases SET replied_id=? WHERE agent=?", (msg_id, from_agent))
     return g
 
 
@@ -448,8 +461,14 @@ def send(from_agent, to_agent, token, subject="", body="", db_path=None, msg_typ
                    contributes_to=contributes_to, tenant_id=tenant_id,
                    pre_insert_guard=_guard(from_agent, to_agent, token, msg_id))
     except _GuardRefusal as e:
-        err = _log_refusal(store.db_path, from_agent, to_agent, token, e.reason, e.blocking, body)
-        raise Refused(refusal(e.reason, e.blocking, **({"log_error": err} if err else {}))) from None
+        to = e.to or to_agent
+        err = _log_refusal(store.db_path, from_agent, to, token, e.reason, e.blocking, body)
+        extra = {"log_error": err} if err else {}
+        if to != to_agent:
+            extra["addressed_as"] = to_agent
+        out = refusal(e.reason, e.blocking, **extra)
+        out["to"] = to
+        raise Refused(out) from None
     except sqlite3.OperationalError as e:
         if not _is_locked(e):
             raise

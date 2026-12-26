@@ -926,7 +926,7 @@ class MessageStore:
         try:
             if pre_insert_guard is not None:  # scripts/inbox_claim.py: guard + INSERT in ONE txn; a raise writes nothing
                 conn.execute("BEGIN IMMEDIATE")
-                pre_insert_guard(conn)
+                pre_insert_guard(conn, to_agent)  # the RESOLVED seat id (names were resolved above)
             conn.execute(
                 """INSERT INTO messages (id, conversation_id, task_id, parent_id, type, from_agent, to_agent,
                    subject, body, priority, source, status, metadata, created_at, depends_on, gather_mode, tenant_id)
