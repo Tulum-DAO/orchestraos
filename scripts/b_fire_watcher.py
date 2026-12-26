@@ -105,7 +105,7 @@ def _notify_gm_fire(seat, state):
             f"Abort: touch state/FLEET_BEAT_DISABLED. -- b-fire-watcher")
     subprocess.run(
         ["python3", os.path.join(CODE, "msg_store.py"), "send",
-         "--from", "b-fire-watcher", "--to", "gm",
+         "--from", "b-fire-watcher", "--to", "gm", "--priority", "high",
          "--subject", f"BG FIRE — {seat} -> {state}", "--body", body],
         cwd=ORCH, capture_output=True)
     try:
@@ -218,7 +218,7 @@ def _ping(seat, rev):
             f"PASS). orchestra-builder is watching.")
     subprocess.run(
         ["python3", os.path.join(CODE, "msg_store.py"), "send",
-         "--from", "b-fire-watcher", "--to", "gm",
+         "--from", "b-fire-watcher", "--to", "gm", "--priority", "high",
          "--subject", f"(B) fire window OPEN — {seat} HARD + richness-complete handoff", "--body", body],
         cwd=ORCH, capture_output=True)
 
