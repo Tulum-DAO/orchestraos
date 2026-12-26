@@ -759,7 +759,8 @@ class MessageStore:
              tenant_id: str = None, closes_thread: bool = False,
              reason: str = None, contributes_to: str = None,
              allow_unaddressable: bool = False,
-             allow_self_addressed: bool = False) -> str:
+             allow_self_addressed: bool = False,
+             pre_insert_guard=None) -> str:
         """Send a message. Returns message ID.
 
         reason / contributes_to (§9.6-B.4, DEC-1787032722): the sender-side
@@ -923,6 +924,9 @@ class MessageStore:
 
         conn = self._conn()
         try:
+            if pre_insert_guard is not None:  # scripts/inbox_claim.py: guard + INSERT in ONE txn; a raise writes nothing
+                conn.execute("BEGIN IMMEDIATE")
+                pre_insert_guard(conn, to_agent)  # the RESOLVED seat id (names were resolved above)
             conn.execute(
                 """INSERT INTO messages (id, conversation_id, task_id, parent_id, type, from_agent, to_agent,
                    subject, body, priority, source, status, metadata, created_at, depends_on, gather_mode, tenant_id)
