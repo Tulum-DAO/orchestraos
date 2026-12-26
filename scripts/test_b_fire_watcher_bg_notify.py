@@ -56,3 +56,23 @@ def test_notify_gm_on_fire_is_idempotent_per_transition():
     bfw.notify_gm_on_fire("ios-watch-dev", "SWAPPING", "k2", notify_fn=fake_notify, marker=marker)
     assert calls == [("ios-watch-dev", "PREWARMING"), ("ios-watch-dev", "SWAPPING")]
     assert marker["bg:ios-watch-dev"] == "k2"
+
+
+def test_both_alarms_to_gm_set_high_explicitly(monkeypatch):
+    """gm msg_5f27cad7 (12-26): an alarm states its own priority; it never rides the CLI default,
+    which an install may set to medium ([messages] default_priority)."""
+    sent = []
+
+    def fake_run(argv, *a, **kw):
+        sent.append(list(argv))
+
+        class R:
+            returncode, stdout, stderr = 0, "", ""
+        return R()
+    monkeypatch.setattr(bfw.subprocess, "run", fake_run)
+    bfw._notify_gm_fire("ios-watch-dev", "PREWARMING")
+    bfw._ping("ios-watch-dev", "0123456789abcdef")
+    sends = [a for a in sent if any(str(x).endswith("msg_store.py") for x in a)]
+    assert len(sends) == 2
+    for argv in sends:
+        assert argv[argv.index("--priority") + 1] == "high", argv
