@@ -112,3 +112,20 @@ def test_a_finished_row_for_other_work_or_another_person_closes_nothing(led, wor
     pipeline.file_register(led, world, now=NOW + 3 * DAY + 60)
     assert [e.payload["seq"] for e in _repushes(world, row["id"])] == [1]
     assert acct.get(row["id"], path=world.register_path)["status"] == "offered"
+
+
+def test_a_row_closed_as_a_twin_never_closes_a_later_one(led, world, monkeypatch):
+    """Only real finished work counts: a chase closed against it does not roll its 14 days forward."""
+    def row(day, ref, due):
+        return acct.record(person="Lee Park", what="Lee sends the venue shortlist", direction="owed",
+                           source="postcall", source_ref=ref, ts=1793491200 + day * DAY, by_when=due,
+                           similar=False, path=world.register_path)["id"]
+    first = row(0, "pocket:a#1", "2026-11-02")        # 11-01: the work that was really finished
+    acct.mark_done(first, path=world.register_path)
+    middle = row(13, "pocket:b#1", "2026-11-15")      # 11-14: 13 days on, the same work
+    last = row(26, "pocket:c#1", "2026-11-28")        # 11-27: 26 days after the finished one
+    pipeline.file_register(led, world, now=NOW)
+    assert acct.get(middle, path=world.register_path)["status"] == "done"
+    assert acct.get(last, path=world.register_path)["status"] == "offered"     # its own reminder card
+    assert [e.payload["obligation"] for e in world.sent if e.kind == "remind"
+            and e.payload["obligation"] == last] == [last]

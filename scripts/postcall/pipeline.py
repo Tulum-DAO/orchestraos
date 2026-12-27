@@ -396,13 +396,15 @@ _FINISHED = ("done", "delivered", "reply_offered")
 
 def _finished_twin(acct, reg, row):
     """A done or delivered row for the same person and the same work (the register's own dedupe rule:
-    exact person, same side, similar `what`, seen within the follow-up window of this row), or None."""
+    exact person, same side, similar `what`, seen within the follow-up window of this row), or None.
+    A row this closed as a twin is never one itself, or its window would roll on past the real work."""
     con = acct.connect(reg)
     try:
         pk, seen = acct.person_key(row["person"]), acct._last_seen(con, row["id"])
         marks = ",".join("?" * len(_FINISHED))
-        for r in con.execute(f"SELECT * FROM obligations WHERE status IN ({marks}) AND id<>?",
-                             (*_FINISHED, row["id"])):
+        for r in con.execute(f"SELECT * FROM obligations o WHERE status IN ({marks}) AND id<>? AND NOT EXISTS"
+                             " (SELECT 1 FROM attach_log a WHERE a.obligation_id=o.id"
+                             " AND a.method='finished_twin')", (*_FINISHED, row["id"])):
             if (acct._same_person(pk, r["person_key"]) and acct._same_side(row["direction"], r["direction"])
                     and acct.similarity(row["what"], r["what"]) >= acct.MATCH_RATIO
                     and abs(acct._last_seen(con, r["id"]) - seen) <= acct.FOLLOW_UP_WINDOW_S):
