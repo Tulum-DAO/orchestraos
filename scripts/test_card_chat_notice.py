@@ -38,7 +38,12 @@ def _assistant(text, t):
 
 
 def _write(path, *entries):
+    """A transcript whose mtime is its newest entry (the scan skips a file not written inside the window)."""
     path.write_text("".join(json.dumps(e) + "\n" for e in entries))
+    stamps = [datetime.fromisoformat(e["timestamp"].replace("Z", "+00:00")).timestamp()
+              for e in entries if isinstance(e, dict) and "timestamp" in e]
+    if stamps:
+        os.utime(path, (max(stamps), max(stamps)))
     return path
 
 
@@ -64,12 +69,34 @@ def test_a_mention_is_the_seats_own_words_inside_the_window(tmp_path):
     tool_in = {"type": "assistant", "timestamp": _iso(NOW),
                "message": {"content": [{"type": "tool_use", "input": {"command": f"approval.py get {cid}"}}]}}
     assert not CN.transcript_mentions(_write(tmp_path / "c.jsonl", received, tool_out, tool_in), cid, since)
-    # a different card whose id starts the same is still found only by its own id (substring of a longer id is
-    # the caller's problem only if ids nest; they are fixed-width random)
+    # only the whole id: a longer id that starts with it is another card
     assert not CN.transcript_mentions(_write(tmp_path / "d.jsonl", _assistant("apr_zzz", NOW)), cid, since)
+    assert not CN.transcript_mentions(_write(tmp_path / "d2.jsonl", _assistant(cid + "9 and x" + cid + "_2", NOW)),
+                                      cid, since)
+    assert CN.transcript_mentions(_write(tmp_path / "d3.jsonl", _assistant(f"({cid}).", NOW)), cid, since)
     assert not CN.transcript_mentions(tmp_path / "missing.jsonl", cid, since)
     (tmp_path / "e.jsonl").write_text("not json " + cid + "\n")
     assert not CN.transcript_mentions(tmp_path / "e.jsonl", cid, since)
+
+
+def test_the_scan_reads_from_the_end_and_stops_at_the_window(tmp_path, monkeypatch):
+    cid, since = "apr_end1", NOW - 3600
+    old = [_assistant(f"filler {i}", since - 100 + i) for i in range(50)]
+    # a mention BEFORE the window, then entries inside it: the scan stops at the first old entry, so not found
+    assert not CN.transcript_mentions(_write(tmp_path / "a.jsonl", _assistant(cid, since - 500), *old,
+                                             _assistant("new", NOW)), cid, since)
+    # the stop is the first old entry of ANY kind, read cheaply (no parse): what lies before it is never read
+    assert not CN.transcript_mentions(_write(tmp_path / "a2.jsonl", _assistant(cid, NOW), _assistant("x", since - 1),
+                                             _assistant("new", NOW)), cid, since)
+    # a mention inside the window behind many newer lines, read in tiny blocks: found
+    monkeypatch.setattr(CN, "READ_BLOCK", 64)
+    newer = [_assistant(f"later {i}", NOW + i) for i in range(200)]
+    assert CN.transcript_mentions(_write(tmp_path / "b.jsonl", *old, _assistant(f"see {cid}", NOW), *newer), cid,
+                                  since)
+    # a file not written since the window opened is never opened
+    p = _write(tmp_path / "c.jsonl", _assistant(cid, NOW))
+    os.utime(p, (since - 10, since - 10))
+    assert not CN.transcript_mentions(p, cid, since)
 
 
 def _metas():
@@ -97,6 +124,10 @@ def test_recipients_chat_first_then_surfaced_author_never_each_once(tmp_path):
     # a retired seat's session or root is not a chat to tell
     assert CN.recipients(cid, "seat-a", "old", _metas(), lambda s, m: None, now=NOW) == []
     assert CN.recipients(cid, "seat-a", "old-seat", _metas(), lambda s, m: None, now=NOW) == []
+    # a parked (stopped) seat, or one whose tmux session is down, is not told
+    metas = {**_metas(), "zz": ("zz", {"status": "stopped"})}
+    assert CN.recipients(cid, "seat-a", "zz", metas, lambda s, m: None, now=NOW) == []
+    assert CN.recipients(cid, "seat-a", "gm", _metas(), find, now=NOW, live_sessions={"pm-x"}) == [("pm-x-g7", False)]
     # a lookup that throws skips that seat only
     def boom(s, m):
         if s == "gm":
@@ -188,6 +219,8 @@ def gw(monkeypatch, tmp_path):
     monkeypatch.setattr(G, "SECRET_STORE_SCRIPT", str(wrapper), raising=False)
     monkeypatch.setattr(G, "resolve_principal", lambda request: FLEET)
     monkeypatch.setattr(G, "_perm_pseudo_rows", lambda: [])
+    monkeypatch.setattr(G, "_tmux_session_names", lambda: [])
+    monkeypatch.setattr(G, "CARD_NOTICE_UNDER_PYTEST", True)
     monkeypatch.setattr(G.approval_resume, "fire_resume", lambda row, store, **k: None)
     qdb = str(tmp_path / "qnr.db")
     qstore = QuestionnaireStore(db_path=qdb)
@@ -205,8 +238,9 @@ def _post(path, body):
             r = await c.post(path, headers={"Authorization": "Bearer fleet",
                                             "X-Client-Capabilities": "secret_form"}, data=json.dumps(body))
             return r.status, await r.json()
-    # asyncio.run shuts the default executor down, so the notice job has finished when this returns
-    return asyncio.run(go())
+    out = asyncio.run(go())
+    G._card_notice_wait()               # the notice jobs run on their own pool, after the reply
+    return out
 
 
 def _notices(gw):
@@ -277,3 +311,60 @@ def test_a_submitted_questionnaire_tells_its_chat_never_the_answers(gw):
     st, body = _post(f"/questionnaires/{qid}/submit", {"answers": {"1": {"option_n": "1"}}, "chat_seat": "gm"})
     assert st == 200 and body.get("applied") is True, body
     assert _notices(gw) == [("gm", f"[CARD RESOLVED {qid}] answered, submitted from your chat")]
+
+
+def test_a_second_answer_or_a_snooze_sends_nothing_more(gw):
+    rid = gw["store"].create(from_agent="seat-a", question="Again?", worker_kind="pane", options=["Go", "Stop"],
+                             op_key="k3")
+    assert _post("/approval-answers", {"id": rid, "answer": "Go", "chat_seat": "gm"})[0] == 200
+    st, body = _post("/approval-answers", {"id": rid, "answer": "Stop", "chat_seat": "gm"})
+    assert body.get("applied") is False, body
+    assert len(_notices(gw)) == 1
+
+
+def test_an_option_with_free_text_is_only_a_written_answer_and_a_mention_counts(gw):
+    rid = gw["store"].create(from_agent="seat-a", question="Ship?", worker_kind="pane", options=["Merge", "Hold"],
+                             op_key="k4")
+    gw["transcripts"]["pm-x"] = _write(gw["tmp"] / "pmx2.jsonl", _assistant(f"card {rid}", time.time() - 60))
+    st, body = _post("/approval-answers", {"id": rid, "answer": "Merge", "text": SENTINEL})
+    assert st == 200 and body["applied"] is True, body
+    assert _notices(gw) == [("pm-x", f"[CARD RESOLVED {rid}] answered with a written answer, you showed this card "
+                                     "in your chat")]
+
+
+def test_a_menu_cards_option_is_named(gw):
+    menu = {"options": [{"n": "1", "label": "Yes, proceed"}, {"n": "2", "label": "No"}]}
+    rid = gw["store"].create(from_agent="seat-a", question="Proceed?", worker_kind="pane", kind="menu",
+                             menu=json.dumps(menu), op_key="k5")
+    row = G._card_option_labels(dict(gw["store"].get(rid)))
+    assert "Yes, proceed" in row
+    G._card_chat_notice_job(rid, "gm", answer="Yes, proceed")
+    assert _notices(gw)[-1] == ("gm", f"[CARD RESOLVED {rid}] answered: Yes, proceed, submitted from your chat")
+
+
+def test_a_failing_notice_never_changes_the_answer(gw, monkeypatch):
+    def boom(*a, **k):
+        raise RuntimeError(SENTINEL)
+    monkeypatch.setattr(G, "_resolve_sess_meta", boom)
+    rid = _form(gw)
+    st, body = _post("/secret-submit", {"card_id": rid, "fields": {"value": SENTINEL}, "chat_seat": "gm"})
+    assert st == 200 and body["status"] == "stored"
+    rid2 = gw["store"].create(from_agent="seat-a", question="Q?", worker_kind="pane", options=["A", "B"],
+                              op_key="k6")
+    st, body = _post("/approval-answers", {"id": rid2, "answer": "A", "chat_seat": "gm"})
+    assert st == 200 and body == {"ok": True, "applied": True, "id": rid2, "snoozed": None}, body
+    assert _notices(gw) == []
+    # and the scheduler itself failing (no pool) is caught too
+    monkeypatch.setattr(G, "_card_notice", None)
+    rid3 = gw["store"].create(from_agent="seat-a", question="Q3?", worker_kind="pane", options=["A", "B"],
+                              op_key="k7")
+    monkeypatch.setattr(G, "_card_notice_wait", lambda timeout=30.0: None)
+    st, body = _post("/approval-answers", {"id": rid3, "answer": "A", "chat_seat": "gm"})
+    assert st == 200 and body["applied"] is True, body
+
+
+def test_off_under_pytest_unless_a_test_turns_it_on(gw, monkeypatch):
+    monkeypatch.setattr(G, "CARD_NOTICE_UNDER_PYTEST", False)
+    rid = _form(gw)
+    assert _post("/secret-submit", {"card_id": rid, "fields": {"value": "v"}, "chat_seat": "gm"})[0] == 200
+    assert _notices(gw) == []

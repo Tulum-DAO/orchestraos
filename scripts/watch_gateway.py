@@ -2266,7 +2266,8 @@ def _utf8_ok(v: str) -> bool:
 
 
 def _parse_secret_submit(raw: bytes):
-    """(card_id, fields, surface, chat_seat) or a refusal code. Shape only: the store checks the values against the card."""
+    """(card_id, fields, surface, chat_seat) or a refusal code. Shape only: the store checks the values against the card.
+    chat_seat is passed on raw (a str or None): the notice job checks it, so nothing here can fail on it."""
     try:
         body = json.loads(raw.decode("utf-8"))
     except (UnicodeDecodeError, ValueError, RecursionError):
@@ -2282,8 +2283,8 @@ def _parse_secret_submit(raw: bytes):
     if not isinstance(card, str) or not _SECRET_CARD_RE.match(card):
         return "bad_card"
     surface = body.get("surface") if body.get("surface") in ("phone", "watch") else "phone"
-    import card_chat_notice
-    return card, fields, surface, card_chat_notice.chat_seat(body)
+    chat = body.get("chat_seat")
+    return card, fields, surface, chat if isinstance(chat, str) else None
 
 
 def _secret_store_argv(card_id, by, surface, device):
@@ -2381,16 +2382,42 @@ async def _read_body_capped(request, cap):
 
 
 # A resolved card also tells the chat it was answered from, and any seat that showed its id in its own chat in the
-# last day (gm ROUTE msg_3d3b0243; scripts/card_chat_notice.py). Never the value. Off the request path: the reply to
-# the app does not wait for the transcript reads.
-_CARD_NOTICE_FUTURES = set()
+# last day (gm ROUTE msg_3d3b0243; scripts/card_chat_notice.py). Never the value. Off the request path and off the
+# shared executor: ONE worker of its own, so a burst of answers queues notices behind each other, never the answers'
+# own store runs and resumes. Scheduling can never fail an answer: every step is inside a try.
+CARD_NOTICE_MAX_QUEUED = 50
+#: Off under pytest unless a test turns it on (like the usage poll): a job outliving its test would read the host's
+#: tmux, registry and transcripts after the test's stand-ins are gone.
+CARD_NOTICE_UNDER_PYTEST = False
+_card_notice = {"pool": None, "futures": set()}
+_card_notice_lock = _threading.Lock()
 
 
-def _card_chat_notice_job(card_id, chat, *, name=None, answer=None, written=False, author=None):
-    import card_chat_notice as CN
+def _card_option_labels(row):
+    opts = row.get("options")
     try:
-        if author is None:
-            author = (ApprovalStore().get(card_id) or {}).get("from_agent") or ""
+        opts = json.loads(opts) if isinstance(opts, str) else (opts or [])
+    except ValueError:
+        opts = []
+    menu = _menu(row) or {}
+    opts = list(opts if isinstance(opts, list) else []) + list(menu.get("options") or [])
+    return [o.get("label") if isinstance(o, dict) else o for o in opts if isinstance(o, (str, dict))]
+
+
+def _card_chat_notice_job(card_id, chat, *, name=None, answer=None, text=False, author=None):
+    """`answer` is the raw answer of an /approval-answers card: shown only when it is one of the card's labels and
+    no free text came with it. `author` None = read from the approvals db (a questionnaire passes its own)."""
+    try:
+        import card_chat_notice as CN
+        chat = CN.chat_seat({"chat_seat": chat})
+        written = False
+        if author is None or answer is not None:
+            row = ApprovalStore().get(card_id) or {}
+            if author is None:
+                author = row.get("from_agent") or ""
+            if answer is not None:
+                picked = not text and answer in _card_option_labels(row)
+                answer, written = (answer if picked else None), not picked
         reg = _load_json(ORCH_DIR / "registry.json") or {}
         metas = _resolve_sess_meta(reg.get("agents", {}) if isinstance(reg, dict) else {})
 
@@ -2398,7 +2425,8 @@ def _card_chat_notice_job(card_id, chat, *, name=None, answer=None, written=Fals
             _held_store().send(from_agent="watch-gateway", to_agent=to_agent, type="notice", subject=subject,
                                body=body, priority="high", source="card_chat_notice")
         sent = CN.notify(card_id, author, chat, metas, _seat_transcript_path, send,
-                         name=name, answer=answer, written=written)
+                         name=name, answer=answer, written=written,
+                         live_sessions=set(_tmux_session_names()) or None)
         log.info(f"[card-chat-notice] card={card_id} chat={chat or '-'} sent="
                  f"{','.join(f'{a}:{int(ok)}' for a, ok in sent) or '-'}")
         return sent
@@ -2408,11 +2436,37 @@ def _card_chat_notice_job(card_id, chat, *, name=None, answer=None, written=Fals
 
 
 def _schedule_card_chat_notice(card_id, chat, **kw):
-    import asyncio
-    fut = asyncio.get_event_loop().run_in_executor(None, lambda: _card_chat_notice_job(card_id, chat, **kw))
-    _CARD_NOTICE_FUTURES.add(fut)
-    fut.add_done_callback(_CARD_NOTICE_FUTURES.discard)
-    return fut
+    """Queue the notice job on its own one-worker pool. Never raises; None when it was not queued."""
+    if os.environ.get("PYTEST_CURRENT_TEST") and not CARD_NOTICE_UNDER_PYTEST:
+        return None
+    try:
+        from concurrent.futures import ThreadPoolExecutor
+        with _card_notice_lock:
+            futs = _card_notice["futures"]
+            if len(futs) >= CARD_NOTICE_MAX_QUEUED:
+                log.info(f"[card-chat-notice] card={card_id} dropped: {len(futs)} queued")
+                return None
+            if _card_notice["pool"] is None:
+                _card_notice["pool"] = ThreadPoolExecutor(max_workers=1, thread_name_prefix="card-notice")
+            fut = _card_notice["pool"].submit(_card_chat_notice_job, card_id, chat, **kw)
+            futs.add(fut)
+
+        def _done(f):
+            with _card_notice_lock:
+                futs.discard(f)
+        fut.add_done_callback(_done)
+        return fut
+    except Exception as e:  # noqa: BLE001 — never fails the answer it follows
+        log.info(f"[card-chat-notice] card={card_id} not queued: {type(e).__name__}")
+        return None
+
+
+def _card_notice_wait(timeout=30.0):
+    """Tests: wait for every queued notice job."""
+    from concurrent.futures import wait
+    with _card_notice_lock:
+        futs = list(_card_notice["futures"])
+    wait(futs, timeout=timeout)
 
 
 async def handle_secret_submit(request):
@@ -2457,22 +2511,6 @@ async def handle_secret_submit(request):
         _schedule_card_chat_notice(card_id, chat, name=verdict.get("name") if isinstance(verdict.get("name"), str)
                                    else None)
     return _json(_secret_public_body(card_id, status, verdict), status=status)
-
-
-def _answer_notice_args(store, rid, data):
-    """(chat_seat, kwargs) for an answered card's notice: the option it was answered with when that is one of
-    the card's options, else only "a written answer" (free text can carry anything)."""
-    import card_chat_notice as CN
-    answer = str(data.get("answer") or "").strip()
-    try:
-        row = store.get(rid) or {}
-        opts = row.get("options")
-        opts = json.loads(opts) if isinstance(opts, str) else (opts or [])
-    except Exception:  # noqa: BLE001 — unknown options: say only that it was answered
-        opts = []
-    labels = [o.get("label") if isinstance(o, dict) else o for o in opts if isinstance(o, (str, dict))]
-    picked = answer in labels and not data.get("text")
-    return CN.chat_seat(data), {"answer": answer if picked else None, "written": not picked}
 
 
 async def handle_answer(request):
@@ -2532,8 +2570,8 @@ async def handle_answer(request):
         except Exception as e:  # noqa: BLE001 — answer is durable even if resume hiccups
             print(f"[watch_gateway] fire_resume failed for {result['id']}: {e}", file=sys.stderr)
     if result["applied"] and not result.get("snoozed"):
-        chat, kw = _answer_notice_args(store, result["id"], data)
-        _schedule_card_chat_notice(result["id"], chat, **kw)
+        _schedule_card_chat_notice(result["id"], data.get("chat_seat") if isinstance(data, dict) else None,
+                                   answer=str(data.get("answer") or "").strip(), text=bool(data.get("text")))
     return _json({"ok": True, "applied": result["applied"], "id": result["id"],
                   "snoozed": result.get("snoozed")})
 
@@ -16055,8 +16093,8 @@ async def handle_questionnaire_submit(request):
                 None, questionnaire_resume.deliver, row, store)
         except Exception as e:  # noqa: BLE001 — answers are durable even if resume hiccups
             print(f"[watch_gateway] qnr deliver failed for {qid}: {e}", file=sys.stderr)
-        import card_chat_notice as CN
-        _schedule_card_chat_notice(qid, CN.chat_seat(data), author=d.get("from_agent") or "")
+        _schedule_card_chat_notice(qid, data.get("chat_seat") if isinstance(data, dict) else None,
+                                   author=d.get("from_agent") or "")
         return _json({"ok": True, "applied": True, "id": qid})
     body = {"ok": True, "applied": False, "id": qid}
     if "missing" in r:
