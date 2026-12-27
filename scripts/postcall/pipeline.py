@@ -356,7 +356,7 @@ def file_register(ledger, adapter, *, now=None):
             continue            # approval.py said this card can never be re-pushed (retired, closed)
         if sum(r["state"] == "confirmed" for r in prior) >= REPUSH_MAX:
             continue            # re-sent enough: the card goes quiet, the row stays open on the register
-        if acct._event_passed(row["by_when"], now - REPUSH_STALE_AFTER_S, tz):
+        if _long_past(acct, row["by_when"], now, tz):
             continue            # due long ago: no more re-sends, the row stays open on the register
         ended = [r["created"] for r in prior if r["state"] in _ENDED_UNSENT]
         if ended and max(ended) > now - acct.REMINDER_EVERY_S:
@@ -392,6 +392,14 @@ def file_register(ledger, adapter, *, now=None):
 REPUSH_MAX = 2
 REPUSH_STALE_AFTER_S = 14 * 86400
 _FINISHED = ("done", "delivered", "reply_offered")
+
+
+def _long_past(acct, by_when, now, tz):
+    """The by-when is more than REPUSH_STALE_AFTER_S behind now. One that is no real date is not."""
+    try:
+        return acct._event_passed(by_when, now - REPUSH_STALE_AFTER_S, tz)
+    except ValueError:
+        return False
 
 
 def _finished_twin(acct, reg, row):

@@ -129,3 +129,11 @@ def test_a_row_closed_as_a_twin_never_closes_a_later_one(led, world, monkeypatch
     assert acct.get(last, path=world.register_path)["status"] == "offered"     # its own reminder card
     assert [e.payload["obligation"] for e in world.sent if e.kind == "remind"
             and e.payload["obligation"] == last] == [last]
+
+
+def test_a_by_when_that_is_not_a_real_date_never_stops_the_sweep(led, world, monkeypatch):
+    """The register takes any by-when string; one that is no real date is never "long past"."""
+    row = _carded_owed(led, world, monkeypatch)
+    acct._set(row["id"], world.register_path, by_when="2026-11-31 10:00")
+    pipeline.file_register(led, world, now=NOW + 3 * DAY + 60)
+    assert [e.payload["seq"] for e in _repushes(world, row["id"])] == [1]
