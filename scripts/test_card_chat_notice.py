@@ -120,6 +120,13 @@ def test_the_scan_reads_from_the_end_and_stops_at_the_window(tmp_path, monkeypat
               "message": {"content": "tool output"}}
     assert CN.transcript_mentions(_write(tmp_path / "q.jsonl", _assistant("first", NOW), _assistant(cid, NOW), nested),
                                   cid, since)
+    # ...and AFTER it (the order real Claude Code user lines have): the stop is confirmed on the parsed entry
+    after = {"type": "user", "timestamp": _iso(NOW), "message": {"content": "tool output"},
+             "toolUseResult": {"timestamp": _iso(since - 999)}}
+    assert CN.transcript_mentions(_write(tmp_path / "q2.jsonl", _assistant("first", NOW), _assistant(cid, NOW), after),
+                                  cid, since)
+    assert CN.transcript_mentions(_write(tmp_path / "q3.jsonl", _assistant("first", NOW), _assistant(cid, NOW), after,
+                                         _assistant("pad", NOW)), cid, since)
     # a file not written since the window opened is never opened
     p = _write(tmp_path / "c.jsonl", _assistant(cid, NOW))
     os.utime(p, (since - 10, since - 10))
@@ -391,6 +398,13 @@ def test_a_menu_pick_is_named_and_words_with_it_are_only_a_note(gw):
     assert st == 200 and body.get("applied") is True, body
     assert _notices(gw)[-1] == ("gm", f"[CARD RESOLVED {rid2}] answered: No (with a written note), submitted "
                                       "from your chat")
+    # `text` on a pick is not recorded (apply_answer keeps answer_text only), so it is not a note either
+    rid3 = gw["store"].create(from_agent="seat-a", question="Proceed 3?", worker_kind="pane", kind="menu",
+                              menu=json.dumps(menu), op_key="k5c")
+    st, body = _post("/approval-answers", {"id": rid3, "answer": "option", "option_n": "1", "text": SENTINEL,
+                                           "chat_seat": "gm"})
+    assert st == 200 and body.get("applied") is True, body
+    assert _notices(gw)[-1] == ("gm", f"[CARD RESOLVED {rid3}] answered: Yes, proceed, submitted from your chat")
     assert SENTINEL not in json.dumps(_notices(gw))
 
 
@@ -459,17 +473,41 @@ def test_a_predecessor_generation_that_showed_the_card_counts_and_the_live_seat_
     # the predecessor (retired an hour ago) named the card; the current gm transcript did not
     _write(gw["projects"] / "p" / f"{old_sid}.jsonl", _assistant(f"Here is your form: {rid}", now - 1800))
     _write(gw["projects"] / "p" / f"{cur_sid}.jsonl", _assistant("hello", now - 60))
-    # the panes' id is NOT read for a seat the DB has rows for: its transcript naming the card does not count here
-    _seat_says(gw, "gm", _assistant(rid, now - 60))
     # a generation retired days ago, and its transcript, are outside the window even if it named the card
     _write(gw["projects"] / "p" / f"{ancient_sid.replace('3', '4')}.jsonl", _assistant(rid, now - 60))
     st, _ = _post("/secret-submit", {"card_id": rid, "fields": {"value": SENTINEL}})
     assert st == 200
     assert _notices(gw) == [("gm", f"[CARD RESOLVED {rid}] stored as POCKET_API_KEY, you showed this card in your "
                                    "chat")]
-    # and without the predecessor's transcript, nobody is told (the panes' file is not consulted for gm)
-    os.remove(gw["projects"] / "p" / f"{old_sid}.jsonl")
+    # the live generation's own DB session counts
     rid2 = _form(gw)
-    _seat_says(gw, "gm", _assistant(rid2, now - 60))
+    _write(gw["projects"] / "p" / f"{cur_sid}.jsonl", _assistant(f"card {rid2}", now - 30))
     assert _post("/secret-submit", {"card_id": rid2, "fields": {"value": "v"}})[0] == 200
-    assert [n for n in _notices(gw) if rid2 in n[1]] == []
+    assert [n[0] for n in _notices(gw) if rid2 in n[1]] == ["gm"]
+    # and so does a transcript only the panes know (a /clear the DB has not caught up with; fenced r3)
+    rid3 = _form(gw)
+    _seat_says(gw, "gm", _assistant(f"card {rid3}", now - 30))
+    assert _post("/secret-submit", {"card_id": rid3, "fields": {"value": "v"}})[0] == 200
+    assert [n[0] for n in _notices(gw) if rid3 in n[1]] == ["gm"]
+
+
+def test_a_bad_identity_row_or_a_failing_scan_still_tells_the_chat(gw, monkeypatch):
+    # an older writer's naive retired_at (no zone) is read as UTC, not a TypeError that kills every notice
+    sid = "55555555-5555-5555-5555-555555555555"
+    naive = datetime.fromtimestamp(time.time() - 3600, timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+    _identity_db(gw, [("pm-x", 1, sid, naive), ("pm-x", 2, sid.replace("5", "6"), "not a date")])
+    rid = _form(gw)
+    _write(gw["projects"] / "p" / f"{sid}.jsonl", _assistant(rid, time.time() - 1800))
+    st, _ = _post("/secret-submit", {"card_id": rid, "fields": {"value": "v"}, "chat_seat": "gm"})
+    assert st == 200
+    assert _notices(gw) == [("gm", f"[CARD RESOLVED {rid}] stored as POCKET_API_KEY, submitted from your chat"),
+                            ("pm-x", f"[CARD RESOLVED {rid}] stored as POCKET_API_KEY, you showed this card in your "
+                                     "chat")]
+    # the transcript scan failing costs only the scan
+    def boom():
+        raise RuntimeError("no projects dir")
+    monkeypatch.setattr(G, "_claude_projects_dir", boom)
+    monkeypatch.setattr(G, "_lineage_session_ids", lambda since: 1 / 0)
+    rid2 = _form(gw)
+    assert _post("/secret-submit", {"card_id": rid2, "fields": {"value": "v"}, "chat_seat": "gm"})[0] == 200
+    assert [n[0] for n in _notices(gw) if rid2 in n[1]] == ["gm"]

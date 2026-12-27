@@ -120,14 +120,14 @@ def transcript_mentions(path, card_id, since):
                     for line in reversed(batch):            # its oldest stamped line
                         t = _ts_of_line(line)
                         if t is not None:
-                            if t < since:
+                            if _older(line, t, since):
                                 return False
                             break
                     continue
                 for line in batch:
                     if needle not in line or len(line) > MAX_LINE_BYTES:
                         t = _ts_of_line(line)
-                        if t is not None and t < since:
+                        if t is not None and _older(line, t, since):
                             return False
                         continue
                     try:
@@ -147,6 +147,19 @@ def transcript_mentions(path, card_id, since):
 
 
 _TS_RE = re.compile(rb'"timestamp"\s*:\s*"([^"]{10,40})"')
+
+
+def _older(line, quick, since):
+    """True when the entry is older than `since`. The quick read is only a hint (a nested record's stamp can sit
+    after the entry's own): a stop is confirmed on the parsed entry's top-level timestamp, one parse per stop."""
+    if quick >= since:
+        return False
+    try:
+        entry = json.loads(line)
+    except ValueError:
+        return True                     # unparseable (an oversized line's start): the quick read stands
+    t = _ts(entry) if isinstance(entry, dict) else None
+    return quick < since if t is None else t < since
 
 
 def _ts_of_line(line):

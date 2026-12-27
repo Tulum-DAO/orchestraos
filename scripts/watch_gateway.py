@@ -2436,6 +2436,10 @@ def _lineage_session_ids(since_epoch):
     from datetime import datetime as _dt, timezone as _tz
     cut = _dt.fromtimestamp(since_epoch, _tz.utc)
     out = {}
+
+    def _aware(v):
+        d = _dt.fromisoformat(str(v).replace("Z", "+00:00"))
+        return d if d.tzinfo else d.replace(tzinfo=_tz.utc)     # an older writer's naive stamp is UTC
     try:
         conn = sqlite3.connect(f"file:{ORCH_DIR / 'state' / 'orchestra-registry.db'}?mode=ro", uri=True, timeout=2)
         try:
@@ -2443,14 +2447,14 @@ def _lineage_session_ids(since_epoch):
             for root, sid, retired in rows:
                 if retired:
                     try:
-                        if _dt.fromisoformat(str(retired).replace("Z", "+00:00")) < cut:
+                        if _aware(retired) < cut:
                             continue
-                    except ValueError:
+                    except (ValueError, TypeError):
                         continue
                 out.setdefault(root, []).append(sid)
         finally:
             conn.close()
-    except sqlite3.Error:
+    except Exception:  # noqa: BLE001 — no lineage: the panes and the registry still name the current transcript
         return {}
     return out
 
@@ -2474,13 +2478,14 @@ def _card_notice_transcripts(window_s):
     lineage = _lineage_session_ids(since)
 
     def find(session, agent, meta):
-        # The identity DB's lineage first (it holds the live generation too); the panes' session ids only for a
-        # seat it has no rows for. Each id is looked up in the one walk above: no per-seat glob (that walk over
-        # every project directory cost ~0.17 s a seat on the live box).
-        sids = list(lineage.get(AW.seat_root(agent)) or _seat_session_ids(session, meta))
-        own = (meta or {}).get("session_id")
-        if isinstance(own, str) and own not in sids:
-            sids.append(own)
+        # Each id is looked up in the one walk above: no per-seat glob (that walk over every project directory
+        # cost ~0.17 s a seat on the live box).
+        # The DB's lineage, the panes' ids and the registry's: a /clear or a lagging attribution leaves the live
+        # transcript in only one of them (fenced r3).
+        sids = list(lineage.get(AW.seat_root(agent)) or ())
+        for sid in list(_seat_session_ids(session, meta)) + [(meta or {}).get("session_id")]:
+            if isinstance(sid, str) and sid not in sids:
+                sids.append(sid)
         paths = []
         for sid in sids:
             p = recent.get(sid)
@@ -2509,11 +2514,18 @@ def _card_chat_notice_job(card_id, chat, *, name=None, answer=None, option_n=Non
         def send(to_agent, subject, body):
             _held_store().send(from_agent="watch-gateway", to_agent=to_agent, type="notice", subject=subject,
                                body=body, priority="high", source="card_chat_notice")
-        sent = CN.notify(card_id, author, chat, metas, _card_notice_transcripts(CN.SURFACED_WINDOW_S), send,
+        try:
+            find = _card_notice_transcripts(CN.SURFACED_WINDOW_S)
+        except Exception as e:  # noqa: BLE001 — costs the transcript scan only; the chat seat is still told
+            log.info(f"[card-chat-notice] card={card_id} no transcript scan: {type(e).__name__}")
+            find = lambda session, agent, meta: []  # noqa: E731
+        import time as _t
+        t0 = _t.monotonic()
+        sent = CN.notify(card_id, author, chat, metas, find, send,
                          name=name, answer=answer, written=written, note=note,
                          live_sessions=set(_tmux_session_names()) or None)
         log.info(f"[card-chat-notice] card={card_id} chat={chat or '-'} sent="
-                 f"{','.join(f'{a}:{int(ok)}' for a, ok in sent) or '-'}")
+                 f"{','.join(f'{a}:{int(ok)}' for a, ok in sent) or '-'} scan_s={_t.monotonic() - t0:.2f}")
         return sent
     except Exception as e:  # noqa: BLE001 — the answer stands whatever happens here; the type only, never a value
         log.info(f"[card-chat-notice] card={card_id} failed: {type(e).__name__}")
@@ -2657,7 +2669,9 @@ async def handle_answer(request):
     if result["applied"] and not result.get("snoozed"):
         _schedule_card_chat_notice(result["id"], data.get("chat_seat") if isinstance(data, dict) else None,
                                    answer=str(data.get("answer") or "").strip(), option_n=data.get("option_n"),
-                                   text=bool(data.get("text") or data.get("answer_text")))
+                                   # what apply_answer records: answer_text on a pick, text (or answer_text) else
+                                   text=bool(data.get("answer_text") if data.get("answer") == "option"
+                                             else data.get("text") or data.get("answer_text")))
     return _json({"ok": True, "applied": result["applied"], "id": result["id"],
                   "snoozed": result.get("snoozed")})
 
