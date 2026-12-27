@@ -2266,7 +2266,8 @@ def _utf8_ok(v: str) -> bool:
 
 
 def _parse_secret_submit(raw: bytes):
-    """(card_id, fields, surface) or a refusal code. Shape only: the store checks the values against the card."""
+    """(card_id, fields, surface, chat_seat) or a refusal code. Shape only: the store checks the values against the card.
+    chat_seat is passed on raw (a str or None): the notice job checks it, so nothing here can fail on it."""
     try:
         body = json.loads(raw.decode("utf-8"))
     except (UnicodeDecodeError, ValueError, RecursionError):
@@ -2282,7 +2283,8 @@ def _parse_secret_submit(raw: bytes):
     if not isinstance(card, str) or not _SECRET_CARD_RE.match(card):
         return "bad_card"
     surface = body.get("surface") if body.get("surface") in ("phone", "watch") else "phone"
-    return card, fields, surface
+    chat = body.get("chat_seat")
+    return card, fields, surface, chat if isinstance(chat, str) else None
 
 
 def _secret_store_argv(card_id, by, surface, device):
@@ -2379,6 +2381,191 @@ async def _read_body_capped(request, cap):
             return None
 
 
+# A resolved card also tells the chat it was answered from, and any seat that showed its id in its own chat in the
+# last day (gm ROUTE msg_3d3b0243; scripts/card_chat_notice.py). Never the value. Off the request path and off the
+# shared executor: ONE worker of its own, so a burst of answers queues notices behind each other, never the answers'
+# own store runs and resumes. Scheduling can never fail an answer: every step is inside a try.
+CARD_NOTICE_MAX_QUEUED = 50
+#: Off under pytest unless a test turns it on (like the usage poll): a job outliving its test would read the host's
+#: tmux, registry and transcripts after the test's stand-ins are gone.
+CARD_NOTICE_UNDER_PYTEST = False
+_card_notice = {"pool": None, "futures": set()}
+_card_notice_lock = _threading.Lock()
+
+
+_HUMAN_TASK_LABELS = {"done": "Done", "cant": "Can't"}
+
+
+def _card_answer_label(row, answer, option_n=None, text=False):
+    """(label, written, note) for an answered card's notice. A label only when the pick is one of the card's own
+    buttons: a menu option by its n (answer "option"), a human task's Done/Can't, or one of the card's option
+    labels. Free text is never shown: an answer in the person's own words is only "written", and words riding on
+    a button are only "a written note"."""
+    menu = _menu(row) or {}
+    if answer == "option":
+        n = None if option_n is None else str(option_n)
+        if n is None or n == str(_free_text_option_n(row)):
+            return None, True, False
+        for o in menu.get("options") or []:
+            if isinstance(o, dict) and str(o.get("n")) == n and isinstance(o.get("label"), str):
+                return o["label"], False, bool(text)
+        return None, True, False
+    if row.get("kind") == "human_task" and answer in _HUMAN_TASK_LABELS:
+        return _HUMAN_TASK_LABELS[answer], False, bool(text)
+    opts = row.get("options")
+    try:
+        opts = json.loads(opts) if isinstance(opts, str) else (opts or [])
+    except ValueError:
+        opts = []
+    labels = [o.get("label") if isinstance(o, dict) else o for o in (opts if isinstance(opts, list) else [])
+              if isinstance(o, (str, dict))]
+    if answer in labels:
+        return answer, False, bool(text)
+    return None, True, False
+
+
+def _claude_projects_dir():
+    from scripts import agent_model as AM
+    return AM.claude_settings_path().parent / "projects"
+
+
+def _lineage_session_ids(since_epoch):
+    """root -> the session ids of its generations live inside the window (not retired, or retired since), from
+    the identity DB. {} when it cannot be read: the current transcript still counts."""
+    import sqlite3
+    from datetime import datetime as _dt, timezone as _tz
+    cut = _dt.fromtimestamp(since_epoch, _tz.utc)
+    out = {}
+
+    def _aware(v):
+        d = _dt.fromisoformat(str(v).replace("Z", "+00:00"))
+        return d if d.tzinfo else d.replace(tzinfo=_tz.utc)     # an older writer's naive stamp is UTC
+    try:
+        conn = sqlite3.connect(f"file:{ORCH_DIR / 'state' / 'orchestra-registry.db'}?mode=ro", uri=True, timeout=2)
+        try:
+            rows = conn.execute("SELECT root, session_id, retired_at FROM generations WHERE session_id IS NOT NULL")
+            for root, sid, retired in rows:
+                if retired:
+                    try:
+                        if _aware(retired) < cut:
+                            continue
+                    except (ValueError, TypeError):
+                        continue
+                out.setdefault(root, []).append(sid)
+        finally:
+            conn.close()
+    except Exception:  # noqa: BLE001 — no lineage: the panes and the registry still name the current transcript
+        return {}
+    return out
+
+
+def _card_notice_transcripts(window_s):
+    """find_transcripts(session, agent, meta) for card_chat_notice: the seat's current Claude transcript plus every
+    transcript of its lineage written inside the window. One directory walk per job, not one per seat."""
+    import time as _t
+    import away as AW
+    since = _t.time() - window_s
+    recent = {}
+    try:
+        for p in _claude_projects_dir().glob("*/*.jsonl"):
+            try:
+                if p.stat().st_mtime >= since:
+                    recent[p.stem] = p
+            except OSError:
+                continue
+    except OSError:
+        pass
+    lineage = _lineage_session_ids(since)
+
+    def find(session, agent, meta):
+        # Each id is looked up in the one walk above: no per-seat glob (that walk over every project directory
+        # cost ~0.17 s a seat on the live box).
+        # The DB's lineage, the panes' ids and the registry's: a /clear or a lagging attribution leaves the live
+        # transcript in only one of them (fenced r3).
+        sids = list(lineage.get(AW.seat_root(agent)) or ())
+        for sid in list(_seat_session_ids(session, meta)) + [(meta or {}).get("session_id")]:
+            if isinstance(sid, str) and sid not in sids:
+                sids.append(sid)
+        paths = []
+        for sid in sids:
+            p = recent.get(sid)
+            if p is not None and p not in paths:
+                paths.append(p)
+        return paths
+    return find
+
+
+def _card_chat_notice_job(card_id, chat, *, name=None, answer=None, option_n=None, text=False, author=None):
+    """`answer`/`option_n`/`text` are what /approval-answers got (see _card_answer_label). `author` None = read
+    from the approvals db (a questionnaire passes its own)."""
+    try:
+        import card_chat_notice as CN
+        chat = CN.chat_seat({"chat_seat": chat})
+        written = note = False
+        if author is None or answer is not None:
+            row = dict(ApprovalStore().get(card_id) or {})
+            if author is None:
+                author = row.get("from_agent") or ""
+            if answer is not None:
+                answer, written, note = _card_answer_label(row, answer, option_n, text)
+        reg = _load_json(ORCH_DIR / "registry.json") or {}
+        metas = _resolve_sess_meta(reg.get("agents", {}) if isinstance(reg, dict) else {})
+
+        def send(to_agent, subject, body):
+            _held_store().send(from_agent="watch-gateway", to_agent=to_agent, type="notice", subject=subject,
+                               body=body, priority="high", source="card_chat_notice")
+        try:
+            find = _card_notice_transcripts(CN.SURFACED_WINDOW_S)
+        except Exception as e:  # noqa: BLE001 — costs the transcript scan only; the chat seat is still told
+            log.info(f"[card-chat-notice] card={card_id} no transcript scan: {type(e).__name__}")
+            find = lambda session, agent, meta: []  # noqa: E731
+        import time as _t
+        t0 = _t.monotonic()
+        sent = CN.notify(card_id, author, chat, metas, find, send,
+                         name=name, answer=answer, written=written, note=note,
+                         live_sessions=set(_tmux_session_names()) or None)
+        log.info(f"[card-chat-notice] card={card_id} chat={chat or '-'} sent="
+                 f"{','.join(f'{a}:{int(ok)}' for a, ok in sent) or '-'} scan_s={_t.monotonic() - t0:.2f}")
+        return sent
+    except Exception as e:  # noqa: BLE001 — the answer stands whatever happens here; the type only, never a value
+        log.info(f"[card-chat-notice] card={card_id} failed: {type(e).__name__}")
+        return None
+
+
+def _schedule_card_chat_notice(card_id, chat, **kw):
+    """Queue the notice job on its own one-worker pool. Never raises; None when it was not queued."""
+    if os.environ.get("PYTEST_CURRENT_TEST") and not CARD_NOTICE_UNDER_PYTEST:
+        return None
+    try:
+        from concurrent.futures import ThreadPoolExecutor
+        with _card_notice_lock:
+            futs = _card_notice["futures"]
+            if len(futs) >= CARD_NOTICE_MAX_QUEUED:
+                log.info(f"[card-chat-notice] card={card_id} dropped: {len(futs)} queued")
+                return None
+            if _card_notice["pool"] is None:
+                _card_notice["pool"] = ThreadPoolExecutor(max_workers=1, thread_name_prefix="card-notice")
+            fut = _card_notice["pool"].submit(_card_chat_notice_job, card_id, chat, **kw)
+            futs.add(fut)
+
+        def _done(f):
+            with _card_notice_lock:
+                futs.discard(f)
+        fut.add_done_callback(_done)
+        return fut
+    except Exception as e:  # noqa: BLE001 — never fails the answer it follows
+        log.info(f"[card-chat-notice] card={card_id} not queued: {type(e).__name__}")
+        return None
+
+
+def _card_notice_wait(timeout=30.0):
+    """Tests: wait for every queued notice job."""
+    from concurrent.futures import wait
+    with _card_notice_lock:
+        futs = list(_card_notice["futures"])
+    wait(futs, timeout=timeout)
+
+
 async def handle_secret_submit(request):
     import asyncio
     from datetime import datetime as _dt, timezone as _tz
@@ -2406,7 +2593,7 @@ async def handle_secret_submit(request):
     if isinstance(parsed, str):
         line("?", "?", "-", parsed)
         return _json({"error": parsed}, status=400)
-    card_id, fields, surface = parsed
+    card_id, fields, surface, chat = parsed
     names = list(fields)
     nbytes = ",".join(str(len(fields[n].encode("utf-8"))) for n in names)
     argv = _secret_store_argv(card_id, by, surface, _answer_device(request))
@@ -2417,6 +2604,9 @@ async def handle_secret_submit(request):
     except Exception:  # noqa: BLE001 — never echo an exception text: it could quote input
         status, verdict = 500, {"error": "store_failed"}
     line(card_id, ",".join(names), nbytes, "stored" if status == 200 else str(verdict.get("error") or "store_failed"))
+    if status == 200:
+        _schedule_card_chat_notice(card_id, chat, name=verdict.get("name") if isinstance(verdict.get("name"), str)
+                                   else None)
     return _json(_secret_public_body(card_id, status, verdict), status=status)
 
 
@@ -2476,6 +2666,12 @@ async def handle_answer(request):
                 None, approval_resume.fire_resume, resume_row, store)
         except Exception as e:  # noqa: BLE001 — answer is durable even if resume hiccups
             print(f"[watch_gateway] fire_resume failed for {result['id']}: {e}", file=sys.stderr)
+    if result["applied"] and not result.get("snoozed"):
+        _schedule_card_chat_notice(result["id"], data.get("chat_seat") if isinstance(data, dict) else None,
+                                   answer=str(data.get("answer") or "").strip(), option_n=data.get("option_n"),
+                                   # what apply_answer records: answer_text on a pick, text on any other answer
+                                   text=bool(data.get("answer_text") if data.get("answer") == "option"
+                                             else data.get("text")))
     return _json({"ok": True, "applied": result["applied"], "id": result["id"],
                   "snoozed": result.get("snoozed")})
 
@@ -15997,6 +16193,8 @@ async def handle_questionnaire_submit(request):
                 None, questionnaire_resume.deliver, row, store)
         except Exception as e:  # noqa: BLE001 — answers are durable even if resume hiccups
             print(f"[watch_gateway] qnr deliver failed for {qid}: {e}", file=sys.stderr)
+        _schedule_card_chat_notice(qid, data.get("chat_seat") if isinstance(data, dict) else None,
+                                   author=d.get("from_agent") or "")
         return _json({"ok": True, "applied": True, "id": qid})
     body = {"ok": True, "applied": False, "id": qid}
     if "missing" in r:
