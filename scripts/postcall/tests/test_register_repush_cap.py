@@ -23,9 +23,9 @@ def _owed(world):
     return next(r for r in acct.open_obligations(path=world.register_path) if r["direction"] == "owed")
 
 
-def _carded_owed(led, world, monkeypatch, at=NOW):
+def _carded_owed(led, world, monkeypatch, at=NOW, **call):
     """The owed row's first overdue reminder is its one card."""
-    _process(led, world, _two_items(), monkeypatch)
+    _process(led, world, _two_items(), monkeypatch, **call)
     pipeline.file_register(led, world, now=at)
     row = _owed(world)
     assert row["card_id"] and row["status"] == "offered"
@@ -33,8 +33,9 @@ def _carded_owed(led, world, monkeypatch, at=NOW):
 
 
 def test_a_reminder_card_is_re_sent_at_most_twice_and_its_row_stays_open(led, world, monkeypatch):
-    row = _carded_owed(led, world, monkeypatch)
-    for n in range(1, 6):
+    # Due 12-01, so every sweep here (to 12-14) is inside the 14 days: only the cap stops the third.
+    row = _carded_owed(led, world, monkeypatch, when="2026-11-30T19:00:00Z")
+    for n in range(1, 5):
         pipeline.file_register(led, world, now=NOW + n * (3 * DAY + 60))
     assert [e.payload["seq"] for e in _repushes(world, row["id"])] == [1, 2]
     after = acct.get(row["id"], path=world.register_path)
