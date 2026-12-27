@@ -2266,7 +2266,7 @@ def _utf8_ok(v: str) -> bool:
 
 
 def _parse_secret_submit(raw: bytes):
-    """(card_id, fields, surface, chat_session) or a refusal code. Shape only: the store checks the values against the card."""
+    """(card_id, fields, surface, chat_seat) or a refusal code. Shape only: the store checks the values against the card."""
     try:
         body = json.loads(raw.decode("utf-8"))
     except (UnicodeDecodeError, ValueError, RecursionError):
@@ -2283,7 +2283,7 @@ def _parse_secret_submit(raw: bytes):
         return "bad_card"
     surface = body.get("surface") if body.get("surface") in ("phone", "watch") else "phone"
     import card_chat_notice
-    return card, fields, surface, card_chat_notice.chat_session(body)
+    return card, fields, surface, card_chat_notice.chat_seat(body)
 
 
 def _secret_store_argv(card_id, by, surface, device):
@@ -2386,11 +2386,11 @@ async def _read_body_capped(request, cap):
 _CARD_NOTICE_FUTURES = set()
 
 
-def _card_chat_notice_job(card_id, chat, *, name=None, answer=None, written=False):
+def _card_chat_notice_job(card_id, chat, *, name=None, answer=None, written=False, author=None):
     import card_chat_notice as CN
     try:
-        row = ApprovalStore().get(card_id)
-        author = (row or {}).get("from_agent") or ""
+        if author is None:
+            author = (ApprovalStore().get(card_id) or {}).get("from_agent") or ""
         reg = _load_json(ORCH_DIR / "registry.json") or {}
         metas = _resolve_sess_meta(reg.get("agents", {}) if isinstance(reg, dict) else {})
 
@@ -2460,7 +2460,7 @@ async def handle_secret_submit(request):
 
 
 def _answer_notice_args(store, rid, data):
-    """(chat_session, kwargs) for an answered card's notice: the option it was answered with when that is one of
+    """(chat_seat, kwargs) for an answered card's notice: the option it was answered with when that is one of
     the card's options, else only "a written answer" (free text can carry anything)."""
     import card_chat_notice as CN
     answer = str(data.get("answer") or "").strip()
@@ -2472,7 +2472,7 @@ def _answer_notice_args(store, rid, data):
         opts = []
     labels = [o.get("label") if isinstance(o, dict) else o for o in opts if isinstance(o, (str, dict))]
     picked = answer in labels and not data.get("text")
-    return CN.chat_session(data), {"answer": answer if picked else None, "written": not picked}
+    return CN.chat_seat(data), {"answer": answer if picked else None, "written": not picked}
 
 
 async def handle_answer(request):
@@ -16055,6 +16055,8 @@ async def handle_questionnaire_submit(request):
                 None, questionnaire_resume.deliver, row, store)
         except Exception as e:  # noqa: BLE001 — answers are durable even if resume hiccups
             print(f"[watch_gateway] qnr deliver failed for {qid}: {e}", file=sys.stderr)
+        import card_chat_notice as CN
+        _schedule_card_chat_notice(qid, CN.chat_seat(data), author=d.get("from_agent") or "")
         return _json({"ok": True, "applied": True, "id": qid})
     body = {"ok": True, "applied": False, "id": qid}
     if "missing" in r:

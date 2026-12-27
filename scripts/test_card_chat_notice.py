@@ -1,8 +1,8 @@
 """A resolved card tells the chat it was answered from (gm ROUTE msg_3d3b0243; scripts/card_chat_notice.py).
 
-  N1  the module: chat_session shape, a mention is an ASSISTANT text block inside the window, the author is never
+  N1  the module: chat_seat shape, a mention is an ASSISTANT text block inside the window, the author is never
       told, each seat once, an unregistered chat is ignored, the notice never carries a value.
-  N2  the REAL gateway app: POST /secret-submit and POST /approval-answers with chat_session send that seat one
+  N2  the REAL gateway app: POST /secret-submit and POST /approval-answers with chat_seat send that seat one
       notice row (msg_store, scratch db); a seat that showed the id in its chat gets one too; nothing without
       either; nothing on a refused submit.
 """
@@ -22,6 +22,7 @@ import card_chat_notice as CN  # noqa: E402
 import scripts.watch_gateway as G  # noqa: E402
 import secret_store as ss  # noqa: E402
 from approval_schema import ApprovalStore  # noqa: E402
+from questionnaire_schema import QuestionnaireStore  # noqa: E402
 
 SENTINEL = "SENTINEL-c4a7e1-do-not-notice"
 SCRIPTS = os.path.dirname(os.path.abspath(__file__))
@@ -43,12 +44,12 @@ def _write(path, *entries):
 
 # ---- N1: the module ---------------------------------------------------------------------------------------
 
-def test_chat_session_takes_only_a_session_shaped_string():
-    assert CN.chat_session({"chat_session": "gm"}) == "gm"
-    assert CN.chat_session({"chat_session": "pm-intentmagic"}) == "pm-intentmagic"
+def test_chat_seat_takes_only_a_seat_shaped_string():
+    assert CN.chat_seat({"chat_seat": "gm"}) == "gm"
+    assert CN.chat_seat({"chat_seat": "pm-intentmagic"}) == "pm-intentmagic"
     for bad in (None, "", " gm", "gm;rm", "a" * 65, 7, ["gm"], "../gm"):
-        assert CN.chat_session({"chat_session": bad}) is None, bad
-    assert CN.chat_session({}) is None and CN.chat_session(None) is None and CN.chat_session([]) is None
+        assert CN.chat_seat({"chat_seat": bad}) is None, bad
+    assert CN.chat_seat({}) is None and CN.chat_seat(None) is None and CN.chat_seat([]) is None
 
 
 def test_a_mention_is_the_seats_own_words_inside_the_window(tmp_path):
@@ -90,6 +91,12 @@ def test_recipients_chat_first_then_surfaced_author_never_each_once(tmp_path):
     assert CN.recipients(cid, "seat-a", "nobody", {"gm": ("gm", {})}, lambda s, m: None, now=NOW) == []
     # the chat IS the author: nothing (the author's resume already told it)
     assert CN.recipients(cid, "gm", "gm", {"gm": ("gm", {})}, lambda s, m: None, now=NOW) == []
+    # chat_seat may be the seat ROOT (the app strips the generation): it resolves to the live seat's agent
+    metas = {**_metas(), "ops-pane": ("ops-g2", {})}
+    assert CN.recipients(cid, "seat-a", "ops", metas, lambda s, m: None, now=NOW) == [("ops-g2", True)]
+    # a retired seat's session or root is not a chat to tell
+    assert CN.recipients(cid, "seat-a", "old", _metas(), lambda s, m: None, now=NOW) == []
+    assert CN.recipients(cid, "seat-a", "old-seat", _metas(), lambda s, m: None, now=NOW) == []
     # a lookup that throws skips that seat only
     def boom(s, m):
         if s == "gm":
@@ -171,7 +178,8 @@ def gw(monkeypatch, tmp_path):
     (data / "registry.json").write_text(json.dumps({"agents": {
         "gm": {"tmux_session": "gm", "status": "active"},
         "seat-a": {"tmux_session": "seat-a", "status": "active"},
-        "pm-x": {"tmux_session": "pm-x", "status": "active"}}}))
+        "pm-x": {"tmux_session": "pm-x", "status": "active"},
+        "ops-g4": {"tmux_session": "ops-pane", "status": "active"}}}))
     monkeypatch.setattr(G, "ORCH_DIR", data)
     transcripts = {}
     monkeypatch.setattr(G, "_seat_transcript_path", lambda session, meta=None: transcripts.get(session))
@@ -181,9 +189,14 @@ def gw(monkeypatch, tmp_path):
     monkeypatch.setattr(G, "resolve_principal", lambda request: FLEET)
     monkeypatch.setattr(G, "_perm_pseudo_rows", lambda: [])
     monkeypatch.setattr(G.approval_resume, "fire_resume", lambda row, store, **k: None)
+    qdb = str(tmp_path / "qnr.db")
+    qstore = QuestionnaireStore(db_path=qdb)
+    qstore.migrate()
+    monkeypatch.setattr(G, "QuestionnaireStore", lambda: QuestionnaireStore(db_path=qdb))
+    monkeypatch.setattr(G.questionnaire_resume, "deliver", lambda row, store: None)
     store = ApprovalStore()
     store.migrate()
-    return {"store": store, "bus": bus, "transcripts": transcripts, "tmp": tmp_path}
+    return {"store": store, "qstore": qstore, "bus": bus, "transcripts": transcripts, "tmp": tmp_path}
 
 
 def _post(path, body):
@@ -211,7 +224,7 @@ def _form(gw):
 
 def test_a_secure_form_submitted_from_a_chat_tells_that_chat(gw):
     rid = _form(gw)
-    st, body = _post("/secret-submit", {"card_id": rid, "fields": {"value": SENTINEL}, "chat_session": "gm"})
+    st, body = _post("/secret-submit", {"card_id": rid, "fields": {"value": SENTINEL}, "chat_seat": "gm"})
     assert st == 200 and body["status"] == "stored"
     assert _notices(gw) == [("gm", f"[CARD RESOLVED {rid}] stored as POCKET_API_KEY, submitted from your chat")]
     assert SENTINEL not in json.dumps(_notices(gw))
@@ -221,7 +234,7 @@ def test_a_seat_that_showed_the_card_is_told_too(gw):
     rid = _form(gw)
     gw["transcripts"]["pm-x"] = _write(gw["tmp"] / "pmx.jsonl", _assistant(f"Your form: {rid}", time.time() - 60))
     gw["transcripts"]["seat-a"] = _write(gw["tmp"] / "a.jsonl", _assistant(rid, time.time() - 60))   # the author
-    st, _ = _post("/secret-submit", {"card_id": rid, "fields": {"value": SENTINEL}, "chat_session": "gm"})
+    st, _ = _post("/secret-submit", {"card_id": rid, "fields": {"value": SENTINEL}, "chat_seat": "gm"})
     assert st == 200
     assert _notices(gw) == [
         ("gm", f"[CARD RESOLVED {rid}] stored as POCKET_API_KEY, submitted from your chat"),
@@ -230,7 +243,7 @@ def test_a_seat_that_showed_the_card_is_told_too(gw):
 
 def test_no_chat_and_no_mention_sends_nothing_and_a_refused_submit_sends_nothing(gw):
     rid = _form(gw)
-    st, _ = _post("/secret-submit", {"card_id": rid, "fields": {"wrong": SENTINEL}, "chat_session": "gm"})
+    st, _ = _post("/secret-submit", {"card_id": rid, "fields": {"wrong": SENTINEL}, "chat_seat": "gm"})
     assert st != 200 and _notices(gw) == []
     st, _ = _post("/secret-submit", {"card_id": rid, "fields": {"value": SENTINEL}})
     assert st == 200 and _notices(gw) == []
@@ -239,13 +252,28 @@ def test_no_chat_and_no_mention_sends_nothing_and_a_refused_submit_sends_nothing
 def test_an_answered_card_tells_its_chat_with_the_option_never_free_text(gw):
     rid = gw["store"].create(from_agent="seat-a", question="Merge #1?", worker_kind="pane",
                               options=["Merge", "Hold"], op_key="k1")
-    st, body = _post("/approval-answers", {"id": rid, "answer": "Merge", "chat_session": "gm"})
+    st, body = _post("/approval-answers", {"id": rid, "answer": "Merge", "chat_seat": "gm"})
     assert st == 200 and body["applied"] is True, body
     assert _notices(gw) == [("gm", f"[CARD RESOLVED {rid}] answered: Merge, submitted from your chat")]
     rid2 = gw["store"].create(from_agent="seat-a", question="Anything?", worker_kind="pane",
                                options=["Yes", "No"], op_key="k2")
-    st, body = _post("/approval-answers", {"id": rid2, "answer": SENTINEL, "chat_session": "gm"})
+    st, body = _post("/approval-answers", {"id": rid2, "answer": SENTINEL, "chat_seat": "gm"})
     assert st == 200 and body.get("applied") is True, body
     assert _notices(gw)[-1] == ("gm", f"[CARD RESOLVED {rid2}] answered with a written answer, "
                                       "submitted from your chat")
     assert SENTINEL not in json.dumps(_notices(gw))
+
+
+def test_the_seat_root_works_as_chat_seat(gw):
+    rid = _form(gw)
+    st, _ = _post("/secret-submit", {"card_id": rid, "fields": {"value": SENTINEL}, "chat_seat": "ops"})
+    assert st == 200
+    assert _notices(gw) == [("ops-g4", f"[CARD RESOLVED {rid}] stored as POCKET_API_KEY, submitted from your chat")]
+
+
+def test_a_submitted_questionnaire_tells_its_chat_never_the_answers(gw):
+    qid = gw["qstore"].create(from_agent="seat-a", title="Pick", questions=[
+        {"prompt": "Which?", "kind": "menu", "menu": {"options": [{"n": "1", "label": SENTINEL}]}}])
+    st, body = _post(f"/questionnaires/{qid}/submit", {"answers": {"1": {"option_n": "1"}}, "chat_seat": "gm"})
+    assert st == 200 and body.get("applied") is True, body
+    assert _notices(gw) == [("gm", f"[CARD RESOLVED {qid}] answered, submitted from your chat")]

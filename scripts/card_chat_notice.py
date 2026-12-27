@@ -13,29 +13,30 @@ with (a written answer is only "a written answer"). The author's resume is uncha
 notice too.
 
 Who is told:
-  - the chat it was answered from: the app sends `chat_session` (the tmux session of the open chat, the same value
-    it passes to /transcript) in the POST /secret-submit or /approval-answers body. It must be a registered seat's
-    session; anything else is ignored.
+  - the chat it was answered from: the app sends `chat_seat` (the seat root of the open chat, or its tmux session;
+    ios-watch-dev msg_914086f9) in the POST /secret-submit, /approval-answers or /questionnaires/<id>/submit body,
+    absent when the card was answered outside a chat. It must name a registered, live seat; anything else is
+    ignored.
   - any seat whose CURRENT Claude transcript has the card id in the seat's own words (an assistant text block)
     within the last 24 h. Mail it RECEIVED is not counted: that is not the seat surfacing the card. A seat that
-    rotated since it showed the id is reached only through `chat_session`.
+    rotated since it showed the id is reached only through `chat_seat`.
 """
 import json
 import re
 import time
 from datetime import datetime
 
-CHAT_SESSION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+CHAT_SEAT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 SURFACED_WINDOW_S = 24 * 3600
 #: A line longer than this is not read for a mention (a pasted blob, an image); the id is in short text.
 MAX_LINE_BYTES = 4 * 1024 * 1024
 ANSWER_MAX = 80
 
 
-def chat_session(data):
-    """The `chat_session` an app sent, or None when absent or not shaped like a tmux session name."""
-    v = (data or {}).get("chat_session") if isinstance(data, dict) else None
-    return v if isinstance(v, str) and CHAT_SESSION_RE.match(v) else None
+def chat_seat(data):
+    """The `chat_seat` an app sent, or None when absent or not shaped like a seat or tmux session name."""
+    v = data.get("chat_seat") if isinstance(data, dict) else None
+    return v if isinstance(v, str) and CHAT_SEAT_RE.match(v) else None
 
 
 def _ts(entry):
@@ -102,6 +103,22 @@ def _root(name):
     return away.seat_root(str(name or ""))
 
 
+def _retired(meta):
+    return str((meta or {}).get("status") or "").lower() in ("retired", "dead", "archived")
+
+
+def _chat_agent(chat, metas):
+    """The live seat a `chat_seat` names: a tmux session first, else a seat whose root it is. None otherwise."""
+    if not chat:
+        return None
+    if chat in metas and not _retired(metas[chat][1]):
+        return metas[chat][0]
+    for _session, (agent, meta) in sorted(metas.items()):
+        if _root(agent) == chat and not _retired(meta):
+            return agent
+    return None
+
+
 def recipients(card_id, author, chat, metas, find_transcript, now=None, window_s=SURFACED_WINDOW_S):
     """[(agent, from_chat)] to notify, the author excluded, each seat once.
 
@@ -115,11 +132,12 @@ def recipients(card_id, author, chat, metas, find_transcript, now=None, window_s
         if r and r not in seen:
             seen.add(r)
             out.append((agent, from_chat))
-    if chat and chat in metas:
-        add(metas[chat][0], True)
+    agent = _chat_agent(chat, metas)
+    if agent:
+        add(agent, True)
     since = now - window_s
     for session, (agent, meta) in sorted(metas.items()):
-        if _root(agent) in seen or str((meta or {}).get("status") or "").lower() in ("retired", "dead", "archived"):
+        if _root(agent) in seen or _retired(meta):
             continue
         try:
             path = find_transcript(session, meta)
