@@ -325,7 +325,8 @@ def file_register(ledger, adapter, *, now=None):
     # meeting that is already over never gets its first card.
     for row in acct.close_passed_events(now, tz, path=reg, source_prefix="postcall"):
         cid = row.get("card_id")
-        if not cid or adapter.card_answers(cid)[0] != "pending":
+        # A register card is an approval request: card_answers() reads questionnaires only.
+        if not cid or adapter.request_answer(cid)[0] != "pending":
             continue
         ledger.plan(Effect(f"retire-event:{row['id']}", "retire", {
             "questionnaire": cid,
