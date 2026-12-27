@@ -40,6 +40,14 @@ def clock(monkeypatch):
     return t
 
 
+@pytest.fixture(autouse=True)
+def uncapped(monkeypatch):
+    """These tests pin the cadence itself, far past the by-when and past two re-sends; the cap and the
+    stale cut-off have their own tests (test_register_repush_cap.py)."""
+    monkeypatch.setattr(pipeline, "REPUSH_MAX", 99)
+    monkeypatch.setattr(pipeline, "REPUSH_STALE_AFTER_S", 10 ** 9)
+
+
 class RepushWorld(World):
     """A repush puts the card back to pending: its earlier answer is cleared."""
 
