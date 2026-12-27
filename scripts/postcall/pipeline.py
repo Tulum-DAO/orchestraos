@@ -338,6 +338,8 @@ def file_register(ledger, adapter, *, now=None):
     _mark_repushes(ledger, adapter, acct, reg)
     repushed, racks_open = _repushes_by_card(ledger, adapter), _open_racks(ledger)
     for row in acct.reminders_due(now, tz, path=reg, source_prefix="postcall"):
+        if _close_finished_chase(ledger, adapter, acct, reg, row, now):
+            continue
         if row["card_id"] is None:
             # An owed row's first overdue reminder IS its one card (register rule 4c).
             ev = acct.evidence(row["id"], path=reg)
@@ -352,6 +354,10 @@ def file_register(ledger, adapter, *, now=None):
             continue
         if any(r["state"] == "gone" for r in prior):
             continue            # approval.py said this card can never be re-pushed (retired, closed)
+        if sum(r["state"] == "confirmed" for r in prior) >= REPUSH_MAX:
+            continue            # re-sent enough: the card goes quiet, the row stays open on the register
+        if acct._event_passed(row["by_when"], now - REPUSH_STALE_AFTER_S, tz):
+            continue            # due long ago: no more re-sends, the row stays open on the register
         ended = [r["created"] for r in prior if r["state"] in _ENDED_UNSENT]
         if ended and max(ended) > now - acct.REMINDER_EVERY_S:
             continue            # a slot that ended without going out waits the reminder interval, not one sweep
@@ -378,6 +384,55 @@ def file_register(ledger, adapter, *, now=None):
         elif e["kind"] == "remind" and row["card_id"] is None and row["status"] == "open":
             acct.mark_offered(oid, e["external_id"], path=reg)     # the reminder is the owed row's card
             acct.mark_reminded(oid, now=now, path=reg)
+
+
+# Old reminders go quiet (gm msg_bc4cb48e, after one card was re-sent seven times): a card is re-sent at
+# most REPUSH_MAX times, and not once its row's by-when is REPUSH_STALE_AFTER_S past. Per card, never a
+# quota: a new row's first card is untouched, and the row stays open for the update and the briefing.
+REPUSH_MAX = 2
+REPUSH_STALE_AFTER_S = 14 * 86400
+_FINISHED = ("done", "delivered", "reply_offered")
+
+
+def _finished_twin(acct, reg, row):
+    """A done or delivered row for the same person and the same work (the register's own dedupe rule:
+    exact person, same side, similar `what`, seen within the follow-up window of this row), or None."""
+    con = acct.connect(reg)
+    try:
+        pk, seen = acct.person_key(row["person"]), acct._last_seen(con, row["id"])
+        marks = ",".join("?" * len(_FINISHED))
+        for r in con.execute(f"SELECT * FROM obligations WHERE status IN ({marks}) AND id<>?",
+                             (*_FINISHED, row["id"])):
+            if (acct._same_person(pk, r["person_key"]) and acct._same_side(row["direction"], r["direction"])
+                    and acct.similarity(row["what"], r["what"]) >= acct.MATCH_RATIO
+                    and abs(acct._last_seen(con, r["id"]) - seen) <= acct.FOLLOW_UP_WINDOW_S):
+                return dict(r)
+        return None
+    finally:
+        con.close()
+
+
+def _close_finished_chase(ledger, adapter, acct, reg, row, now):
+    """A reminder whose work is already finished on another row closes as done instead: an attach_log
+    line names that row, and a pending card is retired. True when it closed the row."""
+    twin = _finished_twin(acct, reg, row)
+    if twin is None:
+        return False
+    con = acct.connect(reg)
+    try:
+        with con:
+            con.execute("INSERT INTO attach_log (obligation_id, source, source_ref, method, score, at)"
+                        " VALUES (?,?,?,?,?,?)", (row["id"], "postcall", twin["id"], "finished_twin",
+                                                  acct.similarity(row["what"], twin["what"]), int(now)))
+    finally:
+        con.close()
+    acct.mark_done(row["id"], path=reg)
+    cid = row.get("card_id")
+    if cid and adapter.request_answer(cid)[0] == "pending":
+        ledger.plan(Effect(f"retire-finished:{row['id']}", "retire", {
+            "questionnaire": cid, "reason": "Already done: the same work is finished on another item."}),
+            call_id=None)
+    return True
 
 
 _OPEN_STATES = ("planned", "sent")
