@@ -132,7 +132,7 @@ def transcript_mentions(path, card_id, since):
                         continue
                     try:
                         entry = json.loads(line)
-                    except ValueError:
+                    except (ValueError, RecursionError):
                         continue
                     if not isinstance(entry, dict):
                         continue
@@ -156,7 +156,7 @@ def _older(line, quick, since):
         return False
     try:
         entry = json.loads(line)
-    except ValueError:
+    except (ValueError, RecursionError):
         return True                     # unparseable (an oversized line's start): the quick read stands
     t = _ts(entry) if isinstance(entry, dict) else None
     return quick < since if t is None else t < since

@@ -382,6 +382,12 @@ def test_an_option_with_free_text_is_only_a_note_and_a_mention_counts(gw):
     assert _notices(gw) == [("pm-x", f"[CARD RESOLVED {rid}] answered: Merge (with a written note), you showed this "
                                      "card in your chat")]
     assert SENTINEL not in json.dumps(_notices(gw))
+    # answer_text on a non-pick answer is not recorded (record_answer keeps text), so it is not a note
+    rid2 = gw["store"].create(from_agent="seat-a", question="Ship 2?", worker_kind="pane", options=["Merge", "Hold"],
+                              op_key="k4b")
+    st, body = _post("/approval-answers", {"id": rid2, "answer": "Hold", "answer_text": SENTINEL, "chat_seat": "gm"})
+    assert st == 200 and body["applied"] is True, body
+    assert _notices(gw)[-1] == ("gm", f"[CARD RESOLVED {rid2}] answered: Hold, submitted from your chat")
 
 
 def test_a_menu_pick_is_named_and_words_with_it_are_only_a_note(gw):
@@ -507,7 +513,12 @@ def test_a_bad_identity_row_or_a_failing_scan_still_tells_the_chat(gw, monkeypat
     def boom():
         raise RuntimeError("no projects dir")
     monkeypatch.setattr(G, "_claude_projects_dir", boom)
-    monkeypatch.setattr(G, "_lineage_session_ids", lambda since: 1 / 0)
     rid2 = _form(gw)
     assert _post("/secret-submit", {"card_id": rid2, "fields": {"value": "v"}, "chat_seat": "gm"})[0] == 200
     assert [n[0] for n in _notices(gw) if rid2 in n[1]] == ["gm"]
+    # ...and so does the identity DB read failing on its own (projects dir fine)
+    monkeypatch.setattr(G, "_claude_projects_dir", lambda: gw["projects"])
+    monkeypatch.setattr(G, "_lineage_session_ids", lambda since: 1 / 0)
+    rid3 = _form(gw)
+    assert _post("/secret-submit", {"card_id": rid3, "fields": {"value": "v"}, "chat_seat": "gm"})[0] == 200
+    assert [n[0] for n in _notices(gw) if rid3 in n[1]] == ["gm"]

@@ -2669,9 +2669,9 @@ async def handle_answer(request):
     if result["applied"] and not result.get("snoozed"):
         _schedule_card_chat_notice(result["id"], data.get("chat_seat") if isinstance(data, dict) else None,
                                    answer=str(data.get("answer") or "").strip(), option_n=data.get("option_n"),
-                                   # what apply_answer records: answer_text on a pick, text (or answer_text) else
+                                   # what apply_answer records: answer_text on a pick, text on any other answer
                                    text=bool(data.get("answer_text") if data.get("answer") == "option"
-                                             else data.get("text") or data.get("answer_text")))
+                                             else data.get("text")))
     return _json({"ok": True, "applied": result["applied"], "id": result["id"],
                   "snoozed": result.get("snoozed")})
 
