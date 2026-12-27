@@ -69,6 +69,14 @@ def test_a_mention_is_the_seats_own_words_inside_the_window(tmp_path):
     tool_in = {"type": "assistant", "timestamp": _iso(NOW),
                "message": {"content": [{"type": "tool_use", "input": {"command": f"approval.py get {cid}"}}]}}
     assert not CN.transcript_mentions(_write(tmp_path / "c.jsonl", received, tool_out, tool_in), cid, since)
+    # the short id is how seats show a card (gm named apr_caa8652c_37408041 as "apr_caa8652c"; real transcript)
+    full = "apr_caa8652c_37408041"
+    for shown in ("enter it in card **apr_caa8652c**.", f"posted {full}, ok", "apr_caa8652c"):
+        assert CN.transcript_mentions(_write(tmp_path / "s.jsonl", _assistant(shown, NOW)), full, since), shown
+    for other in ("apr_caa8652c_99999999", "apr_caa8652c9", "apr_caa8652cx", "xapr_caa8652c", f"{full}_2"):
+        assert not CN.transcript_mentions(_write(tmp_path / "s.jsonl", _assistant(other, NOW)), full, since), other
+    assert CN.transcript_mentions(_write(tmp_path / "s.jsonl", _assistant("see qnr_0a1b2c3d", NOW)),
+                                  "qnr_0a1b2c3d_12", since)
     # only the whole id: a longer id that starts with it is another card
     assert not CN.transcript_mentions(_write(tmp_path / "d.jsonl", _assistant("apr_zzz", NOW)), cid, since)
     assert not CN.transcript_mentions(_write(tmp_path / "d2.jsonl", _assistant(cid + "9 and x" + cid + "_2", NOW)),
@@ -88,11 +96,30 @@ def test_the_scan_reads_from_the_end_and_stops_at_the_window(tmp_path, monkeypat
     # the stop is the first old entry of ANY kind, read cheaply (no parse): what lies before it is never read
     assert not CN.transcript_mentions(_write(tmp_path / "a2.jsonl", _assistant(cid, NOW), _assistant("x", since - 1),
                                              _assistant("new", NOW)), cid, since)
+    # ...also inside a batch that holds the id (here in mail the seat received, which is not a mention)
+    got_mail = {"type": "user", "timestamp": _iso(NOW), "message": {"content": f"[MSG] about {cid}"}}
+    assert not CN.transcript_mentions(_write(tmp_path / "a3.jsonl", _assistant("first", NOW), _assistant(cid, NOW),
+                                             _assistant("x", since - 1), got_mail), cid, since)
     # a mention inside the window behind many newer lines, read in tiny blocks: found
     monkeypatch.setattr(CN, "READ_BLOCK", 64)
     newer = [_assistant(f"later {i}", NOW + i) for i in range(200)]
     assert CN.transcript_mentions(_write(tmp_path / "b.jsonl", *old, _assistant(f"see {cid}", NOW), *newer), cid,
                                   since)
+    # no trailing newline, and an oversized line (its end dropped) are read without a false hit
+    p = tmp_path / "nl.jsonl"
+    p.write_text(json.dumps(_assistant("filler", NOW)) + "\n" + json.dumps(_assistant(f"x {cid}", NOW)))
+    os.utime(p, (NOW, NOW))
+    assert CN.transcript_mentions(p, cid, since)
+    monkeypatch.setattr(CN, "MAX_LINE_BYTES", 200)
+    big = _assistant(cid + " " + "y" * 2000, NOW)
+    assert not CN.transcript_mentions(_write(tmp_path / "big.jsonl", big, _assistant("after", NOW)), cid, since)
+    monkeypatch.setattr(CN, "MAX_LINE_BYTES", 4 * 1024 * 1024)
+    # a nested timestamp BEFORE the entry's own (a tool result, an attachment) is not taken for it: the cheap stop
+    # check would otherwise end the scan on an old stamp inside a new entry
+    nested = {"type": "user", "toolUseResult": {"timestamp": _iso(since - 999)}, "timestamp": _iso(NOW),
+              "message": {"content": "tool output"}}
+    assert CN.transcript_mentions(_write(tmp_path / "q.jsonl", _assistant("first", NOW), _assistant(cid, NOW), nested),
+                                  cid, since)
     # a file not written since the window opened is never opened
     p = _write(tmp_path / "c.jsonl", _assistant(cid, NOW))
     os.utime(p, (since - 10, since - 10))
@@ -110,29 +137,32 @@ def test_recipients_chat_first_then_surfaced_author_never_each_once(tmp_path):
              "gm": _write(tmp_path / "gm.jsonl", _assistant(cid, NOW)),
              "old": _write(tmp_path / "old.jsonl", _assistant(cid, NOW)),
              "seat-a": _write(tmp_path / "a.jsonl", _assistant(cid, NOW))}
-    find = lambda s, m: paths.get(s)  # noqa: E731
+    find = lambda s, a, m: [paths[s]] if s in paths else []  # noqa: E731
     got = CN.recipients(cid, "seat-a-g3", "gm", _metas(), find, now=NOW)
     # gm once (chat wins over its own mention), pm-x by mention, the author (any generation) and a retired seat not
     assert got == [("gm", True), ("pm-x-g7", False)]
     # an unregistered chat is ignored, not mailed
-    assert CN.recipients(cid, "seat-a", "nobody", {"gm": ("gm", {})}, lambda s, m: None, now=NOW) == []
+    assert CN.recipients(cid, "seat-a", "nobody", {"gm": ("gm", {})}, lambda s, a, m: [], now=NOW) == []
     # the chat IS the author: nothing (the author's resume already told it)
-    assert CN.recipients(cid, "gm", "gm", {"gm": ("gm", {})}, lambda s, m: None, now=NOW) == []
+    assert CN.recipients(cid, "gm", "gm", {"gm": ("gm", {})}, lambda s, a, m: [], now=NOW) == []
     # chat_seat may be the seat ROOT (the app strips the generation): it resolves to the live seat's agent
     metas = {**_metas(), "ops-pane": ("ops-g2", {})}
-    assert CN.recipients(cid, "seat-a", "ops", metas, lambda s, m: None, now=NOW) == [("ops-g2", True)]
+    assert CN.recipients(cid, "seat-a", "ops", metas, lambda s, a, m: [], now=NOW) == [("ops-g2", True)]
     # a retired seat's session or root is not a chat to tell
-    assert CN.recipients(cid, "seat-a", "old", _metas(), lambda s, m: None, now=NOW) == []
-    assert CN.recipients(cid, "seat-a", "old-seat", _metas(), lambda s, m: None, now=NOW) == []
+    assert CN.recipients(cid, "seat-a", "old", _metas(), lambda s, a, m: [], now=NOW) == []
+    assert CN.recipients(cid, "seat-a", "old-seat", _metas(), lambda s, a, m: [], now=NOW) == []
+    # a retired record holding the session name does not hide the live seat of that root on another session
+    metas = {"ops": ("ops", {"status": "retired"}), "ops-pane": ("ops-g4", {})}
+    assert CN.recipients(cid, "seat-a", "ops", metas, lambda s, a, m: [], now=NOW) == [("ops-g4", True)]
     # a parked (stopped) seat, or one whose tmux session is down, is not told
     metas = {**_metas(), "zz": ("zz", {"status": "stopped"})}
-    assert CN.recipients(cid, "seat-a", "zz", metas, lambda s, m: None, now=NOW) == []
+    assert CN.recipients(cid, "seat-a", "zz", metas, lambda s, a, m: [], now=NOW) == []
     assert CN.recipients(cid, "seat-a", "gm", _metas(), find, now=NOW, live_sessions={"pm-x"}) == [("pm-x-g7", False)]
     # a lookup that throws skips that seat only
-    def boom(s, m):
+    def boom(s, a, m):
         if s == "gm":
             raise OSError("x")
-        return paths.get(s)
+        return find(s, a, m)
     assert CN.recipients(cid, "seat-a", None, _metas(), boom, now=NOW) == [("pm-x-g7", False)]
 
 
@@ -155,7 +185,7 @@ def test_notify_sends_each_and_survives_a_failed_send(tmp_path):
             raise RuntimeError("bus down")
         out.append((to, body))
     paths = {"pm-x": _write(tmp_path / "pmx.jsonl", _assistant("apr_n", NOW))}
-    got = CN.notify("apr_n", "seat-a", "gm", _metas(), lambda s, m: paths.get(s), send, name="K", now=NOW)
+    got = CN.notify("apr_n", "seat-a", "gm", _metas(), lambda s, a, m: [paths[s]] if s in paths else [], send, name="K", now=NOW)
     assert got == [("gm", False), ("pm-x-g7", True)]
     assert out == [("pm-x-g7", "[CARD RESOLVED apr_n] stored as K, you showed this card in your chat")]
 
@@ -212,8 +242,11 @@ def gw(monkeypatch, tmp_path):
         "pm-x": {"tmux_session": "pm-x", "status": "active"},
         "ops-g4": {"tmux_session": "ops-pane", "status": "active"}}}))
     monkeypatch.setattr(G, "ORCH_DIR", data)
-    transcripts = {}
-    monkeypatch.setattr(G, "_seat_transcript_path", lambda session, meta=None: transcripts.get(session))
+    projects = tmp_path / "projects"
+    (projects / "p").mkdir(parents=True)
+    monkeypatch.setattr(G, "_claude_projects_dir", lambda: projects)
+    # a seat the identity DB has no rows for: its panes' session id (here derived from the session name)
+    monkeypatch.setattr(G, "_seat_session_ids", lambda session, meta=None: [_sid(session)])
     wrapper = tmp_path / "store_wrapper.py"
     wrapper.write_text(_WRAPPER.format(scripts=SCRIPTS))
     monkeypatch.setattr(G, "SECRET_STORE_SCRIPT", str(wrapper), raising=False)
@@ -229,7 +262,18 @@ def gw(monkeypatch, tmp_path):
     monkeypatch.setattr(G.questionnaire_resume, "deliver", lambda row, store: None)
     store = ApprovalStore()
     store.migrate()
-    return {"store": store, "qstore": qstore, "bus": bus, "transcripts": transcripts, "tmp": tmp_path}
+    return {"store": store, "qstore": qstore, "bus": bus, "tmp": tmp_path,
+            "projects": projects, "data": data}
+
+
+def _sid(session):
+    import uuid
+    return str(uuid.uuid5(uuid.NAMESPACE_DNS, session))
+
+
+def _seat_says(gw, session, *entries):
+    """The seat's current transcript, where the gateway finds it: <projects>/<dir>/<session id>.jsonl."""
+    return _write(gw["projects"] / "p" / f"{_sid(session)}.jsonl", *entries)
 
 
 def _post(path, body):
@@ -266,8 +310,8 @@ def test_a_secure_form_submitted_from_a_chat_tells_that_chat(gw):
 
 def test_a_seat_that_showed_the_card_is_told_too(gw):
     rid = _form(gw)
-    gw["transcripts"]["pm-x"] = _write(gw["tmp"] / "pmx.jsonl", _assistant(f"Your form: {rid}", time.time() - 60))
-    gw["transcripts"]["seat-a"] = _write(gw["tmp"] / "a.jsonl", _assistant(rid, time.time() - 60))   # the author
+    _seat_says(gw, "pm-x", _assistant(f"Your form: {rid}", time.time() - 60))
+    _seat_says(gw, "seat-a", _assistant(rid, time.time() - 60))   # the author
     st, _ = _post("/secret-submit", {"card_id": rid, "fields": {"value": SENTINEL}, "chat_seat": "gm"})
     assert st == 200
     assert _notices(gw) == [
@@ -322,24 +366,47 @@ def test_a_second_answer_or_a_snooze_sends_nothing_more(gw):
     assert len(_notices(gw)) == 1
 
 
-def test_an_option_with_free_text_is_only_a_written_answer_and_a_mention_counts(gw):
+def test_an_option_with_free_text_is_only_a_note_and_a_mention_counts(gw):
     rid = gw["store"].create(from_agent="seat-a", question="Ship?", worker_kind="pane", options=["Merge", "Hold"],
                              op_key="k4")
-    gw["transcripts"]["pm-x"] = _write(gw["tmp"] / "pmx2.jsonl", _assistant(f"card {rid}", time.time() - 60))
+    _seat_says(gw, "pm-x", _assistant(f"card {rid}", time.time() - 60))
     st, body = _post("/approval-answers", {"id": rid, "answer": "Merge", "text": SENTINEL})
     assert st == 200 and body["applied"] is True, body
-    assert _notices(gw) == [("pm-x", f"[CARD RESOLVED {rid}] answered with a written answer, you showed this card "
-                                     "in your chat")]
+    assert _notices(gw) == [("pm-x", f"[CARD RESOLVED {rid}] answered: Merge (with a written note), you showed this "
+                                     "card in your chat")]
+    assert SENTINEL not in json.dumps(_notices(gw))
 
 
-def test_a_menu_cards_option_is_named(gw):
+def test_a_menu_pick_is_named_and_words_with_it_are_only_a_note(gw):
     menu = {"options": [{"n": "1", "label": "Yes, proceed"}, {"n": "2", "label": "No"}]}
     rid = gw["store"].create(from_agent="seat-a", question="Proceed?", worker_kind="pane", kind="menu",
                              menu=json.dumps(menu), op_key="k5")
-    row = G._card_option_labels(dict(gw["store"].get(rid)))
-    assert "Yes, proceed" in row
-    G._card_chat_notice_job(rid, "gm", answer="Yes, proceed")
+    st, body = _post("/approval-answers", {"id": rid, "answer": "option", "option_n": "1", "chat_seat": "gm"})
+    assert st == 200 and body["applied"] is True, body
     assert _notices(gw)[-1] == ("gm", f"[CARD RESOLVED {rid}] answered: Yes, proceed, submitted from your chat")
+    rid2 = gw["store"].create(from_agent="seat-a", question="Proceed 2?", worker_kind="pane", kind="menu",
+                              menu=json.dumps(menu), op_key="k5b")
+    st, body = _post("/approval-answers", {"id": rid2, "answer": "option", "option_n": "2", "answer_text": SENTINEL,
+                                           "chat_seat": "gm"})
+    assert st == 200 and body.get("applied") is True, body
+    assert _notices(gw)[-1] == ("gm", f"[CARD RESOLVED {rid2}] answered: No (with a written note), submitted "
+                                      "from your chat")
+    assert SENTINEL not in json.dumps(_notices(gw))
+
+
+def test_labels_for_every_kind_of_pick():
+    menu = json.dumps({"options": [{"n": "1", "label": "Go"},
+                                   {"n": "3", "label": "Type something", "input_kind": "free_text"}]})
+    row = {"kind": "menu", "menu": menu}
+    assert G._card_answer_label(row, "option", "1") == ("Go", False, False)
+    assert G._card_answer_label(row, "option", 1, text=True) == ("Go", False, True)
+    assert G._card_answer_label(row, "option", "3", text=True) == (None, True, False)     # own words
+    assert G._card_answer_label(row, "option", None, text=True) == (None, True, False)
+    assert G._card_answer_label(row, "option", "9") == (None, True, False)
+    assert G._card_answer_label({"kind": "human_task"}, "done") == ("Done", False, False)
+    assert G._card_answer_label({"kind": "human_task"}, "cant") == ("Can't", False, False)
+    assert G._card_answer_label({"options": json.dumps(["Merge", "Hold"])}, "Merge") == ("Merge", False, False)
+    assert G._card_answer_label({"options": json.dumps(["Merge", "Hold"])}, SENTINEL) == (None, True, False)
 
 
 def test_a_failing_notice_never_changes_the_answer(gw, monkeypatch):
@@ -368,3 +435,41 @@ def test_off_under_pytest_unless_a_test_turns_it_on(gw, monkeypatch):
     rid = _form(gw)
     assert _post("/secret-submit", {"card_id": rid, "fields": {"value": "v"}, "chat_seat": "gm"})[0] == 200
     assert _notices(gw) == []
+
+
+def _identity_db(gw, rows):
+    con = sqlite3.connect(gw["data"] / "state" / "orchestra-registry.db")
+    con.execute("CREATE TABLE generations (id INTEGER PRIMARY KEY, root TEXT, generation INTEGER, session_id TEXT, "
+                "retired_at TEXT)")
+    con.executemany("INSERT INTO generations (root, generation, session_id, retired_at) VALUES (?,?,?,?)", rows)
+    con.commit()
+    con.close()
+
+
+def test_a_predecessor_generation_that_showed_the_card_counts_and_the_live_seat_is_told(gw):
+    """gm msg_21e9c350: gm rotates several times a day; the generation that showed Shaw the card is often gone."""
+    rid = _form(gw)
+    now = time.time()
+    iso = lambda t: datetime.fromtimestamp(t, timezone.utc).isoformat()  # noqa: E731
+    old_sid, cur_sid, ancient_sid = ("11111111-1111-1111-1111-111111111111", "22222222-2222-2222-2222-222222222222",
+                                     "33333333-3333-3333-3333-333333333333")
+    _identity_db(gw, [("gm", 1, ancient_sid, iso(now - 3 * 86400)), ("gm", 2, old_sid, iso(now - 3600)),
+                      ("gm", 3, cur_sid, None),
+                      ("pm-x", 1, ancient_sid.replace("3", "4"), iso(now - 2 * 86400))])
+    # the predecessor (retired an hour ago) named the card; the current gm transcript did not
+    _write(gw["projects"] / "p" / f"{old_sid}.jsonl", _assistant(f"Here is your form: {rid}", now - 1800))
+    _write(gw["projects"] / "p" / f"{cur_sid}.jsonl", _assistant("hello", now - 60))
+    # the panes' id is NOT read for a seat the DB has rows for: its transcript naming the card does not count here
+    _seat_says(gw, "gm", _assistant(rid, now - 60))
+    # a generation retired days ago, and its transcript, are outside the window even if it named the card
+    _write(gw["projects"] / "p" / f"{ancient_sid.replace('3', '4')}.jsonl", _assistant(rid, now - 60))
+    st, _ = _post("/secret-submit", {"card_id": rid, "fields": {"value": SENTINEL}})
+    assert st == 200
+    assert _notices(gw) == [("gm", f"[CARD RESOLVED {rid}] stored as POCKET_API_KEY, you showed this card in your "
+                                   "chat")]
+    # and without the predecessor's transcript, nobody is told (the panes' file is not consulted for gm)
+    os.remove(gw["projects"] / "p" / f"{old_sid}.jsonl")
+    rid2 = _form(gw)
+    _seat_says(gw, "gm", _assistant(rid2, now - 60))
+    assert _post("/secret-submit", {"card_id": rid2, "fields": {"value": "v"}})[0] == 200
+    assert [n for n in _notices(gw) if rid2 in n[1]] == []

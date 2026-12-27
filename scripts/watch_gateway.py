@@ -2393,39 +2393,124 @@ _card_notice = {"pool": None, "futures": set()}
 _card_notice_lock = _threading.Lock()
 
 
-def _card_option_labels(row):
+_HUMAN_TASK_LABELS = {"done": "Done", "cant": "Can't"}
+
+
+def _card_answer_label(row, answer, option_n=None, text=False):
+    """(label, written, note) for an answered card's notice. A label only when the pick is one of the card's own
+    buttons: a menu option by its n (answer "option"), a human task's Done/Can't, or one of the card's option
+    labels. Free text is never shown: an answer in the person's own words is only "written", and words riding on
+    a button are only "a written note"."""
+    menu = _menu(row) or {}
+    if answer == "option":
+        n = None if option_n is None else str(option_n)
+        if n is None or n == str(_free_text_option_n(row)):
+            return None, True, False
+        for o in menu.get("options") or []:
+            if isinstance(o, dict) and str(o.get("n")) == n and isinstance(o.get("label"), str):
+                return o["label"], False, bool(text)
+        return None, True, False
+    if row.get("kind") == "human_task" and answer in _HUMAN_TASK_LABELS:
+        return _HUMAN_TASK_LABELS[answer], False, bool(text)
     opts = row.get("options")
     try:
         opts = json.loads(opts) if isinstance(opts, str) else (opts or [])
     except ValueError:
         opts = []
-    menu = _menu(row) or {}
-    opts = list(opts if isinstance(opts, list) else []) + list(menu.get("options") or [])
-    return [o.get("label") if isinstance(o, dict) else o for o in opts if isinstance(o, (str, dict))]
+    labels = [o.get("label") if isinstance(o, dict) else o for o in (opts if isinstance(opts, list) else [])
+              if isinstance(o, (str, dict))]
+    if answer in labels:
+        return answer, False, bool(text)
+    return None, True, False
 
 
-def _card_chat_notice_job(card_id, chat, *, name=None, answer=None, text=False, author=None):
-    """`answer` is the raw answer of an /approval-answers card: shown only when it is one of the card's labels and
-    no free text came with it. `author` None = read from the approvals db (a questionnaire passes its own)."""
+def _claude_projects_dir():
+    from scripts import agent_model as AM
+    return AM.claude_settings_path().parent / "projects"
+
+
+def _lineage_session_ids(since_epoch):
+    """root -> the session ids of its generations live inside the window (not retired, or retired since), from
+    the identity DB. {} when it cannot be read: the current transcript still counts."""
+    import sqlite3
+    from datetime import datetime as _dt, timezone as _tz
+    cut = _dt.fromtimestamp(since_epoch, _tz.utc)
+    out = {}
+    try:
+        conn = sqlite3.connect(f"file:{ORCH_DIR / 'state' / 'orchestra-registry.db'}?mode=ro", uri=True, timeout=2)
+        try:
+            rows = conn.execute("SELECT root, session_id, retired_at FROM generations WHERE session_id IS NOT NULL")
+            for root, sid, retired in rows:
+                if retired:
+                    try:
+                        if _dt.fromisoformat(str(retired).replace("Z", "+00:00")) < cut:
+                            continue
+                    except ValueError:
+                        continue
+                out.setdefault(root, []).append(sid)
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        return {}
+    return out
+
+
+def _card_notice_transcripts(window_s):
+    """find_transcripts(session, agent, meta) for card_chat_notice: the seat's current Claude transcript plus every
+    transcript of its lineage written inside the window. One directory walk per job, not one per seat."""
+    import time as _t
+    import away as AW
+    since = _t.time() - window_s
+    recent = {}
+    try:
+        for p in _claude_projects_dir().glob("*/*.jsonl"):
+            try:
+                if p.stat().st_mtime >= since:
+                    recent[p.stem] = p
+            except OSError:
+                continue
+    except OSError:
+        pass
+    lineage = _lineage_session_ids(since)
+
+    def find(session, agent, meta):
+        # The identity DB's lineage first (it holds the live generation too); the panes' session ids only for a
+        # seat it has no rows for. Each id is looked up in the one walk above: no per-seat glob (that walk over
+        # every project directory cost ~0.17 s a seat on the live box).
+        sids = list(lineage.get(AW.seat_root(agent)) or _seat_session_ids(session, meta))
+        own = (meta or {}).get("session_id")
+        if isinstance(own, str) and own not in sids:
+            sids.append(own)
+        paths = []
+        for sid in sids:
+            p = recent.get(sid)
+            if p is not None and p not in paths:
+                paths.append(p)
+        return paths
+    return find
+
+
+def _card_chat_notice_job(card_id, chat, *, name=None, answer=None, option_n=None, text=False, author=None):
+    """`answer`/`option_n`/`text` are what /approval-answers got (see _card_answer_label). `author` None = read
+    from the approvals db (a questionnaire passes its own)."""
     try:
         import card_chat_notice as CN
         chat = CN.chat_seat({"chat_seat": chat})
-        written = False
+        written = note = False
         if author is None or answer is not None:
-            row = ApprovalStore().get(card_id) or {}
+            row = dict(ApprovalStore().get(card_id) or {})
             if author is None:
                 author = row.get("from_agent") or ""
             if answer is not None:
-                picked = not text and answer in _card_option_labels(row)
-                answer, written = (answer if picked else None), not picked
+                answer, written, note = _card_answer_label(row, answer, option_n, text)
         reg = _load_json(ORCH_DIR / "registry.json") or {}
         metas = _resolve_sess_meta(reg.get("agents", {}) if isinstance(reg, dict) else {})
 
         def send(to_agent, subject, body):
             _held_store().send(from_agent="watch-gateway", to_agent=to_agent, type="notice", subject=subject,
                                body=body, priority="high", source="card_chat_notice")
-        sent = CN.notify(card_id, author, chat, metas, _seat_transcript_path, send,
-                         name=name, answer=answer, written=written,
+        sent = CN.notify(card_id, author, chat, metas, _card_notice_transcripts(CN.SURFACED_WINDOW_S), send,
+                         name=name, answer=answer, written=written, note=note,
                          live_sessions=set(_tmux_session_names()) or None)
         log.info(f"[card-chat-notice] card={card_id} chat={chat or '-'} sent="
                  f"{','.join(f'{a}:{int(ok)}' for a, ok in sent) or '-'}")
@@ -2571,7 +2656,8 @@ async def handle_answer(request):
             print(f"[watch_gateway] fire_resume failed for {result['id']}: {e}", file=sys.stderr)
     if result["applied"] and not result.get("snoozed"):
         _schedule_card_chat_notice(result["id"], data.get("chat_seat") if isinstance(data, dict) else None,
-                                   answer=str(data.get("answer") or "").strip(), text=bool(data.get("text")))
+                                   answer=str(data.get("answer") or "").strip(), option_n=data.get("option_n"),
+                                   text=bool(data.get("text") or data.get("answer_text")))
     return _json({"ok": True, "applied": result["applied"], "id": result["id"],
                   "snoozed": result.get("snoozed")})
 

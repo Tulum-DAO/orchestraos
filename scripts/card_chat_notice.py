@@ -17,9 +17,10 @@ Who is told:
     ios-watch-dev msg_914086f9) in the POST /secret-submit, /approval-answers or /questionnaires/<id>/submit body,
     absent when the card was answered outside a chat. It must name a registered, live seat; anything else is
     ignored.
-  - any seat whose CURRENT Claude transcript has the card id in the seat's own words (an assistant text block)
-    within the last 24 h. Mail it RECEIVED is not counted: that is not the seat surfacing the card. A seat that
-    rotated since it showed the id is reached only through `chat_seat`.
+  - any seat whose Claude transcripts have the card id in the seat's own words (an assistant text block) within
+    the last 24 h: the current transcript and every predecessor generation's whose session was live in that window
+    (the identity DB's generations), so a rotation does not lose it. The live seat is told. Mail a seat RECEIVED is
+    not counted: that is not the seat surfacing the card.
 """
 import json
 import os
@@ -65,57 +66,81 @@ def _assistant_text(entry):
     return "\n".join(b.get("text") or "" for b in content if isinstance(b, dict) and b.get("type") == "text")
 
 
-def _lines_from_end(f, block=READ_BLOCK):
-    """The file's lines, last first (bytes, no newline). A line longer than MAX_LINE_BYTES is yielded as b""."""
+def _batches_from_end(f, block=None):
+    """The file's complete lines in batches, last batch first, each batch newest line first (bytes, no newline).
+    A batch is what one block read completes. A line longer than MAX_LINE_BYTES loses its end (only its start is
+    yielded, which no check below can read as a mention)."""
+    block = block or READ_BLOCK
     f.seek(0, os.SEEK_END)
     pos, tail = f.tell(), b""
     while pos > 0:
         step = min(block, pos)
         pos -= step
         f.seek(pos)
-        buf = f.read(step) + tail
-        parts = buf.split(b"\n")
+        parts = (f.read(step) + tail).split(b"\n")
         tail = parts[0]
         if len(tail) > MAX_LINE_BYTES:
-            tail = b""                  # an oversized line: dropped, never held whole
-        for line in reversed(parts[1:]):
-            yield line
+            tail = b""                  # an oversized line: never held whole
+        batch = [x for x in reversed(parts[1:]) if x]
+        if batch:
+            yield batch
     if tail:
-        yield tail
+        yield [tail]
+
+
+_SHORT_ID_RE = re.compile(r"^((?:apr|qnr)_[0-9a-f]{8})_([0-9]+)$")
+
+
+def _id_forms(card_id):
+    """(short, suffix): seats show a card by its short id ("apr_caa8652c", how gm named apr_caa8652c_37408041 to
+    Shaw), and the apps open a card by it. (card_id, None) for any other shape."""
+    m = _SHORT_ID_RE.match(card_id)
+    return (m.group(1), m.group(2)) if m else (card_id, None)
 
 
 def _mentions(text, card_id):
-    return re.search(r"(?<![A-Za-z0-9_])" + re.escape(card_id) + r"(?![A-Za-z0-9_])", text) is not None
+    """The card's full id or its short id, as a whole word: a longer id that starts with either is another card."""
+    short, suffix = _id_forms(card_id)
+    tail = f"(?:_{suffix})?" if suffix else ""
+    return re.search(r"(?<![A-Za-z0-9_])" + re.escape(short) + tail + r"(?![A-Za-z0-9_])", text) is not None
 
 
 def transcript_mentions(path, card_id, since):
     """True when a Claude transcript has `card_id` (as a whole id) in an assistant text block stamped at or after
     `since` (epoch s). Read from the END and stopped at the first entry older than `since`: a day's tail, not a
-    whole session's file. A file not written since `since` is not opened."""
-    needle = card_id.encode("utf-8")
+    whole session's file. A batch without the id costs one byte search and one timestamp read (its oldest line);
+    a file not written since `since` is not opened."""
+    needle = _id_forms(card_id)[0].encode("utf-8")
     try:
         if os.path.getmtime(path) < since:
             return False
         with open(path, "rb") as f:
-            for line in _lines_from_end(f):
-                if b'"timestamp"' not in line:
+            for batch in _batches_from_end(f):
+                if not any(needle in line for line in batch):
+                    for line in reversed(batch):            # its oldest stamped line
+                        t = _ts_of_line(line)
+                        if t is not None:
+                            if t < since:
+                                return False
+                            break
                     continue
-                if needle not in line or len(line) > MAX_LINE_BYTES:
-                    t = _ts_of_line(line)
+                for line in batch:
+                    if needle not in line or len(line) > MAX_LINE_BYTES:
+                        t = _ts_of_line(line)
+                        if t is not None and t < since:
+                            return False
+                        continue
+                    try:
+                        entry = json.loads(line)
+                    except ValueError:
+                        continue
+                    if not isinstance(entry, dict):
+                        continue
+                    t = _ts(entry)
                     if t is not None and t < since:
                         return False
-                    continue
-                try:
-                    entry = json.loads(line)
-                except ValueError:
-                    continue
-                if not isinstance(entry, dict):
-                    continue
-                t = _ts(entry)
-                if t is not None and t < since:
-                    return False
-                if t is not None and _mentions(_assistant_text(entry), card_id):
-                    return True
+                    if t is not None and _mentions(_assistant_text(entry), card_id):
+                        return True
     except OSError:
         return False
     return False
@@ -125,13 +150,15 @@ _TS_RE = re.compile(rb'"timestamp"\s*:\s*"([^"]{10,40})"')
 
 
 def _ts_of_line(line):
-    """An entry's timestamp without parsing the whole line (the cheap stop check)."""
-    m = _TS_RE.search(line)
-    return _ts({"timestamp": m.group(1).decode("ascii", "replace")}) if m else None
+    """An entry's timestamp without parsing the line: the LAST "timestamp" key (a transcript entry's own comes
+    after its message, so a timestamp quoted inside the message is not taken for it)."""
+    found = _TS_RE.findall(line)
+    return _ts({"timestamp": found[-1].decode("ascii", "replace")}) if found else None
 
 
-def notice_text(card_id, *, name=None, answer=None, written=False, from_chat=False):
-    """The one-line notice. `name` = a secure form's stored name; `answer` = another card's option."""
+def notice_text(card_id, *, name=None, answer=None, written=False, note=False, from_chat=False):
+    """The one-line notice. `name` = a secure form's stored name; `answer` = another card's button; `note` = words
+    came with the button (never shown)."""
     if name:
         what = f"stored as {name}"
     elif written:
@@ -139,6 +166,8 @@ def notice_text(card_id, *, name=None, answer=None, written=False, from_chat=Fal
     elif answer:
         a = " ".join(str(answer).split())
         what = f"answered: {a[:ANSWER_MAX]}{'...' if len(a) > ANSWER_MAX else ''}"
+        if note:
+            what += " (with a written note)"
     else:
         what = "answered"
     where = "submitted from your chat" if from_chat else "you showed this card in your chat"
@@ -162,21 +191,22 @@ def _chat_agent(chat, metas, live_sessions=None):
     """The live seat a `chat_seat` names: a tmux session first, else a seat whose root it is. None otherwise."""
     if not chat:
         return None
-    if chat in metas:
-        return metas[chat][0] if _live(chat, metas[chat][1], live_sessions) else None
+    if chat in metas and _live(chat, metas[chat][1], live_sessions):
+        return metas[chat][0]
     for session, (agent, meta) in sorted(metas.items()):
         if _root(agent) == chat and _live(session, meta, live_sessions):
             return agent
     return None
 
 
-def recipients(card_id, author, chat, metas, find_transcript, now=None, window_s=SURFACED_WINDOW_S,
+def recipients(card_id, author, chat, metas, find_transcripts, now=None, window_s=SURFACED_WINDOW_S,
                live_sessions=None):
     """[(agent, from_chat)] to notify, the author excluded, each seat once.
 
-    `metas` is the gateway's tmux session -> (agent, meta) map; `find_transcript(session, meta)` gives the seat's
-    current Claude transcript path or None; `live_sessions` the tmux sessions that are up (None: not known, the
-    status alone decides)."""
+    `metas` is the gateway's tmux session -> (agent, meta) map; `find_transcripts(session, agent, meta)` gives the
+    Claude transcripts of the seat's whole lineage written inside the window (the current one and every
+    predecessor's: gm rotates several times a day, gm msg_21e9c350); the notice goes to the live seat, never to a
+    predecessor. `live_sessions` = the tmux sessions that are up (None: not known, the status alone decides)."""
     now = time.time() if now is None else now
     out, seen = [], {_root(author)}
 
@@ -193,21 +223,21 @@ def recipients(card_id, author, chat, metas, find_transcript, now=None, window_s
         if _root(agent) in seen or not _live(session, meta, live_sessions):
             continue
         try:
-            path = find_transcript(session, meta)
+            paths = list(find_transcripts(session, agent, meta) or [])
         except Exception:  # noqa: BLE001 — one seat's lookup failing never blocks the others
-            path = None
-        if path and transcript_mentions(path, card_id, since):
+            paths = []
+        if any(transcript_mentions(p, card_id, since) for p in paths):
             add(agent, False)
     return out
 
 
-def notify(card_id, author, chat, metas, find_transcript, send, *, name=None, answer=None, written=False,
-           now=None, live_sessions=None):
+def notify(card_id, author, chat, metas, find_transcripts, send, *, name=None, answer=None, written=False,
+           note=False, now=None, live_sessions=None):
     """Send each recipient its notice through `send(to_agent, subject, body)`. Returns [(agent, ok)]."""
     sent = []
-    for agent, from_chat in recipients(card_id, author, chat, metas, find_transcript, now=now,
+    for agent, from_chat in recipients(card_id, author, chat, metas, find_transcripts, now=now,
                                        live_sessions=live_sessions):
-        text = notice_text(card_id, name=name, answer=answer, written=written, from_chat=from_chat)
+        text = notice_text(card_id, name=name, answer=answer, written=written, note=note, from_chat=from_chat)
         try:
             send(agent, text, text)
             sent.append((agent, True))
