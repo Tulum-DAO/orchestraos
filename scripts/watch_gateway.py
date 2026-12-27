@@ -2266,7 +2266,7 @@ def _utf8_ok(v: str) -> bool:
 
 
 def _parse_secret_submit(raw: bytes):
-    """(card_id, fields, surface) or a refusal code. Shape only: the store checks the values against the card."""
+    """(card_id, fields, surface, chat_session) or a refusal code. Shape only: the store checks the values against the card."""
     try:
         body = json.loads(raw.decode("utf-8"))
     except (UnicodeDecodeError, ValueError, RecursionError):
@@ -2282,7 +2282,8 @@ def _parse_secret_submit(raw: bytes):
     if not isinstance(card, str) or not _SECRET_CARD_RE.match(card):
         return "bad_card"
     surface = body.get("surface") if body.get("surface") in ("phone", "watch") else "phone"
-    return card, fields, surface
+    import card_chat_notice
+    return card, fields, surface, card_chat_notice.chat_session(body)
 
 
 def _secret_store_argv(card_id, by, surface, device):
@@ -2379,6 +2380,41 @@ async def _read_body_capped(request, cap):
             return None
 
 
+# A resolved card also tells the chat it was answered from, and any seat that showed its id in its own chat in the
+# last day (gm ROUTE msg_3d3b0243; scripts/card_chat_notice.py). Never the value. Off the request path: the reply to
+# the app does not wait for the transcript reads.
+_CARD_NOTICE_FUTURES = set()
+
+
+def _card_chat_notice_job(card_id, chat, *, name=None, answer=None, written=False):
+    import card_chat_notice as CN
+    try:
+        row = ApprovalStore().get(card_id)
+        author = (row or {}).get("from_agent") or ""
+        reg = _load_json(ORCH_DIR / "registry.json") or {}
+        metas = _resolve_sess_meta(reg.get("agents", {}) if isinstance(reg, dict) else {})
+
+        def send(to_agent, subject, body):
+            _held_store().send(from_agent="watch-gateway", to_agent=to_agent, type="notice", subject=subject,
+                               body=body, priority="high", source="card_chat_notice")
+        sent = CN.notify(card_id, author, chat, metas, _seat_transcript_path, send,
+                         name=name, answer=answer, written=written)
+        log.info(f"[card-chat-notice] card={card_id} chat={chat or '-'} sent="
+                 f"{','.join(f'{a}:{int(ok)}' for a, ok in sent) or '-'}")
+        return sent
+    except Exception as e:  # noqa: BLE001 — the answer stands whatever happens here; the type only, never a value
+        log.info(f"[card-chat-notice] card={card_id} failed: {type(e).__name__}")
+        return None
+
+
+def _schedule_card_chat_notice(card_id, chat, **kw):
+    import asyncio
+    fut = asyncio.get_event_loop().run_in_executor(None, lambda: _card_chat_notice_job(card_id, chat, **kw))
+    _CARD_NOTICE_FUTURES.add(fut)
+    fut.add_done_callback(_CARD_NOTICE_FUTURES.discard)
+    return fut
+
+
 async def handle_secret_submit(request):
     import asyncio
     from datetime import datetime as _dt, timezone as _tz
@@ -2406,7 +2442,7 @@ async def handle_secret_submit(request):
     if isinstance(parsed, str):
         line("?", "?", "-", parsed)
         return _json({"error": parsed}, status=400)
-    card_id, fields, surface = parsed
+    card_id, fields, surface, chat = parsed
     names = list(fields)
     nbytes = ",".join(str(len(fields[n].encode("utf-8"))) for n in names)
     argv = _secret_store_argv(card_id, by, surface, _answer_device(request))
@@ -2417,7 +2453,26 @@ async def handle_secret_submit(request):
     except Exception:  # noqa: BLE001 — never echo an exception text: it could quote input
         status, verdict = 500, {"error": "store_failed"}
     line(card_id, ",".join(names), nbytes, "stored" if status == 200 else str(verdict.get("error") or "store_failed"))
+    if status == 200:
+        _schedule_card_chat_notice(card_id, chat, name=verdict.get("name") if isinstance(verdict.get("name"), str)
+                                   else None)
     return _json(_secret_public_body(card_id, status, verdict), status=status)
+
+
+def _answer_notice_args(store, rid, data):
+    """(chat_session, kwargs) for an answered card's notice: the option it was answered with when that is one of
+    the card's options, else only "a written answer" (free text can carry anything)."""
+    import card_chat_notice as CN
+    answer = str(data.get("answer") or "").strip()
+    try:
+        row = store.get(rid) or {}
+        opts = row.get("options")
+        opts = json.loads(opts) if isinstance(opts, str) else (opts or [])
+    except Exception:  # noqa: BLE001 — unknown options: say only that it was answered
+        opts = []
+    labels = [o.get("label") if isinstance(o, dict) else o for o in opts if isinstance(o, (str, dict))]
+    picked = answer in labels and not data.get("text")
+    return CN.chat_session(data), {"answer": answer if picked else None, "written": not picked}
 
 
 async def handle_answer(request):
@@ -2476,6 +2531,9 @@ async def handle_answer(request):
                 None, approval_resume.fire_resume, resume_row, store)
         except Exception as e:  # noqa: BLE001 — answer is durable even if resume hiccups
             print(f"[watch_gateway] fire_resume failed for {result['id']}: {e}", file=sys.stderr)
+    if result["applied"] and not result.get("snoozed"):
+        chat, kw = _answer_notice_args(store, result["id"], data)
+        _schedule_card_chat_notice(result["id"], chat, **kw)
     return _json({"ok": True, "applied": result["applied"], "id": result["id"],
                   "snoozed": result.get("snoozed")})
 

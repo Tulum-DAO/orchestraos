@@ -1,0 +1,251 @@
+"""A resolved card tells the chat it was answered from (gm ROUTE msg_3d3b0243; scripts/card_chat_notice.py).
+
+  N1  the module: chat_session shape, a mention is an ASSISTANT text block inside the window, the author is never
+      told, each seat once, an unregistered chat is ignored, the notice never carries a value.
+  N2  the REAL gateway app: POST /secret-submit and POST /approval-answers with chat_session send that seat one
+      notice row (msg_store, scratch db); a seat that showed the id in its chat gets one too; nothing without
+      either; nothing on a refused submit.
+"""
+import asyncio
+import json
+import os
+import sqlite3
+import sys
+import time
+from datetime import datetime, timezone
+
+import pytest
+from aiohttp.test_utils import TestClient, TestServer
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import card_chat_notice as CN  # noqa: E402
+import scripts.watch_gateway as G  # noqa: E402
+import secret_store as ss  # noqa: E402
+from approval_schema import ApprovalStore  # noqa: E402
+
+SENTINEL = "SENTINEL-c4a7e1-do-not-notice"
+SCRIPTS = os.path.dirname(os.path.abspath(__file__))
+NOW = 1_800_000_000.0
+
+
+def _iso(t):
+    return datetime.fromtimestamp(t, timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _assistant(text, t):
+    return {"type": "assistant", "timestamp": _iso(t), "message": {"content": [{"type": "text", "text": text}]}}
+
+
+def _write(path, *entries):
+    path.write_text("".join(json.dumps(e) + "\n" for e in entries))
+    return path
+
+
+# ---- N1: the module ---------------------------------------------------------------------------------------
+
+def test_chat_session_takes_only_a_session_shaped_string():
+    assert CN.chat_session({"chat_session": "gm"}) == "gm"
+    assert CN.chat_session({"chat_session": "pm-intentmagic"}) == "pm-intentmagic"
+    for bad in (None, "", " gm", "gm;rm", "a" * 65, 7, ["gm"], "../gm"):
+        assert CN.chat_session({"chat_session": bad}) is None, bad
+    assert CN.chat_session({}) is None and CN.chat_session(None) is None and CN.chat_session([]) is None
+
+
+def test_a_mention_is_the_seats_own_words_inside_the_window(tmp_path):
+    cid, since = "apr_abc123", NOW - 3600
+    assert CN.transcript_mentions(_write(tmp_path / "a.jsonl", _assistant(f"Card {cid} is up", NOW)), cid, since)
+    # too old
+    assert not CN.transcript_mentions(_write(tmp_path / "b.jsonl", _assistant(cid, since - 1)), cid, since)
+    # mail it received, a tool's output, its own tool call: not the seat showing the card
+    received = {"type": "user", "timestamp": _iso(NOW), "message": {"content": f"[MSG from x] card {cid}"}}
+    tool_out = {"type": "user", "timestamp": _iso(NOW),
+                "message": {"content": [{"type": "tool_result", "content": cid}]}}
+    tool_in = {"type": "assistant", "timestamp": _iso(NOW),
+               "message": {"content": [{"type": "tool_use", "input": {"command": f"approval.py get {cid}"}}]}}
+    assert not CN.transcript_mentions(_write(tmp_path / "c.jsonl", received, tool_out, tool_in), cid, since)
+    # a different card whose id starts the same is still found only by its own id (substring of a longer id is
+    # the caller's problem only if ids nest; they are fixed-width random)
+    assert not CN.transcript_mentions(_write(tmp_path / "d.jsonl", _assistant("apr_zzz", NOW)), cid, since)
+    assert not CN.transcript_mentions(tmp_path / "missing.jsonl", cid, since)
+    (tmp_path / "e.jsonl").write_text("not json " + cid + "\n")
+    assert not CN.transcript_mentions(tmp_path / "e.jsonl", cid, since)
+
+
+def _metas():
+    return {"gm": ("gm", {}), "seat-a": ("seat-a", {}), "pm-x": ("pm-x-g7", {}),
+            "old": ("old-seat", {"status": "retired"})}
+
+
+def test_recipients_chat_first_then_surfaced_author_never_each_once(tmp_path):
+    cid = "apr_r1"
+    paths = {"pm-x": _write(tmp_path / "pmx.jsonl", _assistant(cid, NOW)),
+             "gm": _write(tmp_path / "gm.jsonl", _assistant(cid, NOW)),
+             "old": _write(tmp_path / "old.jsonl", _assistant(cid, NOW)),
+             "seat-a": _write(tmp_path / "a.jsonl", _assistant(cid, NOW))}
+    find = lambda s, m: paths.get(s)  # noqa: E731
+    got = CN.recipients(cid, "seat-a-g3", "gm", _metas(), find, now=NOW)
+    # gm once (chat wins over its own mention), pm-x by mention, the author (any generation) and a retired seat not
+    assert got == [("gm", True), ("pm-x-g7", False)]
+    # an unregistered chat is ignored, not mailed
+    assert CN.recipients(cid, "seat-a", "nobody", {"gm": ("gm", {})}, lambda s, m: None, now=NOW) == []
+    # the chat IS the author: nothing (the author's resume already told it)
+    assert CN.recipients(cid, "gm", "gm", {"gm": ("gm", {})}, lambda s, m: None, now=NOW) == []
+    # a lookup that throws skips that seat only
+    def boom(s, m):
+        if s == "gm":
+            raise OSError("x")
+        return paths.get(s)
+    assert CN.recipients(cid, "seat-a", None, _metas(), boom, now=NOW) == [("pm-x-g7", False)]
+
+
+def test_the_notice_never_carries_a_value():
+    assert CN.notice_text("apr_1", name="POCKET_API_KEY", from_chat=True) == \
+        "[CARD RESOLVED apr_1] stored as POCKET_API_KEY, submitted from your chat"
+    assert CN.notice_text("apr_1", answer="Merge it", from_chat=False) == \
+        "[CARD RESOLVED apr_1] answered: Merge it, you showed this card in your chat"
+    assert CN.notice_text("apr_1", answer=SENTINEL, written=True) == \
+        "[CARD RESOLVED apr_1] answered with a written answer, you showed this card in your chat"
+    assert CN.notice_text("apr_1", answer="x" * 200).endswith("x" * CN.ANSWER_MAX + "..., you showed this card "
+                                                              "in your chat")
+
+
+def test_notify_sends_each_and_survives_a_failed_send(tmp_path):
+    out = []
+
+    def send(to, subject, body):
+        if to == "gm":
+            raise RuntimeError("bus down")
+        out.append((to, body))
+    paths = {"pm-x": _write(tmp_path / "pmx.jsonl", _assistant("apr_n", NOW))}
+    got = CN.notify("apr_n", "seat-a", "gm", _metas(), lambda s, m: paths.get(s), send, name="K", now=NOW)
+    assert got == [("gm", False), ("pm-x-g7", True)]
+    assert out == [("pm-x-g7", "[CARD RESOLVED apr_n] stored as K, you showed this card in your chat")]
+
+
+# ---- N2: the real gateway ---------------------------------------------------------------------------------
+
+FLEET = {"id": "legacy", "label": "fleet", "scopes": ["*"]}
+BUS_SCHEMA = """
+CREATE TABLE IF NOT EXISTS messages (
+    id TEXT PRIMARY KEY, conversation_id TEXT, task_id TEXT, parent_id TEXT,
+    type TEXT NOT NULL, from_agent TEXT NOT NULL, to_agent TEXT NOT NULL,
+    subject TEXT, body TEXT, priority TEXT NOT NULL DEFAULT 'medium',
+    source TEXT DEFAULT 'system', status TEXT NOT NULL DEFAULT 'pending',
+    retry_count INTEGER NOT NULL DEFAULT 0, max_retries INTEGER NOT NULL DEFAULT 5,
+    metadata TEXT, created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    attempted_at TEXT, delivered_at TEXT, acknowledged_at TEXT, archived_at TEXT, error TEXT
+);
+CREATE TABLE IF NOT EXISTS conversations (
+    id TEXT PRIMARY KEY, subject TEXT, participants TEXT, task_id TEXT,
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+"""
+
+_WRAPPER = """
+import sys
+sys.path.insert(0, {scripts!r})
+import secret_store as ss
+ss._resume = lambda card_id, store: None
+sys.exit(ss.main(sys.argv[1:]))
+"""
+
+
+@pytest.fixture
+def gw(monkeypatch, tmp_path):
+    data = tmp_path / "data"
+    (data / "state").mkdir(parents=True)
+    monkeypatch.setenv("ORCHESTRA_DIR", str(data))
+    monkeypatch.delenv("ORCH_DIR", raising=False)
+    monkeypatch.setenv("APPROVAL_DDL_ARMED", "all")
+    monkeypatch.setenv("NTFY_TOKEN_FILE", str(tmp_path / "no-such-token"))
+    bus = tmp_path / "bus.db"
+    con = sqlite3.connect(str(bus))
+    con.executescript(BUS_SCHEMA)
+    con.close()
+    monkeypatch.setenv("MSG_DB_PATH", str(bus))
+    monkeypatch.setenv("MSG_STORE_NO_KICK", "1")
+    from msg_store import MessageStore
+    MessageStore(db_path=str(bus)).migrate()
+    monkeypatch.setattr(G, "_held_store", lambda: MessageStore(db_path=str(bus)))
+    (data / "registry.json").write_text(json.dumps({"agents": {
+        "gm": {"tmux_session": "gm", "status": "active"},
+        "seat-a": {"tmux_session": "seat-a", "status": "active"},
+        "pm-x": {"tmux_session": "pm-x", "status": "active"}}}))
+    monkeypatch.setattr(G, "ORCH_DIR", data)
+    transcripts = {}
+    monkeypatch.setattr(G, "_seat_transcript_path", lambda session, meta=None: transcripts.get(session))
+    wrapper = tmp_path / "store_wrapper.py"
+    wrapper.write_text(_WRAPPER.format(scripts=SCRIPTS))
+    monkeypatch.setattr(G, "SECRET_STORE_SCRIPT", str(wrapper), raising=False)
+    monkeypatch.setattr(G, "resolve_principal", lambda request: FLEET)
+    monkeypatch.setattr(G, "_perm_pseudo_rows", lambda: [])
+    monkeypatch.setattr(G.approval_resume, "fire_resume", lambda row, store, **k: None)
+    store = ApprovalStore()
+    store.migrate()
+    return {"store": store, "bus": bus, "transcripts": transcripts, "tmp": tmp_path}
+
+
+def _post(path, body):
+    async def go():
+        async with TestClient(TestServer(G.build_app())) as c:
+            r = await c.post(path, headers={"Authorization": "Bearer fleet",
+                                            "X-Client-Capabilities": "secret_form"}, data=json.dumps(body))
+            return r.status, await r.json()
+    # asyncio.run shuts the default executor down, so the notice job has finished when this returns
+    return asyncio.run(go())
+
+
+def _notices(gw):
+    if not gw["bus"].exists():
+        return []
+    con = sqlite3.connect(gw["bus"])
+    return [(to, body) for to, body in con.execute(
+        "SELECT to_agent, body FROM messages WHERE from_agent='watch-gateway' AND type='notice' ORDER BY rowid")]
+
+
+def _form(gw):
+    return ss.request(seat="seat-a", name="POCKET_API_KEY", kind="api_key", label="Pocket key", purpose="p",
+                      store=gw["store"])
+
+
+def test_a_secure_form_submitted_from_a_chat_tells_that_chat(gw):
+    rid = _form(gw)
+    st, body = _post("/secret-submit", {"card_id": rid, "fields": {"value": SENTINEL}, "chat_session": "gm"})
+    assert st == 200 and body["status"] == "stored"
+    assert _notices(gw) == [("gm", f"[CARD RESOLVED {rid}] stored as POCKET_API_KEY, submitted from your chat")]
+    assert SENTINEL not in json.dumps(_notices(gw))
+
+
+def test_a_seat_that_showed_the_card_is_told_too(gw):
+    rid = _form(gw)
+    gw["transcripts"]["pm-x"] = _write(gw["tmp"] / "pmx.jsonl", _assistant(f"Your form: {rid}", time.time() - 60))
+    gw["transcripts"]["seat-a"] = _write(gw["tmp"] / "a.jsonl", _assistant(rid, time.time() - 60))   # the author
+    st, _ = _post("/secret-submit", {"card_id": rid, "fields": {"value": SENTINEL}, "chat_session": "gm"})
+    assert st == 200
+    assert _notices(gw) == [
+        ("gm", f"[CARD RESOLVED {rid}] stored as POCKET_API_KEY, submitted from your chat"),
+        ("pm-x", f"[CARD RESOLVED {rid}] stored as POCKET_API_KEY, you showed this card in your chat")]
+
+
+def test_no_chat_and_no_mention_sends_nothing_and_a_refused_submit_sends_nothing(gw):
+    rid = _form(gw)
+    st, _ = _post("/secret-submit", {"card_id": rid, "fields": {"wrong": SENTINEL}, "chat_session": "gm"})
+    assert st != 200 and _notices(gw) == []
+    st, _ = _post("/secret-submit", {"card_id": rid, "fields": {"value": SENTINEL}})
+    assert st == 200 and _notices(gw) == []
+
+
+def test_an_answered_card_tells_its_chat_with_the_option_never_free_text(gw):
+    rid = gw["store"].create(from_agent="seat-a", question="Merge #1?", worker_kind="pane",
+                              options=["Merge", "Hold"], op_key="k1")
+    st, body = _post("/approval-answers", {"id": rid, "answer": "Merge", "chat_session": "gm"})
+    assert st == 200 and body["applied"] is True, body
+    assert _notices(gw) == [("gm", f"[CARD RESOLVED {rid}] answered: Merge, submitted from your chat")]
+    rid2 = gw["store"].create(from_agent="seat-a", question="Anything?", worker_kind="pane",
+                               options=["Yes", "No"], op_key="k2")
+    st, body = _post("/approval-answers", {"id": rid2, "answer": SENTINEL, "chat_session": "gm"})
+    assert st == 200 and body.get("applied") is True, body
+    assert _notices(gw)[-1] == ("gm", f"[CARD RESOLVED {rid2}] answered with a written answer, "
+                                      "submitted from your chat")
+    assert SENTINEL not in json.dumps(_notices(gw))
