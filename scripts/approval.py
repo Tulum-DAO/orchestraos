@@ -525,6 +525,33 @@ def _void_superseded(store, rid, from_agent, winner):
         print(f"[approval] {rid} voided (not pending): the ledger refused its action", file=sys.stderr)
 
 
+
+def _add_summary(parser, help=None):
+    """--summary, or --summary-file to keep the card's text out of argv (ps and process snapshots show argv)."""
+    g = parser.add_mutually_exclusive_group()
+    g.add_argument("--summary", default=None, help=help)
+    g.add_argument("--summary-file", dest="summary_file", default=None, metavar="PATH",
+                   help="read the summary from PATH ('-' = stdin) instead of --summary, so private card text "
+                        "never appears in argv")
+
+
+def _read_summary_file(path):
+    """The summary a --summary-file names: UTF-8, trailing newlines dropped. A missing, unreadable or empty
+    file is a ValueError, so a card is never filed with its summary silently missing."""
+    try:
+        if path == "-":
+            text = sys.stdin.read()
+        else:
+            with open(path, encoding="utf-8") as f:
+                text = f.read()
+    except (OSError, UnicodeDecodeError) as e:
+        raise ValueError(f"--summary-file {path}: {type(e).__name__}: {getattr(e, 'strerror', None) or e}")
+    text = text.rstrip("\r\n")
+    if not text.strip():
+        raise ValueError(f"--summary-file {path} is empty")
+    return text
+
+
 def main(argv=None):
     p = argparse.ArgumentParser()
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -535,7 +562,7 @@ def main(argv=None):
     pr.add_argument("--op-key", default=None)
     pr.add_argument("--thread-key", default=None)
     pr.add_argument("--options", default=None, help="comma-separated; default approve,deny,hold")
-    pr.add_argument("--summary", default=None, help="markdown 'simple explanation' (expandable detail)")
+    _add_summary(pr, "markdown 'simple explanation' (expandable detail)")
     pr.add_argument("--risk", dest="risk_level", default=None, choices=["low", "medium", "high"])
     pr.add_argument("--reversibility", default=None, choices=["easy", "hard", "irreversible"])
     pr.add_argument("--feature", default=None, help="product area/feature, e.g. 'Proposals', 'Billing'")
@@ -596,7 +623,7 @@ def main(argv=None):
     pc = sub.add_parser("complete")
     pc.add_argument("question", help="short completion title, e.g. 'Voice panel live E2E'")
     pc.add_argument("--from", dest="from_agent", required=True)
-    pc.add_argument("--summary", default=None, help="markdown brief of what shipped")
+    _add_summary(pc, "markdown brief of what shipped")
     pc.add_argument("--feature", default=None)
     pc.add_argument("--thread-key", default=None)
     pc.add_argument("--evidence-test", default=None,
@@ -622,8 +649,7 @@ def main(argv=None):
     ph.add_argument("--feature", default=None)
     ph.add_argument("--urgency", type=int, choices=[0, 1, 2, 3], default=None,
                     help="0-3 priority input; stored once m20261104_attention is armed")
-    ph.add_argument("--summary", default=None,
-                    help="markdown subtitle/context (e.g. commitment 3-line **Task:**/**You said:**/**From:**)")
+    _add_summary(ph, "markdown subtitle/context (e.g. commitment 3-line **Task:**/**You said:**/**From:**)")
     ph.add_argument("--evidence", default=None,
                     help="JSON evidence col; on commitment rows {\"due_ts\":ISO8601,\"due_source\":str} for the countdown chip (DEC-1789352893701528)")
     ph.add_argument("--worker-kind", dest="worker_kind", choices=["pane", "node"],
@@ -636,7 +662,7 @@ def main(argv=None):
     pt.add_argument("--feature", default=None)
     pt.add_argument("--block-task", dest="block_task", default=None)
     pt.add_argument("--blocks-what", dest="blocks_what", default=None)
-    pt.add_argument("--summary", default=None)
+    _add_summary(pt)
     pt.add_argument("--evidence", default=None,
                     help="JSON evidence col; commitment due_ts backfill {\"due_ts\":ISO8601,\"due_source\":str} (DEC-1789352893701528)")
     pg = sub.add_parser("get"); pg.add_argument("id")
@@ -646,7 +672,7 @@ def main(argv=None):
     pq = sub.add_parser("questionnaire")
     pq.add_argument("--from", dest="from_agent", required=True)
     pq.add_argument("--title", required=True)
-    pq.add_argument("--summary", default=None)
+    _add_summary(pq)
     pq.add_argument("--feature", default=None)
     pq.add_argument("--thread-key", default=None)
     pq.add_argument("--op-key", default=None)
@@ -762,6 +788,11 @@ def main(argv=None):
     nt.add_argument("--from", dest="from_agent", required=True)
     nt.add_argument("--text", required=True)
     args = p.parse_args(argv)
+    if getattr(args, "summary_file", None) is not None:
+        try:
+            args.summary = _read_summary_file(args.summary_file)
+        except ValueError as e:
+            p.error(str(e))
     if args.cmd == "history":
         if args.before_id and not args.before:
             p.error("--before-id names a place only together with --before")
