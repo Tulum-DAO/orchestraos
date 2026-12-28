@@ -346,8 +346,9 @@ class Live:
     def _summary(self, argv, summary):
         """Add the card summary to an approval.py call: on stdin (--summary-file -) when the CLI knows it,
         so card text (call quotes included) never reaches argv, which ps and the fleet's proc snapshot
-        read. Returns the extra run() kwargs."""
-        if self._cli_knows("--summary-file"):
+        read. Returns the extra run() kwargs. An empty or blank summary (nothing private; the CLI refuses
+        it from a file) keeps --summary. approval.py drops a leading BOM and trailing newlines from the file."""
+        if summary.strip() and self._cli_knows("--summary-file"):
             argv += ["--summary-file", "-"]
             return {"input": summary}
         argv += ["--summary", summary]

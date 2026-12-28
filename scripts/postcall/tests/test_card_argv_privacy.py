@@ -87,3 +87,27 @@ def test_the_real_cli_stores_the_summary_it_read_from_stdin(tmp_path, request, m
     with sqlite3.connect(os.environ["APPROVAL_DB_PATH"]) as c:
         got = [c.execute("SELECT summary FROM approval_requests WHERE id=?", (i,)).fetchone()[0] for i in ids]
     assert got[0] == SUMMARY and QUOTE in got[1]
+
+
+def test_a_blank_summary_keeps_summary_in_argv(tmp_path, monkeypatch, capture):
+    monkeypatch.setenv("POSTCALL_APPROVAL_CLI", _cli_file(tmp_path, True))
+    offer = _effects()[1]
+    offer.payload["summary"] = ""
+    effects.Live().send(offer)
+    argv, kw = capture[0]
+    assert argv[argv.index("--summary") + 1] == "" and "--summary-file" not in argv and "input" not in kw
+
+
+def test_the_real_cli_files_a_blank_summary_card(request, monkeypatch):
+    import os
+    import sqlite3
+    import sys
+    repo = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+    cli = os.path.join(repo, "scripts", "approval.py")
+    request.node.postcall_allow_argv = [[sys.executable, cli]]
+    monkeypatch.setenv("POSTCALL_APPROVAL_CLI", cli)
+    offer = _effects()[1]
+    offer.payload["summary"] = "   "
+    rid = effects.Live().send(offer)
+    with sqlite3.connect(os.environ["APPROVAL_DB_PATH"]) as c:
+        assert c.execute("SELECT count(*) FROM approval_requests WHERE id=?", (rid,)).fetchone()[0] == 1
