@@ -17,6 +17,7 @@ import argparse
 import json
 import math
 import os
+import re
 import sqlite3
 import subprocess
 import sys
@@ -66,10 +67,25 @@ def plan_clips(spans, cap=CAP_S, floor=FLOOR_S):
     return clips
 
 
+_LINE = re.compile(r"^\[(?:(\d{1,2}):)?(\d{1,3}):(\d{2})\] ([^:\n]+?):", re.M)
+
+
+def _text_turns(text):
+    """[{speaker, start, end}] from Pocket's newer transcript string, one "[MM:SS] LABEL: text" line per
+    turn (hours as [H:MM:SS]). A turn ends at the next line's stamp; the last line has no end, so it is
+    left out."""
+    heads = [(int(h or 0) * 3600 + int(m) * 60 + int(sec), label.strip())
+             for h, m, sec, label in _LINE.findall(text if isinstance(text, str) else "")]
+    return [{"speaker": label, "start": t, "end": nxt} for (t, label), (nxt, _) in zip(heads, heads[1:])]
+
+
 def speaker_spans(transcript):
-    """{label: [(start, end), ...]} for every turn of MIN_TURN_S or more in a Pocket transcript.json."""
+    """{label: [(start, end), ...]} for every turn of MIN_TURN_S or more in a Pocket transcript.json:
+    its segment list, or (Pocket's newer shape, no segments) its timestamped transcript string."""
     out = {}
     segs = transcript.get("transcriptSegments") if isinstance(transcript, dict) else None
+    if not (isinstance(segs, list) and segs) and isinstance(transcript, dict):
+        segs = _text_turns(transcript.get("transcript"))
     for g in segs if isinstance(segs, list) else []:
         if not isinstance(g, dict):
             continue
@@ -292,7 +308,8 @@ def shadow(pocket_root, ledger_path, *, embed=embed_via_child, profile_path=None
         row = {"call_id": cid, "content_hash": chash, "at": now or time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
                "threshold": threshold, "margin_min": margin, "profile_size": len(prof.entries)}
         try:
-            vecs = embed(hit[0], _clips(_spans(hit[0])))
+            clips = _clips(_spans(hit[0]))
+            vecs = embed(hit[0], clips) if clips else {}
             raw = {label: cosine(v, centre) for label, v in vecs.items() if v}
             raw = {label: x for label, x in raw.items() if math.isfinite(x)}
             row.update(decide(raw, threshold, margin))          # decided on unrounded scores; rounded to log

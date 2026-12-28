@@ -74,6 +74,26 @@ def test_speaker_spans_skip_turns_under_a_second_and_a_half():
     assert voiceprint.speaker_spans(t) == {"A": [(2.0, 9.0)], "B": [(9.0, 12.0)]}
 
 
+def test_speaker_spans_read_the_timestamped_text_transcript_when_there_are_no_segments():
+    # Pocket's newer transcript.json: one "[MM:SS] LABEL: text" string (hours as [H:MM:SS]), no segment
+    # list. A turn runs to the next line's stamp; the last line has no end and is left out.
+    t = {"transcript": "[00:03] SPEAKER_00: hello there\n[00:11] SPEAKER_01: one second\n"
+                       "[00:12] SPEAKER_00: ok\n[00:20] Sam Rivera: a name with a space\n"
+                       "[59:58] SPEAKER_01: late\n[1:00:10] SPEAKER_00: past the hour\n"
+                       "[1:00:30] SPEAKER_01: last line"}
+    assert voiceprint.speaker_spans(t) == {"SPEAKER_00": [(3.0, 11.0), (12.0, 20.0), (3610.0, 3630.0)],
+                                           "Sam Rivera": [(20.0, 3598.0)], "SPEAKER_01": [(3598.0, 3610.0)]}
+
+
+def test_segments_win_over_the_text_transcript_and_junk_lines_are_ignored():
+    t = {"transcriptSegments": [{"speaker": "A", "start": 0.0, "end": 9.0}],
+         "transcript": "[00:00] B: other\n[00:30] B: more"}
+    assert voiceprint.speaker_spans(t) == {"A": [(0.0, 9.0)]}
+    t = {"transcript": "no stamp here\n[00:00] A: one\n[xx:10] A: bad\n[00:20] B: two\n[00:40] A: end"}
+    assert voiceprint.speaker_spans(t) == {"A": [(0.0, 20.0)], "B": [(20.0, 40.0)]}
+    assert voiceprint.speaker_spans({"transcript": 7}) == {}
+
+
 # --------------------------------------------------------------------------- profile
 
 def _vec(*xs):
@@ -99,7 +119,7 @@ def test_adding_a_known_recording_again_does_not_duplicate_it(tmp_path):
 
 # --------------------------------------------------------------------------- confirmed set + shadow
 
-def _recording(root, name, rid, speakers, *, owner_edited=False, date="2026-12-01T15:00:00Z"):
+def _recording(root, name, rid, speakers, *, owner_edited=False, date="2026-12-01T15:00:00Z", text=False):
     d = os.path.join(root, name)
     os.makedirs(d)
     meta = {"recording_id": rid, "title": name, "created_at": date}
@@ -109,7 +129,12 @@ def _recording(root, name, rid, speakers, *, owner_edited=False, date="2026-12-0
     segs, t = [], 0.0
     for label in speakers:
         segs.append({"speaker": label, "start": t, "end": t + 30.0, "text": "synthetic"}); t += 30.0
-    json.dump({"recordingId": rid, "transcriptSegments": segs}, open(os.path.join(d, "transcript.json"), "w"))
+    if text:      # Pocket's newer shape: one timestamped string, no segment list
+        lines = [f"[{int(g['start']) // 60:02d}:{int(g['start']) % 60:02d}] {g['speaker']}: synthetic" for g in segs]
+        body = {"recordingId": rid, "transcript": "\n".join(lines + [f"[{int(t) // 60:02d}:{int(t) % 60:02d}] X: bye"])}
+    else:
+        body = {"recordingId": rid, "transcriptSegments": segs}
+    json.dump(body, open(os.path.join(d, "transcript.json"), "w"))
     open(os.path.join(d, "audio.m4a"), "wb").close()
     return d
 
@@ -289,3 +314,32 @@ def test_odd_field_types_in_one_recording_never_stop_the_others(tmp_path):
     led = str(tmp_path / "ledger.db")
     _ledger(led)
     assert sorted(c["ref"] for c in voiceprint.confirmed(root, led)) == ["edited", "numeric-date", "odd-speaker"]
+
+
+def test_text_transcript_recordings_enroll_and_score(tmp_path):
+    root = str(tmp_path / "rec")
+    _recording(root, "edited", "r-edited", [OWNER, "Dana Reyes"], owner_edited=True, text=True)
+    _recording(root, "call-t", "r-t", ["SPEAKER_00", "SPEAKER_01"], text=True)
+    led = str(tmp_path / "ledger.db")
+    _ledger(led, calls=[("pocket:r-t", "h1", "recorded", "2026-12-20T00:00:00Z")])
+    emb = _embedder({"edited": {OWNER: OWNER_VEC}, "call-t": {"SPEAKER_00": OWNER_VEC, "SPEAKER_01": OTHER_VEC}})
+    prof, log = str(tmp_path / "profile.json"), str(tmp_path / "shadow.jsonl")
+    assert voiceprint.enroll(root, led, embed=emb, profile_path=prof) == 1
+    assert voiceprint.shadow(root, led, embed=emb, profile_path=prof, log_path=log) == 1
+    row = json.loads(open(log).read())
+    assert row["decision"] == "assign" and row["label"] == "SPEAKER_00"
+
+
+def test_a_call_with_no_scorable_voice_is_logged_without_starting_the_embedder(tmp_path):
+    root = str(tmp_path / "rec")
+    d = _recording(root, "tiny", "r-tiny", ["SPEAKER_00"])
+    json.dump({"recordingId": "r-tiny", "transcriptSegments": [{"speaker": "A", "start": 0, "end": 3}]},
+              open(os.path.join(d, "transcript.json"), "w"))
+    led = str(tmp_path / "ledger.db")
+    _ledger(led, calls=[("pocket:r-tiny", "h1", "recorded", "2026-12-20T00:00:00Z")])
+    prof = voiceprint.Profile(str(tmp_path / "profile.json"))
+    prof.add("enrolled", "2026-11-01T00:00:00Z", OWNER_VEC)
+    prof.save()
+    emb, log = _embedder({}), str(tmp_path / "shadow.jsonl")
+    assert voiceprint.shadow(root, led, embed=emb, profile_path=str(tmp_path / "profile.json"), log_path=log) == 1
+    assert emb.asked == [] and json.loads(open(log).read())["reason"] == "no_voice"
