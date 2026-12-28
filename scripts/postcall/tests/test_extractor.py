@@ -59,10 +59,10 @@ def test_argv_is_niced_pinned_headless_and_carries_prompt_and_transcript():
     runner = _ok_runner()
     call = _call()
     extractor.run(call, runner=runner)
-    argv, _ = runner.calls[0]
+    argv, kw = runner.calls[0]
     assert argv[:6] == ["nice", "-n", "19", "taskset", "-c", "6,7"]
     assert argv[6] == "claude" and argv[7] == "-p"
-    prompt = argv[-1]
+    prompt = kw["input"]
     assert call.transcript in prompt
     assert extractor.PROMPT_VERSION == "cmt-v3"
     assert extractor.PROMPT_VERSION in prompt
@@ -91,7 +91,7 @@ def test_model_flag_absent_by_default():
     runner = _ok_runner()
     extractor.run(_call(), runner=runner)
     assert "--model" not in runner.calls[0][0]
-    assert len(runner.calls[0][0]) == 9  # prefix(6) + bin + -p + prompt
+    assert len(runner.calls[0][0]) == 8  # prefix(6) + bin + -p; the prompt goes on stdin
 
 
 def test_model_flag_from_param_or_env(monkeypatch):
@@ -104,11 +104,23 @@ def test_model_flag_from_param_or_env(monkeypatch):
     assert runner.calls[1][0][8:10] == ["--model", "opus"]
 
 
-def test_stdin_devnull_capture_and_timeout_passed():
+def test_the_prompt_goes_on_stdin_never_in_argv():
+    # argv is world-readable (ps, /proc/<pid>/cmdline, the fleet's proc snapshot on disk): no call
+    # transcript text or prompt text may ride in it.
+    runner = _ok_runner()
+    call = _call("**SPEAKER_00** _[00:01]_\nHi, I'm Shaw. The private number is 4417 and the deck is late.\n")
+    extractor.run(call, runner=runner, model="sonnet")
+    argv, kw = runner.calls[0]
+    assert "4417" in kw["input"] and extractor.PROMPT_VERSION in kw["input"]
+    assert not any("4417" in a or "deck" in a or extractor.PROMPT_VERSION in a for a in argv)
+    assert all(len(a) < 100 for a in argv)
+
+
+def test_input_capture_and_timeout_passed():
     runner = _ok_runner()
     extractor.run(_call(), runner=runner, timeout=42)
     _, kw = runner.calls[0]
-    assert kw["stdin"] is subprocess.DEVNULL
+    assert "stdin" not in kw and isinstance(kw["input"], str)
     assert kw["timeout"] == 42
     assert kw["capture_output"] is True and kw["text"] is True
 
@@ -203,7 +215,7 @@ def test_long_transcript_is_truncated_head_kept_and_flagged():
     transcript = "H" * cap + "TAIL_MARKER"
     runner = _ok_runner()
     ex = extractor.run(_call(transcript), runner=runner)
-    prompt = runner.calls[0][0][-1]
+    prompt = runner.calls[0][1]["input"]
     assert "H" * cap in prompt and "TAIL_MARKER" not in prompt
     assert ex.ok is True and ex.raw["_truncated"] is True
 
@@ -218,7 +230,7 @@ def test_existing_occurrences_appear_in_prompt():
                  "action": "send contract"}]
     runner = _ok_runner()
     extractor.run(_call(), runner=runner, existing=existing)
-    prompt = runner.calls[0][0][-1]
+    prompt = runner.calls[0][1]["input"]
     assert "occ_abc123" in prompt and "I'll send the contract Friday" in prompt
     assert "same_as_occ" in prompt
 
@@ -226,7 +238,7 @@ def test_existing_occurrences_appear_in_prompt():
 def test_no_existing_section_without_existing():
     runner = _ok_runner()
     extractor.run(_call(), runner=runner)
-    assert "occ_" not in runner.calls[0][0][-1]
+    assert "occ_" not in runner.calls[0][1]["input"]
 
 
 def test_default_extractor_delegates_to_run(monkeypatch):

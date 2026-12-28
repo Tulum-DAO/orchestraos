@@ -142,11 +142,12 @@ def run(call, *, runner=None, existing=None, claude_bin=None, model=None, timeou
     model = model or os.environ.get("POSTCALL_EXTRACT_MODEL")
     if model:
         argv += ["--model", model]
-    argv.append(prompt)
 
     try:
-        # stdin=DEVNULL is deliberate (the miner's lesson: avoids the CLI answering in-character).
-        proc = runner(argv, capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL)
+        # The prompt (call transcript included) goes on stdin, never in argv: argv is world-readable
+        # (ps, /proc/<pid>/cmdline) and the fleet's proc snapshot writes it to disk. Stdin carries only
+        # the prompt, so the CLI never reads anything else from an inherited stdin.
+        proc = runner(argv, capture_output=True, text=True, timeout=timeout, input=prompt)
     except subprocess.TimeoutExpired:
         return Extraction(ok=False, raw=None, error="timeout")
     except OSError as e:
