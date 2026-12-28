@@ -329,17 +329,3 @@ def test_text_transcript_recordings_enroll_and_score(tmp_path):
     row = json.loads(open(log).read())
     assert row["decision"] == "assign" and row["label"] == "SPEAKER_00"
 
-
-def test_a_call_with_no_scorable_voice_is_logged_without_starting_the_embedder(tmp_path):
-    root = str(tmp_path / "rec")
-    d = _recording(root, "tiny", "r-tiny", ["SPEAKER_00"])
-    json.dump({"recordingId": "r-tiny", "transcriptSegments": [{"speaker": "A", "start": 0, "end": 3}]},
-              open(os.path.join(d, "transcript.json"), "w"))
-    led = str(tmp_path / "ledger.db")
-    _ledger(led, calls=[("pocket:r-tiny", "h1", "recorded", "2026-12-20T00:00:00Z")])
-    prof = voiceprint.Profile(str(tmp_path / "profile.json"))
-    prof.add("enrolled", "2026-11-01T00:00:00Z", OWNER_VEC)
-    prof.save()
-    emb, log = _embedder({}), str(tmp_path / "shadow.jsonl")
-    assert voiceprint.shadow(root, led, embed=emb, profile_path=str(tmp_path / "profile.json"), log_path=log) == 1
-    assert emb.asked == [] and json.loads(open(log).read())["reason"] == "no_voice"

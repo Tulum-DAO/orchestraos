@@ -308,8 +308,7 @@ def shadow(pocket_root, ledger_path, *, embed=embed_via_child, profile_path=None
         row = {"call_id": cid, "content_hash": chash, "at": now or time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
                "threshold": threshold, "margin_min": margin, "profile_size": len(prof.entries)}
         try:
-            clips = _clips(_spans(hit[0]))
-            vecs = embed(hit[0], clips) if clips else {}
+            vecs = embed(hit[0], _clips(_spans(hit[0])))
             raw = {label: cosine(v, centre) for label, v in vecs.items() if v}
             raw = {label: x for label, x in raw.items() if math.isfinite(x)}
             row.update(decide(raw, threshold, margin))          # decided on unrounded scores; rounded to log
