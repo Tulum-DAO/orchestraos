@@ -263,10 +263,10 @@ class Live:
             _json.dump(p["questions"], f)
             qfile = f.name
         try:
-            r = _run([_sys.executable, self.cli, "questionnaire", "--from", AUTHOR,
-                                 "--title", p["title"], "--summary", p["summary"], "--feature", "post_call",
-                                 "--op-key", effect.effect_id, "--questions-json", "@" + qfile],
-                                capture_output=True, text=True, timeout=120)
+            argv = [_sys.executable, self.cli, "questionnaire", "--from", AUTHOR, "--title", p["title"],
+                    "--feature", "post_call", "--op-key", effect.effect_id, "--questions-json", "@" + qfile]
+            kw = self._summary(argv, p["summary"])
+            r = _run(argv, capture_output=True, text=True, timeout=120, **kw)
         finally:
             _os.unlink(qfile)
         return self._last_line(r, "qnr_", "approval.py questionnaire")
@@ -274,9 +274,10 @@ class Live:
     def _send_request(self, effect):
         """An offer or overdue reminder from the register: one menu card, op_key = the effect id."""
         p = effect.payload
-        r = _run([_sys.executable, self.cli, "request", "--from", AUTHOR, "--worker-kind", "node",
-                  "--op-key", effect.effect_id, "--feature", "post_call", "--summary", p["summary"],
-                  "--options", ",".join(p["options"]), p["question"]], capture_output=True, text=True, timeout=120)
+        argv = [_sys.executable, self.cli, "request", "--from", AUTHOR, "--worker-kind", "node",
+                "--op-key", effect.effect_id, "--feature", "post_call", "--options", ",".join(p["options"])]
+        kw = self._summary(argv, p["summary"])
+        r = _run(argv + [p["question"]], capture_output=True, text=True, timeout=120, **kw)
         return self._last_line(r, "apr_", "approval.py request")
 
     def _send_repush(self, effect):
@@ -342,6 +343,16 @@ class Live:
                 known[flag] = False
         return known[flag]
 
+    def _summary(self, argv, summary):
+        """Add the card summary to an approval.py call: on stdin (--summary-file -) when the CLI knows it,
+        so card text (call quotes included) never reaches argv, which ps and the fleet's proc snapshot
+        read. Returns the extra run() kwargs."""
+        if self._cli_knows("--summary-file"):
+            argv += ["--summary-file", "-"]
+            return {"input": summary}
+        argv += ["--summary", summary]
+        return {}
+
     def card_answered_at(self, rid):
         """The card's answered_at stamp, or None when it has never been answered. Read-only."""
         return self._ro(self._db(), "SELECT answered_at FROM approval_requests WHERE id=?", (rid,))
@@ -379,10 +390,11 @@ class Live:
         summary = "\n".join([task, f"Who: {it['counterpart']} · Due: {due_source or 'none stated'}",
                              f'{said}: "{it["quote"]}"', f"From: {it.get('call_title', '')} · {it['citation']}"])
         argv = [_sys.executable, self.cli, "human-task", "--from", AUTHOR, "--task", task, "--op-key", p["cmt"],
-                "--feature", "commitment", "--blocks", it["counterpart"], "--summary", summary]
+                "--feature", "commitment", "--blocks", it["counterpart"]]
+        kw = self._summary(argv, summary)
         if due_ts:
             argv += ["--evidence", _json.dumps({"due_ts": due_ts, "due_source": due_source})]
-        r = _run(argv, capture_output=True, text=True, timeout=120)
+        r = _run(argv, capture_output=True, text=True, timeout=120, **kw)
         return self._last_line(r, "apr_", "approval.py human-task")
 
     def _message(self, effect, to, msg_type, subject, body):
@@ -457,12 +469,12 @@ class Live:
         evidence = self._patch_evidence(p)
         argv = [_sys.executable, self.cli, "patch", "--id", rid, "--from", AUTHOR,
                 "--evidence", _json.dumps(evidence)]
-        summary = self._ro(self._db(), "SELECT summary FROM approval_requests WHERE id=?", (rid,))
+        summary, kw = self._ro(self._db(), "SELECT summary FROM approval_requests WHERE id=?", (rid,)), {}
         if summary:
-            argv += ["--summary", _re.sub(r"^(Who: .*? · Due: ).*$",
-                                          lambda m: m.group(1) + (evidence["due_source"] or "none stated"),
-                                          summary, count=1, flags=_re.M)]
-        r = _run(argv, capture_output=True, text=True, timeout=120)
+            kw = self._summary(argv, _re.sub(r"^(Who: .*? · Due: ).*$",
+                                             lambda m: m.group(1) + (evidence["due_source"] or "none stated"),
+                                             summary, count=1, flags=_re.M))
+        r = _run(argv, capture_output=True, text=True, timeout=120, **kw)
         return self._last_line(r, "apr_", "approval.py patch")
 
     def card_answers(self, qid):
