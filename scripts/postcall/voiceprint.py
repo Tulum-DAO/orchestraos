@@ -141,8 +141,9 @@ def _index(pocket_root):
                 meta = json.load(f)
         except (OSError, ValueError):
             continue
-        if isinstance(meta, dict) and meta.get("recording_id") and os.path.exists(os.path.join(d, "audio.m4a")):
-            out[meta["recording_id"]] = (d, meta)
+        rid = meta.get("recording_id") if isinstance(meta, dict) else None
+        if isinstance(rid, str) and rid and os.path.exists(os.path.join(d, "audio.m4a")):
+            out[rid] = (d, meta)
     return out
 
 
@@ -279,6 +280,8 @@ def shadow(pocket_root, ledger_path, *, embed=embed_via_child, profile_path=None
     for cid, chash in calls:
         if limit is not None and logged >= limit:
             break
+        if not isinstance(cid, str):
+            continue
         hit = idx.get(cid.split(":", 1)[1]) if cid.startswith("pocket:") else None
         if (cid, chash) in done or hit is None or os.path.basename(hit[0]) in prof.refs():
             continue
@@ -286,8 +289,11 @@ def shadow(pocket_root, ledger_path, *, embed=embed_via_child, profile_path=None
                "threshold": threshold, "margin_min": margin, "profile_size": len(prof.entries)}
         try:
             vecs = embed(hit[0], _clips(_spans(hit[0])))
-            scores = {label: round(cosine(v, centre), 4) for label, v in vecs.items() if v}
-            row.update(scores=scores, **decide(scores, threshold, margin))
+            raw = {label: cosine(v, centre) for label, v in vecs.items() if v}
+            raw = {label: x for label, x in raw.items() if math.isfinite(x)}
+            row.update(decide(raw, threshold, margin))          # decided on unrounded scores; rounded to log
+            row.update(scores={label: round(x, 4) for label, x in raw.items()},
+                       **{k: round(row[k], 4) for k in ("top", "runner_up", "margin") if row.get(k) is not None})
         except Exception as err:          # logged once for this content hash: no retry loop, the rest still score
             row.update(decision="error", error=str(err)[-300:])
         os.makedirs(os.path.dirname(log_path) or ".", exist_ok=True)

@@ -248,3 +248,28 @@ def test_one_recording_the_embedder_fails_on_is_logged_once_and_the_rest_still_s
     assert rows["pocket:r-a"]["decision"] == "assign"
     r = voiceprint.report(root, led, log_path=log)
     assert r["scored"] == 1 and r["errors"] == 1
+
+
+def test_the_decision_uses_unrounded_scores_and_skips_non_finite_ones(tmp_path):
+    root, led, prof, log, _ = _shadow_world(tmp_path)
+    just_under = [0.69996, (1 - 0.69996 ** 2) ** 0.5]
+    emb = _embedder({"call-a": {"SPEAKER_00": just_under, "SPEAKER_01": OTHER_VEC},
+                     "call-b": {"SPEAKER_00": [float("nan"), 0.0], "SPEAKER_01": OTHER_VEC}})
+    voiceprint.shadow(root, led, embed=emb, profile_path=prof, log_path=log)
+    rows = {r["call_id"]: r for r in map(json.loads, open(log))}
+    assert rows["pocket:r-a"]["decision"] == "abstain" and rows["pocket:r-a"]["reason"] == "below_threshold"
+    assert "SPEAKER_00" not in rows["pocket:r-b"]["scores"]
+
+
+def test_a_null_call_id_or_a_non_string_recording_id_is_skipped(tmp_path):
+    root, led, prof, log, emb = _shadow_world(tmp_path)
+    d = os.path.join(root, "odd-id")
+    os.makedirs(d)
+    json.dump({"recording_id": ["bad"]}, open(os.path.join(d, "meta.json"), "w"))
+    open(os.path.join(d, "audio.m4a"), "wb").close()
+    c = sqlite3.connect(led)
+    c.execute("INSERT INTO calls VALUES (NULL, 'h9', 'recorded', '2026-12-22T00:00:00Z')")
+    c.commit()
+    c.close()
+    assert voiceprint.shadow(root, led, embed=emb, profile_path=prof, log_path=log) == 2
+    assert voiceprint.report(root, led, log_path=log)["scored"] == 2
