@@ -107,7 +107,7 @@ def test_the_real_cli_files_a_blank_summary_card(request, monkeypatch):
     request.node.postcall_allow_argv = [[sys.executable, cli]]
     monkeypatch.setenv("POSTCALL_APPROVAL_CLI", cli)
     offer = _effects()[1]
-    offer.payload["summary"] = "   "
+    offer.payload["summary"] = "\ufeff   \n"
     rid = effects.Live().send(offer)
     with sqlite3.connect(os.environ["APPROVAL_DB_PATH"]) as c:
         assert c.execute("SELECT count(*) FROM approval_requests WHERE id=?", (rid,)).fetchone()[0] == 1
