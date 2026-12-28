@@ -69,8 +69,14 @@ def plan_clips(spans, cap=CAP_S, floor=FLOOR_S):
 def speaker_spans(transcript):
     """{label: [(start, end), ...]} for every turn of MIN_TURN_S or more in a Pocket transcript.json."""
     out = {}
-    for g in transcript.get("transcriptSegments") or []:
-        s, e = float(g.get("start") or 0), float(g.get("end") or 0)
+    segs = transcript.get("transcriptSegments") if isinstance(transcript, dict) else None
+    for g in segs if isinstance(segs, list) else []:
+        if not isinstance(g, dict):
+            continue
+        try:
+            s, e = float(g.get("start") or 0), float(g.get("end") or 0)
+        except (TypeError, ValueError):
+            continue
         if e - s >= MIN_TURN_S:
             out.setdefault(g.get("speaker") or "?", []).append((s, e))
     return out
@@ -135,7 +141,7 @@ def _index(pocket_root):
                 meta = json.load(f)
         except (OSError, ValueError):
             continue
-        if meta.get("recording_id") and os.path.exists(os.path.join(d, "audio.m4a")):
+        if isinstance(meta, dict) and meta.get("recording_id") and os.path.exists(os.path.join(d, "audio.m4a")):
             out[meta["recording_id"]] = (d, meta)
     return out
 
@@ -162,9 +168,10 @@ def _applied_answers(ledger_path):
         return out
     for cid, labels in rows:
         try:
-            got = [str(x) for x in json.loads(labels or "[]") if x]
+            decoded = json.loads(labels or "[]")
         except ValueError:
             continue
+        got = [str(x) for x in decoded if x] if isinstance(decoded, list) else []
         if got:
             out[cid] = got
     return out
@@ -233,7 +240,11 @@ def enroll(pocket_root, ledger_path, *, embed=embed_via_child, profile_path=None
         clips = _clips(_spans(c["folder"]), {c["label"]})
         if not clips:
             continue
-        vec = embed(c["folder"], clips).get(c["label"])
+        try:
+            vec = embed(c["folder"], clips).get(c["label"])
+        except Exception as err:          # one bad recording never stops enrolment
+            print(f"enroll: {c['ref']}: {err}", file=sys.stderr)
+            continue
         if vec:
             prof.add(c["ref"], c["at"], vec)
             added += 1
@@ -271,11 +282,14 @@ def shadow(pocket_root, ledger_path, *, embed=embed_via_child, profile_path=None
         hit = idx.get(cid.split(":", 1)[1]) if cid.startswith("pocket:") else None
         if (cid, chash) in done or hit is None or os.path.basename(hit[0]) in prof.refs():
             continue
-        vecs = embed(hit[0], _clips(_spans(hit[0])))
-        scores = {label: round(cosine(v, centre), 4) for label, v in vecs.items() if v}
         row = {"call_id": cid, "content_hash": chash, "at": now or time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-               "scores": scores, "threshold": threshold, "margin_min": margin, "profile_size": len(prof.entries),
-               **decide(scores, threshold, margin)}
+               "threshold": threshold, "margin_min": margin, "profile_size": len(prof.entries)}
+        try:
+            vecs = embed(hit[0], _clips(_spans(hit[0])))
+            scores = {label: round(cosine(v, centre), 4) for label, v in vecs.items() if v}
+            row.update(scores=scores, **decide(scores, threshold, margin))
+        except Exception as err:          # logged once for this content hash: no retry loop, the rest still score
+            row.update(decision="error", error=str(err)[-300:])
         os.makedirs(os.path.dirname(log_path) or ".", exist_ok=True)
         with open(log_path, "a") as f:
             f.write(json.dumps(row) + "\n")
@@ -293,9 +307,12 @@ def report(pocket_root, ledger_path, *, log_path=None):
     except (OSError, ValueError):
         pass
     answers, idx = _applied_answers(ledger_path), _index(pocket_root)
-    out = {"scored": len(rows), "assigned": 0, "abstained": 0, "owner_confirmed": 0, "agreed": 0, "disagreed": 0,
-           "disagreements": []}
+    errors = {cid for cid, r in rows.items() if r.get("decision") == "error"}
+    out = {"scored": len(rows) - len(errors), "errors": len(errors), "assigned": 0, "abstained": 0,
+           "owner_confirmed": 0, "agreed": 0, "disagreed": 0, "disagreements": []}
     for cid, r in sorted(rows.items()):
+        if cid in errors:
+            continue
         out["assigned" if r["decision"] == "assign" else "abstained"] += 1
         owner = answers.get(cid)
         if owner is None:

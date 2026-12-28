@@ -82,11 +82,11 @@ def _vec(*xs):
 
 def test_the_profile_keeps_the_latest_fifty_and_its_centroid_is_unit_length(tmp_path):
     p = voiceprint.Profile(str(tmp_path / "profile.json"))
-    for i in range(55):
-        p.add(f"rec{i:02d}", f"2026-10-{1 + i % 28:02d}T{i % 24:02d}:00:00Z", _vec(1.0, 0.0))
+    for i in [7, 3, 54, 0, 22] + [i for i in range(55) if i not in (7, 3, 54, 0, 22)]:   # out of order
+        p.add(f"rec{i:02d}", f"2026-10-01T00:00:{i:02d}Z", _vec(1.0, 0.0))
     p.save()
     again = voiceprint.Profile(str(tmp_path / "profile.json"))
-    assert len(again.entries) == 50
+    assert sorted(again.refs()) == [f"rec{i:02d}" for i in range(5, 55)]      # the newest fifty
     assert again.centroid() == pytest.approx([1.0, 0.0])
 
 
@@ -219,3 +219,32 @@ def test_the_report_counts_assign_abstain_and_agreement_with_the_owner(tmp_path)
     assert r["scored"] == 2 and r["assigned"] == 1 and r["abstained"] == 1
     assert r["owner_confirmed"] == 1 and r["agreed"] == 0 and r["disagreed"] == 1
     assert r["disagreements"] == [{"call_id": "pocket:r-a", "assigned": "SPEAKER_00", "owner": ["SPEAKER_01"]}]
+
+
+def test_malformed_recordings_and_answers_are_skipped_not_fatal(tmp_path):
+    root = str(tmp_path / "rec")
+    _recording(root, "edited", "r-edited", [OWNER, "Dana Reyes"], owner_edited=True)
+    os.makedirs(os.path.join(root, "null-meta"))
+    open(os.path.join(root, "null-meta", "meta.json"), "w").write("null")
+    bad = _recording(root, "bad-segments", "r-bad", [OWNER], owner_edited=True)
+    json.dump({"transcriptSegments": [None, {"speaker": OWNER, "start": "x", "end": 9}]},
+              open(os.path.join(bad, "transcript.json"), "w"))
+    led = str(tmp_path / "ledger.db")
+    _ledger(led, answers=[("pocket:r-edited", "applied", "null"), ("pocket:r-bad", "applied", "{}")])
+    assert [c["ref"] for c in voiceprint.confirmed(root, led)] == ["edited"]
+
+
+def test_one_recording_the_embedder_fails_on_is_logged_once_and_the_rest_still_score(tmp_path):
+    root, led, prof, log, emb = _shadow_world(tmp_path)
+
+    def flaky(rec_dir, clips):
+        if os.path.basename(rec_dir) == "call-b":
+            raise RuntimeError("voice_embed rc=137")
+        return emb(rec_dir, clips)
+    assert voiceprint.shadow(root, led, embed=flaky, profile_path=prof, log_path=log) == 2
+    assert voiceprint.shadow(root, led, embed=flaky, profile_path=prof, log_path=log) == 0   # no retry loop
+    rows = {r["call_id"]: r for r in map(json.loads, open(log))}
+    assert rows["pocket:r-b"]["decision"] == "error" and "137" in rows["pocket:r-b"]["error"]
+    assert rows["pocket:r-a"]["decision"] == "assign"
+    r = voiceprint.report(root, led, log_path=log)
+    assert r["scored"] == 1 and r["errors"] == 1
