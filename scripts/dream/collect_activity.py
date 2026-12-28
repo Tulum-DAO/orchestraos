@@ -119,7 +119,12 @@ def _turn_facts(o, agent, ref):
     out = []
     for part, t in enumerate(texts):
         if is_shaw_text(t):
-            fa = _fact(o.get("timestamp", ""), "cli", agent, "prompt", t, actor=turn_author(o, t))
+            actor = turn_author(o, t)
+            if actor == "headless":
+                # A program's prompt to a model, not anyone's words. Programs build these from private
+                # sources (messages, recordings), so the text must not become a fact.
+                continue
+            fa = _fact(o.get("timestamp", ""), "cli", agent, "prompt", t, actor=actor)
             fa["citation"] = {"transcript": ref, "uuid": uuid, "part": part}
             fa["source_key"] = f"cli:{uuid}:{part}" if uuid else None
             out.append(fa)

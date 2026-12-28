@@ -43,7 +43,7 @@ TURNS = [
     turn("u-resumed", "You are example-seat, resumed (session 0000). Carry on.", **TYPED),
     turn("u-continue", "continue", **TYPED),
 ]
-EXPECT = {"u-typed": "shaw", "u-hook": "hook", "u-headless": "headless", "u-sidechain": "subagent",
+EXPECT = {"u-typed": "shaw", "u-hook": "hook", "u-sidechain": "subagent",
           "u-notify": "system", "u-suggest": "model-suggestion", "u-init": "injected", "u-stop": "injected",
           "u-old": "unknown", "u-longmsg": "shaw", "u-hydrate": "injected", "u-approval": "injected",
           "u-voice": "injected", "u-inbox": "injected", "u-resumed": "injected", "u-continue": "unknown"}
@@ -73,6 +73,14 @@ def test_incremental_read_records_the_same_author(tmp_path):
     assert {u: f["actor"] for u, f in by_uuid(facts).items()} == EXPECT
     full = C.extract_transcript_facts(path, "example-seat")
     assert [(f["citation"], f["source_key"]) for f in facts] == [(f["citation"], f["source_key"]) for f in full]
+
+
+def test_headless_prompts_are_not_collected(tmp_path):
+    """A program's prompt to a model carries whatever private text the program fed it; it is never a fact."""
+    path = write_transcript(tmp_path, TURNS)
+    assert "u-headless" not in by_uuid(C.extract_transcript_facts(path, "example-seat"))
+    facts, _entry, _mode = C.read_file_incremental(path, "example-seat", None)
+    assert "u-headless" not in by_uuid(facts)
 
 
 def test_citation_is_transcript_and_message_uuid(tmp_path):
