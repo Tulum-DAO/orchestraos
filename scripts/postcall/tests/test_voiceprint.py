@@ -273,3 +273,19 @@ def test_a_null_call_id_or_a_non_string_recording_id_is_skipped(tmp_path):
     c.close()
     assert voiceprint.shadow(root, led, embed=emb, profile_path=prof, log_path=log) == 2
     assert voiceprint.report(root, led, log_path=log)["scored"] == 2
+
+
+def test_odd_field_types_in_one_recording_never_stop_the_others(tmp_path):
+    root = str(tmp_path / "rec")
+    _recording(root, "edited", "r-edited", [OWNER, "Dana Reyes"], owner_edited=True)
+    odd = _recording(root, "odd-speaker", "r-odd", [OWNER], owner_edited=True)
+    json.dump({"transcriptSegments": [{"speaker": ["A"], "start": 0, "end": 10},
+                                      {"speaker": OWNER, "start": 0, "end": 20}]},
+              open(os.path.join(odd, "transcript.json"), "w"))
+    num = _recording(root, "numeric-date", "r-num", [OWNER, "Dana Reyes"], owner_edited=True)
+    meta = json.load(open(os.path.join(num, "meta.json")))
+    meta["created_at"] = 1796000000
+    json.dump(meta, open(os.path.join(num, "meta.json"), "w"))
+    led = str(tmp_path / "ledger.db")
+    _ledger(led)
+    assert sorted(c["ref"] for c in voiceprint.confirmed(root, led)) == ["edited", "numeric-date", "odd-speaker"]

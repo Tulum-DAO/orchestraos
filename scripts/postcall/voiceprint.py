@@ -77,8 +77,9 @@ def speaker_spans(transcript):
             s, e = float(g.get("start") or 0), float(g.get("end") or 0)
         except (TypeError, ValueError):
             continue
-        if e - s >= MIN_TURN_S:
-            out.setdefault(g.get("speaker") or "?", []).append((s, e))
+        label = g.get("speaker") or "?"
+        if isinstance(label, str) and e - s >= MIN_TURN_S:
+            out.setdefault(label, []).append((s, e))
     return out
 
 
@@ -188,14 +189,17 @@ def confirmed(pocket_root, ledger_path):
     """Recordings whose owner voice the owner confirmed: [{"ref", "label", "at", "folder"}]."""
     idx, answers, out = _index(pocket_root), _applied_answers(ledger_path), []
     for rid, (folder, meta) in idx.items():
-        label = None
-        if f"pocket:{rid}" in answers:
-            label = answers[f"pocket:{rid}"][0]
-        elif meta.get("owner_edited_at"):
-            label = _owner_label(_spans(folder))
-        if label and label in _spans(folder):
-            out.append({"ref": os.path.basename(folder), "label": label, "at": meta.get("created_at") or "",
-                        "folder": folder})
+        try:
+            label = None
+            if f"pocket:{rid}" in answers:
+                label = answers[f"pocket:{rid}"][0]
+            elif meta.get("owner_edited_at"):
+                label = _owner_label(_spans(folder))
+            if label and label in _spans(folder):
+                out.append({"ref": os.path.basename(folder), "label": label,
+                            "at": str(meta.get("created_at") or ""), "folder": folder})
+        except Exception as err:          # one odd recording never stops the rest
+            print(f"confirmed: {os.path.basename(folder)}: {err}", file=sys.stderr)
     return sorted(out, key=lambda c: c["at"])
 
 
