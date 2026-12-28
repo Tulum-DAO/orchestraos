@@ -387,7 +387,7 @@ def file_register(ledger, adapter, *, now=None):
             acct.mark_reminded(oid, now=now, path=reg)
 
 
-# Old reminders go quiet (gm msg_bc4cb48e, after one card was re-sent seven times): a card is re-sent at
+# Old reminders go quiet (after one card was re-sent seven times): a card is re-sent at
 # most REPUSH_MAX times, and not once its row's by-when is REPUSH_STALE_AFTER_S past. Per card, never a
 # quota: a new row's first card is untouched, and the row stays open for the update and the briefing.
 REPUSH_MAX = 2
