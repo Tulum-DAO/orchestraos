@@ -488,7 +488,7 @@ def _patch_refusal(store, rid, fields, caller=None):
     """One line saying why `patch` changed nothing (update_fields refuses a missing id, a card that is not
     pending, a card that is not a human_task, a caller outside the author/gm circle, or no patchable field)."""
     if not any(k in store._PATCHABLE for k in fields):
-        return "nothing to change: pass --summary, --feature, --evidence, --block-task or --blocks-what"
+        return "nothing to change: pass --summary (or --summary-file), --feature, --evidence, --block-task or --blocks-what"
     row = store.get(rid)
     if row is None:
         return f"card {rid} not found"
@@ -540,10 +540,13 @@ def _read_summary_file(path):
     file is a ValueError, so a card is never filed with its summary silently missing."""
     try:
         if path == "-":
-            text = sys.stdin.read()
+            if sys.stdin is None or sys.stdin.isatty():
+                raise ValueError("--summary-file -: stdin is a terminal or closed; pipe the summary in")
+            raw = sys.stdin.buffer.read()       # bytes: the locale's decoder could pass non-UTF-8 through
         else:
-            with open(path, encoding="utf-8") as f:
-                text = f.read()
+            with open(path, "rb") as f:
+                raw = f.read()
+        text = raw.decode("utf-8-sig")         # a leading BOM is not part of the summary
     except (OSError, UnicodeDecodeError) as e:
         raise ValueError(f"--summary-file {path}: {type(e).__name__}: {getattr(e, 'strerror', None) or e}")
     text = text.rstrip("\r\n")

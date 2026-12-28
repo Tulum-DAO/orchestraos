@@ -29,6 +29,7 @@ def env(tmp_path):
     e["NTFY_TOKEN_FILE"] = str(tmp_path / "NO_SUCH_TOKEN")
     e["WATCH_GATEWAY_URL"] = "http://127.0.0.1:9"
     e["HOME"] = str(tmp_path / "home")
+    os.makedirs(e["HOME"])
     e["APPROVAL_DDL_ARMED"] = "m20260825_human_task"
     e.pop("TMUX_PANE", None)
     e.pop("TMUX", None)
@@ -43,6 +44,11 @@ def summary_file(tmp_path):
 
 
 def _run(env, *args, stdin=None):
+    if isinstance(stdin, bytes):
+        p = subprocess.run([sys.executable, CLI, *args], capture_output=True, env=env, cwd=HERE,
+                           input=stdin, timeout=90)
+        p.stdout, p.stderr = p.stdout.decode("utf-8", "replace"), p.stderr.decode("utf-8", "replace")
+        return p
     return subprocess.run([sys.executable, CLI, *args], capture_output=True, text=True, env=env, cwd=HERE,
                           input=stdin, timeout=90)
 
@@ -60,15 +66,6 @@ def _summary(env, rid):
         return c.execute(f"SELECT summary FROM {table} WHERE id=?", (rid,)).fetchone()[0]
 
 
-def _count(env):
-    if not os.path.exists(env["APPROVAL_DB_PATH"]):
-        return 0
-    with sqlite3.connect(env["APPROVAL_DB_PATH"]) as c:
-        names = {r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-        return sum(c.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0]
-                   for t in ("approval_requests", "questionnaires") if t in names)
-
-
 def test_request_reads_the_summary_from_a_file(env, summary_file):
     rid = _rid(_run(env, "request", "Reply to the client?", "--from", "intake-dev", "--worker-kind", "pane",
                     "--summary-file", summary_file))
@@ -78,6 +75,14 @@ def test_request_reads_the_summary_from_a_file(env, summary_file):
 def test_request_reads_the_summary_from_stdin(env):
     rid = _rid(_run(env, "request", "Reply to the client?", "--from", "intake-dev", "--worker-kind", "pane",
                     "--summary-file", "-", stdin=PRIVATE + "\r\n"))
+    assert _summary(env, rid) == PRIVATE
+
+
+def test_a_leading_bom_is_not_part_of_the_summary(env, tmp_path):
+    f = tmp_path / "bom.md"
+    f.write_bytes(b"\xef\xbb\xbf" + PRIVATE.encode("utf-8"))
+    rid = _rid(_run(env, "request", "Reply to the client?", "--from", "intake-dev", "--worker-kind", "pane",
+                    "--summary-file", str(f)))
     assert _summary(env, rid) == PRIVATE
 
 
@@ -117,9 +122,9 @@ def test_plain_summary_still_works(env):
     assert _summary(env, rid) == "short and public"
 
 
-@pytest.mark.parametrize("make", ["both", "missing", "empty", "blank", "not_utf8"])
-def test_a_bad_summary_file_refuses_and_files_nothing(env, summary_file, tmp_path, make):
-    extra = ["--summary-file", summary_file]
+@pytest.mark.parametrize("make", ["both", "missing", "empty", "blank", "not_utf8", "stdin_not_utf8_c_locale"])
+def test_a_bad_summary_file_refuses_before_any_write(env, summary_file, tmp_path, make):
+    extra, stdin = ["--summary-file", summary_file], None
     if make == "both":
         extra += ["--summary", "also this"]
     elif make == "missing":
@@ -128,7 +133,14 @@ def test_a_bad_summary_file_refuses_and_files_nothing(env, summary_file, tmp_pat
         bad = tmp_path / f"{make}.md"
         bad.write_bytes({"empty": b"", "blank": b"  \n\n", "not_utf8": b"\xff\xfe caf\xe9"}[make])
         extra = ["--summary-file", str(bad)]
-    p = _run(env, "request", "Reply to the client?", "--from", "intake-dev", "--worker-kind", "pane", *extra)
+    elif make == "stdin_not_utf8_c_locale":
+        # under a C locale Python's own stdin decoder would pass these bytes through as surrogates
+        env = dict(env, LC_ALL="C", LANG="C", PYTHONUTF8="0")
+        extra, stdin = ["--summary-file", "-"], b"The client wrote: caf\xe9"
+    p = _run(env, "request", "Reply to the client?", "--from", "intake-dev", "--worker-kind", "pane", *extra,
+             stdin=stdin)
     assert p.returncode == 2, (p.returncode, p.stdout, p.stderr)
     assert "--summary" in p.stderr
-    assert _count(env) == 0
+    # refused before the ledger sweep and the store: neither database was even created
+    assert not os.path.exists(env["APPROVAL_DB_PATH"]) and not os.path.exists(env["OUTWARD_LEDGER_PATH"])
+    assert "client wrote" not in (p.stdout + p.stderr)
