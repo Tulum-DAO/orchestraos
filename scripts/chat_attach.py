@@ -13,14 +13,18 @@ has to go to Telegram or a Downloads folder.
 
 The gateway URL and bearer come from gateway_deliver (env, then the install's settings, then the loopback default);
 the token is read from its file and never printed. A file over the gateway's cap (WATCH_GATEWAY_UPLOAD_MAX, 100 MB by
-default) or of a type the uploads route does not take is refused here, before anything is sent. Exit 0 when every file
+default; read from this seat's env, and the gateway and API stop at 100 MB anyway) or of a type the uploads
+route does not take is refused here, before anything is sent. Exit 0 when every file
 was attached, 1 when any was refused (the others still print their line), 2 on a usage error.
 """
+import http.client
 import json
 import mimetypes
 import os
+import re
 import sys
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 
@@ -67,25 +71,40 @@ def check(path):
     return size
 
 
+def _clean(name):
+    """A name that cannot break a header or the [attached: "..."] line: no control chars, no double quote."""
+    return re.sub(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]", "", name).replace('"', "'")
+
+
 def _multipart(name, data):
+    """One multipart field "file". The exact name rides in RFC 5987 filename* (percent-encoded UTF-8), which the
+    gateway's parser prefers; the plain filename= is a fallback with the characters that break header parsing
+    (quote, ';', backslash, controls) swapped out."""
     boundary = f"orchestra-{uuid.uuid4().hex}"
     ctype = mimetypes.guess_type(name)[0] or "application/octet-stream"
-    safe = name.replace('"', "'").replace("\r", "").replace("\n", "")
-    head = (f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="{safe}"\r\n'
-            f"Content-Type: {ctype}\r\n\r\n").encode("utf-8")
+    plain = _clean(name).replace(";", ",").replace("\\", "/")
+    star = urllib.parse.quote(name, safe="")
+    head = (f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="{plain}"; '
+            f"filename*=utf-8''{star}\r\nContent-Type: {ctype}\r\n\r\n").encode("utf-8")
     return boundary, head + data + f"\r\n--{boundary}--\r\n".encode()
 
 
 def upload(path, url=None, token=None):
     """Upload one file; return its [attached: ...] line. Raises Refused with the reason."""
     check(path)
-    with open(path, "rb") as f:
-        data = f.read()
+    try:
+        with open(path, "rb") as f:
+            data = f.read()
+    except OSError as e:
+        raise Refused(f"{path}: cannot read it ({type(e).__name__})")
     token = token if token is not None else gateway_deliver.gateway_token()
     if not token:
         raise Refused(f"no gateway token at {gateway_deliver.token_path()}: is the gateway set up on this box?")
     name = os.path.basename(path)
-    boundary, body = _multipart(name, data)
+    try:
+        boundary, body = _multipart(name, data)
+    except UnicodeError:
+        raise Refused(f"{path}: the file name is not valid UTF-8; rename it")
     req = urllib.request.Request(f"{url or gateway_deliver.gateway_url()}/upload", data=body, method="POST",
                                  headers={"Authorization": f"Bearer {token}",
                                           "Content-Type": f"multipart/form-data; boundary={boundary}"})
@@ -98,14 +117,16 @@ def upload(path, url=None, token=None):
         except Exception:  # noqa: BLE001 — a body that is not JSON: the status alone
             why = ""
         raise Refused(f"{path}: gateway refused it (HTTP {e.code}{': ' + str(why)[:300] if why else ''})")
-    except (urllib.error.URLError, OSError, ValueError) as e:
+    except (urllib.error.URLError, http.client.HTTPException, OSError, ValueError) as e:
         raise Refused(f"{path}: gateway unreachable ({type(e).__name__})")
-    stored = resp.get("path")
-    if not stored:
-        raise Refused(f"{path}: the gateway answered without a stored path")
-    shown = resp.get("originalname") or name
-    ext = _ext(resp.get("filename") or stored) or _ext(name) or "bin"
-    return f'[attached: "{shown}" {stored} ({ext}, {human(int(resp.get("size") or len(data)))})]'
+    stored = resp.get("path") if isinstance(resp, dict) else None
+    if not isinstance(stored, str) or not stored.startswith("/") or any(c.isspace() for c in stored):
+        raise Refused(f"{path}: the gateway answered without a usable stored path")
+    shown = _clean(str(resp.get("originalname") or name))
+    ext = _ext(str(resp.get("filename") or stored)) or _ext(name) or "bin"
+    size = resp.get("size")
+    size = size if isinstance(size, int) and size > 0 else len(data)
+    return f'[attached: "{shown}" {stored} ({ext}, {human(size)})]'
 
 
 def main(argv=None):

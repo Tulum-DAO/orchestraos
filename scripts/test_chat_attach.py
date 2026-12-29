@@ -3,8 +3,11 @@
 A loopback stand-in for the gateway records each request and answers as the uploads route does. The CLI runs as a
 subprocess from an unrelated cwd, with the gateway URL and token file given by env (as `orchestra up` gives them).
 """
+import asyncio
 import json
 import os
+import re
+import socket
 import subprocess
 import sys
 import threading
@@ -158,3 +161,85 @@ def test_the_marker_matches_the_shape_the_apps_read(env, gw, tmp_path):
 def test_no_arguments_is_a_usage_error(env, tmp_path):
     r = _run(env, cwd=tmp_path)
     assert r.returncode == 2 and "chat_attach.py <file>" in r.stderr
+
+
+def test_the_gateway_parser_reads_back_the_exact_name(tmp_path):
+    # The real aiohttp multipart parser the gateway's handle_upload uses, on names that break a plain filename=.
+    from aiohttp import web
+    from aiohttp.test_utils import TestClient, TestServer
+    sys.path.insert(0, HERE)
+    import chat_attach as CA
+
+    async def h(req):
+        f = await (await req.multipart()).next()
+        return web.json_response({"name": f.name, "filename": f.filename, "data": (await f.read()).decode()})
+
+    async def go(names):
+        app = web.Application()
+        app.router.add_post("/upload", h)
+        out = []
+        async with TestClient(TestServer(app)) as c:
+            for n in names:
+                b, body = CA._multipart(n, b"DATA")
+                r = await c.post("/upload", data=body, headers={"Content-Type": f"multipart/form-data; boundary={b}"})
+                out.append(await r.json())
+        return out
+
+    names = ["a;b;c.pdf", 'Q4 "final".pdf', "caf\u00e9 men\u00fa.pdf", "\\lead.pdf", "100%41.pdf", "a b.pdf"]
+    for n, got in zip(names, asyncio.run(go(names))):
+        assert got == {"name": "file", "filename": n, "data": "DATA"}, (n, got)
+
+
+def test_the_allow_list_matches_the_uploads_route():
+    sys.path.insert(0, HERE)
+    import chat_attach as CA
+    ts = open(os.path.join(os.path.dirname(HERE), "api", "src", "routes", "uploads.ts")).read()
+    block = re.search(r"const ALLOWED_EXTS = new Set\(\[(.*?)\]\)", ts, re.S).group(1)
+    assert set(re.findall(r"'([a-z0-9]+)'", block)) == set(CA.ALLOWED_EXTS)
+
+
+def test_an_unreadable_file_is_a_refusal_and_the_rest_still_go(env, gw, tmp_path):
+    locked = _file(tmp_path, "locked.pdf")
+    os.chmod(locked, 0)
+    try:
+        if os.access(locked, os.R_OK):
+            pytest.skip("running as a user that reads any file")
+        r = _run(env, locked, _file(tmp_path, "ok.pdf"), cwd=tmp_path)
+    finally:
+        os.chmod(locked, 0o600)
+    assert r.returncode == 1 and "cannot read it (PermissionError)" in r.stderr and "Traceback" not in r.stderr
+    assert r.stdout.count("[attached: ") == 1
+
+
+def test_a_port_that_does_not_speak_http_is_a_refusal(env, tmp_path):
+    srv = socket.socket()
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(1)
+
+    def garbage():
+        c, _ = srv.accept()
+        c.recv(65536)
+        c.sendall(b"SSH-2.0-not-http\r\n")
+        c.close()
+
+    threading.Thread(target=garbage, daemon=True).start()
+    try:
+        r = _run(dict(env, WATCH_GATEWAY_URL=f"http://127.0.0.1:{srv.getsockname()[1]}"), _file(tmp_path, "f.pdf"),
+                 cwd=tmp_path)
+    finally:
+        srv.close()
+    assert r.returncode == 1 and "gateway unreachable" in r.stderr and "Traceback" not in r.stderr
+
+
+@pytest.mark.parametrize("answer", [{"ok": True, "path": "/d/u/x.pdf", "filename": "x.pdf", "size": "lots"},
+                                    {"ok": True, "path": "relative/x.pdf"},
+                                    {"ok": True, "path": "/d/u/x.pdf", "originalname": 'a"\nb.pdf', "size": 9}])
+def test_an_odd_gateway_answer_never_breaks_the_line(env, gw, tmp_path, answer):
+    gw.answer = answer
+    r = _run(env, _file(tmp_path, "g.pdf"), cwd=tmp_path)
+    assert "Traceback" not in r.stderr
+    if answer["path"].startswith("/"):
+        assert r.returncode == 0
+        assert re.fullmatch(r'\[attached: "[^"\n]*" /d/u/x\.pdf \(pdf, \d+ (B|KB|MB)\)\]\n', r.stdout), r.stdout
+    else:
+        assert r.returncode == 1 and "usable stored path" in r.stderr

@@ -22,8 +22,8 @@ SVGISH = "1791529003_doc002.txt"
 
 
 def _png(w=1200, h=600):
-    """A real PNG built without Pillow (Pillow is optional on a public install: thumbnails need it,
-    serving does not)."""
+    """A real PNG built without Pillow, so the serving tests do not depend on it (thumbnails do: Pillow is in
+    requirements.txt)."""
     import struct
     import zlib
 
