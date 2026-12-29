@@ -1,6 +1,7 @@
 # Python deps for the OrchestraOS services. `orchestra init` installs these into
 # <repo>/.venv. Stdlib-only pieces (orchestra_cli, msg_store, the beats) need none.
 aiohttp>=3.9            # scripts/watch_gateway.py (the approvals/inject gateway)
+Pillow>=10.0            # scripts/watch_gateway.py ?thumb=1 (photo + video-frame thumbnails in the chats)
 flask>=3.0              # services/arturo/arturo-proxy.py (voice brain, optional)
 openai>=1.30            # services/arturo (Gemini via the OpenAI-compatible endpoint)
 requests>=2.31          # notify + arturo helpers
