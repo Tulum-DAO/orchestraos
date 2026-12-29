@@ -27,11 +27,22 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+from decimal import ROUND_HALF_UP, Decimal
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import gateway_deliver  # noqa: E402 — the one place the gateway URL and token are resolved
 
-UPLOAD_MAX_BYTES = int(os.environ.get("WATCH_GATEWAY_UPLOAD_MAX", str(100 * 1024 * 1024)))
+
+
+def _cap():
+    """WATCH_GATEWAY_UPLOAD_MAX as the gateway reads it; a value that is not a byte count means the 100 MB default."""
+    try:
+        return int(os.environ.get("WATCH_GATEWAY_UPLOAD_MAX", str(100 * 1024 * 1024)))
+    except ValueError:
+        return 100 * 1024 * 1024
+
+
+UPLOAD_MAX_BYTES = _cap()
 # The uploads route's extension allow-list (api/src/routes/uploads.ts ALLOWED_EXTS): anything else it drops.
 ALLOWED_EXTS = frozenset({
     "png", "jpg", "jpeg", "gif", "webp",
@@ -47,8 +58,11 @@ class Refused(Exception):
 
 
 def human(n):
-    """The apps' size label: "512 B", "103 KB", "1.8 MB" (api/src/routes/agent-send.ts humanSize)."""
-    return f"{n / 1048576:.1f} MB" if n >= 1048576 else (f"{n // 1024} KB" if n >= 1024 else f"{n} B")
+    """The apps' size label: "512 B", "103 KB", "1.8 MB" (api/src/routes/agent-send.ts humanSize). A tie rounds up, as
+    JS toFixed does on n / 2**20 (exact in binary), not half-to-even as Python's format would: 1310720 B is "1.3 MB"."""
+    if n >= 1048576:
+        return f"{(Decimal(n) / 1048576).quantize(Decimal('0.1'), rounding=ROUND_HALF_UP)} MB"
+    return f"{n // 1024} KB" if n >= 1024 else f"{n} B"
 
 
 def _ext(name):
@@ -57,9 +71,12 @@ def _ext(name):
 
 def check(path):
     """Refuse before any upload: not a readable regular file, empty, over the cap, or a type the route drops."""
-    if not os.path.isfile(path):
-        raise Refused(f"{path}: not a file")
-    size = os.path.getsize(path)
+    try:
+        if not os.path.isfile(path):
+            raise Refused(f"{path}: not a file")
+        size = os.path.getsize(path)
+    except OSError as e:
+        raise Refused(f"{path}: cannot read it ({type(e).__name__})")
     if size == 0:
         raise Refused(f"{path}: empty file")
     if size > UPLOAD_MAX_BYTES:
@@ -74,6 +91,18 @@ def check(path):
 def _clean(name):
     """A name that cannot break a header or the [attached: "..."] line: no control chars, no double quote."""
     return re.sub(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]", "", name).replace('"', "'")
+
+
+def _display(name):
+    """The name as the API's sanitizeDisplayName shows it (api/src/lib/displayName.ts), for a reply that carries none:
+    controls, line separators and bidi overrides gone, quotes swapped, whitespace collapsed, at most 80 chars."""
+    s = re.sub(r"[\x00-\x1f\x7f-\x9f\u2028\u2029\u202a-\u202e\u2066-\u2069]", "", name).replace('"', "'")
+    s = re.sub(r"\s+", " ", s).strip()
+    return s[:38] + "\u2026" + s[-38:] if len(s) > 80 else s
+
+
+def _one_line(text, limit=300):
+    return _clean(re.sub(r"\s+", " ", str(text))).strip()[:limit]
 
 
 def _multipart(name, data):
@@ -105,10 +134,10 @@ def upload(path, url=None, token=None):
         boundary, body = _multipart(name, data)
     except UnicodeError:
         raise Refused(f"{path}: the file name is not valid UTF-8; rename it")
-    req = urllib.request.Request(f"{url or gateway_deliver.gateway_url()}/upload", data=body, method="POST",
-                                 headers={"Authorization": f"Bearer {token}",
-                                          "Content-Type": f"multipart/form-data; boundary={boundary}"})
     try:
+        req = urllib.request.Request(f"{url or gateway_deliver.gateway_url()}/upload", data=body, method="POST",
+                                     headers={"Authorization": f"Bearer {token}",
+                                              "Content-Type": f"multipart/form-data; boundary={boundary}"})
         with urllib.request.urlopen(req, timeout=120) as r:
             resp = json.load(r)
     except urllib.error.HTTPError as e:
@@ -116,13 +145,13 @@ def upload(path, url=None, token=None):
             why = json.load(e).get("error") or ""
         except Exception:  # noqa: BLE001 — a body that is not JSON: the status alone
             why = ""
-        raise Refused(f"{path}: gateway refused it (HTTP {e.code}{': ' + str(why)[:300] if why else ''})")
+        raise Refused(f"{path}: gateway refused it (HTTP {e.code}{': ' + _one_line(why) if why else ''})")
     except (urllib.error.URLError, http.client.HTTPException, OSError, ValueError) as e:
         raise Refused(f"{path}: gateway unreachable ({type(e).__name__})")
     stored = resp.get("path") if isinstance(resp, dict) else None
     if not isinstance(stored, str) or not stored.startswith("/") or any(c.isspace() for c in stored):
         raise Refused(f"{path}: the gateway answered without a usable stored path")
-    shown = _clean(str(resp.get("originalname") or name))
+    shown = _display(str(resp.get("originalname") or name))
     ext = _ext(str(resp.get("filename") or stored)) or _ext(name) or "bin"
     size = resp.get("size")
     size = size if isinstance(size, int) and size > 0 else len(data)

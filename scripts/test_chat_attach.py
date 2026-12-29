@@ -243,3 +243,43 @@ def test_an_odd_gateway_answer_never_breaks_the_line(env, gw, tmp_path, answer):
         assert re.fullmatch(r'\[attached: "[^"\n]*" /d/u/x\.pdf \(pdf, \d+ (B|KB|MB)\)\]\n', r.stdout), r.stdout
     else:
         assert r.returncode == 1 and "usable stored path" in r.stderr
+
+
+@pytest.mark.parametrize("n,label", [(512, "512 B"), (1024, "1 KB"), (105472, "103 KB"), (1048576, "1.0 MB"),
+                                     (1310720, "1.3 MB"), (1153434, "1.1 MB"), (104857600, "100.0 MB")])
+def test_the_size_label_matches_the_apps(n, label):
+    # agent-send.ts humanSize: (n / 1048576).toFixed(1); a tie such as 1.25 rounds up there
+    sys.path.insert(0, HERE)
+    import chat_attach as CA
+    assert CA.human(n) == label
+
+
+def test_a_gateway_url_without_a_scheme_is_a_refusal(env, gw, tmp_path):
+    r = _run(dict(env, WATCH_GATEWAY_URL="127.0.0.1:9091"), _file(tmp_path, "h.pdf"), cwd=tmp_path)
+    assert r.returncode == 1 and "gateway unreachable" in r.stderr and "Traceback" not in r.stderr
+
+
+def test_a_bad_cap_setting_means_the_default(env, gw, tmp_path):
+    r = _run(dict(env, WATCH_GATEWAY_UPLOAD_MAX="100MB"), _file(tmp_path, "i.pdf"), cwd=tmp_path)
+    assert r.returncode == 0 and "Traceback" not in r.stderr
+
+
+@pytest.mark.parametrize("status,answer,why", [
+    (200, ["not", "a", "dict"], "usable stored path"),
+    (200, {"ok": True, "path": "/d/u/with space.pdf"}, "usable stored path"),
+    (400, {"ok": False, "error": "line one\nline two"}, "HTTP 400: line one line two)"),
+])
+def test_odd_answers_are_one_line_refusals(env, tmp_path, status, answer, why):
+    g = _Gateway(status=status, answer=answer)
+    try:
+        r = _run(dict(env, WATCH_GATEWAY_URL=g.url), _file(tmp_path, "j.pdf"), cwd=tmp_path)
+    finally:
+        g.close()
+    assert r.returncode == 1 and why in r.stderr and "Traceback" not in r.stderr
+    assert r.stderr.count("\n") == 1
+
+
+def test_a_reply_without_a_display_name_shows_the_cleaned_local_name(env, gw, tmp_path):
+    gw.answer = {"ok": True, "path": "/d/u/1_x.pdf", "filename": "1_x.pdf", "size": 9}
+    r = _run(env, _file(tmp_path, "inv\u202eoice   2024.pdf"), cwd=tmp_path)
+    assert r.stdout == '[attached: "invoice 2024.pdf" /d/u/1_x.pdf (pdf, 9 B)]\n'
