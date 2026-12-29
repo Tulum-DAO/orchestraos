@@ -4,6 +4,7 @@ server's real behaviour, not a model of it. Same contract as the fleet gateway (
 """
 import asyncio
 import io
+import os
 import shutil
 import subprocess
 
@@ -146,8 +147,15 @@ def test_range_request_is_206(orch):
 
 # ---- (e) thumbnails -----------------------------------------------------------------------------
 
+def test_pillow_is_a_declared_requirement():
+    # The thumbnail tests need Pillow and fail without it; an install without it serves every ?thumb=1 as 404
+    # (the live gateway did, 12-29: "No module named 'PIL'"). requirements.txt is what `orchestra init` installs.
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    lines = [ln.split("#")[0].strip().lower() for ln in open(os.path.join(root, "requirements.txt"))]
+    assert any(ln.startswith("pillow") for ln in lines)
+
+
 def test_image_thumb_is_jpeg_long_edge_400(orch):
-    pytest.importorskip("PIL")
     from PIL import Image
     st, h, body = _call("GET", f"/upload/{IMG}?thumb=1")
     assert st == 200 and h["Content-Type"] == "image/jpeg"
@@ -172,7 +180,6 @@ def test_thumb_never_writes_into_uploads(orch):
 
 @pytest.mark.skipif(not shutil.which("ffmpeg"), reason="no ffmpeg")
 def test_video_poster_frame(orch):
-    pytest.importorskip("PIL")
     from PIL import Image
     out = orch / "state" / "uploads" / VID
     subprocess.run(["ffmpeg", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc=size=640x360:rate=10",
@@ -259,7 +266,6 @@ def test_video_bytes_named_png_are_an_attachment(orch):
 # ---- the app-store review conditions, by NAME --------------------------------------------------
 
 def _jpeg_with_gps():
-    pytest.importorskip("PIL")
     from PIL import Image
     im = Image.new("RGB", (1000, 800), (10, 120, 200))
     exif = Image.Exif()
@@ -272,7 +278,6 @@ def _jpeg_with_gps():
 
 
 def test_exif_strip_image_thumb_carries_no_exif_or_gps(orch):
-    pytest.importorskip("PIL")
     from PIL import Image
     src = _jpeg_with_gps()
     assert Image.open(io.BytesIO(src)).getexif().get_ifd(0x8825)      # the fixture really has GPS
@@ -286,7 +291,6 @@ def test_exif_strip_image_thumb_carries_no_exif_or_gps(orch):
 
 @pytest.mark.skipif(not shutil.which("ffmpeg"), reason="no ffmpeg")
 def test_exif_strip_video_poster_carries_no_metadata(orch):
-    pytest.importorskip("PIL")
     from PIL import Image
     out = orch / "state" / "uploads" / "1791529017_vidgps.mp4"
     subprocess.run(["ffmpeg", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc=size=320x240:rate=10", "-t", "2",
@@ -331,7 +335,6 @@ def test_over_the_cap_refusal_carries_the_headers_too(orch, monkeypatch):
 
 def test_two_threads_making_the_same_thumb_never_share_a_temp_file(orch, monkeypatch):
     """Review of #339: both requests for one uncached thumb run in threads of one process."""
-    pytest.importorskip("PIL")
     seen = []
     from PIL import Image
     real_save = Image.Image.save
