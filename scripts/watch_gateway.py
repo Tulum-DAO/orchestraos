@@ -115,6 +115,9 @@ ROUTE_SCOPES: dict[tuple[str, str], str | None] = {
     ("GET", "/subagent-transcript"): "read",
     # Mail waiting for an agent and why (scripts/deliver_now.py): seeing it is read.
     ("GET", "/held"): "read",
+    # The read-only inter-agent thread (scripts/agent_thread.py): watching mail between agents is read.
+    ("GET", "/agent-thread"): "read",
+    ("GET", "/agent-thread/pairs"): "read",
     # Plan usage per provider (scripts/usage_meter.py). Its own verb, reserved in pairing for it:
     # how much of a paid plan is left is not something every read-only device needs.
     ("GET", "/usage"): "usage",
@@ -4423,6 +4426,7 @@ def compute_agents():
     _stamp_last_user_message(out)
     _stamp_lineage(out, reg_agents)
     _stamp_chips(out, {name: meta for name, meta in sess_meta.values()})
+    _stamp_org(out, reg_agents)
 
     rank = {"waiting": 0, "stranded": 1, "stalled": 2, "crashed": 3, "stopped": 4,
             "working": 5, "idle": 6, "offline": 7}
@@ -4573,14 +4577,28 @@ def _read_pending_cards_by_author() -> dict:
         return {}
 
 
+def _stamp_org(rows, reg_agents):
+    """parent, project, names, role line, external and leadership on each row (scripts/agent_thread.py stamp_org;
+    iOS spec 2026-12-30 §6.1 groups the list by them). Never fails /agents."""
+    try:
+        import agent_thread
+        agent_thread.stamp_org(rows, ORCH_DIR, reg_agents)
+    except Exception as e:  # noqa: BLE001
+        print(f"[agents] org fields skipped: {type(e).__name__}", flush=True)
+
+
 def _stamp_chips(rows, meta_by_name):
     """Add the one status chip every surface draws (scripts/agent_chip.py, docs/AGENT_CHIP.md)."""
     from scripts.agent_chip import chip_for
+    import agent_thread
     cards = _pending_cards_by_author()
+    by_root = agent_thread.pending_by_root(cards)
     for r in rows:
         meta = meta_by_name.get(r.get("id")) or {}
         r["chip"] = chip_for(r, registry_runtime=meta.get("runtime"),
                              pending_cards=cards.get(r.get("id"), 0))
+        # The seat's cards waiting on a person, a generation's included (the iOS list's needs-you badge).
+        r["pending_cards"] = by_root.get(agent_thread.base(r.get("root") or r.get("id")), 0)
 
 
 from subagent_files import (SUBAGENT_STALE_S, TAIL_STEPS as _SUBAGENT_TAIL_STEPS,  # noqa: E402
@@ -9258,6 +9276,44 @@ def _waiver_view(deliver_now, waiver):
     if waiver is not None and not deliver_now.session_wide(waiver):
         return {"waiver": None, "waiver_messages": list(waiver.get("message_ids") or [])}
     return {"waiver": waiver}
+
+
+async def handle_agent_thread(request):
+    """GET /agent-thread?a=<seat>&b=<seat> (or ?agents=a,b,c) [&before=<created_at>][&limit=N] -> {ok, agents,
+    messages, next_before, has_more}: the mail among those agents, newest first, read-only (scripts/agent_thread.py)."""
+    if not _authorized(request):
+        return _json({"ok": False, "error": "unauthorized"}, status=401)
+    import agent_thread
+    q = request.query
+    try:
+        agents = agent_thread.parse_agents(q.get("a"), q.get("b"), q.get("agents"))
+    except ValueError as e:
+        return _json({"ok": False, "error": str(e)}, status=400)
+    try:
+        limit = int(q.get("limit") or agent_thread.DEFAULT_LIMIT)
+    except ValueError:
+        return _json({"ok": False, "error": "limit must be a number"}, status=400)
+    import asyncio
+    try:
+        out = await asyncio.get_event_loop().run_in_executor(
+            None, lambda: agent_thread.thread(ORCH_DIR, agents, before=q.get("before") or None, limit=limit))
+    except ValueError as e:
+        return _json({"ok": False, "error": str(e)}, status=400)
+    return _json({"ok": True, **out})
+
+
+async def handle_agent_thread_pairs(request):
+    """GET /agent-thread/pairs[?hours=72] -> {ok, pairs:[{a, b, count, last_at}], hours}: the pair picker."""
+    if not _authorized(request):
+        return _json({"ok": False, "error": "unauthorized"}, status=401)
+    import agent_thread
+    try:
+        hours = int(request.query.get("hours") or agent_thread.DEFAULT_PAIR_HOURS)
+    except ValueError:
+        return _json({"ok": False, "error": "hours must be a number"}, status=400)
+    import asyncio
+    out = await asyncio.get_event_loop().run_in_executor(None, lambda: agent_thread.pairs(ORCH_DIR, hours=hours))
+    return _json({"ok": True, **out})
 
 
 async def handle_held(request):
@@ -15322,6 +15378,9 @@ async def handle_gateway_capabilities(request):
     # secret_submit: POST /secret-submit exists, and /pending-approvals serves secure forms to a client that sends
     # X-Client-Capabilities: secret_form.
     body["features"].append("secret_submit")
+    # agent_thread: GET /agent-thread + /agent-thread/pairs exist, and /agents rows carry the org fields (parent,
+    # project, display_name, full_name, role, role_title, external, leadership, pending_cards).
+    body["features"].append("agent_thread")
     # agent_file: GET /agent-file exists AND the operator has allowlisted at least one [code] root.
     if _code_roots():
         body["features"].append("agent_file")
@@ -16727,6 +16786,8 @@ def build_app():
     app.router.add_get("/agents", handle_agents)
     app.router.add_get("/terminal/ws", handle_terminal_ws)
     app.router.add_get("/held", handle_held)
+    app.router.add_get("/agent-thread", handle_agent_thread)
+    app.router.add_get("/agent-thread/pairs", handle_agent_thread_pairs)
     app.router.add_post("/deliver-now", handle_deliver_now)
     app.router.add_post("/agent-wake", handle_agent_wake)
     app.router.add_get("/usage", handle_usage)
