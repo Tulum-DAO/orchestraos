@@ -13,7 +13,7 @@ import { join } from 'node:path';
 import { createUsageRouter, defaultOriginAllowed, type UsageDeps } from './usage.js';
 import { configuredOrigins } from '../lib/cors-origin.js';
 import { loadConfig } from '../lib/config.js';
-import { CODEX_TERMS_LINE, TERMS_LINE, type AccountsView, type CliResult, type RunCli, type SwitchAnswer } from '../lib/accountSwitch.js';
+import { CODEX_TERMS_LINE, GROK_TERMS_LINE, TERMS_LINE, type AccountsView, type CliResult, type RunCli, type SwitchAnswer } from '../lib/accountSwitch.js';
 
 type Call = { url: string; init: RequestInit };
 const ROWS = [{ provider: 'codex', window: '5h', used_pct: 41, stale: false }];
@@ -318,4 +318,86 @@ test('POST codex: the terms gate is its own; a Claude ack does not open it; ack_
   assert.equal(cp.status, 200);
   assert.deepEqual(c.switched.map((s) => s.account), ['beta'], 'provider "claude" is the Claude press');
   assert.deepEqual(cp.json.accounts, VIEW);
+});
+
+// ---- the Grok cards: ?provider=grok / {provider: "grok"} through a stubbed account_switch.py ----------------
+
+const GROK_HOLDERS = {
+  work: { where: 'shared', email: 'work@example.com', name: 'Work', agents: 0 },
+  personal: { where: 'vault', email: 'me@example.com', name: 'Personal', agents: 0 },
+};
+
+function grokDeps(opts: { shared?: CliResult; acked?: 'claude' | 'codex' | 'grok' } = {}) {
+  const c = cardDeps(opts.acked === 'claude' ? { acked: true } : {});
+  if (opts.acked === 'codex' || opts.acked === 'grok') {
+    writeFileSync(join(c.dir, 'state', `account_terms_ack_${opts.acked}.json`), JSON.stringify({ acknowledged: true }));
+  }
+  const calls: string[][] = [];
+  const run: RunCli = async (_py, args) => {
+    calls.push(args.slice(1));
+    if (args.includes('--holders')) return { code: 0, stdout: `${JSON.stringify(GROK_HOLDERS)}\n`, timedOut: false };
+    return opts.shared ?? { code: 0, stdout: `${JSON.stringify({ status: 'switched', from: 'work', to: 'personal', displaced_to: 'vault' })}\n`, timedOut: false };
+  };
+  c.deps.run = run;
+  return { ...c, calls };
+}
+
+test('GET /api/usage/accounts?provider=grok: the Grok cards from --provider grok --holders, in Grok words; Claude\'s unchanged', async () => {
+  const { deps, calls } = grokDeps();
+  const r = await get(deps, '/api/usage/accounts?provider=grok');
+  assert.equal(r.status, 200);
+  const v = r.json.accounts;
+  assert.equal(v.provider, 'grok');
+  assert.equal(v.terms_text, GROK_TERMS_LINE);
+  assert.equal(v.terms_ack, false);
+  assert.equal(v.current.account, 'work');
+  assert.deepEqual(v.accounts.map((a: any) => [a.id, a.where, a.canUse, a.whyNot]), [
+    ['work', 'shared', false, 'This is the login new Grok processes read.'],
+    ['personal', 'vault', true, null]]);
+  assert.deepEqual(calls, [['--provider', 'grok', '--holders']]);
+  const c = await get(deps, '/api/usage/accounts');
+  assert.deepEqual(c.json, { ok: true, accounts: VIEW });
+  assert.equal(calls.length, 1, 'Claude never asks the Grok holders');
+});
+
+test('POST /api/usage/account {provider: grok}: runs --provider grok --shared, words it for Grok, records the presser in its own file', async () => {
+  const { deps, calls, dir, switched } = grokDeps({ acked: 'grok' });
+  const r = await post(deps, '/api/usage/account', JSON.stringify({ provider: 'grok', account: 'personal' }), JSONH);
+  assert.equal(r.status, 200);
+  assert.equal(r.json.status, 'switched');
+  assert.equal(r.json.message, 'New Grok processes use Personal from now on. Ones already running keep Work until they restart. '
+    + 'Work is parked; press its card to switch back.');
+  assert.equal(r.json.accounts.provider, 'grok');
+  assert.deepEqual(calls.find((a) => a.includes('--shared')), ['--provider', 'grok', '--shared', 'personal']);
+  assert.equal(JSON.parse(readFileSync(join(dir, 'state', 'account_switch_by_grok.json'), 'utf8')).to, 'personal');
+  assert.equal(existsSync(join(dir, 'state', 'account_switch_by.json')), false, 'the Claude presser is untouched');
+  assert.equal(existsSync(join(dir, 'state', 'account_switch_by_codex.json')), false, 'the Codex presser is untouched');
+  assert.equal(switched.length, 0, 'the Claude switch never ran');
+});
+
+test('POST grok: noop, a refusal in Grok words, an unknown account', async () => {
+  const no = grokDeps({ acked: 'grok', shared: { code: 0, stdout: '{"status":"noop"}\n', timedOut: false } });
+  const n = await post(no.deps, '/api/usage/account', JSON.stringify({ provider: 'grok', account: 'work' }), JSONH);
+  assert.deepEqual([n.status, n.json.status, n.json.message], [200, 'noop', 'Work is already the login all Grok processes read.']);
+  const rf = grokDeps({ acked: 'grok', shared: { code: 2, stdout: '{"status":"refused","reason":"login-empty","detail":"/home/x"}\n', timedOut: false } });
+  const f = await post(rf.deps, '/api/usage/account', JSON.stringify({ provider: 'grok', account: 'personal' }), JSONH);
+  assert.equal(f.status, 409);
+  assert.equal(f.json.reason, 'login-empty');
+  assert.match(f.json.message, /Grok/);
+  assert.doesNotMatch(f.json.message, /Codex|Claude|\/home\//);
+  const un = grokDeps({ acked: 'grok' });
+  const u = await post(un.deps, '/api/usage/account', JSON.stringify({ provider: 'grok', account: 'nobody' }), JSONH);
+  assert.deepEqual([u.status, u.json.reason, u.json.message], [409, 'unknown-account', 'No Grok account is called nobody.']);
+  assert.ok(!un.calls.some((a) => a.includes('--shared')), 'nothing ran');
+});
+
+test('POST grok: the terms gate is its own; a Codex ack does not open it; ack_terms records only the Grok one', async () => {
+  const { deps, calls, dir } = grokDeps({ acked: 'codex' });
+  const r = await post(deps, '/api/usage/account', JSON.stringify({ provider: 'grok', account: 'personal' }), JSONH);
+  assert.deepEqual([r.status, r.json.reason, r.json.message, r.json.terms_text], [409, 'terms-not-acknowledged', GROK_TERMS_LINE, GROK_TERMS_LINE]);
+  assert.ok(!calls.some((a) => a.includes('--shared')), 'nothing ran');
+  const ok = await post(deps, '/api/usage/account', JSON.stringify({ provider: 'grok', account: 'personal', ack_terms: true }), JSONH);
+  assert.equal(ok.status, 200);
+  assert.equal(JSON.parse(readFileSync(join(dir, 'state', 'account_terms_ack_grok.json'), 'utf8')).acknowledged, true);
+  assert.equal(existsSync(join(dir, 'state', 'account_terms_ack.json')), false, 'the Claude ack is untouched');
 });
