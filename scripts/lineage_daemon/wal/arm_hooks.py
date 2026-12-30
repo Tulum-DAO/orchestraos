@@ -107,13 +107,62 @@ def live_seat_cwd(seat):
     return (info or {}).get("cwd") or None
 
 
+def _registry_projects_roots():
+    """Enrolled accounts' <config dir>/projects read straight from the pool registry
+    (<data dir>/state/claude_profiles.json), without importing profile_switcher."""
+    import json as _json
+    try:   # the ONE data-dir resolver; its own default only if even that cannot load
+        from orchestra_cli.settings import data_dir as _data_dir
+        data = str(_data_dir())
+    except Exception:  # noqa: BLE001
+        data = os.environ.get("ORCHESTRA_DIR") or os.path.expanduser("~/.orchestra")
+    try:
+        with open(os.path.join(data, "state", "claude_profiles.json")) as fh:
+            profiles = (_json.load(fh) or {}).get("profiles") or []
+    except (OSError, ValueError, AttributeError):
+        return []
+    return [os.path.join(os.path.expanduser(p["config_dir"]), "projects") for p in profiles
+            if isinstance(p, dict) and p.get("enrolled") is True and isinstance(p.get("config_dir"), str)
+            and (p.get("provider") or "claude") == "claude"]
+
+
+def claude_projects_roots_or_registry():
+    """Every claude transcript root: profile_switcher.claude_projects_roots() when it imports. If it
+    does not, say so LOUDLY (stderr + log) and still search ~/.claude/projects plus every enrolled
+    dir the registry names: an account switch splits transcripts, and a silent fallback to one dir
+    turns a switched seat into a false death."""
+    home = os.path.expanduser("~/.claude/projects")
+    try:
+        from profile_switcher import claude_projects_roots
+        roots = list(claude_projects_roots())
+    except Exception as e:  # noqa: BLE001
+        import logging
+        import sys as _sys
+        msg = (f"arm_hooks: profile_switcher import failed ({type(e).__name__}); searching "
+               f"~/.claude/projects and the registry's enrolled dirs only")
+        print(msg, file=_sys.stderr)
+        logging.getLogger("arm_hooks").error(msg)
+        roots = [home] + _registry_projects_roots()
+    if home not in roots:
+        roots.insert(0, home)
+    out = []
+    for r in roots:
+        if r not in out:
+            out.append(r)
+    return out
+
+
 def source_path_by_cid_glob(runtime, cid):
     """cwd-independent fallback for claude: ~/.claude/projects/*/<cid>.jsonl (the cid is
     globally unique, so the first hit is the transcript). None for other runtimes / no hit."""
     if (runtime or "").strip().lower() != "claude" or not cid:
         return None
-    hits = glob.glob(os.path.join(os.path.expanduser("~/.claude/projects"), "*", f"{cid}.jsonl"))
-    return hits[0] if hits else None
+    roots = claude_projects_roots_or_registry()
+    for root in roots:
+        hits = glob.glob(os.path.join(root, "*", f"{cid}.jsonl"))
+        if hits:
+            return hits[0]
+    return None
 
 
 def make_start_capture_fn(orchestra_dir, wal_dir, *,
