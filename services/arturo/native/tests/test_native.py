@@ -1475,7 +1475,8 @@ def test_the_report_has_a_tool_timeline_naming_each_tool_and_what_followed_its_r
     feed([fx.started()], 10.0)
     feed([fx.input_transcript(" what are my agents doing")], 10.8)
     c1 = fx.tool_turn("d1", "r1", [("c1", "list_agents", "{}")])
-    feed(c1[:-1], 11.0)
+    feed(c1[:1], 10.9)                                                   # the live model hands it over
+    feed(c1[1:-1], 11.0)                                                 # the backend asks for the tool
     feed(c1[-1:], 11.4)
     assert sess.report()["tool_timeline"][0]["result_s"] is None      # still held at 1.4
     T[0] = 12.0
@@ -1483,8 +1484,9 @@ def test_the_report_has_a_tool_timeline_naming_each_tool_and_what_followed_its_r
     feed(fx.tool_turn("d2", "r2", [("c2", "knowledge", json.dumps({"query": "dream fix"}))]), 12.5)
     feed(fx.speech(0.3), 13.0)
     rows = {r["call_id"]: r for r in sess.report()["tool_timeline"]}
-    assert rows["c1"] == {"call_id": "c1", "name": "list_agents", "requested_s": 1.0, "ready_s": 1.4,
-                          "result_s": 2.0, "first_audio_s": 3.0, "next": "tool:knowledge", "handed_over": False}
+    assert rows["c1"] == {"call_id": "c1", "name": "list_agents", "delegated_s": 0.9, "requested_s": 1.0,
+                          "ready_s": 1.4, "result_s": 2.0, "first_audio_s": 3.0, "next": "tool:knowledge",
+                          "handed_over": False}
     assert rows["c2"]["name"] == "knowledge" and rows["c2"]["result_s"] == 2.5
     assert rows["c2"]["first_audio_s"] == 3.0 and rows["c2"]["next"] == "audio"
 
@@ -2097,3 +2099,77 @@ def test_the_callers_words_reach_the_phone_at_once_even_behind_queued_audio(tmp_
     assert user[0] - said_at < 0.3, f"the caller's words reached the phone {user[0] - said_at:.2f} s late"
     audio_after = [t for t, m in arrivals if m == "audio" and t > user[0]]
     assert audio_after, "the queued audio still plays (nothing dropped here)"
+
+
+def test_the_report_times_the_opening_read_apart_from_the_connect(tmp_path, monkeypatch, caplog):
+    # a real call's START came 4.2 s after a 0.33 s connect: the opening read held it, and no leg said so
+    import logging
+    from services.arturo.native import call_context
+
+    def slow_read(*a):
+        time.sleep(0.3)
+        return ""
+
+    monkeypatch.setenv(call_context.FLAG, "1")
+    s = _server(tmp_path, monkeypatch)
+    s.thread_loader = s.calls_loader = slow_read
+
+    async def go():
+        c = await _client(s)
+        try:
+            ws = await c.ws_connect("/native/ws", headers=HDRS)
+            await ws.send_str(json.dumps({"type": "start"}))
+            for _ in range(100):
+                if FakeProvider.instances and FakeProvider.instances[-1].sent:
+                    break
+                await asyncio.sleep(0.02)
+            await ws.send_str(json.dumps({"type": "disconnect"}))
+            await ws.close()
+            await asyncio.sleep(0.2)
+        finally:
+            await c.close()
+    with caplog.at_level(logging.INFO, logger="arturo-native"):
+        _run(go())
+    legs = json.loads(next((tmp_path / "native" / "calls").glob("*.json")).read_text())["legs"]
+    assert legs["opening_read_s"] - legs["start_frame_s"] >= 0.29, legs
+    assert legs["opening_read_s"] <= legs["start_s"], legs
+    assert legs["provider_connected_s"] < legs["opening_read_s"], legs
+    start = next(r.getMessage() for r in caplog.records if ": START " in r.getMessage())
+    assert f" read_s={legs['opening_read_s']}" in start
+
+
+def test_a_read_slower_than_the_opening_wait_is_still_timed_after_start(tmp_path, monkeypatch):
+    from services.arturo.native import call_context
+    gate = threading.Event()
+
+    def stuck_read(*a):
+        gate.wait(5)
+        return ""
+
+    monkeypatch.setenv(call_context.FLAG, "1")
+    monkeypatch.setattr(srv, "OPENING_WAIT_S", 0.2)
+    s = _server(tmp_path, monkeypatch)
+    s.thread_loader = s.calls_loader = stuck_read
+
+    async def go():
+        c = await _client(s)
+        try:
+            ws = await c.ws_connect("/native/ws", headers=HDRS)
+            await ws.send_str(json.dumps({"type": "start"}))
+            for _ in range(100):
+                if FakeProvider.instances and FakeProvider.instances[-1].sent:
+                    break
+                await asyncio.sleep(0.02)
+            await asyncio.sleep(0.3)
+            gate.set()                                   # the read ends ~0.3 s after START, while the call is up
+            await asyncio.sleep(0.2)
+            await ws.send_str(json.dumps({"type": "disconnect"}))
+            await ws.close()
+            await asyncio.sleep(0.2)
+        finally:
+            gate.set()
+            await c.close()
+    _run(go())
+    rep = json.loads(next((tmp_path / "native" / "calls").glob("*.json")).read_text())
+    assert rep["thread"]["skipped"] == "timeout"
+    assert rep["legs"]["opening_read_s"] - rep["legs"]["start_s"] >= 0.2, rep["legs"]
