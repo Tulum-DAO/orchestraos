@@ -2,7 +2,8 @@
 """state-event-hook.py — Claude Code hook: push-based agent-state ground truth.
 
 Installed by `orchestra init` into ~/.claude/settings.json for UserPromptSubmit, PreToolUse,
-PostToolUse, Stop, SessionStart, SessionEnd and Notification. Writes one small
+PostToolUse, PostToolUseFailure, PermissionDenied, Stop, SessionStart, SessionEnd, Notification and
+SubagentStop (a subagent's end: never the parent's turn state, docstring SUBAGENTS). Writes one small
 JSON per tmux pane to state/agent-events/panes/<pane>.json — truth the TUI
 cannot lie about (see docs/agent-state-truth-audit.md, Tier 0). Consumed by
 scripts/agent-status.py.

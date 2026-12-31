@@ -157,7 +157,7 @@ def test_two_subagents_dialogs_end_on_the_Stop_whichever_is_answered_first(dirs,
 
 
 def test_a_No_ends_through_the_parents_own_next_event(dirs):
-    # Measured: after "No" the subagent fired only SubagentStop (not installed here), then the parent woke on the
+    # Measured: after "No" the subagent fired only SubagentStop (it never writes the pane), then the parent woke on the
     # finished job's <task-notification> and Stopped. The parent's events overwrite the waiting record.
     ev, _ = dirs
     _fire(STOP_WITH_BACKGROUND)
