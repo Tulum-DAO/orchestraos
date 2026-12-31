@@ -46,6 +46,9 @@ HOOKS = [
     ("PostToolUse", "", "hooks/state-event-hook.py", "py"),
     ("PostToolUseFailure", "", "hooks/state-event-hook.py", "py"),   # closes the open call too
     ("PermissionDenied", "", "hooks/state-event-hook.py", "py"),
+    # A subagent's own end (it carries agent_id): never the parent's turn state (hooks/state-event-hook.py SUBAGENTS);
+    # a hook that tracks children per agent closes that child here instead of waiting out its open calls.
+    ("SubagentStop", "", "hooks/state-event-hook.py", "py"),
     ("Notification", "", "hooks/state-event-hook.py", "py"),
     ("Stop", "", "hooks/state-event-hook.py", "py"),
     ("SessionEnd", "", "hooks/state-event-hook.py", "py"),

@@ -133,3 +133,12 @@ def test_installed_command_still_runs_the_script_when_present(tmp_path):
     drain = next(c for c in cmds if "agent-queue-drain" in c)
     r = subprocess.run(["bash", "-c", drain], input="{}", capture_output=True, text=True, timeout=20)
     assert r.returncode == 0 and '"block"' in r.stdout
+
+
+def test_install_routes_a_subagents_end_to_the_pane_state_hook(tmp_path):
+    """SubagentStop rides the pane-state hook, so a reinstall keeps it (gm msg_893c5ea3). The hook itself never lets it
+    write the parent's turn state: scripts/test_state_event_subagent.py fires it after the parent's Stop."""
+    settings = tmp_path / "settings.json"
+    H.install(settings_path=settings, repo_root=REPO, data_dir=tmp_path / "data")
+    ev = _events(json.loads(settings.read_text()))
+    assert sum("state-event-hook.py" in c for c in ev.get("SubagentStop", [])) == 1
