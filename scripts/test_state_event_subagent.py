@@ -110,29 +110,46 @@ def test_a_subagents_call_still_feeds_the_open_call_map(dirs):
     assert _pane(ev)["event"] == "Stop"
 
 
-PERMISSION = _base("Notification", message="Claude needs your permission to use Bash", **AGENT)
+# The real notice for a SUBAGENT's dialog (lab, 2.1.284): it carries no agent_id; neither agent is named.
+PERMISSION = _base("Notification", message="Claude needs your permission", notification_type="permission_prompt")
 
 
 def test_a_subagents_permission_dialog_still_marks_the_pane_waiting(dirs):
     # The dialog is on the parent's screen and blocks it: that IS the pane's state.
     ev, _ = dirs
     _fire(STOP_WITH_BACKGROUND)
+    _fire(_tool("PreToolUse", "toolu_CHILD", sub=True, command="touch probe"))
     _fire(PERMISSION)
     assert _pane(ev)["state"] == "waiting_permission"
 
 
-@pytest.mark.parametrize("close", ["PostToolUse", "PostToolUseFailure", "PermissionDenied"])
-def test_answering_the_subagents_dialog_puts_the_parents_state_back(dirs, close):
-    # Review r1 on #1003: every later subagent event is skipped, so nothing cleared the waiting record and
-    # the seat read "Waiting for permission approval" for HOOK_WAITING_TTL_S (900 s) after the answer.
+@pytest.mark.parametrize("ends", ["PostToolUse", "PostToolUseFailure", "PermissionDenied", "PreToolUse"])
+def test_the_subagents_next_call_after_the_dialog_puts_the_parents_state_back(dirs, ends):
+    # Review r1/r2 on #1003: every later subagent event is skipped, so nothing cleared the waiting record and
+    # the seat read "Waiting for permission approval" for HOOK_WAITING_TTL_S (900 s) after the answer. Measured:
+    # Yes -> the subagent's PostToolUse for that call; its next call is a PreToolUse.
     ev, _ = dirs
     _fire(STOP_WITH_BACKGROUND)
     stop = _pane(ev)
-    _fire(_tool("PreToolUse", "toolu_CHILD", sub=True, command="rm x"))
+    _fire(_tool("PreToolUse", "toolu_CHILD", sub=True, command="touch probe"))
     _fire(PERMISSION)
-    _fire(PERMISSION)                       # a second notice for the same dialog keeps what it replaced
-    _fire(_tool(close, "toolu_CHILD", sub=True))
+    _fire(PERMISSION)                       # a second notice keeps what the first one replaced
+    _fire(_tool(ends, "toolu_CHILD" if ends != "PreToolUse" else "toolu_NEXT", sub=True))
     assert _pane(ev) == stop                 # the Stop record itself, its own ts included
+
+
+def test_a_No_ends_through_the_parents_own_next_event(dirs):
+    # Measured: after "No" the subagent fired only SubagentStop (not installed here), then the parent woke on the
+    # finished job's <task-notification> and Stopped. The parent's events overwrite the waiting record.
+    ev, _ = dirs
+    _fire(STOP_WITH_BACKGROUND)
+    _fire(_tool("PreToolUse", "toolu_CHILD", sub=True, command="touch probe"))
+    _fire(PERMISSION)
+    _fire(_base("UserPromptSubmit", prompt="<task-notification>\n<task-id>a1</task-id>\n</task-notification>"))
+    assert _pane(ev)["state"] == "working"
+    _fire(_base("Stop", stop_hook_active=False, background_tasks=[]))
+    p = _pane(ev)
+    assert (p["state"], p["event"]) == ("idle", "Stop") and "prev" not in p
 
 
 def test_a_parent_event_during_the_dialog_wins(dirs):
@@ -145,22 +162,22 @@ def test_a_parent_event_during_the_dialog_wins(dirs):
     assert (p["state"], p["event"]) == ("working", "UserPromptSubmit")
 
 
-def test_another_subagents_call_never_ends_this_dialog(dirs):
-    ev, _ = dirs
-    _fire(STOP_WITH_BACKGROUND)
-    _fire(PERMISSION)
-    other = _tool("PostToolUse", "toolu_OTHER", sub=True)
-    other["agent_id"] = "b0000000000000000"
-    _fire(other)
-    assert _pane(ev)["state"] == "waiting_permission"
-
-
 def test_a_dialog_on_a_pane_with_no_record_leaves_no_record_after(dirs):
     ev, _ = dirs
     _fire(PERMISSION)
     assert _pane(ev)["state"] == "waiting_permission"
     _fire(_tool("PostToolUse", "toolu_CHILD", sub=True))
     assert not (ev / "9.json").exists()
+
+
+def test_a_waiting_record_without_prev_is_left_alone(dirs):
+    # A record an older hook wrote has no `prev`: there is nothing known to put back, so it is not touched.
+    ev, _ = dirs
+    ev.mkdir(parents=True, exist_ok=True)
+    old = {"pane": "%9", "event": "Notification", "state": "waiting_permission", "ts": 1.0, "tool": ""}
+    (ev / "9.json").write_text(json.dumps(old))
+    _fire(_tool("PostToolUse", "toolu_CHILD", sub=True))
+    assert _pane(ev) == old
 
 
 def test_a_subagents_PostToolUse_never_takes_the_main_agents_react_hint(dirs, tmp_path):
@@ -218,3 +235,46 @@ def test_END_TO_END_agent_status_reads_IDLE_not_Active_turn(A, dirs, monkeypatch
     st = A.get_agent_status("test-subagent-seat", deriver=False)
     assert st["state"] == "idle", st
     assert "Active turn" not in (st["activity"] or "")
+
+
+def _status_over(A, monkeypatch, tmp_path, ev, record):
+    """agent-status over a pane record written by hand: an idle screen, a turn-ended transcript, sealed from the host."""
+    ev.mkdir(parents=True, exist_ok=True)
+    (ev / "9.json").write_text(json.dumps(record))
+    home = tmp_path / "home"
+    proj = home / ".claude" / "projects" / A._project_slug(CWD)
+    proj.mkdir(parents=True, exist_ok=True)
+    (proj / f"{SID}.jsonl").write_text(json.dumps(
+        {"type": "assistant", "message": {"content": [{"type": "text", "text": "Waiting for it."}]}}) + "\n")
+    monkeypatch.setattr(A, "check_claude_process", lambda s: {"running": True, "cpu": 1.0, "pid": 1234,
+                                                              "rss_mb": 100, "elapsed": "01:00"})
+    monkeypatch.setattr(A, "get_tmux_output", lambda s, *a, **k: _idle_screen())
+    monkeypatch.setattr(A, "EVENTS_DIR", str(ev))
+    monkeypatch.setattr(A, "STATE_DIR", str(tmp_path))
+    monkeypatch.setattr(A, "get_pane_id", lambda s: "%9")
+    monkeypatch.setattr(os.path, "expanduser", lambda p: str(home) if p == "~" else p)
+    monkeypatch.setattr(A, "_headless_seat", lambda s: None)
+    monkeypatch.setattr(A, "ORCH_DIR", str(tmp_path / "data"))
+    return A.get_agent_status("test-subagent-seat", deriver=False)
+
+
+def _child_record(**kw):
+    """What a hook that still records a child's call in the pane file writes (the fleet's attributing fork)."""
+    import time
+    rec = {"pane": "%9", "session_id": SID, "cwd": CWD, "event": "PreToolUse", "tool": "Bash",
+           "ts": time.time(), "state": "working", "agent_id": AGENT["agent_id"]}
+    rec.update(kw)
+    return rec
+
+
+def test_READER_a_childs_working_record_never_asserts_the_seats_turn(A, dirs, monkeypatch, tmp_path):
+    ev, _ = dirs
+    st = _status_over(A, monkeypatch, tmp_path, ev, _child_record())
+    assert st["state"] == "idle", st
+    assert "Active turn" not in (st["activity"] or "")
+
+
+def test_READER_CONTROL_the_seats_own_working_record_still_does(A, dirs, monkeypatch, tmp_path):
+    ev, _ = dirs
+    st = _status_over(A, monkeypatch, tmp_path, ev, _child_record(agent_id=None))
+    assert st["state"] == "working" and st["confidence"] == "hook", st
