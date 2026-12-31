@@ -11,6 +11,8 @@ import os
 import scripts.watch_gateway as G
 from scripts.test_agent_model import _Req, _body, gw  # noqa: F401  (fixture)
 from scripts.test_agent_model_deferred import SID, SONNET, seat  # noqa: F401  (fixture)
+from scripts.test_agent_model import FABLE, OPUS1M, _drop, fable  # noqa: F401  (fixture)
+import scripts.agent_model as AM
 import scripts.agent_model_pending as AMP
 from scripts.test_gateway_scopes import _run
 
@@ -40,7 +42,8 @@ def test_a_seat_without_a_pin_gets_none_and_no_file_is_made(gw, tmp_path):
     assert _put().status == 200
     assert json.loads(p.read_text()) == {"other": OLD}
     p.unlink()
-    assert _put(model=OLD).status == 200
+    r = _put()                                   # a real switch (NEW is not the seat's model), with no pin file
+    assert r.status == 200 and _body(r)["stored"] is True and "pin_warning" not in _body(r)
     assert not p.exists()
 
 
@@ -51,21 +54,59 @@ def test_a_green_alias_moves_its_roots_pin(gw, tmp_path):
     assert G._follow_model_pin("dev-g7", NEW) is False      # already there: nothing written
 
 
-def test_limit_watchs_drop_leaves_the_pin(gw, tmp_path):
-    p = _pins(tmp_path / "model_pins.json", {"dev": OLD})
-    status, body = G._put_model("dev", NEW, [{"id": OLD, "title": "Opus 5.5"}, {"id": NEW, "title": "Sonnet 5.5"}],
-                                "limit-watch", person=False)
-    assert status == 200 and body["stored"] is True
-    assert json.loads(p.read_text()) == {"dev": OLD}
+def test_limit_watchs_drop_through_the_handler_leaves_the_pin(gw, fable, tmp_path):
+    p = _pins(tmp_path / "model_pins.json", {"dev": FABLE})
+    r = _drop()                                  # X-Actor automation:limit-watch, Fable -> Opus 5.5 [1m]
+    assert r.status == 200 and _body(r)["stored"] is True and gw["live"] == [OPUS1M]
+    assert json.loads(p.read_text()) == {"dev": FABLE}
 
 
-def test_an_unreadable_pin_file_says_the_seat_did_not_keep_it(gw, tmp_path):
+def test_an_unreadable_pin_file_is_no_pin_and_is_never_rewritten(gw, tmp_path):
+    # the pin reader applies no pins from it, so the stored model is what the next spawn uses: the switch was kept
     p = tmp_path / "model_pins.json"
     p.write_text("{not json")
     r = _put()
     b = _body(r)
-    assert r.status == 200 and b["switching"] == "switched" and b["stored"] is False and "warning" in b
-    assert p.read_text() == "{not json"     # never rewritten from a bad read
+    assert r.status == 200 and b["stored"] is True and "pin_warning" not in b and "warning" not in b
+    assert p.read_text() == "{not json"
+
+
+def test_a_pin_that_cannot_be_written_is_a_warning_never_a_false_not_stored(gw, tmp_path, monkeypatch):
+    _pins(tmp_path / "model_pins.json", {"dev": OLD})
+    monkeypatch.setattr(G.os, "pwrite", lambda *a: (_ for _ in ()).throw(OSError("disk full")))
+    r = _put()
+    b = _body(r)
+    assert r.status == 200 and b["stored"] is True and "pin_warning" in b and "warning" not in b
+
+
+def test_a_next_rotation_switch_moves_the_pin_and_a_failed_pin_is_no_502(gw, tmp_path, monkeypatch):
+    monkeypatch.setattr(G, "_seat_for_session", lambda s: ("dev", {}, "gemini", "gemini-a"))
+    monkeypatch.setattr(AM, "load_catalog", lambda rt, pp, st: [{"id": "gemini-a", "title": "A"},
+                                                               {"id": "gemini-b", "title": "B"}])
+    p = _pins(tmp_path / "model_pins.json", {"dev": "gemini-a"})
+    r = _put(model="gemini-b")
+    assert r.status == 200 and _body(r)["switching"] == "next_rotation" and _body(r)["stored"] is True
+    assert json.loads(p.read_text()) == {"dev": "gemini-b"}
+    _pins(p, {"dev": "gemini-a"})
+    monkeypatch.setattr(G.os, "pwrite", lambda *a: (_ for _ in ()).throw(OSError("disk full")))
+    monkeypatch.setattr(G, "_seat_for_session", lambda s: ("dev", {}, "gemini", "gemini-a"))
+    r = _put(model="gemini-b")
+    assert r.status == 200 and _body(r)["stored"] is True and "pin_warning" in _body(r)
+
+
+def test_re_picking_the_model_it_is_on_repairs_a_stale_pin(gw, tmp_path):
+    p = _pins(tmp_path / "model_pins.json", {"dev": NEW})       # the seat runs OLD; a stale pin says NEW
+    r = _put(model=OLD)
+    assert r.status == 200 and _body(r)["changed"] is False
+    assert json.loads(p.read_text()) == {"dev": OLD}
+
+
+def test_a_shorter_pin_is_padded_in_place_so_a_reader_never_sees_a_mix(gw, tmp_path):
+    p = _pins(tmp_path / "model_pins.json", {"dev": "claude-a-much-longer-model-name[1m]", "x": "y"})
+    ino, size = os.stat(p).st_ino, os.path.getsize(p)
+    assert G._follow_model_pin("dev", "c") is True
+    assert os.stat(p).st_ino == ino and os.path.getsize(p) == size     # never truncated: padded to the old length
+    assert json.loads(p.read_text()) == {"dev": "c", "x": "y"}
 
 
 def test_a_busy_seats_deferred_switch_moves_the_pin_when_it_applies(seat, tmp_path):
@@ -85,3 +126,12 @@ def test_a_deferred_switch_limit_watch_queued_leaves_the_pin(seat, tmp_path):
     assert seat["stored"] == [("dev", {"model": SONNET})]
     assert json.loads(p.read_text()) == {"dev": OLD}
     assert G._by_limit_watch("limit-watch:follow-blue") and not G._by_limit_watch("ios:follow-blue")
+
+
+def test_a_green_follow_echo_never_moves_the_pin(seat, tmp_path):
+    # the blue's switch already moved the pin (keyed by root); a follow applied later must not write an older pick back
+    p = _pins(tmp_path / "model_pins.json", {"dev": "claude-haiku-4-5-20251001"})
+    AMP.put(AMP.state_path(G.ORCH_DIR), "dev", SONNET, current=OLD, sids=[SID], by="ios:follow-blue")
+    seat["det"].state = "idle"
+    assert G._apply_pending_model_switches() == [("dev", "switched")]
+    assert json.loads(p.read_text()) == {"dev": "claude-haiku-4-5-20251001"}
