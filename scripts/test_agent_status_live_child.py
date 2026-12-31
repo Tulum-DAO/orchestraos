@@ -279,3 +279,42 @@ def test_long_call_open_tool_call_reads_parallel_calls_and_final_answers(tmp_pat
     assert SF.subagent_open_tool_call(f([ASK, _use("a"), _result("a"), done])) is False
     assert SF.subagent_open_tool_call(f([ASK])) is False
     assert SF.subagent_open_tool_call(str(tmp_path / "missing.jsonl")) is False
+
+
+def _call(i, input_bytes=40):
+    """One tool_use block per assistant line, as the CLI writes it."""
+    return {"type": "assistant", "message": {"role": "assistant", "stop_reason": "tool_use",
+            "content": [{"type": "tool_use", "id": i, "name": "Bash", "input": {"command": "x" * input_bytes}}]}}
+
+
+def _res(i, size=40):
+    return {"type": "user", "message": {"role": "user",
+            "content": [{"type": "tool_result", "tool_use_id": i, "content": "y" * size}]}}
+
+
+ATTACH = {"type": "attachment", "attachment": {"type": "todo", "content": []}}
+
+
+def test_review_1006_a_siblings_result_never_hides_an_open_call_further_back(tmp_path):
+    """Fenced r1 on #1006: call a (still running), call b with a 20 KB input, b's 6 KB result. The last 8 KB holds
+    only b's result; the reader must look further back and find a still open."""
+    import subagent_files as SF
+    p = tmp_path / "agent-x.jsonl"
+    p.write_text("".join(json.dumps(r) + "\n" for r in
+                         [ASK, _call("a"), ATTACH, _call("b", 20000), ATTACH, _res("b", 6000), ATTACH]))
+    assert SF.subagent_open_tool_call(str(p)) is True
+    p.write_text("".join(json.dumps(r) + "\n" for r in
+                         [ASK, _call("a"), ATTACH, _call("b", 20000), ATTACH, _res("b", 6000), _res("a", 6000)]))
+    assert SF.subagent_open_tool_call(str(p)) is False
+
+
+def test_review_1006_malformed_call_records_never_break_or_open_a_child(tmp_path):
+    import subagent_files as SF
+    p = tmp_path / "agent-y.jsonl"
+    no_id = {"type": "assistant", "message": {"role": "assistant", "content": [{"type": "tool_use", "name": "Bash"}]}}
+    bad_res = {"type": "user", "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": ["x"]}]}}
+    odd = {"type": "assistant", "message": "not a dict"}
+    p.write_text("".join(json.dumps(r) + "\n" for r in [ASK, no_id, bad_res, odd]))
+    assert SF.subagent_open_tool_call(str(p)) is False
+    p.write_text("".join(json.dumps(r) + "\n" for r in [ASK, _call("ok"), bad_res, odd]))
+    assert SF.subagent_open_tool_call(str(p)) is True          # a bad sibling record does not hide a real open call
