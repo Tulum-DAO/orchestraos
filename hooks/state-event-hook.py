@@ -21,6 +21,14 @@ injected as context; PreToolUse/Stop exit 2 would block the agent). Fail silent.
 ONE EXCEPTION, PostToolUse only: when the react decider has just put this seat's emoji on the operator's message,
 the hook prints the CLI's hookSpecificOutput JSON with one line saying so as additionalContext (hooks/react_hint.py),
 so the reply neither repeats nor narrates the reaction. Nothing else is ever printed.
+
+SUBAGENTS: a subagent's own hook events carry `agent_id` (+ `agent_type`), measured on the CLI 2.1.284
+(2026-12-31: a background general-purpose subagent's Pre/PostToolUse and SubagentStop carry it; the main
+agent's events never do). Those events still feed the open-call map (a subagent's menu needs its instance)
+and a subagent's permission Notification still marks the pane waiting (the dialog is on screen), but they
+never write the parent's turn state: after gm's Stop its background subagent's Bash rewrote the pane to
+working/Bash and agent-status reported "Active turn (Bash)" on an idle seat (gm msg_2c8dc461). Nor do they
+take the react hint, which is told once and is the main agent's.
 """
 import fcntl
 import json
@@ -173,6 +181,10 @@ def main() -> None:
             _mark_lossy(pane.lstrip("%"), time.time())
         except Exception:
             pass
+
+    subagent = bool(data.get("agent_id"))
+    if subagent and event != "Notification":
+        return                              # the parent's turn state is the parent's (docstring)
 
     if event == "Notification":
         msg = (data.get("message") or "").lower()
