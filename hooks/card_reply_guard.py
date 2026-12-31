@@ -46,8 +46,8 @@ FENCE = re.compile(r"```.*?(?:```|\Z)", re.S)
 SENTENCE = re.compile(r"(?<=[.!?])\s+|\n+")
 CARD_REF = re.compile(
     r"\b(?:approval|decision|go/no-go|outage|pending|answerable)\s+cards?\b"
-    r"|\b(?:the|this|that|your|its|my)\s+card\b(?!')"
-    r"|\bcards?\s+(?:is\s+)?(?:waiting|pending|on\s+your)\b"
+    r"|\b(?:the|this|that|your|its|my)\s+card\b(?!'s\s+(?:border|radius|padding|margin|layout|styles?|edge|height|width|colou?r|shadow|spacing|font))"
+    r"|\bcards?(?:'s|\s+is)?\s+(?:waiting|pending|on\s+your)\b"
     r"|\bApprovals\s+(?:page|tab|screen|surface)\b"
     r"|\btap\s+(?:Approve|Deny|Done|Yes|No|Can't)\b",
     re.I)
@@ -60,9 +60,9 @@ OTHER_CARD = re.compile(
 # A reply about another kind of card altogether (a memory card being copied, a payment card) or about building the
 # card UI: no sentence in it is about a decision waiting on the operator, whatever its wording.
 OFF_TOPIC = re.compile(r"\b(?:SSD|mounted|unmounted|erased?|disk\s+utility|Time\s+Machine|billing\s+account|"
-                       r"payment\s+(?:profile|method|setup)|card\s+number|expir(?:y|ed)\s+card|"
-                       # UI work on the card itself (its look, not a decision): file types, units, layout words
-                       r"\w+\.(?:tsx|jsx|css|swift)|\d+\s?px|border|radius|padding|margin|wraps?|kanban)\b", re.I)
+                       r"payment\s+(?:profile|method|setup)|card\s+number|expir(?:y|ed)\s+card)\b", re.I)
+# A SENTENCE about building the card UI (its look, not a decision): file types, units, layout words.
+UI_WORK = re.compile(r"\b(?:\w+\.(?:tsx|jsx|css|swift)|\d+\s?px|border|radius|padding|wraps\s+at|kanban|board)\b", re.I)
 FUTURE = re.compile(r"\b(?:will|won't|'ll|going\s+to|once\s+it|when\s+it'?s\s+(?:done|ready)|comes?\s+back)\b", re.I)
 
 
@@ -121,7 +121,7 @@ def refers_to_a_card(text):
     if OFF_TOPIC.search(prose):
         return False
     for s in SENTENCE.split(prose):
-        if CARD_REF.search(s) and not OTHER_CARD.search(s) and not FUTURE.search(s):
+        if CARD_REF.search(s) and not OTHER_CARD.search(s) and not UI_WORK.search(s) and not FUTURE.search(s):
             return True
     return False
 
@@ -160,21 +160,37 @@ def _title(q):
 
 def seat_names(seat, env=None):
     """Every author name this seat's cards can carry: the tmux session, the registry agent it resolves to (key or
-    tmux_session, then succeeded_by) and that agent's lineage_root, each with -g<N>/-gen<N> collapsed."""
+    tmux_session, then succeeded_by), every predecessor whose chain ends there, and their lineage_roots, each with
+    -g<N>/-gen<N> collapsed. A malformed registry falls back to the session name alone."""
     names = {_canon(seat)} if seat else set()
     try:
         with open(os.path.join(_data_dir(env), "registry.json")) as fh:
             agents = (json.load(fh) or {}).get("agents") or {}
-    except (OSError, ValueError, AttributeError):
-        agents = {}
-    key = seat if seat in agents else next(
-        (k for k, r in agents.items() if isinstance(r, dict) and r.get("tmux_session") == seat), None)
-    seen = set()
-    while key and key in agents and key not in seen:
-        seen.add(key)
-        rec = agents.get(key) or {}
-        names.update(_canon(n) for n in (key, rec.get("lineage_root")) if n)
-        key = rec.get("succeeded_by")
+        if not isinstance(agents, dict):
+            return names
+        agents = {k: r for k, r in agents.items() if isinstance(r, dict)}
+
+        def nxt(k):
+            n = agents[k].get("succeeded_by")
+            return n if isinstance(n, str) and n in agents else None
+
+        def chain(k):
+            out = [k]
+            while len(out) < 20 and nxt(out[-1]) and nxt(out[-1]) not in out:
+                out.append(nxt(out[-1]))
+            return out
+
+        start = seat if seat in agents else next(
+            (k for k, r in agents.items() if r.get("tmux_session") == seat), None)
+        if start is None:
+            return names
+        mine = set(chain(start))
+        end = chain(start)[-1]
+        mine.update(k for k in agents if chain(k)[-1] == end)      # predecessors under another name
+        for k in mine:
+            names.update(_canon(n) for n in (k, agents[k].get("lineage_root")) if isinstance(n, str) and n)
+    except (OSError, ValueError, AttributeError, TypeError):
+        return {_canon(seat)} if seat else set()
     names.discard("")
     return names
 
@@ -237,15 +253,19 @@ def run(payload, env=None, now=None):
         if not isinstance(text, str):
             opener, text = _read_turn(payload.get("transcript_path") or "")
             read = True
-        if not text or not text.strip():
-            return None
         if payload.get("stop_hook_active"):
             # The reply that answers a Stop-hook block. It answers THIS guard's block (blocked_at is recent) and still
             # names no full id: the seat meant no card, stay quiet for the session. Either way the block is settled.
-            if state.get("blocked_at") and t - state["blocked_at"] < 600 and not FULL_ID.search(text):
+            if (state.get("blocked_at") and t - state["blocked_at"] < 600 and (text or "").strip()
+                    and not FULL_ID.search(text)):
                 _write_state(state_path, {"snoozed_until": t + SNOOZE_S})
             elif state.get("blocked_at"):
                 _write_state(state_path, {k: v for k, v in state.items() if k != "blocked_at"})
+            return None
+        if state.get("blocked_at"):         # an ordinary turn: any earlier block is settled
+            state = {k: v for k, v in state.items() if k != "blocked_at"}
+            _write_state(state_path, state)
+        if not text or not text.strip():
             return None
         if state.get("snoozed_until", 0) > t:
             return None

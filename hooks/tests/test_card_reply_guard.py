@@ -219,3 +219,56 @@ def test_no_card_reference_never_reads_the_transcript(tmp_path):
     assert m.run({"session_id": "s1", "last_assistant_message": "Tests pass; pushed.",
                   "transcript_path": "/nonexistent"}, env=_env(d, tmp_path)) is None
     assert calls == []
+
+
+def test_a_ui_word_elsewhere_in_the_reply_does_not_hide_a_card(tmp_path):
+    assert _run(tmp_path, "Pushed ApprovalRow.tsx. Your card is still waiting.")
+    assert _run(tmp_path, "The approval card asks whether to accept the 12% margin.")
+    assert _run(tmp_path, "Your card's waiting on your phone.")
+
+
+def test_an_empty_answer_to_the_block_settles_it(tmp_path):
+    d = _data(tmp_path)
+    m = _mod()
+    env = _env(d, tmp_path)
+    reply = "I left the card as it is."
+    p = {"session_id": "s1", "last_assistant_message": reply, "transcript_path": _transcript(tmp_path, "hi", reply)}
+    assert m.run(p, env=env, now=1000)
+    assert m.run(dict(p, stop_hook_active=True, last_assistant_message=""), env=env, now=1010) is None
+    assert m.run(dict(p, last_assistant_message="Tests pass."), env=env, now=1020) is None     # ordinary turn
+    assert m.run(dict(p, stop_hook_active=True, last_assistant_message="Mail read."), env=env, now=1030) is None
+    assert m.run(p, env=env, now=1100)                                           # not snoozed
+
+
+def test_a_malformed_registry_keeps_the_guard_on(tmp_path):
+    d = _data(tmp_path)
+    (d / "registry.json").write_text(json.dumps({"agents": ["planner"]}))
+    assert _mod().run({"session_id": "s1", "last_assistant_message": "Your card is still waiting.",
+                       "transcript_path": _transcript(tmp_path, "status?", "x")}, env=_env(d, tmp_path))
+    (d / "registry.json").write_text(json.dumps({"agents": {"planner": {"succeeded_by": ["x"]}, "y": 3}}))
+    assert _mod().run({"session_id": "s2", "last_assistant_message": "Your card is still waiting.",
+                       "transcript_path": _transcript(tmp_path, "status?", "x")}, env=_env(d, tmp_path))
+
+
+def test_a_predecessor_under_another_name_counts_as_the_seat(tmp_path):
+    d = _data(tmp_path)
+    c = sqlite3.connect(d / "state" / "tasks.db")
+    c.execute("INSERT INTO approval_requests VALUES (?,?,?,?,?)",
+              ("apr_dddddddd_7", "dev17", "Old dev card", "pending", "2026-12-31T13:00:00Z"))
+    c.commit(); c.close()
+    (d / "registry.json").write_text(json.dumps({"agents": {"dev17": {"succeeded_by": "dev18"}, "dev18": {}}}))
+    out = _mod().run({"session_id": "s1", "last_assistant_message": "Your card is still waiting.",
+                      "transcript_path": _transcript(tmp_path, "status?", "x")}, env=_env(d, tmp_path, seat="dev18"))
+    assert out and "apr_dddddddd_7" in out["reason"]
+
+
+def test_an_interrupted_block_is_settled_by_the_next_ordinary_turn(tmp_path):
+    d = _data(tmp_path)
+    m = _mod()
+    env = _env(d, tmp_path)
+    reply = "I left the card as it is."
+    p = {"session_id": "s1", "last_assistant_message": reply, "transcript_path": _transcript(tmp_path, "hi", reply)}
+    assert m.run(p, env=env, now=1000)                       # blocked; the operator interrupts, no answer runs
+    assert m.run(dict(p, last_assistant_message="Tests pass."), env=env, now=1020) is None
+    assert m.run(dict(p, stop_hook_active=True, last_assistant_message="Mail read."), env=env, now=1030) is None
+    assert m.run(p, env=env, now=1100)                       # the mail digest's block did not snooze the guard
