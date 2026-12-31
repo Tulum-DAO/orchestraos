@@ -102,11 +102,26 @@ def _obligation_line(row: Dict[str, Any]) -> str:
     return f"{verb}: {row['what']}{due}"
 
 
+_NO_NAMES = {"someone", "someone you mentioned", "unknown"}
+
+
+def person_label(person: Optional[str]) -> Optional[str]:
+    """The counterpart's name for a title, or None when there is no real name: blank, punctuation
+    only (a chat named "."), or the neutral placeholder. A title never shows an empty name slot."""
+    s = (person or "").strip()
+    if not re.search(r"[^\W_]", s) or s.lower() in _NO_NAMES:
+        return None
+    return s
+
+
 def offer_card(row: Dict[str, Any], evidence: List[Dict[str, Any]], *, decide_by: str,
                tz: str) -> Dict[str, Any]:
     offer = (row.get("offer") or "").strip()
-    person = row.get("person") or "Someone"
-    title = offer if re.match(re.escape(person) + r"\b", offer, re.I) else f"{person}: {offer}"
+    person = person_label(row.get("person"))
+    if person is None:
+        title = offer[:1].upper() + offer[1:]
+    else:
+        title = offer if re.match(re.escape(person) + r"\b", offer, re.I) else f"{person}: {offer}"
     if not title.endswith("?"):
         title += "?"
     agent = row.get("owning_agent") or "an agent"
@@ -123,7 +138,7 @@ def offer_card(row: Dict[str, Any], evidence: List[Dict[str, Any]], *, decide_by
 def reminder_card(row: Dict[str, Any], evidence: List[Dict[str, Any]], *, decide_by: str,
                   tz: str) -> Dict[str, Any]:
     """One reminder when an open obligation passes its deadline (any direction)."""
-    person = row.get("person") or "someone"
+    person = person_label(row.get("person")) or "someone"
     if row.get("direction") == "owed":
         title = f"Overdue: {person} owes you {row['what']}"
         cost = "it slips further"
