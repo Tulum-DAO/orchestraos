@@ -93,7 +93,7 @@ def _seed_alias_docs(c, alias="seat-g2", sid="green"):
     for file, kind, key, rec in (("agent-sessions.json", "session", alias, sess),
                                  ("registry.json", "agent", alias, reg),
                                  ("agent-sessions.json", "session", "other-g2", other),
-                                 ("agent-sessions.json", "session", "seat-g3", dict(sess, name="seat-g3"))):
+                                 ("agent-sessions.json", "session", "seat-g3", dict(sess, name="seat-g3", session_id="later-green"))):
         c.execute("INSERT INTO source_records (file, kind, key, ordinal, payload_json) VALUES (?,?,?,0,?)",
                   (file, kind, key, json.dumps(rec)))
     c.commit()
@@ -107,12 +107,16 @@ def test_swap_retires_the_alias_session_and_registry_docs_in_place(tmp_path):
     orchestra_db.execute_swap(
         c, "seat", {"generation": 2, "session_id": "green", "model": "m"},
         blue_generation_id=blue, now="2026-12-31T12:00:00Z")
+    closed = ("status", "retired_at", "resumable", "session_id", "resume_command", "retired_note")
     for file, kind, before in (("agent-sessions.json", "session", sess), ("registry.json", "agent", reg)):
         after = _doc(c, file, kind, "seat-g2")
         assert after["status"] == "retired" and after["retired_at"] == "2026-12-31T12:00:00Z"
+        # closed like the sync promote's aliases: exactly one row claims the sid
+        assert after["resumable"] is False and after["session_id"] is None and after["resume_command"] is None
+        assert "seat" in after["retired_note"]
         # every other field kept: lineage_root still routes mail sent to the alias name
-        assert {k: v for k, v in after.items() if k not in ("status", "retired_at")} == \
-            {k: v for k, v in before.items() if k != "status"}
+        assert {k: v for k, v in after.items() if k not in closed} == \
+            {k: v for k, v in before.items() if k not in closed}
     # only THIS swap's alias: another lineage's alias and a later generation's alias are untouched
     assert _doc(c, "agent-sessions.json", "session", "other-g2")["status"] == "online"
     assert _doc(c, "agent-sessions.json", "session", "seat-g3")["status"] == "online"
@@ -144,4 +148,42 @@ def test_a_failed_swap_leaves_the_alias_docs_online(tmp_path):
     except RuntimeError:
         pass
     assert _doc(c, "agent-sessions.json", "session", "seat-g2")["status"] == "online"
+    c.close()
+
+
+def test_only_a_doc_carrying_the_greens_sid_is_closed(tmp_path):
+    """A real seat that happens to be named <root>-g<N> (its own sid) and a non-object payload are left alone."""
+    dbp = os.path.join(tmp_path, "orchestra-registry.db")
+    c, blue, _ = _seed_with_alias(dbp)
+    real = {"session_id": "real-seat-sid", "name": "seat-g2", "status": "online"}
+    c.execute("INSERT INTO source_records (file, kind, key, ordinal, payload_json) VALUES (?,?,?,0,?)",
+              ("agent-sessions.json", "session", "seat-g2", json.dumps(real)))
+    c.execute("INSERT INTO source_records (file, kind, key, ordinal, payload_json) VALUES (?,?,?,0,?)",
+              ("registry.json", "agent", "seat-g2", "[1, 2]"))
+    c.commit()
+    orchestra_db.execute_swap(
+        c, "seat", {"generation": 2, "session_id": "green", "model": "m"},
+        blue_generation_id=blue)
+    assert _doc(c, "agent-sessions.json", "session", "seat-g2") == real
+    assert c.execute("SELECT payload_json FROM source_records WHERE file='registry.json' AND key='seat-g2'"
+                     ).fetchone()["payload_json"] == "[1, 2]"
+    c.close()
+
+
+def test_after_the_swap_one_session_doc_claims_the_sid(tmp_path):
+    """The sid-counting readers (agent-recovery.sh skips a shared sid) see the promoted seat once."""
+    dbp = os.path.join(tmp_path, "orchestra-registry.db")
+    c, blue, _ = _seed_with_alias(dbp)
+    _seed_alias_docs(c)
+    c.execute("INSERT INTO source_records (file, kind, key, ordinal, payload_json) VALUES (?,?,?,0,?)",
+              ("agent-sessions.json", "session", "seat",
+               json.dumps({"session_id": "green", "status": "online", "resumable": True})))
+    c.commit()
+    orchestra_db.execute_swap(
+        c, "seat", {"generation": 2, "session_id": "green", "model": "m"},
+        blue_generation_id=blue)
+    claims = [r["key"] for r in c.execute(
+        "SELECT key FROM source_records WHERE file='agent-sessions.json' "
+        "AND json_extract(payload_json, '$.session_id')='green'")]
+    assert claims == ["seat"]
     c.close()

@@ -399,17 +399,26 @@ def execute_swap(conn, root: str, green: dict, blue_generation_id=None,
                 conn.execute("DELETE FROM canonical WHERE root=?", (alias_root,))
             # ...and its DOCUMENTS (roster fix (a), gm msg_3f860a5c): the green's boot wrote an
             # agent-sessions.json session doc (and a registry.json agent doc) under the alias, status
-            # 'online' and the SAME sid as the promoted seat. Served verbatim forever, a reader keyed on
-            # sid saw two online seats (the reboot roster dropped both as a shared sid). Retire them in
-            # place, in this txn: status 'retired' + retired_at; the doc stays, so lineage_root still
-            # routes mail sent to the alias name. Unconditional on the canonical row (the sync promote
-            # path may have dropped it already); a missing doc is a no-op.
-            for _file, _kind in (("agent-sessions.json", "session"), ("registry.json", "agent")):
-                conn.execute(
-                    "UPDATE source_records SET payload_json="
-                    "json_set(payload_json, '$.status', 'retired', '$.retired_at', ?) "
-                    "WHERE file=? AND kind=? AND key=? AND json_valid(payload_json)",
-                    (now, _file, _kind, alias_root))
+            # 'online' and the SAME sid as the promoted seat. Served verbatim forever, a reader counting
+            # sids saw the seat twice (agent-recovery.sh skips a shared sid). Close them in place, in
+            # this txn, the way the sync promote closes its aliases (promote_successor INV1: exactly one
+            # row claims a sid): status 'retired', resumable false, session_id + resume_command null, a
+            # note. The doc stays, so lineage_root still routes mail sent to the alias name. Only a doc
+            # carrying the green's own sid (never a real seat that happens to be named <root>-g<N>);
+            # unconditional on the canonical row (the sync path may have dropped it already).
+            green_sid = green.get("session_id")
+            if green_sid:
+                for _file, _kind in (("agent-sessions.json", "session"), ("registry.json", "agent")):
+                    conn.execute(
+                        "UPDATE source_records SET payload_json=json_set(payload_json, "
+                        "'$.status', 'retired', '$.retired_at', ?, '$.resumable', json('false'), "
+                        "'$.session_id', NULL, '$.resume_command', NULL, '$.retired_note', ?) "
+                        # the sid match also skips a non-object payload (json_extract -> NULL)
+                        "WHERE file=? AND kind=? AND key=? AND json_valid(payload_json) "
+                        "AND json_extract(payload_json, '$.session_id')=?",
+                        (now, f"alias closed by the swap to canonical '{root}' "
+                              f"(gen {green.get('generation')})",
+                         _file, _kind, alias_root, green_sid))
         _maybe_fail(4)
 
         swap_id = conn.execute(
