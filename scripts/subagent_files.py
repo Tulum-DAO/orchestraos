@@ -44,3 +44,45 @@ def subagent_finished(path):
     except OSError:
         return False
     return False
+
+
+def subagent_open_tool_call(path):
+    """True iff the transcript's tail holds a tool_use that has no tool_result yet: the subagent is
+    inside a tool call (a test suite, a build) and writes nothing until it returns. Walks the
+    conversational records backwards, collecting result ids, and stops at the first tool_use without
+    one (open) or at a final answer (not open). The tail grows (TAIL_STEPS) until a whole record parses;
+    a tool_use's result is always written after it, so a tail that holds the use holds its result too.
+    Any read failure -> False."""
+    try:
+        with open(path, "rb") as f:
+            size = os.fstat(f.fileno()).st_size
+            for step in TAIL_STEPS:
+                f.seek(max(0, size - step))
+                lines = f.read().decode("utf-8", "replace").splitlines()
+                if size > step and lines:
+                    lines = lines[1:]          # the first line of a mid-file tail is partial
+                results, seen = set(), False
+                for line in reversed(lines):
+                    try:
+                        rec = json.loads(line)
+                    except ValueError:
+                        continue
+                    kind = rec.get("type") if isinstance(rec, dict) else None
+                    if kind not in ("assistant", "user"):
+                        continue
+                    seen = True
+                    msg = rec.get("message") or {}
+                    content = msg.get("content") if isinstance(msg, dict) else None
+                    blocks = [b for b in content if isinstance(b, dict)] if isinstance(content, list) else []
+                    if kind == "user":
+                        results.update(b.get("tool_use_id") for b in blocks if b.get("type") == "tool_result")
+                        continue
+                    if any(b.get("type") == "tool_use" and b.get("id") not in results for b in blocks):
+                        return True
+                    if msg.get("stop_reason") in ("end_turn", "stop_sequence"):
+                        return False
+                if seen or size <= step:
+                    return False
+    except OSError:
+        return False
+    return False
