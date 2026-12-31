@@ -225,16 +225,24 @@ def test_grep_with_no_verbatim_hit_ranks_cards_by_the_topics_words(env, queue):
                        capture_output=True, text=True, env=env, cwd=HERE, timeout=90)
     assert p.returncode == 0, p.stderr
     lines = p.stdout.strip().splitlines()
-    ids = [l.split(" | ")[0] for l in lines]
+    assert lines[0].startswith("~ ") and "NOT an exact match" in lines[0]
+    assert all(l.startswith("~ ") for l in lines[1:])  # every loose match is marked on stdout
+    ids = [l[2:].split(" | ")[0] for l in lines[1:]]
     assert ids[0] == queue["dash1"]                     # title carries token + dashboard + partner
     assert queue["unrelated"] not in ids                # no word in common: not listed
-    assert "closest by its words" in p.stderr
+    assert "has NOT been asked" in p.stderr             # the duplicate check still says so
+
+
+def test_ranked_grep_never_under_json_and_matches_word_starts(env, queue):
+    assert json.loads(_pending(env, "--grep", "the token dashboard for the partner", "--json")) == []
+    out = _pending(env, "--grep", "oken ashboard")      # mid-word fragments are not words of the card
+    assert out.strip() == ""
 
 
 def test_ranked_grep_lists_at_most_five(env):
     made = [_file(env, f"Ship the billing report part {i}", feature="billing", op_key=f"k-b{i}") for i in range(7)]
-    out = _pending(env, "--grep", "billing reports overdue")
-    assert len(out.strip().splitlines()) == 5 and all(l.split(" | ")[0] in made for l in out.strip().splitlines())
+    out = _pending(env, "--grep", "billing reports overdue").strip().splitlines()
+    assert len(out) == 6 and all(l[2:].split(" | ")[0] in made for l in out[1:])   # header + best 5
 
 
 def test_a_verbatim_hit_is_never_ranked_or_capped(env):

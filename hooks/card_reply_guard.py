@@ -2,7 +2,7 @@
 """card_reply_guard — Stop hook: a reply that talks about a card names the card's full id (card chip, 2026-12-31).
 
 The chat turns a full card id (apr_<8 hex>_<digits>, or qnr_...) into an answerable chip, so the operator can
-answer the card right there. A reply that says "it's on your card" with no id gives him nothing to tap, and a
+answer the card right there. A reply that says "it's on your card" with no id gives nothing to tap, and a
 short id (apr_7d6f3e4c) never renders a chip at all. At Stop this hook reads the turn's final reply and blocks
 the stop ONCE when:
   - it carries a short id: the reason lists the full id of each one it can resolve; or
@@ -37,7 +37,8 @@ SNOOZE_S = 1800
 QUIET_MARKERS = ("⤷ quiet", "⤷ continuing")
 # Turns a seat or a daemon opened: mail, task notices, hook feedback. Their replies are bookkeeping, not answers.
 MACHINE_OPENERS = ("[MSG from", "<task-notification", "[SYSTEM NOTIFICATION", "Stop hook feedback",
-                   "[QUEUE-DIGEST]", "[WAL DELTA]", "[PROMOTE]", "[LINEAGE INIT]", "continue")
+                   "[QUEUE-DIGEST]", "[WAL DELTA]", "[PROMOTE]", "[LINEAGE INIT]")
+ACK_CONTINUE = "continue"     # what the acknowledge marker's hook injects, exactly
 
 FULL_ID = re.compile(r"\b(?:apr|qnr)_[0-9a-f]{8}_\d{1,8}\b")
 SHORT_ID = re.compile(r"\b((?:apr|qnr)_[0-9a-f]{8})\b(?!_\d)")
@@ -45,7 +46,7 @@ FENCE = re.compile(r"```.*?(?:```|\Z)", re.S)
 SENTENCE = re.compile(r"(?<=[.!?])\s+|\n+")
 CARD_REF = re.compile(
     r"\b(?:approval|decision|go/no-go|outage|pending|answerable)\s+cards?\b"
-    r"|\b(?:the|this|that|your|a|one|its|my|his|their)\s+card\b"
+    r"|\b(?:the|this|that|your|its|my)\s+card\b(?!')"
     r"|\bcards?\s+(?:is\s+)?(?:waiting|pending|on\s+your)\b"
     r"|\bApprovals\s+(?:page|tab|screen|surface)\b"
     r"|\btap\s+(?:Approve|Deny|Done|Yes|No|Can't)\b",
@@ -56,10 +57,12 @@ OTHER_CARD = re.compile(
     r"|\bcards?\s+(?:edge|layout|grid|component|heights?|styles?|stack|deck|reader|slot)\b"
     r"|\b(?:ToolCard|CardChip|card\s+chip|card\s+component|cards?\s+on\s+the\s+account)\b",
     re.I)
-# A reply about another kind of card altogether (a memory card being copied, a payment card): no sentence in it
-# is about an approval card, whatever its wording (tuned on the 12-28..12-31 replies: an SD-card rescue thread).
+# A reply about another kind of card altogether (a memory card being copied, a payment card) or about building the
+# card UI: no sentence in it is about a decision waiting on the operator, whatever its wording.
 OFF_TOPIC = re.compile(r"\b(?:SSD|mounted|unmounted|erased?|disk\s+utility|Time\s+Machine|billing\s+account|"
-                       r"payment\s+(?:profile|method|setup)|card\s+number|expir(?:y|ed)\s+card)\b", re.I)
+                       r"payment\s+(?:profile|method|setup)|card\s+number|expir(?:y|ed)\s+card|"
+                       # UI work on the card itself (its look, not a decision): file types, units, layout words
+                       r"\w+\.(?:tsx|jsx|css|swift)|\d+\s?px|border|radius|padding|margin|wraps?|kanban)\b", re.I)
 FUTURE = re.compile(r"\b(?:will|won't|'ll|going\s+to|once\s+it|when\s+it'?s\s+(?:done|ready)|comes?\s+back)\b", re.I)
 
 
@@ -155,18 +158,48 @@ def _title(q):
     return " ".join(str(q or "").split())[:100]
 
 
-def pending_cards(conn, seat):
-    """(id, title) of the seat's waiting cards, newest first, at most MAX_LISTED. The seat matches its own
-    generations (gm, gm-g12, gm-gen12 are one author)."""
-    rows = conn.execute("SELECT id, from_agent, question FROM approval_requests WHERE status='pending' "
-                        "ORDER BY created_at DESC LIMIT 500").fetchall()
-    me = _canon(seat)
-    return [(r[0], _title(r[2])) for r in rows if _canon(r[1]) == me][:MAX_LISTED]
+def seat_names(seat, env=None):
+    """Every author name this seat's cards can carry: the tmux session, the registry agent it resolves to (key or
+    tmux_session, then succeeded_by) and that agent's lineage_root, each with -g<N>/-gen<N> collapsed."""
+    names = {_canon(seat)} if seat else set()
+    try:
+        with open(os.path.join(_data_dir(env), "registry.json")) as fh:
+            agents = (json.load(fh) or {}).get("agents") or {}
+    except (OSError, ValueError, AttributeError):
+        agents = {}
+    key = seat if seat in agents else next(
+        (k for k, r in agents.items() if isinstance(r, dict) and r.get("tmux_session") == seat), None)
+    seen = set()
+    while key and key in agents and key not in seen:
+        seen.add(key)
+        rec = agents.get(key) or {}
+        names.update(_canon(n) for n in (key, rec.get("lineage_root")) if n)
+        key = rec.get("succeeded_by")
+    names.discard("")
+    return names
+
+
+def _tables(conn):
+    return {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+
+
+def pending_cards(conn, names):
+    """(id, title) of the seat's waiting cards and questionnaires, newest first, at most MAX_LISTED."""
+    rows = list(conn.execute("SELECT id, from_agent, question, created_at FROM approval_requests "
+                             "WHERE status='pending' ORDER BY created_at DESC LIMIT 500"))
+    if "questionnaires" in _tables(conn):
+        rows += list(conn.execute("SELECT id, from_agent, title, created_at FROM questionnaires "
+                                  "WHERE status='pending' ORDER BY created_at DESC LIMIT 200"))
+    rows.sort(key=lambda r: str(r[3] or ""), reverse=True)
+    return [(r[0], _title(r[2])) for r in rows if _canon(r[1]) in names][:MAX_LISTED]
 
 
 def resolve_short(conn, short):
     """Full ids that start with this short id (any status), newest first."""
-    rows = conn.execute("SELECT id, question, status FROM approval_requests WHERE substr(id, 1, ?) = ? "
+    table, title = (("questionnaires", "title") if short.startswith("qnr_") else ("approval_requests", "question"))
+    if table not in _tables(conn):
+        return []
+    rows = conn.execute(f"SELECT id, {title}, status FROM {table} WHERE substr(id, 1, ?) = ? "
                         "ORDER BY created_at DESC LIMIT 3", (len(short) + 1, short + "_")).fetchall()
     return [(r[0], _title(r[1]), r[2]) for r in rows]
 
@@ -200,28 +233,35 @@ def run(payload, env=None, now=None):
         state_path = _snooze_path(env, payload.get("session_id"))
         state = _read_state(state_path)
         text = payload.get("last_assistant_message")
-        opener, tail_text = _read_turn(payload.get("transcript_path") or "")
+        opener, read = None, False
         if not isinstance(text, str):
-            text = tail_text
+            opener, text = _read_turn(payload.get("transcript_path") or "")
+            read = True
         if not text or not text.strip():
+            return None
+        if payload.get("stop_hook_active"):
+            # The reply that answers a Stop-hook block. It answers THIS guard's block (blocked_at is recent) and still
+            # names no full id: the seat meant no card, stay quiet for the session. Either way the block is settled.
+            if state.get("blocked_at") and t - state["blocked_at"] < 600 and not FULL_ID.search(text):
+                _write_state(state_path, {"snoozed_until": t + SNOOZE_S})
+            elif state.get("blocked_at"):
+                _write_state(state_path, {k: v for k, v in state.items() if k != "blocked_at"})
+            return None
+        if state.get("snoozed_until", 0) > t:
             return None
         if text.lstrip().startswith(("{", "[{")):     # a machine reply (JSON for a headless caller), not prose
             return None
         lines = [l.strip() for l in text.strip().splitlines() if l.strip()]
         if lines and lines[-1] in QUIET_MARKERS:
             return None
-        if isinstance(opener, str) and opener.lstrip().startswith(MACHINE_OPENERS):
-            return None
-        if payload.get("stop_hook_active"):
-            # The reply that answers this guard's own block. Still no id: the seat meant no card. Stay quiet.
-            if state.get("blocked_at") and t - state["blocked_at"] < 600 and not FULL_ID.search(text):
-                _write_state(state_path, {"snoozed_until": t + SNOOZE_S})
-            return None
-        if state.get("snoozed_until", 0) > t:
-            return None
         shorts = short_ids(text)
         mentions = refers_to_a_card(text) and not FULL_ID.search(text)
         if not shorts and not mentions:
+            return None
+        if not read:            # only now: the transcript is read when the reply might be refused
+            opener, _ = _read_turn(payload.get("transcript_path") or "")
+        if isinstance(opener, str) and (opener.lstrip().startswith(MACHINE_OPENERS)
+                                        or opener.strip() == ACK_CONTINUE):
             return None
         conn = _connect(env)
         if conn is None:
@@ -230,14 +270,14 @@ def run(payload, env=None, now=None):
             parts = []
             if shorts:
                 found = []
-                for s in shorts:
-                    for fid, title, status in resolve_short(conn, s):
+                for sh in shorts:
+                    for fid, title, status in resolve_short(conn, sh):
                         found.append(f"  {fid} ({status}) {title}")
                 if found:
                     parts.append("Your reply names a card by its SHORT id, which renders no chip. Use the full id:\n"
                                  + "\n".join(found))
             if mentions:
-                mine = pending_cards(conn, _seat(env))
+                mine = pending_cards(conn, seat_names(_seat(env), env))
                 if mine:
                     parts.append(
                         "Name the card: your reply refers to a card but carries no card id, so there is nothing to "
