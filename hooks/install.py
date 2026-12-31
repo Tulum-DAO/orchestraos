@@ -57,6 +57,7 @@ HOOKS = [
     ("SessionEnd", "", "scripts/lineage_daemon/bus_feeder.py", "py"),
     ("Notification", "", "scripts/lineage_daemon/bus_feeder.py", "py"),
     ("Stop", "", "hooks/write-handoff.sh", "bash"),
+    ("Stop", "", "hooks/card_reply_guard.py", "py"),    # a reply about a card names its full id (the chip)
     ("Stop", "", "hooks/agent-queue-drain.py", "py"),   # LAST on Stop: the digest may block
 ]
 GATE_SCRIPT = "hooks/gate-hook.py"
