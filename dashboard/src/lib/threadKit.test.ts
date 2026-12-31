@@ -125,3 +125,13 @@ test('card chip part 2: a reply carries the cards its turn posted (the server\'s
   assert.equal('cards' in without, false);
   assert.equal('cards' in (agentItem({ kind: 'assistant', key: 'k3', text: 'x', cards: [] } as any) as ThreadMessage), false);
 });
+
+
+test('card chip part 2: the server\'s `cards` survive the client\'s own render list into the thread', () => {
+  const items = [
+    { uuid: 'u1', kind: 'text', role: 'user', text: 'file it', ts: '2026-12-31T10:00:00Z' },
+    { uuid: 'a1', kind: 'text', role: 'assistant', text: 'Filed.', ts: '2026-12-31T10:00:09Z', cards: ['apr_1a2b3c4d_11112222'] },
+  ] as unknown as ChatItem[];
+  const reply = threadMessages(threadFromTranscript(items, 'gm')).find((m) => m.role === 'assistant');
+  assert.deepEqual(reply?.cards, ['apr_1a2b3c4d_11112222']);
+});

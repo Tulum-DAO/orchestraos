@@ -12,15 +12,19 @@ import { testTmpDir } from './testTmp.js';
 const DATA = testTmpDir('turncards-data-');
 mkdirSync(join(DATA, 'state', 'agents'), { recursive: true });
 const db = new Database(join(DATA, 'state', 'tasks.db'));
-db.exec('CREATE TABLE approval_requests (id TEXT PRIMARY KEY, from_agent TEXT, question TEXT, status TEXT, created_at TEXT)');
+db.exec('CREATE TABLE approval_requests (id TEXT PRIMARY KEY, from_agent TEXT, question TEXT, status TEXT, created_at TEXT, evidence TEXT)');
 db.exec('CREATE TABLE questionnaires (id TEXT PRIMARY KEY, from_agent TEXT, title TEXT, status TEXT, created_at TEXT)');
-const add = (table: string, id: string, from: string, at: string) =>
-  db.prepare(`INSERT INTO ${table} VALUES (?, ?, 'q', 'pending', ?)`).run(id, from, at);
+const add = (table: string, id: string, from: string, at: string, evidence: string | null = null) =>
+  table === 'approval_requests'
+    ? db.prepare(`INSERT INTO ${table} VALUES (?, ?, 'q', 'pending', ?, ?)`).run(id, from, at, evidence)
+    : db.prepare(`INSERT INTO ${table} VALUES (?, ?, 'q', 'pending', ?)`).run(id, from, at);
 add('approval_requests', 'apr_00000001_1', 'gm', '2026-12-31T09:00:00.123456+00:00');       // before turn 1
 add('approval_requests', 'apr_00000002_2', 'gm-g57', '2026-12-31T10:00:05.500000+00:00');   // turn 1, own generation
 add('approval_requests', 'apr_00000003_3', 'pm-other', '2026-12-31T10:00:06+00:00');        // turn 1, another seat
 add('questionnaires', 'qnr_00000004_4', 'gm', '2026-12-31T10:00:07+00:00');                 // turn 1, questionnaire
 add('approval_requests', 'apr_00000005_5', 'gm', '2026-12-31T11:00:05+00:00');              // turn 2
+add('approval_requests', 'apr_00000006_6', 'gm', '2026-12-31T11:00:06+00:00',                // a REPUSHED backlog card
+  JSON.stringify({ repush: { seq: 1, at: '2026-12-31T11:00:06Z', first_created_at: '2026-12-01T08:00:00+00:00' } }));
 db.close();
 process.env.ORCHESTRA_DIR = DATA;
 
@@ -33,9 +37,12 @@ const reply = (ts: string, text = 'done') => ({ kind: 'text', role: 'assistant',
 test('the live reader: the seat\'s own cards and questionnaires inside the range, oldest first', () => {
   const f = defaultCardsFor(DATA);
   const from = Date.parse('2026-12-31T10:00:00Z'), to = Date.parse('2026-12-31T11:00:00Z');
-  assert.deepEqual(f('gm', from, to), ['apr_00000002_2', 'qnr_00000004_4']);
-  assert.deepEqual(f('pm-other', from, to), ['apr_00000003_3']);
+  const ids = (rows: { id: string; ms: number }[]) => rows.sort((a, b) => a.ms - b.ms).map((r) => r.id);
+  assert.deepEqual(ids(f('gm', from, to)), ['apr_00000002_2', 'qnr_00000004_4']);
+  assert.deepEqual(ids(f('pm-other', from, to)), ['apr_00000003_3']);
   assert.deepEqual(defaultCardsFor(join(DATA, 'nowhere'))('gm', from, to), []);   // no store: nothing
+  // a repushed card counts at its FIRST time, so it never shows as created in the turn it was repushed in
+  assert.deepEqual(ids(f('gm', Date.parse('2026-12-31T11:00:00Z'), Date.parse('2026-12-31T12:00:00Z'))), ['apr_00000005_5']);
 });
 
 test('each turn\'s closing reply carries only that turn\'s cards', () => {
@@ -53,15 +60,46 @@ test('each turn\'s closing reply carries only that turn\'s cards', () => {
 test('an id the reply already names is left out; at most MAX_TURN_CARDS', () => {
   const many = Array.from({ length: 8 }, (_, i) => `apr_0000000${i}_9${i}`);
   const items = [user('2026-12-31T10:00:00Z'), reply('2026-12-31T10:00:09Z', `see ${many[0]}`)];
-  const out = stampCards(items, 'gm', () => many);
+  const at = Date.parse('2026-12-31T10:00:01Z');
+  const out = stampCards(items, 'gm', () => many.map((id, i) => ({ id, ms: at + i })));
   assert.deepEqual(out[1].cards, many.slice(1, 1 + MAX_TURN_CARDS));
 });
 
-test('mid-turn and queued user lines do not open a turn; a reader that throws leaves the items', () => {
-  const items = [user('2026-12-31T10:00:00Z'), user('2026-12-31T10:00:04Z', { mid_turn: true }),
-    reply('2026-12-31T10:00:09Z')];
-  assert.deepEqual(stampCards(items, 'gm', defaultCardsFor(DATA))[2].cards, ['apr_00000002_2', 'qnr_00000004_4']);
+test('mid-turn, queued and system user lines do not open a turn; a reader that throws leaves the items', () => {
+  // a card lands BETWEEN the opener and each of those lines: if one opened a turn, the card would be lost
+  const fake = () => [{ id: 'apr_0000000a_1', ms: Date.parse('2026-12-31T10:00:02Z') }];
+  for (const extra of [{ mid_turn: true }, { queued: true }, { is_system: true }, { continues_turn: true }]) {
+    const items = [user('2026-12-31T10:00:00Z'), user('2026-12-31T10:00:04Z', extra), reply('2026-12-31T10:00:09Z')];
+    assert.deepEqual(stampCards(items, 'gm', fake)[2].cards, ['apr_0000000a_1'], JSON.stringify(extra));
+  }
+  const items = [user('2026-12-31T10:00:00Z'), reply('2026-12-31T10:00:09Z')];
   assert.deepEqual(stampCards(items, 'gm', () => { throw new Error('x'); }), items);
+});
+
+test('one store read per window, whatever the number of turns', () => {
+  let calls = 0;
+  const items = Array.from({ length: 30 }, (_, i) => [user(`2026-12-31T1${String(i % 10)}:${10 + i}:00Z`),
+    reply(`2026-12-31T1${String(i % 10)}:${10 + i}:09Z`)]).flat();
+  stampCards(items, 'gm', () => { calls++; return []; });
+  assert.equal(calls, 1);
+});
+
+test('the store path follows APPROVAL_DB_PATH and a store created later is read', () => {
+  const alt = join(DATA, 'alt.db');
+  const was = process.env.APPROVAL_DB_PATH;
+  process.env.APPROVAL_DB_PATH = alt;
+  try {
+    const f = defaultCardsFor(DATA);
+    const from = Date.parse('2026-12-31T10:00:00Z'), to = Date.parse('2026-12-31T11:00:00Z');
+    assert.deepEqual(f('gm', from, to), []);                            // not there yet
+    const d = new Database(alt);
+    d.exec('CREATE TABLE approval_requests (id TEXT PRIMARY KEY, from_agent TEXT, created_at TEXT, evidence TEXT)');
+    d.prepare('INSERT INTO approval_requests VALUES (?,?,?,NULL)').run('apr_0000000b_2', 'gm', '2026-12-31T10:30:00+00:00');
+    d.close();
+    assert.deepEqual(f('gm', from, to).map((r) => r.id), ['apr_0000000b_2']);   // read now, no restart
+  } finally {
+    if (was === undefined) delete process.env.APPROVAL_DB_PATH; else process.env.APPROVAL_DB_PATH = was;
+  }
 });
 
 test('the transcript route stamps it on the item and the render node', () => {

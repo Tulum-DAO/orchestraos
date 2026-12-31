@@ -18,8 +18,9 @@ export const MAX_TURN_CARDS = 5;
 const CLOSING_SLACK_MS = 2000;
 const FULL_ID = /\b(?:apr|qnr)_[0-9a-f]{8}_\d{1,8}\b/g;
 
-/** (agentId, fromMs, toMs) -> ids the seat created in [fromMs, toMs), oldest first. */
-export type CardsFor = (agentId: string, fromMs: number, toMs: number) => string[];
+/** (agentId, fromMs, toMs) -> the seat's cards created in [fromMs, toMs) with their creation time, any order.
+ *  Called ONCE per window (the whole window's range); stampCards buckets the rows per turn. */
+export type CardsFor = (agentId: string, fromMs: number, toMs: number) => { id: string; ms: number }[];
 
 export function canonAuthor(name: string): string {
   return String(name || '').replace(/-(?:gen|g)\d+$/, '');
@@ -31,8 +32,9 @@ function tsMs(ts: unknown): number | null {
   return Number.isFinite(ms) ? ms : null;
 }
 
+/** The server's own opener rule (chat-transcript isOpenerItem): a line the seat did not type into a running turn. */
 function opensTurn(it: any): boolean {
-  return it?.kind === 'text' && it.role === 'user' && !it.mid_turn && !it.continues_turn && !it.queued;
+  return it?.kind === 'text' && it.role === 'user' && !it.mid_turn && !it.continues_turn && !it.queued && !it.is_system;
 }
 
 export function stampCards(items: any[], agentId: string, cardsFor: CardsFor): any[] {
@@ -40,7 +42,8 @@ export function stampCards(items: any[], agentId: string, cardsFor: CardsFor): a
     const starts: number[] = [];
     items.forEach((it, i) => { if (opensTurn(it)) starts.push(i); });
     if (!starts.length) return items;
-    const out = items.slice();
+    // Each turn: [its first line, its closing reply + slack), cut at the next turn's first line.
+    const turns: { closing: number; from: number; to: number }[] = [];
     starts.forEach((s, k) => {
       const end = k + 1 < starts.length ? starts[k + 1] : items.length;
       const from = tsMs(items[s]?.ts);
@@ -57,46 +60,69 @@ export function stampCards(items: any[], agentId: string, cardsFor: CardsFor): a
       const nextMs = k + 1 < starts.length ? tsMs(items[end]?.ts) : null;
       const to = Math.min(closingMs === null ? Number.POSITIVE_INFINITY : closingMs + CLOSING_SLACK_MS,
                           nextMs === null ? Number.POSITIVE_INFINITY : nextMs);
-      if (!Number.isFinite(to)) return;
-      let ids: string[];
-      try { ids = cardsFor(agentId, from, to); } catch { return; }
-      const named = new Set(String(items[closing].text || '').match(FULL_ID) || []);
-      const cards = ids.filter((id) => !named.has(id)).slice(0, MAX_TURN_CARDS);
-      if (cards.length) out[closing] = { ...items[closing], cards };
+      if (Number.isFinite(to)) turns.push({ closing, from, to });
     });
+    if (!turns.length) return items;
+    let rows: { id: string; ms: number }[];
+    try {
+      rows = cardsFor(agentId, Math.min(...turns.map((t) => t.from)), Math.max(...turns.map((t) => t.to)));
+    } catch { return items; }
+    if (!rows.length) return items;
+    const out = items.slice();
+    for (const t of turns) {
+      const named = new Set(String(items[t.closing].text || '').match(FULL_ID) || []);
+      const cards = rows.filter((r) => r.ms >= t.from && r.ms < t.to && !named.has(r.id))
+        .sort((a, b) => a.ms - b.ms).slice(0, MAX_TURN_CARDS).map((r) => r.id);
+      if (cards.length) out[t.closing] = { ...items[t.closing], cards };
+    }
     return out;
   } catch {
     return items;
   }
 }
 
-/** The live reader: the approvals store's cards and questionnaires, read-only, one handle per data dir. */
+/** When a card was first asked: a repush rewrites created_at to now, so a repushed backlog card keeps its first
+ *  time (evidence.repush.first_created_at) and never shows as "created this turn". */
+function firstCreated(createdAt: string, evidence: unknown): number | null {
+  try {
+    const ev = typeof evidence === 'string' && evidence ? JSON.parse(evidence) : null;
+    const first = ev && typeof ev === 'object' && ev.repush && typeof ev.repush === 'object' ? ev.repush.first_created_at : null;
+    if (typeof first === 'string' && first) return tsMs(first);
+  } catch { /* not JSON: the row's own time */ }
+  return tsMs(createdAt);
+}
+
+/** The live reader: the approvals store's cards and questionnaires, read-only. The store is opened per call (one
+ *  call per window), so a store created or recovered after the API started is read as it is now. The path is the
+ *  approvals store's own (APPROVAL_DB_PATH, else <data>/state/tasks.db). */
 export function defaultCardsFor(dataDir: string): CardsFor {
-  let db: Database.Database | null = null;
-  let tried = false;
   return (agentId, fromMs, toMs) => {
-    if (!tried) {
-      tried = true;
-      const path = join(dataDir, 'state', 'tasks.db');
-      if (existsSync(path)) {
-        try { db = new Database(path, { readonly: true, fileMustExist: true }); } catch { db = null; }
+    const path = process.env.APPROVAL_DB_PATH || join(dataDir, 'state', 'tasks.db');
+    if (!existsSync(path)) return [];
+    let db: Database.Database | null = null;
+    try {
+      db = new Database(path, { readonly: true, fileMustExist: true });
+      // A coarse string bound first (stored stamps are ISO, some with microseconds and +00:00), exact below.
+      const since = new Date(fromMs - 2000).toISOString().slice(0, 19);
+      const me = canonAuthor(agentId);
+      const out: { id: string; ms: number }[] = [];
+      for (const [table, ev] of [['approval_requests', 'evidence'], ['questionnaires', 'NULL']]) {
+        let rows: any[] = [];
+        try {
+          rows = db.prepare(`SELECT id, from_agent, created_at, ${ev} AS evidence FROM ${table} WHERE created_at >= ?`)
+            .all(since) as any[];
+        } catch { /* the table (or column) is absent on this install */ }
+        for (const r of rows) {
+          if (canonAuthor(r.from_agent) !== me) continue;
+          const ms = firstCreated(r.created_at, r.evidence);
+          if (ms !== null && ms >= fromMs && ms < toMs) out.push({ id: r.id, ms });
+        }
       }
+      return out;
+    } catch {
+      return [];
+    } finally {
+      try { db?.close(); } catch { /* closed */ }
     }
-    if (!db) return [];
-    // A coarse string bound first (stored stamps are ISO, some with microseconds and +00:00), exact below.
-    const since = new Date(fromMs - 2000).toISOString().slice(0, 19);
-    const me = canonAuthor(agentId);
-    const rows: { id: string; from_agent: string; created_at: string }[] = [];
-    for (const table of ['approval_requests', 'questionnaires']) {
-      try {
-        rows.push(...(db.prepare(`SELECT id, from_agent, created_at FROM ${table} WHERE created_at >= ? LIMIT 200`)
-          .all(since) as any[]));
-      } catch { /* the table is absent on this install */ }
-    }
-    return rows
-      .map((r) => ({ id: r.id, ms: tsMs(r.created_at), mine: canonAuthor(r.from_agent) === me }))
-      .filter((r) => r.mine && r.ms !== null && r.ms >= fromMs && r.ms < toMs)
-      .sort((a, b) => (a.ms as number) - (b.ms as number))
-      .map((r) => r.id);
   };
 }

@@ -34,7 +34,7 @@ def _guard():
 def _turns(path, since):
     """(opener, final reply, ts) for each main-chain turn in a transcript whose opener is at or after `since`."""
     g = _guard_mod
-    opener, last, ts = None, None, None
+    opener, last, ts, first = None, None, None, True
     out = []
     try:
         fh = open(path, errors="ignore")
@@ -49,16 +49,21 @@ def _turns(path, since):
             if not isinstance(d, dict) or d.get("isSidechain"):
                 continue
             m = d.get("message") or {}
-            if d.get("type") == "user" and m.get("role") == "user" and isinstance(m.get("content"), str):
+            c = m.get("content")
+            # A typed line, or a message with attachments (a list holding text and no tool result), opens a turn.
+            if isinstance(c, list) and not any(isinstance(b, dict) and b.get("type") == "tool_result" for b in c):
+                c = "\n".join(b.get("text", "") for b in c if isinstance(b, dict) and b.get("type") == "text") or None
+            if d.get("type") == "user" and m.get("role") == "user" and isinstance(c, str):
                 if opener is not None and last:
-                    out.append((opener, last, ts))
-                opener, last, ts = m["content"], None, d.get("timestamp")
+                    out.append((opener, last, ts, first))
+                first = opener is None and not out
+                opener, last, ts = c, None, d.get("timestamp")
             elif d.get("type") == "assistant":
                 t = g._text_of(m)
                 if t.strip():
                     last = t
     if opener is not None and last:
-        out.append((opener, last, ts))
+        out.append((opener, last, ts, first))
     return [t for t in out if str(t[2] or "") >= since]
 
 
@@ -70,11 +75,12 @@ def misses(projects_dir, hours, now=None):
     for path in sorted(glob.glob(os.path.join(projects_dir, "*", "*.jsonl"))):
         if os.path.getmtime(path) < t - hours * 3600:
             continue
-        for opener, reply, ts in _turns(path, since):
+        for opener, reply, ts, first in _turns(path, since):
             o = opener.lstrip()
-            # mail, hook feedback, system wrappers, and a headless brief ("You are ...": a review or a spawn's init)
-            if (o.startswith(g.MACHINE_OPENERS) or o.strip() == g.ACK_CONTINUE
-                    or o.startswith(("<", "Stop hook", "You are "))):
+            # mail, hook feedback, system wrappers, and a headless brief (the session's FIRST line "You are ...": a
+            # review or a spawn's init; the same words later in a chat are the operator's)
+            if (o.startswith(g.MACHINE_OPENERS) or o.strip() == g.ACK_CONTINUE or o.startswith(("<", "Stop hook"))
+                    or (first and o.startswith("You are "))):
                 continue
             if reply.lstrip().startswith(("{", "[{")):
                 continue
@@ -113,9 +119,12 @@ def main(argv=None):
         body = os.path.join(os.environ.get("TMPDIR", "/tmp"), f"card-tripwire-{os.getpid()}.txt")
         with open(body, "w") as fh:
             fh.write(text + "\n")
-        subprocess.run([sys.executable, os.path.join(ROOT, "msg_store.py"), "send", "--from", a.sender, "--to", a.alarm_to,
-                        "--type", "status", "--priority", "low", "--subject", text.splitlines()[0],
-                        "--body-file", body], check=False)
+        try:
+            subprocess.run([sys.executable, os.path.join(ROOT, "msg_store.py"), "send", "--from", a.sender,
+                            "--to", a.alarm_to, "--type", "status", "--priority", "low",
+                            "--subject", text.splitlines()[0], "--body-file", body], check=False)
+        finally:
+            os.unlink(body)
     return 0
 
 

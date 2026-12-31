@@ -328,6 +328,11 @@ export class TranscriptTailer {
       for (let i = prevCount - 1; !restated && i >= Math.max(0, -shift); i--) {
         if (this.items[i]?.fold !== env.items[i + shift]?.fold) restated = true;
       }
+      // `cards` (lib/turnCards.ts) moves to a turn's new closing reply when a later reply lands, and a card posted
+      // just after a sent reply joins it: a sent item whose cards changed is re-sent, like `fold`.
+      for (let i = prevCount - 1; !restated && i >= Math.max(0, -shift); i--) {
+        if (JSON.stringify(this.items[i]?.cards) !== JSON.stringify(env.items[i + shift]?.cards)) restated = true;
+      }
     }
     if (insertedBeforeTail) restated = true;
     if (!rotated && path === this.path && prevCount > 0 && rsig !== this.rulesSig) restated = true;

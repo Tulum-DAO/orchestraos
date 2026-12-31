@@ -108,8 +108,23 @@ def _canon(name):
     return re.sub(r"-gen\d+$", "", (name or "").strip())
 
 
+#: At most this many notice jobs run at once (the gateway runs the same job on ONE worker); a busier burst is
+#: skipped and logged, never queued without bound. Each job imports watch_gateway and scans a day of transcripts.
+CARD_NOTICE_SLOTS = 2
 _CARD_NOTICE_CODE = (
-    "import contextlib, json, sys; sys.path.insert(0, sys.argv[1]); k = json.loads(sys.argv[2])\n"
+    "import contextlib, fcntl, json, logging, os, sys\n"
+    "sys.path.insert(0, sys.argv[1]); k = json.loads(sys.argv[2]); slots = sys.argv[3]\n"
+    "logging.basicConfig(level=logging.INFO, format='%(asctime)s %(message)s')\n"
+    "os.makedirs(slots, exist_ok=True)\n"
+    "held = None\n"
+    "for n in range(int(sys.argv[4])):\n"
+    "    fh = open(os.path.join(slots, f'slot-{n}.lock'), 'w')\n"
+    "    try:\n"
+    "        fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB); held = fh; break\n"
+    "    except OSError:\n"
+    "        fh.close()\n"
+    "if held is None:\n"
+    "    logging.info(f\"[card-chat-notice] card={k['card_id']} skipped: every slot busy\"); sys.exit(0)\n"
     "with contextlib.redirect_stdout(sys.stderr):\n"
     "    import watch_gateway as G\n"
     "G._card_chat_notice_job(k.pop('card_id'), k.pop('chat'), **k)\n")
@@ -117,9 +132,15 @@ _CARD_NOTICE_CODE = (
 
 def _spawn_card_notice(card_id, chat, *, answer=None, option_n=None, text=False):
     """Start watch_gateway._card_chat_notice_job (#988) in a detached child: the 24 h transcript scan never holds
-    the answer. Never raises. APPROVAL_CARD_NOTICE_LOG (tests) records the job's arguments instead of running it."""
+    the answer. At most CARD_NOTICE_SLOTS at once (a slot lock); the child logs to <data>/logs/card-chat-notice.log.
+    Never raises. APPROVAL_CARD_NOTICE_LOG (tests) records the job's arguments instead of running it."""
     kw = {"card_id": card_id, "chat": chat, "answer": answer, "option_n": option_n, "text": bool(text)}
     try:
+        if str(card_id).startswith("qnr_"):      # a questionnaire's author is in its own store (the gateway passes it)
+            try:
+                kw["author"] = (_qstore().get(card_id) or {}).get("from_agent") or None
+            except Exception:  # noqa: BLE001 -- the job falls back to its own lookup
+                pass
         log = os.environ.get("APPROVAL_CARD_NOTICE_LOG")
         if log:
             with open(log, "a") as fh:
@@ -128,9 +149,13 @@ def _spawn_card_notice(card_id, chat, *, answer=None, option_n=None, text=False)
         if os.environ.get("PYTEST_CURRENT_TEST"):     # a test never starts the real job (it reads live transcripts)
             return
         import subprocess
-        subprocess.Popen([sys.executable, "-c", _CARD_NOTICE_CODE, os.path.dirname(os.path.abspath(__file__)),
-                          json.dumps(kw)], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                         stderr=subprocess.DEVNULL, start_new_session=True)
+        from approval_config import orchestra_dir
+        data = str(orchestra_dir())
+        os.makedirs(os.path.join(data, "logs"), exist_ok=True)
+        with open(os.path.join(data, "logs", "card-chat-notice.log"), "a") as err:
+            subprocess.Popen([sys.executable, "-c", _CARD_NOTICE_CODE, os.path.dirname(os.path.abspath(__file__)),
+                              json.dumps(kw), os.path.join(data, "state", "card-notice"), str(CARD_NOTICE_SLOTS)],
+                             stdin=subprocess.DEVNULL, stdout=err, stderr=err, start_new_session=True)
     except Exception as e:  # noqa: BLE001 -- the answer stands whatever happens here
         print(f"[approval] card notice not started: {type(e).__name__}", file=sys.stderr)
 
