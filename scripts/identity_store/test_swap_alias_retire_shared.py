@@ -69,3 +69,79 @@ def test_swap_no_alias_row_is_noop(tmp_path):
     assert c.execute("SELECT g.generation FROM canonical c JOIN generations g "
                      "ON g.id=c.generation_id WHERE c.root='seat'").fetchone()["generation"] == 2
     c.close()
+
+
+# --- roster fix (a) (gm msg_3f860a5c): the swap retires the alias's DOCUMENTS too ---------------
+# The green's boot wrote agent-sessions.json + registry.json docs under `<root>-g<N>`, status 'online'
+# and the promoted seat's own sid. Served verbatim, they read as a second online seat on that sid.
+
+import json  # noqa: E402
+
+
+def _doc(c, file, kind, key):
+    row = c.execute("SELECT payload_json FROM source_records WHERE file=? AND kind=? AND key=?",
+                    (file, kind, key)).fetchone()
+    return json.loads(row["payload_json"]) if row else None
+
+
+def _seed_alias_docs(c, alias="seat-g2", sid="green"):
+    sess = {"session_id": sid, "name": alias, "tmux_session": alias, "lineage_root": "seat",
+            "status": "online"}
+    reg = {"name": alias, "lineage_root": alias, "session_id": sid, "status": "online",
+           "cwd": "/w", "generation": 1}
+    other = {"session_id": "x", "name": "other-g2", "lineage_root": "other", "status": "online"}
+    for file, kind, key, rec in (("agent-sessions.json", "session", alias, sess),
+                                 ("registry.json", "agent", alias, reg),
+                                 ("agent-sessions.json", "session", "other-g2", other),
+                                 ("agent-sessions.json", "session", "seat-g3", dict(sess, name="seat-g3"))):
+        c.execute("INSERT INTO source_records (file, kind, key, ordinal, payload_json) VALUES (?,?,?,0,?)",
+                  (file, kind, key, json.dumps(rec)))
+    c.commit()
+    return sess, reg
+
+
+def test_swap_retires_the_alias_session_and_registry_docs_in_place(tmp_path):
+    dbp = os.path.join(tmp_path, "orchestra-registry.db")
+    c, blue, _ = _seed_with_alias(dbp)
+    sess, reg = _seed_alias_docs(c)
+    orchestra_db.execute_swap(
+        c, "seat", {"generation": 2, "session_id": "green", "model": "m"},
+        blue_generation_id=blue, now="2026-12-31T12:00:00Z")
+    for file, kind, before in (("agent-sessions.json", "session", sess), ("registry.json", "agent", reg)):
+        after = _doc(c, file, kind, "seat-g2")
+        assert after["status"] == "retired" and after["retired_at"] == "2026-12-31T12:00:00Z"
+        # every other field kept: lineage_root still routes mail sent to the alias name
+        assert {k: v for k, v in after.items() if k not in ("status", "retired_at")} == \
+            {k: v for k, v in before.items() if k != "status"}
+    # only THIS swap's alias: another lineage's alias and a later generation's alias are untouched
+    assert _doc(c, "agent-sessions.json", "session", "other-g2")["status"] == "online"
+    assert _doc(c, "agent-sessions.json", "session", "seat-g3")["status"] == "online"
+    c.close()
+
+
+def test_alias_docs_retire_even_when_the_canonical_alias_row_is_already_gone(tmp_path):
+    """The sync promote path can drop the alias canonical row before execute_swap: its docs still retire."""
+    dbp = os.path.join(tmp_path, "orchestra-registry.db")
+    c, blue, _ = _seed_with_alias(dbp)
+    c.execute("DELETE FROM canonical WHERE root='seat-g2'")
+    c.commit()
+    _seed_alias_docs(c)
+    orchestra_db.execute_swap(
+        c, "seat", {"generation": 2, "session_id": "green", "model": "m"},
+        blue_generation_id=blue)
+    assert _doc(c, "agent-sessions.json", "session", "seat-g2")["status"] == "retired"
+    c.close()
+
+
+def test_a_failed_swap_leaves_the_alias_docs_online(tmp_path):
+    dbp = os.path.join(tmp_path, "orchestra-registry.db")
+    c, blue, _ = _seed_with_alias(dbp)
+    _seed_alias_docs(c)
+    try:
+        orchestra_db.execute_swap(
+            c, "seat", {"generation": 2, "session_id": "green", "model": "m"},
+            blue_generation_id=blue, _fail_after=4)
+    except RuntimeError:
+        pass
+    assert _doc(c, "agent-sessions.json", "session", "seat-g2")["status"] == "online"
+    c.close()
