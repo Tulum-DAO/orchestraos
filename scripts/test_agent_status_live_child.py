@@ -167,3 +167,45 @@ def test_g105_future_or_junk_stamps_are_never_live(iso, monkeypatch):
 def test_g105_a_transcript_dated_in_the_future_is_not_live(iso, monkeypatch):
     _frozen(iso, monkeypatch, transcript=_transcript(iso, finished=False, age_s=-3600))
     assert A.get_agent_status("tgt")["state"] == "stalled"
+
+
+def test_r1_1005_an_agents_entry_never_counts_without_a_session_id(iso, monkeypatch):
+    """A hook event and an agents.json entry that both lack session_id (an older hook) are not 'the same session'."""
+    _frozen(iso, monkeypatch)
+    ev = json.loads((iso / "ev" / "7.json").read_text())
+    ev.pop("session_id")
+    (iso / "ev" / "7.json").write_text(json.dumps(ev))
+    entry = _e("Bash", 5, event="PostToolUse")
+    entry.pop("session_id")
+    _agents(iso, {"anon": entry})
+    assert A.get_agent_status("tgt")["state"] == "stalled"
+
+
+def test_r1_1005_the_freshest_live_transcript_is_the_one_reported(iso, monkeypatch):
+    t = _transcript(iso, finished=False, age_s=200)
+    sub = iso / "proj" / "sid" / "subagents"
+    newer = sub / "agent-bbbbbbbbbbbb.jsonl"
+    newer.write_text((sub / "agent-a22dc3cba842.jsonl").read_text())
+    os.utime(newer, (time.time() - 20, time.time() - 20))
+    real_scandir = os.scandir
+
+    class _OldestFirst:                     # list the older live child first, whatever the filesystem order
+        def __init__(self, path):
+            self._it = real_scandir(path)
+            self._items = sorted(self._it, key=lambda e: e.stat().st_mtime)
+        def __enter__(self):
+            return iter(self._items)
+        def __exit__(self, *a):
+            self._it.close()
+    monkeypatch.setattr(A.os, "scandir", _OldestFirst)
+    _frozen(iso, monkeypatch, transcript=t)
+    r = A.get_agent_status("tgt")
+    assert r["waiting_on_child"]["agent_id"] == "bbbbbbbbbbbb" and 0 <= r["waiting_on_child"]["age_s"] <= 25
+
+
+def test_r1_1005_a_stamp_a_little_ahead_never_reports_a_negative_age(iso, monkeypatch):
+    t = _transcript(iso, finished=False)
+    f = iso / "proj" / "sid" / "subagents" / "agent-a22dc3cba842.jsonl"
+    os.utime(f, (time.time() + 3, time.time() + 3))       # within CHILD_FUTURE_SKEW_S: live, age 0
+    _frozen(iso, monkeypatch, transcript=t)
+    assert A.get_agent_status("tgt")["waiting_on_child"]["age_s"] == 0

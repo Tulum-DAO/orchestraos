@@ -68,7 +68,7 @@ CHILD_OPEN_TOOL_S = 300      # a subagent tool call opened (PreToolUse) and not 
 CHILD_TRANSCRIPT_S = 300     # an unfinished subagent transcript written this recently: still working
 # 300 s, not 1800 / the gateway's 15 min (gm msg_9a843d86): a call whose PostToolUse never fires (hook-blocked,
 # harness-internal agents) held a phantom live child for 30 min (pane %1182: no transcript, one open
-# ScheduleWakeup). Same evidence the rotation gate uses (lineage_daemon/wal/work_in_progress.live_children).
+# ScheduleWakeup). The fleet's rotation gate reads a live child from the same evidence.
 CHILD_FUTURE_SKEW_S = 5      # a stamp may lead `now` by this much; further ahead (or inf/nan) is never live
 HOOK_WAITING_TTL_S = 900     # hook "waiting_permission" trusted this long
 STALL_S = 600                # working + unchanged screen + no hook events -> stalled
@@ -1767,17 +1767,18 @@ def _live_child(hook: dict | None, now: float) -> dict | None:
             with open(os.path.join(EVENTS_DIR, pane.lstrip('%') + '.agents.json')) as f:
                 agents = json.load(f)
             best = None
+            sid = hook.get('session_id')
             for aid, e in (agents.items() if isinstance(agents, dict) else ()):
                 if aid == 'main' or not isinstance(e, dict):
                     continue
                 # this session's children only (a reused pane), active events only
-                if e.get('session_id') != hook.get('session_id') or e.get('state') != 'working':
+                if not sid or e.get('session_id') != sid or e.get('state') != 'working':
                     continue
                 opened = [t for t in (e.get('open') or {}).values() if isinstance(t, (int, float))]
                 live = _recent(now, e.get('ts') or 0, CHILD_LIVE_S) or any(_recent(now, t, CHILD_OPEN_TOOL_S) for t in opened)
                 if not live:
                     continue
-                age = now - float(e.get('ts') or 0) if _recent(now, e.get('ts') or 0, float('inf')) else 0.0
+                age = max(0.0, now - float(e.get('ts') or 0)) if _recent(now, e.get('ts') or 0, float('inf')) else 0.0
                 if best is None or age < best['age_s']:
                     best = {'agent_id': aid, 'tool': e.get('tool') or '', 'age_s': int(age), 'source': 'hook'}
             if best:
@@ -1790,14 +1791,19 @@ def _live_child(hook: dict | None, now: float) -> dict | None:
     try:
         from subagent_files import subagent_finished
         sub = os.path.join(tp[:-len('.jsonl')], 'subagents')
+        best, best_mtime = None, None
         with os.scandir(sub) as it:
             for e in it:
                 if not (e.name.startswith('agent-') and e.name.endswith('.jsonl')):
                     continue
-                age = now - e.stat().st_mtime
-                if _recent(now, e.stat().st_mtime, CHILD_TRANSCRIPT_S) and not subagent_finished(e.path):
-                    return {'agent_id': e.name[len('agent-'):-len('.jsonl')], 'tool': '',
-                            'age_s': int(age), 'source': 'transcript'}
+                mtime = e.stat().st_mtime
+                if not _recent(now, mtime, CHILD_TRANSCRIPT_S) or (best_mtime is not None and mtime <= best_mtime):
+                    continue
+                if not subagent_finished(e.path):          # the freshest live child, not the first listed
+                    best_mtime = mtime
+                    best = {'agent_id': e.name[len('agent-'):-len('.jsonl')], 'tool': '',
+                            'age_s': max(0, int(now - mtime)), 'source': 'transcript'}
+        return best
     except Exception:  # noqa: BLE001 -- a status read must never fail on a child file
         pass
     return None
