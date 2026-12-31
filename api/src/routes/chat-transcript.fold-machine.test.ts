@@ -334,3 +334,97 @@ test("his relayed words or mailed card answer queued mid-turn open their own tur
   assert.equal(foldOf(env.items, 'Yes, the site is up.'), null);
   assert.equal(foldOf(env.items, 'Merged as you chose.'), null);
 });
+
+// gm msg_9ef8c753 (12-31, ios-watch-dev's measurement on gm's live route): a seat's mail typed into gm's pane while gm
+// answered Shaw (logged as a queued_command) opened a machine turn of its own in tagAudience, so gm's reply to Shaw was
+// tagged audience=agent and iOS drew a later empty quiet reply as the turn's answer. Same shape, neutral words.
+test("a seat's mail queued mid-turn keeps the operator's reply in his turn: audience user, his exchange", () => {
+  const env = normalizeTranscript([
+    user('p1', 0, 'can I ask any agent about any card?'), tool('p2', 2),
+    queuedLine('q3', 4, mail('peer-dev', 're: chip order superseded')), tool('p4', 6), tool('p5', 8),
+    said('p6', 10, 'Yes, and I have added that.'),
+    user('m1', 20, mail('peer-dev', 're: chip addendum')), tool('m2', 21), said('m3', 22, Q('')),
+  ], 'gm', 'sid', 500, false, true);
+  const reply = env.items.find((i: any) => i.kind === 'text' && i.role === 'assistant' && i.text === 'Yes, and I have added that.');
+  assert.ok(reply, 'the reply is in the log');
+  assert.equal(reply.audience, 'user', 'his reply is drawn, not folded into the strip');
+  assert.equal(reply.exchange, 'p1', 'it answers his message');
+  assert.equal(reply.fold ?? null, null);
+  const queued = env.items.find((i: any) => i.kind === 'text' && i.role === 'user' && /chip order superseded/.test(String(i.text)));
+  assert.ok(queued, 'the mail line is in the log');
+  assert.equal(queued.exchange, 'p1', "the mail line sits in his turn's strip");
+  assert.equal(queued.continues_turn, true, 'stamped, so readers that count turns after settling split here too');
+  const later = env.items.find((i: any) => i.kind === 'text' && i.role === 'user' && /chip addendum/.test(String(i.text)));
+  assert.equal(later.continues_turn, undefined, 'mail at an idle prompt still opens its own turn');
+  const rendered = env.render_items.find((i: any) => i.text === 'Yes, and I have added that.');
+  assert.ok(rendered && rendered.audience === 'user', 'render_items agree');
+});
+
+test("his words queued mid-turn still open his own turn (control for the rule above)", () => {
+  const env = normalizeTranscript([
+    user('p1', 0, 'first ask'), tool('p2', 2),
+    queuedLine('q3', 4, 'and a second thing'), tool('p4', 6), said('p5', 8, 'Both done.'),
+  ], 'gm', 'sid', 500, false, true);
+  const reply = env.items.find((i: any) => i.kind === 'text' && i.role === 'assistant' && i.text === 'Both done.');
+  assert.equal(reply.audience, 'user');
+  assert.equal(reply.exchange, 'q3', 'the reply answers his newest message');
+});
+
+test('every queued wake continues his turn, rotation too: his answer after it stays his (review r2 on #1004)', () => {
+  const PROMOTE = "[MSG from identity-store | critical] (sent 0m ago) [PROMOTE] you are canonical — Read /tmp/agent-msg-msg_p1.md and act on it.";
+  for (const wake of ['bg-beat -> gm: rotation ready', PROMOTE, 'ingest your hydrate digest, then hold',
+    '[LINEAGE RESUME] pick up where the last session left off']) {
+    const env = normalizeTranscript([
+      user('p1', 0, 'how is the build?'), tool('p2', 1),
+      queuedLine('q3', 2, wake), tool('p4', 3), said('p5', 4, 'The build is green.'),
+    ], 'gm', 'sid', 500, false, true);
+    const reply = env.items.find((i: any) => i.kind === 'text' && i.role === 'assistant' && i.text === 'The build is green.');
+    assert.ok(reply, wake);
+    assert.equal(reply.audience, 'user', `his answer after a queued "${wake.slice(0, 20)}" is drawn as his`);
+    assert.equal(reply.exchange, 'p1', wake);
+    assert.equal(reply.fold ?? null, null, wake);
+  }
+});
+
+test('a queued beat at the very start of a log opens nothing: no exchange, his first message opens the first turn', () => {
+  // Review r2 on #1004: the stamp ran after the leading strip, so a typed beat (openerKind 'person') at a log's or a
+  // chunk's head opened a turn and took its own uuid as the exchange.
+  const env = normalizeTranscript([
+    queuedLine('q0', 0, 'bg-beat -> gm: re: hello'), tool('t1', 1), said('t2', 2, Q('Noted.')),
+    user('p1', 10, 'hi'), said('p2', 11, 'Hello.'),
+  ], 'gm', 'sid', 500, false, true);
+  const q0 = env.items.find((i: any) => i.uuid === 'q0');
+  assert.ok(q0, 'the beat line is in the log (emptied)');
+  assert.equal(q0.continues_turn, true);
+  assert.equal(q0.exchange, undefined, 'it took no exchange of its own');
+  const noted = env.items.find((i: any) => i.kind === 'text' && i.role === 'assistant' && i.text === 'Noted.');
+  assert.ok(noted);
+  assert.equal(noted.audience, 'agent', 'before any turn: the strip');
+  const hello = env.items.find((i: any) => i.kind === 'text' && i.role === 'assistant' && i.text === 'Hello.');
+  assert.equal(hello.audience, 'user');
+  assert.equal(hello.exchange, 'p1');
+});
+
+test('a seat mail queued inside a hidden rotation turn stays hidden with it (review r3 on #1004)', () => {
+  // hideWakes ended the drop at any queued line; the line now continues the rotation turn, so its tail came back and
+  // every reader but tagAudience counted it in the turn before (his): the away card read the mail's answer as his.
+  const env = normalizeTranscript([
+    user('p1', 0, 'how is the build?'), said('p2', 1, 'The build is green.'),
+    user('l1', 10, '[LINEAGE ASSIST] help the successor with its readback'), tool('l2', 11),
+    queuedLine('q3', 12, mail('peer-dev', 're: readback')), tool('l4', 13), said('l5', 14, 'Handled the mail.'),
+  ], 'gm', 'sid', 500, false, true);
+  const texts = env.items.filter((i: any) => i.kind === 'text').map((i: any) => i.text);
+  assert.ok(!texts.includes('Handled the mail.'), 'the hidden turn stays hidden, tail included');
+  const green = env.items.find((i: any) => i.kind === 'text' && i.text === 'The build is green.');
+  assert.equal(green.audience, 'user');
+});
+
+test('render_items carry continues_turn on the user node, so a client splitting them can honour it', () => {
+  const env = normalizeTranscript([
+    user('p1', 0, 'can I ask any agent about any card?'), tool('p2', 2),
+    queuedLine('q3', 4, mail('peer-dev', 're: chip order superseded')), said('p6', 10, 'Yes.'),
+  ], 'gm', 'sid', 500, false, true);
+  const node = env.render_items.find((n: any) => n.kind === 'user' && /chip order superseded/.test(String(n.text)));
+  assert.ok(node, 'the mail line is a render node');
+  assert.equal(node.continues_turn, true);
+});

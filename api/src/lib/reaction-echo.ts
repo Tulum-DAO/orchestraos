@@ -54,8 +54,9 @@ export function stripReactionEchoes(items: any[], agentId: string, reacted: Reac
   let changed = false;
   const out = items.map((it) => {
     if (it?.kind === 'text' && it.role === 'user') {
-      if (!it.mid_turn) { personTurn = operatorWords(it); answered = personTurn ? (it.ref ?? null) : null; }
-      else if (personTurn && operatorWords(it)) answered = it.ref ?? answered;    // a message sent mid-turn
+      // A seat's mail typed in mid-turn (continues_turn, lib/audience.ts) stays inside his turn.
+      if (!it.mid_turn && it.continues_turn !== true) { personTurn = operatorWords(it); answered = personTurn ? (it.ref ?? null) : null; }
+      else if (personTurn && operatorWords(it) && String(it.text ?? '').trim() && !it.wake) answered = it.ref ?? answered;    // a message sent mid-turn (never an emptied wake line)
       return it;
     }
     if (!personTurn || !answered || it?.kind !== 'text' || it.role !== 'assistant' || typeof it.text !== 'string') return it;

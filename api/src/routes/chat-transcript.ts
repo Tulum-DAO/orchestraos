@@ -1015,7 +1015,8 @@ const isDrainedOpener = (it: any): boolean => isPersonOpener(it) && !it.queued &
 /** A turn opener the audience pass opened an exchange on (its own exchange): what a chunk needs below a page for its
  *  tags to be the whole log's. Read from the tag, not the text: a wake's line is emptied after tagging (hideWakes), and
  *  an emptied queue digest would read as a person's words. */
-const anchorsExchange = (it: any): boolean => isTurnOpener(it) && !!it.uuid && it.exchange === String(it.uuid);
+const anchorsExchange = (it: any): boolean => isTurnOpener(it) && it.continues_turn !== true && !!it.uuid
+  && it.exchange === String(it.uuid);
 
 function segmentView(agentId: string, seg: Segment, range: Range = 'whole'): SegmentView | null {
   const path = seg.file();
@@ -2067,6 +2068,8 @@ export function buildRenderItems(items: any[]): any[] {
         if (it.is_system) node.is_system = true;
         if (it.queued) node.queued = true;
         if (it.machine) node.machine = it.machine;
+        if (it.mid_turn) node.mid_turn = true;
+        if (it.continues_turn) node.continues_turn = true;    // a client splitting render_items into turns honours it
         if (it.via) node.via = it.via;
         if (it.ts !== undefined) node.ts = it.ts;
         node.key = key;
@@ -2425,7 +2428,27 @@ function finishLogItems(items: any[], atStart = true, dedupeQueued = false): any
   const dir = dataDir();
   const callsAt = callJournalsSig(dir);
   const asked = relayAsks(splitPromoteEnvelopes(items));
-  return refinishOnCalls(foldMachineTurns(hideWakes(tagAudience(enrichItems(asked, atStart)))), !!(asked as any)[PENDING], dir, callsAt);
+  return refinishOnCalls(foldMachineTurns(hideWakes(tagAudience(enrichItems(asked, atStart), queuedContinuesTurn))), !!(asked as any)[PENDING], dir, callsAt);
+}
+
+/** A line typed in while the agent was mid-turn (a queued_command) that continues the turn it landed in instead of
+ *  opening one: a seat's mail (forwarded or not), any wake, any machine line. Never a person's words, his slash
+ *  command, his card answer or mail carrying his words: those open their own turn. The rule foldMachineTurns folds by,
+ *  read before hideWakes marks the wakes, so tagAudience keeps the operator's reply in his turn when mail lands in it
+ *  (gm msg_9ef8c753: a relay mail queued into gm's turn tagged gm's reply to him audience=agent).
+ *  ONE RULE for every reader (review r2 on #1004): a queued ROTATION wake continues the turn too. hideWakes drops its
+ *  line and keeps what follows, so the fold, the away card and the web see no opener there; opening one in tagAudience
+ *  alone split the readers and tagged his later answer agent. The cost, accepted: a reply the agent writes to that
+ *  notice inside his turn is drawn with his turn's replies (a promote wake reaches an idle green; a retired blue's
+ *  answer is usually the quiet marker, removed). A rotation line any sender's mail carries counts as rotation, his
+ *  included, as in hideWakes. */
+export function queuedContinuesTurn(op: any): boolean {
+  if (!op?.queued) return false;                   // the fold's own test has no is_system exception either
+  const t = String(op.text ?? '').trimStart();
+  const wake = wakeKind(t);
+  if (wake === 'rotation') return true;
+  if (mailSender(t) === null && wake !== null) return true;
+  return opensFoldableTurn(op);
 }
 
 /**
@@ -2604,6 +2627,9 @@ export function hideWakes(items: any[]): any[] {
       // A wake typed in while the agent was mid-turn (a queued_command) did not start what follows it: the turn it
       // landed in goes on. Only its own line is taken out.
       if (it.queued) {
+        // A machine line queued inside a hidden rotation turn stays hidden with it: it continues that turn
+        // (continues_turn), so ending the drop here brought the turn's tail back as the turn before (review r3, #1004).
+        if (dropping && it.continues_turn === true) continue;
         dropping = false;
         if (k === 'rotation') continue;
         out.push(k === 'beat' ? beatLine(it) : it);
@@ -3074,7 +3100,8 @@ export function readInterruptedTurns(agentId: string, root?: string): Interrupte
   }
 }
 
-const isOpenerItem = (it: any) => it?.kind === 'text' && it.role === 'user' && !it.mid_turn && !it.is_system;
+const isOpenerItem = (it: any) => it?.kind === 'text' && it.role === 'user' && !it.mid_turn && !it.is_system
+  && it.continues_turn !== true;
 
 export function interruptedLine(t: InterruptedTurn): string {
   const words = t.text.replace(/\s+/g, ' ').trim();
@@ -3598,7 +3625,8 @@ export function chatRepliesSince(agentId: string, sinceMs: number, limit = 400):
     const firstTs = Date.parse(String(items.find((it) => it?.ts)?.ts ?? ''));
     // Every reply the chat draws for him (Shaw 11-21: every reply in a turn he opened is drawn), as the chat shows them:
     // collapsing to one per turn loses an answer when mail is handled later in the same turn (measured on gm 12-02).
-    // `turn`: which turn each came in (a turn starts at each opening user text, as tagAudience counts them).
+    // `turn`: which turn each came in (a turn starts at each opening user text, as tagAudience counts them: a line it
+    // stamped continues_turn, a seat's mail typed in mid-turn, stays in the turn it landed in, gm msg_9ef8c753).
     // A turn mail or a hook opened counts too (gm msg_3107f8dc 12-03: every reply the chat drew; measured on gm, all 27
     // replies after 03:00Z were in relay-opened turns, tagged 'agent', and the card said "Nothing new"). Every assistant
     // line with text is a row in the chat (grok #818: a mail turn's earlier lines are rows too), whatever its audience; a
@@ -3610,7 +3638,7 @@ export function chatRepliesSince(agentId: string, sinceMs: number, limit = 400):
     let turn = 0;
     let opener: ReplyOpener = null;
     for (const it of items) {
-      if (it?.kind === 'text' && it.role === 'user' && !it.mid_turn) {
+      if (it?.kind === 'text' && it.role === 'user' && !it.mid_turn && it.continues_turn !== true) {
         turn++;
         // A hidden wake's line is already emptied (hideWakes): it was a machine's, never a person's (#893 review). Two
         // keep their old reading: the promote wake (its turn can carry the answer to a message still open across the

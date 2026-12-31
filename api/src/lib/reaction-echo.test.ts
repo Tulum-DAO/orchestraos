@@ -48,6 +48,14 @@ test('a message sent mid-turn that the seat reacted to is the one the next repli
   assert.equal(out[3].text, 'Checking the logs too.');
 });
 
+test("a seat's mail or an emptied beat line typed in mid-turn (continues_turn) keeps his turn and his message's echo strip (#1004)", () => {
+  const out = stripReactionEchoes([user('u1'), agent('a1', 'Working on it.'),
+    user('m1', '[MSG from peer-dev | high] (sent 0m ago) re: x', { continues_turn: true, machine: 'relay' }),
+    user('b1', '', { continues_turn: true, wake: 'beat' }),
+    agent('a2', '😎 Done, it is live.')], 'gm', reacted({ u1: '😎' }));
+  assert.equal(out[4].text, 'Done, it is live.');
+});
+
 test('emoji-only reply kept; repeated copies and light punctuation go; FE0F counts, a skin tone does not', () => {
   assert.equal(withoutLeadingCopies('😎', '😎'), null);
   assert.equal(withoutLeadingCopies('😎 😎, Big win today', '😎'), 'Big win today');

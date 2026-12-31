@@ -284,7 +284,7 @@ export function openerKind(it: any): OpenerKind {
 
 // A background job's notice that arrived mid-turn (chat-transcript.ts queuedCommandItems) sits inside
 // the turn it landed in; it does not open one.
-const isOpener = (it: any) => it?.kind === 'text' && it.role === 'user' && !it.mid_turn;
+const isTurnOpenerLine = (it: any) => it?.kind === 'text' && it.role === 'user' && !it.mid_turn;
 
 /** On the reply drawn because no turn in the list was a person's: the audience its own turn gave it. Not enumerable,
  *  so no copy or comparison of the item carries it. */
@@ -294,8 +294,22 @@ export const NEWEST_DRAWN = Symbol('newestDrawn');
  * Stamp `audience` (and `exchange` when known) on every item, in place, and return the list.
  * Run on the WHOLE log before windowing, so a turn whose opener falls outside the window keeps
  * its tags.
+ *
+ * `continuesTurn`: a user-role line that would open a turn but continues the one it landed in instead. The route
+ * passes its rule for a seat's mail or a wake typed in mid-turn (chat-transcript.ts queuedContinuesTurn, the same rule
+ * foldMachineTurns folds by): gm's reply to the operator was tagged agent because a relay mail queued into his turn
+ * opened a machine turn of its own (gm msg_9ef8c753, 12-31). Such a line joins the strip; the turn's opener, exchange
+ * and closing reply stay his. It is stamped `continues_turn: true` (transcript.v2, additive), so every reader that
+ * counts turns after `queued` is settled away (the away card's chatRepliesSince, the web's buildRenderList and
+ * markResults, the reaction-echo strip) splits the log where this does; a client that splits turns must honour it.
  */
-export function tagAudience(items: any[]): any[] {
+export function tagAudience(items: any[], continuesTurn?: (opener: any) => boolean): any[] {
+  const isOpener = (it: any) => isTurnOpenerLine(it) && it.continues_turn !== true;
+  // Stamped first: the strip below and every turn boundary read it (review r2 on #1004).
+  for (const it of items) {
+    stampMachine(it);
+    if (continuesTurn && isTurnOpenerLine(it) && continuesTurn(it)) it.continues_turn = true;
+  }
   let i = 0;
   let exchange: string | undefined;
   let personTurn = false;
@@ -304,7 +318,6 @@ export function tagAudience(items: any[]): any[] {
     items[i].audience = 'agent';
     i++;
   }
-  for (const it of items) stampMachine(it);
   while (i < items.length) {
     const opener = items[i];
     const kind = openerKind(opener);

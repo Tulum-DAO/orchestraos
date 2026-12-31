@@ -161,3 +161,16 @@ test('the answer to his ask survives more than REPLIES_ROUTE_MAX later mail repl
   assert.deepEqual([body.replies[0].text, body.replies[0].opener], ['Draft: here it is.', 'person']);
   assert.ok(body.replies.slice(1).every((r: any) => r.opener === 'relay'));
 });
+
+test("a seat's mail typed in mid-turn stays in his turn: his reply after it is his answer (gm msg_9ef8c753, #1004)", async () => {
+  const queued = (uuid: string, text: string, ts: string) => JSON.stringify({ type: 'attachment', uuid, timestamp: ts,
+    attachment: { type: 'queued_command', prompt: text, origin: { kind: 'human' }, commandMode: 'prompt' } });
+  write(G2, [
+    user('p0', 'can I ask any agent about any card?', '2026-12-04T09:00:00Z'), tool('p1', '2026-12-04T09:00:02Z'),
+    queued('q2', '[MSG from gm | high] (sent 0m ago) re: chip order — Read /tmp/agent-msg-q2.md and act on it.', '2026-12-04T09:00:04Z'),
+    tool('p3', '2026-12-04T09:00:06Z'), said('p4', 'Yes, and I have added that.', '2026-12-04T09:00:10Z'),
+  ]);
+  const { body } = await get(`?since=${encodeURIComponent('2026-12-04T08:59:00Z')}`);
+  assert.deepEqual(body.replies.map((r: any) => [r.text, r.opener]), [['Yes, and I have added that.', 'person']]);
+  assert.equal(body.answers, 1);
+});
