@@ -106,9 +106,9 @@ def adopt(seat: str, timeout: float, by: str) -> int:
     else:
         log(seat, "timeout", waited_s=timeout)
         return 3
-    # The sid the supervisor resumes is the CANONICAL one, passed explicitly. A seat whose cached sid (seat.json,
-    # from an earlier headless generation) is not canonical is adopted only on positive evidence that the TUI runs
-    # the canonical sid (its registry row says so); the stale cache is set aside. Otherwise: refused, nothing typed.
+    # The sid the supervisor resumes is the CANONICAL one, passed explicitly; a cached sid in seat.json from an earlier
+    # headless generation is set aside. The registry row is normally projected from the same store, so the refusal
+    # below fires only when they disagree (the flat-file fallback, or a swap between the two reads): nothing typed.
     canon = HS.canonical_sid(seat, orch) or row.get("session_id")
     cached = _cached_sid(seat, orch)
     if row.get("session_id") != canon:

@@ -106,8 +106,9 @@ def registry_runtime(seat: str, orch_dir=None):
 
 def canonical_sid(seat: str, orch_dir=None):
     """The session id of the seat's CANONICAL generation (identity store: canonical -> generations), read only; None
-    when the store has no row for it. Every headless path resolves the sid here first: a sid cached in seat.json or a
-    supervisor's memory goes stale the moment a blue-green swap promotes another generation."""
+    when the store has no row for it. A fresh supervisor launch and headless_adopt resolve the sid here first: a sid
+    cached in seat.json goes stale the moment a blue-green swap promotes another generation. (A running supervisor keeps
+    its own sid across crash restarts; its own rotation promotes the store itself.)"""
     import sqlite3
     db = data_dir(orch_dir) / "state" / "orchestra-registry.db"
     if not db.exists():

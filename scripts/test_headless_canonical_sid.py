@@ -35,6 +35,13 @@ def test_canonical_sid_reads_the_canonical_generation_only(tmp_path):
     assert HS.canonical_sid("seat", orch_dir=tmp_path / "missing") is None
 
 
+def _transcript(monkeypatch, tmp_path, sid):
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "claude"))
+    d = tmp_path / "claude" / "projects" / "-repo"
+    d.mkdir(parents=True, exist_ok=True)
+    (d / f"{sid}.jsonl").write_text("{}\n")
+
+
 def _run(monkeypatch, tmp_path, seat_json_sid, session=None):
     """cmd_run up to the Supervisor it builds: the sid it was given."""
     got = {}
@@ -63,12 +70,24 @@ def _run(monkeypatch, tmp_path, seat_json_sid, session=None):
 
 def test_the_supervisor_resumes_the_canonical_sid_over_a_stale_seat_json(monkeypatch, tmp_path, capsys):
     _store(tmp_path, [("seat", 58, "retired", False), ("seat", 61, "canon", True)])
+    _transcript(monkeypatch, tmp_path, "canon")
     assert _run(monkeypatch, tmp_path, "retired") == "canon"
     assert "not the canonical" in capsys.readouterr().err
 
 
+def test_a_canonical_sid_with_nothing_to_resume_is_not_taken(monkeypatch, tmp_path, capsys):
+    # a promote whose rotation aborted: canonical points at a killed process with no transcript or packet
+    _store(tmp_path, [("seat", 61, "dead", True)])
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "claude"))
+    assert _run(monkeypatch, tmp_path, "cached") == "cached"
+    assert "no transcript or startup packet" in capsys.readouterr().err
+    (tmp_path / "state" / "headless" / "seat" / "packet-dead.txt").write_text("ctx")
+    assert _run(monkeypatch, tmp_path, "cached") == "dead"      # a promoted session with no turn yet: its packet
+
+
 def test_an_explicit_session_wins_and_seat_json_is_the_fresh_install_fallback(monkeypatch, tmp_path):
     _store(tmp_path, [("seat", 61, "canon", True)])
+    _transcript(monkeypatch, tmp_path, "canon")
     assert _run(monkeypatch, tmp_path, "retired", session="explicit") == "explicit"
     assert _run(monkeypatch, tmp_path / "fresh", "cached") == "cached"
 

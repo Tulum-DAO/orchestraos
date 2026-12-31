@@ -2560,6 +2560,14 @@ def _orch_dir():
     return HS.data_dir()
 
 
+def _resumable(sid: str, home: Path) -> bool:
+    """A sid a launch can resume: a Claude transcript on file for it, or the startup packet a switch left."""
+    if (home / f"packet-{sid}.txt").exists():
+        return True
+    base = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude") / "projects"
+    return any(base.glob(f"*/{sid}.jsonl"))
+
+
 def cmd_run(a) -> int:
     orch = _orch_dir()
     row = registry_row(a.seat, orch)
@@ -2577,7 +2585,13 @@ def cmd_run(a) -> int:
     # Canonical first: seat.json is this supervisor's own cache and goes stale when a blue-green swap promotes
     # another generation (07:19 12-31: a takeover resumed a retired sid from it). It is used only when the
     # identity store has no row for the seat (a fresh install), and is rewritten at start either way.
+    # The canonical sid must be resumable: its transcript exists, or a switch left its startup packet. A promote
+    # whose rotation then aborted points canonical at a process that was killed with no turn on file.
     canon = HS.canonical_sid(a.seat, orch)
+    if canon and not a.session and not _resumable(canon, home):
+        print(f"{a.seat}: canonical sid {canon[:8]} has no transcript or startup packet: not resuming it",
+              file=sys.stderr)
+        canon = None
     if canon and saved.get("session_id") and saved["session_id"] != canon and not a.session:
         print(f"{a.seat}: seat.json sid {saved['session_id'][:8]} is not the canonical {canon[:8]}: "
               f"resuming the canonical", file=sys.stderr)
