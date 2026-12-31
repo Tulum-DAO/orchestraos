@@ -106,12 +106,23 @@ def adopt(seat: str, timeout: float, by: str) -> int:
     else:
         log(seat, "timeout", waited_s=timeout)
         return 3
+    # The sid the supervisor resumes is the CANONICAL one, passed explicitly; a cached sid in seat.json from an earlier
+    # headless generation is set aside. The registry row is normally projected from the same store, so the refusal
+    # below fires only when they disagree (the flat-file fallback, or a swap between the two reads): nothing typed.
+    canon = HS.canonical_sid(seat, orch) or row.get("session_id")
+    cached = _cached_sid(seat, orch)
+    if row.get("session_id") != canon:
+        log(seat, "refused", reason="stale sid", registry_sid=row.get("session_id"), canonical_sid=canon)
+        return 7
+    if cached and cached != canon:
+        _set_aside_seat_json(seat, orch)
+        log(seat, "seat_json_set_aside", cached_sid=cached, canonical_sid=canon)
     try:
         HS.set_switch(seat, True, runtime="claude", by=by)
     except ValueError as e:
         log(seat, "skip", reason=str(e))
         return 0
-    log(seat, "switched_on", session_id=row.get("session_id"))
+    log(seat, "switched_on", session_id=canon)
     tmux("send-keys", "-t", f"={seat}:", "-l", "/exit")
     tmux("send-keys", "-t", f"={seat}:", "Enter")
     for _ in range(40):
@@ -121,7 +132,7 @@ def adopt(seat: str, timeout: float, by: str) -> int:
     else:
         log(seat, "tui_did_not_exit", pane=pane_cmd(seat))
         return 4
-    ok, info = SS.takeover(seat)
+    ok, info = SS.takeover(seat, session=canon)
     log(seat, "takeover", ok=ok, info=info if not ok else "typed")
     if not ok:
         return 5
@@ -138,7 +149,25 @@ def adopt(seat: str, timeout: float, by: str) -> int:
         return 6
     set_calls_on(seat)
     log(seat, "done", session_id=st.get("session_id"), state=st.get("state"))
+    if st.get("session_id") != canon:
+        log(seat, "done_sid_mismatch", running_sid=st.get("session_id"), canonical_sid=canon)
+        return 8
     return 0
+
+
+def _cached_sid(seat, orch):
+    try:
+        return (json.loads((HS.seat_dir(seat, orch) / "seat.json").read_text()) or {}).get("session_id")
+    except (OSError, ValueError, AttributeError):
+        return None
+
+
+def _set_aside_seat_json(seat, orch):
+    p = HS.seat_dir(seat, orch) / "seat.json"
+    try:
+        p.rename(p.with_name(f"seat.json.stale-{int(time.time())}"))
+    except OSError:
+        pass
 
 
 def main(argv=None) -> int:

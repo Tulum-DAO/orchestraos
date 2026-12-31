@@ -104,6 +104,27 @@ def registry_runtime(seat: str, orch_dir=None):
     return (rt or "").strip().lower() or None
 
 
+def canonical_sid(seat: str, orch_dir=None):
+    """The session id of the seat's CANONICAL generation (identity store: canonical -> generations), read only; None
+    when the store has no row for it. A fresh supervisor launch and headless_adopt resolve the sid here first: a sid
+    cached in seat.json goes stale the moment a blue-green swap promotes another generation. (A running supervisor keeps
+    its own sid across crash restarts; its own rotation promotes the store itself.)"""
+    import sqlite3
+    db = data_dir(orch_dir) / "state" / "orchestra-registry.db"
+    if not db.exists():
+        return None
+    try:
+        conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=5)
+        try:
+            r = conn.execute("SELECT g.session_id FROM canonical c JOIN generations g ON g.id = c.generation_id "
+                             "WHERE c.root = ?", (seat,)).fetchone()
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        return None
+    return (r[0] or None) if r else None
+
+
 def is_headless(seat: str, runtime: str | None = None, orch_dir=None) -> bool:
     """True only for a seat switched on whose runtime is claude. `runtime`, when the caller
     already resolved one (the router's routing_runtime), must be claude too."""
