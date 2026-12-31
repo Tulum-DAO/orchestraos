@@ -940,8 +940,8 @@ def real_seams_for(root, orchestra_dir, blue, cwd=None, now=None, wal_dir=None):
 
 def armed_roots(agents, wal_dir, force_roots=None):
     """The roots armed for async Blue-Green THIS beat. One `is_armed` filesystem
-    stat per agent (honors the global BG_DISABLED kill-switch). This is the whole
-    unarmed-beat cost — measured, not asserted (the operator-cron requirement).
+    stat per agent (honors the global BG_DISABLED kill-switch), plus one read of
+    headless-seats.json per call. This is the whole unarmed-beat cost — measured, not asserted (the operator-cron requirement).
 
     ``force_roots`` is the SUPERVISED hand-drive allowlist (leg (i) —
     bg_live_beat.py --manual-override): a collected root it names is armed for THIS

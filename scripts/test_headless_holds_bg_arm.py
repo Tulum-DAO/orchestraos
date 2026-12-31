@@ -58,7 +58,55 @@ def test_switching_off_never_overwrites_a_flag_armed_since(orch):
     (_wal(orch) / "dev-demo.bg_enabled").write_text("new\n")              # someone armed it again
     HS.set_switch("dev-demo", False, runtime="claude", orch_dir=orch)
     assert (_wal(orch) / "dev-demo.bg_enabled").read_text() == "new\n"
-    assert _flags(orch, "dev-demo") == (True, True)                       # the held record is kept, not deleted
+    assert _flags(orch, "dev-demo") == (True, False)                      # the superseded held flag is dropped
+
+
+def test_a_flag_removed_on_purpose_is_never_brought_back(orch):
+    # re-armed while headless, then switched off; later disarmed on purpose (the anti-orphan disarm), then
+    # another on/off cycle: the old held flag must not resurrect it.
+    (_wal(orch) / "dev-demo.bg_enabled").write_text("old\n")
+    HS.set_switch("dev-demo", True, runtime="claude", orch_dir=orch)
+    (_wal(orch) / "dev-demo.bg_enabled").write_text("new\n")
+    HS.set_switch("dev-demo", False, runtime="claude", orch_dir=orch)
+    (_wal(orch) / "dev-demo.bg_enabled").unlink()                         # disarmed on purpose
+    HS.set_switch("dev-demo", True, runtime="claude", orch_dir=orch)
+    HS.set_switch("dev-demo", False, runtime="claude", orch_dir=orch)
+    assert _flags(orch, "dev-demo") == (False, False)
+
+
+@pytest.mark.parametrize("state", ["PREWARMING", "READY", "SWAPPING"])
+def test_switching_on_mid_rotation_is_refused_and_changes_nothing(orch, state):
+    (_wal(orch) / "dev-demo.bg_enabled").write_text("")
+    (_wal(orch) / "dev-demo.bg.json").write_text(json.dumps({"state": state, "root": "dev-demo"}))
+    with pytest.raises(ValueError, match=f"in flight \\({state}\\)"):
+        HS.set_switch("dev-demo", True, runtime="claude", orch_dir=orch)
+    assert HS.is_headless("dev-demo", orch_dir=orch) is False and not HS.switch_path(orch).exists()
+    assert _flags(orch, "dev-demo") == (True, False)
+
+
+@pytest.mark.parametrize("doc", [json.dumps({"state": "SOLO"}), json.dumps({"state": "DRAINED"}),
+                                 json.dumps({"state": "DEGRADED"}), "{garbled", json.dumps(["READY"])])
+def test_switching_on_at_rest_is_allowed(orch, doc):
+    (_wal(orch) / "dev-demo.bg.json").write_text(doc)
+    HS.set_switch("dev-demo", True, runtime="claude", orch_dir=orch)
+    assert HS.is_headless("dev-demo", orch_dir=orch)
+
+
+def test_switching_off_mid_rotation_is_allowed(orch):
+    HS.set_switch("dev-demo", True, runtime="claude", orch_dir=orch)
+    (_wal(orch) / "dev-demo.bg.json").write_text(json.dumps({"state": "READY"}))
+    HS.set_switch("dev-demo", False, runtime="claude", orch_dir=orch)
+    assert HS.is_headless("dev-demo", orch_dir=orch) is False
+
+
+def test_a_flag_that_cannot_move_is_reported_not_raised(orch, capsys):
+    (_wal(orch) / "dev-demo.bg_enabled").write_text("")
+    blocker = _wal(orch) / "dev-demo.bg_enabled.held-headless"
+    blocker.mkdir()
+    (blocker / "x").write_text("")                                        # a non-empty dir: os.replace fails
+    HS.set_switch("dev-demo", True, runtime="claude", orch_dir=orch)
+    assert HS.is_headless("dev-demo", orch_dir=orch)
+    assert "could not move the blue-green flag" in capsys.readouterr().err
 
 
 def test_a_refused_switch_touches_no_flag(orch):
