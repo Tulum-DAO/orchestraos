@@ -170,13 +170,14 @@ def test_top_row_is_picked_once_a_day_and_leads_the_feed(db):
     stakes.put(a, relationship="vendor", due_at=ts(2027, 1, 3, 18), due_source="named_date", now=NOW)
     stakes.put(b, relationship="client", money_amount=5000, money_currency="USD",
                due_at=ts(2027, 1, 2, 18), due_source="shaw_promise", now=NOW)
-    assert stakes.pick_top_today(NOW) == b
-    assert stakes.pick_top_today(NOW + 600) == b       # idempotent within the day
+    assert stakes.pick_top_today(NOW) == [b, a]
+    assert stakes.pick_top_today(NOW + 600) == [b, a]   # idempotent within the day
     feed = stakes.tray_feed(NOW)
     assert feed[0]["id"] == b and feed[0]["top_today"] is True
     ledger.mark_done(b)
     assert b not in [r["id"] for r in stakes.tray_feed(NOW)]
-    assert stakes.pick_top_today(NOW + 86400) == a      # next morning: a new pick
+    assert stakes.pick_top_today(NOW + 900) == [a]      # same day: the done one drops, no refill
+    assert stakes.pick_top_today(NOW + 86400) == [a]    # next morning: a new pick, done one gone
 
 
 def test_put_refuses_unknown_fields_and_sources(db):
@@ -222,4 +223,42 @@ def test_today_feed_skips_stale_backlog_agent_rows_and_not_now(db):
     lanes = {r["id"]: (r["lane"], r["stale"]) for r in stakes.tray_feed(NOW, horizon="all")}
     assert lanes[handed] == ("agent", False) and lanes[parked] == ("parked", False)
     assert lanes[stale] == ("yours", True)
-    assert stakes.pick_top_today(NOW) == fresh          # a stale row is never the day's top
+    assert stakes.pick_top_today(NOW) == [fresh]        # a stale row is never one of the day's top
+
+
+def test_top_today_is_up_to_three(db):
+    ids = [_row(what=f"task number {i}", person=f"Person {i}") for i in range(5)]
+    for i, oid in enumerate(ids):
+        stakes.put(oid, relationship="client" if i == 4 else "other", due_source="named_date",
+                   due_at=ts(2027, 1, 1, 18), now=NOW)
+    top = stakes.pick_top_today(NOW)
+    assert len(top) == 3 and top[0] == ids[4]
+
+
+def test_contract_feed_uses_the_builders_names(db):
+    a = _row(what="send the pricing sheet", direction="promised",
+             offer="want pm-dana to send it?", owning_agent="pm-dana")
+    h = _row(what="build the audience", person="Pat Lee")
+    stakes.put(a, relationship="client", money_amount=1200.0, money_currency="USD", blocked="person",
+               blocked_note="Dana waits on it", due_at=ts(2026, 12, 31, 18), due_source="shaw_promise",
+               due_why="client · due 6 pm · you promised", now=NOW)
+    stakes.put(h, relationship="other", due_at=ts(2026, 12, 31, 18), due_source="named_date", now=NOW)
+    ledger.mark_handed(h)
+    people = [{"id": "p_dana", "name": "Dana Reyes", "aliases": [], "relationship": "client"}]
+    items = stakes.contract_feed(NOW, people=people)
+    assert [i["id"] for i in items] == [a]
+    i = items[0]
+    assert i["title"] == "send the pricing sheet" and i["person_id"] == "p_dana"
+    assert i["promised_by"] == "shaw" and i["due_source"] == "promised"
+    assert i["due_at"] == "2026-12-31T23:00:00Z" and i["status"] == "open" and i["fyi"] is False
+    assert i["agent_offer"] == {"agent": "pm-dana", "label": "want pm-dana to send it?"}
+    assert i["blocked"] == {"who": "person", "note": "Dana waits on it"}
+    assert i["created_at"].endswith("Z") and i["top_today"] is None
+
+
+def test_tray_done_writes_back_to_the_register(db):
+    a = _row()
+    assert stakes.tray_done(a) is True
+    assert ledger.get(a)["status"] == "done"
+    assert stakes.tray_done(a) is False
+    assert stakes.tray_done("obl_nope") is False

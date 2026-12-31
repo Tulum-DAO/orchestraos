@@ -369,7 +369,7 @@ def tray_feed(now: Optional[int] = None, path: Optional[str] = None, *,
     con = connect(path)
     try:
         q = ("SELECT o.id, o.person, o.what, o.direction, o.kind, o.by_when, o.owning_agent, o.offer,"
-             " o.status, o.card_id, o.result_card_id, s.relationship, s.relationship_source,"
+             " o.status, o.card_id, o.result_card_id, o.created_at, s.relationship, s.relationship_source,"
              " s.money_amount, s.money_currency, s.money_note, s.blocked, s.blocked_note, s.due_at,"
              " s.due_source, s.due_why, s.top_today, COALESCE(s.fyi,0) AS fyi"
              " FROM obligations o LEFT JOIN stakes s ON s.obligation_id=o.id"
@@ -393,28 +393,31 @@ def tray_feed(now: Optional[int] = None, path: Optional[str] = None, *,
     return out
 
 
-def pick_top_today(now: Optional[int] = None, path: Optional[str] = None) -> Optional[str]:
-    """At the start of his day flag the highest-ranked live row; it stays the day's top until done
-    (a done row leaves the feed) and a new one is picked the next morning. Idempotent within a day."""
+TOP_N = 3   # "the day's most important" is plural (gm msg_1b7e9519): up to 3
+
+
+def pick_top_today(now: Optional[int] = None, path: Optional[str] = None) -> List[str]:
+    """At the start of his day flag the top few (up to TOP_N) live rows by the stakes fields; each
+    stays flagged until done (a done row leaves the feed) and a fresh pick happens the next morning.
+    Picks once a day: a later call that day returns the same ids, never refills a done slot."""
     now = int(now if now is not None else time.time())
     today = _today(now)
     con = connect(path)
     try:
-        cur = con.execute(
-            "SELECT s.obligation_id, s.top_today, o.status FROM stakes s JOIN obligations o"
-            " ON o.id=s.obligation_id WHERE s.top_today IS NOT NULL ORDER BY s.top_today DESC LIMIT 1"
-        ).fetchone()
+        picked = [r[0] for r in con.execute(
+            "SELECT obligation_id FROM stakes WHERE top_today=? ORDER BY updated_at, obligation_id", (today,))]
     finally:
         con.close()
-    if cur and cur["top_today"] == today and cur["status"] in FEED_STATUSES:
-        return cur["obligation_id"]
+    if picked:
+        rows = {r["id"]: r for r in tray_feed(now, path, horizon="all")}
+        return sorted((oid for oid in picked if oid in rows), key=lambda oid: _rank_key(rows[oid], now))
     live = [r for r in tray_feed(now, path, horizon="all")
             if r["status"] in ("open", "offered") and not r["stale"]]
-    if not live:
-        return None
     live.sort(key=lambda it: _rank_key(it, now))
-    put(live[0]["id"], path, now, top_today=today)
-    return live[0]["id"]
+    ids = [r["id"] for r in live[:TOP_N]]
+    for oid in ids:
+        put(oid, path, now, top_today=today)
+    return ids
 
 
 # --- refresh: compute relationship + due for every live row ---------------------------------
@@ -480,13 +483,95 @@ def refresh(now: Optional[int] = None, path: Optional[str] = None, *,
     return counts
 
 
+# --- Now tray CONTRACT v1.1 (orchestraos-builder msg_e535fcea): the obligation fields, its names --
+
+_CONTRACT_DUE = {"named_date": "named", "shaw_promise": "promised", "before_meeting": "before_meeting",
+                 "nudge": "nudge", "relationship_default": "expected_reply", "none": None, None: None}
+
+
+def _iso(ts_: Optional[int]) -> Optional[str]:
+    if ts_ is None:
+        return None
+    return datetime.fromtimestamp(int(ts_), ZoneInfo("UTC")).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _person_ids(people: List[Dict[str, Any]]) -> Dict[str, str]:
+    out: Dict[str, str] = {}
+    for p in people:
+        if p.get("merged_into") or not p.get("id"):
+            continue
+        for n in [p.get("name") or ""] + list(p.get("aliases") or []):
+            if n:
+                out.setdefault(ledger.person_key(n), str(p["id"]))
+    return out
+
+
+def contract_feed(now: Optional[int] = None, path: Optional[str] = None, *,
+                  people: Optional[List[Dict[str, Any]]] = None) -> List[Dict[str, Any]]:
+    """Obligations in the contract's field names: the owner's own live rows that are not stale,
+    plus the day's top rows. Handed rows are the builder's in_motion items; declined ("Not now") and
+    FYI rows are left out. Extra keys (why_hint, register_status) are additive."""
+    now = int(now if now is not None else time.time())
+    ids = _person_ids(_people_live() if people is None else people)
+    out = []
+    for r in tray_feed(now, path, horizon="all"):
+        if not (r["top_today"] or (r["lane"] == "yours" and not r["stale"])):
+            continue
+        blocked = None
+        if r.get("blocked") not in (None, "none"):
+            blocked = {"who": r["blocked"], "note": r.get("blocked_note") or ""}
+        offer = None
+        if r.get("offer") and r.get("owning_agent") and r["status"] in ("open", "offered"):
+            offer = {"agent": r["owning_agent"], "label": r["offer"]}
+        out.append({
+            "id": r["id"],
+            "title": r["what"],
+            "person_id": ids.get(ledger.person_key(r["person"] or "")),
+            "person_name": r["person"],
+            "company_id": None,
+            "relationship": r.get("relationship"),
+            "money_amount": r.get("money_amount"),
+            "money_currency": r.get("money_currency"),
+            "promised_by": "shaw" if r["direction"] == "promised" else "them",
+            "due_at": _iso(r.get("due_at")),
+            "due_source": _CONTRACT_DUE.get(r.get("due_source")),
+            "agent_offer": offer,
+            "status": "open",
+            "created_at": _iso(r.get("created_at")),
+            "top_today": _today(now) if r["top_today"] else None,
+            "blocked": blocked,
+            "fyi": False,
+            "why_hint": r.get("due_why"),
+            "register_status": r["status"],
+            "card_id": r.get("result_card_id") or r.get("card_id"),
+        })
+    return out
+
+
+def tray_done(oid: str, path: Optional[str] = None) -> bool:
+    """The tray's "done" act writes back here so the register and the act store never disagree.
+    True when the row was live and is now done; a row already finished is left as it is."""
+    row = ledger.get(oid, path)
+    if row is None or row["status"] not in FEED_STATUSES:
+        return False
+    ledger.mark_done(oid, path)
+    return True
+
+
 def main(argv=None) -> int:
     import argparse
     ap = argparse.ArgumentParser(description="Now tray obligations feed (JSON).")
-    ap.add_argument("cmd", choices=["feed", "top", "refresh"])
+    ap.add_argument("cmd", choices=["feed", "contract", "top", "refresh", "done"])
+    ap.add_argument("obligation_id", nargs="?")
     ap.add_argument("--all", action="store_true", help="every live row, not just today's")
     a = ap.parse_args(argv)
-    if a.cmd == "refresh":
+    if a.cmd == "contract":
+        print(json.dumps({"obligations": contract_feed()}, indent=1))
+    elif a.cmd == "done":
+        if not a.obligation_id:
+            ap.error("done needs an obligation id")
+        print(json.dumps({"ok": tray_done(a.obligation_id), "id": a.obligation_id}))
+    elif a.cmd == "refresh":
         print(json.dumps(refresh()))
     elif a.cmd == "top":
         print(json.dumps({"top_today": pick_top_today()}))
