@@ -404,6 +404,8 @@ class Live:
         """One call's promises as one plain to-do (promise_push.py): its obligation ids ride in the
         evidence so a tray can fold the card into those rows."""
         p = effect.payload
+        if not self._cli_knows("--summary-file"):
+            raise RuntimeError("approval.py has no --summary-file: a call's promises never go in argv")
         argv = [_sys.executable, self.cli, "human-task", "--from", AUTHOR, "--task", p["task"],
                 "--op-key", effect.effect_id, "--feature", "post_call_promises",
                 "--evidence", _json.dumps({"due_ts": p["due_ts"], "due_source": p["due_source"],

@@ -117,6 +117,7 @@ def test_off_by_default_does_nothing(led, world, monkeypatch):
 
 def test_shadow_renders_a_file_once_and_sends_nothing(led, world, monkeypatch):
     monkeypatch.setenv("POSTCALL_PROMISE_PUSH", "shadow")
+    assert promise_push.plan(led, world, now=NOW) == []          # switched on before the call
     call = _record_call(led, world, monkeypatch)
     assert promise_push.plan(led, world, calls=[call], now=NOW) == ["pocket:c1"]
     assert promise_push.plan(led, world, calls=[call], now=NOW) == []
@@ -128,6 +129,7 @@ def test_shadow_renders_a_file_once_and_sends_nothing(led, world, monkeypatch):
 
 def test_live_files_one_push_per_call_and_never_a_second(led, world, monkeypatch):
     monkeypatch.setenv("POSTCALL_PROMISE_PUSH", "live")
+    assert promise_push.plan(led, world, now=NOW) == []          # switched on before the call
     call = _record_call(led, world, monkeypatch)
     assert promise_push.plan(led, world, calls=[call], now=NOW) == ["pocket:c1"]
     assert promise_push.plan(led, world, calls=[call], now=NOW) == []
@@ -137,11 +139,36 @@ def test_live_files_one_push_per_call_and_never_a_second(led, world, monkeypatch
 
 
 def test_calls_first_seen_before_the_switch_are_never_pushed(led, world, monkeypatch):
+    call = _record_call(led, world, monkeypatch)                          # seen while the feature was off
     monkeypatch.setenv("POSTCALL_PROMISE_PUSH", "live")
-    assert promise_push.plan(led, world, now=time.time() + 3600) == []     # switched on: start stamped
-    call = _record_call(led, world, monkeypatch)
-    assert promise_push.plan(led, world, calls=[call], now=time.time() + 7200) == []
-    assert [e for e in world.sent if e.kind == "promises"] == []
+    assert promise_push.plan(led, world, calls=[call], now=NOW) == []     # switched on: no backfill
+    later = _record_call(led, world, monkeypatch, call_id="pocket:c2")    # the same second is fine: rowid
+    assert promise_push.plan(led, world, calls=[call, later], now=NOW) == ["pocket:c2"]
+    assert [e.effect_id for e in world.sent if e.kind == "promises"] == ["promises:pocket:c2"]
+
+
+def test_a_held_push_is_never_sent_once_the_switch_is_off(led, monkeypatch):
+    class Held(effects.Recorder):
+        throttled = True
+    world = Held()
+    led.plan(effects.Effect("promises:pocket:c9", "promises", {"task": "t"}), call_id="pocket:c9")
+    monkeypatch.delenv("POSTCALL_PROMISE_PUSH", raising=False)
+    led.run_pending(world)
+    assert world.sent == [] and led.effects()[0]["state"] == "obsolete"
+
+
+def test_an_unnamed_row_stays_neutral_when_the_call_has_two_other_people(monkeypatch):
+    monkeypatch.setenv("POSTCALL_SHAW_NAMES", "Sam Rivera")
+    unk = acct.UNKNOWN_PERSON
+    rows = [_row("o1", "Dana Reyes", "Send the deck"), _row("o2", unk, "Send the counterpart the invoice")]
+    t = "**Sam Rivera** _[00:01]_\nhi\n\n**Dana Reyes** _[00:02]_\nhey\n\n**Lee Park** _[00:03]_\nyo\n"
+    p = promise_push.render("pocket:c1", "t", CALL_TS, rows, transcript=t, unknown=unk, tz="America/Cancun",
+                            label="Local")
+    assert "Dana Reyes:\n- Send the deck\n\nThe other person on your " in p["summary"]
+    t = "**Sam Rivera** _[00:01]_\nhi\n\n**Dana** _[00:02]_\nhey\n"           # first name only: same person
+    p = promise_push.render("pocket:c1", "t", CALL_TS, rows, transcript=t, unknown=unk, tz="America/Cancun",
+                            label="Local")
+    assert "Dana Reyes:\n- Send the deck\n- Send them the invoice" in p["summary"]
 
 
 def test_quiet_hours_hold_the_push(led, monkeypatch):
@@ -151,6 +178,7 @@ def test_quiet_hours_hold_the_push(led, monkeypatch):
         throttled = True
     monkeypatch.setattr(ledger_mod.Ledger, "_quiet", lambda self: True)
     world = Held()
+    monkeypatch.setenv("POSTCALL_PROMISE_PUSH", "live")
     led.plan(effects.Effect("promises:pocket:c9", "promises", {"task": "t"}), call_id="pocket:c9")
     led.run_pending(world)
     assert world.sent == [] and led.effects()[0]["state"] == "planned"
@@ -208,3 +236,16 @@ def test_a_row_is_listed_once_and_a_longer_proper_name_keeps_its_first_name():
     p = promise_push.render("pocket:c1", "t", CALL_TS, rows, tz="America/Cancun", label="Local")
     assert p["task"].endswith(": 1 thing you said you'd do") and p["obligations"] == ["o1"]
     assert "- Reconnect Threads for Lee Novak and send them the logins" in p["summary"]
+
+
+def test_a_cli_without_summary_file_refuses_rather_than_put_promises_in_argv(tmp_path, monkeypatch):
+    cli = tmp_path / "approval.py"
+    cli.write_text('p.add_argument("--summary")\n')
+    monkeypatch.setenv("POSTCALL_APPROVAL_CLI", str(cli))
+    calls = []
+    monkeypatch.setattr(effects._subprocess, "run", lambda argv, *a, **kw: calls.append(argv))
+    push = promise_push.render("pocket:c1", "t", CALL_TS, [_row("o1", "Dana Reyes", "Send the deck")],
+                               tz="America/Cancun", label="Local")
+    with pytest.raises(RuntimeError, match="summary-file"):
+        effects.Live().send(effects.Effect("promises:pocket:c1", "promises", push))
+    assert calls == []

@@ -52,13 +52,17 @@ def other_speakers(transcript):
 
 
 def resolve_person(rows, transcript, unknown):
-    """Who an unnamed row on this call is: the one person the call's other rows name, else the one named
-    speaker besides the owner. None when neither is a single person."""
-    named = {r["person"] for r in rows if r["person"] and r["person"] != unknown}
-    if len(named) == 1:
-        return next(iter(named))
-    spk = other_speakers(transcript)
-    return next(iter(spk)) if len(spk) == 1 else None
+    """Who an unnamed row on this call is: the one person on it besides the owner, counting the people
+    the call's other rows name and the named speakers in its transcript (a speaker with a row person's
+    first name is that person). None when that is not exactly one person: never a guess."""
+    people = list(dict.fromkeys(r["person"] for r in rows if r["person"] and r["person"] != unknown))
+    firsts = {extract.norm_name(_first(p)) for p in people}
+    for spk in sorted(other_speakers(transcript)):
+        if extract.norm_name(spk) not in {extract.norm_name(p) for p in people} \
+                and extract.norm_name(_first(spk)) not in firsts:
+            people.append(spk)
+            firsts.add(extract.norm_name(_first(spk)))
+    return people[0] if len(people) == 1 else None
 
 
 def _first(name):
@@ -164,16 +168,16 @@ def render(call_id, title, call_ts, rows, *, transcript="", unknown="someone you
 
 # --------------------------------------------------------------------------- the sweep step
 
-def _start(ledger, now):
-    """When pushes began (set on the first enabled sweep): only calls first seen after it are pushed."""
+def _start(ledger):
+    """The last call the ledger knew when pushes were switched on (its rowid, stamped on the first enabled
+    sweep): only calls first seen after it are pushed. A rowid, not a time: a call seen the same second
+    as the switch is still on the right side."""
     from .pipeline import _meta_get
-    v = _meta_get(ledger, "promise_push_start")
-    if v:
-        return v
-    stamp = dt.datetime.fromtimestamp(now, dt.timezone.utc).isoformat(timespec="seconds")
     with ledger._conn() as c:
-        c.execute("INSERT INTO meta(k, v) VALUES('promise_push_start', ?) ON CONFLICT(k) DO NOTHING", (stamp,))
-    return _meta_get(ledger, "promise_push_start")
+        c.execute("CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT)")
+        c.execute("INSERT INTO meta(k, v) VALUES('promise_push_after_rowid', "
+                  "(SELECT COALESCE(MAX(rowid), 0) FROM calls)) ON CONFLICT(k) DO NOTHING")
+    return int(_meta_get(ledger, "promise_push_after_rowid"))
 
 
 def _call_rows(ledger, acct, reg, call_id):
@@ -206,14 +210,14 @@ def plan(ledger, adapter, *, calls=(), now):
     m = mode()
     if m == "off":
         return []
-    start = _start(ledger, now)
+    after = _start(ledger)
     loaded = {c.call_id: c for c in calls}
     have = {e["effect_id"] for e in ledger.effects()}
     tz, label = _location()
     done = []
     with ledger._conn() as c:
-        recorded = c.execute("SELECT call_id FROM calls WHERE status='recorded' AND created_at>=? ORDER BY rowid",
-                             (start,)).fetchall()
+        recorded = c.execute("SELECT call_id FROM calls WHERE status='recorded' AND rowid>? ORDER BY rowid",
+                             (after,)).fetchall()
     for (cid,) in recorded:
         eid = f"promises:{cid}"
         if eid in have or (m == "shadow" and os.path.exists(_shadow_path(cid))):

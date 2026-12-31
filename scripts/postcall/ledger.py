@@ -654,6 +654,11 @@ class Ledger:
             return
         if eff.kind in self.defer_kinds:
             return                  # held for later in this sweep (voice questions: after calls are loaded)
+        if eff.kind == "promises":
+            from . import promise_push
+            if promise_push.mode() != "live":
+                self.obsolete(eff.effect_id)    # switched off (or back to shadow) while it waited: never sent
+                return
         if eff.kind in ("offer", "remind", "repush", "voiceq", "promises") and getattr(adapter, "throttled", False) \
                 and self._quiet():
             return                  # quiet hours hold an offer, reminder, voice question or call push; never a cap
