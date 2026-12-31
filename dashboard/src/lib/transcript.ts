@@ -57,6 +57,8 @@ export type RenderNode =
       machine?: string;
       /** A job notice that arrived while the agent was mid-turn: it does not start a turn. */
       midTurn?: boolean;
+      /** The server's continues_turn: a machine line typed in mid-turn that stays in the turn it landed in. */
+      continuesTurn?: boolean;
       /** The server's message ref (ChatItem.ref): what a reaction to it is stored under. */
       ref?: string }
   /** afterReaction: the node right after a hidden reaction wake (api chat-transcript reaction_wake), i.e. the agent's
@@ -82,9 +84,9 @@ export type RenderNode =
 /** A line that starts a turn: a user-role text that did not land mid-turn (a reaction wake and a hidden machine wake,
  *  both empty, still start one), and not one the server stamped continues_turn (a seat's mail typed in mid-turn stays in
  *  the turn it landed in, gm msg_9ef8c753). The server's own rule (api/src/lib/audience.ts tagAudience). */
+const continuesTurnOf = (it: ChatItem): boolean => (it as { continues_turn?: boolean }).continues_turn === true;
 const opensTurn = (it: ChatItem): boolean =>
-  it.kind === 'text' && it.role === 'user' && (it as { mid_turn?: boolean }).mid_turn !== true
-  && (it as { continues_turn?: boolean }).continues_turn !== true;
+  it.kind === 'text' && it.role === 'user' && (it as { mid_turn?: boolean }).mid_turn !== true && !continuesTurnOf(it);
 
 export function buildRenderList(items: ChatItem[]): RenderNode[] {
   // index results by tool_use_id
@@ -145,7 +147,8 @@ export function buildRenderList(items: ChatItem[]): RenderNode[] {
         // A held line has not reached the agent: it starts nothing yet.
         if (opensTurn(it) && (it as { queued?: boolean }).queued !== true) byOperator = !isSystem && !machine && !machineKindOf(text);
         nodes.push({ kind: 'user', text, ts: it.ts, key, isSystem, queued: (it as any).queued === true, ...(machine ? { machine } : {}),
-          ...(midTurn ? { midTurn } : {}), ...(it.ref ? { ref: it.ref } : {}) });
+          ...(midTurn ? { midTurn } : {}), ...(continuesTurnOf(it) ? { continuesTurn: true } : {}),
+          ...(it.ref ? { ref: it.ref } : {}) });
       } else {
         const images = (it as { images?: ImageRef[] }).images;
         nodes.push({ kind: 'assistant', text, ts: it.ts, key, ...(it.ref ? { ref: it.ref } : {}),

@@ -1015,7 +1015,8 @@ const isDrainedOpener = (it: any): boolean => isPersonOpener(it) && !it.queued &
 /** A turn opener the audience pass opened an exchange on (its own exchange): what a chunk needs below a page for its
  *  tags to be the whole log's. Read from the tag, not the text: a wake's line is emptied after tagging (hideWakes), and
  *  an emptied queue digest would read as a person's words. */
-const anchorsExchange = (it: any): boolean => isTurnOpener(it) && !!it.uuid && it.exchange === String(it.uuid);
+const anchorsExchange = (it: any): boolean => isTurnOpener(it) && it.continues_turn !== true && !!it.uuid
+  && it.exchange === String(it.uuid);
 
 function segmentView(agentId: string, seg: Segment, range: Range = 'whole'): SegmentView | null {
   const path = seg.file();
@@ -2429,17 +2430,21 @@ function finishLogItems(items: any[], atStart = true, dedupeQueued = false): any
 }
 
 /** A line typed in while the agent was mid-turn (a queued_command) that continues the turn it landed in instead of
- *  opening one: a seat's mail (forwarded or not), a beat wake, any machine line. Never a person's words, his slash
+ *  opening one: a seat's mail (forwarded or not), any wake, any machine line. Never a person's words, his slash
  *  command, his card answer or mail carrying his words: those open their own turn. The rule foldMachineTurns folds by,
  *  read before hideWakes marks the wakes, so tagAudience keeps the operator's reply in his turn when mail lands in it
  *  (gm msg_9ef8c753: a relay mail queued into gm's turn tagged gm's reply to him audience=agent).
- *  A ROTATION wake (the promote notice, a hydrate, a retire notice) keeps opening its own turn, as before (review r1 on
- *  #1004): hideWakes drops its line, and what the agent says after it ("I am canonical.") is never his answer. */
+ *  ONE RULE for every reader (review r2 on #1004): a queued ROTATION wake continues the turn too. hideWakes drops its
+ *  line and keeps what follows, so the fold, the away card and the web see no opener there; opening one in tagAudience
+ *  alone split the readers and tagged his later answer agent. The cost, accepted: a reply the agent writes to that
+ *  notice inside his turn is drawn with his turn's replies (a promote wake reaches an idle green; a retired blue's
+ *  answer is usually the quiet marker, removed). A rotation line any sender's mail carries counts as rotation, his
+ *  included, as in hideWakes. */
 export function queuedContinuesTurn(op: any): boolean {
   if (!op?.queued || op.is_system) return false;
   const t = String(op.text ?? '').trimStart();
   const wake = wakeKind(t);
-  if (wake === 'rotation') return false;
+  if (wake === 'rotation') return true;
   if (mailSender(t) === null && wake !== null) return true;
   return opensFoldableTurn(op);
 }
@@ -3090,7 +3095,8 @@ export function readInterruptedTurns(agentId: string, root?: string): Interrupte
   }
 }
 
-const isOpenerItem = (it: any) => it?.kind === 'text' && it.role === 'user' && !it.mid_turn && !it.is_system;
+const isOpenerItem = (it: any) => it?.kind === 'text' && it.role === 'user' && !it.mid_turn && !it.is_system
+  && it.continues_turn !== true;
 
 export function interruptedLine(t: InterruptedTurn): string {
   const words = t.text.replace(/\s+/g, ' ').trim();

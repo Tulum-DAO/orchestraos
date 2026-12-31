@@ -226,8 +226,9 @@ export function nodeResult(n: RenderNode, by?: string): FinishedResult | null {
 
 /** A user line the operator wrote (not a machine line, not the spawn brief). */
 const isPerson = (n: RenderNode) => n.kind === 'user' && !n.isSystem && !n.machine;
-/** A user line that starts a turn: the operator's, or a machine line that is not a mid-turn job notice. */
-const opensTurn = (n: RenderNode) => n.kind === 'user' && !(n.machine === 'task' && n.midTurn);
+/** A user line that starts a turn: the operator's, or a machine line that is not a mid-turn job notice, nor a machine
+ *  line the server says continues the turn it landed in (continuesTurn: a seat's mail typed in mid-turn). */
+const opensTurn = (n: RenderNode) => n.kind === 'user' && !(n.machine === 'task' && n.midTurn) && !n.continuesTurn;
 
 /** Turn finished work in an agent's thread into result nodes, each placed by its view (ResultView), consecutive
  *  results with the same view stacked. Everything else is kept as it is, in order. `by` names the agent whose
