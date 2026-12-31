@@ -281,8 +281,15 @@ def thread(orch_dir, agents, before=None, limit=DEFAULT_LIMIT):
     finally:
         conn.close()
     last = out[-1] if more and out else None
-    return {"agents": agents, "messages": out, "next_before": f"{last['created_at']}|{last['id']}" if last else None,
-            "has_more": more}
+    return {"agents": agents, "messages": out, "next_before": _cursor(last) if last else None, "has_more": more}
+
+
+def _cursor(row) -> str:
+    """next_before for the page ending at row. A caller-supplied msg_store id the cursor can't carry (a "/", a space,
+    over 100 chars) falls back to the bare stamp, so the pager moves on instead of stopping at a 400; the cost is
+    skipping that row's same-stamp siblings with a lower id."""
+    tied = f"{row['created_at']}|{row['id']}"
+    return tied if _CURSOR_RE.match(tied) else row["created_at"]
 
 
 def _now():
@@ -355,9 +362,14 @@ def org_fields(orch_dir, reg_agents) -> dict:
     except Exception:  # noqa: BLE001 — no identity DB: every agent is shown by its id
         names = {}
     meta_by_root: dict = {}
+    rank: dict = {}
     for k, v in (reg_agents or {}).items():
         if isinstance(v, dict) and not str(k).startswith("_"):
-            meta_by_root.setdefault(SN.base_id(v.get("lineage_root") or k), v)     # keyed as seat_graph keys
+            root = SN.base_id(v.get("lineage_root") or k)                          # keyed as seat_graph keys
+            # the seat's own record first, then a live generation, then any: a retired gen-N must not supply role
+            r = (k != root, v.get("status") == "retired" or bool(v.get("retired_at")))
+            if root not in rank or r < rank[root]:
+                meta_by_root[root], rank[root] = v, r
     out = {}
     for root in set(meta_by_root) | set(graph):
         meta, g = meta_by_root.get(root) or {}, graph.get(root) or {}

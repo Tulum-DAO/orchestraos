@@ -147,6 +147,16 @@ def test_a_bare_stamp_cursor_excludes_rows_at_that_stamp(box):
     assert _ids(AT.thread(box, ["builder", "pm-demo"], before="2026-12-29T09:00:00+00:00", limit=1)) == ["s1"]
 
 
+def test_a_row_id_the_cursor_cannot_carry_pages_on_by_its_stamp(box):
+    c = sqlite3.connect(box / "state" / "tasks.db")
+    _msg(c, "batch/odd id", "builder", "pm-demo", "2026-12-29T08:00:00+00:00", subject="caller-supplied id")
+    c.commit()
+    c.close()
+    first = AT.thread(box, ["builder", "pm-demo"], before="2026-12-29T08:30:00+00:00", limit=1)
+    assert _ids(first) == ["batch/odd id"] and first["next_before"] == "2026-12-29T08:00:00+00:00"
+    assert _ids(AT.thread(box, ["builder", "pm-demo"], before=first["next_before"], limit=1)) == ["s1"]
+
+
 def test_a_seat_only_the_identity_store_knows_is_a_seat(box):
     assert _ids(AT.thread(box, ["newseat", "builder"], limit=5)) == ["m16"]
 
@@ -255,6 +265,17 @@ def test_a_numeric_tier_does_not_cost_the_org_fields(box):
     reg = dict(REGISTRY["agents"], odd={"tier": 1, "reports_to": "gm"})
     org = AT.org_fields(box, reg)
     assert org["odd"]["role_title"] == "1" and org["builder"]["project"]["slug"] == "demo"
+
+
+def test_org_meta_comes_from_the_seats_own_record_not_a_stale_generation(box):
+    stale = {"tier": "T2", "lineage_root": "gm", "role": "stale", "runtime": "service", "status": "parked"}
+    reg = {"gm-g40": stale, **REGISTRY["agents"]}       # an old gen, parked not retired (as live), before the bare key
+    reg["helper-g1"] = {"lineage_root": "helper2", "machine": "external", "status": "retired",
+                        "retired_at": "2026-12-01T00:00:00Z"}
+    reg["helper-g2"] = {"lineage_root": "helper2", "tier": "T2", "reports_to": "builder", "status": "online"}
+    org = AT.org_fields(box, reg)
+    assert org["gm"]["external"] is False and org["gm"]["role"] is None and org["gm"]["leadership"] is True
+    assert org["helper2"]["external"] is False and org["helper2"]["role_title"] == "T2"   # live gen beats a retired one
 
 
 def test_a_broken_identity_db_leaves_names_as_ids(box):
