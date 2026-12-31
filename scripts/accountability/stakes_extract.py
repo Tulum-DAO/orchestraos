@@ -8,6 +8,7 @@ first. Idempotent: `stakes.extracted_at` marks a done row; new evidence later do
 """
 from __future__ import annotations
 
+import os
 import re
 import time
 from typing import Any, Callable, Dict, List, Optional
@@ -152,7 +153,7 @@ def run(decide: Callable, *, now: Optional[int] = None, path: Optional[str] = No
 
 def live_decide(state, questions):
     import sys
-    sys.path.insert(0, "/home/shaw/orchestra-overlay/scripts")
+    sys.path.insert(0, os.path.expanduser("~/orchestra-overlay/scripts"))
     from jev.client import default_decide
     return default_decide(state, questions)
 
