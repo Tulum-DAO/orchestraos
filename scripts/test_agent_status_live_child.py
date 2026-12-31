@@ -185,7 +185,7 @@ def test_r1_1005_the_freshest_live_transcript_is_the_one_reported(iso, monkeypat
     t = _transcript(iso, finished=False, age_s=200)
     sub = iso / "proj" / "sid" / "subagents"
     newer = sub / "agent-bbbbbbbbbbbb.jsonl"
-    newer.write_text((sub / "agent-a22dc3cba842.jsonl").read_text())
+    newer.write_text(next(sub.glob("agent-*.jsonl")).read_text())
     os.utime(newer, (time.time() - 20, time.time() - 20))
     real_scandir = os.scandir
 
@@ -205,7 +205,7 @@ def test_r1_1005_the_freshest_live_transcript_is_the_one_reported(iso, monkeypat
 
 def test_r1_1005_a_stamp_a_little_ahead_never_reports_a_negative_age(iso, monkeypatch):
     t = _transcript(iso, finished=False)
-    f = iso / "proj" / "sid" / "subagents" / "agent-a22dc3cba842.jsonl"
+    f = next((iso / "proj" / "sid" / "subagents").glob("agent-*.jsonl"))
     os.utime(f, (time.time() + 3, time.time() + 3))       # within CHILD_FUTURE_SKEW_S: live, age 0
     _frozen(iso, monkeypatch, transcript=t)
     assert A.get_agent_status("tgt")["waiting_on_child"]["age_s"] == 0
