@@ -70,8 +70,10 @@ def strip_person(text, person):
     owner becomes "you"/"your"."""
     names = [n for n in dict.fromkeys([person, _first(person), "the counterpart", "counterpart"]) if n]
     alt = "|".join(re.escape(n) for n in sorted(names, key=len, reverse=True))
+    # A name followed by another capitalised word is part of a different proper name ("Glenn Yopis",
+    # the account): left alone.
     out = re.sub(rf"(?i)\b(?:{alt})'s\b", "their", text)
-    out = re.sub(rf"(?i)\b(?:{alt})\b", "them", out)
+    out = re.sub(rf"(?i)\b(?:{alt})\b(?!\s+(?-i:[A-Z]))", "them", out)
     out = re.sub(r"\bShaw's\b", "your", out)
     out = re.sub(r"\bShaw\b", "you", out)
     return out[:1].upper() + out[1:]
@@ -118,6 +120,7 @@ def render(call_id, title, call_ts, rows, *, transcript="", unknown="someone you
     """The push for one call, or None when it carries no live promise. `rows` are its register rows."""
     if tz is None or label is None:
         tz, label = _location()
+    rows = list({r["id"]: r for r in rows}.values())       # one row reached by two sightings is listed once
     promised = [r for r in rows if r["direction"] == "promised" and r["status"] in LIVE_STATUSES]
     if not promised:
         return None

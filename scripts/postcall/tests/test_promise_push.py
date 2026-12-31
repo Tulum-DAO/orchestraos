@@ -200,3 +200,11 @@ def test_the_sweep_runs_the_push_step_after_filing_with_the_calls_it_loaded(tmp_
     out = sweep.run_once(now=SWEEP_NOW, extractor=extractor, adapter=effects.Recorder())
     assert out["status"] == "ok" and out["promise_push"] == []
     assert order[0] == "file" and order[1][0] == "push" and len(order[1][1]) == 1
+
+
+def test_a_row_is_listed_once_and_a_longer_proper_name_keeps_its_first_name():
+    rows = [_row("o1", "Glenn Llopis", "Reconnect Threads for Glenn Yopis and send Glenn the logins"),
+            _row("o1", "Glenn Llopis", "Reconnect Threads for Glenn Yopis and send Glenn the logins")]
+    p = promise_push.render("pocket:c1", "t", CALL_TS, rows, tz="America/Cancun", label="Local")
+    assert p["task"].endswith(": 1 thing you said you'd do") and p["obligations"] == ["o1"]
+    assert "- Reconnect Threads for Glenn Yopis and send them the logins" in p["summary"]
