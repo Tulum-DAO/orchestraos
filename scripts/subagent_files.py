@@ -44,3 +44,51 @@ def subagent_finished(path):
     except OSError:
         return False
     return False
+
+
+def subagent_open_tool_call(path):
+    """True iff the transcript's tail holds a tool_use that has no tool_result yet: the subagent is
+    inside a tool call (a test suite, a build) and writes nothing until it returns. Walks the
+    conversational records backwards, collecting result ids, and stops at the first tool_use without
+    one (open) or at a final answer (not open). The tail grows (TAIL_STEPS) while it holds a result
+    whose call starts further back: the CLI writes each result right after its own call, so with two
+    calls in flight the last few KB can be a sibling's result alone while the open call sits behind it.
+    Any read failure -> False."""
+    try:
+        with open(path, "rb") as f:
+            size = os.fstat(f.fileno()).st_size
+            for step in TAIL_STEPS:
+                f.seek(max(0, size - step))
+                lines = f.read().decode("utf-8", "replace").splitlines()
+                if size > step and lines:
+                    lines = lines[1:]          # the first line of a mid-file tail is partial
+                results, calls, seen = set(), set(), False
+                for line in reversed(lines):
+                    try:
+                        rec = json.loads(line)
+                    except ValueError:
+                        continue
+                    kind = rec.get("type") if isinstance(rec, dict) else None
+                    if kind not in ("assistant", "user"):
+                        continue
+                    seen = True
+                    msg = rec.get("message")
+                    msg = msg if isinstance(msg, dict) else {}
+                    content = msg.get("content")
+                    blocks = [b for b in content if isinstance(b, dict)] if isinstance(content, list) else []
+                    if kind == "user":
+                        results.update(i for b in blocks if b.get("type") == "tool_result"
+                                       and isinstance(i := b.get("tool_use_id"), str))
+                        continue
+                    for b in blocks:
+                        if b.get("type") == "tool_use" and isinstance(b.get("id"), str):
+                            if b["id"] not in results:
+                                return True
+                            calls.add(b["id"])
+                    if msg.get("stop_reason") in ("end_turn", "stop_sequence"):
+                        return False
+                if size <= step or (seen and results <= calls):
+                    return False               # the whole file, or every result's call was in view
+    except OSError:
+        return False
+    return False

@@ -145,11 +145,12 @@ def test_r2_a_long_call_survives_a_parallel_call_that_ends(iso, monkeypatch):
 
 def test_g105_a_phantom_open_call_or_old_transcript_is_not_a_live_child(iso, monkeypatch):
     """gm msg_9a843d86: 11-04 pane %1182 held one ScheduleWakeup 'open' for 17 min with no subagent transcript
-    and agent-status said waiting_on_child. Past CHILD_OPEN_TOOL_S / CHILD_TRANSCRIPT_S it is stalled."""
+    and agent-status said waiting_on_child. gm msg_a44dff64 (12-31) widened the open-call window to 30 min (a
+    child inside one long call) and accepted that cost; past CHILD_OPEN_TOOL_S / CHILD_TRANSCRIPT_S it is stalled."""
     _frozen(iso, monkeypatch, transcript=_transcript(iso, finished=False, age_s=A.CHILD_TRANSCRIPT_S + 30))
-    _agents(iso, {"a035872e500a9dbb3": _e("ScheduleWakeup", 1061, event="PreToolUse")})
+    _agents(iso, {"a035872e500a9dbb3": _e("ScheduleWakeup", A.CHILD_OPEN_TOOL_S + 60, event="PreToolUse")})
     assert A.get_agent_status("tgt")["state"] == "stalled"
-    assert A.CHILD_OPEN_TOOL_S == 300 and A.CHILD_TRANSCRIPT_S == 300 and A.CHILD_LIVE_S == 60
+    assert A.CHILD_OPEN_TOOL_S == 1800 and A.CHILD_TRANSCRIPT_S == 300 and A.CHILD_LIVE_S == 60
 
 
 def test_g105_future_or_junk_stamps_are_never_live(iso, monkeypatch):
@@ -209,3 +210,111 @@ def test_r1_1005_a_stamp_a_little_ahead_never_reports_a_negative_age(iso, monkey
     os.utime(f, (time.time() + 3, time.time() + 3))       # within CHILD_FUTURE_SKEW_S: live, age 0
     _frozen(iso, monkeypatch, transcript=t)
     assert A.get_agent_status("tgt")["waiting_on_child"]["age_s"] == 0
+
+
+# A child inside ONE long call (a suite queued on the heavy line) writes nothing until it returns (gm msg_a44dff64).
+def _call_transcript(iso, records, age_s):
+    t = iso / "proj" / "sid.jsonl"
+    sub = iso / "proj" / "sid" / "subagents"
+    sub.mkdir(parents=True)
+    t.write_text("")
+    f = sub / "agent-c0ffee000001.jsonl"
+    f.write_text("".join(json.dumps(r) + "\n" for r in records))
+    os.utime(f, (time.time() - age_s, time.time() - age_s))
+    return str(t), str(f)
+
+
+def _use(*ids):
+    return {"type": "assistant", "message": {"role": "assistant", "stop_reason": "tool_use",
+            "content": [{"type": "tool_use", "id": i, "name": "Bash", "input": {}} for i in ids]}}
+
+
+def _result(i):
+    return {"type": "user", "message": {"role": "user",
+            "content": [{"type": "tool_result", "tool_use_id": i, "content": "ok"}]}}
+
+
+ASK = {"type": "user", "message": {"role": "user", "content": "run the suite"}}
+
+
+def test_long_call_a_child_12_min_into_one_call_is_live_by_its_open_call(iso, monkeypatch):
+    _frozen(iso, monkeypatch)
+    _agents(iso, {"suite": _e("Bash", 720, event="PreToolUse")})
+    r = A.get_agent_status("tgt")
+    assert r["state"] == "working" and r["waiting_on_child"]["agent_id"] == "suite"
+
+
+def test_long_call_a_child_12_min_into_one_call_is_live_by_its_transcript(iso, monkeypatch):
+    t, _ = _call_transcript(iso, [ASK, _use("u1"), _result("u1"), _use("u2")], age_s=720)
+    _frozen(iso, monkeypatch, transcript=t)
+    r = A.get_agent_status("tgt")
+    assert r["state"] == "working" and r["waiting_on_child"]["source"] == "transcript"
+
+
+def test_long_call_a_quiet_child_whose_calls_all_returned_is_not_live(iso, monkeypatch):
+    t, _ = _call_transcript(iso, [ASK, _use("u1"), _result("u1")], age_s=720)
+    _frozen(iso, monkeypatch, transcript=t)
+    assert A.get_agent_status("tgt")["state"] == "stalled"
+
+
+def test_long_call_an_open_call_past_the_window_is_not_live(iso, monkeypatch):
+    t, _ = _call_transcript(iso, [ASK, _use("u1")], age_s=A.CHILD_OPEN_TOOL_S + 60)
+    _frozen(iso, monkeypatch, transcript=t)
+    _agents(iso, {"old": _e("Bash", A.CHILD_OPEN_TOOL_S + 60, event="PreToolUse")})
+    assert A.get_agent_status("tgt")["state"] == "stalled"
+
+
+def test_long_call_open_tool_call_reads_parallel_calls_and_final_answers(tmp_path):
+    import subagent_files as SF
+
+    def f(records):
+        p = tmp_path / f"t{len(list(tmp_path.iterdir()))}.jsonl"
+        p.write_text("".join(json.dumps(r) + "\n" for r in records))
+        return str(p)
+    assert SF.subagent_open_tool_call(f([ASK, _use("a", "b"), _result("a")])) is True       # b still running
+    assert SF.subagent_open_tool_call(f([ASK, _use("a"), _use("b"), _result("b")])) is True  # a still running
+    assert SF.subagent_open_tool_call(f([ASK, _use("a", "b"), _result("a"), _result("b")])) is False
+    done = {"type": "assistant", "message": {"role": "assistant", "stop_reason": "end_turn",
+            "content": [{"type": "text", "text": "done"}]}}
+    assert SF.subagent_open_tool_call(f([ASK, _use("a"), _result("a"), done])) is False
+    assert SF.subagent_open_tool_call(f([ASK])) is False
+    assert SF.subagent_open_tool_call(str(tmp_path / "missing.jsonl")) is False
+
+
+def _call(i, input_bytes=40):
+    """One tool_use block per assistant line, as the CLI writes it."""
+    return {"type": "assistant", "message": {"role": "assistant", "stop_reason": "tool_use",
+            "content": [{"type": "tool_use", "id": i, "name": "Bash", "input": {"command": "x" * input_bytes}}]}}
+
+
+def _res(i, size=40):
+    return {"type": "user", "message": {"role": "user",
+            "content": [{"type": "tool_result", "tool_use_id": i, "content": "y" * size}]}}
+
+
+ATTACH = {"type": "attachment", "attachment": {"type": "todo", "content": []}}
+
+
+def test_review_1006_a_siblings_result_never_hides_an_open_call_further_back(tmp_path):
+    """Fenced r1 on #1006: call a (still running), call b with a 20 KB input, b's 6 KB result. The last 8 KB holds
+    only b's result; the reader must look further back and find a still open."""
+    import subagent_files as SF
+    p = tmp_path / "agent-x.jsonl"
+    p.write_text("".join(json.dumps(r) + "\n" for r in
+                         [ASK, _call("a"), ATTACH, _call("b", 20000), ATTACH, _res("b", 6000), ATTACH]))
+    assert SF.subagent_open_tool_call(str(p)) is True
+    p.write_text("".join(json.dumps(r) + "\n" for r in
+                         [ASK, _call("a"), ATTACH, _call("b", 20000), ATTACH, _res("b", 6000), _res("a", 6000)]))
+    assert SF.subagent_open_tool_call(str(p)) is False
+
+
+def test_review_1006_malformed_call_records_never_break_or_open_a_child(tmp_path):
+    import subagent_files as SF
+    p = tmp_path / "agent-y.jsonl"
+    no_id = {"type": "assistant", "message": {"role": "assistant", "content": [{"type": "tool_use", "name": "Bash"}]}}
+    bad_res = {"type": "user", "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": ["x"]}]}}
+    odd = {"type": "assistant", "message": "not a dict"}
+    p.write_text("".join(json.dumps(r) + "\n" for r in [ASK, no_id, bad_res, odd]))
+    assert SF.subagent_open_tool_call(str(p)) is False
+    p.write_text("".join(json.dumps(r) + "\n" for r in [ASK, _call("ok"), bad_res, odd]))
+    assert SF.subagent_open_tool_call(str(p)) is True          # a bad sibling record does not hide a real open call

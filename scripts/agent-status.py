@@ -64,11 +64,14 @@ STATE_DIR = os.environ.get("ORCH_STATE_DIR", os.path.join(ORCH_DIR, "state", "ag
 
 HOOK_WORKING_TTL_S = 300     # hook "working" trusted this long without a newer event
 CHILD_LIVE_S = 60            # a subagent hook event this recent = the seat is waiting on a live child
-CHILD_OPEN_TOOL_S = 300      # a subagent tool call opened (PreToolUse) and not closed: still running
+CHILD_OPEN_TOOL_S = 1800     # a subagent tool call opened and not closed (agents.json open map, or the child
+                             # transcript's last tool_use with no result yet): still running
 CHILD_TRANSCRIPT_S = 300     # an unfinished subagent transcript written this recently: still working
-# 300 s, not 1800 / the gateway's 15 min (gm msg_9a843d86): a call whose PostToolUse never fires (hook-blocked,
-# harness-internal agents) held a phantom live child for 30 min (pane %1182: no transcript, one open
-# ScheduleWakeup). The fleet's rotation gate reads a live child from the same evidence.
+# 1800 s for an open call (gm msg_a44dff64, 12-31, superseding msg_9a843d86's 300 s): a child inside one long
+# call (a test suite queued on the heavy line) writes nothing for 10-30 min, and once child calls stop
+# refreshing the pane file this is the only thing that keeps its parent from reading stalled. The cost gm
+# accepted: a call whose result never lands (hook-blocked, harness-internal) holds a phantom live child for
+# at most 30 min. Any other unfinished transcript counts for CHILD_TRANSCRIPT_S after its last write.
 CHILD_FUTURE_SKEW_S = 5      # a stamp may lead `now` by this much; further ahead (or inf/nan) is never live
 HOOK_WAITING_TTL_S = 900     # hook "waiting_permission" trusted this long
 STALL_S = 600                # working + unchanged screen + no hook events -> stalled
@@ -1754,8 +1757,9 @@ def _live_child(hook: dict | None, now: float) -> dict | None:
     """A subagent of this seat that is still working, or None (gm msg_d0b7b58b item 3, ported from the fleet's
     reader, gm msg_ea0329ae). Two sources: the pane's agents.json when a hook writes one (the fleet's attributing
     state-event hook: a subagent tool event in the last CHILD_LIVE_S, or a call it opened and has not closed), and
-    the session's subagent transcripts (not finished and written in the last CHILD_TRANSCRIPT_S; every install
-    has these): a child thinking for minutes fires no hook, but its transcript is not finished. Either one proves
+    the session's subagent transcripts (every install has these: not finished and written in the last
+    CHILD_TRANSCRIPT_S, or in the last CHILD_OPEN_TOOL_S while a tool_use in it has no result yet): a child
+    thinking for minutes fires no hook, but its transcript is not finished. Either one proves
     the parent is waiting on a child, not stalled. Since #1003 a child's calls no longer refresh the pane file,
     so this is the only thing that keeps a parent blocked in an Agent call from reading stalled.
     Any read failure -> None."""
@@ -1789,7 +1793,7 @@ def _live_child(hook: dict | None, now: float) -> dict | None:
     if not tp or not tp.endswith('.jsonl'):
         return None
     try:
-        from subagent_files import subagent_finished
+        from subagent_files import subagent_finished, subagent_open_tool_call
         sub = os.path.join(tp[:-len('.jsonl')], 'subagents')
         best, best_mtime = None, None
         with os.scandir(sub) as it:
@@ -1797,7 +1801,10 @@ def _live_child(hook: dict | None, now: float) -> dict | None:
                 if not (e.name.startswith('agent-') and e.name.endswith('.jsonl')):
                     continue
                 mtime = e.stat().st_mtime
-                if not _recent(now, mtime, CHILD_TRANSCRIPT_S) or (best_mtime is not None and mtime <= best_mtime):
+                if not _recent(now, mtime, CHILD_OPEN_TOOL_S) or (best_mtime is not None and mtime <= best_mtime):
+                    continue
+                # quiet for a while: live only while it is inside a tool call (it writes nothing until it returns)
+                if not _recent(now, mtime, CHILD_TRANSCRIPT_S) and not subagent_open_tool_call(e.path):
                     continue
                 if not subagent_finished(e.path):          # the freshest live child, not the first listed
                     best_mtime = mtime
