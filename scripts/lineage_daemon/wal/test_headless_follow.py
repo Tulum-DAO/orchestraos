@@ -5,6 +5,7 @@ pending_fresh_green marker; and a death swap promotes the sid a cold-spawned gre
 Every path is fenced: the data dir is tmp_path, the supervisor CLI, the detached adopt and the gm notice are replaced,
 and transcripts live under a temp CLAUDE_CONFIG_DIR. Nothing touches tmux, mail or a real seat.
 """
+import fcntl
 import json
 import os
 import sys
@@ -39,33 +40,57 @@ def rig(monkeypatch, tmp_path):
     (orch / "state").mkdir(parents=True)
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "claude"))
     r = type("Rig", (), {})()
-    r.orch, r.sup, r.launched, r.mail, r.status_up, r.stubborn = orch, [], [], [], True, False
+    r.orch, r.sup, r.launched, r.mail = orch, [], [], []
+    r.alive, r.hold, r.stubborn, r.status_timeout, r.adopt_rc = False, None, False, False, 0
     clock = [0.0]
 
+    def up():
+        """The old supervisor runs: it holds its own lock (a real flock) and its pid is alive."""
+        d = HF.HS.seat_dir(ROOT, orch)
+        d.mkdir(parents=True, exist_ok=True)
+        r.hold = open(d / "lock", "a+")
+        fcntl.flock(r.hold, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        r.alive = True
+
+    def down():
+        if r.hold is not None:
+            r.hold.close()
+            r.hold = None
+        r.alive = False
+
     def status(seat, orch_dir=None):
-        if not r.status_up:
+        if r.status_timeout or not r.alive:
             raise HF.HS.SupervisorDown(seat)
-        return {"ok": True, "session_id": "retired-blue"}
+        return {"ok": True, "session_id": "retired-blue", "supervisor_pid": 4242}
 
     def sup(orch_dir, *a):
         r.sup.append(a)
         if a[0] == "stop" and not r.stubborn:
-            r.status_up = False                      # the supervisor exits: its socket stops answering
+            down()                                   # the supervisor exits: lock released, pid gone
         return type("P", (), {"returncode": 0})()
 
-    def launch_adopt(root, gid, orch_dir):
-        assert not r.status_up, "no adopt while the old supervisor still answers"
+    def run_adopt(root, gid, orch_dir):
+        assert not r.alive and r.hold is None, "no adopt while the old supervisor still runs"
         r.launched.append((root, gid, orch_dir))
+        return r.adopt_rc
     monkeypatch.setattr(HF.HS, "status", status)
     monkeypatch.setattr(HF, "_sup", sup)
+    monkeypatch.setattr(HF, "_pid_alive", lambda pid: r.alive)
     monkeypatch.setattr(HF, "_sleep", lambda s: clock.__setitem__(0, clock[0] + s))
     monkeypatch.setattr(HF, "_monotonic", lambda: clock[0])
-    monkeypatch.setattr(HF, "_launch_adopt", launch_adopt)
-    monkeypatch.setattr(HF, "_mail_gm", lambda orch_dir, subject, body: r.mail.append((subject, body)))
-    r.headless = lambda on=True: HF.HS.set_switch(ROOT, on, runtime="claude", by="test", orch_dir=orch)
+    monkeypatch.setattr(HF, "_run_adopt", run_adopt)
+    monkeypatch.setattr(HF, "_mail_gm", lambda orch_dir, subject, body: r.mail.append((subject, body)) or True)
+    r.up, r.down = up, down
+
+    def headless(on=True):
+        HF.HS.set_switch(ROOT, on, runtime="claude", by="test", orch_dir=orch)
+        if on:
+            up()
+    r.headless = headless
     r.switch = lambda: HF.HS.load_switch(orch_dir=orch).get(ROOT, {}).get("headless")
     r.follow = lambda sid: HF.follow(ROOT, {"generation": 7, "session_id": sid}, GEN_ID, orch, log=lambda m: None)
-    return r
+    yield r
+    down()
 
 
 def test_a_headless_root_with_a_fresh_green_stops_the_old_supervisor_and_adopts_keyed_to_the_generation(
@@ -78,7 +103,7 @@ def test_a_headless_root_with_a_fresh_green_stops_the_old_supervisor_and_adopts_
     assert rig.switch() is False, "off until headless_adopt switches it on after its own checks"
     assert HF.read_marker(ROOT, rig.orch) is None and rig.mail == []
     argv = HF.adopt_argv(ROOT, GEN_ID)
-    assert argv[1].endswith("headless_adopt.py") and argv[2:] == [ROOT, "--generation", "42", "--by", "swap-readopt"]
+    assert argv[1].endswith("headless_adopt.py") and argv[2:] == [ROOT, "--generation", "42", "--by", "swap-readopt", "--timeout", "3600"]
 
 
 @pytest.mark.parametrize("tokens", [200_000, None])
@@ -105,7 +130,7 @@ def test_a_held_root_is_adopted_by_the_next_swap_with_a_fresh_green(rig, monkeyp
     rig.headless()
     _transcript(monkeypatch, tmp_path, "full-green", 260_000)
     assert rig.follow("full-green") == "held"
-    rig.status_up = False                            # the old supervisor is gone by the next swap
+    assert rig.alive is False                        # stopped by the first follow: gone by the next swap
     _transcript(monkeypatch, tmp_path, "fresh-green", 40_000)
     assert rig.follow("fresh-green") == "adopt"
     assert rig.launched == [(ROOT, GEN_ID, rig.orch)] and rig.sup == [("stop", ROOT)]
@@ -127,10 +152,82 @@ def test_a_stop_that_never_confirms_adopts_nothing_and_mails_gm_once(rig, monkey
 def test_an_adopt_that_cannot_launch_mails_gm_once_and_keeps_the_marker(rig, monkeypatch, tmp_path):
     rig.headless()
     _transcript(monkeypatch, tmp_path, "green-sid", 90_000)
-    monkeypatch.setattr(HF, "_launch_adopt", lambda *a: (_ for _ in ()).throw(OSError("no python")))
+    monkeypatch.setattr(HF, "_run_adopt", lambda *a: (_ for _ in ()).throw(OSError("no python")))
     assert rig.follow("green-sid") == "failed"
-    assert len(rig.mail) == 1 and "adopt-launch" in rig.mail[0][0]
+    assert len(rig.mail) == 1 and "adopt" in rig.mail[0][0] and "OSError" in rig.mail[0][1]
     assert HF.read_marker(ROOT, rig.orch)["generation_id"] == GEN_ID
+
+
+@pytest.mark.parametrize("rc", [9, 3, "timeout"])
+def test_an_adopt_that_exits_nonzero_keeps_the_marker_and_mails_once(rig, monkeypatch, tmp_path, rc):
+    rig.headless()
+    (HF.marker_path(ROOT, rig.orch)).write_text(json.dumps({"generation_id": 40}))   # an earlier held swap
+    _transcript(monkeypatch, tmp_path, "green-sid", 90_000)
+    rig.adopt_rc = rc
+    assert rig.follow("green-sid") == "failed"
+    assert rig.launched == [(ROOT, GEN_ID, rig.orch)]
+    assert HF.read_marker(ROOT, rig.orch)["generation_id"] == GEN_ID, "only an adopt that succeeds clears it"
+    assert len(rig.mail) == 1 and f"exited {rc}" in rig.mail[0][1] and ROOT in rig.mail[0][0]
+    assert rig.follow("green-sid") == "failed" and len(rig.mail) == 1
+
+
+def test_a_slow_but_alive_supervisor_is_never_taken_as_gone(rig, monkeypatch, tmp_path):
+    # its socket times out, but it still holds its lock: the stop is still sent, and nothing adopts
+    rig.headless()
+    rig.status_timeout, rig.stubborn = True, True
+    _transcript(monkeypatch, tmp_path, "green-sid", 90_000)
+    assert rig.follow("green-sid") == "failed"
+    assert rig.sup == [("stop", ROOT)], "a status timeout never skips the stop"
+    assert rig.launched == [] and len(rig.mail) == 1 and "still-alive" in rig.mail[0][0]
+
+
+def test_a_supervisor_whose_pid_lives_on_after_its_lock_is_free_is_not_gone(rig, monkeypatch, tmp_path):
+    rig.headless()
+    monkeypatch.setattr(HF, "_pid_alive", lambda pid: pid == 4242)   # the lock goes, the reported pid does not
+    _transcript(monkeypatch, tmp_path, "green-sid", 90_000)
+    monkeypatch.setattr(HF, "_run_adopt", lambda *a: pytest.fail("adopted while the old pid lives"))
+    assert rig.follow("green-sid") == "failed" and "still-alive" in rig.mail[0][0]
+
+
+def test_a_second_follow_for_the_same_root_exits(rig, monkeypatch, tmp_path):
+    rig.headless()
+    d = HF.HS.seat_dir(ROOT, rig.orch)
+    with open(d / "follow.lock", "a+") as held:
+        fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        assert rig.follow("green-sid") == "busy"
+    assert rig.sup == [] and rig.launched == [] and rig.switch() is True
+    assert HF.read_marker(ROOT, rig.orch) is not None and len(rig.mail) == 1 and "busy" in rig.mail[0][0]
+
+
+def test_an_exception_after_the_switch_off_writes_the_marker_and_mails_once(rig, monkeypatch, tmp_path):
+    rig.headless()
+    monkeypatch.setattr(HF, "tokens", lambda sid: 1 / 0)
+    assert rig.follow("green-sid") == "failed"
+    assert rig.switch() is False and HF.read_marker(ROOT, rig.orch)["generation_id"] == GEN_ID
+    assert len(rig.mail) == 1 and "exception" in rig.mail[0][0] and "ZeroDivisionError" in rig.mail[0][1]
+
+
+def test_a_failed_mail_is_tried_again_by_the_next_follow(rig, monkeypatch, tmp_path):
+    rig.headless()
+    rig.stubborn = True
+    sent = []
+    monkeypatch.setattr(HF, "_mail_gm", lambda orch_dir, subject, body: False)        # msg_store down
+    assert rig.follow("green-sid") == "failed"
+    monkeypatch.setattr(HF, "_mail_gm", lambda orch_dir, subject, body: sent.append(subject) or True)
+    assert rig.follow("green-sid") == "failed"
+    assert len(sent) == 1 and "still-alive" in sent[0]
+
+
+def test_a_persons_switch_off_clears_the_marker_and_the_follows_own_does_not(rig, monkeypatch, tmp_path):
+    import seat_supervisor as SS
+    rig.headless()
+    rig.stubborn = True
+    assert rig.follow("green-sid") == "failed"
+    assert rig.switch() is False and HF.read_marker(ROOT, rig.orch) is not None, "the follow's switch-off keeps it"
+    monkeypatch.setenv("ORCHESTRA_DIR", str(rig.orch))
+    monkeypatch.setenv("ORCH_DIR", str(rig.orch))
+    assert SS.main(["switch", "off", ROOT, "--by", "shaw"]) == 0
+    assert HF.read_marker(ROOT, rig.orch) is None
 
 
 def test_launch_starts_the_follow_detached_and_only_for_a_root_it_concerns(rig, monkeypatch):
@@ -188,7 +285,7 @@ class _Seams:
 
     def swap(self, root, green, blue_generation_id):
         self.calls.append(("swap", dict(green)))
-        return type("O", (), {"status": self.status, "swap_id": 1, "green_generation_id": 7})()
+        return type("O", (), {"status": self.status, "swap_id": 1, "green_generation_id": getattr(self, "gid", 7)})()
 
     def reap(self, root, blue):
         self.calls.append(("reap",))
@@ -251,6 +348,47 @@ def test_the_beat_launches_the_follow_detached_and_never_runs_it_inline(tmp_path
     assert len(popen) == 1 and popen[0][1]["start_new_session"] is True
     assert popen[0][0][2:4] == [ROOT, "--orch-dir"] and "--green-generation-id" in popen[0][0]
     assert BgStateStore(str(wal), ROOT).read()["state"] == "DRAINED"
+
+
+def test_an_outcome_with_green_generation_id_0_looks_the_green_up_by_its_number(tmp_path):
+    import sqlite3
+    wal = _wal(tmp_path)
+    c = sqlite3.connect(tmp_path / "orch" / "state" / "orchestra-registry.db")
+    c.executescript("CREATE TABLE generations (id INTEGER PRIMARY KEY, root TEXT, generation INT, session_id TEXT);"
+                    "INSERT INTO generations VALUES (41, 'ios-watch-dev', 6, 'a'), (42, 'ios-watch-dev', 7, NULL);")
+    c.commit()
+    c.close()
+    seams, got = _Seams(), []
+    seams.gid = 0                                    # the real seams' outcome carries 0
+    _arm(wal, seams, follow=lambda *a: got.append(a)).beat(_death_obs())
+    assert got and got[0][2] == 42
+
+
+@pytest.mark.parametrize("reason", ["effects-incomplete", "swap-timeout"])
+def test_a_drained_completion_launches_the_follow(tmp_path, reason):
+    from lineage_daemon.wal import bg_complete
+    wal = _wal(tmp_path)
+    (wal / f"{ROOT}-g7.sid").write_text("green-sid-7\n")
+    BgStateStore(str(wal), ROOT).write_state("DEGRADED", reason=reason)
+    got = []
+    seams = type("S", (), {"reap": lambda self, root, blue: None})()
+    out = bg_complete.complete_swap(ROOT, wal_dir=str(wal), seams=seams, blue_generation_id=6,
+                                    expected_green_generation=7, canonical_reader=lambda o, r: 7,
+                                    follow_fn=lambda *a: got.append(a))
+    assert out["state"] == "DRAINED"
+    assert got == [(ROOT, {"generation": 7, "session_id": "green-sid-7"}, None, str(tmp_path / "orch"))]
+
+
+def test_a_completion_that_does_not_drain_does_not_follow(tmp_path):
+    from lineage_daemon.wal import bg_complete
+    wal = _wal(tmp_path)
+    BgStateStore(str(wal), ROOT).write_state("DEGRADED", reason="effects-incomplete")
+    got = []
+    seams = type("S", (), {"reap": lambda self, root, blue: None})()
+    out = bg_complete.complete_swap(ROOT, wal_dir=str(wal), seams=seams, blue_generation_id=6,
+                                    expected_green_generation=7, canonical_reader=lambda o, r: 6,
+                                    follow_fn=lambda *a: got.append(a))
+    assert out["state"] == "RETIRE_PENDING" and got == []
 
 
 def test_an_uncommitted_effects_outcome_does_not_follow(tmp_path):

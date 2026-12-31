@@ -65,10 +65,33 @@ def _read_canonical_generation(orchestra_dir, root):
         conn.close()
 
 
+def _follow_after_drain(root, wal_dir, orchestra_dir, green_generation, follow_fn=None):
+    """Switch follows swap: an effects-incomplete / swap-timeout swap whose identity is committed has just drained,
+    so a headless root's follow is launched (detached, headless_follow.launch; inert for a root that is not headless
+    and has no pending_fresh_green marker). Never raises into the completion."""
+    import os
+    import sys
+    try:
+        from . import headless_follow as HF
+        from .capture_green_sid import read_green_sid
+        orch = orchestra_dir or os.path.dirname(os.path.dirname(os.path.abspath(wal_dir)))
+        if green_generation is None:
+            green_generation = _read_canonical_generation(orch, root)
+        green = {"generation": green_generation,
+                 "session_id": read_green_sid(wal_dir, f"{root}-g{green_generation}")
+                 if green_generation is not None else None}
+        gid = HF.green_generation_id(orch, root, green_generation)
+        act = (follow_fn or HF.launch)(root, green, gid, orch)
+        print(f"[fleet-beat] headless-follow root={root} generation_id={gid} -> {act} (completion)", flush=True)
+    except Exception as e:  # noqa: BLE001 -- the swap is committed and drained; a follow failure is logged only
+        print(f"[fleet-beat] headless-follow root={root} error={type(e).__name__}: {e} (completion)",
+              file=sys.stderr, flush=True)
+
+
 def complete_swap(root, *, wal_dir, seams, blue_generation_id,
                   timeout_s=120.0, orchestra_dir=None,
                   expected_green_generation=None, canonical_reader=None,
-                  tmux_ops=None):
+                  tmux_ops=None, follow_fn=None):
     """Complete a DEGRADED(effects-incomplete|swap-timeout) swap by running the reap
     as a bounded effect, then writing DRAINED. No-op unless the seat is in a
     resumable DEGRADED state. Returns {reaped, state, reason}.
@@ -117,6 +140,7 @@ def complete_swap(root, *, wal_dir, seams, blue_generation_id,
     # is INERT off the live supervisor path (which always passes orchestra_dir).
     if orchestra_dir is None:
         store.write_state("DRAINED", reason="swap-complete")
+        _follow_after_drain(root, wal_dir, orchestra_dir, expected_green_generation, follow_fn)
         return {"reaped": True, "state": "DRAINED", "reason": reason}
 
     fin = _run_finish_effects(
@@ -131,6 +155,7 @@ def complete_swap(root, *, wal_dir, seams, blue_generation_id,
                 "consolidated": False, "deferred": fin["deferred"]}
 
     store.write_state("DRAINED", reason="swap-complete")
+    _follow_after_drain(root, wal_dir, orchestra_dir, expected_green_generation, follow_fn)
     return {"reaped": True, "state": "DRAINED", "reason": reason,
             "effects": "complete", "consolidated": True}
 

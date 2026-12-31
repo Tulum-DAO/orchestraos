@@ -57,6 +57,21 @@ def socket_path(seat: str, orch_dir=None) -> Path:
     return seat_dir(seat, orch_dir) / SOCK_NAME
 
 
+#: A seat a blue-green swap left as a TUI (its green too full, or a step failed): the next swap whose green is fresh
+#: re-adopts it (lineage_daemon/wal/headless_follow.py). JSON {generation_id, since}.
+PENDING_FRESH_GREEN = "pending_fresh_green"
+
+
+def clear_pending_fresh_green(seat: str, orch_dir=None) -> bool:
+    """Drop the seat's pending_fresh_green marker; True when there was one. A person's `switch off` calls it, so a
+    deliberate TUI choice is not undone by the next swap."""
+    try:
+        (seat_dir(seat, orch_dir) / PENDING_FRESH_GREEN).unlink()
+        return True
+    except FileNotFoundError:
+        return False
+
+
 _cache_lock = threading.Lock()
 _cache: dict = {}
 

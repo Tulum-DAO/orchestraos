@@ -2777,6 +2777,10 @@ def main(argv=None) -> int:
         except ValueError as e:
             print(str(e), file=sys.stderr)
             return 2
+        if a.onoff == "off":
+            # A person's choice to keep the seat a TUI: the next swap must not re-adopt it (the swap's own follow
+            # switches off through headless_switch directly and keeps its marker).
+            HS.clear_pending_fresh_green(a.seat)
         return _print({"ok": True, "seat": a.seat, **entry})
     if a.cmd == "message-uuid":
         entry = HS.set_option(a.seat, "message_uuid", a.onoff == "on")
