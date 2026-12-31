@@ -245,6 +245,8 @@ class Live:
             return f"retire-{qid}"
         if effect.kind in ("offer", "remind"):
             return self._send_request(effect)
+        if effect.kind == "promises":
+            return self._send_promises(effect)
         if effect.kind == "repush":
             return self._send_repush(effect)
         if effect.kind == "rack":
@@ -398,6 +400,18 @@ class Live:
         r = _run(argv, capture_output=True, text=True, timeout=120, **kw)
         return self._last_line(r, "apr_", "approval.py human-task")
 
+    def _send_promises(self, effect):
+        """One call's promises as one plain to-do (promise_push.py): its obligation ids ride in the
+        evidence so a tray can fold the card into those rows."""
+        p = effect.payload
+        argv = [_sys.executable, self.cli, "human-task", "--from", AUTHOR, "--task", p["task"],
+                "--op-key", effect.effect_id, "--feature", "post_call_promises",
+                "--evidence", _json.dumps({"due_ts": p["due_ts"], "due_source": p["due_source"],
+                                           "obligations": p["obligations"], "call_id": p["call_id"]})]
+        kw = self._summary(argv, p["summary"])
+        r = _run(argv, capture_output=True, text=True, timeout=120, **kw)
+        return self._last_line(r, "apr_", "approval.py human-task")
+
     def _message(self, effect, to, msg_type, subject, body):
         """One msg_store send, subject tagged with the effect id so find() can see it (design §1)."""
         with _tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False) as f:
@@ -517,7 +531,7 @@ class Live:
                                         "ORDER BY created_at LIMIT 1", (AUTHOR, effect.effect_id))
         if effect.kind == "task":
             return self._task_row(effect.payload["cmt"])
-        if effect.kind in ("offer", "remind"):
+        if effect.kind in ("offer", "remind", "promises"):
             return self._task_row(effect.effect_id)
         if effect.kind == "repush":
             # Out once the card carries this reminder number (approval.py keeps it in evidence.repush.seq).
