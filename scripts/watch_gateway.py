@@ -10760,7 +10760,8 @@ async def handle_agent_model(request):
     try:
         status, body = await loop.run_in_executor(
             None, lambda: _put_model(session, model, catalog, by, effort,
-                                     revalidate=_fable_revalidate(model, session) if fable_drop else None))
+                                     revalidate=_fable_revalidate(model, session) if fable_drop else None,
+                                     person=not fable_drop))
     except AMP.StateUnreadable as e:
         log.error(f"agent-model: {e}")
         return _json({"ok": False, "error": "the record of waiting switches cannot be read; nothing "
@@ -10773,6 +10774,11 @@ async def handle_agent_model(request):
 
 
 FABLE_DROP_ACTOR = ("automation", "limit-watch")
+
+
+def _by_limit_watch(by):
+    """A recorded switch's `by` that is limit-watch's automatic drop (also its green follow, 'limit-watch:follow-blue')."""
+    return str(by or "").split(":", 1)[0] == FABLE_DROP_ACTOR[1]
 FABLE_DROP_TARGET = "claude-opus-5-5[1m]"
 FABLE_PROACTIVE_PCT = 95.0       # scripts/model_drop.py PROACTIVE_PCT
 FABLE_READING_FRESH_S = 30 * 60
@@ -10949,16 +10955,18 @@ def _model_switch_lock(session, timeout):
     return AMP.session_lock(AMP.state_path(ORCH_DIR), session, timeout=timeout)
 
 
-def _put_model(session, model, catalog, by, effort=None, revalidate=None):
+def _put_model(session, model, catalog, by, effort=None, revalidate=None, person=True):
     """PUT /agent-model's decision, under the session's switch lock, on a fresh read of the seat
     (an apply that finished while this waited has changed its model). (status, body). `effort`: a
     level already checked against the runtime (_effort_refusal); a level the agent already has is
     no change. `revalidate(root, current, waiting)`: a caller's own condition, re-checked here on the
-    fresh read; a (status, body) it returns is the answer and nothing is switched."""
+    fresh read; a (status, body) it returns is the answer and nothing is switched. `person`: a
+    person's switch (not limit-watch's automatic drop), which also moves the seat's model pin."""
     from scripts import agent_effort as AE
     from scripts import agent_model as AM
     from scripts import agent_model_pending as AMP
     pend_file = AMP.state_path(ORCH_DIR)
+    asked_effort = effort
     with _model_switch_lock(session, MODEL_SWITCH_PUT_LOCK_WAIT_S):
         applied = _settle_applied_unrecorded(pend_file, session)
         root, meta, runtime, current = _seat_for_session(session)
@@ -10992,6 +11000,16 @@ def _put_model(session, model, catalog, by, effort=None, revalidate=None):
             dropped = AMP.cancel(pend_file, session)
             body = {"ok": True, "model": model, "changed": False,
                     "switching": "switched" if desc["how"] == "live" else "next_rotation"}
+            # Picking the model it is on again also repairs a pin left on another model (one a switch
+            # before pins followed never moved): the pick says which model the person wants kept. Not when
+            # the pick is really a cancel of a waiting switch or an effort pick, and not while the seat sits
+            # on limit-watch's drop (its pin keeps the model limit-watch will switch it back to).
+            last = AMP.last(pend_file, session) or {}
+            repair = (person and not dropped and asked_effort is None
+                      and not _by_limit_watch(last.get("by") if isinstance(last, dict) else None))
+            pin_warning = _pin_follow(root or session, model, switched=False) if repair else None
+            if pin_warning:
+                body["pin_warning"] = pin_warning
             if dropped:
                 log.info(f"AGENT-MODEL {session} pending -> {dropped.get('model')} CANCELLED by {by}")
                 body.update(pending=None, cancelled=True)
@@ -11013,7 +11031,7 @@ def _put_model(session, model, catalog, by, effort=None, revalidate=None):
         if dropped:
             log.info(f"AGENT-MODEL {session} pending -> {dropped.get('model')} REPLACED by {model} ({by})")
         status, body = _switch_model_now(session, model, root, meta, runtime, current, catalog, desc, by,
-                                         effort=effort)
+                                         effort=effort, person=person)
         if model != current and ((status == 200 and body.get("ok")) or body.get("model_switched")):
             # the model switched (a 409 with model_switched = it did, only a following effort waits): record who
             try:
@@ -11085,14 +11103,15 @@ def _headless_set_effort(seat, effort):
     return 502, {"ok": False, "error": out.get("reason") or "refused"}
 
 
-def _switch_model_now(session, model, root, meta, runtime, current, catalog, desc, by, effort=None):
+def _switch_model_now(session, model, root, meta, runtime, current, catalog, desc, by, effort=None, person=True):
     """Switch now: Claude and Codex live (typed only into an IDLE pane), every other runtime at its
     next rotation; then the seat's stored model. (status, body). Blocking: run in an executor.
 
     `effort` (a level, already checked by _effort_refusal; None leaves the effort alone): Codex picks
     it in the same picker pass; Claude gets `/effort <level>` after any model switch. A model equal
     to `current` with an effort is an effort-only switch. The level is kept for the agent
-    (scripts/agent_effort.py) once it applied, so its next spawn passes it too."""
+    (scripts/agent_effort.py) once it applied, so its next spawn passes it too. `person`: a person's
+    switch, which also moves the seat's model pin (_follow_model_pin); limit-watch's drop does not."""
     from scripts import agent_effort as AE
     from scripts import agent_model as AM
     model_changes = model != current
@@ -11209,8 +11228,14 @@ def _switch_model_now(session, model, root, meta, runtime, current, catalog, des
     except Exception as e:  # noqa: BLE001
         log.error(f"agent-model: registry write failed for {root}: {e!r}")
         stored = False
+    # An install that pins seats (state/model_pins.json, which its spawn paths obey over the stored model):
+    # a person's pick moves the seat's pin with it, or the next rotation brings the pinned model back over
+    # the switch. limit-watch's automatic drop leaves the pin alone (it switches the seat back later).
+    pin_warning = _pin_follow(root or session, model) if stored and person else None
     log.info(f"AGENT-MODEL {session} ({root}) {current} -> {model} {body.get('switching')} by {by} stored={stored}")
     body["stored"] = stored
+    if pin_warning:
+        body["pin_warning"] = pin_warning
     if stored:
         followed = _follow_green_panes(root, model, by)
         if followed:
@@ -11226,6 +11251,74 @@ def _switch_model_now(session, model, root, meta, runtime, current, catalog, des
         return eff_result[0], {**eff_result[1], "ok": False, "model": model, "current": model,
                                "effort": effort, "model_switched": True, "stored": stored}
     return 200, body
+
+
+MODEL_PIN_ALIAS = re.compile(r"(?:-(?:g|gen)\d+)+$")   # a green alias pins as its root (dev-g19-gen1 -> dev)
+
+
+def _model_pins_path():
+    return Path(os.environ.get("MODEL_PINS_FILE") or (ORCH_DIR / "state" / "model_pins.json"))
+
+
+def _follow_model_pin(root, model):
+    """If `root` has a pin in state/model_pins.json ({"<seat root>": "<model>"}), set it to `model`. True when
+    written; no file, no pin, the same model, or a file the pin reader would ignore (not JSON, not an object) = nothing
+    written. Edited IN PLACE (the same inode: the file can be reached by more than one path), under an flock, with ONE
+    pwrite of the whole file from offset 0, padded with spaces to the old length when shorter, never truncated: a
+    reader that does not lock sees the old JSON or the new one, never a mix. Read back."""
+    import fcntl
+    key = MODEL_PIN_ALIAS.sub("", root or "")
+    path = _model_pins_path()
+    if not key or not path.exists():
+        return False
+    try:
+        with open(path, "rb") as fh:          # read-only first: no pin for this seat = nothing to write, whatever
+            peek = json.loads(fh.read())      # the file's permissions
+    except ValueError:
+        return False
+    if not isinstance(peek, dict) or key not in peek or peek[key] == model:
+        return False
+    fd = os.open(path, os.O_RDWR)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        old = b""
+        while chunk := os.pread(fd, 65536, len(old)):
+            old += chunk
+        try:
+            data = json.loads(old)
+        except ValueError:
+            return False                  # the pin reader applies no pins from it either
+        if not isinstance(data, dict) or key not in data or data[key] == model:
+            return False
+        data[key] = model
+        new = json.dumps(data, indent=2).encode()
+        new += b" " * max(0, len(old) - len(new) - 1) + b"\n"
+        n = os.pwrite(fd, new, 0)
+        if n != len(new):
+            raise OSError(f"short write {n}/{len(new)}: the pin file may be unreadable until it is fixed")
+        try:
+            os.fsync(fd)
+        except OSError as e:                  # written; durability only
+            log.warning(f"agent-model: pin fsync failed: {e!r}")
+    finally:
+        os.close(fd)
+    with open(path) as fh:
+        if json.load(fh).get(key) != model:
+            raise RuntimeError("pin did not read back")
+    return True
+
+
+def _pin_follow(root, model, switched=True):
+    """_follow_model_pin for a person's pick: None when the pin follows (or there is none to follow), else the
+    warning the response carries. The switch itself stands either way: the stored model was written."""
+    try:
+        _follow_model_pin(root, model)
+        return None
+    except Exception as e:  # noqa: BLE001
+        log.error(f"agent-model: pin update failed for {root}: {e!r}")
+        head = "switched and stored, but" if switched else "this is the agent's model, but"
+        return (f"{head} this seat's model pin could not be moved: its next spawn starts on the pinned model "
+                f"until the pin is set")
 
 
 def _follow_green_panes(root, model, by):
@@ -11427,8 +11520,10 @@ def _apply_pending_one(f, session, now):
             return close("failed", why)
     if e.get("model") not in desc["allowed"] or desc["how"] != "live":
         return close("failed", desc["unavailable"].get(e.get("model")) or "no longer offered for this agent")
+    by = e.get("by") or "deferred"
     status, body = _switch_model_now(session, e["model"], root, meta, runtime, current, catalog,
-                                     desc, e.get("by") or "deferred", effort=effort)
+                                     desc, by, effort=effort,
+                                     person=not _by_limit_watch(by) and not str(by).endswith(":follow-blue"))
     if status == 200:
         # Residual, accepted (codex R18 on #475): a gateway that DIES between these keystrokes and
         # the record below (and whose registry write also failed) leaves the pick pending, and the
