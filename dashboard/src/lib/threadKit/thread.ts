@@ -45,6 +45,8 @@ export interface ThreadMessage {
   attachments?: Attachment[];
   /** Images a reply referenced (lib/imageRefs): the server's stamped ids (an agent's transcript, or Arturo's thread as the API relays it). */
   images?: ChatImage[];
+  /** Cards the seat posted during this reply's turn (the server's `cards`): full ids, drawn as answerable chips. */
+  cards?: string[];
   /** A line the operator did not type: the server's machine tag (a decision answer, another agent's message, a job
    *  notice), or the session's own brief. */
   machine?: string;
@@ -123,7 +125,8 @@ export function agentItem(n: GroupedNode): ThreadItem | null {
     }
     case 'assistant': {
       const images = stampedImages(n.images);
-      return { kind: 'message', key: n.key, role: 'assistant', text: n.text, ...at(n.ts), copyText: n.text, ...(images ? { images } : {}) };
+      return { kind: 'message', key: n.key, role: 'assistant', text: n.text, ...at(n.ts), copyText: n.text, ...(images ? { images } : {}),
+        ...(n.cards?.length ? { cards: n.cards } : {}) };
     }
     case 'thinking':
       return { kind: 'thinking', key: n.key, text: n.text, ...at(n.ts) };
