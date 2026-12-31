@@ -443,9 +443,11 @@ def _ics_live() -> str:
 
 def refresh(now: Optional[int] = None, path: Optional[str] = None, *,
             people: Optional[List[Dict[str, Any]]] = None, ics_text: Optional[str] = None,
-            classify: Optional[Callable[[str], Optional[str]]] = None) -> Dict[str, int]:
+            classify: Optional[Callable[[str], Optional[str]]] = None,
+            reply_hours_for: Optional[Callable[[List[str]], Optional[float]]] = None) -> Dict[str, int]:
     """Relationship + due for every live row (rules only; money/blocked/fyi/nudge are written by
-    the extraction pass and kept). Returns counts by due_source."""
+    the extraction pass and kept). `reply_hours_for(source_refs)` = the owner's typical reply time
+    in that conversation (message side supplies it from its store). Returns counts by due_source."""
     now = int(now if now is not None else time.time())
     people = _people_live() if people is None else people
     evs = meetings(_ics_live() if ics_text is None else ics_text, now=now)
@@ -467,9 +469,14 @@ def refresh(now: Optional[int] = None, path: Optional[str] = None, *,
                         rel = fresh
             else:
                 rel = relationship_for(r["person"], r["kind"], people, con=con, classify=classify, now=now)
+            hours = None
+            if reply_hours_for is not None:
+                refs = [x for (x,) in con.execute("SELECT source_ref FROM evidence WHERE obligation_id=?",
+                                                  (r["id"],))]
+                hours = reply_hours_for(refs)
             d = infer_due(r, relationship=rel["relationship"], seen=int(r["seen"] or r["created_at"]),
                           now=now, meeting=next_meeting_with(r["person"], evs),
-                          nudge=bool(s.get("nudge")), fyi=bool(s.get("fyi")))
+                          nudge=bool(s.get("nudge")), fyi=bool(s.get("fyi")), reply_hours=hours)
             with con:
                 con.execute("INSERT OR IGNORE INTO stakes (obligation_id, updated_at) VALUES (?,?)",
                             (r["id"], now))

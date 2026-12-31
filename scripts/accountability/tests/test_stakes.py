@@ -262,3 +262,17 @@ def test_tray_done_writes_back_to_the_register(db):
     assert ledger.get(a)["status"] == "done"
     assert stakes.tray_done(a) is False
     assert stakes.tray_done("obl_nope") is False
+
+
+def test_refresh_uses_the_reply_history_it_is_given(db):
+    a = _row(what="share the deck", person="Sam Ortiz", ts=NOW, source_ref="whatsapp:ABC#share the deck")
+    seen = []
+
+    def hist(refs):
+        seen.append(refs)
+        return 6.0
+
+    stakes.refresh(NOW, people=PEOPLE, ics_text="", classify=lambda n: "partner", reply_hours_for=hist)
+    assert seen == [["whatsapp:ABC#share the deck"]]
+    s = stakes.get(a)
+    assert s["due_at"] == NOW + 24 * 3600 and "your usual reply time" in s["due_why"]   # 6 h, floored at half of 48
