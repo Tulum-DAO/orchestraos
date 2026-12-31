@@ -39,7 +39,9 @@ event, only SubagentStop, and a parent event follows it (the finished background
 call's own PostToolUse), which overwrites the record as any parent event does. A parallel subagent's call
 can end the record while a dialog is still up; the screen still shows that dialog, and every reader lets
 a screen-read dialog win over the hook. Without this, every later subagent event being skipped left the
-pane waiting for HOOK_WAITING_TTL_S after the answer (review r1, r2 on #1003).
+pane waiting for HOOK_WAITING_TTL_S after the answer (review r1, r2 on #1003). The notice fires ~6 s after
+the dialog appears (an answer within seconds fired none at all); one that lands after the answer leaves
+the record until that subagent's next call or the parent's next event (review r3).
 """
 import fcntl
 import json

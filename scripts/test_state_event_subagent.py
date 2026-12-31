@@ -18,7 +18,7 @@ _HERE = os.path.dirname(os.path.abspath(__file__))
 HOOK = os.path.join(os.path.dirname(_HERE), "hooks", "state-event-hook.py")
 SID = "sess-abc"
 CWD = "/home/user/repos/demo"
-AGENT = {"agent_id": "a45b27c46f7edfc7d", "agent_type": "general-purpose"}
+AGENT = {"agent_id": "sub-agent-a", "agent_type": "general-purpose"}
 
 
 def _base(event, **kw):
@@ -136,6 +136,24 @@ def test_the_subagents_next_call_after_the_dialog_puts_the_parents_state_back(di
     _fire(PERMISSION)                       # a second notice keeps what the first one replaced
     _fire(_tool(ends, "toolu_CHILD" if ends != "PreToolUse" else "toolu_NEXT", sub=True))
     assert _pane(ev) == stop                 # the Stop record itself, its own ts included
+
+
+@pytest.mark.parametrize("first", ["A", "B"])
+def test_two_subagents_dialogs_end_on_the_Stop_whichever_is_answered_first(dirs, first):
+    # Review r2/r3: the notices name no agent, so the record has no owner; either answer puts the Stop back and
+    # never leaves a waiting record behind. A dialog still on screen is the screen's to show (docstring).
+    ev, _ = dirs
+    _fire(STOP_WITH_BACKGROUND)
+    stop = _pane(ev)
+    a = _tool("PreToolUse", "toolu_A", sub=True)
+    b = dict(_tool("PreToolUse", "toolu_B", sub=True), agent_id="sub-agent-b")
+    _fire(a)
+    _fire(b)
+    _fire(PERMISSION)                       # A's dialog
+    _fire(PERMISSION)                       # B's dialog
+    for who in ([a, b] if first == "A" else [b, a]):
+        _fire(dict(who, hook_event_name="PostToolUse"))
+        assert _pane(ev) == stop
 
 
 def test_a_No_ends_through_the_parents_own_next_event(dirs):
