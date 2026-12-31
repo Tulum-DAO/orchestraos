@@ -49,12 +49,13 @@ function deps(seatModels?: () => SeatModels | null): ProbeDeps {
   };
 }
 
-test('the contract file is found from the module and holds the two 1M Claude models', () => {
+test('the contract file is found from the module and holds the three 1M Claude models', () => {
   assert.ok(SEAT_MODELS_PATH.endsWith(join('contract', 'seat-models.json')));
   const s = readSeatModels();
   assert.ok(s);
   assert.equal(s!.reason, REASON);
   assert.deepEqual(s!.models.claude, [
+    { id: 'claude-opus-5-6[1m]', label: 'Opus 5.6 (1M)' },
     { id: 'claude-opus-5-5[1m]', label: 'Opus 5.5 (1M)' },
     { id: 'claude-opus-5[1m]', label: 'Opus 5 (1M)' },
   ]);
@@ -73,7 +74,8 @@ test('the Claude list carries them right after their base model, marked with the
   const r = probeAll(deps(() => readSeatModels()));
   const claude = r.providers.find((p) => p.id === 'claude')!;
   assert.deepEqual(claude.models.map((m) => m.id),
-    ['claude-opus-5-5', 'claude-opus-5-5[1m]', 'claude-opus-5', 'claude-opus-5[1m]', 'claude-sonnet-5']);
+    ['claude-opus-5-5', 'claude-opus-5-5[1m]', 'claude-opus-5', 'claude-opus-5[1m]', 'claude-sonnet-5',
+     'claude-opus-5-6[1m]']);   // Opus 5.6 has no base row in this CLI's list (2.1.284 predates it): listed last
   const opus = claude.models.find((m) => m.id === 'claude-opus-5[1m]')!;
   assert.deepEqual(opus, {
     id: 'claude-opus-5[1m]', label: 'Opus 5 (1M)', capabilities: caps(1_000_000), seat_only: true, seat_only_reason: REASON,

@@ -13,8 +13,10 @@ for p in (str(HERE), str(HERE.parent)):
         sys.path.insert(0, p)
 import agent_model as AM  # noqa: E402
 
-#: What the module held as a literal before it read the file.
-BEFORE = {"claude": [("claude-opus-5-5[1m]", "Opus 5.5 (1M)"), ("claude-opus-5[1m]", "Opus 5 (1M)")]}
+#: What the module held as a literal before it read the file, plus Opus 5.6 (1M): served to Claude Code 2.1.284 with
+#: --model claude-opus-5-6[1m] (contextWindow 1000000; the bare id gets a 200K window) before that CLI's list knew it.
+BEFORE = {"claude": [("claude-opus-5-6[1m]", "Opus 5.6 (1M)"), ("claude-opus-5-5[1m]", "Opus 5.5 (1M)"),
+                     ("claude-opus-5[1m]", "Opus 5 (1M)")]}
 
 
 def test_the_file_holds_exactly_what_the_literal_held():

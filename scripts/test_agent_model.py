@@ -39,7 +39,7 @@ def test_the_catalog_is_the_live_answer_then_static_then_live_only_ids(tmp_path)
     rows = AM.load_catalog("claude", _providers(tmp_path), state)
     # claude-opus-5-5 (the 200k Opus 5.5) is in both the static list and the live one, and still left out.
     assert [r["id"] for r in rows] == ["claude-fable-5-1", "claude-opus-5-5[1m]", "claude-sonnet-5-5",
-                                      "claude-opus-5[1m]", "claude-haiku-4-5"]
+                                      "claude-opus-5-6[1m]", "claude-opus-5[1m]", "claude-haiku-4-5"]
     by = {r["id"]: r for r in rows}
     assert by["claude-opus-5-5[1m]"]["subtitle"] == "1M context"
     assert by["claude-sonnet-5-5"] == {"id": "claude-sonnet-5-5", "title": "Sonnet 5.5", "subtitle": "200K context"}
@@ -64,7 +64,8 @@ def test_a_seat_is_never_offered_the_200k_opus_under_any_of_its_names(tmp_path):
 def test_seats_are_offered_the_1m_models_even_with_no_catalog_files(tmp_path):
     rows = AM.load_catalog("claude", tmp_path / "absent.json", tmp_path / "nowhere")
     assert [(r["id"], r["title"], r.get("subtitle")) for r in rows] == [
-        ("claude-opus-5-5[1m]", "Opus 5.5 (1M)", "1M context"), ("claude-opus-5[1m]", "Opus 5 (1M)", "1M context")]
+        ("claude-opus-5-6[1m]", "Opus 5.6 (1M)", "1M context"), ("claude-opus-5-5[1m]", "Opus 5.5 (1M)", "1M context"),
+        ("claude-opus-5[1m]", "Opus 5 (1M)", "1M context")]
     assert AM.load_catalog("codex", tmp_path / "absent.json", tmp_path / "nowhere") == []
 
 
@@ -377,7 +378,7 @@ def test_a_catalog_id_that_could_type_something_else_is_never_offered(tmp_path):
         "claude-opus-5-5\n/clear", "a b", "claude-opus-5-5[1m]", "-x"]}}))
     # only the well-shaped ids: the live one (also a seat model) and the other seat model
     assert [r["id"] for r in AM.load_catalog("claude", tmp_path / "none.json", state)] == [
-        "claude-opus-5-5[1m]", "claude-opus-5[1m]"]
+        "claude-opus-5-6[1m]", "claude-opus-5-5[1m]", "claude-opus-5[1m]"]
     status, body = AM.switch_live(model="x\n/clear", settings_path=tmp_path / "s.json", send=None,
                                   find_jsonl=lambda: None)
     assert status == 400
