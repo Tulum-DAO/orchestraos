@@ -169,6 +169,10 @@ def test_an_unnamed_row_stays_neutral_when_the_call_has_two_other_people(monkeyp
     p = promise_push.render("pocket:c1", "t", CALL_TS, rows, transcript=t, unknown=unk, tz="America/Cancun",
                             label="Local")
     assert "Dana Reyes:\n- Send the deck\n- Send them the invoice" in p["summary"]
+    t = "**Sam Rivera** _[00:01]_\nhi\n\n**Dana Smith** _[00:02]_\nhey\n"     # same first name, another person
+    p = promise_push.render("pocket:c1", "t", CALL_TS, rows, transcript=t, unknown=unk, tz="America/Cancun",
+                            label="Local")
+    assert "Dana Reyes:\n- Send the deck\n\nThe other person on your " in p["summary"]
 
 
 def test_quiet_hours_hold_the_push(led, monkeypatch):

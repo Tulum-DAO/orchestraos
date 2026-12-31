@@ -51,17 +51,25 @@ def other_speakers(transcript):
             if not _GENERIC.match(lab.strip()) and extract.norm_name(lab) not in owner}
 
 
+def _same_person(a, b):
+    """One person under two labels: the same full name, or one label is just the other's first name
+    ("Dana" / "Dana Reyes"). Two full names that differ ("Dana Reyes" / "Dana Smith") are two people."""
+    na, nb = extract.norm_name(a), extract.norm_name(b)
+    if na == nb:
+        return True
+    if len(na.split()) == 1 or len(nb.split()) == 1:
+        return na.split()[0] == nb.split()[0]
+    return False
+
+
 def resolve_person(rows, transcript, unknown):
     """Who an unnamed row on this call is: the one person on it besides the owner, counting the people
-    the call's other rows name and the named speakers in its transcript (a speaker with a row person's
-    first name is that person). None when that is not exactly one person: never a guess."""
+    the call's other rows name and the named speakers in its transcript. None when that is not exactly
+    one person: never a guess."""
     people = list(dict.fromkeys(r["person"] for r in rows if r["person"] and r["person"] != unknown))
-    firsts = {extract.norm_name(_first(p)) for p in people}
     for spk in sorted(other_speakers(transcript)):
-        if extract.norm_name(spk) not in {extract.norm_name(p) for p in people} \
-                and extract.norm_name(_first(spk)) not in firsts:
+        if not any(_same_person(spk, p) for p in people):
             people.append(spk)
-            firsts.add(extract.norm_name(_first(spk)))
     return people[0] if len(people) == 1 else None
 
 
