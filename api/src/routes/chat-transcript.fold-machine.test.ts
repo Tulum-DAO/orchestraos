@@ -404,3 +404,27 @@ test('a queued beat at the very start of a log opens nothing: no exchange, his f
   assert.equal(hello.audience, 'user');
   assert.equal(hello.exchange, 'p1');
 });
+
+test('a seat mail queued inside a hidden rotation turn stays hidden with it (review r3 on #1004)', () => {
+  // hideWakes ended the drop at any queued line; the line now continues the rotation turn, so its tail came back and
+  // every reader but tagAudience counted it in the turn before (his): the away card read the mail's answer as his.
+  const env = normalizeTranscript([
+    user('p1', 0, 'how is the build?'), said('p2', 1, 'The build is green.'),
+    user('l1', 10, '[LINEAGE ASSIST] help the successor with its readback'), tool('l2', 11),
+    queuedLine('q3', 12, mail('peer-dev', 're: readback')), tool('l4', 13), said('l5', 14, 'Handled the mail.'),
+  ], 'gm', 'sid', 500, false, true);
+  const texts = env.items.filter((i: any) => i.kind === 'text').map((i: any) => i.text);
+  assert.ok(!texts.includes('Handled the mail.'), 'the hidden turn stays hidden, tail included');
+  const green = env.items.find((i: any) => i.kind === 'text' && i.text === 'The build is green.');
+  assert.equal(green.audience, 'user');
+});
+
+test('render_items carry continues_turn on the user node, so a client splitting them can honour it', () => {
+  const env = normalizeTranscript([
+    user('p1', 0, 'can I ask any agent about any card?'), tool('p2', 2),
+    queuedLine('q3', 4, mail('peer-dev', 're: chip order superseded')), said('p6', 10, 'Yes.'),
+  ], 'gm', 'sid', 500, false, true);
+  const node = env.render_items.find((n: any) => n.kind === 'user' && /chip order superseded/.test(String(n.text)));
+  assert.ok(node, 'the mail line is a render node');
+  assert.equal(node.continues_turn, true);
+});

@@ -2068,6 +2068,8 @@ export function buildRenderItems(items: any[]): any[] {
         if (it.is_system) node.is_system = true;
         if (it.queued) node.queued = true;
         if (it.machine) node.machine = it.machine;
+        if (it.mid_turn) node.mid_turn = true;
+        if (it.continues_turn) node.continues_turn = true;    // a client splitting render_items into turns honours it
         if (it.via) node.via = it.via;
         if (it.ts !== undefined) node.ts = it.ts;
         node.key = key;
@@ -2441,7 +2443,7 @@ function finishLogItems(items: any[], atStart = true, dedupeQueued = false): any
  *  answer is usually the quiet marker, removed). A rotation line any sender's mail carries counts as rotation, his
  *  included, as in hideWakes. */
 export function queuedContinuesTurn(op: any): boolean {
-  if (!op?.queued || op.is_system) return false;
+  if (!op?.queued) return false;                   // the fold's own test has no is_system exception either
   const t = String(op.text ?? '').trimStart();
   const wake = wakeKind(t);
   if (wake === 'rotation') return true;
@@ -2625,6 +2627,9 @@ export function hideWakes(items: any[]): any[] {
       // A wake typed in while the agent was mid-turn (a queued_command) did not start what follows it: the turn it
       // landed in goes on. Only its own line is taken out.
       if (it.queued) {
+        // A machine line queued inside a hidden rotation turn stays hidden with it: it continues that turn
+        // (continues_turn), so ending the drop here brought the turn's tail back as the turn before (review r3, #1004).
+        if (dropping && it.continues_turn === true) continue;
         dropping = false;
         if (k === 'rotation') continue;
         out.push(k === 'beat' ? beatLine(it) : it);

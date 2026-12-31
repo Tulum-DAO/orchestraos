@@ -268,6 +268,8 @@ struct RenderUser: Codable, Equatable {
     let is_system: Bool?
     let queued: Bool?
     let machine: String?
+    let mid_turn: Bool?
+    let continues_turn: Bool?
     let via: String?
     let ts: String?
     let key: String

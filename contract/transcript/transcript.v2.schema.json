@@ -267,6 +267,8 @@
         "is_system": { "type": "boolean" },
         "queued": { "type": "boolean", "description": "ADDITIVE v2 (queued-native-render): mirrors TextItem.queued — a still-pending phone/watch turn (render a 'queued' chip)." },
         "machine": { "enum": ["decision", "questionnaire", "approval", "human_task", "relay", "task", "system"], "description": "ADDITIVE v2: mirrors TextItem.machine." },
+        "mid_turn": { "type": "boolean", "description": "ADDITIVE v2: mirrors TextItem.mid_turn." },
+        "continues_turn": { "type": "boolean", "description": "ADDITIVE v2 (gm msg_9ef8c753): mirrors TextItem.continues_turn — never start a turn at this line." },
         "via": { "enum": ["arturo"], "description": "ADDITIVE v2 (gm msg_d334479b, msg_c137d622, 12-11): set on a user line that is the OPERATOR'S OWN ask relayed to the seat: arturo = his spoken question through Arturo (more relays may be added). `text` is his ask (the relay's tag and router plumbing removed). Draw it as HIS bubble, labelled \"You (via Arturo)\". Absent on every other line. Older clients ignore it and draw a plain bubble." },
         "ts": { "type": "string" },
         "key": { "type": "string", "description": "STABLE identity for list diffing: '<uuid>:<index>' when uuid exists, else 'n<index>'." }
