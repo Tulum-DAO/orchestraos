@@ -172,7 +172,24 @@ def set_switch(seat: str, on: bool, *, runtime: str, by: str = "", orch_dir=None
     tmp = p.with_name(f".{p.name}.{os.getpid()}.tmp")
     tmp.write_text(json.dumps(doc, indent=2, sort_keys=True) + "\n")
     os.replace(tmp, p)
+    _hold_bg_arming(seat, bool(on), orch_dir)
     return entry
+
+
+def _hold_bg_arming(seat: str, on: bool, orch_dir=None) -> None:
+    """Blue-green rotation keys on the seat NAME (state/wal/<seat>.bg_enabled) and cannot yet swap a headless
+    seat: its green would be a TUI, and after the swap the seat's mail would go to the retired supervisor's
+    socket. Switching on moves the flag aside to <seat>.bg_enabled.held-headless; switching off puts it back
+    (only a flag this moved, and never over a flag armed since)."""
+    wal = data_dir(orch_dir) / "state" / "wal"
+    armed, held = wal / f"{seat}.bg_enabled", wal / f"{seat}.bg_enabled.held-headless"
+    if not on and armed.exists():
+        return
+    src, dst = (armed, held) if on else (held, armed)
+    try:
+        os.replace(src, dst)
+    except FileNotFoundError:
+        pass
 
 
 def set_option(seat: str, key: str, value, orch_dir=None) -> dict:

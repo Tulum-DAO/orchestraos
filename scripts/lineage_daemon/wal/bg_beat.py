@@ -951,9 +951,17 @@ def armed_roots(agents, wal_dir, force_roots=None):
     passes NOTHING, so with BG_DISABLED present they still strict-no-op and there is
     no second driver to race the manual beat."""
     force = set(force_roots or ())
+    headless = _headless_roots(wal_dir)
     out = []
     for a in agents:
         root = a.get("agent_id")
+        # A seat switched headless (scripts/headless_switch.py) cannot swap yet: its green would be a TUI and
+        # its mail would follow the retired supervisor. Switching on moves bg_enabled aside; this is the
+        # backstop for a flag armed again afterwards, and not even a --manual-override arms it.
+        if root and root in headless:
+            if root in force or is_armed(wal_dir, root):
+                print(f"[bg_beat] headless: {root} NOT armed (switch it off to rotate)")
+            continue
         # Blue-green rotation is not implemented for grok. Not even a --manual-override arms a
         # grok seat (the runtime gate below already skips it for autonomous beats).
         if root and (a.get("runtime") or "").strip().lower() in _PHASE2_UNSUPPORTED_RUNTIMES:
@@ -970,6 +978,22 @@ def armed_roots(agents, wal_dir, force_roots=None):
         if root and (root in force or is_armed(wal_dir, root)):
             out.append(root)
     return out
+
+
+def _headless_roots(wal_dir) -> frozenset:
+    """Seats switched headless, read from <data dir>/state/headless-seats.json beside <data dir>/state/wal (one
+    read per beat; the same rule as headless_switch.is_headless: headless true and runtime claude). A missing
+    or unreadable file reads as none."""
+    path = os.path.join(os.path.dirname(os.path.abspath(wal_dir)), "headless-seats.json")
+    try:
+        with open(path) as fh:
+            seats = json.load(fh).get("seats")
+    except (OSError, ValueError, AttributeError):
+        return frozenset()
+    if not isinstance(seats, dict):
+        return frozenset()
+    return frozenset(k for k, v in seats.items() if isinstance(v, dict) and v.get("headless") is True
+                     and (v.get("runtime") or "").strip().lower() == "claude")
 
 
 def _runtime_gated(agent) -> bool:
