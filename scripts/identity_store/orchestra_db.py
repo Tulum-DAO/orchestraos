@@ -389,14 +389,28 @@ def execute_swap(conn, root: str, green: dict, blue_generation_id=None,
         # covers the BG/autonomous make_swap_fn path too — neither path can miss it. DB-first:
         # drop the alias canonical pointer + stamp its generation(s) retired_at, KEEP the
         # lineage row (resumable). Guarded: never touch `root` itself; no-op if absent.
+        # Only the green's OWN alias (gm msg_51765eeb): the row must point at a generation of the
+        # alias lineage itself. When the green carries a sid, _resolve_or_insert_green has already
+        # cleared it off every other generation, so its alias slot now holds no sid; one still holding
+        # ANOTHER sid is a real seat that happens to be named <root>-g<N>. A green with no sid (the BG
+        # death cold-spawn swaps a dict built before the spawn wrote the live sid onto the alias) can't
+        # tell, so the lineage match alone decides. Anything kept is logged.
         alias_root = f"{root}-g{green.get('generation')}"
         if alias_root != root:
-            arow = conn.execute("SELECT generation_id FROM canonical WHERE root=?",
-                                (alias_root,)).fetchone()
+            arow = conn.execute("SELECT c.generation_id, g.root AS gen_root, g.session_id "
+                                "FROM canonical c LEFT JOIN generations g ON g.id=c.generation_id "
+                                "WHERE c.root=?", (alias_root,)).fetchone()
             if arow is not None:
-                conn.execute("UPDATE generations SET retired_at=COALESCE(retired_at,?) "
-                             "WHERE id=?", (now, arow["generation_id"]))
-                conn.execute("DELETE FROM canonical WHERE root=?", (alias_root,))
+                if arow["gen_root"] == alias_root and (arow["session_id"] is None
+                                                       or not green.get("session_id")):
+                    conn.execute("UPDATE generations SET retired_at=COALESCE(retired_at,?) "
+                                 "WHERE id=?", (now, arow["generation_id"]))
+                    conn.execute("DELETE FROM canonical WHERE root=?", (alias_root,))
+                else:
+                    where = (f"generation {arow['generation_id']} of {arow['gen_root']!r}" if arow["gen_root"]
+                             else f"missing generation {arow['generation_id']}")
+                    print(f"[swap] kept canonical row {alias_root!r}: it points at {where}, not the "
+                          f"green's own alias slot", file=sys.stderr)
             # ...and its DOCUMENTS (roster fix (a), gm msg_3f860a5c): the green's boot wrote an
             # agent-sessions.json session doc (and a registry.json agent doc) under the alias, status
             # 'online' and the SAME sid as the promoted seat. Served verbatim forever, a reader counting

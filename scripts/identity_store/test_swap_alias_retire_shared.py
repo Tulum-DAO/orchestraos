@@ -187,3 +187,76 @@ def test_after_the_swap_one_session_doc_claims_the_sid(tmp_path):
         "AND json_extract(payload_json, '$.session_id')='green'")]
     assert claims == ["seat"]
     c.close()
+
+
+# --- only the green's OWN alias canonical row is dropped (gm msg_51765eeb) ----------------------
+# The row must point at a generation of the alias lineage itself, with no sid (the boot slot) or the
+# green's sid. Anything else is another seat that happens to carry the name: kept, and logged.
+
+def _alias_row(c):
+    return c.execute("SELECT generation_id FROM canonical WHERE root='seat-g2'").fetchone()
+
+
+def test_a_green_without_a_sid_drops_its_alias_slot_holding_the_live_sid(tmp_path):
+    """The BG death cold-spawn: the swap's green dict was built before the spawn, so it has no sid, while the
+    spawn already wrote the live sid onto the alias generation (fenced review r1 on #1011)."""
+    dbp = os.path.join(tmp_path, "orchestra-registry.db")
+    c, blue, alias_gen = _seed_with_alias(dbp)
+    c.execute("UPDATE generations SET session_id='live-green' WHERE id=?", (alias_gen,))
+    c.commit()
+    orchestra_db.execute_swap(
+        c, "seat", {"generation": 2, "model": "m"},
+        blue_generation_id=blue)
+    assert _alias_row(c) is None
+    assert c.execute("SELECT retired_at FROM generations WHERE id=?", (alias_gen,)
+                     ).fetchone()["retired_at"] is not None
+    c.close()
+
+
+def test_the_greens_sid_on_its_alias_slot_is_cleared_first_then_the_row_dropped(tmp_path):
+    dbp = os.path.join(tmp_path, "orchestra-registry.db")
+    c, blue, alias_gen = _seed_with_alias(dbp)
+    c.execute("UPDATE generations SET session_id='green' WHERE id=?", (alias_gen,))
+    c.commit()
+    orchestra_db.execute_swap(
+        c, "seat", {"generation": 2, "session_id": "green", "model": "m"},
+        blue_generation_id=blue)
+    assert _alias_row(c) is None
+    c.close()
+
+
+def test_a_real_seat_named_like_the_alias_keeps_its_canonical_row(tmp_path, capsys):
+    dbp = os.path.join(tmp_path, "orchestra-registry.db")
+    c, blue, alias_gen = _seed_with_alias(dbp)
+    c.execute("UPDATE generations SET session_id='someone-else' WHERE id=?", (alias_gen,))
+    c.commit()
+    orchestra_db.execute_swap(
+        c, "seat", {"generation": 2, "session_id": "green", "model": "m"},
+        blue_generation_id=blue)
+    assert _alias_row(c)["generation_id"] == alias_gen
+    assert c.execute("SELECT retired_at FROM generations WHERE id=?", (alias_gen,)
+                     ).fetchone()["retired_at"] is None
+    assert "kept canonical row 'seat-g2'" in capsys.readouterr().err
+    # the swap itself still happened
+    assert c.execute("SELECT g.generation FROM canonical c JOIN generations g "
+                     "ON g.id=c.generation_id WHERE c.root='seat'").fetchone()["generation"] == 2
+    c.close()
+
+
+def test_an_alias_row_pointing_into_another_lineage_is_kept(tmp_path, capsys):
+    dbp = os.path.join(tmp_path, "orchestra-registry.db")
+    c, blue, alias_gen = _seed_with_alias(dbp)
+    # the alias name's canonical row points at a sid-less generation of ANOTHER lineage, not its own
+    c.execute("INSERT INTO lineages (root,tier,runtime) VALUES ('other','T2','gemini')")
+    other = c.execute("INSERT INTO generations (root,generation,session_id,model) "
+                      "VALUES ('other',1,NULL,'m')").lastrowid
+    c.execute("UPDATE canonical SET generation_id=? WHERE root='seat-g2'", (other,))
+    c.commit()
+    orchestra_db.execute_swap(
+        c, "seat", {"generation": 2, "session_id": "green", "model": "m"},
+        blue_generation_id=blue)
+    assert _alias_row(c)["generation_id"] == other
+    assert c.execute("SELECT retired_at FROM generations WHERE id=?", (other,)
+                     ).fetchone()["retired_at"] is None
+    assert "kept canonical row 'seat-g2'" in capsys.readouterr().err
+    c.close()
