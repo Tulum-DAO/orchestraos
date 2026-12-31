@@ -45,6 +45,11 @@ PREP_S = 2 * 3600            # due before a meeting = start minus prep time
 MEETING_HORIZON_S = 14 * 86400
 END_OF_DAY_H = 18            # a bare date is due at the end of his working day
 DAY_START_H = 6
+# Overdue keeps rising and never fades (spec). A row whose due is long gone moves to ONE "Old
+# backlog" tray item for triage (gm msg_91fd7f84): an inferred due 7 days gone, a named or promised
+# date 14 days gone. A fresh signal brings it back with a recomputed due.
+STALE_INFERRED_S = 7 * 86400
+STALE_DATED_S = 14 * 86400
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS stakes (
@@ -63,6 +68,7 @@ CREATE TABLE IF NOT EXISTS stakes (
   due_why             TEXT,
   top_today           TEXT,
   extracted_at        INTEGER,
+  cleared_as          TEXT,
   updated_at          INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS relationship_cache (
@@ -77,8 +83,10 @@ CREATE TABLE IF NOT EXISTS relationship_cache (
 def connect(path: Optional[str] = None):
     con = ledger.connect(path)
     con.executescript(_SCHEMA)
-    if "extracted_at" not in {r[1] for r in con.execute("PRAGMA table_info(stakes)")}:
-        ledger._add_column(con, "stakes", "extracted_at", "INTEGER")
+    have = {r[1] for r in con.execute("PRAGMA table_info(stakes)")}
+    for col in ("extracted_at INTEGER", "cleared_as TEXT"):
+        if col.split()[0] not in have:
+            ledger._add_column(con, "stakes", *col.split())
     return con
 
 
@@ -266,6 +274,10 @@ def infer_due(row: Dict[str, Any], *, relationship: str, seen: int, now: int,
     promised = row.get("direction") == "promised"
     if row.get("by_when"):
         at = _end_of(row["by_when"])
+        # A date long gone (backlog) yields to a FRESH signal: a message after it, a nudge or a
+        # coming meeting re-enters the row with a recomputed due, never the old one (gm msg_91fd7f84).
+        if at is not None and at < now - STALE_DATED_S and (seen > at or nudge or meeting):
+            at = None
         if at is not None:
             src = by_when_source or ("shaw_promise" if promised else "named_date")
             bits += [_when_label(at, now), "you promised" if src == "shaw_promise" else "they named the date"]
@@ -297,7 +309,7 @@ def infer_due(row: Dict[str, Any], *, relationship: str, seen: int, now: int,
 
 _COLS = ("relationship", "relationship_source", "money_amount", "money_currency", "money_note",
          "blocked", "blocked_note", "fyi", "nudge", "due_at", "due_source", "due_why", "top_today",
-         "extracted_at")
+         "extracted_at", "cleared_as")
 
 
 def put(oid: str, path: Optional[str] = None, now: Optional[int] = None, **vals) -> None:
@@ -349,10 +361,6 @@ FEED_STATUSES = ("open", "offered", "declined", "handed", "delivered", "reply_of
 # The owner's move vs an agent's: a handed row is "in motion" (the agent's line), never a due item;
 # a declined row ("Not now") stays on his list but is not pushed at him.
 YOURS_STATUSES = ("open", "offered", "delivered", "reply_offered")
-# Overdue keeps rising, but a backlog row whose due time is long gone is stale, not urgent: an
-# inferred due time stops counting as "due today" after 7 days, a named or promised date after 14.
-STALE_INFERRED_S = 7 * 86400
-STALE_DATED_S = 14 * 86400
 
 
 def is_stale(item: Dict[str, Any], now: int) -> bool:
@@ -514,71 +522,130 @@ def _person_ids(people: List[Dict[str, Any]]) -> Dict[str, str]:
     return out
 
 
+def _contract_item(r: Dict[str, Any], ids: Dict[str, str], now: int) -> Dict[str, Any]:
+    blocked = None
+    if r.get("blocked") not in (None, "none"):
+        blocked = {"who": r["blocked"], "note": r.get("blocked_note") or ""}
+    offer = None
+    if r.get("offer") and r.get("owning_agent") and r["status"] in ("open", "offered"):
+        offer = {"agent": r["owning_agent"], "label": r["offer"]}
+    return {
+        "id": r["id"],
+        "title": r["what"],
+        "person_id": ids.get(ledger.person_key(r["person"] or "")),
+        "person_name": r["person"],
+        "company_id": None,
+        "relationship": r.get("relationship"),
+        "money_amount": r.get("money_amount"),
+        "money_currency": r.get("money_currency"),
+        "promised_by": "shaw" if r["direction"] == "promised" else "them",
+        "due_at": _iso(r.get("due_at")),
+        "due_source": _CONTRACT_DUE.get(r.get("due_source")),
+        "agent_offer": offer,
+        "status": "open",
+        "created_at": _iso(r.get("created_at")),
+        "top_today": _today(now) if r["top_today"] else None,
+        "blocked": blocked,
+        "fyi": False,
+        "why_hint": r.get("due_why"),
+        "register_status": r["status"],
+        "card_id": r.get("result_card_id") or r.get("card_id"),
+    }
+
+
+def _backlog_rows(now: int, path: Optional[str]) -> List[Dict[str, Any]]:
+    return [r for r in tray_feed(now, path, horizon="all")
+            if r["lane"] == "yours" and r["stale"] and not r["top_today"]]
+
+
+def _backlog_order(r: Dict[str, Any]):
+    """Money first, then his promises, then oldest due."""
+    return (0 if r.get("money_amount") or r.get("money_note") else 1,
+            0 if r["direction"] == "promised" else 1, r.get("due_at") or 0)
+
+
 def contract_feed(now: Optional[int] = None, path: Optional[str] = None, *,
                   people: Optional[List[Dict[str, Any]]] = None) -> List[Dict[str, Any]]:
-    """Obligations in the contract's field names: the owner's own live rows that are not stale,
-    plus the day's top rows. Handed rows are the builder's in_motion items; declined ("Not now") and
-    FYI rows are left out. Extra keys (why_hint, register_status) are additive."""
+    """Obligations in the contract's field names: the owner's own live rows that are not stale, the
+    day's top rows, and ONE "Old backlog (N)" item standing for every stale row (gm msg_91fd7f84:
+    overdue never fades; the backlog is triaged, not dropped). Handed rows are the builder's
+    in_motion items; declined ("Not now") and FYI rows are left out. Extra keys are additive."""
     now = int(now if now is not None else time.time())
     ids = _person_ids(_people_live() if people is None else people)
-    out = []
+    out, n_backlog = [], 0
     for r in tray_feed(now, path, horizon="all"):
-        if not (r["top_today"] or (r["lane"] == "yours" and not r["stale"])):
-            continue
-        blocked = None
-        if r.get("blocked") not in (None, "none"):
-            blocked = {"who": r["blocked"], "note": r.get("blocked_note") or ""}
-        offer = None
-        if r.get("offer") and r.get("owning_agent") and r["status"] in ("open", "offered"):
-            offer = {"agent": r["owning_agent"], "label": r["offer"]}
+        if r["top_today"] or (r["lane"] == "yours" and not r["stale"]):
+            out.append(_contract_item(r, ids, now))
+        elif r["lane"] == "yours" and r["stale"]:
+            n_backlog += 1
+    if n_backlog:
         out.append({
-            "id": r["id"],
-            "title": r["what"],
-            "person_id": ids.get(ledger.person_key(r["person"] or "")),
-            "person_name": r["person"],
-            "company_id": None,
-            "relationship": r.get("relationship"),
-            "money_amount": r.get("money_amount"),
-            "money_currency": r.get("money_currency"),
-            "promised_by": "shaw" if r["direction"] == "promised" else "them",
-            "due_at": _iso(r.get("due_at")),
-            "due_source": _CONTRACT_DUE.get(r.get("due_source")),
-            "agent_offer": offer,
-            "status": "open",
-            "created_at": _iso(r.get("created_at")),
-            "top_today": _today(now) if r["top_today"] else None,
-            "blocked": blocked,
-            "fyi": False,
-            "why_hint": r.get("due_why"),
-            "register_status": r["status"],
-            "card_id": r.get("result_card_id") or r.get("card_id"),
+            "id": "backlog", "backlog": True, "count": n_backlog,
+            "title": f"Old backlog ({n_backlog})",
+            "why_hint": "overdue for a while · clear, snooze or mark not yours",
+            "person_id": None, "person_name": None, "company_id": None, "relationship": None,
+            "money_amount": None, "money_currency": None, "promised_by": None, "due_at": None,
+            "due_source": None, "agent_offer": None, "status": "open", "created_at": None,
+            "top_today": None, "blocked": None, "fyi": False, "register_status": "backlog", "card_id": None,
         })
     return out
+
+
+def backlog_list(now: Optional[int] = None, path: Optional[str] = None, *,
+                 people: Optional[List[Dict[str, Any]]] = None) -> List[Dict[str, Any]]:
+    """The triage list behind the "Old backlog" item: grouped by person, money / promised / oldest
+    first inside a group, groups ordered by their first row. Each row carries the contract fields."""
+    now = int(now if now is not None else time.time())
+    ids = _person_ids(_people_live() if people is None else people)
+    groups: Dict[str, Dict[str, Any]] = {}
+    for r in sorted(_backlog_rows(now, path), key=_backlog_order):
+        key = ledger.person_key(r["person"] or "")
+        g = groups.setdefault(key, {"person_name": r["person"], "person_id": ids.get(key), "items": []})
+        g["items"].append(_contract_item(r, ids, now))
+    return list(groups.values())
+
+
+CLEARED_AS = ("done", "not_mine", "dropped")
 
 
 def tray_done(oid: str, path: Optional[str] = None) -> bool:
     """The tray's "done" act writes back here so the register and the act store never disagree.
     True when the row was live and is now done; a row already finished is left as it is."""
+    return tray_clear(oid, "done", path)
+
+
+def tray_clear(oid: str, as_: str = "done", path: Optional[str] = None) -> bool:
+    """Backlog triage write-back: done -> register done; not_mine / dropped -> register dropped,
+    recorded as such in stakes.cleared_as (nothing is deleted). Snooze stays in the act store."""
+    if as_ not in CLEARED_AS:
+        raise ValueError(f"cleared as must be one of {CLEARED_AS}")
     row = ledger.get(oid, path)
     if row is None or row["status"] not in FEED_STATUSES:
         return False
-    ledger.mark_done(oid, path)
+    if as_ == "done":
+        ledger.mark_done(oid, path)
+    else:
+        ledger.mark_dropped(oid, path)
+    put(oid, path, cleared_as=as_)
     return True
 
 
 def main(argv=None) -> int:
     import argparse
     ap = argparse.ArgumentParser(description="Now tray obligations feed (JSON).")
-    ap.add_argument("cmd", choices=["feed", "contract", "top", "refresh", "done"])
+    ap.add_argument("cmd", choices=["feed", "contract", "backlog", "top", "refresh", "done", "not-mine"])
     ap.add_argument("obligation_id", nargs="?")
     ap.add_argument("--all", action="store_true", help="every live row, not just today's")
     a = ap.parse_args(argv)
     if a.cmd == "contract":
         print(json.dumps({"obligations": contract_feed()}, indent=1))
-    elif a.cmd == "done":
+    elif a.cmd == "backlog":
+        print(json.dumps({"groups": backlog_list()}, indent=1))
+    elif a.cmd in ("done", "not-mine"):
         if not a.obligation_id:
-            ap.error("done needs an obligation id")
-        print(json.dumps({"ok": tray_done(a.obligation_id), "id": a.obligation_id}))
+            ap.error(f"{a.cmd} needs an obligation id")
+        ok = tray_clear(a.obligation_id, "done" if a.cmd == "done" else "not_mine")
+        print(json.dumps({"ok": ok, "id": a.obligation_id}))
     elif a.cmd == "refresh":
         print(json.dumps(refresh()))
     elif a.cmd == "top":

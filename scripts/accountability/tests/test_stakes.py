@@ -284,3 +284,36 @@ def test_a_cached_unknown_never_hides_a_personal_row(db):
         con.execute("INSERT INTO relationship_cache VALUES (?,?,?,?)", (ledger.person_key("Mom"), "other", "model", NOW))
     assert stakes.relationship_for("Mom", "personal", [], con=con)["relationship"] == "personal"
     assert stakes.relationship_for("Mom", "work", [], con=con)["relationship"] == "other"
+
+
+def test_stale_rows_become_one_backlog_item_never_dropped(db):
+    fresh = _row(what="send the pricing sheet")
+    old1 = _row(what="old promise with money", person="Sam Ortiz", direction="promised")
+    old2 = _row(what="old ask", person="Sam Ortiz")
+    old3 = _row(what="older ask", person="Pat Lee")
+    stakes.put(fresh, relationship="client", due_at=ts(2026, 12, 31, 18), due_source="named_date", now=NOW)
+    stakes.put(old1, relationship="partner", due_at=NOW - 20 * 86400, due_source="shaw_promise",
+               money_amount=900.0, now=NOW)
+    stakes.put(old2, relationship="partner", due_at=NOW - 30 * 86400, due_source="relationship_default", now=NOW)
+    stakes.put(old3, relationship="other", due_at=NOW - 40 * 86400, due_source="relationship_default", now=NOW)
+    feed = stakes.contract_feed(NOW, people=[])
+    assert [i["id"] for i in feed] == [fresh, "backlog"]
+    bl = feed[-1]
+    assert bl["title"] == "Old backlog (3)" and bl["count"] == 3 and bl["top_today"] is None
+    groups = stakes.backlog_list(NOW, people=[])
+    assert [g["person_name"] for g in groups] == ["Sam Ortiz", "Pat Lee"]
+    assert [i["id"] for i in groups[0]["items"]] == [old1, old2]       # money/promised first
+    assert stakes.tray_clear(old3, "not_mine") is True
+    assert ledger.get(old3)["status"] == "dropped" and stakes.get(old3)["cleared_as"] == "not_mine"
+    assert stakes.contract_feed(NOW, people=[])[-1]["count"] == 2
+
+
+def test_a_fresh_signal_brings_a_backlog_row_back_with_a_new_due():
+    old_date = {"by_when": "2026-11-20", "direction": "asked"}
+    still = stakes.infer_due(old_date, relationship="partner", seen=ts(2026, 11, 10), now=NOW)
+    assert still["due_source"] == "named_date"                          # nothing new: stays in backlog
+    back = stakes.infer_due(old_date, relationship="partner", seen=NOW - 3600, now=NOW)
+    assert back["due_source"] == "relationship_default" and back["due_at"] > NOW
+    meet = stakes.infer_due(old_date, relationship="partner", seen=ts(2026, 11, 10), now=NOW,
+                            meeting={"start": ts(2026, 12, 31, 15)})
+    assert meet["due_source"] == "before_meeting"
