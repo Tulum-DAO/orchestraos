@@ -139,3 +139,23 @@ def test_a_supervisor_running_another_sid_is_reported(monkeypatch, tmp_path):
     _canon(monkeypatch, "s1")
     monkeypatch.setattr(HA.HS, "status", lambda seat: {"ok": True, "state": "idle", "session_id": "other"})
     assert HA.adopt("seat", 600, "gm-roll") == 8
+
+
+# --- keyed to a generation (switch-follows-swap B: a swap's re-adopt) -----------------------------------------------
+
+def test_a_generation_keyed_adopt_aborts_when_canonical_moved_and_types_nothing(monkeypatch, tmp_path):
+    pane = Pane()
+    st = setup(monkeypatch, tmp_path, pane)
+    _canon(monkeypatch, "s1")
+    monkeypatch.setattr(HA.HS, "canonical_generation_id", lambda seat, orch_dir=None: 43)
+    assert HA.adopt("seat", 600, "swap-readopt", generation=42) == 9
+    assert st["switched"] is None and pane.typed == [] and pane.cmd == "claude"
+
+
+def test_a_generation_keyed_adopt_proceeds_while_its_generation_is_canonical(monkeypatch, tmp_path):
+    pane = Pane()
+    st = setup(monkeypatch, tmp_path, pane)
+    _canon(monkeypatch, "s1")
+    monkeypatch.setattr(HA.HS, "canonical_generation_id", lambda seat, orch_dir=None: 42)
+    assert HA.main(["seat", "--generation", "42", "--by", "swap-readopt"]) == 0
+    assert st["switched"] == ("seat", True, "swap-readopt") and pane.typed[:2] == ["/exit", "Enter"]

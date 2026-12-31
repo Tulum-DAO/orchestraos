@@ -42,6 +42,9 @@ WAL_ARM_MAX_BEATS = 1
 SWAPPING_STALE_S = 600 + 30 + 270
 SWAPPING_NO_OUTCOME = "swapping-no-outcome"
 
+# Swap outcomes whose identity commit stands and whose effects ran: the headless switch follows them.
+FOLLOW_STATUSES = ("complete", "fallback-retained")
+
 
 class ArmRefused(Exception):
     """bg_enabled is set for a lineage while the store cutover is NOT active.
@@ -61,8 +64,12 @@ class BgArm:
     def __init__(self, wal_dir, root, seams, cutover_active,
                  effect_timeout_s=120.0, forced=False, blue_pane_pid_fn=None,
                  green_ingested_seq_fn=None, blue_wal_event_count_fn=None,
-                 green_wake_fn=None, green_quota_fn=None, swap_pid_alive_fn=None):
+                 green_wake_fn=None, green_quota_fn=None, swap_pid_alive_fn=None,
+                 headless_follow_fn=None):
         self._wal_dir = wal_dir
+        # Switch follows swap: fn(root, green, green_generation_id, orch_dir) after a committed swap. None = the real
+        # headless_follow.follow (inert for a root that is not headless and has no pending_fresh_green marker).
+        self._headless_follow_fn = headless_follow_fn
         # fn(pid) -> bool for the stale-SWAPPING check; None = /proc/<pid>/stat (a zombie is dead).
         self._swap_pid_alive_fn = swap_pid_alive_fn
         # Vendor-quota gate (gm msg_7b3ffa11): fn(green_alias) -> {exhausted, kind, limit_id,
@@ -542,6 +549,8 @@ class BgArm:
                     self._store.write_state("READY", reason="m1bh-verify-pending")
                     return
 
+        # Every swap path (death included) promotes a known sid when the green wrote one.
+        self._green_sid_from_file(obs)
         outcome = self._seams.swap(self._root, obs["green"],
                                    obs.get("blue_generation_id"))
         if getattr(outcome, "status", None) == "complete":
@@ -556,3 +565,37 @@ class BgArm:
             self._store.write_state("DEGRADED", reason="swap-timeout")
         else:  # effects-incomplete: resumable by the beat supervisor (C2)
             self._store.write_state("DEGRADED", reason="effects-incomplete")
+        if getattr(outcome, "status", None) in FOLLOW_STATUSES:
+            self._headless_follow(obs, outcome)
+
+    def _green_sid_from_file(self, obs):
+        """Death path: a cold-spawned green's sid exists only in state/wal/<alias>.sid (its SessionStart hook wrote it
+        after obs was built). When obs["green"] has no sid, take the file's, so the promote attributes a real sid.
+        Fail-safe: an unreadable file leaves obs as it was."""
+        try:
+            green = obs.get("green") if isinstance(obs, dict) else None
+            if not isinstance(green, dict) or green.get("session_id"):
+                return
+            from .capture_green_sid import read_green_sid
+            sid = read_green_sid(self._wal_dir, self._green_alias)
+            if sid:
+                green["session_id"] = sid
+                print(f"[fleet-beat] green-sid-from-file root={self._root} alias={self._green_alias} "
+                      f"sid={sid[:8]}", flush=True)
+        except Exception as e:  # noqa: BLE001 -- the swap goes on with what obs had
+            print(f"[fleet-beat] green-sid-from-file root={self._root} error={type(e).__name__}", flush=True)
+
+    def _headless_follow(self, obs, outcome):
+        """Switch follows swap, a post-commit effect: a headless root's old supervisor is stopped and its green
+        re-adopted (or held as a TUI). Runs after the swap's state is written; never raises into it."""
+        try:
+            from . import headless_follow as HF
+            orch = os.path.dirname(os.path.dirname(os.path.abspath(self._wal_dir)))
+            green = obs.get("green") or {}
+            gid = getattr(outcome, "green_generation_id", None) or \
+                HF.green_generation_id(orch, self._root, green.get("generation"))
+            fn = self._headless_follow_fn or HF.follow
+            act = fn(self._root, green, gid, orch)
+            print(f"[fleet-beat] headless-follow root={self._root} generation_id={gid} -> {act}", flush=True)
+        except Exception as e:  # noqa: BLE001 -- the swap is committed; a follow failure is logged only
+            print(f"[fleet-beat] headless-follow root={self._root} error={type(e).__name__}: {e}", flush=True)

@@ -583,6 +583,36 @@ def promote_identity(orch_dir, seat: str, session_id: str, *, model=None, conver
     return green["generation"]
 
 
+def unpromote_identity(orch_dir, seat: str, promoted_sid: str, restore_sid: str, *, model=None, writer=None):
+    """Undo a promote whose switch then aborted, before its process went live: the store goes back to `restore_sid`,
+    the conversation that keeps serving. Only while canonical still names `promoted_sid` (the swap's compare-and-swap
+    is on that generation, so a swap that moved canonical since is never overwritten). The store's generation clock
+    never runs backwards, so this is one more forward swap: generation N+2 carrying the restored sid (the writer moves
+    the sid off its old row). Returns the new generation number, None when canonical no longer names `promoted_sid`."""
+    if writer is None:
+        from scripts.identity_store import identity_writer as writer
+    db = Path(orch_dir) / "state" / "orchestra-registry.db"
+    if not db.exists() or not restore_sid or restore_sid == promoted_sid:
+        return None
+    conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+    try:
+        r = conn.execute("SELECT c.root, c.generation_id, g.session_id FROM canonical c "
+                         "JOIN generations g ON g.id = c.generation_id "
+                         "WHERE c.root = ? OR c.tmux_session = ? LIMIT 1", (seat, seat)).fetchone()
+        if not r or r[2] != promoted_sid:
+            return None
+        root, gen_id = r[0], r[1]
+        top = conn.execute("SELECT MAX(generation) FROM generations WHERE root = ?", (root,)).fetchone()[0]
+    finally:
+        conn.close()
+    green = {"generation": int(top) + 1, "session_id": restore_sid, "model": model,
+             "promoted_by": "headless-rotation-undo", "tmux_session": seat}
+    if not writer.swap_generation(str(orch_dir), root, green, blue_generation_id=gen_id, sync_effects_owner=True):
+        raise PromoteRefused("the identity store cutover is not active")
+    writer.project_now(str(orch_dir))
+    return green["generation"]
+
+
 def successor_id(seat: str, generation) -> str:
     return f"{seat}-headless-g{generation}"
 
@@ -837,6 +867,9 @@ class BriefingSteps:
 
     def promote(self, seat: str, session_id: str, model=None) -> int:
         return promote_identity(self.orch_dir, seat, session_id, model=model)
+
+    def unpromote(self, seat: str, promoted_sid: str, restore_sid: str, model=None):
+        return unpromote_identity(self.orch_dir, seat, promoted_sid, restore_sid, model=model)
 
     def verify_bound(self, seat: str, session_id: str) -> dict:
         got = verify_bound(self.orch_dir, seat, session_id)

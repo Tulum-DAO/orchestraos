@@ -1849,6 +1849,9 @@ class Supervisor:
                                     plain="the agent's records didn't switch over, so nothing was changed")
         except Exception:
             self._switching = False
+            # The promote may have committed before the abort (a projection that raised after the swap): the old
+            # process keeps serving, so the store must name its conversation again, not the warm one being killed.
+            await self._undo_promote(w.sid, old_sid)
             await self._flush_accepted()
             raise
         answered = bool((self._packet or {}).get("answered")) if rebuild_of else False
@@ -1891,6 +1894,21 @@ class Supervisor:
             await self.stop_proc()                         # the supervise loop adopts the new process
         self.log("sup", sync=True, what="rotate-old_closed", pid=old.pid if old else None,
                  code=old.returncode if old else None, confirmed=bool(old is None or old.returncode is not None))
+
+    async def _undo_promote(self, promoted_sid, restore_sid):
+        """steps.unpromote: the store back on `restore_sid`, only while canonical still names `promoted_sid` (a swap
+        that moved it since is left alone). A steps module without it changes nothing. Never raises."""
+        fn = getattr(self.steps, "unpromote", None)
+        if fn is None or not restore_sid:
+            return
+        try:
+            gen = await self._run(fn, self.seat, promoted_sid, restore_sid, self.model_arg or self.model)
+        except Exception as e:  # noqa: BLE001 — logged; the old conversation serves either way
+            self.log("err", text=f"promote not undone: {e!r}")
+            return
+        if gen is not None:
+            self.log("sup", sync=True, what="rotate-unpromoted", generation=gen, session_id=restore_sid,
+                     aborted_session=promoted_sid)
 
     async def _rebuild(self, m, reason: str):
         """The new conversation's first turn failed mechanically: a fresh conversation from the same block, settled
@@ -2564,8 +2582,8 @@ def _resumable(sid: str, home: Path) -> bool:
     """A sid a launch can resume: a Claude transcript on file for it, or the startup packet a switch left."""
     if (home / f"packet-{sid}.txt").exists():
         return True
-    base = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude") / "projects"
-    return any(base.glob(f"*/{sid}.jsonl"))
+    import episodic_memory as em
+    return em.find_transcript(sid) is not None
 
 
 def cmd_run(a) -> int:
@@ -2588,15 +2606,17 @@ def cmd_run(a) -> int:
     # and is rewritten at start either way.
     # The canonical sid must be resumable: its transcript exists, or a switch left its startup packet. A promote
     # whose rotation then aborted points canonical at a process that was killed with no turn on file.
-    canon = HS.canonical_sid(a.seat, orch)
+    canon, rejected = HS.canonical_sid(a.seat, orch), None
     if canon and not a.session and not _resumable(canon, home):
         print(f"{a.seat}: canonical sid {canon[:8]} has no transcript or startup packet: not resuming it",
               file=sys.stderr)
-        canon = None
+        canon, rejected = None, canon
     if canon and saved.get("session_id") and saved["session_id"] != canon and not a.session:
         print(f"{a.seat}: seat.json sid {saved['session_id'][:8]} is not the canonical {canon[:8]}: "
               f"resuming the canonical", file=sys.stderr)
-    sid = a.session or canon or saved.get("session_id") or row.get("session_id")
+    # A rejected canonical sid is not taken back through a fallback (the registry row is projected from the store).
+    fallbacks = [s for s in (saved.get("session_id"), row.get("session_id")) if s and s != rejected]
+    sid = a.session or canon or next(iter(fallbacks), None)
     model = a.model or row.get("model") or None
     if not cwd or not os.path.isdir(cwd):
         print(f"{a.seat}: no working folder (registry cwd={cwd!r})", file=sys.stderr)

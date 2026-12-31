@@ -277,6 +277,27 @@ def test_promote_mints_the_next_generation_in_one_swap(tmp_path):
         HR.promote_identity(tmp_path, "zz-none", "new-sid", writer=Writer)
 
 
+def test_unpromote_puts_the_store_back_only_while_canonical_names_the_aborted_session(tmp_path):
+    _store(tmp_path)                                   # canonical qa-demo -> id 2 ('cur'); max generation 6
+    calls = []
+
+    class Writer:
+        @staticmethod
+        def swap_generation(od, root, green, blue_generation_id=None, sync_effects_owner=False):
+            calls.append(("swap", root, green, blue_generation_id))
+            return True
+
+        @staticmethod
+        def project_now(od):
+            calls.append(("project",))
+    assert HR.unpromote_identity(tmp_path, SEAT, "other", "old-a", writer=Writer) is None
+    assert calls == [], "canonical names another session: a later swap is never overwritten"
+    assert HR.unpromote_identity(tmp_path, SEAT, "cur", "old-a", model="sample-model", writer=Writer) == 7
+    assert calls[0][2]["session_id"] == "old-a" and calls[0][2]["generation"] == 7
+    assert calls[0][3] == 2, "compare-and-swap on the aborted generation"
+    assert calls[-1] == ("project",)
+
+
 # --- the supervisor end to end (Release 1: briefing mode) ----------------------------------------------
 
 FAKE = r'''#!__PY__
@@ -475,6 +496,16 @@ class Steps:
         g = _gens(); new = max([1, *g.values()]) + 1; g[sid] = new
         json.dump(g, open(os.path.join(state, "generations.json"), "w"))
         note(call="promote", sid=sid, generation=new)
+        if os.path.exists(os.path.join(state, "promote-raise")):
+            raise RuntimeError("projection failed after the swap committed")
+        return new
+    def unpromote(self, seat, promoted, restore, model=None):
+        g = _gens()
+        if not g or max(g, key=g.get) != promoted:      # canonical (the top generation) moved on: not ours to undo
+            return None
+        new = max(g.values()) + 1; g[restore] = new
+        json.dump(g, open(os.path.join(state, "generations.json"), "w"))
+        note(call="unpromote", promoted=promoted, restore=restore, generation=new)
         return new
     def verify_bound(self, seat, sid):
         time.sleep(float(os.environ.get("FAKE_BIND_S", "0")))
@@ -1234,3 +1265,21 @@ def test_no_switch_during_a_live_call_and_the_compact_waits_for_its_end(rig):
     mark.unlink()                                        # the call ended
     wait_for(lambda: "rotate-old_closed" in whats(rig), what="the switch after the call")
     assert rig.status()["session_id"] != old["session_id"]
+
+
+def test_a_switch_that_aborts_after_its_promote_puts_the_store_back_on_the_serving_conversation(rig):
+    # the promote committed, then raised (its projection failed): the warm copy is killed, so the store must name
+    # the conversation that keeps serving, not the killed one
+    rig.start()
+    turn(rig, "Sample before", "m0")
+    old = rig.status()
+    (rig.state / "promote-raise").write_text("1")
+    rig.send("/compact", "c1", source="person")
+    wait_for(lambda: "rotate-failed" in whats(rig), what="the refusal")
+    promoted = [c for c in rig.calls() if c["call"] == "promote"][0]["sid"]
+    undo = [c for c in rig.calls() if c["call"] == "unpromote"]
+    assert len(undo) == 1 and undo[0]["promoted"] == promoted and undo[0]["restore"] == old["session_id"]
+    gens = json.loads((rig.state / "generations.json").read_text())
+    assert max(gens, key=gens.get) == old["session_id"], "the store names the serving conversation again"
+    assert "rotate-unpromoted" in whats(rig) and "rotate-promote" not in whats(rig)
+    assert rig.status()["pid"] == old["pid"] and rig.status()["session_id"] == old["session_id"]
