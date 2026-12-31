@@ -38,6 +38,7 @@ import { dataDir } from '../lib/config.js';
 import { paneInfo, forgetPane, childPids, procArgv, liveGeminiSid } from '../lib/paneProbe.js';
 import { transcriptMarkdown, DEFAULT_LAST_TURNS } from '../lib/transcriptMarkdown.js';
 import { getRegistry } from '../services/state-reader.js';
+import { stampCards, defaultCardsFor } from '../lib/turnCards.js';
 import { isJsonBody } from '../lib/mailSenders.js';
 import { principal } from '../lib/principal.js';
 import { readGatewayToken } from '../lib/gateway-token.js';
@@ -54,6 +55,7 @@ router.param('id', agentScopeParam);
 
 const HOME = process.env.HOME || homedir();
 const ORCH_DIR = dataDir();
+const CARDS_FOR = defaultCardsFor(ORCH_DIR);   // cards created this turn (lib/turnCards.ts)
 const reactedRefs = storeReactedRefs(ORCH_DIR);
 const CLAUDE_PROJECTS = join(HOME, '.claude', 'projects');
 const GEMINI_BRAIN = join(HOME, '.gemini', 'antigravity-cli', 'brain');
@@ -2077,6 +2079,7 @@ export function buildRenderItems(items: any[]): any[] {
       } else {
         const node: any = { kind: 'assistant', text };
         if (Array.isArray(it.images) && it.images.length) node.images = it.images;   // images in the chat (additive)
+        if (Array.isArray(it.cards) && it.cards.length) node.cards = it.cards;       // cards created this turn (additive)
         if (it.ts !== undefined) node.ts = it.ts;
         node.key = key;
         nodes.push(withAudience(node, it));
@@ -3302,6 +3305,8 @@ function finishWindow(windowed: any[], agentId: string, includeQueued: boolean,
     windowed = mergeInterruptedTurns(windowed, readInterruptedTurns(agentId));
   }
   windowed = stampImages(tagSynthetics(settleIngestedQueuedCommands(windowed)), agentId);
+  // Cards the seat posted during a turn ride on that turn's closing reply (lib/turnCards.ts). Fail-open.
+  windowed = stampCards(windowed, agentId, CARDS_FOR);
   // reply_to (reply threads P1): the operator's message whose words are a recorded send carries the uuid and excerpt
   // of the message it answered (lib/reply-to-store.ts). The SSE tailer stamps its own items the same way. Fail-open.
   windowed = stampReplyTo(windowed, agentId);
