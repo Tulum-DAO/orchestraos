@@ -8,6 +8,8 @@ more than one path). limit-watch's automatic drop leaves the pin alone.
 import json
 import os
 
+import pytest
+
 import scripts.watch_gateway as G
 from scripts.test_agent_model import _Req, _body, gw  # noqa: F401  (fixture)
 from scripts.test_agent_model_deferred import SID, SONNET, seat  # noqa: F401  (fixture)
@@ -17,6 +19,12 @@ import scripts.agent_model_pending as AMP
 from scripts.test_gateway_scopes import _run
 
 OLD, NEW = "claude-opus-5-5", "claude-sonnet-5-5"
+
+
+@pytest.fixture(autouse=True)
+def _own_pending_file(monkeypatch, tmp_path):
+    """Each test its own record of waiting and last switches (the re-pick repair reads the last one)."""
+    monkeypatch.setenv("AGENT_MODEL_PENDING_FILE", str(tmp_path / "pending.json"))
 
 
 def _pins(path, data):
@@ -135,3 +143,46 @@ def test_a_green_follow_echo_never_moves_the_pin(seat, tmp_path):
     seat["det"].state = "idle"
     assert G._apply_pending_model_switches() == [("dev", "switched")]
     assert json.loads(p.read_text()) == {"dev": "claude-haiku-4-5-20251001"}
+
+
+def test_re_picking_to_cancel_a_waiting_switch_leaves_the_pin(seat, tmp_path):
+    p = _pins(tmp_path / "model_pins.json", {"dev": SONNET})       # the seat runs OLD (busy); the pin says SONNET
+    assert _put(SONNET).status == 202                              # queued, pin already SONNET
+    r = _put(OLD)                                                  # the model it is on: cancels the waiting pick
+    assert r.status == 200 and _body(r).get("cancelled") is True
+    assert json.loads(p.read_text()) == {"dev": SONNET}
+
+
+def test_re_picking_while_on_limit_watchs_drop_leaves_the_pin(gw, tmp_path):
+    p = _pins(tmp_path / "model_pins.json", {"dev": NEW})
+    AMP.note_switched(AMP.state_path(G.ORCH_DIR), "dev", OLD, "limit-watch")
+    r = _put(model=OLD)
+    assert r.status == 200 and _body(r)["changed"] is False
+    assert json.loads(p.read_text()) == {"dev": NEW}
+
+
+def test_a_file_the_gateway_cannot_write_warns_only_for_a_seat_with_a_pin(gw, tmp_path):
+    p = _pins(tmp_path / "model_pins.json", {"other": OLD})
+    os.chmod(p, 0o444)
+    try:
+        if os.access(p, os.W_OK):
+            pytest.skip("running as root: the mode does not stop a write")
+        r = _put()
+        assert r.status == 200 and _body(r)["stored"] is True and "pin_warning" not in _body(r)   # no pin for dev
+        os.chmod(p, 0o644)
+        _pins(p, {"dev": OLD})
+        os.chmod(p, 0o444)
+        r = _put()
+        assert r.status == 200 and _body(r)["stored"] is True and "pin_warning" in _body(r)
+    finally:
+        os.chmod(p, 0o644)
+
+
+def test_a_short_write_is_a_warning_that_says_so(gw, tmp_path, monkeypatch, caplog):
+    _pins(tmp_path / "model_pins.json", {"dev": OLD})
+    real = os.pwrite
+    monkeypatch.setattr(G.os, "pwrite", lambda fd, data, off: real(fd, data[:5], off))
+    b = _body(_put())
+    assert b["stored"] is True and "pin_warning" in b
+    assert "short write" in caplog.text
+
