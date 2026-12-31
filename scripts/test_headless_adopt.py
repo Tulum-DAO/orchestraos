@@ -45,7 +45,8 @@ def setup(monkeypatch, tmp_path, pane, runtime="claude", takeover_ok=True):
     monkeypatch.setattr(HA.HS, "set_switch", lambda seat, on, runtime, by="": state.update(switched=(seat, on, by)))
     monkeypatch.setattr(HA.HS, "status", lambda seat: {"ok": True, "state": "idle", "session_id": "s1"})
     monkeypatch.setattr(HA.SS, "registry_row", lambda seat, orch: {"runtime": runtime, "session_id": "s1"})
-    monkeypatch.setattr(HA.SS, "takeover", lambda seat: (takeover_ok, "line" if takeover_ok else "no pane"))
+    monkeypatch.setattr(HA.SS, "takeover", lambda seat, session=None: (state.update(session=session) or
+                                                                       (takeover_ok, "line" if takeover_ok else "no pane")))
     return state
 
 
@@ -100,3 +101,41 @@ def test_the_install_default_off_leaves_a_new_seat_s_calls_off(monkeypatch, tmp_
     doc = json.loads((tmp_path / "state" / "agent-calls.json").read_text())
     assert doc["seats"]["new-seat"] == {"on": False, "ack_after_s": 3}
     assert doc["default"] == {"on": False}
+
+
+# --- the sid is the CANONICAL one (switch-follows-swap A, gm msg_016ea1a6) ---------------------------------------
+# 07:19 12-31: a takeover with no --session made the supervisor resume seat.json's sid, two generations old.
+
+def _seat_json(tmp_path, seat, sid):
+    d = tmp_path / "state" / "headless" / seat
+    d.mkdir(parents=True, exist_ok=True)
+    (d / "seat.json").write_text(json.dumps({"seat": seat, "session_id": sid}))
+    return d
+
+
+def _canon(monkeypatch, sid):
+    monkeypatch.setattr(HA.HS, "canonical_sid", lambda seat, orch_dir=None: sid)
+
+
+def test_a_stale_seat_json_is_set_aside_and_the_canonical_sid_is_passed(monkeypatch, tmp_path):
+    st = setup(monkeypatch, tmp_path, Pane())
+    _canon(monkeypatch, "s1")
+    d = _seat_json(tmp_path, "seat", "retired-sid")
+    assert HA.adopt("seat", 600, "gm-roll") == 0
+    assert st["session"] == "s1"
+    assert not (d / "seat.json").exists() and list(d.glob("seat.json.stale-*"))
+
+
+def test_a_registry_sid_that_is_not_canonical_is_refused_and_nothing_is_typed(monkeypatch, tmp_path):
+    pane = Pane()
+    st = setup(monkeypatch, tmp_path, pane)
+    _canon(monkeypatch, "canon-sid")                 # the registry row still says s1
+    assert HA.adopt("seat", 600, "gm-roll") == 7
+    assert st["switched"] is None and pane.typed == [] and pane.cmd == "claude"
+
+
+def test_a_supervisor_running_another_sid_is_reported(monkeypatch, tmp_path):
+    setup(monkeypatch, tmp_path, Pane())
+    _canon(monkeypatch, "s1")
+    monkeypatch.setattr(HA.HS, "status", lambda seat: {"ok": True, "state": "idle", "session_id": "other"})
+    assert HA.adopt("seat", 600, "gm-roll") == 8

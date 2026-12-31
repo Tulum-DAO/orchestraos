@@ -2574,7 +2574,14 @@ def cmd_run(a) -> int:
     except (OSError, ValueError):
         pass
     cwd = a.cwd or row.get("cwd") or saved.get("cwd")
-    sid = a.session or saved.get("session_id") or row.get("session_id")
+    # Canonical first: seat.json is this supervisor's own cache and goes stale when a blue-green swap promotes
+    # another generation (07:19 12-31: a takeover resumed a retired sid from it). It is used only when the
+    # identity store has no row for the seat (a fresh install), and is rewritten at start either way.
+    canon = HS.canonical_sid(a.seat, orch)
+    if canon and saved.get("session_id") and saved["session_id"] != canon and not a.session:
+        print(f"{a.seat}: seat.json sid {saved['session_id'][:8]} is not the canonical {canon[:8]}: "
+              f"resuming the canonical", file=sys.stderr)
+    sid = a.session or canon or saved.get("session_id") or row.get("session_id")
     model = a.model or row.get("model") or None
     if not cwd or not os.path.isdir(cwd):
         print(f"{a.seat}: no working folder (registry cwd={cwd!r})", file=sys.stderr)
@@ -2640,9 +2647,10 @@ def message_uuid_setting(seat: str, orch_dir, flag_off: bool = False) -> bool:
     return not (isinstance(entry, dict) and entry.get("message_uuid") is False)
 
 
-def pane_line(seat: str, orch_dir=None) -> str:
+def pane_line(seat: str, orch_dir=None, session: str | None = None) -> str:
     """The line to type into the seat's pane shell: spawn's env prefix (spawn-agent.sh) around
-    this supervisor, so the pane's process carries the same environment the TUI had."""
+    this supervisor, so the pane's process carries the same environment the TUI had. `session`:
+    the sid to resume, passed explicitly (headless_adopt passes the canonical one)."""
     orch = str(HS.data_dir(orch_dir))
     parts = ["env"] + [f"-u {v}" for v in INSTALLER_SESSION_ENV]
     parts += [f"ORCHESTRA_DIR={shlex.quote(orch)}", f"ORCH_DIR={shlex.quote(orch)}",
@@ -2656,6 +2664,8 @@ def pane_line(seat: str, orch_dir=None) -> str:
         parts.append(f"nice -n {int(nice)}")
     parts += ["python3", shlex.quote(os.path.join(_HERE, "seat_supervisor.py")), "run",
               shlex.quote(seat)]
+    if session:
+        parts += ["--session", shlex.quote(session)]
     return " ".join(parts)
 
 
@@ -2669,9 +2679,10 @@ def launch_line(seat: str, orch_dir=None) -> str | None:
 SHELLS = frozenset({"bash", "zsh", "sh", "dash", "fish"})
 
 
-def takeover(seat: str, orch_dir=None, tmux=_tmux) -> tuple[bool, str]:
+def takeover(seat: str, orch_dir=None, tmux=_tmux, session: str | None = None) -> tuple[bool, str]:
     """Type the supervisor line into the seat's pane, only when the switch is on, the pane is
-    back at its shell (no claude running there) and no supervisor answers."""
+    back at its shell (no claude running there) and no supervisor answers. `session`: the sid the
+    supervisor resumes (else it resolves one itself, canonical first)."""
     if not HS.is_headless(seat, orch_dir=orch_dir):
         return False, "switch it on first (seat_supervisor.py switch on <seat>)"
     try:
@@ -2685,7 +2696,7 @@ def takeover(seat: str, orch_dir=None, tmux=_tmux) -> tuple[bool, str]:
         return False, "no pane for this seat"
     if cur not in SHELLS:
         return False, f"the pane is running {cur!r}, not a shell: exit the TUI first"
-    line = pane_line(seat, orch_dir)
+    line = pane_line(seat, orch_dir, session=session)
     if tmux("send-keys", "-t", f"={seat}:", "-l", line).returncode != 0:
         return False, "send-keys failed"
     tmux("send-keys", "-t", f"={seat}:", "Enter")
