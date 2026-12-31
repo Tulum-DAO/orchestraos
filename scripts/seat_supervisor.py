@@ -2584,7 +2584,8 @@ def cmd_run(a) -> int:
     cwd = a.cwd or row.get("cwd") or saved.get("cwd")
     # Canonical first: seat.json is this supervisor's own cache and goes stale when a blue-green swap promotes
     # another generation (07:19 12-31: a takeover resumed a retired sid from it). It is used only when the
-    # identity store has no row for the seat (a fresh install), and is rewritten at start either way.
+    # identity store has no row for the seat (a fresh install) or the canonical sid has nothing to resume (below),
+    # and is rewritten at start either way.
     # The canonical sid must be resumable: its transcript exists, or a switch left its startup packet. A promote
     # whose rotation then aborted points canonical at a process that was killed with no turn on file.
     canon = HS.canonical_sid(a.seat, orch)
