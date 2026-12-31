@@ -74,7 +74,7 @@ def test_a_flag_removed_on_purpose_is_never_brought_back(orch):
     assert _flags(orch, "dev-demo") == (False, False)
 
 
-@pytest.mark.parametrize("state", ["PREWARMING", "READY", "SWAPPING"])
+@pytest.mark.parametrize("state", ["PREWARMING", "READY", "SWAPPING", "DEGRADED"])
 def test_switching_on_mid_rotation_is_refused_and_changes_nothing(orch, state):
     (_wal(orch) / "dev-demo.bg_enabled").write_text("")
     (_wal(orch) / "dev-demo.bg.json").write_text(json.dumps({"state": state, "root": "dev-demo"}))
@@ -85,7 +85,7 @@ def test_switching_on_mid_rotation_is_refused_and_changes_nothing(orch, state):
 
 
 @pytest.mark.parametrize("doc", [json.dumps({"state": "SOLO"}), json.dumps({"state": "DRAINED"}),
-                                 json.dumps({"state": "DEGRADED"}), "{garbled", json.dumps(["READY"])])
+                                 json.dumps({"state": "RETIRE_PENDING"}), "{garbled", json.dumps(["READY"])])
 def test_switching_on_at_rest_is_allowed(orch, doc):
     (_wal(orch) / "dev-demo.bg.json").write_text(doc)
     HS.set_switch("dev-demo", True, runtime="claude", orch_dir=orch)
@@ -166,8 +166,8 @@ def test_an_unarmed_headless_seat_is_skipped_quietly(orch, capsys):
 
 @pytest.mark.parametrize("doc", [None, "{not json", json.dumps([1]), json.dumps({"seats": [1]}),
                                  json.dumps({"seats": {"dev-demo": {"headless": "yes", "runtime": "claude"}}}),
-                                 json.dumps({"seats": {"dev-demo": {"headless": True, "runtime": "codex"}}})])
-def test_no_or_unreadable_or_non_claude_switch_reads_as_not_headless(orch, doc):
+                                 json.dumps({"seats": {"dev-demo": {"headless": False, "runtime": "claude"}}})])
+def test_no_or_unreadable_or_off_switch_reads_as_not_headless(orch, doc):
     if doc is not None:
         (orch / "state" / "headless-seats.json").write_text(doc)
     _arm(orch, "dev-demo")
@@ -179,3 +179,24 @@ def test_the_beat_agrees_with_is_headless(orch):
     HS.set_switch("gm", False, runtime="claude", orch_dir=orch)
     got = bg_beat._headless_roots(str(_wal(orch)))
     assert got == {s for s in ("dev-demo", "gm") if HS.is_headless(s, orch_dir=orch)} == {"dev-demo"}
+
+
+def test_an_unarmed_seat_stuck_in_degraded_may_switch_on(orch):
+    (_wal(orch) / "dev-demo.bg.json").write_text(json.dumps({"state": "DEGRADED"}))
+    HS.set_switch("dev-demo", True, runtime="claude", orch_dir=orch)
+    assert HS.is_headless("dev-demo", orch_dir=orch)
+
+
+@pytest.mark.parametrize("state", ["PREWARMING", "READY", "SWAPPING", "DEGRADED"])
+def test_a_headless_seat_with_a_rotation_in_flight_is_said_every_beat(orch, capsys, state):
+    # switched on while a green was spawning (the check saw SOLO): the beat must not go quiet about it
+    HS.set_switch("dev-demo", True, runtime="claude", orch_dir=orch)
+    (_wal(orch) / "dev-demo.bg.json").write_text(json.dumps({"state": state}))
+    assert bg_beat.armed_roots(AGENTS, str(_wal(orch))) == []
+    assert f"dev-demo has a rotation in flight ({state})" in capsys.readouterr().out
+
+
+def test_the_core_names_no_runtime():
+    src = (HERE / "lineage_daemon" / "wal" / "bg_beat.py").read_text()
+    body = src[src.index("def _headless_roots"):src.index("def _runtime_gated")]
+    assert "claude" not in body.lower()

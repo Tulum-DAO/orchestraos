@@ -31,7 +31,7 @@ from pathlib import Path
 HEADLESS_RUNTIMES = frozenset({"claude"})
 
 SWITCH_FILE = "headless-seats.json"
-BG_IN_FLIGHT = frozenset({"PREWARMING", "READY", "SWAPPING"})
+BG_IN_FLIGHT = frozenset({"PREWARMING", "READY", "SWAPPING", "DEGRADED"})
 #: Socket name inside the seat's supervisor dir. Short on purpose: a unix socket path is
 #: limited to ~107 bytes, and the data dir can be deep.
 SOCK_NAME = "sock"
@@ -183,12 +183,15 @@ def set_switch(seat: str, on: bool, *, runtime: str, by: str = "", orch_dir=None
 
 
 def _bg_in_flight(seat: str, orch_dir=None) -> str | None:
-    """The seat's blue-green state when a rotation is in flight (a green prewarming, ready or swapping), else None.
+    """The seat's blue-green state when a rotation is in flight (a green prewarming, ready or swapping, or an armed
+    seat whose swap is unfinished: DEGRADED), else None.
     Switching on then would orphan the green: the beat no longer drives a headless seat."""
     try:
         state = json.loads((data_dir(orch_dir) / "state" / "wal" / f"{seat}.bg.json").read_text()).get("state")
     except (OSError, ValueError, AttributeError):
         return None
+    if state == "DEGRADED" and not (data_dir(orch_dir) / "state" / "wal" / f"{seat}.bg_enabled").exists():
+        return None             # an unarmed seat stuck in DEGRADED is not driven by the beat anyway
     return state if state in BG_IN_FLIGHT else None
 
 
