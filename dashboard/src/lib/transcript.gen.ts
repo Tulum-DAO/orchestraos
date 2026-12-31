@@ -26,6 +26,7 @@ export interface TextItem {
   reply_to?: ReplyTo;
   queued?: boolean;
   mid_turn?: boolean;
+  continues_turn?: boolean;
   machine?: 'decision' | 'questionnaire' | 'approval' | 'human_task' | 'relay' | 'task' | 'system';
   via?: 'arturo';
   images?: ImageRef[];

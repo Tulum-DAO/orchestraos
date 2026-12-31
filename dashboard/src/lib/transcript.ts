@@ -80,9 +80,11 @@ export type RenderNode =
  * preserved from the transcript.
  */
 /** A line that starts a turn: a user-role text that did not land mid-turn (a reaction wake and a hidden machine wake,
- *  both empty, still start one). The server's own rule (api/src/lib/audience.ts isOpener). */
+ *  both empty, still start one), and not one the server stamped continues_turn (a seat's mail typed in mid-turn stays in
+ *  the turn it landed in, gm msg_9ef8c753). The server's own rule (api/src/lib/audience.ts tagAudience). */
 const opensTurn = (it: ChatItem): boolean =>
-  it.kind === 'text' && it.role === 'user' && (it as { mid_turn?: boolean }).mid_turn !== true;
+  it.kind === 'text' && it.role === 'user' && (it as { mid_turn?: boolean }).mid_turn !== true
+  && (it as { continues_turn?: boolean }).continues_turn !== true;
 
 export function buildRenderList(items: ChatItem[]): RenderNode[] {
   // index results by tool_use_id

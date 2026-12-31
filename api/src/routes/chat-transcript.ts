@@ -2429,14 +2429,18 @@ function finishLogItems(items: any[], atStart = true, dedupeQueued = false): any
 }
 
 /** A line typed in while the agent was mid-turn (a queued_command) that continues the turn it landed in instead of
- *  opening one: a seat's mail (forwarded or not), a wake, any machine line. Never a person's words, his slash command,
- *  his card answer or mail carrying his words: those open their own turn. The rule foldMachineTurns folds by, read
- *  before hideWakes marks the wakes, so tagAudience keeps the operator's reply in his turn when mail lands in it
- *  (gm msg_9ef8c753: a relay mail queued into gm's turn tagged gm's reply to him audience=agent). */
+ *  opening one: a seat's mail (forwarded or not), a beat wake, any machine line. Never a person's words, his slash
+ *  command, his card answer or mail carrying his words: those open their own turn. The rule foldMachineTurns folds by,
+ *  read before hideWakes marks the wakes, so tagAudience keeps the operator's reply in his turn when mail lands in it
+ *  (gm msg_9ef8c753: a relay mail queued into gm's turn tagged gm's reply to him audience=agent).
+ *  A ROTATION wake (the promote notice, a hydrate, a retire notice) keeps opening its own turn, as before (review r1 on
+ *  #1004): hideWakes drops its line, and what the agent says after it ("I am canonical.") is never his answer. */
 export function queuedContinuesTurn(op: any): boolean {
   if (!op?.queued || op.is_system) return false;
   const t = String(op.text ?? '').trimStart();
-  if (mailSender(t) === null && wakeKind(t) !== null) return true;
+  const wake = wakeKind(t);
+  if (wake === 'rotation') return false;
+  if (mailSender(t) === null && wake !== null) return true;
   return opensFoldableTurn(op);
 }
 
@@ -3610,7 +3614,8 @@ export function chatRepliesSince(agentId: string, sinceMs: number, limit = 400):
     const firstTs = Date.parse(String(items.find((it) => it?.ts)?.ts ?? ''));
     // Every reply the chat draws for him (Shaw 11-21: every reply in a turn he opened is drawn), as the chat shows them:
     // collapsing to one per turn loses an answer when mail is handled later in the same turn (measured on gm 12-02).
-    // `turn`: which turn each came in (a turn starts at each opening user text, as tagAudience counts them).
+    // `turn`: which turn each came in (a turn starts at each opening user text, as tagAudience counts them: a line it
+    // stamped continues_turn, a seat's mail typed in mid-turn, stays in the turn it landed in, gm msg_9ef8c753).
     // A turn mail or a hook opened counts too (gm msg_3107f8dc 12-03: every reply the chat drew; measured on gm, all 27
     // replies after 03:00Z were in relay-opened turns, tagged 'agent', and the card said "Nothing new"). Every assistant
     // line with text is a row in the chat (grok #818: a mail turn's earlier lines are rows too), whatever its audience; a
@@ -3622,7 +3627,7 @@ export function chatRepliesSince(agentId: string, sinceMs: number, limit = 400):
     let turn = 0;
     let opener: ReplyOpener = null;
     for (const it of items) {
-      if (it?.kind === 'text' && it.role === 'user' && !it.mid_turn) {
+      if (it?.kind === 'text' && it.role === 'user' && !it.mid_turn && it.continues_turn !== true) {
         turn++;
         // A hidden wake's line is already emptied (hideWakes): it was a machine's, never a person's (#893 review). Two
         // keep their old reading: the promote wake (its turn can carry the answer to a message still open across the

@@ -299,10 +299,12 @@ export const NEWEST_DRAWN = Symbol('newestDrawn');
  * passes its rule for a seat's mail or a wake typed in mid-turn (chat-transcript.ts queuedContinuesTurn, the same rule
  * foldMachineTurns folds by): gm's reply to the operator was tagged agent because a relay mail queued into his turn
  * opened a machine turn of its own (gm msg_9ef8c753, 12-31). Such a line joins the strip; the turn's opener, exchange
- * and closing reply stay his.
+ * and closing reply stay his. It is stamped `continues_turn: true` (transcript.v2, additive), so every reader that
+ * counts turns after `queued` is settled away (the away card's chatRepliesSince, the web catch-up, iOS) splits the log
+ * where this does.
  */
 export function tagAudience(items: any[], continuesTurn?: (opener: any) => boolean): any[] {
-  const isOpener = (it: any) => isTurnOpenerLine(it) && !continuesTurn?.(it);
+  const isOpener = (it: any) => isTurnOpenerLine(it) && it.continues_turn !== true;
   let i = 0;
   let exchange: string | undefined;
   let personTurn = false;
@@ -311,7 +313,10 @@ export function tagAudience(items: any[], continuesTurn?: (opener: any) => boole
     items[i].audience = 'agent';
     i++;
   }
-  for (const it of items) stampMachine(it);
+  for (const it of items) {
+    stampMachine(it);
+    if (continuesTurn && isTurnOpenerLine(it) && continuesTurn(it)) it.continues_turn = true;
+  }
   while (i < items.length) {
     const opener = items[i];
     const kind = openerKind(opener);

@@ -93,6 +93,7 @@ struct TextItem: Codable, Equatable {
     let reply_to: ReplyTo?
     let queued: Bool?
     let mid_turn: Bool?
+    let continues_turn: Bool?
     let machine: String?
     let via: String?
     let images: [ImageRef]?

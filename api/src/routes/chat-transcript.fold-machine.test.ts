@@ -351,7 +351,11 @@ test("a seat's mail queued mid-turn keeps the operator's reply in his turn: audi
   assert.equal(reply.exchange, 'p1', 'it answers his message');
   assert.equal(reply.fold ?? null, null);
   const queued = env.items.find((i: any) => i.kind === 'text' && i.role === 'user' && /chip order superseded/.test(String(i.text)));
-  if (queued) assert.equal(queued.exchange, 'p1', "the mail line sits in his turn's strip");
+  assert.ok(queued, 'the mail line is in the log');
+  assert.equal(queued.exchange, 'p1', "the mail line sits in his turn's strip");
+  assert.equal(queued.continues_turn, true, 'stamped, so readers that count turns after settling split here too');
+  const later = env.items.find((i: any) => i.kind === 'text' && i.role === 'user' && /chip addendum/.test(String(i.text)));
+  assert.equal(later.continues_turn, undefined, 'mail at an idle prompt still opens its own turn');
   const rendered = env.render_items.find((i: any) => i.text === 'Yes, and I have added that.');
   assert.ok(rendered && rendered.audience === 'user', 'render_items agree');
 });
@@ -364,4 +368,28 @@ test("his words queued mid-turn still open his own turn (control for the rule ab
   const reply = env.items.find((i: any) => i.kind === 'text' && i.role === 'assistant' && i.text === 'Both done.');
   assert.equal(reply.audience, 'user');
   assert.equal(reply.exchange, 'q3', 'the reply answers his newest message');
+});
+
+test('a queued beat wake continues his turn too; a queued rotation wake still opens its own (review r1 on #1004)', () => {
+  const PROMOTE = "[MSG from identity-store | critical] (sent 0m ago) [PROMOTE] you are canonical — Read /tmp/agent-msg-msg_p1.md and act on it.";
+  const env = normalizeTranscript([
+    user('p1', 0, 'how is the build?'), tool('p2', 1),
+    queuedLine('q3', 2, 'bg-beat -> gm: rotation ready'), tool('p4', 3), said('p5', 4, 'The build is green.'),
+    user('r1', 10, 'and the deploy?'), tool('r2', 11),
+    queuedLine('q12', 12, PROMOTE), said('r3', 13, 'I am canonical.'),
+  ], 'gm', 'sid', 500, false, true);
+  const find = (t: string) => env.items.find((i: any) => i.kind === 'text' && i.role === 'assistant' && i.text === t);
+  assert.equal(find('The build is green.').audience, 'user', 'a beat typed in mid-turn keeps his reply his');
+  assert.equal(find('The build is green.').exchange, 'p1');
+  assert.notEqual(find('I am canonical.')?.audience, 'user', 'the promote wake\'s own answer is never drawn as his');
+});
+
+test('a queued seat mail at the very start of a log opens nothing and draws nothing as his', () => {
+  const env = normalizeTranscript([
+    queuedLine('q0', 0, mail('peer-dev', 're: hello')), tool('t1', 1), said('t2', 2, Q('Noted.')),
+    user('p1', 10, 'hi'), said('p2', 11, 'Hello.'),
+  ], 'gm', 'sid', 500, false, true);
+  const hello = env.items.find((i: any) => i.kind === 'text' && i.role === 'assistant' && i.text === 'Hello.');
+  assert.equal(hello.audience, 'user');
+  assert.equal(hello.exchange, 'p1');
 });
