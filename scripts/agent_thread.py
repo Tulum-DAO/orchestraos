@@ -37,7 +37,8 @@ DEFAULT_PAIR_HOURS, MAX_PAIR_HOURS, PAIR_LIMIT = 72, 24 * 30, 50
 
 _ALIAS = re.compile(r"-(?:gen\d+|g\d+|next)$")          # a generation or a green -> its seat (mailSenders.ts base)
 SEAT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
-_STAMP_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T[0-9:.+\-Z]{2,40}$")
+# a page cursor: "<created_at>|<id>" (next_before), or a bare created_at; the stamp may use a space before the time
+_CURSOR_RE = re.compile(r"^(\d{4}-\d{2}-\d{2}[T ][0-9:.+\-Z]{2,40})(?:\|([A-Za-z0-9_.:-]{1,100}))?$")
 _TAG = re.compile(r"^\s*\[([^\]]{1,40})\]\s*")
 _RE_CHAIN = re.compile(r"^(?:\s*re\s*:\s*)+", re.I)
 
@@ -60,28 +61,67 @@ def _ro(path):
     return conn
 
 
+class Seats:
+    """The seat list mailSenders.ts reads: the registry's agent ids, and on a miss the identity store's live seats
+    (canonical roots and their tmux sessions), which can hold a seat the registry file lost. `None` registry = no
+    readable registry."""
+
+    def __init__(self, orch_dir):
+        self.orch_dir = orch_dir
+        self.registry = self._registry()
+        self._canon = False                      # not read yet
+
+    def _registry(self):
+        try:
+            with open(os.path.join(str(self.orch_dir), "registry.json")) as f:
+                agents = (json.load(f) or {}).get("agents")
+        except (OSError, ValueError, AttributeError):
+            return None
+        return set(agents) if isinstance(agents, dict) else None
+
+    def canonical(self):
+        if self._canon is False:
+            self._canon = None
+            try:
+                conn = sqlite3.connect(f"file:{os.path.join(str(self.orch_dir), 'state', 'orchestra-registry.db')}"
+                                       "?mode=ro", uri=True, timeout=2)
+                try:
+                    self._canon = {x for row in conn.execute("SELECT root, tmux_session FROM canonical")
+                                   for x in row if x}
+                finally:
+                    conn.close()
+            except sqlite3.Error:
+                self._canon = None
+        return self._canon
+
+    def has(self, s) -> bool:
+        if self.registry is None:
+            return True                          # no registry: only the known daemons are left out
+        if s in self.registry or base(s) in self.registry:
+            return True
+        canon = self.canonical()
+        return bool(canon) and (s in canon or base(s) in canon)
+
+
 def registry_seats(orch_dir):
-    """Every registered seat id and its base, or None when there is no readable registry."""
-    try:
-        with open(os.path.join(str(orch_dir), "registry.json")) as f:
-            agents = (json.load(f) or {}).get("agents")
-    except (OSError, ValueError, AttributeError):
-        return None
-    if not isinstance(agents, dict):
-        return None
-    return {k for k in agents} | {base(k) for k in agents}
+    return Seats(orch_dir)
 
 
 def sender_kind(sender, seats) -> str:
-    """"person", "seat" or "machine" (mailSenders.ts humanFacingSender, split in two)."""
+    """"person", "seat" or "machine": mailSenders.ts humanFacingSender, split in two. `seats` is a Seats, a plain set
+    of seat ids, or None (no registry)."""
     s = str(sender or "").strip()
+    if not s:
+        return "seat"                            # no sender to judge: drawn, as the dashboard does
     if s in PERSON_SENDERS:
         return "person"
     if s in KNOWN_DAEMONS:
         return "machine"
-    if seats is None or s in seats or base(s) in seats:
+    if seats is None:
         return "seat"
-    return "machine"
+    if isinstance(seats, Seats):
+        return "seat" if seats.has(s) else "machine"
+    return "seat" if (s in seats or base(s) in seats) else "machine"
 
 
 def is_json_body(body) -> bool:
@@ -103,18 +143,22 @@ def _meta(raw):
     return m if isinstance(m, dict) else {}
 
 
-def delivery(status, acknowledged_at, metadata) -> str:
+def delivery(status, acknowledged_at, metadata, delivered_at=None) -> str:
     """pending | held | delivered | acked | failed | expired | retracted, else the store's own status.
     held = still pending, parked by the router for the target's next idle turn (metadata.router_parked_at)."""
     st = str(status or "")
     if acknowledged_at or st in ACKED:
         return "acked"
-    if st in ("pending", "processing"):
+    if st == "pending":
         return "held" if _meta(metadata).get("router_parked_at") else "pending"
+    if st == "processing":
+        return "pending"                         # being typed into the seat right now
     if st in FAILED:
         return "failed"
     if st in ("delivered", "expired", "retracted"):
         return st
+    if delivered_at:
+        return "delivered"                       # archived / disposed after delivery
     return st or "unknown"
 
 
@@ -145,8 +189,9 @@ def readable_line(sender, subject, body, kind, json_body) -> str:
 def _agent_clause(col, agents, params):
     parts = []
     for a in agents:
-        parts.append(f"{col} = ? OR {col} = ? OR {col} LIKE ? OR {col} LIKE ?")
-        params += [a, f"{a}-next", f"{a}-g%", f"{a}-gen%"]
+        # GLOB, not LIKE: case-sensitive, so the from/to indexes serve it; SEAT_RE admits no glob character
+        parts.append(f"{col} = ? OR {col} = ? OR {col} GLOB ? OR {col} GLOB ?")
+        params += [a, f"{a}-next", f"{a}-g[0-9]*", f"{a}-gen[0-9]*"]
     return "(" + " OR ".join(parts) + ")"
 
 
@@ -175,36 +220,48 @@ def _row_out(r, seats):
     sender, body = r["from_agent"], r["body"]
     kind = sender_kind(sender, seats)
     jb = is_json_body(body)
-    text = None if jb else str(body or "")
+    hidden = "json" if jb else ("machine" if kind == "machine" else None)   # a process's report never reaches a person
+    text = None if hidden else str(body or "")
     truncated = bool(text) and len(text) > BODY_CAP
     return {
         "id": r["id"], "from": sender, "to": r["to_agent"], "from_root": base(sender), "to_root": base(r["to_agent"]),
         "type": r["type"], "subject": r["subject"], "priority": r["priority"], "created_at": r["created_at"],
         "delivered_at": r["delivered_at"], "acked_at": r["acknowledged_at"], "status": r["status"],
-        "delivery": delivery(r["status"], r["acknowledged_at"], r["metadata"]),
+        "delivery": delivery(r["status"], r["acknowledged_at"], r["metadata"], r["delivered_at"]),
         "sender_kind": kind, "collapsed": kind == "machine" or jb,
         "readable_line": readable_line(sender, r["subject"], body, kind, jb),
-        "body": text[:BODY_CAP] if truncated else text, "body_hidden": "json" if jb else None, "truncated": truncated,
+        "body": text[:BODY_CAP] if truncated else text, "body_hidden": hidden, "truncated": truncated,
     }
 
 
 def thread(orch_dir, agents, before=None, limit=DEFAULT_LIMIT):
     """{agents, messages (newest first), next_before, has_more}: mail whose sender AND recipient are both among
     `agents` (bases; a generation or green of a seat counts as the seat), excluding mail to oneself."""
+    cur_at = cur_id = None
     if before is not None:
-        before = str(before).replace(" ", "+")        # an unencoded "+00:00" arrives as a space in a query string
-    if before is not None and not _STAMP_RE.match(before):
-        raise ValueError("before must be a created_at stamp from a previous page")
+        b = str(before)
+        # an unencoded "+00:00" arrives as a space; a space right after the date is the stamp's own separator
+        b = b[:11] + b[11:].replace(" ", "+") if len(b) > 11 else b
+        m = _CURSOR_RE.match(b)
+        if not m:
+            raise ValueError("before must be next_before from a previous page")
+        cur_at, cur_id = m.group(1), m.group(2)
+    seats = registry_seats(orch_dir)
+    for a in agents:
+        if sender_kind(a, seats) != "seat":
+            raise ValueError(f"{a} is not an agent: a thread is between registered seats")
     limit = max(1, min(int(limit or DEFAULT_LIMIT), MAX_LIMIT))
     want = set(agents)
     params: list = []
     where = f"{_agent_clause('from_agent', agents, params)} AND {_agent_clause('to_agent', agents, params)}"
-    if before:
+    if cur_at and cur_id:
+        where += " AND (created_at < ? OR (created_at = ? AND id < ?))"      # ties on created_at go by id
+        params += [cur_at, cur_at, cur_id]
+    elif cur_at:
         where += " AND created_at < ?"
-        params.append(str(before))
+        params.append(cur_at)
     sql = ("SELECT id, from_agent, to_agent, type, subject, body, priority, status, metadata, created_at, "
            f"delivered_at, acknowledged_at FROM messages WHERE {where} ORDER BY created_at DESC, id DESC")
-    seats = registry_seats(orch_dir)
     out, more = [], False
     try:
         conn = _ro(_db(orch_dir))
@@ -213,7 +270,7 @@ def thread(orch_dir, agents, before=None, limit=DEFAULT_LIMIT):
     try:
         for r in conn.execute(sql, params):
             f, t = base(r["from_agent"]), base(r["to_agent"])
-            if f not in want or t not in want or f == t:      # a LIKE match on another seat's name, or self-mail
+            if f not in want or t not in want or f == t:      # a GLOB look-alike ("a-g3x"), or self-mail
                 continue
             if len(out) == limit:
                 more = True
@@ -223,8 +280,14 @@ def thread(orch_dir, agents, before=None, limit=DEFAULT_LIMIT):
         pass
     finally:
         conn.close()
-    return {"agents": agents, "messages": out, "next_before": out[-1]["created_at"] if more and out else None,
+    last = out[-1] if more and out else None
+    return {"agents": agents, "messages": out, "next_before": f"{last['created_at']}|{last['id']}" if last else None,
             "has_more": more}
+
+
+def _now():
+    import datetime as _dt
+    return _dt.datetime.now(_dt.timezone.utc)
 
 
 def pairs(orch_dir, hours=DEFAULT_PAIR_HOURS, now_iso=None, limit=PAIR_LIMIT):
@@ -232,7 +295,7 @@ def pairs(orch_dir, hours=DEFAULT_PAIR_HOURS, now_iso=None, limit=PAIR_LIMIT):
     Seat-to-seat only (a process or a person surface on either end is left out); a and b are bases, a < b."""
     import datetime as _dt
     hours = max(1, min(int(hours or DEFAULT_PAIR_HOURS), MAX_PAIR_HOURS))
-    now = _dt.datetime.fromisoformat(now_iso.replace("Z", "+00:00")) if now_iso else _dt.datetime.now(_dt.timezone.utc)
+    now = _dt.datetime.fromisoformat(now_iso.replace("Z", "+00:00")) if now_iso else _now()
     cutoff = (now - _dt.timedelta(hours=hours)).isoformat()
     seats = registry_seats(orch_dir)
     agg: dict = {}
@@ -275,7 +338,7 @@ def org_fields(orch_dir, reg_agents) -> dict:
     parent = reports_to (identity files); project = the first PM's project up that chain (seat_projects.py, the
     dashboard's rule); external = a seat run outside this box's panes (registry runtime "service" or machine
     "external"); leadership = a T0. Any part that can't be read is left out of the row, never guessed."""
-    from scripts.identity_store import seat_projects as SP
+    from scripts.identity_store import seat_names as SN, seat_projects as SP
     try:
         graph = SP.seat_graph(orch_dir)
         cards = SP.project_cards(orch_dir)
@@ -284,7 +347,6 @@ def org_fields(orch_dir, reg_agents) -> dict:
     pm_roots = {c["pm"] for c in cards.values() if c.get("pm")}
     names = {}
     try:
-        from scripts.identity_store import seat_names as SN
         conn = sqlite3.connect(f"file:{SN.db_path_for(orch_dir)}?mode=ro", uri=True, timeout=2)
         try:
             names = SN.all_names(conn)
@@ -295,11 +357,12 @@ def org_fields(orch_dir, reg_agents) -> dict:
     meta_by_root: dict = {}
     for k, v in (reg_agents or {}).items():
         if isinstance(v, dict) and not str(k).startswith("_"):
-            meta_by_root.setdefault(base(v.get("lineage_root") or k), v)
+            meta_by_root.setdefault(SN.base_id(v.get("lineage_root") or k), v)     # keyed as seat_graph keys
     out = {}
     for root in set(meta_by_root) | set(graph):
         meta, g = meta_by_root.get(root) or {}, graph.get(root) or {}
         tier = g.get("tier") or meta.get("tier")
+        tier = str(tier) if tier not in (None, "") else None
         try:
             proj = SP.project_of(root, cards=cards, graph=graph)
         except Exception:  # noqa: BLE001
@@ -319,19 +382,18 @@ def org_fields(orch_dir, reg_agents) -> dict:
     return out
 
 
-ORG_KEYS = ("parent", "project", "display_name", "full_name", "role", "role_title", "external", "leadership")
-
-
 def stamp_org(rows, orch_dir, reg_agents):
     """Put the org fields on each /agents row in place, keyed by the row's root (its lineage root when the identity
     DB names one, else its id without a generation suffix). Never raises."""
     try:
+        from scripts.identity_store import seat_names as SN
         org = org_fields(orch_dir, reg_agents)
     except Exception:  # noqa: BLE001 — a missing org field never costs the fleet list
         return
     for r in rows:
         if not isinstance(r, dict):
             continue
-        rec = org.get(base(r.get("root") or r.get("id")))
+        key = r.get("root") or r.get("id")
+        rec = org.get(base(key)) or org.get(SN.base_id(key))
         if rec:
             r.update(rec)

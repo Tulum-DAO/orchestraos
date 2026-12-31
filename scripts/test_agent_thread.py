@@ -51,6 +51,8 @@ def box(tmp_path, monkeypatch):
     ids = sqlite3.connect(st / "orchestra-registry.db")
     ids.executescript(SN.NAMES_SCHEMA)
     ids.execute("INSERT INTO seat_names(root, name, name_key, scope, is_current, set_at) VALUES ('builder','Bob','bob','demo',1,'t')")
+    ids.execute("CREATE TABLE canonical (root TEXT, generation_id INTEGER, tmux_session TEXT, status TEXT)")
+    ids.execute("INSERT INTO canonical VALUES ('newseat', 1, 'newseat', 'online')")   # a seat registry.json lost
     ids.commit()
     ids.close()
     c = sqlite3.connect(st / "tasks.db")
@@ -70,6 +72,11 @@ def box(tmp_path, monkeypatch):
     _msg(c, "m12", "lineage-daemon", "builder", T % 12, subject="[WAL DELTA] hydrate from builder blue")
     _msg(c, "m13", "pm-demo", "builder", T % 13, subject="", body="\n\nfirst real line\nsecond")
     _msg(c, "m14", "builder", "pm-demo", "2026-12-20T10:00:00+00:00", subject="old")       # outside a 72 h window
+    _msg(c, "m15", "builder-g3x", "pm-demo", T % 14, subject="glob look-alike")             # GLOB-matches, not a gen
+    _msg(c, "m16", "newseat", "builder", T % 15, subject="from a seat only the identity store knows")
+    _msg(c, "t1", "builder", "pm-demo", "2026-12-29T09:00:00+00:00", subject="tie one")     # same created_at
+    _msg(c, "t2", "builder", "pm-demo", "2026-12-29T09:00:00+00:00", subject="tie two")
+    _msg(c, "s1", "builder", "pm-demo", "2026-12-28 09:00:00", subject="sqlite default stamp")  # space-separated
     c.commit()
     c.close()
     monkeypatch.setattr(G, "ORCH_DIR", tmp_path)
@@ -97,8 +104,8 @@ def test_sender_sets_match_the_dashboards():
 
 def test_a_pair_thread_is_both_seats_newest_first_with_aliases_and_no_bait(box):
     out = AT.thread(box, ["builder", "pm-demo"], limit=50)
-    assert _ids(out) == ["m13", "m10", "m09", "m08", "m07", "m06", "m05", "m02", "m01", "m14"]
-    assert "m03" not in _ids(out) and "m04" not in _ids(out) and "m11" not in _ids(out)
+    assert _ids(out) == ["m13", "m10", "m09", "m08", "m07", "m06", "m05", "m02", "m01", "t2", "t1", "s1", "m14"]
+    assert not {"m03", "m04", "m11", "m15", "m16"} & set(_ids(out))
     assert out["has_more"] is False and out["next_before"] is None
 
 
@@ -106,6 +113,8 @@ def test_an_ack_stamp_is_acked_whatever_the_status():
     assert AT.delivery("delivered", "2026-12-30T10:00:00+00:00", "{}") == "acked"
     assert AT.delivery("pending", None, "not json") == "pending"
     assert AT.delivery("archived", None, None) == "archived"
+    assert AT.delivery("archived", None, None, "2026-12-30T10:00:00+00:00") == "delivered"
+    assert AT.delivery("processing", None, '{"router_parked_at": "x"}') == "pending"
 
 
 def test_delivery_states(box):
@@ -125,6 +134,38 @@ def test_paging_by_cursor_never_repeats_or_skips(box):
     assert seen == _ids(AT.thread(box, ["builder", "pm-demo"], limit=50))
 
 
+def test_ties_on_created_at_are_paged_by_id(box):
+    first = AT.thread(box, ["builder", "pm-demo"], before="2026-12-29T09:30:00+00:00", limit=1)
+    assert _ids(first) == ["t2"] and first["next_before"] == "2026-12-29T09:00:00+00:00|t2"
+    second = AT.thread(box, ["builder", "pm-demo"], before=first["next_before"], limit=1)
+    assert _ids(second) == ["t1"]
+    third = AT.thread(box, ["builder", "pm-demo"], before=second["next_before"].replace("+", " "), limit=1)
+    assert _ids(third) == ["s1"]                         # an unencoded "+" and a space-separated stamp both page on
+
+
+def test_a_bare_stamp_cursor_excludes_rows_at_that_stamp(box):
+    assert _ids(AT.thread(box, ["builder", "pm-demo"], before="2026-12-29T09:00:00+00:00", limit=1)) == ["s1"]
+
+
+def test_a_seat_only_the_identity_store_knows_is_a_seat(box):
+    assert _ids(AT.thread(box, ["newseat", "builder"], limit=5)) == ["m16"]
+
+
+@pytest.mark.parametrize("who", ["lineage-daemon", "shaw", "stray-cron"])
+def test_a_thread_is_only_between_registered_seats(box, who):
+    with pytest.raises(ValueError, match="not an agent"):
+        AT.thread(box, ["builder", who])
+
+
+def test_a_process_report_is_never_served_whole():
+    row = {"id": "x", "from_agent": "stray-cron", "to_agent": "builder", "type": "notice", "subject": "[TICK] beat",
+           "body": "internal report", "priority": "low", "status": "delivered", "metadata": "{}",
+           "created_at": "2026-12-30T10:00:00+00:00", "delivered_at": None, "acknowledged_at": None}
+    out = AT._row_out(row, {"builder"})
+    assert out["body"] is None and out["body_hidden"] == "machine" and out["collapsed"] is True
+    assert out["readable_line"] == "stray-cron · beat"
+
+
 def test_a_chain_takes_mail_among_any_of_its_agents(box):
     out = AT.thread(box, ["builder", "pm-demo", "helper"], limit=50)
     assert "m11" in _ids(out) and "m01" in _ids(out)
@@ -142,17 +183,17 @@ def test_readable_lines(box):
     assert rows["m01"]["readable_line"] == "Re: status"
     assert rows["m13"]["readable_line"] == "first real line"
     assert rows["m05"]["readable_line"] == "(no subject)"
-    machine = AT.thread(box, ["builder", "lineage-daemon"], limit=50)["messages"]
-    assert [(m["sender_kind"], m["collapsed"], m["readable_line"]) for m in machine] == [
-        ("machine", True, "lineage-daemon · hydrate from builder blue")]
+    assert AT.readable_line("lineage-daemon", "[WAL DELTA] hydrate from builder blue", "", "machine", False) == \
+        "lineage-daemon · hydrate from builder blue"
 
 
-def test_sender_kind_without_a_registry_trusts_every_non_daemon(box):
-    assert AT.sender_kind("anyone", None) == "seat"
+def test_sender_kind_follows_the_dashboards_rule(box):
+    assert AT.sender_kind("anyone", None) == "seat" and AT.sender_kind("", None) == "seat"
     assert AT.sender_kind("lineage-daemon", None) == "machine"
     seats = AT.registry_seats(box)
     assert AT.sender_kind("builder-g7", seats) == "seat" and AT.sender_kind("stray-cron", seats) == "machine"
-    assert AT.sender_kind("shaw", seats) == "person"
+    assert AT.sender_kind("shaw", seats) == "person" and AT.sender_kind("newseat", seats) == "seat"
+    assert AT.sender_kind("foo", {"foo-g3"}) == "machine"       # a key's base is not itself a seat (as in the TS)
 
 
 @pytest.mark.parametrize("args,why", [((None, None, None), "name two agents"), (("a", "a-g2", None), "different"),
@@ -173,9 +214,10 @@ def test_a_bad_cursor_is_refused(box):
 def test_pairs_are_seat_to_seat_unordered_and_windowed(box):
     out = AT.pairs(box, hours=72, now_iso="2026-12-30T12:00:00+00:00")
     got = {(p["a"], p["b"]): p["count"] for p in out["pairs"]}
-    assert got[("builder", "pm-demo")] == 9                       # m01,m02,m05..m10,m13 (m14 is outside 72 h)
+    assert got[("builder", "pm-demo")] == 12      # m01,m02,m05..m10,m13,t1,t2,s1 (m14 is outside 72 h; m15 a stray)
     assert ("builder", "lineage-daemon") not in got and ("builder", "builder") not in got
-    assert out["pairs"][0]["last_at"] == "2026-12-30T10:13:00+00:00"
+    assert [(p["a"], p["b"]) for p in out["pairs"]][:2] == [("builder", "newseat"), ("builder", "pm-demo")]
+    assert out["pairs"][1]["last_at"] == "2026-12-30T10:13:00+00:00"
 
 
 # ---- org fields -----------------------------------------------------------------------------------------------
@@ -198,6 +240,21 @@ def test_stamp_org_keys_by_root(box):
     AT.stamp_org(rows, box, REGISTRY["agents"])
     assert rows[0]["display_name"] == "Bob" and rows[1]["parent"] == "builder"
     assert "parent" not in rows[2]
+
+
+def test_agents_survive_agent_thread_failing_to_import(box, monkeypatch):
+    monkeypatch.setitem(sys.modules, "agent_thread", None)          # import agent_thread -> ImportError
+    monkeypatch.setattr(G, "_pending_cards_by_author", lambda: {"builder": 1})
+    rows = [{"id": "builder", "state": "idle"}]
+    G._stamp_chips(rows, {})
+    G._stamp_org(rows, REGISTRY["agents"])
+    assert rows[0]["chip"] and "pending_cards" not in rows[0] and "parent" not in rows[0]
+
+
+def test_a_numeric_tier_does_not_cost_the_org_fields(box):
+    reg = dict(REGISTRY["agents"], odd={"tier": 1, "reports_to": "gm"})
+    org = AT.org_fields(box, reg)
+    assert org["odd"]["role_title"] == "1" and org["builder"]["project"]["slug"] == "demo"
 
 
 def test_a_broken_identity_db_leaves_names_as_ids(box):
@@ -261,10 +318,12 @@ def test_route_serves_a_thread_to_a_read_device(gw):
     assert st == 200 and [m["id"] for m in raw["messages"]] == ["m09", "m08"]
 
 
-def test_route_pairs(gw):
-    st, body = _call("/agent-thread/pairs?hours=720")
-    assert st == 200 and body["ok"] is True and {"a": "builder", "b": "pm-demo"} == {
-        k: body["pairs"][0][k] for k in ("a", "b")}
+def test_route_pairs(gw, monkeypatch):
+    import datetime as dt
+    monkeypatch.setattr(AT, "_now", lambda: dt.datetime(2026, 12, 30, 12, 0, tzinfo=dt.timezone.utc))
+    st, body = _call("/agent-thread/pairs?hours=72")
+    assert st == 200 and body["ok"] is True
+    assert ("builder", "pm-demo") in [(p["a"], p["b"]) for p in body["pairs"]]
 
 
 @pytest.mark.parametrize("path,code", [("/agent-thread?a=builder", 400), ("/agent-thread?a=x&b=y&limit=lots", 400),

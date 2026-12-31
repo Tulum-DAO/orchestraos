@@ -115,7 +115,9 @@ ROUTE_SCOPES: dict[tuple[str, str], str | None] = {
     ("GET", "/subagent-transcript"): "read",
     # Mail waiting for an agent and why (scripts/deliver_now.py): seeing it is read.
     ("GET", "/held"): "read",
-    # The read-only inter-agent thread (scripts/agent_thread.py): watching mail between agents is read.
+    # The read-only inter-agent thread (scripts/agent_thread.py): watching mail between agents is read, as reading
+    # an agent's own /transcript (where that mail is typed) is. Both ends must be registered seats; a process's
+    # report and a JSON body are never served, only their one-line form. A conscious choice, gm GO msg_b034ef1a.
     ("GET", "/agent-thread"): "read",
     ("GET", "/agent-thread/pairs"): "read",
     # Plan usage per provider (scripts/usage_meter.py). Its own verb, reserved in pairing for it:
@@ -4590,15 +4592,19 @@ def _stamp_org(rows, reg_agents):
 def _stamp_chips(rows, meta_by_name):
     """Add the one status chip every surface draws (scripts/agent_chip.py, docs/AGENT_CHIP.md)."""
     from scripts.agent_chip import chip_for
-    import agent_thread
     cards = _pending_cards_by_author()
-    by_root = agent_thread.pending_by_root(cards)
+    try:
+        import agent_thread
+        by_root, root_of = agent_thread.pending_by_root(cards), agent_thread.base
+    except Exception:  # noqa: BLE001 — the badge is extra; the chip is not
+        by_root, root_of = None, None
     for r in rows:
         meta = meta_by_name.get(r.get("id")) or {}
         r["chip"] = chip_for(r, registry_runtime=meta.get("runtime"),
                              pending_cards=cards.get(r.get("id"), 0))
         # The seat's cards waiting on a person, a generation's included (the iOS list's needs-you badge).
-        r["pending_cards"] = by_root.get(agent_thread.base(r.get("root") or r.get("id")), 0)
+        if by_root is not None:
+            r["pending_cards"] = by_root.get(root_of(r.get("root") or r.get("id")), 0)
 
 
 from subagent_files import (SUBAGENT_STALE_S, TAIL_STEPS as _SUBAGENT_TAIL_STEPS,  # noqa: E402
