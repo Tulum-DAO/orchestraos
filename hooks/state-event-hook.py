@@ -21,6 +21,27 @@ injected as context; PreToolUse/Stop exit 2 would block the agent). Fail silent.
 ONE EXCEPTION, PostToolUse only: when the react decider has just put this seat's emoji on the operator's message,
 the hook prints the CLI's hookSpecificOutput JSON with one line saying so as additionalContext (hooks/react_hint.py),
 so the reply neither repeats nor narrates the reaction. Nothing else is ever printed.
+
+SUBAGENTS: a subagent's own hook events carry `agent_id` (+ `agent_type`). Measured on the CLI 2.1.284
+(2026-12-31, lab sessions with a background general-purpose subagent): its PreToolUse, PostToolUse,
+PermissionRequest and SubagentStop carried agent_id; the main agent's UserPromptSubmit (its own and a
+<task-notification>), PreToolUse, PostToolUse and Stop did not, and NEITHER DID the permission Notification
+raised for the subagent's dialog ("Claude needs your permission", notification_type permission_prompt).
+Subagent events still feed the open-call map (a subagent's menu needs its instance) but never write the
+parent's turn state: after gm's Stop its background subagent's Bash rewrote the pane to working/Bash and
+agent-status reported "Active turn (Bash)" on an idle seat (gm msg_2c8dc461). Nor do they take the react
+hint, which is told once and is the main agent's.
+THE DIALOG: a permission Notification (from either agent: it does not say which) writes waiting_permission
+and keeps the record it replaced as `prev` (a second notice keeps the first one's). A subagent's next
+PreToolUse / PostToolUse / PostToolUseFailure / PermissionDenied puts `prev` back while the pane still holds
+that waiting record: the dialog is answered (Yes: its PostToolUse; measured). A "No" fired no subagent tool
+event, only SubagentStop, and a parent event follows it (the finished background job's notice, or the Agent
+call's own PostToolUse), which overwrites the record as any parent event does. A parallel subagent's call
+can end the record while a dialog is still up; the screen still shows that dialog, and every reader lets
+a screen-read dialog win over the hook. Without this, every later subagent event being skipped left the
+pane waiting for HOOK_WAITING_TTL_S after the answer (review r1, r2 on #1003). The notice fires ~6 s after
+the dialog appears (an answer within seconds fired none at all); one that lands after the answer leaves
+the record until that subagent's next call or the parent's next event (review r3).
 """
 import fcntl
 import json
@@ -155,6 +176,56 @@ def update_open_calls(pane, data, event, now=None):
             raise
 
 
+def _pane_lock(path):
+    """A per-pane lock for the state file, taken with a short wait: (file, held). Never blocks the agent."""
+    lf = open(path + ".lock", "a")
+    deadline = time.monotonic() + _LOCK_WAIT_S
+    while True:
+        try:
+            fcntl.flock(lf, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return lf, True
+        except BlockingIOError:
+            if time.monotonic() >= deadline:
+                return lf, False
+            time.sleep(0.01)
+
+
+def _read_pane(path):
+    try:
+        with open(path) as f:
+            rec = json.load(f)
+        return rec if isinstance(rec, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def _write_pane(path, out):
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), suffix=".tmp")
+    try:
+        os.write(fd, json.dumps(out).encode())
+    finally:
+        os.close(fd)
+    os.replace(tmp, path)
+
+
+def _end_dialog(path):
+    """A subagent's tool event: if the pane holds a dialog's waiting record, put back what it replaced."""
+    lf, held = _pane_lock(path)
+    try:
+        if not held:
+            return                          # a parent write is in flight: its state stands
+        cur = _read_pane(path)
+        if not cur or cur.get("state") != "waiting_permission" or "prev" not in cur:
+            return
+        prev = cur.get("prev")
+        if isinstance(prev, dict) and prev.get("state"):
+            _write_pane(path, prev)         # its own ts: the replaced state ages as it would have
+        else:
+            os.unlink(path)                 # nothing was there before the dialog
+    finally:
+        lf.close()
+
+
 def main() -> None:
     pane = os.environ.get("TMUX_PANE")
     if not pane:
@@ -173,6 +244,14 @@ def main() -> None:
             _mark_lossy(pane.lstrip("%"), time.time())
         except Exception:
             pass
+
+    if data.get("agent_id"):
+        # A subagent's event never writes the parent's turn state (docstring SUBAGENTS); its tool call
+        # only ends a dialog's waiting record.
+        if event == "PreToolUse" or event in _CLOSE_ON:
+            os.makedirs(EVENTS_DIR, exist_ok=True)
+            _end_dialog(os.path.join(EVENTS_DIR, pane.lstrip("%") + ".json"))
+        return
 
     if event == "Notification":
         msg = (data.get("message") or "").lower()
@@ -204,12 +283,16 @@ def main() -> None:
     }
     os.makedirs(EVENTS_DIR, exist_ok=True)
     path = os.path.join(EVENTS_DIR, pane.lstrip("%") + ".json")
-    fd, tmp = tempfile.mkstemp(dir=EVENTS_DIR, suffix=".tmp")
+    lf, _held = _pane_lock(path)            # best effort: the parent's state is written either way
     try:
-        os.write(fd, json.dumps(out).encode())
+        if state == "waiting_permission":
+            cur = _read_pane(path)
+            if cur and cur.get("state") == "waiting_permission" and "prev" in cur:
+                cur = cur.get("prev")       # a second notice: keep what the first one replaced
+            out["prev"] = cur if isinstance(cur, dict) else None
+        _write_pane(path, out)
     finally:
-        os.close(fd)
-    os.replace(tmp, path)
+        lf.close()
 
     if event == "PostToolUse":
         react_hint(data)

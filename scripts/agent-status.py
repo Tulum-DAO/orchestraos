@@ -2117,6 +2117,13 @@ def get_agent_status(session: str, deriver: bool = True) -> dict:
         hook_info = {'event': hook.get('event', ''), 'tool': hook.get('tool', ''),
                      'age_s': int(hook_age)}
         hstate = hook.get('state')
+        if hstate == 'working' and hook.get('agent_id'):
+            # A SUBAGENT's call, not the seat's turn (gm msg_2c8dc461): a hook that still records child events in the
+            # pane file (the fleet's attributing fork stamps agent_id on it) said 'working' after the seat's Stop and
+            # this override reported "Active turn (Bash)" on an idle seat. The screen decides. The record still
+            # counts as hook activity for the stall check below (a seat waiting on a live child is not frozen), and a
+            # child's permission dialog ('waiting_permission') still counts: it is on the seat's screen.
+            hstate = None
         if state in ('thinking', 'working', 'waiting_permission'):
             if hstate == 'working' and state in ('thinking', 'working'):
                 confidence = 'screen+hook'
