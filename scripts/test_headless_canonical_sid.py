@@ -95,3 +95,19 @@ def test_an_explicit_session_wins_and_seat_json_is_the_fresh_install_fallback(mo
 def test_the_takeover_line_carries_the_session_it_was_given():
     assert SS.pane_line("seat", session="abc-123").endswith("run seat --session abc-123")
     assert SS.pane_line("seat").endswith("run seat")
+
+
+def test_a_rejected_canonical_sid_is_not_taken_back_from_the_registry_row(monkeypatch, tmp_path, capsys):
+    # no seat.json, and the registry row (projected from the store) names the same dead canonical sid
+    _store(tmp_path, [("seat", 61, "dead", True)])
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "claude"))
+    monkeypatch.setattr(SS, "_orch_dir", lambda: tmp_path)
+    monkeypatch.setattr(SS.HS, "data_dir", lambda orch_dir=None: tmp_path)
+    monkeypatch.setattr(SS, "registry_row", lambda seat, orch: {"runtime": "claude", "cwd": str(tmp_path),
+                                                                "session_id": "dead"})
+    monkeypatch.setattr(SS, "Supervisor", lambda *a, **k: (_ for _ in ()).throw(AssertionError("started")))
+    a = types.SimpleNamespace(seat="seat", cwd=None, session=None, model=None, claude_bin="claude",
+                              no_settings=True, no_message_uuid=True)
+    assert SS.cmd_run(a) == 2
+    err = capsys.readouterr().err
+    assert "not resuming it" in err and "no session id to resume" in err

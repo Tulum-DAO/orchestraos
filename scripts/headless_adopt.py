@@ -14,7 +14,10 @@ Any failure after step 2 leaves the switch on: every path that brings a seat bac
 alert) asks launch-line first, so it comes back as its supervisor. Non-Claude seats are left alone (they stay on tmux).
 Logs one JSON line per step to <data dir>/logs/headless-adopt.log.
 
-    python3 scripts/headless_adopt.py <seat> [--timeout 3600] [--by new-agent]
+    python3 scripts/headless_adopt.py <seat> [--timeout 3600] [--by new-agent] [--generation <id>]
+
+--generation (a blue-green swap's re-adopt, lineage_daemon/wal/headless_follow.py): right before switching on, the
+seat's canonical generation must still be that id; otherwise it logs "aborted" and exits 9 with nothing typed.
 """
 from __future__ import annotations
 
@@ -83,7 +86,7 @@ def set_calls_on(seat: str) -> bool:
     return on
 
 
-def adopt(seat: str, timeout: float, by: str) -> int:
+def adopt(seat: str, timeout: float, by: str, generation: int | None = None) -> int:
     orch = HS.data_dir()
     if HS.is_headless(seat):
         set_calls_on(seat)
@@ -106,6 +109,13 @@ def adopt(seat: str, timeout: float, by: str) -> int:
     else:
         log(seat, "timeout", waited_s=timeout)
         return 3
+    # Keyed to a generation (a swap's re-adopt passes its green's id): the wait above can be long, and a later swap may
+    # have promoted another generation meanwhile. That one is not ours to adopt: nothing is switched or typed.
+    if generation is not None:
+        now_gen = HS.canonical_generation_id(seat, orch)
+        if now_gen != generation:
+            log(seat, "aborted", reason="canonical moved", generation=generation, canonical_generation=now_gen)
+            return 9
     # The sid the supervisor resumes is the CANONICAL one, passed explicitly; a cached sid in seat.json from an earlier
     # headless generation is set aside. The registry row is normally projected from the same store, so the refusal
     # below fires only when they disagree (the flat-file fallback, or a swap between the two reads): nothing typed.
@@ -175,8 +185,9 @@ def main(argv=None) -> int:
     ap.add_argument("seat")
     ap.add_argument("--timeout", type=float, default=3600)
     ap.add_argument("--by", default="new-agent")
+    ap.add_argument("--generation", type=int, help="adopt only while this generation id is the seat's canonical one")
     a = ap.parse_args(argv)
-    return adopt(a.seat, a.timeout, a.by)
+    return adopt(a.seat, a.timeout, a.by, generation=a.generation)
 
 
 if __name__ == "__main__":

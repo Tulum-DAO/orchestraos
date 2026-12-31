@@ -57,6 +57,21 @@ def socket_path(seat: str, orch_dir=None) -> Path:
     return seat_dir(seat, orch_dir) / SOCK_NAME
 
 
+#: A seat a blue-green swap left as a TUI (its green too full, or a step failed): the next swap whose green is fresh
+#: re-adopts it (lineage_daemon/wal/headless_follow.py). JSON {generation_id, since}.
+PENDING_FRESH_GREEN = "pending_fresh_green"
+
+
+def clear_pending_fresh_green(seat: str, orch_dir=None) -> bool:
+    """Drop the seat's pending_fresh_green marker; True when there was one. A person's `switch off` calls it, so a
+    deliberate TUI choice is not undone by the next swap."""
+    try:
+        (seat_dir(seat, orch_dir) / PENDING_FRESH_GREEN).unlink()
+        return True
+    except FileNotFoundError:
+        return False
+
+
 _cache_lock = threading.Lock()
 _cache: dict = {}
 
@@ -123,6 +138,24 @@ def canonical_sid(seat: str, orch_dir=None):
     except sqlite3.Error:
         return None
     return (r[0] or None) if r else None
+
+
+def canonical_generation_id(seat: str, orch_dir=None):
+    """The id (generations.id) of the seat's CANONICAL generation, read only; None when the store has no row for it.
+    A re-adopt keyed to a swap's green checks it right before it types: canonical may have moved again since."""
+    import sqlite3
+    db = data_dir(orch_dir) / "state" / "orchestra-registry.db"
+    if not db.exists():
+        return None
+    try:
+        conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=5)
+        try:
+            r = conn.execute("SELECT generation_id FROM canonical WHERE root = ?", (seat,)).fetchone()
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        return None
+    return r[0] if r else None
 
 
 def is_headless(seat: str, runtime: str | None = None, orch_dir=None) -> bool:

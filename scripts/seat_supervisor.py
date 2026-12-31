@@ -2564,8 +2564,8 @@ def _resumable(sid: str, home: Path) -> bool:
     """A sid a launch can resume: a Claude transcript on file for it, or the startup packet a switch left."""
     if (home / f"packet-{sid}.txt").exists():
         return True
-    base = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude") / "projects"
-    return any(base.glob(f"*/{sid}.jsonl"))
+    import episodic_memory as em
+    return em.find_transcript(sid) is not None
 
 
 def cmd_run(a) -> int:
@@ -2588,15 +2588,17 @@ def cmd_run(a) -> int:
     # and is rewritten at start either way.
     # The canonical sid must be resumable: its transcript exists, or a switch left its startup packet. A promote
     # whose rotation then aborted points canonical at a process that was killed with no turn on file.
-    canon = HS.canonical_sid(a.seat, orch)
+    canon, rejected = HS.canonical_sid(a.seat, orch), None
     if canon and not a.session and not _resumable(canon, home):
         print(f"{a.seat}: canonical sid {canon[:8]} has no transcript or startup packet: not resuming it",
               file=sys.stderr)
-        canon = None
+        canon, rejected = None, canon
     if canon and saved.get("session_id") and saved["session_id"] != canon and not a.session:
         print(f"{a.seat}: seat.json sid {saved['session_id'][:8]} is not the canonical {canon[:8]}: "
               f"resuming the canonical", file=sys.stderr)
-    sid = a.session or canon or saved.get("session_id") or row.get("session_id")
+    # A rejected canonical sid is not taken back through a fallback (the registry row is projected from the store).
+    fallbacks = [s for s in (saved.get("session_id"), row.get("session_id")) if s and s != rejected]
+    sid = a.session or canon or next(iter(fallbacks), None)
     model = a.model or row.get("model") or None
     if not cwd or not os.path.isdir(cwd):
         print(f"{a.seat}: no working folder (registry cwd={cwd!r})", file=sys.stderr)
@@ -2775,6 +2777,10 @@ def main(argv=None) -> int:
         except ValueError as e:
             print(str(e), file=sys.stderr)
             return 2
+        if a.onoff == "off":
+            # A person's choice to keep the seat a TUI: the next swap must not re-adopt it (the swap's own follow
+            # switches off through headless_switch directly and keeps its marker).
+            HS.clear_pending_fresh_green(a.seat)
         return _print({"ok": True, "seat": a.seat, **entry})
     if a.cmd == "message-uuid":
         entry = HS.set_option(a.seat, "message_uuid", a.onoff == "on")
