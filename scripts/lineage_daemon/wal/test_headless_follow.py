@@ -103,7 +103,7 @@ def test_a_headless_root_with_a_fresh_green_stops_the_old_supervisor_and_adopts_
     assert rig.switch() is False, "off until headless_adopt switches it on after its own checks"
     assert HF.read_marker(ROOT, rig.orch) is None and rig.mail == []
     argv = HF.adopt_argv(ROOT, GEN_ID)
-    assert argv[1].endswith("headless_adopt.py") and argv[2:] == [ROOT, "--generation", "42", "--by", "swap-readopt", "--timeout", "3600"]
+    assert argv[1].endswith("headless_adopt.py") and argv[2:] == [ROOT, "--generation", "42", "--by", "swap-readopt", "--timeout", "3000"]
 
 
 @pytest.mark.parametrize("tokens", [200_000, None])
@@ -250,6 +250,78 @@ def test_the_cli_runs_the_follow_with_its_arguments(monkeypatch, tmp_path):
     assert HF.main([ROOT, "--orch-dir", str(tmp_path), "--green-generation", "7", "--green-generation-id", "42",
                     "--green-sid", "g"]) == 0
     assert got == [(ROOT, {"generation": 7, "session_id": "g"}, 42, str(tmp_path))]
+
+
+def test_the_marker_is_written_before_the_switch_goes_off(rig, monkeypatch, tmp_path):
+    # a kill after the switch-off must still leave the seat to the next fresh green
+    rig.headless()
+    seen, real = [], HF.HS.set_switch
+    monkeypatch.setattr(HF.HS, "set_switch", lambda seat, on, **k: seen.append(
+        (on, HF.read_marker(ROOT, rig.orch))) or real(seat, on, **k))
+    _transcript(monkeypatch, tmp_path, "green-sid", 90_000)
+    assert rig.follow("green-sid") == "adopt"
+    assert seen and seen[0][0] is False and seen[0][1]["generation_id"] == GEN_ID
+    assert HF.read_marker(ROOT, rig.orch) is None, "rc 0 clears it"
+
+
+def test_an_adopt_that_succeeds_keeps_a_newer_followers_marker(rig, monkeypatch, tmp_path):
+    rig.headless()
+    _transcript(monkeypatch, tmp_path, "green-sid", 90_000)
+
+    def adopt_while_a_newer_follow_marks(root, gid, orch_dir):
+        HF._write_marker(ROOT, rig.orch, 43)         # a later swap's follow gave up waiting and marked its green
+        return 0
+    monkeypatch.setattr(HF, "_run_adopt", adopt_while_a_newer_follow_marks)
+    assert rig.follow("green-sid") == "adopt"
+    assert HF.read_marker(ROOT, rig.orch)["generation_id"] == 43
+
+
+def test_a_queued_follow_waits_for_the_running_one_then_does_the_work(rig, monkeypatch, tmp_path):
+    rig.headless()
+    _transcript(monkeypatch, tmp_path, "green-sid", 90_000)
+    held = open(HF.HS.seat_dir(ROOT, rig.orch) / "follow.lock", "a+")
+    fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    monkeypatch.setattr(HF, "_sleep", lambda s: held.close())      # the running follow finishes while this one waits
+    assert rig.follow("green-sid") == "adopt"
+    assert rig.launched == [(ROOT, GEN_ID, rig.orch)] and rig.mail == []
+
+
+def test_a_queued_follow_whose_green_is_no_longer_canonical_exits_quietly(rig, monkeypatch, tmp_path):
+    rig.headless()
+    _transcript(monkeypatch, tmp_path, "green-sid", 90_000)
+    monkeypatch.setattr(HF.HS, "canonical_generation_id", lambda seat, orch_dir=None: 43)
+    assert rig.follow("green-sid") == "superseded"
+    assert rig.sup == [] and rig.launched == [] and rig.mail == [] and rig.switch() is True
+
+
+def test_pid_alive_reads_proc(tmp_path):
+    import subprocess
+    assert HF._pid_alive(os.getpid()) is True
+    child = subprocess.Popen([sys.executable, "-c", "pass"])
+    child.wait()                                     # reaped: the pid is gone
+    assert HF._pid_alive(child.pid) is False
+
+
+def test_a_timed_out_adopt_is_left_running_never_killed(monkeypatch, tmp_path):
+    import subprocess
+    calls = []
+
+    class P:
+        def __init__(self, argv, **kw):
+            calls.append(("start", argv, kw.get("start_new_session")))
+
+        def wait(self, timeout=None):
+            calls.append(("wait", timeout))
+            raise subprocess.TimeoutExpired("adopt", timeout)
+
+        def kill(self):
+            calls.append(("kill",))
+        terminate = kill
+    monkeypatch.setattr(HF.subprocess, "Popen", P)
+    assert HF._run_adopt(ROOT, GEN_ID, tmp_path) == "timeout"
+    assert calls[0][2] is True and calls[0][1][-2:] == ["--timeout", str(HF.ADOPT_TIMEOUT_S)]
+    assert calls[1] == ("wait", HF.ADOPT_TIMEOUT_S + HF.ADOPT_WAIT_MARGIN_S) and len(calls) == 2, "never killed"
+    assert HF.ADOPT_WAIT_MARGIN_S >= 300
 
 
 def test_the_green_generation_id_is_looked_up_by_its_number(tmp_path):
