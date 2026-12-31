@@ -69,7 +69,7 @@ def rig(monkeypatch, tmp_path):
             down()                                   # the supervisor exits: lock released, pid gone
         return type("P", (), {"returncode": 0})()
 
-    def run_adopt(root, gid, orch_dir):
+    def run_adopt(root, gid, orch_dir, lock_fd=None):
         assert not r.alive and r.hold is None, "no adopt while the old supervisor still runs"
         r.launched.append((root, gid, orch_dir))
         return r.adopt_rc
@@ -88,7 +88,8 @@ def rig(monkeypatch, tmp_path):
             up()
     r.headless = headless
     r.switch = lambda: HF.HS.load_switch(orch_dir=orch).get(ROOT, {}).get("headless")
-    r.follow = lambda sid: HF.follow(ROOT, {"generation": 7, "session_id": sid}, GEN_ID, orch, log=lambda m: None)
+    r.follow = lambda sid, gid=GEN_ID: HF.follow(ROOT, {"generation": 7, "session_id": sid}, gid, orch,
+                                                 log=lambda m: None)
     yield r
     down()
 
@@ -129,12 +130,27 @@ def test_a_root_that_is_not_headless_and_has_no_marker_is_left_alone(rig, monkey
 def test_a_held_root_is_adopted_by_the_next_swap_with_a_fresh_green(rig, monkeypatch, tmp_path):
     rig.headless()
     _transcript(monkeypatch, tmp_path, "full-green", 260_000)
-    assert rig.follow("full-green") == "held"
+    assert rig.follow("full-green", gid=41) == "held"
+    assert HF.read_marker(ROOT, rig.orch)["generation_id"] == 41
     assert rig.alive is False                        # stopped by the first follow: gone by the next swap
     _transcript(monkeypatch, tmp_path, "fresh-green", 40_000)
+    assert rig.follow("fresh-green", gid=42) == "adopt"
+    assert rig.launched == [(ROOT, 42, rig.orch)] and rig.sup == [("stop", ROOT)]
+    assert HF.read_marker(ROOT, rig.orch) is None, "the adopting generation owns the marker and clears it"
+    assert len(rig.mail) == 1
+
+
+def test_a_marker_with_no_generation_is_cleared_by_an_adopt(rig, monkeypatch, tmp_path):
+    HF.marker_path(ROOT, rig.orch).parent.mkdir(parents=True, exist_ok=True)
+    HF.marker_path(ROOT, rig.orch).write_text(json.dumps({"generation_id": None}))   # the lookup failed back then
+    _transcript(monkeypatch, tmp_path, "fresh-green", 40_000)
+
+    def adopt_after_a_null_marker(root, gid, orch_dir, lock_fd=None):
+        HF.marker_path(ROOT, rig.orch).write_text(json.dumps({"generation_id": None}))
+        return 0
+    monkeypatch.setattr(HF, "_run_adopt", adopt_after_a_null_marker)
     assert rig.follow("fresh-green") == "adopt"
-    assert rig.launched == [(ROOT, GEN_ID, rig.orch)] and rig.sup == [("stop", ROOT)]
-    assert HF.read_marker(ROOT, rig.orch) is None and len(rig.mail) == 1
+    assert HF.read_marker(ROOT, rig.orch) is None
 
 
 def test_a_stop_that_never_confirms_adopts_nothing_and_mails_gm_once(rig, monkeypatch, tmp_path):
@@ -152,7 +168,7 @@ def test_a_stop_that_never_confirms_adopts_nothing_and_mails_gm_once(rig, monkey
 def test_an_adopt_that_cannot_launch_mails_gm_once_and_keeps_the_marker(rig, monkeypatch, tmp_path):
     rig.headless()
     _transcript(monkeypatch, tmp_path, "green-sid", 90_000)
-    monkeypatch.setattr(HF, "_run_adopt", lambda *a: (_ for _ in ()).throw(OSError("no python")))
+    monkeypatch.setattr(HF, "_run_adopt", lambda *a, **k: (_ for _ in ()).throw(OSError("no python")))
     assert rig.follow("green-sid") == "failed"
     assert len(rig.mail) == 1 and "adopt" in rig.mail[0][0] and "OSError" in rig.mail[0][1]
     assert HF.read_marker(ROOT, rig.orch)["generation_id"] == GEN_ID
@@ -185,7 +201,7 @@ def test_a_supervisor_whose_pid_lives_on_after_its_lock_is_free_is_not_gone(rig,
     rig.headless()
     monkeypatch.setattr(HF, "_pid_alive", lambda pid: pid == 4242)   # the lock goes, the reported pid does not
     _transcript(monkeypatch, tmp_path, "green-sid", 90_000)
-    monkeypatch.setattr(HF, "_run_adopt", lambda *a: pytest.fail("adopted while the old pid lives"))
+    monkeypatch.setattr(HF, "_run_adopt", lambda *a, **k: pytest.fail("adopted while the old pid lives"))
     assert rig.follow("green-sid") == "failed" and "still-alive" in rig.mail[0][0]
 
 
@@ -268,7 +284,7 @@ def test_an_adopt_that_succeeds_keeps_a_newer_followers_marker(rig, monkeypatch,
     rig.headless()
     _transcript(monkeypatch, tmp_path, "green-sid", 90_000)
 
-    def adopt_while_a_newer_follow_marks(root, gid, orch_dir):
+    def adopt_while_a_newer_follow_marks(root, gid, orch_dir, lock_fd=None):
         HF._write_marker(ROOT, rig.orch, 43)         # a later swap's follow gave up waiting and marked its green
         return 0
     monkeypatch.setattr(HF, "_run_adopt", adopt_while_a_newer_follow_marks)
@@ -292,6 +308,41 @@ def test_a_queued_follow_whose_green_is_no_longer_canonical_exits_quietly(rig, m
     monkeypatch.setattr(HF.HS, "canonical_generation_id", lambda seat, orch_dir=None: 43)
     assert rig.follow("green-sid") == "superseded"
     assert rig.sup == [] and rig.launched == [] and rig.mail == [] and rig.switch() is True
+
+
+def test_a_follow_that_waited_too_long_but_is_superseded_exits_quietly(rig, monkeypatch, tmp_path):
+    rig.headless()
+    HF._write_marker(ROOT, rig.orch, 43)              # the newer follow that holds the lock marked its own green
+    monkeypatch.setattr(HF.HS, "canonical_generation_id", lambda seat, orch_dir=None: 43)
+    with open(HF.HS.seat_dir(ROOT, rig.orch) / "follow.lock", "a+") as held:
+        fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        assert rig.follow("green-sid") == "superseded"
+    assert HF.read_marker(ROOT, rig.orch)["generation_id"] == 43 and rig.mail == [] and rig.sup == []
+
+
+def test_the_adopt_holds_the_follow_lock_for_as_long_as_it_lives(monkeypatch, tmp_path):
+    import subprocess
+    import time as _t
+    d = tmp_path / "seat"
+    d.mkdir()
+    monkeypatch.setattr(HF, "adopt_argv", lambda root, gid: [sys.executable, "-c", "import time; time.sleep(3)"])
+    monkeypatch.setattr(HF, "ADOPT_TIMEOUT_S", 0)
+    monkeypatch.setattr(HF, "ADOPT_WAIT_MARGIN_S", 0.3)
+    with open(d / "follow.lock", "a+") as mine:
+        fcntl.flock(mine, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        assert HF._run_adopt(ROOT, GEN_ID, tmp_path, lock_fd=mine.fileno()) == "timeout"
+    # the follow gave up on the adopt and let go of its own descriptor: the still-running adopt keeps the lock
+    with open(d / "follow.lock", "a+") as other:
+        with pytest.raises(OSError):
+            fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        deadline = _t.monotonic() + 15
+        while True:                                  # the stand-in adopt exits on its own: the lock comes free
+            try:
+                fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError:
+                assert _t.monotonic() < deadline, "the stand-in adopt never let go"
+                _t.sleep(0.2)
 
 
 def test_pid_alive_reads_proc(tmp_path):

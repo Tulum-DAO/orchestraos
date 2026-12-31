@@ -146,16 +146,18 @@ def adopt_argv(root, generation_id):
             "--generation", str(generation_id), "--by", BY, "--timeout", str(ADOPT_TIMEOUT_S)]
 
 
-def _run_adopt(root, generation_id, orch_dir):
+def _run_adopt(root, generation_id, orch_dir, lock_fd=None):
     """headless_adopt in its own session, waited for (this run is already detached from the beat): its exit code,
     or "timeout" past its own idle wait plus the margin. A timed-out adopt is left running, never killed: a kill
-    between its /exit and its takeover would leave the switch on with no TUI and no supervisor."""
+    between its /exit and its takeover would leave the switch on with no TUI and no supervisor. `lock_fd`: the root's
+    follow lock, inherited by the adopt, so no other follow runs while it lives (even after this one gave up on it)."""
     logs = os.path.join(str(orch_dir), "logs")
     os.makedirs(logs, exist_ok=True)
     env = {**os.environ, "ORCHESTRA_DIR": str(orch_dir), "ORCH_DIR": str(orch_dir)}
     with open(os.path.join(logs, "headless-follow.log"), "a") as out:
         p = subprocess.Popen(adopt_argv(root, generation_id), stdin=subprocess.DEVNULL, stdout=out,
-                             stderr=subprocess.STDOUT, env=env, start_new_session=True)
+                             stderr=subprocess.STDOUT, env=env, start_new_session=True,
+                             pass_fds=(lock_fd,) if lock_fd is not None else ())
     try:
         return p.wait(timeout=ADOPT_TIMEOUT_S + ADOPT_WAIT_MARGIN_S)
     except subprocess.TimeoutExpired:
@@ -289,6 +291,8 @@ def follow(root, green, green_generation_id, orch_dir, log=None):
     d.mkdir(parents=True, exist_ok=True)
     with open(d / "follow.lock", "a+") as lock:
         if not _lock_wait(lock, log):
+            if _superseded(root, green_generation_id, orch_dir, log):
+                return "superseded"
             log(f"another follow for this root held its lock past {FOLLOW_LOCK_WAIT_S} s: this one exits")
             _write_marker(root, orch_dir, green_generation_id)
             _fail_once(root, orch_dir, key, "busy", "another follow for the seat was still running", log)
@@ -296,14 +300,11 @@ def follow(root, green, green_generation_id, orch_dir, log=None):
         # Queued behind another follow: the seat may have moved on meanwhile. Only the newest green is followed.
         if not wanted(root, orch_dir):
             return "skip"
-        if green_generation_id is not None:
-            now_gen = HS.canonical_generation_id(root, orch_dir)
-            if now_gen is not None and now_gen != green_generation_id:
-                log(f"generation {green_generation_id} is no longer canonical ({now_gen}): the newer follow has it")
-                return "superseded"
+        if _superseded(root, green_generation_id, orch_dir, log):
+            return "superseded"
         touched = [read_marker(root, orch_dir) is not None]
         try:
-            return _follow_locked(root, green, green_generation_id, orch_dir, key, touched, log)
+            return _follow_locked(root, green, green_generation_id, orch_dir, key, touched, log, lock.fileno())
         except Exception as e:  # noqa: BLE001 -- never a silent death after the switch went off
             if touched[0]:
                 try:
@@ -312,6 +313,18 @@ def follow(root, green, green_generation_id, orch_dir, log=None):
                     pass
             _fail_once(root, orch_dir, key, "exception", f"{type(e).__name__}: {e}", log)
             return "failed"
+
+
+def _superseded(root, green_generation_id, orch_dir, log):
+    """This follow's green is no longer the seat's canonical generation: a newer follow has the seat. It exits quietly
+    (no marker, no mail). Unknown (no generation id, or no store row) is not superseded."""
+    if green_generation_id is None:
+        return False
+    now_gen = HS.canonical_generation_id(root, orch_dir)
+    if now_gen is not None and now_gen != green_generation_id:
+        log(f"generation {green_generation_id} is no longer canonical ({now_gen}): the newer follow has it")
+        return True
+    return False
 
 
 def _lock_wait(lock, log):
@@ -331,17 +344,18 @@ def _lock_wait(lock, log):
             _sleep(5.0)
 
 
-def _follow_locked(root, green, green_generation_id, orch_dir, key, touched, log):
+def _follow_locked(root, green, green_generation_id, orch_dir, key, touched, log, lock_fd=None):
     entry = HS.load_switch(orch_dir=orch_dir).get(root)
     headless = isinstance(entry, dict) and entry.get("headless") is True
     if not headless and read_marker(root, orch_dir) is None:
         return "skip"
-    # 1-2. The old supervisor drove the retired blue's sid: the marker first (a kill from here on still leaves the seat
-    # to the next fresh green), then the switch off (nothing brings it back as a supervisor; set directly, so the
-    # marker is kept), then the stop, confirmed gone before anything adopts the seat.
+    # 1-2. The old supervisor drove the retired blue's sid: THIS green's marker first, headless or held (a kill from here
+    # on still leaves the seat to the next fresh green, and the adopt's rc 0 clears its own), then the switch off
+    # (nothing brings it back as a supervisor; set directly, so the marker is kept), then the stop, confirmed gone
+    # before anything adopts the seat.
+    _write_marker(root, orch_dir, green_generation_id)
+    touched[0] = True
     if headless:
-        _write_marker(root, orch_dir, green_generation_id)
-        touched[0] = True
         HS.set_switch(root, False, runtime="claude", by=BY, orch_dir=orch_dir)
     if not _stop_confirmed(root, orch_dir, key, log):
         _write_marker(root, orch_dir, green_generation_id)
@@ -355,12 +369,12 @@ def _follow_locked(root, green, green_generation_id, orch_dir, key, touched, log
     if n is not None and n < READOPT_FLOOR and green_generation_id is not None:
         log(f"adopting generation={green_generation_id} sid={str(sid)[:8]} tokens={n}")
         try:
-            rc = _run_adopt(root, green_generation_id, orch_dir)
+            rc = _run_adopt(root, green_generation_id, orch_dir, lock_fd=lock_fd)
         except (OSError, subprocess.SubprocessError) as e:
             rc = f"{type(e).__name__}: {e}"
         if rc == 0:
-            mine = (read_marker(root, orch_dir) or {}).get("generation_id", green_generation_id)
-            if mine == green_generation_id:        # a newer follow's marker is its own to clear
+            mine = (read_marker(root, orch_dir) or {}).get("generation_id")
+            if mine is None or mine == green_generation_id:    # a newer follow's marker is its own to clear
                 _clear_marker(root, orch_dir)
             log(f"adopted generation={green_generation_id}")
             return "adopt"
