@@ -582,7 +582,7 @@ def contract_feed(now: Optional[int] = None, path: Optional[str] = None, *,
         out.append({
             "id": "backlog", "backlog": True, "count": n_backlog,
             "title": f"Old backlog ({n_backlog})",
-            "why_hint": "overdue for a while · clear, snooze or mark not yours",
+            "why_hint": "overdue for a while · done, snooze or dismiss (not yours)",
             "person_id": None, "person_name": None, "company_id": None, "relationship": None,
             "money_amount": None, "money_currency": None, "promised_by": None, "due_at": None,
             "due_source": None, "agent_offer": None, "status": "open", "created_at": None,
@@ -621,35 +621,42 @@ def backlog_feed(now: Optional[int] = None, path: Optional[str] = None, *,
     return out
 
 
-CLEARED_AS = ("done", "not_mine", "dropped")
+# Row actions = the contract's act verbs (v1.2, agreed with orchestraos-builder): done | dismiss | snooze.
+# done writes the register done; dismiss with a reason that says the row is not his writes the
+# register dropped (recorded as such, nothing deleted); any other dismiss and every snooze live in
+# the builder's act store only (hidden on every device, the register row stays open and comes back).
+DROP_REASONS = ("not_mine", "dropped")
 
 
 def tray_done(oid: str, path: Optional[str] = None) -> bool:
     """The tray's "done" act writes back here so the register and the act store never disagree.
     True when the row was live and is now done; a row already finished is left as it is."""
-    return tray_clear(oid, "done", path)
-
-
-def tray_clear(oid: str, as_: str = "done", path: Optional[str] = None) -> bool:
-    """Backlog triage write-back: done -> register done; not_mine / dropped -> register dropped,
-    recorded as such in stakes.cleared_as (nothing is deleted). Snooze stays in the act store."""
-    if as_ not in CLEARED_AS:
-        raise ValueError(f"cleared as must be one of {CLEARED_AS}")
     row = ledger.get(oid, path)
     if row is None or row["status"] not in FEED_STATUSES:
         return False
-    if as_ == "done":
-        ledger.mark_done(oid, path)
-    else:
-        ledger.mark_dropped(oid, path)
-    put(oid, path, cleared_as=as_)
+    ledger.mark_done(oid, path)
+    put(oid, path, cleared_as="done")
+    return True
+
+
+def tray_dismiss(oid: str, reason: Optional[str] = None, path: Optional[str] = None) -> bool:
+    """The tray's "dismiss" act with its reason. not_mine / dropped -> register dropped, recorded in
+    stakes.cleared_as as "dismiss:<reason>". Any other reason changes nothing here (False)."""
+    if reason not in DROP_REASONS:
+        return False
+    row = ledger.get(oid, path)
+    if row is None or row["status"] not in FEED_STATUSES:
+        return False
+    ledger.mark_dropped(oid, path)
+    put(oid, path, cleared_as=f"dismiss:{reason}")
     return True
 
 
 def main(argv=None) -> int:
     import argparse
     ap = argparse.ArgumentParser(description="Now tray obligations feed (JSON).")
-    ap.add_argument("cmd", choices=["feed", "contract", "backlog", "top", "refresh", "done", "not-mine"])
+    ap.add_argument("cmd", choices=["feed", "contract", "backlog", "top", "refresh", "done", "dismiss"])
+    ap.add_argument("--reason", choices=DROP_REASONS)
     ap.add_argument("obligation_id", nargs="?")
     ap.add_argument("--all", action="store_true", help="every live row, not just today's")
     a = ap.parse_args(argv)
@@ -657,10 +664,10 @@ def main(argv=None) -> int:
         print(json.dumps({"obligations": contract_feed()}, indent=1))
     elif a.cmd == "backlog":
         print(json.dumps({"items": backlog_feed(), "groups": backlog_list()}, indent=1))
-    elif a.cmd in ("done", "not-mine"):
+    elif a.cmd in ("done", "dismiss"):
         if not a.obligation_id:
             ap.error(f"{a.cmd} needs an obligation id")
-        ok = tray_clear(a.obligation_id, "done" if a.cmd == "done" else "not_mine")
+        ok = tray_done(a.obligation_id) if a.cmd == "done" else tray_dismiss(a.obligation_id, a.reason)
         print(json.dumps({"ok": ok, "id": a.obligation_id}))
     elif a.cmd == "refresh":
         print(json.dumps(refresh()))

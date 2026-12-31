@@ -303,8 +303,9 @@ def test_stale_rows_become_one_backlog_item_never_dropped(db):
     groups = stakes.backlog_list(NOW, people=[])
     assert [g["person_name"] for g in groups] == ["Sam Ortiz", "Pat Lee"]
     assert [i["id"] for i in groups[0]["items"]] == [old1, old2]       # money/promised first
-    assert stakes.tray_clear(old3, "not_mine") is True
-    assert ledger.get(old3)["status"] == "dropped" and stakes.get(old3)["cleared_as"] == "not_mine"
+    assert stakes.tray_dismiss(old3, "snooze-ish") is False and ledger.get(old3)["status"] == "open"
+    assert stakes.tray_dismiss(old3, "not_mine") is True
+    assert ledger.get(old3)["status"] == "dropped" and stakes.get(old3)["cleared_as"] == "dismiss:not_mine"
     assert stakes.contract_feed(NOW, people=[])[-1]["count"] == 2
 
 
