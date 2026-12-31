@@ -37,6 +37,7 @@ Usage:
 
 import hashlib
 import json
+import math
 import os
 import re
 import subprocess
@@ -62,8 +63,25 @@ EVENTS_DIR = os.environ.get("ORCH_EVENTS_DIR", os.path.join(ORCH_DIR, "state", "
 STATE_DIR = os.environ.get("ORCH_STATE_DIR", os.path.join(ORCH_DIR, "state", "agent-state"))
 
 HOOK_WORKING_TTL_S = 300     # hook "working" trusted this long without a newer event
+CHILD_LIVE_S = 60            # a subagent hook event this recent = the seat is waiting on a live child
+CHILD_OPEN_TOOL_S = 300      # a subagent tool call opened (PreToolUse) and not closed: still running
+CHILD_TRANSCRIPT_S = 300     # an unfinished subagent transcript written this recently: still working
+# 300 s, not 1800 / the gateway's 15 min (gm msg_9a843d86): a call whose PostToolUse never fires (hook-blocked,
+# harness-internal agents) held a phantom live child for 30 min (pane %1182: no transcript, one open
+# ScheduleWakeup). Same evidence the rotation gate uses (lineage_daemon/wal/work_in_progress.live_children).
+CHILD_FUTURE_SKEW_S = 5      # a stamp may lead `now` by this much; further ahead (or inf/nan) is never live
 HOOK_WAITING_TTL_S = 900     # hook "waiting_permission" trusted this long
 STALL_S = 600                # working + unchanged screen + no hook events -> stalled
+
+
+def _recent(now: float, ts, limit: float) -> bool:
+    """ts is finite and within `limit` before now (a few seconds ahead allowed)."""
+    try:
+        age = now - float(ts)
+    except (TypeError, ValueError):
+        return False
+    return math.isfinite(age) and -CHILD_FUTURE_SKEW_S <= age < limit
+
 
 # --- Telemetry-v2 deriver cutover (congruence DEC-1788465233) ---------------
 # When the always-on B1 deriver daemon (telemetryd) is live, its status.json is
@@ -1732,6 +1750,59 @@ def _is_interrupt_marker(text: str) -> bool:
     return bool(_INTERRUPT_MARKER.fullmatch((text or '').strip()))
 
 
+def _live_child(hook: dict | None, now: float) -> dict | None:
+    """A subagent of this seat that is still working, or None (gm msg_d0b7b58b item 3, ported from the fleet's
+    reader, gm msg_ea0329ae). Two sources: the pane's agents.json when a hook writes one (the fleet's attributing
+    state-event hook: a subagent tool event in the last CHILD_LIVE_S, or a call it opened and has not closed), and
+    the session's subagent transcripts (not finished and written in the last CHILD_TRANSCRIPT_S; every install
+    has these): a child thinking for minutes fires no hook, but its transcript is not finished. Either one proves
+    the parent is waiting on a child, not stalled. Since #1003 a child's calls no longer refresh the pane file,
+    so this is the only thing that keeps a parent blocked in an Agent call from reading stalled.
+    Any read failure -> None."""
+    if not isinstance(hook, dict):
+        return None
+    pane = str(hook.get('pane') or '')
+    if pane:
+        try:
+            with open(os.path.join(EVENTS_DIR, pane.lstrip('%') + '.agents.json')) as f:
+                agents = json.load(f)
+            best = None
+            for aid, e in (agents.items() if isinstance(agents, dict) else ()):
+                if aid == 'main' or not isinstance(e, dict):
+                    continue
+                # this session's children only (a reused pane), active events only
+                if e.get('session_id') != hook.get('session_id') or e.get('state') != 'working':
+                    continue
+                opened = [t for t in (e.get('open') or {}).values() if isinstance(t, (int, float))]
+                live = _recent(now, e.get('ts') or 0, CHILD_LIVE_S) or any(_recent(now, t, CHILD_OPEN_TOOL_S) for t in opened)
+                if not live:
+                    continue
+                age = now - float(e.get('ts') or 0) if _recent(now, e.get('ts') or 0, float('inf')) else 0.0
+                if best is None or age < best['age_s']:
+                    best = {'agent_id': aid, 'tool': e.get('tool') or '', 'age_s': int(age), 'source': 'hook'}
+            if best:
+                return best
+        except Exception:  # noqa: BLE001
+            pass
+    tp = _hook_transcript_path(hook)
+    if not tp or not tp.endswith('.jsonl'):
+        return None
+    try:
+        from subagent_files import subagent_finished
+        sub = os.path.join(tp[:-len('.jsonl')], 'subagents')
+        with os.scandir(sub) as it:
+            for e in it:
+                if not (e.name.startswith('agent-') and e.name.endswith('.jsonl')):
+                    continue
+                age = now - e.stat().st_mtime
+                if _recent(now, e.stat().st_mtime, CHILD_TRANSCRIPT_S) and not subagent_finished(e.path):
+                    return {'agent_id': e.name[len('agent-'):-len('.jsonl')], 'tool': '',
+                            'age_s': int(age), 'source': 'transcript'}
+    except Exception:  # noqa: BLE001 -- a status read must never fail on a child file
+        pass
+    return None
+
+
 def _read_hook_event(session: str) -> dict | None:
     pane = get_pane_id(session)
     if not pane:
@@ -2169,13 +2240,24 @@ def get_agent_status(session: str, deriver: bool = True) -> dict:
     hash_since = prev.get('hash_since', now) if prev.get('screen_hash') == shash else now
     stranded = None
 
+    waiting_on = None
     if state in ('working', 'thinking'):
         hook_quiet = hook_info is None or hook_info['age_s'] > STALL_S
         if prev.get('screen_hash') == shash and (now - hash_since) >= STALL_S and hook_quiet \
                 and prev.get('state') in ('working', 'thinking', 'stalled'):
-            state = 'stalled'
-            activity = f'No visible progress for {_fmt_age(now - hash_since)}'
-            confidence = 'screen'
+            # A parent blocked inside an Agent call shows a frozen screen while its child works (gm probe
+            # 2026-11-04: 53 min, helper writing, parent row frozen). Waiting on a live child is working,
+            # never stalled (gm msg_d0b7b58b item 3).
+            waiting_on = _live_child(hook, now)
+            if waiting_on:
+                state = 'working'
+                tool = f" ({waiting_on['tool']})" if waiting_on['tool'] else ''
+                activity = f"Waiting on subagent {waiting_on['agent_id'][:12]}{tool}"
+                confidence = 'subagent'
+            else:
+                state = 'stalled'
+                activity = f'No visible progress for {_fmt_age(now - hash_since)}'
+                confidence = 'screen'
 
     if state == 'stranded_input':
         text = screen.get('composer_text', '')
@@ -2226,6 +2308,8 @@ def get_agent_status(session: str, deriver: bool = True) -> dict:
         out['stranded'] = stranded
     if hook_info:
         out['hook'] = hook_info
+    if waiting_on:
+        out['waiting_on_child'] = waiting_on            # additive: {agent_id, tool, age_s, source}
     if screen.get('pending_menu'):
         out['pending_menu'] = screen['pending_menu']   # additive, nullable
     # Ghost-suggestion chip (F2): surface ONLY when the FINAL resolved state is
