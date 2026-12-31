@@ -125,3 +125,13 @@ def test_armed_card_keeps_send_first_with_caller_options():
     c = card_shape.result_card(ROW, summary="s", reply_text="hi", decide_by="x", send_armed=True,
                                options=["Make the reply shorter", "Not now"])
     assert c["options"][0] == "Send this reply"
+
+
+def test_a_title_never_shows_an_empty_name_slot():
+    for nameless in (".", "", None, " - ", "someone", "someone you mentioned"):
+        row = dict(ROW, person=nameless, offer="want an agent to research scooter rentals today")
+        q = card_shape.offer_card(row, [], decide_by="tomorrow 12:00", tz=TZ)["question"]
+        assert q == "Want an agent to research scooter rentals today?", repr(nameless)
+        r = card_shape.reminder_card(dict(row, direction="asked"), [], decide_by="x", tz=TZ)["question"]
+        assert "(for someone)" in r and " .)" not in r
+    assert card_shape.person_label("Zoë") == "Zoë"
