@@ -74,7 +74,7 @@ def test_an_unnamed_row_takes_the_one_person_the_call_names():
     rows = [_row("o1", "Dana Reyes", "Send the deck"), _row("o2", unk, "Call the counterpart back")]
     p = promise_push.render("pocket:c1", "t", CALL_TS, rows, unknown=unk, tz="America/Cancun", label="Local")
     assert unk not in p["summary"] and "- Call them back" in p["summary"]
-    assert p["summary"].count("Dana Reyes:") == 1
+    assert "Dana Reyes:\n- Send the deck\n- Call them back" in p["summary"] and "other person" not in p["summary"]
 
 
 def test_an_unnamed_row_takes_the_one_named_speaker_else_the_neutral_wording(monkeypatch):
