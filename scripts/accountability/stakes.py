@@ -62,6 +62,7 @@ CREATE TABLE IF NOT EXISTS stakes (
   due_source          TEXT NOT NULL DEFAULT 'none',
   due_why             TEXT,
   top_today           TEXT,
+  extracted_at        INTEGER,
   updated_at          INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS relationship_cache (
@@ -76,6 +77,8 @@ CREATE TABLE IF NOT EXISTS relationship_cache (
 def connect(path: Optional[str] = None):
     con = ledger.connect(path)
     con.executescript(_SCHEMA)
+    if "extracted_at" not in {r[1] for r in con.execute("PRAGMA table_info(stakes)")}:
+        ledger._add_column(con, "stakes", "extracted_at", "INTEGER")
     return con
 
 
@@ -117,7 +120,8 @@ def relationship_for(person: str, kind: str, people: Iterable[Dict[str, Any]], *
     if con is not None:
         hit = con.execute("SELECT relationship, source FROM relationship_cache WHERE person_key=?",
                           (key,)).fetchone()
-        if hit:
+        # a cached "other" only means "asked once, no answer": it never hides a personal row
+        if hit and (hit[0] != "other" or kind != "personal"):
             return {"relationship": hit[0], "source": hit[1]}
     if kind == "personal":
         return {"relationship": "personal", "source": "kind"}
@@ -292,7 +296,8 @@ def infer_due(row: Dict[str, Any], *, relationship: str, seen: int, now: int,
 # --- store + feed -----------------------------------------------------------------------------
 
 _COLS = ("relationship", "relationship_source", "money_amount", "money_currency", "money_note",
-         "blocked", "blocked_note", "fyi", "nudge", "due_at", "due_source", "due_why", "top_today")
+         "blocked", "blocked_note", "fyi", "nudge", "due_at", "due_source", "due_why", "top_today",
+         "extracted_at")
 
 
 def put(oid: str, path: Optional[str] = None, now: Optional[int] = None, **vals) -> None:
@@ -461,13 +466,9 @@ def refresh(now: Optional[int] = None, path: Optional[str] = None, *,
         for r in rows:
             s = con.execute("SELECT * FROM stakes WHERE obligation_id=?", (r["id"],)).fetchone()
             s = dict(s) if s else {}
-            if s.get("relationship_source") in ("people_db", "model", "owner"):
-                rel = {"relationship": s["relationship"], "source": s["relationship_source"]}
-                if rel["source"] != "owner":   # a newer people DB tag still wins over a cached guess
-                    fresh = relationship_for(r["person"], r["kind"], people)
-                    if fresh["source"] == "people_db":
-                        rel = fresh
-            else:
+            if s.get("relationship_source") == "owner":      # his own correction is final
+                rel = {"relationship": s["relationship"], "source": "owner"}
+            else:   # people DB tag > cached guess > kind; a newer tag always wins
                 rel = relationship_for(r["person"], r["kind"], people, con=con, classify=classify, now=now)
             hours = None
             if reply_hours_for is not None:

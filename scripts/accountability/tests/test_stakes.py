@@ -276,3 +276,11 @@ def test_refresh_uses_the_reply_history_it_is_given(db):
     assert seen == [["whatsapp:ABC#share the deck"]]
     s = stakes.get(a)
     assert s["due_at"] == NOW + 24 * 3600 and "your usual reply time" in s["due_why"]   # 6 h, floored at half of 48
+
+
+def test_a_cached_unknown_never_hides_a_personal_row(db):
+    con = stakes.connect(db)
+    with con:
+        con.execute("INSERT INTO relationship_cache VALUES (?,?,?,?)", (ledger.person_key("Mom"), "other", "model", NOW))
+    assert stakes.relationship_for("Mom", "personal", [], con=con)["relationship"] == "personal"
+    assert stakes.relationship_for("Mom", "work", [], con=con)["relationship"] == "other"
