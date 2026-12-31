@@ -317,3 +317,18 @@ def test_a_fresh_signal_brings_a_backlog_row_back_with_a_new_due():
     meet = stakes.infer_due(old_date, relationship="partner", seen=ts(2026, 11, 10), now=NOW,
                             meeting={"start": ts(2026, 12, 31, 15)})
     assert meet["due_source"] == "before_meeting"
+
+
+def test_backlog_feed_is_exactly_what_contract_feed_folds(db):
+    fresh = _row(what="send the pricing sheet")
+    a = _row(what="old dated", person="Sam Ortiz")
+    b = _row(what="old inferred", person="Pat Lee")
+    h = _row(what="old handed", person="Lee Park")
+    stakes.put(fresh, due_at=ts(2026, 12, 31, 18), due_source="named_date", now=NOW)
+    stakes.put(a, due_at=NOW - 20 * 86400, due_source="named_date", now=NOW)
+    stakes.put(b, due_at=NOW - 10 * 86400, due_source="relationship_default", money_note="money involved", now=NOW)
+    stakes.put(h, due_at=NOW - 30 * 86400, due_source="named_date", now=NOW)
+    ledger.mark_handed(h)
+    items = stakes.backlog_feed(NOW, people=[])
+    assert [(i["id"], i["stale_reason"]) for i in items] == [(b, "inferred_due_7d"), (a, "named_due_14d")]
+    assert stakes.contract_feed(NOW, people=[])[-1]["count"] == len(items)

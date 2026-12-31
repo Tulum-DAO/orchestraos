@@ -605,6 +605,22 @@ def backlog_list(now: Optional[int] = None, path: Optional[str] = None, *,
     return list(groups.values())
 
 
+def backlog_feed(now: Optional[int] = None, path: Optional[str] = None, *,
+                 people: Optional[List[Dict[str, Any]]] = None) -> List[Dict[str, Any]]:
+    """Contract v1.2: exactly the stale rows contract_feed folds into "Old backlog (N)", flat, in the
+    contract's fields plus stale_reason (inferred_due_7d | named_due_14d); money, then his promises,
+    then oldest due first. Handed, declined and FYI rows stay out (same as contract_feed)."""
+    now = int(now if now is not None else time.time())
+    ids = _person_ids(_people_live() if people is None else people)
+    out = []
+    for r in sorted(_backlog_rows(now, path), key=_backlog_order):
+        it = _contract_item(r, ids, now)
+        it["stale_reason"] = ("inferred_due_7d" if r.get("due_source") in ("relationship_default", "nudge")
+                              else "named_due_14d")
+        out.append(it)
+    return out
+
+
 CLEARED_AS = ("done", "not_mine", "dropped")
 
 
@@ -640,7 +656,7 @@ def main(argv=None) -> int:
     if a.cmd == "contract":
         print(json.dumps({"obligations": contract_feed()}, indent=1))
     elif a.cmd == "backlog":
-        print(json.dumps({"groups": backlog_list()}, indent=1))
+        print(json.dumps({"items": backlog_feed(), "groups": backlog_list()}, indent=1))
     elif a.cmd in ("done", "not-mine"):
         if not a.obligation_id:
             ap.error(f"{a.cmd} needs an obligation id")
