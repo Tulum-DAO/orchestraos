@@ -1,0 +1,499 @@
+"""Stakes + due time for every live obligation: what the Now tray ranks (docs/SPEC_now-tray.md).
+
+One `stakes` row per obligation, kept beside the register (a side table: the obligations table is
+shared by intake, postcall, client_brief and friday's peer API, and is never rewritten here):
+  * relationship (client > prospect > partner > team > vendor > personal > other) and where it came
+    from: the people DB tag, else ONE model classification that is cached and never re-asked;
+  * money at stake (amount + currency when known, a short note), and who is blocked (person|agent);
+  * due_at (UTC epoch) + due_source + due_why: the spec's "When is it due?" rules, first that applies:
+      named_date > shaw_promise > before_meeting > nudge > relationship_default; fyi = no due, no item;
+  * top_today: the day's most important row (a date, in the owner's zone), set at the start of his
+    day and kept until the row is done.
+`direction` (promised|asked|owed) stays on the obligation; the feed carries it.
+
+Privacy: the feed shows `what` / `offer` paraphrases and the why line only, never an excerpt.
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import time
+from datetime import datetime, timedelta
+from typing import Any, Callable, Dict, Iterable, List, Optional
+from zoneinfo import ZoneInfo
+
+try:
+    from . import ledger
+except ImportError:  # run as a script
+    import ledger  # type: ignore
+
+RELATIONSHIPS = ("client", "prospect", "partner", "team", "vendor", "personal", "other")
+# people DB tags seen 2026-12-31 -> the spec's tiers
+_TAG_TIER = {
+    "client": "client", "direct_client": "client", "client_contact": "client", "client_team": "client",
+    "prospect": "prospect", "prospect_partner": "prospect",
+    "partner": "partner", "business_partner": "partner", "connector": "partner",
+    "active_collaborator": "partner",
+    "team": "team", "vendor": "vendor", "vendor_contact": "vendor",
+    "family": "personal", "friend": "personal", "personal": "personal",
+}
+DUE_SOURCES = ("named_date", "shaw_promise", "before_meeting", "nudge", "relationship_default", "none")
+# Expected reply time when nothing else names one (spec rule 5), in hours; client = same business day.
+DEFAULT_REPLY_H = {"prospect": 24, "partner": 48, "team": 48, "vendor": 72, "personal": 72, "other": 72}
+PREP_S = 2 * 3600            # due before a meeting = start minus prep time
+MEETING_HORIZON_S = 14 * 86400
+END_OF_DAY_H = 18            # a bare date is due at the end of his working day
+DAY_START_H = 6
+
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS stakes (
+  obligation_id       TEXT PRIMARY KEY,
+  relationship        TEXT,
+  relationship_source TEXT,
+  money_amount        REAL,
+  money_currency      TEXT,
+  money_note          TEXT,
+  blocked             TEXT NOT NULL DEFAULT 'none' CHECK (blocked IN ('none','person','agent')),
+  blocked_note        TEXT,
+  fyi                 INTEGER NOT NULL DEFAULT 0,
+  nudge               INTEGER NOT NULL DEFAULT 0,
+  due_at              INTEGER,
+  due_source          TEXT NOT NULL DEFAULT 'none',
+  due_why             TEXT,
+  top_today           TEXT,
+  updated_at          INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS relationship_cache (
+  person_key   TEXT PRIMARY KEY,
+  relationship TEXT NOT NULL,
+  source       TEXT NOT NULL,
+  at           INTEGER NOT NULL
+);
+"""
+
+
+def connect(path: Optional[str] = None):
+    con = ledger.connect(path)
+    con.executescript(_SCHEMA)
+    return con
+
+
+def tz() -> ZoneInfo:
+    return ZoneInfo(os.environ.get("OWNER_TZ") or ledger_tz())
+
+
+def ledger_tz() -> str:
+    try:
+        with open(os.path.expanduser("~/.orchestra/state/shaw-location.json")) as f:
+            return json.load(f).get("tz") or "America/New_York"
+    except (OSError, ValueError):
+        return "America/New_York"
+
+
+# --- relationship -----------------------------------------------------------------------------
+
+def tier(tag: Optional[str]) -> Optional[str]:
+    """A people DB tag -> the spec's tier; 'contact' / empty = untagged (None)."""
+    t = (tag or "").strip().lower()
+    if not t or t == "contact":
+        return None
+    return _TAG_TIER.get(t, t if t in RELATIONSHIPS else None)
+
+
+def relationship_for(person: str, kind: str, people: Iterable[Dict[str, Any]], *, con=None,
+                     classify: Optional[Callable[[str], Optional[str]]] = None,
+                     now: Optional[int] = None) -> Dict[str, str]:
+    """{relationship, source}. people DB tag first (name or alias match), then the cache, then ONE
+    model call (`classify`) whose answer is cached; a personal row with nothing better = personal."""
+    key = ledger.person_key(person)
+    for p in people:
+        names = [p.get("name") or ""] + list(p.get("aliases") or [])
+        if any(ledger.person_key(n) == key for n in names if n):
+            t = tier(p.get("relationship"))
+            if t:
+                return {"relationship": t, "source": "people_db"}
+            break
+    if con is not None:
+        hit = con.execute("SELECT relationship, source FROM relationship_cache WHERE person_key=?",
+                          (key,)).fetchone()
+        if hit:
+            return {"relationship": hit[0], "source": hit[1]}
+    if kind == "personal":
+        return {"relationship": "personal", "source": "kind"}
+    if classify is not None and person and person != ledger.UNKNOWN_PERSON:
+        got = classify(person)
+        if got in RELATIONSHIPS:
+            if con is not None:
+                with con:
+                    con.execute("INSERT OR REPLACE INTO relationship_cache VALUES (?,?,?,?)",
+                                (key, got, "model", int(now or time.time())))
+            return {"relationship": got, "source": "model"}
+    return {"relationship": "other", "source": "default"}
+
+
+# --- calendar ---------------------------------------------------------------------------------
+
+def _unfold(text: str) -> List[str]:
+    out: List[str] = []
+    for line in text.splitlines():
+        if line[:1] in (" ", "\t") and out:
+            out[-1] += line[1:]
+        else:
+            out.append(line)
+    return out
+
+
+def _ics_time(prop: str, value: str) -> Optional[int]:
+    m = re.match(r"(\d{8})(T(\d{6})(Z)?)?$", value.strip())
+    if not m:
+        return None
+    if not m.group(2):
+        d = datetime.strptime(m.group(1), "%Y%m%d").replace(tzinfo=tz())
+        return int(d.timestamp())
+    d = datetime.strptime(m.group(1) + m.group(3), "%Y%m%d%H%M%S")
+    if m.group(4):
+        return int(d.replace(tzinfo=ZoneInfo("UTC")).timestamp())
+    tzid = re.search(r"TZID=([^;:]+)", prop)
+    try:
+        zone = ZoneInfo(tzid.group(1)) if tzid else tz()
+    except Exception:
+        zone = tz()
+    return int(d.replace(tzinfo=zone).timestamp())
+
+
+def meetings(ics_text: str, *, now: int, horizon_s: int = MEETING_HORIZON_S) -> List[Dict[str, Any]]:
+    """Upcoming single events (start in [now, now+horizon]) with summary + attendee names/emails.
+    Recurring series are skipped: a prep deadline comes from a one-off meeting with someone."""
+    evs, cur = [], None
+    for line in _unfold(ics_text):
+        if line == "BEGIN:VEVENT":
+            cur = {"summary": "", "people": [], "start": None, "rrule": False}
+        elif line == "END:VEVENT" and cur is not None:
+            if cur["start"] and not cur["rrule"] and now <= cur["start"] <= now + horizon_s:
+                evs.append(cur)
+            cur = None
+        elif cur is not None and ":" in line:
+            prop, _, val = line.partition(":")
+            name = prop.split(";", 1)[0].upper()
+            if name == "DTSTART":
+                cur["start"] = _ics_time(prop, val)
+            elif name == "SUMMARY":
+                cur["summary"] = val.replace("\\,", ",")
+            elif name == "RRULE":
+                cur["rrule"] = True
+            elif name == "ATTENDEE":
+                cn = re.search(r'CN="?([^;:"]+)', prop)
+                cur["people"].append((cn.group(1) if cn else "") + " " + val.replace("mailto:", ""))
+    return sorted(evs, key=lambda e: e["start"])
+
+
+def next_meeting_with(person: str, evs: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """First upcoming meeting naming this person (attendee name/email or the title)."""
+    toks = [t for t in re.findall(r"[a-z]+", (person or "").lower()) if len(t) > 2]
+    if not toks or person == ledger.UNKNOWN_PERSON:
+        return None
+    full = " ".join(toks)
+    for e in evs:
+        hay = (e["summary"] + " " + " ".join(e["people"])).lower()
+        # a full name must appear whole; a single first name must match a word
+        if len(toks) > 1 and full in re.sub(r"[^a-z]+", " ", hay):
+            return e
+        if len(toks) == 1 and re.search(rf"\b{re.escape(toks[0])}\b", hay):
+            return e
+    return None
+
+
+# --- due inference ----------------------------------------------------------------------------
+
+def _end_of(date_str: str) -> Optional[int]:
+    try:
+        d = datetime.strptime(str(date_str)[:10], "%Y-%m-%d")
+    except ValueError:
+        return None
+    if len(str(date_str)) > 10:
+        try:
+            dt = datetime.fromisoformat(str(date_str))
+            return int((dt if dt.tzinfo else dt.replace(tzinfo=tz())).timestamp())
+        except ValueError:
+            pass
+    return int(d.replace(hour=END_OF_DAY_H, tzinfo=tz()).timestamp())
+
+
+def _client_default(seen: int) -> int:
+    """Same business day; a message after 15:00 (or on a weekend) = next business morning 10:00."""
+    d = datetime.fromtimestamp(seen, tz())
+    if d.weekday() < 5 and d.hour < 15:
+        return int(d.replace(hour=END_OF_DAY_H, minute=0, second=0).timestamp())
+    n = d + timedelta(days=1)
+    while n.weekday() >= 5:
+        n += timedelta(days=1)
+    return int(n.replace(hour=10, minute=0, second=0).timestamp())
+
+
+def _hm(ts: int) -> str:
+    d = datetime.fromtimestamp(ts, tz())
+    return d.strftime("%-I:%M %p").replace(":00 ", " ").lower()
+
+
+def _when_label(ts: int, now: int) -> str:
+    d, n = datetime.fromtimestamp(ts, tz()), datetime.fromtimestamp(now, tz())
+    if ts < now:
+        return "overdue"
+    if d.date() == n.date():
+        return f"due {_hm(ts)}"
+    if d.date() == (n + timedelta(days=1)).date():
+        return f"due tomorrow {_hm(ts)}"
+    return f"due {d.strftime('%a')} {_hm(ts)}"
+
+
+def infer_due(row: Dict[str, Any], *, relationship: str, seen: int, now: int,
+              meeting: Optional[Dict[str, Any]] = None, nudge: bool = False, fyi: bool = False,
+              by_when_source: Optional[str] = None,
+              reply_hours: Optional[float] = None) -> Dict[str, Any]:
+    """{due_at, due_source, due_why} by the spec's first-rule-that-applies order.
+    `row.by_when` is a date the message named, or the owner's own promise when direction=promised
+    (by_when_source overrides: 'named_date' | 'shaw_promise'). `seen` = when the ask was last seen.
+    `reply_hours` = his own typical reply time to this person (history), which adjusts rule 5."""
+    if fyi:
+        return {"due_at": None, "due_source": "none", "due_why": "FYI, not an obligation"}
+    rel = relationship or "other"
+    bits = [rel]
+    promised = row.get("direction") == "promised"
+    if row.get("by_when"):
+        at = _end_of(row["by_when"])
+        if at is not None:
+            src = by_when_source or ("shaw_promise" if promised else "named_date")
+            bits += [_when_label(at, now), "you promised" if src == "shaw_promise" else "they named the date"]
+            return {"due_at": at, "due_source": src, "due_why": " · ".join(bits)}
+    if meeting and meeting.get("start"):
+        at = meeting["start"] - PREP_S
+        bits += [_when_label(at, now), f"before your {_hm(meeting['start'])} meeting"]
+        return {"due_at": at, "due_source": "before_meeting", "due_why": " · ".join(bits)}
+    if nudge:
+        bits += ["due now", "they followed up"]
+        return {"due_at": min(now, seen), "due_source": "nudge", "due_why": " · ".join(bits)}
+    if rel == "client":
+        at = _client_default(seen)
+    else:
+        at = seen + int(DEFAULT_REPLY_H.get(rel, 72) * 3600)
+    if reply_hours is not None and reply_hours > 0:
+        # his own habit with this person pulls the default toward it, never past 2x either way
+        base = at - seen
+        at = seen + int(min(max(reply_hours * 3600, base / 2), base * 2))
+        bits += [_when_label(at, now), "your usual reply time"]
+    else:
+        bits += [_when_label(at, now), f"usual for a {rel}"]
+    if promised:
+        bits.append("you promised")
+    return {"due_at": at, "due_source": "relationship_default", "due_why": " · ".join(bits)}
+
+
+# --- store + feed -----------------------------------------------------------------------------
+
+_COLS = ("relationship", "relationship_source", "money_amount", "money_currency", "money_note",
+         "blocked", "blocked_note", "fyi", "nudge", "due_at", "due_source", "due_why", "top_today")
+
+
+def put(oid: str, path: Optional[str] = None, now: Optional[int] = None, **vals) -> None:
+    bad = set(vals) - set(_COLS)
+    if bad:
+        raise ValueError(f"unknown stakes fields {sorted(bad)}")
+    if "due_source" in vals and vals["due_source"] not in DUE_SOURCES:
+        raise ValueError(f"due_source must be one of {DUE_SOURCES}")
+    now = int(now if now is not None else time.time())
+    con = connect(path)
+    try:
+        with con:
+            con.execute("INSERT OR IGNORE INTO stakes (obligation_id, updated_at) VALUES (?,?)", (oid, now))
+            if vals:
+                sets = ", ".join(f"{k}=?" for k in vals)
+                con.execute(f"UPDATE stakes SET {sets}, updated_at=? WHERE obligation_id=?",
+                            (*vals.values(), now, oid))
+    finally:
+        con.close()
+
+
+def get(oid: str, path: Optional[str] = None) -> Optional[Dict[str, Any]]:
+    con = connect(path)
+    try:
+        r = con.execute("SELECT * FROM stakes WHERE obligation_id=?", (oid,)).fetchone()
+        return dict(r) if r else None
+    finally:
+        con.close()
+
+
+def _today(now: int) -> str:
+    return datetime.fromtimestamp(now, tz()).strftime("%Y-%m-%d")
+
+
+def _rank_key(item: Dict[str, Any], now: int):
+    """A provisional order for picking the day's top row (the tray's own score is the builder's)."""
+    rel_w = {"client": 6, "prospect": 5, "partner": 4, "team": 3, "vendor": 2, "personal": 2, "other": 1}
+    stakes_w = rel_w.get(item.get("relationship") or "other", 1)
+    stakes_w += 2 if item.get("direction") == "promised" else 0
+    stakes_w += 2 if item.get("money_amount") else 0
+    stakes_w += 1 if item.get("blocked") not in (None, "none") else 0
+    due = item.get("due_at")
+    hours = (due - now) / 3600 if due else 999
+    urg = 5 if hours < 2 else 3 if hours < 12 else 2 if hours < 36 else 1
+    return (-(stakes_w * urg), due or 1 << 62)
+
+
+FEED_STATUSES = ("open", "offered", "declined", "handed", "delivered", "reply_offered")
+# The owner's move vs an agent's: a handed row is "in motion" (the agent's line), never a due item;
+# a declined row ("Not now") stays on his list but is not pushed at him.
+YOURS_STATUSES = ("open", "offered", "delivered", "reply_offered")
+# Overdue keeps rising, but a backlog row whose due time is long gone is stale, not urgent: an
+# inferred due time stops counting as "due today" after 7 days, a named or promised date after 14.
+STALE_INFERRED_S = 7 * 86400
+STALE_DATED_S = 14 * 86400
+
+
+def is_stale(item: Dict[str, Any], now: int) -> bool:
+    due = item.get("due_at")
+    if due is None:
+        return False
+    limit = STALE_INFERRED_S if item.get("due_source") in ("relationship_default", "nudge") else STALE_DATED_S
+    return due < now - limit
+
+
+def tray_feed(now: Optional[int] = None, path: Optional[str] = None, *,
+              horizon: str = "today") -> List[Dict[str, Any]]:
+    """Live obligations for the Now tray: the day's top row + the owner's own rows due by end of his
+    day, not stale ('today'), or every live row ('all', with lane + stale). FYI rows never appear.
+    lane: yours (his move) | agent (handed: in motion) | parked (declined). No excerpts."""
+    now = int(now if now is not None else time.time())
+    eod = int(datetime.fromtimestamp(now, tz()).replace(hour=23, minute=59, second=59).timestamp())
+    today = _today(now)
+    con = connect(path)
+    try:
+        q = ("SELECT o.id, o.person, o.what, o.direction, o.kind, o.by_when, o.owning_agent, o.offer,"
+             " o.status, o.card_id, o.result_card_id, s.relationship, s.relationship_source,"
+             " s.money_amount, s.money_currency, s.money_note, s.blocked, s.blocked_note, s.due_at,"
+             " s.due_source, s.due_why, s.top_today, COALESCE(s.fyi,0) AS fyi"
+             " FROM obligations o LEFT JOIN stakes s ON s.obligation_id=o.id"
+             f" WHERE o.status IN ({','.join('?' * len(FEED_STATUSES))})")
+        rows = [dict(r) for r in con.execute(q, FEED_STATUSES)]
+    finally:
+        con.close()
+    out = []
+    for r in rows:
+        if r["fyi"]:
+            continue
+        r["top_today"] = r["top_today"] == today
+        r["lane"] = "yours" if r["status"] in YOURS_STATUSES else "agent" if r["status"] == "handed" else "parked"
+        r["stale"] = is_stale(r, now)
+        due_today = (r["lane"] == "yours" and not r["stale"] and r["due_at"] is not None
+                     and r["due_at"] <= eod)
+        if horizon == "all" or r["top_today"] or due_today:
+            r["fyi"] = bool(r["fyi"])
+            out.append(r)
+    out.sort(key=lambda it: (not it["top_today"],) + _rank_key(it, now))
+    return out
+
+
+def pick_top_today(now: Optional[int] = None, path: Optional[str] = None) -> Optional[str]:
+    """At the start of his day flag the highest-ranked live row; it stays the day's top until done
+    (a done row leaves the feed) and a new one is picked the next morning. Idempotent within a day."""
+    now = int(now if now is not None else time.time())
+    today = _today(now)
+    con = connect(path)
+    try:
+        cur = con.execute(
+            "SELECT s.obligation_id, s.top_today, o.status FROM stakes s JOIN obligations o"
+            " ON o.id=s.obligation_id WHERE s.top_today IS NOT NULL ORDER BY s.top_today DESC LIMIT 1"
+        ).fetchone()
+    finally:
+        con.close()
+    if cur and cur["top_today"] == today and cur["status"] in FEED_STATUSES:
+        return cur["obligation_id"]
+    live = [r for r in tray_feed(now, path, horizon="all")
+            if r["status"] in ("open", "offered") and not r["stale"]]
+    if not live:
+        return None
+    live.sort(key=lambda it: _rank_key(it, now))
+    put(live[0]["id"], path, now, top_today=today)
+    return live[0]["id"]
+
+
+# --- refresh: compute relationship + due for every live row ---------------------------------
+
+def _people_live() -> List[Dict[str, Any]]:
+    import urllib.request
+    try:
+        with urllib.request.urlopen("http://localhost:8888/api/people", timeout=10) as r:
+            d = json.load(r)
+        return d.get("people", d) if isinstance(d, dict) else d
+    except Exception:
+        return []
+
+
+def _ics_live() -> str:
+    try:
+        with open(os.path.expanduser("~/.orchestra/state/calendar/shaw.ics"), encoding="utf-8",
+                  errors="replace") as f:
+            return f.read()
+    except OSError:
+        return ""
+
+
+def refresh(now: Optional[int] = None, path: Optional[str] = None, *,
+            people: Optional[List[Dict[str, Any]]] = None, ics_text: Optional[str] = None,
+            classify: Optional[Callable[[str], Optional[str]]] = None) -> Dict[str, int]:
+    """Relationship + due for every live row (rules only; money/blocked/fyi/nudge are written by
+    the extraction pass and kept). Returns counts by due_source."""
+    now = int(now if now is not None else time.time())
+    people = _people_live() if people is None else people
+    evs = meetings(_ics_live() if ics_text is None else ics_text, now=now)
+    con = connect(path)
+    counts: Dict[str, int] = {}
+    try:
+        rows = [dict(r) for r in con.execute(
+            "SELECT o.*, (SELECT MAX(COALESCE(ts, added_at)) FROM evidence e WHERE e.obligation_id=o.id)"
+            " AS seen FROM obligations o"
+            f" WHERE o.status IN ({','.join('?' * len(FEED_STATUSES))})", FEED_STATUSES)]
+        for r in rows:
+            s = con.execute("SELECT * FROM stakes WHERE obligation_id=?", (r["id"],)).fetchone()
+            s = dict(s) if s else {}
+            if s.get("relationship_source") in ("people_db", "model", "owner"):
+                rel = {"relationship": s["relationship"], "source": s["relationship_source"]}
+                if rel["source"] != "owner":   # a newer people DB tag still wins over a cached guess
+                    fresh = relationship_for(r["person"], r["kind"], people)
+                    if fresh["source"] == "people_db":
+                        rel = fresh
+            else:
+                rel = relationship_for(r["person"], r["kind"], people, con=con, classify=classify, now=now)
+            d = infer_due(r, relationship=rel["relationship"], seen=int(r["seen"] or r["created_at"]),
+                          now=now, meeting=next_meeting_with(r["person"], evs),
+                          nudge=bool(s.get("nudge")), fyi=bool(s.get("fyi")))
+            with con:
+                con.execute("INSERT OR IGNORE INTO stakes (obligation_id, updated_at) VALUES (?,?)",
+                            (r["id"], now))
+                con.execute("UPDATE stakes SET relationship=?, relationship_source=?, due_at=?,"
+                            " due_source=?, due_why=?, updated_at=? WHERE obligation_id=?",
+                            (rel["relationship"], rel["source"], d["due_at"], d["due_source"],
+                             d["due_why"], now, r["id"]))
+            counts[d["due_source"]] = counts.get(d["due_source"], 0) + 1
+    finally:
+        con.close()
+    return counts
+
+
+def main(argv=None) -> int:
+    import argparse
+    ap = argparse.ArgumentParser(description="Now tray obligations feed (JSON).")
+    ap.add_argument("cmd", choices=["feed", "top", "refresh"])
+    ap.add_argument("--all", action="store_true", help="every live row, not just today's")
+    a = ap.parse_args(argv)
+    if a.cmd == "refresh":
+        print(json.dumps(refresh()))
+    elif a.cmd == "top":
+        print(json.dumps({"top_today": pick_top_today()}))
+    else:
+        print(json.dumps({"items": tray_feed(horizon="all" if a.all else "today")}, indent=1))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
