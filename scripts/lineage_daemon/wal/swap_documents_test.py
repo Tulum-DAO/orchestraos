@@ -165,3 +165,29 @@ def test_successor_carries_runtime_and_model_when_known():
     sess = _succ(docs, "demo-gemini-pred2", "agent-sessions.json")
     assert sess["runtime"] == "gemini"
     assert sess["model"] == "gemini-3.7-flash"
+
+
+# --- roster fix (a) (gm msg_3f860a5c): the successor SESSION doc is resumable on its own ---------
+
+def test_successor_session_carries_cwd_and_resumable():
+    s = _succ(_docs(), "identity-store-builder", "agent-sessions.json")
+    assert s["cwd"] == "/home/testuser/agent-orchestra"
+    assert s["resumable"] is True
+    assert "conversation_path" not in s          # never guessed: only when the green carries one
+
+
+def test_successor_session_cwd_falls_back_to_blue_and_carries_a_known_transcript():
+    green = dict(_green(3), conversation_path="/home/testuser/.claude/projects/p/new-sid.jsonl")
+    docs = build_swap_documents(root="identity-store-builder", blue_generation=2, green=green,
+                                blue_record=dict(_blue_record(), cwd="/blue/cwd"))
+    s = _succ(docs, "identity-store-builder", "agent-sessions.json")
+    assert s["cwd"] == "/blue/cwd"
+    assert s["conversation_path"] == "/home/testuser/.claude/projects/p/new-sid.jsonl"
+
+
+def test_unresumable_successor_session_is_not_marked_resumable():
+    green = {"generation": 3, "session_id": "new-sid", "model": "m"}   # no runtime anywhere -> no resume
+    docs = build_swap_documents(root="identity-store-builder", blue_generation=2, green=green,
+                                blue_record=_blue_record())
+    s = _succ(docs, "identity-store-builder", "agent-sessions.json")
+    assert "resume_command" not in s and "resumable" not in s and "cwd" not in s

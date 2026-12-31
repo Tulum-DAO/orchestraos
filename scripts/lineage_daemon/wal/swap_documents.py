@@ -80,6 +80,13 @@ def build_swap_documents(root, blue_generation, green, blue_record, cwd=None,
         succ_session["runtime"] = runtime
     if resume:
         succ_session["resume_command"] = resume
+        succ_session["resumable"] = True
+    # Where the seat runs, and its transcript when the green knows it (roster fix (a), gm msg_3f860a5c):
+    # without them the promoted seat's session doc could not be resumed from the doc alone.
+    if cwd or blue_record.get("cwd"):
+        succ_session["cwd"] = cwd or blue_record.get("cwd")
+    if green.get("conversation_path"):
+        succ_session["conversation_path"] = green["conversation_path"]
 
     succ_state = {
         "name": root,
