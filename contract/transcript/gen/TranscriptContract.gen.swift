@@ -97,6 +97,7 @@ struct TextItem: Codable, Equatable {
     let machine: String?
     let via: String?
     let images: [ImageRef]?
+    let cards: [String]?
     let model: String?
     let usage: TokenUsage?
     let ts: String?
@@ -282,6 +283,7 @@ struct RenderAssistant: Codable, Equatable {
     let kind: String
     let text: String
     let images: [ImageRef]?
+    let cards: [String]?
     let ts: String?
     let key: String
 }

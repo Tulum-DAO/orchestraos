@@ -6,6 +6,7 @@
  *  - ToolGroupCard    (two or more consecutive calls folded to one line per turn)
  * Assistant prose is the thread kit's Message (components/kit/Message.tsx): its card bubble on the left.
  */
+import TurnCards from '../kit/TurnCards';
 import { BUBBLES_USER, BUBBLES_WIDTH } from '../../lib/chatSkin';
 import { MESSAGE_TIME_TONE, messageTimeLabel } from '../../lib/messageTime';
 import { useInstallTimeZone } from '../../stores/serverSettings';
@@ -449,7 +450,11 @@ export function RenderNodeView({ node, density, look = 'card' }: { node: RenderN
         ? <MessageGroup text={node.text} sender="assistant" />
         // The kit's reply: the time, and a copy button (the words, as written) that shows on hover, or always on touch.
         // A reply streamed here a moment ago carries on its reveal (found by its key; an old one never animates).
-        : <Message text={node.text} skin="bubbles" meta={<MessageTime ts={node.ts} />} revealKey={node.key} images={stampedImages(node.images)} />;
+        : <>
+          <Message text={node.text} skin="bubbles" meta={<MessageTime ts={node.ts} />} revealKey={node.key} images={stampedImages(node.images)} />
+          {/* The cards the seat posted this turn (the server's `cards`), answerable under the reply. */}
+          <TurnCards ids={node.cards} />
+        </>;
     case 'thinking':
       return <ThinkingCard text={node.text} />;
     case 'tool':

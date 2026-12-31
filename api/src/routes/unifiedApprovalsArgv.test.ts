@@ -44,10 +44,10 @@ test('surface chat reaches approval.py as --surface chat; any other value is web
   for (const v of ['watch', 'phone', 'web', 'rule', '', null, undefined, 'CHAT']) assert.equal(answerSurface(v), 'web', String(v));
 });
 
-test('approve, deny and answer pass the body surface to the canonical answer', () => {
-  assert.match(SRC, /canonicalAnswer\(id, 'approve', undefined, undefined, \{ surface: req\.body\?\.surface, peer: answerPeer\(req\) \}\)/);
-  assert.match(SRC, /canonicalAnswer\(id, 'deny', reason, undefined, \{ surface: req\.body\?\.surface, peer: answerPeer\(req\) \}\)/);
-  assert.match(SRC, /canonicalAnswer\(id, 'option', undefined, \{ optionN, answerText \}, \{ surface: req\.body\?\.surface, peer: answerPeer\(req\) \}\)/);
+test('approve, deny and answer pass the body surface and chat seat to the canonical answer', () => {
+  assert.match(SRC, /canonicalAnswer\(id, 'approve', undefined, undefined, \{ surface: req\.body\?\.surface, peer: answerPeer\(req\), chatSeat: req\.body\?\.chat_seat \}\)/);
+  assert.match(SRC, /canonicalAnswer\(id, 'deny', reason, undefined, \{ surface: req\.body\?\.surface, peer: answerPeer\(req\), chatSeat: req\.body\?\.chat_seat \}\)/);
+  assert.match(SRC, /canonicalAnswer\(id, 'option', undefined, \{ optionN, answerText \}, \{ surface: req\.body\?\.surface, peer: answerPeer\(req\), chatSeat: req\.body\?\.chat_seat \}\)/);
 });
 
 // Plan Task 7a: only a person answers a safety-gate card. approval.py works out who is calling from the
@@ -78,4 +78,14 @@ test('the peer reaches approval.py; a missing or malformed one is unknown, never
   assert.deepEqual(bad, {});
   assert.equal(flag(canonicalAnswerArgv('apr_1', 'approve', undefined, undefined, { peer: bad }), '--peer'), 'unknown');
   assert.deepEqual(answerPeer(req({ remoteAddress: '::ffff:127.0.0.1', remotePort: 5, localPort: 6 })), { peer: '::ffff:127.0.0.1|5|6' });
+});
+
+test('card chip: the chat seat rides to approval.py as --chat-seat, a seat-shaped name only', async () => {
+  const { canonicalAnswerArgv: argv, chatSeatOf } = await import('./_canonical-approvals.js');
+  const a = argv('apr_1', 'approve', undefined, undefined, { chatSeat: 'gm' });
+  assert.deepEqual(a.slice(a.indexOf('--chat-seat'), a.indexOf('--chat-seat') + 2), ['--chat-seat', 'gm']);
+  for (const bad of [undefined, '', '-gm', '--help', 'a b', 'x'.repeat(65), 7, ['gm']]) {
+    assert.equal(chatSeatOf(bad), undefined, String(bad));
+    assert.ok(!argv('apr_1', 'approve', undefined, undefined, { chatSeat: bad }).includes('--chat-seat'), String(bad));
+  }
 });

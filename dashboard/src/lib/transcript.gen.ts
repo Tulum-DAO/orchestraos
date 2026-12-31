@@ -30,6 +30,7 @@ export interface TextItem {
   machine?: 'decision' | 'questionnaire' | 'approval' | 'human_task' | 'relay' | 'task' | 'system';
   via?: 'arturo';
   images?: ImageRef[];
+  cards?: string[];
   model?: string;
   usage?: TokenUsage;
   ts?: string;
@@ -183,6 +184,7 @@ export interface RenderAssistant {
   kind: 'assistant';
   text: string;
   images?: ImageRef[];
+  cards?: string[];
   ts?: string;
   key: string;
 }

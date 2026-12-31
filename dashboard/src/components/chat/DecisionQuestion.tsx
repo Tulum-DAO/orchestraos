@@ -7,6 +7,7 @@
  *
  * An answered card stays as the dimmed answered card, with who answered, where and when under it.
  */
+import { useChatSeat, withChatSeat } from '../../lib/chatSeat';
 import { useState, type ReactNode } from 'react';
 import Markdown from './Markdown';
 import { AnsweredQuestionCard, QuestionCard } from './MultiPartCard';
@@ -69,11 +70,12 @@ export default function DecisionQuestion({ row, extra, onAnswered, onDismiss, hi
   id?: string;
 }) {
   const parts = decisionParts(row);
+  const seat = useChatSeat();
   const submit = async (answers: Parameters<typeof singleBody>[0][]): Promise<string | null> => {
     const body = singleBody(answers[0]);
     if (!body) return 'Pick an option, or type your answer.';
     try {
-      await post(`/approvals/unified/${encodeURIComponent(row.id)}/answer`, body);
+      await post(`/approvals/unified/${encodeURIComponent(row.id)}/answer`, withChatSeat(body, seat));
       onAnswered?.();
       return null;
     } catch (e) {

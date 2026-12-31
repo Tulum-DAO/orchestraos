@@ -67,7 +67,9 @@ export type RenderNode =
    *  reply to him (lib/threadKit/catchUp.ts). */
   | { kind: 'assistant'; text: string; ts?: string; key: string; afterReaction?: boolean; ref?: string; byOperator?: boolean;
       /** Images the reply referenced (the server's stamp, one opaque id each): thumbnails under the words. */
-      images?: ImageRef[] }
+      images?: ImageRef[];
+      /** Cards the seat posted during this reply's turn (the server's `cards`, full ids): chips under the reply. */
+      cards?: string[] }
   | { kind: 'thinking'; text: string; ts?: string; key: string }
   | { kind: 'queued_batch'; count: number; entries: BatchEntryNode[]; ts?: string; key: string }
   /** The chat's compaction notice (lib/compaction.ts): one line that changes in place, keyed by the notice's id. */
@@ -151,8 +153,10 @@ export function buildRenderList(items: ChatItem[]): RenderNode[] {
           ...(it.ref ? { ref: it.ref } : {}) });
       } else {
         const images = (it as { images?: ImageRef[] }).images;
+        const cards = (it as { cards?: string[] }).cards;
         nodes.push({ kind: 'assistant', text, ts: it.ts, key, ...(it.ref ? { ref: it.ref } : {}),
-          ...(Array.isArray(images) && images.length ? { images } : {}), ...(byOperator ? { byOperator: true } : {}) });
+          ...(Array.isArray(images) && images.length ? { images } : {}), ...(byOperator ? { byOperator: true } : {}),
+          ...(Array.isArray(cards) && cards.length ? { cards } : {}) });
       }
       continue;
     }

@@ -55,6 +55,7 @@ import { ReactionAnchor } from './ReactionBadges';
 import { ReactionRow } from './Reactions';
 import { useReactionsCtx } from './reactionsContext';
 import { withRefs } from './RefText';
+import TurnCards from './TurnCards';
 import ChoiceCard from '../chat/ChoiceCard';
 import DecisionBubble from '../chat/DecisionBubble';
 import { MessageTime, PendingBubble } from '../chat/TranscriptCards';
@@ -161,7 +162,10 @@ function LiveBlockRow({ id, text, done, skin, times, anchored }: { id: string; t
 function Reply({ m, skin, extras, choice, times }: { m: ThreadMessage; skin: Skin; extras?: (m: ThreadMessage) => ReactNode; choice?: ThreadViewChoice; times?: boolean }) {
   // Images under the words: inside the bubble when the reply is words alone; after its parts otherwise.
   const inWords = !m.pending && !m.streaming && !m.parts;
-  const after = !inWords && !m.pending && !m.streaming ? <ImageStrip images={m.images} dark={skin === 'pane'} /> : null;
+  const done = !m.pending && !m.streaming;
+  const after = !inWords && done ? <ImageStrip images={m.images} dark={skin === 'pane'} /> : null;
+  // The cards the seat posted this turn, answerable under the reply (once it is finished).
+  const cards = done ? <TurnCards ids={m.cards} skin={skin} /> : null;
   if (skin === 'pane') {
     return (
       <div className="row arturo group" data-thread-key={m.key}>
@@ -170,6 +174,7 @@ function Reply({ m, skin, extras, choice, times }: { m: ThreadMessage; skin: Ski
           : m.streaming ? (revealReady(m.text) && <MessageText text={m.text} skin={skin} reveal={{ key: m.key, done: false, live: true }} />)
           : <ReplyWords text={m.text} skin={skin} reveal={finishedReveal(m)} images={m.images} />}
         {after}
+        {cards}
         {!m.parts && m.toolNames && m.toolNames.length > 0 && <div className="meta">ran {m.toolNames.join(', ')}</div>}
         {!m.pending && !m.streaming && m.copyText && <MessageActions copyText={m.copyText} skin={skin} />}
         {extras?.(m)}
@@ -184,6 +189,7 @@ function Reply({ m, skin, extras, choice, times }: { m: ThreadMessage; skin: Ski
         : m.streaming ? (revealReady(m.text) && <MessageText text={m.text} skin={skin} reveal={{ key: m.key, done: false, live: true }} />)
         : <ReactionAnchor><ReplyWords text={m.text} skin={skin} reveal={finishedReveal(m)} images={m.images} /></ReactionAnchor>}
       {after}
+      {cards}
       {!m.parts && m.toolNames && m.toolNames.length > 0 && <div className="tools">ran {m.toolNames.join(', ')}</div>}
       {!m.pending && !m.streaming && (m.copyText || times) && (
         <MessageActions copyText={m.copyText} skin={skin} meta={times ? <MessageTime ts={m.at} /> : undefined} />
