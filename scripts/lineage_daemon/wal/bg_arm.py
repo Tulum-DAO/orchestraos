@@ -68,7 +68,8 @@ class BgArm:
                  headless_follow_fn=None):
         self._wal_dir = wal_dir
         # Switch follows swap: fn(root, green, green_generation_id, orch_dir) after a committed swap. None = the real
-        # headless_follow.follow (inert for a root that is not headless and has no pending_fresh_green marker).
+        # headless_follow.launch (starts the follow detached; inert for a root that is not headless and has no
+        # pending_fresh_green marker).
         self._headless_follow_fn = headless_follow_fn
         # fn(pid) -> bool for the stale-SWAPPING check; None = /proc/<pid>/stat (a zombie is dead).
         self._swap_pid_alive_fn = swap_pid_alive_fn
@@ -586,15 +587,16 @@ class BgArm:
             print(f"[fleet-beat] green-sid-from-file root={self._root} error={type(e).__name__}", flush=True)
 
     def _headless_follow(self, obs, outcome):
-        """Switch follows swap, a post-commit effect: a headless root's old supervisor is stopped and its green
-        re-adopted (or held as a TUI). Runs after the swap's state is written; never raises into it."""
+        """Switch follows swap, a post-commit effect: launches the detached follow (stop the old supervisor, confirm it
+        gone, then re-adopt the green or hold it as a TUI) and returns at once; the beat never waits on a supervisor.
+        Runs after the swap's state is written; never raises into it."""
         try:
             from . import headless_follow as HF
             orch = os.path.dirname(os.path.dirname(os.path.abspath(self._wal_dir)))
             green = obs.get("green") or {}
             gid = getattr(outcome, "green_generation_id", None) or \
                 HF.green_generation_id(orch, self._root, green.get("generation"))
-            fn = self._headless_follow_fn or HF.follow
+            fn = self._headless_follow_fn or HF.launch
             act = fn(self._root, green, gid, orch)
             print(f"[fleet-beat] headless-follow root={self._root} generation_id={gid} -> {act}", flush=True)
         except Exception as e:  # noqa: BLE001 -- the swap is committed; a follow failure is logged only

@@ -1,6 +1,6 @@
-"""Switch follows swap (B): after a committed blue-green swap a headless root's old supervisor is stopped and its green
-re-adopted when fresh, or held as a TUI with a pending_fresh_green marker; and a death swap promotes the sid a
-cold-spawned green wrote to state/wal/<alias>.sid.
+"""Switch follows swap (B): after a committed blue-green swap the beat launches a detached follow, which stops a
+headless root's old supervisor, confirms it gone, then re-adopts its green when fresh or holds it as a TUI with a
+pending_fresh_green marker; and a death swap promotes the sid a cold-spawned green wrote to state/wal/<alias>.sid.
 
 Every path is fenced: the data dir is tmp_path, the supervisor CLI, the detached adopt and the gm notice are replaced,
 and transcripts live under a temp CLAUDE_CONFIG_DIR. Nothing touches tmux, mail or a real seat.
@@ -39,15 +39,28 @@ def rig(monkeypatch, tmp_path):
     (orch / "state").mkdir(parents=True)
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "claude"))
     r = type("Rig", (), {})()
-    r.orch, r.sup, r.launched, r.mail, r.status_up = orch, [], [], [], True
+    r.orch, r.sup, r.launched, r.mail, r.status_up, r.stubborn = orch, [], [], [], True, False
+    clock = [0.0]
 
     def status(seat, orch_dir=None):
         if not r.status_up:
             raise HF.HS.SupervisorDown(seat)
         return {"ok": True, "session_id": "retired-blue"}
+
+    def sup(orch_dir, *a):
+        r.sup.append(a)
+        if a[0] == "stop" and not r.stubborn:
+            r.status_up = False                      # the supervisor exits: its socket stops answering
+        return type("P", (), {"returncode": 0})()
+
+    def launch_adopt(root, gid, orch_dir):
+        assert not r.status_up, "no adopt while the old supervisor still answers"
+        r.launched.append((root, gid, orch_dir))
     monkeypatch.setattr(HF.HS, "status", status)
-    monkeypatch.setattr(HF, "_sup", lambda orch_dir, *a: r.sup.append(a) or type("P", (), {"returncode": 0})())
-    monkeypatch.setattr(HF, "_launch_adopt", lambda root, gid, orch_dir: r.launched.append((root, gid, orch_dir)))
+    monkeypatch.setattr(HF, "_sup", sup)
+    monkeypatch.setattr(HF, "_sleep", lambda s: clock.__setitem__(0, clock[0] + s))
+    monkeypatch.setattr(HF, "_monotonic", lambda: clock[0])
+    monkeypatch.setattr(HF, "_launch_adopt", launch_adopt)
     monkeypatch.setattr(HF, "_mail_gm", lambda orch_dir, subject, body: r.mail.append((subject, body)))
     r.headless = lambda on=True: HF.HS.set_switch(ROOT, on, runtime="claude", by="test", orch_dir=orch)
     r.switch = lambda: HF.HS.load_switch(orch_dir=orch).get(ROOT, {}).get("headless")
@@ -97,6 +110,49 @@ def test_a_held_root_is_adopted_by_the_next_swap_with_a_fresh_green(rig, monkeyp
     assert rig.follow("fresh-green") == "adopt"
     assert rig.launched == [(ROOT, GEN_ID, rig.orch)] and rig.sup == [("stop", ROOT)]
     assert HF.read_marker(ROOT, rig.orch) is None and len(rig.mail) == 1
+
+
+def test_a_stop_that_never_confirms_adopts_nothing_and_mails_gm_once(rig, monkeypatch, tmp_path):
+    rig.headless()
+    rig.stubborn = True                              # stop is sent, but the old supervisor keeps answering
+    _transcript(monkeypatch, tmp_path, "green-sid", 90_000)
+    assert rig.follow("green-sid") == "failed"
+    assert rig.launched == [], "two supervisors on one seat must never happen"
+    assert len(rig.mail) == 1 and "still-alive" in rig.mail[0][0]
+    assert HF.read_marker(ROOT, rig.orch)["generation_id"] == GEN_ID, "a later fresh green retries"
+    assert rig.follow("green-sid") == "failed"       # the same swap's follow run again: no second mail
+    assert len(rig.mail) == 1 and rig.launched == []
+
+
+def test_an_adopt_that_cannot_launch_mails_gm_once_and_keeps_the_marker(rig, monkeypatch, tmp_path):
+    rig.headless()
+    _transcript(monkeypatch, tmp_path, "green-sid", 90_000)
+    monkeypatch.setattr(HF, "_launch_adopt", lambda *a: (_ for _ in ()).throw(OSError("no python")))
+    assert rig.follow("green-sid") == "failed"
+    assert len(rig.mail) == 1 and "adopt-launch" in rig.mail[0][0]
+    assert HF.read_marker(ROOT, rig.orch)["generation_id"] == GEN_ID
+
+
+def test_launch_starts_the_follow_detached_and_only_for_a_root_it_concerns(rig, monkeypatch):
+    popen = []
+    monkeypatch.setattr(HF.subprocess, "Popen", lambda argv, **kw: popen.append((argv, kw)))
+    assert HF.launch(ROOT, {"generation": 7, "session_id": "g"}, GEN_ID, rig.orch) == "skip" and popen == []
+    rig.headless()
+    assert HF.launch(ROOT, {"generation": 7, "session_id": "g"}, GEN_ID, rig.orch) == "launched"
+    argv, kw = popen[0]
+    assert argv[1].endswith("headless_follow.py") and argv[2:] == [
+        ROOT, "--orch-dir", str(rig.orch), "--green-generation", "7", "--green-generation-id", "42", "--green-sid", "g"]
+    assert kw["start_new_session"] is True and kw["stdin"] is HF.subprocess.DEVNULL
+    assert (rig.orch / "logs" / "headless-follow.log").exists()
+    assert rig.sup == [] and rig.launched == [], "the launch itself stops and adopts nothing"
+
+
+def test_the_cli_runs_the_follow_with_its_arguments(monkeypatch, tmp_path):
+    got = []
+    monkeypatch.setattr(HF, "follow", lambda *a: got.append(a) or "skip")
+    assert HF.main([ROOT, "--orch-dir", str(tmp_path), "--green-generation", "7", "--green-generation-id", "42",
+                    "--green-sid", "g"]) == 0
+    assert got == [(ROOT, {"generation": 7, "session_id": "g"}, 42, str(tmp_path))]
 
 
 def test_the_green_generation_id_is_looked_up_by_its_number(tmp_path):
@@ -178,6 +234,22 @@ def test_a_committed_swap_hands_the_green_to_the_follow_and_a_follow_failure_nev
     got = []
     _arm(wal, _Seams(), follow=lambda *a: got.append(a) or 1 / 0).beat(_death_obs())
     assert got == [(ROOT, {"generation": 7, "model": "sample-model"}, 7, str(tmp_path / "orch"))]
+    assert BgStateStore(str(wal), ROOT).read()["state"] == "DRAINED"
+
+
+def test_the_beat_launches_the_follow_detached_and_never_runs_it_inline(tmp_path, monkeypatch):
+    wal = _wal(tmp_path)
+    orch = tmp_path / "orch"
+    HF.HS.set_switch(ROOT, True, runtime="claude", by="test", orch_dir=orch)
+    popen, inline = [], []
+    monkeypatch.setattr(HF.subprocess, "Popen", lambda argv, **kw: popen.append((argv, kw)))
+    monkeypatch.setattr(HF, "follow", lambda *a, **k: inline.append(a))
+    (wal / f"{ROOT}.bg_enabled").write_text("")
+    BgArm(str(wal), ROOT, seams=_Seams(), blue_wal_event_count_fn=lambda: 1,
+          cutover_active=lambda: True).beat(_death_obs())
+    assert inline == [], "the beat never waits on a supervisor"
+    assert len(popen) == 1 and popen[0][1]["start_new_session"] is True
+    assert popen[0][0][2:4] == [ROOT, "--orch-dir"] and "--green-generation-id" in popen[0][0]
     assert BgStateStore(str(wal), ROOT).read()["state"] == "DRAINED"
 
 

@@ -1849,9 +1849,6 @@ class Supervisor:
                                     plain="the agent's records didn't switch over, so nothing was changed")
         except Exception:
             self._switching = False
-            # The promote may have committed before the abort (a projection that raised after the swap): the old
-            # process keeps serving, so the store must name its conversation again, not the warm one being killed.
-            await self._undo_promote(w.sid, old_sid)
             await self._flush_accepted()
             raise
         answered = bool((self._packet or {}).get("answered")) if rebuild_of else False
@@ -1894,21 +1891,6 @@ class Supervisor:
             await self.stop_proc()                         # the supervise loop adopts the new process
         self.log("sup", sync=True, what="rotate-old_closed", pid=old.pid if old else None,
                  code=old.returncode if old else None, confirmed=bool(old is None or old.returncode is not None))
-
-    async def _undo_promote(self, promoted_sid, restore_sid):
-        """steps.unpromote: the store back on `restore_sid`, only while canonical still names `promoted_sid` (a swap
-        that moved it since is left alone). A steps module without it changes nothing. Never raises."""
-        fn = getattr(self.steps, "unpromote", None)
-        if fn is None or not restore_sid:
-            return
-        try:
-            gen = await self._run(fn, self.seat, promoted_sid, restore_sid, self.model_arg or self.model)
-        except Exception as e:  # noqa: BLE001 — logged; the old conversation serves either way
-            self.log("err", text=f"promote not undone: {e!r}")
-            return
-        if gen is not None:
-            self.log("sup", sync=True, what="rotate-unpromoted", generation=gen, session_id=restore_sid,
-                     aborted_session=promoted_sid)
 
     async def _rebuild(self, m, reason: str):
         """The new conversation's first turn failed mechanically: a fresh conversation from the same block, settled
