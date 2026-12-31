@@ -51,25 +51,21 @@ def other_speakers(transcript):
             if not _GENERIC.match(lab.strip()) and extract.norm_name(lab) not in owner}
 
 
-def _same_person(a, b):
-    """One person under two labels: the same full name, or one label is just the other's first name
-    ("Dana" / "Dana Reyes"). Two full names that differ ("Dana Reyes" / "Dana Smith") are two people."""
-    na, nb = extract.norm_name(a), extract.norm_name(b)
-    if na == nb:
-        return True
-    if len(na.split()) == 1 or len(nb.split()) == 1:
-        return na.split()[0] == nb.split()[0]
-    return False
-
-
 def resolve_person(rows, transcript, unknown):
     """Who an unnamed row on this call is: the one person on it besides the owner, counting the people
-    the call's other rows name and the named speakers in its transcript. None when that is not exactly
-    one person: never a guess."""
-    people = list(dict.fromkeys(r["person"] for r in rows if r["person"] and r["person"] != unknown))
-    for spk in sorted(other_speakers(transcript)):
-        if not any(_same_person(spk, p) for p in people):
-            people.append(spk)
+    the call's other rows name and the named speakers in its transcript. Distinct full names are distinct
+    people ("Dana Reyes" / "Dana Smith"); a one-word label is the same person as a full name with that
+    first name, but only when exactly one full name has it. None unless exactly one person: never a guess."""
+    labels = list(dict.fromkeys([r["person"] for r in rows if r["person"] and r["person"] != unknown]
+                                + sorted(other_speakers(transcript))))
+    full, short = {}, {}
+    for lab in labels:
+        n = extract.norm_name(lab)
+        (full if len(n.split()) > 1 else short).setdefault(n, lab)
+    people = list(full.values())
+    for n, lab in short.items():
+        if sum(f.split()[0] == n for f in full) != 1:
+            people.append(lab)          # no full name, or several, with this first name: its own person
     return people[0] if len(people) == 1 else None
 
 
