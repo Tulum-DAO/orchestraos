@@ -197,7 +197,23 @@ def _alias_row(c):
     return c.execute("SELECT generation_id FROM canonical WHERE root='seat-g2'").fetchone()
 
 
-def test_the_greens_alias_slot_carrying_its_sid_is_dropped(tmp_path):
+def test_a_green_without_a_sid_drops_its_alias_slot_holding_the_live_sid(tmp_path):
+    """The BG death cold-spawn: the swap's green dict was built before the spawn, so it has no sid, while the
+    spawn already wrote the live sid onto the alias generation (fenced review r1 on #1011)."""
+    dbp = os.path.join(tmp_path, "orchestra-registry.db")
+    c, blue, alias_gen = _seed_with_alias(dbp)
+    c.execute("UPDATE generations SET session_id='live-green' WHERE id=?", (alias_gen,))
+    c.commit()
+    orchestra_db.execute_swap(
+        c, "seat", {"generation": 2, "model": "m"},
+        blue_generation_id=blue)
+    assert _alias_row(c) is None
+    assert c.execute("SELECT retired_at FROM generations WHERE id=?", (alias_gen,)
+                     ).fetchone()["retired_at"] is not None
+    c.close()
+
+
+def test_the_greens_sid_on_its_alias_slot_is_cleared_first_then_the_row_dropped(tmp_path):
     dbp = os.path.join(tmp_path, "orchestra-registry.db")
     c, blue, alias_gen = _seed_with_alias(dbp)
     c.execute("UPDATE generations SET session_id='green' WHERE id=?", (alias_gen,))
