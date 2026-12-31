@@ -18,7 +18,7 @@ import os
 import sqlite3
 import time
 
-from . import calendar_fetch, effects, ledger, pipeline, sources
+from . import calendar_fetch, effects, ledger, pipeline, promise_push, sources
 
 SETTLE_S = 120  # a file touched more recently than this may still be being written (§1)
 
@@ -254,6 +254,13 @@ def run_once(*, now=None, extractor=None, adapter=None, mode=None, root=None, ba
                 pipeline.file_register(led, adapter, now=now)
             except Exception as e:
                 out["errors"].append({"call": None, "error": f"register filing: {e!r}"})
+            # One push per newly recorded call with everything Shaw said he'd do on it (after the offers,
+            # so a row's "agent offer waiting" note is current).
+            out["promise_push"] = []
+            try:
+                out["promise_push"] = promise_push.plan(led, adapter, calls=seen, now=now)
+            except Exception as e:
+                out["errors"].append({"call": None, "error": f"promise push: {e!r}"})
 
         # Seat replies to our dispatches, then the one-per-card gm results notice where due (design §6).
         out["results_recorded"] = out["results_planned"] = 0
