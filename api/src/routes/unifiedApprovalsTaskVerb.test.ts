@@ -56,7 +56,7 @@ test('the answer route takes a task verb without option_n / answer_text, and map
   // A task verb carries no option, so it never skips the admin check on a gate card's option 1 / 4.
   assert.match(route, /const optionN = !task && req\.body\?\.option_n != null/);
   assert.ok(route.indexOf('gateOptionRefusal(') < route.indexOf('canonicalAnswer('), 'the admin check still runs before any answer');
-  assert.match(route, /canonicalAnswer\(id, task\.verb, task\.text, undefined, \{ surface: req\.body\?\.surface, peer: answerPeer\(req\) \}\)/);
+  assert.match(route, /canonicalAnswer\(id, task\.verb, task\.text, undefined, \{ surface: req\.body\?\.surface, peer: answerPeer\(req\), chatSeat: req\.body\?\.chat_seat \}\)/);
   assert.match(route, /if \(task && result\.ok && result\.snoozed\) \{\s*res\.json\(\{ status: 'snoozed'/);
   // A snooze records nothing (applied false): it must be read as snoozed before "not found".
   assert.ok(route.indexOf('result.snoozed') < route.indexOf('result.applied === false'));

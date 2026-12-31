@@ -324,13 +324,18 @@ export function answerSurface(raw: unknown): 'web' | 'chat' {
   return raw === 'chat' ? 'chat' : 'web';
 }
 
+/** A chat seat from a request body: a seat-shaped name (what card_chat_notice.CHAT_SEAT_RE accepts) or undefined. */
+export function chatSeatOf(raw: unknown): string | undefined {
+  return typeof raw === 'string' && /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(raw) ? raw : undefined;
+}
+
 /** The approval.py argv for one answer. Split out so the surface mapping is tested without a shell-out. */
 export function canonicalAnswerArgv(
   id: string,
   answer: string,
   text?: string,
   extra?: { optionN?: string; answerText?: string },
-  opts?: { surface?: unknown; peer?: AnswerPeer },
+  opts?: { surface?: unknown; peer?: AnswerPeer; chatSeat?: unknown },
 ): string[] {
   // R7d attribution: the web route holds the authenticated web session, so it
   // asserts the provenance tags server-side across the shell boundary —
@@ -343,6 +348,9 @@ export function canonicalAnswerArgv(
   if (text) args.push(`--text=${text}`);
   if (extra?.optionN) args.push('--option-n', extra.optionN);
   if (extra?.answerText) args.push(`--answer-text=${extra.answerText}`);
+  // The seat whose chat the chip was answered in (#988's notice, scripts/card_chat_notice.py): a seat name or nothing.
+  const seat = chatSeatOf(opts?.chatSeat);
+  if (seat) args.push('--chat-seat', seat);
   // Task 7a: who is calling. Always a peer flag (a missing socket reads as unknown, never as a person).
   const peer = opts?.peer;
   args.push('--peer', peer?.peer || 'unknown');
@@ -370,7 +378,7 @@ export function canonicalAnswer(
   answer: string,
   text?: string,
   extra?: { optionN?: string; answerText?: string },
-  opts?: { surface?: unknown; peer?: AnswerPeer },
+  opts?: { surface?: unknown; peer?: AnswerPeer; chatSeat?: unknown },
 ): AnswerResult {
   const args = canonicalAnswerArgv(id, answer, text, extra, opts);
   try {

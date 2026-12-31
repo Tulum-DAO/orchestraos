@@ -108,6 +108,33 @@ def _canon(name):
     return re.sub(r"-gen\d+$", "", (name or "").strip())
 
 
+_CARD_NOTICE_CODE = (
+    "import contextlib, json, sys; sys.path.insert(0, sys.argv[1]); k = json.loads(sys.argv[2])\n"
+    "with contextlib.redirect_stdout(sys.stderr):\n"
+    "    import watch_gateway as G\n"
+    "G._card_chat_notice_job(k.pop('card_id'), k.pop('chat'), **k)\n")
+
+
+def _spawn_card_notice(card_id, chat, *, answer=None, option_n=None, text=False):
+    """Start watch_gateway._card_chat_notice_job (#988) in a detached child: the 24 h transcript scan never holds
+    the answer. Never raises. APPROVAL_CARD_NOTICE_LOG (tests) records the job's arguments instead of running it."""
+    kw = {"card_id": card_id, "chat": chat, "answer": answer, "option_n": option_n, "text": bool(text)}
+    try:
+        log = os.environ.get("APPROVAL_CARD_NOTICE_LOG")
+        if log:
+            with open(log, "a") as fh:
+                fh.write(json.dumps(kw) + "\n")
+            return
+        if os.environ.get("PYTEST_CURRENT_TEST"):     # a test never starts the real job (it reads live transcripts)
+            return
+        import subprocess
+        subprocess.Popen([sys.executable, "-c", _CARD_NOTICE_CODE, os.path.dirname(os.path.abspath(__file__)),
+                          json.dumps(kw)], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, start_new_session=True)
+    except Exception as e:  # noqa: BLE001 -- the answer stands whatever happens here
+        print(f"[approval] card notice not started: {type(e).__name__}", file=sys.stderr)
+
+
 _RANK_STOP = frozenset("the a an and or of to for on in at is it its this that with from card cards about any "
                        "what which my your his".split())
 RANK_LIMIT = 5
@@ -765,6 +792,10 @@ def main(argv=None):
     # self-ack defaults to the self-authored 'agent_cli' edge.
     pan.add_argument("--surface", default="agent_cli",
                      help="answering surface: web|phone|watch|gateway|agent_cli|friday_voice")
+    pan.add_argument("--chat-seat", dest="chat_seat", default=None,
+                     help="the seat whose chat the answer came from (the web chat's chip). After the answer, that "
+                          "seat and any seat that named the card in the last day get the #988 notice "
+                          "(card_chat_notice.py), started detached so the answer never waits on it")
     pan.add_argument("--quote", default=None,
                      help="friday_voice only, required there: the person's own words, kept exactly as given (over 2000 "
                           "characters cut with a visible '…'); `get` reads them back as answer_quote")
@@ -1488,6 +1519,13 @@ def main(argv=None):
                                   **({"quote": quote} if args.surface == VOICE_SURFACE else {}))
         result.pop("resume_row", None)   # not JSON-relevant to the caller
         print(json.dumps(result, default=str))
+        # Tell the chats it was answered from (#988, scripts/card_chat_notice.py): the gateway does this for the app;
+        # this is the web dashboard's lane. Only an applied answer from a person's surface.
+        if (result.get("ok") and result.get("applied") and not result.get("snoozed")
+                and args.surface in ("web", "chat")):
+            _spawn_card_notice(result.get("id") or args.rid, args.chat_seat, answer=args.answer,
+                               option_n=args.option_n,
+                               text=bool(args.answer_text if args.answer == "option" else args.text))
         if result.get("error") == "agent_cannot_answer_gate_card":
             import answer_caller
             print(f"[approval] REFUSED: only a person can answer this permission card "

@@ -16,6 +16,7 @@
  * gateway re-checks the LIVE detector on confirm, so a stale render can only
  * fail closed (409), never mis-send.
  */
+import { useChatSeat, withChatSeat } from '../../lib/chatSeat';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { post, sendAgentKey, dismissAgentMenu } from '../../lib/api';
@@ -100,6 +101,7 @@ export default function OptionsMenuCard({ agentId, menu, status }: { agentId: st
   // A tick-box menu takes several ticks. Words are not armed on that route.
   const tickParts = onePart(menu.question || 'The agent is asking', options, { words: false, multi: true, lean });
 
+  const seat = useChatSeat();
   const submit = async (answers: PartAnswer[]): Promise<string | null> => {
     const statusAtPick = atPick.current;
     const body = singleBody(answers[0]);
@@ -107,7 +109,7 @@ export default function OptionsMenuCard({ agentId, menu, status }: { agentId: st
     try {
       if (body.answer_text) {
         if (!card) return 'Your words can be sent in a moment, once this menu reaches the server.';
-        await post(`/approvals/unified/${encodeURIComponent(card.id)}/answer`, body);
+        await post(`/approvals/unified/${encodeURIComponent(card.id)}/answer`, withChatSeat(body, seat));
         void queryClient.invalidateQueries({ queryKey: ['unified-approvals'] });
         setDone(true);
         answered(statusAtPick);

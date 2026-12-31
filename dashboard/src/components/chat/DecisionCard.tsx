@@ -14,6 +14,7 @@
  * Go to card and Close instead of the ✕, and a dismissable card's Dismiss moves under its answer area
  * (FooterDismiss).
  */
+import { useChatSeat, withChatSeat } from '../../lib/chatSeat';
 import { createContext, useContext, useEffect, useRef, useState, type ReactNode } from 'react';
 import { clsx } from 'clsx';
 import { ListChecks, Loader2, X } from 'lucide-react';
@@ -293,12 +294,13 @@ export function CardVerbsAnswer({ card, onAnswered }: { card: VerbCard & { id: s
   const [justSnoozed, setJustSnoozed] = useState(false);
   const [answerNow, setAnswerNow] = useState(false);
   const set = cardVerbs(card, Date.now(), justSnoozed);
+  const seat = useChatSeat();
   const send = async (verb: string, words = '') => {
     const req = verbRequest(card.id, verb, words);
     if ('error' in req) { setError(req.error); return; }
     setSending(true); setError(null);
     try {
-      await post(req.path, req.body);
+      await post(req.path, withChatSeat(req.body, seat));
       if (verb === 'snooze') { setJustSnoozed(true); setAnswerNow(false); }
       onAnswered();
     }

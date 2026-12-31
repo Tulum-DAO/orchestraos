@@ -917,7 +917,7 @@ router.post('/:id/approve', (req: Request, res: Response) => {
 
   // Agent approval -> CANONICAL answer (record_answer -> fire_resume). No more
   // filesystem move, no more queue/inbox side-channel; watch/iOS resolve too.
-  const result = canonicalAnswer(id, 'approve', undefined, undefined, { surface: req.body?.surface, peer: answerPeer(req) });
+  const result = canonicalAnswer(id, 'approve', undefined, undefined, { surface: req.body?.surface, peer: answerPeer(req), chatSeat: req.body?.chat_seat });
   if (result.ok && result.applied) {
     res.json({ status: 'approved', type: 'agent', id });
     return;
@@ -975,7 +975,7 @@ router.post('/:id/deny', (req: Request, res: Response) => {
   }
 
   // Agent approval -> CANONICAL answer, carrying the reason as the note text.
-  const result = canonicalAnswer(id, 'deny', reason, undefined, { surface: req.body?.surface, peer: answerPeer(req) });
+  const result = canonicalAnswer(id, 'deny', reason, undefined, { surface: req.body?.surface, peer: answerPeer(req), chatSeat: req.body?.chat_seat });
   if (result.ok && result.applied) {
     res.json({ status: 'rejected', type: 'agent', id, reason });
     return;
@@ -1120,8 +1120,8 @@ router.post('/:id/answer', (req: Request, res: Response) => {
   }
 
   let result: ReturnType<typeof canonicalAnswer>;
-  if (task) result = canonicalAnswer(id, task.verb, task.text, undefined, { surface: req.body?.surface, peer: answerPeer(req) });
-  else result = canonicalAnswer(id, 'option', undefined, { optionN, answerText }, { surface: req.body?.surface, peer: answerPeer(req) });
+  if (task) result = canonicalAnswer(id, task.verb, task.text, undefined, { surface: req.body?.surface, peer: answerPeer(req), chatSeat: req.body?.chat_seat });
+  else result = canonicalAnswer(id, 'option', undefined, { optionN, answerText }, { surface: req.body?.surface, peer: answerPeer(req), chatSeat: req.body?.chat_seat });
   // A snooze records nothing (applied false) and the task stays waiting: it is not "not found".
   if (task && result.ok && result.snoozed) {
     res.json({ status: 'snoozed', type: 'agent', id });

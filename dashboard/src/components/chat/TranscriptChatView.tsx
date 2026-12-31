@@ -8,6 +8,7 @@
  * This is the single chat rendering grammar intended to be shared with iOS
  * (ConversationView). Send transport reuses the existing gateway injection.
  */
+import { ChatSeatContext } from '../../lib/chatSeat';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { isAtBottom, useStickToBottom } from '../../lib/useStickToBottom';
 import { addNotice, latestNotice, withNotices, type CompactionItem } from '../../lib/compaction';
@@ -506,6 +507,8 @@ export default function TranscriptChatView({ agentId, fixtureItems, state = 'unk
   const follow = useMemo(() => ({ follow: stick.follow }), [stick.follow]);
 
   return (
+    // A card answered from inside this chat names it (lib/chatSeat.ts): the seat gets the "answered here" notice.
+    <ChatSeatContext.Provider value={agentId}>
     <BatchRecordsContext.Provider value={batchesQ.data}>
     <CallAgentContext.Provider value={callAgentInSkin}>
     <LiveJobsContext.Provider value={liveJobs}>
@@ -621,5 +624,6 @@ export default function TranscriptChatView({ agentId, fixtureItems, state = 'unk
     </LiveJobsContext.Provider>
     </CallAgentContext.Provider>
     </BatchRecordsContext.Provider>
+    </ChatSeatContext.Provider>
   );
 }
