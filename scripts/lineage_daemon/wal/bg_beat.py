@@ -940,8 +940,8 @@ def real_seams_for(root, orchestra_dir, blue, cwd=None, now=None, wal_dir=None):
 
 def armed_roots(agents, wal_dir, force_roots=None):
     """The roots armed for async Blue-Green THIS beat. One `is_armed` filesystem
-    stat per agent (honors the global BG_DISABLED kill-switch). This is the whole
-    unarmed-beat cost — measured, not asserted (the operator-cron requirement).
+    stat per agent (honors the global BG_DISABLED kill-switch), plus one read of
+    headless-seats.json per call. This is the whole unarmed-beat cost — measured, not asserted (the operator-cron requirement).
 
     ``force_roots`` is the SUPERVISED hand-drive allowlist (leg (i) —
     bg_live_beat.py --manual-override): a collected root it names is armed for THIS
@@ -951,9 +951,21 @@ def armed_roots(agents, wal_dir, force_roots=None):
     passes NOTHING, so with BG_DISABLED present they still strict-no-op and there is
     no second driver to race the manual beat."""
     force = set(force_roots or ())
+    headless = _headless_roots(wal_dir)
     out = []
     for a in agents:
         root = a.get("agent_id")
+        # A seat switched headless (scripts/headless_switch.py) cannot swap yet: its green would be a TUI and
+        # its mail would follow the retired supervisor. Switching on moves bg_enabled aside; this is the
+        # backstop for a flag armed again afterwards, and not even a --manual-override arms it.
+        if root and root in headless:
+            flight = _headless_in_flight(wal_dir, root)
+            if flight:
+                print(f"[bg_beat] headless: {root} has a rotation in flight ({flight}) the beat no longer "
+                      f"drives; switch it off so the beat can finish it")
+            elif root in force or is_armed(wal_dir, root):
+                print(f"[bg_beat] headless: {root} NOT armed (switch it off to rotate)")
+            continue
         # Blue-green rotation is not implemented for grok. Not even a --manual-override arms a
         # grok seat (the runtime gate below already skips it for autonomous beats).
         if root and (a.get("runtime") or "").strip().lower() in _PHASE2_UNSUPPORTED_RUNTIMES:
@@ -970,6 +982,33 @@ def armed_roots(agents, wal_dir, force_roots=None):
         if root and (root in force or is_armed(wal_dir, root)):
             out.append(root)
     return out
+
+
+def _headless_roots(wal_dir) -> frozenset:
+    """Seats switched headless, read from <data dir>/state/headless-seats.json beside <data dir>/state/wal (one
+    read per beat). A missing or unreadable file reads as none."""
+    path = os.path.join(os.path.dirname(os.path.abspath(wal_dir)), "headless-seats.json")
+    try:
+        with open(path) as fh:
+            seats = json.load(fh).get("seats")
+    except (OSError, ValueError, AttributeError):
+        return frozenset()
+    if not isinstance(seats, dict):
+        return frozenset()
+    # No runtime check here (the core names no runtime): the switch refuses to turn on a runtime that cannot
+    # run headless, so an entry that says headless is one. A hand-edited odd entry errs toward "not armed".
+    return frozenset(k for k, v in seats.items() if isinstance(v, dict) and v.get("headless") is True)
+
+
+def _headless_in_flight(wal_dir, root):
+    """A headless seat's blue-green state when a rotation is still in flight there (it was switched on while a
+    green was spawning, or a swap is unfinished), else None. The beat no longer drives it, so this is said."""
+    try:
+        with open(os.path.join(wal_dir, f"{root}.bg.json")) as fh:
+            state = json.load(fh).get("state")
+    except (OSError, ValueError, AttributeError):
+        return None
+    return state if state in ("PREWARMING", "READY", "SWAPPING", "DEGRADED") else None
 
 
 def _runtime_gated(agent) -> bool:

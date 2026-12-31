@@ -22,6 +22,7 @@ from __future__ import annotations
 import json
 import os
 import socket
+import sys
 import threading
 import time
 from pathlib import Path
@@ -30,6 +31,7 @@ from pathlib import Path
 HEADLESS_RUNTIMES = frozenset({"claude"})
 
 SWITCH_FILE = "headless-seats.json"
+BG_IN_FLIGHT = frozenset({"PREWARMING", "READY", "SWAPPING", "DEGRADED"})
 #: Socket name inside the seat's supervisor dir. Short on purpose: a unix socket path is
 #: limited to ~107 bytes, and the data dir can be deep.
 SOCK_NAME = "sock"
@@ -176,6 +178,10 @@ def set_switch(seat: str, on: bool, *, runtime: str, by: str = "", orch_dir=None
     rt = (runtime or "").strip().lower()
     if on and rt not in HEADLESS_RUNTIMES:
         raise ValueError(f"{seat}: runtime {rt or 'unknown'} stays on tmux; only claude seats run headless")
+    if on:
+        flight = _bg_in_flight(seat, orch_dir)
+        if flight:
+            raise ValueError(f"{seat}: a blue-green rotation is in flight ({flight}); switch it on after the swap lands")
     p = switch_path(orch_dir)
     p.parent.mkdir(parents=True, exist_ok=True)
     try:
@@ -193,7 +199,42 @@ def set_switch(seat: str, on: bool, *, runtime: str, by: str = "", orch_dir=None
     tmp = p.with_name(f".{p.name}.{os.getpid()}.tmp")
     tmp.write_text(json.dumps(doc, indent=2, sort_keys=True) + "\n")
     os.replace(tmp, p)
+    _hold_bg_arming(seat, bool(on), orch_dir)
     return entry
+
+
+def _bg_in_flight(seat: str, orch_dir=None) -> str | None:
+    """The seat's blue-green state when a rotation is in flight (a green prewarming, ready or swapping, or an armed
+    seat whose swap is unfinished: DEGRADED), else None.
+    Switching on then would orphan the green: the beat no longer drives a headless seat."""
+    try:
+        state = json.loads((data_dir(orch_dir) / "state" / "wal" / f"{seat}.bg.json").read_text()).get("state")
+    except (OSError, ValueError, AttributeError):
+        return None
+    if state == "DEGRADED" and not (data_dir(orch_dir) / "state" / "wal" / f"{seat}.bg_enabled").exists():
+        return None             # an unarmed seat stuck in DEGRADED is not driven by the beat anyway
+    return state if state in BG_IN_FLIGHT else None
+
+
+def _hold_bg_arming(seat: str, on: bool, orch_dir=None) -> None:
+    """Blue-green rotation keys on the seat NAME (state/wal/<seat>.bg_enabled) and cannot yet swap a headless
+    seat: its green would be a TUI, and after the swap the seat's mail would go to the retired supervisor's
+    socket. Switching on moves the flag aside to <seat>.bg_enabled.held-headless; switching off puts it back.
+    A flag armed while the seat was headless wins, and the held one is dropped so a later cycle cannot bring it
+    back. The restore is the flag as it was (no fresh arm gate): the seat resumes the same session.
+    A failure to move the flag is reported, never raised: the switch is already written, and the beat skips a
+    headless seat whatever its flag says."""
+    wal = data_dir(orch_dir) / "state" / "wal"
+    armed, held = wal / f"{seat}.bg_enabled", wal / f"{seat}.bg_enabled.held-headless"
+    try:
+        if not on and armed.exists():
+            held.unlink(missing_ok=True)
+            return
+        os.replace(*((armed, held) if on else (held, armed)))
+    except FileNotFoundError:
+        pass
+    except OSError as e:
+        print(f"headless_switch: {seat}: could not move the blue-green flag ({e})", file=sys.stderr)
 
 
 def set_option(seat: str, key: str, value, orch_dir=None) -> dict:
