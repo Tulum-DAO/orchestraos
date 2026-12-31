@@ -110,12 +110,57 @@ def test_a_subagents_call_still_feeds_the_open_call_map(dirs):
     assert _pane(ev)["event"] == "Stop"
 
 
+PERMISSION = _base("Notification", message="Claude needs your permission to use Bash", **AGENT)
+
+
 def test_a_subagents_permission_dialog_still_marks_the_pane_waiting(dirs):
     # The dialog is on the parent's screen and blocks it: that IS the pane's state.
     ev, _ = dirs
     _fire(STOP_WITH_BACKGROUND)
-    _fire(_base("Notification", message="Claude needs your permission to use Bash", **AGENT))
+    _fire(PERMISSION)
     assert _pane(ev)["state"] == "waiting_permission"
+
+
+@pytest.mark.parametrize("close", ["PostToolUse", "PostToolUseFailure", "PermissionDenied"])
+def test_answering_the_subagents_dialog_puts_the_parents_state_back(dirs, close):
+    # Review r1 on #1003: every later subagent event is skipped, so nothing cleared the waiting record and
+    # the seat read "Waiting for permission approval" for HOOK_WAITING_TTL_S (900 s) after the answer.
+    ev, _ = dirs
+    _fire(STOP_WITH_BACKGROUND)
+    stop = _pane(ev)
+    _fire(_tool("PreToolUse", "toolu_CHILD", sub=True, command="rm x"))
+    _fire(PERMISSION)
+    _fire(PERMISSION)                       # a second notice for the same dialog keeps what it replaced
+    _fire(_tool(close, "toolu_CHILD", sub=True))
+    assert _pane(ev) == stop                 # the Stop record itself, its own ts included
+
+
+def test_a_parent_event_during_the_dialog_wins(dirs):
+    ev, _ = dirs
+    _fire(STOP_WITH_BACKGROUND)
+    _fire(PERMISSION)
+    _fire(_base("UserPromptSubmit", prompt="next"))
+    _fire(_tool("PostToolUse", "toolu_CHILD", sub=True))
+    p = _pane(ev)
+    assert (p["state"], p["event"]) == ("working", "UserPromptSubmit")
+
+
+def test_another_subagents_call_never_ends_this_dialog(dirs):
+    ev, _ = dirs
+    _fire(STOP_WITH_BACKGROUND)
+    _fire(PERMISSION)
+    other = _tool("PostToolUse", "toolu_OTHER", sub=True)
+    other["agent_id"] = "b0000000000000000"
+    _fire(other)
+    assert _pane(ev)["state"] == "waiting_permission"
+
+
+def test_a_dialog_on_a_pane_with_no_record_leaves_no_record_after(dirs):
+    ev, _ = dirs
+    _fire(PERMISSION)
+    assert _pane(ev)["state"] == "waiting_permission"
+    _fire(_tool("PostToolUse", "toolu_CHILD", sub=True))
+    assert not (ev / "9.json").exists()
 
 
 def test_a_subagents_PostToolUse_never_takes_the_main_agents_react_hint(dirs, tmp_path):
@@ -167,6 +212,9 @@ def test_END_TO_END_agent_status_reads_IDLE_not_Active_turn(A, dirs, monkeypatch
     monkeypatch.setattr(A, "STATE_DIR", str(tmp_path))
     monkeypatch.setattr(A, "get_pane_id", lambda s: "%9")
     monkeypatch.setattr(os.path, "expanduser", lambda p: str(home) if p == "~" else p)
-    st = A.get_agent_status("gm")
+    # Sealed from the host (review r1): no live deriver row, headless marker or real seat name is read.
+    monkeypatch.setattr(A, "_headless_seat", lambda s: None)
+    monkeypatch.setattr(A, "ORCH_DIR", str(tmp_path / "data"))
+    st = A.get_agent_status("test-subagent-seat", deriver=False)
     assert st["state"] == "idle", st
     assert "Active turn" not in (st["activity"] or "")
