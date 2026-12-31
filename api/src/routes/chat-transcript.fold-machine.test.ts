@@ -334,3 +334,34 @@ test("his relayed words or mailed card answer queued mid-turn open their own tur
   assert.equal(foldOf(env.items, 'Yes, the site is up.'), null);
   assert.equal(foldOf(env.items, 'Merged as you chose.'), null);
 });
+
+// gm msg_9ef8c753 (12-31, ios-watch-dev's measurement on gm's live route): a seat's mail typed into gm's pane while gm
+// answered Shaw (logged as a queued_command) opened a machine turn of its own in tagAudience, so gm's reply to Shaw was
+// tagged audience=agent and iOS drew a later empty quiet reply as the turn's answer. Same shape, neutral words.
+test("a seat's mail queued mid-turn keeps the operator's reply in his turn: audience user, his exchange", () => {
+  const env = normalizeTranscript([
+    user('p1', 0, 'can I ask any agent about any card?'), tool('p2', 2),
+    queuedLine('q3', 4, mail('peer-dev', 're: chip order superseded')), tool('p4', 6), tool('p5', 8),
+    said('p6', 10, 'Yes, and I have added that.'),
+    user('m1', 20, mail('peer-dev', 're: chip addendum')), tool('m2', 21), said('m3', 22, Q('')),
+  ], 'gm', 'sid', 500, false, true);
+  const reply = env.items.find((i: any) => i.kind === 'text' && i.role === 'assistant' && i.text === 'Yes, and I have added that.');
+  assert.ok(reply, 'the reply is in the log');
+  assert.equal(reply.audience, 'user', 'his reply is drawn, not folded into the strip');
+  assert.equal(reply.exchange, 'p1', 'it answers his message');
+  assert.equal(reply.fold ?? null, null);
+  const queued = env.items.find((i: any) => i.kind === 'text' && i.role === 'user' && /chip order superseded/.test(String(i.text)));
+  if (queued) assert.equal(queued.exchange, 'p1', "the mail line sits in his turn's strip");
+  const rendered = env.render_items.find((i: any) => i.text === 'Yes, and I have added that.');
+  assert.ok(rendered && rendered.audience === 'user', 'render_items agree');
+});
+
+test("his words queued mid-turn still open his own turn (control for the rule above)", () => {
+  const env = normalizeTranscript([
+    user('p1', 0, 'first ask'), tool('p2', 2),
+    queuedLine('q3', 4, 'and a second thing'), tool('p4', 6), said('p5', 8, 'Both done.'),
+  ], 'gm', 'sid', 500, false, true);
+  const reply = env.items.find((i: any) => i.kind === 'text' && i.role === 'assistant' && i.text === 'Both done.');
+  assert.equal(reply.audience, 'user');
+  assert.equal(reply.exchange, 'q3', 'the reply answers his newest message');
+});

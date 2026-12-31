@@ -2425,7 +2425,19 @@ function finishLogItems(items: any[], atStart = true, dedupeQueued = false): any
   const dir = dataDir();
   const callsAt = callJournalsSig(dir);
   const asked = relayAsks(splitPromoteEnvelopes(items));
-  return refinishOnCalls(foldMachineTurns(hideWakes(tagAudience(enrichItems(asked, atStart)))), !!(asked as any)[PENDING], dir, callsAt);
+  return refinishOnCalls(foldMachineTurns(hideWakes(tagAudience(enrichItems(asked, atStart), queuedContinuesTurn))), !!(asked as any)[PENDING], dir, callsAt);
+}
+
+/** A line typed in while the agent was mid-turn (a queued_command) that continues the turn it landed in instead of
+ *  opening one: a seat's mail (forwarded or not), a wake, any machine line. Never a person's words, his slash command,
+ *  his card answer or mail carrying his words: those open their own turn. The rule foldMachineTurns folds by, read
+ *  before hideWakes marks the wakes, so tagAudience keeps the operator's reply in his turn when mail lands in it
+ *  (gm msg_9ef8c753: a relay mail queued into gm's turn tagged gm's reply to him audience=agent). */
+export function queuedContinuesTurn(op: any): boolean {
+  if (!op?.queued || op.is_system) return false;
+  const t = String(op.text ?? '').trimStart();
+  if (mailSender(t) === null && wakeKind(t) !== null) return true;
+  return opensFoldableTurn(op);
 }
 
 /**

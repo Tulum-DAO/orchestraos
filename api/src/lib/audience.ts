@@ -284,7 +284,7 @@ export function openerKind(it: any): OpenerKind {
 
 // A background job's notice that arrived mid-turn (chat-transcript.ts queuedCommandItems) sits inside
 // the turn it landed in; it does not open one.
-const isOpener = (it: any) => it?.kind === 'text' && it.role === 'user' && !it.mid_turn;
+const isTurnOpenerLine = (it: any) => it?.kind === 'text' && it.role === 'user' && !it.mid_turn;
 
 /** On the reply drawn because no turn in the list was a person's: the audience its own turn gave it. Not enumerable,
  *  so no copy or comparison of the item carries it. */
@@ -294,8 +294,15 @@ export const NEWEST_DRAWN = Symbol('newestDrawn');
  * Stamp `audience` (and `exchange` when known) on every item, in place, and return the list.
  * Run on the WHOLE log before windowing, so a turn whose opener falls outside the window keeps
  * its tags.
+ *
+ * `continuesTurn`: a user-role line that would open a turn but continues the one it landed in instead. The route
+ * passes its rule for a seat's mail or a wake typed in mid-turn (chat-transcript.ts queuedContinuesTurn, the same rule
+ * foldMachineTurns folds by): gm's reply to the operator was tagged agent because a relay mail queued into his turn
+ * opened a machine turn of its own (gm msg_9ef8c753, 12-31). Such a line joins the strip; the turn's opener, exchange
+ * and closing reply stay his.
  */
-export function tagAudience(items: any[]): any[] {
+export function tagAudience(items: any[], continuesTurn?: (opener: any) => boolean): any[] {
+  const isOpener = (it: any) => isTurnOpenerLine(it) && !continuesTurn?.(it);
   let i = 0;
   let exchange: string | undefined;
   let personTurn = false;
