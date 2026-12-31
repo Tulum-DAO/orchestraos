@@ -56,7 +56,8 @@ def resolve_person(rows, transcript, unknown):
     the call's other rows name and the named speakers in its transcript. Distinct full names are distinct
     people ("Dana Reyes" / "Dana Smith"); a one-word label is the same person as a full name with that
     first name, but only when exactly one full name has it. None unless exactly one person: never a guess."""
-    labels = list(dict.fromkeys([r["person"] for r in rows if r["person"] and r["person"] != unknown]
+    labels = list(dict.fromkeys([r.get("person") for r in rows if isinstance(r.get("person"), str)
+                                 and r["person"].strip() and r["person"] != unknown]
                                 + sorted(other_speakers(transcript))))
     full, short = {}, {}
     for lab in labels:
@@ -138,7 +139,8 @@ def render(call_id, title, call_ts, rows, *, transcript="", unknown="someone you
     fallback = f"the other person on your {day} call"
 
     def person(r):
-        return r["person"] if r["person"] and r["person"] != unknown else (who or fallback)
+        p = r.get("person")
+        return p if isinstance(p, str) and p.strip() and p != unknown else (who or fallback)
 
     groups = {}
     for r in promised:

@@ -262,3 +262,9 @@ def test_a_first_name_row_with_two_full_named_speakers_is_two_people(monkeypatch
     assert promise_push.resolve_person(rows, t, acct.UNKNOWN_PERSON) is None
     t = "**Sam Rivera** _[00:01]_\nhi\n\n**Dana Reyes** _[00:02]_\nx\n"
     assert promise_push.resolve_person(rows, t, acct.UNKNOWN_PERSON) == "Dana Reyes"
+
+
+def test_odd_person_values_never_crash_the_resolution():
+    rows = [{"person": ["Dana"]}, {"person": {"n": 1}}, {"person": "   "}, {"person": None}, {}]
+    assert promise_push.resolve_person(rows, "", acct.UNKNOWN_PERSON) is None
+    assert promise_push.resolve_person(rows + [{"person": "Dana Reyes"}], "", acct.UNKNOWN_PERSON) == "Dana Reyes"
