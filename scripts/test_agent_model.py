@@ -293,6 +293,7 @@ def gw(monkeypatch, tmp_path):
     monkeypatch.setattr(AM, "load_catalog", lambda rt, p, st: [
         {"id": "claude-opus-5-5", "title": "Opus 5.5"}, {"id": "claude-sonnet-5-5", "title": "Sonnet 5.5"}])
     monkeypatch.delenv("AGENT_MODEL_OFF", raising=False)
+    monkeypatch.setenv("MODEL_PINS_FILE", str(tmp_path / "model_pins.json"))   # never the live pins (absent: no pins)
     seen = {"live": [], "stored": []}
     monkeypatch.setattr(AM, "switch_live", lambda **kw: (seen["live"].append(kw["model"]) or
                                                          (200, {"ok": True, "model": kw["model"], "switching": "switched"})))
