@@ -85,6 +85,7 @@ import { operatorZoneFor } from './lib/operatorZone.js';
 import { principal, installRole } from './lib/principal.js';
 import { accessLog } from './lib/access-log.js';
 import { originDecision, publicOrigins } from './lib/cors-origin.js';
+import { defaultThumbDeps, uploadThumb } from './lib/upload-thumb.js';
 import { wsOriginDecision } from './lib/ws-origin.js';
 import { isTerminalRelay } from './lib/terminal-relay-secret.js';
 import { capabilities } from './lib/capabilities.js';
@@ -300,7 +301,8 @@ app.use('/uploads', (req, res, next) => {
     res.setHeader('Content-Type', 'text/plain; charset=utf-8');
   }
   next();
-}, express.static(join(ORCHESTRA_DIR_PATH, 'state', 'uploads')));
+}, uploadThumb(defaultThumbDeps(join(ORCHESTRA_DIR_PATH, 'state', 'uploads'))),   // ?thumb=1: the gateway's #997 JPEG
+express.static(join(ORCHESTRA_DIR_PATH, 'state', 'uploads')));
 
 initActivityStream();
 setPreviewSource(previews);   // seat rows on the stream carry last_preview, as GET /api/agents rows do
