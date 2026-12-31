@@ -142,3 +142,13 @@ def test_install_routes_a_subagents_end_to_the_pane_state_hook(tmp_path):
     H.install(settings_path=settings, repo_root=REPO, data_dir=tmp_path / "data")
     ev = _events(json.loads(settings.read_text()))
     assert sum("state-event-hook.py" in c for c in ev.get("SubagentStop", [])) == 1
+
+
+def test_install_puts_the_card_reply_guard_on_stop_before_the_mail_digest(tmp_path):
+    """Card chip (2026-12-31): the reply guard rides Stop; the mail digest stays the LAST Stop row."""
+    settings = tmp_path / "settings.json"
+    H.install(settings_path=settings, repo_root=REPO, data_dir=tmp_path / "data")
+    stop = _events(json.loads(settings.read_text()))["Stop"]
+    guard = [i for i, c in enumerate(stop) if "card_reply_guard.py" in c]
+    assert len(guard) == 1
+    assert "agent-queue-drain.py" in stop[-1] and guard[0] < len(stop) - 1

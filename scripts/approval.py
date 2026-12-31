@@ -11,7 +11,7 @@
   approval.py close-menu --id <id> --from <agent> [--reason "<basis>"]
   approval.py repush --id <id> --from <author> --title "still open: <what>" [--seq N] [--if-answered-at none|<iso>]
 On 'request' the agent should then PARK (end its turn) — it will be resumed when the operator answers."""
-import argparse, json, os, sys
+import argparse, json, os, re, sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from approval_schema import ApprovalStore
 from approval_notify import notify
@@ -106,6 +106,28 @@ def _canon(name):
     """Canonical seat name: strip a -genN rotation-alias suffix."""
     import re
     return re.sub(r"-gen\d+$", "", (name or "").strip())
+
+
+_RANK_STOP = frozenset("the a an and or of to for on in at is it its this that with from card cards about any "
+                       "what which my your his".split())
+RANK_LIMIT = 5
+
+
+def _rank_by_words(rows, topic, limit=RANK_LIMIT):
+    """Rows ranked by how many of the topic's words they carry: title 3, feature 2, summary / task / blocks 1.
+    Rows with no word at all are dropped; ties keep the feed order. At most `limit` rows."""
+    words = [w for w in re.findall(r"[a-z0-9]+", topic.lower()) if len(w) > 2 and w not in _RANK_STOP]
+    if not words:
+        return []
+    scored = []
+    for i, r in enumerate(rows):
+        title = str(r.get("question") or "").lower()
+        feature = str(r.get("feature") or "").lower()
+        rest = " ".join(str(r.get(k) or "") for k in ("summary", "block_task", "blocks_what")).lower()
+        score = sum(3 * (w in title) + 2 * (w in feature) + (w in rest) for w in words)
+        if score:
+            scored.append((-score, i, r))
+    return [r for _, _, r in sorted(scored, key=lambda t: (t[0], t[1]))[:limit]]
 
 
 def _canon_author(name):
@@ -1373,12 +1395,19 @@ def main(argv=None):
             if args.mine:
                 want = _canon_author(args.mine)
                 hits = [r for r in hits if _canon_author(r.get("from_agent") or "") == want]
+            ranked = False
             if args.grep:
                 needle = args.grep.lower()
-                hits = [r for r in hits
-                        if needle in " ".join(str(r.get(k) or "")
-                                              for k in ("id", "from_agent", "question", "summary", "feature",
-                                                        "block_task", "blocks_what")).lower()]
+                exact = [r for r in hits
+                         if needle in " ".join(str(r.get(k) or "")
+                                               for k in ("id", "from_agent", "question", "summary", "feature",
+                                                         "block_task", "blocks_what")).lower()]
+                # A topic the operator names in his own words ("the cloud bill") rarely appears verbatim in
+                # a card. No exact hit: rank the cards by the topic's words instead (title 3, feature 2,
+                # summary/blocks 1), best 5, so a seat can still name the card's id (card chip, 2026-12-31).
+                if not exact:
+                    exact, ranked = _rank_by_words(hits, args.grep), True
+                hits = exact
             if args.json:                    # the filtered hits, as JSON (never the whole feed)
                 print(json.dumps(hits, default=str))
                 return 0
@@ -1387,6 +1416,9 @@ def main(argv=None):
                 # truncating can hide the very phrase the caller searched for.
                 q = " ".join(str(r.get("question") or "").split())
                 print(f"{r['id']} | {r.get('from_agent') or '-'} | {r.get('feature') or '-'} | {q}")
+            if ranked and hits:
+                print(f"[approval] no card contains {args.grep!r} verbatim; the {len(hits)} closest by its words:",
+                      file=sys.stderr)
             if not hits:
                 print(f"[approval] no pending card matches "
                       f"{'--mine ' + args.mine if args.mine else ''}"
