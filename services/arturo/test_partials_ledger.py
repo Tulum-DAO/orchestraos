@@ -116,7 +116,7 @@ def test_a_failing_on_billed_never_stops_partials():
 def test_the_relay_engine_is_wired_to_the_daily_ledger(monkeypatch):
     from services.arturo import stream_relay as sr
     seen = []
-    monkeypatch.setattr(sr.partials_ledger, "add", lambda s, **kw: seen.append(s))
+    monkeypatch.setattr(sr.partials_ledger, "submit", lambda s: seen.append(s))
     mgr = sr.RelayManager(socket_factory=lambda *a, **k: None, partials_enabled=True, scribe_fn=lambda pcm: "hi")
     engine = sr._partials_engine(mgr, "c1")
     engine.feed(b"\x00" * int(1.5 * sr.BYTES_PER_S))
@@ -139,3 +139,35 @@ def test_run_sh_mails_gm_by_default_and_empty_turns_it_off():
     base = {"PATH": os.environ.get("PATH", "")}
     assert value(base) == "gm"
     assert value({**base, "ARTURO_PARTIALS_ALARM_TO": ""}) == ""
+
+
+def test_a_later_day_already_on_file_is_never_rolled_back(tmp_path, monkeypatch):
+    path = _ledger(tmp_path, monkeypatch, limit="10")
+    alarms = Alarms()
+    pl.add(20.0, now=lambda: DAY2 + 5, alarm=alarms, background=False)          # next day's call, alarmed
+    pl.add(3.0, now=lambda: DAY1 + 86_399, alarm=alarms, background=False)      # a late pre-midnight caller
+    row = json.loads(path.read_text())
+    assert row["date"] == "2027-01-02" and row["alarmed"] is True and row["seconds"] == 20.0
+    pl.add(20.0, now=lambda: DAY2 + 9, alarm=alarms, background=False)
+    assert len(alarms.sent) == 1
+
+
+def test_submit_returns_at_once_and_a_worker_counts(tmp_path, monkeypatch):
+    path = _ledger(tmp_path, monkeypatch, to=None)
+    gate = threading.Event()
+    real_add = pl.add
+
+    def slow_add(s, **kw):
+        gate.wait(5)
+        return real_add(s, **kw)
+    monkeypatch.setattr(pl, "add", slow_add)
+    import time as _t
+    t0 = _t.monotonic()
+    pl.submit(4.0)
+    assert _t.monotonic() - t0 < 0.05            # the audio path never waits on the file
+    gate.set()
+    for _ in range(100):
+        if path.exists() and json.loads(path.read_text())["seconds"] == 4.0:
+            break
+        _t.sleep(0.02)
+    assert json.loads(path.read_text())["seconds"] == 4.0

@@ -9,6 +9,7 @@ out on its own thread.
 import fcntl
 import json
 import os
+import queue
 import sys
 import threading
 import time
@@ -57,15 +58,19 @@ def add(seconds, now=time.time, alarm=_alarm, background=True):
     try:
         p = path()
         p.parent.mkdir(parents=True, exist_ok=True)
-        today = time.strftime("%Y-%m-%d", time.gmtime(now()))
         limit = limit_s()
         with open(str(p) + ".lock", "a") as lk:
             fcntl.flock(lk, fcntl.LOCK_EX)
+            today = time.strftime("%Y-%m-%d", time.gmtime(now()))    # under the lock: days only move forward
             try:
                 row = json.loads(p.read_text())
-                if not isinstance(row, dict) or row.get("date") != today:
+                if not isinstance(row, dict) or not isinstance(row.get("date"), str):
                     raise ValueError
             except (OSError, ValueError):
+                row = {"date": today, "seconds": 0.0, "alarmed": False}
+            if row["date"] > today:
+                return float(seconds)    # another process already counts a later day: never roll it back
+            if row["date"] != today:
                 row = {"date": today, "seconds": 0.0, "alarmed": False}
             row["seconds"] = round(float(row.get("seconds") or 0.0) + float(seconds), 3)
             cross = row["seconds"] > limit and not row.get("alarmed")
@@ -87,3 +92,28 @@ def add(seconds, now=time.time, alarm=_alarm, background=True):
         else:
             _send(alarm, to, line)
     return total
+
+
+_QUEUE = queue.SimpleQueue()
+_WORKER = None
+_WORKER_LOCK = threading.Lock()
+
+
+def _drain():
+    while True:
+        seconds = _QUEUE.get()
+        add(seconds)
+
+
+def submit(seconds):
+    """The audio path's entry: hand the seconds to one counting thread and return at once (no file, no lock wait)."""
+    global _WORKER
+    try:
+        if _WORKER is None:
+            with _WORKER_LOCK:
+                if _WORKER is None:
+                    _WORKER = threading.Thread(target=_drain, daemon=True, name="partials-ledger")
+                    _WORKER.start()
+        _QUEUE.put_nowait(float(seconds))
+    except Exception:  # noqa: BLE001 — counting is best-effort
+        pass

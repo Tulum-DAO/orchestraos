@@ -2293,7 +2293,7 @@ def _partials_engine(manager, cid):
         scribe_fn=manager.scribe_fn,
         emit_fn=lambda e: manager.buffer.put(cid, e),
         cadence_s=manager.partials_cadence_s, bytes_per_s=BYTES_PER_S,
-        on_billed=partials_ledger.add)
+        on_billed=partials_ledger.submit)
 
 
 class RelayManager:
