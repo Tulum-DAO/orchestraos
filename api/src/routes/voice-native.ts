@@ -98,7 +98,8 @@ export const NATIVE_SLOW = 'The native voice service did not answer in time';
 export const NATIVE_VENDOR_OUT = "The voice provider can't take calls right now";
 
 /** arturo native's /native/healthz: `available` false = GPT-Live cannot serve (e.g. out of credit), with `reason` in
- *  plain words and `unavailable_vendor`. STABLE: the apps key on /native/ready's reason + unavailable_vendor. */
+ *  plain words and `unavailable_vendor`. STABLE: the apps key on /native/ready's ok, reason, available and
+ *  unavailable_vendor. */
 export interface NativeHealth { ok?: unknown; enabled?: unknown; available?: unknown; reason?: unknown; unavailable_vendor?: unknown }
 export interface NativeReady { ok: boolean; reason?: string; available?: boolean; unavailable_vendor?: string }
 

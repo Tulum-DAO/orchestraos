@@ -307,14 +307,20 @@ test('GET /native/ready: refused without a session, answers with one', { timeout
 });
 
 test('GET /native/ready: native says its vendor cannot serve -> available false, the reason and the vendor, over HTTP', { timeout: 8000 }, async () => {
-  healthAnswer = { ok: true, enabled: true, available: false, reason: 'OpenAI is out of credit', unavailable_vendor: 'openai' };
-  const r = await fetch(`${base}/api/voice/native/ready`, { headers: { cookie: sessionCookie() } });
-  assert.equal(r.status, 200);
-  assert.deepEqual(await r.json(), { ok: false, reason: 'OpenAI is out of credit', available: false, unavailable_vendor: 'openai' });
-  healthAnswer = { ok: true, enabled: true, available: true };
-  const ok = await fetch(`${base}/api/voice/native/ready`, { headers: { cookie: sessionCookie() } });
-  assert.deepEqual(await ok.json(), { ok: true, available: true });
-  healthAnswer = { ok: true, enabled: true };
+  try {
+    healthAnswer = { ok: true, enabled: true, available: false, reason: 'OpenAI is out of credit', unavailable_vendor: 'openai' };
+    const r = await fetch(`${base}/api/voice/native/ready`, { headers: { cookie: sessionCookie() } });
+    assert.equal(r.status, 200);
+    assert.deepEqual(await r.json(), { ok: false, reason: 'OpenAI is out of credit', available: false, unavailable_vendor: 'openai' });
+    healthAnswer = { ok: true, enabled: true, available: true };
+    const ok = await fetch(`${base}/api/voice/native/ready`, { headers: { cookie: sessionCookie() } });
+    assert.deepEqual(await ok.json(), { ok: true, available: true });
+    healthAnswer = { ok: true, enabled: true, available: 'false' };          // not a boolean: treated as absent
+    const odd = await fetch(`${base}/api/voice/native/ready`, { headers: { cookie: sessionCookie() } });
+    assert.deepEqual(await odd.json(), { ok: true });
+  } finally {
+    healthAnswer = { ok: true, enabled: true };
+  }
 });
 
 test('combo vouching: a bare x-orchestra-user is REFUSED; the proxy secret + admin role is accepted', { timeout: 8000 }, async () => {
