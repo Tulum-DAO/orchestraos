@@ -65,3 +65,17 @@ def test_the_row_keeps_its_first_time(J):
     J._journal_append("vc_jdedup", "user", FULL)
     row = json.loads((J.VOICE_CALLS_DIR / "vc_jdedup.json").read_text())["turns"][0]
     assert row["ts"] == first_ts and row["text"] == FULL
+
+
+def test_sentences_in_another_script_are_told_apart(J):
+    J._journal_append("vc_jdedup", "user", "Please translate 猫")
+    J._journal_append("vc_jdedup", "user", "Please translate 狗")
+    assert len(J._rows()) == 2
+
+
+def test_an_unreadable_row_time_never_raises_and_never_merges(J):
+    p = J.VOICE_CALLS_DIR / "vc_jdedup.json"
+    p.write_text(json.dumps({"call_id": "vc_jdedup", "status": "live",
+                             "turns": [{"role": "user", "text": PARTIAL, "ts": "not a time"}]}))
+    J._journal_append("vc_jdedup", "user", FULL)
+    assert [t for _, t in J._rows()] == [PARTIAL, FULL]

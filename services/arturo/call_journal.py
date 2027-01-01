@@ -42,7 +42,7 @@ def _norm_fuzzy(t):
 
 
 def _utterance_tokens(t):
-    return _re.sub(r"[^a-z0-9\s]", " ", (t if isinstance(t, str) else str(t)).lower()).split()
+    return _re.findall(r"\w+", (t if isinstance(t, str) else str(t)).lower())     # any script's letters count
 
 
 def repeats_or_extends(prev, new, min_tokens=3):

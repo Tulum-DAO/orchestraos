@@ -619,6 +619,13 @@ def _resolve_or_create(non_system, page="", origin="local", conv_id=""):
 
 
 _UTTERANCE_MERGE_S = 120.0
+
+
+def _row_ts(row):
+    try:
+        return float(row.get("ts") or 0)
+    except (TypeError, ValueError):
+        return 0.0                        # an unreadable time is "long ago": never merged into
 from services.arturo.call_journal import repeats_or_extends as _repeats_or_extends
 
 
@@ -649,7 +656,7 @@ def _journal_append(call_id, role, text=None, tool=None, args=None, **extra):
             # One caller utterance, one row: a vendor partial then its full text, or a re-send, with nothing said
             # in between, keeps the FIRST row (and its time) with the fuller text (call vc_f980737b1b77fbfa).
             if (role == "user" and turns and turns[-1].get("role") == "user"
-                    and time.time() - float(turns[-1].get("ts") or 0) <= _UTTERANCE_MERGE_S
+                    and time.time() - _row_ts(turns[-1]) <= _UTTERANCE_MERGE_S
                     and _repeats_or_extends(turns[-1].get("text") or "", text or "")):
                 if len((text or "")[:2000]) > len(turns[-1].get("text") or ""):
                     turns[-1]["text"] = (text or "")[:2000]
