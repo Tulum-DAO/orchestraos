@@ -87,3 +87,31 @@ def test_draft_refuses_a_failed_run_bad_json_or_a_long_text():
     assert real_draft(ROW, EV, runner=_Runner(out="not json")) is None
     assert real_draft(ROW, EV, runner=_Runner(out=json.dumps({"draft": "x" * (nudge.MAX_CHARS + 1)}))) is None
     assert real_draft(ROW, EV, runner=_Runner(out=json.dumps({"draft": "   "}))) is None
+
+
+def test_a_runner_that_raises_is_a_failed_draft_not_a_crash():
+    def boom(argv, **kw):
+        raise ValueError("garbled stdout")
+    assert real_draft(ROW, EV, runner=boom) is None
+
+
+def test_at_most_a_few_drafts_per_sweep_the_rest_wait(led, world, monkeypatch, _nudge_drafts_never_reach_the_cli):
+    ids = [acct.record(person="Dana Reyes", what=f"Dana sends item {n}", direction="owed", source="postcall",
+                       source_ref=f"pocket:many#{n}", ts=NOW - 3 * DAY, by_when="2026-11-25", similar=False,
+                       path=world.register_path)["id"] for n in range(pipeline.NUDGES_PER_SWEEP + 2)]
+    pipeline.file_register(led, world, now=LATER)
+    assert len(_nudge_drafts_never_reach_the_cli) == pipeline.NUDGES_PER_SWEEP
+    pipeline.file_register(led, world, now=LATER + 300)
+    assert sorted(_nudge_drafts_never_reach_the_cli) == sorted(ids)
+    assert [e for e in world.sent if e.kind == "remind"] == []
+
+
+def test_a_reminder_card_still_queued_from_before_never_goes_out(led, world, monkeypatch):
+    from postcall.effects import Effect
+    _process(led, world, _two_items(), monkeypatch)
+    oid = _owed(world)["id"]
+    led.plan(Effect(f"remind:{oid}", "remind", {"obligation": oid, "question": "q", "summary": "s",
+                                                "options": ["Done"]}), call_id=None)
+    pipeline.file_register(led, world, now=NOW + 60)
+    assert [e for e in world.sent if e.kind == "remind"] == []
+    assert [e["state"] for e in led.effects() if e["kind"] == "remind"] == ["obsolete"]

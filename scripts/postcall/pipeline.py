@@ -357,18 +357,21 @@ def file_register(ledger, adapter, *, now=None):
         ledger.plan(Effect(_offer_eid(ledger, row["id"]), "offer", {**c, "obligation": row["id"], **extra}),
                     call_id=None)
     _mark_repushes(ledger, adapter, acct, reg)
+    to_draft = []
     for row in acct.reminders_due(now, tz, path=reg, source_prefix="postcall"):
         if _close_finished_chase(ledger, adapter, acct, reg, row, now):
             continue
         if row["card_id"] is None:
             # No reminder card (gm msg_d65b9593): an overdue owed row is the "they owe you" line on the person's
-            # brief, with a nudge drafted for him to send if he wants. A failed draft is retried next sweep.
-            _draft_nudge(acct, reg, row, now)
+            # brief, with a nudge drafted for him to send if he wants (after this sweep's cards are out, below).
+            to_draft.append(row)
             continue
         _remind_quietly(ledger, adapter, acct, reg, row, now, tz)
     _drop_answered_repushes(ledger)
     ledger.run_pending(adapter)
     _mark_repushes(ledger, adapter, acct, reg)
+    for row in to_draft[:NUDGES_PER_SWEEP]:      # a CLI pass each: the rest wait for the next sweep
+        _draft_nudge(acct, reg, row, now)
     answered, cov = _answered_cards(ledger), ledger.coverage()
     # A row another dispatch carries unchanged is never put (back) on a card (issue #1027).
     elsewhere = lambda r, rid: (cov.get(r["id"]) or {}).get("fps", {}).get(_fp(r)) not in (None, rid)   # noqa: E731
@@ -1208,7 +1211,6 @@ def _remind_quietly(ledger, adapter, acct, reg, row, now, tz):
         return
     if row["status"] == "offered" and row["direction"] == "owed":
         acct._set(oid, reg, status="open", card_id=None)     # no card ever again: the brief line, date kept
-        _draft_nudge(acct, reg, row, now)
         reason = "Tracked on the person's brief."
     elif row["status"] == "offered" and not row["last_reminded_at"]:
         acct.mark_reminded(oid, now, path=reg)     # first overdue sighting: he still gets the interval to answer
@@ -1244,6 +1246,9 @@ def _in_grace(r, now):
     from accountability import ledger as acct
     return r["status"] == "offered" and (not r.get("last_reminded_at")
                                          or r["last_reminded_at"] > now - acct.REMINDER_EVERY_S)
+
+
+NUDGES_PER_SWEEP = 5
 
 
 def _draft_nudge(acct, reg, row, now):

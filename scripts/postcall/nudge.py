@@ -52,11 +52,11 @@ def draft(row: Dict, ev: List[Dict], *, runner=None, claude_bin=None, model=None
     try:
         proc = runner(argv, capture_output=True, text=True, timeout=timeout, env=effects.headless_env(),
                       input=PROMPT.format(max_chars=MAX_CHARS, doc=_doc(row, ev)))
-    except (subprocess.TimeoutExpired, OSError):
+        if proc.returncode != 0:
+            return None
+        parsed = extractor.parse_output(proc.stdout)
+    except Exception:                        # noqa: BLE001 - one bad row must never wedge the sweep
         return None
-    if proc.returncode != 0:
-        return None
-    parsed = extractor.parse_output(proc.stdout)
     text = parsed.get("draft") if isinstance(parsed, dict) else None
     if not isinstance(text, str):
         return None

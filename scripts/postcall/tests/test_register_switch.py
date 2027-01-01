@@ -187,7 +187,7 @@ def planted_reminder(led, world, oid, *, mark=True, at=NOW + 30 * 86400):
     eff = effects.Effect(f"remind:{oid}", "remind", {"obligation": oid, "question": "still open: x",
                                                       "summary": "s", "options": ["Done", "Still open", "Drop it"]})
     led.plan(eff, call_id=None)
-    led.run_pending(world)
+    led._set_effect(eff.effect_id, "confirmed", world.send(eff))    # it went out then; no sweep sends one now
     if mark:
         acct.mark_offered(oid, world.find(eff), path=world.register_path)
         acct.mark_reminded(oid, at, path=world.register_path)
