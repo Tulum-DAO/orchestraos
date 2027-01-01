@@ -397,19 +397,25 @@ def file_register(ledger, adapter, *, now=None):
         if e["kind"] == "offer":
             if row["card_id"] is None and row["status"] == "open" and not elsewhere(row, e["external_id"]) \
                     and still_pending(e["external_id"]):
-                acct.mark_offered(oid, e["external_id"], path=reg)
+                _mark_on_new_card(acct, reg, oid, e["external_id"])
             # The other promises of the same deliverable ride on the lead's one card.
             for m in json.loads(e["payload_json"]).get("members") or []:
                 mrow = acct.get(m, path=reg)
                 if mrow and mrow["card_id"] is None and mrow["status"] == "open" and not elsewhere(mrow, e["external_id"]) \
                         and still_pending(e["external_id"]):
-                    acct.mark_offered(m, e["external_id"], path=reg)
+                    _mark_on_new_card(acct, reg, m, e["external_id"])
         elif e["kind"] == "remind" and row["card_id"] is None and row["status"] == "open" \
                 and still_pending(e["external_id"]):
             acct.mark_offered(oid, e["external_id"], path=reg)     # the reminder is the owed row's card
             acct.mark_reminded(oid, now=now, path=reg)
     if failed is not None:
         raise failed
+
+
+def _mark_on_new_card(acct, reg, oid, cid):
+    """The row goes on card `cid`, its reminder clock cleared: the grace interval is the card's, so a stamp from an
+    earlier card never retires this one minutes after it went out (#1043)."""
+    acct._set(oid, reg, status="offered", card_id=cid, last_reminded_at=None)
 
 
 def _not_covered(ledger, acct, reg, waiting):
@@ -1198,15 +1204,21 @@ def _remind_quietly(ledger, adapter, acct, reg, row, now, tz):
     if opt is not None and (cid not in _answered_cards(ledger) or adapter.card_has_new_answer(cid)):
         return                  # a Yes / Not now / write-in still to apply (or left for a person): never overwrite it
     today = acct._today(now, tz)
-    riders = [r for r in (acct.get(x, path=reg) for x in _riders(acct, reg, cid, oid, ("open", "offered", "declined")))
-              if r]
-    if any(not _past(r, today) for r in riders):
+    # Only an offered rider keeps the card live; a declined or open one is no reason to keep it (#1043).
+    riders = [r for r in (acct.get(x, path=reg) for x in _riders(acct, reg, cid, oid)) if r]
+    if status == "pending" and any(not _past(r, today) for r in riders):
         ledger.plan(Effect(f"note-still-open:{oid}", "note", {
             "request": cid, "text": f"Still open: {' '.join(str(row['what']).split())}", "obligation": oid}),
             call_id=None)
         acct.mark_reminded(oid, now, path=reg)
         return
-    if any(_in_grace(r, now) for r in riders):
+    for r in riders:
+        if _past(r, today) and not r.get("last_reminded_at"):
+            # First seen by another source, so no postcall reminder ever stamped it: its first overdue sighting
+            # is now, and it holds the card one interval, never forever (#1043).
+            acct.mark_reminded(r["id"], now, path=reg)
+            r["last_reminded_at"] = int(now)
+    if any(_past(r, today) and _in_grace(r, now) for r in riders):
         acct.mark_reminded(oid, now, path=reg)      # a rider past its date but still inside its interval holds it
         return
     if row["status"] == "offered" and row["direction"] == "owed":
@@ -1218,7 +1230,7 @@ def _remind_quietly(ledger, adapter, acct, reg, row, now, tz):
     elif row["status"] == "offered" and status == "pending":
         # Retire first; the row drops on a later pass that sees the card gone, so an answer that lands before
         # the retire (or while a failed retire waits) is still applied to a live row.
-        _retire_once(ledger, f"retire-overdue:{cid}", cid, "Its date has passed.")
+        _retire_overdue(ledger, acct, reg, row, cid, now)
         return
     elif row["status"] == "offered":
         if status in _CARD_GONE:
@@ -1256,6 +1268,25 @@ def _draft_nudge(acct, reg, row, now):
     if nudge.ensure_draft(acct, reg, row, now) is not None \
             or (nudge.get(acct, reg, row["id"]) or {}).get("attempts", 0) >= nudge.MAX_ATTEMPTS:
         acct.mark_reminded(row["id"], now, path=reg)
+
+
+RETIRE_TRIES = 3     # retires planned for one moot card; after that the failed ones wait on the daily alarm
+
+
+def _retire_overdue(ledger, acct, reg, row, cid, now):
+    """Plan the moot card's quiet retire. One that ended failed (or obsolete) is planned again one reminder interval
+    after the last try, up to RETIRE_TRIES, so the row is never left offered on a live card for good (#1043)."""
+    tries = [e for e in ledger.effects() if e["kind"] == "retire"
+             and json.loads(e["payload_json"]).get("questionnaire") == cid]
+    if not tries:
+        _retire_once(ledger, f"retire-overdue:{cid}", cid, "Its date has passed.")
+        return
+    if len(tries) >= RETIRE_TRIES or any(e["state"] not in ("failed", "obsolete") for e in tries):
+        return              # one still on its way, or out of tries: failed_effects puts them on the alarm
+    if now - max(ledger_parse(e["created_at"]).timestamp() for e in tries) < acct.REMINDER_EVERY_S:
+        return
+    ledger.plan(Effect(f"retire-overdue:{cid}:r{len(tries) + 1}", "retire",
+                       {"questionnaire": cid, "reason": "Its date has passed."}), call_id=None)
 
 
 def _retire_once(ledger, eid, cid, reason):
