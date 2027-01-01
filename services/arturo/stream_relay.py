@@ -221,11 +221,35 @@ def _default_socket_factory(conversation_id):
     """Real EL Conv-AI socket (probe-verified wire format: {'user_audio_chunk': b64} up;
     typed events down; ping requires pong)."""
     import websocket  # websocket-client: sync, thread-friendly
-    ws = websocket.create_connection(
-        f"wss://api.elevenlabs.io/v1/convai/conversation?agent_id={EL_AGENT_ID}",
-        header={"xi-api-key": _el_api_key()}, timeout=30)
+    key = _el_api_key()
+    url = _el_signed_url(key) or f"wss://api.elevenlabs.io/v1/convai/conversation?agent_id={EL_AGENT_ID}"
+    ws = websocket.create_connection(url, header={"xi-api-key": key}, timeout=30)
     ws.settimeout(None)   # same latent read-timeout class as hume (EL's ~20s pings mask it)
     return _el_sock(ws)
+
+
+_EL_SIGNED_PREFIX = "wss://api.elevenlabs.io/v1/convai/conversation?"
+
+
+def _el_signed_url(key):
+    """A per-session signed URL, so the agent can require auth (platform auth on refuses a plain agent_id socket
+    even with the key header). None on any failure or a URL that is not ElevenLabs': the caller then dials the
+    plain URL + key header, which works only while the agent is open."""
+    import urllib.parse
+    import urllib.request
+    try:
+        req = urllib.request.Request(
+            "https://api.elevenlabs.io/v1/convai/conversation/get-signed-url?"
+            + urllib.parse.urlencode({"agent_id": EL_AGENT_ID}), headers={"xi-api-key": key})
+        with urllib.request.urlopen(req, timeout=10) as r:
+            url = json.loads(r.read().decode("utf-8")).get("signed_url")
+    except Exception as e:  # noqa: BLE001
+        log.warning(f"EL signed URL fetch failed ({type(e).__name__}); dialing the plain URL")
+        return None
+    if not isinstance(url, str) or not url.startswith(_EL_SIGNED_PREFIX):
+        log.warning("EL signed URL not an ElevenLabs conversation URL; dialing the plain URL")
+        return None
+    return url
 
 
 def hume_socket_factory(conversation_id, resumed_chat_group_id=None, agent=None):
