@@ -40,3 +40,18 @@ def test_a_crash_between_confirm_and_mark_is_still_repaired_onto_a_pending_card(
     row = acct.get(oid, path=world.register_path)
     assert (row["status"], row["card_id"]) == ("offered", card)
     assert len([e for e in world.sent if e.kind == "offer"]) == 1
+
+
+def test_a_member_freed_from_a_retired_group_card_stays_free(led, world, monkeypatch):
+    from .test_offer_groups import FakeCli, _one_job
+    monkeypatch.setenv("POSTCALL_OFFER_GROUPS", "1")
+    FakeCli(monkeypatch, _one_job)
+    _process(led, world, RHEA, monkeypatch)
+    pipeline.file_register(led, world, now=NOW)
+    (offer,) = [e for e in world.sent if e.kind == "offer"]
+    world.answers[world.find(offer)] = ("retired", None)
+    member = offer.payload["members"][0]
+    acct._set(member, world.register_path, status="open", card_id=None, offer=None)
+    pipeline.file_register(led, world, now=NOW + 300)
+    row = acct.get(member, path=world.register_path)
+    assert (row["status"], row["card_id"]) == ("open", None)
