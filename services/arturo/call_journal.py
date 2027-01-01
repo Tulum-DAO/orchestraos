@@ -3,6 +3,14 @@ import json, os, time, secrets, tempfile
 from pathlib import Path
 
 
+PROBE_PREFIXES = ("test-", "probe-")   # a tagged test claim's conversation id (never a real caller's)
+
+
+def is_probe_call(conv_id):
+    """A test/probe claim: never journaled (so never a "Voice call ended" notice, a call card or an /away anchor)."""
+    return isinstance(conv_id, str) and conv_id.startswith(PROBE_PREFIXES)
+
+
 def _atomic_write(path: Path, obj) -> None:
     # Canonical pattern (scripts/state-event-hook.py): tmp in the SAME dir + os.replace.
     path.parent.mkdir(parents=True, exist_ok=True)
