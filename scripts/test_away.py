@@ -2214,3 +2214,77 @@ def test_a_fold_that_loses_a_seat_after_its_dismissal_stays_dismissed(data):
     eps[-1]["until"] = _iso(NOW - 3000 + 3 + 60)
     p.write_text(json.dumps({"episodes": eps}))
     assert _down_ids(_tray(data, agents[:3], now=NOW + 10)) == []
+
+
+# -- review #1023 r2 (residual findings) --
+
+def test_two_overlapping_builds_read_each_stale_seat_once(data):
+    """A seat is marked in flight, under the lock, before its read: a build that starts while another is reading picks
+    the OTHER stale seats (web, phone and watch refetch on one tray event)."""
+    seats = [f"s{n}" for n in range(6)]
+    agents = [{"id": s, "state": "working"} for s in seats]
+    cards = [_card_row(f"apr_00{n}0eeee_{n}", agent=s, created=C_NOW - 600 - n) for n, s in enumerate(seats)]
+    calls, inner = [], []
+
+    def fn(agent, start):
+        calls.append(agent)
+        if not inner:                           # the second build runs while the first is inside its first read
+            inner.append(True)
+            _tray(data, agents, cards, now=C_NOW, replies_fn=fn)
+        return {"ok": True, "replies": [], "count": 0, "partial": False}
+    _tray(data, agents, cards, now=C_NOW, replies_fn=fn)
+    assert sorted(calls) == seats and len(calls) == len(set(calls))
+    assert A._card_inflight == {}                                     # every mark released
+
+
+def test_an_older_read_finishing_last_never_replaces_a_newer_last_turn(data):
+    """Read stamps order the reads by start: a read that started first but returned last merges its mentions and
+    keeps the newer read's last turn (here: the seat moved on, so its card is no longer waiting_seat)."""
+    agents = [{"id": "dev", "state": "idle"}]
+    cards = [_card_row("apr_7a7b7c7d_1", created=C_NOW - 600)]
+    late = C_NOW + A.CARD_INFLIGHT_MAX_S + 1                          # the first read's mark is taken as lost by then
+    newer = []
+
+    def slow(agent, start):                     # the first read: the newer build runs and writes before it returns
+        if not newer:
+            newer.append(_tray(data, agents, cards, now=late, replies_fn=lambda a, s: {
+                "ok": True, "count": 1, "partial": False,
+                "replies": [{"ts": A.iso(late - 5), "text": "Moved on to the docs.", "turn": 9, "opener": "agent"}]}))
+        return {"ok": True, "count": 1, "partial": False,
+                "replies": [{"ts": A.iso(C_NOW - 30), "text": "Filed apr_7a7b7c7d; waiting.", "turn": 8,
+                             "opener": "agent"}]}
+    _tray(data, agents, cards, now=C_NOW, replies_fn=slow)
+    assert _rules(newer[0]) == {}
+    peek = _tray(data, agents, cards, now=late + 1, replies_fn=lambda a, s: None, write=False, card_reads=False)
+    assert _rules(peek) == {}                                         # the older read did not bring its last turn back
+    ev = A._card_chat[A._chat_key(data, "dev")]
+    assert ev["last"] == frozenset() and ev["at"] == late
+
+
+def test_a_seat_whose_read_fails_backs_off_and_never_crowds_out_the_others(data):
+    """A failed read is not retried for CARD_READ_RETRY_S, so seats whose reads keep timing out cannot take every
+    read of every build; the readable stale seats get them."""
+    bad = [f"f{n}" for n in range(A.CARD_READS_PER_BUILD)]
+    good = ["r0", "r1"]
+    agents = [{"id": s, "state": "working"} for s in bad + good]
+    cards = [_card_row(f"apr_0{n}0{n}dddd_{n}", agent=s, created=C_NOW - 600 - n)
+             for n, s in enumerate(bad + good)]                       # the failing seats have the newest cards
+    calls = []
+
+    def fn(agent, start):
+        calls.append(agent)
+        return None if agent in bad else {"ok": True, "replies": [], "count": 0, "partial": False}
+    _tray(data, agents, cards, now=C_NOW, replies_fn=fn)
+    assert calls == bad
+    _tray(data, agents, cards, now=C_NOW + 10, replies_fn=fn)        # inside the backoff: the readable seats read
+    assert calls[len(bad):] == good
+    n = len(calls)
+    _tray(data, agents, cards, now=C_NOW + 20, replies_fn=fn)        # nothing stale, nothing past its backoff
+    assert len(calls) == n
+    _tray(data, agents, cards, now=C_NOW + A.CARD_READ_RETRY_S, replies_fn=fn)
+    assert calls[n:] == bad                                           # the backoff over: tried again
+
+
+def test_the_fingerprint_reads_the_contract_field_card_fold_total():
+    fold = {"id": A.CARD_FOLD_ID, "type": "card_fold", "card_fold": {"total": 7}}
+    assert A.fingerprint({"items": [fold], "count": 1})["card_fold"] == 7

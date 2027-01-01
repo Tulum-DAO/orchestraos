@@ -1487,6 +1487,8 @@ CARD_SEATS_MAX = 8            # seats whose chat the card rule may read (the cha
 CARD_READS_PER_BUILD = 4      # ...of them, at most this many per real tray read: the stalest first
 CARD_CHAT_FRESH_S = 300       # a seat's evidence this fresh is reused by a real tray read, no read
 CARD_CHAT_MAX = 256           # seats the evidence cache keeps (the oldest reads go first)
+CARD_READ_RETRY_S = 60        # a seat whose read failed is not read again for this long (it never crowds out the rest)
+CARD_INFLIGHT_MAX_S = 60      # a read marked in flight longer than this is taken as lost (reads have a 9 s budget)
 # The read's start, rounded down to the hour: the reads of one build and of the next builds inside the gateway's 30 s
 # replies cache share one key. What carries a seat's evidence from build to build is _card_chat, not that key.
 CARD_READ_STEP_S = 3600
@@ -1497,6 +1499,13 @@ _APR = re.compile(r"\bapr_([0-9a-f]{8})(?![0-9a-f])(_[0-9A-Za-z]+)?")
 # {(data dir, seat root): {"at": epoch of the read, "told": {id: newest epoch he was told it}, "last": {ids}}}
 _card_chat = {}
 _card_chat_lock = threading.Lock()
+# Under the same lock (review #1023 r2): {(data dir, seat): read stamp} of the reads in flight, so concurrent builds
+# (web, phone and watch refetch on one tray event) never read the same stale seat twice, and {(data dir, seat): epoch}
+# before which a seat whose read failed is not read again. A read stamp is (build epoch, sequence): the order reads
+# started in, so an older read that finishes last never replaces a newer one's last turn.
+_card_inflight = {}
+_card_retry = {}
+_card_seq = [0]
 
 
 def chat_seat():
@@ -1567,16 +1576,20 @@ def _chat_key(data_dir, seat):
     return (os.path.realpath(str(data_dir)) if data_dir else "", seat)
 
 
-def _card_chat_note(data_dir, seat, got, now):
+def _card_chat_note(data_dir, seat, got, now, stamp=None):
     """Fold one read into the seat's evidence: mentions merge (the newest time per id, none older than CARD_RECENT_S),
-    the last turn is replaced."""
+    the last turn is replaced, unless a read that started later (a greater `stamp`) already wrote it."""
     k = _chat_key(data_dir, seat)
+    stamp = (now, 0) if stamp is None else stamp
     with _card_chat_lock:
         old = _card_chat.get(k) or {}
         told = {n: t for n, t in (old.get("told") or {}).items() if t > now - CARD_RECENT_S}
         for n, t in got["told"].items():
             told[n] = max(told.get(n, t), t)
-        _card_chat[k] = {"at": now, "told": told, "last": frozenset(got["last"])}
+        if old and old.get("stamp", (old["at"], 0)) > stamp:      # an older read finishing last: mentions only
+            _card_chat[k] = dict(old, told=told)
+            return
+        _card_chat[k] = {"at": now, "stamp": stamp, "told": told, "last": frozenset(got["last"])}
         if len(_card_chat) > CARD_CHAT_MAX:
             for kk in sorted(_card_chat, key=lambda kk: _card_chat[kk]["at"])[:len(_card_chat) - CARD_CHAT_MAX]:
                 del _card_chat[kk]
@@ -1586,17 +1599,39 @@ def _card_chats(data_dir, replies_fn, wanted, now, reads):
     """({seat: its evidence or None} for each wanted seat, {id: newest epoch} told to him by ANY seat this process read
     in the last CARD_RECENT_S), from _card_chat. A real tray read (`reads`) first reads, through its replies_fn, the
     CARD_READS_PER_BUILD stalest of the first CARD_SEATS_MAX wanted seats whose evidence is older than CARD_CHAT_FRESH_S
-    (never read first); a read that fails keeps the old evidence. The peek (`reads` False) only looks."""
+    (never read first), skipping a seat another build is reading now and one whose read failed less than
+    CARD_READ_RETRY_S ago; a read that fails keeps the old evidence. The peek (`reads` False) only looks."""
     if reads and replies_fn is not None:
         first = wanted[:CARD_SEATS_MAX]
-        with _card_chat_lock:
-            at = {s: (_card_chat.get(_chat_key(data_dir, s)) or {}).get("at") for s in first}
-        stale = [s for s in first if at[s] is None or now - at[s] >= CARD_CHAT_FRESH_S]
-        stale.sort(key=lambda s: -1 if at[s] is None else at[s])    # stable: unread in wanted order, then the oldest
-        for s in stale[:CARD_READS_PER_BUILD]:
-            got = _seat_chat(replies_fn, s, now)
-            if got is not None:
-                _card_chat_note(data_dir, s, got, now)
+        keys = {s: _chat_key(data_dir, s) for s in first}
+        with _card_chat_lock:               # pick and mark in flight in one step: a concurrent build picks others
+            at = {s: (_card_chat.get(keys[s]) or {}).get("at") for s in first}
+            busy = {s for s in first
+                    if keys[s] in _card_inflight and now - _card_inflight[keys[s]][0] < CARD_INFLIGHT_MAX_S}
+            stale = [s for s in first if (at[s] is None or now - at[s] >= CARD_CHAT_FRESH_S) and s not in busy
+                     and _card_retry.get(keys[s], 0) <= now]
+            stale.sort(key=lambda s: -1 if at[s] is None else at[s])    # stable: unread in wanted order, then oldest
+            picked = {}
+            for s in stale[:CARD_READS_PER_BUILD]:
+                _card_seq[0] += 1
+                picked[s] = _card_inflight[keys[s]] = (now, _card_seq[0])
+        try:
+            for s, stamp in picked.items():
+                got = _seat_chat(replies_fn, s, now)
+                if got is not None:
+                    _card_chat_note(data_dir, s, got, now, stamp)
+                    with _card_chat_lock:
+                        _card_retry.pop(keys[s], None)
+                else:
+                    with _card_chat_lock:
+                        _card_retry[keys[s]] = now + CARD_READ_RETRY_S
+                        for k in [k for k, t in _card_retry.items() if t <= now]:
+                            del _card_retry[k]
+        finally:
+            with _card_chat_lock:
+                for s, stamp in picked.items():
+                    if _card_inflight.get(keys[s]) == stamp:
+                        del _card_inflight[keys[s]]
     root = _chat_key(data_dir, "")[0]
     with _card_chat_lock:
         mine = {k[1]: v for k, v in _card_chat.items() if k[0] == root}
@@ -2156,4 +2191,4 @@ def fingerprint(t):
     items = t.get("items") or []
     fold = next((it for it in items if it.get("type") == "card_fold"), None)
     return {"version": TRAY_VERSION, "top_id": items[0]["id"] if items else None, "count": int(t.get("count") or 0),
-            "card_fold": int(((fold or {}).get("more") or {}).get("total") or 0)}
+            "card_fold": int(((fold or {}).get("card_fold") or {}).get("total") or 0)}   # the contract's field (v1.7)
