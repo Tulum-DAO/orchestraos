@@ -84,6 +84,21 @@ def test_another_call_or_recipient_or_tool_is_not_covered():
     assert led.prior(CALL, "send_telegram", {"message": "s"}, ASK_1) is None
 
 
+def test_only_a_send_that_went_out_is_recorded():
+    led = sl.CallSendLedger(now=Clock())
+    args = _msg("pm-project", "")
+    for failed in ("to_agent and subject are required.", "Failed to send message: db locked",
+                   "Blocked: message looks like an internal context summary", ""):
+        assert led.record(CALL, "agent_message", args, ASK_1, failed) is False, failed
+    assert led.record(CALL, "send_telegram", {"message": "x"}, ASK_1,
+                      "Message already handled (dup) — not resent (anti-spam guard).") is False
+    assert led.record(CALL, "gm_command", {"prompt": "x"}, ASK_1,
+                      "Could not reach gm just now (the message store refused it).") is False
+    assert led.record(CALL, "inject_message", {"session_name": "seat", "message": "x"}, ASK_1,
+                      "'seat' is mid-turn: the message is queued and reaches it when this turn ends.") is True
+    assert led.record(CALL, "gm_command", {"prompt": "x"}, ASK_2_FULL, "gm has it; the answer comes to your chat.")
+
+
 def test_a_short_utterance_never_matches_by_prefix():
     assert sl.same_ask("yes", "yes") is True
     assert sl.same_ask("yes", "yes, and also tell the other seat") is False

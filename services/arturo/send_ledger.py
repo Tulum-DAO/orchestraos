@@ -26,7 +26,15 @@ SEND_TOOLS = {
     "gm_command": None,
     "send_telegram": None,
 }
-_NOT_SENT = ("not run", "not sent", "refused", "blocked", "error", "failed", "could not", "no response")
+# What each send tool returns when it WENT OUT (arturo-proxy.py execute_tool). Anything else (refused, missing
+# argument, failed, blocked, "already handled") is not a send and never covers a retry.
+_SENT = {
+    "agent_message": ("message sent to ",),
+    "inject_message": ("message injected into ",),
+    "gm_command": ("gm has it", "gm says", "that question already went to gm"),
+    "send_telegram": ("message sent to the operator on telegram",),
+}
+_QUEUED_INJECT = "is mid-turn: the message is queued"
 
 
 def _norm(text):
@@ -53,9 +61,11 @@ def same_ask(a, b):
     return len(short) >= MIN_CHARS and long_.startswith(short)
 
 
-def went_out(result):
+def went_out(tool, result):
     text = str(result or "").strip().lower()
-    return bool(text) and not text.startswith(_NOT_SENT)
+    if tool == "inject_message" and _QUEUED_INJECT in text and not text.startswith("failed"):
+        return True
+    return text.startswith(_SENT.get(tool, ()))
 
 
 class CallSendLedger:
@@ -87,7 +97,7 @@ class CallSendLedger:
 
     def record(self, call_id, tool, args, utterance, result):
         who = recipient(tool, args)
-        if not call_id or who is None or not _norm(utterance) or not went_out(result):
+        if not call_id or who is None or not _norm(utterance) or not went_out(tool, result):
             return False
         t = self.now()
         with self._lock:
