@@ -81,6 +81,8 @@ def test_http_is_allowed_only_to_this_machine(url):
     ("https://example.com/a b", "whitespace"),
     ("https://example.com/‮x", "control"),
     ("https://example.com/" + "x" * 4090, "4096"),
+    ("https://evil.example.net\\accounts.example.com/x", "backslash"),
+    ("https://accounts.exa\u043cple.com/x", "ASCII"),          # a Cyrillic look-alike letter in the host
     ("", "empty"),
     (None, "empty"),
 ])
@@ -399,7 +401,8 @@ def test_the_gateway_serves_a_cards_link_top_level_in_list_and_detail(env, monke
     plain = env["store"].create(from_agent=SEAT, question="Ship it?", worker_kind="pane")
     st, body = _gw_call(monkeypatch, env, "GET", "/pending-approvals")
     rows = {r["id"]: r for r in body["pending"]}
-    assert rows[rid]["link"] == {"url": LONG, "label": "Open Google sign-in"} and rows[plain]["link"] is None
+    assert rows[rid]["link"] == {"url": LONG, "label": "Open Google sign-in"}
+    assert "link" not in rows[plain]            # absent = null: the list stays byte-identical for a card with none
     st, body = _gw_call(monkeypatch, env, "GET", f"/approvals/{rid}")
     assert st == 200 and body["approval"]["link"] == {"url": LONG, "label": "Open Google sign-in"}
 
@@ -410,7 +413,7 @@ def test_the_gateway_serves_a_forms_link_and_digits_in_menu_secret(env, monkeypa
     st, body = _gw_call(monkeypatch, env, "GET", "/pending-approvals", CAN)
     rows = {r["id"]: r for r in body["pending"]}
     assert rows[rid]["menu"]["secret"]["link"] == {"url": LONG, "label": "Open Google sign-in"}
-    assert rows[rid]["menu"]["secret"]["digits"] is False and rows[rid]["link"] is None
+    assert rows[rid]["menu"]["secret"]["digits"] is False and "link" not in rows[rid]
     assert rows[otp]["menu"]["secret"]["digits"] is True and "link" not in rows[otp]["menu"]["secret"]
     st, body = _gw_call(monkeypatch, env, "GET", f"/approvals/{rid}", CAN)
     assert body["approval"]["menu"]["secret"]["link"]["url"] == LONG and body["approval"]["link"] is None
@@ -430,4 +433,75 @@ def test_the_gateway_drops_a_bad_stored_link_and_still_serves_the_card(env, monk
     st, body = _gw_call(monkeypatch, env, "GET", "/pending-approvals", CAN)
     rows = {r["id"]: r for r in body["pending"]}
     assert "link" not in rows[rid]["menu"]["secret"] and "digits" not in rows[rid]["menu"]["secret"]
-    assert rows[card]["link"] is None
+    assert "link" not in rows[card]
+    assert "link" not in (rows[card]["evidence"] or {})   # the raw stored link never rides out in evidence
+
+
+# ---- r2: review round 1 fixes ------------------------------------------------------------------------------
+
+def test_an_international_host_in_its_xn_form_passes():
+    assert card_link.validate("https://xn--mnchen-3ya.example/x")["url"] == "https://xn--mnchen-3ya.example/x"
+
+
+def test_a_markdown_link_whose_words_are_the_url_loses_the_words():
+    texts, link = card_link.guard_text({"summary": f"Sign in: [{LONG}]({LONG}) then paste the code"}, None)
+    assert link == {"url": LONG, "label": card_link.DEFAULT_LABEL}
+    assert texts["summary"] == "Sign in: (link below) then paste the code"
+    assert not card_link.has_long_url(texts["summary"])
+
+
+def test_a_second_long_url_in_markdown_words_is_refused():
+    with pytest.raises(card_link.LinkError, match="2 long URLs"):
+        card_link.guard_text({"summary": f"[{OTHER_LONG}]({LONG})"}, None)
+    with pytest.raises(card_link.LinkError, match="not the card's link"):
+        card_link.guard_text({"summary": f"[{OTHER_LONG}]({LONG})"}, {"url": LONG, "label": "Open"})
+
+
+def test_a_long_url_as_the_words_of_a_short_link_is_still_taken_out():
+    texts, link = card_link.guard_text({"summary": f"see [{LONG}]({SHORT})"}, None)
+    assert link["url"] == LONG and not card_link.has_long_url(texts["summary"])
+
+
+def test_has_long_url_does_not_count_trailing_punctuation():
+    url = "https://example.com/" + "x" * (card_link.LONG_URL - len("https://example.com/"))
+    assert len(url) == card_link.LONG_URL
+    assert not card_link.has_long_url(f"open {url}.")
+    assert card_link.has_long_url(f"open {url}x.")
+
+
+def test_strip_evidence_keeps_the_shape_and_drops_only_link():
+    link = {"url": LONG, "label": "Open"}
+    assert card_link.strip_evidence({"send": "x", "link": link}) == {"send": "x"}
+    assert json.loads(card_link.strip_evidence(json.dumps({"send": "x", "link": link}))) == {"send": "x"}
+    assert card_link.strip_evidence({"link": link}) is None
+    assert card_link.strip_evidence('{"send": "x"}') == '{"send": "x"}'
+    assert card_link.strip_evidence(None) is None and card_link.strip_evidence("not json") == "not json"
+
+
+def test_the_feeds_never_serve_the_raw_link_inside_evidence(env, monkeypatch):
+    import approval as A
+    rid = env["store"].create(from_agent=SEAT, question="Connect?", worker_kind="pane",
+                              evidence={"send": "hello", "link": {"url": LONG, "label": "Open Google sign-in"}})
+    feed = A._feed_row(env["store"].get(rid))
+    assert json.loads(feed["evidence"]) == {"send": "hello"} and feed["link"]["url"] == LONG
+    st, body = _gw_call(monkeypatch, env, "GET", "/pending-approvals")
+    row = next(r for r in body["pending"] if r["id"] == rid)
+    assert row["evidence"] == {"send": "hello"} and row["link"]["url"] == LONG
+    st, body = _gw_call(monkeypatch, env, "GET", f"/approvals/{rid}")
+    assert body["approval"]["evidence"] == {"send": "hello"}
+
+
+def test_a_hand_written_digits_true_is_served_only_on_an_otp_form(env, monkeypatch):
+    import approval as A
+    rid = _form(env)                                        # kind code
+    menu = json.loads(env["store"].get(rid)["menu"])
+    menu["secret"]["digits"] = True
+    con = sqlite3.connect(env["db"])
+    con.execute("UPDATE approval_requests SET menu=? WHERE id=?", (json.dumps(menu), rid))
+    con.commit()
+    con.close()
+    assert A._feed_row(env["store"].get(rid))["menu"]["secret"]["digits"] is False
+    st, body = _gw_call(monkeypatch, env, "GET", "/pending-approvals", CAN)
+    assert next(r for r in body["pending"] if r["id"] == rid)["menu"]["secret"]["digits"] is False
+    otp = _form(env, name="SMS_CODE", kind="otp")
+    assert A._feed_row(env["store"].get(otp))["menu"]["secret"]["digits"] is True

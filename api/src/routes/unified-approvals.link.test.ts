@@ -30,9 +30,23 @@ test('a card link rides out as exactly {url, label}', () => {
 test('no link, or a malformed one, is null', () => {
   assert.equal(normalizeCanonical(row()).link, null);
   assert.equal(normalizeCanonical(row({ link: null })).link, null);
-  for (const bad of [{ url: 5, label: 'x' }, { url: URL }, 'x', { url: 'javascript:alert(1)', label: 'x' }]) {
+  for (const bad of [{ url: 5, label: 'x' }, 'x', { url: 'javascript:alert(1)', label: 'x' }]) {
     assert.equal(cardLink(bad), null, JSON.stringify(bad));
   }
+  // no label is the default label, as scripts/card_link.py serves it
+  assert.deepEqual(cardLink({ url: URL }), { url: URL, label: 'Open link' });
+});
+
+test('the raw evidence.link never rides out in evidence: only the checked top-level link', () => {
+  const out = normalizeCanonical(row({ evidence: JSON.stringify({ send: 'hi', link: { url: URL, label: 'Open' } }),
+    link: { url: URL, label: 'Open' } }));
+  assert.deepEqual(out.evidence, { send: 'hi' });
+  assert.ok(!('evidence' in normalizeCanonical(row({ evidence: JSON.stringify({ link: { url: URL, label: 'x' } }) }))));
+});
+
+test("a hand-written digits true on a code form is served false", () => {
+  const menu = { secret: { name: 'GMAIL_CODE', kind: 'code', digits: true } };
+  assert.equal((normalizeCanonical(row({ kind: 'secret_form', menu })).menu as any).secret.digits, false);
 });
 
 test("a secure form's link stays in menu.secret.link and its top-level link is null", () => {

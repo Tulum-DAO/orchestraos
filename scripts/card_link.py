@@ -47,8 +47,8 @@ def _has_control(s: str) -> bool:
 
 def validate(url, label=None) -> dict:
     """{"url", "label"} ready to store, or LinkError. https only (http only to this machine: localhost, 127.0.0.1,
-    ::1), at most MAX_URL characters, a host, no user:password@ part (it can make one site read as another), no
-    whitespace or control characters. The label: at most MAX_LABEL characters on one line, not itself a URL;
+    ::1), at most MAX_URL characters, a plain-ASCII host (no look-alike letters), no user:password@ part (it can
+    make one site read as another), no whitespace, control characters or backslash. The label: at most MAX_LABEL characters on one line, not itself a URL;
     DEFAULT_LABEL when empty."""
     if not isinstance(url, str) or not url.strip():
         raise LinkError("link url is empty")
@@ -57,6 +57,8 @@ def validate(url, label=None) -> dict:
         raise LinkError(f"link url is {len(url)} characters; at most {MAX_URL}")
     if any(ch.isspace() for ch in url) or _has_control(url):
         raise LinkError("link url has whitespace or control characters")
+    if "\\" in url:                    # a browser reads \ as /: https://evil.example\accounts.google.com opens evil
+        raise LinkError("link url has a backslash")
     try:
         parts = urlsplit(url)
         host = (parts.hostname or "").lower()
@@ -68,6 +70,8 @@ def validate(url, label=None) -> dict:
         raise LinkError(f"link url must be https, not {scheme or 'no scheme'}")
     if not host:
         raise LinkError("link url has no host")
+    if not parts.netloc.isascii():      # the host is the operator's safety check: no look-alike letters
+        raise LinkError("link url host must be plain ASCII (write an international name in its xn-- form)")
     if parts.username is not None or parts.password is not None or "@" in parts.netloc:
         raise LinkError("link url carries a user or password before the host (user@host): refused")
     if scheme == "http" and host not in LOCAL_HOSTS:
@@ -108,6 +112,19 @@ def _json_obj(v):
     return v if isinstance(v, dict) else None
 
 
+def strip_evidence(ev):
+    """A row's evidence as served, without `link`: the card's link rides out only as the checked top-level `link`,
+    never raw inside evidence. Same shape in as out (a JSON string stays a string, a dict a dict); an evidence that
+    held only a link is served as None."""
+    d = _json_obj(ev)
+    if d is None or "link" not in d:
+        return ev
+    d = {k: v for k, v in d.items() if k != "link"}
+    if not d:
+        return None
+    return json.dumps(d) if isinstance(ev, str) else d
+
+
 def row_link(row) -> dict | None:
     """The top-level `link` a card row is served with: evidence.link through served(). None for a secure form (its
     link is menu.secret.link) and for a row with none."""
@@ -118,16 +135,23 @@ def row_link(row) -> dict | None:
 
 
 def clean_menu(menu):
-    """A parsed menu with menu.secret.link replaced by its served() form, or dropped when it fails it. Any other
-    menu passes through untouched."""
-    if not isinstance(menu, dict) or not isinstance(menu.get("secret"), dict) or "link" not in menu["secret"]:
+    """A parsed menu with menu.secret.link replaced by its served() form, or dropped when it fails it, and
+    menu.secret.digits true only on an otp form (dropped when it is not a bool). Any other menu passes through
+    untouched."""
+    if not isinstance(menu, dict) or not isinstance(menu.get("secret"), dict):
         return menu
     spec = dict(menu["secret"])
-    good = served(spec.get("link"))
-    if good is None:
-        spec.pop("link", None)
-    else:
-        spec["link"] = good
+    if "link" in spec:
+        good = served(spec.get("link"))
+        if good is None:
+            spec.pop("link", None)
+        else:
+            spec["link"] = good
+    if "digits" in spec:
+        if isinstance(spec["digits"], bool):
+            spec["digits"] = spec["digits"] and spec.get("kind") == "otp"
+        else:
+            spec.pop("digits")
     return {**menu, "secret": spec}
 
 
@@ -165,6 +189,11 @@ def guard_text(texts: dict, link: dict | None, field_names: dict | None = None) 
         for m in _PROSE_URL.finditer(text):
             if m.group("md_url"):
                 u, words = m.group("md_url"), m.group("md_text")
+                # [https://long…](https://long…): the words are a URL too, and it stays in the prose unless counted
+                for w in re.finditer(_URL, words or ""):
+                    wu = _clean_bare(w.group(0))[0]
+                    if len(wu) > LONG_URL:
+                        found.append((wu, None))
             elif m.group("auto_url"):
                 u, words = m.group("auto_url"), None
             else:
@@ -202,9 +231,10 @@ def guard_text(texts: dict, link: dict | None, field_names: dict | None = None) 
 
     def repl(m: re.Match) -> str:
         if m.group("md_url"):
-            if m.group("md_url") not in long_urls:
+            text = m.group("md_text") or ""
+            if m.group("md_url") not in long_urls and not _long_in(text):
                 return m.group(0)
-            words = " ".join((m.group("md_text") or "").split())
+            words = "" if "://" in text else " ".join(text.split())   # a URL as the words never stays
             return f"{words} {PLACEHOLDER}" if words else PLACEHOLDER
         if m.group("auto_url"):
             return PLACEHOLDER if m.group("auto_url") in long_urls else m.group(0)
@@ -215,8 +245,11 @@ def guard_text(texts: dict, link: dict | None, field_names: dict | None = None) 
     return out, link
 
 
+def _long_in(text: str) -> bool:
+    return any(len(_clean_bare(m.group(0))[0]) > LONG_URL for m in re.finditer(_URL, text))
+
+
 def has_long_url(text) -> bool:
-    """True when `text` still holds a URL longer than LONG_URL (the tests' check that none reached the prose)."""
-    if not isinstance(text, str):
-        return False
-    return any(len(m.group(0)) > LONG_URL for m in re.finditer(_URL, text))
+    """True when `text` still holds a URL longer than LONG_URL, trailing prose punctuation not counted (the tests'
+    check that none reached the prose; the same measure as the guard)."""
+    return isinstance(text, str) and _long_in(text)

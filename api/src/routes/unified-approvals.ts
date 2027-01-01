@@ -32,11 +32,11 @@ import {
   answerRefusalStatus,
   readCanonicalHistory,
   type CanonicalRow,
-  type CardLink,
   type CanonicalHistoryRow,
   type HistoryQuery,
   type AnswerResult,
 } from './_canonical-approvals.js';
+import { servedLink, evidenceWithoutLink, cleanSecretMenu, type CardLink } from '../lib/cardLink.js';
 import { decideByText, decideByAt } from '../lib/decide-by.js';
 import { principal, installRole, type InstallRole, type Principal } from '../lib/principal.js';
 import { dismissCard, defaultDismissDeps, type DismissFields } from '../lib/approval-dismiss.js';
@@ -326,11 +326,10 @@ function normalizeProposal(p: any): UnifiedApproval {
  * poll (resolve-everywhere). Identity fields (provider/seat_id/...) are
  * provenance only and never change the card shape.
  */
-/** A card's link exactly as {url, label} strings, or null: nothing else rides out on it. */
+/** A card's link exactly as {url, label}, checked again (lib/cardLink: the rules of scripts/card_link.py), or null:
+ *  nothing else rides out on it. */
 export function cardLink(v: unknown): CardLink | null {
-  if (!v || typeof v !== 'object') return null;
-  const { url, label } = v as Record<string, unknown>;
-  return typeof url === 'string' && typeof label === 'string' && /^https?:\/\//i.test(url) ? { url, label } : null;
+  return servedLink(v);
 }
 
 export function normalizeCanonical(r: CanonicalRow): UnifiedApproval {
@@ -348,7 +347,8 @@ export function normalizeCanonical(r: CanonicalRow): UnifiedApproval {
   if (typeof r.evidence === 'string' && r.evidence) {
     try {
       const parsed = JSON.parse(r.evidence);
-      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) evidence = parsed;
+      // evidence.link rides out only as the checked top-level `link`, never raw in here.
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) evidence = evidenceWithoutLink(parsed);
     } catch {
       /* not JSON: omitted */
     }
@@ -371,7 +371,7 @@ export function normalizeCanonical(r: CanonicalRow): UnifiedApproval {
     source: 'agent_request',
     // Additive pass-through (gm-mine-menu-card seam 1) — see UnifiedApproval.
     kind: r.kind ?? null,
-    menu: r.menu ?? null,
+    menu: (cleanSecretMenu(r.menu ?? null) as CanonicalRow['menu']) ?? null,
     options: r.options ?? null,
     agent_id: r.from_agent || null,
     // A terminal menu bridged into a card has a `menu:<session>:…` key: the dashboard keeps it to a pick OR words.
@@ -1025,12 +1025,15 @@ router.get('/:id/card', async (req: Request, res: Response) => {
     const { cardLookup, snoozedUntilSelect } = await import('./agents.js');
     // A snoozed task opened from a reference must say so (and offer no second Snooze), as in the chat.
     const snoozed = snoozedUntilSelect(tasksDb);
+    // evidence (for the card's link) only when the column exists: a missing column empties the whole SELECT.
+    const evidenceCol = (tasksDb(`SELECT name FROM pragma_table_info('approval_requests')`) as { name: string }[])
+      .some((c) => c.name === 'evidence') ? ', evidence' : '';
     // A short id: GLOB on its literal head walks the id index; the head is hex, so it holds no GLOB metacharacters.
     const short = SHORT_CARD_ID.test(id);
     let rows = tasksDb(
       `SELECT id, from_agent, kind, status, question, summary, options, menu, risk_level, reversibility, answer,
               answer_text, option_n, answered_by, answer_surface, answer_device, created_at, answered_at,
-              expires_at, retired_at, superseded_by, resumed_at, op_key, origin${snoozed}
+              expires_at, retired_at, superseded_by, resumed_at, op_key, origin${evidenceCol}${snoozed}
          FROM approval_requests WHERE ${short ? `id GLOB ? ORDER BY id LIMIT ${SHORT_ID_MAX_IDS + 1}` : 'id = ? LIMIT 1'}`,
       [short ? `${id}_*` : id]) as any[];
     // A scoped caller passed the scope check on the ONE pending card in its scope with this head (pendingAgentOf);

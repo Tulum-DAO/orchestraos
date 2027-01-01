@@ -42,6 +42,7 @@ import { agentCallGoesToSeat, agentCallSwitch, liveEngine, writeAgentCallSwitch 
 import { recordSettingChange } from '../lib/settingsLog.js';
 import { headlessStep, stepFromProbe, streamStep } from '../services/live-step.js';
 import { previews } from '../services/last-preview.js';
+import { rowLink, cleanSecretMenu } from '../lib/cardLink.js';
 
 function macSshTarget(): string {
   const cfg = loadConfig();
@@ -1726,9 +1727,11 @@ router.get('/:id/decisions', async (req: Request, res: Response) => {
       let menu: unknown = null;
       try { options = JSON.parse(r.options || '[]'); } catch { options = []; }
       try { menu = r.menu ? JSON.parse(r.menu) : null; } catch { menu = null; }
+      menu = cleanSecretMenu(menu);
       const { evidence, ...row } = r;
       const reopened = reopenedFromSurface(evidence);
-      return { ...row, options, menu, state: decisionStatus(r, now), delivery: decisionDelivery(r),
+      // The card's one button {url, label} or null, checked here too: this feed reads the ledger directly.
+      return { ...row, options, menu, link: rowLink(r), state: decisionStatus(r, now), delivery: decisionDelivery(r),
                ...(reopened ? { reopened_from_surface: reopened } : {}) };
     });
     let answered: any[] = [];
@@ -1771,10 +1774,12 @@ export function cardLookup(row: any, now = Date.now()): any {
   try { options = JSON.parse(row.options || '[]'); } catch { options = []; }
   try { menu = row.menu ? JSON.parse(row.menu) : null; } catch { menu = null; }
   const batch = row.answer === 'batch' ? menuBatchRecords([row])[0] ?? null : null;
-  const { op_key: opKey, origin, ...rest } = row;
+  // The raw evidence never leaves the server: only the card's checked button {url, label} (or null) rides out.
+  const { op_key: opKey, origin, evidence: _evidence, ...rest } = row;
   // op_key is the id the live pending_menu carries too (gateway /agent-screen), so a chip's card pairs with it by id.
   return {
-    ...rest, op_key: opKey ?? null, options, menu, state: decisionStatus(row, now), delivery: decisionDelivery(row),
+    ...rest, op_key: opKey ?? null, options, menu: cleanSecretMenu(menu), link: rowLink(row),
+    state: decisionStatus(row, now), delivery: decisionDelivery(row),
     terminal: /^menu:/.test(String(opKey || '')) || origin === 'menu_bridge', batch,
   };
 }

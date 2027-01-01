@@ -144,7 +144,7 @@ def test_an_app_that_can_answer_gets_the_card_with_its_spec(env):
     assert row["kind"] == "secret_form" and row["question"] == "Sign in to GoHighLevel"
     assert row["menu"] == {"secret": {k: spec[k] for k in ("name", "kind", "fields", "purpose", "seat", "expires_at",
                                                            "digits")}}
-    assert row["menu"]["secret"]["digits"] is False and row["link"] is None
+    assert row["menu"]["secret"]["digits"] is False and "link" not in row   # a form's link is menu.secret.link
 
 
 def test_the_served_spec_is_rebuilt_from_known_keys_only(env):

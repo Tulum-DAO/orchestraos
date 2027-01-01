@@ -17,12 +17,14 @@ to something".
 
 | Key | Type | Rule |
 |---|---|---|
-| `url` | string | `https://` with a host; `http://` only for `localhost`, `127.0.0.1` or `::1`. At most 4096 characters. No whitespace or control characters. No `user:password@` before the host (refused: it can make one site read as another). |
+| `url` | string | `https://` with a host; `http://` only for `localhost`, `127.0.0.1` or `::1`. At most 4096 characters. No whitespace, control characters or backslash (a browser reads `\` as `/`). A plain-ASCII host: an international name is written in its `xn--` form, so the host a client shows can not use look-alike letters. No `user:password@` before the host (refused: it can make one site read as another). |
 | `label` | string | The button's words, one line, at most 60 characters, never a URL. `"Open link"` when the author gave none. |
 
 Every value a client receives has both keys as strings and has passed these rules on the server twice: when the card
-is written (scripts/card_link.py `validate`) and when it is served (`served`). A stored link that fails them (a
-hand-written row) is served as absent, never as a bad link, and never blanks the list.
+is written (scripts/card_link.py `validate`) and when it is served (`served`; the API's own reads of the ledger use
+api/src/lib/cardLink.ts, the same rules). A stored link that fails them (a hand-written row) is served as absent,
+never as a bad link, and never blanks the list. The top-level `link` is the only place a card's link rides out: a
+served `evidence` object never carries `link`.
 
 Clients: draw one button with `label` that opens `url` in the system browser (never an in-app web view for a sign-in
 page). Long-press / a copy affordance copies `url`. Show the URL's host next to or under the button, so the operator
@@ -32,7 +34,7 @@ sees where it goes.
 
 | Card | Path | Served by |
 |---|---|---|
-| Any approval card (approve/deny, menu, reply card) | top-level **`link`** on the card row: `{url, label}` or `null` | gateway `GET /pending-approvals`, `GET /approvals/{id}`, `GET /history`, `GET /attention` (the waiting item's `card`); API `GET /api/unified-approvals` (and history), legacy `GET /api/approvals`; `approval.py pending --json` / `history --json` |
+| Any approval card (approve/deny, menu, reply card) | top-level **`link`** on the card row: `{url, label}`, or `null` / absent when it has none | gateway `GET /pending-approvals` (absent when none: that list stays byte-identical for the installed apps), `GET /approvals/{id}`, `GET /history`, `GET /attention` (the waiting item's `card`); API `GET /api/approvals/unified` (and history, and `/api/approvals/unified/{id}/card`), `GET /api/agents/{seat}/decisions`, legacy `GET /api/approvals`; `approval.py pending --json` / `history --json` |
 | Secure form (`kind: "secret_form"`) | **`menu.secret.link`**: `{url, label}`, absent when the form has none | the same routes (the gateway only to a client that sends `X-Client-Capabilities: secret_form`) |
 
 A secure form's top-level `link` is always `null`: its link is `menu.secret.link`, so a client never draws two
@@ -42,7 +44,7 @@ Storage (for server code only): a card keeps it at `evidence.link`; a secure for
 
 ## `menu.secret.digits`
 
-`menu.secret.digits`: `true | false`. `true` only for kind `otp` (a digits-only one-time code: open the number pad);
+`menu.secret.digits`: `true | false`. `true` only for kind `otp` (the server serves `false` for a hand-written `true` on any other kind) (a digits-only one-time code: open the number pad);
 `false` for `code` and every other kind (open the full keyboard, allow paste). Absent on a form filed before this
 change: unknown, so a client falls back to its own rule for the kind. Every secure form filed from now on carries it.
 
@@ -77,8 +79,13 @@ The authoring guard (card_link.guard_text): a URL longer than 60 characters in a
 - is refused (exit 2, `bad link: ...`; secret_request.py `REFUSED: bad_link: ...`) when it is a second, different
   long URL, or a long URL that fails the rules above (an http URL to another host).
 
-So no raw URL longer than 60 characters reaches a card's text. Shorter URLs stay in the text as written. One
-exception: a reply card's summary (`--send-payload`) opens with the exact text the person signs, so it is left as
+A markdown link whose words are themselves a URL (`[https://…](https://…)`) loses the words: the text says `(link
+below)`, and a long URL in the words counts as a URL of its own (a second, different one is refused).
+
+So no raw URL longer than 60 characters reaches the text of a card filed by `approval.py request` or a secure form.
+Shorter URLs stay in the text as written. Not guarded yet (follow-up): `approval.py complete`, `human-task`,
+`questionnaire`, `repush --title`, and the labels and descriptions of `--menu-json` options; none of them takes
+`--link-url`. A reply card's summary (`--send-payload`) opens with the exact text the person signs, so it is left as
 written; its question is still guarded.
 
 A secure form asked again with a different link (a fresh sign-in URL) withdraws the open form and files a new one.

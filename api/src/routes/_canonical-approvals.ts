@@ -26,6 +26,7 @@ import { createHash } from 'crypto';
 import Database from 'better-sqlite3';
 import { loadConfig } from '../lib/config.js';
 import { CODE_ROOT } from '../lib/codeRoot.js';
+import type { CardLink } from '../lib/cardLink.js';
 
 const ORCHESTRA = process.env.ORCHESTRA_DIR || loadConfig().dataDir;
 const SCRIPTS = process.env.ORCHESTRA_SCRIPTS_DIR || join(CODE_ROOT, 'scripts');   // code, not data (lib/codeRoot.ts)
@@ -66,8 +67,8 @@ export interface CanonicalRow {
   link?: CardLink | null;
 }
 
-/** A button on a card: open `url`, labelled `label`. */
-export interface CardLink { url: string; label: string }
+/** A button on a card: open `url`, labelled `label` (checked by lib/cardLink). */
+export type { CardLink };
 
 export interface AnswerResult {
   ok: boolean;

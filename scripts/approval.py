@@ -318,8 +318,8 @@ def _feed_row(r):
             # A waiting card whose last tap was not sent, in plain words (additive; None otherwise).
             "not_sent": r.get("resume_error") if r.get("status") == "pending" else None,
             # The evidence JSON as stored (additive): the web reads evidence.action (the outward-action
-            # state) from the same column the phone and watch already decode.
-            "evidence": r.get("evidence"),
+            # state) from the same column the phone and watch already decode; never its raw `link`.
+            "evidence": card_link.strip_evidence(r.get("evidence")),
             # The card's one button {url, label} (card_link; additive, None when it has none). A secure form's
             # link is menu.secret.link instead.
             "link": card_link.row_link(r)}
