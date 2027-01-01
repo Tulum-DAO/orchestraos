@@ -1416,7 +1416,7 @@ def decide_by(summary, now=None, tz="UTC"):
         if ap:
             if not 1 <= hour <= 12:
                 return None
-            hour = hour % 12 + (12 if ap == "pm" else 0)
+            hour = hour % 12 + (12 if ap.startswith("p") else 0)   # a.m./p.m. clock, not a role check
         z = _zone(tz)
         years = [int(g.group("y"))] if g.group("y") else [_dt.datetime.fromtimestamp(now, z).year + k for k in (-1, 0, 1)]
         best = None
