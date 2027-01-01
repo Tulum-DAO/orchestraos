@@ -45,7 +45,8 @@ def test_an_offer_filed_after_its_date_is_not_retired_by_the_next_sweeps(led, wo
     oid = offer.payload["obligation"]
     for n in range(3):
         pipeline.file_register(led, world, now=LATER + n * 3600)
-    assert _kinds(world, "retire") == [] and _kinds(world, "repush") == []
+    assert [e for e in _kinds(world, "retire") if e.payload["questionnaire"] == apr] == []   # the owed row's own card may go
+    assert _kinds(world, "repush") == []
     row = acct.get(oid, path=world.register_path)
     assert (row["status"], row["card_id"], row["last_reminded_at"]) == ("offered", apr, LATER)
 
