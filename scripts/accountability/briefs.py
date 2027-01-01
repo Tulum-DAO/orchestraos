@@ -66,6 +66,15 @@ CREATE TABLE IF NOT EXISTS person_row_class (
   source        TEXT NOT NULL,
   at            INTEGER NOT NULL
 );
+-- A nudge Shaw could send about an overdue owed row (postcall nudge.py); shown as "draft ready", never sent.
+CREATE TABLE IF NOT EXISTS nudge_draft (
+  obligation_id  TEXT PRIMARY KEY,
+  text           TEXT,
+  source         TEXT NOT NULL,
+  prompt_version TEXT,
+  attempts       INTEGER NOT NULL DEFAULT 0,
+  at             INTEGER NOT NULL
+);
 """
 
 ONLY_YOU_Q = {"only_you": {
@@ -165,9 +174,11 @@ STATE_BONUS = {"ready": 4, "prep": 3, "needs_you": 1, "needs_owner": 0, "parked"
 
 def build(key: str, rows: List[Dict[str, Any]], *, now: int, evidence: Dict[str, List[Dict[str, Any]]],
           only_you: Dict[str, int], meetings: List[Dict[str, Any]], people_ids: Dict[str, str],
-          done_7d: int = 0, third_party: Optional[set] = None, role: Optional[str] = None) -> Dict[str, Any]:
-    """One brief from the person's live rows (already joined with stakes)."""
+          done_7d: int = 0, third_party: Optional[set] = None, role: Optional[str] = None,
+          drafts: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
+    """One brief from the person's live rows (already joined with stakes). `drafts`: nudge text by row id."""
     third_party = third_party or set()
+    drafts = drafts or {}
     live = [r for r in rows if r["status"] in LIVE and not r.get("fyi")]
     names = [r["person"] for r in live if r["id"] not in third_party] or [_title_key(key)]
     display = max(names, key=lambda n: (len(n.split()), len(n)))
@@ -211,6 +222,8 @@ def build(key: str, rows: List[Dict[str, Any]], *, now: int, evidence: Dict[str,
               "when": _when(r.get("due_at"), now, r.get("due_source"))}
         if r["id"] in third_party:
             it["third_party"] = r["person"]       # "someone Dana mentioned"
+        if r["direction"] == "owed" and r["status"] == "open" and drafts.get(r["id"]):
+            it["draft"] = drafts[r["id"]]         # "draft ready": a nudge he can send himself
         return it
 
     events = []
@@ -394,6 +407,7 @@ def refresh(now: Optional[int] = None, path: Optional[str] = None, *, keys: Opti
         for r in con.execute(q):
             by_key.setdefault(r["person_key"], []).append(dict(r))
         only_you = dict(con.execute("SELECT obligation_id, only_you FROM person_row_class").fetchall())
+        drafts = dict(con.execute("SELECT obligation_id, text FROM nudge_draft WHERE text IS NOT NULL").fetchall())
         for k in [k for k in by_key if persons.unattributed(k)]:
             mine = [r for r in by_key[k] if _owner_row(r, only_you)]
             if mine:
@@ -422,13 +436,13 @@ def refresh(now: Optional[int] = None, path: Optional[str] = None, *, keys: Opti
                 ev_counts = {r["id"]: len(ev_all.get(r["id"], [])) for r in recent_rows}
                 fp = _fingerprint(recent_rows, ev_counts, only_you, f"{day}:{now // 3600}",
                                   [roles.get(key), sorted(placed & {r["id"] for r in recent_rows}), ids.get(key),
-                                   meet_sig])
+                                   meet_sig, sorted((r["id"], drafts[r["id"]]) for r in recent_rows if r["id"] in drafts)])
                 if not force and old.get(key) == fp:
                     out["unchanged"] += 1
                     continue
                 done_7d = sum(1 for r in rows if r["status"] == "done" and r["updated_at"] >= now - DONE_WINDOW_S)
                 b = build(key, recent_rows, now=now, evidence=ev_all, only_you=only_you, meetings=meetings,
-                          people_ids=ids, done_7d=done_7d, third_party=placed, role=roles.get(key))
+                          people_ids=ids, done_7d=done_7d, third_party=placed, role=roles.get(key), drafts=drafts)
                 if key == OWNER_KEY:
                     b["display_name"] = OWNER_DISPLAY
                 con.execute(

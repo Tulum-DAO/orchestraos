@@ -714,8 +714,9 @@ class Ledger:
             else:
                 self._set_effect(eff.effect_id, "confirmed", found)
             return
-        if eff.kind == "repush":
-            # A reminder never re-pushes a card (gm msg_cfa1b79f): one still open from before never goes out.
+        if eff.kind in ("repush", "remind"):
+            # A reminder never re-pushes a card (gm msg_cfa1b79f) and an owed row never gets one (gm msg_d65b9593):
+            # one still open from before never goes out.
             self._set_effect(eff.effect_id, "obsolete")
             return
         if eff.kind in self.defer_kinds:

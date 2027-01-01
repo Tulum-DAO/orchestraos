@@ -6,7 +6,7 @@ first card. All data is synthetic."""
 import pytest
 
 from accountability import ledger as acct
-from postcall import pipeline
+from postcall import nudge, pipeline
 
 from .test_register_repush import DAY, RepushWorld, _repushes, clock  # noqa: F401
 from .test_register_switch import NOW, _process, _two_items, led, register_mode  # noqa: F401
@@ -22,24 +22,26 @@ def _owed(world):
 
 
 def _carded_owed(led, world, monkeypatch, at=NOW, **call):
-    """The owed row's first overdue reminder is its one card."""
+    """The owed row on a reminder card filed before gm msg_d65b9593 (no reminder card since)."""
+    from .test_register_switch import planted_reminder
     _process(led, world, _two_items(), monkeypatch, **call)
-    pipeline.file_register(led, world, now=at)
+    planted_reminder(led, world, _owed(world)["id"], at=at)
     row = _owed(world)
     assert row["card_id"] and row["status"] == "offered"
     return row
 
 
-def test_the_cap_never_stops_a_new_row_getting_its_first_card(led, world, monkeypatch):
+def test_a_new_overdue_owed_row_gets_a_nudge_draft_and_never_a_card(led, world, monkeypatch):
     _carded_owed(led, world, monkeypatch)
     for n in range(1, 4):
         pipeline.file_register(led, world, now=NOW + n * (3 * DAY + 60))
     later = NOW + 10 * DAY
-    acct.record(person="Lee Park", what="Lee sends the venue shortlist", direction="owed", source="postcall",
-                source_ref="pocket:c9#1", ts=later - 3 * DAY, by_when="2026-12-10", path=world.register_path)
+    oid = acct.record(person="Lee Park", what="Lee sends the venue shortlist", direction="owed", source="postcall",
+                      source_ref="pocket:c9#1", ts=later - 3 * DAY, by_when="2026-12-10",
+                      path=world.register_path)["id"]
     pipeline.file_register(led, world, now=later)
-    fresh = [e for e in world.sent if e.kind == "remind" and "venue shortlist" in e.payload["question"]]
-    assert len(fresh) == 1
+    assert [e for e in world.sent if e.kind == "remind" and e.payload["obligation"] == oid] == []
+    assert nudge.get(acct, world.register_path, oid)["text"]
 
 
 def _finished_twin(world, row, status="delivered"):
@@ -103,9 +105,9 @@ def test_a_row_closed_as_a_twin_never_closes_a_later_one(led, world, monkeypatch
     last = row(26, "pocket:c#1", "2026-11-28")        # 11-27: 26 days after the finished one
     pipeline.file_register(led, world, now=NOW)
     assert acct.get(middle, path=world.register_path)["status"] == "done"
-    assert acct.get(last, path=world.register_path)["status"] == "offered"     # its own reminder card
-    assert [e.payload["obligation"] for e in world.sent if e.kind == "remind"
-            and e.payload["obligation"] == last] == [last]
+    assert acct.get(last, path=world.register_path)["status"] == "open"        # its own brief line, no card
+    assert [e for e in world.sent if e.kind == "remind"] == []
+    assert nudge.get(acct, world.register_path, last)["text"]
 
 
 def test_a_by_when_that_is_not_a_real_date_never_stops_the_sweep(led, world, monkeypatch):
