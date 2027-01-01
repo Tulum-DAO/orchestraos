@@ -1996,8 +1996,10 @@ TOOLS = [
                     },
                     "category": {
                         "type": "string",
-                        "enum": ["people", "projects", "priorities", "agents"],
-                        "description": "Optional category to narrow search. Omit to search all.",
+                        "enum": ["people", "projects", "priorities", "agents", "notes", "decisions"],
+                        "description": "Optional category to narrow search. Omit to search all. 'decisions' = every "
+                                       "pending decision (your prompt lists only some); 'notes' = every note you saved "
+                                       "(query filters them).",
                     },
                 },
                 "required": ["query"],
@@ -5528,6 +5530,10 @@ def _execute_tool_raw(name, args, user_turns=None):
     if name == "knowledge":
         query = args.get("query", "")
         category = args.get("category")
+        if category == "notes":
+            return _knowledge_notes(query)         # every saved note (a voice prompt lists only some)
+        if category == "decisions":
+            return _knowledge_decisions()          # every pending decision (a voice prompt lists 10)
         return _knowledge_lookup(query, category)
 
     if name == "read_screen_context":
@@ -6568,6 +6574,62 @@ def _brain_identity_line():
     return _brain.identity_line(d, default_model=_default_models().get(provider or ""))
 
 
+_RULE_NOTE_CATEGORIES_EXCLUDED = ("project", "fact")     # every other category is a rule: always in the prompt
+
+
+def _voice_notes_cap():
+    """Chars of saved notes in a voice turn's prompt (ARTURO_VOICE_NOTES_MAX, default 4000; 0 = all)."""
+    try:
+        n = int(os.environ.get("ARTURO_VOICE_NOTES_MAX", "4000"))
+    except ValueError:
+        n = 4000
+    return n if n > 0 else None
+
+
+def _voice_note_lines(notes, cap=None):
+    """(lines, how many left out). cap None: every note, as before. A cap keeps EVERY rule (behavior, preference,
+    anything not a project/fact note) and then the newest project/fact notes that still fit; 57 notes were 12.8K chars
+    of every voice prompt (2027-01-01). The rest stay one knowledge(category='notes') call away."""
+    def line(n):
+        return f"  [{n.get('category', '')}] {n.get('note', '')}"
+    notes = [n for n in notes if isinstance(n, dict)]
+    if cap is None:
+        return [line(n) for n in notes], 0
+    keep = {i for i, n in enumerate(notes) if n.get("category") not in _RULE_NOTE_CATEGORIES_EXCLUDED}
+    used = sum(len(line(notes[i])) + 1 for i in keep)
+    for i in range(len(notes) - 1, -1, -1):                 # newest facts first
+        if i in keep:
+            continue
+        size = len(line(notes[i])) + 1
+        if used + size > cap:
+            continue
+        keep.add(i)
+        used += size
+    return [line(n) for i, n in enumerate(notes) if i in keep], len(notes) - len(keep)
+
+
+def _delib_mod():
+    from services.arturo import deliberation
+    return deliberation
+
+
+def _knowledge_notes(query):
+    q = (query or "").strip().lower()
+    notes = [n for n in (load_voice_memory().get("notes") or []) if isinstance(n, dict)]
+    lines = [f"[{n.get('category', '')}] {n.get('note', '')}" for n in notes
+             if not q or q in str(n.get("note", "")).lower() or q == str(n.get("category", "")).lower()]
+    return "\n".join(lines) if lines else f"No saved notes match '{query}'."
+
+
+def _knowledge_decisions():
+    from services.arturo import surface as _surface
+    try:
+        blob = _delib_mod().deliberation_context(lambda path: _surface._gw_get(path, timeout=3))
+    except Exception as e:  # noqa: BLE001
+        return f"Couldn't read the pending decisions just now ({type(e).__name__})."
+    return blob or "No decisions are pending."
+
+
 def _voice_decisions_max():
     """Pending decisions listed in a voice turn's prompt (ARTURO_VOICE_DECISIONS_MAX, default 10; 0 = all). Voice
     only: each listed card is prompt the voice brain reads before its first word."""
@@ -6711,9 +6773,11 @@ After spawning, the session name is auto-texted to Telegram.""")
     # NOTES — the operator's feedback and instructions. OBEY THESE.
     if mem.get("notes"):
         parts.append("\nRULES FROM THE OPERATOR (you saved these — follow them):")
-        for n in mem["notes"]:
-            cat = n.get("category", "")
-            parts.append(f"  [{cat}] {n['note']}")
+        _note_lines, _older = _voice_note_lines(mem["notes"], cap=_voice_notes_cap() if calling_channel == "voice"
+                                                else None)
+        parts.extend(_note_lines)
+        if _older:
+            parts.append(f"  (+{_older} older saved notes not listed here: knowledge with category 'notes' has them all)")
 
     if mem.get("spawned_sessions"):
         sessions = ", ".join(s["name"] for s in mem["spawned_sessions"][-10:])
