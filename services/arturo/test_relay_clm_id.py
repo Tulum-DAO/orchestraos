@@ -63,7 +63,7 @@ def _dial_created(monkeypatch, env):
     return _dial(monkeypatch, env)
 
 
-CID = "3F5D7981-AAAA-BBBB-CCCC-000000000001"
+CID = "00000000-0000-0000-0000-000000000001"
 
 
 def _live_relay(*cids):
