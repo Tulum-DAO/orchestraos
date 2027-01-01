@@ -24,6 +24,7 @@ def db(tmp_path, monkeypatch):
     p = str(tmp_path / "acct" / "obligations.db")
     monkeypatch.setenv("ACCOUNTABILITY_DB", p)
     monkeypatch.setenv("OWNER_TZ", "America/New_York")
+    monkeypatch.setenv("OWNER_NAMES", "Pat Owner")
     persons.reset_cache()
     yield p
     persons.reset_cache()

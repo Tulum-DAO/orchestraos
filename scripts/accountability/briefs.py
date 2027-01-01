@@ -302,8 +302,12 @@ def _clip(text: str, tail: str) -> str:
     return t + tail
 
 
-def _fingerprint(rows: List[Dict[str, Any]], ev_counts: Dict[str, int], only_you: Dict[str, int], day: str) -> str:
-    h = hashlib.sha256(day.encode())
+def _fingerprint(rows: List[Dict[str, Any]], ev_counts: Dict[str, int], only_you: Dict[str, int], stamp: str,
+                 extra: Any = None) -> str:
+    """Every input build() reads: the rows (+ stakes), evidence counts, only-you marks, `extra` (role,
+    placements, people id, meetings) and the hour: urgency moves with the clock, so a brief is rebuilt
+    at least hourly."""
+    h = hashlib.sha256((stamp + json.dumps(extra, sort_keys=True, default=str)).encode())
     for r in sorted(rows, key=lambda r: r["id"]):
         # every column the brief is built from (row + stakes: priority, fyi, money, blocked, due source...)
         h.update(json.dumps([sorted(r.items()), ev_counts.get(r["id"], 0), only_you.get(r["id"])],
@@ -380,6 +384,7 @@ def refresh(now: Optional[int] = None, path: Optional[str] = None, *, keys: Opti
         for e in con.execute("SELECT obligation_id, source, label, ts FROM evidence"):
             ev_all.setdefault(e["obligation_id"], []).append(dict(e))
         old = {r["person_key"]: r["fingerprint"] for r in con.execute("SELECT person_key, fingerprint FROM person_brief")}
+        meet_sig = hashlib.sha256(json.dumps(meetings, sort_keys=True, default=str).encode()).hexdigest()[:16]
         want = set(keys) if keys is not None else None
         live_keys = set()
         with con:
@@ -394,7 +399,9 @@ def refresh(now: Optional[int] = None, path: Optional[str] = None, *, keys: Opti
                     continue
                 recent_rows = [r for r in rows if r["status"] in LIVE or r["updated_at"] >= now - DONE_WINDOW_S]
                 ev_counts = {r["id"]: len(ev_all.get(r["id"], [])) for r in recent_rows}
-                fp = _fingerprint(recent_rows, ev_counts, only_you, day)
+                fp = _fingerprint(recent_rows, ev_counts, only_you, f"{day}:{now // 3600}",
+                                  [roles.get(key), sorted(placed & {r["id"] for r in recent_rows}), ids.get(key),
+                                   meet_sig])
                 if not force and old.get(key) == fp:
                     out["unchanged"] += 1
                     continue
@@ -431,9 +438,18 @@ def _read(path: Optional[str] = None) -> Optional[sqlite3.Connection]:
     p = path or ledger.db_path()
     if not os.path.exists(p):
         return None
-    con = sqlite3.connect(f"file:{p}?mode=ro", uri=True, timeout=5)
+    try:
+        con = sqlite3.connect(f"file:{p}?mode=ro", uri=True, timeout=5)
+    except sqlite3.Error:
+        return None
     con.row_factory = sqlite3.Row
     return con
+
+
+def _canon(person_key: str, path: Optional[str] = None) -> str:
+    """The canonical key, resolved against THIS register's aliases (not the default one)."""
+    raw = ledger.raw_key(person_key)
+    return persons.alias_map(path or ledger.db_path()).get(raw, raw)
 
 
 def get(person_key: str, path: Optional[str] = None) -> Optional[Dict[str, Any]]:
@@ -441,8 +457,8 @@ def get(person_key: str, path: Optional[str] = None) -> Optional[Dict[str, Any]]
     if con is None:
         return None
     try:
-        r = con.execute("SELECT * FROM person_brief WHERE person_key=?", (ledger.person_key(person_key),)).fetchone()
-    except sqlite3.OperationalError:   # no person_brief table yet
+        r = con.execute("SELECT * FROM person_brief WHERE person_key=?", (_canon(person_key, path),)).fetchone()
+    except sqlite3.Error:   # no person_brief table yet, or the register is unreadable
         return None
     finally:
         con.close()
@@ -456,14 +472,18 @@ def get(person_key: str, path: Optional[str] = None) -> Optional[Dict[str, Any]]
 
 
 def ranked(limit: int = 3, path: Optional[str] = None) -> List[Dict[str, Any]]:
-    """People by stakes, for the chat answer and the tray (top N, one line each)."""
-    con = connect(path)
+    """People by stakes, for the chat answer and the tray (top N, one line each). Read-only."""
+    con = _read(path)
+    if con is None:
+        return []
     try:
         keys = [r[0] for r in con.execute("SELECT person_key FROM person_brief ORDER BY stakes_score DESC,"
                                           " COALESCE(next_touch_at, 1 << 62) LIMIT ?", (limit,))]
+    except sqlite3.Error:
+        return []
     finally:
         con.close()
-    return [get(k, path) for k in keys]
+    return [b for b in (get(k, path) for k in keys) if b]
 
 
 def seen(person_key: str, path: Optional[str] = None, now: Optional[int] = None) -> Optional[Dict[str, Any]]:
@@ -471,7 +491,7 @@ def seen(person_key: str, path: Optional[str] = None, now: Optional[int] = None)
     people API; the obligations cycle refreshes). An unknown key is answered from a read connection
     (None, nothing written, no write lock); only a known key takes a short write."""
     now = int(now if now is not None else time.time())
-    key = ledger.person_key(person_key)
+    key = _canon(person_key, path)
     if get(key, path) is None:
         return None
     con = sqlite3.connect(path or ledger.db_path(), timeout=5)

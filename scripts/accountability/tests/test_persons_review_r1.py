@@ -19,6 +19,7 @@ def db(tmp_path, monkeypatch):
     p = str(tmp_path / "acct" / "obligations.db")
     monkeypatch.setenv("ACCOUNTABILITY_DB", p)
     monkeypatch.setenv("OWNER_TZ", "America/New_York")
+    monkeypatch.setenv("OWNER_NAMES", "Pat Owner")
     persons.reset_cache()
     yield p
     persons.reset_cache()
@@ -97,11 +98,11 @@ def test_undo_refuses_when_the_row_moved_since(db):
 
 # --- the alias graph ---
 
-def test_alias_chains_are_flattened_to_the_root(db):
+def test_alias_chains_resolve_to_the_root(db):
     a = _row("Dee", "send deck", "pocket:r1#a")
     _apply(db, _key_prop("dee", "dana", "Dana"))
     _apply(db, _key_prop("dana", "dana reyes", "Dana Reyes"))
-    assert dict(_q(db, "SELECT alias_key, person_key FROM person_alias")) == {"dee": "dana reyes", "dana": "dana reyes"}
+    assert persons.alias_map(db) == {"dee": "dana reyes", "dana": "dana reyes"}   # resolved to the root
     assert ledger.person_key("Dee") == "dana reyes"
     assert _q(db, "SELECT person_key FROM obligations WHERE id=?", a) == [("dana reyes",)]
 
@@ -183,7 +184,8 @@ def test_owner_names_come_from_the_environment(monkeypatch):
     keys = persons._owner_keys()
     assert {"pat owner", "patricia owner", "you", "me"} <= keys
     monkeypatch.setenv("OWNER_NAMES", "")
-    assert persons._owner_keys() == {"you", "me"}
+    with pytest.raises(RuntimeError):   # fail closed: never treat the owner as a counterpart
+        persons._owner_keys()
 
 
 # --- the HTTP paths: get / seen ---
