@@ -99,6 +99,14 @@ def test_only_a_send_that_went_out_is_recorded():
     assert led.record(CALL, "gm_command", {"prompt": "x"}, ASK_2_FULL, "gm has it; the answer comes to your chat.")
 
 
+def test_recipient_ids_that_differ_only_in_punctuation_are_different_recipients():
+    led = sl.CallSendLedger(now=Clock())
+    led.record(CALL, "agent_message", _msg("dev-seat", "s"), ASK_1, "Message sent to dev-seat: [msg_1]")
+    assert led.prior(CALL, "agent_message", _msg("dev--seat", "s"), ASK_1) is None
+    assert led.prior(CALL, "agent_message", _msg("dev_seat", "s"), ASK_1) is None
+    assert led.prior(CALL, "agent_message", _msg("Dev-Seat ", "s"), ASK_1) is not None
+
+
 def test_a_short_utterance_never_matches_by_prefix():
     assert sl.same_ask("yes", "yes") is True
     assert sl.same_ask("yes", "yes, and also tell the other seat") is False

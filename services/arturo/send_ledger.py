@@ -48,7 +48,7 @@ def recipient(tool, args):
     if key is None:
         return tool
     value = (args or {}).get(key) if isinstance(args, dict) else None
-    return _norm(value) or None
+    return str(value).strip().lower() or None if value is not None else None    # an id, kept exact (case aside)
 
 
 def same_ask(a, b):
