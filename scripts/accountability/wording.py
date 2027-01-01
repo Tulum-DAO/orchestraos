@@ -93,6 +93,8 @@ def owner_names() -> List[str]:
     return sorted(set(names), key=len, reverse=True)      # the full name before the bare first name
 
 
+NOT_SURNAMES = ("RunDay", "Runday", "IntentMagic", "ListMagic", "Sanctuary", "OrchestraOS", "Orchestra")
+
 _VERBS = ("is:are has:have was:were does:do wants:want needs:need sends:send takes:take gets:get makes:make "
           "says:say goes:go asks:ask owes:owe knows:know thinks:think likes:like agrees:agree plans:plan "
           "promises:promise promised:promised").split()
@@ -105,8 +107,10 @@ def second_person(text: str, names: Optional[List[str]] = None) -> str:
     if not text or not names:
         return text
     alt = "|".join(re.escape(n) for n in names)
-    # not the owner when another capitalised name or a hyphen follows ("<first> Lomax", "<first>-Lee")
-    not_other = r"(?![-\w])(?!\s+[A-Z][a-z])"
+    # not the owner when another capitalised name or a hyphen follows ("<first> Lomax", "<first>-Lee"),
+    # unless that word is a company or product, never a surname ("Show <first> RunDay's plan")
+    orgs = "|".join(re.escape(o) for o in NOT_SURNAMES)
+    not_other = rf"(?![-\w])(?!\s+(?!(?:{orgs})\b)[A-Z][a-z])"
     out = re.sub(rf"(?<![\w-])(?:{alt})(?:'s|’s)(?![\w-])", "your", text)
     out = re.sub(rf"(?<![\w-])(?:{alt}){not_other}", "you", out)
     for pat, rep in _VERB_FIX:

@@ -68,7 +68,10 @@ def test_bare_call_back_closes_on_a_later_recording(db, tmp_path):
     assert out["closed_bare"] == 1 and d.asked == []           # no Jev needed for a bare call-back
     assert ledger.get(oid, db)["status"] == "done"
     ev = ledger.evidence(oid, db)[-1]
-    assert ev["source"] == "postcall:recording" and "2026-12-28-call" in ev["label"]
+    day = datetime.fromtimestamp(T0 + DAY, __import__("zoneinfo").ZoneInfo("America/New_York"))
+    assert ev["source"] == "postcall:recording" and "2026-12-28-call" in ev["source_ref"]
+    assert ev["label"] == f"Call with Kit ({day.strftime('%b')} {day.day})"      # owner copy, never a path
+    assert "/" not in ev["label"] and "recordings" not in ev["label"]
 
 
 def test_recording_before_the_row_or_first_name_only_never_closes(db, tmp_path):
@@ -137,3 +140,39 @@ def test_odd_jev_answer_is_unproven_not_an_error(db, tmp_path):
     out = rc.run(lambda s, q: {"answers": {"discussed": "yes"}}, root=root, path=db, apply=True)
     assert out["unproven"] == 1 and out["errors"] == 0
     assert ledger.get(oid, db)["status"] == "open"
+
+
+def test_an_empty_evidence_label_never_reaches_the_brief(db):
+    oid = row("Send Kit the deck")
+    con = ledger.connect(db)
+    with con:
+        con.execute("INSERT INTO evidence (obligation_id, source, source_ref, ts, label, excerpt, added_at)"
+                    " VALUES (?, 'due', 'due:1', ?, '', '', ?)", (oid, T0 + 60, T0 + 60))
+    con.close()
+    briefs.refresh(T0 + DAY, db, people=PEOPLE, ics="", force=True)
+    labels = [e["label"] for e in briefs.get("kit lomax", db)["recent"]]
+    assert "" not in labels and "due date updated" in labels
+
+
+def test_a_parked_person_leaves_the_tray_and_the_pick_but_keeps_the_brief(db):
+    from accountability import stakes
+    a = row("Send Kit the deck", ref="wa:1")
+    b = row("Send Dana the plan", person="Dana Reyes", ref="wa:2")
+    for oid in (a, b):
+        stakes.put(oid, db, T0, relationship="client", due_at=T0 + 3600, due_source="named_date")
+    con = stakes.connect(db)
+    with con:
+        con.execute("UPDATE stakes SET priority=-10 WHERE obligation_id=?", (a,))
+    con.close()
+    feed = {r["id"]: r for r in stakes.tray_feed(T0, db, horizon="all")}
+    assert feed[a]["lane"] == "parked" and feed[b]["lane"] == "yours"
+    assert a not in {r["id"] for r in stakes.tray_feed(T0, db)}          # out of today's Now feed
+    assert stakes.pick_top_today(T0, db) == [b]
+    briefs.refresh(T0, db, people=PEOPLE + [{"id": "p_dana", "name": "Dana Reyes", "aliases": []}], ics="", force=True)
+    assert briefs.get("kit lomax", db) is not None                       # still reachable by name
+
+
+def test_a_company_after_the_owner_name_is_not_a_surname():
+    from accountability import wording
+    assert wording.second_person("Show Pat RunDay's integration") == "Show you RunDay's integration"
+    assert wording.second_person("Pat Lomax sends it") == "Pat Lomax sends it"

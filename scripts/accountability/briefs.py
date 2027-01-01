@@ -183,6 +183,10 @@ def _worded(r: Dict[str, Any], evidence: Dict[str, List[Dict[str, Any]]]) -> Dic
         if out.get(col):
             out[col] = wording.second_person(wording.absolutize(out[col], anchor, stakes.tz().key)[0])
     return out
+# an evidence row with no label never reaches the owner as a blank line
+_EMPTY_LABEL = {"due": "due date updated"}
+
+
 def _spoke(rs: List[Dict[str, Any]], spoke: Dict[str, int]) -> Optional[str]:
     """"you spoke with Kit on Dec 28": the latest recorded call that did not prove a row's topic."""
     hits = [(spoke[r["id"]], r) for r in rs if spoke.get(r["id"])]
@@ -257,7 +261,8 @@ def build(key: str, rows: List[Dict[str, Any]], *, now: int, evidence: Dict[str,
     for r in rows:
         for e in evidence.get(r["id"], []):
             if e.get("ts"):
-                events.append({"at": e["ts"], "kind": _kind(e["source"]), "label": (e.get("label") or "")[:80]})
+                label = (e.get("label") or "").strip() or _EMPTY_LABEL.get(e.get("source"), r["what"])
+                events.append({"at": e["ts"], "kind": _kind(e["source"]), "label": label[:80]})
         if r["status"] in ("delivered", "reply_offered", "done") and r.get("result_ref"):
             events.append({"at": r["updated_at"], "kind": "delivered", "label": r["what"][:80]})
     seen_ev, recent = set(), []

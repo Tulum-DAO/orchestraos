@@ -27,9 +27,9 @@ from datetime import datetime
 from typing import Any, Callable, Dict, List, Optional
 
 try:
-    from . import ledger
+    from . import ledger, stakes
 except ImportError:  # run as a script
-    import ledger  # type: ignore
+    import ledger, stakes  # type: ignore
 
 YES = 0.7
 ROOT = "~/pocket-recordings"
@@ -203,10 +203,12 @@ def _apply(c: Dict[str, Any], rec: Dict[str, Any], verdict: str, quote: Optional
            path: Optional[str]) -> None:
     where = _tilde(rec["dir"])
     if verdict.startswith("closed"):
+        d = datetime.fromtimestamp(rec["ts"], stakes.tz())
+        label = f"Call with {(c['person'] or 'them').split()[0]} ({d.strftime('%b')} {d.day})"   # owner-facing
         ledger.record(person=c["person"], what=c["what"], direction=c["direction"], source="postcall:recording",
                       source_ref=f"recording:{os.path.basename(rec['dir'].rstrip('/'))}#call-held:{c['id']}",
                       ts=rec["ts"], match_id=c["id"], similar=False, excerpt=quote or "",
-                      label=f"call held: {where}" + (" (topic discussed)" if quote else ""), path=path)
+                      label=label, path=path)   # the recording path stays in source_ref + call_seen
         ledger.mark_done(c["id"], path)
     con = connect(path)
     try:
