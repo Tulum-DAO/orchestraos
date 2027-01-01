@@ -210,12 +210,12 @@ def _retired_vendor_pattern():
     None when the table can't be read: the reader stays total and drops nothing."""
     try:
         from services.arturo import voice_vendor
-        names = [n for n in voice_vendor.RETIRED if n]
+        names = [n for n in voice_vendor.RETIRED if isinstance(n, str) and n.strip()]
+        if not names:
+            return None
+        return re.compile(r"\b(?:" + "|".join(re.escape(n.strip()) for n in names) + r")\b", re.IGNORECASE)
     except Exception:
         return None
-    if not names:
-        return None
-    return re.compile(r"\b(?:" + "|".join(re.escape(n) for n in names) + r")\b", re.IGNORECASE)
 
 
 def _names_retired_vendor(line: str) -> bool:

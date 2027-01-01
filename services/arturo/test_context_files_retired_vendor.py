@@ -53,8 +53,15 @@ def test_the_rendered_block_never_carries_the_retired_name(tmp_path):
     as_of = NOW - timedelta(minutes=5)
     hdr = f"as_of: {as_of:%Y-%m-%dT%H:%M:%SZ}\nstale_after: {as_of + timedelta(days=1):%Y-%m-%dT%H:%M:%SZ}\nsources: c1\n---\n"
     (d / "decisions.md").write_text(hdr + "Top up or a move to Hume. [c:c1]\nKeep ElevenLabs. [c:c1]\n")
-    (d / "now.md").write_text(hdr + "Shaw is in a meeting. [c:c1]\n")
+    (d / "now.md").write_text(hdr + "The operator is in a meeting. [c:c1]\n")
     for voice in (True, False):
         text = C.block(tmp_path, voice=voice, now=NOW, zone=timezone.utc) or ""
         assert "Keep ElevenLabs." in text
         assert "hume" not in text.lower()
+
+
+def test_a_bad_retired_table_drops_nothing_and_never_raises(tmp_path, monkeypatch):
+    p = _write(tmp_path, "A plain line. [c:c0110ed411d9b]\n")
+    for table in ({1: "retired"}, {b"hume": "retired"}, {"": "retired"}):
+        monkeypatch.setattr(voice_vendor, "RETIRED", table)
+        assert C.read_view(p, "decisions", now=NOW).lines == ["A plain line."]
