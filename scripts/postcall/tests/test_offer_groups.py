@@ -653,3 +653,50 @@ def test_a_merge_never_hands_the_message_row_to_the_post_call_loop(led, world, m
     assert [r["id"] for r in acct.needing_card(path=world.register_path, source_prefix="intake")] == [msg]
     pipeline.file_register(led, world, now=NOW + 300)
     assert [e for e in world.sent if e.kind == "offer"] == []
+
+
+def test_the_same_batch_failing_three_sweeps_running_mails_gm_once(led, world, monkeypatch):
+    """gm msg_c6582306: each failed batch is logged by id; the same batch failing 3 sweeps in a row mails gm."""
+    cli = FakeCli(monkeypatch, lambda new, recent, doc: None)
+    _process(led, world, RHEA, monkeypatch)
+    msgs = []
+    for k in range(4):
+        with pytest.raises(pipeline.GroupingFailed) as e:
+            pipeline.file_register(led, world, now=NOW + k * 300)
+        msgs.append(str(e.value))
+    assert "batch " in msgs[0] and "1 in a row" in msgs[0] and "3 in a row" in msgs[2]
+    notices = [x for x in world.sent if x.kind == "notice" and x.payload["to"] == "gm"]
+    assert len(notices) == 1 and "3 sweeps running" in notices[0].payload["subject"]
+    cli.reply = _one_job
+    pipeline.file_register(led, world, now=NOW + 3000)
+    assert not os.path.exists(os.path.join(effects.state_dir(), "offer-groups-failures.json"))
+
+
+def test_a_failed_batch_whose_work_changed_starts_a_new_streak(led, world, monkeypatch):
+    FakeCli(monkeypatch, lambda new, recent, doc: None)
+    _process(led, world, RHEA[:1], monkeypatch)
+    oid = _rows(world)[0]["id"]
+    for k in range(2):
+        with pytest.raises(pipeline.GroupingFailed):
+            pipeline.file_register(led, world, now=NOW + k * 300)
+    acct._set(oid, world.register_path, what="Send Rhea the revised lead pack")
+    with pytest.raises(pipeline.GroupingFailed) as e:
+        pipeline.file_register(led, world, now=NOW + 900)
+    assert "1 in a row" in str(e.value)
+    assert [x for x in world.sent if x.kind == "notice"] == []
+
+
+def test_a_sweep_with_nothing_waiting_ends_the_failure_streak(led, world, monkeypatch):
+    FakeCli(monkeypatch, lambda new, recent, doc: None)
+    _process(led, world, RHEA[:1], monkeypatch)
+    oid = _rows(world)[0]["id"]
+    offer = _rows(world)[0]["offer"]
+    for k in range(2):
+        with pytest.raises(pipeline.GroupingFailed):
+            pipeline.file_register(led, world, now=NOW + k * 300)
+    acct._set(oid, world.register_path, offer=None)
+    pipeline.file_register(led, world, now=NOW + 600)                # nothing waiting
+    acct._set(oid, world.register_path, offer=offer)
+    with pytest.raises(pipeline.GroupingFailed) as e:
+        pipeline.file_register(led, world, now=NOW + 900)
+    assert "1 in a row" in str(e.value)

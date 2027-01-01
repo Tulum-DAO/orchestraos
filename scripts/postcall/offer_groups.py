@@ -10,6 +10,9 @@ rows still waiting for their own offer). The pass decides, per waiting row:
   - it is part of the same deliverable as other waiting rows for the same person (pull the list,
     filter it, rank it, write the note = one job): one group, one card;
   - only Shaw can do it (pay someone, a call, a meeting, a decision): no offer at all.
+Each group also says whether the job is prep: internal, reversible, reaching nobody outside (research, a
+data pull, a draft for Shaw). With POSTCALL_PREP_DEFAULT=1 a prep job gets no card: the pipeline hands it to
+its owner at once (pipeline._hand_prep) and the person's brief shows it in progress (gm msg_d77a7cc1).
 Each group carries the deliverable in Shaw's own terms, end to end, and whether it is IntentMagic data
 work (which names pm-intentmagic as the owner). The pipeline turns groups into cards
 (pipeline._group_offers); this module only builds the prompt, runs the CLI and validates the JSON.
@@ -30,7 +33,7 @@ from typing import Dict, List, Optional
 
 from postcall import effects, extractor, seats
 
-PROMPT_VERSION = "grp-v2"
+PROMPT_VERSION = "grp-v3"
 WINDOW_S = 7 * 86400
 DELIVERABLE_CHARS = 160
 _PREFIX = ["nice", "-n", "19", "taskset", "-c", "6,7"]
@@ -47,6 +50,7 @@ class Group:
     deliverable: Optional[str] = None    # None = keep the row's own offer (the model forgot the row)
     intentmagic_data: bool = False
     agent_can_do: bool = True
+    prep: bool = False                   # internal, reversible, no outside contact: handed with no card
     notes: List[str] = field(default_factory=list)
 
 
@@ -76,12 +80,16 @@ other IntentMagic product or data work.
 - agent_can_do: false when only Shaw can do it: paying someone, a call, a meeting, scheduling, a \
 decision, something he does in person or with his own hands on a live system. true when an agent can \
 do the whole job, short of sending anything as Shaw.
+- prep: true ONLY when the whole job is internal and reversible and reaches nobody outside: research, \
+pulling data or audiences, a draft for Shaw to read, a page staged that nobody outside sees. false when \
+it needs Shaw's judgment or approval, money, his voice (anything sent or said as him), or any contact \
+with someone outside. When unsure, false.
 Never invent promises. Every NEW id appears in exactly one group. An attach_to group lists only the \
 new ids that restate that one recent promise.
 
 Return ONLY minified JSON, no prose and no code fences:
 {{"groups":[{{"new":["<new id>"],"attach_to":"<recent id or empty>","deliverable":"...",\
-"intentmagic_data":false,"agent_can_do":true}}]}}
+"intentmagic_data":false,"agent_can_do":true,"prep":false}}]}}
 """
 
 
@@ -165,6 +173,7 @@ def validate(parsed, new_rows, recent_rows) -> List[Group]:
         deliverable = strip_relative(" ".join((g.get("deliverable") or "").split()))[:DELIVERABLE_CHARS].strip() or None
         grp = Group(new=ids, deliverable=deliverable, intentmagic_data=g.get("intentmagic_data") is True,
                     agent_can_do=g.get("agent_can_do") is not False)
+        grp.prep = g.get("agent_can_do") is True and g.get("prep") is True   # both explicit, never a guess
         att = g.get("attach_to") or None
         if att:
             if att in recent and all(_same_person(new[i], recent[att], aliases) for i in ids):
