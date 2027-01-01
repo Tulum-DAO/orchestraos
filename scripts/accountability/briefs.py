@@ -478,12 +478,17 @@ def ranked(limit: int = 3, path: Optional[str] = None) -> List[Dict[str, Any]]:
         return []
     try:
         keys = [r[0] for r in con.execute("SELECT person_key FROM person_brief ORDER BY stakes_score DESC,"
-                                          " COALESCE(next_touch_at, 1 << 62) LIMIT ?", (limit,))]
+                                          " COALESCE(next_touch_at, 1 << 62) LIMIT ?", (limit * 2,))]
     except sqlite3.Error:
         return []
     finally:
         con.close()
-    return [b for b in (get(k, path) for k in keys) if b]
+    out, seen_keys = [], set()
+    for b in (get(k, path) for k in keys):   # a key that just became an alias resolves to its person
+        if b and b["person_key"] not in seen_keys:
+            seen_keys.add(b["person_key"])
+            out.append(b)
+    return out[:limit]
 
 
 def seen(person_key: str, path: Optional[str] = None, now: Optional[int] = None) -> Optional[Dict[str, Any]]:

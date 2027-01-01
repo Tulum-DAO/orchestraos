@@ -193,14 +193,20 @@ def raw_key(name: str) -> str:
     return re.sub(r"\s+", " ", re.sub(r"[^a-z0-9 ]", " ", s)).strip()
 
 
-def person_key(name: str) -> str:
-    """The canonical key: a known alias ("Dana", "Dana Reyz") maps to its person ("dana reyes")."""
+def person_key(name: str, path: Optional[str] = None) -> str:
+    """The canonical key: a known alias ("Dana", "Dana Reyz") maps to its person ("dana reyes"), by the
+    aliases of the register at `path` (default: the live one)."""
     k = raw_key(name)
     try:
         from . import persons
     except ImportError:  # run as a script
         import persons  # type: ignore
-    return persons.alias_map().get(k, k)
+    return persons.alias_map(path).get(k, k)
+
+
+def _con_path(con: sqlite3.Connection) -> Optional[str]:
+    r = con.execute("PRAGMA database_list").fetchone()
+    return (r[2] if r else None) or None
 
 
 def _same_person(a: str, b: str) -> bool:
@@ -263,7 +269,7 @@ def _can_absorb(con: sqlite3.Connection, r: Any, ts: Optional[int]) -> bool:
 def find_match(con: sqlite3.Connection, person: str, what: str,
                direction: str = "promised", ts: Optional[int] = None,
                exclude: Optional[str] = None) -> Optional[Dict[str, Any]]:
-    pk = person_key(person)
+    pk = person_key(person, _con_path(con))
     best, best_score = None, 0.0
     sts = MATCHABLE_STATUSES + FINISHED_STATUSES
     marks = ",".join("?" * len(sts))
@@ -351,7 +357,7 @@ def record(*, person: str, what: str, direction: str, source: str, source_ref: s
                     "INSERT INTO obligations (id, person, person_key, what, direction, kind, by_when,"
                     " owning_agent, offer, status, event, created_at, updated_at)"
                     " VALUES (?,?,?,?,?,?,?,?,?, 'open', ?, ?, ?)",
-                    (oid, person, person_key(person), what, direction, kind, by_when,
+                    (oid, person, person_key(person, path), what, direction, kind, by_when,
                      owning_agent if offer else None, offer or None, 1 if event else 0, now, now))
                 attached = False
             else:
@@ -361,7 +367,7 @@ def record(*, person: str, what: str, direction: str, source: str, source_ref: s
                 sets, vals = ["updated_at=?"], [now]
                 if _take_person(target.get("person") or "", person, replace_person):
                     sets += ["person=?", "person_key=?"]
-                    vals += [person, person_key(person)]
+                    vals += [person, person_key(person, path)]
                 if not target.get("by_when") and by_when:
                     sets.append("by_when=?"); vals.append(by_when)
                 # A later sighting can be the first time the row has a deadline. Flag it then.

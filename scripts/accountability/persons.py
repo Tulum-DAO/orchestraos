@@ -203,6 +203,12 @@ def key_proposals(con: sqlite3.Connection, people: Iterable[Dict[str, Any]]) -> 
     owner = _owner_keys()
     out: Dict[str, List[Dict]] = {"high": [], "medium": [], "ambiguous": []}
     full_names = {k for k in set(reg) | set(claims) if len(k.split()) > 1 and not unattributed(k)}
+
+    def holders_of(first: str) -> List[str]:
+        """The distinct people whose full name starts with this first name (register + people DB)."""
+        hs = {f for f in full_names if f.split()[0] == first}
+        return sorted({(claims[h][0]["person_key"] if len(claims.get(h, [])) == 1 else h) for h in hs})
+
     for k, n in sorted(reg.items()):
         if unattributed(k) or k in owner:
             continue
@@ -214,6 +220,9 @@ def key_proposals(con: sqlite3.Connection, people: Iterable[Dict[str, Any]]) -> 
                                     "person_id": e["person_id"], "rule": "people_db_phone"})
             continue
         cl = claims.get(k, [])
+        if len(k.split()) == 1 and len(holders_of(k)) > 1:   # a first name two people carry: never key-wide
+            out["ambiguous"].append({**rec, "candidates": holders_of(k), "rule": "first_name_many"})
+            continue
         if len(cl) == 1:
             e = cl[0]
             if e["person_key"] != k and not _never(k, e["person_key"], con):
@@ -246,9 +255,15 @@ def key_proposals(con: sqlite3.Connection, people: Iterable[Dict[str, Any]]) -> 
     for k, cl in sorted(claims.items()):
         if k in reg or len(cl) != 1 or cl[0]["person_key"] == k or k in owner or unattributed(k):
             continue
+        if len(k.split()) == 1 and len(holders_of(k)) > 1:
+            continue
         e = cl[0]
         out["high"].append({"alias_key": k, "rows": 0, "open": 0, "person_key": e["person_key"],
                             "display": e["display"], "person_id": e["person_id"], "rule": "people_db_alias"})
+    # a first-name alias made while one person carried it, now that a second one does: retire it
+    out["stale"] = [{"alias_key": a, "person_key": t, "holders": holders_of(a)}
+                    for a, t in con.execute("SELECT alias_key, person_key FROM person_alias").fetchall()
+                    if len(a.split()) == 1 and len(holders_of(a)) > 1]
     return out
 
 
@@ -502,7 +517,7 @@ def jev_pass(proposal: Dict[str, Any], decide, path: Optional[str] = None) -> Di
             if ch in crit and ch != "none" and a.get("confidence", 0) >= JEV_YES:
                 name = cands[int(ch[1:])]
                 moved.append({k: v for k, v in q.items() if k != "candidates"}
-                             | {"new_person": name, "new_key": ledger.person_key(name), "rule": "jev_pick",
+                             | {"new_person": name, "new_key": ledger.person_key(name, path), "rule": "jev_pick",
                                 "confidence": round(a.get("confidence", 0), 2)})
             else:
                 kept.append(q)
@@ -529,11 +544,17 @@ def propose(path: Optional[str] = None, people: Optional[List[Dict[str, Any]]] =
     con = sqlite3.connect(f"file:{path or ledger.db_path()}?mode=ro", uri=True)
     con.row_factory = sqlite3.Row
     try:
+        try:
+            con.execute("SELECT 1 FROM person_alias LIMIT 1")
+        except sqlite3.OperationalError:   # a register the spine has not touched yet
+            con.close()
+            con = ledger.connect(path)
+            ensure(con)
         keys = key_proposals(con, people)
         rows = row_proposals(con, people, keys, recording_speakers() if speakers is None else speakers)
     finally:
         con.close()
-    return {"keys": keys, "rows": rows}
+    return {"keys": keys, "rows": rows, "stale": keys.pop("stale", [])}
 
 
 # --------------------------------------------------------------------------- apply (on gm's OK)
@@ -622,7 +643,7 @@ def apply(proposal: Dict[str, Any], levels: Iterable[str] = ("high",), path: Opt
     from . import stakes
     con = stakes.connect(path)          # the register + its side tables (relationship_cache)
     ensure(con)
-    moved = aliases = 0
+    moved = aliases = retired = 0
     try:
         with con:
             con.execute("BEGIN IMMEDIATE")
@@ -630,11 +651,13 @@ def apply(proposal: Dict[str, Any], levels: Iterable[str] = ("high",), path: Opt
                 if lv not in levels:
                     continue
                 for p in proposal["keys"].get(lv, []) if lv != "jev" else []:
-                    root = _add_alias(con, p["alias_key"], p["person_key"], p["display"], p.get("person_id"),
+                    same = con.execute("SELECT 1 FROM person_alias WHERE alias_key=? AND person_key=?",
+                                       (p["alias_key"], p["person_key"])).fetchone()
+                    root = _root(con, p["person_key"]) if same else _add_alias(con, p["alias_key"], p["person_key"], p["display"], p.get("person_id"),
                                       f"{p['rule']}:{lv}", now)
                     if root is None:
                         continue
-                    aliases += 1
+                    aliases += 0 if same else 1
                     disp = _root_display(con, root, p["display"])
                     for a in sorted(_below(con, p["alias_key"])):   # the alias and every spelling under it
                         moved += _rewrite(con, a, None, disp, root, f"key:{p['rule']}", now)
@@ -652,6 +675,10 @@ def apply(proposal: Dict[str, Any], levels: Iterable[str] = ("high",), path: Opt
                         con.execute("INSERT OR REPLACE INTO person_placement (obligation_id, via_key, third_party,"
                                     " rule, at) VALUES (?,?,?,?,?)", (p["obligation_id"], p["new_key"], 1, p["rule"], now))
                     moved += n
+            if "high" in levels:
+                for st in proposal.get("stale", []):
+                    moved += _unalias(con, st["alias_key"], record_never=False, now=now)
+                    retired += 1
             for p in proposal["rows"].get("queue", []):   # only a row still where the proposal saw it
                 con.execute("INSERT OR REPLACE INTO unattributed_queue (obligation_id, candidates, tried, at)"
                             " SELECT ?,?,?,? WHERE EXISTS (SELECT 1 FROM obligations WHERE id=? AND person_key=?)",
@@ -659,6 +686,7 @@ def apply(proposal: Dict[str, Any], levels: Iterable[str] = ("high",), path: Opt
                              p["obligation_id"], p["old_key"]))
             # relationship_cache follows the person: the canonical key inherits a non-"other" answer
             for (a, c) in con.execute("SELECT alias_key, person_key FROM person_alias").fetchall():
+                c = _root(con, a) or c
                 hit = con.execute("SELECT relationship, source, at FROM relationship_cache WHERE person_key=?",
                                   (a,)).fetchone()
                 if hit and hit[0] != "other":
@@ -667,7 +695,7 @@ def apply(proposal: Dict[str, Any], levels: Iterable[str] = ("high",), path: Opt
     finally:
         con.close()
     reset_cache()
-    return {"backup": bak, "aliases": aliases, "rows_moved": moved}
+    return {"backup": bak, "aliases": aliases, "rows_moved": moved, "aliases_retired": retired}
 
 
 def reapply_aliases(path: Optional[str] = None, now: Optional[int] = None) -> int:
@@ -773,36 +801,70 @@ def undo(obligation_id: str, path: Optional[str] = None) -> bool:
         con.close()
 
 
+_KEY_RULES = ("key:", "realias:")
+
+
+def _unalias(con, key: str, record_never: bool = True, now: Optional[int] = None) -> int:
+    """Inside the caller's transaction: take the link `key -> ...` out and move back every row on the old
+    root that came from a spelling under it, however it got there (a key-level move logged against any
+    spelling below the link, a sweep, or a sighting recorded straight onto the root while the alias was
+    live). A row's path back must be all key-level; a row corrected by hand on the way stays put.
+    Rows then follow the links that remain (Dee -> Dana survives taking out Dana -> Dana Reyes)."""
+    now = int(now if now is not None else time.time())
+    had = con.execute("SELECT person_key FROM person_alias WHERE alias_key=?", (key,)).fetchone()
+    if not had:
+        return 0
+    below, old_root = _below(con, key), _root(con, key)
+    if record_never:   # the next propose must not merge them again
+        con.execute("INSERT OR IGNORE INTO person_never_merge (a_key, b_key, at) VALUES (?,?,?)",
+                    (key, old_root or had[0], now))
+    con.execute("DELETE FROM person_alias WHERE alias_key=?", (key,))
+    n = 0
+    for row in con.execute("SELECT id, person, person_key FROM obligations WHERE person_key=?",
+                           (old_root,)).fetchall():
+        tail, cur = [], old_root
+        for res in con.execute("SELECT id, old_person, old_key, new_key, prior, rule FROM person_resolution"
+                               " WHERE obligation_id=? ORDER BY id DESC", (row["id"],)).fetchall():
+            if res["new_key"] != cur or not res["rule"].startswith(_KEY_RULES):
+                break
+            tail.append(res)
+            cur = res["old_key"]
+        spelling = tail[-1]["old_key"] if tail else ledger.raw_key(row["person"])
+        if spelling not in below:
+            continue
+        if tail:
+            if all(_restore(con, row["id"], res) for res in tail):
+                n += 1
+        else:
+            placed = con.execute("SELECT via_key, third_party, rule, at FROM person_placement WHERE obligation_id=?",
+                                 (row["id"],)).fetchone()
+            queued = con.execute("SELECT candidates, tried, at FROM unattributed_queue WHERE obligation_id=?",
+                                 (row["id"],)).fetchone()
+            cur = con.execute("UPDATE obligations SET person_key=? WHERE id=? AND person_key=?",
+                              (spelling, row["id"], old_root))
+            if cur.rowcount:
+                con.execute("INSERT INTO person_resolution (obligation_id, old_person, old_key, new_person, new_key,"
+                            " rule, at, prior) VALUES (?,?,?,?,?,?,?,?)",
+                            (row["id"], row["person"], old_root, row["person"], spelling, "unalias", now,
+                             json.dumps({"placement": list(placed) if placed else None,
+                                         "queue": list(queued) if queued else None})))
+                n += 1
+    for sp in sorted(below):   # along the links that remain
+        root = _root(con, sp)
+        if root and root != sp and not _never(sp, root, con):
+            _rewrite(con, sp, None, _root_display(con, root, sp), root, "realias:unalias", now)
+    return n
+
+
 def unalias(name: str, path: Optional[str] = None) -> int:
-    """Take one alias link out. Every row whose key-level moves went through it is unwound, newest move
-    first, back to the spelling it had before that link moved it (a row moved by hand since, or whose
-    key no longer matches its last move, is left alone). Links below it stay, so "Dee -> Dana" survives
-    taking out "Dana -> Dana Reyes". Returns rows restored."""
-    key = ledger.raw_key(name)
+    """Take one alias link out (see _unalias) and record never-merge so the next propose does not redo
+    it. Returns rows moved back off the old root."""
     con = ledger.connect(path)
     ensure(con)
-    n = 0
     try:
         with con:
             con.execute("BEGIN IMMEDIATE")
-            had = con.execute("SELECT person_key FROM person_alias WHERE alias_key=?", (key,)).fetchone()
-            if had:   # the next propose must not merge them again
-                con.execute("INSERT OR IGNORE INTO person_never_merge (a_key, b_key, at) VALUES (?,?,?)",
-                            (key, _root(con, had[0]) or had[0], int(time.time())))
-            con.execute("DELETE FROM person_alias WHERE alias_key=?", (key,))
-            oids = [r[0] for r in con.execute("SELECT DISTINCT obligation_id FROM person_resolution WHERE old_key=?"
-                                              " AND (rule LIKE 'key:%' OR rule LIKE 'realias:%')", (key,))]
-            for oid in oids:
-                while True:
-                    r = con.execute("SELECT id, old_person, old_key, new_key, prior, rule FROM person_resolution"
-                                    " WHERE obligation_id=? ORDER BY id DESC LIMIT 1", (oid,)).fetchone()
-                    if not r or not (r["rule"].startswith("key:") or r["rule"].startswith("realias:")):
-                        break
-                    if not _restore(con, oid, r):
-                        break
-                    if r["old_key"] == key:
-                        n += 1
-                        break
+            n = _unalias(con, ledger.raw_key(name))
     finally:
         con.close()
     reset_cache()
@@ -915,7 +977,7 @@ def _stamp(path: str):
     return tuple(out)
 
 
-def alias_map(path: Optional[str] = None) -> Dict[str, str]:
+def alias_map(path: Optional[str] = None) -> Dict[str, str]:  # noqa: C901
     """alias_key -> person_key from the register, re-read when the file changes. Empty when the
     register or the table does not exist (a fresh test database)."""
     path = path or ledger.db_path()
@@ -924,18 +986,21 @@ def alias_map(path: Optional[str] = None) -> Dict[str, str]:
         return _CACHE["map"]
     m: Dict[str, str] = {}
     if stamp[0] is not None:
+        last = _CACHE["map"] if _CACHE["path"] == path else {}
+        never: set = set()
         try:
             con = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=5)
             try:
                 raw = dict(con.execute("SELECT alias_key, person_key FROM person_alias").fetchall())
+                never = {frozenset(r) for r in con.execute("SELECT a_key, b_key FROM person_never_merge")}
             finally:
                 con.close()
         except sqlite3.OperationalError as e:
             if "no such table" not in str(e):
-                return {}          # locked / can't open: answer raw keys now, cache nothing
-            raw = {}
+                return last        # locked / can't open: the last good map, cache nothing new
+            raw = {} if "person_alias" in str(e) else raw
         except sqlite3.Error:
-            return {}
+            return last
         for k in raw:              # follow chains to the root; a member of a cycle keeps its own key
             seen, cur = {k}, raw[k]
             while cur in raw and cur not in seen:
@@ -943,6 +1008,22 @@ def alias_map(path: Optional[str] = None) -> Dict[str, str]:
                 cur = raw[cur]
             if cur not in seen:
                 m[k] = cur
+        if never:                  # a never-merge pair recorded after the alias: new sightings stay apart
+            down: Dict[str, set] = {}
+            for a, t in raw.items():
+                down.setdefault(t, set()).add(a)
+
+            def under(x: str) -> set:
+                out, todo = {x}, [x]
+                while todo:
+                    for a in down.get(todo.pop(), ()):
+                        if a not in out:
+                            out.add(a)
+                            todo.append(a)
+                return out
+            for k in list(m):
+                if any(frozenset({u, v}) in never for u in under(k) for v in under(m[k])):
+                    del m[k]
     _CACHE.update(path=path, stamp=stamp, map=m)
     return m
 
