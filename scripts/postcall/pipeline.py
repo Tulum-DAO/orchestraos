@@ -1076,9 +1076,9 @@ def _claim_held(acct, reg, d):
 
 
 def _recover_prep(ledger, acct, reg):
-    """Finish what a crash interrupted. A claim whose rows are all handed as claimed gets its dispatch; one whose
-    hand-off never committed (lead still open, no card) is forgotten and decided again; anything else is
-    closed without a dispatch and gm is told (never a guess about work nobody approved)."""
+    """Finish what a crash interrupted. A claim decided before the crash is marked dispatched; one whose rows are all
+    still handed as claimed gets its dispatch; anything else gives its rows back and is decided again (never a
+    dispatch for a job that changed, never rows left handed with nothing sent)."""
     state = _load_groups()
     changed = False
     for lead, d in list(state.items()):
@@ -1090,17 +1090,22 @@ def _recover_prep(ledger, acct, reg):
             d["prep"] = "dispatched"             # decided before the crash: its dispatch is in the effect log
         elif _claim_held(acct, reg, d):
             _dispatch_prep(ledger, lead, d)
-        elif all(r and r["status"] == "open" and not r.get("card_id") for r in rows):
-            for m in d.get("members") or []:     # the hand-off never committed: decided again from scratch
+        else:
+            # Not dispatched, and the job is no longer exactly as claimed (the hand-off never committed, or a row
+            # changed since): give every row still handed by this claim back (open, no card) in one transaction
+            # and forget the claim, so the job is decided again from what the rows say now (codex prep r4).
+            con = acct.connect(reg)
+            try:
+                with con:
+                    for i in ids:
+                        con.execute("UPDATE obligations SET status='open', updated_at=? WHERE id=? AND status='handed'"
+                                    " AND card_id IS NULL AND owning_agent=?", (int(time.time()), i, d["owner"]))
+            finally:
+                con.close()
+            for m in d.get("members") or []:
                 if (state.get(m) or {}).get("member_of") == lead:
                     state.pop(m)
             state.pop(lead)
-        else:
-            d["prep"] = "closed"
-            ledger.plan(Effect(f"notice:prep-unverified:{lead}", "notice", {
-                "to": "gm", "subject": f"postcall: prep job {lead} not dispatched (changed before its hand-off finished)",
-                "body": f"Rows {', '.join(ids)} were claimed for '{d['deliverable']}' and handed, but changed before "
-                        f"the dispatch was decided; nothing was sent. Check their status."}), call_id=None)
         changed = True
     if changed:
         _save_groups(state)

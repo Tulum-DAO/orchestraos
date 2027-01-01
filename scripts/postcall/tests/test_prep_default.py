@@ -179,7 +179,7 @@ def test_any_offer_that_may_have_reached_shaw_rules_out_prep(led, world, monkeyp
     assert _rows(world)[0]["status"] != "handed"
 
 
-def test_a_claim_whose_rows_changed_before_the_dispatch_is_never_sent_and_gm_is_told(led, world, monkeypatch):
+def test_a_claim_whose_rows_changed_before_the_dispatch_gives_its_rows_back(led, world, monkeypatch):
     FakeCli(monkeypatch, _job(True))
     _process(led, world, RHEA[:2], monkeypatch)
     real = led._decide
@@ -189,10 +189,12 @@ def test_a_claim_whose_rows_changed_before_the_dispatch_is_never_sent_and_gm_is_
     monkeypatch.setattr(led, "_decide", real)
     member = _rows(world)[1]["id"]
     acct._set(member, world.register_path, what="Plan the spring offsite")           # changed meanwhile
+    cli = FakeCli(monkeypatch, lambda new, recent, doc: {"groups": [{"new": new, "deliverable": "Plan the offsite",
+                                                                      "agent_can_do": True, "prep": False}]})
     pipeline.file_register(led, world, now=NOW + 300)
-    assert [e for e in world.sent if e.kind in ("dispatch", "offer")] == []
-    notes = [e for e in world.sent if e.kind == "notice" and e.payload["to"] == "gm"]
-    assert len(notes) == 1 and "not dispatched" in notes[0].payload["subject"]
+    assert [e for e in world.sent if e.kind == "dispatch"] == []         # the old claim never goes out
+    assert cli.calls == 1 and sorted(cli.prompts[0].count(i) > 0 for i in (member,)) == [True]   # decided again
+    assert len([e for e in world.sent if e.kind == "offer"]) == 1     # ...as what the rows say now
 
 
 def test_recovery_dispatches_the_frozen_commitment_without_choosing_again(led, world, monkeypatch):
@@ -236,9 +238,11 @@ def test_a_claim_is_forgotten_only_when_every_row_is_still_open(led, world, monk
     _crash_before_decide(led, world, monkeypatch)
     lead = next(k for k, v in pipeline._load_groups().items() if v.get("lead") == k)
     acct._set(lead, world.register_path, status="open")
+    FakeCli(monkeypatch, lambda new, recent, doc: {"groups": [{"new": new, "deliverable": DELIVERABLE,
+                                                              "agent_can_do": True, "prep": False}]})
     pipeline.file_register(led, world, now=NOW + 300)
     assert [e for e in world.sent if e.kind == "dispatch"] == []
-    assert len([e for e in world.sent if e.kind == "notice" and e.payload["to"] == "gm"]) == 1
+    assert {r["status"] for r in _rows(world)} == {"offered"}          # members given back too, one card
 
 
 def test_a_dispatch_decided_before_the_crash_is_not_reported_as_unsent(led, world, monkeypatch):
