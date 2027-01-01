@@ -73,6 +73,9 @@ def composer_rows(session: str):
     for l in lines[idx[-1] + 1:]:
         if len(l) > start and l[:start].strip() == "" and not l[start].isspace():
             rows.append(l[start:].rstrip())
+        elif len(l) > start and l[:start + 1].strip() == "" and l.strip():
+            rows.append("\x00" + l.strip())   # indented deeper than the text: not ours, so no match (review r4)
+            break
         else:
             break
     return rows

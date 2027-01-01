@@ -95,6 +95,13 @@ def test_composer_rows_none_without_a_composer(monkeypatch):
     (WRAPPED.replace("reply/ack each.", "reply/ack each. please"), DOORBELL, False),
     (WRAPPED.replace(FOOTER, "  and my words\n" + FOOTER), DOORBELL, False),       # a third row of a person's
     ("❯ hello\n" + FOOTER + "\n", "hello", True),                                  # one row still matches
+    # review r4: a row indented deeper than the text is not a continuation of ours
+    (WRAPPED.replace(FOOTER, "      an indented line of a person's\n" + FOOTER), DOORBELL, False),
+    # a Claude-style layout: a rule under the composer, then a footer at column 2
+    ("❯ [fleet-mail] 1 pending message for grok-seat in msg_store. Read: python3\n"
+     "  msg_store.py inbox --agent grok-seat - then reply/ack each.\n" + "\u2500" * 80 + "\n"
+     "  ? for shortcuts\n", DOORBELL, True),
+    ("❯ hello\n" + "\u2500" * 80 + "\n  ? for shortcuts\n", "hello", True),
 ])
 def test_shows_ours(monkeypatch, screen, text, want):
     _screen(monkeypatch, screen)
