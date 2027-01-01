@@ -178,7 +178,8 @@ def test_every_canonical_service_seat_declares_a_probe():
         f"{len(missing)} canonical service seat(s) declare no liveness probe, so every "
         f"reconcile proposes parking them: {missing}. Add a {{'port': N}} or "
         f"{{'pane_process': True}} entry to SERVICE_PROBES, matched by effect from the "
-        f"seat's own tmux pane pid tree.")
+        f"seat's own tmux pane pid tree. An entry also makes the gateway refuse sends to it "
+        f"as wordless: a seat that reads fleet mail needs contact.inbox on its row first.")
 
 
 def test_no_two_service_seats_declare_the_same_port():

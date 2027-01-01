@@ -27,7 +27,7 @@ def gw(tmp_path, monkeypatch):
                      "contact": {"inbox": "bot-demo", "wake": "webhook"}},                  # reads fleet mail
         "hook-demo": {"runtime": "service", "tmux_session": "hook-demo", "contact": {"inbox": "hook-demo"}},
         "mail-demo": {"runtime": "service", "machine": "vps", "status": "parked", "tmux_session": "mail-demo"},
-        "ext-demo": {"runtime": "service", "machine": "external", "tmux_session": "ext-demo"},   # operated elsewhere
+        "ext-demo": {"runtime": "service", "machine": "external", "tmux_session": "ext-demo"},   # no probe entry
         "dev-demo": {"runtime": "claude", "tmux_session": "dev-demo"}}}))
     monkeypatch.setattr(G, "ORCH_DIR", tmp_path)
     from scripts.identity_store import status_reconcile as SR
@@ -112,3 +112,13 @@ def test_a_service_with_no_declared_probe_is_never_refused(gw):
     assert G._service_seat_for("mail-demo") is None
     status, body = _send("mail-demo")
     assert body.get("reason") != "service_seat"
+
+
+def test_no_probe_table_refuses_nothing_and_says_so_once(gw, monkeypatch, caplog):
+    import logging
+    monkeypatch.setitem(sys.modules, "scripts.identity_store.status_reconcile", None)
+    monkeypatch.setattr(G, "_WORDLESS_WARNED", [])
+    with caplog.at_level(logging.WARNING):
+        assert G.is_wordless_service("demo-svc", {"runtime": "service"}) is False
+        assert G.is_wordless_service("demo-svc", {"runtime": "service"}) is False
+    assert sum("service-seat refusal off" in r.getMessage() for r in caplog.records) == 1

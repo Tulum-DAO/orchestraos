@@ -64,6 +64,10 @@ def _default_list_clients(tmux):
 # liveness is a per-seat DECLARED probe — a listening port, or (for consumers with no
 # port) a live pane process. A service NOT in this table resolves to parked with a LOUD
 # reason=service:no-probe (never guessed online). Fill by effect from `ss -ltnp` + panes.
+# An entry here ALSO tells the gateway this seat is wordless: a send to it is refused ("This is a service, not an
+# agent: it can't read messages", watch_gateway.is_wordless_service) unless its registry row has a contact inbox.
+# A service that reads fleet mail by its own doorbell (friday's inbox claim, the external Grok assistants) gets
+# contact.inbox in the identity DB BEFORE it gets an entry here.
 SERVICE_PROBES = {
     "proxy": {"port": 8091},                    # docker-proxy host-port 8091
     # NOT port 5052: that listener is custom-llm's (verified by pid tree, 2026-10-02), so

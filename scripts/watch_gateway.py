@@ -10397,6 +10397,9 @@ def _schedule_person_kick(loop):
 SERVICE_SEAT_REFUSAL = "This is a service, not an agent: it can't read messages."
 
 
+_WORDLESS_WARNED: list = []   # the probe-table import failure is logged once, not per registry change
+
+
 def is_wordless_service(seat, meta) -> bool:
     """A proxy or daemon registered as a seat: runtime "service" AND a DECLARED port or pane probe
     (identity_store/status_reconcile.py SERVICE_PROBES: its liveness is a listener or a pane process) AND no contact
@@ -10409,7 +10412,10 @@ def is_wordless_service(seat, meta) -> bool:
         return False
     try:
         from scripts.identity_store.status_reconcile import SERVICE_PROBES
-    except Exception:  # noqa: BLE001 — no table, no positive evidence: never refuse
+    except Exception as e:  # noqa: BLE001 — no table, no positive evidence: never refuse
+        if not _WORDLESS_WARNED:
+            _WORDLESS_WARNED.append(type(e).__name__)
+            log.warning(f"service-seat refusal off: SERVICE_PROBES import failed ({type(e).__name__})")
         return False
     return seat in SERVICE_PROBES
 
