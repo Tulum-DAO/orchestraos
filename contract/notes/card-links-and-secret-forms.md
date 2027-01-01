@@ -66,26 +66,51 @@ A client that does not know a kind treats it as `other` (masked text, no number 
 approval.py request "Connect Gmail?" --from <seat> --worker-kind pane \
     --link-url "https://accounts.example.com/o/oauth2/v2/auth?..." --link-label "Open Google sign-in"
 
+approval.py human-task --from <seat> --op-key signin-gmail --task "Sign in to Google for the Gmail connector" \
+    --link-url "https://accounts.example.com/o/oauth2/v2/auth?..." --link-label "Open Google sign-in"
+
 secret_request.py --from <seat> --name GMAIL_CODE --kind code --label "Paste the Google code" \
     --link-url "https://accounts.example.com/o/oauth2/v2/auth?..." --link-label "Open Google sign-in"
 ```
 
-The authoring guard (card_link.guard_text): a URL longer than 60 characters in a card's question or summary (a
-`--menu-json` question too), or in a secure form's label or purpose,
+`approval.py request`, `complete` and `human-task` take `--link-url` / `--link-label`; the link is stored at
+`evidence.link` (merged into a completion brief's evidence, and into a human task's `--evidence`, which must then be
+a JSON object) and served as the top-level `link`.
+
+The authoring guard (card_link.guard_text) runs over the text a person reads on a card:
+
+| Command | Text guarded |
+|---|---|
+| `approval.py request` | the question, `--summary`, `--options` labels, and in `--menu-json` the question, each part's question, and every option's `label`, `detail` and `description` (flat `options` and `parts[].options`) |
+| `approval.py complete` | the title (question) and `--summary` |
+| `approval.py human-task` | `--task`, `--summary` and the `--blocks` label |
+| secure form (`secret_request.py` / `secret_store.request`) | the label and purpose |
+
+A URL longer than 60 characters in that text
 
 - is moved into the link when no link was given (label `"Open link"`, or the words of a markdown `[words](url)`), and
   replaced in the text by `(link below)`;
 - is replaced by `(link below)` when it is the same URL as the given link;
-- is refused (exit 2, `bad link: ...`; secret_request.py `REFUSED: bad_link: ...`) when it is a second, different
-  long URL, or a long URL that fails the rules above (an http URL to another host).
+- is refused (exit 2, `bad link: ...` naming the flag; secret_request.py `REFUSED: bad_link: ...`) when it is a
+  second, different long URL, or a long URL that fails the rules above (an http URL to another host).
 
 A markdown link whose words are themselves a URL (`[https://…](https://…)`) loses the words: the text says `(link
 below)`, and a long URL in the words counts as a URL of its own (a second, different one is refused).
 
-So no raw URL longer than 60 characters reaches the text of a card filed by `approval.py request` or a secure form.
-Shorter URLs stay in the text as written. Not guarded yet (follow-up): `approval.py complete`, `human-task`,
-`questionnaire`, `repush --title`, and the labels and descriptions of `--menu-json` options; none of them takes
-`--link-url`. A reply card's summary (`--send-payload`) opens with the exact text the person signs, so it is left as
-written; its question is still guarded.
+Two paths store no link of their own (card_link.guard_fixed), so a long URL there is refused with exit 2 and a
+message naming `--link-url` on `request` / `human-task`:
+
+- `approval.py questionnaire`: `--title`, `--summary`, each question's prompt, and each menu option's `label`,
+  `detail` and `description`. A questionnaire keeps no evidence, so it has no link button.
+- `approval.py repush --title`: the title only changes the card's text. The one long URL it may name is the link
+  the card was filed with (its button already opens it): that is replaced by `(link below)`.
+
+So no raw URL longer than 60 characters reaches the text of a card filed by these commands. Shorter URLs stay in the
+text as written. Left as written on purpose: a reply card's summary (`--send-payload`) opens with the exact text the
+person signs (its question and option texts are still guarded); a completion brief's `--evidence-test` is verbatim
+proof and its `--evidence-url` entries are links already. Not guarded yet: `approval.py patch` (`--summary`,
+`--block-task`, `--blocks-what`) and `approval.py note --text`, which change a card after it is filed, and cards
+written straight to the store by other scripts (menu_bridge.py, headless_cards.py, gate_cards.py,
+auth_watch.py).
 
 A secure form asked again with a different link (a fresh sign-in URL) withdraws the open form and files a new one.

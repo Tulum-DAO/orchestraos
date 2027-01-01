@@ -26,6 +26,42 @@ def _human_task_title(task, delegated_by, feature):
     return task
 
 
+def _menu_text_refs(menu, flag):
+    """(holder, key, flag words) for every text of a menu a person reads: its question, each part's question, and
+    each option's label / detail / description (flat options and parts[].options). The card-link guard runs over
+    these (card_link): no long URL stays in a menu's text."""
+    refs = []
+
+    def opts(lst, where):
+        for i, o in enumerate(lst if isinstance(lst, list) else [], 1):
+            if isinstance(o, dict):
+                refs.extend((o, k, f"{where} option {i} {k}") for k in ("label", "detail", "description")
+                            if isinstance(o.get(k), str))
+    if not isinstance(menu, dict):
+        return refs
+    if isinstance(menu.get("question"), str):
+        refs.append((menu, "question", f"{flag} question"))
+    opts(menu.get("options"), flag)
+    for j, part in enumerate(menu.get("parts") if isinstance(menu.get("parts"), list) else [], 1):
+        if isinstance(part, dict):
+            if isinstance(part.get("question"), str):
+                refs.append((part, "question", f"{flag} part {j} question"))
+            opts(part.get("options"), f"{flag} part {j}")
+    return refs
+
+
+def _guard_refs(refs, guard, *a, **kw):
+    """Run a card_link guard (guard_text / guard_fixed) over (holder, key, flag words) refs and write the guarded
+    texts back in place. Returns what the guard returns (guard_text: (texts, link); guard_fixed: texts)."""
+    texts = {str(i): h[k] for i, (h, k, _) in enumerate(refs)}
+    names = {str(i): n for i, (_, _, n) in enumerate(refs)}
+    got = guard(texts, *a, field_names=names, **kw)
+    out = got[0] if isinstance(got, tuple) else got
+    for i, (h, k, _) in enumerate(refs):
+        h[k] = out[str(i)]
+    return got
+
+
 def _lint_commitment_feature(store):
     """Reviewer amendment D (DEC-1789349623024244): no PENDING row may carry
     feature='commitment' unless its op_key is a cmt_ commitment id. Returns the
@@ -634,6 +670,15 @@ def _read_summary_file(path):
     return text
 
 
+def _add_link(p, where="the question or summary"):
+    """--link-url / --link-label (card_link): one button on the card, stored at evidence.link, served as `link`."""
+    p.add_argument("--link-url", dest="link_url", default=None, metavar="URL",
+                   help="one button on the card that opens URL (https; http only for localhost), e.g. a sign-in "
+                        f"page. A URL longer than 60 characters in {where} moves here by itself")
+    p.add_argument("--link-label", dest="link_label", default=None, metavar="WORDS",
+                   help="the button's words, at most 60 characters (default 'Open link'), e.g. 'Open Google sign-in'")
+
+
 def main(argv=None):
     p = argparse.ArgumentParser()
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -698,11 +743,7 @@ def main(argv=None):
     pr.add_argument("--material-args", dest="material_args", default=None, metavar="JSON",
                     help="JSON object of the arguments that make the action what it is: str/int/bool/"
                          "null/list/object, no floats (pass amounts as strings); list order is material")
-    pr.add_argument("--link-url", dest="link_url", default=None, metavar="URL",
-                    help="one button on the card that opens URL (https; http only for localhost), e.g. a sign-in "
-                         "page. A URL longer than 60 characters in the question or summary moves here by itself")
-    pr.add_argument("--link-label", dest="link_label", default=None, metavar="WORDS",
-                    help="the button's words, at most 60 characters (default 'Open link'), e.g. 'Open Google sign-in'")
+    _add_link(pr, "the question, summary or a menu's text")
     pr.add_argument("--run-on", dest="run_on", default="approve",
                     help="comma-separated answers that mean RUN (default approve; an option n for a menu card)")
     # Evidence-attached completion brief (spec §3.4 — the anti-"claiming done").
@@ -721,6 +762,7 @@ def main(argv=None):
                     help="evidence was RUN and confirmed (else badge shows REPORTED)")
     pc.add_argument("--delegated-by", dest="delegated_by", default=None,
                     help="PROVENANCE only (DEC-1787724456); --from must be YOU")
+    _add_link(pc)
     # "Waiting on you" human-blocker (SERVER spec 2026-08-25 §6). A human_task
     # exists ONLY for an OFFLINE action the operator must take that is NOT already a card.
     # --op-key is REQUIRED (Q4 idempotency + no-spam). --blocks is optional: a
@@ -743,6 +785,7 @@ def main(argv=None):
                     default="pane")
     ph.add_argument("--delegated-by", dest="delegated_by", default=None,
                     help="PROVENANCE only (DEC-1787724456); --from must be YOU")
+    _add_link(ph, "the task, summary or --blocks label")
     pt = sub.add_parser("patch")  # additive in-place update (contract DEC-1789349623024244)
     pt.add_argument("--id", required=True)
     pt.add_argument("--from", dest="from_agent", required=True)
@@ -934,6 +977,14 @@ def main(argv=None):
                 opts = [o.strip() for o in raw_opts.split(",") if o.strip()]
             if not opts:
                 opts = None
+        if opts:                      # the option labels the card shows: no long URL in them either
+            try:
+                guarded, link = card_link.guard_text({str(i): o for i, o in enumerate(opts)}, link,
+                                                     {str(i): f"--options label {i + 1}" for i in range(len(opts))})
+            except card_link.LinkError as e:
+                print(f"[approval] bad link: {e}", file=sys.stderr)
+                return 2
+            opts = [guarded[str(i)] for i in range(len(opts))]
 
         menu, kind = None, None
         if args.menu_json:
@@ -951,14 +1002,12 @@ def main(argv=None):
                 print("[approval] bad --menu-json: bridge kind 'gate'/'gate_grant' is reserved for the "
                       "safety gate (use `orchestra grant propose`)", file=sys.stderr)
                 return 2
-            if isinstance(menu.get("question"), str):
-                try:
-                    guarded, link = card_link.guard_text({"question": menu["question"]}, link,
-                                                         {"question": "--menu-json question"})
-                except card_link.LinkError as e:
-                    print(f"[approval] bad link: {e}", file=sys.stderr)
-                    return 2
-                menu["question"] = guarded["question"]
+            # Its question, part questions and option labels / details / descriptions (_menu_text_refs).
+            try:
+                _, link = _guard_refs(_menu_text_refs(menu, "--menu-json"), card_link.guard_text, link)
+            except card_link.LinkError as e:
+                print(f"[approval] bad link: {e}", file=sys.stderr)
+                return 2
             kind = "menu"
             if opts is None:   # legacy renderers see the labels
                 opts = [str(o.get("label", "")) for o in menu["options"] if isinstance(o, dict)]
@@ -1148,6 +1197,17 @@ def main(argv=None):
     if args.cmd == "complete":
         if not _authorship_guard(args.from_agent):
             return 4
+        # The same link guard as request (card_link): a long URL in the title or brief moves into the card's one
+        # button. --evidence-url entries are links already and --evidence-test is verbatim proof: both as given.
+        import card_link
+        try:
+            link = card_link.from_args(args.link_url, args.link_label)
+            texts, link = card_link.guard_text({"question": args.question, "summary": args.summary}, link,
+                                               {"question": "the title", "summary": "--summary"})
+        except card_link.LinkError as e:
+            print(f"[approval] bad link: {e}", file=sys.stderr)
+            return 2
+        args.question, args.summary = texts["question"], texts["summary"]
         urls = []
         for u in args.evidence_url:
             label, _, url = u.partition("=")
@@ -1156,6 +1216,8 @@ def main(argv=None):
             else:
                 urls.append({"label": "Link", "url": u.strip()})
         evidence = {"tests": args.evidence_test, "urls": urls, "verified": bool(args.verified)}
+        if link is not None:                    # served as the row's top-level `link` (card_link)
+            evidence["link"] = link
         rid = store.create(from_agent=args.from_agent, question=args.question,
                            worker_kind="pane", thread_key=args.thread_key,
                            options=["accept", "respond"],
@@ -1196,13 +1258,34 @@ def main(argv=None):
                           f"already the surface; park on it (no double-card).",
                           file=sys.stderr)
                     return 3
+        # The same link guard as request (card_link). This is where a "sign in at <URL>" blocker goes: a long URL in
+        # the task, summary or --blocks label moves into the card's one button (evidence.link).
+        import card_link
+        try:
+            link = card_link.from_args(args.link_url, args.link_label)
+            texts, link = card_link.guard_text({"task": args.task, "summary": args.summary, "blocks": blocks}, link,
+                                               {"task": "--task", "summary": "--summary", "blocks": "--blocks"})
+        except card_link.LinkError as e:
+            print(f"[approval] bad link: {e}", file=sys.stderr)
+            return 2
+        args.task, args.summary, blocks = texts["task"], texts["summary"], texts["blocks"]
+        evidence = args.evidence
+        if link is not None:                    # merged into --evidence (a JSON object), served as `link`
+            try:
+                ev = json.loads(evidence) if evidence else {}
+            except ValueError:
+                ev = None
+            if not isinstance(ev, dict):
+                print("[approval] bad link: --evidence must be a JSON object to carry the card's link "
+                      "(--link-url or a long URL in the text)", file=sys.stderr)
+                return 2
+            evidence = {**ev, "link": link}
         task_md = _human_task_title(args.task, args.delegated_by, args.feature)
         rid = store.create(from_agent=args.from_agent, question=task_md,
                            worker_kind=args.worker_kind, op_key=args.op_key,
                            options=["done", "cant", "snooze"], feature=args.feature,
                            kind="human_task", block_task=task_md, blocks_what=blocks,
-                           summary=getattr(args, "summary", None),
-                           evidence=getattr(args, "evidence", None),
+                           summary=args.summary, evidence=evidence,
                            urgency=args.urgency)
         try:
             notify(rid, store=store)            # primary trigger: instant push
@@ -1285,6 +1368,15 @@ def main(argv=None):
             return 4
         if not _authorship_guard(args.from_agent):
             return 4
+        # A repush changes only the title and stores no link: a long URL in it is refused (card_link.guard_fixed),
+        # unless it is the link the card was filed with, which its button already opens.
+        import card_link
+        try:
+            args.title = card_link.guard_fixed({"title": args.title}, card_link.row_link(store.get(args.id)),
+                                               {"title": "--title"}, what="a repush")["title"]
+        except card_link.LinkError as e:
+            print(f"[approval] bad link: {e}", file=sys.stderr)
+            return 2
         ok, why, seq, changed = store.repush(args.id, args.from_agent, args.title, seq=args.seq,
                                              ledger_has_card=_ledger_has_card, if_answered_at=args.if_answered_at)
         if not ok:
@@ -1409,6 +1501,20 @@ def main(argv=None):
                     if (o.get("input_kind") or "direct") == "chat":
                         print(f"[approval] question {i}: chat options are excluded "
                               f"from questionnaires (F1)", file=sys.stderr); return 2
+        # No raw long URL in the card's text (card_link). A questionnaire has no link button (its table keeps no
+        # evidence), so a long URL in its title, summary, question prompts or option texts is refused, never kept.
+        import card_link
+        refs = [(vars(args), "title", "--title"), (vars(args), "summary", "--summary")]
+        for i, q in enumerate(questions, 1):
+            refs.append((q, "prompt", f"--questions-json question {i} prompt"))
+            if isinstance(q.get("menu"), dict):
+                refs.extend(_menu_text_refs({"options": q["menu"].get("options")}, f"--questions-json question {i}"))
+        try:
+            _guard_refs([r for r in refs if isinstance(r[0].get(r[1]), str)], card_link.guard_fixed,
+                        what="a questionnaire")
+        except card_link.LinkError as e:
+            print(f"[approval] bad link: {e}", file=sys.stderr)
+            return 2
         qstore = _qstore(); qstore.migrate()
         qid = qstore.create(from_agent=args.from_agent, title=args.title, questions=questions,
                             summary=_stamp_delegation(args.summary, args.delegated_by),

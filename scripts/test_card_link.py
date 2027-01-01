@@ -520,3 +520,272 @@ def test_the_same_edge_cases_as_the_api_validator():
             card_link.validate(url, "x")
     assert card_link.validate("https://[2001:db8::1]:8443/x", "x")
     assert card_link.validate("https://example.com:000443/x", "x")
+
+
+# ---- L6: the remaining card paths (#1029): complete, human-task, questionnaire, repush --title, menu options ----
+
+def _cli(env, monkeypatch, capsys, *args):
+    """approval.py main() in-process against the scratch store, notify stubbed, the caller = SEAT."""
+    import approval as A
+    import approval_notify
+    monkeypatch.setattr(A, "_store", lambda: env["store"])
+    monkeypatch.setattr(A, "notify", lambda rid, store=None: None)
+    monkeypatch.setattr(A, "_caller_identities", lambda: {SEAT})
+    monkeypatch.setattr(approval_notify, "notify_questionnaire", lambda qid, store=None: None)
+    monkeypatch.setattr(approval_notify, "repush_notify", lambda rid, seq, store=None: "sent")
+    rc = A.main(list(args))
+    out = capsys.readouterr()
+    return rc, (out.out.strip().splitlines() or [""])[-1], out.err
+
+
+def _nothing_filed(env):
+    assert env["store"].pending_to_notify() == []
+
+
+def _served_everywhere(env, monkeypatch, rid, link):
+    """The link rides out as the top-level `link` on the web feed row and the gateway's list and detail, and never
+    raw inside the served evidence."""
+    import approval as A
+    feed = A._feed_row(env["store"].get(rid))
+    assert feed["link"] == link
+    assert "link" not in (json.loads(feed["evidence"]) if isinstance(feed["evidence"], str) else feed["evidence"] or {})
+    st, body = _gw_call(monkeypatch, env, "GET", "/pending-approvals")
+    row = next(r for r in body["pending"] if r["id"] == rid)
+    assert row["link"] == link and "link" not in (row["evidence"] or {})
+    st, body = _gw_call(monkeypatch, env, "GET", f"/approvals/{rid}")
+    assert st == 200 and body["approval"]["link"] == link
+
+
+# complete ------------------------------------------------------------------------------------------------------
+
+def test_complete_takes_link_url_and_it_is_stored_and_served(env, monkeypatch, capsys):
+    rc, rid, err = _cli(env, monkeypatch, capsys, "complete", "Gmail connector live", "--from", SEAT,
+                        "--evidence-test", "12 passed", "--link-url", LONG, "--link-label", "Open the inbox")
+    assert rc == 0 and rid.startswith("apr_"), err
+    ev = json.loads(env["store"].get(rid)["evidence"])
+    assert ev["link"] == {"url": LONG, "label": "Open the inbox"} and ev["tests"] == "12 passed"
+    _served_everywhere(env, monkeypatch, rid, {"url": LONG, "label": "Open the inbox"})
+
+
+def test_complete_moves_a_long_url_from_the_title_and_brief_into_the_link(env, monkeypatch, capsys):
+    rc, rid, _ = _cli(env, monkeypatch, capsys, "complete", f"Deployed {LONG}", "--from", SEAT,
+                      "--summary", f"Open {LONG} to see it.")
+    assert rc == 0
+    row = env["store"].get(rid)
+    assert row["question"] == "Deployed (link below)" and row["summary"] == "Open (link below) to see it."
+    assert json.loads(row["evidence"])["link"] == {"url": LONG, "label": "Open link"}
+    _no_long_url_in_any_text(row)
+    _served_everywhere(env, monkeypatch, rid, {"url": LONG, "label": "Open link"})
+
+
+def test_complete_refuses_a_second_long_url_and_files_nothing(env, monkeypatch, capsys):
+    rc, _, err = _cli(env, monkeypatch, capsys, "complete", "Done", "--from", SEAT, "--link-url", LONG,
+                      "--summary", f"also {OTHER_LONG}")
+    assert rc == 2 and "bad link" in err and "--summary" in err
+    _nothing_filed(env)
+    rc, _, err = _cli(env, monkeypatch, capsys, "complete", "Done", "--from", SEAT, "--link-label", "Open")
+    assert rc == 2 and "--link-url" in err
+    _nothing_filed(env)
+
+
+def test_complete_keeps_its_evidence_urls_and_test_output_as_given(env, monkeypatch, capsys):
+    rc, rid, _ = _cli(env, monkeypatch, capsys, "complete", f"Done, see {SHORT}", "--from", SEAT,
+                      "--evidence-url", f"Deploy={LONG}", "--evidence-test", f"GET {OTHER_LONG} 200")
+    assert rc == 0
+    row = env["store"].get(rid)
+    ev = json.loads(row["evidence"])
+    assert ev["urls"] == [{"label": "Deploy", "url": LONG}] and ev["tests"] == f"GET {OTHER_LONG} 200"
+    assert row["question"] == f"Done, see {SHORT}" and "link" not in ev
+
+
+# human-task ----------------------------------------------------------------------------------------------------
+
+def test_human_task_takes_link_url_merged_into_its_evidence_and_served(env, monkeypatch, capsys):
+    due = {"due_ts": "2027-01-02T00:00:00+00:00", "due_source": "said"}
+    rc, rid, err = _cli(env, monkeypatch, capsys, "human-task", "--from", SEAT, "--op-key", "hk-signin-1",
+                        "--task", "Sign in to Google for the Gmail connector", "--evidence", json.dumps(due),
+                        "--link-url", LONG, "--link-label", "Open Google sign-in")
+    assert rc == 0 and rid.startswith("apr_"), err
+    ev = json.loads(env["store"].get(rid)["evidence"])
+    assert ev == {**due, "link": {"url": LONG, "label": "Open Google sign-in"}}
+    _served_everywhere(env, monkeypatch, rid, {"url": LONG, "label": "Open Google sign-in"})
+
+
+def test_human_task_moves_a_sign_in_url_out_of_the_task_into_the_link(env, monkeypatch, capsys):
+    rc, rid, _ = _cli(env, monkeypatch, capsys, "human-task", "--from", SEAT, "--op-key", "hk-signin-2",
+                      "--task", f"Sign in at {LONG}", "--summary", f"The page is {LONG}.",
+                      "--blocks", f"gmail connector ({LONG})")
+    assert rc == 0
+    row = env["store"].get(rid)
+    assert row["question"] == row["block_task"] == "Sign in at (link below)"
+    assert row["summary"] == "The page is (link below)." and row["blocks_what"] == "gmail connector ((link below))"
+    assert json.loads(row["evidence"]) == {"link": {"url": LONG, "label": "Open link"}}
+    _no_long_url_in_any_text(row)
+    _served_everywhere(env, monkeypatch, rid, {"url": LONG, "label": "Open link"})
+
+
+@pytest.mark.parametrize("extra,flag", [
+    (["--task", f"Sign in at {LONG}", "--summary", f"or {OTHER_LONG}"], "2 long URLs"),
+    (["--task", f"Sign in at {OTHER_LONG}", "--link-url", LONG], "--task"),
+    (["--task", "Sign in", "--blocks", OTHER_LONG, "--link-url", LONG], "--blocks"),
+    (["--task", f"Sign in at {LONG}", "--evidence", "[1]"], "--evidence"),
+    (["--task", "Sign in", "--link-url", "http://accounts.example.com/x"], "https"),
+])
+def test_human_task_refuses_a_second_long_url_or_a_bad_link_and_files_nothing(env, monkeypatch, capsys, extra, flag):
+    rc, _, err = _cli(env, monkeypatch, capsys, "human-task", "--from", SEAT, "--op-key", "hk-refused", *extra)
+    assert rc == 2 and "bad link" in err and flag in err
+    _nothing_filed(env)
+
+
+def test_human_task_with_no_link_keeps_its_evidence_as_written(env, monkeypatch, capsys):
+    rc, rid, _ = _cli(env, monkeypatch, capsys, "human-task", "--from", SEAT, "--op-key", "hk-plain",
+                      "--task", f"Plug in the phone ({SHORT})", "--evidence", '{"due_ts": "x"}')
+    assert rc == 0
+    row = env["store"].get(rid)
+    assert row["evidence"] == '{"due_ts": "x"}' and row["question"] == f"Plug in the phone ({SHORT})"
+
+
+# questionnaire: no link storage (the questionnaires table has no evidence), so a long URL is refused ------------
+
+def _qnr(title="Setup", questions=None, summary=None):
+    qs = questions or [{"prompt": "Which inbox?", "kind": "menu",
+                        "menu": {"options": [{"label": "Work"}, {"label": "Home", "detail": "personal"}]}}]
+    args = ["questionnaire", "--from", SEAT, "--title", title, "--questions-json", json.dumps(qs)]
+    return args + (["--summary", summary] if summary else [])
+
+
+def _qnr_pending(env):
+    from questionnaire_schema import QuestionnaireStore
+    q = QuestionnaireStore(db_path=str(env["db"]))
+    q.migrate()
+    return q.list_pending()
+
+
+@pytest.mark.parametrize("args,flag", [
+    (_qnr(title=f"Setup {LONG}"), "--title"),
+    (_qnr(summary=f"See {LONG}"), "--summary"),
+    (_qnr(questions=[{"prompt": f"Open {LONG} first?", "kind": "free_text"}]), "question 1 prompt"),
+    (_qnr(questions=[{"prompt": "Which?", "kind": "menu", "menu": {"options": [{"label": f"This {LONG}"}]}}]),
+     "question 1 option 1 label"),
+    (_qnr(questions=[{"prompt": "Q", "kind": "free_text"},
+                     {"prompt": "Which?", "kind": "menu",
+                      "menu": {"options": [{"label": "A"}, {"label": "B", "detail": f"see {LONG}"}]}}]),
+     "question 2 option 2 detail"),
+    (_qnr(questions=[{"prompt": "Which?", "kind": "menu",
+                      "menu": {"options": [{"label": "A", "description": f"<{OTHER_LONG}>"}]}}]),
+     "question 1 option 1 description"),
+])
+def test_questionnaire_refuses_a_long_url_naming_the_field_and_link_url(env, monkeypatch, capsys, args, flag):
+    rc, _, err = _cli(env, monkeypatch, capsys, *args)
+    assert rc == 2 and "bad link" in err and flag in err and "--link-url" in err
+    assert _qnr_pending(env) == []
+
+
+def test_questionnaire_keeps_short_urls(env, monkeypatch, capsys):
+    rc, qid, err = _cli(env, monkeypatch, capsys, *_qnr(
+        title=f"Setup ({SHORT})", questions=[{"prompt": f"Read {SHORT} first?", "kind": "menu",
+                                              "menu": {"options": [{"label": f"Done {SHORT}"}]}}]))
+    assert rc == 0 and qid.startswith("qnr_"), err
+    q = _qnr_pending(env)[0]
+    assert q["title"] == f"Setup ({SHORT})"
+
+
+# repush --title: no link storage, but the card's own link may be named ------------------------------------------
+
+def test_repush_refuses_a_long_url_in_the_title_and_keeps_the_card(env, monkeypatch, capsys):
+    rid = env["store"].create(from_agent=SEAT, question="Connect?", worker_kind="pane")
+    rc, _, err = _cli(env, monkeypatch, capsys, "repush", "--id", rid, "--from", SEAT,
+                      "--title", f"still open: {LONG}")
+    assert rc == 2 and "bad link" in err and "--title" in err and "--link-url" in err
+    assert env["store"].get(rid)["question"] == "Connect?"
+
+
+def test_repush_replaces_the_cards_own_link_and_refuses_a_different_one(env, monkeypatch, capsys):
+    rid = env["store"].create(from_agent=SEAT, question="Connect?", worker_kind="pane",
+                              evidence={"link": {"url": LONG, "label": "Open Google sign-in"}})
+    rc, _, err = _cli(env, monkeypatch, capsys, "repush", "--id", rid, "--from", SEAT,
+                      "--title", f"still open: {OTHER_LONG}")
+    assert rc == 2 and "--title" in err
+    assert env["store"].get(rid)["question"] == "Connect?"
+    rc, out, err = _cli(env, monkeypatch, capsys, "repush", "--id", rid, "--from", SEAT,
+                        "--title", f"still open: {LONG}", "--seq", "1")
+    assert rc == 0, err
+    row = env["store"].get(rid)
+    assert row["question"] == "still open: (link below)"
+    import approval as A
+    assert A._feed_row(row)["link"] == {"url": LONG, "label": "Open Google sign-in"}
+
+
+def test_repush_keeps_a_short_url_in_the_title(env, monkeypatch, capsys):
+    rid = env["store"].create(from_agent=SEAT, question="Connect?", worker_kind="pane")
+    rc, _, err = _cli(env, monkeypatch, capsys, "repush", "--id", rid, "--from", SEAT,
+                      "--title", f"still open: {SHORT}", "--seq", "1")
+    assert rc == 0, err
+    assert env["store"].get(rid)["question"] == f"still open: {SHORT}"
+
+
+# request: --menu-json option labels / details / descriptions, part questions, and --options labels -------------
+
+def test_a_menu_option_label_url_moves_into_the_link_and_the_legacy_options_follow(env, monkeypatch, capsys):
+    menu = {"question": "Pick one", "options": [{"n": "1", "label": f"Open {LONG}"},
+                                                {"n": "2", "label": "Skip", "detail": f"later: [the page]({LONG})"}]}
+    rc, rid, err = _request(env, monkeypatch, capsys, "Pick one", "--from", SEAT, "--worker-kind", "pane",
+                            "--menu-json", json.dumps(menu))
+    assert rc == 0, err
+    row = env["store"].get(rid)
+    opts = json.loads(row["menu"])["options"]
+    assert opts[0]["label"] == "Open (link below)" and opts[1]["detail"] == "later: the page (link below)"
+    assert json.loads(row["options"]) == ["Open (link below)", "Skip"]
+    assert json.loads(row["evidence"])["link"] == {"url": LONG, "label": "the page"}
+    _served_everywhere(env, monkeypatch, rid, {"url": LONG, "label": "the page"})
+
+
+def test_menu_part_questions_and_part_option_descriptions_are_guarded(env, monkeypatch, capsys):
+    menu = {"question": "Two things", "options": [{"n": "1", "label": "A"}],
+            "parts": [{"question": f"First, open {LONG}", "options": [{"n": "1", "label": "Ok",
+                                                                        "description": f"it is {LONG}"}]}]}
+    rc, rid, err = _request(env, monkeypatch, capsys, "Two things", "--from", SEAT, "--worker-kind", "pane",
+                            "--menu-json", json.dumps(menu), "--link-url", LONG)
+    assert rc == 0, err
+    part = json.loads(env["store"].get(rid)["menu"])["parts"][0]
+    assert part["question"] == "First, open (link below)" and part["options"][0]["description"] == "it is (link below)"
+
+
+@pytest.mark.parametrize("opt,flag", [({"label": f"Open {OTHER_LONG}"}, "--menu-json option 2 label"),
+                                      ({"label": "B", "detail": OTHER_LONG}, "--menu-json option 2 detail"),
+                                      ({"label": "B", "description": OTHER_LONG}, "--menu-json option 2 description")])
+def test_a_second_long_url_in_a_menu_option_is_refused(env, monkeypatch, capsys, opt, flag):
+    menu = {"question": "Pick", "options": [{"n": "1", "label": "A"}, {"n": "2", **opt}]}
+    rc, _, err = _request(env, monkeypatch, capsys, "Pick", "--from", SEAT, "--worker-kind", "pane",
+                          "--menu-json", json.dumps(menu), "--summary", f"Sign in: {LONG}")
+    assert rc == 2 and "bad link" in err and flag in err
+    _nothing_filed(env)
+
+
+def test_options_labels_are_guarded_too(env, monkeypatch, capsys):
+    rc, rid, err = _request(env, monkeypatch, capsys, "Which?", "--from", SEAT, "--worker-kind", "pane",
+                            "--options", f"Open {LONG},Skip")
+    assert rc == 0, err
+    row = env["store"].get(rid)
+    assert json.loads(row["options"])[0] == "Open (link below)"
+    assert json.loads(row["menu"])["options"][0]["label"] == "Open (link below)"
+    assert json.loads(row["evidence"])["link"]["url"] == LONG
+    rc, _, err = _request(env, monkeypatch, capsys, "Which?", "--from", SEAT, "--worker-kind", "pane",
+                          "--options", f"Open {LONG},Or {OTHER_LONG}", "--op-key", "other")
+    assert rc == 2 and "--options label" in err
+
+
+def test_a_reply_card_option_text_is_guarded_but_its_summary_is_left_as_written(env, monkeypatch, capsys):
+    import send_approval
+    text = f"Here it is: {LONG}"
+    payload = {"obligation_id": "obl_1", "channel": "imessage", "thread_id": "t1", "reply_msg_id": "m1", "text": text}
+    summary = send_approval.REPLY_PREFIX + text
+    menu = {"question": "Send?", "options": [{"n": "1", "label": send_approval.SEND_LABEL},
+                                             {"n": "2", "label": "Edit", "detail": f"or {LONG}"}]}
+    rc, rid, err = _request(env, monkeypatch, capsys, "Send?", "--from", SEAT, "--worker-kind", "pane",
+                            "--menu-json", json.dumps(menu), "--send-payload", json.dumps(payload),
+                            "--summary", summary)
+    assert rc == 0, err
+    row = env["store"].get(rid)
+    assert row["summary"] == summary
+    assert json.loads(row["menu"])["options"][1]["detail"] == "or (link below)"

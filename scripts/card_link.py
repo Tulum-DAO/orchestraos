@@ -8,11 +8,14 @@ Where it lives (contract/notes/card-links-and-secret-forms.md):
   an approval card    stored at evidence.link, served as the row's top-level `link`
   a secure form       stored and served at menu.secret.link
 
-validate()    the one check, used where a link is written (approval.py request, secret_store.request) and again where
+validate()    the one check, used where a link is written (approval.py request / complete / human-task,
+              secret_store.request) and again where
               it is served (served(): a hand-written row that fails it is served with no link, never a bad one).
 guard_text()  the authoring guard: a URL longer than LONG_URL characters in a card's prose is moved into the link
               (when none was given) and replaced by "(link below)"; a second, different long URL is refused. The
               operator's phone cannot tap or copy a 700-character URL in a summary (operator report 2026-12-31).
+guard_fixed() the same guard for a path that stores no link (approval.py questionnaire, repush --title): a long URL
+              is refused unless it is the card's own stored link.
 """
 from __future__ import annotations
 
@@ -179,6 +182,26 @@ def _clean_bare(url: str) -> tuple[str, str]:
     return url, tail
 
 
+def _long_urls(text: str) -> list[tuple[str, str | None]]:
+    """(url, markdown words or None) for every URL longer than LONG_URL in `text`, in order."""
+    found: list[tuple[str, str | None]] = []
+    for m in _PROSE_URL.finditer(text):
+        if m.group("md_url"):
+            u, words = m.group("md_url"), m.group("md_text")
+            # [https://long…](https://long…): the words are a URL too, and it stays in the prose unless counted
+            for w in re.finditer(_URL, words or ""):
+                wu = _clean_bare(w.group(0))[0]
+                if len(wu) > LONG_URL:
+                    found.append((wu, None))
+        elif m.group("auto_url"):
+            u, words = m.group("auto_url"), None
+        else:
+            u, words = _clean_bare(m.group("bare_url"))[0], None
+        if len(u) > LONG_URL:
+            found.append((u, words))
+    return found
+
+
 def guard_text(texts: dict, link: dict | None, field_names: dict | None = None) -> tuple[dict, dict | None]:
     """The authoring guard. `texts`: {key: prose or None} of one card (question, summary; a form's label, purpose).
     Returns (texts with every URL longer than LONG_URL replaced by PLACEHOLDER, the link to store).
@@ -190,26 +213,9 @@ def guard_text(texts: dict, link: dict | None, field_names: dict | None = None) 
     Short URLs stay in the prose as they are. `field_names` maps a key to the flag the error names."""
     names = field_names or {}
     found: list[tuple[str, str | None]] = []      # (url, markdown words) per long URL, in order
-
-    def scan(text: str) -> None:
-        for m in _PROSE_URL.finditer(text):
-            if m.group("md_url"):
-                u, words = m.group("md_url"), m.group("md_text")
-                # [https://long…](https://long…): the words are a URL too, and it stays in the prose unless counted
-                for w in re.finditer(_URL, words or ""):
-                    wu = _clean_bare(w.group(0))[0]
-                    if len(wu) > LONG_URL:
-                        found.append((wu, None))
-            elif m.group("auto_url"):
-                u, words = m.group("auto_url"), None
-            else:
-                u, words = _clean_bare(m.group("bare_url"))[0], None
-            if len(u) > LONG_URL:
-                found.append((u, words))
-
     for v in texts.values():
         if isinstance(v, str):
-            scan(v)
+            found.extend(_long_urls(v))
     distinct = list(dict.fromkeys(u for u, _ in found))
     if not distinct:
         return dict(texts), link
@@ -249,6 +255,27 @@ def guard_text(texts: dict, link: dict | None, field_names: dict | None = None) 
 
     out = {k: (_PROSE_URL.sub(repl, v) if isinstance(v, str) else v) for k, v in texts.items()}
     return out, link
+
+
+NO_LINK_HERE = ("file the card with `approval.py request --link-url URL` or `approval.py human-task --link-url URL` "
+                "instead, or take the URL out of the text")
+
+
+def guard_fixed(texts: dict, link: dict | None = None, field_names: dict | None = None,
+                what: str = "this card") -> dict:
+    """The authoring guard for a path that stores no link of its own (a questionnaire, a repush title). `link`: the
+    card's link as already stored (a repush of a card filed with one), or None. A long URL that is that link is
+    replaced by PLACEHOLDER (the card already shows it as its button); any other long URL is refused (LinkError
+    naming the field and the two commands that take --link-url): it would be a link nothing serves. Short URLs
+    stay. Returns the texts."""
+    names = field_names or {}
+    stray = [(k, u) for k, v in texts.items() if isinstance(v, str)
+             for u, _ in _long_urls(v) if link is None or u != link["url"]]
+    if stray:
+        where = ", ".join(dict.fromkeys(names.get(k, k) for k, _ in stray))
+        raise LinkError(f"{where} carries a {len(stray[0][1])}-character URL and {what} has no link button for "
+                        f"it: {NO_LINK_HERE}")
+    return guard_text(texts, link, names)[0]
 
 
 def _long_in(text: str) -> bool:
