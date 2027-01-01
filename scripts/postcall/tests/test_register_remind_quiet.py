@@ -193,7 +193,6 @@ def test_a_failed_retire_never_puts_the_freed_owed_row_back_on_its_card(led, wor
     pipeline.file_register(led, world, now=LATER + 3 * DAY + 60)
     row = acct.get(owed["id"], path=world.register_path)
     assert (row["status"], row["card_id"]) == ("open", None) and row["by_when"] == owed["by_when"]
-    assert nudge.get(acct, world.register_path, owed["id"])["text"]          # a draft is ready on the brief line
 
 
 def test_a_repush_still_open_in_the_ledger_never_goes_out(led, world, monkeypatch):

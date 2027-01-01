@@ -55,15 +55,15 @@ def test_the_draft_shows_only_on_an_open_owed_row_with_text(db):
     c = _owed("Dana shares the budget sheet", "pocket:n2#c")
     d = _owed("Dana sends the floor plan", "pocket:n2#d")
     _refresh(db)                                                     # creates the table
-    _draft(db, d, "Hey Dana, the floor plan?")
+    _draft(db, d, "Dana, the floor plan?")
     ledger.mark_declined(d, db)                                      # live on the brief, but not open
-    _draft(db, a, "Hey Dana, any luck with the contract?")
+    _draft(db, a, "Dana, any luck with the contract?")
     _draft(db, b, None)                                              # drafting failed: nothing to show
-    _draft(db, c, "Hey Dana, the budget sheet?")
+    _draft(db, c, "Dana, the budget sheet?")
     ledger.mark_done(c, db)
     _refresh(db)
     owed = {i["row_id"]: i for i in briefs.get("dana reyes", db)["owed"]}
-    assert owed[a]["draft"] == "Hey Dana, any luck with the contract?"
+    assert owed[a]["draft"] == "Dana, any luck with the contract?"
     assert "draft" not in owed[b]
     assert c not in owed
     assert d in owed and "draft" not in owed[d]
@@ -73,7 +73,7 @@ def test_a_draft_text_change_alone_refingerprints_the_brief(db):
     a = _owed("Dana sends the signed contract", "pocket:n3#a")
     assert _refresh(db)["written"] == 1
     assert _refresh(db) == {"written": 0, "unchanged": 1, "dropped": 0}
-    _draft(db, a, "Hey Dana, any luck with the contract?")
+    _draft(db, a, "Dana, any luck with the contract?")
     assert _refresh(db)["written"] == 1
     assert _refresh(db) == {"written": 0, "unchanged": 1, "dropped": 0}
     _draft(db, a, "Dana, did the contract go out?")

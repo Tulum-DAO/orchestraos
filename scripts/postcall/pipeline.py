@@ -1191,7 +1191,7 @@ def _remind_quietly(ledger, adapter, acct, reg, row, now, tz):
     (no retitle, no notify). Otherwise the card retires quietly while it is still pending: an offer he never
     took is moot one reminder interval after its first overdue sighting (card retired first, the row dropped on a
     pass that sees it gone), so an offer filed after its date still gets time; an owed row's reminder card gives way to a tracking line ("they owe you" on the
-    person's brief: open, no card, no by-when, so no reminder card is filed again); a declined row is his own
+    person's brief: open, no card, date kept; no reminder card is ever filed for it, a nudge is drafted next sweep); a declined row is his own
     move (only-you line). An answer on the card not applied here yet is left for apply_register_answers."""
     oid, cid = row["id"], row["card_id"]
     status, opt = adapter.request_answer(cid)
