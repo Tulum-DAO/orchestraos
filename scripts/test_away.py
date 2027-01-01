@@ -1592,7 +1592,7 @@ def test_at_most_five_cards_ranked_stuck_decide_by_told_you_waiting_seat_then_ne
     A.record_act(data, "card:apr_a0000006_6", "dismiss", now=C_NOW)
     t = _tray(data, agents, cards, now=C_NOW, replies_fn=_chat(rows))
     assert "card:apr_a0000001_1" in _rules(t) and len(_rules(t)) == 5 and _fold(t)["more"]["total"] == 1
-    # inside one rule, the newest win the places
+    # inside one rank, the newest win the places (bare stuck rows: all device chores, one rank)
     many = [_stuck_row(f"apr_b000000{n}_{n}", created=C_NOW - n * 600) for n in (3, 1, 7, 5, 2, 6, 4)]
     assert set(_rules(_tray(data, agents, many, now=C_NOW))) == {f"card:apr_b000000{n}_{n}" for n in range(1, 6)}
     # an agent scope caps that seat's cards and folds only that seat's rest
@@ -2302,3 +2302,18 @@ def test_a_seat_whose_read_fails_backs_off_and_never_crowds_out_the_others(data)
 def test_the_fingerprint_reads_the_contract_field_card_fold_total():
     fold = {"id": A.CARD_FOLD_ID, "type": "card_fold", "card_fold": {"total": 7}}
     assert A.fingerprint({"items": [fold], "count": 1})["card_fold"] == 7
+
+
+def test_a_chore_the_agent_named_to_him_ranks_as_told_you_for_the_cap(data):
+    """review r2 (ranking): a chore that is also told_you scores like one (urgency 20) and takes a told_you cap rank,
+    not the chores' last rank, so a waiting_seat card (50) never keeps a place over it (55)."""
+    agents = [{"id": "dev", "state": "idle"}]
+    chore = _stuck_row("apr_c0c0c0c0_1", created=C_NOW - 68 * 86400)
+    waiting = [_card_row(f"apr_d000000{n}_{n}", created=C_NOW - n * 30) for n in range(1, 6)]
+    rows = [_reply("apr_c0c0c0c0 is on your phone.", 600, turn=1),
+            _reply("Posted " + " ".join(f"apr_d000000{n}" for n in range(1, 6)) + ", waiting.", 60, turn=2,
+                   opener="agent")]
+    t = _tray(data, agents, [chore] + waiting, now=C_NOW, replies_fn=_chat(rows))
+    got = {it["id"]: it for it in t["items"] if it["type"] == "card"}
+    assert "card:apr_c0c0c0c0_1" in got and got["card:apr_c0c0c0c0_1"]["score"] == 55, got.keys()
+    assert len(got) == A.CARD_TRAY_MAX

@@ -1672,7 +1672,11 @@ def _card_order(it):
     """The cap's rank (which admitted cards pass CARD_TRAY_MAX): rule (CARD_RULES), then newest, then id. A stuck device
     chore (_chore: capped at STUCK_CHORE_URGENCY) ranks after every rule, so five chores never push an overdue decide-by
     card into the fold (review r1). The served order is the score's alone (rank)."""
-    rule = len(CARD_RULES) if it.get("_chore") else CARD_RULES.index(it["_rule"])
+    if it.get("_chore"):                              # its next rule after "stuck" (told_you, ...), else after them all
+        nxt = it.get("_chore_next")
+        rule = CARD_RULES.index(nxt) if nxt in CARD_RULES else len(CARD_RULES)
+    else:
+        rule = CARD_RULES.index(it["_rule"])
     return (rule, -(it.get("_at") or 0), it["id"])
 
 
@@ -1763,6 +1767,7 @@ def _card_items(pending_cards, agents, now, scan, tz, gate_holds=None, hold_stat
                             _act(iid, "dismiss", "Dismiss")])
         it["_rule"] = rule
         it["_chore"] = chore
+        it["_chore_next"] = next((h for h in hits if h != "stuck"), None) if chore else None   # review r2
         out.append(it)
     return out
 
