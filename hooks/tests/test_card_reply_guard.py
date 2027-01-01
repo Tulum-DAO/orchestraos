@@ -7,6 +7,7 @@ import os
 import sqlite3
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -251,3 +252,36 @@ def test_tray_words_for_cards_are_not_flagged(tmp_path, reply):
 def test_a_real_card_reference_is_still_flagged(tmp_path, reply):
     assert _run(tmp_path, reply) is None
     assert len(_logged(tmp_path)) == 1
+
+
+def test_the_log_keeps_seven_days_only(tmp_path):
+    """gm condition (c): the log holds reply sentences, so a row older than 7 days is dropped on the next write."""
+    log = tmp_path / "guard.jsonl"
+    now = time.time()
+    old = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now - 9 * 86400))
+    recent = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now - 86400))
+    log.write_text(json.dumps({"ts": old, "sentence": "old"}) + "\n" + json.dumps({"ts": recent, "sentence": "recent"}) + "\n")
+    assert _run(tmp_path, "Your card is still waiting.", opener="status?") is None
+    rows = _logged(tmp_path)
+    assert [r["sentence"] for r in rows][:1] == ["recent"] and len(rows) == 2
+    assert not any(r["sentence"] == "old" for r in rows)
+
+
+def test_a_log_with_nothing_old_is_not_rewritten(tmp_path):
+    log = tmp_path / "guard.jsonl"
+    recent = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 3600))
+    log.write_text(json.dumps({"ts": recent, "sentence": "recent"}) + "\n")
+    ino = os.stat(log).st_ino
+    _run(tmp_path, "Your card is still waiting.", opener="status?")
+    assert os.stat(log).st_ino == ino and len(_logged(tmp_path)) == 2
+
+
+def test_a_row_just_past_seven_days_waits_for_the_daily_prune(tmp_path):
+    """Review r1 M2: the rewrite waits until the oldest row is a day past 7 days, so it runs about daily, not on
+    every write once the log is a week old."""
+    log = tmp_path / "guard.jsonl"
+    edge = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 7 * 86400 - 3600))
+    log.write_text(json.dumps({"ts": edge, "sentence": "edge"}) + "\n")
+    ino = os.stat(log).st_ino
+    _run(tmp_path, "Your card is still waiting.", opener="status?")
+    assert os.stat(log).st_ino == ino and _logged(tmp_path)[0]["sentence"] == "edge"

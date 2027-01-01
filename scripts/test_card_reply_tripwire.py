@@ -182,3 +182,30 @@ def test_answering_the_attached_card_too_is_not_other_answered(tmp_path):
     # dev's attach (Y) is no longer "other answered"; gm's attach X now is (Y answered inside gm's turn, X dismissed)
     assert [(a["agent"], a["card_id"], a["other_card"]) for a in p["other"]] == [("gm", X, Y)]
     assert p["answered"] == 2
+
+
+def test_the_headline_counts_right_and_missed(tmp_path):
+    """gm msg_68c9713c (b): attached/right, skipped/missed. A skip is missed when the operator answered one of its
+    candidates inside its turn (before the seat's next decision row, at most 30 min)."""
+    log, db = _precision_fixture(tmp_path)
+    p = T.precision(log, db, days=7, now=NOW)
+    assert p["right"] == 1 and p["skipped"] == 1 and p["missed"] == []          # only r4 had candidates
+    t = NOW - 3600
+    c = sqlite3.connect(db)
+    # X answered by the operator 50 s after gm's model-null skip (r4 at t+300; gm's next row r5 at t+400): missed
+    c.execute("UPDATE approval_requests SET status='resumed', discarded_at=NULL, answered_at=? WHERE id=?",
+              (time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(t + 350)), X))
+    c.commit()
+    c.close()
+    p = T.precision(log, db, days=7, now=NOW)
+    assert [(m["reply_uuid"], m["answered_card"]) for m in p["missed"]] == [("r4", X)]
+    text = T.precision_report(p)
+    assert text.splitlines()[0].endswith("attached 3 (right 2), skipped 1 (missed 1)")
+    assert f"- missed: " in text and f"answered {X}" in text
+    # answered AFTER the seat's next decision row (r5 at t+400): not this skip's turn
+    c = sqlite3.connect(db)
+    c.execute("UPDATE approval_requests SET answered_at=? WHERE id=?",
+              (time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(t + 450)), X))
+    c.commit()
+    c.close()
+    assert T.precision(log, db, days=7, now=NOW)["missed"] == []
