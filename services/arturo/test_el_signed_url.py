@@ -38,8 +38,8 @@ class FakeWs:
 def _run(monkeypatch, fetch):
     dialed = {}
 
-    def fake_create_connection(url, header=None, timeout=None):
-        dialed.update(url=url, header=header or {})
+    def fake_create_connection(url, header=None, timeout=None, **kw):
+        dialed.update(url=url, header=header or {}, **kw)
         return FakeWs()
 
     monkeypatch.setitem(sys.modules, "websocket", types.SimpleNamespace(create_connection=fake_create_connection))
@@ -62,6 +62,8 @@ def test_the_session_opens_on_the_signed_url(monkeypatch):
     assert asked["url"].startswith("https://api.elevenlabs.io/v1/convai/conversation/get-signed-url?agent_id=")
     assert sr.EL_AGENT_ID in asked["url"] and asked["key"] == "k" and asked["timeout"] <= 10
     assert dialed["url"] == SIGNED
+    assert dialed["header"] == {}                    # the signature authenticates; the key never rides this dial
+    assert dialed["redirect_limit"] == 0
 
 
 def test_a_failed_fetch_falls_back_to_the_plain_url_with_the_key(monkeypatch):
@@ -70,6 +72,7 @@ def test_a_failed_fetch_falls_back_to_the_plain_url_with_the_key(monkeypatch):
     dialed, _ = _run(monkeypatch, boom)
     assert dialed["url"] == f"wss://api.elevenlabs.io/v1/convai/conversation?agent_id={sr.EL_AGENT_ID}"
     assert dialed["header"] == {"xi-api-key": "k"}
+    assert dialed["redirect_limit"] == 0             # never replay the key to a redirect target
 
 
 def test_a_signed_url_that_is_not_elevenlabs_is_never_dialed(monkeypatch):
@@ -104,3 +107,39 @@ def test_a_non_200_reply_falls_back(monkeypatch):
         status = 403
     dialed, _ = _run(monkeypatch, lambda: Bad(json.dumps({"signed_url": SIGNED}).encode()))
     assert dialed["url"] != SIGNED
+
+
+
+def test_stuck_fetches_never_pile_up_threads(monkeypatch):
+    import threading
+    import time
+    monkeypatch.setattr(sr, "_EL_SIGNED_DEADLINE_S", 0.2)
+    monkeypatch.setattr(sr, "_EL_SIGNED_INFLIGHT", threading.BoundedSemaphore(2))
+    gate = threading.Event()
+
+    def stuck():
+        gate.wait(5)
+        return Resp(json.dumps({"signed_url": SIGNED}).encode())
+    for _ in range(2):
+        _run(monkeypatch, stuck)                      # two workers now stuck past the deadline
+    before = threading.active_count()
+    t = time.time()
+    dialed, asked = _run(monkeypatch, stuck)
+    assert time.time() - t < 0.15 and "url" not in asked     # no third fetch was even started
+    assert threading.active_count() == before
+    assert dialed["url"].startswith("wss://api.elevenlabs.io/v1/convai/conversation?agent_id=")
+    gate.set()
+
+
+def test_a_worker_that_cannot_start_falls_back(monkeypatch):
+    import threading
+
+    class NoThread(threading.Thread):
+        def start(self):
+            raise RuntimeError("can't start new thread")
+    monkeypatch.setattr(sr.threading, "Thread", NoThread)
+    sem = threading.BoundedSemaphore(2)
+    monkeypatch.setattr(sr, "_EL_SIGNED_INFLIGHT", sem)
+    dialed, _ = _run(monkeypatch, lambda: Resp(json.dumps({"signed_url": SIGNED}).encode()))
+    assert dialed["url"] != SIGNED
+    assert sem.acquire(blocking=False) and sem.acquire(blocking=False)   # the slot was given back

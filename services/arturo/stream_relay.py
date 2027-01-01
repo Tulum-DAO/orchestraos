@@ -223,8 +223,12 @@ def _default_socket_factory(conversation_id):
     typed events down; ping requires pong)."""
     import websocket  # websocket-client: sync, thread-friendly
     key = _el_api_key()
-    url = _el_signed_url(key) or f"wss://api.elevenlabs.io/v1/convai/conversation?agent_id={EL_AGENT_ID}"
-    ws = websocket.create_connection(url, header={"xi-api-key": key}, timeout=30)
+    signed = _el_signed_url(key)
+    # The signed URL carries its own signature: the key header rides only the plain fallback. No redirect is
+    # followed on either dial (websocket-client would replay the headers to wherever it points, even ws://).
+    url, header = ((signed, {}) if signed else
+                   (f"wss://api.elevenlabs.io/v1/convai/conversation?agent_id={EL_AGENT_ID}", {"xi-api-key": key}))
+    ws = websocket.create_connection(url, header=header, timeout=30, redirect_limit=0)
     ws.settimeout(None)   # same latent read-timeout class as hume (EL's ~20s pings mask it)
     return _el_sock(ws)
 
@@ -233,6 +237,7 @@ _EL_SIGNED_PREFIX = "wss://api.elevenlabs.io/v1/convai/conversation?"
 
 
 _EL_SIGNED_DEADLINE_S = 10.0
+_EL_SIGNED_INFLIGHT = threading.BoundedSemaphore(2)   # abandoned slow fetches can never pile up threads
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -249,6 +254,10 @@ def _el_signed_url(key):
     import urllib.request
     box = {}
 
+    if not _EL_SIGNED_INFLIGHT.acquire(blocking=False):
+        log.warning("EL signed URL: earlier fetches still stuck; dialing the plain URL")
+        return None
+
     def fetch():
         try:
             req = urllib.request.Request(
@@ -261,9 +270,16 @@ def _el_signed_url(key):
                 box["url"] = json.loads(r.read(65536).decode("utf-8")).get("signed_url")
         except Exception as e:  # noqa: BLE001
             box["err"] = type(e).__name__
+        finally:
+            _EL_SIGNED_INFLIGHT.release()
 
     t = threading.Thread(target=fetch, name="el-signed-url", daemon=True)
-    t.start()
+    try:
+        t.start()
+    except Exception as e:  # noqa: BLE001 - e.g. "can't start new thread"
+        _EL_SIGNED_INFLIGHT.release()
+        log.warning(f"EL signed URL: worker did not start ({type(e).__name__}); dialing the plain URL")
+        return None
     t.join(_EL_SIGNED_DEADLINE_S)
     if t.is_alive() or "err" in box:
         log.warning(f"EL signed URL fetch failed ({box.get('err', 'deadline')}); dialing the plain URL")
