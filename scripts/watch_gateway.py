@@ -144,6 +144,11 @@ ROUTE_SCOPES: dict[tuple[str, str], str | None] = {
     ("POST", "/away/look"): "read",
     ("GET", "/away/tray/person/{person_id}"): "read",
     ("GET", "/away/tray/backlog"): "read",
+    # Person briefs (contract now-tray v1.6; intake-dev's accountability.briefs): reading one is read, as the tray is.
+    # POST .../seen is a self-report like POST /away/look: it stamps that the person opened the brief (last_seen) and
+    # refreshes that one brief, nothing else.
+    ("GET", "/brief/{person_key}"): "read",
+    ("POST", "/brief/{person_key}/seen"): "read",
     # An act (done / dismiss / snooze / less_like_this / accept_offer) is `read`, like POST /attention/seen: it
     # changes only what the person's own tray shows (on all his devices, which is the point), answers no card (card
     # answers stay on /approval-answers under `approve`) and touches no agent. The one act that will start an agent's
@@ -1398,6 +1403,13 @@ def _card_link(r):
     return card_link.row_link(r)
 
 
+def _card_job(r):
+    """A card's (job_id, prep_done): its evidence.job_id / evidence.prep_done checked again (card_job.row_job), each
+    None when absent or malformed (contract now-tray v1.6: the person-job a card belongs to, and what is done)."""
+    import card_job
+    return card_job.row_job(r)
+
+
 def _secret_detail_echo(row):
     """A secure form opened by id (a push tap) on an app that cannot answer it: the question with nothing to press
     and no form spec, like the multi-part read-only echo (_failsafe_unhydrated_multipart)."""
@@ -1574,6 +1586,9 @@ def _pending_rows(request):
             # The card's one button {url, label} (card_link), only on a card that has one: this list stays
             # byte-identical for every other row (test_attention_compat). Absent = null = no link.
             **({"link": lk} if (lk := _card_link(r)) else {}),
+            # The person-job it belongs to and what is already done (card_job, contract now-tray v1.6), each only on
+            # a card that has it: every other row stays byte-identical (test_attention_compat).
+            **{k: v for k, v in zip(("job_id", "prep_done"), _card_job(r)) if v is not None},
             "priority_score": _priority_score(r)} for r in rows]
     # §4.1: pending questionnaires ride the SAME queue as additive pseudo-rows
     # (kind='questionnaire'). Old clients ignore the unknown kind.
@@ -3006,6 +3021,7 @@ async def handle_history(request):
             "reversibility": r.get("reversibility"), "feature": r.get("feature"),
             "kind": r.get("kind"), "evidence": _evidence(r),
             "link": _card_link(r),
+            **dict(zip(("job_id", "prep_done"), _card_job(r))),     # null when absent (card_job, now-tray v1.6)
             # §6.1 human_task feed export (additive; None on legacy/unarmed rows).
             "block_task": r.get("block_task"), "blocks_what": r.get("blocks_what"),
             "snoozed_until": r.get("snoozed_until"),
@@ -3092,6 +3108,7 @@ async def handle_approval_detail(request):
     row["answer_quote"] = voice_quote(row)
     row["reopened_from_surface"] = reopened_from_surface(row)
     row["link"] = _card_link(row)
+    row["job_id"], row["prep_done"] = _card_job(row)                 # null when absent (card_job, now-tray v1.6)
     row["evidence"] = _evidence(row)
     secret_menu = _secret_menu(row) if row.get("kind") == "secret_form" else None   # from the stored JSON
     row["menu"] = _menu(row)
@@ -5763,10 +5780,25 @@ def _tray_build(agent=None, *, write=True, replies_fn=None, pending=None, agents
     tz, label = _tray_tz()
     tray = AW.tray(ORCH_DIR, (_agents_cache["data"] or []) if agents is None else agents, pending, scan=_away_scan,
                    agent=agent, replies_fn=replies_fn, tz=tz, tz_label=label, write=write, gate_holds=gate_holds,
-                   hold_state_fn=hold_state_fn, card_reads=card_reads)
+                   hold_state_fn=hold_state_fn, card_reads=card_reads, briefs=_tray_briefs())
     if agent is None:
         _tray_fp_note(tray)
     return tray
+
+
+def _tray_briefs():
+    """intake-dev's accountability.briefs (person briefs, contract v1.6), imported lazily, or None: not installed yet,
+    failing to import, missing ranked/get/seen, or ORCHESTRA_TRAY_BRIEFS=0 (scripts/conftest.py sets it, so no test
+    reads the live register: a test that wants briefs hands in its own). None is the v1.5 tray exactly (no person
+    rows, no job-card fold) and GET /brief answers 404."""
+    if os.environ.get("ORCHESTRA_TRAY_BRIEFS", "1") == "0":
+        return None
+    try:
+        # `accountability.*`, as the modules import each other (scripts/ is on sys.path): one module copy, not two
+        from accountability import briefs
+    except Exception:  # noqa: BLE001 -- absent (main before PR #1024) or broken: the v1.5 tray
+        return None
+    return briefs if all(callable(getattr(briefs, n, None)) for n in ("ranked", "get", "seen")) else None
 
 
 def _tray_fp_background() -> bool:
@@ -5935,7 +5967,7 @@ def _tray_item_ids(expand=None):
     gate_holds, hold_state_fn = _sup_hold_states()
     return AW.item_ids(ORCH_DIR, _agents_cache["data"] or [], store.pending_to_notify(), scan=_away_scan,
                        replies_fn=_tray_replies_fn(None, AWAY_REPLIES_PEEK_S), tz=_tray_tz()[0],
-                       gate_holds=gate_holds, hold_state_fn=hold_state_fn, expand=expand)
+                       gate_holds=gate_holds, hold_state_fn=hold_state_fn, expand=expand, briefs=_tray_briefs())
 
 
 async def handle_away_tray_person(request):
@@ -5957,7 +5989,8 @@ async def handle_away_tray_person(request):
         tz, label = _tray_tz()
         return AW.person_items(ORCH_DIR, agents, store.pending_to_notify(), pid, scan=_away_scan,
                                replies_fn=_tray_replies_fn(_time.monotonic() + AWAY_REPLIES_BUDGET_S),
-                               tz=tz, tz_label=label, gate_holds=gate_holds, hold_state_fn=hold_state_fn)
+                               tz=tz, tz_label=label, gate_holds=gate_holds, hold_state_fn=hold_state_fn,
+                               briefs=_tray_briefs())
     items = await asyncio.get_event_loop().run_in_executor(None, _build)
     return _json({"ok": True, "person_id": pid, "count": len(items), "items": items})
 
@@ -5976,6 +6009,53 @@ async def handle_away_tray_backlog(request):
     if offset < 0 or not 1 <= limit <= 50:
         return _json({"ok": False, "error": "offset must be >= 0 and limit 1..50"}, status=400)
     return _json({"ok": True, **AW.backlog_page(offset, limit)})
+
+
+# ── Person briefs (contract now-tray v1.6; intake-dev's accountability.briefs, schema locked msg_424a0bab) ──────────
+# GET /brief/<person_key>: the person's brief, read-only (briefs.get resolves any spelling of the key, an alias or the
+# tray's "-" form included). POST /brief/<person_key>/seen: the client sends it when the brief is actually OPENED
+# (never on a prefetch): briefs.seen stamps last_seen_by_shaw_at, refreshes that one person and returns the brief.
+# Same auth and scope as the tray (read). With no briefs module (main before PR #1024, or one that fails): 404.
+
+#: Any spelling of a person: letters (any script), digits, spaces and a few name marks; never a slash or a control.
+_BRIEF_KEY_RE = re.compile(r"[^\W_][\w .'@+,-]{0,127}")
+
+
+async def _brief_call(request, method):
+    import asyncio
+    if not _authorized(request):
+        return _json({"ok": False, "error": "unauthorized"}, status=401)
+    key = request.match_info.get("person_key") or ""
+    if not _BRIEF_KEY_RE.fullmatch(key):
+        return _json({"ok": False, "error": "person_key must be a person's name or key"}, status=400)
+    briefs = _tray_briefs()
+    if briefs is None:
+        return _json({"ok": False, "error": "person briefs are not available"}, status=404)
+
+    def _call():
+        return getattr(briefs, method)(key)
+    try:
+        brief = await asyncio.get_event_loop().run_in_executor(None, _call)
+    except Exception as e:  # noqa: BLE001 -- the register failing is "not available", never a 500
+        log.warning(f"brief {method}: {type(e).__name__}: {e}")
+        return _json({"ok": False, "error": "person briefs are not available"}, status=404)
+    if not isinstance(brief, dict):
+        return _json({"ok": False, "error": "no brief for that person"}, status=404)
+    if method == "seen":
+        import away as AW
+        AW.ranked_cache_clear()     # a refreshed brief can change its person row's headline: the next build reads it
+        _tray_fp_stale()
+    return _json({"ok": True, **brief})
+
+
+async def handle_brief(request):
+    """GET /brief/<person_key> -> {ok, ...brief}; 404 {ok: false, error} when there is none or no briefs module."""
+    return await _brief_call(request, "get")
+
+
+async def handle_brief_seen(request):
+    """POST /brief/<person_key>/seen -> {ok, ...brief} with last_seen_by_shaw_at stamped; 404 as GET."""
+    return await _brief_call(request, "seen")
 
 
 # ---------------------------------------------------------------------------
@@ -17567,6 +17647,8 @@ def build_app():
     app.router.add_post("/away/tray/act", handle_away_tray_act)
     app.router.add_get("/away/tray/person/{person_id}", handle_away_tray_person)
     app.router.add_get("/away/tray/backlog", handle_away_tray_backlog)
+    app.router.add_get("/brief/{person_key}", handle_brief)
+    app.router.add_post("/brief/{person_key}/seen", handle_brief_seen)
     app.router.add_get("/voice-memory", handle_voice_memory)
     app.router.add_post("/agent-message", handle_agent_message)
     app.router.add_post("/agent-send-now", handle_agent_send_now)

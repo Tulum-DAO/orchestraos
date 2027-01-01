@@ -65,6 +65,11 @@ export interface CanonicalRow {
    *  localhost), url <= 4096, label <= 60. Null / absent when it has none. A secure form's link is
    *  menu.secret.link instead (contract/notes/card-links-and-secret-forms.md). */
   link?: CardLink | null;
+  /** The person-job this card belongs to (scripts/card_job.py, contract now-tray v1.6), already checked by
+   *  approval.py. Null / absent when it has none. */
+  job_id?: string | null;
+  /** What is already done for that job, one line (scripts/card_job.py). Null / absent when it has none. */
+  prep_done?: string | null;
 }
 
 /** A button on a card: open `url`, labelled `label` (checked by lib/cardLink). */

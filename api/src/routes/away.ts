@@ -16,6 +16,11 @@
  *        404 only for a malformed id or an unknown item type.
  *   GET  /api/away/tray/person/:personId                  -> gateway GET /away/tray/person/<id>
  *   GET  /api/away/tray/backlog[?offset=&limit=]           -> gateway GET /away/tray/backlog
+ * Person briefs (contract now-tray v1.6; the gateway reads intake-dev's accountability.briefs):
+ *   GET  /api/brief/:key                                  -> gateway GET /brief/<key> (read-only; any spelling of the
+ *        person's key). 404 {ok: false, error} when there is none, or the gateway has no briefs yet.
+ *   POST /api/brief/:key/seen                             -> gateway POST /brief/<key>/seen: send it when the brief
+ *        is actually OPENED, never on a prefetch; it stamps last_seen and returns the brief.
  * The web holds the fleet bearer, so the gateway stamps no device for it (never a device the browser names).
  *
  * Thin bearer-holding forwarders: the browser never sees the gateway token, and the web dashboard carries no
@@ -53,8 +58,11 @@ const ZONED = /(?:Z|[+-]\d{2}:?\d{2})$/;
 /** The Now tray's look reasons, act actions, item ids and person ids, as the gateway accepts them (scripts/away.py). */
 const LOOK_REASONS = new Set(['foreground', 'tray_open', 'send', 'chat', 'close']);
 const ACT_ACTIONS = new Set(['done', 'dismiss', 'snooze', 'less_like_this', 'accept_offer']);
-const ITEM_ID = /^(?:away|meeting|obligation|card|in_motion|backlog|person_more|card_fold):[A-Za-z0-9._:@+-]{1,200}$/;
+const ITEM_ID = /^(?:away|meeting|obligation|card|in_motion|backlog|person_more|card_fold|person):[A-Za-z0-9._:@+-]{1,200}$/;
 const PERSON_ID = /^[A-Za-z0-9][A-Za-z0-9._:@+-]{0,127}$/;
+/** A person brief's key in any spelling, as the gateway's /brief routes accept it (_BRIEF_KEY_RE): a letter or digit
+ *  of any script first, then letters, digits, spaces and a few name marks; never a slash or a control character. */
+const PERSON_KEY = /^[\p{L}\p{N}][\p{L}\p{N}_ .'@+,-]{0,127}$/u;
 
 function cut(v: unknown, n: number): string | undefined {
   if (typeof v !== 'string') return undefined;
@@ -140,6 +148,11 @@ export function createAwayRouter(deps: AwayDeps = defaultAwayDeps()): Router {
         || !ACT_ACTIONS.has(b.action)) {
       res.status(400).json({ ok: false, error: 'item_id and action are required' }); return;
     }
+    // A person row offers open + snooze only (v1.6): its id never changes, so a hiding act would hide that person for
+    // good. The gateway refuses it too (away.SNOOZE_ONLY_TYPES).
+    if (b.item_id.startsWith('person:') && b.action !== 'snooze') {
+      res.status(400).json({ ok: false, error: 'a person row takes snooze only' }); return;
+    }
     const body: Record<string, string> = { item_id: b.item_id, action: b.action };
     const until = cut(b.until, 64);
     const reason = cut(b.reason, 32);
@@ -168,6 +181,26 @@ export function createAwayRouter(deps: AwayDeps = defaultAwayDeps()): Router {
     }
     const qs = q.toString();
     await forward(res, `/away/tray/backlog${qs ? `?${qs}` : ''}`, { method: 'GET' });
+  });
+
+  // ---- person briefs (v1.6): thin forwarders; the gateway checks the key again and reads the register ----------
+
+  function briefKey(req: any, res: any): string | null {
+    const key = String(req.params.key || '');
+    if (!PERSON_KEY.test(key)) { res.status(400).json({ ok: false, error: "person_key must be a person's name or key" }); return null; }
+    return key;
+  }
+
+  router.get('/brief/:key', async (req, res) => {
+    const key = briefKey(req, res);
+    if (key === null) return;
+    await forward(res, `/brief/${encodeURIComponent(key)}`, { method: 'GET' });
+  });
+
+  router.post('/brief/:key/seen', async (req, res) => {
+    const key = briefKey(req, res);
+    if (key === null) return;
+    await forward(res, `/brief/${encodeURIComponent(key)}/seen`, { method: 'POST' });
   });
 
   return router;

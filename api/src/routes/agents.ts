@@ -43,6 +43,7 @@ import { recordSettingChange } from '../lib/settingsLog.js';
 import { headlessStep, stepFromProbe, streamStep } from '../services/live-step.js';
 import { previews } from '../services/last-preview.js';
 import { rowLink, cleanSecretMenu } from '../lib/cardLink.js';
+import { rowJob } from '../lib/cardJob.js';
 import { clientConnects, connectRow } from '../lib/connectCard.js';
 
 function macSshTarget(): string {
@@ -1736,7 +1737,7 @@ router.get('/:id/decisions', async (req: Request, res: Response) => {
       const gated = connectRow({ kind: r.kind, options, menu, link: rowLink(r) }, clientConnects(req));
       options = gated.options;
       menu = gated.menu;
-      return { ...row, options, menu, link: gated.link ?? null, state: decisionStatus(r, now), delivery: decisionDelivery(r),
+      return { ...row, options, menu, link: gated.link ?? null, ...rowJob(r), state: decisionStatus(r, now), delivery: decisionDelivery(r),
                ...(reopened ? { reopened_from_surface: reopened } : {}) };
     });
     let answered: any[] = [];
@@ -1784,7 +1785,7 @@ export function cardLookup(row: any, now = Date.now(), connects = false): any {
   // op_key is the id the live pending_menu carries too (gateway /agent-screen), so a chip's card pairs with it by id.
   // A Connect card never carries its raw spec out (lib/connectCard.ts).
   return connectRow({
-    ...rest, op_key: opKey ?? null, options, menu: cleanSecretMenu(menu), link: rowLink(row),
+    ...rest, op_key: opKey ?? null, options, menu: cleanSecretMenu(menu), link: rowLink(row), ...rowJob(row),
     state: decisionStatus(row, now), delivery: decisionDelivery(row),
     terminal: /^menu:/.test(String(opKey || '')) || origin === 'menu_bridge', batch,
   }, connects);

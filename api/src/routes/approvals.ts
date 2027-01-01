@@ -19,6 +19,7 @@ import { readFileSync, existsSync, readdirSync } from 'fs';
 import { join } from 'path';
 import { readCanonicalPendingCached, canonicalAnswer, answerPeer, answerRefusalStatus, type CanonicalRow } from './_canonical-approvals.js';
 import { gateMenuRowsForClient, cardLink } from './unified-approvals.js';
+import { servedJobId, servedPrepDone } from '../lib/cardJob.js';
 
 const router = Router();
 const ORCHESTRA = process.env.ORCHESTRA_DIR!;
@@ -36,7 +37,7 @@ function readDir(dir: string) {
 }
 
 /** Canonical row -> the raw pending shape this route's clients expect. */
-function canonicalToLegacy(r: CanonicalRow) {
+export function canonicalToLegacy(r: CanonicalRow) {
   return {
     id: r.id,
     agent_id: r.from_agent,
@@ -53,6 +54,9 @@ function canonicalToLegacy(r: CanonicalRow) {
     menu: r.menu ?? null,
     // The card's one button {url, label} or null (scripts/card_link.py; contract/notes/card-links-and-secret-forms.md).
     link: cardLink(r.link),
+    // The person-job fields (scripts/card_job.py; contract now-tray v1.6), null when absent.
+    job_id: servedJobId(r.job_id),
+    prep_done: servedPrepDone(r.prep_done),
   };
 }
 

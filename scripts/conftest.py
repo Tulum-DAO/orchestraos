@@ -53,6 +53,9 @@ os.environ.setdefault("ORCHESTRA_TRAY_FP_BACKGROUND", "0")
 # ...and the down-episode notes each /agents sweep writes (watch_gateway._tray_note_down): off, so a test that runs a
 # sweep against an unfenced ORCH_DIR never writes the live state/away-down.json.
 os.environ.setdefault("ORCHESTRA_TRAY_DOWN_NOTES", "0")
+# ...and the tray's person briefs (watch_gateway._tray_briefs, contract v1.6): off, so no tray or /brief test reads the
+# live obligations register through accountability.briefs once it is installed. Tests hand in a fake briefs.
+os.environ.setdefault("ORCHESTRA_TRAY_BRIEFS", "0")
 
 
 # --- MANDATORY prod-registry hermeticity guard (gm msg_fcb0ec90, 2026-08-31) ---
