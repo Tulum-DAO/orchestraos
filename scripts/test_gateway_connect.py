@@ -626,6 +626,21 @@ def test_the_rate_buckets_stay_bounded(env, monkeypatch):
     assert len(G._connect_rate) <= 4
 
 
+def test_a_direct_caller_cannot_claim_a_login_for_the_rate_limit(env, monkeypatch):
+    """review r3 low: off loopback (gateway host 0.0.0.0) the login header is the client's own: key by address."""
+    from types import SimpleNamespace as NS
+    monkeypatch.setattr(G, "CONNECT_RATE_PER_MIN", 2)
+
+    def req(remote, login):
+        return NS(remote=remote, headers={"Tailscale-User-Login": login})
+    for i in range(5):                                     # a new forged login per request, one address
+        G._connect_rate_ok("start", req("100.64.0.9", f"fake{i}@example.net"))
+    assert not G._connect_rate_ok("start", req("100.64.0.9", "another@example.net")), "one bucket per address"
+    for _ in range(3):                                     # forging the owner's login does not spend the owner's bucket
+        G._connect_rate_ok("start", req("100.64.0.9", K.OWNER))
+    assert G._connect_rate_ok("start", req("127.0.0.1", K.OWNER))
+
+
 def test_a_lookup_never_scans_the_episodes(env, monkeypatch):
     rid = K.card(env["store"])
     st, body, _ = _start(rid, client="web")

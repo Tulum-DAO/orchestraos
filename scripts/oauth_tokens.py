@@ -251,8 +251,9 @@ PENDING_RE = re.compile(r"^\.(?P<fn>[A-Z][A-Z0-9_]{1,63}(?:\.prev)?)\.revoke-pen
 def _revoke_at_provider(provider_id, token: str) -> tuple[int, bool]:
     """POST the provider's revoke endpoint with no lock held. (HTTP status (0 = no answer), confirmed).
 
-    Confirmed = the token no longer works at the provider: a 200, or a 400 invalid_token (RFC 7009 sec 2.2.1), which
-    is what Google answers for a token that is already dead (a .prev after a re-Connect, or a second token of a grant
+    Confirmed = the token no longer works at the provider: a 200, or a 400 invalid_token. The 400 is Google's own
+    behaviour (RFC 7009 says an invalid token gets a 200), so check any new provider on its own. Google answers it
+    for a token that is already dead (a .prev after a re-Connect, or a second token of a grant
     the first revoke already ended). Anything else is unconfirmed and kept aside for the sweep."""
     import connect_providers as cp
     from connect_store import ConnectError

@@ -2716,7 +2716,8 @@ _CONNECT_LOOPBACK = ("127.0.0.1", "::1", "::ffff:127.0.0.1")
 #: tailnet login, in this process, before any store work: a real sign-in makes one of each. Over it: a 429 page,
 #: nothing read. The bucket is keyed by the Tailscale-User-Login that Serve sets (a client's own copy is dropped),
 #: so one peer hammering a route cannot lock the owner out; requests without a login (tagged devices) share one
-#: bucket. At most CONNECT_RATE_KEYS buckets are kept (the stalest goes first), so memory stays bounded.
+#: bucket. The header is trusted only from loopback (as _connect_owner does); a direct caller, possible when the
+#: gateway host is set off loopback, is keyed by its address and cannot claim a login. At most CONNECT_RATE_KEYS buckets are kept (the stalest goes first), so memory stays bounded.
 CONNECT_RATE_PER_MIN = 60
 CONNECT_RATE_KEYS = 256
 _connect_rate: dict = {}
@@ -2726,10 +2727,14 @@ def _connect_rate_ok(route: str, request=None) -> bool:
     import time as _t
     from collections import deque
     now = _t.monotonic()
-    login = ""
+    who = ""
     if request is not None:
-        login = (request.headers.get("Tailscale-User-Login") or "").strip().lower()[:256]
-    key = (route, login)
+        remote = str(getattr(request, "remote", "") or "")
+        if remote in _CONNECT_LOOPBACK:                    # through Serve: the login header is Serve's, not the client's
+            who = "login:" + (request.headers.get("Tailscale-User-Login") or "").strip().lower()[:256]
+        else:                                              # a direct caller (host set off loopback): its address only
+            who = "addr:" + remote[:64]
+    key = (route, who)
     q = _connect_rate.get(key)
     if q is None:
         if len(_connect_rate) >= CONNECT_RATE_KEYS:
