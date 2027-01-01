@@ -9,7 +9,9 @@ The promise is the register's unit of record; the person is Shaw's unit of atten
   only_you[] what only Shaw can do (a call-back, a payment, a meeting): reminders, never cards,
   owed[]     what the other person owes him,
   recent[]   the last 3 events (call, message, delivered work), labels and dates only,
-  counts     {promised, asked, owed, done_7d}.
+  counts     {promised, asked, owed, done_7d},
+  card_ids[] every card_id / result_card_id on the person's live rows, UNCAPPED (the tray folds a
+             person's pending cards into their one row; jobs[] is capped, so its card_id can't).
 
 refresh() recomputes every person whose rows changed (a fingerprint over the rows, their stakes and
 evidence count) and drops briefs for people with nothing open; seen() stamps last_seen_by_shaw_at and
@@ -50,6 +52,7 @@ CREATE TABLE IF NOT EXISTS person_brief (
   owed                 TEXT NOT NULL DEFAULT '[]',
   recent               TEXT NOT NULL DEFAULT '[]',
   counts               TEXT NOT NULL DEFAULT '{}',
+  card_ids             TEXT NOT NULL DEFAULT '[]',
   fingerprint          TEXT,
   refreshed_at         INTEGER NOT NULL,
   last_seen_by_shaw_at INTEGER
@@ -93,8 +96,11 @@ def connect(path: Optional[str] = None):
     for col in ("job_id", "job_deliverable"):   # postcall-dev writes these when it groups rows into one job
         if col not in have:
             ledger._add_column(con, "obligations", col, "TEXT")
-    if "why" not in {r[1] for r in con.execute("PRAGMA table_info(person_brief)")}:
+    brief_cols = {r[1] for r in con.execute("PRAGMA table_info(person_brief)")}
+    if "why" not in brief_cols:
         ledger._add_column(con, "person_brief", "why", "TEXT NOT NULL DEFAULT ''")
+    if "card_ids" not in brief_cols:
+        ledger._add_column(con, "person_brief", "card_ids", "TEXT NOT NULL DEFAULT '[]'")
     persons.ensure(con)
     return con
 
@@ -242,6 +248,7 @@ def build(key: str, rows: List[Dict[str, Any]], *, now: int, evidence: Dict[str,
         "only_you": [item(r) for r in sorted(yours, key=lambda r: r.get("due_at") or 1 << 62)][:LIST_CAP],
         "owed": [item(r) for r in owed][:LIST_CAP],
         "recent": recent,
+        "card_ids": sorted({c for r in live for c in (r.get("card_id"), r.get("result_card_id")) if c}),
         "counts": {"promised": sum(r["direction"] == "promised" for r in live),
                    "asked": sum(r["direction"] == "asked" for r in live),
                    "owed": len(owed), "done_7d": done_7d,
@@ -296,7 +303,7 @@ def _clip(text: str, tail: str) -> str:
 def _fingerprint(rows: List[Dict[str, Any]], ev_counts: Dict[str, int], only_you: Dict[str, int], day: str) -> str:
     h = hashlib.sha256(day.encode())
     for r in sorted(rows, key=lambda r: r["id"]):
-        h.update(json.dumps([r["id"], r["status"], r["updated_at"], r.get("card_id"), r.get("due_at"),
+        h.update(json.dumps([r["id"], r["status"], r["updated_at"], r.get("card_id"), r.get("result_card_id"), r.get("due_at"),
                              r.get("relationship"), ev_counts.get(r["id"], 0), only_you.get(r["id"])]).encode())
     return h.hexdigest()[:16]
 
@@ -394,18 +401,18 @@ def refresh(now: Optional[int] = None, path: Optional[str] = None, *, keys: Opti
                 con.execute(
                     "INSERT INTO person_brief (person_key, display_name, person_id, relationship, relationship_source,"
                     " stakes_score, next_touch_at, next_touch_kind, headline, why, jobs, only_you, owed, recent,"
-                    " counts, fingerprint, refreshed_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
+                    " counts, card_ids, fingerprint, refreshed_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
                     " ON CONFLICT(person_key) DO UPDATE SET display_name=excluded.display_name,"
                     " person_id=excluded.person_id, relationship=excluded.relationship,"
                     " relationship_source=excluded.relationship_source, stakes_score=excluded.stakes_score,"
                     " next_touch_at=excluded.next_touch_at, next_touch_kind=excluded.next_touch_kind,"
                     " headline=excluded.headline, why=excluded.why, jobs=excluded.jobs, only_you=excluded.only_you,"
-                    " owed=excluded.owed, recent=excluded.recent, counts=excluded.counts,"
+                    " owed=excluded.owed, recent=excluded.recent, counts=excluded.counts, card_ids=excluded.card_ids,"
                     " fingerprint=excluded.fingerprint, refreshed_at=excluded.refreshed_at",
                     (key, b["display_name"], b["person_id"], b["relationship"], b["relationship_source"],
                      b["stakes_score"], b["next_touch_at"], b["next_touch_kind"], b["headline"], b["why"],
                      json.dumps(b["jobs"]), json.dumps(b["only_you"]), json.dumps(b["owed"]),
-                     json.dumps(b["recent"]), json.dumps(b["counts"]), fp, now))
+                     json.dumps(b["recent"]), json.dumps(b["counts"]), json.dumps(b["card_ids"]), fp, now))
                 out["written"] += 1
             if want is None:
                 for key in set(old) - live_keys:
@@ -425,7 +432,7 @@ def get(person_key: str, path: Optional[str] = None) -> Optional[Dict[str, Any]]
     if not r:
         return None
     b = dict(r)
-    for k in ("jobs", "only_you", "owed", "recent", "counts"):
+    for k in ("jobs", "only_you", "owed", "recent", "counts", "card_ids"):
         b[k] = json.loads(b[k])
     return b
 

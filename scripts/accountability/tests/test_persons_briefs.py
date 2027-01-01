@@ -242,3 +242,27 @@ def test_role_note_shows_in_why(db):
         con.execute("INSERT INTO person_note (person_key, role, source, at) VALUES ('dana reyes','CEO, Acme','gm',1)")
     con.close()
     assert _brief(db, "dana reyes")["why"].split(" · ")[0].endswith("(CEO, Acme)")
+
+
+def test_card_ids_are_uncapped_and_cover_result_cards_on_live_rows_only(db):
+    # the tray folds every pending card of a person into their row: jobs[] is capped, card_ids is not
+    ids = [_row("Dana Reyes", f"build deliverable number {i} for the launch", f"pocket:r{i}#a") for i in range(8)]
+    for i, oid in enumerate(ids):
+        ledger._set(oid, card_id=f"apr_offer{i}", owning_agent="pm-client", offer="do it", status="offered")
+    ledger.mark_delivered(ids[0], "apr_person_card", db)
+    ledger.mark_delivered(ids[1], "apr_person_card", db)   # one person card carries two rows
+    ledger._set(ids[7], result_card_id="apr_stale_result")
+    ledger.mark_done(ids[7], db)                           # no longer live: its cards are stale, not folded
+    br = _brief(db, "dana reyes")
+    assert len(br["jobs"]) == briefs.LIST_CAP
+    assert br["card_ids"] == sorted({f"apr_offer{i}" for i in range(7)} | {"apr_person_card"})
+
+
+def test_a_new_result_card_rewrites_the_brief(db):
+    oid = _row("Dana Reyes", "send deck", "pocket:r1#a")
+    briefs.refresh(NOW, db, people=PEOPLE, ics="")
+    con = sqlite3.connect(db)
+    with con:   # result card attached without touching updated_at (e.g. a by-hand fix)
+        con.execute("UPDATE obligations SET result_card_id='apr_res' WHERE id=?", (oid,))
+    assert briefs.refresh(NOW, db, people=PEOPLE, ics="")["written"] == 1
+    assert briefs.get("dana reyes", db)["card_ids"] == ["apr_res"]
