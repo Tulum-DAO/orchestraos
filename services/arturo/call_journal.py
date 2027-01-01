@@ -42,7 +42,10 @@ def _norm_fuzzy(t):
 
 
 def _utterance_tokens(t):
-    return _re.findall(r"\w+", (t if isinstance(t, str) else str(t)).lower())     # any script's letters count
+    # Punctuation and spaces split words; every other character (any script, combining marks included) counts.
+    import unicodedata
+    t = (t if isinstance(t, str) else str(t)).lower()
+    return "".join(" " if unicodedata.category(c)[0] in "PZC" else c for c in t).split()
 
 
 def repeats_or_extends(prev, new, min_tokens=3):

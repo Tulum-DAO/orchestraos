@@ -624,7 +624,7 @@ _UTTERANCE_MERGE_S = 120.0
 def _row_ts(row):
     try:
         return float(row.get("ts") or 0)
-    except (TypeError, ValueError):
+    except Exception:  # noqa: BLE001 — TypeError, ValueError, OverflowError (a 400-digit int)
         return 0.0                        # an unreadable time is "long ago": never merged into
 from services.arturo.call_journal import repeats_or_extends as _repeats_or_extends
 
