@@ -21,6 +21,11 @@ def gw(tmp_path, monkeypatch):
     (tmp_path / "registry.json").write_text(json.dumps({"agents": {
         "demo-svc": {"runtime": "service", "tmux_session": "demo-svc"},
         "proxy-seat": {"runtime": "service", "tmux_session": "proxy-pane"},
+        "daemon-svc": {"runtime": "service", "tmux_session": "daemon-svc"},                  # no pane (systemd)
+        "bot-demo": {"runtime": "service", "machine": "external", "tmux_session": "bot-demo",
+                     "contact": {"inbox": "bot-demo", "wake": "webhook"}},                  # reads fleet mail
+        "hook-demo": {"runtime": "service", "tmux_session": "hook-demo", "contact": {"inbox": "hook-demo"}},
+        "ext-demo": {"runtime": "service", "machine": "external", "tmux_session": "ext-demo"},   # operated elsewhere
         "dev-demo": {"runtime": "claude", "tmux_session": "dev-demo"}}}))
     monkeypatch.setattr(G, "ORCH_DIR", tmp_path)
     monkeypatch.setattr(G, "_authorized", lambda request: True)
@@ -45,7 +50,7 @@ def _send(session, text="hello"):
 
 def test_a_service_seat_is_refused_and_nothing_is_typed(gw):
     status, body = _send("demo-svc")
-    assert status == 403
+    assert status == 409
     assert body == {"ok": False, "delivered": False, "reason": "service_seat",
                     "error": "This is a service, not an agent: it can't read messages.",
                     "activity": "This is a service, not an agent: it can't read messages."}
@@ -54,15 +59,42 @@ def test_a_service_seat_is_refused_and_nothing_is_typed(gw):
 
 def test_a_service_seat_is_found_by_its_tmux_session_too(gw):
     status, body = _send("proxy-pane")
-    assert (status, body["reason"]) == (403, "service_seat") and gw == []
+    assert (status, body["reason"]) == (409, "service_seat") and gw == []
 
 
 def test_an_agent_seat_goes_on_to_the_send_path(gw):
     status, _ = _send("dev-demo")
-    assert status != 403 and len(gw) == 1 and gw[0][0] == "dev-demo"
+    assert status == 200 and len(gw) == 1 and gw[0][0] == "dev-demo"
 
 
 def test_no_registry_means_no_seat_is_a_service(gw, monkeypatch, tmp_path):
     (tmp_path / "registry.json").unlink()
     assert G._service_seat_for("demo-svc") is None
     assert G._service_seat_for("dev-demo") is None
+
+
+def test_a_service_with_no_pane_is_refused_before_no_such_session(gw):
+    status, body = _send("daemon-svc")
+    assert (status, body["reason"]) == (409, "service_seat") and gw == []
+
+
+def test_an_external_service_with_a_mailbox_is_not_refused(gw):
+    # runday / grok-bot shape: machine external + a contact inbox woken by its own webhook. It reads words.
+    assert G._service_seat_for("bot-demo") is None
+    assert G._service_seat_for("hook-demo") is None
+    assert G._service_seat_for("ext-demo") is None
+    status, body = _send("bot-demo")
+    assert body.get("reason") != "service_seat"
+
+
+def test_the_map_is_rebuilt_only_when_the_registry_changes(gw, monkeypatch, tmp_path):
+    assert G._service_seat_for("demo-svc") == "demo-svc"
+    calls = []
+    real = G._load_json
+    monkeypatch.setattr(G, "_load_json", lambda p: calls.append(p) or real(p))
+    G._service_seat_for("demo-svc"); G._service_seat_for("dev-demo")
+    assert calls == []
+    reg = json.loads((tmp_path / "registry.json").read_text())
+    reg["agents"]["demo-svc"]["runtime"] = "claude"
+    (tmp_path / "registry.json").write_text(json.dumps(reg) + " ")
+    assert G._service_seat_for("demo-svc") is None and len(calls) == 1

@@ -256,8 +256,16 @@ function realAgentExists(agentId: string): boolean {
   return !!(getRegistry() as any)?.agents?.[agentId];
 }
 
+/** A proxy or daemon registered as a seat: runtime "service", run on this host, with no mailbox of its own. An
+ *  EXTERNAL service (machine "external", or a contact inbox: a bot woken by its own webhook on fleet mail) does
+ *  read words, so it is never one. The gateway's is_wordless_service is the same rule. */
+export function isWordlessService(row: any): boolean {
+  if (!row || typeof row !== 'object' || row.runtime !== 'service' || row.machine === 'external') return false;
+  return !(row.contact && typeof row.contact === 'object' && row.contact.inbox);
+}
+
 function realIsService(agentId: string): boolean {
-  return (getRegistry() as any)?.agents?.[agentId]?.runtime === 'service';
+  return isWordlessService((getRegistry() as any)?.agents?.[agentId]);
 }
 
 /** The one refusal for a send to a service seat (the gateway's /agent-message answers the same words). */
@@ -631,6 +639,13 @@ export async function handleAgentSend(deps: AgentSendDeps, req: Request, res: Re
   // A person's /compact the gateway refused (compacting isn't turned on for this agent, or its runtime can't): the
   // answer, not mail. It is never stored for later delivery: as mail the seat would receive "/compact" as text and
   // answer it. The gateway's own words go back to be shown as written.
+  // The gateway's own service-seat refusal (its registry read and ours can differ for a moment): the answer,
+  // never mail nobody reads.
+  if (gw.reason === 'service_seat') {
+    res.status(403).json({ ok: false, delivered: false, reason: 'service_seat', error: SERVICE_SEAT_REFUSAL, agent: agentId });
+    return;
+  }
+
   if (gw.reason === 'compact_refused') {
     res.status(409).json({ ok: false, reason: 'compact_refused', detail: gw.detail || "This agent can't compact right now." });
     return;

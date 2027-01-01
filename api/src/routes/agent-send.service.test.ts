@@ -63,3 +63,19 @@ test('deps without isService treat no seat as a service (older callers unchanged
   assert.equal(calls.status, 200);
   assert.deepEqual(seen, ['inject:demo-svc']);
 });
+
+test("the gateway's own service_seat refusal is answered as the refusal, never parked as mail", async () => {
+  const seen: string[] = [];
+  const d: AgentSendDeps = {
+    ...deps(seen, () => false),
+    gatewayInject: async (session: string) => {
+      seen.push(`inject:${session}`);
+      return { httpStatus: 409, ok: false, delivered: false, reason: 'service_seat', activity: SERVICE_SEAT_REFUSAL } as any;
+    },
+  };
+  const { res, calls } = fakeRes();
+  await handleAgentSend(d, req('demo-svc', { text: 'hello', client_caps: ['send-states'] }), res);
+  assert.equal(calls.status, 403);
+  assert.equal(calls.json.reason, 'service_seat');
+  assert.deepEqual(seen, ['inject:demo-svc']);          // never 'stored'
+});

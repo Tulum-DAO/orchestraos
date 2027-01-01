@@ -13,7 +13,10 @@ const dir = testTmpDir('agent-send-service-');
 writeFileSync(join(dir, 'registry.json'), JSON.stringify({ agents: {
   'demo-svc': { tmux_session: 'demo-svc', runtime: 'service' },
   'dev-demo': { tmux_session: 'dev-demo', runtime: 'claude' },
-  'old-demo': { tmux_session: 'old-demo' } } }));
+  'old-demo': { tmux_session: 'old-demo' },
+  'bot-demo': { tmux_session: 'bot-demo', runtime: 'service', machine: 'external', contact: { inbox: 'bot-demo' } },
+  'hook-demo': { tmux_session: 'hook-demo', runtime: 'service', contact: { inbox: 'hook-demo' } },
+  'ext-demo': { tmux_session: 'ext-demo', runtime: 'service', machine: 'external' } } }));
 process.env.ORCHESTRA_DIR = dir;
 
 test('the default deps read runtime "service" from the registry row', async () => {
@@ -24,4 +27,8 @@ test('the default deps read runtime "service" from the registry row', async () =
   assert.equal(isService('dev-demo'), false);
   assert.equal(isService('old-demo'), false);      // a row with no runtime is not a service
   assert.equal(isService('no-such-seat'), false);
+  // an external service with its own mailbox (a bot woken by fleet mail) reads words: never refused
+  assert.equal(isService('bot-demo'), false);
+  assert.equal(isService('hook-demo'), false);
+  assert.equal(isService('ext-demo'), false);      // operated elsewhere, even with no inbox on the row
 });

@@ -10397,19 +10397,40 @@ def _schedule_person_kick(loop):
 SERVICE_SEAT_REFUSAL = "This is a service, not an agent: it can't read messages."
 
 
+def is_wordless_service(meta) -> bool:
+    """A registry row that is a proxy or daemon registered as a seat: runtime "service", run on this host, with no
+    mailbox of its own. An EXTERNAL service (machine "external", or a contact inbox: a bot woken by its own webhook
+    on fleet mail) does read words, so it is never one."""
+    if not isinstance(meta, dict) or meta.get("runtime") != "service" or meta.get("machine") == "external":
+        return False
+    contact = meta.get("contact")
+    return not (isinstance(contact, dict) and contact.get("inbox"))
+
+
+_SERVICE_SEATS_CACHE: dict = {"key": None, "map": {}}
+
+
 def _service_seat_for(session):
-    """The registry seat whose runtime is "service" (a proxy or daemon registered as a seat) and whose id or tmux
-    session is `session`; None for every other seat, and on any error (the send path then runs as before)."""
+    """The wordless service seat (is_wordless_service) whose id or tmux session is `session`; None for every other
+    seat, and on any error (the send path then runs as before). The id/session map is rebuilt only when
+    registry.json changes (mtime + size), not parsed on every send."""
     try:
-        reg = _load_json(ORCH_DIR / "registry.json") or {}
-        agents = reg.get("agents", {}) if isinstance(reg, dict) else {}
-        for sid, meta in (agents.items() if isinstance(agents, dict) else ()):
-            if isinstance(meta, dict) and meta.get("runtime") == "service" \
-                    and session in (sid, meta.get("tmux_session")):
-                return sid
+        path = ORCH_DIR / "registry.json"
+        st = path.stat()
+        key = (str(path), st.st_mtime_ns, st.st_size)
+        if _SERVICE_SEATS_CACHE["key"] != key:
+            reg = _load_json(path) or {}
+            agents = reg.get("agents", {}) if isinstance(reg, dict) else {}
+            m = {}
+            for sid, meta in (agents.items() if isinstance(agents, dict) else ()):
+                if is_wordless_service(meta):
+                    m[sid] = sid
+                    if meta.get("tmux_session"):
+                        m[str(meta["tmux_session"])] = sid
+            _SERVICE_SEATS_CACHE.update(key=key, map=m)
+        return _SERVICE_SEATS_CACHE["map"].get(session)
     except Exception:  # noqa: BLE001
-        pass
-    return None
+        return None
 
 
 async def handle_agent_message(request):
@@ -10446,8 +10467,9 @@ async def handle_agent_message(request):
         # A proxy or daemon registered as a seat: nothing in its pane reads words, so a send is refused, never typed
         # or parked in a mailbox nobody reads (gm msg_99e0f9fd). One answer for the web, the phone and the watch.
         log.info(f"AGENT-MESSAGE -> {session}: refused, runtime service ({svc}) {_caller_desc(request)}")
+        # 409 + activity: the refusal shape shipped clients already show as written (compact_refused, below).
         return _json({"ok": False, "delivered": False, "reason": "service_seat", "error": SERVICE_SEAT_REFUSAL,
-                      "activity": SERVICE_SEAT_REFUSAL}, status=403)
+                      "activity": SERVICE_SEAT_REFUSAL}, status=409)
     # A headless seat is known by its switch, not by tmux: its words go to the supervisor's socket, so the tmux
     # session list (a subprocess, ~5 ms) is only asked for a pane seat.
     if not _headless_seat_for(session) and session not in _tmux_session_names():
