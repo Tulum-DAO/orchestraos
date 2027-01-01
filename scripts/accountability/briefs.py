@@ -452,14 +452,21 @@ def _canon(person_key: str, path: Optional[str] = None) -> str:
     return persons.alias_map(path or ledger.db_path()).get(raw, raw)
 
 
+def _brief_key(con, person_key: str, path: Optional[str] = None) -> str:
+    """Whose brief a name opens: the spelling's own while rows still sit under it (put back by undo, the
+    alias still live), else its person's, even before the next refresh drops a just-merged brief."""
+    raw, canon = ledger.raw_key(person_key), _canon(person_key, path)
+    if raw != canon and con.execute("SELECT 1 FROM obligations WHERE person_key=? LIMIT 1", (raw,)).fetchone():
+        return raw
+    return canon
+
+
 def get(person_key: str, path: Optional[str] = None) -> Optional[Dict[str, Any]]:
     con = _read(path)
     if con is None:
         return None
     try:
-        # its own brief first: a row put back by undo keeps its spelling's key while the alias stays live
-        r = (con.execute("SELECT * FROM person_brief WHERE person_key=?", (ledger.raw_key(person_key),)).fetchone()
-             or con.execute("SELECT * FROM person_brief WHERE person_key=?", (_canon(person_key, path),)).fetchone())
+        r = con.execute("SELECT * FROM person_brief WHERE person_key=?", (_brief_key(con, person_key, path),)).fetchone()
     except sqlite3.Error:   # no person_brief table yet, or the register is unreadable
         return None
     finally:
@@ -498,7 +505,15 @@ def seen(person_key: str, path: Optional[str] = None, now: Optional[int] = None)
     people API; the obligations cycle refreshes). An unknown key is answered from a read connection
     (None, nothing written, no write lock); only a known key takes a short write."""
     now = int(now if now is not None else time.time())
-    key = _canon(person_key, path)
+    con = _read(path)
+    if con is None:
+        return None
+    try:
+        key = _brief_key(con, person_key, path)
+    except sqlite3.Error:
+        return None
+    finally:
+        con.close()
     if get(key, path) is None:
         return None
     con = sqlite3.connect(path or ledger.db_path(), timeout=5)

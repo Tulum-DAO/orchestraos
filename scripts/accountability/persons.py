@@ -89,7 +89,7 @@ CREATE TABLE IF NOT EXISTS unattributed_queue (
 # Pairs that must never merge live in the register (person_never_merge), not in this public code:
 # `python3 -m accountability.persons never-merge "<name a>" "<name b>"`.
 NEVER_MERGE: set = set()
-_POSSESSIVE = re.compile(r"^\s*[^\s'’]+['’]s\b", re.I)   # "Dana's assistant", "Dana’s lawyer"
+_POSSESSIVE = re.compile(r"^\s*[^\s'’‘ʼ`]+['’‘ʼ`]s\b", re.I)   # "Dana's assistant", "Dana’s lawyer"
 _SELF = {"you", "me"}   # the owner's own names come from OWNER_NAMES (private config), never from code
 # "[00:04] Dana Reyes: ..." (transcript.json text) or "**Dana Reyes** _[00:04]_" (transcript.md)
 _SPEAKER_LINE = re.compile(r"^(?:\[\d{1,2}:\d{2}(?::\d{2})?\]\s*([^:\[\]*]{1,60}):"
@@ -194,6 +194,8 @@ def never_merge(a: str, b: str, path: Optional[str] = None) -> List[str]:
     them is the wrong merge is the caller's call (`unalias`), never a guess from argument order.
     Returns the links cut ("dana -> dana reyes")."""
     ka, kb = ledger.raw_key(a), ledger.raw_key(b)
+    if ka == kb:
+        raise ValueError(f"refused: {a!r} and {b!r} are one spelling")
     con = ledger.connect(path)
     ensure(con)
     cut: List[str] = []
@@ -247,7 +249,7 @@ def key_proposals(con: sqlite3.Connection, people: Iterable[Dict[str, Any]]) -> 
     out: Dict[str, List[Dict]] = {"high": [], "medium": [], "ambiguous": []}
     full_names = {k for k in set(reg) | set(claims) if len(k.split()) > 1 and not unattributed(k)}
     # "Dana's assistant" keys as "dana s assistant": told apart from a real "Dana S." by the written name
-    possessive = {k for k, person in con.execute("SELECT person_key, person FROM obligations")
+    possessive = {ledger.raw_key(person) for (person,) in con.execute("SELECT person FROM obligations")
                   if _POSSESSIVE.match(person or "")}
 
     def holders_of(first: str) -> List[str]:
