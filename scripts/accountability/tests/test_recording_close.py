@@ -210,3 +210,10 @@ def test_a_company_after_the_owner_name_is_not_a_surname():
     from accountability import wording
     assert wording.second_person("Show Pat RunDay's integration") == "Show you RunDay's integration"
     assert wording.second_person("Pat Lomax sends it") == "Pat Lomax sends it"
+
+
+def test_no_owner_names_fails_closed(db, tmp_path, monkeypatch):
+    row("Call Kit back")
+    root = rec(tmp_path, "any", T0 + DAY, ["Pat Owner", "Kit Lomax"])
+    monkeypatch.delenv("OWNER_NAMES")
+    assert rc.run(jev(True), root=root, path=db, apply=True)["candidates"] == 0

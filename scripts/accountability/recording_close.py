@@ -162,6 +162,8 @@ def candidates(recs: List[Dict[str, Any]], path: Optional[str] = None) -> List[D
     finally:
         con.close()
     owners = {n.lower() for n in wording.owner_names()}
+    if not owners:
+        return []             # fail closed: without OWNER_NAMES the owner's own rows cannot be told apart
     out = []
     for r in rows:
         full = _full(r["person"])
