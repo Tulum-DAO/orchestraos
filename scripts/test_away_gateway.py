@@ -573,3 +573,15 @@ def test_why_lines_past_today_carry_his_zone_label(box):
     con.commit(); con.close()
     [it] = _call(box, "GET", "/away/tray")[1]["items"]
     assert it["why"] == "dev is stopped on it · waiting since Mon 06 Jan 10:00 ZT"
+
+
+def test_the_sweep_never_waits_on_the_tray_lock(box, monkeypatch):
+    """review #1019 r2: the fleet's liveness refresh must not hang behind a tray writer; a held lock skips the note."""
+    import threading
+    import away as AW
+    monkeypatch.setenv("ORCHESTRA_TRAY_DOWN_NOTES", "1")
+    with AW._TrayLock(box["data"]):
+        th = threading.Thread(target=G._tray_note_down, args=([{"id": "dev", "state": "crashed"}],))
+        th.start(); th.join(5)
+        assert not th.is_alive()
+    assert not (box["data"] / "state" / "away-down.json").exists()
