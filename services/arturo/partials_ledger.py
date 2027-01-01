@@ -53,12 +53,16 @@ def _send(alarm, to, line):
         pass
 
 
-def add(seconds, now=time.time, alarm=_alarm, background=True):
-    """Add `seconds` to today's total; returns the new total (or `seconds` alone when the file can't be used)."""
+_FROM_ENV = object()
+
+
+def add(seconds, now=time.time, alarm=_alarm, background=True, ledger=None, to=_FROM_ENV, limit=None):
+    """Add `seconds` to today's total; returns the new total (or `seconds` alone when the file can't be used).
+    ledger/to/limit default to the environment NOW; submit() passes the values it read when the audio path billed."""
     try:
-        p = path()
+        p = Path(ledger) if ledger is not None else path()
         p.parent.mkdir(parents=True, exist_ok=True)
-        limit = limit_s()
+        limit = limit if limit is not None else limit_s()
         with open(str(p) + ".lock", "a") as lk:
             fcntl.flock(lk, fcntl.LOCK_EX)
             today = time.strftime("%Y-%m-%d", time.gmtime(now()))    # under the lock: days only move forward
@@ -82,7 +86,8 @@ def add(seconds, now=time.time, alarm=_alarm, background=True):
         total = row["seconds"]
     except Exception:  # noqa: BLE001 — counting is best-effort; partials go on
         return float(seconds)
-    to = os.environ.get(ALARM_TO_ENV)
+    if to is _FROM_ENV:
+        to = os.environ.get(ALARM_TO_ENV)
     if cross and to:
         line = (f"Live partial transcripts billed {total:.0f} Scribe seconds on {today} (UTC), over the daily limit of "
                 f"{limit:.0f} s. Each call is capped at its own budget, so this is many calls or a cap that stopped "
@@ -101,8 +106,8 @@ _WORKER_LOCK = threading.Lock()
 
 def _drain():
     while True:
-        seconds = _QUEUE.get()
-        add(seconds)
+        seconds, ledger, to, limit = _QUEUE.get()
+        add(seconds, ledger=ledger, to=to, limit=limit)
 
 
 def submit(seconds):
@@ -114,6 +119,7 @@ def submit(seconds):
                 if _WORKER is None:
                     _WORKER = threading.Thread(target=_drain, daemon=True, name="partials-ledger")
                     _WORKER.start()
-        _QUEUE.put_nowait(float(seconds))
+        # Where to count and whom to tell are read HERE, when the audio path billed, never later by the worker.
+        _QUEUE.put_nowait((float(seconds), path(), os.environ.get(ALARM_TO_ENV), limit_s()))
     except Exception:  # noqa: BLE001 — counting is best-effort
         pass

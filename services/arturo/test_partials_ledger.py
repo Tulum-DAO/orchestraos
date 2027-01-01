@@ -171,3 +171,29 @@ def test_submit_returns_at_once_and_a_worker_counts(tmp_path, monkeypatch):
             break
         _t.sleep(0.02)
     assert json.loads(path.read_text())["seconds"] == 4.0
+
+
+def test_submit_uses_the_config_in_force_when_billed_not_when_counted(tmp_path, monkeypatch):
+    first = _ledger(tmp_path, monkeypatch, limit="1", to=None)       # billed under this config...
+    gate = threading.Event()
+    seen = []
+    real_add = pl.add
+
+    def slow_add(s, **kw):
+        gate.wait(5)
+        seen.append(kw)
+        return real_add(s, alarm=lambda *a: seen.append(("MAILED", a)), background=False, **kw)
+    monkeypatch.setattr(pl, "add", slow_add)
+    pl.submit(5.0)
+    later = tmp_path / "later.json"
+    monkeypatch.setenv(pl.LEDGER_ENV, str(later))                     # ...counted after the config changed
+    monkeypatch.setenv(pl.ALARM_TO_ENV, "gm")
+    gate.set()
+    import time as _t
+    for _ in range(100):
+        if first.exists():
+            break
+        _t.sleep(0.02)
+    assert json.loads(first.read_text())["seconds"] == 5.0
+    assert not later.exists()
+    assert not any(isinstance(x, tuple) and x[0] == "MAILED" for x in seen)
