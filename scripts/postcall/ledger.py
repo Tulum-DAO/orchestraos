@@ -28,6 +28,9 @@ CREATE TABLE IF NOT EXISTS voice_requests (
   title TEXT, question_json TEXT NOT NULL, options_json TEXT NOT NULL, all_labels_json TEXT NOT NULL,
   candidates INTEGER, state TEXT NOT NULL, labels_json TEXT, last_error TEXT,
   created_at TEXT NOT NULL, updated_at TEXT NOT NULL, PRIMARY KEY (call_id, content_hash));
+CREATE TABLE IF NOT EXISTS coverage (
+  obligation_id TEXT PRIMARY KEY, fp TEXT NOT NULL, decision_src TEXT NOT NULL, lead TEXT NOT NULL,
+  covered_at TEXT NOT NULL, released_at TEXT);
 """
 # Identity of a commitment for cross-call linking (design §5), added to rows from before it existed.
 _CMT_COLUMNS = (("owner", "TEXT"), ("counterpart", "TEXT"), ("action_type", "TEXT"), ("operation", "TEXT"),
@@ -481,6 +484,27 @@ class Ledger:
             rows = c.execute("SELECT payload_json FROM effects WHERE kind='dispatch' AND state='confirmed' "
                              "ORDER BY rowid").fetchall()
         return [cmt for cmt in (json.loads(r[0]).get("cmt") for r in rows) if cmt and cmt not in done]
+
+    def cover(self, fps, src, lead):
+        """The register rows one dispatch carried (issue #1027): {row id: fingerprint it was covered on}, the
+        decision that sent it (card id, or prep:<lead>) and the job's lead row. A row covered again by a later
+        dispatch takes the new one."""
+        now = _now()
+        with self._conn() as c:
+            c.executemany("INSERT OR REPLACE INTO coverage (obligation_id, fp, decision_src, lead, covered_at)"
+                          " VALUES (?,?,?,?,?)", [(i, fp, src, lead, now) for i, fp in fps.items() if fp])
+
+    def coverage(self):
+        """{row id: {fp, src, lead}} for every row a dispatch still covers."""
+        with self._conn() as c:
+            return {r[0]: {"fp": r[1], "src": r[2], "lead": r[3]} for r in c.execute(
+                "SELECT obligation_id, fp, decision_src, lead FROM coverage WHERE released_at IS NULL")}
+
+    def release_coverage(self, oid, fp):
+        """A covered row whose work was rewritten is no longer covered on that fingerprint (kept as history)."""
+        with self._conn() as c:
+            return c.execute("UPDATE coverage SET released_at=? WHERE obligation_id=? AND fp=? AND released_at IS NULL",
+                             (_now(), oid, fp)).rowcount == 1
 
     def _commitment(self, key):
         with self._conn() as c:

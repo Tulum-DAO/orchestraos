@@ -1,0 +1,186 @@
+"""Per-row dispatch coverage (issue #1027, from codex prep r4 findings 2 and 3): when a group's dispatch goes
+out, on a Yes to its card or as a prep hand-off, every row it carried is recorded as covered, with the person
+and work it was covered on. Whatever the flags say later:
+  - a covered row reopened by hand with the same person and work never gets a card or a second dispatch;
+  - a Yes on a card filed before the coverage existed never dispatches a covered row's work again;
+  - a covered row whose work was rewritten leaves its old group and is decided afresh, and the original
+    job's commitment is never decided again.
+The grouping pass is a fake CLI here. All data is synthetic."""
+import pytest
+
+from accountability import ledger as acct
+from accountability import card_shape
+from postcall import pipeline
+from postcall.effects import Effect
+
+from .test_offer_groups import (DELIVERABLE, NOW, RHEA, FakeCli, _process, _rows, grouping_on, led,  # noqa: F401
+                                world)
+
+NEW_JOB = "Write Rhea's catering market brief: who books caterers and when"
+
+
+def _job(prep):
+    def reply(new, recent, doc):
+        return {"groups": [{"new": new, "attach_to": "", "deliverable": DELIVERABLE, "intentmagic_data": True,
+                            "agent_can_do": True, "prep": prep}]}
+    return reply
+
+
+def _afresh(new, recent, doc):
+    """The second pass: a rewritten row is its own new job."""
+    return {"groups": [{"new": new, "attach_to": "", "deliverable": NEW_JOB, "intentmagic_data": True,
+                        "agent_can_do": True, "prep": False}]}
+
+
+def _dispatched(world):
+    return [e for e in world.sent if e.kind == "dispatch"]
+
+
+def _offers(world):
+    return [e for e in world.sent if e.kind == "offer"]
+
+
+def _sweep(led, world, now):
+    pipeline.file_register(led, world, now=now)
+    pipeline.apply_register_answers(led, world)
+
+
+def _handed_by_yes(led, world, monkeypatch):
+    """One group card, Yes: the whole job dispatched once, every row handed."""
+    FakeCli(monkeypatch, _job(False))
+    _process(led, world, RHEA, monkeypatch)
+    pipeline.file_register(led, world, now=NOW)
+    (offer,) = _offers(world)
+    world.answers[world.find(offer)] = ("resumed", 1)
+    pipeline.apply_register_answers(led, world)
+    assert len(_dispatched(world)) == 1 and {r["status"] for r in _rows(world)} == {"handed"}
+    return offer.payload["obligation"], offer.payload["members"]
+
+
+def _handed_by_prep(led, world, monkeypatch):
+    """One prep job: handed at once with no card, one dispatch."""
+    monkeypatch.setenv("POSTCALL_PREP_DEFAULT", "1")
+    FakeCli(monkeypatch, _job(True))
+    _process(led, world, RHEA, monkeypatch)
+    pipeline.file_register(led, world, now=NOW)
+    assert _offers(world) == [] and len(_dispatched(world)) == 1
+    (lead,) = [k for k, v in pipeline._load_groups().items() if v.get("lead") == k]
+    return lead, pipeline._load_groups()[lead]["members"]
+
+
+def _reopen(world, oid, **cols):
+    """Someone reopens a handed row by hand: open again, no card."""
+    acct._set(oid, world.register_path, status="open", card_id=None, **cols)
+
+
+PATHS = [("yes", _handed_by_yes), ("prep", _handed_by_prep)]
+
+
+@pytest.mark.parametrize("path", [p for _, p in PATHS], ids=[n for n, _ in PATHS])
+def test_every_row_a_group_dispatch_carried_is_covered_with_its_person_and_work(led, world, monkeypatch, path):
+    lead, members = path(led, world, monkeypatch)
+    cov = led.coverage()
+    assert set(cov) == {lead, *members}
+    for i in (lead, *members):
+        assert cov[i]["fp"] == pipeline._fp(acct.get(i, path=world.register_path))
+        assert cov[i]["lead"] == lead
+    assert len({c["src"] for c in cov.values()}) == 1
+
+
+@pytest.mark.parametrize("grouping", [True, False], ids=["grouping-on", "grouping-off"])
+@pytest.mark.parametrize("path", [p for _, p in PATHS], ids=[n for n, _ in PATHS])
+@pytest.mark.parametrize("which", ["member", "lead"])
+def test_a_covered_row_reopened_unchanged_gets_no_card_and_no_second_dispatch(led, world, monkeypatch, path,
+                                                                               grouping, which):
+    lead, members = path(led, world, monkeypatch)
+    cli = FakeCli(monkeypatch, _afresh)
+    if not grouping:
+        monkeypatch.delenv("POSTCALL_OFFER_GROUPS")
+        monkeypatch.delenv("POSTCALL_PREP_DEFAULT", raising=False)
+    oid = members[0] if which == "member" else lead
+    _reopen(world, oid)
+    for n in range(1, 4):
+        world.answers.update({world.find(o): ("resumed", 1) for o in _offers(world)})
+        _sweep(led, world, NOW + 300 * n)
+    assert len(_offers(world)) == (1 if path is _handed_by_yes else 0)
+    assert len(_dispatched(world)) == 1
+    assert cli.calls == 0
+    assert acct.get(oid, path=world.register_path)["status"] == "open"     # his reopen stands; nothing new goes out
+
+
+@pytest.mark.parametrize("which", ["member", "lead"])
+@pytest.mark.parametrize("path", [p for _, p in PATHS], ids=[n for n, _ in PATHS])
+def test_a_rewritten_covered_row_leaves_its_old_group_and_is_decided_afresh(led, world, monkeypatch, path, which):
+    lead, members = path(led, world, monkeypatch)
+    job_key = led._commitment(_dispatched(world)[0].payload["key"])
+    cli = FakeCli(monkeypatch, _afresh)
+    member = members[0] if which == "member" else lead
+    _reopen(world, member, what="Brief Rhea on who books caterers and when")
+    pipeline.file_register(led, world, now=NOW + 300)
+    assert cli.calls == 1 and [member] == [r["id"] for r in _new_rows(cli)]
+    before = 1 if path is _handed_by_yes else 0
+    (offer,) = [o for o in _offers(world)[before:] if o.payload["obligation"] == member]   # its own new card
+    world.answers[world.find(offer)] = ("resumed", 1)
+    _sweep(led, world, NOW + 600)
+    _sweep(led, world, NOW + 900)
+    dispatched = _dispatched(world)
+    assert led._commitment(dispatched[0].payload["key"])["decision_src"] == job_key["decision_src"]  # never re-decided
+    rest = [i for i in (lead, *members) if i != member]
+    assert all(led.coverage()[i]["src"] == job_key["decision_src"] for i in rest)    # the old job stays covered
+    if which == "lead":
+        # The lead's own commitment went with the old job: nothing is dispatched twice, and the Yes that cannot be
+        # sent is reported (the sweep's errors), never silently dropped.
+        assert len(dispatched) == 1
+        assert any("nothing dispatched" in err for err in pipeline.apply_register_answers(led, world))
+        return
+    first, second = dispatched
+    assert second.payload["agent_work"].startswith(NEW_JOB)
+    assert second.payload["key"] != first.payload["key"]
+    assert led.coverage()[member]["fp"] == pipeline._fp(acct.get(member, path=world.register_path))
+    assert led.coverage()[member]["src"] == world.find(offer)
+
+
+def test_a_rewritten_covered_row_gets_its_own_card_with_grouping_off(led, world, monkeypatch):
+    lead, members = _handed_by_yes(led, world, monkeypatch)
+    monkeypatch.delenv("POSTCALL_OFFER_GROUPS")
+    _reopen(world, members[0], what="Brief Rhea on who books caterers and when")
+    pipeline.file_register(led, world, now=NOW + 300)
+    assert [o.payload["obligation"] for o in _offers(world)][1:] == [members[0]]
+
+
+def test_a_yes_on_a_card_filed_before_the_coverage_never_dispatches_covered_work_again(led, world, monkeypatch):
+    lead, members = _handed_by_yes(led, world, monkeypatch)
+    monkeypatch.delenv("POSTCALL_OFFER_GROUPS")
+    member = members[0]
+    _reopen(world, member)
+    # A card for the member that was already out before its row was covered (older code, another loop).
+    row = acct.get(member, path=world.register_path)
+    c = card_shape.offer_card(row, acct.evidence(member, path=world.register_path), decide_by="soon", tz="UTC")
+    led.plan(Effect(f"offer:{member}", "offer", {**c, "obligation": member}), call_id=None)
+    led.run_pending(world)
+    (late,) = [o for o in _offers(world) if o.payload["obligation"] == member]
+    world.answers[world.find(late)] = ("resumed", 1)
+    assert pipeline.apply_register_answers(led, world) == []
+    pipeline.apply_register_answers(led, world)
+    assert len(_dispatched(world)) == 1
+    assert acct.get(member, path=world.register_path)["status"] == "handed"
+
+
+def test_a_group_yes_lists_no_covered_row_in_its_job(led, world, monkeypatch):
+    """A card filed before coverage existed can carry a member another dispatch already covered: the Yes sends
+    the job without it."""
+    lead, members = _handed_by_yes(led, world, monkeypatch)
+    # Forget the rest of the job's coverage: they stand for rows never dispatched.
+    con = led._conn()
+    with con:
+        con.execute("DELETE FROM coverage WHERE obligation_id<>?", (members[0],))
+    con.close()
+    assert pipeline._uncovered(led, acct, world.register_path, members, "apr_other") == members[1:]
+    assert pipeline._uncovered(led, acct, world.register_path, members, led.coverage()[members[0]]["src"]) == members
+    acct._set(members[0], world.register_path, what="Something else now")       # rewritten: no longer covered
+    assert pipeline._uncovered(led, acct, world.register_path, members, "apr_other") == members
+
+
+def _new_rows(cli):
+    import json
+    return json.loads(cli.prompts[-1].split("PROMISES:\n", 1)[1])["new"]

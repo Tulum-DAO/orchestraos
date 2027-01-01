@@ -333,7 +333,7 @@ def file_register(ledger, adapter, *, now=None):
             "reason": "The meeting time has passed; anything from the meeting comes from its recording.",
         }), call_id=None)
     _recover_prep(ledger, acct, reg)             # a claimed prep job is finished whatever the flags say now
-    waiting = acct.needing_card(path=reg, source_prefix="postcall", now=now, tz=tz)
+    waiting = _not_covered(ledger, acct.needing_card(path=reg, source_prefix="postcall", now=now, tz=tz))
     state, failed = None, None
     if offer_groups.enabled() and not waiting:
         _failed_batch(ledger, None)              # nothing waiting: any failure streak is over
@@ -396,9 +396,12 @@ def file_register(ledger, adapter, *, now=None):
     _drop_answered_repushes(ledger)
     ledger.run_pending(adapter)
     _mark_repushes(ledger, adapter, acct, reg)
+    answered = _answered_cards(ledger)
     for e in ledger.effects():
         if e["kind"] not in ("offer", "remind") or e["state"] != "confirmed":
             continue
+        if e["external_id"] in answered:
+            continue            # answered and applied: a row open with no card now was reopened by hand (#1027)
         oid = json.loads(e["payload_json"])["obligation"]
         row = acct.get(oid, path=reg)
         if row is None:
@@ -416,6 +419,36 @@ def file_register(ledger, adapter, *, now=None):
             acct.mark_reminded(oid, now=now, path=reg)
     if failed is not None:
         raise failed
+
+
+def _not_covered(ledger, waiting):
+    """Rows waiting for a card, less those an earlier dispatch already carries (issue #1027), whatever the flags.
+    A covered row reopened by hand with the same person and work gets no card: its work is already with its
+    owner. One whose work was rewritten since is no longer covered, and its old grouping decision goes with it,
+    so it is decided afresh; the dispatch it rode on is never decided again."""
+    cov = ledger.coverage()
+    out, state = [], None
+    for r in waiting:
+        c = cov.get(r["id"])
+        if c is not None and c["fp"] == _fp(r):
+            continue
+        if c is not None and ledger.release_coverage(r["id"], c["fp"]):
+            state = _load_groups() if state is None else state
+            if (state.get(r["id"]) or {}).get("prep") != "claimed" and state.pop(r["id"], None) is not None:
+                _save_groups(state)
+        out.append(r)
+    return out
+
+
+def _uncovered(ledger, acct, reg, ids, src):
+    """`ids` less the rows a dispatch other than `src` already carries with their person and work unchanged."""
+    cov = ledger.coverage()
+    out = []
+    for i in ids:
+        c = cov.get(i)
+        if c is None or c["src"] == src or c["fp"] != _fp(acct.get(i, path=reg)):
+            out.append(i)
+    return out
 
 
 class GroupingFailed(RuntimeError):
@@ -511,13 +544,25 @@ def _offers_for(ledger, oid):
             if e["kind"] == "offer" and json.loads(e["payload_json"]).get("obligation") == oid]
 
 
+def _answered_cards(ledger):
+    """Card ids whose answer was applied here (a rack was planned for them)."""
+    return {json.loads(e["payload_json"]).get("request") for e in ledger.effects() if e["kind"] == "rack"}
+
+
 def _offer_eid(ledger, oid):
-    """offer:<row>, or offer:<row>:g<n> once every earlier offer for the row was voided unsent (obsolete):
-    a re-decided group gets a card of its own instead of colliding with the dead id."""
-    prior = _offers_for(ledger, oid)
-    if not prior or any(st != "obsolete" for _, st in prior):
+    """offer:<row>, or offer:<row>:g<n> once every earlier offer for the row is finished: voided unsent (obsolete),
+    or sent with Shaw's answer already applied (acked). A re-decided group, or a row reopened by hand whose work
+    was rewritten (issue #1027), gets a card of its own instead of colliding with the dead id. A sent offer whose
+    answer is not applied yet keeps its id: a crash between its confirm and the register mark re-marks it, never
+    files a second card."""
+    effs = [e for e in ledger.effects() if e["kind"] == "offer"
+            and json.loads(e["payload_json"]).get("obligation") == oid]
+    if not effs:
         return f"offer:{oid}"
-    return f"offer:{oid}:g{len(prior) + 1}"
+    acked = _answered_cards(ledger)
+    if all(e["state"] == "obsolete" or (e["state"] == "confirmed" and e["external_id"] in acked) for e in effs):
+        return f"offer:{oid}:g{len(effs) + 1}"
+    return f"offer:{oid}"
 
 
 def _reconcile_groups(state, waiting, acct, reg, ledger):
@@ -981,14 +1026,25 @@ def _apply_one(ledger, adapter, acct, reg, e, rack_id, seq):
         row = acct.get(oid, path=reg) or {}
         key, action, item = _offer_dispatch(ledger, oid, row, rid)
         if opt == 1:
+            payload = json.loads(e["payload_json"])
+            riders = _riders(acct, reg, rid, oid, ("offered", "declined"))
+            if not _uncovered(ledger, acct, reg, [oid], rid):
+                # An earlier dispatch already carries this work unchanged (a card filed before it was covered):
+                # the rows go back to handed and nothing is dispatched twice (issue #1027).
+                for i in (oid, *riders):
+                    if (acct.get(i, path=reg) or {}).get("status") in ("open", "offered", "declined"):
+                        acct.mark_handed(i, path=reg)
+                ledger.plan(Effect(rack_id, "rack", {"request": rid, **({"seq": seq} if seq else {})}), call_id=None)
+                return
             if key is None:
                 raise RuntimeError(f"offer {rid}: no undecided recorded item for {oid}; nothing dispatched")
             # A Yes on a re-pushed card that was "Not now" before: this card's own earlier no gives way.
             ledger._reopen_not_now(key, rid)
-            payload = json.loads(e["payload_json"])
+            members = [m for m in payload.get("members") or [] if acct.get(m, path=reg)]
             if payload.get("deliverable"):
-                # One job: the whole deliverable, with every promise it covers, to the group's owner.
-                work = _job_work(row, [acct.get(m, path=reg) for m in payload.get("members") or []],
+                # One job: the whole deliverable, with every promise it covers (and no other dispatch carries),
+                # to the group's owner.
+                work = _job_work(row, [acct.get(m, path=reg) for m in _uncovered(ledger, acct, reg, members, rid)],
                                  payload["deliverable"])
                 seat = row.get("owning_agent") or action["seat"]
                 action = {**action, "seat": seat, "agent_work": work, "route": False}
@@ -998,8 +1054,11 @@ def _apply_one(ledger, adapter, acct, reg, e, rack_id, seq):
             if (acct.get(oid, path=reg) or {}).get("status") in ("open", "offered", "declined"):
                 acct.mark_handed(oid, path=reg)     # a lead already closed as done stays done
             # A Yes on a re-pushed card after an earlier Not now takes the declined riders along too.
-            for m in _riders(acct, reg, rid, oid, ("offered", "declined")):
+            for m in riders:
                 acct.mark_handed(m, path=reg)
+            # Every row this dispatch carried, on the person and work it carried (issue #1027).
+            carried = _uncovered(ledger, acct, reg, list(dict.fromkeys([oid, *members, *riders])), rid)
+            ledger.cover({i: _fp(acct.get(i, path=reg)) for i in carried}, rid, oid)
         elif opt == 2:
             if key:
                 ledger._decide(key, {"action": "not_now"}, rid)
@@ -1061,7 +1120,14 @@ def _dispatch_prep(ledger, lead, d):
                                       "route": False, "obligation": lead}, rid, c["item"])
             or (ledger._commitment(c["key"]) or {}).get("decision_src") == rid):
         raise RuntimeError(f"prep {lead}: {c['key']} already decided elsewhere; nothing dispatched")
+    _cover_prep(ledger, lead, d)
     d["prep"] = "dispatched"
+
+
+def _cover_prep(ledger, lead, d):
+    """Every row the prep dispatch carried, on the person and work it was claimed on (issue #1027)."""
+    fps = d.get("fps") or {}
+    ledger.cover({i: fps.get(i) for i in [lead, *(d.get("members") or [])]}, f"prep:{lead}", lead)
 
 
 def _claim_held(acct, reg, d):
@@ -1087,6 +1153,7 @@ def _recover_prep(ledger, acct, reg):
         ids = [lead, *(d.get("members") or [])]
         rows = [acct.get(i, path=reg) for i in ids]
         if (ledger._commitment(d["claim"]["key"]) or {}).get("decision_src") == f"prep:{lead}":
+            _cover_prep(ledger, lead, d)
             d["prep"] = "dispatched"             # decided before the crash: its dispatch is in the effect log
         elif _claim_held(acct, reg, d):
             _dispatch_prep(ledger, lead, d)
