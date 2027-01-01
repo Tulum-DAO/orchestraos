@@ -39,7 +39,7 @@ _LOCK = threading.Lock()
 
 def _b64d(s: str) -> bytes:
     if not isinstance(s, str) or not s or any(c not in
-                                              "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+                                              "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"  # pragma: allowlist secret
                                               for c in s):
         raise ValueError("not base64url")
     return base64.urlsafe_b64decode(s + "=" * (-len(s) % 4))

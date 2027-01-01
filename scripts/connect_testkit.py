@@ -27,7 +27,7 @@ ACCOUNT = "reader@example.com"
 HD = "example.com"
 TOKEN_NAME = "GMAIL_TOKEN_A"
 #: The values that must never reach an audit line, a log, stdout/stderr, a response or the approvals db.
-SENTINEL_SECRET = "SENTINEL-client-secret-9d41"
+SENTINEL_SECRET = "SENTINEL-client-secret-9d41"  # pragma: allowlist secret
 SENTINEL_REFRESH = "SENTINEL-refresh-token-5a77"
 SENTINEL_ACCESS = "SENTINEL-access-token-2e18"
 SENTINEL_CODE = "SENTINEL-auth-code-7b02"

@@ -130,8 +130,9 @@ def test_the_cookie_binds_the_state(env):
 
 
 def test_pkce_is_s256_rfc7636_appendix_b(env):
-    assert cs.pkce_challenge("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk") == \
-        "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+    verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"  # pragma: allowlist secret (RFC 7636 test vector)
+    challenge = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"  # pragma: allowlist secret (RFC 7636 test vector)
+    assert cs.pkce_challenge(verifier) == challenge
 
 
 def test_finish_drops_the_verifier_and_nonce_and_the_view_has_no_secret(env):

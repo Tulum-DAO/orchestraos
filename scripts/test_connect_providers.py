@@ -17,7 +17,7 @@ from connect_store import ConnectError  # noqa: E402
 
 BASE = "https://gateway.example.org"
 CLIENT_ID = "client-id-example.apps.example.com"
-CLIENT_SECRET = "SENTINEL-client-secret-3c9e"
+CLIENT_SECRET = "SENTINEL-client-secret-3c9e"  # pragma: allowlist secret
 
 
 @pytest.fixture
