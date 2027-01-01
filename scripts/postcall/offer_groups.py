@@ -12,15 +12,16 @@ Each group carries the deliverable in Shaw's own terms, end to end, and whether 
 work (which names pm-intentmagic as the owner). The pipeline turns groups into cards
 (pipeline._group_offers); this module only builds the prompt, runs the CLI and validates the JSON.
 
-The model's output is never trusted: ids it invents are dropped, a waiting row it forgets becomes its
-own group with its old offer, an attach to a different person is refused, and a group that mixes
-people is split back into single rows. Two names are one person only when the person key matches or
+The model's output is never trusted: ids it invents are ignored and an attach to a different person is
+refused; a malformed group, a forgotten row, a group that mixes people or an offer with no deliverable
+fails the whole pass. Two names are one person only when the person key matches or
 one client contact lists both (name + aliases); a shared first name is never enough. A failed run returns None and the caller files nothing this
 sweep (it retries on the next one); it never falls back to one card per row.
 
 On by POSTCALL_OFFER_GROUPS=1. The subprocess is injected (`runner`) so tests never reach the CLI."""
 import json
 import os
+import re
 import subprocess
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional
@@ -42,7 +43,6 @@ class Group:
     new: List[str]                       # waiting row ids this group covers, lead first
     attach_to: Optional[str] = None      # a recent row that already IS this work
     deliverable: Optional[str] = None    # None = keep the row's own offer (the model forgot the row)
-    ready_by: str = ""
     intentmagic_data: bool = False
     agent_can_do: bool = True
     notes: List[str] = field(default_factory=list)
@@ -63,11 +63,11 @@ groups. Never group two different people; names that differ only in spelling are
 For each group write:
 - deliverable: what Shaw promised, end to end, in his own terms, starting with a verb and naming the \
 person: what it is, what it contains, and for what. At most {DELIVERABLE_CHARS} characters. Never a \
-sub-step and never an internal artefact ("draft an internal note", "write a checklist"). Example: \
+sub-step and never an internal artefact ("draft an internal note", "write a checklist"). No dates or \
+times in it at all, and never a relative one ("tomorrow", "tonight", "next week"): the card adds the \
+due date itself. Example: \
 "Build Dana's trial lead pack: catering and event buyers, owners and founders, ranked top \
 prospects".
-- ready_by: when it is due, as a short phrase from what was said ("before your next call with Dana", \
-"tomorrow morning"), or "".
 - intentmagic_data: true when the work is building audiences, intent data, lead or prospect lists, or \
 other IntentMagic product or data work.
 - agent_can_do: false when only Shaw can do it: paying someone, a call, a meeting, scheduling, a \
@@ -77,7 +77,7 @@ Never invent promises. Every NEW id appears in exactly one group. An attach_to g
 new ids that restate that one recent promise.
 
 Return ONLY minified JSON, no prose and no code fences:
-{{"groups":[{{"new":["<new id>"],"attach_to":"<recent id or empty>","deliverable":"...","ready_by":"...",\
+{{"groups":[{{"new":["<new id>"],"attach_to":"<recent id or empty>","deliverable":"...",\
 "intentmagic_data":false,"agent_can_do":true}}]}}
 """
 
@@ -95,6 +95,18 @@ def build_prompt(new_rows, recent_rows, evidence) -> str:
     doc = {"new": [_line(r, evidence.get(r["id"], [])) for r in new_rows],
            "recent": [_line(r, evidence.get(r["id"], [])) for r in recent_rows]}
     return PROMPT + "\nPROMISES:\n" + json.dumps(doc, ensure_ascii=False, indent=1) + "\n"
+
+
+# A relative date goes stale the day after the card is filed (gm msg_92696688): never in a title.
+_RELATIVE = re.compile(
+    r"[,;]?\s*\b(?:(?:by|before|on|for|until|later)\s+)?(?:(?:early|late)\s+)?(?:tonight|today|tomorrow"
+    r"(?:\s+(?:morning|afternoon|evening|night))?|yesterday|this\s+(?:morning|afternoon|evening|week|weekend|month)"
+    r"|next\s+(?:week|month|call|meeting|time)|later\s+(?:today|tonight|this\s+week)|asap|right\s+away)\b", re.I)
+
+
+def strip_relative(text: str) -> str:
+    out = " ".join(_RELATIVE.sub("", text or "").split()).strip(" ,;:-")
+    return out or (text or "").strip()
 
 
 def _alias_sets():
@@ -117,44 +129,52 @@ def _same_person(a: Dict, b: Dict, aliases=None) -> bool:
     return bool(na and nb) and any(na in names and nb in names for names in (aliases or ()))
 
 
+class BadOutput(ValueError):
+    """The model's groups cannot be used as given: the whole pass counts as failed."""
+
+
 def validate(parsed, new_rows, recent_rows) -> List[Group]:
-    """The model's groups, checked: every waiting row exactly once, nothing invented, one person per group."""
+    """The model's groups, checked strictly. Any malformed group, a waiting row left out, a group that
+    mixes people, or an offer with no deliverable fails the WHOLE pass (BadOutput): the caller files
+    nothing new and retries, never one card per row. Ids the model invented are ignored; an attach to
+    an unknown row or another person is refused and the group stands on its own deliverable."""
     new = {r["id"]: r for r in new_rows}
     recent = {r["id"]: r for r in recent_rows}
     aliases = _alias_sets()
-    seen, out = set(), []
     groups = parsed.get("groups") if isinstance(parsed, dict) else None
-    for g in groups if isinstance(groups, list) else []:
-        if not isinstance(g, dict) or not isinstance(g.get("new"), list):
-            continue
-        ids = [i for i in dict.fromkeys(x for x in g["new"] if isinstance(x, str)) if i in new and i not in seen]
+    if not isinstance(groups, list):
+        raise BadOutput("no groups list")
+    seen, out = set(), []
+    for g in groups:
+        if not isinstance(g, dict) or not isinstance(g.get("new"), list) \
+                or not all(isinstance(x, str) for x in g["new"]):
+            raise BadOutput(f"malformed group: {str(g)[:80]}")
+        for key in ("deliverable", "attach_to"):
+            if g.get(key) is not None and not isinstance(g[key], str):
+                raise BadOutput(f"malformed {key}")
+        ids = [i for i in dict.fromkeys(g["new"]) if i in new]
+        if any(i in seen for i in ids):
+            raise BadOutput("a row in two groups")
         if not ids:
             continue
-        text = lambda v: " ".join(v.split()) if isinstance(v, str) else ""   # noqa: E731
-        deliverable = text(g.get("deliverable"))[:DELIVERABLE_CHARS].strip() or None
-        grp = Group(new=ids, deliverable=deliverable, ready_by=text(g.get("ready_by")),
-                    intentmagic_data=g.get("intentmagic_data") is True, agent_can_do=g.get("agent_can_do") is not False)
-        att = g.get("attach_to") if isinstance(g.get("attach_to"), str) else None
+        if not all(_same_person(new[ids[0]], new[i], aliases) for i in ids):
+            raise BadOutput("a group mixes people")
+        deliverable = strip_relative(" ".join((g.get("deliverable") or "").split()))[:DELIVERABLE_CHARS].strip() or None
+        grp = Group(new=ids, deliverable=deliverable, intentmagic_data=g.get("intentmagic_data") is True,
+                    agent_can_do=g.get("agent_can_do") is not False)
+        att = g.get("attach_to") or None
         if att:
             if att in recent and all(_same_person(new[i], recent[att], aliases) for i in ids):
                 grp.attach_to = att
             else:
                 grp.notes.append(f"attach_to {att} refused (unknown or another person)")
-        if not all(_same_person(new[ids[0]], new[i], aliases) for i in ids):
-            for i in ids:                        # two people in one group: back to single rows
-                out.append(Group(new=[i], notes=["split: group mixed people"]))
-                seen.add(i)
-            continue
-        if deliverable is None and grp.attach_to is None and grp.agent_can_do:
-            for i in ids:                        # no deliverable to offer: each row keeps its own offer
-                out.append(Group(new=[i], notes=["no deliverable given"]))
-                seen.add(i)
-            continue
+        if grp.agent_can_do and grp.attach_to is None and deliverable is None:
+            raise BadOutput("an offer with no deliverable")
         seen.update(ids)
         out.append(grp)
-    for i in new:                                # a row the model forgot is never dropped
-        if i not in seen:
-            out.append(Group(new=[i], notes=["missing from the model's groups"]))
+    missing = [i for i in new if i not in seen]
+    if missing:
+        raise BadOutput(f"rows left out: {missing}")
     return out
 
 
@@ -170,7 +190,7 @@ def run(new_rows, recent_rows, evidence, *, runner=None, claude_bin=None, model=
         argv += ["--model", model]
     try:
         # Promises and quotes go on stdin, never in argv (world-readable; see extractor.run).
-        proc = runner(argv, capture_output=True, text=True, timeout=timeout,
+        proc = runner(argv, capture_output=True, text=True, timeout=timeout, env=effects.headless_env(),
                       input=build_prompt(new_rows, recent_rows, evidence))
     except (subprocess.TimeoutExpired, OSError):
         return None
@@ -181,5 +201,5 @@ def run(new_rows, recent_rows, evidence, *, runner=None, claude_bin=None, model=
         return None
     try:
         return validate(parsed, new_rows, recent_rows)
-    except (TypeError, ValueError, AttributeError, KeyError):
-        return None                          # output we cannot read is a failed pass, never a crash
+    except (BadOutput, TypeError, ValueError, AttributeError, KeyError):
+        return None                          # output we cannot use is a failed pass, never a crash

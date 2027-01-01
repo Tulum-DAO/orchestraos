@@ -97,7 +97,7 @@ def _rows(world):
 
 def _one_job(new, recent, doc):
     return {"groups": [{"new": new, "attach_to": "", "deliverable": DELIVERABLE,
-                        "ready_by": "before your next call with Rhea", "intentmagic_data": True,
+                        "intentmagic_data": True,
                         "agent_can_do": True}]}
 
 
@@ -108,7 +108,8 @@ def test_four_parts_of_one_job_get_one_card_naming_the_job_and_its_owner(led, wo
     offers = [e for e in world.sent if e.kind == "offer"]
     assert len(offers) == 1 and cli.calls == 1
     q, body = offers[0].payload["question"], offers[0].payload["summary"]
-    assert q == f"{WHO}: want pm-intentmagic to {DELIVERABLE[:1].lower() + DELIVERABLE[1:]} before your next call with Rhea?"
+    # The Friday deadline is already past at NOW: no time is promised, and never a relative phrase.
+    assert q == f"{WHO}: want pm-intentmagic to {DELIVERABLE[:1].lower() + DELIVERABLE[1:]}?"
     assert "Yes hands it to pm-intentmagic" in body and "hands it to gm" not in body
     rows = _rows(world)
     assert len(rows) == 4
@@ -216,21 +217,25 @@ def test_a_group_card_is_re_pushed_once_not_once_per_promise(led, world, monkeyp
     assert len([e for e in world.sent if e.kind == "repush"]) == 1
 
 
-def test_the_model_cannot_drop_invent_or_mix_people():
+def test_bad_model_output_fails_the_whole_pass_never_one_card_per_row():
     rows = [{"id": "a", "person": "Rhea Vance", "person_key": "rhea vance", "what": "x"},
             {"id": "b", "person": "Rhea Vance", "person_key": "rhea vance", "what": "y"},
             {"id": "c", "person": "Dana Reyes", "person_key": "dana reyes", "what": "z"}]
     recent = [{"id": "r", "person": "Dana Reyes", "person_key": "dana reyes", "what": "w"}]
-    groups = offer_groups.validate({"groups": [
-        {"new": ["a", "c", "zz"], "deliverable": "One job"},        # mixes people + an invented id
-        {"new": ["b"], "attach_to": "r", "deliverable": "Other"},   # attach to another person's row
-    ]}, rows, recent)
-    by = {tuple(g.new): g for g in groups}
-    assert set(by) == {("a",), ("c",), ("b",)}
-    assert by[("a",)].deliverable is None and by[("c",)].deliverable is None
-    assert by[("b",)].attach_to is None and by[("b",)].deliverable == "Other"
-    forgot = offer_groups.validate({"groups": []}, rows, recent)
-    assert sorted(g.new[0] for g in forgot) == ["a", "b", "c"]
+    for bad in ({"groups": [{"new": ["a", "c"], "deliverable": "One job"}, {"new": ["b"], "deliverable": "B"}]},
+                {"groups": []},                                            # every row left out
+                {"groups": [{"new": ["a", "b"]}, {"new": ["c"], "deliverable": "C"}]},   # no deliverable
+                {"groups": [{"new": 42}]}, {"groups": [{"new": [{}]}]}, {"groups": [7]},
+                {"groups": [{"new": ["a", "b", "c"], "attach_to": ["r"], "deliverable": "x"}]}):
+        with pytest.raises(offer_groups.BadOutput):
+            offer_groups.validate(bad, rows, recent)
+    ok = offer_groups.validate({"groups": [
+        {"new": ["a", "b", "zz"], "deliverable": "One job"},                 # an invented id is ignored
+        {"new": ["c"], "attach_to": "r", "deliverable": "Other"}]}, rows, recent)
+    assert [g.new for g in ok] == [["a", "b"], ["c"]] and ok[1].attach_to == "r"
+    (g,) = offer_groups.validate({"groups": [{"new": ["a", "b"], "attach_to": "r", "deliverable": "Job"}]},
+                                 rows[:2], recent)
+    assert g.attach_to is None and g.deliverable == "Job"                  # another person's row: refused
 
 
 def test_spelling_variants_of_one_person_may_share_a_group(tmp_path, monkeypatch):
@@ -264,26 +269,56 @@ def test_the_promises_go_on_stdin_never_argv(monkeypatch):
     assert not any("secret-sauce" in a or "executive" in a for a in seen["argv"])
 
 
-def test_a_due_phrase_already_in_the_deliverable_is_not_repeated(led, world, monkeypatch):
+def test_a_title_carries_the_absolute_labelled_deadline_and_no_relative_words(led, world, monkeypatch):
     FakeCli(monkeypatch, lambda new, recent, doc: {"groups": [{"new": new, "agent_can_do": True,
-        "deliverable": "Research the chamber members before the January 16 gala", "ready_by": "before the January 16 gala"}]})
-    _process(led, world, RHEA[:1], monkeypatch)
-    pipeline.file_register(led, world, now=NOW)
+        "deliverable": "Send Rhea the profile screenshots page tomorrow morning", "ready_by": "tomorrow morning"}]})
+    _process(led, world, RHEA[:1], monkeypatch)              # due "by Friday" from a Tue 11-24 call
+    wed = 1795615200                                          # Wed 2026-11-25 09:00 local: before the deadline
+    pipeline.file_register(led, world, now=wed)
     (offer,) = [e for e in world.sent if e.kind == "offer"]
-    assert offer.payload["question"].count("January 16 gala") == 1
+    q = offer.payload["question"]
+    assert "tomorrow" not in q.lower() and "morning" not in q.lower()
+    assert q.startswith(f"{WHO}: want postcall-dev to send Rhea the profile screenshots page by Fri Nov 27, ")
+    assert q.endswith(" Local?")                              # the label from the location file
+
+
+@pytest.mark.parametrize("text,want", [
+    ("Send Rhea the page tomorrow morning", "Send Rhea the page"),
+    ("Finish the deck by tonight", "Finish the deck"),
+    ("Book review, next week", "Book review"),
+    ("Build the audience", "Build the audience"),
+    ("Tomorrow", "Tomorrow"),                                 # never cut to nothing
+])
+def test_relative_dates_are_stripped_from_a_deliverable(text, want):
+    assert offer_groups.strip_relative(text) == want
+
+
+def test_the_headless_child_gets_no_tmux_env(monkeypatch):
+    monkeypatch.setenv("TMUX", "/tmp/tmux-1/default,1,0")
+    monkeypatch.setenv("TMUX_PANE", "%7")
+    seen = {}
+
+    def runner(argv, **kw):
+        seen.update(kw)
+        return subprocess.CompletedProcess(argv, 0, '{"groups":[]}', "")
+
+    offer_groups.run([{"id": "a", "person": WHO, "what": "w", "status": "open"}], [], {}, runner=runner)
+    assert "env" in seen and not [k for k in seen["env"] if k.startswith("TMUX")]
+    assert seen["env"].get("PATH") == os.environ.get("PATH")   # the rest of the environment is kept
 
 
 # codex #1020 r1
 
 
 @pytest.mark.parametrize("bad", [{"groups": [{"new": 42}]}, {"groups": [{"new": [{}]}]},
-                                 {"groups": [{"new": ["x"], "attach_to": ["r"]}]}, {"groups": [7]}])
-def test_malformed_model_output_never_crashes_filing(led, world, monkeypatch, bad):
-    FakeCli(monkeypatch, lambda new, recent, doc: {**bad, "groups": [
-        {**g, "new": new if g.get("new") == ["x"] else g["new"]} if isinstance(g, dict) else g for g in bad["groups"]]})
-    _process(led, world, RHEA[:1], monkeypatch)
-    pipeline.file_register(led, world, now=NOW)         # no TypeError: the row just keeps its own offer
-    assert [e.kind for e in world.sent].count("offer") == 1
+                                 {"groups": [{"new": "ID", "attach_to": ["r"]}]}, {"groups": [7]}, {"groups": []}])
+def test_malformed_model_output_holds_the_rows_and_never_crashes_filing(led, world, monkeypatch, bad):
+    FakeCli(monkeypatch, lambda new, recent, doc: json.loads(json.dumps(bad).replace('"ID"', json.dumps(new))))
+    _process(led, world, RHEA[:2], monkeypatch)
+    with pytest.raises(pipeline.GroupingFailed):
+        pipeline.file_register(led, world, now=NOW)
+    assert [e for e in world.sent if e.kind == "offer"] == []
+    assert {r["status"] for r in _rows(world)} == {"open"}
 
 
 def test_an_orphaned_member_is_decided_again(led, world, monkeypatch):
@@ -323,8 +358,8 @@ def test_two_people_sharing_a_first_name_are_never_one_person():
     rows = [{"id": "a", "person": "Alex Smith", "person_key": "alex smith"},
             {"id": "b", "person": "Alex Jones", "person_key": "alex jones"}]
     recent = [{"id": "r", "person": "Alex Smith", "person_key": "alex smith"}]
-    groups = offer_groups.validate({"groups": [{"new": ["a", "b"], "deliverable": "One job"}]}, rows, recent)
-    assert sorted(tuple(g.new) for g in groups) == [("a",), ("b",)]
+    with pytest.raises(offer_groups.BadOutput):
+        offer_groups.validate({"groups": [{"new": ["a", "b"], "deliverable": "One job"}]}, rows, recent)
     (g,) = offer_groups.validate({"groups": [{"new": ["b"], "attach_to": "r", "deliverable": "x"}]}, rows[1:], recent)
     assert g.attach_to is None
 
@@ -368,3 +403,76 @@ def test_the_grouping_cli_keeps_the_sweep_lock(monkeypatch):
     monkeypatch.setattr(offer_groups.subprocess, "run", fake_run)
     offer_groups.run([{"id": "a", "person": WHO, "what": "w", "status": "open"}], [], {})
     assert 97 in seen.get("pass_fds", ())
+
+
+# codex #1020 r2
+
+
+def test_a_held_group_offer_is_stopped_when_its_lead_is_dropped(led, world, monkeypatch):
+    cli = FakeCli(monkeypatch, _one_job)
+    _process(led, world, RHEA[:2], monkeypatch)
+    rows = _rows(world)
+    lead, member = rows[0]["id"], rows[1]["id"]
+    pipeline._save_groups({lead: {"lead": lead, "members": [member], "deliverable": DELIVERABLE},
+                           member: {"member_of": lead}})
+    # The group's card is planned but held (quiet hours), then the lead is dropped.
+    led.plan(effects.Effect(f"offer:{lead}", "offer", {"question": "q", "summary": "s", "options": ["Yes", "Not now"],
+                                                      "obligation": lead, "members": [member],
+                                                      "deliverable": DELIVERABLE}), call_id=None)
+    acct.mark_dropped(lead, path=world.register_path)
+    pipeline.file_register(led, world, now=NOW)
+    offers = [e for e in world.sent if e.kind == "offer"]
+    assert [e.payload["obligation"] for e in offers] == [member]          # one card for the member, not two
+    assert {e["effect_id"]: e["state"] for e in led.effects()}[f"offer:{lead}"] == "obsolete"
+    assert cli.calls == 1
+
+
+def test_a_changed_row_voids_its_saved_group(led, world, monkeypatch):
+    cli = FakeCli(monkeypatch, _one_job)
+    _process(led, world, RHEA[:2], monkeypatch)
+    rows = _rows(world)
+    lead, member = rows[0]["id"], rows[1]["id"]
+    pipeline._save_groups({lead: {"lead": lead, "members": [member], "deliverable": "Old job",
+                                  "fps": {i: pipeline._fp(acct.get(i, path=world.register_path)) for i in (lead, member)}},
+                           member: {"member_of": lead}})
+    acct._set(member, world.register_path, what="Something else entirely")   # a re-extraction changed it
+    pipeline.file_register(led, world, now=NOW)
+    assert cli.calls == 1 and lead in cli.prompts[0] and member in cli.prompts[0]
+    (offer,) = [e for e in world.sent if e.kind == "offer"]
+    assert "Old job".lower() not in offer.payload["question"].lower()
+
+
+@pytest.mark.parametrize("answer,want", [(("discarded", None), "dropped"), (("resumed", 2), "declined")])
+def test_dismiss_and_not_now_reach_every_rider_even_when_the_lead_is_done(led, world, monkeypatch, answer, want):
+    FakeCli(monkeypatch, _one_job)
+    _process(led, world, RHEA, monkeypatch)
+    pipeline.file_register(led, world, now=NOW)
+    offer = next(e for e in world.sent if e.kind == "offer")
+    lead = offer.payload["obligation"]
+    riders = [r["id"] for r in _rows(world) if r["id"] != lead]
+    acct.mark_done(lead, path=world.register_path)             # its work finished on another row
+    world.answers[world.find(offer)] = answer
+    pipeline.apply_register_answers(led, world)
+    assert acct.get(lead, path=world.register_path)["status"] == "done"
+    assert {acct.get(r, path=world.register_path)["status"] for r in riders} == {want}
+
+
+def test_an_attach_target_that_closes_during_the_pass_is_never_copied(led, world, monkeypatch):
+    FakeCli(monkeypatch, _one_job)
+    _process(led, world, RHEA[:1], monkeypatch)
+    pipeline.file_register(led, world, now=NOW)
+    first = next(e for e in world.sent if e.kind == "offer")
+    world.answers[world.find(first)] = ("resumed", 1)
+    pipeline.apply_register_answers(led, world)
+    target = first.payload["obligation"]
+
+    def reply(new, recent, doc):
+        acct.mark_dropped(target, path=world.register_path)        # someone drops it mid-pass
+        return {"groups": [{"new": new, "attach_to": target, "deliverable": DELIVERABLE, "agent_can_do": True}]}
+
+    FakeCli(monkeypatch, reply)
+    _process(led, world, [RESTATED], monkeypatch, call_id="pocket:c2", when="2026-11-25T19:00:00Z")
+    pipeline.file_register(led, world, now=NOW + 3600)
+    new = next(r for r in acct.open_obligations(path=world.register_path) if r["id"] != target)
+    assert new["status"] == "offered"                             # its own card, never "dropped" by copy
+    assert [e.kind for e in world.sent].count("offer") == 2
