@@ -1086,6 +1086,8 @@ MORNING_HOUR = 8                              # "tomorrow": 08:00 in his zone
 SNOOZE_MAX_S = 30 * 86400
 ACTS_KEEP_S = 60 * 86400                      # an act older than this is pruned (its item is long gone)
 DECIDE_BY_WINDOW_S = 2 * 3600                 # a card whose decide-by is this close (or past) is urgent
+STUCK_CHORE_URGENCY = 10                      # a stuck card with no date, money or person behind it (a device chore)
+PERSON_STAKES_MAX = 75.0                      # intake's stakes key: max weight 15 x urgency 5 (stakes._rank_key, #1047)
 ASK_LOOKBACK_S = 12 * 3600                    # his asks (messages, card answers) this recent can be in motion
 ASK_SEATS_MAX = 8                             # ...on at most this many seats, newest first (one replies read each)
 REPLY_ITEMS_PER_SEAT = 3
@@ -1648,6 +1650,19 @@ def _card_chats(data_dir, replies_fn, wanted, now, reads):
     return {s: mine.get(s) for s in wanted}, told
 
 
+def _stuck_counts(c, due):
+    """A stuck card's waiting counts in full only when something rides on it: a decide-by date, money or legal weight
+    (risk_level high), or a person's job (card_job: the card belongs to a person brief). A device chore ("next time you
+    wear the Quest ...") has none and is capped at STUCK_CHORE_URGENCY (ranking ticket, gm msg_9954f6af / msg_0a315fa6)."""
+    if due is not None or str(c.get("risk_level") or "").lower() == "high":
+        return True
+    try:
+        import card_job
+        return card_job.row_job(c)[0] is not None
+    except Exception:  # noqa: BLE001 -- unreadable evidence: no person behind it
+        return False
+
+
 def _decide_soon(due, now):
     return due is not None and due - now <= DECIDE_BY_WINDOW_S and now - due < CARD_RECENT_S
 
@@ -1714,6 +1729,8 @@ def _card_items(pending_cards, agents, now, scan, tz, gate_holds=None, hold_stat
         waited = ck.since(created or now)
         if "stuck" in hits:
             urgency = 15 + min(20, int(max(0, now - (created or now)) // 360))   # a stuck agent climbs 1 point / 6 min
+            if not _stuck_counts(c, due):
+                urgency = min(urgency, STUCK_CHORE_URGENCY)   # a chore with no date, money or person (gm msg_0a315fa6)
             why.append(f"{seat or 'an agent'} is waiting on you · waiting {waited}")   # rule (ii) only (gm msg_6408161c)
         if "decide_by" in hits:
             left = due - now
@@ -2064,6 +2081,21 @@ def _text(v):
     return v if isinstance(v, str) else None
 
 
+def person_score(stakes_score):
+    """intake's stakes_score (stakes x urgency, 0..PERSON_STAKES_MAX, plus briefs' multi-job and human-priority lifts)
+    on the tray's 0..100 score scale. It is the row's whole score: the stakes key already folds the due date in and
+    owns its ageing, so the tray adds no second urgency (ONE URGENCY OWNER, gm msg_e2eef78f). Linear, with the max
+    weight at the ceiling: a card tops out at 90 (high risk 45 + overdue decide-by 45), so a person row above ~68
+    (a client's revenue promise due now) outranks every card, and the lifts above the max saturate at 100."""
+    try:
+        v = float(stakes_score or 0)
+    except (TypeError, ValueError):
+        return 0.0
+    if v != v or v <= 0:                      # NaN or nothing at stake
+        return 0.0
+    return min(100.0, v * 100.0 / PERSON_STAKES_MAX)
+
+
 def _person_item(b, scan):
     """One brief as a person row, or None when it cannot be one. Every field is checked here: a malformed brief is
     dropped alone (its cards stay cards), never a failed tray (review #1033 r1)."""
@@ -2073,10 +2105,7 @@ def _person_item(b, scan):
     if not key or not _ITEM_ID.match(iid):
         return None
     name = _safe(_trim(_text(b.get("display_name")) or key, 100), scan) or key
-    try:
-        stakes = max(0.0, min(100.0, float(b.get("stakes_score") or 0)))
-    except (TypeError, ValueError):
-        stakes = 0.0
+    stakes = person_score(b.get("stakes_score"))
     at = b.get("refreshed_at")
     at = at if isinstance(at, (int, float)) and not isinstance(at, bool) else None
     pid = _text(b.get("person_id")) or slug
@@ -2182,8 +2211,9 @@ def rank(items, now=None, tz="UTC"):
     """The served order: the away section on top (present only on a return), then the now section; each best score
     first (ties by id, so the order is stable), people folded past PERSON_MAX (v1.3), max TYPE_RUN_MAX of one type in
     a row inside each section, and the low items always last at the lowest score: the card fold (gm 12-31), then the
-    backlog item (v1.2). The admitted cards keep the places their scores won, but fill them in the cap's rank
-    (_card_order: stuck > decide_by > told_you > waiting_seat, then newest; review #1023 r1)."""
+    backlog item (v1.2). Every item keeps the place its score won: the cap's rank (_card_order: stuck > decide_by >
+    told_you > waiting_seat) only decides which cards pass the cap, never lifts a card above a better score (ranking
+    ticket, gm msg_0a315fa6; this replaced the slot refill of review #1023 r1)."""
     now = time.time() if now is None else now
     backlog = [next(it for it in items if it["type"] == t) for t in LOW_TYPES if any(it["type"] == t for it in items)]
     rest = sorted((it for it in items if it["type"] not in LOW_TYPES), key=lambda it: (-it["score"], it["id"]))
@@ -2191,9 +2221,6 @@ def rank(items, now=None, tz="UTC"):
                         now, tz)
     out = _space_types([it for it in rest if it["section"] == "away"]) + \
         _space_types([it for it in rest if it["section"] != "away"])
-    slots = [i for i, it in enumerate(out) if it["type"] == "card" and it.get("_rule")]
-    for i, it in zip(slots, sorted((out[i] for i in slots), key=_card_order)):
-        out[i] = it
     for b in backlog:
         b["score"], b["score_parts"] = 0, dict(b.get("score_parts") or {}, rule=None)   # never raised by a hard rule
     return out + backlog
