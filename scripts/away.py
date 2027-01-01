@@ -1266,12 +1266,14 @@ def _prune_acts(acts, now, present):
     return keep
 
 
-def record_act(data_dir, item_id, action, *, until=None, reason=None, device=None, now=None, tz="UTC", present=None):
+def record_act(data_dir, item_id, action, *, until=None, reason=None, device=None, now=None, tz="UTC", present=None,
+               expand=None):
     """POST /away/tray/act: one act on one item, held here so it holds on every device (item ids are the same in
     every scope). `present`: the ids in the tray now (item_ids). A well-formed id that is not there (answered or
     dismissed on another device, gone with a closed return) is a no-op: {item_id, state: "gone"}, nothing stored, so the
     store holds real items only (register rows and meetings, OPEN_ACT_TYPES, are always taken). An act whose item is
-    present is never pruned. None skips the check (tests of the store alone). Returns {item_id, state, ...}.
+    present is never pruned. None skips the check (tests of the store alone). `expand` (item_ids): a down fold's act is
+    also stored on each episode it holds, so a dismissal sticks per seat. Returns {item_id, state, ...}.
     UnknownItem on a malformed id or an unknown type; ValueError on a bad action, snooze or reason.
     TODO(step 2): done on "obligation:<id>" writes back to intake-dev's register (stakes.tray_done), and dismiss
     with reason not_mine | dropped records dismiss:<reason> there; accept_offer hands the offer to its agent."""
@@ -1289,12 +1291,14 @@ def record_act(data_dir, item_id, action, *, until=None, reason=None, device=Non
         raise ValueError("until is for snooze only")
     if reason:
         row["reason"] = reason
-    if present is not None and item_id not in present and item_id.split(":", 1)[0] not in OPEN_ACT_TYPES:
+    if present is not None and not _is_present(item_id, present) and item_id.split(":", 1)[0] not in OPEN_ACT_TYPES:
         return {"item_id": item_id, "state": "gone"}          # drop it: nothing is stored for an item that is not there
     with _TrayLock(data_dir):
         acts = _tray_read(data_dir, ACTS)
-        acts[item_id] = row
-        acts = _prune_acts(acts, now, set(present or ()) | {item_id})
+        members = list((expand or {}).get(item_id) or [])
+        for k in [item_id] + members:
+            acts[k] = row
+        acts = _prune_acts(acts, now, set(present or ()) | {item_id} | set(members))
         _tray_write(data_dir, ACTS, acts)
         _append_log(data_dir, {"item_id": item_id, "type": item_id.split(":", 1)[0], **row})
     return {"item_id": item_id, **row}
@@ -1581,8 +1585,9 @@ def note_down(data_dir, agents, now=None, wait=True):
 
 
 def _rotations(data_dir, seat):
-    """Epochs this seat promoted a generation or retired one (orchestra-registry.db generations): a down episode
-    near one is a rotation, never a failure."""
+    """Epochs this seat promoted a generation or retired one (orchestra-registry.db generations). _down_items excuses an
+    episode as a swap only when one of these is within ROTATION_SLACK_S of the episode's START and the episode is no
+    longer than ROTATION_MAX_S (ended, or still open and that young)."""
     rows = _rows(_p(data_dir, ("state", "orchestra-registry.db")),
                  "SELECT * FROM generations WHERE root = ?", (seat,))
     out = []
@@ -1596,10 +1601,14 @@ def _rotations(data_dir, seat):
 
 def _down_items(data_dir, since, now, agents, ret_id, ck):
     """Failures while he was away (gm msg_c66596c5): one "failed" item per down episode that touched the absence and
-    was still down when he came back or stayed down longer than DOWN_MIN_S; never a rotation (a promotion or retire
-    within ROTATION_SLACK_S), a parked seat, or a seat down_now leaves out (service, retired, parked, unregistered).
-    DOWN_FOLD_AT or more seats fold into one item with the list inside."""
+    was still down when he came back or stayed down longer than DOWN_MIN_S. Never a swap: a promotion or retire for
+    the seat within ROTATION_SLACK_S of the episode's start, with the episode no longer than ROTATION_MAX_S (ended, or
+    still open and younger: a swap in progress shows only once it passes that still down). Never a parked seat, or a
+    seat down_now leaves out (service, retired, parked, unregistered). An episode he dismissed stays dismissed (its
+    single id; a fold's dismissal is stored on each episode it held, record_act `expand`), so folds and singles are
+    built from the rest only. DOWN_FOLD_AT or more seats fold into one item with the list inside."""
     still = {d["agent"] for d in down_now(data_dir, agents or [])}
+    acts = _tray_read(data_dir, ACTS)
     got = []
     for e in _tray_read(data_dir, DOWN).get("episodes") or []:
         if not isinstance(e, dict) or not e.get("seat"):
@@ -1614,9 +1623,11 @@ def _down_items(data_dir, since, now, agents, ret_id, ck):
             continue
         # A swap or park explains an episode only when it came for this seat near the episode's START and the seat was
         # back up soon after: a failed swap (still down) or a crash that ended in a recovery promotion still shows.
-        if end is not None and end - start <= ROTATION_MAX_S and any(
+        if (now if end is None else end) - start <= ROTATION_MAX_S and any(
                 abs(t - start) <= ROTATION_SLACK_S for t in _rotations(data_dir, seat)):
             continue
+        if _hidden(acts.get(f"away:down:{seat}@{int(start)}"), now):
+            continue                                       # dismissed, alone or inside a fold: sticky per episode
         got.append((seat, start, end, live))
     if not got:
         return []
@@ -1634,6 +1645,7 @@ def _down_items(data_dir, since, now, agents, ret_id, ck):
                    link=None, actions=[_act(iid, "dismiss", "Dismiss")])
         it["down"] = {"seats": [{"agent": g[0], "since": iso(g[1]), "until": None if g[2] is None else iso(g[2]),
                                  "still_down": g[3]} for g in sorted(got, key=lambda g: g[1])]}
+        it["_episodes"] = [f"away:down:{g[0]}@{int(g[1])}" for g in got]   # an act on the fold acts on each episode
         return [it]
     out = []
     for seat, start, end, live in got:
@@ -1667,7 +1679,7 @@ def _asks(data_dir, now):
     return dict(sorted(out.items(), key=lambda kv: -kv[1][0])[:ASK_SEATS_MAX])
 
 
-def _ask_items(data_dir, agents, now, scan, replies_fn, since, ck=None):
+def _ask_items(data_dir, agents, now, scan, replies_fn, since, ck=None, unknown=None):
     """The answers to his asks that landed since the return opened (`since`; None: not returning, no away items) and
     the seats still working on one (in_motion, one progress line each from the turn's latest reply)."""
     ck = ck or _Clock(now)
@@ -1675,6 +1687,8 @@ def _ask_items(data_dir, agents, now, scan, replies_fn, since, ck=None):
     out = []
     for seat, (ask_at, kind) in _asks(data_dir, now).items():
         got = _read_replies(replies_fn, seat, ask_at) if replies_fn is not None else None
+        if got is None and since is not None and unknown is not None:
+            unknown.append(seat)                     # its answer items cannot be known now (no read, no cache entry)
         replies = None if got is None else [r for r in got["replies"] if (epoch(r.get("ts")) or 0) > ask_at]
         turns = _answering_turns(replies, kind) if replies else None
         if replies is not None and turns is None:
@@ -1801,7 +1815,7 @@ def _public(it):
 
 
 def _candidates(data_dir, agents, pending_cards, *, scan, now, replies_fn, tz, tz_label, write, min_away, gate_holds,
-                hold_state_fn, extra_items):
+                hold_state_fn, extra_items, unknown=None):
     """(every item the sources give now, acts not applied, open return, last look)."""
     ret, last = return_window(data_dir, now, min_away, write=write)
     since = epoch(ret["since"]) if ret else None
@@ -1810,7 +1824,7 @@ def _candidates(data_dir, agents, pending_cards, *, scan, now, replies_fn, tz, t
     if since is not None:
         items += _moved_items(data_dir, since, now, scan, ck)
         items += _down_items(data_dir, since, now, agents, ret["id"], ck)
-    items += _ask_items(data_dir, agents, now, scan, replies_fn, since, ck)
+    items += _ask_items(data_dir, agents, now, scan, replies_fn, since, ck, unknown)
     items += _card_items(pending_cards, agents, now, scan, tz, gate_holds, hold_state_fn, ck)
     items += list(extra_items or [])          # step 2: meeting / obligation / backlog items, same shape
     return items, ret, last
@@ -1839,16 +1853,26 @@ def _visible(data_dir, agents, pending_cards, *, scan, now, replies_fn, tz, writ
 
 
 def item_ids(data_dir, agents, pending_cards, *, scan, now=None, replies_fn=None, tz="UTC", min_away=None,
-             gate_holds=None, hold_state_fn=None, extra_items=None):
-    """Every id an act may name now: each source item (hidden or not, so a snoozed one can still be dismissed) and the
-    person_more id of each person with items. Opens no return."""
+             gate_holds=None, hold_state_fn=None, extra_items=None, expand=None):
+    """Every id an act may name now: each source item (hidden or not, so a snoozed one can still be dismissed), the
+    person_more id of each person with items, and "away:reply:<seat>@*" for a seat whose replies are unknown now (no
+    read, no cache entry: its answer items are not positively gone). `expand` (a dict) is filled with each down fold's
+    episode ids, for record_act. Opens no return."""
     now = time.time() if now is None else now
+    unknown = []
     items, _, _ = _candidates(data_dir, agents, pending_cards, scan=scan, now=now, replies_fn=replies_fn, tz=tz,
                               tz_label="", write=False, min_away=min_away, gate_holds=gate_holds,
-                              hold_state_fn=hold_state_fn, extra_items=extra_items)
+                              hold_state_fn=hold_state_fn, extra_items=extra_items, unknown=unknown)
     ids = {it["id"] for it in items}
     ids |= {f"person_more:{(it.get('person') or {}).get('id')}" for it in items if (it.get("person") or {}).get("id")}
+    ids |= {f"away:reply:{seat}@*" for seat in unknown}
+    if expand is not None:
+        expand.update({it["id"]: list(it["_episodes"]) for it in items if it.get("_episodes")})
     return ids
+
+
+def _is_present(item_id, present):
+    return item_id in present or any(p.endswith("@*") and item_id.startswith(p[:-1]) for p in present)
 
 
 def tray(data_dir, agents, pending_cards, *, scan, now=None, agent=None, replies_fn=None, tz="UTC", write=True,

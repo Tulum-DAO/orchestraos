@@ -11,6 +11,9 @@
  *   GET  /api/away/look                                   -> gateway GET /away/look {last_look, device}
  *   POST /api/away/look {reason}                          -> gateway POST /away/look {reason}, X-Surface: web
  *   POST /api/away/tray/act {item_id, action, until?, reason?} -> gateway POST /away/tray/act (those keys only)
+ *        -> {ok, item_id, state}: done | dismissed | snoozed (+ until) | less_like_this | accepted, or "gone" when the
+ *        item has already left the tray (answered or dismissed elsewhere): nothing is stored, the client drops it.
+ *        404 only for a malformed id or an unknown item type.
  *   GET  /api/away/tray/person/:personId                  -> gateway GET /away/tray/person/<id>
  *   GET  /api/away/tray/backlog[?offset=&limit=]           -> gateway GET /away/tray/backlog
  * The web holds the fleet bearer, so the gateway stamps no device for it (never a device the browser names).

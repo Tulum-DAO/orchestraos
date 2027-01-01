@@ -1834,12 +1834,14 @@ def test_a_dismissed_down_fold_shows_again_when_another_seat_goes_down(data):
         _episode(data, seat, NOW - 3000 + n)
     agents = [{"id": s, "state": "crashed"} for s in ("a1", "a2", "a3", "a4")]
     [first] = _down_ids(_tray(data, agents))
-    A.record_act(data, first, "dismiss", now=NOW)
+    expand = {}
+    present = A.item_ids(data, agents, [], scan=no_secrets, now=NOW, min_away=AWAY, expand=expand)
+    A.record_act(data, first, "dismiss", now=NOW, present=present, expand=expand)
     assert _down_ids(_tray(data, agents, now=NOW + 1)) == []
     _episode(data, "a4", NOW + 60)                                          # a later failure in the same return
     t = _tray(data, agents, now=NOW + 120)
-    [again] = _down_ids(t)
-    assert again != first and t["items"][0]["title"] == "4 agents went down"
+    # r4: the fold's dismissal sticks to each seat it held; only the new failure shows, on its own
+    assert _down_ids(t) == [f"away:down:a4@{int(NOW + 60)}"]
 
 
 def test_a_sweep_skips_its_down_note_while_the_tray_lock_is_held(data):
@@ -1852,3 +1854,54 @@ def test_a_sweep_skips_its_down_note_while_the_tray_lock_is_held(data):
         assert not th.is_alive() and got == [None]
     assert not (data / "state" / "away-down.json").exists()
     assert A.note_down(data, [{"id": "dev", "state": "crashed"}], now=NOW, wait=False)[0]["seat"] == "dev"
+
+
+
+# ---- round 4 (review #1019 r3) ------------------------------------------------------------------------------------
+
+def test_a_swap_in_progress_is_excused_until_it_passes_thirty_minutes_still_down(data):
+    _away_since_left(data)
+    _generation(data, "dev", retired=NOW - 300)                             # a swap started 5 min ago
+    _episode(data, "dev", NOW - 300)
+    agents = [{"id": "dev", "state": "crashed"}]
+    assert _down_ids(_tray(data, agents)) == []
+    later = NOW - 300 + A.ROTATION_MAX_S + 60                               # 31 min, still down: a failed swap
+    assert _down_ids(_tray(data, agents, now=later)) == [f"away:down:dev@{int(NOW - 300)}"]
+
+
+def test_a_reply_item_whose_replies_are_not_cached_is_taken_not_gone(data):
+    _person_ask(data, NOW - 4 * 3600)
+    _away_since_left(data)
+    agents = [{"id": "dev", "state": "idle"}]
+    cold = A.item_ids(data, agents, [], scan=no_secrets, now=NOW, min_away=AWAY, replies_fn=lambda a, s: None)
+    iid = f"away:reply:dev@{int(NOW - 3500)}"
+    assert A.record_act(data, iid, "dismiss", now=NOW, present=cold)["state"] == "dismissed"
+    known = A.item_ids(data, agents, [], scan=no_secrets, now=NOW, min_away=AWAY, replies_fn=_replies_fn([]))
+    assert A.record_act(data, f"away:reply:dev@{int(NOW - 100)}", "dismiss", now=NOW, present=known)["state"] == "gone"
+
+
+def test_dismissed_singles_stay_hidden_when_a_third_seat_goes_down(data):
+    _away_since_left(data)
+    agents = [{"id": s, "state": "crashed"} for s in ("a1", "a2", "a3")]
+    _episode(data, "a1", NOW - 3000)
+    _episode(data, "a2", NOW - 2900)
+    for iid in _down_ids(_tray(data, agents)):
+        A.record_act(data, iid, "dismiss", now=NOW)
+    _episode(data, "a3", NOW - 60)
+    assert _down_ids(_tray(data, agents, now=NOW + 10)) == [f"away:down:a3@{int(NOW - 60)}"]
+
+
+def test_a_fold_that_loses_a_seat_after_its_dismissal_stays_dismissed(data):
+    _away_since_left(data)
+    agents = [{"id": s, "state": "crashed"} for s in ("a1", "a2", "a3", "a4")]
+    for n, seat in enumerate(("a1", "a2", "a3", "a4")):
+        _episode(data, seat, NOW - 3000 + n)
+    [fold] = _down_ids(_tray(data, agents))
+    expand = {}
+    present = A.item_ids(data, agents, [], scan=no_secrets, now=NOW, min_away=AWAY, expand=expand)
+    A.record_act(data, fold, "dismiss", now=NOW, present=present, expand=expand)
+    p = data / "state" / "away-down.json"                                   # a4 turns out to be a quick blip
+    eps = json.loads(p.read_text())["episodes"]
+    eps[-1]["until"] = _iso(NOW - 3000 + 3 + 60)
+    p.write_text(json.dumps({"episodes": eps}))
+    assert _down_ids(_tray(data, agents[:3], now=NOW + 10)) == []

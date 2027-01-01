@@ -602,3 +602,20 @@ def test_an_expired_cache_entry_never_flips_the_fingerprint(box, monkeypatch):
         G._away_replies_cache[k] = (t - 24 * 3600, b)                # a day old
     G._tray_fp_refresh()
     assert G._tray_fp["fp"]["count"] == 0
+
+
+def test_a_fold_dismissed_through_the_gateway_sticks_to_each_seat(box, monkeypatch):
+    import time as _time
+    import away as AW
+    monkeypatch.setattr(AW, "min_away_s", lambda: 60)
+    now = _time.time()
+    look = box["data"] / "state" / "away-look.json"
+    look.write_text(json.dumps({"operator": {"last_look": AW.iso(now - 7200), "device": None}}))
+    eps = [{"seat": s, "since": AW.iso(now - 3000 + n), "until": None} for n, s in enumerate(("a1", "a2", "a3"))]
+    (box["data"] / "state" / "away-down.json").write_text(json.dumps({"episodes": eps}))
+    monkeypatch.setitem(G._agents_cache, "data", [{"id": s, "state": "crashed"} for s in ("a1", "a2", "a3", "a4")])
+    [fold] = [i["id"] for i in _call(box, "GET", "/away/tray")[1]["items"]]
+    assert _call(box, "POST", "/away/tray/act", body={"item_id": fold, "action": "dismiss"})[1]["state"] == "dismissed"
+    eps.append({"seat": "a4", "since": AW.iso(now - 30), "until": None})
+    (box["data"] / "state" / "away-down.json").write_text(json.dumps({"episodes": eps}))
+    assert [i["title"] for i in _call(box, "GET", "/away/tray")[1]["items"]] == ["a4 is down"]

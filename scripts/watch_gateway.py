@@ -5618,10 +5618,13 @@ async def handle_away_tray_act(request):
     tz, _label = _tray_tz()
 
     def _act():
-        # Only an id in the tray now (or a register row) is taken, so the store holds real items only; an act whose
-        # item is still present is never pruned (away.record_act).
+        # An id the tray's sources no longer produce answers "gone" and stores nothing (register rows, meetings and a
+        # reply item whose replies are not cached are taken); an act whose item is still present is never pruned; a
+        # down fold's act is stored on each of its episodes too (away.record_act present / expand).
+        expand = {}
+        present = _tray_item_ids(expand)
         return AW.record_act(ORCH_DIR, data.get("item_id"), action, until=data.get("until"),
-                             reason=data.get("reason"), device=device, tz=tz, present=_tray_item_ids())
+                             reason=data.get("reason"), device=device, tz=tz, present=present, expand=expand)
     try:
         got = await asyncio.get_event_loop().run_in_executor(None, _act)
     except AW.UnknownItem as e:
@@ -5638,7 +5641,7 @@ async def handle_away_tray_act(request):
     return _json(out)
 
 
-def _tray_item_ids():
+def _tray_item_ids(expand=None):
     """The ids an act may name now (away.item_ids over the fleet, from the cached replies: no chat read).
     TODO(step 2): pass the meeting / obligation / backlog items as extra_items once they are built (meetings are
     taken meanwhile through away.OPEN_ACT_TYPES)."""
@@ -5647,7 +5650,7 @@ def _tray_item_ids():
     gate_holds, hold_state_fn = _sup_hold_states()
     return AW.item_ids(ORCH_DIR, _agents_cache["data"] or [], store.pending_to_notify(), scan=_away_scan,
                        replies_fn=_tray_replies_fn(None, AWAY_REPLIES_PEEK_S), tz=_tray_tz()[0],
-                       gate_holds=gate_holds, hold_state_fn=hold_state_fn)
+                       gate_holds=gate_holds, hold_state_fn=hold_state_fn, expand=expand)
 
 
 async def handle_away_tray_person(request):
