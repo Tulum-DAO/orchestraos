@@ -6,7 +6,7 @@ import re
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 # capitalised words in fixtures that are not people
-NOT_NAMES = {"Acme", "America", "Call", "Claude", "Dec", "Draft", "Jan", "Pay", "Sat"}
+NOT_NAMES = {"Acme", "America", "Call", "Claude", "Dec", "Draft", "Jan", "Pay", "Sat", "The", "You"}
 
 
 def _names():
