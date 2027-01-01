@@ -79,6 +79,7 @@ class FakeGoogle:
         self.kid = "kid-test-1"
         self.sign_kid = None
         self.refresh_answer = None       # (status, body) for grant_type=refresh_token
+        self.on_refresh = None           # called with the form before a refresh is answered (a slow or racing one)
         self.revoke_status = 200
 
     def nonce_of(self, auth_url: str) -> str:
@@ -98,6 +99,10 @@ class FakeGoogle:
         if url.endswith("/revoke"):
             return self.revoke_status, {}
         if form.get("grant_type") == "refresh_token":
+            if self.on_refresh is not None:
+                got = self.on_refresh(form)
+                if got is not None:
+                    return got
             if self.refresh_answer is not None:
                 return self.refresh_answer
             return 200, {"access_token": SENTINEL_ACCESS, "expires_in": 3599, "token_type": "Bearer",

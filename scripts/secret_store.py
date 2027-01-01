@@ -463,9 +463,10 @@ def store_connected(card_id: str, value_json: str, surface: str = "connect", sto
 
 # ---------------------------------------------------------------------------------------------------- read
 
-def _stored_events() -> list[dict]:
-    """The audit's "stored" lines, oldest first, less any store that was rolled back after it was audited."""
-    stored, rolled = [], set()
+def _audit_lines() -> list[dict]:
+    """Every audit line as a dict, oldest first (one read of the file; a caller that needs several views of it reads
+    it once and passes the lines on)."""
+    out = []
     try:
         with open(secrets_root() / "audit.jsonl", encoding="utf-8") as f:
             for line in f:
@@ -473,22 +474,29 @@ def _stored_events() -> list[dict]:
                     e = json.loads(line)
                 except ValueError:
                     continue
-                if not isinstance(e, dict):
-                    continue
-                if e.get("event") == "stored":
-                    stored.append(e)
-                elif e.get("event") == "rolled_back" and e.get("attempt"):
-                    rolled.add(e["attempt"])
+                if isinstance(e, dict):
+                    out.append(e)
     except FileNotFoundError:
         pass
+    return out
+
+
+def _stored_events(lines: list[dict] | None = None) -> list[dict]:
+    """The audit's "stored" lines, oldest first, less any store that was rolled back after it was audited."""
+    stored, rolled = [], set()
+    for e in (_audit_lines() if lines is None else lines):
+        if e.get("event") == "stored":
+            stored.append(e)
+        elif e.get("event") == "rolled_back" and e.get("attempt"):
+            rolled.add(e["attempt"])
     return [e for e in stored if e.get("attempt") not in rolled]
 
 
-def _file_kinds() -> dict:
+def _file_kinds(stored: list[dict] | None = None) -> dict:
     """(seat, file name) -> the kind of the LATEST store that wrote that file. Keyed by file, not form NAME: a
     multi-field form GHL with field code writes the same file as a one-field form named GHL_CODE."""
     kinds = {}
-    for e in _stored_events():
+    for e in (_stored_events() if stored is None else stored):
         fields = e.get("fields") or ["value"]
         if not (isinstance(e.get("seat"), str) and isinstance(e.get("name"), str) and isinstance(fields, list)):
             continue
@@ -525,12 +533,13 @@ def _read_checks(seat: str, name: str, field: str | None) -> Path:
 
 
 def _read_nolock(seat: str, name: str, field: str | None = None, once: bool | None = None,
-                 now: float | None = None, allow_oauth: bool = False) -> str:
-    """read() for a caller that already holds the store lock. allow_oauth: oauth_tokens.py only."""
+                 now: float | None = None, allow_oauth: bool = False, kinds: dict | None = None) -> str:
+    """read() for a caller that already holds the store lock. allow_oauth: oauth_tokens.py only. kinds: a
+    _file_kinds() map the caller already built under this lock (no second read of the audit)."""
     d = _read_checks(seat, name, field)
     fname = name if field is None else f"{name}_{field.upper()}"
     p = d / fname
-    kind = _file_kinds().get((seat, fname))
+    kind = (_file_kinds() if kinds is None else kinds).get((seat, fname))
     if kind == OAUTH_KIND and not allow_oauth:
         audit({"event": "read_refused", "seat": seat, "name": fname, "kind": OAUTH_KIND})
         raise SecretError(403, "oauth_refresh_refused",

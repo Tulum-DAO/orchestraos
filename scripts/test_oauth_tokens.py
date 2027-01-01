@@ -207,3 +207,73 @@ def test_revoke_is_own_seat_only(env, monkeypatch):
     monkeypatch.setattr(approval, "_caller_identities", lambda: {"seat-b"})
     assert connect_revoke.main([K.TOKEN_NAME, "--seat", K.SEAT]) == 4
     assert (env["root"] / K.SEAT / K.TOKEN_NAME).exists() and env["google"].posts == []
+
+
+# ---- the store lock is never held across the provider call (fleet lead ruling B) -------------------------
+
+def test_a_secure_form_store_during_a_slow_refresh_is_not_busy(env):
+    import threading
+    import time
+    started, release = threading.Event(), threading.Event()
+
+    def slow(form):
+        started.set()
+        assert release.wait(30), "the test never released the refresh"
+        return None
+    env["google"].on_refresh = slow
+    got = {}
+    t = threading.Thread(target=lambda: got.setdefault("tok", ot.access_token(K.SEAT, K.TOKEN_NAME)))
+    t.start()
+    try:
+        assert started.wait(10), "the refresh never reached the provider"
+        form = ss.request(seat=K.SEAT, name="OTHER_PASSWORD", kind="password", label="x", purpose="",
+                          store=env["store"])
+        t0 = time.monotonic()
+        out = ss.submit(form, {"value": "v-example"}, store=env["store"], resume=False)
+        assert time.monotonic() - t0 < 5, "the store waited on the refresh"
+        assert out["name"] == "OTHER_PASSWORD"
+    finally:
+        release.set()
+        t.join(30)
+    assert got["tok"] == K.SENTINEL_ACCESS
+
+
+def _rotate_elsewhere(env, new_rt):
+    """What another process does meanwhile: it stores a newer refresh token for the same NAME."""
+    with ss._lock(10):
+        value = json.loads((env["root"] / K.SEAT / K.TOKEN_NAME).read_text())
+        ot._rotate_locked(K.SEAT, K.TOKEN_NAME, dict(value, refresh_token=new_rt))
+
+
+def test_a_rotation_made_meanwhile_is_kept_not_overwritten(env):
+    def race(form):
+        _rotate_elsewhere(env, "SENTINEL-theirs-refresh-41aa")
+        return 200, {"access_token": K.SENTINEL_ACCESS, "expires_in": 3599,
+                     "refresh_token": "SENTINEL-ours-refresh-93bb"}
+    env["google"].on_refresh = race
+    assert ot.access_token(K.SEAT, K.TOKEN_NAME) == K.SENTINEL_ACCESS
+    value = json.loads((env["root"] / K.SEAT / K.TOKEN_NAME).read_text())
+    assert value["refresh_token"] == "SENTINEL-theirs-refresh-41aa"
+
+
+def test_invalid_grant_for_a_token_replaced_meanwhile_retries_with_the_new_one(env):
+    seen = []
+
+    def race(form):
+        seen.append(form["refresh_token"])
+        if len(seen) == 1:
+            _rotate_elsewhere(env, "SENTINEL-theirs-refresh-41aa")
+            return 400, {"error": "invalid_grant"}
+        return None
+    env["google"].on_refresh = race
+    assert ot.access_token(K.SEAT, K.TOKEN_NAME) == K.SENTINEL_ACCESS
+    assert seen == [K.SENTINEL_REFRESH, "SENTINEL-theirs-refresh-41aa"]
+    assert not [a for a in _audit(env) if a["event"] == "token_dead"]
+
+
+def test_the_audit_is_read_once_per_locked_step(env, monkeypatch):
+    calls = []
+    real = ss._audit_lines
+    monkeypatch.setattr(ss, "_audit_lines", lambda: calls.append(1) or real())
+    ot.access_token(K.SEAT, K.TOKEN_NAME)
+    assert len(calls) == 2, f"{len(calls)} reads of the audit for one refresh (snapshot + record)"
