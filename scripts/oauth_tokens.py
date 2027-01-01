@@ -1,0 +1,256 @@
+#!/usr/bin/env python3
+"""One-button Connect: the ONE owner of refresh (contract/notes/connect.md). connect_token.py and any in-process
+caller get an access token here; nobody reads the refresh token itself (secret_store.read refuses kind oauth_refresh).
+
+  access_token(seat, NAME)   an access token for the seat's connected account. Cached in this process's memory only
+                             (never a file), refreshed under the secret store's lock when it has under 60 s left.
+  revoke(seat, NAME)         POST the provider's revoke endpoint, move the stored token aside, withdraw any open
+                             Connect card for NAME, audit `revoked`.
+
+Rules:
+  - a new refresh token in a refresh answer rotates the file (the old one moves to .prev), audited `stored`
+    (surface refresh) with its fingerprint
+  - every refresh is audited `token_refreshed {fp}` (the refresh token's fingerprint, never an access token)
+  - invalid_grant marks the token dead (audit `token_dead {reason}`); a dead token is refused without another call,
+    and at most ONE re-Connect card per seat and NAME is filed per 24 h (audit `reconnect_carded`). A new Connect
+    (a later `stored` line) brings it back.
+No token, code or secret ever reaches an audit line, a log line, an error or stdout (connect_token.py writes the
+access token to a pipe, nothing else).
+"""
+from __future__ import annotations
+
+import json
+import os
+import secrets as _secrets
+import sys
+import time
+from datetime import datetime, timezone
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import secret_store as ss  # noqa: E402
+
+LEEWAY_S = 60
+RECARD_S = 24 * 3600
+LOCK_WAIT_S = 30
+_CACHE: dict = {}                  # (seat, NAME) -> (access token, expires at epoch): memory only
+
+
+class TokenError(Exception):
+    """A refusal with a fixed code. Never carries a token."""
+
+    def __init__(self, status: int, code: str, detail: str = ""):
+        super().__init__(code)
+        self.status, self.code, self.detail = status, code, detail
+
+
+def _http_post():
+    import connect_flow
+    return connect_flow.HTTP_POST
+
+
+def _events(seat: str, name: str) -> dict:
+    """{stored, dead, carded}: the epoch of the latest `stored` (not rolled back), `token_dead` and
+    `reconnect_carded` audit lines for this seat and NAME (0 when none)."""
+    out = {"stored": 0.0, "dead": 0.0, "carded": 0.0}
+    for e in ss._stored_events():
+        if e.get("seat") == seat and e.get("name") == name and e.get("kind") == ss.OAUTH_KIND:
+            out["stored"] = max(out["stored"], _ts(e))
+    try:
+        with open(ss.secrets_root() / "audit.jsonl", encoding="utf-8") as f:
+            for line in f:
+                if '"token_dead"' not in line and '"reconnect_carded"' not in line:
+                    continue
+                try:
+                    e = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(e, dict) or e.get("seat") != seat or e.get("name") != name:
+                    continue
+                if e.get("event") == "token_dead":
+                    out["dead"] = max(out["dead"], _ts(e))
+                elif e.get("event") == "reconnect_carded":
+                    out["carded"] = max(out["carded"], _ts(e))
+    except FileNotFoundError:
+        pass
+    return out
+
+
+def _ts(e: dict) -> float:
+    try:
+        return datetime.fromisoformat(e.get("ts")).timestamp()
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _is_dead(ev: dict) -> bool:
+    return ev["dead"] > 0 and ev["dead"] >= ev["stored"]
+
+
+def _load_locked(seat: str, name: str) -> dict:
+    if ss._file_kinds().get((seat, name)) != ss.OAUTH_KIND:
+        raise TokenError(404, "not_connected", f"no Connect token named {name}: ask with connect_request.py")
+    try:
+        raw = ss._read_nolock(seat, name, allow_oauth=True)
+    except ss.SecretError as e:
+        raise TokenError(e.status, "not_connected" if e.code == "not_found" else e.code) from None
+    try:
+        value = json.loads(raw)
+    except ValueError:
+        value = None
+    if not (isinstance(value, dict) and isinstance(value.get("refresh_token"), str)
+            and isinstance(value.get("client_ref"), dict)):
+        raise TokenError(500, "bad_token_file")
+    return value
+
+
+def _client(value: dict):
+    import connect_providers as cp
+    from connect_store import ConnectError
+    try:
+        provider = cp.get(value.get("provider"))
+        cid, secret = cp.client_credentials(
+            provider, value["client_ref"].get("name"),
+            reader=lambda seat, name, field=None: ss._read_nolock(seat, name, field=field))
+    except ConnectError as e:
+        raise TokenError(e.status, e.code, e.detail) from None
+    return provider, cid, secret
+
+
+def _rotate_locked(seat: str, name: str, value: dict) -> str:
+    """Write the new value (a rotated refresh token); the old file moves to .prev. Audited `stored` with the
+    rotated token's fingerprint. Rolled back whole on any failure."""
+    d = ss.seat_dir(seat)
+    target = d / name
+    prev = target.with_name(name + ".prev")
+    if target.is_symlink() or prev.is_symlink():
+        raise TokenError(500, "store_failed")
+    data = json.dumps(value).encode("utf-8")
+    aside = None
+    if prev.exists():
+        aside = prev.with_name(f".{prev.name}.aside-{_secrets.token_hex(4)}")
+        os.replace(prev, aside)
+    os.replace(target, prev)
+    try:
+        ss._write_private(target, data)
+        fp = ss.fingerprint(value["refresh_token"].encode("utf-8"))
+        ss.audit({"event": "stored", "seat": seat, "name": name, "kind": ss.OAUTH_KIND, "fields": ["value"],
+                  "attempt": _secrets.token_hex(8), "bytes": [len(data)], "fp": fp, "submitted_by": "connect",
+                  "surface": "refresh"})
+    except BaseException:
+        target.unlink(missing_ok=True)
+        os.replace(prev, target)
+        if aside is not None:
+            os.replace(aside, prev)
+        raise
+    if aside is not None:
+        aside.unlink(missing_ok=True)
+    return fp
+
+
+def access_token(seat: str, name: str, now: float | None = None) -> str:
+    """An access token for seat's connected NAME. TokenError: not_connected | dead | refresh_failed | client_missing."""
+    if not (ss.SEAT_RE.match(seat or "") and ss.NAME_RE.match(name or "")):
+        raise TokenError(400, "bad_name")
+    now = time.time() if now is None else now
+    hit = _CACHE.get((seat, name))
+    if hit and hit[1] - LEEWAY_S > now:
+        return hit[0]
+    dead_value = None
+    with ss._lock(LOCK_WAIT_S):
+        ev = _events(seat, name)
+        value = _load_locked(seat, name)
+        if _is_dead(ev):
+            dead_value = value
+        else:
+            provider, cid, secret = _client(value)
+            status, body = _http_post()(provider.token_url, {
+                "grant_type": "refresh_token", "refresh_token": value["refresh_token"],
+                "client_id": cid, "client_secret": secret})
+            body = body if isinstance(body, dict) else {}
+            if status == 200 and isinstance(body.get("access_token"), str) and body["access_token"]:
+                fp = ss.fingerprint(value["refresh_token"].encode("utf-8"))
+                new_rt = body.get("refresh_token")
+                if isinstance(new_rt, str) and new_rt and new_rt != value["refresh_token"]:
+                    value = dict(value, refresh_token=new_rt, rotated_at=datetime.now(timezone.utc).isoformat())
+                    fp = _rotate_locked(seat, name, value)
+                ss.audit({"event": "token_refreshed", "seat": seat, "name": name, "fp": fp})
+                try:
+                    ttl = max(0, min(int(body.get("expires_in") or 0), 86400))
+                except (TypeError, ValueError):
+                    ttl = 0
+                _CACHE[(seat, name)] = (body["access_token"], now + ttl)
+                return body["access_token"]
+            if body.get("error") == "invalid_grant":
+                ss.audit({"event": "token_dead", "seat": seat, "name": name, "reason": "invalid_grant"})
+                _CACHE.pop((seat, name), None)
+                dead_value = value
+            else:
+                raise TokenError(502, "refresh_failed", f"the provider answered {status or 'nothing'}: try again")
+    carded = _recard(seat, name, dead_value, now)
+    raise TokenError(410, "dead", "the connection is gone (revoked, expired or a password change): "
+                     + ("a re-Connect card was filed" if carded else "a re-Connect card is already out (at most one "
+                                                                     "per 24 h)"))
+
+
+def _recard(seat: str, name: str, value: dict, now: float) -> bool:
+    """At most one re-Connect card per seat and NAME per 24 h. True when one was filed now."""
+    import connect_card as cc
+    with ss._lock(LOCK_WAIT_S):
+        if now - _events(seat, name)["carded"] < RECARD_S:
+            return False
+        try:
+            rid = cc.request(seat, value.get("provider"), name, list(value.get("scopes") or []),
+                             value.get("account") or "", value.get("hd"), client=value["client_ref"].get("name"))
+        except Exception as e:  # noqa: BLE001 - the refusal stands; the audit says why no card
+            ss.audit({"event": "reconnect_failed", "seat": seat, "name": name,
+                      "error": getattr(e, "code", type(e).__name__)})
+            return False
+        ss.audit({"event": "reconnect_carded", "seat": seat, "name": name, "card_id": rid})
+    try:
+        from approval_notify import notify
+        notify(rid)
+    except Exception:  # noqa: BLE001 - the notify backstop re-pushes
+        pass
+    return True
+
+
+def revoke(seat: str, name: str) -> dict:
+    """Revoke at the provider, move the stored token (and its .prev) aside, withdraw open Connect cards for NAME,
+    audit `revoked`. Returns {provider_status, moved}."""
+    import connect_card as cc
+    if not (ss.SEAT_RE.match(seat or "") and ss.NAME_RE.match(name or "")):
+        raise TokenError(400, "bad_name")
+    with ss._lock(LOCK_WAIT_S):
+        value = _load_locked(seat, name)
+        import connect_providers as cp
+        from connect_store import ConnectError
+        try:
+            provider = cp.get(value.get("provider"))
+        except ConnectError as e:
+            raise TokenError(e.status, e.code) from None
+        status, _ = _http_post()(provider.revoke_url, {"token": value["refresh_token"]})
+        fp = ss.fingerprint(value["refresh_token"].encode("utf-8"))
+        d = ss.seat_dir(seat)
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S")
+        moved = []
+        for fn in (name, name + ".prev"):
+            p = d / fn
+            if p.exists() and not p.is_symlink():
+                os.replace(p, d / f".{fn}.revoked-{stamp}-{_secrets.token_hex(2)}")
+                moved.append(fn)
+        _CACHE.pop((seat, name), None)
+        ss.audit({"event": "revoked", "seat": seat, "name": name, "fp": fp, "provider_status": status,
+                  "moved": moved})
+    store = ss._store()
+    c = store._conn()
+    try:
+        rows = [dict(r) for r in c.execute(
+            "SELECT * FROM approval_requests WHERE kind=? AND status='pending' AND from_agent=?",
+            [cc.KIND, seat]).fetchall()]
+    finally:
+        c.close()
+    for row in rows:
+        spec = cc.spec_of(row)
+        if spec is not None and spec["name"] == name:
+            store.retire(row["id"], seat, f"{name} was revoked")
+    return {"provider_status": status, "moved": moved}
