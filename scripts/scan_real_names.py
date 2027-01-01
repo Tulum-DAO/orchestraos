@@ -236,6 +236,37 @@ def line_hits(text: str, pats: Set[str]) -> List[str]:
     return sorted(found)
 
 
+HEX = re.compile(r"(?<![0-9a-fA-F])(?:[0-9a-fA-F]{128}|[0-9a-fA-F]{64}|[0-9a-fA-F]{40}|[0-9a-fA-F]{32})(?![0-9a-fA-F])")
+
+
+def name_digests(pats: Set[str], paths: Iterable[str]) -> Dict[str, str]:
+    """digest -> token for every way a name is commonly hashed: md5 / sha1 / sha256 / sha512 of the token in a few
+    spellings, and sha256(path + NUL + token) for every path (the shape of this scan's own baseline). A file of such
+    lines, whatever it is called, marks which words are real people (the #1050 leak, gm msg_f959930a)."""
+    out: Dict[str, str] = {}
+    algos = (hashlib.md5, hashlib.sha1, hashlib.sha256, hashlib.sha512)
+    for t in pats:
+        for v in {t, t.title(), t.upper(), t.replace(" ", "_"), t.replace(" ", "-"), t.replace(" ", "")}:
+            b = v.encode("utf-8")
+            for h in algos:
+                out[h(b).hexdigest()] = t
+    paths = list(paths)
+    for t in pats:
+        tb = ("\0" + t).encode("utf-8")
+        for p in paths:
+            out[hashlib.sha256(p.encode("utf-8") + tb).hexdigest()] = t
+    return out
+
+
+def hash_hits(lines: Iterable[Tuple[str, int, str]], pats: Set[str], paths: Iterable[str]) -> List[str]:
+    """Added lines carrying a hex digest of a real name. The digest table is built only when a hex token appears."""
+    cand = [(p, ln, m.group(0).lower()) for p, ln, text in lines for m in HEX.finditer(text)]
+    if not cand:
+        return []
+    table = name_digests(pats, paths)
+    return [f"{p}:{ln}: a hash of a real name ({table[h]})" for p, ln, h in cand if h in table]
+
+
 def baseline_key(path: str, token: str) -> str:
     return hashlib.sha256((path + "\0" + token).encode("utf-8")).hexdigest()
 
@@ -257,8 +288,10 @@ def _exists(sha: str) -> bool:
 
 
 def default_base() -> str:
-    """A new branch is compared with origin/main's sha itself (a shallow clone's merge-base lies)."""
-    for ref in ("refs/remotes/origin/main", "refs/remotes/origin/HEAD"):
+    """A new branch is compared with the TARGET remote's main (REMOTE, not always origin: review r3 LOW-1), its sha
+    itself (a shallow clone's merge-base lies)."""
+    r0 = REMOTE["name"]
+    for ref in (f"refs/remotes/{r0}/main", f"refs/remotes/{r0}/HEAD"):
         r = subprocess.run(["git", "rev-parse", "-q", "--verify", f"{ref}^{{commit}}"], capture_output=True, text=True)
         if r.returncode == 0 and r.stdout.strip():
             return r.stdout.strip()
@@ -325,11 +358,12 @@ def added_lines(base: str, head: str) -> List[Tuple[str, int, str]]:
     seen: Set[Tuple[str, str]] = set()
     shallow = _shallow()
     for sha in pushed_commits(base, head):
-        if sha in shallow:
-            print(f"name scan: {sha[:8]} is a shallow-clone boundary (no parent here): its diff is not scanned",
-                  file=sys.stderr)
-            continue
         parents = git("rev-list", "--parents", "-n", "1", sha).split()[1:]
+        if sha in shallow:                            # no parent here: against the push's base when there is one
+            if not base:
+                print(f"name scan: {sha[:8]} is a shallow-clone boundary with no base: scanned against the empty tree",
+                      file=sys.stderr)
+            parents = [base] if base else []
         got = _diff_added(parents[0] if parents else empty, sha)
         if len(parents) > 1:                          # a merge: keep only lines no parent has (its own resolution)
             theirs = set()
@@ -450,7 +484,10 @@ def main(argv: Optional[List[str]] = None) -> int:
         rngs = [tuple(a.range)] if a.range else ranges_from_stdin(sys.stdin.read())
         hits = []
         for base, head in rngs:
-            h, _ = scan(added_lines(base, head), commit_messages(base, head), pats, baseline)
+            added = added_lines(base, head)
+            h, _ = scan(added, commit_messages(base, head), pats, baseline)
+            paths = set(git("ls-tree", "-r", "--name-only", head).splitlines()) | {p for p, _, _ in added}
+            h += hash_hits(added, pats, paths)
             hits += h
         what = f"{len(rngs)} pushed ref(s)"
     if hits:

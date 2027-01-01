@@ -225,9 +225,9 @@ def test_pre_push_a_deleted_ref_is_skipped(repo, env):
 
 # --- the shared hook runs it ------------------------------------------------------------------------
 
-def _hook(repo, env, local, remote):
+def _hook(repo, env, local, remote, name="origin"):
     e = {**env, "PATH": "/usr/bin:/bin"}                                        # no detect-secrets
-    return subprocess.run(["bash", str(HOOK), "origin", "url"], cwd=repo, env=e, capture_output=True, text=True,
+    return subprocess.run(["bash", str(HOOK), name, "url"], cwd=repo, env=e, capture_output=True, text=True,
                           input=f"refs/heads/x {local} refs/heads/x {remote}\n", timeout=60)
 
 
@@ -423,3 +423,62 @@ def test_an_error_on_the_default_port_refuses_only_on_an_orchestra_install(monke
     monkeypatch.setenv("ORCHESTRA_DIR", str(tmp_path / "install"))
     with pytest.raises(m.SourceError):
         m.live_names()
+
+
+
+def test_a_file_of_hashed_names_is_refused_whatever_it_is_called(repo, env):
+    """gm msg_f959930a: the #1050 leak was a baseline of sha256(path + NUL + token); any digest of a name is refused."""
+    import hashlib
+    base = git(repo, "rev-parse", "HEAD")
+    (repo / "data").mkdir()
+    (repo / "data" / "fixture_digest.txt").write_text(
+        "# digests\n"
+        + hashlib.sha256(b"a.py\0harper lindqvist").hexdigest() + "\n"
+        + "x = '" + hashlib.md5(b"Rowan Thornbury").hexdigest() + "'\n"
+        + hashlib.sha1(b"sloane_pemberton").hexdigest() + "\n"
+        + hashlib.sha256(b"an ordinary string").hexdigest() + "\n")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-qm", "digests")
+    rc, err = scan(repo, env, "--range", base, git(repo, "rev-parse", "HEAD"))
+    assert rc == 1, err
+    assert "fixture_digest.txt:2: a hash of a real name" in err
+    assert "fixture_digest.txt:3: a hash of a real name" in err
+    assert "fixture_digest.txt:4: a hash of a real name" in err
+    assert "fixture_digest.txt:5" not in err                                   # a hash of something else passes
+
+
+def test_the_hook_passes_its_remote_to_the_scan(repo, env):
+    """review r3 LOW-6: a push to a remote the commit already sits on passes; to another remote it is scanned."""
+    (repo / "scripts").mkdir()
+    shutil.copy(SCANNER, repo / "scripts" / "scan_real_names.py")
+    git(repo, "add", "scripts")
+    git(repo, "commit", "-qm", "scanner")
+    git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+    git(repo, "update-ref", "refs/remotes/private/main", "HEAD")
+    base = git(repo, "rev-parse", "HEAD")
+    head = commit(repo, "b.py", "# Hollis Fairbanks\n", msg="wip")
+    git(repo, "update-ref", "refs/remotes/private/wip", head)
+    assert _hook(repo, env, head, ZERO, name="private").returncode == 0
+    assert _hook(repo, env, head, base, name="origin").returncode == 1
+
+
+def test_an_existing_0644_baseline_becomes_0600(repo, env):
+    bl = Path(env["ORCHESTRA_DIR"]) / "config" / "name-scan.baseline"
+    bl.parent.mkdir(parents=True)
+    bl.write_text("")
+    bl.chmod(0o644)
+    p = subprocess.run([sys.executable, str(SCANNER), "--all-files", "--write-baseline"], cwd=repo, env=env,
+                       capture_output=True, text=True, timeout=60)
+    assert p.returncode == 0, p.stderr
+    assert oct(bl.stat().st_mode & 0o777) == "0o600"
+
+
+def test_a_new_branch_is_compared_with_the_target_remotes_main(repo, env):
+    """review r3 LOW-1: origin private, the public repo a second remote: origin/main's commits are not public."""
+    git(repo, "update-ref", "refs/remotes/public/main", "HEAD")
+    head = commit(repo, "b.py", "# Harper Lindqvist\n", msg="private work")
+    git(repo, "update-ref", "refs/remotes/origin/main", head)                 # on the PRIVATE origin only
+    git(repo, "switch", "-qc", "feature")
+    tip = commit(repo, "c.py", "z = 1\n")
+    rc, err = scan(repo, env, "--pre-push", "--remote", "public", stdin=f"refs/heads/feature {tip} refs/heads/feature {ZERO}\n")
+    assert rc == 1 and "harper lindqvist" in err, err
