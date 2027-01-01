@@ -319,6 +319,26 @@ def test_the_headless_child_gets_no_tmux_env(monkeypatch):
     assert seen["env"].get("PATH") == os.environ.get("PATH")   # the rest of the environment is kept
 
 
+
+def test_the_grouping_child_gets_no_tools_no_mcp_no_settings_and_no_pane():
+    """Its stdin carries promises and call quotes (outside speakers' words): the child must not be able to
+    act, whatever binary POSTCALL_CLAUDE_BIN names (#1046)."""
+    seen = []
+
+    def runner(argv, **kw):
+        seen.append(argv)
+        return subprocess.CompletedProcess(argv, 0, '{"groups":[]}', "")
+
+    offer_groups.run([{"id": "a", "person": WHO, "what": "w", "status": "open"}], [], {}, runner=runner,
+                     claude_bin="/opt/any-claude")
+    (argv,) = seen
+    flags = argv[argv.index("/opt/any-claude") + 1:]
+    assert flags[flags.index("--tools") + 1] == ""                  # every tool disabled
+    assert "--strict-mcp-config" in flags and flags[flags.index("--setting-sources") + 1] == "local"
+    assert flags.index("--tools") < flags.index("-p")
+    assert argv[:5] == ["env", "-u", "TMUX", "-u", "TMUX_PANE"]
+
+
 # codex #1020 r1
 
 

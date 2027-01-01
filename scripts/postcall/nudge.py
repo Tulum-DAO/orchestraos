@@ -18,10 +18,10 @@ from postcall import effects, extractor
 PROMPT_VERSION = "nudge-v1"
 MAX_ATTEMPTS = 3
 MAX_CHARS = 200
-_PREFIX = ["env", "-u", "TMUX", "-u", "TMUX_PANE", "nice", "-n", "19", "taskset", "-c", "6,7"]
-# The child reads an inbound quote (untrusted text from outside the fleet): it gets NO tools, no MCP servers and
-# no user/project settings (hooks), whatever binary POSTCALL_CLAUDE_BIN names (gm msg_93204cb4).
-NO_TOOLS = ["--tools", "", "--strict-mcp-config", "--setting-sources", "local"]
+# The child reads an inbound quote (untrusted text from outside the fleet): no tools, no MCP, no settings, no pane,
+# like every postcall child (extractor.NO_TOOLS; gm msg_93204cb4).
+_PREFIX = extractor._PREFIX
+NO_TOOLS = extractor.NO_TOOLS
 
 PROMPT = """You draft ONE short text message that Shaw could send to nudge someone about a promise they made \
 to him that is now past its date. You only draft it; nobody sends it unless Shaw does.
