@@ -350,10 +350,11 @@ def test_a_later_yes_after_not_now_hands_the_declined_members_too(led, world, mo
     pipeline.apply_register_answers(led, world)
     assert {r["status"] for r in _rows(world)} == {"declined"}
     # The card comes back (a confirmed repush = its next generation) and this time Shaw says Yes.
-    led.plan(effects.Effect(f"repush:{offer.payload['obligation']}:s1", "repush",
-                            {"request": apr, "seq": 1, "title": "t", "obligation": offer.payload["obligation"]}),
-             call_id=None)
-    led.run_pending(world)
+    # (Sent before reminders stopped re-pushing: recorded as out, since no sweep sends one now.)
+    rp = effects.Effect(f"repush:{offer.payload['obligation']}:s1", "repush",
+                        {"request": apr, "seq": 1, "title": "t", "obligation": offer.payload["obligation"]})
+    led.plan(rp, call_id=None)
+    led._set_effect(rp.effect_id, "confirmed", world.send(rp))
     world.answers[apr] = ("resumed", 1)
     pipeline.apply_register_answers(led, world)
     assert {r["status"] for r in _rows(world)} == {"handed"}
