@@ -7441,7 +7441,7 @@ def chat_completions():
     # detect THIS call's live generation. Absent on legacy/probe traffic → fall back as before
     # (Hume: the query param, Task 8).
     _conv_id = _clm_conversation_id(data, metadata, request.args,
-                                    verify=_STREAM_RELAY.verify_clm if _STREAM_RELAY is not None else None)
+                                    verify=getattr(_STREAM_RELAY, "verify_clm", None))
     _CALLER_CONV.set(_conv_id)
     # G1': a vendor callback of a relay call runs with that call's recorded caller. The id is
     # resolved EXACTLY (Hume: our id; ElevenLabs: its id through the relay's map), never by
