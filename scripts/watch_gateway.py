@@ -4799,9 +4799,10 @@ def _stamp_service_liveness(rows, reg_agents):
         else:
             what = "its pane process"
         r["state"] = "idle" if live else "offline"
-        # The probe is the reading now: drop the detector's menu flag and confidence so the hook overlay and
-        # the waiting recheck do not act on a pane reading this row no longer carries.
+        # The probe is the reading now: drop the detector's menu flag and read time so the hook overlay
+        # (overlay_hook_events skips a row with no state_read_at) and the waiting recheck leave this row alone.
         r.pop("has_pending_menu", None)
+        r.pop("state_read_at", None)
         r["confidence"] = "probe"
         r["activity"] = ("No declared probe" if what is None else
                          f"Service up ({what})" if live else f"Service down ({what})")

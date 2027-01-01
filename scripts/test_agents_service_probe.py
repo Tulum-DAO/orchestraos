@@ -152,3 +152,12 @@ def test_an_import_failure_is_printed_once(G, monkeypatch, capsys):
     _rows(G)
     assert capsys.readouterr().out.count("service probes skipped") == 1
     assert _rows(G)["second-brain-svc"]["state"] == "stopped"           # rows stay as the detector read them
+
+
+def test_a_newer_hook_event_does_not_overwrite_the_probe(G):
+    rows = G.compute_agents()
+    svc = next(r for r in rows if r["id"] == "second-brain-svc")
+    assert "state_read_at" not in svc
+    out = G.overlay_hook_events(rows, lambda sess, read_at: {"state": "working", "ts": 9e9})
+    got = next(r for r in out if r["id"] == "second-brain-svc")
+    assert (got["state"], got["activity"]) == ("idle", "Service up (port 7373)")
