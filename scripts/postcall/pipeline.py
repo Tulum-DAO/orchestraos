@@ -398,8 +398,7 @@ def file_register(ledger, adapter, *, now=None):
     _mark_repushes(ledger, adapter, acct, reg)
     answered, cov = _answered_cards(ledger), ledger.coverage()
     # A row another dispatch carries unchanged is never put (back) on a card (issue #1027).
-    elsewhere = lambda r, rid: (cov.get(r["id"]) or {}).get("src") not in (None, rid) \
-        and cov[r["id"]]["fp"] == _fp(r)                                          # noqa: E731
+    elsewhere = lambda r, rid: (cov.get(r["id"]) or {}).get("fps", {}).get(_fp(r)) not in (None, rid)   # noqa: E731
     for e in ledger.effects():
         if e["kind"] not in ("offer", "remind") or e["state"] != "confirmed":
             continue
@@ -432,11 +431,11 @@ def _not_covered(ledger, acct, reg, waiting):
     cov = ledger.coverage()
     out, state = [], None
     for r in waiting:
-        c = cov.get(r["id"])
-        if c is not None and c["fp"] == _fp(r):
-            continue
-        if c is not None:
-            # Rewritten: undo its old decision first, then release (a crash in between redoes it, never skips it).
+        c, fp = cov.get(r["id"]), _fp(r)
+        if c is not None and fp in c["fps"]:
+            continue                             # dispatched on this very work before (now or any earlier wording)
+        if c is not None and not ledger.rewrite_seen(r["id"], fp):
+            # Rewritten: undo its old decision first, then note it (a crash in between redoes it, never skips it).
             state = _load_groups() if state is None else state
             if (state.get(r["id"]) or {}).get("prep") != "claimed" and state.pop(r["id"], None) is not None:
                 _save_groups(state)
@@ -446,7 +445,7 @@ def _not_covered(ledger, acct, reg, waiting):
                 offer = f"want {r.get('owning_agent') or 'an agent'} to {what[:1].lower() + what[1:]}?"
                 acct._set(r["id"], reg, offer=offer)
                 r = {**r, "offer": offer}
-            ledger.release_coverage(r["id"], c["fp"])
+            ledger.mark_rewrite_seen(r["id"], fp)
         out.append(r)
     return out
 
@@ -456,8 +455,7 @@ def _uncovered(ledger, acct, reg, ids, src):
     cov = ledger.coverage()
     out = []
     for i in ids:
-        c = cov.get(i)
-        if c is None or c["src"] == src or c["fp"] != _fp(acct.get(i, path=reg)):
+        if (cov.get(i) or {}).get("fps", {}).get(_fp(acct.get(i, path=reg))) in (None, src):
             out.append(i)
     return out
 
@@ -1079,8 +1077,8 @@ def _apply_one(ledger, adapter, acct, reg, e, rack_id, seq):
             # re-pushed card after an earlier Not now). A row whose work changed since this dispatch was decided (a
             # retry after a crash) is freed instead: the dispatch never carried its new work (codex #1030 r5).
             cov = ledger.coverage()
-            moved = {i for i in (oid, *riders) if (cov.get(i) or {}).get("src") == rid
-                     and cov[i]["fp"] != _fp(acct.get(i, path=reg))}
+            moved = {i for i in (oid, *riders) if rid in (cov.get(i) or {}).get("fps", {}).values()
+                     and _fp(acct.get(i, path=reg)) not in cov[i]["fps"]}
             _hand_or_free(acct, reg, [oid, *riders], moved)
         elif opt == 2:
             if key:
@@ -1272,10 +1270,10 @@ def _offer_dispatch(ledger, oid, row, rid):
     # the same work finds it decided.
     base = next(((p.get("dispatch") or {}) for p in ordered if (p.get("dispatch") or {}).get("key")), None)
     rework = f"rework:{oid}:" + hashlib.sha1((_fp(row) or "").encode()).hexdigest()[:12]
-    cov = ledger.coverage_row(oid)
-    # Released = rewritten after its dispatch (even one with this same source: prep:<lead> repeats); still covered
-    # on other work by a different dispatch = rewritten while it sat on its own card.
-    moved = bool(cov) and (cov["released"] or (cov["src"] != rid and cov["fp"] != _fp(row)))
+    # Dispatched before on other work than it says now: rewritten after its dispatch (even one with this same
+    # source: prep:<lead> repeats), or while it sat on its own card.
+    cov = ledger.coverage().get(oid)
+    moved = bool(cov) and _fp(row) not in cov["fps"]
     if base and (ledger.known(rework) or moved):
         if ledger.rework_commitment(rework, base["key"]) and undecided(rework):
             return rework, {"action": "assign", "seat": work[0], "agent_work": row.get("what") or work[1],

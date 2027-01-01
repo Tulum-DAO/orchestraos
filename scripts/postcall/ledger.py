@@ -29,8 +29,10 @@ CREATE TABLE IF NOT EXISTS voice_requests (
   candidates INTEGER, state TEXT NOT NULL, labels_json TEXT, last_error TEXT,
   created_at TEXT NOT NULL, updated_at TEXT NOT NULL, PRIMARY KEY (call_id, content_hash));
 CREATE TABLE IF NOT EXISTS coverage (
-  obligation_id TEXT PRIMARY KEY, fp TEXT NOT NULL, decision_src TEXT NOT NULL, lead TEXT NOT NULL,
-  covered_at TEXT NOT NULL, released_at TEXT);
+  obligation_id TEXT NOT NULL, fp TEXT NOT NULL, decision_src TEXT NOT NULL, lead TEXT NOT NULL,
+  covered_at TEXT NOT NULL, PRIMARY KEY (obligation_id, fp));
+CREATE TABLE IF NOT EXISTS coverage_rewrites (
+  obligation_id TEXT NOT NULL, fp TEXT NOT NULL, seen_at TEXT NOT NULL, PRIMARY KEY (obligation_id, fp));
 """
 # Identity of a commitment for cross-call linking (design §5), added to rows from before it existed.
 _CMT_COLUMNS = (("owner", "TEXT"), ("counterpart", "TEXT"), ("action_type", "TEXT"), ("operation", "TEXT"),
@@ -489,7 +491,8 @@ class Ledger:
     def _cover(c, fps, src, lead, now):
         """The register rows one dispatch carried (issue #1027): {row id: fingerprint it was covered on}, the
         decision that sent it (card id, or prep:<lead>) and the job's lead row. Written in the decision's own
-        transaction (_decide cover=), so a dispatch never exists without it. A row covered again takes the new one."""
+        transaction (_decide cover=), so a dispatch never exists without it. Every work a row was ever dispatched on
+        stays covered (a row rewritten back to earlier work is still covered on it, codex #1030 r8)."""
         c.executemany("INSERT OR REPLACE INTO coverage (obligation_id, fp, decision_src, lead, covered_at)"
                       " VALUES (?,?,?,?,?)", [(i, fp, src, lead, now) for i, fp in fps.items() if fp])
 
@@ -498,16 +501,26 @@ class Ledger:
             self._cover(c, fps, src, lead, _now())
 
     def coverage(self):
-        """{row id: {fp, src, lead}} for every row a dispatch still covers."""
+        """{row id: {fp, src, lead, fps}} for every row a dispatch covered: the latest dispatch's fingerprint, source
+        and lead, and `fps` = {every fingerprint the row was dispatched on: the decision that carried it}."""
+        out = {}
         with self._conn() as c:
-            return {r[0]: {"fp": r[1], "src": r[2], "lead": r[3]} for r in c.execute(
-                "SELECT obligation_id, fp, decision_src, lead FROM coverage WHERE released_at IS NULL")}
+            for oid, fp, src, lead in c.execute("SELECT obligation_id, fp, decision_src, lead FROM coverage"
+                                                " ORDER BY covered_at, rowid"):
+                prev = out.get(oid, {}).get("fps", {})
+                out[oid] = {"fp": fp, "src": src, "lead": lead, "fps": {**prev, fp: src}}
+        return out
 
-    def coverage_row(self, oid):
-        """The row's coverage whether or not it was released: {fp, src, released} or None."""
+    def rewrite_seen(self, oid, fp):
+        """A covered row's rewrite to `fp` was already undone from its old grouping decision (_not_covered)."""
         with self._conn() as c:
-            r = c.execute("SELECT fp, decision_src, released_at FROM coverage WHERE obligation_id=?", (oid,)).fetchone()
-        return {"fp": r[0], "src": r[1], "released": r[2] is not None} if r else None
+            return c.execute("SELECT 1 FROM coverage_rewrites WHERE obligation_id=? AND fp=?", (oid, fp)).fetchone() \
+                is not None
+
+    def mark_rewrite_seen(self, oid, fp):
+        with self._conn() as c:
+            c.execute("INSERT OR IGNORE INTO coverage_rewrites (obligation_id, fp, seen_at) VALUES (?,?,?)",
+                      (oid, fp, _now()))
 
     def rework_commitment(self, key, base_key):
         """A fresh commitment for a covered row's rewritten work (issue #1027): the old job used the row's own, so
@@ -525,12 +538,6 @@ class Ledger:
             r = c.execute(f"SELECT key FROM commitments WHERE decision='assign' AND decision_src=? AND (key IN ({marks})"
                           f" OR substr(key, 1, ?)=?) ORDER BY rowid LIMIT 1", (src, *keys, len(prefix), prefix)).fetchone()
         return r[0] if r else None
-
-    def release_coverage(self, oid, fp):
-        """A covered row whose work was rewritten is no longer covered on that fingerprint (kept as history)."""
-        with self._conn() as c:
-            return c.execute("UPDATE coverage SET released_at=? WHERE obligation_id=? AND fp=? AND released_at IS NULL",
-                             (_now(), oid, fp)).rowcount == 1
 
     def _commitment(self, key):
         with self._conn() as c:

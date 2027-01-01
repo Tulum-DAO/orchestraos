@@ -331,20 +331,20 @@ def test_every_freed_rider_loses_its_old_group(led, world, monkeypatch):
     assert not set(riders) & set(pipeline._load_groups())
 
 
-def test_a_crash_between_undoing_the_old_decision_and_the_release_is_redone(led, world, monkeypatch):
-    """codex #1030 r3: the release commits last, so a retry still sees the row covered and cleans up again."""
+def test_a_crash_between_undoing_the_old_decision_and_noting_the_rewrite_is_redone(led, world, monkeypatch):
+    """codex #1030 r3: the rewrite is noted last, so a retry still sees it and cleans up again."""
     lead, members = _handed_by_yes(led, world, monkeypatch)
     member = members[0]
     _reopen(world, member, what=REWRITE)
-    real = led.release_coverage
+    real = led.mark_rewrite_seen
 
     def release_then_crash(*a, **k):
         real(*a, **k)
         raise RuntimeError("crash")
-    monkeypatch.setattr(led, "release_coverage", release_then_crash)
+    monkeypatch.setattr(led, "mark_rewrite_seen", release_then_crash)
     with pytest.raises(RuntimeError):
         pipeline.file_register(led, world, now=NOW + 300)
-    monkeypatch.setattr(led, "release_coverage", real)
+    monkeypatch.setattr(led, "mark_rewrite_seen", real)
     cli = FakeCli(monkeypatch, _afresh)
     pipeline.file_register(led, world, now=NOW + 600)
     assert cli.calls == 1 and [member] == [r["id"] for r in _new_rows(cli)]
@@ -455,6 +455,27 @@ def test_a_row_reopened_after_not_now_gets_a_new_card_whose_yes_dispatches(led, 
     assert pipeline.apply_register_answers(led, world) == []
     pipeline.apply_register_answers(led, world)
     assert len(_dispatched(world)) == 1 and acct.get(oid, path=world.register_path)["status"] == "handed"
+
+
+def test_a_row_rewritten_back_to_work_already_dispatched_is_still_covered(led, world, monkeypatch):
+    """codex #1030 r8: every work a row was dispatched on stays covered; a rewrite back to it gets no card."""
+    lead, members = _handed_by_yes(led, world, monkeypatch)
+    monkeypatch.delenv("POSTCALL_OFFER_GROUPS")
+    original = acct.get(lead, path=world.register_path)["what"]
+    _reopen(world, lead, what=REWRITE)
+    pipeline.file_register(led, world, now=NOW + 300)
+    world.answers[world.find(_offers(world)[-1])] = ("resumed", 1)
+    _sweep(led, world, NOW + 600)
+    assert len(_dispatched(world)) == 2                                # the rewritten work went out once
+    offers = len(_offers(world))
+    _reopen(world, lead, what=original)                                # back to the work the first job carried
+    for n in range(3, 6):
+        world.answers.update({world.find(o): ("resumed", 1) for o in _offers(world)})
+        _sweep(led, world, NOW + 300 * n)
+    assert len(_offers(world)) == offers and len(_dispatched(world)) == 2
+    _reopen(world, lead, what=REWRITE)                                 # and back to the rework's work again
+    _sweep(led, world, NOW + 1800)
+    assert len(_offers(world)) == offers and len(_dispatched(world)) == 2
 
 
 def _new_rows(cli):
