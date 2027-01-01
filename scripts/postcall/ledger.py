@@ -714,6 +714,10 @@ class Ledger:
             else:
                 self._set_effect(eff.effect_id, "confirmed", found)
             return
+        if eff.kind == "repush":
+            # A reminder never re-pushes a card (gm msg_cfa1b79f): one still open from before never goes out.
+            self._set_effect(eff.effect_id, "obsolete")
+            return
         if eff.kind in self.defer_kinds:
             return                  # held for later in this sweep (voice questions: after calls are loaded)
         if eff.kind == "promises":
@@ -721,16 +725,13 @@ class Ledger:
             if promise_push.mode() != "live":
                 self.obsolete(eff.effect_id)    # switched off (or back to shadow) while it waited: never sent
                 return
-        if eff.kind in ("offer", "remind", "repush", "voiceq", "promises") and getattr(adapter, "throttled", False) \
+        if eff.kind in ("offer", "remind", "voiceq", "promises") and getattr(adapter, "throttled", False) \
                 and self._quiet():
             return                  # quiet hours hold an offer, reminder, voice question or call push; never a cap
         if eff.kind == "voiceq":
             eff = self._voice_prepare(eff)
             if eff is None:
                 return              # every call in it went through meanwhile: nothing to ask
-        if eff.kind == "repush" and adapter.card_has_new_answer(eff.payload["request"]):
-            self.obsolete(eff.effect_id)    # sending it now would clear an answer not yet applied
-            return
         if eff.kind == "card" and getattr(adapter, "throttled", False) and self._card_held(eff):
             return                  # stays planned, no attempt counted; a later sweep sends it
         self._release(eff)          # stamped before the write, so a lost ack still marks the card out
