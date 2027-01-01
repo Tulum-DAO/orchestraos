@@ -1374,7 +1374,7 @@ def test_accept_offer_keeps_the_item_and_shows_it_in_progress(data):
 
 
 def test_snooze_presets_read_in_his_zone():
-    tz = "America/Cancun"                                                   # UTC-5, no DST
+    tz = "Etc/GMT+5"                                                        # a synthetic UTC-5 zone
     noon = A.epoch("2026-12-31T17:00:00Z")                                  # 12:00 local
     assert A.snooze_until("tonight", noon, tz) == A.epoch("2027-01-01T01:00:00Z")      # 20:00 local
     assert A.snooze_until("tomorrow", noon, tz) == A.epoch("2027-01-01T13:00:00Z")     # 08:00 local
@@ -1454,15 +1454,15 @@ def test_a_promise_card_with_obligation_ids_is_never_a_card_item(data):
 
 
 @pytest.mark.parametrize("text,want", [
-    ("Decide by: Wed 31 Dec 15:00 Tulum · If no answer: x", "2026-12-31T20:00:00Z"),
-    ("Decide by: Wed Dec 31, 3:00 PM Tulum · If no answer: x", "2026-12-31T20:00:00Z"),
+    ("Decide by: Wed 31 Dec 15:00 ZT · If no answer: x", "2026-12-31T20:00:00Z"),
+    ("Decide by: Wed Dec 31, 3:00 PM ZT · If no answer: x", "2026-12-31T20:00:00Z"),
     ("Decide by: 2026-12-31T20:00:00Z · If no answer: x", "2026-12-31T20:00:00Z"),
-    ("Decide by: Thu 01 Jan 09:30 Tulum · If no answer: x", "2027-01-01T14:30:00Z"),    # the nearest year
+    ("Decide by: Thu 01 Jan 09:30 ZT · If no answer: x", "2027-01-01T14:30:00Z"),    # the nearest year
     ("Decide by: end of the week · If no answer: x", None),
     ("Ship it? · Decide by: Wed 31 Dec 15:00", None),                                    # not the first line's head
 ])
 def test_decide_by_reads_the_fleet_shapes_in_his_zone(text, want):
-    got = A.decide_by(text, A.epoch("2026-12-31T17:00:00Z"), "America/Cancun")
+    got = A.decide_by(text, A.epoch("2026-12-31T17:00:00Z"), "Etc/GMT+5")
     assert (None if got is None else A.iso(got)) == want
 
 
@@ -1592,3 +1592,198 @@ def test_every_served_item_has_the_contract_fields_and_nothing_private(data):
         assert set(it) == want, it
         assert set(it["score_parts"]) == {"stakes", "urgency", "boosts", "rule"} and 0 <= it["score"] <= 100
     assert set(t) == {"version", "now", "last_look", "returning", "return", "state_hint", "count", "scope", "items"}
+
+
+# ---- round 2 (review #1019 r1, gm msg_c66596c5) -------------------------------------------------------------------
+
+def test_a_return_a_look_opened_is_replaced_by_the_next_absence(data):
+    """r1 #1 (HIGH): a look that opens the return stamps opened_at == last_look; the next absence must still replace it."""
+    A.record_look(data, "close", now=NOW - 3 * 3600, min_away=AWAY)
+    A.record_look(data, "foreground", now=NOW, min_away=AWAY)              # look first: this look opens the return
+    first = _tray(data, now=NOW + 1)["return"]
+    assert first["since"] == _iso(NOW - 3 * 3600)
+    later = NOW + 2 * 3600                                                  # he left again without send, chat or close
+    t = _tray(data, now=later)
+    assert t["returning"] and t["return"]["id"] != first["id"] and t["return"]["since"] == _iso(NOW)
+
+
+def test_a_snoozed_person_more_hides_the_fold_and_its_rows_stay_folded(data):
+    extra = lambda: [_it(f"obligation:{k}", 90 - n, person="ana") for n, k in enumerate("abcd")]   # noqa: E731
+    assert "person_more:ana" in _ids(_tray(data, extra_items=extra()))
+    A.record_act(data, "person_more:ana", "snooze", until="1h", now=NOW)
+    t = _tray(data, extra_items=extra(), now=NOW + 60)
+    assert _ids(t) == ["obligation:a", "obligation:b"] and t["count"] == 2
+    assert "person_more:ana" in _ids(_tray(data, extra_items=extra(), now=NOW + 3601))
+
+
+def test_a_fold_anchored_in_the_away_section_stays_there_at_its_rank(data):
+    items = [_it("away:a", 90, person="ana", section="away"), _it("away:b", 80, person="ana", section="away"),
+             _it("away:c", 70, person="ana", section="away"), _it("away:d", 60, section="away"), _it("card:z", 99)]
+    out = A.rank(items, NOW)
+    assert [(i["id"], i["section"]) for i in out] == [("away:a", "away"), ("away:b", "away"),
+                                                      ("person_more:ana", "away"), ("away:d", "away"), ("card:z", "now")]
+
+
+def test_an_act_on_an_id_not_in_the_tray_is_refused_unless_it_is_a_register_row(data):
+    present = {"card:apr_1"}
+    with pytest.raises(A.UnknownItem):
+        A.record_act(data, "card:apr_2", "dismiss", now=NOW, present=present)
+    assert not (data / "state" / "away-tray-acts.json").exists()
+    assert A.record_act(data, "card:apr_1", "dismiss", now=NOW, present=present)["state"] == "dismissed"
+    assert A.record_act(data, "obligation:obl_1", "done", now=NOW, present=present)["state"] == "done"
+
+
+def test_old_acts_are_pruned_but_never_while_their_item_is_present(data):
+    A.record_act(data, "card:old_gone", "dismiss", now=NOW)
+    A.record_act(data, "card:old_here", "dismiss", now=NOW)
+    later = NOW + A.ACTS_KEEP_S + 10
+    A.record_act(data, "card:new", "dismiss", now=later, present={"card:old_here", "card:new"})
+    acts = json.loads((data / "state" / "away-tray-acts.json").read_text())
+    assert sorted(acts) == ["card:new", "card:old_here"]
+    # a card dismissed 60+ days ago and still pending stays hidden
+    assert _ids(_tray(data, [{"id": "dev", "state": "idle"}], [_card_row("old_here")], now=later)) == []
+
+
+def test_the_act_map_is_capped_oldest_gone_first(data, monkeypatch):
+    monkeypatch.setattr(A, "ACTS_MAX", 3)
+    for n in range(5):
+        A.record_act(data, f"card:c{n}", "dismiss", now=NOW + n, present={"card:c0"} | {f"card:c{n}"})
+    acts = json.loads((data / "state" / "away-tray-acts.json").read_text())
+    assert sorted(acts) == ["card:c0", "card:c3", "card:c4"]              # c0 is present: kept past the cap
+
+
+def test_the_act_log_rotates_at_its_size_cap(data, monkeypatch):
+    monkeypatch.setattr(A, "ACT_LOG_MAX_BYTES", 200)
+    for n in range(6):
+        A.record_act(data, f"card:c{n}", "dismiss", now=NOW)
+    log = data / "state" / "away-tray-acts.jsonl"
+    assert (data / "state" / "away-tray-acts.jsonl.1").exists() and log.stat().st_size < 400
+
+
+def test_a_failed_write_leaves_no_temp_file_and_the_old_file_intact(data, monkeypatch):
+    A.record_look(data, "foreground", now=NOW, min_away=AWAY)
+    before = (data / "state" / "away-look.json").read_text()
+
+    def bad_dump(*a, **k):
+        raise TypeError("cannot encode")
+    monkeypatch.setattr(A.json, "dump", bad_dump)
+    with pytest.raises(TypeError):
+        A.record_look(data, "foreground", now=NOW + 5, min_away=AWAY)
+    monkeypatch.undo()
+    assert (data / "state" / "away-look.json").read_text() == before
+    assert not list((data / "state").glob("*.tmp"))
+
+
+# -- down seats (gm msg_c66596c5) --
+
+LEFT = NOW - 3 * 3600
+
+
+def _away_since_left(d):
+    A.record_look(d, "close", now=LEFT, min_away=AWAY)
+
+
+def _episode(d, seat, start, end=None):
+    p = d / "state" / "away-down.json"
+    eps = json.loads(p.read_text())["episodes"] if p.exists() else []
+    eps.append({"seat": seat, "since": _iso(start), "until": None if end is None else _iso(end)})
+    p.write_text(json.dumps({"episodes": eps}))
+
+
+def _down_ids(t):
+    return [i["id"] for i in t["items"] if i["id"].startswith("away:down:")]
+
+
+def test_each_sweep_opens_and_closes_a_down_episode(data):
+    A.note_down(data, [{"id": "dev", "state": "crashed"}, {"id": "ok", "state": "working"}], now=NOW)
+    A.note_down(data, [{"id": "dev", "state": "crashed"}], now=NOW + 60)   # still down: the same episode
+    eps = A.note_down(data, [{"id": "dev", "state": "idle"}], now=NOW + 120)
+    assert eps == [{"seat": "dev", "since": _iso(NOW), "until": _iso(NOW + 120)}]
+
+
+def test_a_retired_service_or_parked_seat_never_opens_an_episode(data):
+    (data / "registry.json").write_text(json.dumps({"agents": {"old": {"status": "retired"},
+                                                                "svc": {"runtime": "service"}}}))
+    (data / "state" / "parked").mkdir()
+    (data / "state" / "parked" / "napper.json").write_text(json.dumps({"schema": 1, "state": "parked"}))
+    rows = [{"id": s, "state": "crashed"} for s in ("old", "svc", "napper")]
+    assert A.note_down(data, rows, now=NOW) == []
+
+
+def test_a_seat_still_down_at_his_return_is_one_failed_item(data):
+    _away_since_left(data)
+    _episode(data, "dev", NOW - 120)                                        # down 2 min, still down
+    t = _tray(data, [{"id": "dev", "state": "crashed"}])
+    [it] = t["items"]
+    assert it["id"] == f"away:down:dev@{int(NOW - 120)}" and it["title"] == "dev is down" and it["section"] == "away"
+    assert it["progress"]["state"] == "failed" and it["why"] == "failed · down 2 min"
+
+
+def test_a_seat_back_up_within_ten_minutes_is_not_news_longer_is(data):
+    _away_since_left(data)
+    _episode(data, "blip", NOW - 3600, NOW - 3600 + 300)                    # 5 min
+    _episode(data, "long", NOW - 7200, NOW - 7200 + 1200)                   # 20 min
+    _episode(data, "before", LEFT - 7200, LEFT - 3600)                      # over before he left
+    t = _tray(data, [{"id": s, "state": "working"} for s in ("blip", "long", "before")])
+    assert _down_ids(t) == [f"away:down:long@{int(NOW - 7200)}"]
+    assert t["items"][0]["title"] == "long went down" and t["items"][0]["why"].startswith("failed · was down 20 min")
+
+
+def test_three_or_more_seats_in_one_absence_fold_into_one_item(data):
+    _away_since_left(data)
+    for n, seat in enumerate(("a1", "a2", "a3")):
+        _episode(data, seat, NOW - 3000 + n)
+    t = _tray(data, [{"id": s, "state": "crashed"} for s in ("a1", "a2", "a3")])
+    [it] = t["items"]
+    assert it["id"] == f"away:down:{t['return']['id']}" and it["title"] == "3 agents went down"
+    assert [s["agent"] for s in it["down"]["seats"]] == ["a1", "a2", "a3"] and it["why"].endswith("a1, a2, a3")
+
+
+def test_a_seat_that_rotated_is_never_a_failure(data):
+    _away_since_left(data)
+    con = sqlite3.connect(data / "state" / "orchestra-registry.db")
+    con.execute("CREATE TABLE generations (root TEXT, generation INT, promoted_at TEXT, retired_at TEXT)")
+    con.execute("INSERT INTO generations VALUES ('dev', 12, ?, NULL)", (_iso(NOW - 3000 + 400),))
+    con.commit(); con.close()
+    _episode(data, "dev", NOW - 3000, NOW - 3000 + 1500)                    # down 25 min across its swap
+    _episode(data, "other", NOW - 3000, NOW - 3000 + 1500)
+    t = _tray(data, [{"id": "dev", "state": "working"}, {"id": "other", "state": "working"}])
+    assert _down_ids(t) == [f"away:down:other@{int(NOW - 3000)}"]
+
+
+def test_a_parked_seat_is_never_a_failure(data):
+    _away_since_left(data)
+    (data / "state" / "parked").mkdir()
+    (data / "state" / "parked" / "dev.json").write_text(json.dumps({"schema": 1, "state": "parking"}))
+    _episode(data, "dev", NOW - 120)
+    assert _down_ids(_tray(data, [{"id": "dev", "state": "crashed"}])) == []
+
+
+def test_down_seats_show_only_on_a_return(data):
+    A.record_look(data, "foreground", now=NOW - 60, min_away=AWAY)
+    _episode(data, "dev", NOW - 120)
+    assert _down_ids(_tray(data, [{"id": "dev", "state": "crashed"}])) == []
+
+
+# -- why-line times (gm msg_c66596c5) --
+
+def test_why_times_are_relative_today_and_a_dated_clock_in_his_zone_otherwise():
+    now = A.epoch("2026-12-31T17:00:00Z")                                   # 12:00 in the synthetic UTC-5 zone
+    ck = A._Clock(now, "Etc/GMT+5", "ZT")
+    assert ck.ago(now - 1500) == "25 min ago" and ck.until(now + 4800) == "in 1 h 20 min"
+    assert ck.ago(A.epoch("2026-12-30T19:02:00Z")) == "Wed 30 Dec 14:02 ZT"
+    assert ck.until(A.epoch("2027-01-01T14:00:00Z")) == "Fri 01 Jan 09:00 ZT"
+    assert ck.since(A.epoch("2026-12-29T15:00:00Z")) == "since Tue 29 Dec 10:00 ZT"
+    assert ck.since(now - 7200) == "2 h"
+
+
+def test_a_decide_by_past_today_names_the_day_and_the_payload_stays_utc(data):
+    now = A.epoch("2027-01-01T04:00:00Z")                                   # 23:00 in the synthetic zone
+    card = _card_row("apr_d", agent="busy", created=now - 60,
+                     summary="Decide by: 2027-01-01T04:30:00Z · If no answer: nothing")   # 23:30 ZT today
+    tomorrow = _card_row("apr_t", agent="busy", created=now - 60,
+                         summary="Decide by: 2027-01-01T05:30:00Z · If no answer: nothing")   # 00:30 ZT tomorrow
+    t = _tray(data, [{"id": "busy", "state": "working"}], [card, tomorrow], now=now, tz="Etc/GMT+5", tz_label="ZT")
+    by = {i["id"]: i for i in t["items"]}
+    assert by["card:apr_d"]["why"] == "decide by · in 30 min" and by["card:apr_d"]["due_at"] == "2027-01-01T04:30:00Z"
+    assert by["card:apr_t"]["why"] == "decide by · Fri 01 Jan 00:30 ZT"
