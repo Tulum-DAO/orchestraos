@@ -5789,7 +5789,9 @@ async def _brief_call(request, method):
     if not isinstance(brief, dict):
         return _json({"ok": False, "error": "no brief for that person"}, status=404)
     if method == "seen":
-        _tray_fp_stale()            # a refreshed brief can change its person row's headline
+        import away as AW
+        AW.ranked_cache_clear()     # a refreshed brief can change its person row's headline: the next build reads it
+        _tray_fp_stale()
     return _json({"ok": True, **brief})
 
 

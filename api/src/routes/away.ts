@@ -148,6 +148,11 @@ export function createAwayRouter(deps: AwayDeps = defaultAwayDeps()): Router {
         || !ACT_ACTIONS.has(b.action)) {
       res.status(400).json({ ok: false, error: 'item_id and action are required' }); return;
     }
+    // A person row offers open + snooze only (v1.6): its id never changes, so a hiding act would hide that person for
+    // good. The gateway refuses it too (away.SNOOZE_ONLY_TYPES).
+    if (b.item_id.startsWith('person:') && b.action !== 'snooze') {
+      res.status(400).json({ ok: false, error: 'a person row takes snooze only' }); return;
+    }
     const body: Record<string, string> = { item_id: b.item_id, action: b.action };
     const until = cut(b.until, 64);
     const reason = cut(b.reason, 32);

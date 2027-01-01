@@ -1078,6 +1078,7 @@ ACT_ACTIONS = ("done", "dismiss", "snooze", "less_like_this", "accept_offer")
 ACT_STATES = {"done": "done", "dismiss": "dismissed", "snooze": "snoozed", "less_like_this": "less_like_this",
               "accept_offer": "accepted"}
 HIDING_ACTIONS = ("done", "dismiss", "less_like_this")
+SNOOZE_ONLY_TYPES = ("person",)               # acts refused on these but snooze (v1.6 person rows: open + snooze)
 HARD_RULES = ("meeting_2h", "money_legal")    # always in, never folded; the backlog is never raised by them
 SNOOZE_PRESETS = ("1h", "tonight", "tomorrow")
 TONIGHT_HOUR = 20                             # "tonight": 20:00 in his zone (past it: tomorrow morning)
@@ -1284,6 +1285,10 @@ def record_act(data_dir, item_id, action, *, until=None, reason=None, device=Non
         raise UnknownItem("item_id must be <type>:<source id> with a known type")
     if action not in ACT_ACTIONS:
         raise ValueError("action must be one of " + " | ".join(ACT_ACTIONS))
+    if item_id.split(":", 1)[0] in SNOOZE_ONLY_TYPES and action != "snooze":
+        # A person row offers open + snooze only (v1.6): its id never changes, so a hiding act would hide that
+        # person's rows (and their job cards) for good (review #1033 r1).
+        raise ValueError("a person row takes snooze only")
     if reason is not None and (action != "dismiss" or not isinstance(reason, str) or not _REASON.match(reason)):
         raise ValueError("reason is for dismiss only: a short lowercase word")
     now = time.time() if now is None else now
@@ -1988,6 +1993,15 @@ def _ask_items(data_dir, agents, now, scan, replies_fn, since, ck=None, unknown=
 # item is the canonical key.
 
 PERSON_ROWS = 3
+RANKED_CACHE_S = 15.0                         # one ranked() per data dir this often: a peek, an act's id check, a
+_RANKED_CACHE = {}                            # person list and a real read share it, so they agree (review #1033 r1)
+_RANKED_LOCK = threading.Lock()
+
+
+def ranked_cache_clear():
+    """Forget the cached ranked() (a brief was just refreshed: POST /brief/<key>/seen)."""
+    with _RANKED_LOCK:
+        _RANKED_CACHE.clear()
 
 
 def person_slug(key):
@@ -1995,25 +2009,35 @@ def person_slug(key):
     return "-".join(str(key or "").split())
 
 
-def _brief_ranked(briefs, n=PERSON_ROWS):
-    """briefs.ranked(n): the top n briefs by stakes, or [] when there is no module or it fails (the v1.5 tray)."""
+def _brief_ranked(briefs, n=PERSON_ROWS, data_dir=None):
+    """briefs.ranked(n): the top n briefs by stakes, or [] when there is no module or it fails (the v1.5 tray). Kept
+    RANKED_CACHE_S per (data dir, module), so the register is opened once for every build in that window."""
     if briefs is None:
         return []
+    key = (str(data_dir), id(briefs), n)
+    t = time.monotonic()
+    with _RANKED_LOCK:
+        hit = _RANKED_CACHE.get(key)
+        if hit is not None and t - hit[0] < RANKED_CACHE_S and hit[2] is briefs:
+            return hit[1]
     try:
         got = briefs.ranked(n)
+        got = [b for b in (got or []) if isinstance(b, dict) and b.get("person_key")][:n]
     except Exception:  # noqa: BLE001 -- the register failing never fails the tray
-        return []
-    return [b for b in (got or []) if isinstance(b, dict) and b.get("person_key")][:n]
+        got = []
+    with _RANKED_LOCK:
+        _RANKED_CACHE[key] = (t, got, briefs)
+    return got
 
 
 def job_cards(brief):
     """The card ids a person row folds: each job's card_id, and the brief's card_ids when it carries that list (every
     live job's card, uncapped; the jobs list stops at 5)."""
-    ids = {j.get("card_id") for j in (brief.get("jobs") or []) if isinstance(j, dict)}
+    ids = [j.get("card_id") for j in (brief.get("jobs") or []) if isinstance(j, dict)]
     extra = brief.get("card_ids")
     if isinstance(extra, list):
-        ids |= set(extra)
-    return {c for c in ids if isinstance(c, str) and c}
+        ids += extra
+    return {c for c in ids if isinstance(c, str) and c}     # strings only: never an unhashable entry
 
 
 def _job_count(brief):
@@ -2032,30 +2056,48 @@ def _third_party(brief):
     return tp if isinstance(tp, str) and tp else None
 
 
-def _person_items(briefs, scan):
+def _text(v):
+    return v if isinstance(v, str) else None
+
+
+def _person_item(b, scan):
+    """One brief as a person row, or None when it cannot be one. Every field is checked here: a malformed brief is
+    dropped alone (its cards stay cards), never a failed tray (review #1033 r1)."""
+    key = _text(b.get("person_key"))
+    slug = person_slug(key)
+    iid = f"person:{slug}"
+    if not key or not _ITEM_ID.match(iid):
+        return None
+    name = _safe(_trim(_text(b.get("display_name")) or key, 100), scan) or key
+    try:
+        stakes = max(0.0, min(100.0, float(b.get("stakes_score") or 0)))
+    except (TypeError, ValueError):
+        stakes = 0.0
+    at = b.get("refreshed_at")
+    at = at if isinstance(at, (int, float)) and not isinstance(at, bool) else None
+    pid = _text(b.get("person_id")) or slug
+    tp = _third_party(b)
+    it = _item("person", slug, title=_safe(_trim(_text(b.get("headline")) or name, 100), scan) or name,
+               why=_safe(_text(b.get("why")) or "", scan) or "", stakes=stakes, urgency=0, at=at,
+               person={"id": pid, "name": name, "relationship": _text(b.get("relationship")) or "other"},
+               link={"kind": "person", "id": pid, "url": None},
+               actions=[_open("Open", f"/brief/{slug}"), _act(iid, "snooze", "Later", until="1h")])
+    it["person_key"] = key
+    it["job_count"] = _job_count(b)
+    it["third_party"] = _safe(tp, scan) if tp else None
+    it["_cards"] = job_cards(b)
+    return it
+
+
+def _person_items(briefs, scan, data_dir=None):
     out = []
-    for b in _brief_ranked(briefs):
-        key = str(b["person_key"])
-        slug = person_slug(key)
-        iid = f"person:{slug}"
-        if not _ITEM_ID.match(iid):
-            continue
-        name = b.get("display_name") or key
+    for b in _brief_ranked(briefs, data_dir=data_dir):
         try:
-            stakes = max(0.0, min(100.0, float(b.get("stakes_score") or 0)))
-        except (TypeError, ValueError):
-            stakes = 0.0
-        pid = b.get("person_id") or slug
-        it = _item("person", slug, title=_safe(_trim(b.get("headline") or name, 100), scan) or name,
-                   why=b.get("why") or "", stakes=stakes, urgency=0, at=b.get("refreshed_at"),
-                   person={"id": pid, "name": name, "relationship": b.get("relationship") or "other"},
-                   link={"kind": "person", "id": pid, "url": None},
-                   actions=[_open("Open", f"/brief/{slug}"), _act(iid, "snooze", "Later", until="1h")])
-        it["person_key"] = key
-        it["job_count"] = _job_count(b)
-        it["third_party"] = _third_party(b)
-        it["_cards"] = job_cards(b)
-        out.append(it)
+            it = _person_item(b, scan)
+        except Exception:  # noqa: BLE001 -- one malformed brief is dropped alone, never a failed tray
+            it = None
+        if it is not None:
+            out.append(it)
     return out
 
 
@@ -2173,7 +2215,7 @@ def _candidates(data_dir, agents, pending_cards, *, scan, now, replies_fn, tz, t
     items += _card_items(pending_cards, agents, now, scan, tz, gate_holds, hold_state_fn, ck, replies_fn, data_dir,
                          card_reads)
     items += list(extra_items or [])          # step 2: meeting / obligation / backlog items, same shape
-    items += _person_items(briefs, scan)      # v1.6: one row per person, the top PERSON_ROWS by stakes
+    items += _person_items(briefs, scan, data_dir)   # v1.6: one row per person, the top PERSON_ROWS by stakes
     return items, ret, last
 
 
@@ -2181,7 +2223,8 @@ def _visible(data_dir, agents, pending_cards, *, scan, now, replies_fn, tz, writ
              hold_state_fn, extra_items, tz_label="", card_reads=True, briefs=None, fold_jobs=True):
     """(every item not hidden by an act, open return, last look, acts): the tray before scope and ranking.
     `fold_jobs` (Home, where the person rows show): a card that is one of a person row's jobs is never a card item
-    (v1.6), whatever act that row carries, so a snoozed person row never lets its cards out one by one."""
+    (v1.6) while that row is served or snoozed, so a snoozed person row never lets its cards out one by one; a row
+    hidden for good folds nothing."""
     items, ret, last = _candidates(data_dir, agents, pending_cards, scan=scan, now=now, replies_fn=replies_fn, tz=tz,
                                    tz_label=tz_label, write=write, min_away=min_away, gate_holds=gate_holds,
                                    hold_state_fn=hold_state_fn, extra_items=extra_items, card_reads=card_reads,
@@ -2191,7 +2234,10 @@ def _visible(data_dir, agents, pending_cards, *, scan, now, replies_fn, tz, writ
     ref = since if since is not None else last   # "new": since the return opened, else since the last look
     folded = set()
     for it in items:
-        if fold_jobs and it["type"] == "person":
+        # Only under a row the tray serves or has snoozed: a row hidden for good (an act stored before person rows
+        # took snooze only, or any later path) never swallows its person's cards (review #1033 r1).
+        act = acts.get(it["id"])
+        if fold_jobs and it["type"] == "person" and not (isinstance(act, dict) and act.get("action") in HIDING_ACTIONS):
             folded |= it.get("_cards") or set()
     if folded:
         items = [it for it in items if not (it["type"] == "card" and (it.get("refs") or {}).get("card_id") in folded)]
@@ -2246,7 +2292,8 @@ def tray(data_dir, agents, pending_cards, *, scan, now=None, agent=None, replies
     items, ret, last, acts = _visible(data_dir, agents, pending_cards, scan=scan, now=now, replies_fn=replies_fn, tz=tz,
                                       write=write, min_away=min_away, gate_holds=gate_holds,
                                       hold_state_fn=hold_state_fn, extra_items=extra_items, tz_label=tz_label,
-                                      card_reads=card_reads, briefs=briefs, fold_jobs=not agent)
+                                      card_reads=card_reads, briefs=None if agent else briefs,   # rows are Home's
+                                      fold_jobs=not agent)
     scope = seat_root(agent) if agent else None
     if scope is not None:
         items = [it for it in items if it.get("agent") == scope or _hard(it)]

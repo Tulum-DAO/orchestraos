@@ -51,6 +51,10 @@ test('a malformed job_id or prep_done is served as null', () => {
   }
   for (const bad of ['', '   ', 'x'.repeat(301), 7, ['a']]) assert.equal(servedPrepDone(bad), null, String(bad));
   assert.equal(servedPrepDone('  two\n lines  '), 'two lines');
+  // invisible format, control and separator characters are refused (cardLink's CONTROL set), as in card_job.py
+  for (const bad of ['a\u202eb', 'a\u200bb', 'a\ufeffb', 'a\u001cb', 'a\u0085b', 'a\u2028b', 'a\u0000b']) {
+    assert.equal(servedPrepDone(bad), null, JSON.stringify(bad));
+  }
   assert.equal(servedPrepDone('é'.repeat(300)), 'é'.repeat(300));       // code points, as Python counts
   const out = normalizeCanonical(row({ job_id: '../x' as any, prep_done: 'x'.repeat(400) }));
   assert.equal(out.job_id, null);

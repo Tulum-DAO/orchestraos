@@ -5,23 +5,30 @@
  * served as null.
  *
  *   job_id     "job_" + 1..64 of [A-Za-z0-9_-] (intake-dev / postcall-dev: "job_" + sha1(...)[:12])
- *   prep_done  the "already done" summary: one line (whitespace runs collapsed), 1..300 characters
+ *   prep_done  the "already done" summary: one line (whitespace runs collapsed), 1..300 characters, and no control,
+ *              invisible format (e.g. a right-to-left override) or line/paragraph separator character: cardLink's
+ *              CONTROL set, the ASCII whitespace \t \n \v \f \r aside (those collapse to one space).
+ *
+ * Whitespace: JS's \s and Python's str.split() differ (Python splits on \x1c-\x1f and \x85, JS on \ufeff). Every one
+ * of those is Cc or Cf, refused before collapsing here and in scripts/card_job.py, so both sides give the same
+ * answer for every input.
  */
+import { CONTROL } from './cardLink.js';
+
 const JOB_ID = /^job_[A-Za-z0-9_-]{1,64}$/;
 const PREP_DONE_MAX = 300;
-// eslint-disable-next-line no-control-regex
-const CONTROL = /[\u0000-\u001f\u007f\u2028\u2029]/;
+const ASCII_SPACE = /[\t\n\v\f\r]/g;
 
 export function servedJobId(v: unknown): string | null {
   return typeof v === 'string' && JOB_ID.test(v) ? v : null;
 }
 
 export function servedPrepDone(v: unknown): string | null {
-  if (typeof v !== 'string') return null;
-  // Python's str.split() whitespace, then one space between words
+  if (typeof v !== 'string' || CONTROL.test(v.replace(ASCII_SPACE, ' '))) return null;
+  // one space between words (the whitespace sets differ only on characters refused above)
   const t = v.split(/\s+/u).filter(Boolean).join(' ');
   // lengths in code points, as Python's len() counts them
-  if (!t || [...t].length > PREP_DONE_MAX || CONTROL.test(t)) return null;
+  if (!t || [...t].length > PREP_DONE_MAX) return null;
   return t;
 }
 

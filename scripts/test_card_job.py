@@ -59,6 +59,14 @@ def test_a_bad_job_id_or_prep_done_is_refused(job, done, why):
         card_job.from_args(job, done)
 
 
+@pytest.mark.parametrize("bad", ["a\u202eb", "a\u200bb", "a\ufeffb", "a\x1cb", "a\x85b", "a\u2028b", "a\x00b"])
+def test_invisible_format_control_and_separator_characters_are_refused(bad):
+    """As api/src/lib/cardJob.ts (cardLink's CONTROL set): str.split() and JS's \\s differ only on such characters."""
+    assert card_job.served_prep_done(bad) is None
+    with pytest.raises(card_job.JobError):
+        card_job.from_args(JOB, bad)
+
+
 def test_a_stored_value_that_fails_is_served_as_null():
     assert card_job.row_job({"evidence": json.dumps({"job_id": JOB, "prep_done": DONE})}) == (JOB, DONE)
     assert card_job.row_job({"evidence": {"job_id": "nope", "prep_done": "x" * 301}}) == (None, None)

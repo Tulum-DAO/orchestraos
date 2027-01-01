@@ -13,10 +13,16 @@ A stored value that fails the rules below is served as null, never as it was wri
 """
 import json
 import re
+import unicodedata
 
 JOB_ID = re.compile(r"job_[A-Za-z0-9_-]{1,64}")
 PREP_DONE_MAX = 300
-_CONTROL = re.compile(r"[\x00-\x1f\x7f\u2028\u2029]")
+_ASCII_SPACE = "\t\n\v\f\r"
+_REFUSED = ("Cc", "Cf", "Zl", "Zp")   # control, invisible format (a right-to-left override), line/paragraph separators
+
+
+def _refused(ch):
+    return ch not in _ASCII_SPACE and unicodedata.category(ch) in _REFUSED
 
 
 class JobError(ValueError):
@@ -29,11 +35,13 @@ def served_job_id(v):
 
 
 def served_prep_done(v):
-    """A stored prep_done as served: one line (whitespace runs collapsed), 1..PREP_DONE_MAX characters, else None."""
-    if not isinstance(v, str):
+    """A stored prep_done as served: one line (whitespace runs collapsed), 1..PREP_DONE_MAX characters, else None.
+    Any control, invisible format or line/paragraph separator character (the ASCII whitespace aside) refuses it, as
+    api/src/lib/cardJob.ts does: str.split() and JS's \\s differ only on such characters, so both sides agree."""
+    if not isinstance(v, str) or any(_refused(ch) for ch in v):
         return None
     t = " ".join(v.split())
-    if not t or len(t) > PREP_DONE_MAX or _CONTROL.search(t):
+    if not t or len(t) > PREP_DONE_MAX:
         return None
     return t
 

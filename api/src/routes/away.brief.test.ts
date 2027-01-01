@@ -85,9 +85,22 @@ test('a bad key never reaches the gateway', async () => {
   }
 });
 
-test('an act on a person id is forwarded', async () => {
+test('a snooze on a person id is forwarded', async () => {
   const deps = makeDeps();
-  const r = await req(deps, 'POST', '/api/away/tray/act', { item_id: 'person:pat-example', action: 'dismiss' });
+  const r = await req(deps, 'POST', '/api/away/tray/act', { item_id: 'person:pat-example', action: 'snooze', until: '1h' });
   assert.equal(r.status, 200);
-  assert.deepEqual(JSON.parse(String(deps.calls[0].init.body)), { item_id: 'person:pat-example', action: 'dismiss' });
+  assert.deepEqual(JSON.parse(String(deps.calls[0].init.body)),
+    { item_id: 'person:pat-example', action: 'snooze', until: '1h' });
+});
+
+test('every other act on a person id is refused without calling the gateway (open + snooze only)', async () => {
+  for (const action of ['dismiss', 'done', 'less_like_this', 'accept_offer']) {
+    const deps = makeDeps();
+    const r = await req(deps, 'POST', '/api/away/tray/act', { item_id: 'person:pat-example', action });
+    assert.equal(r.status, 400, action);
+    assert.equal(r.json.error, 'a person row takes snooze only');
+    assert.equal(deps.calls.length, 0, action);
+  }
+  const deps = makeDeps();        // other types keep every act
+  assert.equal((await req(deps, 'POST', '/api/away/tray/act', { item_id: 'card:apr_1', action: 'dismiss' })).status, 200);
 });

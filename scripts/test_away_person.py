@@ -14,6 +14,7 @@ accountability.briefs is intake-dev's (PR #1024), not on main: every test hands 
 they pass with or without it. Synthetic people only.
 """
 import copy
+import json
 import re
 import sys
 import types
@@ -27,6 +28,13 @@ import away as A  # noqa: E402
 from test_away import AWAY, C_NOW, _card_row, _fold, _ids, _it, _stuck_row, data, no_secrets  # noqa: E402,F401
 import scripts.watch_gateway as G  # noqa: E402
 from test_away_gateway import _call, _stuck_card, box  # noqa: E402,F401
+
+
+@pytest.fixture(autouse=True)
+def _fresh_ranked_cache():
+    A.ranked_cache_clear()
+    yield
+    A.ranked_cache_clear()
 
 
 def _key(spelling):
@@ -191,17 +199,39 @@ def test_a_person_row_counts_toward_the_per_person_cap(data):
 
 # ---- P3 -----------------------------------------------------------------------------------------------------------
 
-@pytest.mark.parametrize("action,state", [("dismiss", "dismissed"), ("done", "done"), ("snooze", "snoozed")])
-def test_acts_work_on_person_ids(data, action, state):
+def test_a_person_row_takes_snooze(data):
     fb = FakeBriefs(PEOPLE)
     present = A.item_ids(data, AGENTS, [], scan=no_secrets, now=C_NOW, min_away=AWAY, briefs=fb)
     assert {"person:dana-sample", "person:pat-example", "person:kim-fixture"} <= present
-    got = A.record_act(data, "person:pat-example", action, now=C_NOW, present=present,
-                       until="1h" if action == "snooze" else None)
-    assert got["state"] == state
+    got = A.record_act(data, "person:pat-example", "snooze", until="1h", now=C_NOW, present=present)
+    assert got["state"] == "snoozed"
     assert "person:pat-example" not in _ids(_tray(data, briefs=fb))
+    assert "person:pat-example" in _ids(_tray(data, briefs=fb, now=C_NOW + 7200))      # back when the snooze ends
     # one not in the top 3 is gone (nothing stored), as any item that left the tray
-    assert A.record_act(data, "person:ash-demo", "dismiss", now=C_NOW, present=present)["state"] == "gone"
+    assert A.record_act(data, "person:ash-demo", "snooze", until="1h", now=C_NOW, present=present)["state"] == "gone"
+
+
+@pytest.mark.parametrize("action", ["dismiss", "done", "less_like_this", "accept_offer"])
+def test_a_person_row_refuses_every_act_but_snooze(data, action):
+    """review #1033 r1: the id never changes, so a hiding act would hide that person (and the job cards folded under
+    the row) from Home for good. The contract offers open + snooze only."""
+    fb = FakeBriefs(PEOPLE)
+    present = A.item_ids(data, AGENTS, [], scan=no_secrets, now=C_NOW, min_away=AWAY, briefs=fb)
+    with pytest.raises(ValueError, match="snooze only"):
+        A.record_act(data, "person:pat-example", action, now=C_NOW, present=present)
+    assert not (data / "state" / "away-tray-acts.json").exists()
+    assert "person:pat-example" in _ids(_tray(data, briefs=fb))
+
+
+def test_a_person_row_hidden_for_good_folds_none_of_its_cards(data):
+    """An act that hides the row for good (stored before the snooze-only rule, or by any later path) never swallows
+    the person's cards: they are card items again."""
+    pat = _brief("pat example", 44.0, cards=["apr_j1"])
+    fb = FakeBriefs([pat])
+    (data / "state" / "away-tray-acts.json").write_text(json.dumps(
+        {"person:pat-example": {"action": "dismiss", "state": "dismissed", "at": A.iso(C_NOW - 60), "device": None}}))
+    t = _tray(data, [_stuck_row("apr_j1")], briefs=fb)
+    assert _ids(t) == ["card:apr_j1"]
 
 
 def test_a_person_id_is_a_known_item_type():
@@ -264,7 +294,11 @@ def test_the_gateway_tray_serves_person_rows_and_takes_acts_on_them(box, monkeyp
     assert f"card:{rid}" in [i["id"] for i in t["items"]]
     status, got = _call(box, "POST", "/away/tray/act", token="dev",
                         body={"item_id": "person:pat-example", "action": "dismiss"})
-    assert status == 200 and got == {"ok": True, "item_id": "person:pat-example", "state": "dismissed"}
+    assert status == 400 and "snooze only" in got["error"]
+    assert not (box["data"] / "state" / "away-tray-acts.json").exists()
+    status, got = _call(box, "POST", "/away/tray/act", token="dev",
+                        body={"item_id": "person:pat-example", "action": "snooze", "until": "1h"})
+    assert status == 200 and got["state"] == "snoozed"
     for token in ("dev", "fleet"):
         assert "person:pat-example" not in [i["id"] for i in _call(box, "GET", "/away/tray", token=token)[1]["items"]]
 
@@ -280,13 +314,33 @@ def test_a_missing_briefs_module_is_the_v15_tray_and_brief_is_404(box, monkeypat
     rid = _stuck_card()
     base = _call(box, "GET", "/away/tray")[1]
     monkeypatch.setenv("ORCHESTRA_TRAY_BRIEFS", "1")
-    monkeypatch.setitem(sys.modules, "accountability.briefs", None)         # `from accountability import briefs` fails
+    _briefs_missing(monkeypatch)
     assert G._tray_briefs() is None
     got = _call(box, "GET", "/away/tray")[1]
     assert [i["id"] for i in got["items"]] == [i["id"] for i in base["items"]] == [f"card:{rid}"]
     status, body = _call(box, "GET", "/brief/pat-example")
     assert status == 404 and body == {"ok": False, "error": "person briefs are not available"}
     assert _call(box, "POST", "/brief/pat-example/seen")[0] == 404
+
+
+def _briefs_missing(monkeypatch):
+    """`from accountability import briefs` fails, as on main before #1024, even when a real or fake briefs was imported
+    earlier in the session: the package attribute goes too (review #1033 r1), and the sys.modules entry is None."""
+    import accountability
+    monkeypatch.delattr(accountability, "briefs", raising=False)
+    monkeypatch.setitem(sys.modules, "accountability.briefs", None)
+
+
+def test_the_missing_module_holds_after_a_briefs_was_imported_first(box, monkeypatch):
+    fake = types.ModuleType("accountability.briefs")
+    fake.ranked, fake.get, fake.seen = (lambda limit=3: []), (lambda key: None), (lambda key: None)
+    import accountability
+    monkeypatch.setattr(accountability, "briefs", fake, raising=False)      # as after an import of the real one
+    monkeypatch.setitem(sys.modules, "accountability.briefs", fake)
+    monkeypatch.setenv("ORCHESTRA_TRAY_BRIEFS", "1")
+    assert G._tray_briefs() is fake
+    _briefs_missing(monkeypatch)
+    assert G._tray_briefs() is None
 
 
 def test_a_briefs_module_is_used_only_with_ranked_get_and_seen_and_never_under_tests_by_default(box, monkeypatch):
@@ -308,3 +362,81 @@ def test_a_briefs_that_raises_is_the_v15_tray_and_brief_is_404(box, monkeypatch)
     assert [i["id"] for i in _call(box, "GET", "/away/tray")[1]["items"]] == [f"card:{rid}"]
     assert _call(box, "GET", "/brief/pat-example")[0] == 404
     assert _call(box, "POST", "/brief/pat-example/seen")[0] == 404
+
+
+# ---- review #1033 r1: malformed briefs, the ranked cache, the secret scan -------------------------------------------
+
+class CountingBriefs(FakeBriefs):
+    def __init__(self, briefs):
+        super().__init__(briefs)
+        self.ranked_calls = 0
+
+    def ranked(self, limit=3):
+        self.ranked_calls += 1
+        return super().ranked(limit)
+
+
+def test_a_malformed_brief_is_dropped_alone_and_never_fails_the_tray(data):
+    good = _brief("pat example", 44.0, cards=["apr_j1"])
+    bad_cards = dict(_brief("dana sample", 50.0), card_ids=[["not", "hashable"], {"x": 1}, "apr_j2"])
+    bad_at = dict(_brief("kim fixture", 38.0), refreshed_at="yesterday", counts="many", headline=7)
+    bad_jobs = dict(_brief("lee placeholder", 31.0), jobs=5)
+    fb = FakeBriefs([good, bad_cards, bad_at, bad_jobs])
+    A.record_look(data, "foreground", now=C_NOW - 100)       # a last look: "new" compares each row's time with it
+    t = _tray(data, [_stuck_row("apr_j1"), _stuck_row("apr_j2")], briefs=fb)
+    rows = {r["id"]: r for r in _people(t)}
+    assert rows["person:kim-fixture"]["new"] is False and rows["person:pat-example"]["new"] is False
+    assert set(rows) == {"person:dana-sample", "person:pat-example", "person:kim-fixture"}
+    assert rows["person:kim-fixture"]["title"] == "Kim Fixture" and rows["person:kim-fixture"]["job_count"] == 0
+    assert "card:apr_j1" not in _ids(t) and "card:apr_j2" not in _ids(t)          # strings in card_ids still fold
+    fb2 = FakeBriefs([good, bad_jobs])
+    fb2.briefs["lee placeholder"]["stakes_score"] = 99.0
+    t = _tray(data, [_stuck_row("apr_j1")], briefs=fb2)
+    assert [r["id"] for r in _people(t)] == ["person:pat-example"]                # the bad one alone is dropped
+
+
+def test_a_malformed_brief_through_the_gateway_is_a_200(box, monkeypatch):
+    _with(monkeypatch, FakeBriefs([dict(_brief("pat example", 44.0), card_ids=[[1]], refreshed_at={}, jobs="x",
+                                        counts=None, person_key="pat example")]))
+    status, t = _call(box, "GET", "/away/tray")
+    assert status == 200 and t["ok"]
+
+
+def test_a_chat_scoped_build_never_reads_the_register(data):
+    fb = CountingBriefs(PEOPLE)
+    _tray(data, [_stuck_row("apr_j1", agent="dev")], briefs=fb, agent="dev")
+    assert fb.ranked_calls == 0
+
+
+def test_ranked_is_read_once_per_window_and_the_peek_agrees_with_a_real_read(data, monkeypatch):
+    fb = CountingBriefs([_brief("pat example", 44.0, cards=["apr_j1"])])
+    cards = [_stuck_row("apr_j1"), _stuck_row("apr_x")]
+    real = _tray(data, cards, briefs=fb)
+    peek = _tray(data, cards, briefs=fb, card_reads=False)
+    A.item_ids(data, AGENTS, cards, scan=no_secrets, now=C_NOW, min_away=AWAY, briefs=fb)
+    A.person_items(data, AGENTS, cards, "pat-example", scan=no_secrets, now=C_NOW, min_away=AWAY, briefs=fb)
+    assert fb.ranked_calls == 1 and A.fingerprint(real) == A.fingerprint(peek) and _ids(real) == _ids(peek)
+    t = [A.RANKED_CACHE_S + 100.0]
+    monkeypatch.setattr(A.time, "monotonic", lambda: t[0] + 1e6)
+    _tray(data, cards, briefs=fb)
+    assert fb.ranked_calls == 2                                                    # the window passed: read again
+
+
+def test_post_seen_clears_the_ranked_cache(box, monkeypatch):
+    fb = _with(monkeypatch, CountingBriefs(PEOPLE))
+    _call(box, "GET", "/away/tray")
+    _call(box, "GET", "/away/tray")
+    assert fb.ranked_calls == 1
+    _call(box, "POST", "/brief/pat-example/seen")
+    _call(box, "GET", "/away/tray")
+    assert fb.ranked_calls == 2
+
+
+def test_every_person_row_text_goes_through_the_secret_scan(data):
+    b = _brief("pat example", 44.0, cards=[None], third="someone sk-SECRET mentioned")
+    b.update(why="client · token sk-SECRET", display_name="Pat sk-SECRET", headline="sk-SECRET headline")
+    flag = lambda raw: "secret" if b"sk-SECRET" in raw else None   # noqa: E731
+    row = _people(A.tray(data, AGENTS, [], scan=flag, now=C_NOW, min_away=AWAY, briefs=FakeBriefs([b])))[0]
+    blob = json.dumps(row)
+    assert "sk-SECRET" not in blob
+    assert row["person"]["name"] == "pat example" and row["why"] == "" and row["third_party"] is None
