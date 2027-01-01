@@ -313,3 +313,11 @@ def test_a_card_is_retired_once_whichever_path_asks(led, world, monkeypatch):
     pipeline._retire_once(led, "retire-event:obl_w", "apr_other", "The meeting time has passed.")
     assert sorted(e["effect_id"] for e in led.effects() if e["kind"] == "retire") == \
         ["retire-event:obl_w", "retire-overdue:apr_x"]
+
+
+def test_an_unreadable_card_store_never_drops_a_moot_row(led, world, monkeypatch):
+    oid, apr = _seen_overdue(led, world, monkeypatch)
+    world.answers[apr] = ("missing", None)            # the approvals store could not be read this sweep
+    for n in range(1, 3):
+        pipeline.file_register(led, world, now=LATER + n * (3 * DAY + 60))
+    assert acct.get(oid, path=world.register_path)["status"] == "offered"

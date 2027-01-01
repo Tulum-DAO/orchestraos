@@ -1219,14 +1219,19 @@ def _remind_quietly(ledger, adapter, acct, reg, row, now, tz):
         _retire_once(ledger, f"retire-overdue:{cid}", cid, "Its date has passed.")
         return
     elif row["status"] == "offered":
-        acct.mark_dropped(oid, path=reg)
-        return
+        if status in _CARD_GONE:
+            acct.mark_dropped(oid, path=reg)
+        return                  # "missing" (an unreadable store) or anything else unknown: hold, never drop
     else:
         _track_only_you(acct, reg, oid, now)
         acct.mark_reminded(oid, now, path=reg)
         reason = "Tracked on the person's brief."
     if status == "pending":
         _retire_once(ledger, f"retire-overdue:{cid}", cid, reason)
+
+
+# Card states that can never be answered again: a moot row on one drops. Anything else (missing) holds.
+_CARD_GONE = ("retired", "expired", "discarded", "resolved_elsewhere")
 
 
 def _past(r, today):
