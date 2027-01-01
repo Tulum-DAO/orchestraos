@@ -251,3 +251,114 @@ def test_the_pre_push_hook_says_so_when_the_scanner_is_absent(repo, env):
     head = commit(repo, "b.py", "# Sloane Pemberton\n")
     p = _hook(repo, env, head, base)
     assert p.returncode == 0 and "skipping the real-name scan" in p.stderr, p.stderr
+
+
+def test_a_name_added_then_removed_inside_one_push_still_blocks(repo, env):
+    """grok #1050 r1: the tip no longer carries it, but the commit that added it is still sent."""
+    base = git(repo, "rev-parse", "HEAD")
+    commit(repo, "b.py", "# call Hollis Fairbanks\n", msg="add")
+    p = repo / "b.py"
+    p.write_text("# call someone\n")
+    git(repo, "add", "b.py")
+    git(repo, "commit", "-qm", "remove")
+    head = git(repo, "rev-parse", "HEAD")
+    rc, err = scan(repo, env, "--range", base, head)
+    assert rc == 1 and "hollis fairbanks" in err, err
+    rc, err = scan(repo, env, "--pre-push", stdin=f"refs/heads/x {head} refs/heads/x {base}\n")
+    assert rc == 1, err
+
+
+def test_a_merge_of_the_base_brings_no_false_hit(repo, env):
+    """A line already on the base (merged in from main) is never a hit of the push."""
+    git(repo, "switch", "-qc", "feature")
+    old = commit(repo, "c.py", "z = 1\n")                                     # the branch as the remote has it
+    git(repo, "switch", "-q", "main")
+    commit(repo, "a.py", "# Harper Lindqvist\n", msg="main carries it: Rowan Thornbury")
+    git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+    main = git(repo, "rev-parse", "HEAD")
+    git(repo, "switch", "-q", "feature")
+    git(repo, "merge", "-q", "--no-edit", "main")
+    head = commit(repo, "c.py", "w = 2\n")
+    rc, err = scan(repo, env, "--pre-push", stdin=f"refs/heads/feature {head} refs/heads/feature {ZERO}\n")
+    assert rc == 0, err
+    # an existing branch: main's commit (its message names someone) comes in through the merge, but is on a remote
+    rc, err = scan(repo, env, "--pre-push", stdin=f"refs/heads/feature {head} refs/heads/feature {old}\n")
+    assert rc == 0, err
+    assert main
+
+
+
+def test_a_name_in_a_binary_or_nul_file_still_blocks(repo, env):
+    """r1 M1: git would print "Binary files differ"; the scan diffs it as text."""
+    base = git(repo, "rev-parse", "HEAD")
+    (repo / "blob.dat").write_bytes(b"\x00\x01header\ncall sloane pemberton\n")
+    (repo / ".gitattributes").write_text("*.txt -diff\n")
+    (repo / "notes.txt").write_text("ask hollis fairbanks\n")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-qm", "blobs")
+    rc, err = scan(repo, env, "--range", base, git(repo, "rev-parse", "HEAD"))
+    assert rc == 1 and "blob.dat" in err and "notes.txt" in err, err
+
+
+def test_an_added_line_that_looks_like_a_header_is_still_scanned(repo, env):
+    """r1 M2: content "++ x" shows as "+++ x" in the diff; it is a line, not a file header."""
+    base = git(repo, "rev-parse", "HEAD")
+    head = commit(repo, "b.md", "++ /dev/null\nharper lindqvist\n++ b/other.md\nrowan thornbury\n")
+    rc, err = scan(repo, env, "--range", base, head)
+    assert rc == 1 and "b.md:2: harper lindqvist" in err and "b.md:4: rowan thornbury" in err, err
+
+
+def test_a_present_but_unreadable_source_refuses_and_an_absent_one_passes(repo, env, tmp_path):
+    """r1 M3: absent (a public clone) passes with a note; present but unreadable refuses, naming the source."""
+    e = dict(env)
+    e.pop("NAME_SCAN_NAMES_FILE")
+    base = git(repo, "rev-parse", "HEAD")
+    head = commit(repo, "b.py", "x = 2\n")
+    rc, err = scan(repo, e, "--range", base, head)
+    assert rc == 0 and "no private name source" in err, err
+    bad = tmp_path / "corrupt.db"
+    bad.write_bytes(b"this is not a sqlite database at all" * 100)
+    rc, err = scan(repo, dict(e, NAME_SCAN_REGISTER_DB=str(bad)), "--range", base, head)
+    assert rc == 1 and "register" in err and "could not be read" in err, err
+
+
+def test_the_people_api_answering_an_error_refuses_and_a_dead_port_passes(repo, env):
+    import http.server
+    import threading
+    class H(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(500)
+            self.end_headers()
+        def log_message(self, *a):
+            pass
+    srv = http.server.HTTPServer(("127.0.0.1", 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        e = dict(env)
+        e.pop("NAME_SCAN_NAMES_FILE")
+        base = git(repo, "rev-parse", "HEAD")
+        head = commit(repo, "b.py", "x = 2\n")
+        rc, err = scan(repo, dict(e, NAME_SCAN_PEOPLE_URL=f"http://127.0.0.1:{srv.server_port}/api/people"),
+                       "--range", base, head)
+        assert rc == 1 and "people API (HTTP 500)" in err, err
+    finally:
+        srv.shutdown()
+        srv.server_close()
+    rc, err = scan(repo, dict(e, NAME_SCAN_PEOPLE_URL=f"http://127.0.0.1:{srv.server_port}/api/people"),
+                   "--range", base, head)
+    assert rc == 0, err
+
+
+def test_the_baseline_is_local_and_written_private(repo, env, tmp_path):
+    """r1 H1: never in the repo; the default lives under ORCHESTRA_DIR/config, mode 0600."""
+    commit(repo, "a.py", "# Harper Lindqvist\n")
+    bl = Path(env["ORCHESTRA_DIR"]) / "config" / "name-scan.baseline"
+    p = subprocess.run([sys.executable, str(SCANNER), "--all-files", "--write-baseline"], cwd=repo, env=env,
+                       capture_output=True, text=True, timeout=60)
+    assert p.returncode == 0 and bl.exists(), p.stderr
+    assert oct(bl.stat().st_mode & 0o777) == "0o600"
+    assert "harper" not in bl.read_text().lower()
+    p = subprocess.run([sys.executable, str(SCANNER), "--all-files"], cwd=repo, env=env,
+                       capture_output=True, text=True, timeout=60)
+    assert p.returncode == 0, p.stderr
+    assert not (ROOT / "scripts" / "real_names_baseline.txt").exists()

@@ -26,9 +26,12 @@ WHAT DOES NOT BLOCK.
   - scripts/real_names.allow: common words that happen to be someone's name. NON-PERSON tokens only
     (it is public). A person-shaped false positive goes in the LOCAL allow file instead:
     <ORCHESTRA_DIR>/config/name-scan.allow (or NAME_SCAN_LOCAL_ALLOW).
-  - scripts/real_names_baseline.txt: accepted pre-existing hits, one sha256(path + "\\0" + token)
-    per line. It never stores a name. A baselined token in that file passes; the same token in a
-    new file, or a new token anywhere, blocks.
+  - the LOCAL baseline <ORCHESTRA_DIR>/config/name-scan.baseline (NAME_SCAN_BASELINE, or --baseline): accepted
+    pre-existing hits, one sha256(path + "\\0" + token) per line. Never in the repo: a hash of a public path and a
+    word of that public file is reversible, so a published baseline would say which public words are contacts.
+    A baselined token in that file passes; the same token in a new file, or a new token anywhere, blocks.
+A source that is present but cannot be read (a locked or corrupt store, the people API answering an error) REFUSES
+the push, naming the source; only an absent source passes.
 
 Usage:
   scan_real_names.py --pre-push            refs on stdin, as git hands them to a pre-push hook
@@ -47,12 +50,16 @@ import sqlite3
 import subprocess
 import sys
 import unicodedata
+import urllib.error
 import urllib.request
 from typing import Dict, Iterable, List, Optional, Set, Tuple
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ALLOW_FILE = os.path.join(HERE, "real_names.allow")
-BASELINE_FILE = os.path.join(HERE, "real_names_baseline.txt")
+def _baseline_default() -> str:
+    """LOCAL, never in the repo: an unsalted hash of (public path, token) is reversible by hashing every word run of
+    that public file, so a published baseline would mark which public words are the owner's contacts (#1050 r1)."""
+    return os.environ.get("NAME_SCAN_BASELINE") or os.path.join(_orch_dir(), "config", "name-scan.baseline")
 ZERO = "0" * 40
 PLACEHOLDER = re.compile(r"^(someone|unknown|speaker|you|me|owner|operator)\b")
 MAX_WORDS = 4
@@ -76,7 +83,12 @@ def _src(env: str, fallback: str) -> str:
     return fallback if v is None else v
 
 
-def _ro(db: str) -> Optional[sqlite3.Connection]:
+class SourceError(Exception):
+    """A name source that is present on this machine but cannot be read: the scan refuses rather than pass blind."""
+
+
+def _ro(db: str, label: str = "source") -> Optional[sqlite3.Connection]:
+    """None when the source is off or absent (a public clone); SourceError when it exists but cannot be read."""
     if not db or db == "off" or not os.path.isfile(os.path.expanduser(db)):
         return None
     try:
@@ -84,8 +96,8 @@ def _ro(db: str) -> Optional[sqlite3.Connection]:
         con.execute("PRAGMA query_only=1")
         con.execute("SELECT 1 FROM sqlite_master LIMIT 1")
         return con
-    except sqlite3.Error:
-        return None
+    except sqlite3.Error as e:
+        raise SourceError(f"{label} ({type(e).__name__})") from None
 
 
 def _column(con: sqlite3.Connection, q: str) -> List:
@@ -109,7 +121,7 @@ def live_names() -> Tuple[Set[str], List[str]]:
     used: List[str] = []
     reg = _src("NAME_SCAN_REGISTER_DB", os.environ.get("ACCOUNTABILITY_DB")
                or "~/.orchestra/state/accountability/obligations.db")
-    con = _ro(reg)
+    con = _ro(reg, "register")
     if con is not None:
         used.append("register")
         for q in ("SELECT DISTINCT person FROM obligations", "SELECT DISTINCT person_key FROM obligations",
@@ -119,7 +131,7 @@ def live_names() -> Tuple[Set[str], List[str]]:
         con.close()
     contacts = _src("NAME_SCAN_CONTACTS_DB", os.environ.get("ARTURO_MESSAGES_STORE")
                     or os.path.join(_orch_dir(), "state", "message-intake", "intake-store.db"))
-    con = _ro(contacts)
+    con = _ro(contacts, "contacts")
     if con is not None:
         used.append("contacts")
         for name, aliases in _column(con, "SELECT name, aliases FROM contacts"):
@@ -133,6 +145,13 @@ def live_names() -> Tuple[Set[str], List[str]]:
         try:
             with urllib.request.urlopen(url, timeout=5) as r:
                 d = json.load(r)
+        except urllib.error.HTTPError as e:           # the API answered and refused: present, unreadable
+            raise SourceError(f"people API (HTTP {e.code})") from None
+        except (urllib.error.URLError, OSError):      # nothing listening: an install without the API
+            d = None
+        except ValueError:
+            raise SourceError("people API (not JSON)") from None
+        if d is not None:
             people = d.get("people", []) if isinstance(d, dict) else d
             got = 0
             for p in people if isinstance(people, list) else []:
@@ -143,8 +162,6 @@ def live_names() -> Tuple[Set[str], List[str]]:
                     names |= {a for a in (p.get("aliases") or []) if isinstance(a, str)}
             if got:
                 used.append("people")
-        except Exception:
-            pass
     return {n for n in names if n and n.strip()}, used
 
 
@@ -239,37 +256,65 @@ def default_base() -> str:
     return ""
 
 
-def added_lines(base: str, head: str) -> List[Tuple[str, int, str]]:
-    """(path, new line number, text) for every line the range adds."""
+def _diff_added(a: str, b: str) -> List[Tuple[str, int, str]]:
+    """(path, new line number, text) for every line b adds over a."""
     out: List[Tuple[str, int, str]] = []
-    if not base:                                  # no base at all: everything in HEAD is added
-        base = git("hash-object", "-t", "tree", "/dev/null").strip()
-    diff = git("diff", "--unified=0", "--no-color", "--no-ext-diff", "--no-renames", base, head)
-    path, ln = None, 0
+    # --text --no-textconv: a NUL byte, UTF-16 or a .gitattributes binary/-diff file is diffed as text, never skipped
+    diff = git("diff", "--text", "--no-textconv", "--unified=0", "--no-color", "--no-ext-diff", "--no-renames", a, b)
+    path, ln, header = None, 0, False
     for l in diff.splitlines():
-        if l.startswith("+++ "):
+        if l.startswith("diff --git "):
+            header, path = True, None                 # file headers until the first @@ of this file
+        elif header and l.startswith("+++ "):
             p = l[4:]
             if p.startswith('"') and p.endswith('"'):
                 p = p[1:-1]
             path = None if p == "/dev/null" else (p[2:] if p.startswith("b/") else p)
         elif l.startswith("@@"):
+            header = False
             m = re.search(r"\+(\d+)", l)
             ln = int(m.group(1)) if m else 0
-        elif l.startswith("+") and path is not None:
-            out.append((path, ln, l[1:]))
+        elif not header and l.startswith("+") and path is not None:
+            out.append((path, ln, l[1:]))           # an added line reading "++ x" is content, not a header (r1 M2)
             ln += 1
     return out
 
 
+def pushed_commits(base: str, head: str) -> List[str]:
+    """The commits this push sends: reachable from head, not from the remote's old tip (base) nor from any remote ref,
+    so main merged into a branch brings none of main's commits (r1 M4) and a new branch needs no merge-base (r1 L1)."""
+    spec = [head, "--not", *([base] if base else []), "--remotes"]
+    return git("rev-list", *spec).split()
+
+
+def added_lines(base: str, head: str) -> List[Tuple[str, int, str]]:
+    """(path, new line number, text) for every line a pushed commit adds over its first parent. Each commit counts,
+    so a name added in one commit and removed in a later one of the same push still blocks: the commit is sent and the
+    name stays in the public history (grok #1050 r1). A merge counts against its first parent only for the lines
+    neither parent had (an evil merge's own lines); what it brings in from the other side was scanned as those
+    commits, or is already on a remote."""
+    empty = git("hash-object", "-t", "tree", "/dev/null").strip()
+    out: List[Tuple[str, int, str]] = []
+    seen: Set[Tuple[str, str]] = set()
+    for sha in pushed_commits(base, head):
+        parents = git("rev-list", "--parents", "-n", "1", sha).split()[1:]
+        got = _diff_added(parents[0] if parents else empty, sha)
+        if len(parents) > 1:                          # a merge: keep only lines no parent has (its own resolution)
+            theirs = set()
+            for p2 in parents[1:]:
+                theirs |= {(p, t) for p, _, t in _diff_added(parents[0], p2)}
+            got = [x for x in got if (x[0], x[2]) not in theirs]
+        for p, ln, t in got:
+            if (p, t) not in seen:
+                seen.add((p, t))
+                out.append((p, ln, t))
+    return out
+
+
 def commit_messages(base: str, head: str) -> List[Tuple[str, str]]:
-    spec = [f"{base}..{head}"] if base else [head, "--not", "--remotes"]
-    raw = git("log", "--format=%H%x00%B%x01", *spec)
     out = []
-    for chunk in raw.split("\x01"):
-        chunk = chunk.strip("\n")
-        if "\x00" in chunk:
-            sha, msg = chunk.split("\x00", 1)
-            out.append((sha.strip(), msg))
+    for sha in pushed_commits(base, head):
+        out.append((sha, git("log", "-1", "--format=%B", sha)))
     return out
 
 
@@ -328,14 +373,21 @@ def main(argv: Optional[List[str]] = None) -> int:
     g.add_argument("--range", nargs=2, metavar=("BASE", "HEAD"))
     g.add_argument("--all-files", action="store_true")
     ap.add_argument("--write-baseline", action="store_true", help="with --all-files: accept every current hit")
-    ap.add_argument("--baseline", default=BASELINE_FILE)
+    ap.add_argument("--baseline", default=None, help="default: <ORCHESTRA_DIR>/config/name-scan.baseline (LOCAL)")
     a = ap.parse_args(argv)
+    a.baseline = a.baseline or _baseline_default()
 
     names_file = os.environ.get("NAME_SCAN_NAMES_FILE")
     if names_file:
         names, used = set(_lines(names_file)), ["NAME_SCAN_NAMES_FILE"]
     else:
-        names, used = live_names()
+        try:
+            names, used = live_names()
+        except SourceError as e:
+            print(f"name scan: REFUSED: the {e} is present on this machine but could not be read, so the push cannot "
+                  "be checked. Fix the source and push again (git push --no-verify skips every pre-push check).",
+                  file=sys.stderr)
+            return 1
     if not names:
         print("name scan: no private name source readable (register, contacts, people API) - "
               "nothing to check against, passing", file=sys.stderr)
@@ -349,7 +401,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         hits, seen = scan(tracked_lines(), [], pats, baseline)
         if a.write_baseline:
             keys = sorted({baseline_key(p, t) for p, ts in seen.items() for t in ts})
-            with open(a.baseline, "w", encoding="utf-8") as f:
+            os.makedirs(os.path.dirname(os.path.abspath(a.baseline)), exist_ok=True)
+            with open(os.open(a.baseline, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", encoding="utf-8") as f:
                 f.write("# Accepted pre-existing real-name hits: sha256(path + NUL + lowercased token), never a name.\n"
                         "# Written by scripts/scan_real_names.py --all-files --write-baseline. Burn it down; never grow it\n"
                         "# to hide a new hit: rename the person to a fictional one instead.\n")
