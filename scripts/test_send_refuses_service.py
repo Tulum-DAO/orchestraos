@@ -1,6 +1,7 @@
-"""A send to a registry seat whose runtime is "service" (a proxy or daemon registered as a seat) is refused at the
-gateway's /agent-message with one plain line: nothing is typed into its pane and nothing is held. Every other seat
-goes on to the normal send path. Fakes only: no tmux, no store."""
+"""A send to a wordless service seat (runtime "service" with a declared port or pane probe and no inbox: a proxy or
+daemon registered as a seat) is refused at the gateway's /agent-message with one plain line: nothing is typed into
+its pane and nothing is held. Every other seat, a service with no probe included (it may read mail by its own
+doorbell), goes on to the normal send path. Fakes only: no tmux, no store."""
 import asyncio
 import importlib
 import json
@@ -25,9 +26,14 @@ def gw(tmp_path, monkeypatch):
         "bot-demo": {"runtime": "service", "machine": "external", "tmux_session": "bot-demo",
                      "contact": {"inbox": "bot-demo", "wake": "webhook"}},                  # reads fleet mail
         "hook-demo": {"runtime": "service", "tmux_session": "hook-demo", "contact": {"inbox": "hook-demo"}},
+        "mail-demo": {"runtime": "service", "machine": "vps", "status": "parked", "tmux_session": "mail-demo"},
         "ext-demo": {"runtime": "service", "machine": "external", "tmux_session": "ext-demo"},   # operated elsewhere
         "dev-demo": {"runtime": "claude", "tmux_session": "dev-demo"}}}))
     monkeypatch.setattr(G, "ORCH_DIR", tmp_path)
+    from scripts.identity_store import status_reconcile as SR
+    monkeypatch.setattr(SR, "SERVICE_PROBES", {"demo-svc": {"port": 7001}, "proxy-seat": {"port": 7002},
+                                               "daemon-svc": {"port": 7003}, "hook-demo": {"port": 7004},
+                                               "bot-demo": {"pane_process": True}})
     monkeypatch.setattr(G, "_authorized", lambda request: True)
     monkeypatch.setattr(G, "_protected_refusal", lambda request, session: None)
     monkeypatch.setattr(G, "_headless_seat_for", lambda session: None)
@@ -51,9 +57,9 @@ def _send(session, text="hello"):
 def test_a_service_seat_is_refused_and_nothing_is_typed(gw):
     status, body = _send("demo-svc")
     assert status == 409
-    assert body == {"ok": False, "delivered": False, "reason": "service_seat",
-                    "error": "This is a service, not an agent: it can't read messages.",
-                    "activity": "This is a service, not an agent: it can't read messages."}
+    line = "This is a service, not an agent: it can't read messages."
+    assert body == {"ok": False, "delivered": False, "reason": "service_seat", "error": line, "detail": line,
+                    "activity": line}
     assert gw == []
 
 
@@ -96,5 +102,13 @@ def test_the_map_is_rebuilt_only_when_the_registry_changes(gw, monkeypatch, tmp_
     assert calls == []
     reg = json.loads((tmp_path / "registry.json").read_text())
     reg["agents"]["demo-svc"]["runtime"] = "claude"
-    (tmp_path / "registry.json").write_text(json.dumps(reg) + " ")
+    (tmp_path / "registry.json").write_text(json.dumps(reg) + "    ")   # a different size (same inode, maybe same tick)
     assert G._service_seat_for("demo-svc") is None and len(calls) == 1
+
+
+def test_a_service_with_no_declared_probe_is_never_refused(gw):
+    # friday's shape: runtime service on this host, parked, no contact, no probe. It may read mail by its own
+    # doorbell, so there is no positive evidence that it is wordless.
+    assert G._service_seat_for("mail-demo") is None
+    status, body = _send("mail-demo")
+    assert body.get("reason") != "service_seat"

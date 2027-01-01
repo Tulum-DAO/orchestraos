@@ -10397,14 +10397,21 @@ def _schedule_person_kick(loop):
 SERVICE_SEAT_REFUSAL = "This is a service, not an agent: it can't read messages."
 
 
-def is_wordless_service(meta) -> bool:
-    """A registry row that is a proxy or daemon registered as a seat: runtime "service", run on this host, with no
-    mailbox of its own. An EXTERNAL service (machine "external", or a contact inbox: a bot woken by its own webhook
-    on fleet mail) does read words, so it is never one."""
-    if not isinstance(meta, dict) or meta.get("runtime") != "service" or meta.get("machine") == "external":
+def is_wordless_service(seat, meta) -> bool:
+    """A proxy or daemon registered as a seat: runtime "service" AND a DECLARED port or pane probe
+    (identity_store/status_reconcile.py SERVICE_PROBES: its liveness is a listener or a pane process) AND no contact
+    inbox. Positive evidence only: a service seat with no probe may be a mail reader woken by its own doorbell
+    (the external Grok assistants, friday's inbox claim), so it is never refused here."""
+    if not isinstance(meta, dict) or meta.get("runtime") != "service":
         return False
     contact = meta.get("contact")
-    return not (isinstance(contact, dict) and contact.get("inbox"))
+    if isinstance(contact, dict) and contact.get("inbox"):
+        return False
+    try:
+        from scripts.identity_store.status_reconcile import SERVICE_PROBES
+    except Exception:  # noqa: BLE001 — no table, no positive evidence: never refuse
+        return False
+    return seat in SERVICE_PROBES
 
 
 _SERVICE_SEATS_CACHE: dict = {"key": None, "map": {}}
@@ -10413,17 +10420,18 @@ _SERVICE_SEATS_CACHE: dict = {"key": None, "map": {}}
 def _service_seat_for(session):
     """The wordless service seat (is_wordless_service) whose id or tmux session is `session`; None for every other
     seat, and on any error (the send path then runs as before). The id/session map is rebuilt only when
-    registry.json changes (mtime + size), not parsed on every send."""
+    registry.json changes (inode, mtime, size), not parsed on every send. Blind spot, accepted: an in-place rewrite
+    to the SAME size within one mtime tick (the projector replaces the file, which changes the inode)."""
     try:
         path = ORCH_DIR / "registry.json"
         st = path.stat()
-        key = (str(path), st.st_mtime_ns, st.st_size)
+        key = (str(path), st.st_ino, st.st_mtime_ns, st.st_size)
         if _SERVICE_SEATS_CACHE["key"] != key:
             reg = _load_json(path) or {}
             agents = reg.get("agents", {}) if isinstance(reg, dict) else {}
             m = {}
             for sid, meta in (agents.items() if isinstance(agents, dict) else ()):
-                if is_wordless_service(meta):
+                if is_wordless_service(sid, meta):
                     m[sid] = sid
                     if meta.get("tmux_session"):
                         m[str(meta["tmux_session"])] = sid
@@ -10467,9 +10475,10 @@ async def handle_agent_message(request):
         # A proxy or daemon registered as a seat: nothing in its pane reads words, so a send is refused, never typed
         # or parked in a mailbox nobody reads (gm msg_99e0f9fd). One answer for the web, the phone and the watch.
         log.info(f"AGENT-MESSAGE -> {session}: refused, runtime service ({svc}) {_caller_desc(request)}")
-        # 409 + activity: the refusal shape shipped clients already show as written (compact_refused, below).
+        # 409 with no busy flag, the status of compact_refused on this route: no client offers a hold or an overwrite.
+        # The line rides as error, detail (compact_refused's reader) and activity (the hold readers).
         return _json({"ok": False, "delivered": False, "reason": "service_seat", "error": SERVICE_SEAT_REFUSAL,
-                      "activity": SERVICE_SEAT_REFUSAL}, status=409)
+                      "detail": SERVICE_SEAT_REFUSAL, "activity": SERVICE_SEAT_REFUSAL}, status=409)
     # A headless seat is known by its switch, not by tmux: its words go to the supervisor's socket, so the tmux
     # session list (a subprocess, ~5 ms) is only asked for a pane seat.
     if not _headless_seat_for(session) and session not in _tmux_session_names():

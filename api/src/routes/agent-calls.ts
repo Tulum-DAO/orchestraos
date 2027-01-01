@@ -16,7 +16,7 @@ import { principal } from '../lib/principal.js';
 import { dataDir } from '../lib/config.js';
 import { listAgentCalls, callMarkerText, readHandoffs, getAgentCall, setCallRating, CALL_ID_RE, CLIENT_CALL_ID_RE, findHandoffCall, handoffMessage,
   markHandoff, type Rating } from '../lib/agentCalls.js';
-import { defaultAgentSendDeps, type GatewayInjectResult, type MsgStoreSendResult } from './agent-send.js';
+import { defaultAgentSendDeps, SERVICE_SEAT_REFUSAL, type GatewayInjectResult, type MsgStoreSendResult } from './agent-send.js';
 import { getRegistry } from '../services/state-reader.js';
 import { readSeatNames } from '../lib/agentIdentity.js';
 import { chatItemsFor } from './chat-transcript.js';
@@ -113,6 +113,12 @@ export function createAgentCallsRouter(deps: AgentCallsDeps): Router {
     if ((gw.httpStatus === 502 && gw.reason === 'unverified_submit') || gw.timedOut) {
       record('unknown');
       res.json({ ok: true, call_id: call.call_id, matched, state: 'unknown' });
+      return;
+    }
+    // A service seat never reads words (the gateway's service_seat refusal): not parked as mail nobody reads.
+    if (gw.reason === 'service_seat') {
+      markHandoff(dir, call.call_id, null);
+      res.status(403).json({ ok: false, call_id: call.call_id, reason: 'service_seat', error: SERVICE_SEAT_REFUSAL });
       return;
     }
     const write = await (deps.msgStoreSend ?? defaultAgentSendDeps.msgStoreSend)({

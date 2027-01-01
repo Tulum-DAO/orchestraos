@@ -231,9 +231,6 @@ export interface MsgStoreSendResult {
 export interface AgentSendDeps {
   /** Check if an agent exists in the registry. */
   agentExists(agentId: string): boolean;
-  /** True for a registry seat whose runtime is "service" (a proxy or daemon registered as a seat): nothing reads
-   *  words there, so a send is refused. Optional: absent = no seat is a service. */
-  isService?(agentId: string): boolean;
   /** agent id -> tmux session (registry.tmux_session, falls back to the id itself). */
   resolveSession(agentId: string): string;
   /** Calls watch_gateway.py POST /agent-message. Never throws — network/auth
@@ -256,19 +253,8 @@ function realAgentExists(agentId: string): boolean {
   return !!(getRegistry() as any)?.agents?.[agentId];
 }
 
-/** A proxy or daemon registered as a seat: runtime "service", run on this host, with no mailbox of its own. An
- *  EXTERNAL service (machine "external", or a contact inbox: a bot woken by its own webhook on fleet mail) does
- *  read words, so it is never one. The gateway's is_wordless_service is the same rule. */
-export function isWordlessService(row: any): boolean {
-  if (!row || typeof row !== 'object' || row.runtime !== 'service' || row.machine === 'external') return false;
-  return !(row.contact && typeof row.contact === 'object' && row.contact.inbox);
-}
-
-function realIsService(agentId: string): boolean {
-  return isWordlessService((getRegistry() as any)?.agents?.[agentId]);
-}
-
-/** The one refusal for a send to a service seat (the gateway's /agent-message answers the same words). */
+/** The one refusal for a send to a service seat. The gateway decides (is_wordless_service: runtime service with a
+ *  declared port or pane probe and no inbox; it alone holds the probe table) and answers reason service_seat. */
 export const SERVICE_SEAT_REFUSAL = "This is a service, not an agent: it can't read messages.";
 
 function realResolveSession(agentId: string): string {
@@ -378,7 +364,6 @@ async function realMsgStoreSend(params: { fromAgent: string; toAgent: string; bo
 
 export const defaultAgentSendDeps: AgentSendDeps = {
   agentExists: realAgentExists,
-  isService: realIsService,
   resolveSession: realResolveSession,
   gatewayInject: realGatewayInject,
   msgStoreSend: realMsgStoreSend,
@@ -489,13 +474,6 @@ export async function handleAgentSend(deps: AgentSendDeps, req: Request, res: Re
 
   if (!deps.agentExists(agentId)) {
     res.status(404).json({ ok: false, error: 'unknown agent', agent: agentId });
-    return;
-  }
-
-  // A service seat never reads words: refused before the gateway, so nothing is typed and the durable fallback
-  // below never parks the text in a mailbox nobody reads (gm msg_99e0f9fd).
-  if (deps.isService?.(agentId)) {
-    res.status(403).json({ ok: false, delivered: false, reason: 'service_seat', error: SERVICE_SEAT_REFUSAL, agent: agentId });
     return;
   }
 
@@ -636,16 +614,16 @@ export async function handleAgentSend(deps: AgentSendDeps, req: Request, res: Re
     return;
   }
 
-  // A person's /compact the gateway refused (compacting isn't turned on for this agent, or its runtime can't): the
-  // answer, not mail. It is never stored for later delivery: as mail the seat would receive "/compact" as text and
-  // answer it. The gateway's own words go back to be shown as written.
-  // The gateway's own service-seat refusal (its registry read and ours can differ for a moment): the answer,
-  // never mail nobody reads.
+  // A service seat (a proxy or daemon: the gateway's is_wordless_service) never reads words: the gateway's refusal
+  // is the answer, never mail nobody reads (gm msg_99e0f9fd).
   if (gw.reason === 'service_seat') {
     res.status(403).json({ ok: false, delivered: false, reason: 'service_seat', error: SERVICE_SEAT_REFUSAL, agent: agentId });
     return;
   }
 
+  // A person's /compact the gateway refused (compacting isn't turned on for this agent, or its runtime can't): the
+  // answer, not mail. It is never stored for later delivery: as mail the seat would receive "/compact" as text and
+  // answer it. The gateway's own words go back to be shown as written.
   if (gw.reason === 'compact_refused') {
     res.status(409).json({ ok: false, reason: 'compact_refused', detail: gw.detail || "This agent can't compact right now." });
     return;
