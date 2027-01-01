@@ -210,27 +210,47 @@ def _head_before_text(rest: str) -> str:
     return rest[:i]
 
 
-def _dim_at_end(head: str) -> bool:
-    """True when the SGR state at the end of ``head`` is dim (faint). Grok --minimal draws its
-    suggestion ghost (a predicted next prompt) in dim italic, ESC[2;3m, while text a person typed
-    is plain. 38/48 colour arguments are skipped so a colour 2 (ESC[38;5;2m) is not read as dim."""
-    dim = False
-    for m in _SGR_PARAMS.finditer(head):
-        ps = m.group(1).split(";") if m.group(1) else ["0"]
-        i = 0
-        while i < len(ps):
-            p = ps[i] or "0"
-            if p in ("38", "48", "58"):
-                i += 3 if i + 1 < len(ps) and ps[i + 1] == "5" else 5
-                continue
-            if p == "0":
-                dim = False
-            elif p == "2":
-                dim = True
-            elif p == "22":
-                dim = False
-            i += 1
+def _sgr_dim(dim: bool, params: str) -> bool:
+    """The dim (faint) state after one SGR sequence with these params. 38/48/58 colour arguments
+    are skipped, so a colour 2 (ESC[38;5;2m) is not read as dim; 0, empty and 22 end dim."""
+    ps = params.split(";") if params else ["0"]
+    i = 0
+    while i < len(ps):
+        p = ps[i] or "0"
+        if p in ("38", "48", "58"):
+            i += 3 if i + 1 < len(ps) and ps[i + 1] == "5" else 5
+            continue
+        if p in ("0", "22"):
+            dim = False
+        elif p == "2":
+            dim = True
+        i += 1
     return dim
+
+
+def _all_text_dim(before: str, rest: str) -> bool:
+    """True when every visible character of ``rest`` (the composer after the glyph) is drawn dim,
+    with the SGR state carried from ``before`` (the line up to the glyph). Grok --minimal draws its
+    suggestion ghost (a predicted next prompt) dim italic, ESC[2;3m; a person's draft is plain, and
+    one plain character anywhere (a draft after a dim chip) means typed. Any escape that is not a
+    plain SGR fails closed (not the ghost): an unread reset must never make a draft look empty."""
+    dim, seen = False, False
+    for part, is_rest in ((before, False), (rest, True)):
+        i = 0
+        while i < len(part):
+            if part[i] == "\x1b":
+                m = _SGR_PARAMS.match(part, i)
+                if not m:
+                    return False
+                dim = _sgr_dim(dim, m.group(1))
+                i = m.end()
+                continue
+            if is_rest and part[i] not in (" ", BORDER):
+                if not dim:
+                    return False
+                seen = True
+            i += 1
+    return seen
 
 
 def composer_is_placeholder(session: str) -> bool:
@@ -253,8 +273,8 @@ def composer_is_placeholder(session: str) -> bool:
     grays = _GRAY.findall(head)
     if grays and 232 <= int(grays[-1]) <= 243:
         return True
-    # --minimal: the suggestion ghost starts under SGR dim; Enter on it submits nothing (#1028)
-    return _dim_at_end(all_lines[i].split(PROMPT, 1)[0] + head)
+    # --minimal: the suggestion ghost is drawn all dim; Enter on it submits nothing (#1028)
+    return _all_text_dim(all_lines[i].split(PROMPT, 1)[0], rest)
 
 def pane_blocker(session: str, client_quiet: float):
     """None when the pane is safe to type into, else a short reason."""

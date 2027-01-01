@@ -52,7 +52,15 @@ def _fake_tmux(monkeypatch, ansi: str, clients: str = ""):
     ("\x1b[0m❯ \x1b[2m\x1b[0mreset after dim", False),            # 0 ends dim
     ("\x1b[0m❯ \x1b[2;3m\x1b[mbare reset after dim", False),      # ESC[m is a reset
     ("\x1b[0m❯ \x1b[38;5;240mSome gray hint", True),              # the old 256-gray rule stands
+    ("\x1b[0m❯ \x1b[38;5;240m[a gray hint with a bracket", True), # its prefix is not cut at ESC[
     ("\x1b[0m❯ ", True),                                         # empty
+    # review r1: ONE plain character anywhere means a person typed (a draft after a dim chip)
+    ("\x1b[0m❯ \x1b[2m[Pasted text #1 +20 lines]\x1b[0m please also fix", False),
+    ("\x1b[0m❯ \x1b[2;3mghost text\x1b[0m   ", True),              # trailing blanks after a reset
+    ("\x1b[2m❯ ghost carried from before the glyph", True),       # state carried in from the line
+    ("\x1b[2m❯ \x1b[0mplain after a dim glyph", False),
+    ("\x1b[2m❯ \x1b[0;4:3mtypo draft", False),                    # an unparsed escape fails closed
+    ("\x1b[0m❯ \x1b[2;3mghost \x1b]8;;https://x.test\x07link", False),  # OSC 8: fail closed
 ])
 def test_placeholder_reader_on_minimal_composer_shapes(monkeypatch, line, want):
     _fake_tmux(monkeypatch, _screen(line))
