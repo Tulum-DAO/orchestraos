@@ -21,7 +21,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
+import sqlite3
 import time
 from typing import Any, Callable, Dict, Iterable, List, Optional
 
@@ -303,8 +305,9 @@ def _clip(text: str, tail: str) -> str:
 def _fingerprint(rows: List[Dict[str, Any]], ev_counts: Dict[str, int], only_you: Dict[str, int], day: str) -> str:
     h = hashlib.sha256(day.encode())
     for r in sorted(rows, key=lambda r: r["id"]):
-        h.update(json.dumps([r["id"], r["status"], r["updated_at"], r.get("card_id"), r.get("result_card_id"), r.get("due_at"),
-                             r.get("relationship"), ev_counts.get(r["id"], 0), only_you.get(r["id"])]).encode())
+        # every column the brief is built from (row + stakes: priority, fyi, money, blocked, due source...)
+        h.update(json.dumps([sorted(r.items()), ev_counts.get(r["id"], 0), only_you.get(r["id"])],
+                            default=str).encode())
     return h.hexdigest()[:16]
 
 
@@ -423,15 +426,30 @@ def refresh(now: Optional[int] = None, path: Optional[str] = None, *, keys: Opti
     return out
 
 
+def _read(path: Optional[str] = None) -> Optional[sqlite3.Connection]:
+    """A plain read connection for the HTTP paths: no schema script, no migration, no write lock."""
+    p = path or ledger.db_path()
+    if not os.path.exists(p):
+        return None
+    con = sqlite3.connect(f"file:{p}?mode=ro", uri=True, timeout=5)
+    con.row_factory = sqlite3.Row
+    return con
+
+
 def get(person_key: str, path: Optional[str] = None) -> Optional[Dict[str, Any]]:
-    con = connect(path)
+    con = _read(path)
+    if con is None:
+        return None
     try:
         r = con.execute("SELECT * FROM person_brief WHERE person_key=?", (ledger.person_key(person_key),)).fetchone()
+    except sqlite3.OperationalError:   # no person_brief table yet
+        return None
     finally:
         con.close()
     if not r:
         return None
     b = dict(r)
+    b.setdefault("card_ids", "[]")   # a register not yet migrated by refresh()
     for k in ("jobs", "only_you", "owed", "recent", "counts", "card_ids"):
         b[k] = json.loads(b[k])
     return b
@@ -450,16 +468,19 @@ def ranked(limit: int = 3, path: Optional[str] = None) -> List[Dict[str, Any]]:
 
 def seen(person_key: str, path: Optional[str] = None, now: Optional[int] = None) -> Optional[Dict[str, Any]]:
     """He opened this brief: stamp it. No refresh here (a tap must not scan the register or call the
-    people API; the obligations cycle refreshes). Unknown key -> None, nothing written."""
+    people API; the obligations cycle refreshes). An unknown key is answered from a read connection
+    (None, nothing written, no write lock); only a known key takes a short write."""
     now = int(now if now is not None else time.time())
     key = ledger.person_key(person_key)
-    con = connect(path)
+    if get(key, path) is None:
+        return None
+    con = sqlite3.connect(path or ledger.db_path(), timeout=5)
     try:
         with con:
-            hit = con.execute("UPDATE person_brief SET last_seen_by_shaw_at=? WHERE person_key=?", (now, key)).rowcount
+            con.execute("UPDATE person_brief SET last_seen_by_shaw_at=? WHERE person_key=?", (now, key))
     finally:
         con.close()
-    return get(key, path) if hit else None
+    return get(key, path)
 
 
 def main(argv=None) -> int:

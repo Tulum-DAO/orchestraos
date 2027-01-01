@@ -14,7 +14,9 @@ to ONE canonical key and keeps the mapping in the register:
 
 Merges are PROPOSED first (propose(), read-only) and applied only on gm's OK (apply(), backup first).
 Never merged: the pairs in NEVER_MERGE, and any bare first name that more than one person carries.
-Shaw's own names (OWNER_NAMES + Shaw Cole / Evan Cole / You) are never a counterpart.
+The owner's own names (OWNER_NAMES, set in private config) and "you"/"me" are never a counterpart.
+Aliases always point at a root (chains are flattened, a cycle is refused); undo pins the row so the
+next sweep leaves it, and unalias() removes a key merge and puts its rows back.
 """
 from __future__ import annotations
 
@@ -70,6 +72,11 @@ CREATE TABLE IF NOT EXISTS person_note (
   source     TEXT NOT NULL,
   at         INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS person_pin (
+  obligation_id TEXT PRIMARY KEY,
+  person_key    TEXT NOT NULL,
+  at            INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS unattributed_queue (
   obligation_id TEXT PRIMARY KEY,
   candidates    TEXT NOT NULL DEFAULT '[]',
@@ -81,7 +88,7 @@ CREATE TABLE IF NOT EXISTS unattributed_queue (
 # Pairs that must never merge live in the register (person_never_merge), not in this public code:
 # `python3 -m accountability.persons never-merge "<name a>" "<name b>"`.
 NEVER_MERGE: set = set()
-_SHAW = {"shaw", "shaw cole", "evan cole", "evan", "you", "me"}
+_SELF = {"you", "me"}   # the owner's own names come from OWNER_NAMES (private config), never from code
 # "[00:04] Dana Reyes: ..." (transcript.json text) or "**Dana Reyes** _[00:04]_" (transcript.md)
 _SPEAKER_LINE = re.compile(r"^(?:\[\d{1,2}:\d{2}(?::\d{2})?\]\s*([^:\[\]*]{1,60}):"
                            r"|\*\*([^*\n]{1,60})\*\*\s*_\[\d)", re.M)
@@ -91,11 +98,14 @@ RECORDINGS = "~/pocket-recordings"
 
 def ensure(con: sqlite3.Connection) -> None:
     con.executescript(SCHEMA)
+    if "prior" not in {r[1] for r in con.execute("PRAGMA table_info(person_resolution)")}:
+        # what the rewrite replaced besides the name (placement, queue entry), so undo restores it all
+        ledger._add_column(con, "person_resolution", "prior", "TEXT")
 
 
 def _owner_keys() -> set:
-    names = [n for n in os.environ.get("OWNER_NAMES", "Shaw").split(",") if n.strip()]
-    return _SHAW | {ledger.raw_key(n) for n in names}
+    names = [n for n in os.environ.get("OWNER_NAMES", "").split(",") if n.strip()]
+    return _SELF | {ledger.raw_key(n) for n in names}
 
 
 def unattributed(key: str) -> bool:
@@ -137,28 +147,24 @@ def people_index(people: Iterable[Dict[str, Any]]) -> Tuple[Dict[str, Dict], Dic
     return by_key, claims, by_phone
 
 
-_NEVER_DB: Dict[str, Any] = {"path": None, "pairs": set()}
-
-
-def _never(a: str, b: str) -> bool:
+def _never(a: str, b: str, con: Optional[sqlite3.Connection] = None) -> bool:
+    """Read fresh every time, from the operation's own connection: a pair another process just added
+    must stop this process's next merge (no cache to go stale)."""
     pair = frozenset({a, b})
-    return pair in NEVER_MERGE or pair in _never_pairs()
-
-
-def _never_pairs() -> set:
-    path = ledger.db_path()
-    if _NEVER_DB["path"] != path:
-        pairs = set()
-        try:
-            con = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=5)
-            try:
-                pairs = {frozenset(r) for r in con.execute("SELECT a_key, b_key FROM person_never_merge")}
-            finally:
-                con.close()
-        except sqlite3.Error:
-            pass
-        _NEVER_DB.update(path=path, pairs=pairs)
-    return _NEVER_DB["pairs"]
+    if pair in NEVER_MERGE:
+        return True
+    own = con is None
+    try:
+        if own:
+            con = sqlite3.connect(f"file:{ledger.db_path()}?mode=ro", uri=True, timeout=5)
+        hit = con.execute("SELECT 1 FROM person_never_merge WHERE (a_key=? AND b_key=?) OR (a_key=? AND b_key=?)",
+                          (a, b, b, a)).fetchone()
+        return hit is not None
+    except sqlite3.Error:
+        return False
+    finally:
+        if own and con is not None:
+            con.close()
 
 
 def never_merge(a: str, b: str, path: Optional[str] = None) -> None:
@@ -171,7 +177,6 @@ def never_merge(a: str, b: str, path: Optional[str] = None) -> None:
                         (ledger.raw_key(a), ledger.raw_key(b), int(time.time())))
     finally:
         con.close()
-    _NEVER_DB.update(path=None)
 
 
 # --------------------------------------------------------------------------- proposals (read-only)
@@ -209,7 +214,7 @@ def key_proposals(con: sqlite3.Connection, people: Iterable[Dict[str, Any]]) -> 
         cl = claims.get(k, [])
         if len(cl) == 1:
             e = cl[0]
-            if e["person_key"] != k and not _never(k, e["person_key"]):
+            if e["person_key"] != k and not _never(k, e["person_key"], con):
                 out["high"].append({**rec, "person_key": e["person_key"], "display": e["display"],
                                     "person_id": e["person_id"], "rule": "people_db_alias"})
             continue
@@ -226,7 +231,7 @@ def key_proposals(con: sqlite3.Connection, people: Iterable[Dict[str, Any]]) -> 
                        and len(words[-1]) > 2 and not words[-1].isdigit()
                        and f.split()[0][:3] == first[:3]}
         canon = sorted({(claims[h][0]["person_key"] if len(claims.get(h, [])) == 1 else h) for h in holders})
-        if len(canon) == 1 and not _never(k, canon[0]):
+        if len(canon) == 1 and not _never(k, canon[0], con):
             tgt = canon[0]
             e = by_key.get(tgt) or {"display": _title(tgt), "person_id": None}
             out["medium"].append({**rec, "person_key": tgt, "display": e["display"],
@@ -405,7 +410,7 @@ def row_proposals(con: sqlite3.Connection, people: Iterable[Dict[str, Any]],
                 ctx.append(e)
         rec = {"obligation_id": r["id"], "old_person": r["person"], "old_key": k}
         if k in ambiguous:
-            hits = [c for c in ctx if _carries(c["person_key"], k) and not _never(k, c["person_key"])]
+            hits = [c for c in ctx if _carries(c["person_key"], k) and not _never(k, c["person_key"], con)]
             if len(hits) == 1:
                 out["high"].append({**rec, "new_person": hits[0]["display"], "new_key": hits[0]["person_key"],
                                     "rule": "context_first_name"})
@@ -531,8 +536,19 @@ def propose(path: Optional[str] = None, people: Optional[List[Dict[str, Any]]] =
 # --------------------------------------------------------------------------- apply (on gm's OK)
 
 def backup(path: Optional[str] = None) -> str:
+    """A 0600 snapshot of the register under a name no other backup can take (two applies in one second
+    each keep their own before-image)."""
     src = path or ledger.db_path()
-    dst = f"{os.path.splitext(src)[0]}.before-persons-{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}.db"
+    stem = f"{os.path.splitext(src)[0]}.before-persons-{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}"
+    for n in range(1000):
+        dst = f"{stem}.db" if n == 0 else f"{stem}-{n}.db"
+        try:
+            os.close(os.open(dst, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
+            break
+        except FileExistsError:
+            continue
+    else:
+        raise RuntimeError(f"no free backup name for {stem}")
     s = sqlite3.connect(src)
     d = sqlite3.connect(dst)
     try:
@@ -544,10 +560,41 @@ def backup(path: Optional[str] = None) -> str:
     return dst
 
 
+def _root(con, key: str) -> Optional[str]:
+    """Follow person_alias from `key` to its root. None when the walk meets a cycle."""
+    seen = {key}
+    while True:
+        r = con.execute("SELECT person_key FROM person_alias WHERE alias_key=?", (key,)).fetchone()
+        if not r:
+            return key
+        key = r[0]
+        if key in seen:
+            return None
+        seen.add(key)
+
+
+def _add_alias(con, alias: str, target: str, display: str, person_id, rule: str, now: int) -> Optional[str]:
+    """Store alias -> the root of target; re-point anything that pointed at alias. Returns the root, or
+    None when the alias would close a cycle (A -> B when B already resolves to A) or is never-merge."""
+    root = _root(con, target)
+    if root is None or root == alias or _never(alias, root, con):
+        return None
+    if root != target:
+        r = con.execute("SELECT display_name, person_id FROM person_alias WHERE person_key=? LIMIT 1", (root,)).fetchone()
+        if r:
+            display, person_id = r[0], r[1] or person_id
+    con.execute("INSERT OR REPLACE INTO person_alias (alias_key, person_key, display_name, person_id, rule, at)"
+                " VALUES (?,?,?,?,?,?)", (alias, root, display, person_id, rule, now))
+    con.execute("UPDATE person_alias SET person_key=?, display_name=?, person_id=COALESCE(person_id, ?)"
+                " WHERE person_key=?", (root, display, person_id, alias))
+    return root
+
+
 def apply(proposal: Dict[str, Any], levels: Iterable[str] = ("high",), path: Optional[str] = None,
           now: Optional[int] = None, take_backup: bool = True) -> Dict[str, Any]:
     """Write the chosen levels: alias rows, then every affected obligation rewritten to the canonical
-    name + key (old values kept in person_resolution), unresolved rows into unattributed_queue."""
+    name + key (old values kept in person_resolution), unresolved rows into unattributed_queue.
+    One IMMEDIATE transaction: nothing another writer commits can slip between a read and its write."""
     levels = set(levels)
     now = int(now if now is not None else time.time())
     bak = backup(path) if take_backup else None
@@ -557,32 +604,37 @@ def apply(proposal: Dict[str, Any], levels: Iterable[str] = ("high",), path: Opt
     moved = aliases = 0
     try:
         with con:
+            con.execute("BEGIN IMMEDIATE")
             for lv in ("high", "medium", "jev"):
                 if lv not in levels:
                     continue
                 for p in proposal["keys"].get(lv, []) if lv != "jev" else []:
-                    if _never(p["alias_key"], p["person_key"]):
+                    root = _add_alias(con, p["alias_key"], p["person_key"], p["display"], p.get("person_id"),
+                                      f"{p['rule']}:{lv}", now)
+                    if root is None:
                         continue
-                    con.execute("INSERT OR REPLACE INTO person_alias (alias_key, person_key, display_name,"
-                                " person_id, rule, at) VALUES (?,?,?,?,?,?)",
-                                (p["alias_key"], p["person_key"], p["display"], p.get("person_id"),
-                                 f"{p['rule']}:{lv}", now))
                     aliases += 1
-                    moved += _rewrite(con, "SELECT id, person, person_key FROM obligations WHERE person_key=?",
-                                      (p["alias_key"],), p["display"], p["person_key"], f"key:{p['rule']}", now)
+                    disp = con.execute("SELECT display_name FROM person_alias WHERE alias_key=?",
+                                       (p["alias_key"],)).fetchone()[0]
+                    # rows under the alias AND under anything that pointed at it (now re-pointed)
+                    for a in [p["alias_key"]] + [r[0] for r in con.execute(
+                            "SELECT alias_key FROM person_alias WHERE person_key=? AND alias_key<>?",
+                            (root, p["alias_key"]))]:
+                        moved += _rewrite(con, a, None, disp, root, f"key:{p['rule']}", now)
                 for p in proposal["rows"].get(lv, []):
-                    if _never(p["old_key"], p["new_key"]):
+                    if _never(p["old_key"], p["new_key"], con):
                         continue
                     name = p["new_person"]
-                    if unattributed(p["old_key"]) and p["rule"] in PLACEMENT_RULES:
+                    place = unattributed(p["old_key"]) and p["rule"] in PLACEMENT_RULES
+                    if place:
                         # brief placement, not identity (gm msg_d79d709e): the row joins the counterpart's
                         # brief as "someone Dana mentioned", never as a promise to Dana herself
                         name = f"someone {name.split()[0]} mentioned"
+                    n = _rewrite(con, p["old_key"], p["obligation_id"], name, p["new_key"], f"row:{p['rule']}", now)
+                    if n and place:   # only a row that actually moved gets a placement (a stale proposal writes nothing)
                         con.execute("INSERT OR REPLACE INTO person_placement (obligation_id, via_key, third_party,"
                                     " rule, at) VALUES (?,?,?,?,?)", (p["obligation_id"], p["new_key"], 1, p["rule"], now))
-                    moved += _rewrite(con, "SELECT id, person, person_key FROM obligations WHERE id=? AND person_key=?",
-                                      (p["obligation_id"], p["old_key"]), name, p["new_key"],
-                                      f"row:{p['rule']}", now)
+                    moved += n
             for p in proposal["rows"].get("queue", []):
                 con.execute("INSERT OR REPLACE INTO unattributed_queue (obligation_id, candidates, tried, at)"
                             " VALUES (?,?,?,?)", (p["obligation_id"], json.dumps(p.get("candidates") or []),
@@ -602,16 +654,20 @@ def apply(proposal: Dict[str, Any], levels: Iterable[str] = ("high",), path: Opt
 
 def reapply_aliases(path: Optional[str] = None, now: Optional[int] = None) -> int:
     """Rows written under a spelling that is now an alias (by code that predates the spine, or between
-    the merge and this code going live) move to the canonical person. Idempotent; run every sweep."""
+    the merge and this code going live) move to the canonical person. Idempotent; run every sweep.
+    Pinned rows (undone by hand), never-merge pairs and aliases caught in a cycle are left alone."""
     now = int(now if now is not None else time.time())
     con = ledger.connect(path)
     ensure(con)
     n = 0
     try:
         with con:
+            con.execute("BEGIN IMMEDIATE")
             for a in con.execute("SELECT alias_key, person_key, display_name, rule FROM person_alias").fetchall():
-                n += _rewrite(con, "SELECT id, person, person_key FROM obligations WHERE person_key=?",
-                              (a["alias_key"],), a["display_name"], a["person_key"], f"realias:{a['rule']}", now)
+                root = _root(con, a["alias_key"])
+                if root is None or root == a["alias_key"] or _never(a["alias_key"], root, con):
+                    continue
+                n += _rewrite(con, a["alias_key"], None, a["display_name"], root, f"realias:{a['rule']}", now)
     finally:
         con.close()
     if n:
@@ -619,38 +675,98 @@ def reapply_aliases(path: Optional[str] = None, now: Optional[int] = None) -> in
     return n
 
 
-def _rewrite(con, sql, args, new_person, new_key, rule, now) -> int:
+def _rewrite(con, old_key: str, oid: Optional[str], new_person: str, new_key: str, rule: str, now: int) -> int:
+    """Move the rows under `old_key` (or the one row `oid`, only while it is still under `old_key`) to
+    new_person/new_key. Pinned rows stay. A placed row keeps its "someone X mentioned" label. Each move
+    logs what it replaced (name, key, placement, queue entry) so undo restores all of it. updated_at is
+    not touched: the person was renamed, the work did not change (old done rows must not look fresh)."""
+    sql = ("SELECT o.id, o.person, o.person_key FROM obligations o WHERE o.person_key=?"
+           " AND NOT EXISTS (SELECT 1 FROM person_pin p WHERE p.obligation_id=o.id AND p.person_key=o.person_key)")
+    args: tuple = (old_key,)
+    if oid is not None:
+        sql += " AND o.id=?"
+        args = (old_key, oid)
     n = 0
     for r in con.execute(sql, args).fetchall():
-        if r["person_key"] == new_key and r["person"] == new_person:
+        placed = con.execute("SELECT via_key, third_party, rule, at FROM person_placement WHERE obligation_id=?",
+                             (r["id"],)).fetchone()
+        queued = con.execute("SELECT candidates, tried, at FROM unattributed_queue WHERE obligation_id=?",
+                             (r["id"],)).fetchone()
+        person = r["person"] if (placed and placed[1] and (r["person"] or "").startswith("someone ")
+                                 and oid is None) else new_person
+        if r["person_key"] == new_key and r["person"] == person:
             continue
+        prior = json.dumps({"placement": list(placed) if placed else None, "queue": list(queued) if queued else None})
+        cur = con.execute("UPDATE obligations SET person=?, person_key=? WHERE id=? AND person_key=?",
+                          (person, new_key, r["id"], r["person_key"]))
+        if not cur.rowcount:
+            continue
+        if placed and oid is None:
+            con.execute("UPDATE person_placement SET via_key=? WHERE obligation_id=?", (new_key, r["id"]))
         con.execute("INSERT INTO person_resolution (obligation_id, old_person, old_key, new_person, new_key,"
-                    " rule, at) VALUES (?,?,?,?,?,?,?)",
-                    (r["id"], r["person"], r["person_key"], new_person, new_key, rule, now))
-        con.execute("UPDATE obligations SET person=?, person_key=?, updated_at=? WHERE id=?",
-                    (new_person, new_key, now, r["id"]))
+                    " rule, at, prior) VALUES (?,?,?,?,?,?,?,?)",
+                    (r["id"], r["person"], r["person_key"], person, new_key, rule, now, prior))
         con.execute("DELETE FROM unattributed_queue WHERE obligation_id=?", (r["id"],))
         n += 1
     return n
 
 
+def _restore(con, oid: str, res) -> bool:
+    """Put one row back to its state before resolution `res`, only if it still sits where `res` left it."""
+    cur = con.execute("UPDATE obligations SET person=?, person_key=? WHERE id=? AND person_key=?",
+                      (res["old_person"], res["old_key"], oid, res["new_key"]))
+    if not cur.rowcount:
+        return False
+    prior = json.loads(res["prior"]) if res["prior"] else {}
+    con.execute("DELETE FROM person_placement WHERE obligation_id=?", (oid,))
+    if prior.get("placement"):
+        con.execute("INSERT INTO person_placement (obligation_id, via_key, third_party, rule, at) VALUES (?,?,?,?,?)",
+                    (oid, *prior["placement"]))
+    if prior.get("queue"):
+        con.execute("INSERT OR REPLACE INTO unattributed_queue (obligation_id, candidates, tried, at) VALUES (?,?,?,?)",
+                    (oid, *prior["queue"]))
+    con.execute("DELETE FROM person_resolution WHERE id=?", (res["id"],))
+    return True
+
+
 def undo(obligation_id: str, path: Optional[str] = None) -> bool:
-    """Put one row back to the name it had before its latest rewrite."""
+    """Put one row back to the name it had before its latest rewrite, and pin it there so the next sweep
+    does not merge it again. Refused (False) when the row has moved since that rewrite."""
     con = ledger.connect(path)
     ensure(con)
     try:
-        r = con.execute("SELECT id, old_person, old_key FROM person_resolution WHERE obligation_id=?"
-                        " ORDER BY id DESC LIMIT 1", (obligation_id,)).fetchone()
-        if not r:
-            return False
         with con:
-            con.execute("UPDATE obligations SET person=?, person_key=?, updated_at=? WHERE id=?",
-                        (r["old_person"], r["old_key"], int(time.time()), obligation_id))
-            con.execute("DELETE FROM person_resolution WHERE id=?", (r["id"],))
-            con.execute("DELETE FROM person_placement WHERE obligation_id=?", (obligation_id,))
+            con.execute("BEGIN IMMEDIATE")
+            r = con.execute("SELECT id, old_person, old_key, new_key, prior FROM person_resolution"
+                            " WHERE obligation_id=? ORDER BY id DESC LIMIT 1", (obligation_id,)).fetchone()
+            if not r or not _restore(con, obligation_id, r):
+                return False
+            con.execute("INSERT OR REPLACE INTO person_pin (obligation_id, person_key, at) VALUES (?,?,?)",
+                        (obligation_id, r["old_key"], int(time.time())))
         return True
     finally:
         con.close()
+
+
+def unalias(name: str, path: Optional[str] = None) -> int:
+    """Remove a key merge: delete the alias and put back every row still sitting where that alias's
+    rewrites left it. Returns rows restored."""
+    key = ledger.raw_key(name)
+    con = ledger.connect(path)
+    ensure(con)
+    n = 0
+    try:
+        with con:
+            con.execute("BEGIN IMMEDIATE")
+            con.execute("DELETE FROM person_alias WHERE alias_key=?", (key,))
+            for r in con.execute("SELECT r.id, r.obligation_id, r.old_person, r.old_key, r.new_key, r.prior"
+                                 " FROM person_resolution r WHERE r.old_key=? AND r.id=(SELECT MAX(id) FROM"
+                                 " person_resolution WHERE obligation_id=r.obligation_id)", (key,)).fetchall():
+                n += _restore(con, r["obligation_id"], r)
+    finally:
+        con.close()
+    reset_cache()
+    return n
 
 
 # --------------------------------------------------------------------------- relationship backfill
@@ -746,7 +862,6 @@ _CACHE: Dict[str, Any] = {"path": None, "stamp": None, "map": {}}
 
 def reset_cache() -> None:
     _CACHE.update(path=None, stamp=None, map={})
-    _NEVER_DB.update(path=None)
 
 
 def _stamp(path: str):
@@ -772,11 +887,21 @@ def alias_map(path: Optional[str] = None) -> Dict[str, str]:
         try:
             con = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=5)
             try:
-                m = dict(con.execute("SELECT alias_key, person_key FROM person_alias").fetchall())
+                raw = dict(con.execute("SELECT alias_key, person_key FROM person_alias").fetchall())
             finally:
                 con.close()
+        except sqlite3.OperationalError as e:
+            if "no such table" not in str(e):
+                return {}          # locked / can't open: answer raw keys now, cache nothing
+            raw = {}
         except sqlite3.Error:
-            m = {}
+            return {}
+        for k in raw:              # follow chains to the root; a cycle stops where it closes
+            seen, cur = {k}, raw[k]
+            while cur in raw and raw[cur] not in seen:
+                seen.add(cur)
+                cur = raw[cur]
+            m[k] = cur
     _CACHE.update(path=path, stamp=stamp, map=m)
     return m
 

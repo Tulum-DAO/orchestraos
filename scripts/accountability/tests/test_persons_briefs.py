@@ -15,7 +15,7 @@ PEOPLE = [
     {"id": "p_sk", "name": "Sam Okafor", "aliases": [], "relationship": "contact"},
     {"id": "p_ap", "name": "Alexander Petrov", "aliases": ["Alex Petrov"], "relationship": "contact"},
     {"id": "p_amo", "name": "Alex Moreau", "aliases": [], "relationship": "contact"},
-    {"id": "p_dan", "name": "Rui", "aliases": [], "phone": "+1 555 010 8205", "relationship": "client_team"},
+    {"id": "p_dan", "name": "Juno", "aliases": [], "phone": "+1 555 010 8205", "relationship": "client_team"},
 ]
 
 
@@ -96,7 +96,7 @@ def test_bare_first_name_resolves_per_row_from_the_call_speakers(db):
 def test_phone_key_maps_to_the_people_db_person(db):
     _row("+1 (555) 010-8205", "send the quote", "wa:1", source="intake:whatsapp")
     _apply(db)
-    assert _keys(db, "%") == {"rui"}
+    assert _keys(db, "%") == {"juno"}
 
 
 def test_unattributed_row_takes_the_sole_counterpart_else_queues(db):
@@ -187,8 +187,8 @@ def test_seen_stamps_the_brief(db):
 
 def test_only_you_rule():
     assert briefs.only_you_rule("Call Sanjay back tomorrow")
-    assert briefs.only_you_rule("Pay Claire the $750")
-    assert not briefs.only_you_rule("Draft a reply to Rui")
+    assert briefs.only_you_rule("Pay Marlo the $40")
+    assert not briefs.only_you_rule("Draft a reply to Juno")
 
 
 def test_sole_counterpart_is_brief_placement_not_identity(db):
