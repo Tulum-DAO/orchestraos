@@ -264,3 +264,17 @@ def test_a_dispatch_decided_before_the_crash_is_not_reported_as_unsent(led, worl
     pipeline.file_register(led, world, now=NOW + 300)
     assert len([e for e in world.sent if e.kind == "dispatch"]) == 1
     assert [e for e in world.sent if e.kind == "notice" and "not dispatched" in e.payload["subject"]] == []
+
+
+def test_a_row_re_handed_elsewhere_during_a_crash_is_left_there_and_gm_is_told(led, world, monkeypatch):
+    """codex prep r5: never a row left handed with nothing sent and nobody told."""
+    _crash_before_decide(led, world, monkeypatch)
+    member = _rows(world)[1]["id"]
+    acct._set(member, world.register_path, owning_agent="pm-glenn")          # re-handed by someone else
+    FakeCli(monkeypatch, lambda new, recent, doc: {"groups": [{"new": new, "deliverable": DELIVERABLE,
+                                                              "agent_can_do": True, "prep": False}]})
+    pipeline.file_register(led, world, now=NOW + 300)
+    assert [e for e in world.sent if e.kind == "dispatch"] == []
+    assert acct.get(member, path=world.register_path)["owning_agent"] == "pm-glenn"
+    notes = [e for e in world.sent if e.kind == "notice" and e.payload["to"] == "gm"]
+    assert len(notes) == 1 and member in notes[0].payload["body"]

@@ -1100,8 +1100,19 @@ def _recover_prep(ledger, acct, reg):
                     for i in ids:
                         con.execute("UPDATE obligations SET status='open', updated_at=? WHERE id=? AND status='handed'"
                                     " AND card_id IS NULL AND owning_agent=?", (int(time.time()), i, d["owner"]))
+                    # A row someone else re-handed meanwhile (another owner) is theirs now: never taken back,
+                    # but gm hears it, since this claim's dispatch will never carry it (codex prep r5).
+                    moved = [i for i in ids if con.execute(
+                        "SELECT 1 FROM obligations WHERE id=? AND status='handed' AND card_id IS NULL"
+                        " AND COALESCE(owning_agent,'')<>?", (i, d["owner"])).fetchone()]
             finally:
                 con.close()
+            if moved:
+                ledger.plan(Effect(f"notice:prep-moved:{lead}", "notice", {
+                    "to": "gm", "subject": f"postcall: prep job {lead} not sent; {len(moved)} row(s) handed elsewhere",
+                    "body": f"The prep job '{d['deliverable']}' changed before its dispatch and was given back to be "
+                            f"decided again. These rows were re-handed to another owner meanwhile and were left with "
+                            f"them; nothing was sent for them from this job: {', '.join(moved)}"}), call_id=None)
             for m in d.get("members") or []:
                 if (state.get(m) or {}).get("member_of") == lead:
                     state.pop(m)
