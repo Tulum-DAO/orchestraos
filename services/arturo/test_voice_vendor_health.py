@@ -109,6 +109,7 @@ def test_a_store_with_no_health_file_never_probes(tmp_path):
 
 
 def test_the_openai_probe_is_one_tiny_billable_request(monkeypatch):
+    monkeypatch.setenv(vv.PROBE_ENV, "1")
     sent = {}
 
     def fake_post(url, headers, body, timeout):
@@ -118,3 +119,12 @@ def test_the_openai_probe_is_one_tiny_billable_request(monkeypatch):
     assert vv.probe_vendor("openai", "sk-test") == OK
     assert sent["url"].endswith("/v1/chat/completions") and sent["body"]["max_tokens"] == 1
     assert sent["headers"]["Authorization"] == "Bearer sk-test" and sent["timeout"] <= vv.PROBE_TIMEOUT_S
+
+
+def test_tests_never_probe_and_the_live_store_reads_the_file_the_env_names(tmp_path, monkeypatch):
+    assert vv.probe_vendor("openai", "sk") is None                  # conftest: ARTURO_VENDOR_PROBE=0
+    hp = tmp_path / "h.json"
+    monkeypatch.setenv(vv.HEALTH_ENV, str(hp))
+    monkeypatch.setattr(vv._default, "creds", lambda k: "x")
+    vv.record_failure("openai", 429, "insufficient_quota")
+    assert vv.unavailable_reason("openai") == "OpenAI is out of credit" and json.loads(hp.read_text())["openai"]

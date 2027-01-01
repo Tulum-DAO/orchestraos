@@ -22,7 +22,14 @@ ORCHESTRA_DIR = Path(os.environ.get("ORCHESTRA_DIR", _data_dir()))
 DEFAULT_PATH = ORCHESTRA_DIR / "state/voice-vendor.json"
 DEFAULT_LOG = ORCHESTRA_DIR / "state/voice-vendor.log"
 DEFAULT_VENDOR = "elevenlabs"
-DEFAULT_HEALTH = ORCHESTRA_DIR / "state/arturo/vendor-health.json"
+HEALTH_ENV = "ARTURO_VENDOR_HEALTH_FILE"   # default <ORCHESTRA_DIR>/state/arturo/vendor-health.json
+PROBE_ENV = "ARTURO_VENDOR_PROBE"          # "0": never probe (tests); a recorded live failure still counts
+
+
+def health_path():
+    """The shared health file, resolved per use (the env of the process that asks)."""
+    p = os.environ.get(HEALTH_ENV)
+    return Path(p) if p else Path(os.environ.get("ORCHESTRA_DIR") or ORCHESTRA_DIR) / "state/arturo/vendor-health.json"
 
 REQUIRED = {
     "elevenlabs": ["ELEVENLABS_API_KEY"],
@@ -82,7 +89,7 @@ def _http_post(url, headers, body, timeout):
 def probe_vendor(vendor, key):
     """One tiny billable request (a listing answers 200 even with no credit, so it proves nothing): OpenAI only, one
     output token on the cheapest chat model. (status, body) or None when this vendor has no probe."""
-    if vendor != "openai":
+    if vendor != "openai" or os.environ.get(PROBE_ENV, "1") == "0":
         return None
     body = json.dumps({"model": OPENAI_PROBE_MODEL, "messages": [{"role": "user", "content": "."}], "max_tokens": 1})
     return _http_post(OPENAI_PROBE_URL, {"Authorization": "Bearer " + key, "Content-Type": "application/json"},
@@ -115,7 +122,7 @@ def record_failure(vendor, status, body, path=None, now=None):
     every process reads it as unavailable for HEALTH_TTL_S. Returns the reason ("" = not a verdict, nothing kept)."""
     reason = failure_reason(vendor, status, body)
     if reason:
-        _write_health(path or DEFAULT_HEALTH, vendor, reason, time.time() if now is None else now, "call")
+        _write_health(path or health_path(), vendor, reason, time.time() if now is None else now, "call")
     return reason
 
 
@@ -137,7 +144,7 @@ class VendorStore:
         self.creds = creds
         self._lock = threading.Lock()
         # Whether a present key can serve: None = keys only (tests, tools). The live store reads the shared file.
-        self.health_path = Path(health_path) if health_path else None
+        self.health_path = health_path if callable(health_path) else (Path(health_path) if health_path else None)
         self.prober = prober
         self.clock = clock
         self._probe_lock = threading.Lock()
@@ -147,14 +154,15 @@ class VendorStore:
         its verdict is kept for HEALTH_TTL_S whatever it was, so a call start pays for at most one probe)."""
         if self.health_path is None:
             return ""
+        hp = self.health_path() if callable(self.health_path) else self.health_path
         now = self.clock()
-        e = _read_health(self.health_path).get(vendor)
+        e = _read_health(hp).get(vendor)
         if isinstance(e, dict) and isinstance(e.get("at"), (int, float)) and 0 <= now - e["at"] < HEALTH_TTL_S:
             return str(e.get("reason") or "")
         if self.prober is None:
             return ""
         with self._probe_lock:
-            e = _read_health(self.health_path).get(vendor)           # another thread may have probed meanwhile
+            e = _read_health(hp).get(vendor)                         # another thread may have probed meanwhile
             if isinstance(e, dict) and isinstance(e.get("at"), (int, float)) and 0 <= now - e["at"] < HEALTH_TTL_S:
                 return str(e.get("reason") or "")
             keys = REQUIRED.get(vendor) or []
@@ -165,7 +173,7 @@ class VendorStore:
             if got is None:
                 return ""
             reason = failure_reason(vendor, *got)
-            _write_health(self.health_path, vendor, reason, now, "probe")
+            _write_health(hp, vendor, reason, now, "probe")
             return reason
 
     def _reason(self, vendor, un=None):
@@ -249,7 +257,7 @@ class VendorStore:
         return st
 
 
-_default = VendorStore(health_path=DEFAULT_HEALTH, prober=probe_vendor)
+_default = VendorStore(health_path=health_path, prober=probe_vendor)
 
 
 def get_vendor():
