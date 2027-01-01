@@ -233,8 +233,7 @@ class ArturoTools:
         """The one entry point for a model-requested call. Returns the JSON-able function_call_output. Never raises for
         a model error: the model gets a refusal it can say out loud."""
         def refuse(code, detail):
-            self.trace.append({"call_id": tool_call_id, "name": name, "decision": "refused", "error": code,
-                               "conversation_id": getattr(binding, "conversation_id", None)})
+            self._refused(binding, tool_call_id, name, code)
             return {"ok": False, "error": code, "detail": detail}
 
         if not isinstance(binding, SessionBinding):
@@ -308,13 +307,24 @@ class ArturoTools:
                                                     {"arg_keys": sorted(args)} if private else args, effect,
                                                     precheck=precheck)
         if result.get("error") in ("SPAWN_CAP",):
-            self.trace.append({"call_id": tool_call_id, "name": name, "decision": "refused", "error": "SPAWN_CAP",
-                               "conversation_id": binding.conversation_id})
+            self._refused(binding, tool_call_id, name, "SPAWN_CAP")
             return result
         self._fenced.add(binding.conversation_id)        # a result is in this turn now (G1')
         self.trace.append({"call_id": tool_call_id, "name": name, "decision": "duplicate" if dup else "executed",
                            "ok": result.get("ok"), "conversation_id": binding.conversation_id})
         return live.get("out", result)
+
+    def _refused(self, binding, tool_call_id, name, code):
+        """Every refusal keeps its code: the tool strip (memory), a log line and a ledger row (no arguments). The
+        ledger write is evidence only; a failed write never changes the refusal the model gets."""
+        conv = getattr(binding, "conversation_id", None)
+        self.trace.append({"call_id": tool_call_id, "name": name, "decision": "refused", "error": code,
+                           "conversation_id": conv})
+        log.info(f"TOOL-REFUSED {code} {name} call={tool_call_id} conv={conv}")
+        try:
+            self.ledger.record_refusal(tool_call_id, conv, name, code)
+        except Exception as e:  # noqa: BLE001 - logging only
+            log.warning(f"TOOL-REFUSED {code} {name}: not recorded: {type(e).__name__}")
 
     def _spending_execute(self, binding, tool_call_id, name, args):
         """One app-group tool (spending, progress), at most once per call_id (the ledger). The confirmation scope is

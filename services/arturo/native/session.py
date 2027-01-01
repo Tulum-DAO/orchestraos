@@ -470,6 +470,13 @@ class NativeSession:
         if fence is not None:                               # the moment it is in the call, whatever turn this is
             fence(self.binding.conversation_id)
 
+    def _refusals(self):
+        read = getattr(self.orchestra.ledger, "refusals_for", None)
+        try:
+            return read(self.binding.conversation_id) if read else []
+        except Exception:  # noqa: BLE001 - a report never fails on evidence
+            return []
+
     def report(self):
         return {
             "conversation_id": self.binding.conversation_id, "principal": self.binding.principal,
@@ -489,6 +496,8 @@ class NativeSession:
             "tool_timeline": self.tool_timeline(),
             "not_executed": [{k: r[k] for k in ("tool_call_id", "name", "status", "ref")}
                              for r in self.orchestra.ledger.not_executed()],
+            "refused": [{k: r[k] for k in ("tool_call_id", "name", "code", "created")}
+                        for r in self._refusals()],
             "settle": None if self.settle is None else self.settle.__dict__,
         }
 
