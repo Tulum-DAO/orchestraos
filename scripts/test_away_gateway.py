@@ -393,17 +393,20 @@ def test_a_snooze_answers_its_end_and_a_bad_act_is_a_400(box):
     iid = f"card:{_stuck_card()}"
     status, got = _call(box, "POST", "/away/tray/act", body={"item_id": iid, "action": "snooze", "until": "1h"})
     assert status == 200 and got["state"] == "snoozed" and got["until"]
-    for bad in ({"item_id": iid, "action": "explode"}, {"item_id": "../etc", "action": "done"},
-                {"item_id": iid, "action": "snooze", "until": "whenever"}, {"item_id": iid}):
+    for bad in ({"item_id": iid, "action": "explode"}, {"item_id": iid, "action": "snooze", "until": "whenever"},
+                {"item_id": iid}):
         assert _call(box, "POST", "/away/tray/act", body=bad)[0] == 400, bad
 
 
-def test_an_act_on_an_id_in_no_tray_is_a_404_and_writes_nothing(box):
-    """review #1019 r1 #4: a read token cannot fill the act store with ids that never were; a register row (the
-    backlog's triage rows, fed by intake-dev) is taken though the tray does not list it."""
+def test_an_act_on_an_item_no_longer_in_the_tray_is_gone_and_writes_nothing(box):
+    """review #1019 r1 #4 / r2 #1: the act store never fills with ids that are not there, yet an act on an item that
+    just left (answered on another device) is not an error: 200 state "gone", drop it. A malformed id or an unknown
+    type is a 404; a register row is taken though the tray does not list it."""
     status, got = _call(box, "POST", "/away/tray/act", token="dev", body={"item_id": "card:apr_nope", "action": "dismiss"})
-    assert status == 404 and got["error"] == "item_id is not in the tray"
+    assert status == 200 and got == {"ok": True, "item_id": "card:apr_nope", "state": "gone"}
     assert not (box["data"] / "state" / "away-tray-acts.json").exists()
+    for bad in ("../etc", "widget:x"):
+        assert _call(box, "POST", "/away/tray/act", body={"item_id": bad, "action": "done"})[0] == 404, bad
     assert _call(box, "POST", "/away/tray/act", body={"item_id": "obligation:obl_9", "action": "done"})[0] == 200
 
 
@@ -516,8 +519,8 @@ def test_the_tray_reuses_the_cards_replies_read_and_the_peek_never_reads(box, mo
     assert status == 200 and len(asked) == 1, asked                # one read, the card's; the tray took it from the cache
     assert [i["type"] for i in card["tray"]["items"]] == ["in_motion"]
     assert card["tray"]["items"][0]["progress"]["line"] == "On it."
-    for k, (t, b) in list(G._away_replies_cache.items()):         # older than a tray read reuses, fine for the peek
-        G._away_replies_cache[k] = (t - G.AWAY_REPLIES_CACHE_S - 30, b)
+    for k, (t, b) in list(G._away_replies_cache.items()):         # long expired for a tray read: the peek keeps it
+        G._away_replies_cache[k] = (t - 3600, b)                   # (an expired entry must not flip the fingerprint)
     G._tray_fp_refresh()
     assert len(asked) == 1 and G._tray_fp["fp"]["top_id"] == card["tray"]["items"][0]["id"]
 

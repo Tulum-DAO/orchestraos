@@ -1055,13 +1055,16 @@ ACTS = ("state", "away-tray-acts.json")       # {item_id: {action, state, at, de
 ACT_LOG = ("state", "away-tray-acts.jsonl")   # every act, appended: step 3 learns from it (per person and type)
 ACT_LOG_MAX_BYTES = 1024 * 1024               # rotated keeping one old file, like the operator-actions ledger
 ACTS_MAX = 2000                               # acts kept; past it the oldest whose item is gone go first
-OPEN_ACT_TYPES = ("obligation", "backlog")    # rows intake-dev's register feeds (backlog triage): not in the tray
+# Types whose acts are taken even when the tray does not list the id: register rows intake-dev feeds (backlog triage)
+# and step 2's meetings, whose source the act check does not read yet.
+OPEN_ACT_TYPES = ("obligation", "backlog", "meeting")
 DOWN = ("state", "away-down.json")            # {"episodes": [{seat, since, until}]}: the gateway's sweeps write it
 DOWN_KEEP_S = 7 * 86400
 DOWN_MAX = 500
 DOWN_MIN_S = 600                              # a seat down longer than this during an absence is news (gm 12-31)
 DOWN_FOLD_AT = 3                              # 3+ seats down in one absence fold into one item
-ROTATION_SLACK_S = 600                        # a promotion or retire this close to an episode makes it a rotation
+ROTATION_SLACK_S = 600                        # a promotion or retire this close to an episode's START may explain it
+ROTATION_MAX_S = 1800                         # ...only when the seat was back up within this long (a swap that worked)
 PARKED_DIR = ("state", "parked")              # parked_resume: <root>.json while a memory ceiling parks a seat
 TRAY_LOCK = ("state", ".away-tray.lock")
 OPERATOR = "operator"                         # the one person today (attention's _attention_person seam)
@@ -1120,14 +1123,19 @@ def _tray_write(data_dir, parts, obj):
 class _TrayLock:
     """One writer at a time across the gateway's executor threads (look, return, acts are read-modify-write)."""
 
-    def __init__(self, data_dir):
-        self.path = _p(data_dir, TRAY_LOCK)
+    def __init__(self, data_dir, blocking=True):
+        self.path, self.blocking = _p(data_dir, TRAY_LOCK), blocking
 
     def __enter__(self):
+        """BlockingIOError when non-blocking and another writer holds it."""
         import fcntl
         os.makedirs(os.path.dirname(self.path), exist_ok=True)
         self.fd = os.open(self.path, os.O_RDWR | os.O_CREAT, 0o600)
-        fcntl.flock(self.fd, fcntl.LOCK_EX)
+        try:
+            fcntl.flock(self.fd, fcntl.LOCK_EX | (0 if self.blocking else fcntl.LOCK_NB))
+        except BaseException:
+            os.close(self.fd)
+            raise
         return self
 
     def __exit__(self, *exc):
@@ -1231,8 +1239,7 @@ def snooze_until(until, now=None, tz="UTC"):
 
 
 class UnknownItem(ValueError):
-    """An act on an id that is in no tray now (and not a register row): refused, so the act store cannot be filled
-    with ids that never were."""
+    """An act on an id that is malformed or names no item type: refused (404)."""
 
 
 def _append_log(data_dir, row):
@@ -1261,13 +1268,15 @@ def _prune_acts(acts, now, present):
 
 def record_act(data_dir, item_id, action, *, until=None, reason=None, device=None, now=None, tz="UTC", present=None):
     """POST /away/tray/act: one act on one item, held here so it holds on every device (item ids are the same in
-    every scope). `present`: the ids in the tray now (item_ids); an id outside it is refused (UnknownItem) unless it is
-    a register row (OPEN_ACT_TYPES), and an act whose item is present is never pruned. None skips the check (tests of
-    the store alone). Returns {item_id, state, ...}. ValueError on a bad id, action, snooze or reason.
+    every scope). `present`: the ids in the tray now (item_ids). A well-formed id that is not there (answered or
+    dismissed on another device, gone with a closed return) is a no-op: {item_id, state: "gone"}, nothing stored, so the
+    store holds real items only (register rows and meetings, OPEN_ACT_TYPES, are always taken). An act whose item is
+    present is never pruned. None skips the check (tests of the store alone). Returns {item_id, state, ...}.
+    UnknownItem on a malformed id or an unknown type; ValueError on a bad action, snooze or reason.
     TODO(step 2): done on "obligation:<id>" writes back to intake-dev's register (stakes.tray_done), and dismiss
     with reason not_mine | dropped records dismiss:<reason> there; accept_offer hands the offer to its agent."""
     if not isinstance(item_id, str) or not _ITEM_ID.match(item_id):
-        raise ValueError("item_id must be <type>:<source id>")
+        raise UnknownItem("item_id must be <type>:<source id> with a known type")
     if action not in ACT_ACTIONS:
         raise ValueError("action must be one of " + " | ".join(ACT_ACTIONS))
     if reason is not None and (action != "dismiss" or not isinstance(reason, str) or not _REASON.match(reason)):
@@ -1281,7 +1290,7 @@ def record_act(data_dir, item_id, action, *, until=None, reason=None, device=Non
     if reason:
         row["reason"] = reason
     if present is not None and item_id not in present and item_id.split(":", 1)[0] not in OPEN_ACT_TYPES:
-        raise UnknownItem("item_id is not in the tray")
+        return {"item_id": item_id, "state": "gone"}          # drop it: nothing is stored for an item that is not there
     with _TrayLock(data_dir):
         acts = _tray_read(data_dir, ACTS)
         acts[item_id] = row
@@ -1541,14 +1550,19 @@ def _parked(data_dir, seat):
         return False
 
 
-def note_down(data_dir, agents, now=None):
+def note_down(data_dir, agents, now=None, wait=True):
     """Record down episodes from one fleet sweep (the gateway calls it after each /agents refresh): a seat down_now
     lists, and not parked, opens an episode {seat, since}; a seat no longer down closes its open one (until). A retired,
     parked-in-registry or service seat never opens one (down_now). Kept DOWN_KEEP_S, at most DOWN_MAX. Returns the
-    episodes."""
+    episodes. wait False (the gateway's sweep): when another writer holds the tray lock, skip this sweep (None) rather
+    than hold up the fleet's liveness refresh; the next sweep records it."""
     now = time.time() if now is None else now
     down = {d["agent"] for d in down_now(data_dir, agents or []) if d.get("agent") and not _parked(data_dir, d["agent"])}
-    with _TrayLock(data_dir):
+    try:
+        lock = _TrayLock(data_dir, blocking=wait).__enter__()
+    except BlockingIOError:
+        return None
+    try:
         eps = [e for e in (_tray_read(data_dir, DOWN).get("episodes") or []) if isinstance(e, dict) and e.get("seat")]
         open_ = {e["seat"]: e for e in eps if not e.get("until")}
         changed = False
@@ -1561,6 +1575,8 @@ def note_down(data_dir, agents, now=None):
         keep = [e for e in eps if not e.get("until") or (epoch(e["until"]) or 0) > now - DOWN_KEEP_S][-DOWN_MAX:]
         if changed or len(keep) != len(eps):
             _tray_write(data_dir, DOWN, {"episodes": keep})
+    finally:
+        lock.__exit__(None, None, None)
     return keep
 
 
@@ -1596,16 +1612,22 @@ def _down_items(data_dir, since, now, agents, ret_id, ck):
             continue                                       # back up quickly, or an episode the sweep lost
         if _parked(data_dir, seat):
             continue
-        stop = now if end is None else end
-        if any(start - ROTATION_SLACK_S <= t <= stop + ROTATION_SLACK_S for t in _rotations(data_dir, seat)):
+        # A swap or park explains an episode only when it came for this seat near the episode's START and the seat was
+        # back up soon after: a failed swap (still down) or a crash that ended in a recovery promotion still shows.
+        if end is not None and end - start <= ROTATION_MAX_S and any(
+                abs(t - start) <= ROTATION_SLACK_S for t in _rotations(data_dir, seat)):
             continue
         got.append((seat, start, end, live))
     if not got:
         return []
     if len(got) >= DOWN_FOLD_AT:
         seats = [g[0] for g in sorted(got, key=lambda g: g[1])]
-        iid = f"away:down:{ret_id}"
-        it = _item("away", f"down:{ret_id}", section="away", title=f"{len(seats)} agents went down",
+        # Keyed by the episodes it holds: a seat that goes down later in the same return makes a new fold (shown again),
+        # never one hidden by the dismissal of the fold before it.
+        key = hashlib.sha256("|".join(sorted(f"{g[0]}@{int(g[1])}" for g in got)).encode()).hexdigest()[:12]
+        src = f"down:{ret_id}:{key}"
+        iid = f"away:{src}"
+        it = _item("away", src, section="away", title=f"{len(seats)} agents went down",
                    why="failures while you were away · " + ", ".join(seats[:5]) + (" …" if len(seats) > 5 else ""),
                    stakes=35, urgency=25, at=max(g[1] for g in got), agent=None,
                    progress={"state": "failed", "line": f"{sum(1 for g in got if g[3])} still down", "at": iso(now)},

@@ -1624,13 +1624,19 @@ def test_a_fold_anchored_in_the_away_section_stays_there_at_its_rank(data):
                                                       ("person_more:ana", "away"), ("away:d", "away"), ("card:z", "now")]
 
 
-def test_an_act_on_an_id_not_in_the_tray_is_refused_unless_it_is_a_register_row(data):
+def test_an_act_on_an_item_that_left_the_tray_is_gone_and_stores_nothing(data):
+    """r2 #1: a well-formed id no longer in the tray (answered elsewhere, a closed return) is a no-op, never an error;
+    register rows and step 2's meetings are always taken; a malformed id or unknown type is UnknownItem (404)."""
     present = {"card:apr_1"}
-    with pytest.raises(A.UnknownItem):
-        A.record_act(data, "card:apr_2", "dismiss", now=NOW, present=present)
+    assert A.record_act(data, "card:apr_2", "dismiss", now=NOW, present=present) == {"item_id": "card:apr_2",
+                                                                                     "state": "gone"}
     assert not (data / "state" / "away-tray-acts.json").exists()
     assert A.record_act(data, "card:apr_1", "dismiss", now=NOW, present=present)["state"] == "dismissed"
     assert A.record_act(data, "obligation:obl_1", "done", now=NOW, present=present)["state"] == "done"
+    assert A.record_act(data, "meeting:evt_9", "snooze", until="1h", now=NOW, present=present)["state"] == "snoozed"
+    for bad in ("nope", "widget:x", "card:../x"):
+        with pytest.raises(A.UnknownItem):
+            A.record_act(data, bad, "dismiss", now=NOW, present=present)
 
 
 def test_old_acts_are_pruned_but_never_while_their_item_is_present(data):
@@ -1735,7 +1741,7 @@ def test_three_or_more_seats_in_one_absence_fold_into_one_item(data):
         _episode(data, seat, NOW - 3000 + n)
     t = _tray(data, [{"id": s, "state": "crashed"} for s in ("a1", "a2", "a3")])
     [it] = t["items"]
-    assert it["id"] == f"away:down:{t['return']['id']}" and it["title"] == "3 agents went down"
+    assert it["id"].startswith(f"away:down:{t['return']['id']}:") and it["title"] == "3 agents went down"
     assert [s["agent"] for s in it["down"]["seats"]] == ["a1", "a2", "a3"] and it["why"].endswith("a1, a2, a3")
 
 
@@ -1787,3 +1793,62 @@ def test_a_decide_by_past_today_names_the_day_and_the_payload_stays_utc(data):
     by = {i["id"]: i for i in t["items"]}
     assert by["card:apr_d"]["why"] == "decide by · in 30 min" and by["card:apr_d"]["due_at"] == "2027-01-01T04:30:00Z"
     assert by["card:apr_t"]["why"] == "decide by · Fri 01 Jan 00:30 ZT"
+
+
+
+# ---- round 3 (review #1019 r2) ------------------------------------------------------------------------------------
+
+def _generation(d, seat, promoted=None, retired=None):
+    con = sqlite3.connect(d / "state" / "orchestra-registry.db")
+    con.execute("CREATE TABLE IF NOT EXISTS generations (root TEXT, generation INT, promoted_at TEXT, retired_at TEXT)")
+    con.execute("INSERT INTO generations VALUES (?, 1, ?, ?)",
+                (seat, None if promoted is None else _iso(promoted), None if retired is None else _iso(retired)))
+    con.commit(); con.close()
+
+
+def test_a_failed_swap_still_down_is_a_failure(data):
+    _away_since_left(data)
+    _generation(data, "dev", retired=NOW - 3000)                           # the old generation retired...
+    _episode(data, "dev", NOW - 3000)                                       # ...and the new one never came up
+    assert _down_ids(_tray(data, [{"id": "dev", "state": "crashed"}])) == [f"away:down:dev@{int(NOW - 3000)}"]
+
+
+def test_a_crash_that_ended_in_a_recovery_promotion_is_a_failure(data):
+    _away_since_left(data)
+    _generation(data, "dev", promoted=NOW - 3000 + 7000 - 60)               # the promotion ended it, hours in
+    _episode(data, "dev", NOW - 10000, NOW - 3000 + 7000)
+    t = _tray(data, [{"id": "dev", "state": "working"}])
+    assert _down_ids(t) == [f"away:down:dev@{int(NOW - 10000)}"]
+
+
+def test_a_swap_at_the_start_that_stayed_down_long_is_a_failure(data):
+    _away_since_left(data)
+    _generation(data, "dev", promoted=NOW - 6000 + 60)
+    _episode(data, "dev", NOW - 6000, NOW - 6000 + A.ROTATION_MAX_S + 600)  # back up only after 40 min
+    assert _down_ids(_tray(data, [{"id": "dev", "state": "working"}])) == [f"away:down:dev@{int(NOW - 6000)}"]
+
+
+def test_a_dismissed_down_fold_shows_again_when_another_seat_goes_down(data):
+    _away_since_left(data)
+    for n, seat in enumerate(("a1", "a2", "a3")):
+        _episode(data, seat, NOW - 3000 + n)
+    agents = [{"id": s, "state": "crashed"} for s in ("a1", "a2", "a3", "a4")]
+    [first] = _down_ids(_tray(data, agents))
+    A.record_act(data, first, "dismiss", now=NOW)
+    assert _down_ids(_tray(data, agents, now=NOW + 1)) == []
+    _episode(data, "a4", NOW + 60)                                          # a later failure in the same return
+    t = _tray(data, agents, now=NOW + 120)
+    [again] = _down_ids(t)
+    assert again != first and t["items"][0]["title"] == "4 agents went down"
+
+
+def test_a_sweep_skips_its_down_note_while_the_tray_lock_is_held(data):
+    with A._TrayLock(data):
+        import threading
+        got = []
+        th = threading.Thread(target=lambda: got.append(A.note_down(data, [{"id": "dev", "state": "crashed"}],
+                                                                  now=NOW, wait=False)))
+        th.start(); th.join(5)
+        assert not th.is_alive() and got == [None]
+    assert not (data / "state" / "away-down.json").exists()
+    assert A.note_down(data, [{"id": "dev", "state": "crashed"}], now=NOW, wait=False)[0]["seat"] == "dev"

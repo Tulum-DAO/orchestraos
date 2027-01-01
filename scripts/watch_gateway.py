@@ -4775,7 +4775,7 @@ def _tray_note_down(rows):
         return
     try:
         import away as AW
-        AW.note_down(ORCH_DIR, rows or [])
+        AW.note_down(ORCH_DIR, rows or [], wait=False)   # never waits on the tray lock: a busy one skips this sweep
     except Exception as e:  # noqa: BLE001
         log.warning(f"tray down notes: {type(e).__name__}: {e}")
 
@@ -5305,9 +5305,10 @@ AWAY_REPLIES_MIN_S = 0.5
 # did not already read) get what is left of this, so the whole answer stays inside the forward.
 AWAY_TOTAL_BUDGET_S = 9.0
 # One replies cache for the card, the tray and the fingerprint peek (review #1019 r1 / gm msg_c66596c5), keyed on
-# (agent, start second): a tray read reuses a read this fresh; the peek never reads and takes one up to PEEK old.
+# (agent, start second): a tray read reuses a read this fresh; the peek never reads and keeps the last good read of each
+# (however old: an expired entry must not flip the fingerprint; review #1019 r2), the cache holding the newest 64.
 AWAY_REPLIES_CACHE_S = 30.0
-AWAY_REPLIES_PEEK_S = 900.0
+AWAY_REPLIES_PEEK_S = float("inf")
 AWAY_REPLIES_CACHE_MAX = 64
 _away_replies_cache = {}
 _away_replies_cache_lock = _threading.Lock()
@@ -5591,7 +5592,8 @@ async def handle_away_look(request):
 
 
 async def handle_away_tray_act(request):
-    """POST /away/tray/act {item_id, action, until?, reason?} -> {ok, item_id, state}. Held here, so one act hides
+    """POST /away/tray/act {item_id, action, until?, reason?} -> {ok, item_id, state}; state "gone" when the item has
+    left the tray (nothing stored: the client drops it), 404 for a malformed id or unknown type. Held here, so one act hides
     (or snoozes) the item on every device and in every scope. accept_offer needs `message` (it hands work to an
     agent), checked here, never granted by the route's `read`."""
     import asyncio
@@ -5623,6 +5625,7 @@ async def handle_away_tray_act(request):
     try:
         got = await asyncio.get_event_loop().run_in_executor(None, _act)
     except AW.UnknownItem as e:
+        # Malformed, or no such item type. A well-formed id no longer in the tray answers 200 state "gone" (drop it).
         return _json({"ok": False, "error": str(e)}, status=404)
     except ValueError as e:
         return _json({"ok": False, "error": str(e)}, status=400)
@@ -5636,7 +5639,9 @@ async def handle_away_tray_act(request):
 
 
 def _tray_item_ids():
-    """The ids an act may name now (away.item_ids over the fleet, from the cached replies: no chat read)."""
+    """The ids an act may name now (away.item_ids over the fleet, from the cached replies: no chat read).
+    TODO(step 2): pass the meeting / obligation / backlog items as extra_items once they are built (meetings are
+    taken meanwhile through away.OPEN_ACT_TYPES)."""
     import away as AW
     store = ApprovalStore(); store.migrate()
     gate_holds, hold_state_fn = _sup_hold_states()
