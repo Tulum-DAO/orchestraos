@@ -544,3 +544,16 @@ def test_a_turn_waiting_on_a_busy_process_times_out_without_touching_it():
     gate.set()
     th.join(5)
     assert len(sp.procs) == 1 and pool.live_count() == 1
+
+
+# --- review round 3 (codex): a turn that starts after its call ended ------------------------
+
+def test_a_turn_whose_call_ended_before_it_started_spawns_nothing():
+    sp = Spawner(["Late reply here. Nobody hears it."])
+    pool = pool_for(sp)
+    t = make_turn(pool, [GREET, user("hello")])
+    pool.discard_conversation("conv-1")           # /finalize-call lands before the first pass starts
+    out, chunks = run_first(t)
+    assert out.kind == "fallback" and out.reason == "spawn_refused:ended" and chunks == []
+    assert sp.procs == [] and pool.live_count() == 0
+

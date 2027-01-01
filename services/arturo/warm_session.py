@@ -207,7 +207,7 @@ class WarmPool:
              env: Optional[dict] = None, version: Optional[int] = None,
              owner: Optional[WarmSession] = None,
              on_session: Optional[Callable[[WarmSession], None]] = None,
-             lock_timeout: Optional[float] = None) -> Iterator[str]:
+             lock_timeout: Optional[float] = None, epoch: Optional[int] = None) -> Iterator[str]:
         """`argv` is used only if this turn has to START a process — the system prompt (with
         the conversation so far) is fixed at spawn, and a live session already has it.
 
@@ -222,7 +222,8 @@ class WarmPool:
         now holds another process, or none, SessionGone: never a fresh one, never the replacement.
         on_session(session) is told which process serves the turn, once it holds it; if it raises,
         the turn is abandoned like any other (that process is discarded). lock_timeout: wait at most
-        this long for a process busy with another turn (SessionBusy), rather than forever.
+        this long for a process busy with another turn (SessionBusy), rather than forever. epoch
+        (from epoch()): a turn of a conversation discarded since then never starts a process.
         """
         def acquire(session):
             if lock_timeout is None:
@@ -244,7 +245,7 @@ class WarmPool:
                 session.lock.release()
                 raise SessionGone(str(self._conv(key)))
         else:
-            session, _fresh = self._get(key, argv=argv, env=env, version=version)
+            session, _fresh = self._get(key, argv=argv, env=env, version=version, epoch=epoch)
             acquire(session)
         if owner is None and version is not None and session.version != version:
             # It was busy when we looked, and the turn we waited on left it out of step.
@@ -253,7 +254,7 @@ class WarmPool:
                 if self._sessions.get(key) is session:
                     del self._sessions[key]
             session.kill()
-            session, _fresh = self._get(key, argv=argv, env=env, version=version)
+            session, _fresh = self._get(key, argv=argv, env=env, version=version, epoch=epoch)
             acquire(session)
         # From here the process holds a turn the archive does not have yet; sync() stamps it
         # once the turn is recorded. A turn that is never recorded leaves it unusable.

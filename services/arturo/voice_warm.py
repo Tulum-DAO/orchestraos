@@ -210,7 +210,7 @@ class VoiceWarmTurn:
                 raise SessionBusy("watchdog fired before the process was ours")
         lines = self._watched(self._pool.turn(self.key, message, argv=self._argv, env=self._env,
                                               version=version, owner=owner, on_session=on_session,
-                                              lock_timeout=limit), limit, fired)
+                                              lock_timeout=limit, epoch=self._epoch), limit, fired)
         events = read_events("claude", lines)
         classifier, sanitizer = PassClassifier(), StreamingSanitizer()
         verdict, raw, fed, san = None, "", 0, ""
