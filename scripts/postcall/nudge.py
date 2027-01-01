@@ -18,7 +18,10 @@ from postcall import effects, extractor
 PROMPT_VERSION = "nudge-v1"
 MAX_ATTEMPTS = 3
 MAX_CHARS = 200
-_PREFIX = ["nice", "-n", "19", "taskset", "-c", "6,7"]
+_PREFIX = ["env", "-u", "TMUX", "-u", "TMUX_PANE", "nice", "-n", "19", "taskset", "-c", "6,7"]
+# The child reads an inbound quote (untrusted text from outside the fleet): it gets NO tools, no MCP servers and
+# no user/project settings (hooks), whatever binary POSTCALL_CLAUDE_BIN names (gm msg_93204cb4).
+NO_TOOLS = ["--tools", "", "--strict-mcp-config", "--setting-sources", "local"]
 
 PROMPT = """You draft ONE short text message that Shaw could send to nudge someone about a promise they made \
 to him that is now past its date. You only draft it; nobody sends it unless Shaw does.
@@ -45,7 +48,7 @@ def _doc(row: Dict, ev: List[Dict]) -> str:
 def draft(row: Dict, ev: List[Dict], *, runner=None, claude_bin=None, model=None, timeout=120) -> Optional[str]:
     """The nudge text, or None when the CLI or its output failed."""
     runner = runner or effects._run          # a CLI child keeps the sweep's lock (effects._run)
-    argv = _PREFIX + [claude_bin or os.environ.get("POSTCALL_CLAUDE_BIN", "claude"), "-p"]
+    argv = _PREFIX + [claude_bin or os.environ.get("POSTCALL_CLAUDE_BIN", "claude"), *NO_TOOLS, "-p"]
     model = model or os.environ.get("POSTCALL_EXTRACT_MODEL")
     if model:
         argv += ["--model", model]

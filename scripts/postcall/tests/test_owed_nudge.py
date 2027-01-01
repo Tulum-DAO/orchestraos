@@ -79,7 +79,20 @@ def test_draft_puts_the_promise_on_stdin_never_argv_and_returns_one_line():
     assert real_draft(ROW, EV, runner=run, claude_bin="claude") == "Hey Dana, any luck with the signed contract?"
     (argv, kw), = run.calls
     assert "signed contract" not in " ".join(argv) and "signed contract" in kw["input"]
-    assert "TMUX" not in kw["env"]
+    assert "TMUX" not in kw["env"] and "TMUX_PANE" not in kw["env"]
+
+
+def test_the_draft_child_gets_no_tools_no_mcp_no_settings_and_no_pane():
+    """Its stdin carries an inbound quote: untrusted text must never reach a child that can act."""
+    run = _Runner(out=json.dumps({"draft": "Hey Dana, the contract?"}))
+    real_draft(ROW, EV, runner=run, claude_bin="/opt/any-claude")
+    (argv, _), = run.calls
+    i = argv.index("/opt/any-claude")
+    flags = argv[i + 1:]
+    assert flags[flags.index("--tools") + 1] == ""                  # every tool disabled
+    assert "--strict-mcp-config" in flags and flags[flags.index("--setting-sources") + 1] == "local"
+    assert flags.index("--tools") < flags.index("-p")
+    assert argv[:5] == ["env", "-u", "TMUX", "-u", "TMUX_PANE"]
 
 
 def test_draft_refuses_a_failed_run_bad_json_or_a_long_text():
