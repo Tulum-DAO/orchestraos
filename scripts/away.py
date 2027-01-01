@@ -1461,11 +1461,12 @@ def promise_card_folded(row):
 # -- the card rule (gm 12-31: the tray's own predicate, never attention_items._blocking) ----------------------------
 #
 # A pending card is its own tray item only when one of these holds (the rank order, best first):
-#   stuck         an agent stopped on it: a permission prompt, a gate hold waiting in place, a human_task that blocks
+#   stuck         an agent waiting on you: a permission prompt, a gate hold waiting in place, a human_task that blocks
 #                 something, or a live terminal menu (origin menu_bridge, or a headless seat's held menu)
 #   decide_by     its decide-by is within DECIDE_BY_WINDOW_S, or passed less than CARD_RECENT_S ago
 #   told_you      its apr_ id (full, or the short apr_<8 hex>) is in a reply to him in the last CARD_RECENT_S
 #   waiting_seat  younger than CARD_RECENT_S, and its seat is idle with its last turn naming it
+# Only a stuck card's why says "<seat> is waiting on you"; every other card says "<seat> will do it once you answer".
 # At most CARD_TRAY_MAX of them (ranked by rule, then newest); every other card is counted in ONE low item,
 # "Cards waiting (N)" (type card_fold), off the badge and after every real item. A promise card folded into obligations
 # (v1.4) is neither.
@@ -1588,7 +1589,7 @@ def _card_items(pending_cards, agents, now, scan, tz, gate_holds=None, hold_stat
         waited = ck.since(created or now)
         if "stuck" in hits:
             urgency = 15 + min(20, int(max(0, now - (created or now)) // 360))   # a stuck agent climbs 1 point / 6 min
-            why.append(f"{seat or 'an agent'} is stopped on it · waiting {waited}")
+            why.append(f"{seat or 'an agent'} is waiting on you · waiting {waited}")   # rule (ii) only (gm msg_6408161c)
         if "decide_by" in hits:
             left = due - now
             urgency = max(urgency, 45 if left <= 0 else int(round(40 * (1 - left / DECIDE_BY_WINDOW_S))) + 5)
@@ -1598,10 +1599,13 @@ def _card_items(pending_cards, agents, now, scan, tz, gate_holds=None, hold_stat
                 why.append(f"overdue {_span(-left)}" if ck.today(due) else f"overdue, due {ck.at(due)}")
         if "told_you" in hits:
             urgency = max(urgency, 20)
-            why.append(f"{seat or 'an agent'} told you about it")
+            why.append("in a reply to you")
         if "waiting_seat" in hits:
             urgency = max(urgency, 15)
-            why.append(f"{seat or 'an agent'} is waiting on it · asked {ck.ago(created)}")
+            why.append(f"asked {ck.ago(created)}")
+        if hits and "stuck" not in hits and seat:
+            # Never imply an idle seat is stopped (gm msg_6408161c): only a stuck card says a seat waits on you.
+            why.append(f"{seat} will do it once you answer")
         rule = hits[0] if hits else None
         iid = f"card:{c['id']}"
         it = _item("card", c["id"], title=_safe(_trim(c.get("question"), 100), scan) or "(hidden: looked like a secret)",

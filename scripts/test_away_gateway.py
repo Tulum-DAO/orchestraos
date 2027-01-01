@@ -574,7 +574,7 @@ def test_why_lines_past_today_carry_his_zone_label(box):
     con.execute("UPDATE approval_requests SET created_at='2020-01-06 15:00:00' WHERE id=?", (rid,))
     con.commit(); con.close()
     [it] = _call(box, "GET", "/away/tray")[1]["items"]
-    assert it["why"] == "dev is stopped on it · waiting since Mon 06 Jan 10:00 ZT"
+    assert it["why"] == "dev is waiting on you · waiting since Mon 06 Jan 10:00 ZT"
 
 
 def test_the_sweep_never_waits_on_the_tray_lock(box, monkeypatch):

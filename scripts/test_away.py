@@ -1471,13 +1471,27 @@ def test_rule_stuck_is_a_prompt_a_waiting_gate_hold_a_blocking_task_or_a_live_me
     t2 = _tray(data, agents, not_stuck, now=C_NOW, gate_holds={"h_open": "open"})
     assert _rules(t2) == {} and _fold(t2)["more"]["total"] == len(not_stuck)
     by = {it["id"]: it for it in t["items"]}
-    assert by["card:apr_task"]["why"] == "dev is stopped on it · waiting 10 min"
+    assert by["card:apr_task"]["why"] == "dev is waiting on you · waiting 10 min"            # rule (ii) only
+    assert not any("stopped" in it["why"] for it in t["items"])
     assert by["card:apr_task"]["actions"][0] == {"id": "open", "label": "Answer", "method": "GET",
                                                  "path": "/approvals/apr_task", "body": None}
     # attention_items._blocking is unchanged: it still calls the plain approval and the card menu blocking
     import attention_items as AI
     ctx = AI.Ctx(person="operator", agent_states={"dev": "idle"})
     assert AI._blocking(_card_row("apr_plain"), "decision", ctx) and AI._blocking(_menu_row("apr_m"), "decision", ctx)
+
+
+def test_only_a_stuck_card_says_its_seat_waits_on_you_and_never_twice(data):
+    """gm msg_6408161c: "<seat> is waiting on you" for rule (ii) alone; a stuck card with a near decide-by keeps that one
+    seat clause; an idle seat's card admitted by another rule says the seat will do it once you answer."""
+    soon = "Decide by: " + A.iso(C_NOW + 3600) + " · If no answer: x"
+    both = _stuck_row("apr_both", created=C_NOW - 600, summary=soon)
+    idle = _card_row("apr_idle", created=C_NOW - 600, summary=soon)
+    t = _tray(data, [{"id": "dev", "state": "idle"}], [both, idle], now=C_NOW)
+    by = {it["id"]: it["why"] for it in t["items"]}
+    assert by["card:apr_both"] == "dev is waiting on you · waiting 10 min · decide by · in 1 h"
+    assert by["card:apr_idle"] == "decide by · in 1 h · dev will do it once you answer"
+    assert not any("stopped" in w for w in by.values())
 
 
 def test_rule_decide_by_is_within_two_hours_or_overdue_less_than_a_day(data):
@@ -1489,7 +1503,7 @@ def test_rule_decide_by_is_within_two_hours_or_overdue_less_than_a_day(data):
     assert _rules(t) == {"card:apr_in1h": "decide_by", "card:apr_over1h": "decide_by"}
     by = {it["id"]: it for it in t["items"]}
     assert by["card:apr_in1h"]["due_at"] == A.iso(C_NOW + 3600) and "decide by · in 1 h" in by["card:apr_in1h"]["why"]
-    assert by["card:apr_over1h"]["why"] == "overdue 1 h"
+    assert by["card:apr_over1h"]["why"] == "overdue 1 h · busy will do it once you answer"
     assert _fold(t)["more"]["total"] == 2
 
 
@@ -1522,7 +1536,7 @@ def test_rule_told_you_is_its_id_full_or_short_in_a_reply_to_him_in_the_last_day
     t = _tray(data, [{"id": "busy", "state": "working"}], cards, now=C_NOW, replies_fn=fn)
     assert _rules(t) == {"card:apr_aaaaaaaa_00000001": "told_you", "card:apr_bbbbbbbb_00000002": "told_you"}
     by = {it["id"]: it for it in t["items"]}
-    assert by["card:apr_aaaaaaaa_00000001"]["why"] == "busy told you about it"
+    assert by["card:apr_aaaaaaaa_00000001"]["why"] == "in a reply to you · busy will do it once you answer"
     assert _fold(t)["more"]["total"] == 3
     # one read per seat, from the hour a day ago: every build of that hour asks the same cache key
     assert fn.calls == [("busy", (C_NOW - 86400) // 3600 * 3600)]
@@ -1548,7 +1562,8 @@ def test_rule_waiting_seat_is_a_young_card_its_idle_seat_named_in_its_last_turn(
               {"id": "idle2", "state": "idle"}, {"id": "idle3", "state": "waiting"}]
     t = _tray(data, agents, cards, now=C_NOW, replies_fn=_chat(chats))
     assert _rules(t) == {"card:apr_11111111_1": "waiting_seat"}
-    assert [it["why"] for it in t["items"] if it["type"] == "card"] == ["idle1 is waiting on it · asked 1 h ago"]
+    assert [it["why"] for it in t["items"] if it["type"] == "card"] == \
+        ["asked 1 h ago · idle1 will do it once you answer"]                   # an idle seat is never "waiting on you"
     assert _fold(t)["more"]["total"] == 3
 
 
@@ -1966,8 +1981,8 @@ def test_a_decide_by_past_today_names_the_day_and_the_payload_stays_utc(data):
                          summary="Decide by: 2027-01-01T05:30:00Z · If no answer: nothing")   # 00:30 ZT tomorrow
     t = _tray(data, [{"id": "busy", "state": "working"}], [card, tomorrow], now=now, tz="Etc/GMT+5", tz_label="ZT")
     by = {i["id"]: i for i in t["items"]}
-    assert by["card:apr_d"]["why"] == "decide by · in 30 min" and by["card:apr_d"]["due_at"] == "2027-01-01T04:30:00Z"
-    assert by["card:apr_t"]["why"] == "decide by · Fri 01 Jan 00:30 ZT"
+    assert by["card:apr_d"]["why"] == "decide by · in 30 min · busy will do it once you answer" and by["card:apr_d"]["due_at"] == "2027-01-01T04:30:00Z"
+    assert by["card:apr_t"]["why"] == "decide by · Fri 01 Jan 00:30 ZT · busy will do it once you answer"
 
 
 
