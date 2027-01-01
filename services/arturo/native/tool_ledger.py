@@ -46,6 +46,14 @@ CREATE TABLE IF NOT EXISTS call_outcomes (
     result_json     TEXT NOT NULL,      -- what we submitted for it (never an effect)
     created         REAL NOT NULL
 );
+CREATE TABLE IF NOT EXISTS refusals (
+    tool_call_id    TEXT NOT NULL,      -- '' when the model sent none (NO_CALL_ID)
+    conversation_id TEXT NOT NULL,
+    name            TEXT NOT NULL,
+    code            TEXT NOT NULL,      -- the refusal code the model got (FENCED, NEEDS_A_CARD, ...); never the arguments
+    created         REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS refusals_conv ON refusals (conversation_id, created);
 CREATE TABLE IF NOT EXISTS receipts (
     task_id   TEXT PRIMARY KEY,
     principal TEXT NOT NULL,
@@ -259,6 +267,18 @@ class ToolLedger:
             c.execute("INSERT OR IGNORE INTO call_outcomes VALUES (?,?,?,?,?,?,?,?)",
                       (tool_call_id, conversation_id, name, args_sha(args), status, ref,
                        json.dumps(result, sort_keys=True), self.clock()))
+
+    def record_refusal(self, tool_call_id, conversation_id, name, code):
+        """A call refused at the boundary before it ran (tools.ArturoTools.execute): the code only, never the args."""
+        with self._connect() as c:
+            c.execute("INSERT INTO refusals VALUES (?,?,?,?,?)",
+                      (str(tool_call_id or ""), str(conversation_id or ""), str(name or ""), str(code), self.clock()))
+
+    def refusals_for(self, conversation_id):
+        """This call's refusals, oldest first (indexed)."""
+        with self._connect() as c:
+            return [dict(r) for r in c.execute("SELECT * FROM refusals WHERE conversation_id = ? ORDER BY created, rowid",
+                                               (conversation_id,))]
 
     def not_executed(self):
         with self._connect() as c:
