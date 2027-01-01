@@ -41,6 +41,22 @@ def _norm_fuzzy(t):
     return toks
 
 
+def _utterance_tokens(t):
+    return _re.sub(r"[^a-z0-9\s]", " ", (t if isinstance(t, str) else str(t)).lower()).split()
+
+
+def repeats_or_extends(prev, new, min_tokens=3):
+    """`new` is the same utterance as `prev`, or `prev` cut short (or the other way round): a vendor partial, its full
+    text, a re-send. STRICT (a token prefix, never an overlap score): two different sentences stay two rows."""
+    a, b = _utterance_tokens(prev), _utterance_tokens(new)
+    if not a or not b:
+        return False
+    if a == b:
+        return True
+    short, long_ = (a, b) if len(a) <= len(b) else (b, a)
+    return len(short) >= min_tokens and long_[:len(short)] == short
+
+
 def _fuzzy_same_utterance(a, b):
     # Two utterances are "the same" across re-transcription if their normalized token lists share
     # a long common PREFIX (ASR extends the SAME opener) or high overall token overlap.
