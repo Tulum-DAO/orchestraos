@@ -516,6 +516,8 @@ def test_the_tray_reuses_the_cards_replies_read_and_the_peek_never_reads(box, mo
     assert status == 200 and len(asked) == 1, asked                # one read, the card's; the tray took it from the cache
     assert [i["type"] for i in card["tray"]["items"]] == ["in_motion"]
     assert card["tray"]["items"][0]["progress"]["line"] == "On it."
+    for k, (t, b) in list(G._away_replies_cache.items()):         # older than a tray read reuses, fine for the peek
+        G._away_replies_cache[k] = (t - G.AWAY_REPLIES_CACHE_S - 30, b)
     G._tray_fp_refresh()
     assert len(asked) == 1 and G._tray_fp["fp"]["top_id"] == card["tray"]["items"][0]["id"]
 
