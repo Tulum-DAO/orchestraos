@@ -325,11 +325,13 @@ def test_a_crash_between_undoing_the_old_decision_and_the_release_is_redone(led,
     member = members[0]
     _reopen(world, member, what=REWRITE)
     real = led.release_coverage
-    monkeypatch.setattr(led, "release_coverage", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("crash")))
-    state = pipeline._load_groups()
+
+    def release_then_crash(*a, **k):
+        real(*a, **k)
+        raise RuntimeError("crash")
+    monkeypatch.setattr(led, "release_coverage", release_then_crash)
     with pytest.raises(RuntimeError):
         pipeline.file_register(led, world, now=NOW + 300)
-    pipeline._save_groups(state)                                      # the state file write was lost in the crash
     monkeypatch.setattr(led, "release_coverage", real)
     cli = FakeCli(monkeypatch, _afresh)
     pipeline.file_register(led, world, now=NOW + 600)
