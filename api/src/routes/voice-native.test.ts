@@ -243,10 +243,11 @@ test('voiceNativeReady: ok / switched off / down / timeout / no bearer', { timeo
 test('voiceNativeReady: GPT-Live that cannot serve is not ready, with the reason and the vendor', async () => {
   const d = (h: any) => ({ hasGatewayToken: () => true, health: async () => h });
   assert.deepEqual(await voiceNativeReady(d({ ok: true, enabled: true, available: false, reason: 'OpenAI is out of credit',
-    unavailable_vendor: 'openai' })), { ok: false, reason: 'OpenAI is out of credit', unavailable_vendor: 'openai' });
+    unavailable_vendor: 'openai' })), { ok: false, reason: 'OpenAI is out of credit', available: false, unavailable_vendor: 'openai' });
   assert.deepEqual(await voiceNativeReady(d({ ok: true, enabled: true, available: false })),
-    { ok: false, reason: NATIVE_VENDOR_OUT });
-  assert.deepEqual(await voiceNativeReady(d({ ok: true, enabled: true, available: true })), { ok: true });
+    { ok: false, reason: NATIVE_VENDOR_OUT, available: false });
+  assert.deepEqual(await voiceNativeReady(d({ ok: true, enabled: true, available: true })), { ok: true, available: true });
+  assert.deepEqual(await voiceNativeReady(d({ ok: true, enabled: true })), { ok: true });  // an older native: no field
   assert.deepEqual(await voiceNativeReady(d({ ok: true, enabled: false, available: false, reason: 'x' })),
     { ok: false, reason: NATIVE_OFF });                                  // switched off says so first
 });
@@ -303,6 +304,17 @@ test('GET /native/ready: refused without a session, answers with one', { timeout
   healthAnswer = { ok: true, enabled: true };
   const yes = await fetch(`${base}/api/voice/native/ready`, { headers: { cookie: sessionCookie() } });
   assert.deepEqual(await yes.json(), { ok: true });
+});
+
+test('GET /native/ready: native says its vendor cannot serve -> available false, the reason and the vendor, over HTTP', { timeout: 8000 }, async () => {
+  healthAnswer = { ok: true, enabled: true, available: false, reason: 'OpenAI is out of credit', unavailable_vendor: 'openai' };
+  const r = await fetch(`${base}/api/voice/native/ready`, { headers: { cookie: sessionCookie() } });
+  assert.equal(r.status, 200);
+  assert.deepEqual(await r.json(), { ok: false, reason: 'OpenAI is out of credit', available: false, unavailable_vendor: 'openai' });
+  healthAnswer = { ok: true, enabled: true, available: true };
+  const ok = await fetch(`${base}/api/voice/native/ready`, { headers: { cookie: sessionCookie() } });
+  assert.deepEqual(await ok.json(), { ok: true, available: true });
+  healthAnswer = { ok: true, enabled: true };
 });
 
 test('combo vouching: a bare x-orchestra-user is REFUSED; the proxy secret + admin role is accepted', { timeout: 8000 }, async () => {

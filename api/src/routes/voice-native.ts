@@ -5,7 +5,8 @@
  *   WS   /api/voice/native        browser <-> this process <-> gateway /arturo/gptlive/ws, frames verbatim both ways
  *                                 (text stays text, binary stays binary). The browser never holds the gateway bearer:
  *                                 this process dials with it (Authorization header; the principal is `fleet`).
- *   GET  /api/voice/native/ready  {ok, reason?}: does arturo's native service answer its health check, switched on?
+ *   GET  /api/voice/native/ready  {ok, reason?, available?, unavailable_vendor?}: does arturo's native service answer
+ *        its health check, switched on, and can its vendor serve (available, passed through from /native/healthz)?
  *                                 The page asks before a call and uses the relay engine when this says no.
  *   POST /api/voice/call-ended    the native server keeps no transcript, so the page posts the call's final turns
  *                                 here on hang-up; forwarded to the gateway's POST /voice-call-ended (scope ptt),
@@ -99,7 +100,7 @@ export const NATIVE_VENDOR_OUT = "The voice provider can't take calls right now"
 /** arturo native's /native/healthz: `available` false = GPT-Live cannot serve (e.g. out of credit), with `reason` in
  *  plain words and `unavailable_vendor`. STABLE: the apps key on /native/ready's reason + unavailable_vendor. */
 export interface NativeHealth { ok?: unknown; enabled?: unknown; available?: unknown; reason?: unknown; unavailable_vendor?: unknown }
-export interface NativeReady { ok: boolean; reason?: string; unavailable_vendor?: string }
+export interface NativeReady { ok: boolean; reason?: string; available?: boolean; unavailable_vendor?: string }
 
 export async function voiceNativeReady(deps: NativeReadyDeps): Promise<NativeReady> {
   if (!deps.hasGatewayToken()) return { ok: false, reason: NATIVE_NOT_SET_UP };
@@ -109,11 +110,12 @@ export async function voiceNativeReady(deps: NativeReadyDeps): Promise<NativeRea
   if (h.enabled === false) return { ok: false, reason: NATIVE_OFF };
   if (h.available === false) {
     const reason = typeof h.reason === 'string' && h.reason.trim() ? h.reason.trim().slice(0, 200) : NATIVE_VENDOR_OUT;
-    return { ok: false, reason,
+    return { ok: false, reason, available: false,
              ...(typeof h.unavailable_vendor === 'string' && /^[a-z]{1,32}$/.test(h.unavailable_vendor)
                ? { unavailable_vendor: h.unavailable_vendor } : {}) };
   }
-  return { ok: true };
+  // native's own `available`, passed through as it said it (an older native sends none: the field stays absent)
+  return h.available === true ? { ok: true, available: true } : { ok: true };
 }
 
 export function nativeHealthUrl(env: NodeJS.ProcessEnv = process.env): string {
