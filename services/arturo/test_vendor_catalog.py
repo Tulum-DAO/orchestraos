@@ -22,25 +22,39 @@ def _by_id(st):
 def test_every_vendor_has_a_row_with_plain_copy(tmp_path):
     v = _by_id(_store(tmp_path).state())
     assert set(v) == set(vv.REQUIRED)
-    for row in v.values():
+    for vid, row in v.items():
         assert set(row) == {"id", "title", "subtitle", "available", "reason"}
-        assert row["title"] and row["subtitle"] and row["available"] is True and row["reason"] == ""
+        assert row["title"] and row["subtitle"]
+        if vid not in vv.RETIRED:
+            assert row["available"] is True and row["reason"] == ""
     assert v["hume"]["title"] == "Hume" and v["elevenlabs"]["title"] == "ElevenLabs"
 
 
+def test_a_retired_vendor_is_listed_never_selectable_and_reads_no_keys(tmp_path):
+    # Hume retired its voice API on 2026-11-13: the row stays (an app with it stored sees why), set() refuses it.
+    asked = []
+    s = _store(tmp_path, lambda k: asked.append(k) or "x")
+    v = _by_id(s.state())
+    assert v["hume"]["available"] is False and v["hume"]["reason"] == "Retired by Hume on Nov 13, 2026"
+    assert s.unavailable_reason("hume") == "Retired by Hume on Nov 13, 2026"
+    with pytest.raises(ValueError, match="Retired by Hume"):
+        s.set("hume", by="t")
+    assert not any(k.startswith("HUME_") for k in asked) and vv.REQUIRED["hume"] == []
+
+
 def test_a_vendor_without_its_keys_is_listed_unavailable_with_the_reason(tmp_path):
-    no_hume = lambda k: "" if k.startswith("HUME_") else "x"
-    v = _by_id(_store(tmp_path, no_hume).state())
-    assert v["hume"]["available"] is False
-    assert v["hume"]["reason"] == "missing HUME_API_KEY, HUME_CONFIG_ID, HUME_CONFIG_VERSION"
+    no_openai = lambda k: "" if k == "OPENAI_API_KEY" else "x"
+    v = _by_id(_store(tmp_path, no_openai).state())
+    assert v["openai"]["available"] is False
+    assert v["openai"]["reason"] == "missing OPENAI_API_KEY"
     assert v["elevenlabs"]["available"] is True
 
 
 def test_old_fields_exactly_as_before(tmp_path):
     no_eleven = lambda k: "" if k == "ELEVENLABS_API_KEY" else "x"
     st = _store(tmp_path, no_eleven).state()
-    assert st["allowed"] == ["hume"]
-    assert st["unavailable"] == {"elevenlabs": "missing ELEVENLABS_API_KEY"}
+    assert st["allowed"] == []                                       # Hume is retired: never allowed
+    assert st["unavailable"] == {"elevenlabs": "missing ELEVENLABS_API_KEY", "hume": "Retired by Hume on Nov 13, 2026"}
 
 
 def test_row_available_is_exactly_what_set_accepts(tmp_path):
@@ -73,7 +87,7 @@ def test_route_serves_the_rows(monkeypatch, tmp_path):
     c = mod.app.test_client()
     j = c.get("/ptt/vendor", environ_base={"REMOTE_ADDR": "127.0.0.1"}).get_json()
     assert j["ok"] and set(_by_id(j)) == set(vv.REQUIRED)
-    assert set(j["allowed"]) == set(vv.LEGACY)
+    assert set(j["allowed"]) == set(vv.LEGACY) - set(vv.RETIRED)
 
 
 def test_every_row_is_strictly_typed_including_unavailable_ones(tmp_path):

@@ -38,16 +38,19 @@ def test_vendor_routes_loopback_get_put(monkeypatch, tmp_path):
     c = mod.app.test_client()
     # loopback trust boundary
     assert c.get("/ptt/vendor", environ_base={"REMOTE_ADDR": "10.0.0.9"}).status_code == 403
-    # GET state (both vendors allowed under the stub creds)
+    # GET state (ElevenLabs allowed under the stub creds; Hume is retired)
     r = c.get("/ptt/vendor", environ_base={"REMOTE_ADDR": "127.0.0.1"})
     assert r.status_code == 200
     j = r.get_json()
-    assert j["ok"] and "vendor" in j and set(j["allowed"]) == {"elevenlabs", "hume"}
+    assert j["ok"] and "vendor" in j and set(j["allowed"]) == {"elevenlabs"}
     # PUT flips vendor, echoes it, persists+logs
-    r = c.put("/ptt/vendor", json={"vendor": "hume", "by": "test"},
+    r = c.put("/ptt/vendor", json={"vendor": "openai", "by": "test"},
               environ_base={"REMOTE_ADDR": "127.0.0.1"})
-    assert r.status_code == 200 and r.get_json()["vendor"] == "hume"
-    assert (tmp_path / "v.json").exists() and "hume" in (tmp_path / "v.log").read_text()
+    assert r.status_code == 200 and r.get_json()["vendor"] == "openai"
+    assert (tmp_path / "v.json").exists() and "openai" in (tmp_path / "v.log").read_text()
+    # PUT the retired vendor -> 400 with the reason
+    r = c.put("/ptt/vendor", json={"vendor": "hume"}, environ_base={"REMOTE_ADDR": "127.0.0.1"})
+    assert r.status_code == 400 and "Retired by Hume" in str(r.get_json())
     # PUT unknown vendor -> 400 visible error (no silent accept)
     r = c.put("/ptt/vendor", json={"vendor": "nope"}, environ_base={"REMOTE_ADDR": "127.0.0.1"})
     assert r.status_code == 400 and not r.get_json()["ok"]
@@ -62,16 +65,16 @@ def test_stream_audio_unavailable_vendor_is_503_with_reason(monkeypatch, tmp_pat
     mod = _load_proxy()
     from services.arturo import voice_vendor as vv
     store = vv.VendorStore(path=tmp_path / "v.json", log_path=tmp_path / "v.log",
-                           creds=lambda k: "" if k.startswith(("HUME_", "ELEVENLABS_")) else "x")
+                           creds=lambda k: "" if k.startswith(("OPENAI_", "ELEVENLABS_")) else "x")
     monkeypatch.setattr(vv, "_default", store)
-    (tmp_path / "v.json").write_text('{"vendor": "hume"}')   # pref says hume; hume creds absent
+    (tmp_path / "v.json").write_text('{"vendor": "openai"}')   # pref says openai; openai + elevenlabs creds absent
     c = mod.app.test_client()
     r = c.post("/ptt/stream/audio", data=b"\x00\x01" * 50,
                headers={"X-Conversation-Id": "cUnavail"},
                environ_base={"REMOTE_ADDR": "127.0.0.1"},
                content_type="application/octet-stream")
     j = r.get_json()
-    assert r.status_code == 503 and j["error"] == "vendor_unavailable" and "HUME" in j["message"]
+    assert r.status_code == 503 and j["error"] == "vendor_unavailable" and "OPENAI" in j["message"]
     assert "cUnavail" not in mod._STREAM_RELAY._holders
     mod._STREAM_RELAY.shutdown()
 
@@ -87,7 +90,7 @@ def test_a_vendor_write_logs_the_writing_DEVICE_from_the_gateway_never_the_body(
     c = mod.app.test_client()
     loop = {"REMOTE_ADDR": "127.0.0.1"}
     try:
-        assert c.put("/ptt/vendor", json={"vendor": "hume", "by": "quest", "device": "forged"},
+        assert c.put("/ptt/vendor", json={"vendor": "openai", "by": "quest", "device": "forged"},
                      headers={"X-Arturo-Principal": "device:q1"}, environ_base=loop).status_code == 200
         c.put("/ptt/vendor", json={"vendor": "elevenlabs", "by": "local-tool"}, environ_base=loop)
         log = [_json.loads(x) for x in store.log_path.read_text().splitlines()]

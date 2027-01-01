@@ -12,11 +12,11 @@ def test_default_is_elevenlabs_when_no_file(tmp_path):
 
 def test_set_persists_and_logs(tmp_path):
     s = vv.VendorStore(path=tmp_path / "v.json", log_path=tmp_path / "v.log", creds=lambda k: "x")
-    st = s.set("hume", by="operator", source="settings")
-    assert st["vendor"] == "hume" and st["changed_by"] == "operator"
-    assert json.loads((tmp_path / "v.json").read_text())["vendor"] == "hume"
-    assert "hume" in (tmp_path / "v.log").read_text()
-    assert vv.VendorStore(path=tmp_path / "v.json", log_path=tmp_path / "v.log", creds=lambda k: "x").get() == "hume"
+    st = s.set("openai", by="operator", source="settings")
+    assert st["vendor"] == "openai" and st["changed_by"] == "operator"
+    assert json.loads((tmp_path / "v.json").read_text())["vendor"] == "openai"
+    assert "openai" in (tmp_path / "v.log").read_text()
+    assert vv.VendorStore(path=tmp_path / "v.json", log_path=tmp_path / "v.log", creds=lambda k: "x").get() == "openai"
 
 
 def test_rejects_unknown_vendor(tmp_path):
@@ -32,10 +32,10 @@ def test_allowed_requires_credentials(tmp_path):
     have = {"ELEVENLABS_API_KEY": "e"}
     s = vv.VendorStore(path=tmp_path / "v.json", log_path=tmp_path / "v.log", creds=lambda k: have.get(k, ""))
     st = s.state()
-    assert st["allowed"] == ["elevenlabs"]
-    assert st["unavailable"]["hume"].startswith("missing")
+    assert st["allowed"] == ["elevenlabs"] and st["unavailable"]["hume"].startswith("Retired")
+    assert s.unavailable()["openai"].startswith("missing")
     try:
-        s.set("hume", by="t")
+        s.set("openai", by="t")
         assert False
     except ValueError as e:
         assert "unavailable" in str(e)

@@ -100,7 +100,8 @@ def test_a_health_check_never_changes_the_stored_preference(tmp_path):
 
 def test_vendors_with_no_probe_are_judged_by_their_keys_alone(tmp_path):
     s, calls = _store(tmp_path, [CREDIT])
-    assert s.unavailable_reason("hume") == "" and s.unavailable_reason("elevenlabs") == "" and calls == []
+    assert s.unavailable_reason("elevenlabs") == "" and calls == []
+    assert s.unavailable_reason("hume") == vv.RETIRED["hume"] and calls == []     # retired: never probed
 
 
 def test_a_store_with_no_health_file_never_probes(tmp_path):
@@ -155,3 +156,86 @@ def test_a_probe_error_never_overwrites_a_newer_call_failure(tmp_path):
     for source in ("probe", "probe-error"):                   # both started at t=5, before the call's failure
         vv._write_health(hp, "openai", "", 5.0, source, ttl=vv.PROBE_RETRY_S)
     assert json.loads(hp.read_text())["openai"]["reason"] == "OpenAI is out of credit"
+
+
+# ---- reachability: ElevenLabs gets a free GET probe (Hume is retired) (gm msg_3bbce67e: api.hume.ai answered 404 everywhere on
+# 2027-01-01 while the keys-only check read Hume "available", so the relay fell back onto a dead vendor) ----
+GONE = (404, "")
+
+
+def _reach_store(tmp_path, answers, clock=None):
+    calls = []
+
+    def prober(vendor, key):
+        calls.append(vendor)
+        a = answers[vendor]
+        if isinstance(a, Exception):
+            raise a
+        return a
+    s = vv.VendorStore(path=tmp_path / "v.json", log_path=tmp_path / "v.log", creds=lambda k: "k-" + k,
+                       health_path=tmp_path / "vendor-health.json", prober=prober, clock=clock or Clock())
+    return s, calls
+
+
+def test_a_vendor_whose_api_answers_404_reads_unreachable_and_is_cached(tmp_path):
+    clock = Clock()
+    s, calls = _reach_store(tmp_path, {"elevenlabs": GONE}, clock)
+    assert s.unavailable_reason("elevenlabs") == "ElevenLabs is unreachable (HTTP 404)"
+    assert s.unavailable_reason("elevenlabs") == "ElevenLabs is unreachable (HTTP 404)" and calls == ["elevenlabs"]
+    clock.t += vv.HEALTH_TTL_S + 1
+    assert s.unavailable_reason("elevenlabs") and calls.count("elevenlabs") == 2
+
+
+def test_a_server_error_or_a_network_blip_on_the_reach_probe_is_no_verdict(tmp_path):
+    for answer in ((503, "upstream"), OSError("dns")):
+        s, _ = _reach_store(tmp_path / str(id(answer)), {"elevenlabs": answer})
+        assert s.unavailable_reason("elevenlabs") == ""
+
+
+def test_an_elevenlabs_key_it_rejects_reads_unavailable(tmp_path):
+    s, _ = _reach_store(tmp_path, {"elevenlabs": (401, json.dumps({"detail": {"status": "invalid_api_key"}}))})
+    assert s.unavailable_reason("elevenlabs") == "ElevenLabs rejected the key"
+
+
+def test_an_openai_404_is_still_no_verdict():
+    assert vv.failure_reason("openai", 404, "") == ""           # e.g. the probe's model: says nothing about calls
+
+
+def test_the_reach_probes_are_free_gets_with_the_vendor_key(monkeypatch):
+    monkeypatch.setenv(vv.PROBE_ENV, "1")
+    sent = []
+
+    def fake_get(url, headers, timeout):
+        sent.append((url, headers, timeout))
+        return (200, "{}")
+    monkeypatch.setattr(vv, "_http_get", fake_get)
+    assert vv.probe_vendor("elevenlabs", "ek") == (200, "")                   # body dropped
+    assert vv.probe_vendor("hume", "hk") is None                              # retired: no probe
+    ((eu, eh, et),) = sent
+    assert eu == "https://api.elevenlabs.io/v1/convai/agents?page_size=1" and eh == {"xi-api-key": "ek"}
+    assert et <= vv.PROBE_TIMEOUT_S
+    monkeypatch.setenv(vv.PROBE_ENV, "0")
+    assert vv.probe_vendor("elevenlabs", "ek") is None and len(sent) == 1    # tests never probe
+
+
+def test_a_key_scoped_away_from_the_probes_endpoint_is_no_verdict(tmp_path):
+    # 2027-01-01: the live ElevenLabs key lacks user_read (401 "missing the permission") yet serves calls.
+    scoped = (401, json.dumps({"detail": {"code": "unauthorized", "message":
+                                          "The API key you used is missing the permission user_read to execute this operation."}}))
+    s, _ = _reach_store(tmp_path, {"elevenlabs": scoped})
+    assert s.unavailable_reason("elevenlabs") == ""
+
+
+def test_a_reach_probes_success_or_server_error_body_is_never_read(monkeypatch, tmp_path):
+    # codex r1 on #1054: a 200 listing whose text says "out of credit" (an agent's name) must not disable the vendor.
+    monkeypatch.setenv(vv.PROBE_ENV, "1")
+    monkeypatch.setattr(vv, "_secret", lambda k: "x")
+    for status in (200, 503):
+        monkeypatch.setattr(vv, "_http_get", lambda url, headers, timeout, s=status:
+                            (s, json.dumps({"agents": [{"name": "out of credit invalid_api_key helper"}]})))
+        assert vv.failure_reason("elevenlabs", *vv.probe_vendor("elevenlabs", "k")) == ""
+
+
+def test_an_openai_401_about_a_permission_still_rejects_the_key():
+    body = json.dumps({"error": {"message": "You have insufficient permissions for this operation."}})
+    assert vv.failure_reason("openai", 401, body) == "OpenAI rejected the key"

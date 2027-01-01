@@ -33,9 +33,12 @@ def health_path():
 
 REQUIRED = {
     "elevenlabs": ["ELEVENLABS_API_KEY"],
-    "hume": ["HUME_API_KEY", "HUME_CONFIG_ID", "HUME_CONFIG_VERSION"],
+    "hume": [],                            # retired by Hume (RETIRED): no keys are read for it
     "openai": ["OPENAI_API_KEY"],          # GPT-Live: the relay speaks it (docs/ARTURO.md "GPT-Live")
 }
+# A vendor that no longer exists upstream: listed (so an app that has it stored sees why), never selectable, never a
+# fallback, never probed. Hume retired its voice (EVI) and Octave TTS APIs on 2026-11-13 (dev.hume.ai/voice/changelog).
+RETIRED = {"hume": "Retired by Hume on Nov 13, 2026"}
 # The OLD `allowed` / `unavailable` fields stay exactly these two vendors: apps that predate `vendors`
 # read them, and how they'd render an id they have never heard of is untested.
 LEGACY = ("elevenlabs", "hume")
@@ -53,6 +56,7 @@ VENDOR_COPY = {
 # ---- can the vendor actually serve? (a key that is PRESENT can still be out of credit) ----------------------------
 # One id-only file every process shares: the last verdict per vendor, from a live failure a call met (native, relay)
 # or from a cheap probe. A verdict is trusted for HEALTH_TTL_S, then asked again. Only credit / quota / key failures
+# (and, for Hume / ElevenLabs, an API that answers 404)
 # are verdicts; a rate limit or a network blip says nothing (the vendor stays available).
 HEALTH_TTL_S = 600.0
 PROBE_RETRY_S = 60.0       # a probe that raised (timeout, DNS): no verdict, asked again after this, not on every poll
@@ -62,6 +66,10 @@ _CREDIT_CODES = ("insufficient_quota", "credit_balance_exhausted", "billing_hard
 _AUTH_CODES = ("invalid_api_key", "account_deactivated")
 OPENAI_PROBE_URL = "https://api.openai.com/v1/chat/completions"
 OPENAI_PROBE_MODEL = os.environ.get("ARTURO_VENDOR_PROBE_MODEL", "gpt-4o-mini")
+# ElevenLabs: a free GET that needs the key. A 404 means the API is not there, so no call can start (2027-01-01:
+# api.hume.ai answered 404 on every path while a keys-only check read Hume "available"; Hume had retired it).
+ELEVENLABS_PROBE_URL = "https://api.elevenlabs.io/v1/convai/agents?page_size=1"   # calls are ConvAI: convai_read
+REACH_PROBED = ("elevenlabs",)
 
 
 def failure_reason(vendor, status, body):
@@ -74,8 +82,12 @@ def failure_reason(vendor, status, body):
         return f"{name} rejected the key"
     # 401 is the key itself. A 403 (or a 401 about a model) can be the PROBE's model or scope only (a project key kept to
     # the realtime models): it says nothing about calls, so it is no verdict.
-    if status == 401 and "model" not in blob and "scope" not in blob:
+    # A reach probe's 401 about a missing permission is the probe's endpoint too (a key scoped to what calls need).
+    scoped = vendor in REACH_PROBED and "permission" in blob
+    if status == 401 and "model" not in blob and "scope" not in blob and not scoped:
         return f"{name} rejected the key"
+    if status == 404 and vendor in REACH_PROBED:
+        return f"{name} is unreachable (HTTP 404)"
     return ""
 
 
@@ -91,10 +103,30 @@ def _http_post(url, headers, body, timeout):
         return e.code, e.read(4096).decode("utf-8", "replace")
 
 
+def _http_get(url, headers, timeout):
+    """Transport seam (tests replace it): GET -> (status, body text)."""
+    import urllib.error
+    import urllib.request
+    req = urllib.request.Request(url, headers=headers, method="GET")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.status, r.read(4096).decode("utf-8", "replace")
+    except urllib.error.HTTPError as e:
+        return e.code, e.read(4096).decode("utf-8", "replace")
+
+
 def probe_vendor(vendor, key):
-    """One tiny billable request (a listing answers 200 even with no credit, so it proves nothing): OpenAI only, one
-    output token on the cheapest chat model. (status, body) or None when this vendor has no probe."""
-    if vendor != "openai" or os.environ.get(PROBE_ENV, "1") == "0":
+    """OpenAI: one tiny billable request (a listing answers 200 even with no credit, so it proves nothing), one output
+    token on the cheapest chat model. ElevenLabs: a free GET with the key (reachability + key only).
+    (status, body) or None when this vendor has no probe."""
+    if os.environ.get(PROBE_ENV, "1") == "0":
+        return None
+    if vendor in REACH_PROBED:
+        got = _http_get(ELEVENLABS_PROBE_URL, {"xi-api-key": key}, PROBE_TIMEOUT_S)
+        # Only a 4xx says anything. A success or a server error is no verdict, and its body is never read: a listing
+        # can carry any words (an agent named "out of credit helper" must not disable the vendor).
+        return got if 400 <= got[0] < 500 else (got[0], "")
+    if vendor != "openai":
         return None
     body = json.dumps({"model": OPENAI_PROBE_MODEL, "messages": [{"role": "user", "content": "."}], "max_tokens": 1})
     return _http_post(OPENAI_PROBE_URL, {"Authorization": "Bearer " + key, "Content-Type": "application/json"},
@@ -241,6 +273,9 @@ class VendorStore:
     def unavailable(self):
         out = {}
         for vendor, keys in REQUIRED.items():
+            if vendor in RETIRED:
+                out[vendor] = RETIRED[vendor]
+                continue
             missing = [k for k in keys if not self.creds(k)]
             if missing:
                 out[vendor] = "missing " + ", ".join(missing)
@@ -264,6 +299,8 @@ class VendorStore:
         stale-but-unavailable preference visibly at claim (spec §6 / grain-review S1)."""
         if vendor not in REQUIRED:
             return f"unknown vendor {vendor!r}"
+        if vendor in RETIRED:
+            return RETIRED[vendor]
         missing = [k for k in REQUIRED[vendor] if not self.creds(k)]
         if missing:
             return "missing " + ", ".join(missing)

@@ -340,8 +340,8 @@ def _opens_with(words, target, n):
 SUPERSEDE_VENDORS = ("hume", "openai")              # vendors whose CLM requests feed SUPERSEDE / ASYNC-HOLD
 # A NEW conversation whose chosen vendor cannot serve (no credit, key rejected, refused live, over its cap) runs on the
 # next one that can, for THIS call only: the stored preference is never changed. One spoken line says so (Hume), the
-# app gets a vendor_fallback event, and a miss row is filed.
-FALLBACK_ORDER = ("hume", "elevenlabs")
+# app gets a vendor_fallback event, and a miss row is filed. (Hume is not in it: Hume retired its voice API, 2026-11-13.)
+FALLBACK_ORDER = ("elevenlabs",)
 MISSES_ENV = "ARTURO_MISSES_FILE"                    # default <ORCHESTRA_DIR>/state/arturo-misses.jsonl (native's too)
 FALLBACK_SAY_FOR_S = 20.0
 
