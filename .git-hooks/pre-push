@@ -21,6 +21,7 @@
 set -euo pipefail
 
 cd "$(git rev-parse --show-toplevel)"
+push_remote="${1:-origin}"   # git hands the hook the remote name (or the URL) as $1
 ZERO=0000000000000000000000000000000000000000
 refs="$(cat)"
 
@@ -35,7 +36,7 @@ push_base() {     # $1 local sha, $2 remote sha -> the base of the pushed range,
 
 name_scan_then_exit() {   # the real-name scan of the pushed range, then the hook's exit
   if [ -f scripts/scan_real_names.py ]; then
-    printf '%s\n' "$refs" | python3 scripts/scan_real_names.py --pre-push || exit 1
+    printf '%s\n' "$refs" | python3 scripts/scan_real_names.py --pre-push --remote "$push_remote" || exit 1
   else
     echo "pre-push: scripts/scan_real_names.py is not in this tree - skipping the real-name scan" >&2
   fi

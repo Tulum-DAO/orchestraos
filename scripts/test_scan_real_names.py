@@ -275,7 +275,6 @@ def test_a_merge_of_the_base_brings_no_false_hit(repo, env):
     git(repo, "switch", "-q", "main")
     commit(repo, "a.py", "# Harper Lindqvist\n", msg="main carries it: Rowan Thornbury")
     git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
-    main = git(repo, "rev-parse", "HEAD")
     git(repo, "switch", "-q", "feature")
     git(repo, "merge", "-q", "--no-edit", "main")
     head = commit(repo, "c.py", "w = 2\n")
@@ -284,7 +283,6 @@ def test_a_merge_of_the_base_brings_no_false_hit(repo, env):
     # an existing branch: main's commit (its message names someone) comes in through the merge, but is on a remote
     rc, err = scan(repo, env, "--pre-push", stdin=f"refs/heads/feature {head} refs/heads/feature {old}\n")
     assert rc == 0, err
-    assert main
 
 
 
@@ -362,3 +360,66 @@ def test_the_baseline_is_local_and_written_private(repo, env, tmp_path):
                        capture_output=True, text=True, timeout=60)
     assert p.returncode == 0, p.stderr
     assert not (ROOT / "scripts" / "real_names_baseline.txt").exists()
+
+
+
+def test_a_name_after_a_carriage_return_or_form_feed_in_a_line_still_blocks(repo, env):
+    """review r2 MED-1: a text-mode read splits a line at CR/FF/U+2028; the fragment had no "+" and was dropped."""
+    base = git(repo, "rev-parse", "HEAD")
+    (repo / "log.txt").write_bytes(b"progress 10%\rcall harper lindqvist\nx\x0cask rowan thornbury\n"
+                                   + "y\u2028sloane pemberton\n".encode())
+    git(repo, "add", "log.txt")
+    git(repo, "commit", "-qm", "log")
+    rc, err = scan(repo, env, "--range", base, git(repo, "rev-parse", "HEAD"))
+    assert rc == 1 and "harper lindqvist" in err and "rowan thornbury" in err and "sloane pemberton" in err, err
+
+
+def test_a_commit_on_another_remote_is_still_scanned_when_pushed_here(repo, env):
+    """review r2 MED-3: --remotes excluded every remote's commits; only the target remote's count as published."""
+    base = git(repo, "rev-parse", "HEAD")
+    head = commit(repo, "b.py", "# Hollis Fairbanks\n", msg="wip")
+    git(repo, "update-ref", "refs/remotes/private/wip", head)                 # on a PRIVATE remote already
+    rc, err = scan(repo, env, "--pre-push", "--remote", "origin", stdin=f"refs/heads/x {head} refs/heads/x {base}\n")
+    assert rc == 1 and "hollis fairbanks" in err, err
+    rc, err = scan(repo, env, "--pre-push", "--remote", "private", stdin=f"refs/heads/x {head} refs/heads/x {ZERO}\n")
+    assert rc == 0, err                                                       # going back where it already is
+
+
+def test_an_evil_merges_own_lines_still_block(repo, env):
+    """review r2 MED-5: a merge that resolves a conflict with a new line carries that line; it is scanned."""
+    git(repo, "switch", "-qc", "feature")
+    old = commit(repo, "a.py", "feature = 1\n")
+    git(repo, "switch", "-q", "main")
+    commit(repo, "a.py", "main = 1\n")
+    git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+    git(repo, "switch", "-q", "feature")
+    subprocess.run(["git", "-C", str(repo), "merge", "-q", "main"], capture_output=True)   # conflicts
+    (repo / "a.py").write_text("x = 1\nresolved = 'rowan thornbury'\n")
+    git(repo, "add", "a.py")
+    git(repo, "commit", "-qm", "merge main")
+    head = git(repo, "rev-parse", "HEAD")
+    rc, err = scan(repo, env, "--pre-push", stdin=f"refs/heads/feature {head} refs/heads/feature {old}\n")
+    assert rc == 1 and "rowan thornbury" in err, err
+
+
+def test_an_error_on_the_default_port_refuses_only_on_an_orchestra_install(monkeypatch, tmp_path):
+    """review r2 MED-2: Jupyter also answers on 8888; an error there is absent unless this is an orchestra install."""
+    import importlib.util
+    import urllib.error
+    spec = importlib.util.spec_from_file_location("srn_mod", SCANNER)
+    m = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(m)
+    def boom(*a, **k):
+        raise urllib.error.HTTPError("http://127.0.0.1:8888/api/people", 404, "nope", {}, None)
+    monkeypatch.setattr(m.urllib.request, "urlopen", boom)
+    for k in ("NAME_SCAN_PEOPLE_URL", "ARTURO_PEOPLE_URL", "ORCHESTRA_API_PORT", "ACCOUNTABILITY_DB",
+              "ARTURO_MESSAGES_STORE"):
+        monkeypatch.delenv(k, raising=False)
+    monkeypatch.setenv("NAME_SCAN_REGISTER_DB", "off")
+    monkeypatch.setenv("NAME_SCAN_CONTACTS_DB", "off")
+    monkeypatch.setenv("ORCHESTRA_DIR", str(tmp_path / "no-install"))
+    assert m.live_names() == (set(), [])                                      # a plain clone: absent, passes
+    (tmp_path / "install").mkdir()
+    monkeypatch.setenv("ORCHESTRA_DIR", str(tmp_path / "install"))
+    with pytest.raises(m.SourceError):
+        m.live_names()

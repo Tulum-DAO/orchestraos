@@ -141,16 +141,25 @@ def live_names() -> Tuple[Set[str], List[str]]:
         con.close()
     port = os.environ.get("ORCHESTRA_API_PORT") or "8888"
     url = _src("NAME_SCAN_PEOPLE_URL", os.environ.get("ARTURO_PEOPLE_URL") or f"http://127.0.0.1:{port}/api/people")
+    # An answer on the default port is not proof the API exists (Jupyter also listens on 8888): an error there refuses
+    # only on an orchestra install (ORCHESTRA_DIR exists) or when the URL/port was set on purpose (review r2 MED-2).
+    api_expected = any(os.environ.get(k) for k in ("NAME_SCAN_PEOPLE_URL", "ARTURO_PEOPLE_URL", "ORCHESTRA_API_PORT")) \
+        or os.path.isdir(_orch_dir())
     if url and url != "off":
         try:
             with urllib.request.urlopen(url, timeout=5) as r:
                 d = json.load(r)
         except urllib.error.HTTPError as e:           # the API answered and refused: present, unreadable
-            raise SourceError(f"people API (HTTP {e.code})") from None
+            if not api_expected:
+                d = None
+            else:
+                raise SourceError(f"people API (HTTP {e.code})") from None
         except (urllib.error.URLError, OSError):      # nothing listening: an install without the API
             d = None
         except ValueError:
-            raise SourceError("people API (not JSON)") from None
+            if api_expected:
+                raise SourceError("people API (not JSON)") from None
+            d = None
         if d is not None:
             people = d.get("people", []) if isinstance(d, dict) else d
             got = 0
@@ -259,10 +268,13 @@ def default_base() -> str:
 def _diff_added(a: str, b: str) -> List[Tuple[str, int, str]]:
     """(path, new line number, text) for every line b adds over a."""
     out: List[Tuple[str, int, str]] = []
-    # --text --no-textconv: a NUL byte, UTF-16 or a .gitattributes binary/-diff file is diffed as text, never skipped
-    diff = git("diff", "--text", "--no-textconv", "--unified=0", "--no-color", "--no-ext-diff", "--no-renames", a, b)
+    # --text --no-textconv: a NUL byte or a .gitattributes binary/-diff file is diffed as text, never skipped. Read as
+    # BYTES and split on "\n" only: a text-mode read and str.splitlines() also break a line at CR, VT, FF, U+2028 ...,
+    # and the fragment after the break (no leading "+") would never be scanned (review r2 MED-1).
+    raw = subprocess.run(["git", "-c", "core.quotePath=false", "diff", "--text", "--no-textconv", "--unified=0",
+                          "--no-color", "--no-ext-diff", "--no-renames", a, b], capture_output=True, check=True).stdout
     path, ln, header = None, 0, False
-    for l in diff.splitlines():
+    for l in raw.decode("utf-8", "replace").split("\n"):
         if l.startswith("diff --git "):
             header, path = True, None                 # file headers until the first @@ of this file
         elif header and l.startswith("+++ "):
@@ -280,11 +292,26 @@ def _diff_added(a: str, b: str) -> List[Tuple[str, int, str]]:
     return out
 
 
+REMOTE = {"name": "origin"}
+
+
 def pushed_commits(base: str, head: str) -> List[str]:
-    """The commits this push sends: reachable from head, not from the remote's old tip (base) nor from any remote ref,
-    so main merged into a branch brings none of main's commits (r1 M4) and a new branch needs no merge-base (r1 L1)."""
-    spec = [head, "--not", *([base] if base else []), "--remotes"]
+    """The commits this push sends: reachable from head, not from the remote's old tip (base) nor from a ref of the
+    remote being pushed to (REMOTE; --remote, the hook's $1), so main merged into a branch brings none of main's commits
+    (r1 M4) and a new branch needs no merge-base (r1 L1). Only THAT remote's refs: a commit that sits on another remote
+    (a private one) is still scanned when it goes to this one (review r2 MED-3)."""
+    spec = [head, "--not", *([base] if base else []), f"--remotes={REMOTE['name']}"]
     return git("rev-list", *spec).split()
+
+
+def _shallow() -> Set[str]:
+    """A shallow clone's boundary commits: their parents are missing, so a diff against the empty tree would count the
+    whole tree as added (review r2 MED-4). They are old history fetched from a remote, never new work."""
+    try:
+        p = git("rev-parse", "--git-path", "shallow").strip()
+        return set(_lines(p)) if os.path.isfile(p) else set()
+    except subprocess.CalledProcessError:
+        return set()
 
 
 def added_lines(base: str, head: str) -> List[Tuple[str, int, str]]:
@@ -296,7 +323,12 @@ def added_lines(base: str, head: str) -> List[Tuple[str, int, str]]:
     empty = git("hash-object", "-t", "tree", "/dev/null").strip()
     out: List[Tuple[str, int, str]] = []
     seen: Set[Tuple[str, str]] = set()
+    shallow = _shallow()
     for sha in pushed_commits(base, head):
+        if sha in shallow:
+            print(f"name scan: {sha[:8]} is a shallow-clone boundary (no parent here): its diff is not scanned",
+                  file=sys.stderr)
+            continue
         parents = git("rev-list", "--parents", "-n", "1", sha).split()[1:]
         got = _diff_added(parents[0] if parents else empty, sha)
         if len(parents) > 1:                          # a merge: keep only lines no parent has (its own resolution)
@@ -373,9 +405,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     g.add_argument("--range", nargs=2, metavar=("BASE", "HEAD"))
     g.add_argument("--all-files", action="store_true")
     ap.add_argument("--write-baseline", action="store_true", help="with --all-files: accept every current hit")
+    ap.add_argument("--remote", default="origin", help="the remote being pushed to (the pre-push hook's $1)")
     ap.add_argument("--baseline", default=None, help="default: <ORCHESTRA_DIR>/config/name-scan.baseline (LOCAL)")
     a = ap.parse_args(argv)
     a.baseline = a.baseline or _baseline_default()
+    REMOTE["name"] = a.remote
 
     names_file = os.environ.get("NAME_SCAN_NAMES_FILE")
     if names_file:
@@ -402,7 +436,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         if a.write_baseline:
             keys = sorted({baseline_key(p, t) for p, ts in seen.items() for t in ts})
             os.makedirs(os.path.dirname(os.path.abspath(a.baseline)), exist_ok=True)
-            with open(os.open(a.baseline, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", encoding="utf-8") as f:
+            fd = os.open(a.baseline, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), 0o600)
+            os.fchmod(fd, 0o600)                      # an existing 0644 file too (review r2 LOW)
+            with open(fd, "w", encoding="utf-8") as f:
                 f.write("# Accepted pre-existing real-name hits: sha256(path + NUL + lowercased token), never a name.\n"
                         "# Written by scripts/scan_real_names.py --all-files --write-baseline. Burn it down; never grow it\n"
                         "# to hide a new hit: rename the person to a fictional one instead.\n")
