@@ -20,6 +20,7 @@ import glob
 import hashlib
 import json
 import os
+import math
 import re
 import sqlite3
 import tempfile
@@ -1668,8 +1669,11 @@ def _decide_soon(due, now):
 
 
 def _card_order(it):
-    """The cap's rank, also the served order among the admitted cards: rule (CARD_RULES), then newest, then id."""
-    return (CARD_RULES.index(it["_rule"]), -(it.get("_at") or 0), it["id"])
+    """The cap's rank (which admitted cards pass CARD_TRAY_MAX): rule (CARD_RULES), then newest, then id. A stuck device
+    chore (_chore: capped at STUCK_CHORE_URGENCY) ranks after every rule, so five chores never push an overdue decide-by
+    card into the fold (review r1). The served order is the score's alone (rank)."""
+    rule = len(CARD_RULES) if it.get("_chore") else CARD_RULES.index(it["_rule"])
+    return (rule, -(it.get("_at") or 0), it["id"])
 
 
 def _card_items(pending_cards, agents, now, scan, tz, gate_holds=None, hold_state_fn=None, ck=None, replies_fn=None,
@@ -1725,12 +1729,13 @@ def _card_items(pending_cards, agents, now, scan, tz, gate_holds=None, hold_stat
                 and _names(chat["last"], c["id"])):
             hits.append("waiting_seat")
         stakes = 35 + {"high": 10, "medium": 5}.get(str(c.get("risk_level") or "").lower(), 0)
-        urgency, why = 0, []
+        urgency, why, chore = 0, [], False
         waited = ck.since(created or now)
         if "stuck" in hits:
             urgency = 15 + min(20, int(max(0, now - (created or now)) // 360))   # a stuck agent climbs 1 point / 6 min
             if not _stuck_counts(c, due):
-                urgency = min(urgency, STUCK_CHORE_URGENCY)   # a chore with no date, money or person (gm msg_0a315fa6)
+                chore = True                                  # a chore with no date, money or person (gm msg_0a315fa6)
+                urgency = min(urgency, STUCK_CHORE_URGENCY)
             why.append(f"{seat or 'an agent'} is waiting on you · waiting {waited}")   # rule (ii) only (gm msg_6408161c)
         if "decide_by" in hits:
             left = due - now
@@ -1757,6 +1762,7 @@ def _card_items(pending_cards, agents, now, scan, tz, gate_holds=None, hold_stat
                    actions=[_open("Answer", f"/approvals/{c['id']}"), _act(iid, "snooze", "Later", until="1h"),
                             _act(iid, "dismiss", "Dismiss")])
         it["_rule"] = rule
+        it["_chore"] = chore
         out.append(it)
     return out
 
@@ -2087,11 +2093,10 @@ def person_score(stakes_score):
     owns its ageing, so the tray adds no second urgency (ONE URGENCY OWNER, gm msg_e2eef78f). Linear, with the max
     weight at the ceiling: a card tops out at 90 (high risk 45 + overdue decide-by 45), so a person row above ~68
     (a client's revenue promise due now) outranks every card, and the lifts above the max saturate at 100."""
-    try:
-        v = float(stakes_score or 0)
-    except (TypeError, ValueError):
-        return 0.0
-    if v != v or v <= 0:                      # NaN or nothing at stake
+    if not isinstance(stakes_score, (int, float)) or isinstance(stakes_score, bool):
+        return 0.0                            # the column is REAL NOT NULL: anything else is a broken brief, never first
+    v = float(stakes_score)
+    if not math.isfinite(v) or v <= 0:        # NaN / inf: broken, not the top of the tray; or nothing at stake
         return 0.0
     return min(100.0, v * 100.0 / PERSON_STAKES_MAX)
 

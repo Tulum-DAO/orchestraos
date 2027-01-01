@@ -109,8 +109,8 @@ def test_a_stuck_chore_is_capped_unless_something_rides_on_it(extra, full):
 
 
 @pytest.mark.parametrize("raw, want", [
-    (0, 0.0), (None, 0.0), (-5, 0.0), ("x", 0.0), (float("nan"), 0.0), ([], 0.0),
-    (37.5, 50.0), (63, 84.0), (75, 100.0), (81, 100.0), (float("inf"), 100.0), ("45", 60.0),
+    (0, 0.0), (None, 0.0), (-5, 0.0), ("x", 0.0), (float("nan"), 0.0), ([], 0.0), (True, 0.0), ("45", 0.0),
+    (float("inf"), 0.0), (float("-inf"), 0.0), ("inf", 0.0), (37.5, 50.0), (63, 84.0), (75, 100.0), (81, 100.0),
 ])
 def test_person_score_maps_the_stakes_key_onto_the_tray_scale(raw, want):
     assert A.person_score(raw) == pytest.approx(want)
@@ -118,8 +118,12 @@ def test_person_score_maps_the_stakes_key_onto_the_tray_scale(raw, want):
 
 def test_the_max_person_weight_outranks_the_max_card():
     assert A.person_score(A.PERSON_STAKES_MAX) == 100.0
-    assert A.person_score(68) > 45 + 45                                       # a card tops out at 90
-    assert A.person_score(67) < 45 + 45
+    cards = [_card_row("apr_b1a2e000_1", created=C_NOW - 3 * 3600, risk="high",   # the best card: high risk, overdue
+                       summary="Decide by: " + A.iso(C_NOW - 540) + " · If no answer: x")]
+    top = next(i for i in A.tray(data_dir(), [], cards, scan=no_secrets, now=C_NOW, tz=TZ, min_away=AWAY)["items"]
+               if i["type"] == "card")["score"]
+    assert top == 90
+    assert A.person_score(68) > top and A.person_score(67) < top
 
 
 @pytest.mark.parametrize("due", [None, C_NOW - 60 * DAY, C_NOW - 6 * DAY, C_NOW + 3600, C_NOW + 10 * DAY])
