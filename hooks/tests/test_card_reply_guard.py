@@ -316,7 +316,7 @@ import pytest  # noqa: E402
     "Answering follows the card rule.",
     "It's in the queue after the card links and the per-agent calls fix.",
     "Pending cards went from 138 to 126 after the fold.",
-    "The Glenn person card is pending under his row.",
+    "The Rowan person card is pending under his row.",
     "The person row's card is pending under his name.",
     "The card feed is waiting on the next refresh.",
     "The card fold is pending until the tray rebuilds.",
