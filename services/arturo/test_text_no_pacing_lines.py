@@ -49,17 +49,32 @@ def test_a_typed_turn_with_a_slow_tool_replies_with_the_answer_alone(P, monkeypa
     assert body["reply_text"] == "I recorded $12.34 under TEST Cash App.", body["reply_text"]
 
 
-def test_a_live_stream_still_gets_its_pacing_lines(P, monkeypatch):
-    """Voice keeps them: on a call they are what the caller hears while a tool runs."""
-    _brain(P, 1, "Done.")
-    _fast_heartbeat(P, monkeypatch)
-    _slow_tool(P, monkeypatch)
+def _live_stream_text(P):
     with P.app.test_client() as c:
         r = c.post("/v1/chat/completions", json={"messages": [{"role": "user", "content": "log it"}], "stream": True},
                    headers={"X-Arturo-Internal": P._INTERNAL_NONCE})
-        text = "".join(json.loads(l[6:])["choices"][0]["delta"].get("content", "")
+        return "".join(json.loads(l[6:])["choices"][0]["delta"].get("content", "")
                        for l in r.get_data(as_text=True).splitlines()
                        if l.startswith("data: ") and "[DONE]" not in l)
+
+
+def test_a_live_voice_stream_speaks_the_answer_and_no_canned_line(P, monkeypatch):
+    """The owner's rule (2027-01-01 call vc_f980737b1b77fbfa): a real, grounded reply or silence until there is one.
+    "Working on it — agent_message is running." and the round-start fillers were canned acks he heard instead."""
+    monkeypatch.delenv("ARTURO_VOICE_PACING", raising=False)
+    _brain(P, 2, "Done.")
+    _fast_heartbeat(P, monkeypatch)
+    _slow_tool(P, monkeypatch)
+    text = _live_stream_text(P)
+    assert text.strip() == "Done.", text
+
+
+def test_voice_pacing_comes_back_only_when_switched_on(P, monkeypatch):
+    monkeypatch.setenv("ARTURO_VOICE_PACING", "1")                      # the rollback switch
+    _brain(P, 1, "Done.")
+    _fast_heartbeat(P, monkeypatch)
+    _slow_tool(P, monkeypatch)
+    text = _live_stream_text(P)
     assert any(p in text for p in P._voice_guards.HEARTBEAT_PREFIXES), text
     assert text.rstrip().endswith("Done.")
 
