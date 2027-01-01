@@ -1476,10 +1476,9 @@ def _connect_row(row, capable):
     out["options"] = []
     link = row.get("link") if isinstance(row.get("link"), dict) else None
     if capable and spec is not None:
-        out["menu"] = {"connect": {k: spec[k] for k in CC.SERVED_KEYS}, "options": []}
+        out["menu"] = {"connect": CC.served(spec), "options": []}
     else:
-        out["menu"] = {"read_only": True, "fail_safe": True, "options": [],
-                       "notice": "Connect: open the link on a device on your tailnet, or update the app."}
+        out["menu"] = CC.read_only_menu()
         if link is not None:
             link = {"url": link.get("url"), "label": link.get("label")}
     if spec is None:

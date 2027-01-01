@@ -16,8 +16,8 @@ spec rides in the card's `menu` JSON as menu.connect:
   hd            the Workspace domain the id_token's hd must equal; null = a consumer account (no hd at all)
   client        the OAuth client NAME in the secret store (connect_providers.client_credentials)
 
-A client is served only {provider, name, scopes_words, seat, expires_at} (SERVED_KEYS), and only when it sends the
-`connect` capability. The card is answered only by secret_store.store_connected, never by a tap.
+A client is served only {provider, name, scopes_words, seat, expires_at} (SERVED_KEYS) plus account_masked (served()),
+and only when it sends the `connect` capability; any other client gets read_only_menu() and the plain link. The card is answered only by secret_store.store_connected, never by a tap.
 """
 from __future__ import annotations
 
@@ -83,6 +83,21 @@ def spec_of(row: dict | None) -> dict | None:
     return {"provider": provider, "name": name, "seat": seat, "scopes": list(scopes), "account": account.lower(),
             "hd": hd, "client": client, "expires_at": exp.isoformat(),
             "scopes_words": words if isinstance(words, str) else ""}
+
+
+def served(spec: dict) -> dict:
+    """What a connect-capable client gets as menu.connect: SERVED_KEYS plus the masked account. Never the account
+    itself, the domain or the client NAME."""
+    out = {k: spec[k] for k in SERVED_KEYS}
+    out["account_masked"] = mask_account(spec.get("account"))
+    return out
+
+
+READ_ONLY_NOTICE = "Connect: open the link on a device on your tailnet, or update the app."
+
+
+def read_only_menu() -> dict:
+    return {"read_only": True, "fail_safe": True, "options": [], "notice": READ_ONLY_NOTICE}
 
 
 def expired(spec: dict, now: datetime | None = None) -> bool:

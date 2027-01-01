@@ -167,7 +167,8 @@ def test_a_connect_capable_client_gets_menu_connect_and_the_connect_link(env):
     rid = _req(env)
     r = _pending_row(rid, CAN)
     assert r["menu"] == {"connect": {"provider": "google", "name": K.TOKEN_NAME, "scopes_words": "read your Gmail",
-                                     "seat": K.SEAT, "expires_at": cc.spec_of(env["store"].get(rid))["expires_at"]},
+                                     "seat": K.SEAT, "expires_at": cc.spec_of(env["store"].get(rid))["expires_at"],
+                                     "account_masked": "r\u2022\u2022\u2022@example.com"},
                          "options": []}
     assert r["link"]["kind"] == "connect" and r["link"]["provider"] == "google" and r["options"] == []
     assert K.ACCOUNT not in json.dumps(r) and K.CLIENT_NAME not in json.dumps(r)
@@ -195,3 +196,31 @@ def test_the_detail_route_serves_through_the_same_gate(env):
 def test_capabilities_advertise_connect(env):
     st, body = _get("/gateway/capabilities")
     assert st == 200 and "connect" in body["features"]
+
+
+# ---- the web feed (approval.py pending --json -> the API) ---------------------------------------------
+
+def test_the_web_feed_never_carries_the_raw_spec(env, capsys):
+    import approval
+    rid = _req(env)
+    row = approval._feed_row(env["store"].get(rid))
+    assert row["kind"] == "connect" and row["options"] == []
+    assert row["menu"] == {"connect": cc.served(cc.spec_of(env["store"].get(rid))), "options": []}
+    assert row["menu"]["connect"]["account_masked"] == "r\u2022\u2022\u2022@example.com"
+    assert row["link"]["kind"] == "connect", "the API decides: it strips the kind for a client without the capability"
+    assert approval.main(["pending", "--json"]) in (0, None)
+    feed = json.loads(capsys.readouterr().out)
+    items = feed if isinstance(feed, list) else feed.get("pending", feed.get("items", []))
+    got = [x for x in items if x.get("id") == rid]
+    assert got and got[0]["options"] == [] and "connect" in got[0]["menu"]
+    for text in (json.dumps(row), json.dumps(got)):
+        assert K.ACCOUNT not in text and K.CLIENT_NAME not in text and '"hd"' not in text
+
+
+def test_a_hand_written_connect_row_is_a_read_only_notice_on_the_feed(env):
+    import approval
+    rid = _req(env, seat="seat-b")                   # a real card, with its link in evidence
+    row = dict(env["store"].get(rid), from_agent="seat-c")
+    assert approval._feed_row(env["store"].get(rid))["link"] is not None
+    out = approval._feed_row(row)
+    assert out["menu"]["read_only"] is True and out["link"] is None and out["options"] == []

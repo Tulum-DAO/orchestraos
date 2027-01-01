@@ -43,6 +43,7 @@ import { recordSettingChange } from '../lib/settingsLog.js';
 import { headlessStep, stepFromProbe, streamStep } from '../services/live-step.js';
 import { previews } from '../services/last-preview.js';
 import { rowLink, cleanSecretMenu } from '../lib/cardLink.js';
+import { clientConnects, connectRow } from '../lib/connectCard.js';
 
 function macSshTarget(): string {
   const cfg = loadConfig();
@@ -1730,8 +1731,12 @@ router.get('/:id/decisions', async (req: Request, res: Response) => {
       menu = cleanSecretMenu(menu);
       const { evidence, ...row } = r;
       const reopened = reopenedFromSurface(evidence);
-      // The card's one button {url, label} or null, checked here too: this feed reads the ledger directly.
-      return { ...row, options, menu, link: rowLink(r), state: decisionStatus(r, now), delivery: decisionDelivery(r),
+      // The card's one button {url, label} or null, checked here too: this feed reads the ledger directly. A Connect
+      // card is gated as on the approvals feed (lib/connectCard.ts): never its raw spec, nothing to tap.
+      const gated = connectRow({ kind: r.kind, options, menu, link: rowLink(r) }, clientConnects(req));
+      options = gated.options;
+      menu = gated.menu;
+      return { ...row, options, menu, link: gated.link ?? null, state: decisionStatus(r, now), delivery: decisionDelivery(r),
                ...(reopened ? { reopened_from_surface: reopened } : {}) };
     });
     let answered: any[] = [];
@@ -1768,7 +1773,7 @@ export function menuBatchRecords(rows: any[]): any[] {
 /** One approval_requests row, in any state, as the card a reference to it opens (a chip in a message): the
  *  decisions feed's shape (state, delivery, parsed options and menu), plus whether it mirrors an agent's terminal
  *  menu (op_key "menu:…", answered a pick OR words) and, for a recorded multi-part answer, that record. */
-export function cardLookup(row: any, now = Date.now()): any {
+export function cardLookup(row: any, now = Date.now(), connects = false): any {
   let options: unknown = [];
   let menu: unknown = null;
   try { options = JSON.parse(row.options || '[]'); } catch { options = []; }
@@ -1777,11 +1782,12 @@ export function cardLookup(row: any, now = Date.now()): any {
   // The raw evidence never leaves the server: only the card's checked button {url, label} (or null) rides out.
   const { op_key: opKey, origin, evidence: _evidence, ...rest } = row;
   // op_key is the id the live pending_menu carries too (gateway /agent-screen), so a chip's card pairs with it by id.
-  return {
+  // A Connect card never carries its raw spec out (lib/connectCard.ts).
+  return connectRow({
     ...rest, op_key: opKey ?? null, options, menu: cleanSecretMenu(menu), link: rowLink(row),
     state: decisionStatus(row, now), delivery: decisionDelivery(row),
     terminal: /^menu:/.test(String(opKey || '')) || origin === 'menu_bridge', batch,
-  };
+  }, connects);
 }
 
 router.get('/:id/menu-batches', async (req: Request, res: Response) => {
