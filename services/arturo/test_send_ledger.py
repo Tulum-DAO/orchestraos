@@ -97,6 +97,9 @@ def test_only_a_send_that_went_out_is_recorded():
     assert led.record(CALL, "inject_message", {"session_name": "seat", "message": "x"}, ASK_1,
                       "'seat' is mid-turn: the message is queued and reaches it when this turn ends.") is True
     assert led.record(CALL, "gm_command", {"prompt": "x"}, ASK_2_FULL, "gm has it; the answer comes to your chat.")
+    # gm's own dedupe answer is not a send: recording it would restart this ledger's window on a stale send
+    assert led.record(CALL, "gm_command", {"prompt": "x"}, ASK_3,
+                      "That question already went to gm (msg_1); gm has it; the answer comes to your chat.") is False
 
 
 def test_recipient_ids_that_differ_only_in_punctuation_are_different_recipients():

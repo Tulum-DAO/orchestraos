@@ -31,7 +31,7 @@ SEND_TOOLS = {
 _SENT = {
     "agent_message": ("message sent to ",),
     "inject_message": ("message injected into ",),
-    "gm_command": ("gm has it", "gm says", "that question already went to gm"),
+    "gm_command": ("gm has it", "gm says"),     # "that question already went to gm" is gm's own dedupe: no send
     "send_telegram": ("message sent to the operator on telegram",),
 }
 _QUEUED_INJECT = "is mid-turn: the message is queued"
