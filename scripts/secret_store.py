@@ -280,10 +280,63 @@ def request(seat: str, name: str, kind: str, label: str, purpose: str, fields: l
     rid = store.create(
         from_agent=seat, question=label, worker_kind="pane",
         op_key=f"{base}:{_secrets.token_hex(4)}", options=["Enter it in the secure form"],
-        summary=(f"{purpose}\n\n" if purpose else "") + f"Stored as {name}. Type it in the secure form on the "
-                f"dashboard; it never goes into the chat. Open until {expires.strftime('%Y-%m-%d %H:%M')} UTC.",
-        kind=KIND, menu={"secret": spec}, feature="secure form")
+        summary=_summary(purpose, name, expires), kind=KIND, menu={"secret": spec}, feature="secure form")
     return rid
+
+
+def _summary(purpose: str, name: str, expires: datetime) -> str:
+    """A form card's summary: its purpose, then the fixed lines (where the value goes, until when)."""
+    return (f"{purpose}\n\n" if purpose else "") + f"Stored as {name}. Type it in the secure form on the " \
+        f"dashboard; it never goes into the chat. Open until {expires.strftime('%Y-%m-%d %H:%M')} UTC."
+
+
+def amend_purpose(card_id: str, caller: str, purpose: str, store=None) -> None:
+    """Rewrite the purpose of a PENDING form in place (approval.py patch --summary on a secret_form card): the
+    purpose is held twice, in menu.secret.purpose and at the head of the summary, and both change together; the
+    name, fields, kind, link and expiry never change. Only the author, its current generation or gm (the patch
+    circle). The link guard runs as on request, and a patch never adds or changes a link. Silent (no push).
+    The write is a compare-and-set on the menu read, so a form answered or reshaped meanwhile is left alone."""
+    import card_link
+    import seat_identity
+    store = store or _store()
+    row = store.get(card_id)
+    spec = spec_of(row)
+    if spec is None:
+        raise SecretError(404, "not_a_form")
+    if row.get("status") != "pending":
+        raise SecretError(409, "not_pending", f"the form is {row.get('status')}; a form no longer pending never changes")
+    ok, why = seat_identity.may_patch(seat_identity.registry_beside(store.db_path), caller, row.get("from_agent"))
+    if not ok:
+        raise SecretError(403, "not_author", why or "")
+    try:
+        expires = datetime.fromisoformat(spec["expires_at"])
+        name = spec["name"]
+    except (KeyError, TypeError, ValueError):
+        raise SecretError(409, "bad_spec", "the form's spec has no name or expiry; ask again instead")
+    if _now() > expires:
+        raise SecretError(409, "expired", "the form is past its expiry (the sweep retires it); ask again instead")
+    purpose = (purpose or "").strip()
+    link = spec.get("link")
+    try:
+        texts, got = card_link.guard_text({"purpose": purpose}, link, {"purpose": "--summary"})
+    except card_link.LinkError as e:
+        raise SecretError(400, "bad_link", str(e))
+    if got != link:
+        raise SecretError(400, "bad_link", "a patch never adds or changes the form's link: take the long URL out "
+                                           "of the text, or ask again with --link-url")
+    purpose = texts["purpose"]
+    menu = json.loads(row.get("menu") or "{}")
+    menu["secret"] = dict(spec, purpose=purpose)
+    c = store._conn()
+    try:
+        res = c.execute("UPDATE approval_requests SET summary=?, menu=? WHERE id=? AND status='pending' AND kind=? "
+                        "AND menu=?", [_summary(purpose, name, expires), json.dumps(menu), card_id, KIND,
+                                       row.get("menu")])
+        c.commit()
+    finally:
+        c.close()
+    if res.rowcount != 1:
+        raise SecretError(409, "changed", "the form was answered or changed while it was read; read it again")
 
 
 # ---------------------------------------------------------------------------------------------------- submit
