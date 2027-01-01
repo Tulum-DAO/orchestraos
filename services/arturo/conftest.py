@@ -115,6 +115,14 @@ def fleet_stamp(monkeypatch, tmp_path):
 
 
 @_pytest.fixture(autouse=True)
+def _vendor_health_hermetic(tmp_path, monkeypatch):
+    """A test never probes a voice vendor over the network (a billable request with the live key) and never reads or
+    writes the live vendor-health file."""
+    monkeypatch.setenv("ARTURO_VENDOR_PROBE", "0")
+    monkeypatch.setenv("ARTURO_VENDOR_HEALTH_FILE", str(tmp_path / "vendor-health.json"))
+
+
+@_pytest.fixture(autouse=True)
 def _private_calls_marker(tmp_path, monkeypatch):
     """The private-call marker (private_scope.marker_path) is per test: a test never marks a real call or conversation
     private, and an id one test marked never makes another test's call private."""

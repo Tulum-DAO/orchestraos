@@ -838,7 +838,13 @@ class NativeCall:
             if _backend_rejected(err):
                 self._reject_backend(err, now)
             else:
-                self.emit({"type": "notice", "text": f"provider error: {err.get('code')}"})
+                why = _provider_failure_words(err)
+                if why:                           # the file write goes off the loop (record_miss's pool pattern)
+                    try:
+                        asyncio.get_running_loop().run_in_executor(None, _record_provider_failure, err)
+                    except RuntimeError:          # no loop (a test driving the call directly)
+                        _record_provider_failure(err)
+                self.emit({"type": "notice", "text": why or f"provider error: {err.get('code')}"})
         reason = self.spend.on_frame(frame) if self.mode == "live" else None
         if reason:
             asyncio.ensure_future(self.close(reason))
@@ -2074,14 +2080,59 @@ class NativeServer:
         return sock
 
     async def healthz(self, request):
-        return web.json_response({"ok": True, "enabled": native_config.enabled(), "calls": len(self.calls),
-                                  "claim_gate": native_config.claim_gate_enabled()})
+        body = {"ok": True, "enabled": native_config.enabled(), "calls": len(self.calls),
+                "claim_gate": native_config.claim_gate_enabled()}
+        # Can GPT-Live serve a call now? A present key can be out of credit (voice_vendor's health check: a failure a
+        # call recorded, else a cached probe). Off the loop: a probe is a network request. STABLE fields (the API's
+        # /native/ready and the apps key on them): available, and when false reason + unavailable_vendor.
+        try:                                  # bounded: a slow probe never delays a call start (no verdict = available)
+            why = await asyncio.wait_for(asyncio.get_running_loop().run_in_executor(None, _openai_unavailable),
+                                         HEALTH_VENDOR_WAIT_S)
+        except asyncio.TimeoutError:
+            why = ""
+        body["available"] = not why
+        if why:
+            body.update(reason=why, unavailable_vendor="openai")
+        return web.json_response(body)
 
     def app(self):
         a = web.Application()
         a.add_routes([web.get("/native/ws", self.ws), web.get("/native/healthz", self.healthz)])
         a.cleanup_ctx.append(self._gm_answers_loop)
         return a
+
+
+HEALTH_VENDOR_WAIT_S = 1.5
+
+
+def _openai_unavailable():
+    """"" or why GPT-Live cannot serve (voice_vendor.unavailable_reason); never raises (health never fails on it)."""
+    try:
+        from services.arturo import voice_vendor
+        return voice_vendor.unavailable_reason("openai")
+    except Exception as e:  # noqa: BLE001
+        log.warning(f"native healthz: vendor check failed: {type(e).__name__}")
+        return ""
+
+
+def _provider_failure_words(err):
+    """Plain words when a provider error means GPT-Live cannot serve, else "" (no I/O: safe on the loop)."""
+    try:
+        from services.arturo import voice_vendor
+        return voice_vendor.failure_reason("openai", 0, json.dumps(err))
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def _record_provider_failure(err):
+    """A provider error event that means GPT-Live cannot serve (out of credit, key rejected): every process reads the
+    vendor as unavailable for a while (voice_vendor.record_failure), so the next call is refused up front."""
+    try:
+        from services.arturo import voice_vendor
+        return voice_vendor.record_failure("openai", 0, json.dumps(err))
+    except Exception as e:  # noqa: BLE001
+        log.warning(f"native: provider failure not recorded: {type(e).__name__}")
+        return ""
 
 
 def main(argv=None):

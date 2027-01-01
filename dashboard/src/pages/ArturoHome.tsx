@@ -741,7 +741,7 @@ export default function ArturoHome() {
             ) : arturoComposerText(draft, attachments.length) ? (
               <button className="circle-btn white" aria-label="Send" onClick={() => void send()} disabled={busy}><ArrowUp size={18} /></button>
             ) : (
-              <button className="circle-btn white" aria-label={HANDS_FREE} title={handsFreeTitle(handsFreeReady(health), aname)}
+              <button className="circle-btn white" aria-label={HANDS_FREE} title={handsFreeTitle(handsFreeReady(health), aname, health?.live_reason)}
                       disabled={!handsFreeReady(health)} onClick={() => void call.toggle({ route: '/', threadId: convId.current })}><AudioLines size={16} /></button>
             )}
           </div>

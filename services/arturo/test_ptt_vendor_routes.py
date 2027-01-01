@@ -55,13 +55,14 @@ def test_vendor_routes_loopback_get_put(monkeypatch, tmp_path):
 
 
 def test_stream_audio_unavailable_vendor_is_503_with_reason(monkeypatch, tmp_path):
-    """T6: a NEW conversation on an unavailable preferred vendor is refused VISIBLY at the
-    route — 503 vendor_unavailable + the human reason, no holder, no socket (spec §6)."""
+    """T6: a NEW conversation whose preferred vendor cannot serve, with no other vendor that can (the per-call
+    fallback finds none), is refused VISIBLY at the route — 503 vendor_unavailable + the preferred vendor's human
+    reason, no holder, no socket (spec §6)."""
     monkeypatch.setenv("ARTURO_STREAM_RELAY", "1")
     mod = _load_proxy()
     from services.arturo import voice_vendor as vv
     store = vv.VendorStore(path=tmp_path / "v.json", log_path=tmp_path / "v.log",
-                           creds=lambda k: "" if k.startswith("HUME_") else "x")
+                           creds=lambda k: "" if k.startswith(("HUME_", "ELEVENLABS_")) else "x")
     monkeypatch.setattr(vv, "_default", store)
     (tmp_path / "v.json").write_text('{"vendor": "hume"}')   # pref says hume; hume creds absent
     c = mod.app.test_client()

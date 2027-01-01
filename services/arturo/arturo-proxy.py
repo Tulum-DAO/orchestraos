@@ -10118,6 +10118,7 @@ def health():
     # paired device's read never carries it) and only while onboarding is not done.
     _onb_conv = ((_progress.conversation(ARTURO_STATE) or None)
                  if (_gateway_hop_ok() and _stamped_principal(request) == "fleet" and not onboarded()) else None)
+    _live = _live_state()                      # once per request: it can ask the vendor health check
     return jsonify({
         "onboarding_conversation": _onb_conv,
         "status": "ok",
@@ -10139,9 +10140,9 @@ def health():
         "voice": bool(VOICE_VENDORS_PRESENT),
         # The browser's Live voice mode (gateway /live): Gemini Live with its key, else GPT-Live through the
         # stream relay (services/arturo/relay_live_bridge.py) when that is the chosen, available vendor.
-        "live": _live_engine() is not None,
-        "live_engine": _live_engine(),
-        "live_reason": _live_state()[1],         # why there is no live engine, in plain words (None when there is)
+        "live": _live[0] is not None,
+        "live_engine": _live[0],
+        "live_reason": _live[1],                 # why there is no live engine, in plain words (None when there is)
         # item C: can the box transcribe a recorded clip with no vendor key? (web dictation tier 2)
         "stt": _local_stt.state(),
         "tools": [t["function"]["name"] for t in TOOLS],

@@ -87,20 +87,32 @@ export function httpCallerAllowed(req: IncomingMessage): boolean {
 export interface NativeReadyDeps {
   hasGatewayToken: () => boolean;
   /** arturo native's /native/healthz body, or 'down' (refused, non-2xx, bad JSON) / 'timeout'. */
-  health: () => Promise<{ ok?: unknown; enabled?: unknown } | 'down' | 'timeout'>;
+  health: () => Promise<NativeHealth | 'down' | 'timeout'>;
 }
 
 export const NATIVE_NOT_SET_UP = "Voice calls aren't set up on this server";
 export const NATIVE_OFF = 'Native voice is switched off';
 export const NATIVE_DOWN = 'The native voice service is not answering';
 export const NATIVE_SLOW = 'The native voice service did not answer in time';
+export const NATIVE_VENDOR_OUT = "The voice provider can't take calls right now";
 
-export async function voiceNativeReady(deps: NativeReadyDeps): Promise<{ ok: boolean; reason?: string }> {
+/** arturo native's /native/healthz: `available` false = GPT-Live cannot serve (e.g. out of credit), with `reason` in
+ *  plain words and `unavailable_vendor`. STABLE: the apps key on /native/ready's reason + unavailable_vendor. */
+export interface NativeHealth { ok?: unknown; enabled?: unknown; available?: unknown; reason?: unknown; unavailable_vendor?: unknown }
+export interface NativeReady { ok: boolean; reason?: string; unavailable_vendor?: string }
+
+export async function voiceNativeReady(deps: NativeReadyDeps): Promise<NativeReady> {
   if (!deps.hasGatewayToken()) return { ok: false, reason: NATIVE_NOT_SET_UP };
   const h = await deps.health();
   if (h === 'timeout') return { ok: false, reason: NATIVE_SLOW };
   if (h === 'down' || h.ok !== true) return { ok: false, reason: NATIVE_DOWN };
   if (h.enabled === false) return { ok: false, reason: NATIVE_OFF };
+  if (h.available === false) {
+    const reason = typeof h.reason === 'string' && h.reason.trim() ? h.reason.trim().slice(0, 200) : NATIVE_VENDOR_OUT;
+    return { ok: false, reason,
+             ...(typeof h.unavailable_vendor === 'string' && /^[a-z]{1,32}$/.test(h.unavailable_vendor)
+               ? { unavailable_vendor: h.unavailable_vendor } : {}) };
+  }
   return { ok: true };
 }
 
@@ -109,12 +121,12 @@ export function nativeHealthUrl(env: NodeJS.ProcessEnv = process.env): string {
   return `http://127.0.0.1:${Number.isInteger(port) && port > 0 && port < 65536 ? port : 5076}/native/healthz`;
 }
 
-export async function fetchNativeHealth(url = nativeHealthUrl(), timeoutMs = 2500): Promise<{ ok?: unknown; enabled?: unknown } | 'down' | 'timeout'> {
+export async function fetchNativeHealth(url = nativeHealthUrl(), timeoutMs = 2500): Promise<NativeHealth | 'down' | 'timeout'> {
   try {
     const r = await fetch(url, { signal: AbortSignal.timeout(timeoutMs) });
     if (!r.ok) return 'down';
     const d = await r.json().catch(() => null);
-    return d && typeof d === 'object' ? d as { ok?: unknown; enabled?: unknown } : 'down';
+    return d && typeof d === 'object' ? d as NativeHealth : 'down';
   } catch (e) {
     const name = (e as { name?: string })?.name;
     return name === 'TimeoutError' || name === 'AbortError' ? 'timeout' : 'down';
