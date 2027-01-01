@@ -41,8 +41,8 @@ class SpawnRefused(RuntimeError):
 
 
 class SessionGone(RuntimeError):
-    """A turn that continues a live process (require_live) found none to continue: starting one
-    would hand a fresh process the middle of a turn it never saw."""
+    """A turn that continues a process (owner=) found it gone or replaced: starting one, or writing
+    to the one that replaced it, would hand the middle of a turn to a process that never saw it."""
 
 
 class WarmSession:
@@ -123,9 +123,13 @@ class WarmPool:
         self.max_sessions = max_sessions
         self._sessions: Dict[Key, WarmSession] = {}
         self._lock = threading.Lock()
+        #: conversation id -> how many times it was discarded. A prewarm scheduled before a
+        #: discard carries the old count and is refused, so an ended call is never started again.
+        self._epochs: Dict[str, int] = {}
 
     def _get(self, key: Key, argv: Optional[list] = None, env: Optional[dict] = None,
-             version: Optional[int] = None) -> Tuple[WarmSession, bool]:
+             version: Optional[int] = None, epoch: Optional[int] = None,
+             keep_existing: bool = False) -> Tuple[WarmSession, bool]:
         """(session, fresh). A dead, stale or out-of-step session is replaced; a fresh one is in
         step with `version`, because it is seeded from the history that version describes.
         `version=None` checks nothing (a later tool round of a turn already checked)."""
@@ -135,13 +139,15 @@ class WarmPool:
             # only because that turn has not been recorded yet. turn() re-checks once it has
             # the lock; a prewarm simply leaves it be.
             behind = (version is not None and s is not None and s.version != version
-                      and not s.lock.locked())
+                      and not s.lock.locked() and not keep_existing)
             if s is not None and (not s.alive() or s.age() > self.max_age_s or behind):
                 s.kill()
                 del self._sessions[key]
                 s = None
             if s is not None:
                 return s, False
+            if epoch is not None and self._epochs.get(self._conv(key), 0) != epoch:
+                raise SpawnRefused("ended")
             self._make_room()
             if self._can_spawn is not None:
                 reason = self._can_spawn()
@@ -166,6 +172,14 @@ class WarmPool:
             oldest = min(self._sessions, key=lambda k: self._sessions[k].last_used)
             self._sessions.pop(oldest).kill()
 
+    @staticmethod
+    def _conv(key):
+        return key[0] if isinstance(key, tuple) and key else key
+
+    def epoch(self, conversation_id) -> int:
+        with self._lock:
+            return self._epochs.get(conversation_id, 0)
+
     def live_count(self) -> int:
         with self._lock:
             return sum(1 for s in self._sessions.values() if s.alive())
@@ -187,7 +201,8 @@ class WarmPool:
 
     def turn(self, key: Key, text: str, argv: Optional[list] = None,
              env: Optional[dict] = None, version: Optional[int] = None,
-             require_live: bool = False) -> Iterator[str]:
+             owner: Optional[WarmSession] = None,
+             on_session: Optional[Callable[[WarmSession], None]] = None) -> Iterator[str]:
         """`argv` is used only if this turn has to START a process — the system prompt (with
         the conversation so far) is fixed at spawn, and a live session already has it.
 
@@ -198,18 +213,27 @@ class WarmPool:
         2026-09-30). And a turn dropped BEFORE its result leaves the rest of its answer in the
         pipe, where the next turn would read it as its own — so that session is discarded.
 
-        require_live: this message continues a turn already on the process (a tool result), so a
-        process started now would get it without the question: SessionGone instead.
+        owner: this message continues a turn already on THAT process (a tool result). If the key
+        now holds another process, or none, SessionGone: never a fresh one, never the replacement.
+        on_session(session) is told which process serves the turn, once it holds it.
         """
         self.evict_idle()
-        if require_live and self.in_step(key) is None:
-            raise SessionGone(str(key[0] if isinstance(key, tuple) and key else key))
-        session, fresh = self._get(key, argv=argv, env=env, version=version)
-        if require_live and fresh:
-            self.discard(key)
-            raise SessionGone(str(key[0] if isinstance(key, tuple) and key else key))
-        session.lock.acquire()
-        if version is not None and session.version != version:
+        if owner is not None:
+            with self._lock:
+                current = self._sessions.get(key)
+            if current is not owner or not owner.alive():
+                raise SessionGone(str(self._conv(key)))
+            session = owner
+            session.lock.acquire()
+            with self._lock:
+                current = self._sessions.get(key)
+            if current is not owner or not owner.alive():
+                session.lock.release()
+                raise SessionGone(str(self._conv(key)))
+        else:
+            session, _fresh = self._get(key, argv=argv, env=env, version=version)
+            session.lock.acquire()
+        if owner is None and version is not None and session.version != version:
             # It was busy when we looked, and the turn we waited on left it out of step.
             session.lock.release()
             with self._lock:
@@ -218,6 +242,8 @@ class WarmPool:
             session.kill()
             session, _fresh = self._get(key, argv=argv, env=env, version=version)
             session.lock.acquire()
+        if on_session is not None:
+            on_session(session)
         # From here the process holds a turn the archive does not have yet; sync() stamps it
         # once the turn is recorded. A turn that is never recorded leaves it unusable.
         session.version = None
@@ -248,25 +274,34 @@ class WarmPool:
             release()
 
     def prewarm(self, key: Key, argv: list, env: Optional[dict] = None,
-                version: Optional[int] = None) -> bool:
+                version: Optional[int] = None, epoch: Optional[int] = None,
+                keep_existing: bool = False) -> bool:
         """Start the conversation's process before its first message, so the first turn does
         not pay for the spawn. Returns True if a process was started, False if one was live.
         `version` must be read BEFORE the history `argv` was built from: a turn recorded in
-        between then leaves this session behind, and the turn replaces it."""
+        between then leaves this session behind, and the turn replaces it. `epoch` (from epoch())
+        refuses a conversation discarded since; keep_existing leaves any live process alone."""
         self.evict_idle()
-        _session, fresh = self._get(key, argv=argv, env=env, version=version)
+        _session, fresh = self._get(key, argv=argv, env=env, version=version, epoch=epoch,
+                                    keep_existing=keep_existing)
         return fresh
 
-    def sync(self, key: Key, version: int):
-        """The turn this session just served is recorded: it is in step with `version`."""
+    def sync(self, key: Key, version: int, owner: Optional[WarmSession] = None):
+        """The turn this session just served is recorded: it is in step with `version`. With
+        `owner`, only if the key still holds that process."""
         with self._lock:
             s = self._sessions.get(key)
-            if s is not None:
+            if s is not None and (owner is None or s is owner):
                 s.version = version
 
-    def discard(self, key: Key):
+    def discard(self, key: Key, owner: Optional[WarmSession] = None):
+        """Kill the key's process; with `owner`, only if it is still that process."""
         with self._lock:
-            s = self._sessions.pop(key, None)
+            s = self._sessions.get(key)
+            if s is not None and (owner is None or s is owner):
+                del self._sessions[key]
+            else:
+                s = None
         if s is not None:
             s.kill()
 
@@ -276,6 +311,10 @@ class WarmPool:
             keys = [k for k in self._sessions
                     if (k[0] if isinstance(k, tuple) and k else k) == conversation_id]
             gone = [self._sessions.pop(k) for k in keys]
+            self._epochs[conversation_id] = self._epochs.get(conversation_id, 0) + 1
+            if len(self._epochs) > 4096:          # old calls' counts: a late prewarm is minutes, not days
+                for k in list(self._epochs)[:2048]:
+                    del self._epochs[k]
         for s in gone:
             s.kill()
         return len(gone)

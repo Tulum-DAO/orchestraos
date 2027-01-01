@@ -446,3 +446,59 @@ def test_an_interrupted_turn_discards():
     out, chunks = run_first(t)
     t.end_turn("".join(chunks), completed=False, cancelled=False)
     assert pool.in_step(t.key) is None and sp.procs[0].killed
+
+
+# --- review round 1 (codex): session ownership and teardown ----------------------------------
+
+def _results_for(out, content="r"):
+    tc = out.response.choices[0].message.tool_calls[0]
+    return [{}] * 3 + [{"role": "assistant", "content": None,
+                        "tool_calls": [{"id": tc.id, "function": {"name": tc.function.name, "arguments": "{}"}}]},
+                       {"role": "tool", "tool_call_id": tc.id, "content": content}]
+
+
+def test_a_tool_result_never_enters_a_process_another_turn_took_over():
+    sp = Spawner([envelope(("knowledge", {})), "Turn B answer. It is fine.", "Should never be asked."])
+    pool = pool_for(sp)
+    cold = Cold(["A answered cold."])
+    a = make_turn(pool, [GREET, user("turn A question")], cold=cold)
+    out_a, _ = run_first(a)
+    assert out_a.kind == "response"
+    # while A's tool runs, a turn with another history replaces A's (idle) process
+    b = make_turn(pool, [GREET, user("other"), asst("x"), user("turn B question")])
+    out_b, chunks_b = run_first(b)
+    assert out_b.kind == "spoken" and len(sp.procs) == 2
+    resp = a.complete(messages=_results_for(out_a, "SECRET RESULT OF A"), tools=TOOLS, tool_choice="auto")
+    assert resp.choices[0].message.content == "A answered cold."
+    assert not any("SECRET RESULT OF A" in w for w in sp.procs[1].written), "A's result reached B's process"
+    a.end_turn("A answered cold.", completed=True, cancelled=False)
+    b.end_turn("".join(chunks_b), completed=True, cancelled=False)
+    assert not sp.procs[1].killed, "A's turn end must not touch B's process"
+    nxt_b = [GREET, user("other"), asst("x"), user("turn B question"), asst("".join(chunks_b))]
+    assert pool.in_step(b.key, vw.fingerprint(STATIC, b._tools_block, view(nxt_b))) is not None
+
+
+def test_a_turn_end_never_stamps_a_process_it_did_not_own():
+    sp = Spawner(["A reply here. Still A.", "B reply here. Still B."])
+    pool = pool_for(sp)
+    a = make_turn(pool, [GREET, user("A")])
+    out_a, chunks_a = run_first(a)
+    b = make_turn(pool, [GREET, user("other"), asst("y"), user("B")])   # replaces A's process
+    run_first(b)
+    a.end_turn("".join(chunks_a), completed=True, cancelled=False)
+    nxt_a = [GREET, user("A"), asst("".join(chunks_a))]
+    assert pool.in_step(a.key, vw.fingerprint(STATIC, a._tools_block, view(nxt_a))) is None
+
+
+def test_a_respawn_scheduled_before_the_call_ended_never_spawns_after_it():
+    sp = Spawner([envelope(("knowledge", {})), "Kai designs things."])
+    pool = pool_for(sp)
+    queued = []
+    t = make_turn(pool, [GREET, user("who is kai")], fenced=True, respawn=queued.append)
+    out, _ = run_first(t)
+    t.complete(messages=_results_for(out), tools=TOOLS, tool_choice="auto")
+    t.end_turn("Kai designs things.", completed=True, cancelled=False)
+    assert queued, "the next turn's process is scheduled"
+    pool.discard_conversation("conv-1")          # the call ends before the respawn runs
+    queued[0]()
+    assert pool.live_count() == 0 and len(sp.procs) == 1, "an ended call's process was started again"

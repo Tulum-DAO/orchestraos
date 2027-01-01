@@ -7831,6 +7831,9 @@ def chat_completions():
                     is_status_q = any(kw in gm_prompt for kw in status_keywords)
                     if is_status_q and calling_channel == "voice":
                         log.warning(f"GUARDRAIL: Blocked gm_command for status question on voice: {gm_prompt[:100]}")
+                        if _vw is not None and _vw.spoken:
+                            # words already went out from the warm process: a cold redirect reply would be a second one
+                            raise _voice_warm.AfterSpeech("gm_status_redirect")
                         retry_msgs = final_messages + [{"role": "assistant", "content": None, "tool_calls": [
                             _tool_call_msg(tool_calls[0], name="gm_command")
                         ]}, {"role": "tool", "tool_call_id": tool_calls[0].id,

@@ -155,6 +155,7 @@ class VoiceWarmTurn:
         self.ran_tools = False
         self._seen = 0
         self._last_calls = []
+        self._session = None        # the process this turn is on: continuations go to it or nowhere
         self._tool_names = [(_t.get("function", _t) or {}).get("name") for _t in self._tools]
 
     def _argv_for(self, view):
@@ -165,7 +166,13 @@ class VoiceWarmTurn:
     def _watched(self, lines, limit, fired):
         """Kill the process if the pass's first stream_event has not arrived within `limit` s.
         Start-up lines (system/hook events) do not count."""
-        timer = threading.Timer(limit, lambda: (fired.set(), self._pool.discard(self.key)))
+        def fire():
+            fired.set()
+            if self._session is not None:
+                self._pool.discard(self.key, owner=self._session)
+            else:
+                self._pool.discard(self.key)
+        timer = threading.Timer(limit, fire)
         timer.daemon = True
         timer.start()
         try:
@@ -181,17 +188,23 @@ class VoiceWarmTurn:
             if close is not None:
                 close()
 
-    def _pass(self, message, *, version, require_live, speak):
+    def _pass(self, message, *, version, continuation, speak):
         """Yields SSE chunks (speak=True only); returns (kind, payload):
-        spoken | response | cancelled | after_speech | fallback."""
-        if require_live:
+        spoken | response | cancelled | after_speech | fallback.
+        continuation: a tool result for the turn already on self._session, which only that process may get."""
+        if continuation:
             limit = self.first_byte_s
+            owner = self._session or object()       # no process yet: nothing may continue
         else:
             age = self._pool.in_step(self.key, version)
             limit = self.first_byte_s if age is not None and age >= self.spawn_grace_s else self.spawn_first_byte_s
+            owner = None
+
+        def on_session(session):
+            self._session = session
         fired = threading.Event()
         lines = self._watched(self._pool.turn(self.key, message, argv=self._argv, env=self._env,
-                                              version=version, require_live=require_live), limit, fired)
+                                              version=version, owner=owner, on_session=on_session), limit, fired)
         events = read_events("claude", lines)
         classifier, sanitizer = PassClassifier(), StreamingSanitizer()
         verdict, raw, fed, san = None, "", 0, ""
@@ -304,7 +317,8 @@ class VoiceWarmTurn:
 
     def _drop(self):
         self.state = "cold"
-        self._pool.discard(self.key)
+        if self._session is not None:
+            self._pool.discard(self.key, owner=self._session)
 
     # -- the turn's first model call ----------------------------------------------------------
 
@@ -315,7 +329,7 @@ class VoiceWarmTurn:
         reused = self._pool.in_step(self.key, self.version) is not None
         self._log(f"VOICE-WARM-TURN {'reuse' if reused else 'spawn'} msgs={len(self._raw)}")
         kind, payload = yield from self._pass(turn_message(self._live, self._user_text),
-                                              version=self.version, require_live=False, speak=True)
+                                              version=self.version, continuation=False, speak=True)
         self._seen = len(final_messages)
         if kind == "fallback":
             self._log(f"VOICE-WARM-FALLBACK {payload}")
@@ -340,7 +354,7 @@ class VoiceWarmTurn:
             message = self._results_message(list(messages or [])[self._seen:], tools)
         if message is None:
             return self._diverge("unmapped_call", cold)
-        gen = self._pass(message, version=None, require_live=True, speak=False)
+        gen = self._pass(message, version=None, continuation=True, speak=False)
         try:
             while True:
                 next(gen)              # speak=False: nothing is yielded
@@ -390,22 +404,23 @@ class VoiceWarmTurn:
         nxt = self._view(self._raw + [{"role": "assistant", "content": spoken}])
         nxt_version = fingerprint(self._static, self._tools_block, nxt)
         if keep:
-            self._pool.sync(self.key, nxt_version)
+            self._pool.sync(self.key, nxt_version, owner=self._session)
             self._log("VOICE-WARM-KEEP")
             return
-        if self.state != "cold":
-            self._pool.discard(self.key)
+        if self.state != "cold" and self._session is not None:
+            self._pool.discard(self.key, owner=self._session)
         why = ("cancelled" if cancelled else "interrupted" if not completed else
                "fenced_tools" if self.ran_tools and self._fenced and self.state == "answered" else
                "not_warm" if self.state in ("cold", "idle") else "reply_mismatch")
         self._log(f"VOICE-WARM-DISCARD {why}")
         if why in ("fenced_tools", "reply_mismatch") and self._respawn is not None and self._call_live():
             argv = self._argv_for(nxt)
-            self._respawn(lambda: self._prewarm(argv, nxt_version))
+            epoch = self._pool.epoch(self.key[0])     # a call that ends before this runs is not restarted
+            self._respawn(lambda: self._prewarm(argv, nxt_version, epoch))
 
-    def _prewarm(self, argv, version):
+    def _prewarm(self, argv, version, epoch):
         try:
-            self._pool.prewarm(self.key, argv, env=self._env, version=version)
+            self._pool.prewarm(self.key, argv, env=self._env, version=version, epoch=epoch, keep_existing=True)
         except SpawnRefused as e:
             self._log(f"VOICE-WARM-RESPAWN refused {e}")
         except Exception as e:  # noqa: BLE001 — a failed prewarm only means the next turn spawns

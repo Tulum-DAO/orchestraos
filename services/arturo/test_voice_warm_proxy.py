@@ -282,3 +282,11 @@ def test_memory_under_two_gb_refuses(monkeypatch, tmp_path):
         return real_open(path, *a, **k)
     monkeypatch.setattr(builtins, "open", fake_open)
     assert mod._voice_warm_mem_refusal() == "mem_low"
+
+
+def test_the_gm_status_redirect_never_speaks_a_cold_reply_after_warm_speech(monkeypatch, tmp_path):
+    mod, sp, pool, cold, ran = _load(monkeypatch, tmp_path, cold_replies=["Cold redirect answer."], script=[
+        "Checking the project now. One moment please. " + envelope(("gm_command", {"prompt": "project status"}))])
+    said = _say(mod, [GREET, user("what is the project status")])
+    assert said.startswith("Checking the project now.")
+    assert "Cold redirect answer" not in said and cold == [], "a cold reply after warm speech is a second reply"
