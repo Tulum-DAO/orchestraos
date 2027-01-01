@@ -159,3 +159,34 @@ def test_old_episodes_are_swept(env):
 
 def test_a_bad_episode_id_is_not_found(env):
     assert cs.get("../secrets") is None and cs.get("cep_short") is None
+
+
+def test_two_first_launches_at_once_make_one_cookie_key(env, monkeypatch):
+    """Both see no key, then race to make it: the second look under the store lock finds the first one's."""
+    import threading
+    barrier = threading.Barrier(2, timeout=10)
+    first = set()
+    real_read = cs._read_key
+
+    def read(p):
+        me = threading.get_ident()
+        got = real_read(p)
+        if got is None and me not in first:
+            first.add(me)
+            barrier.wait()               # both threads have seen "no key" before either writes
+        return got
+    writes = []
+    real_write = cs.ss._write_private
+
+    def write(path, data):
+        if path.name == ".cookie_key":
+            writes.append(1)
+        return real_write(path, data)
+    monkeypatch.setattr(cs, "_read_key", read)
+    monkeypatch.setattr(cs.ss, "_write_private", write)
+    vals = []
+    ts = [threading.Thread(target=lambda: vals.append(cs.cookie_value("s" * 43))) for _ in range(2)]
+    [t.start() for t in ts]
+    [t.join(20) for t in ts]
+    assert len(vals) == 2 and vals[0] == vals[1]
+    assert writes == [1], f"the key was written {len(writes)} times"

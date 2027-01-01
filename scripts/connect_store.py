@@ -133,19 +133,31 @@ def _sweep_locked(now: float) -> None:
                 pass
 
 
-def _cookie_key() -> bytes:
-    p = connect_dir() / ".cookie_key"
+def _read_key(p: Path) -> bytes | None:
     try:
         fd = os.open(p, os.O_RDONLY | os.O_NOFOLLOW)
     except FileNotFoundError:
-        ss._write_private(p, _secrets.token_bytes(32))
-        fd = os.open(p, os.O_RDONLY | os.O_NOFOLLOW)
+        return None
     except OSError as e:
         if e.errno == errno.ELOOP:
             raise ConnectError(500, "store_failed", "cookie key is a symlink")
         raise
     with os.fdopen(fd, "rb") as f:
-        return f.read()
+        return f.read() or None
+
+
+def _cookie_key() -> bytes:
+    """The install's cookie key, made once: created under the store lock after a second look, so two first-ever
+    launches at once cannot each write their own key (one would then fail cookie_mismatch)."""
+    p = connect_dir() / ".cookie_key"
+    key = _read_key(p)
+    if key is None:
+        with ss._lock(LOCK_WAIT_S):
+            key = _read_key(p)
+            if key is None:
+                ss._write_private(p, _secrets.token_bytes(32))
+                key = _read_key(p)
+    return key
 
 
 def cookie_value(state: str) -> str:
