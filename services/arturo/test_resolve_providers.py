@@ -94,8 +94,8 @@ def test_gather_degrades_when_gateway_down():
 def test_end_to_end_acceptance_through_providers():
     # §0a: gathered candidates + resolve() → GM content match in one shot
     gw = _fake_gw(
-        pending=[{"id": "apr_x", "from_agent": "hamilton-dev",
-                  "question": "Deploy hamilton site?",
+        pending=[{"id": "apr_x", "from_agent": "globex-dev",
+                  "question": "Deploy globex site?",
                   "created_at": "2026-08-12T09:00:00+00:00"}],
         agents=[{"id": "gm", "tmux_session": "gm", "state": "working",
                  "last_used_ts": 1_999_999_700.0}],

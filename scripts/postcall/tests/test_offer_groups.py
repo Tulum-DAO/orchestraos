@@ -355,9 +355,9 @@ def test_a_later_yes_after_not_now_hands_the_declined_members_too(led, world, mo
 
 
 def test_two_people_sharing_a_first_name_are_never_one_person():
-    rows = [{"id": "a", "person": "Alex Smith", "person_key": "alex smith"},
-            {"id": "b", "person": "Alex Jones", "person_key": "alex jones"}]
-    recent = [{"id": "r", "person": "Alex Smith", "person_key": "alex smith"}]
+    rows = [{"id": "a", "person": "Avery Rivera", "person_key": "avery rivera"},
+            {"id": "b", "person": "Avery Chen", "person_key": "avery chen"}]
+    recent = [{"id": "r", "person": "Avery Rivera", "person_key": "avery rivera"}]
     with pytest.raises(offer_groups.BadOutput):
         offer_groups.validate({"groups": [{"new": ["a", "b"], "deliverable": "One job"}]}, rows, recent)
     (g,) = offer_groups.validate({"groups": [{"new": ["b"], "attach_to": "r", "deliverable": "x"}]}, rows[1:], recent)

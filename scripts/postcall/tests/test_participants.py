@@ -147,7 +147,7 @@ def test_mapping_with_evidence_not_in_transcript_is_rejected(call):
 
 
 def test_mapping_to_name_not_invited_or_contact_is_rejected(call):
-    raw = _raw(("SPEAKER_01", "Dana Smith", "Hi Dana, thanks for making time."))
+    raw = _raw(("SPEAKER_01", "Dana Whitfield", "Hi Dana, thanks for making time."))
     roster = participants.resolve(call, raw, TWO_INVITEES, shaw_emails=SHAW, contacts=[SAM_CONTACT])
     assert roster.label_names == {}
     assert roster.verified_names == set()

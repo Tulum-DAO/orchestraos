@@ -176,7 +176,7 @@ def test_generic_labels_are_not_pocket_names(label):
     assert not participants._pocket_named(label)
 
 
-@pytest.mark.parametrize("label", ["Dana Reyes", "Ivonne", "Mary-Jane O'Neil", "Dr. Lee", "Sanjay Bhatia",
+@pytest.mark.parametrize("label", ["Dana Reyes", "Ivonne", "Mary-Jane O'Neil", "Dr. Lee", "Priya Castellano",
                                    "Mary-Jane O\u2019Neil", "Jose\u0301 Garci\u0301a", "Ren\u00e9e"])
 def test_person_names_are_pocket_names(label):
     assert participants._pocket_named(label)
@@ -305,7 +305,7 @@ def test_split_shaw_two_party_shortcut_counts_only_non_shaw_voices(base, monkeyp
 
 
 def test_a_lone_cole_is_a_participant_not_shaw(base, monkeypatch):
-    """Shaw 2026-11-28: "Cole" alone can be someone else (e.g. Cole Stalcup); with his names configured
+    """Shaw 2026-11-28: "Cole" alone can be someone else (e.g. Cole Brennan); with his names configured
     as "Shaw Cole,Shaw" it is a Pocket-named participant."""
     monkeypatch.setenv("POSTCALL_SHAW_NAMES", "Shaw Cole,Shaw")
     call = dataclasses.replace(base, transcript=SPLIT.replace("**Shaw** _[00:10]_", "**Cole** _[00:10]_"))

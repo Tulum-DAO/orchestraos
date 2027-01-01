@@ -20,8 +20,8 @@ test('each kind of text file gets its own view', () => {
 });
 
 test('a CSV with quotes, commas and newlines inside cells parses', () => {
-  assert.deepEqual(parseCsv('name,note\n"Smith, J","said ""hi""\nthen left"\nx,y\n'),
-    [['name', 'note'], ['Smith, J', 'said "hi"\nthen left'], ['x', 'y']]);
+  assert.deepEqual(parseCsv('name,note\n"Rivera, J","said ""hi""\nthen left"\nx,y\n'),
+    [['name', 'note'], ['Rivera, J', 'said "hi"\nthen left'], ['x', 'y']]);
 });
 
 test('windows cascade and stay on screen; Arturo is told the top file, else the project', () => {

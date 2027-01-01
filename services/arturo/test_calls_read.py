@@ -88,7 +88,7 @@ def _store(tmp_path, contacts=False):
         # the other Jordan texts from a bare number: no name in the store at all
         ("imessage:3", "imessage", "+15550001111", "+15550001111", 0, NOW - 9000, "great call today", "great call today"),
         ("imessage:4", "imessage", "Casey Two", "Casey Two", 0, NOW - 500, "see you", "see you"),
-        ("imessage:5", "imessage", "Dr Riley Smith", "Dr Riley Smith", 0, NOW - 400, "labs are in", "labs are in"),
+        ("imessage:5", "imessage", "Dr Riley Okafor", "Dr Riley Okafor", 0, NOW - 400, "labs are in", "labs are in"),
         ("whatsapp:6", "whatsapp", "Riley Brook", "Riley Brook", 0, NOW - 300, "boat at 9", "boat at 9"),
     ])
     if contacts:   # the intake service's name for a number-only sender (last 10 digits -> name + aliases)
@@ -238,10 +238,10 @@ def test_one_first_name_two_people_is_ambiguous_naming_channel_and_source(tmp_pa
 
 
 def test_every_sender_the_search_would_return_is_a_candidate(tmp_path):
-    # the search matches a name anywhere in the sender ("Dr Riley Smith"), so the check must too (codex)
+    # the search matches a name anywhere in the sender ("Dr Riley Okafor"), so the check must too (codex)
     roots = _roots(tmp_path)
     people = cr.people_named("Riley", store=str(_store(tmp_path)), rec_root=roots["rec_root"], tz=roots["tz"], now=NOW)
-    assert sorted(people) == ["Dr Riley Smith (iMessage messages)", "Riley Brook (WhatsApp messages)"], people
+    assert sorted(people) == ["Dr Riley Okafor (iMessage messages)", "Riley Brook (WhatsApp messages)"], people
 
 
 def test_one_first_name_one_person_is_not_ambiguous(tmp_path):
