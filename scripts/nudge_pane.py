@@ -87,10 +87,10 @@ def _shows_ours(session: str, text: str, line=None) -> bool:
     import inject_journal
     if line is None:
         line = composer_line(session)
-    if inject_journal.is_ours(line, text):
-        return True
     rows = composer_rows(session)
-    return rows is not None and len(rows) > 1 and inject_journal.is_ours_wrapped(rows, text)
+    if rows is not None and len(rows) > 1:   # more rows under the prompt row: all of them must be ours (grok r1:
+        return inject_journal.is_ours_wrapped(rows, text)     # a person's row under an exact one-row nudge)
+    return inject_journal.is_ours(line, text)
 
 
 def attached(session: str) -> bool:

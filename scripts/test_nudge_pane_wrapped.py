@@ -102,6 +102,10 @@ def test_composer_rows_none_without_a_composer(monkeypatch):
      "  msg_store.py inbox --agent grok-seat - then reply/ack each.\n" + "\u2500" * 80 + "\n"
      "  ? for shortcuts\n", DOORBELL, True),
     ("❯ hello\n" + "\u2500" * 80 + "\n  ? for shortcuts\n", "hello", True),
+    # grok r1: an EXACT one-row nudge with a person's row under it, indented to the text column
+    ("❯ hello\n  and my words\n" + FOOTER + "\n", "hello", False),
+    # Claude Code's real layout: a rule, the glyph + a no-break space, a rule, the footer at column 2
+    ("\u2500" * 80 + "\n❯\u00a0hello\n" + "\u2500" * 80 + "\n  \u23f5\u23f5 bypass permissions on\n", "hello", True),
 ])
 def test_shows_ours(monkeypatch, screen, text, want):
     _screen(monkeypatch, screen)
@@ -144,6 +148,13 @@ def test_a_wrapped_nudge_with_a_persons_words_gets_no_enter(monkeypatch, tmp_pat
     rc, sent = _drive(monkeypatch, tmp_path, WRAPPED.replace("reply/ack each.", "reply/ack each. my words"), EMPTY)
     assert rc == 1
     assert sent == [(DOORBELL,)]                                   # typed, then nothing: no Enter, no C-u
+
+
+def test_a_one_row_nudge_with_a_persons_row_under_it_gets_no_enter(monkeypatch, tmp_path):
+    """grok r1: the prompt row equals our whole nudge, but a person's row sits under it."""
+    rc, sent = _drive(monkeypatch, tmp_path, "❯ hello\n  and my words\n" + FOOTER + "\n", EMPTY, text="hello")
+    assert rc == 1
+    assert sent == [("hello",)]
 
 
 def test_a_wrapped_nudge_that_stays_is_retried_then_cleared(monkeypatch, tmp_path):
