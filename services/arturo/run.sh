@@ -83,11 +83,12 @@ export ARTURO_ENDED_ONCE="${ARTURO_ENDED_ONCE:-1}"
 # COST PROTECTION (gm-g52 2026-09-08): live-partials DEFAULT flipped 1->0 — the partials
 # engine re-STTs the whole growing buffer every 1.5s (ptt_stream.py:246), O(T^2), which
 # burned ~21.5k EL credits in ~10min and caused the credit_balance_exhausted 429 storm.
-# Default OFF until srw-dev's O(T) sliding-window + per-conversation Scribe budget-cap fix
-# lands (gm-gated, folds into the tombstone reland). Env override still works
-# (ARTURO_STREAM_PARTIALS=1) and the flag re-enables partials safely once the fix is live.
+# Default back ON (gm GO 2027-01-01): the engine now re-STTs a 12 s sliding window and stops at a
+# 300 s Scribe budget per conversation (ptt_stream.PartialsEngine), so the O(T^2) burn cannot recur.
+# The relay reads the flag from its environment only (.env.secrets is never sourced into it);
+# ARTURO_STREAM_PARTIALS=0 still turns partials off.
 export ARTURO_STREAM_RELAY="${ARTURO_STREAM_RELAY:-1}"
-export ARTURO_STREAM_PARTIALS="${ARTURO_STREAM_PARTIALS:-0}"
+export ARTURO_STREAM_PARTIALS="${ARTURO_STREAM_PARTIALS:-1}"
 # Idle-close (DEC-1788855933961869): default OFF — arming it is a deliberate flip AFTER
 # on-wrist VAD_RMS_FLOOR calibration, never automatic at a restart.
 export ARTURO_STREAM_IDLE_CLOSE="${ARTURO_STREAM_IDLE_CLOSE:-0}"
