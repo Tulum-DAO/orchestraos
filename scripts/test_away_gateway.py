@@ -34,6 +34,14 @@ def box(tmp_path, monkeypatch):
     monkeypatch.setitem(G._tray_fp, "fp", None)
     monkeypatch.setitem(G._tray_fp, "at", 0.0)
     monkeypatch.setitem(G._tray_fp, "refreshing", False)
+    monkeypatch.setitem(G._tray_fp, "peek_at", 0.0)
+    monkeypatch.setitem(G._events_listeners, "n", 0)
+    monkeypatch.setitem(G._tray_stream_seen, "at", 0.0)
+    monkeypatch.setattr(G, "_away_replies_cache", {})
+    # A synthetic zone and label (never a real place beside a clock): the tray reads it through _tray_tz.
+    monkeypatch.delenv("ORCHESTRA_OPERATOR_TZ", raising=False)
+    monkeypatch.delenv("ORCHESTRA_OPERATOR_LOCATION_FILE", raising=False)
+    (data / "state" / "shaw-location.json").write_text('{"tz": "Etc/GMT+5", "label": "ZT"}')
     store = DeviceStore(data / "state" / "devices")
     dev_id, dev_tok = store.mint("iPad", ["read", "message"])
     return {"data": data, "dev_id": dev_id, "dev": dev_tok, "fleet": FLEET}
@@ -375,26 +383,38 @@ def test_an_act_hides_the_item_on_every_device_and_in_every_scope(box):
 
 
 def test_the_act_device_comes_from_the_token_never_the_body(box):
-    _call(box, "POST", "/away/tray/act", body={"item_id": "card:x", "action": "done", "device": "9:Forged"})
+    iid = f"card:{_stuck_card()}"
+    assert _call(box, "POST", "/away/tray/act", body={"item_id": iid, "action": "done", "device": "9:Forged"})[0] == 200
     acts = json.loads((box["data"] / "state" / "away-tray-acts.json").read_text())
-    assert acts["card:x"]["device"] is None
+    assert acts[iid]["device"] is None
 
 
 def test_a_snooze_answers_its_end_and_a_bad_act_is_a_400(box):
-    status, got = _call(box, "POST", "/away/tray/act", body={"item_id": "card:x", "action": "snooze", "until": "1h"})
+    iid = f"card:{_stuck_card()}"
+    status, got = _call(box, "POST", "/away/tray/act", body={"item_id": iid, "action": "snooze", "until": "1h"})
     assert status == 200 and got["state"] == "snoozed" and got["until"]
-    for bad in ({"item_id": "card:x", "action": "explode"}, {"item_id": "../etc", "action": "done"},
-                {"item_id": "card:x", "action": "snooze", "until": "whenever"}, {"item_id": "card:x"}):
+    for bad in ({"item_id": iid, "action": "explode"}, {"item_id": "../etc", "action": "done"},
+                {"item_id": iid, "action": "snooze", "until": "whenever"}, {"item_id": iid}):
         assert _call(box, "POST", "/away/tray/act", body=bad)[0] == 400, bad
+
+
+def test_an_act_on_an_id_in_no_tray_is_a_404_and_writes_nothing(box):
+    """review #1019 r1 #4: a read token cannot fill the act store with ids that never were; a register row (the
+    backlog's triage rows, fed by intake-dev) is taken though the tray does not list it."""
+    status, got = _call(box, "POST", "/away/tray/act", token="dev", body={"item_id": "card:apr_nope", "action": "dismiss"})
+    assert status == 404 and got["error"] == "item_id is not in the tray"
+    assert not (box["data"] / "state" / "away-tray-acts.json").exists()
+    assert _call(box, "POST", "/away/tray/act", body={"item_id": "obligation:obl_9", "action": "done"})[0] == 200
 
 
 def test_accept_offer_needs_message_a_read_only_device_can_still_dismiss(box):
     box["ro"] = _read_only(box)
-    status, got = _call(box, "POST", "/away/tray/act", token="ro", body={"item_id": "card:x", "action": "accept_offer"})
+    x, y = f"card:{_stuck_card()}", f"card:{_stuck_card('dev2', 'Other?')}"
+    status, got = _call(box, "POST", "/away/tray/act", token="ro", body={"item_id": x, "action": "accept_offer"})
     assert status == 403 and got["needed_scope"] == "message"
     assert not (box["data"] / "state" / "away-tray-acts.json").exists()
-    assert _call(box, "POST", "/away/tray/act", token="ro", body={"item_id": "card:x", "action": "dismiss"})[0] == 200
-    status, got = _call(box, "POST", "/away/tray/act", token="dev", body={"item_id": "card:y", "action": "accept_offer"})
+    assert _call(box, "POST", "/away/tray/act", token="ro", body={"item_id": x, "action": "dismiss"})[0] == 200
+    status, got = _call(box, "POST", "/away/tray/act", token="dev", body={"item_id": y, "action": "accept_offer"})
     assert status == 200 and got["state"] == "accepted"
 
 
@@ -463,8 +483,88 @@ def test_the_background_peek_builds_the_fingerprint_and_opens_no_return(box, mon
 
 def test_an_act_or_a_look_asks_for_a_fresh_fingerprint(box):
     G._tray_fp["at"] = 123.0
-    _call(box, "POST", "/away/tray/act", body={"item_id": "card:x", "action": "dismiss"})
+    _call(box, "POST", "/away/tray/act", body={"item_id": f"card:{_stuck_card()}", "action": "dismiss"})
     assert G._tray_fp["at"] == 0.0
     G._tray_fp["at"] = 123.0
     _call(box, "POST", "/away/look", body={"reason": "tray_open"})
     assert G._tray_fp["at"] == 0.0
+
+
+# ---- round 2 (review #1019 r1, gm msg_c66596c5) -------------------------------------------------------------------
+
+def test_a_tray_that_fails_is_null_and_the_away_card_is_still_served(box, monkeypatch):
+    import away as AW
+
+    def boom(*a, **k):
+        raise RuntimeError("tray broke")
+    monkeypatch.setattr(AW, "tray", boom)
+    status, card = _call(box, "GET", "/away")
+    assert status == 200 and card["ok"] and card["tray"] is None and "anchor" in card
+    assert _call(box, "GET", "/away/tray")[0] == 500               # its own route still says it failed
+
+
+def test_the_tray_reuses_the_cards_replies_read_and_the_peek_never_reads(box, monkeypatch):
+    import away as AW
+    monkeypatch.setattr(AW, "min_away_s", lambda: 0)
+    monkeypatch.setattr(G, "verified_inject", lambda s, t, f=False, source="mail", **k: (True, {"verified": True}))
+    assert _call(box, "POST", "/agent-message", token="dev", body={"session": "gm", "text": "build it"})[0] == 200
+    asked = []
+    monkeypatch.setattr(G, "_away_replies", lambda agent, start, **_k: asked.append((agent, int(start))) or {
+        "ok": True, "count": 1, "partial": False, "replies": [
+            {"ts": "2099-01-01T00:00:00Z", "text": "On it.\n\n⤷ continuing", "turn": 1, "opener": "person"}]})
+    status, card = _call(box, "GET", "/away", params={"agent": "gm"})
+    assert status == 200 and len(asked) == 1, asked                # one read, the card's; the tray took it from the cache
+    assert [i["type"] for i in card["tray"]["items"]] == ["in_motion"]
+    assert card["tray"]["items"][0]["progress"]["line"] == "On it."
+    G._tray_fp_refresh()
+    assert len(asked) == 1 and G._tray_fp["fp"]["top_id"] == card["tray"]["items"][0]["id"]
+
+
+def test_the_peek_runs_only_while_someone_listens(box, monkeypatch):
+    monkeypatch.setenv("ORCHESTRA_TRAY_FP_BACKGROUND", "1")
+    monkeypatch.setattr(G, "overlay_hook_events", lambda rows, *a, **k: rows)
+    _call(box, "GET", "/agents")                                   # the API's plain poll: nobody listens
+    assert G._tray_fp["peek_at"] == 0.0 and G._tray_fp["fp"] is None
+    _call(box, "GET", "/agents", headers={"X-Tray-Listeners": "1"})   # the status stream has clients
+    assert G._tray_fp["peek_at"] > 0.0
+    first = G._tray_fp["peek_at"]
+    G._tray_fp_stale()
+    _call(box, "GET", "/agents", headers={"X-Tray-Listeners": "1"})   # asked again at once: the min gap holds
+    assert G._tray_fp["peek_at"] == first
+
+
+def test_an_open_events_stream_is_a_listener_until_it_closes(box, monkeypatch):
+    seen = []
+
+    async def go():
+        async with TestClient(TestServer(G.build_app())) as c:
+            r = await c.get("/events", headers={"Authorization": f"Bearer {FLEET}"})
+            await asyncio.wait_for(r.content.readline(), 5)
+            seen.append((G._events_listeners["n"], G._tray_has_listeners()))
+            r.close()
+        seen.append(G._events_listeners["n"])
+    asyncio.run(go())
+    assert seen == [(1, True), 0] and G._tray_has_listeners() is False
+
+
+def test_each_sweep_notes_down_episodes_only_when_asked(box, monkeypatch):
+    rows = [{"id": "gm", "state": "working"}, {"id": "dev", "state": "crashed"}]
+    monkeypatch.setattr(G, "compute_agents", lambda: rows)
+    monkeypatch.setitem(G._agents_cache, "refreshing", True)
+    G._refresh_agents_cache()                                      # conftest: off
+    assert not (box["data"] / "state" / "away-down.json").exists()
+    monkeypatch.setenv("ORCHESTRA_TRAY_DOWN_NOTES", "1")
+    G._refresh_agents_cache()
+    eps = json.loads((box["data"] / "state" / "away-down.json").read_text())["episodes"]
+    assert [(e["seat"], e["until"]) for e in eps] == [("dev", None)]
+
+
+def test_why_lines_past_today_carry_his_zone_label(box):
+    from scripts.approval_schema import ApprovalStore
+    s = ApprovalStore(); s.migrate()
+    rid = s.create(from_agent="dev", question="Old question?", worker_kind="pane")
+    con = __import__("sqlite3").connect(box["data"] / "state" / "tasks.db")
+    con.execute("UPDATE approval_requests SET created_at='2020-01-06 15:00:00' WHERE id=?", (rid,))
+    con.commit(); con.close()
+    [it] = _call(box, "GET", "/away/tray")[1]["items"]
+    assert it["why"] == "dev is stopped on it · waiting since Mon 06 Jan 10:00 ZT"

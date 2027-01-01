@@ -50,6 +50,9 @@ os.environ.setdefault("ANSWER_TELEMETRY_PATH", str(_TMP_ANSWER_TELEMETRY))
 # builds a tray in the background (it reads the card store and the chat replies over loopback). Tests that want it
 # set ORCHESTRA_TRAY_FP_BACKGROUND=1 with their own fenced data dir.
 os.environ.setdefault("ORCHESTRA_TRAY_FP_BACKGROUND", "0")
+# ...and the down-episode notes each /agents sweep writes (watch_gateway._tray_note_down): off, so a test that runs a
+# sweep against an unfenced ORCH_DIR never writes the live state/away-down.json.
+os.environ.setdefault("ORCHESTRA_TRAY_DOWN_NOTES", "0")
 
 
 # --- MANDATORY prod-registry hermeticity guard (gm msg_fcb0ec90, 2026-08-31) ---
