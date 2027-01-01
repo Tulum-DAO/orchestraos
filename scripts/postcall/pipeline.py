@@ -332,15 +332,18 @@ def file_register(ledger, adapter, *, now=None):
             "questionnaire": cid,
             "reason": "The meeting time has passed; anything from the meeting comes from its recording.",
         }), call_id=None)
+    _recover_prep(ledger, acct, reg)             # a claimed prep job is finished whatever the flags say now
     waiting = acct.needing_card(path=reg, source_prefix="postcall", now=now, tz=tz)
     state, failed = None, None
+    if offer_groups.enabled() and not waiting:
+        _failed_batch(ledger, None)              # nothing waiting: any failure streak is over
     if offer_groups.enabled() and waiting:
         try:
             state = _group_offers(acct, reg, adapter, ledger, waiting, now)
         except GroupingFailed as e:
             state, failed = _load_groups(), e      # rows decided before still go out; the rest wait
         waiting = [acct.get(r["id"], path=reg) or r for r in waiting
-                   if (state.get(r["id"]) or {}).get("lead") == r["id"]]
+                   if (state.get(r["id"]) or {}).get("lead") == r["id"] and not state[r["id"]].get("prep")]
     for row in waiting:
         g = (state or {}).get(row["id"]) or {}
         members = [m for m in g.get("members") or [] if acct.get(m, path=reg)]
@@ -539,8 +542,8 @@ def _reconcile_groups(state, waiting, acct, reg, ledger):
         changed = True
 
     for lead, d in list(state.items()):
-        if d.get("lead") != lead or out(lead):
-            continue
+        if d.get("lead") != lead or out(lead) or d.get("prep"):
+            continue                                     # a card is out, or a prep job was claimed: final
         rows = [lead, *(d.get("members") or [])]
         fps = d.get("fps") or {}
         cur = {i: acct.get(i, path=reg) for i in rows}
@@ -571,6 +574,7 @@ def _group_offers(acct, reg, adapter, ledger, waiting, now):
         _save_groups(state)
     todo = [r for r in waiting if r["id"] not in state]
     if not todo:
+        _failed_batch(ledger, None)
         return state
     recent = _recent_rows(acct, reg, adapter, now, {r["id"] for r in todo})
     rows = {r["id"]: {**r, "person_key": acct.person_key(r.get("person") or "")} for r in todo + recent}
@@ -578,9 +582,10 @@ def _group_offers(acct, reg, adapter, ledger, waiting, now):
     try:
         groups = offer_groups.run([rows[r["id"]] for r in todo], [rows[r["id"]] for r in recent], ev)
     except Exception as e:                       # noqa: BLE001 - any failure of the pass holds, never crashes filing
-        raise GroupingFailed(f"offer grouping pass failed: {e!r}") from e
+        raise GroupingFailed(f"offer grouping pass failed ({_failed_batch(ledger, todo)}): {e!r}") from e
     if groups is None:
-        raise GroupingFailed("offer grouping pass failed")
+        raise GroupingFailed(f"offer grouping pass failed ({_failed_batch(ledger, todo)})")
+    _failed_batch(ledger, None)
     fp = lambda i: _fp(rows.get(i))                  # noqa: E731
     for g in groups:
         if g.attach_to and g.agent_can_do:
@@ -598,9 +603,14 @@ def _group_offers(acct, reg, adapter, ledger, waiting, now):
         # them (open, no card, same person and work): a row another writer changed meanwhile is left
         # undecided and goes to the next sweep's pass (codex #1020 r3).
         if not g.agent_can_do:
-            if _apply_tx(acct, reg, rows, g.new, lambda con: [
-                    con.execute("UPDATE obligations SET offer=NULL, owning_agent=NULL, updated_at=? WHERE id=?",
-                                (int(time.time()), i)) for i in g.new]):
+            def no_offer(con):
+                t = int(time.time())
+                for i in g.new:
+                    con.execute("UPDATE obligations SET offer=NULL, owning_agent=NULL, updated_at=? WHERE id=?", (t, i))
+                    if _has_table(con, "person_row_class"):      # intake-dev's person briefs (PR #1024)
+                        con.execute("INSERT OR REPLACE INTO person_row_class (obligation_id, only_you, source, at)"
+                                    " VALUES (?,1,'postcall',?)", (i, t))
+            if _apply_tx(acct, reg, rows, g.new, no_offer):
                 for i in g.new:
                     state[i] = {"no_offer": True, "fp": fp(i), "v": offer_groups.PROMPT_VERSION}
         elif g.attach_to and x["status"] == "open":
@@ -640,20 +650,80 @@ def _group_offers(acct, reg, adapter, ledger, waiting, now):
             lead, members, owner = g.new[0], g.new[1:], _group_owner(g, rows)
             work = g.deliverable[:1].lower() + g.deliverable[1:]
             offer = f"want {owner} to {work}{_due_phrase(g.new, rows, now)}?"
+            entry = {"lead": lead, "members": members, "deliverable": g.deliverable, "owner": owner,
+                     "fps": {i: fp(i) for i in g.new}, "v": offer_groups.PROMPT_VERSION}
+            claim = _prep_claim(ledger, acct, reg, rows, g.new, g.deliverable, owner) \
+                if g.prep and prep_enabled() else None
+            prep = claim is not None
+            if prep:
+                # Claim first (the state file), then hand every row in ONE transaction, then dispatch: a crash
+                # anywhere is finished or undone by _recover_prep on the next sweep (codex prep r1).
+                entry["claim"] = claim
+                state[lead] = {**entry, "prep": "claimed"}
+                for m in members:
+                    state[m] = {"member_of": lead, "v": offer_groups.PROMPT_VERSION}
+                _save_groups(state)
 
-            def group(con, lead=lead, members=members, owner=owner, offer=offer):
+            def group(con, lead=lead, members=members, owner=owner, offer=offer, prep=prep):
                 t = int(time.time())
+                if prep:
+                    for i in (lead, *members):
+                        con.execute("UPDATE obligations SET status='handed', updated_at=? WHERE id=?", (t, i))
                 con.execute("UPDATE obligations SET offer=?, owning_agent=?, updated_at=? WHERE id=?",
                             (offer, owner, t, lead))
                 for m in members:
                     con.execute("UPDATE obligations SET owning_agent=?, updated_at=? WHERE id=?", (owner, t, m))
+                if _has_col(con, "obligations", "job_id"):       # the person brief's job (PR #1024)
+                    jid = job_id(rows[lead].get("person"), lead)
+                    for i in (lead, *members):
+                        con.execute("UPDATE obligations SET job_id=?, job_deliverable=? WHERE id=?",
+                                    (jid, g.deliverable if i == lead else None, i))
             if _apply_tx(acct, reg, rows, g.new, group):
                 for m in members:
                     state[m] = {"member_of": lead, "v": offer_groups.PROMPT_VERSION}
-                state[lead] = {"lead": lead, "members": members, "deliverable": g.deliverable, "owner": owner,
-                               "fps": {i: fp(i) for i in g.new}, "v": offer_groups.PROMPT_VERSION}
+                state[lead] = {**entry, **({"prep": "claimed"} if prep else {})}
+                if prep:
+                    _save_groups(state)
+                    _dispatch_prep(ledger, lead, state[lead])
+            elif prep:                                   # a row changed: nothing was handed; decided again
+                for i in (lead, *members):
+                    state.pop(i, None)
+                _save_groups(state)
     _save_groups(state)
     return state
+
+
+GROUPING_FAIL_NOTICE_AT = 3
+
+
+def _failed_batch(ledger, todo):
+    """Log a failed grouping pass by batch (the waiting rows it was given) and say which batch it was. The same
+    batch failing GROUPING_FAIL_NOTICE_AT sweeps running mails gm once (gm msg_c6582306). None clears it."""
+    from .effects import state_dir
+    path = os.path.join(state_dir(), "offer-groups-failures.json")
+    if todo is None:
+        if os.path.exists(path):
+            os.remove(path)
+        return None
+    ids = sorted(r["id"] for r in todo)
+    batch = hashlib.sha1("|".join(f"{r['id']}={_fp(r)}" for r in sorted(todo, key=lambda r: r["id"])).encode()
+                         ).hexdigest()[:10]              # the same rows with the same person and work
+    try:
+        with open(path) as f:
+            last = json.load(f)
+    except (OSError, ValueError):
+        last = {}
+    n = last.get("count", 0) + 1 if last.get("batch") == batch else 1
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path + ".tmp", "w") as f:
+        json.dump({"batch": batch, "count": n, "rows": ids}, f)
+    os.replace(path + ".tmp", path)
+    if n >= GROUPING_FAIL_NOTICE_AT:                     # plan() ignores an id already there: one mail
+        ledger.plan(Effect(f"notice:grouping-failed:{batch}", "notice", {
+            "to": "gm", "subject": f"postcall: offer grouping failed {n} sweeps running (batch {batch})",
+            "body": f"The same {len(ids)} waiting rows failed the grouping pass {n} sweeps running; no offer is "
+                    f"filed for them until it passes. Rows: {', '.join(ids)}"}), call_id=None)
+    return f"batch {batch}, {n} in a row"
 
 
 def _due_phrase(ids, rows, now):
@@ -679,6 +749,19 @@ def _due_phrase(ids, rows, now):
     except (OSError, ValueError):
         label = ""
     return f" {back}" + (f" {label}" if label else "")
+
+
+def job_id(person, lead):
+    """The person brief's job id, agreed with intake-dev (msg_fbd8b609): job_ + sha1(person_key|lead row)[:12]."""
+    return "job_" + hashlib.sha1(f"{acct_person_key(person)}|{lead}".encode()).hexdigest()[:12]
+
+
+def _has_col(con, table, col):
+    return any(r[1] == col for r in con.execute(f"PRAGMA table_info({table})"))
+
+
+def _has_table(con, table):
+    return con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone() is not None
 
 
 class _Stale(RuntimeError):
@@ -905,9 +988,8 @@ def _apply_one(ledger, adapter, acct, reg, e, rack_id, seq):
             payload = json.loads(e["payload_json"])
             if payload.get("deliverable"):
                 # One job: the whole deliverable, with every promise it covers, to the group's owner.
-                covers = [r["what"] for r in (acct.get(m, path=reg) for m in payload.get("members") or []) if r]
-                work = payload["deliverable"] + (f" (covers: {row.get('what')}; " + "; ".join(covers) + ")"
-                                                  if covers else "")
+                work = _job_work(row, [acct.get(m, path=reg) for m in payload.get("members") or []],
+                                 payload["deliverable"])
                 seat = row.get("owning_agent") or action["seat"]
                 action = {**action, "seat": seat, "agent_work": work, "route": False}
             if not (ledger._decide(key, {**action, "obligation": oid}, rid, item)
@@ -935,6 +1017,93 @@ def _apply_one(ledger, adapter, acct, reg, e, rack_id, seq):
         elif opt != 2:
             return
     ledger.plan(Effect(rack_id, "rack", {"request": rid, **({"seq": seq} if seq else {})}), call_id=None)
+
+
+def _job_work(row, members, deliverable):
+    """The whole job for its owner: the deliverable, then every promise it covers."""
+    covers = [r["what"] for r in members if r]
+    return deliverable + (f" (covers: {row.get('what')}; " + "; ".join(covers) + ")" if covers else "")
+
+
+PREP_NOTE = (" Prep only, with no card to Shaw: keep it internal and reversible. Do not contact anyone or"
+             " send anything as Shaw; report back when it is ready for him to look at.")
+
+
+def prep_enabled() -> bool:
+    return (os.environ.get("POSTCALL_PREP_DEFAULT") or "").strip() == "1"
+
+
+def _prep_claim(ledger, acct, reg, rows, ids, deliverable, owner):
+    """The frozen dispatch for a prep job, or None when the group must take the card path: there is no recorded
+    item to dispatch on, or an offer card for any of its rows (as lead or rider) was ever planned or sent and not
+    voided unsent (a card that may have reached Shaw is never doubled by a dispatch, codex prep r2). The key,
+    seat, work and item are frozen here, so a retry decides exactly this commitment and nothing else."""
+    lead = ids[0]
+    rid = f"prep:{lead}"
+    for e in ledger.effects():
+        if e["kind"] != "offer" or e["state"] == "obsolete":
+            continue
+        p = json.loads(e["payload_json"])
+        if p.get("obligation") in ids or set(p.get("members") or []) & set(ids):
+            return None
+    key, action, item = _offer_dispatch(ledger, lead, rows[lead], rid)
+    if key is None:
+        return None
+    work = _job_work(rows[lead], [rows[m] for m in ids[1:]], deliverable) + PREP_NOTE
+    return {"key": key, "seat": owner, "work": work, "item": item}
+
+
+def _dispatch_prep(ledger, lead, d):
+    """The one dispatch for a claimed prep job (its rows are already handed), on the frozen commitment: a
+    retry finds its own decision ("prep:<lead>") and plans nothing new."""
+    rid, c = f"prep:{lead}", d["claim"]
+    if not (ledger._decide(c["key"], {"action": "assign", "seat": c["seat"], "agent_work": c["work"],
+                                      "route": False, "obligation": lead}, rid, c["item"])
+            or (ledger._commitment(c["key"]) or {}).get("decision_src") == rid):
+        raise RuntimeError(f"prep {lead}: {c['key']} already decided elsewhere; nothing dispatched")
+    d["prep"] = "dispatched"
+
+
+def _claim_held(acct, reg, d):
+    """Every row of the claim is handed to the claim's owner, uncarded, with the person and work it was
+    claimed on: the hand-off transaction committed and nothing changed the job since."""
+    for i in [d["lead"], *(d.get("members") or [])]:
+        r = acct.get(i, path=reg)
+        if r is None or r["status"] != "handed" or r.get("card_id") or r.get("owning_agent") != d["owner"] \
+                or _fp(r) != (d.get("fps") or {}).get(i):
+            return False
+    return True
+
+
+def _recover_prep(ledger, acct, reg):
+    """Finish what a crash interrupted. A claim whose rows are all handed as claimed gets its dispatch; one whose
+    hand-off never committed (lead still open, no card) is forgotten and decided again; anything else is
+    closed without a dispatch and gm is told (never a guess about work nobody approved)."""
+    state = _load_groups()
+    changed = False
+    for lead, d in list(state.items()):
+        if d.get("lead") != lead or d.get("prep") != "claimed":
+            continue
+        ids = [lead, *(d.get("members") or [])]
+        rows = [acct.get(i, path=reg) for i in ids]
+        if (ledger._commitment(d["claim"]["key"]) or {}).get("decision_src") == f"prep:{lead}":
+            d["prep"] = "dispatched"             # decided before the crash: its dispatch is in the effect log
+        elif _claim_held(acct, reg, d):
+            _dispatch_prep(ledger, lead, d)
+        elif all(r and r["status"] == "open" and not r.get("card_id") for r in rows):
+            for m in d.get("members") or []:     # the hand-off never committed: decided again from scratch
+                if (state.get(m) or {}).get("member_of") == lead:
+                    state.pop(m)
+            state.pop(lead)
+        else:
+            d["prep"] = "closed"
+            ledger.plan(Effect(f"notice:prep-unverified:{lead}", "notice", {
+                "to": "gm", "subject": f"postcall: prep job {lead} not dispatched (changed before its hand-off finished)",
+                "body": f"Rows {', '.join(ids)} were claimed for '{d['deliverable']}' and handed, but changed before "
+                        f"the dispatch was decided; nothing was sent. Check their status."}), call_id=None)
+        changed = True
+    if changed:
+        _save_groups(state)
 
 
 def _riders(acct, reg, rid, oid, statuses=("offered",)):
