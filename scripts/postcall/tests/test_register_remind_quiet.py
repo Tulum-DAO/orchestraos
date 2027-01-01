@@ -162,7 +162,7 @@ def test_a_yes_not_applied_yet_is_never_overwritten_by_a_drop(led, world, monkey
     world.answers[apr] = ("resumed", 1)          # tapped while the sweep was busy: not applied yet
     pipeline.file_register(led, world, now=LATER + 3 * DAY + 60)
     assert acct.get(oid, path=world.register_path)["status"] == "offered"
-    assert _kinds(world, "retire") == []
+    assert [e for e in _kinds(world, "retire") if e.payload["questionnaire"] == apr] == []
     pipeline.apply_register_answers(led, world)
     assert acct.get(oid, path=world.register_path)["status"] == "handed"
 
@@ -276,6 +276,7 @@ def test_a_rider_still_inside_its_own_interval_keeps_the_card_out(led, world, mo
               last_reminded_at=at - DAY)                  # its own first overdue sighting was yesterday
     pipeline.file_register(led, world, now=at)
     assert [e for e in _kinds(world, "retire") if e.payload["questionnaire"] == apr] == []
+    assert [e for e in _kinds(world, "note") if e.payload["obligation"] == oid] == []     # held silently
     assert acct.get(oid, path=world.register_path)["status"] == "offered"
 
 

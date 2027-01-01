@@ -1196,13 +1196,16 @@ def _remind_quietly(ledger, adapter, acct, reg, row, now, tz):
     if opt is not None and (cid not in _answered_cards(ledger) or adapter.card_has_new_answer(cid)):
         return                  # a Yes / Not now / write-in still to apply (or left for a person): never overwrite it
     today = acct._today(now, tz)
-    riding = [r for r in (acct.get(x, path=reg) for x in _riders(acct, reg, cid, oid, ("open", "offered", "declined")))
-              if r and _holds_card(r, today, now)]
-    if riding:
+    riders = [r for r in (acct.get(x, path=reg) for x in _riders(acct, reg, cid, oid, ("open", "offered", "declined")))
+              if r]
+    if any(not _past(r, today) for r in riders):
         ledger.plan(Effect(f"note-still-open:{oid}", "note", {
             "request": cid, "text": f"Still open: {' '.join(str(row['what']).split())}", "obligation": oid}),
             call_id=None)
         acct.mark_reminded(oid, now, path=reg)
+        return
+    if any(_in_grace(r, now) for r in riders):
+        acct.mark_reminded(oid, now, path=reg)      # a rider past its date but still inside its interval holds it
         return
     if row["status"] == "offered" and row["direction"] == "owed":
         acct._set(oid, reg, status="open", card_id=None, by_when=None)
@@ -1226,11 +1229,13 @@ def _remind_quietly(ledger, adapter, acct, reg, row, now, tz):
         _retire_once(ledger, f"retire-overdue:{cid}", cid, reason)
 
 
-def _holds_card(r, today, now):
-    """A rider keeps its card out while it is before its own date (reminders_due's cut-off), or an offered
-    rider is still inside its own interval after its first overdue sighting."""
-    if not (r.get("by_when") and r["by_when"] < today):
-        return True
+def _past(r, today):
+    """Past its by-when on reminders_due's own cut-off (None is never past)."""
+    return bool(r.get("by_when")) and r["by_when"] < today
+
+
+def _in_grace(r, now):
+    """An offered row past its date still inside its interval after its first overdue sighting."""
     from accountability import ledger as acct
     return r["status"] == "offered" and (not r.get("last_reminded_at")
                                          or r["last_reminded_at"] > now - acct.REMINDER_EVERY_S)
