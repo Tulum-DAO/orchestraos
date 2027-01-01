@@ -518,6 +518,14 @@ class Ledger:
                       (key, "cmt_" + secrets.token_hex(6), base_key))
         return self.known(key)
 
+    def decided_by(self, src, keys, prefix):
+        """The commitment among `keys` (or whose key starts with `prefix`) that decision `src` assigned, or None."""
+        marks = ",".join("?" * len(keys)) or "NULL"
+        with self._conn() as c:
+            r = c.execute(f"SELECT key FROM commitments WHERE decision='assign' AND decision_src=? AND (key IN ({marks})"
+                          f" OR substr(key, 1, ?)=?) ORDER BY rowid LIMIT 1", (src, *keys, len(prefix), prefix)).fetchone()
+        return r[0] if r else None
+
     def release_coverage(self, oid, fp):
         """A covered row whose work was rewritten is no longer covered on that fingerprint (kept as history)."""
         with self._conn() as c:

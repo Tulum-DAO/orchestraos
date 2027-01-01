@@ -413,6 +413,30 @@ def test_a_crash_before_a_rider_is_freed_never_strands_it_in_its_old_group(led, 
     assert rider not in pipeline._load_groups()
 
 
+def test_a_reworked_lead_rewritten_again_in_a_crash_window_is_freed_on_the_retry(led, world, monkeypatch):
+    """codex #1030 r6: the retry finds this card's own decision whatever the row says now, and frees the row."""
+    lead, members = _handed_by_yes(led, world, monkeypatch)
+    monkeypatch.delenv("POSTCALL_OFFER_GROUPS")
+    _reopen(world, lead, what=REWRITE)
+    pipeline.file_register(led, world, now=NOW + 300)
+    card = world.find(_offers(world)[-1])
+    world.answers[card] = ("resumed", 1)
+    real = acct.mark_handed
+    monkeypatch.setattr(acct, "mark_handed", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("crash")))
+    assert pipeline.apply_register_answers(led, world)                 # decided, then the crash
+    monkeypatch.setattr(acct, "mark_handed", real)
+    acct._set(lead, world.register_path, what="Map the wedding planners near Rhea")    # rewritten again meanwhile
+    assert pipeline.apply_register_answers(led, world) == []
+    row = acct.get(lead, path=world.register_path)
+    assert (row["status"], row["card_id"]) == ("open", None)          # freed: its newest work goes out on its own
+    assert len(_dispatched(world)) == 2
+    pipeline.file_register(led, world, now=NOW + 600)
+    world.answers[world.find(_offers(world)[-1])] = ("resumed", 1)
+    _sweep(led, world, NOW + 900)
+    third = _dispatched(world)[-1]
+    assert len(_dispatched(world)) == 3 and third.payload["agent_work"] == "Map the wedding planners near Rhea"
+
+
 def _new_rows(cli):
     import json
     return json.loads(cli.prompts[-1].split("PROMISES:\n", 1)[1])["new"]

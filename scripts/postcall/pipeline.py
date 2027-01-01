@@ -1036,6 +1036,14 @@ def _apply_one(ledger, adapter, acct, reg, e, rack_id, seq):
     if e["kind"] == "offer":
         row = acct.get(oid, path=reg) or {}
         key, action, item = _offer_dispatch(ledger, oid, row, rid)
+        # A retry after a crash finds the decision this same card already made on this row, whatever the row says
+        # now (it may have been rewritten again meanwhile): the rows are then handed or freed, never stuck (codex
+        # #1030 r6). Card ids are unique per card; only prep sources repeat, and prep never comes here.
+        prior = ledger.decided_by(rid, _recorded_keys(ledger, oid), f"rework:{oid}:")
+        if prior is not None and prior != key:
+            key, item = prior, None
+            action = action or {"action": "assign", "seat": row.get("owning_agent") or "gm", "agent_work": "",
+                                "route": False}
         if opt == 1:
             payload = json.loads(e["payload_json"])
             riders = _riders(acct, reg, rid, oid, ("offered", "declined"))
@@ -1222,6 +1230,12 @@ def _riders(acct, reg, rid, oid, statuses=("offered",)):
                                           f" AND status IN ({marks})", (rid, oid, *statuses))]
     finally:
         con.close()
+
+
+def _recorded_keys(ledger, oid):
+    """The commitment keys recorded for one register row (its items' dispatch keys)."""
+    return [k for k in ((json.loads(e["payload_json"]).get("dispatch") or {}).get("key") for e in ledger.effects()
+                        if e["kind"] == "obligation" and e["state"] == "confirmed" and e["external_id"] == oid) if k]
 
 
 def _offer_dispatch(ledger, oid, row, rid):
