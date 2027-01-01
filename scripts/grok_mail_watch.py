@@ -237,6 +237,8 @@ def _all_text_faint(before: str, rest: str) -> bool:
     st = {"dim": False, "italic": False, "gray": False}
     seen = False
     for part, is_rest in ((before, False), (rest, True)):
+        if is_rest:
+            st["gray"] = False                   # gray counts only when set after the glyph (as before #1028)
         i = 0
         while i < len(part):
             if part[i] == "\x1b":

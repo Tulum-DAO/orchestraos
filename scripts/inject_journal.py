@@ -110,6 +110,27 @@ def is_ours(composer, text):
     return bool(t) and (composer or "").strip() == t     # EXACT (codex r5): spacing edits are edits
 
 
+def is_ours_wrapped(rows, text):
+    """is_ours for a composer the TUI drew over several rows. ``rows``: the prompt row's text after the glyph,
+    then each continuation row with its indent removed. True only when the rows, in order, spell EXACTLY our
+    text, where each row break either dropped one space of it (a wrap at a word) or nothing (a wrap inside a
+    long token, or after a "/"). One row is is_ours. A person's words anywhere (appended, inserted, a
+    changed letter) leave characters over or missing, so it is False: never touching a person's words wins
+    over recovering ours. Spacing edits inside a row are edits too."""
+    t = (text or "").strip()
+    rows = [(r or "").strip() for r in (rows or [])]
+    if not t or not rows or not rows[0]:
+        return False
+    pos = 0
+    for i, r in enumerate(rows):
+        if not r or not t.startswith(r, pos):
+            return False
+        pos += len(r)
+        if i + 1 < len(rows) and pos < len(t) and t[pos] == " ":
+            pos += 1
+    return pos == len(t)
+
+
 def owns_line(session, composer, text):
     """May a typer press Enter on `composer` as its own earlier, unsubmitted `text`? Only when the
     composer holds EXACTLY that text (is_ours) and this session's row records that same text and is

@@ -67,6 +67,11 @@ def _fake_tmux(monkeypatch, ansi: str, clients: str = ""):
     ("\x1b[0m❯ \x1b[38;5;240m\x1b[39m[typed after a gray reset", False),
     ("\x1b[0m❯ \x1b[38;5;240m\x1b[0;4:3mtypo draft", False),     # an unparsed escape after gray
     ("\x1b[0m❯ \x1b[38;5;240mgray \x1b[37mthen white", False),   # another foreground ends gray
+    # review r3: gray set before the glyph does not count; other foregrounds end gray
+    ("\x1b[38;5;240m❯ typed in a gray theme", False),
+    ("\x1b[0m❯ \x1b[38;5;240mgray \x1b[92mthen bright green", False),
+    ("\x1b[0m❯ \x1b[38;5;240mgray \x1b[38;5;100mthen colour 100", False),
+    ("\x1b[0m❯ \x1b[38;5;240mgray \x1b[38;2;9;9;9mthen truecolour", False),
 ])
 def test_placeholder_reader_on_minimal_composer_shapes(monkeypatch, line, want):
     _fake_tmux(monkeypatch, _screen(line))
