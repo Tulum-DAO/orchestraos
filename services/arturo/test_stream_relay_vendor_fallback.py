@@ -100,3 +100,40 @@ def test_the_live_manager_falls_back_across_every_vendor():
         assert m.fallback_order == sr.FALLBACK_ORDER
     finally:
         m.shutdown()
+
+
+def test_with_hume_and_elevenlabs_injected_a_blocked_hume_falls_through_to_elevenlabs(tmp_path, monkeypatch):
+    import threading
+    monkeypatch.setenv(sr.MISSES_ENV, str(tmp_path / "misses.jsonl"))
+    dialed = []
+
+    class FakeElSocket:
+        def __init__(self):
+            self.closed = threading.Event()
+
+        def send(self, payload):
+            pass
+
+        def recv(self):
+            self.closed.wait(5)
+            raise RuntimeError("closed")
+
+        def close(self):
+            self.closed.set()
+
+    def el_factory(cid):
+        dialed.append("elevenlabs")
+        return FakeElSocket()
+
+    def hume_factory(cid, resumed_chat_group_id=None):
+        dialed.append("hume")
+        return FakeHumeSocket()
+    m = sr.RelayManager(socket_factory=el_factory, factories={"hume": hume_factory}, vendor_fn=lambda: "openai",
+                        vendor_check=lambda v: {"openai": OUT, "hume": "Hume is out of credit"}.get(v, ""))
+    try:
+        assert m.feed_audio("c5", b"\x00" * 10) == {"ok": True} and m._holders["c5"].vendor == "elevenlabs"
+        assert _wait(lambda: dialed) and dialed[0] == "elevenlabs" and "hume" not in dialed
+        ev = [e for e in m.buffer.since("c5", 0)[0] if isinstance(e, dict) and e.get("type") == "vendor_fallback"]
+        assert ev and ev[0]["from"] == "openai" and ev[0]["to"] == "elevenlabs"
+    finally:
+        m.shutdown()
