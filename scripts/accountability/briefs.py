@@ -401,7 +401,7 @@ def refresh(now: Optional[int] = None, path: Optional[str] = None, *, keys: Opti
         q = ("SELECT o.id, o.person, o.person_key, o.what, o.direction, o.kind, o.owning_agent, o.offer, o.status,"
              " o.job_id, o.job_deliverable,"
              " o.card_id, o.result_card_id, o.result_ref, o.created_at, o.updated_at, s.relationship,"
-             " s.relationship_source, s.money_amount, s.blocked, s.due_at, s.due_source, s.due_why, s.priority,"
+             " s.relationship_source, s.money_amount, s.money_note, s.money_kind, s.blocked, s.due_at, s.due_source, s.due_why, s.priority,"
              " COALESCE(s.fyi,0) AS fyi FROM obligations o LEFT JOIN stakes s ON s.obligation_id=o.id")
         by_key: Dict[str, List[Dict[str, Any]]] = {}
         for r in con.execute(q):
