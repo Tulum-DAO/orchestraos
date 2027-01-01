@@ -303,12 +303,13 @@ def _feed_row(r):
     Options decoded, `menu` through the SAME parser the gateway's /pending-approvals uses (menu_parse, never
     `import watch_gateway`: see the `pending` branch)."""
     from menu_parse import parse_menu
+    import card_link
     return {"id": r["id"], "from_agent": r["from_agent"], "question": r["question"],
             "op_key": r.get("op_key"),
             "options": json.loads(r["options"]) if isinstance(r.get("options"), str) else r.get("options"),
             "status": r.get("status"), "created_at": r.get("created_at"),
             "kind": r.get("kind"), "summary": r.get("summary"),
-            "menu": parse_menu(r),
+            "menu": card_link.clean_menu(parse_menu(r)),
             "risk_level": r.get("risk_level"), "reversibility": r.get("reversibility"),
             "feature": r.get("feature"), "provider": r.get("provider"),
             # §6.1 human_task feed export (additive; None on legacy/unarmed rows).
@@ -317,8 +318,11 @@ def _feed_row(r):
             # A waiting card whose last tap was not sent, in plain words (additive; None otherwise).
             "not_sent": r.get("resume_error") if r.get("status") == "pending" else None,
             # The evidence JSON as stored (additive): the web reads evidence.action (the outward-action
-            # state) from the same column the phone and watch already decode.
-            "evidence": r.get("evidence")}
+            # state) from the same column the phone and watch already decode; never its raw `link`.
+            "evidence": card_link.strip_evidence(r.get("evidence")),
+            # The card's one button {url, label} (card_link; additive, None when it has none). A secure form's
+            # link is menu.secret.link instead.
+            "link": card_link.row_link(r)}
 
 
 HISTORY_LIMIT_MAX = 200   # the gateway's /history cap
@@ -694,6 +698,11 @@ def main(argv=None):
     pr.add_argument("--material-args", dest="material_args", default=None, metavar="JSON",
                     help="JSON object of the arguments that make the action what it is: str/int/bool/"
                          "null/list/object, no floats (pass amounts as strings); list order is material")
+    pr.add_argument("--link-url", dest="link_url", default=None, metavar="URL",
+                    help="one button on the card that opens URL (https; http only for localhost), e.g. a sign-in "
+                         "page. A URL longer than 60 characters in the question or summary moves here by itself")
+    pr.add_argument("--link-label", dest="link_label", default=None, metavar="WORDS",
+                    help="the button's words, at most 60 characters (default 'Open link'), e.g. 'Open Google sign-in'")
     pr.add_argument("--run-on", dest="run_on", default="approve",
                     help="comma-separated answers that mean RUN (default approve; an option n for a menu card)")
     # Evidence-attached completion brief (spec §3.4 — the anti-"claiming done").
@@ -896,6 +905,21 @@ def main(argv=None):
     if args.cmd == "request":
         if not _authorship_guard(args.from_agent):
             return 4
+        # A link is one button on the card; a long URL in the prose is moved into it (card_link.guard_text), so the
+        # card's text never shows a URL the phone can neither tap nor copy (operator report 2026-12-31). A reply
+        # card's summary opens with the exact text the person signs (--send-payload), so it is left as written.
+        import card_link
+        try:
+            link = card_link.from_args(args.link_url, args.link_label)
+            texts = {"question": args.question} if args.send_payload else {"question": args.question,
+                                                                            "summary": args.summary}
+            texts, link = card_link.guard_text(texts, link, {"question": "the question", "summary": "--summary"})
+        except card_link.LinkError as e:
+            print(f"[approval] bad link: {e}", file=sys.stderr)
+            return 2
+        args.question = texts["question"]
+        if "summary" in texts:
+            args.summary = texts["summary"]
         opts = None
         if args.options:
             raw_opts = args.options.strip()
@@ -927,6 +951,14 @@ def main(argv=None):
                 print("[approval] bad --menu-json: bridge kind 'gate'/'gate_grant' is reserved for the "
                       "safety gate (use `orchestra grant propose`)", file=sys.stderr)
                 return 2
+            if isinstance(menu.get("question"), str):
+                try:
+                    guarded, link = card_link.guard_text({"question": menu["question"]}, link,
+                                                         {"question": "--menu-json question"})
+                except card_link.LinkError as e:
+                    print(f"[approval] bad link: {e}", file=sys.stderr)
+                    return 2
+                menu["question"] = guarded["question"]
             kind = "menu"
             if opts is None:   # legacy renderers see the labels
                 opts = [str(o.get("label", "")) for o in menu["options"] if isinstance(o, dict)]
@@ -1036,6 +1068,8 @@ def main(argv=None):
                       file=sys.stderr)
                 return 2
             evidence = {"send": payload}
+        if link is not None:                    # served as the row's top-level `link` (card_link)
+            evidence = {**(evidence or {}), "link": link}
         report = {}
         rid = store.create(from_agent=args.from_agent, question=args.question,
                            worker_kind=args.worker_kind, op_key=args.op_key,

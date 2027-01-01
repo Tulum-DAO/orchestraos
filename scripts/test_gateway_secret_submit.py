@@ -142,11 +142,14 @@ def test_an_app_that_can_answer_gets_the_card_with_its_spec(env):
     row = next(r for r in body["pending"] if r["id"] == rid)
     spec = ss.spec_of(env["store"].get(rid))
     assert row["kind"] == "secret_form" and row["question"] == "Sign in to GoHighLevel"
-    assert row["menu"] == {"secret": {k: spec[k] for k in ("name", "kind", "fields", "purpose", "seat", "expires_at")}}
+    assert row["menu"] == {"secret": {k: spec[k] for k in ("name", "kind", "fields", "purpose", "seat", "expires_at",
+                                                           "digits")}}
+    assert row["menu"]["secret"]["digits"] is False and "link" not in row   # a form's link is menu.secret.link
 
 
 def test_the_served_spec_is_rebuilt_from_known_keys_only(env):
-    """A hand-written row cannot ride anything else out on the card: only the six spec keys are served."""
+    """A hand-written row cannot ride anything else out on the card: only the six spec keys (and digits / link when
+    well formed) are served."""
     rid = _card(env)
     row = env["store"].get(rid)
     menu = json.loads(row["menu"])
@@ -159,7 +162,7 @@ def test_the_served_spec_is_rebuilt_from_known_keys_only(env):
     st, body = _call("GET", "/pending-approvals", headers=CAN)
     served = next(r for r in body["pending"] if r["id"] == rid)
     assert SENTINEL not in json.dumps(served)
-    assert sorted(served["menu"]["secret"]) == ["expires_at", "fields", "kind", "name", "purpose", "seat"]
+    assert sorted(served["menu"]["secret"]) == ["digits", "expires_at", "fields", "kind", "name", "purpose", "seat"]
 
 
 def test_ordinary_cards_are_served_to_both_kinds_of_app(env):
@@ -427,7 +430,7 @@ def test_opening_a_form_by_id_gives_a_capable_app_the_rebuilt_spec(env):
     con.close()
     st, body = _call("GET", f"/approvals/{rid}", headers=CAN)
     assert st == 200 and SENTINEL not in json.dumps(body)
-    assert sorted(body["approval"]["menu"]["secret"]) == sorted(G.SECRET_SPEC_KEYS)
+    assert sorted(body["approval"]["menu"]["secret"]) == sorted(G.SECRET_SPEC_KEYS + ("digits",))
 
 
 @pytest.mark.parametrize("bad", [{"fields": "value"}, {"name": 5}, {"fields": []}, {"expires_at": None}])
