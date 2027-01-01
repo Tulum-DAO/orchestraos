@@ -25,8 +25,8 @@ def test_process_table_default_shape(tmp_path):
     st = _settings(tmp_path)
     table = PT.build_process_table(st)
     by = {e.name: e for e in table}
-    assert [e.name for e in table if e.kind == "service"] == ["gateway", "api", "dashboard", "arturo", "telemetryd", "telegram",
-                                                              "grok_bot_webhook"]
+    assert [e.name for e in table if e.kind == "service"] == ["gateway", "api", "dashboard", "arturo", "arturo_native",
+                                                              "telemetryd", "telegram", "grok_bot_webhook"]
     # Tier 0 item 6: the Telegram channel plugin is in the table but OFF by default
     assert by["telegram"].enabled is False and by["telegram"].argv[-1].endswith("plugins/telegram/router.py")
     # the Grok Bot webhook (plugins/grok_bot) likewise: present, OFF unless [plugins.grok_bot] enabled
@@ -43,10 +43,12 @@ def test_process_table_default_shape(tmp_path):
     assert beats == {"bus_beat": 60, "boundary_delivery": 60, "cron_beat": 900, "router": 60, "approval_resume": 60,
                      "auth_watch": 120, "db_checkpoint": 300,
                      "red_alert_watch": 60,
-                     "menu_bridge": 60, "identity_regenerator": 60}
+                     "menu_bridge": 60, "identity_regenerator": 60, "service_watch": 60}
     assert by["identity_regenerator"].argv[-3:] == ["-m", "scripts.identity_store.regenerator", "start-if-armed"]
     assert by["boundary_delivery"].env["BOUNDARY_DELIVER_ARMED"] == "1"
-    assert all(e.enabled for e in table if e.name not in ("telegram", "grok_bot_webhook"))  # plugins opt-in
+    # plugins, the native voice service and the down alarm are opt-in
+    assert all(e.enabled for e in table if e.name not in ("telegram", "grok_bot_webhook", "arturo_native", "service_watch"))
+    assert not by["arturo_native"].enabled and not by["service_watch"].enabled
     assert by["red_alert_watch"].enabled is True  # report-only watch on by default
     for e in table:
         assert e.cwd == str(st.repo_root)
