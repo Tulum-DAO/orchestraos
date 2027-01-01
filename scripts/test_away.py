@@ -1815,10 +1815,10 @@ def test_a_failed_swap_still_down_is_a_failure(data):
 
 def test_a_crash_that_ended_in_a_recovery_promotion_is_a_failure(data):
     _away_since_left(data)
-    _generation(data, "dev", promoted=NOW - 3000 + 7000 - 60)               # the promotion ended it, hours in
-    _episode(data, "dev", NOW - 10000, NOW - 3000 + 7000)
+    _generation(data, "dev", promoted=NOW - 3000 + 1200)                    # the promotion came 20 min in, ending it
+    _episode(data, "dev", NOW - 3000, NOW - 3000 + 1260)                    # short enough to pass the length cap
     t = _tray(data, [{"id": "dev", "state": "working"}])
-    assert _down_ids(t) == [f"away:down:dev@{int(NOW - 10000)}"]
+    assert _down_ids(t) == [f"away:down:dev@{int(NOW - 3000)}"]
 
 
 def test_a_swap_at_the_start_that_stayed_down_long_is_a_failure(data):

@@ -585,3 +585,20 @@ def test_the_sweep_never_waits_on_the_tray_lock(box, monkeypatch):
         th.start(); th.join(5)
         assert not th.is_alive()
     assert not (box["data"] / "state" / "away-down.json").exists()
+
+
+def test_an_expired_cache_entry_never_flips_the_fingerprint(box, monkeypatch):
+    """review #1019 r2: the peek keeps the last good read; with it, a seat that answered is not in motion."""
+    import away as AW
+    monkeypatch.setattr(AW, "min_away_s", lambda: 10 ** 9)
+    monkeypatch.setattr(G, "verified_inject", lambda s, t, f=False, source="mail", **k: (True, {"verified": True}))
+    _call(box, "POST", "/agent-message", token="dev", body={"session": "gm", "text": "build it"})
+    monkeypatch.setattr(G, "_away_replies", lambda agent, start, **_k: {
+        "ok": True, "count": 1, "partial": False,
+        "replies": [{"ts": "2099-01-01T00:00:00Z", "text": "Built: 3 routes", "turn": 1, "opener": "person"}]})
+    assert _call(box, "GET", "/away/tray")[1]["count"] == 0          # answered, gm still working: nothing in motion
+    assert G._tray_fp["fp"]["count"] == 0
+    for k, (t, b) in list(G._away_replies_cache.items()):
+        G._away_replies_cache[k] = (t - 24 * 3600, b)                # a day old
+    G._tray_fp_refresh()
+    assert G._tray_fp["fp"]["count"] == 0
