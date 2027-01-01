@@ -1579,7 +1579,7 @@ def test_at_most_five_cards_ranked_stuck_decide_by_told_you_waiting_seat_then_ne
              _card_row("apr_a0000003_3", created=C_NOW - 300),                        # told_you, older
              _card_row("apr_a0000004_4", created=C_NOW - 400, summary=soon),          # decide_by
              _card_row("apr_a0000005_5", created=C_NOW - 500, summary=soon),          # decide_by, older
-             _stuck_row("apr_a0000006_6", created=C_NOW - 80_000),                   # stuck, oldest of all
+             _stuck_row("apr_a0000006_6", created=C_NOW - 80_000, risk="high"),      # stuck (not a chore), oldest
              _card_row("apr_a0000007_7", created=C_NOW - 700)]                        # no rule
     rows = [_reply("apr_a0000002 and apr_a0000003 are on your phone.", 600, turn=1),
             _reply("Posted apr_a0000001, waiting.", 60, turn=2, opener="agent")]
