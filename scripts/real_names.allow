@@ -1,0 +1,34 @@
+# Common words that are also someone's name somewhere: scripts/scan_real_names.py skips them.
+# PUBLIC FILE: non-person tokens only (ordinary words, places, products). A false positive that is a
+# person's name goes in the LOCAL <ORCHESTRA_DIR>/config/name-scan.allow, never here.
+association
+business
+coaching
+estate
+group
+network
+partners
+photo
+support
+sixty
+sweet
+green
+stone
+meta
+meta ai
+tulum
+dharma
+pocket
+step
+admin
+counter
+apple
+trip
+area
+cancun
+sacred
+dragon
+rental
+planet
+boxing
+electric

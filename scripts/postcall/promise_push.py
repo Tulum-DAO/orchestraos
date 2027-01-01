@@ -54,7 +54,7 @@ def other_speakers(transcript):
 def resolve_person(rows, transcript, unknown):
     """Who an unnamed row on this call is: the one person on it besides the owner, counting the people
     the call's other rows name and the named speakers in its transcript. Distinct full names are distinct
-    people ("Dana Reyes" / "Dana Smith"); a one-word label is the same person as a full name with that
+    people ("Dana Reyes" / "Dana Whitfield"); a one-word label is the same person as a full name with that
     first name, but only when exactly one full name has it. None unless exactly one person: never a guess."""
     labels = list(dict.fromkeys([r.get("person") for r in rows if isinstance(r.get("person"), str)
                                  and r["person"].strip() and r["person"] != unknown]

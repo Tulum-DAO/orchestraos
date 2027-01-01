@@ -2053,7 +2053,7 @@ def _job_count(brief):
 
 
 def _third_party(brief):
-    """The headline job's third_party ("someone Chris mentioned"), else None: the row shows that text instead of
+    """The headline job's third_party ("someone Tamsin mentioned"), else None: the row shows that text instead of
     implying the promise is to this person."""
     top = next((j for j in brief.get("jobs") or [] if isinstance(j, dict) and j.get("state") != "parked"), None)
     tp = (top or {}).get("third_party")

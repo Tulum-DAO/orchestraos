@@ -67,7 +67,7 @@ def test_an_existing_register_migrates_to_owed_without_losing_rows(db):
     con = sqlite3.connect(db)
     con.executescript(old)
     con.execute("INSERT INTO obligations (id, person, person_key, what, direction, status, created_at,"
-                " updated_at) VALUES ('obl_old','Cody West','cody west','send the list','promised','open',1,1)")
+                " updated_at) VALUES ('obl_old','Sam Patel','sam patel','send the list','promised','open',1,1)")
     con.commit()
     con.close()
     _rec(direction="owed", what="send the signed contract", offer=None)
@@ -82,15 +82,15 @@ def test_an_existing_register_migrates_to_owed_without_losing_rows(db):
 # --- (2) a bare first name matches only the exact same name --------------------------------
 
 def test_bare_first_name_does_not_attach_to_a_full_name(db):
-    _rec(person="Chris Lee", what="review the pricing deck")
-    other = _rec(person="Chris", what="review the pricing deck", source="intake:imessage", source_ref="im:9")
+    _rec(person="Quinn Lee", what="review the pricing deck")
+    other = _rec(person="Quinn", what="review the pricing deck", source="intake:imessage", source_ref="im:9")
     assert other["attached"] is False
     assert len(ledger.open_obligations()) == 2
 
 
 def test_bare_first_name_attaches_with_match_id(db):
-    first = _rec(person="Chris Lee", what="review the pricing deck")
-    other = _rec(person="Chris", what="review the pricing deck", source="intake:imessage", source_ref="im:9",
+    first = _rec(person="Quinn Lee", what="review the pricing deck")
+    other = _rec(person="Quinn", what="review the pricing deck", source="intake:imessage", source_ref="im:9",
                  match_id=first["id"])
     assert other["attached"] is True
 
@@ -100,7 +100,7 @@ def test_bare_first_name_attaches_with_match_id(db):
 def test_an_overdue_owed_row_is_due_its_first_reminder_card(db):
     owed = _rec(direction="owed", what="send the signed contract", source_ref="c#2", offer=None,
                 by_when="2026-12-01")
-    _rec(person="Cody West", what="send the list", source_ref="c#3", direction="owed", offer=None,
+    _rec(person="Sam Patel", what="send the list", source_ref="c#3", direction="owed", offer=None,
          by_when="next week")
     assert ledger.reminders_due(now=_ts(2026, 12, 1, 20), tz=TZ) == []          # still its own day
     due = ledger.reminders_due(now=_ts(2026, 12, 2, 9), tz=TZ)
@@ -114,7 +114,7 @@ def test_an_overdue_owed_row_is_due_its_first_reminder_card(db):
 
 def test_each_source_reminds_only_rows_it_found_first(db):
     a = _rec(direction="owed", offer=None, by_when="2026-12-01")
-    b = _rec(person="Cody West", what="send the list", source="intake:imessage", source_ref="im:1",
+    b = _rec(person="Sam Patel", what="send the list", source="intake:imessage", source_ref="im:1",
              direction="owed", offer=None, by_when="2026-12-01")
     now = _ts(2026, 12, 2, 9)
     assert [r["id"] for r in ledger.reminders_due(now=now, tz=TZ, source_prefix="postcall")] == [a["id"]]
@@ -173,9 +173,9 @@ def test_owed_wording_and_reminder_card():
 # --- codex round 1 -------------------------------------------------------------------------
 
 def test_short_offer_keeps_an_internal_parenthetical():
-    assert card_shape.short_offer("Send the draft (v2) to Chris by Friday", ["Owner"]) == \
-        "Send the draft (v2) to Chris by Friday"
-    assert card_shape.short_offer("Send the draft to Chris (v2)", ["Owner"]) == "Send the draft to Chris"
+    assert card_shape.short_offer("Send the draft (v2) to Quinn by Friday", ["Owner"]) == \
+        "Send the draft (v2) to Quinn by Friday"
+    assert card_shape.short_offer("Send the draft to Quinn (v2)", ["Owner"]) == "Send the draft to Quinn"
 
 
 def test_short_offer_owner_name_ending_in_punctuation():

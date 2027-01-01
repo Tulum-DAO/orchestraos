@@ -101,7 +101,7 @@ def sent_voiceq(world):
 
 def test_near_names_of_shaw():
     assert all(voices.near_shaw(n) for n in ("Sean", "Shawn", "Shaun", "Shon", "Shaw Cole"))
-    assert not any(voices.near_shaw(n) for n in ("Dana Reyes", "Tom", "Alex", "Sanjay"))
+    assert not any(voices.near_shaw(n) for n in ("Dana Reyes", "Tom", "Alex", "Priya"))
 
 
 def test_an_attendees_name_on_shaws_voice_does_not_eliminate():

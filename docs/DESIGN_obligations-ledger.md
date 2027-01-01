@@ -25,7 +25,7 @@ email. Code: `scripts/accountability/ledger.py` (rows) and `scripts/accountabili
    filer files `card_shape.reminder_card(...)` (op_key `remind:<id>`), stores it with
    `mark_offered(id, card)` and `mark_reminded(id)`; later reminders re-push that card like 4a.
    `reminders_due(..., source_prefix=)` keeps one filer per row, as `needing_card` does.
-4d. **Names match exactly.** A bare first name ("Chris") never joins a full name ("Chris Lee") by
+4d. **Names match exactly.** A bare first name ("Quinn") never joins a full name ("Quinn Lee") by
    similarity; a writer that knows they are the same person passes `match_id`.
 4e. **Filing order:** `needing_card()` returns promised before asked, a deliverable (draft, send,
    write, review, ...) before other work, dated before undated.

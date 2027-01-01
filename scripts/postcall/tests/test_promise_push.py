@@ -169,7 +169,7 @@ def test_an_unnamed_row_stays_neutral_when_the_call_has_two_other_people(monkeyp
     p = promise_push.render("pocket:c1", "t", CALL_TS, rows, transcript=t, unknown=unk, tz="America/Cancun",
                             label="Local")
     assert "Dana Reyes:\n- Send the deck\n- Send them the invoice" in p["summary"]
-    t = "**Sam Rivera** _[00:01]_\nhi\n\n**Dana** _[00:02]_\nx\n\n**Dana Smith** _[00:03]_\nhey\n"  # two Danas
+    t = "**Sam Rivera** _[00:01]_\nhi\n\n**Dana** _[00:02]_\nx\n\n**Dana Whitfield** _[00:03]_\nhey\n"  # two Danas
     p = promise_push.render("pocket:c1", "t", CALL_TS, rows, transcript=t, unknown=unk, tz="America/Cancun",
                             label="Local")
     assert "Dana Reyes:\n- Send the deck\n\nThe other person on your " in p["summary"]
@@ -258,7 +258,7 @@ def test_a_cli_without_summary_file_refuses_rather_than_put_promises_in_argv(tmp
 def test_a_first_name_row_with_two_full_named_speakers_is_two_people(monkeypatch):
     monkeypatch.setenv("POSTCALL_SHAW_NAMES", "Sam Rivera")
     rows = [_row("o1", "Dana", "Send the deck")]
-    t = "**Sam Rivera** _[00:01]_\nhi\n\n**Dana Reyes** _[00:02]_\nx\n\n**Dana Smith** _[00:03]_\nhey\n"
+    t = "**Sam Rivera** _[00:01]_\nhi\n\n**Dana Reyes** _[00:02]_\nx\n\n**Dana Whitfield** _[00:03]_\nhey\n"
     assert promise_push.resolve_person(rows, t, acct.UNKNOWN_PERSON) is None
     t = "**Sam Rivera** _[00:01]_\nhi\n\n**Dana Reyes** _[00:02]_\nx\n"
     assert promise_push.resolve_person(rows, t, acct.UNKNOWN_PERSON) == "Dana Reyes"

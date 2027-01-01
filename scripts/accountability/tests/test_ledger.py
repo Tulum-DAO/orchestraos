@@ -111,7 +111,7 @@ def test_unrelated_work_for_same_person_is_a_new_row(db):
 
 def test_different_person_is_a_different_obligation(db):
     _rec()
-    other = _rec(person="Cody West", source_ref="call-2")
+    other = _rec(person="Sam Patel", source_ref="call-2")
     assert other["attached"] is False
     assert len(ledger.open_obligations()) == 2
 
@@ -143,9 +143,9 @@ def test_one_card_per_obligation_ever(db):
 
 def test_each_source_files_only_rows_it_found_first(db):
     _rec()  # first seen on a call
-    _rec(person="Cody West", source="intake:imessage", source_ref="im:1", what="send the list update")
+    _rec(person="Sam Patel", source="intake:imessage", source_ref="im:1", what="send the list update")
     _rec(source="intake:whatsapp", source_ref="wa:79", person="Osman Khan", what="the API docs")  # attaches
-    assert [r["person"] for r in ledger.needing_card(source_prefix="intake:")] == ["Cody West"]
+    assert [r["person"] for r in ledger.needing_card(source_prefix="intake:")] == ["Sam Patel"]
     assert [r["person"] for r in ledger.needing_card(source_prefix="postcall")] == ["Osman Khan"]
 
 

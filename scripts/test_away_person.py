@@ -133,9 +133,9 @@ def test_job_count_is_counts_jobs_never_the_capped_list(data):
 
 
 def test_the_person_id_and_third_party_come_from_the_brief(data):
-    b = _brief("pat example", 44.0, cards=[None], person_id="p_pat", third="someone Chris mentioned")
+    b = _brief("pat example", 44.0, cards=[None], person_id="p_pat", third="someone Tamsin mentioned")
     row = _people(_tray(data, briefs=FakeBriefs([b])))[0]
-    assert row["person"]["id"] == "p_pat" and row["third_party"] == "someone Chris mentioned"
+    assert row["person"]["id"] == "p_pat" and row["third_party"] == "someone Tamsin mentioned"
 
 
 # ---- P2 -----------------------------------------------------------------------------------------------------------
@@ -236,7 +236,7 @@ def test_a_person_row_hidden_for_good_folds_none_of_its_cards(data):
 
 def test_a_person_id_is_a_known_item_type():
     assert "person" in A.ITEM_TYPES and A._ITEM_ID.match("person:pat-example")
-    assert A.person_slug("glenn  example") == "glenn-example" and A.person_slug("5551234567") == "5551234567"
+    assert A.person_slug("rowan  example") == "rowan-example" and A.person_slug("5551234567") == "5551234567"
 
 
 # ---- P5 (module level) --------------------------------------------------------------------------------------------

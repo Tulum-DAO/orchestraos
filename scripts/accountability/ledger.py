@@ -210,7 +210,7 @@ def _con_path(con: sqlite3.Connection) -> Optional[str]:
 
 
 def _same_person(a: str, b: str) -> bool:
-    # Exact name only: a bare "Chris" never joins "Chris Lee" by itself (a writer that knows they
+    # Exact name only: a bare "Quinn" never joins "Quinn Lee" by itself (a writer that knows they
     # are the same person passes match_id).
     return bool(a) and a == b
 

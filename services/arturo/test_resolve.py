@@ -143,9 +143,9 @@ def test_acceptance_recommendations_resolve_to_gm_content():
              from_agent="gm", recency_ts=now - 10),
         # noise: the GM agent itself + an unrelated approval
         _ent("agent", "gm", "gm", _al(("general manager", "curated")), recency_ts=now - 300),
-        _ent("approval", "apr_x", "Deploy hamilton site?",
-             _al(("hamilton", "inferred"), ("deploy", "inferred")),
-             from_agent="hamilton-dev", recency_ts=now - 900, pending=True),
+        _ent("approval", "apr_x", "Deploy globex site?",
+             _al(("globex", "inferred"), ("deploy", "inferred")),
+             from_agent="globex-dev", recency_ts=now - 900, pending=True),
     ]
     res = R.resolve("go through the options you suggested for the recommendations", cands, now)
     assert res["status"] == "match", res
