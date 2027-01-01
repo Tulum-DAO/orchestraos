@@ -225,7 +225,8 @@ def test_a_group_card_whose_promises_all_pass_retires_once_and_is_never_re_pushe
     assert [e for e in world.sent if e.kind in ("repush", "note")] == []
     (offer,) = [e for e in world.sent if e.kind == "offer"]
     assert [e.payload["questionnaire"] for e in world.sent if e.kind == "retire"] == [world.find(offer)]
-    assert {r["status"] for r in _rows(world)} == {"dropped"}
+    ids = [offer.payload["obligation"], *offer.payload["members"]]
+    assert len(ids) == 2 and {acct.get(i, path=world.register_path)["status"] for i in ids} == {"dropped"}
 
 
 def test_bad_model_output_fails_the_whole_pass_never_one_card_per_row():
