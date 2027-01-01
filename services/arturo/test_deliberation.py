@@ -302,3 +302,33 @@ def test_answer_direct_unchanged_when_input_kind_direct():
     out = dl.answer_menu(post, "acme-dev", "1", confirm=True, input_kind="direct")
     assert "Sent option 1 to acme-dev" in out
     assert calls[0][1].get("text") is None
+
+
+# ---- voice cap: 146 pending cards were 25K chars of every voice turn (2027-01-01 latency baseline) ----
+def _many(n):
+    return [{"id": f"apr_{i:03d}", "from_agent": "seat-a" if i != 30 else "focus-seat",
+             "question": f"Synthetic decision number {i}?"} for i in range(n)]
+
+
+def test_max_lines_keeps_the_first_n_and_says_how_many_more():
+    out = dl.deliberation_context(_fake_gw_full(agents_rows=[], pending=_many(40)), max_lines=10)
+    assert "apr_000" in out and "apr_009" in out and "apr_010" not in out
+    assert "30 more pending decisions" in out
+
+
+def test_max_lines_always_keeps_the_focused_agents_decision():
+    out = dl.deliberation_context(_fake_gw_full(agents_rows=[], pending=_many(40)), focused_session="focus-seat",
+                                  max_lines=10)
+    assert "apr_030" in out
+    assert "29 more pending decisions" in out          # 10 first + the focused one kept
+
+
+def test_no_cap_is_byte_identical():
+    gw = _fake_gw_full(agents_rows=[], pending=_many(40))
+    assert dl.deliberation_context(gw) == dl.deliberation_context(gw, max_lines=None)
+    assert "more pending decisions" not in dl.deliberation_context(gw)
+
+
+def test_under_the_cap_nothing_is_added():
+    out = dl.deliberation_context(_fake_gw_full(agents_rows=[], pending=_many(5)), max_lines=10)
+    assert "more pending decisions" not in out and "apr_004" in out

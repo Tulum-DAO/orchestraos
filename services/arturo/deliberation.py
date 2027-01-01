@@ -70,7 +70,21 @@ def approval_blob_line(row):
     return head
 
 
-def deliberation_context(gw_get, focused_session=None, max_detail=1, include_approvals=True):
+def _cap_lines(lines, max_lines, focused_session):
+    """The first `max_lines` decisions, plus any that name the focused agent, then one line saying how many more
+    there are. A voice turn listed all of them: 146 cards were 25K chars of every voice prompt (2027-01-01)."""
+    if not max_lines or len(lines) <= max_lines:
+        return lines
+    focus = (f"on {focused_session}", f"from {focused_session}") if focused_session else ()
+    kept = [ln for i, ln in enumerate(lines) if i < max_lines or any(f in ln for f in focus)]
+    more = len(lines) - len(kept)
+    if more > 0:
+        kept.append(f"(+{more} more pending decisions not listed here; if the operator asks about one by topic, "
+                    "say you'll check rather than guessing)")
+    return kept
+
+
+def deliberation_context(gw_get, focused_session=None, max_detail=1, include_approvals=True, max_lines=None):
     """Build the per-turn DECISIONS-PENDING block from TWO sources (spec §3.3):
       (1) LIVE PANES  — /agents `has_pending_menu`, then a FULL menu fetch for the focused parked
           agent (and at most max_detail others);
@@ -119,6 +133,7 @@ def deliberation_context(gw_get, focused_session=None, max_detail=1, include_app
 
     if not lines:
         return None
+    lines = _cap_lines(lines, max_lines, focused_session)
     return "DECISIONS AWAITING THE OPERATOR:\n" + "\n".join(lines)
 
 
