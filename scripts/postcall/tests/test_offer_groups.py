@@ -31,6 +31,12 @@ class World(effects.Recorder):
     def request_answer(self, external_id):
         return self.answers.get(external_id, ("pending", None))
 
+    def send(self, effect):
+        # approval.py retire takes only a pending card, which then reads as retired.
+        if effect.kind == "retire" and self.request_answer(effect.payload["questionnaire"])[0] == "pending":
+            self.answers[effect.payload["questionnaire"]] = ("retired", None)
+        return super().send(effect)
+
 
 @pytest.fixture(autouse=True)
 def grouping_on(monkeypatch, tmp_path):
