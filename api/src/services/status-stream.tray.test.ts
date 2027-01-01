@@ -37,6 +37,7 @@ test('a change of top or count is one `event: tray`; a repeat or a missing finge
 
 test('an empty tray is news too, and the frame carries only the fingerprint fields', () => {
   const frames = client();
+  frames.length = 0;                                  // what it was sent on connect (the last test's fingerprint)
   assert.equal(noteTray({ version: 1, top_id: null, count: 0, changed_at: null, extra: 'x' } as any), true);
   assert.deepEqual(trays(frames), [{ version: 1, top_id: null, count: 0, changed_at: null }]);
 });
@@ -63,6 +64,31 @@ test('the /agents read keeps the gateway fingerprint for the stream poll (and fo
     tray = undefined;
     await fetchGatewayStates({ includeMenus: false });
     assert.equal(gatewayTrayFingerprint(), null);
+  } finally {
+    statusDeps.fetch = saved.fetch;
+    statusDeps.readToken = saved.readToken;
+  }
+});
+
+test('a client that connects is sent the current fingerprint right away (it refetches the tray on connect)', () => {
+  const fp = { version: 1, top_id: 'card:apr_connect', count: 4, changed_at: '2026-12-31T20:00:00Z' };
+  noteTray(fp);
+  const frames = client();
+  assert.deepEqual(trays(frames), [fp]);
+});
+
+test('the /agents read says the stream listens only when asked, so a plain list read never keeps the peek going', async () => {
+  const { statusDeps, fetchGatewayStates } = await import('./agent-status.js');
+  const saved = { fetch: statusDeps.fetch, readToken: statusDeps.readToken };
+  const sent: any[] = [];
+  statusDeps.readToken = () => 'tok';
+  statusDeps.fetch = async (_url: string, init?: any) => { sent.push(init?.headers || {}); return { ok: true, json: async () => ({ agents: [] }) }; };
+  try {
+    await fetchGatewayStates({ includeMenus: false, trayListeners: true });
+    await fetchGatewayStates({ includeMenus: false });
+    await fetchGatewayStates();
+    assert.deepEqual(sent.map((h) => h['X-Tray-Listeners'] ?? null), ['1', null, null]);
+    assert.ok(sent.every((h) => h.Authorization === 'Bearer tok'));
   } finally {
     statusDeps.fetch = saved.fetch;
     statusDeps.readToken = saved.readToken;

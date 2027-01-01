@@ -206,8 +206,8 @@ export const statusDeps = {
  *  The 1s stream poller passes includeMenus:false — fetching up to MENU_FETCH_MAX /agent-screen
  *  rows every second was the main API CPU cost when many seats had a pending menu. /api/agents
  *  still fetches menus (default). */
-export function fetchGatewayStates(opts?: { includeMenus?: boolean }): Promise<Map<string, DetectorStatus> | null> {
-  return fromGateway(opts?.includeMenus !== false).then((map) => {
+export function fetchGatewayStates(opts?: { includeMenus?: boolean; trayListeners?: boolean }): Promise<Map<string, DetectorStatus> | null> {
+  return fromGateway(opts?.includeMenus !== false, opts?.trayListeners === true).then((map) => {
     // This cache is the /api/agents list's too: keep the menus already read, without reading a screen per second.
     if (map) { sharedMenusFor(map); cache = { at: statusDeps.now(), eventMtime: cache.eventMtime, data: map }; }
     return map;
@@ -226,12 +226,15 @@ function sharedMenusFor(map: Map<string, DetectorStatus>): string[] {
   return stale;
 }
 
-async function fromGateway(includeMenus = true): Promise<Map<string, DetectorStatus> | null> {
+async function fromGateway(includeMenus = true, trayListeners = false): Promise<Map<string, DetectorStatus> | null> {
   const token = statusDeps.readToken();
   if (!token) return null;
   const headers = { Authorization: `Bearer ${token}` };
   try {
-    const r = await statusDeps.fetch(`${gatewayUrl()}/agents`, { headers, signal: AbortSignal.timeout(8000) });
+    // X-Tray-Listeners: the status stream has clients, so the gateway keeps the Now tray's fingerprint fresh for them.
+    // Without it (the /api/agents list, a stream with nobody on it) the gateway runs no tray peek for this read.
+    const agentsHeaders = trayListeners ? { ...headers, 'X-Tray-Listeners': '1' } : headers;
+    const r = await statusDeps.fetch(`${gatewayUrl()}/agents`, { headers: agentsHeaders, signal: AbortSignal.timeout(8000) });
     if (!r || !r.ok) return null;
     const body = await r.json();
     try { gatewayChips.ingest(body); } catch { /* keep last chips */ }

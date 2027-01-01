@@ -21,6 +21,8 @@
  *                   + { message_id, delivered_at } when a queued (delivered-steer) send went into the agent
  *   event: tray     data: { version, top_id, count, changed_at } — the Now tray's fleet-wide top or count changed
  *                   (the gateway's GET /agents `tray`); a client refetches GET /api/away/tray[?agent=]. Never a poll.
+ *                   A client ALSO refetches the tray when it connects or reconnects (it may have missed changes); a
+ *                   new client is sent the current fingerprint, when this stream holds one, right after the snapshot.
  *
  * HEADLESS SEATS are left out (<data dir>/state/headless-seats.json, scripts/headless_switch.py): telemetryd
  * reads a seat from its pane, and a headless seat's pane holds its supervisor, not the agent, so its words
@@ -293,7 +295,7 @@ async function pollGatewayOnce(): Promise<void> {
   gatewayPolling = true;
   try {
     // Status/activity only on this tick. Menus are fetched cheaply for a short, stale, flagged list.
-    const map = await fetchGatewayStates({ includeMenus: false });
+    const map = await fetchGatewayStates({ includeMenus: false, trayListeners: clients.size > 0 });
     if (!map) { gatewayOk = false; return; }
     gatewayOk = true;
     const now = Date.now();
@@ -570,6 +572,7 @@ export function addStatusSSEClient(res: Response, canSee?: (id: string) => boole
     writeSnapshotChunks(res, snapshot);
     if (lastAlerts) writeFlushed(res, `event: alerts\ndata: ${JSON.stringify(lastAlerts)}\n\n`);
     for (const d of freshSteps(readSteps(), Date.now() / 1000)) writeFlushed(res, `event: step\ndata: ${JSON.stringify(d)}\n\n`);
+    if (lastTray) writeFlushed(res, trayFrame(lastTray));
   } catch {
     /* snapshot best-effort */
   }
@@ -647,13 +650,18 @@ export function broadcastSend(ev: SendEvent): void {
 // second (the steer "delivered" precedent). A change of top_id or count goes out once as `event: tray`; a client then
 // refetches GET /api/away/tray for its own scope.
 
-/** top_id|count of the fingerprint last broadcast (null before the first). */
+/** top_id|count of the fingerprint last broadcast (null before the first), and that fingerprint (a new client's). */
 let lastTrayKey: string | null = null;
+let lastTray: TrayFingerprint | null = null;
+
+function trayFrame(fp: TrayFingerprint): string {
+  const ev = { version: fp.version, top_id: fp.top_id, count: fp.count, changed_at: fp.changed_at };
+  return `event: tray\ndata: ${JSON.stringify(ev)}\n\n`;
+}
 
 /** One `event: tray` frame to every client. */
 export function broadcastTray(fp: TrayFingerprint): void {
-  const ev = { version: fp.version, top_id: fp.top_id, count: fp.count, changed_at: fp.changed_at };
-  send(`event: tray\ndata: ${JSON.stringify(ev)}\n\n`);
+  send(trayFrame(fp));
 }
 
 /** Broadcasts the fingerprint when its top or count differs from the last one sent; true when it did (exported for
@@ -663,6 +671,7 @@ export function noteTray(fp: TrayFingerprint | null): boolean {
   const key = `${fp.top_id ?? ''}|${fp.count}`;
   if (key === lastTrayKey) return false;
   lastTrayKey = key;
+  lastTray = fp;
   broadcastTray(fp);
   return true;
 }
