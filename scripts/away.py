@@ -1825,7 +1825,7 @@ def _moved_items(data_dir, since, now, scan, ck=None):
         who = seat_root(r.get("assigned_to")) or None
         iid = f"away:task:{r['id']}"
         out.append(_item("away", f"task:{r['id']}", section="away",
-                         title=_safe("Done: " + _trim(r.get("title"), 100), scan) or "Done: (hidden: looked like a secret)",
+                         title=_safe("Done: " + _you(_trim(r.get("title"), 100)), scan) or "Done: (hidden: looked like a secret)",
                          why=f"finished work · {ck.ago(t)}", stakes=25, urgency=15, at=t, agent=who,
                          progress={"state": "ready", "line": "done", "at": iso(t)},
                          link={"kind": "url", "id": str(r["id"]), "url": f"/tasks/{r['id']}"},
@@ -1838,7 +1838,7 @@ def _moved_items(data_dir, since, now, scan, ck=None):
         who = seat_root(r.get("from_agent")) or None
         iid = f"away:msg:{r['id']}"
         out.append(_item("away", f"msg:{r['id']}", section="away",
-                         title=_safe(f"{who}: {_trim(r.get('subject'), 100)}", scan) or f"{who}: (hidden: looked like a secret)",
+                         title=_safe(f"{who}: {_you(_trim(r.get('subject'), 100))}", scan) or f"{who}: (hidden: looked like a secret)",
                          why=f"message to you · {ck.ago(t)}", stakes=30, urgency=15, at=t, agent=who,
                          refs={"msg_id": str(r["id"])}, link={"kind": "chat", "id": who, "url": None},
                          actions=[_open("Open chat", f"/chat/{who}"), _act(iid, "dismiss", "Dismiss")]))

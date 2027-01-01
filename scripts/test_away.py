@@ -1840,6 +1840,19 @@ def test_a_reply_row_names_the_owner_in_the_second_person(data, monkeypatch):
     assert it["title"] == "Pat's invoice is sent; Pat can check it"      # no OWNER_NAMES: unchanged
 
 
+def test_done_task_and_message_rows_name_the_owner_in_the_second_person(data, monkeypatch):
+    """A done task's title and a seat's message subject are seat words too (review r1 M). The secret fallback is kept."""
+    monkeypatch.setenv("OWNER_NAMES", "Pat Owner,Pat")
+    A.record_look(data, "close", now=NOW - 3 * 3600, min_away=AWAY)
+    _done_task(data, "t1", NOW - 3600, title="send Pat's invoice")
+    con = sqlite3.connect(data / "state" / "tasks.db")
+    con.execute("INSERT INTO messages VALUES ('m1','dev-g3','operator','Pat can review the draft',?)", (_iso(NOW - 1800),))
+    con.commit(); con.close()
+    titles = {i["id"]: i["title"] for i in _tray(data)["items"]}
+    assert titles["away:task:t1"] == "Done: send your invoice"
+    assert titles["away:msg:m1"] == "dev: You can review the draft"
+
+
 def test_the_in_motion_line_names_the_owner_in_the_second_person(data, monkeypatch):
     monkeypatch.setenv("OWNER_NAMES", "Pat Owner,Pat")
     _person_ask(data, NOW - 360)
