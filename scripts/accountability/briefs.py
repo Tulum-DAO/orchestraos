@@ -28,9 +28,9 @@ import time
 from typing import Any, Callable, Dict, Iterable, List, Optional
 
 try:
-    from . import ledger, persons, stakes, wording
+    from . import ledger, persons, stakes
 except ImportError:  # run as a script
-    import ledger, persons, stakes, wording  # type: ignore
+    import ledger, persons, stakes  # type: ignore
 
 HEADLINE_CHARS = 90
 LIST_CAP = 5   # a brief shows at most this many jobs / only-you / owed items; counts carry the totals
@@ -172,18 +172,6 @@ def _score(r: Dict[str, Any], now: int) -> float:
 STATE_BONUS = {"ready": 4, "prep": 3, "needs_you": 1, "needs_owner": 0, "parked": -100}
 
 
-def _worded(r: Dict[str, Any], evidence: Dict[str, List[Dict[str, Any]]]) -> Dict[str, Any]:
-    """The row as the owner reads it: a relative day word pinned against the row's first sighting (rows
-    stored before record() pinned them), and his own name as you/your. The register is not changed."""
-    ts = [e["ts"] for e in evidence.get(r["id"], []) if e.get("ts")]
-    anchor = min(ts) if ts else r.get("created_at")
-    out = dict(r)
-    for col in ("what", "job_deliverable"):
-        if out.get(col):
-            out[col] = wording.second_person(wording.absolutize(out[col], anchor, stakes.tz().key)[0])
-    return out
-
-
 def build(key: str, rows: List[Dict[str, Any]], *, now: int, evidence: Dict[str, List[Dict[str, Any]]],
           only_you: Dict[str, int], meetings: List[Dict[str, Any]], people_ids: Dict[str, str],
           done_7d: int = 0, third_party: Optional[set] = None, role: Optional[str] = None,
@@ -191,7 +179,6 @@ def build(key: str, rows: List[Dict[str, Any]], *, now: int, evidence: Dict[str,
     """One brief from the person's live rows (already joined with stakes). `drafts`: nudge text by row id."""
     third_party = third_party or set()
     drafts = drafts or {}
-    rows = [_worded(r, evidence) for r in rows]
     live = [r for r in rows if r["status"] in LIVE and not r.get("fyi")]
     names = [r["person"] for r in live if r["id"] not in third_party] or [_title_key(key)]
     display = max(names, key=lambda n: (len(n.split()), len(n)))
@@ -277,11 +264,8 @@ def build(key: str, rows: List[Dict[str, Any]], *, now: int, evidence: Dict[str,
         head, w, tail, lead_row = f"waiting on them: {owed[0]['what']}", None, "", owed[0]
     else:
         head, w, tail, lead_row = "", None, "", None
-    headline = _clip(wording.second_person(head), "".join(f" · {x}" for x in (tail, w) if x))
-    why = wording.second_person(_why(_why_rel(rel, role), lead_row, evidence, w, now) if lead_row
-                                else _why_rel(rel, role))
-    for ev in recent:
-        ev["label"] = wording.second_person(ev["label"])
+    headline = _clip(head, "".join(f" · {x}" for x in (tail, w) if x))
+    why = _why(_why_rel(rel, role), lead_row, evidence, w, now) if lead_row else _why_rel(rel, role)
 
     return {
         "person_key": key, "display_name": display, "person_id": people_ids.get(key),

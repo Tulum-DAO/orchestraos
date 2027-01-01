@@ -56,6 +56,15 @@ class Settings:
     grok_bot_agents: list = field(default_factory=lambda: ["grok-bot"])
     grok_bot_alarm_to: str = ""
     arturo_port: int = 5071
+    # Arturo's native voice service (services/arturo/native, GPT-Live): optional, off unless [arturo] native_enabled.
+    # native_dir "" = this checkout; a live install may pin a worktree there.
+    arturo_native_enabled: bool = False
+    arturo_native_port: int = 5076
+    arturo_native_dir: str = ""
+    # [service_watch]: mail alarm_to + one card when a service's port is down down_after_seconds (default off).
+    service_watch_enabled: bool = False
+    service_watch_alarm_to: str = "gm"
+    service_watch_down_after: int = 600
     arturo_brain: str = "auto"          # auto | api | runtime (track T2)
     arturo_runtime_model: str = ""      # optional model flag for the runtime brain
     notify_channel: str = "none"
@@ -268,6 +277,12 @@ def load_settings(repo_root: Path | None = None, config_path: Path | None = None
         grok_bot_agents=_grok_bot_agents((raw.get("plugins") or {}).get("grok_bot") or {}),
         grok_bot_alarm_to=str(((raw.get("plugins") or {}).get("grok_bot") or {}).get("alarm_to") or ""),
         arturo_port=int(_get(raw, "arturo", "port", 5071)),
+        arturo_native_enabled=bool(_get(raw, "arturo", "native_enabled", False)),
+        arturo_native_port=int(_get(raw, "arturo", "native_port", 5076)),
+        arturo_native_dir=str(_get(raw, "arturo", "native_dir", "") or ""),
+        service_watch_enabled=bool(_get(raw, "service_watch", "enabled", False)),
+        service_watch_alarm_to=str(_get(raw, "service_watch", "alarm_to", "gm") or "gm"),
+        service_watch_down_after=int(_get(raw, "service_watch", "down_after_seconds", 600)),
         arturo_brain=str(_get(raw, "arturo", "brain", "auto")),
         arturo_runtime_model=str(_get(raw, "arturo", "runtime_model", "")),
         notify_channel=str(_get(raw, "notify", "channel", "none")),

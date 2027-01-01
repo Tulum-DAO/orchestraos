@@ -1,6 +1,7 @@
 """The supervisor's process table, built from Settings. Nothing here spawns."""
 from __future__ import annotations
 
+import os
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -78,11 +79,38 @@ def read_env_file(path, warn=None) -> dict:
     return load_env_file(path, warn)[1]
 
 
+def arturo_native_env_path(st: Settings) -> Path:
+    """<data dir>/config/arturo-native.env: the native voice service's own KEY=VALUE environment, read at every start
+    (like watch-gateway.env). No file = run.sh's defaults."""
+    return Path(st.data_dir) / "config" / "arturo-native.env"
+
+
+def _watch_host(host: str) -> str:
+    return "127.0.0.1" if host in ("", "0.0.0.0", "::") else host
+
+
 def build_process_table(st: Settings) -> list:
+    table = _services_and_beats(st)
+    # The down alarm watches every enabled service with a port (scripts/service_watch.py).
+    hosts = {"gateway": st.gateway_host, "api": st.api_host, "dashboard": st.dashboard_host}
+    watched = [f"{e.name}={_watch_host(hosts.get(e.name, '127.0.0.1'))}:{e.port}"
+               for e in table if e.kind == "service" and e.enabled and e.port]
+    table.append(ProcEntry("service_watch", "beat",
+                           [st.python_bin(), str(st.repo_root / "scripts" / "service_watch.py"),
+                            "--alarm-to", st.service_watch_alarm_to,
+                            "--down-after", str(st.service_watch_down_after),
+                            *[x for w in watched for x in ("--svc", w)]], str(st.repo_root),
+                           interval=60, enabled=st.service_watch_enabled,
+                           note="down alarm: mail + one card when a service's port is down 10+ min ([service_watch])"))
+    return table
+
+
+def _services_and_beats(st: Settings) -> list:
     root = st.repo_root
     py = st.python_bin()
     cwd = str(root)
     beat_on = st.beat_enabled
+    ndir = Path(os.path.expanduser(st.arturo_native_dir)) if st.arturo_native_dir else root
     return [
         ProcEntry("gateway", "service", [py, str(root / "scripts" / "watch_gateway.py")], cwd,
                   env_file=str(gateway_env_path(st)),
@@ -94,6 +122,13 @@ def build_process_table(st: Settings) -> list:
         ProcEntry("arturo", "service", ["bash", str(root / "services" / "arturo" / "run.sh")], cwd,
                   port=st.arturo_port, enabled=st.arturo_enabled,
                   note="voice brain (optional; [arturo] enabled)"),
+        # Native GPT-Live voice (the app's Call button). Before 2027-01-01 it ran in a hand-made tmux pane, so a box
+        # crash left it down for three days. run.sh refuses every call unless ARTURO_NATIVE_GPTLIVE=1.
+        ProcEntry("arturo_native", "service", ["bash", str(ndir / "services" / "arturo" / "native" / "run.sh")],
+                  str(ndir), env={"ARTURO_NATIVE_GPTLIVE": "1", "ARTURO_NATIVE_PORT": str(st.arturo_native_port)},
+                  env_file=str(arturo_native_env_path(st)), port=st.arturo_native_port,
+                  enabled=st.arturo_enabled and st.arturo_native_enabled,
+                  note="native voice, GPT-Live (optional; [arturo] native_enabled, native_dir, native_port)"),
         # Working/idle/streaming truth for every seat: ONE daemon reads the seats' pipe-pane
         # rings + /proc and writes the status snapshot the agents page and the router read.
         ProcEntry("telemetryd", "service", [py, "-m", "lineage_daemon.telemetryd"], cwd,

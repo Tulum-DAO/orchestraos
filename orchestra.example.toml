@@ -53,6 +53,18 @@ runtime_model = ""
 # ~99 MB model fetched in the background, no vendor key). Set this to true (same as
 # `orchestra init --stt`) to add the better faster-whisper engine: +~365 MB in .venv plus its model.
 # local_stt = false
+# Native GPT-Live voice (services/arturo/native, the app's Call button), run by `orchestra up` when true.
+# native_dir pins another checkout (e.g. a worktree); extra env goes in <data.dir>/config/arturo-native.env.
+# native_enabled = false
+# native_port = 5076
+# native_dir = ""
+
+# [service_watch]
+# Down alarm: when a service's port has not answered for down_after_seconds, one mail to alarm_to
+# and one "<service> is down" card; both clear themselves when it answers again.
+# enabled = false
+# alarm_to = "gm"
+# down_after_seconds = 600
 
 
 [router]
