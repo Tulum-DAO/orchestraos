@@ -170,6 +170,85 @@ def test_cards_whose_text_belongs_elsewhere_are_refused(store, kw, word):
     assert _row(store, rid)["question"] == SWEPT
 
 
+@pytest.mark.parametrize("kw, word", [
+    ({"origin": "gate"}, "safety-gate"),
+    ({"origin": "headless"}, "headless"),
+    ({"op_key": "menu:intake:1"}, "bridged"),
+])
+def test_gate_headless_and_terminal_menu_cards_are_refused(store, kw, word):
+    rid = _card(store, **kw)
+    ok, why, _ = store.retitle(rid, "intake-g6", TITLE)
+    assert not ok and word in why, why
+
+
+def test_an_unreadable_menu_is_refused(store):
+    rid = _card(store, kind="menu", menu={"question": SWEPT})
+    _set(store, rid, menu="{not json")
+    ok, why, _ = store.retitle(rid, "intake-g6", TITLE)
+    assert not ok and "not a JSON object" in why
+
+
+def test_a_menu_with_no_question_key_keeps_its_menu(store):
+    rid = _card(store, kind="menu", menu={"options": ["Done", "Not now"]})
+    before = _row(store, rid)["menu"]
+    assert store.retitle(rid, "intake-g6", TITLE)[0]
+    assert _row(store, rid)["menu"] == before and _row(store, rid)["question"] == TITLE
+
+
+# ------------------------------------------------------------------ outward cards keep their words (review r1)
+@pytest.mark.parametrize("evidence", [{"action": {"kind": "email"}}, {"send": {"to": "x"}}, {"send_approval": True}])
+def test_a_card_that_runs_something_outward_is_refused(store, evidence):
+    rid = _card(store, evidence=json.dumps(evidence))
+    ok, why, _ = store.retitle(rid, "intake-g6", TITLE)
+    assert not ok and "outward" in why, why
+    assert _row(store, rid)["question"] == SWEPT
+
+
+def test_unreadable_evidence_is_refused(store):
+    rid = _card(store)
+    _set(store, rid, evidence="{not json")
+    ok, why, _ = store.retitle(rid, "intake-g6", TITLE)
+    assert not ok and "outward" in why
+
+
+@pytest.mark.parametrize("held, word", [(True, "ledger row"), (None, "cannot be read")])
+def test_a_ledger_held_or_unreadable_ledger_card_is_refused(store, held, word):
+    rid = _card(store)
+    ok, why, _ = store.retitle(rid, "intake-g6", TITLE, ledger_has_card=lambda r: held)
+    assert not ok and word in why, why
+    assert _row(store, rid)["question"] == SWEPT
+
+
+def test_a_superseded_card_is_refused(store):
+    rid = _card(store)
+    _set(store, rid, superseded_by="apr_newer")
+    ok, why, _ = store.retitle(rid, "intake-g6", TITLE)
+    assert not ok and "superseded" in why
+
+
+def test_a_menu_that_changed_under_us_is_not_overwritten(store, monkeypatch):
+    import seat_identity
+    rid = _card(store, kind="menu", menu={"question": SWEPT})
+    real = seat_identity.may_patch
+
+    def racing(reg, caller, author):
+        _set(store, rid, menu=json.dumps({"question": SWEPT, "options": ["changed"]}))
+        return real(reg, caller, author)
+    monkeypatch.setattr(seat_identity, "may_patch", racing)
+    ok, why, _ = store.retitle(rid, "intake-g6", TITLE)
+    assert not ok and "changed under us" in why
+    assert json.loads(_row(store, rid)["menu"])["options"] == ["changed"]
+
+
+def test_cli_interposer_guard_refuses_a_from_that_is_not_the_caller(store, monkeypatch, capsys):
+    import approval
+    monkeypatch.setattr(approval, "_caller_identities", lambda: {"postcall"})
+    rid = _card(store)
+    assert approval.main(["retitle", "--id", rid, "--from", "intake-g6", "--title", TITLE]) == 4
+    assert "REFUSED" in capsys.readouterr().err
+    assert _row(store, rid)["question"] == SWEPT
+
+
 def test_a_title_that_changed_under_us_is_not_overwritten(store, monkeypatch):
     import seat_identity
     rid = _card(store)

@@ -479,7 +479,7 @@ def repush_card(c, rid, caller, title, reg, seq=None, now_iso=None, ledger_has_c
     return True, None, seq, True
 
 
-def retitle_card(c, rid, caller, title, reg, now_iso=None):
+def retitle_card(c, rid, caller, title, reg, now_iso=None, ledger_has_card=None):
     """THE one RETITLE transition (gm msg_94884b0c): a SILENT title change on a pending card. Same row, same status,
     the new title in `question` (and a menu card's own menu.question), the old one on a RETITLED history line in the
     summary. Nothing else moves: notified_at, created_at, expires_at and every answer column are untouched, so no
@@ -487,7 +487,12 @@ def retitle_card(c, rid, caller, title, reg, now_iso=None):
     The patch circle (seat_identity.may_patch): the author, its bare root or current generation, or gm. Refused: a
     card that is not pending, a safety-gate, human_task, pane-bridged or headless card, a multi-part menu (each part
     keeps its own question), a secure form or Connect card (their text is fixed; `patch --summary` rewrites a form's
-    purpose), and a card whose title changed between our read and our write.
+    purpose), a card that runs something outward when answered (evidence.action / evidence.send, a signed
+    send_approval, or an outward-ledger row; ledger_has_card(rid) -> True | False | None, None = cannot tell =
+    refuse): its title must keep saying what the ledger will run. Also refused: a superseded card, and a card whose
+    title changed between our read and our write.
+    Known limit: nothing signals a redraw, so an open app, the watch, or a delivered banner shows the old title until
+    the next refresh; a banner answer then answers the card under its new title. Keep retitles to wording fixes.
     Returns (ok, reason, changed): changed False = the card already had this title (nothing written)."""
     title = " ".join(str(title or "").split())
     if not title:
@@ -522,6 +527,22 @@ def retitle_card(c, rid, caller, title, reg, now_iso=None):
         return False, f"{rid} is {what} card: its question belongs to its own answer path", False
     if isinstance((menu or {}).get("parts"), list) and len(menu["parts"]) > 1:
         return False, f"{rid} is a multi-part menu: each part keeps its own question, so one title cannot replace them", False
+    import apns_sender
+    try:
+        ev = json.loads(row.get("evidence") or "{}")
+    except ValueError:
+        ev = None                                  # unreadable: carries_outward_action refuses it below
+    if apns_sender.carries_outward_action(row) or (isinstance(ev, dict) and ev.get("send_approval")):
+        return False, (f"{rid} runs something outward when answered: its title must keep saying what will run; file "
+                       f"a new card"), False
+    if row.get("superseded_by"):
+        return False, f"{rid} was superseded by {row['superseded_by']}: retitle that card", False
+    held = ledger_has_card(rid) if ledger_has_card else False
+    if held is None:
+        return False, f"{rid}: the outward-action ledger cannot be read, so retitle is refused", False
+    if held:
+        return False, (f"{rid} has an outward-action ledger row: its title must keep saying what will run; file a new "
+                       f"card"), False
     if title == row["question"]:
         return True, None, False
     stamp = now_iso or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -1224,12 +1245,13 @@ class ApprovalStore:
         finally:
             c.close()
 
-    def retitle(self, rid, caller, title, now_iso=None):
+    def retitle(self, rid, caller, title, now_iso=None, ledger_has_card=None):
         """See retitle_card. Returns (ok, reason, changed)."""
         import seat_identity
         c = self._conn()
         try:
-            return retitle_card(c, rid, caller, title, seat_identity.registry_beside(self.db_path), now_iso)
+            return retitle_card(c, rid, caller, title, seat_identity.registry_beside(self.db_path), now_iso,
+                                ledger_has_card=ledger_has_card)
         finally:
             c.close()
 

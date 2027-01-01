@@ -1346,7 +1346,7 @@ def main(argv=None):
             print(f"REFUSED: only the author of {args.id}, its current generation, or gm may retitle it; pass "
                   f"--from set to your own seat", file=sys.stderr)
             return 4
-        ok, why, changed = store.retitle(args.id, args.from_agent, args.title)
+        ok, why, changed = store.retitle(args.id, args.from_agent, args.title, ledger_has_card=_ledger_has_card)
         if not ok:
             print(f"REFUSED: {why}", file=sys.stderr)
             return 4
