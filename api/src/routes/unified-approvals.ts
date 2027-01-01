@@ -32,6 +32,7 @@ import {
   answerRefusalStatus,
   readCanonicalHistory,
   type CanonicalRow,
+  type CardLink,
   type CanonicalHistoryRow,
   type HistoryQuery,
   type AnswerResult,
@@ -222,6 +223,8 @@ export interface UnifiedApproval {
    *  carries `evidence.action` = {hash, action, state, reason, updated_at}: the same truth the phone
    *  and watch read from the gateway poll. Absent when the row has no (or invalid) evidence. */
   evidence?: Record<string, unknown>;
+  /** The card's one button {url, label} (scripts/card_link.py), or null. A secure form's is menu.secret.link. */
+  link?: CardLink | null;
   /** The "Decide by:" opener of the card's description (lib/decide-by): the text up to the first " · ", and the
    *  instant it names when that is unambiguous (ISO with the zone's offset). Null when there is none. */
   decide_by?: string | null;
@@ -323,6 +326,13 @@ function normalizeProposal(p: any): UnifiedApproval {
  * poll (resolve-everywhere). Identity fields (provider/seat_id/...) are
  * provenance only and never change the card shape.
  */
+/** A card's link exactly as {url, label} strings, or null: nothing else rides out on it. */
+export function cardLink(v: unknown): CardLink | null {
+  if (!v || typeof v !== 'object') return null;
+  const { url, label } = v as Record<string, unknown>;
+  return typeof url === 'string' && typeof label === 'string' && /^https?:\/\//i.test(url) ? { url, label } : null;
+}
+
 export function normalizeCanonical(r: CanonicalRow): UnifiedApproval {
   let riskLevel: UnifiedApproval['risk_level'] = 'medium';
   if (r.risk_level === 'low') riskLevel = 'low';
@@ -370,6 +380,8 @@ export function normalizeCanonical(r: CanonicalRow): UnifiedApproval {
     snoozed_until: r.snoozed_until ?? null,
     // The last tap was not sent (a pick + note refused before anything was typed): the card says so, a re-tap answers.
     not_sent: r.not_sent ?? null,
+    // The card's one button (checked by approval.py's feed; a malformed row already came through as null).
+    link: cardLink(r.link),
     ...(evidence !== undefined ? { evidence } : {}),
     ...decideBy(r.summary || r.question || '', r.created_at || ''),
   };

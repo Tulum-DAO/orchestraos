@@ -1352,6 +1352,9 @@ def _client_answers_secret_forms(request):
 #: The spec keys a secure-form card is served with (secret_store.request writes exactly these). Rebuilt from this
 #: list, so a hand-written row can never carry anything else out on the card.
 SECRET_SPEC_KEYS = ("name", "kind", "fields", "purpose", "seat", "expires_at")
+#: Optional spec keys, served only when well formed (absent otherwise, so a form filed before them stays valid):
+#: digits (bool: true only for kind otp, the number pad) and link ({url, label}: card_link.served).
+SECRET_SPEC_OPTIONAL_KEYS = ("digits", "link")
 
 
 def _secret_menu(r):
@@ -1367,7 +1370,20 @@ def _secret_menu(r):
     if not (all(isinstance(out[k], str) for k in ("name", "kind", "purpose", "seat", "expires_at"))
             and isinstance(fields, list) and 1 <= len(fields) <= 4 and all(isinstance(f, str) for f in fields)):
         return None
+    if isinstance(spec.get("digits"), bool):
+        out["digits"] = spec["digits"]
+    import card_link
+    link = card_link.served(spec.get("link"))
+    if link is not None:
+        out["link"] = link
     return {"secret": out}
+
+
+def _card_link(r):
+    """A card's top-level `link` ({url, label} or None): its evidence.link, checked again (card_link.served). A
+    secure form's link is menu.secret.link instead, so it is None here."""
+    import card_link
+    return card_link.row_link(r)
 
 
 def _secret_detail_echo(row):
@@ -1500,6 +1516,8 @@ def _pending_rows(request):
             "reversibility": r.get("reversibility"), "feature": r.get("feature"),
             "kind": r.get("kind"), "evidence": _evidence(r),
             "menu": _secret_menu(r) if r.get("kind") == "secret_form" else _menu(r),
+            # The card's one button {url, label}, or None (card_link). Additive: installed apps ignore it.
+            "link": _card_link(r),
             # §6.1 human_task feed export (additive via .get -> legacy/unarmed
             # rows emit None; old clients ignore the unknown keys). Without these
             # the client can render neither the block_task text, the blocks_what
@@ -2731,6 +2749,7 @@ async def handle_history(request):
             "summary": r.get("summary"), "risk_level": r.get("risk_level"),
             "reversibility": r.get("reversibility"), "feature": r.get("feature"),
             "kind": r.get("kind"), "evidence": _evidence(r),
+            "link": _card_link(r),
             # §6.1 human_task feed export (additive; None on legacy/unarmed rows).
             "block_task": r.get("block_task"), "blocks_what": r.get("blocks_what"),
             "snoozed_until": r.get("snoozed_until"),
@@ -2816,6 +2835,7 @@ async def handle_approval_detail(request):
     from approval_schema import voice_quote, reopened_from_surface
     row["answer_quote"] = voice_quote(row)
     row["reopened_from_surface"] = reopened_from_surface(row)
+    row["link"] = _card_link(row)
     row["evidence"] = _evidence(row)
     secret_menu = _secret_menu(row) if row.get("kind") == "secret_form" else None   # from the stored JSON
     row["menu"] = _menu(row)
