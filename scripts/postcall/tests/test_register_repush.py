@@ -48,10 +48,10 @@ def _repushes(world, oid=None):
 def test_an_owed_row_freed_from_its_retired_reminder_card_stays_free(led, world, monkeypatch):
     """A retire turned the owed row into a tracking line (open, no card, no due): the post-run re-mark never puts it
     back on the retired reminder card, and no new reminder goes out."""
+    from .test_register_switch import planted_reminder
     _process(led, world, _two_items(), monkeypatch)
-    pipeline.file_register(led, world, now=LATER)
     owed = next(r for r in acct.open_obligations(path=world.register_path) if r["direction"] == "owed")
-    rem = next(e for e in world.sent if e.kind == "remind" and e.payload["obligation"] == owed["id"])
+    rem = planted_reminder(led, world, owed["id"], at=LATER)
     world.answers[world.find(rem)] = ("retired", None)
     acct._set(owed["id"], world.register_path, status="open", card_id=None, by_when=None)
     for n in range(1, 4):

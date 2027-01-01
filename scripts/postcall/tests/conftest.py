@@ -112,3 +112,17 @@ def _live_throttle_clock_in_daytime(monkeypatch):
     # still runs everywhere. test_live_throttle.py re-pins it per test.
     from postcall import ledger
     monkeypatch.setattr(ledger, "_throttle_now", lambda: "2026-12-02T15:00:00+00:00")
+
+
+@pytest.fixture(autouse=True)
+def _nudge_drafts_never_reach_the_cli(monkeypatch):
+    # An overdue owed row gets a nudge draft (nudge.py, one `claude -p` pass). No test may reach the CLI: the
+    # sweep gets a canned draft here; test_owed_nudge.py drives nudge.draft itself with a fake runner.
+    from postcall import nudge
+    calls = []
+
+    def fake(row, ev, **kw):
+        calls.append(row["id"])
+        return f"Any news on this? {row.get('what') or ''}"[:nudge.MAX_CHARS]
+    monkeypatch.setattr(nudge, "draft", fake)
+    return calls

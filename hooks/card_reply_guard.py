@@ -11,8 +11,9 @@ the stop ONCE when:
     lists them (newest first, at most 5) and the `approval.py pending --grep` lookup for another seat's card.
 Never blocked: quiet and acknowledge turns (last line ⤷ quiet / ⤷ continuing), turns opened by seat or machine
 mail, sentences about the future ("it will come back on a card"), code fences, quoted lines, other kinds of
-card (SD, credit, payment, UI cards). When the seat sends the same kind of reply again after a block (it meant no
-card), the guard stays quiet for that session for SNOOZE_S.
+card (SD, credit, payment, UI cards). When the seat declines a block (it meant no
+card, it answers the block with `⤷ quiet` alone), the guard stays quiet for that session for SNOOZE_S. The block
+never asks for the reply again: it has already rendered, so a re-send would show it twice.
 
 Read-only on the approvals store. Fail-open on any error. All paths env-overridable (CRG_*) for hermetic tests.
 """
@@ -55,7 +56,14 @@ OTHER_CARD = re.compile(
     r"\b(?:sd|micro\s*sd|memory|credit|debit|payment|gift|sim|business|index|tarot|playing|graphics|video|sound|"
     r"report|score|id|key|wild|red|yellow|flash|smart|network|capture)\s+cards?\b"
     r"|\bcards?\s+(?:edge|layout|grid|component|heights?|styles?|stack|deck|reader|slot)\b"
-    r"|\b(?:ToolCard|CardChip|card\s+chip|card\s+component|cards?\s+on\s+the\s+account)\b",
+    r"|\b(?:ToolCard|CardChip|card\s+chip|card\s+component|cards?\s+on\s+the\s+account)\b"
+    # the Now tray's own words for cards as a count or a feature, not one decision (gm msg_d69b9a96; the tripwire's
+    # false positives): "Cards waiting (120)", "the card tray", "the card rule", "cards went from 138 to 126",
+    # "the person card" / "a person row"
+    r"|\bcards?\s+waiting\s*\(?\s*\d+"
+    r"|\bcards?[\s-]+(?:tray|rule|links?|fold|feed|list|count|row|chip)s?\b"
+    r"|\bcards?\s+(?:went|go|goes|dropped|drops|rose|rises|fell|falls)\s+(?:(?:down|up)\s+)?(?:from|to)\s+\d"
+    r"|\bperson\s+(?:cards?|rows?)\b",
     re.I)
 # A reply about another kind of card altogether (a memory card being copied, a payment card) or about building the
 # card UI: no sentence in it is about a decision waiting on the operator, whatever its wording.
@@ -63,6 +71,11 @@ OFF_TOPIC = re.compile(r"\b(?:SSD|mounted|unmounted|erased?|disk\s+utility|Time\
                        r"payment\s+(?:profile|method|setup)|card\s+number|expir(?:y|ed)\s+card)\b", re.I)
 # A SENTENCE about building the card UI (its look, not a decision): file types, units, layout words.
 UI_WORK = re.compile(r"\b(?:\w+\.(?:tsx|jsx|css|swift)|\d+\s?px|border|radius|padding|wraps\s+at|kanban|board)\b", re.I)
+# What the blocked seat does next. Its reply has ALREADY rendered in the chat: re-sending the text shows it twice
+# (Shaw caught it, gm msg_d69b9a96). So: one short line with the id, or the quiet marker, never the reply again.
+NEXT_STEP = ("Your reply is already on screen: NEVER re-send its text (a re-send shows it twice). If it is about a "
+             "card, send ONE short line naming the full apr_ id (e.g. \"That's apr_1a2b3c4d_11112222.\"). If you meant "
+             "no card, reply with `⤷ quiet` alone.")
 FUTURE = re.compile(r"\b(?:will|won't|'ll|going\s+to|once\s+it|when\s+it'?s\s+(?:done|ready)|comes?\s+back)\b", re.I)
 
 
@@ -311,8 +324,7 @@ def run(payload, env=None, now=None):
             return None
         _write_state(state_path, {"blocked_at": t})
         return {"decision": "block",
-                "reason": "[CARD-ID] " + "\n\n".join(parts)
-                          + "\nRe-send the reply with the full apr_ id. If you meant no card, re-send it unchanged."}
+                "reason": "[CARD-ID] " + "\n\n".join(parts) + "\n" + NEXT_STEP}
     except Exception:  # noqa: BLE001 -- a reply guard must never wedge a session
         return None
 
