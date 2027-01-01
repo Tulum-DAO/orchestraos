@@ -1,0 +1,139 @@
+"""A recorded call closes the call row it answers (gm GO msg_9d35621a). Fictional names only."""
+import json
+import os
+from datetime import datetime, timezone
+
+import pytest
+
+from accountability import briefs, ledger, persons, recording_close as rc
+
+DAY = 86400
+T0 = 1_797_000_000                      # the row is first seen here
+PEOPLE = [{"id": "p_kit", "name": "Kit Lomax", "aliases": ["Kit"], "relationship": "client"}]
+
+
+@pytest.fixture(autouse=True)
+def db(tmp_path, monkeypatch):
+    p = str(tmp_path / "acct" / "obligations.db")
+    monkeypatch.setenv("ACCOUNTABILITY_DB", p)
+    monkeypatch.setenv("OWNER_TZ", "America/New_York")
+    monkeypatch.setenv("OWNER_NAMES", "Pat Owner,Pat")
+    persons.reset_cache()
+    yield p
+    persons.reset_cache()
+
+
+def rec(tmp_path, slug, ts, speakers, lines=None):
+    lines = lines or ["Good morning."] * len(speakers)
+    d = tmp_path / "rec" / slug
+    d.mkdir(parents=True)
+    (d / "meta.json").write_text(json.dumps({"created_at": datetime.fromtimestamp(ts, timezone.utc)
+                                             .strftime("%Y-%m-%dT%H:%M:%SZ")}))
+    body = "\n\n".join(f"**{s}** _[00:0{i}]_\n{ln}" for i, (s, ln) in enumerate(zip(speakers, lines)))
+    (d / "transcript.md").write_text(f"# {slug}\n\n## Summary\n\nx\n\n## Transcript\n\n{body}\n")
+    return str(tmp_path / "rec")
+
+
+def row(what, person="Kit Lomax", ref="wa:1", direction="promised"):
+    return ledger.record(person=person, what=what, direction=direction, source="intake:whatsapp",
+                         source_ref=ref, ts=T0, now=T0, similar=False)["id"]
+
+
+def jev(yes):
+    asked = []
+
+    def decide(state, qs):
+        asked.append(state)
+        return {"answers": {"discussed": {"noul": 0.9 if yes else 0.2}}}
+    decide.asked = asked
+    return decide
+
+
+def test_call_row_and_topic_rules():
+    assert rc.is_call_row("Call Kit back to discuss strategy")
+    assert rc.is_call_row("Get on a call with Kit to agree on payments")
+    assert rc.is_call_row("Catch up with Kit, tomorrow or whenever suits")
+    assert not rc.is_call_row("Send Kit the deck")
+    assert not rc.is_topic("Call Kit back when you're free")
+    assert not rc.is_topic("Call Kit right before the 10:00 session starts")
+    assert rc.is_topic("Call Kit about the outstanding documents")
+    assert rc.is_topic("Get on a call with Kit to agree on payments")
+
+
+def test_bare_call_back_closes_on_a_later_recording(db, tmp_path):
+    oid = row("Call Kit back when you're free")
+    root = rec(tmp_path, "2026-12-28-call", T0 + DAY, ["Pat Owner", "Kit Lomax"])
+    d = jev(True)
+    out = rc.run(d, root=root, path=db, apply=True)
+    assert out["closed_bare"] == 1 and d.asked == []           # no Jev needed for a bare call-back
+    assert ledger.get(oid, db)["status"] == "done"
+    ev = ledger.evidence(oid, db)[-1]
+    assert ev["source"] == "postcall:recording" and "2026-12-28-call" in ev["label"]
+
+
+def test_recording_before_the_row_or_first_name_only_never_closes(db, tmp_path):
+    early = row("Call Kit back", ref="wa:1")
+    bare = row("Call Kit back", person="Kit", ref="wa:2")
+    root = rec(tmp_path, "before", T0 - DAY, ["Pat Owner", "Kit Lomax"])
+    rec(tmp_path, "after", T0 + DAY, ["Pat Owner", "Kit"])           # only a first name diarized
+    out = rc.run(jev(True), root=root, path=db, apply=True)
+    assert out["candidates"] == 0
+    assert ledger.get(early, db)["status"] == "open" and ledger.get(bare, db)["status"] == "open"
+
+
+def test_topic_row_closes_only_on_jev_yes_with_the_quote(db, tmp_path):
+    oid = row("Call Kit about the outstanding documents")
+    root = rec(tmp_path, "docs-call", T0 + DAY, ["Pat Owner", "Kit Lomax"],
+               ["Hi Kit.", "I will send the outstanding documents tonight."])
+    out = rc.run(jev(True), root=root, path=db, apply=True)
+    assert out["closed_topic"] == 1
+    assert ledger.get(oid, db)["status"] == "done"
+    assert "outstanding documents" in ledger.evidence(oid, db)[-1]["excerpt"]
+
+
+def test_unproven_topic_stays_open_and_the_brief_says_you_spoke(db, tmp_path):
+    oid = row("Call Kit about the outstanding documents")
+    root = rec(tmp_path, "other-call", T0 + DAY, ["Pat Owner", "Kit Lomax"], ["Hi.", "About the weekend."])
+    out = rc.run(jev(False), root=root, path=db, apply=True)
+    assert out["unproven"] == 1
+    r = ledger.get(oid, db)
+    assert r["status"] == "open" and r["card_id"] is None            # no close, no card
+    briefs.refresh(T0 + 2 * DAY, db, people=PEOPLE, ics="", force=True)
+    b = briefs.get("kit lomax", db)
+    ctx = [i["context"] for i in b["only_you"] + b["jobs"] if i.get("context")]
+    day = datetime.fromtimestamp(T0 + DAY, __import__("zoneinfo").ZoneInfo("America/New_York"))
+    assert ctx == [f"you spoke with Kit on {day.strftime('%b')} {day.day}"]
+
+
+def test_checked_once_per_recording_then_again_on_a_newer_one(db, tmp_path):
+    row("Call Kit about the outstanding documents")
+    root = rec(tmp_path, "first", T0 + DAY, ["Pat Owner", "Kit Lomax"])
+    d = jev(False)
+    rc.run(d, root=root, path=db, apply=True)
+    rc.run(d, root=root, path=db, apply=True)
+    assert len(d.asked) == 1                                           # not re-asked for the same recording
+    rec(tmp_path, "second", T0 + 3 * DAY, ["Pat Owner", "Kit Lomax"])
+    rc.run(d, root=root, path=db, apply=True)
+    assert len(d.asked) == 1                                           # candidates take the FIRST later one
+
+
+def test_dry_run_writes_nothing(db, tmp_path):
+    oid = row("Call Kit back")
+    root = rec(tmp_path, "dry", T0 + DAY, ["Pat Owner", "Kit Lomax"])
+    out = rc.run(jev(True), root=root, path=db, apply=False)
+    assert out["closed_bare"] == 1 and out["rows"][0]["id"] == oid
+    assert ledger.get(oid, db)["status"] == "open"
+    assert rc.spoke_lines(db) == {}
+
+
+def test_unknown_speakers_are_not_names(tmp_path):
+    root = rec(tmp_path, "u", T0, ["Unknown Speaker 1", "SPEAKER_02", "Kit Lomax"], ["a", "b", "c"])
+    assert rc.recordings(root)[0]["speakers"] == {"kit lomax"}
+
+
+def test_odd_jev_answer_is_unproven_not_an_error(db, tmp_path):
+    oid = row("Call Kit about the contract")
+    root = rec(tmp_path, "odd", T0 + DAY, ["Pat Owner", "Kit Lomax"])
+    out = rc.run(lambda s, q: {"answers": {"discussed": "yes"}}, root=root, path=db, apply=True)
+    assert out["unproven"] == 1 and out["errors"] == 0
+    assert ledger.get(oid, db)["status"] == "open"
