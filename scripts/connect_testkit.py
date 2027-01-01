@@ -85,10 +85,10 @@ class FakeGoogle:
         from urllib.parse import parse_qs, urlsplit
         return parse_qs(urlsplit(auth_url).query)["nonce"][0]
 
-    def id_token(self, nonce: str, **over) -> str:
+    def id_token(self, episode_nonce: str, **over) -> str:
         now = int(time.time())
         claims = {"iss": "https://accounts.google.com", "aud": CLIENT_ID, "sub": "1000000001", "email": ACCOUNT,
-                  "email_verified": True, "hd": HD, "iat": now, "exp": now + 3600, "nonce": nonce}
+                  "email_verified": True, "hd": HD, "iat": now, "exp": now + 3600, "nonce": episode_nonce}
         claims.update(over)
         claims = {k: v for k, v in claims.items() if v is not None}
         return sign(claims, kid=self.kid, key_kid=self.sign_kid)
@@ -148,6 +148,11 @@ def fenced(monkeypatch, tmp_path) -> dict:
     monkeypatch.setattr(cf, "_urllib_get_json", _no_network)
     monkeypatch.setattr(cf, "HTTP_POST", g.http_post)
     monkeypatch.setattr(cf, "JWKS_FETCH", g.jwks)
+    try:
+        import connect_idtoken
+        monkeypatch.setattr(connect_idtoken, "_CACHE", {})
+    except ImportError:
+        pass
     resumed = []
     monkeypatch.setattr(cf, "_resume", lambda card_id, store=None: resumed.append(card_id), raising=False)
     return {"store": store, "db": db, "root": data / "state" / "secrets", "google": g, "tmp": tmp_path,

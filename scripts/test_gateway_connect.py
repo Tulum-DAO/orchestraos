@@ -345,3 +345,45 @@ def test_the_access_log_never_carries_the_query_of_a_connect_route(env):
     for r in env["caplog"].records:
         text = r.getMessage() + str(getattr(r, "first_request_line", ""))
         assert state not in text and K.SENTINEL_CODE not in text, r.name
+
+
+# ---- the id_token and the grant, through the real route ----------------------------------------------
+
+@pytest.mark.parametrize("claims,result", [
+    ({"email": "intruder@example.com"}, "account_mismatch"),
+    ({"hd": "example.net"}, "hd_mismatch"),
+    ({"hd": None}, "hd_mismatch"),
+    ({"nonce": "nonce-" + "q" * 40}, "identity_mismatch"),
+    ({"aud": "another-client.apps.example.com"}, "identity_mismatch"),
+    ({"iss": "https://accounts.example.net"}, "identity_mismatch"),
+    ({"exp": 1000}, "identity_mismatch"),
+    ({"email_verified": False}, "identity_mismatch"),
+])
+def test_a_token_that_fails_a_claim_check_stores_nothing(env, claims, result):
+    env["google"].claims = claims
+    rid = K.card(env["store"])
+    _loc, state, cookie, ep_id = _launch(env, rid, client="web")
+    st, _t, _h = _callback(state, cookie)
+    assert st == 400 and _callbacks(env)[-1]["result"] == result
+    assert cs.get(ep_id)["status"] == "failed" and cs.get(ep_id)["reason"] == result
+    assert not (env["root"] / K.SEAT / K.TOKEN_NAME).exists()
+    assert env["store"].get(rid)["status"] == "pending"
+
+
+def test_a_token_signed_by_another_key_stores_nothing(env):
+    K.rsa_key("kid-other")
+    env["google"].sign_kid = "kid-other"
+    rid = K.card(env["store"])
+    _loc, state, cookie, _ep = _launch(env, rid, client="web")
+    _callback(state, cookie)
+    assert _callbacks(env)[-1]["result"] == "identity_mismatch"
+    assert not (env["root"] / K.SEAT / K.TOKEN_NAME).exists()
+
+
+def test_a_narrowed_grant_fails_rather_than_narrows(env):
+    env["google"].scope = "openid https://www.googleapis.com/auth/userinfo.email"
+    rid = K.card(env["store"])
+    _loc, state, cookie, ep_id = _launch(env, rid, client="web")
+    st, _t, _h = _callback(state, cookie)
+    assert st == 400 and _callbacks(env)[-1]["result"] == "scope_narrowed"
+    assert not (env["root"] / K.SEAT / K.TOKEN_NAME).exists()

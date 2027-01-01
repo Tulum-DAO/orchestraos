@@ -318,8 +318,12 @@ def _exchange(provider, ep: dict, code: str):
 
 
 def _verify_identity(provider, ep: dict, client_id: str, body: dict):
-    """(claims, None) or (None, result). Built in the next step: until then nothing passes (fail closed)."""
-    return None, "identity_mismatch"
+    """(claims, None) or (None, identity_mismatch | account_mismatch | hd_mismatch): connect_idtoken.verify against
+    the provider's JWKS (fetched through JWKS_FETCH, looked up at call time so a test's stand-in is used)."""
+    import connect_idtoken as IT
+    return IT.verify(body.get("id_token"), provider=provider, client_id=client_id, nonce=ep.get("nonce"),
+                     account=ep.get("expected_account"), hd=ep.get("expected_hd"),
+                     fetch=lambda url: JWKS_FETCH(url))
 
 
 def _deliver(provider, ep: dict, body: dict, claims: dict):
