@@ -236,7 +236,7 @@ export function startCardAttach(deps: CardAttachDeps): { stop: () => void; onPan
       const scopeOf = (a: string): string => {
         const k = canonAuthor(a);
         let v = scopes.get(k);
-        if (v === undefined) { v = clientOf(k); scopes.set(k, v); }
+        if (v === undefined) { v = clientOf(a); scopes.set(k, v); }
         return v;
       };
       const scope = scopeOf(t.agent);
