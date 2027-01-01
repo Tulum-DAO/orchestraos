@@ -158,3 +158,14 @@ def test_applying_the_same_alias_twice_changes_nothing(db):
     at = _q(db, "SELECT at FROM person_alias")
     assert _alias(db, "dana", "dana reyes", "Dana Reyes")["aliases"] == 0
     assert _q(db, "SELECT at FROM person_alias") == at
+
+
+def test_never_merge_with_the_other_holder_keeps_a_first_name_alias(db):
+    m = _row("Mark", "call about the lease", "pocket:r2#a")
+    persons.apply(persons.propose(db, people=MARKS, speakers={}), ("high",), path=db, now=NOW, take_backup=False)
+    _row("Mark Smith", "send the bid", "pocket:r3#a")
+    persons.never_merge("Mark", "Mark Smith", db)     # "Mark" is never Mark Smith: one holder left
+    prop = persons.propose(db, people=MARKS, speakers={})
+    assert prop["stale"] == []
+    persons.apply(prop, ("high",), path=db, now=NOW + 60, take_backup=False)
+    assert _key(db, m) == "mark perlmutter" and ledger.person_key("Mark") == "mark perlmutter"

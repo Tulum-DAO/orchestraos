@@ -205,9 +205,11 @@ def key_proposals(con: sqlite3.Connection, people: Iterable[Dict[str, Any]]) -> 
     full_names = {k for k in set(reg) | set(claims) if len(k.split()) > 1 and not unattributed(k)}
 
     def holders_of(first: str) -> List[str]:
-        """The distinct people whose full name starts with this first name (register + people DB)."""
+        """The distinct people whose full name starts with this first name (register + people DB), less
+        any recorded as never-merge with the bare name ("rob" is never Rob Dial)."""
         hs = {f for f in full_names if f.split()[0] == first}
-        return sorted({(claims[h][0]["person_key"] if len(claims.get(h, [])) == 1 else h) for h in hs})
+        canon = {(claims[h][0]["person_key"] if len(claims.get(h, [])) == 1 else h) for h in hs}
+        return sorted(c for c in canon if not _never(first, c, con))
 
     for k, n in sorted(reg.items()):
         if unattributed(k) or k in owner:
