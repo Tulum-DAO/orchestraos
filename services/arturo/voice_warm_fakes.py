@@ -9,6 +9,7 @@ A scripted reply is a str (streamed in CHUNK-char deltas) or a dict:
     {"text": str, "pause_after": n, "gate": threading.Event}   waits on gate after n deltas
     {"hang": True}                  nothing at all until killed
     {"error": "msg"}                a result line with is_error
+    {"text": str, "result": dict}   this result event instead of the bare one
 """
 import json
 import queue
@@ -74,7 +75,7 @@ class FakeCLI:
                 return
             self._out.put(_delta(part))
         self._out.put(_STOP)
-        self._out.put(_RESULT)
+        self._out.put(json.dumps(reply["result"]) + "\n" if "result" in reply else _RESULT)
 
     def poll(self):
         return self.returncode

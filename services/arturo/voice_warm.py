@@ -158,6 +158,7 @@ class VoiceWarmTurn:
         self._seen = 0
         self._last_calls = []
         self._session = None        # the process this turn is on: continuations go to it or nowhere
+        self._rounds = 0            # tool-round passes so far (the usage line's label)
         self._tool_names = [(_t.get("function", _t) or {}).get("name") for _t in self._tools]
 
     def _argv_for(self, view):
@@ -225,6 +226,7 @@ class VoiceWarmTurn:
                     failure = ev.code
                     break
                 if isinstance(ev, TurnEnd):
+                    self._log_usage(ev.raw, f"tool-round-{self._rounds}" if continuation else "first")
                     ended = not ev.truncated
                     if not ended:
                         failure = "truncated"
@@ -300,6 +302,21 @@ class VoiceWarmTurn:
         self.state = "answered"
         return "response", make_response(content, None, "stop")
 
+    def _log_usage(self, raw, label):
+        """One VOICE-WARM-USAGE line per pass from the CLI's result event; a missing field is null."""
+        try:
+            raw = raw if isinstance(raw, dict) else {}
+            usage = raw.get("usage") if isinstance(raw.get("usage"), dict) else {}
+
+            def num(v):
+                return v if isinstance(v, (int, float)) and not isinstance(v, bool) else "null"
+            self._log(f"VOICE-WARM-USAGE conv={self.key[0]} pass={label} in={num(usage.get('input_tokens'))} "
+                      f"cache_read={num(usage.get('cache_read_input_tokens'))} "
+                      f"cache_creation={num(usage.get('cache_creation_input_tokens'))} "
+                      f"out={num(usage.get('output_tokens'))} cost_usd={num(raw.get('total_cost_usd'))}")
+        except Exception:  # noqa: BLE001 — accounting never breaks a turn
+            pass
+
     def _gate(self, gate, san):
         """What of the sanitised prose may be spoken now."""
         if gate["open"]:
@@ -362,6 +379,7 @@ class VoiceWarmTurn:
             message = self._results_message(list(messages or [])[self._seen:], tools)
         if message is None:
             return self._diverge("unmapped_call", cold)
+        self._rounds += 1
         gen = self._pass(message, version=None, continuation=True, speak=False)
         try:
             while True:
