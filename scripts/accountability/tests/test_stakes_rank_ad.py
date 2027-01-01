@@ -70,11 +70,19 @@ def test_stand_in_until_money_kind_is_asked():
     assert stakes.money_weight(item(money_amount=2000.0, money_note="invoices Nov + Dec")) == 5
     assert stakes.money_weight(item(money_amount=900.0, money_note="money involved",
                                     what="Send Kit the retainer invoice")) == 3
+    assert stakes.money_weight(item(money_amount=1500.0, money_note="money involved",
+                                    what="Collect the commission Kit owes")) == 5
     # a bare amount with no revenue word is not revenue
     assert stakes.money_weight(item(money_amount=5.0, money_note="money involved",
                                     what="Discuss the sub-$5 opt-in proof")) == 0
     # a revenue word with no money on the row at all is not money
     assert stakes.money_weight(item(what="Ask about the payment page design")) == 0
+    # money going out is not revenue, even with an invoice word
+    for what in ("Pay the vendor invoice", "I paid the deposit fee for the venue", "Split the rent fee"):
+        assert stakes.money_weight(item(money_amount=3000.0, money_note="money involved", what=what)) == 0, what
+    # revenue words need whole words: "payment page" / "deposition" / "commissioned mural" are not revenue
+    for what in ("Fix the payment page checkout", "Send the deposition transcript", "Commissioned mural sketch"):
+        assert stakes.money_weight(item(money_note="money involved", what=what)) == 0, what
     # Jev's answer wins over the stand-in
     assert stakes.money_weight(item(money_amount=2000.0, money_note="invoice", money_kind="price_mention")) == 0
 
@@ -176,10 +184,40 @@ def test_run_money_kind_asks_only_money_rows_missing_it(db):
     assert stakes.get(plain_row, db)["money_kind"] is None
 
 
+def test_run_money_kind_skips_closed_rows(db):
+    live = _row(ref="wa:1")
+    closed = _row(person="Dana Reyes", ref="wa:2")
+    for oid in (live, closed):
+        stakes.put(oid, db, NOW, money_note="money involved", money_amount=900.0)
+    ledger.mark_done(closed, db)
+    counts = sx.run_money_kind(_decide("revenue"), now=NOW, path=db)
+    assert counts["rows"] == 1
+    assert stakes.get(live, db)["money_kind"] == "revenue"
+    assert stakes.get(closed, db)["money_kind"] is None
+
+
+@pytest.mark.parametrize("ans", [{"choice": "revenue", "confidence": None}, {"choice": "revenue", "confidence": ""},
+                                 {"choice": "revenue", "confidence": "x"}, "revenue", None, {"choice": "income"}])
+def test_odd_jev_money_kind_shapes_are_undecided_not_errors(db, ans):
+    assert sx._money_kind({"money_kind": ans}) is None
+    oid = _row()
+
+    def decide(state, qs):
+        return {"answers": {"fyi": {"noul": 0.1}, "nudge": {"noul": 0.1}, "money": {"noul": 0.9},
+                            "blocked": {"choice": "person", "confidence": 0.9}, "money_kind": ans,
+                            "relationship": {"choice": "client", "confidence": 0.9}}}
+    assert sx.run(decide, now=NOW, path=db, people=[])["errors"] == 0
+    got = stakes.get(oid, db)
+    assert got["money_kind"] is None and got["blocked"] == "person" and got["money_note"] == "money involved"
+
+
 def test_briefs_query_reads_money_kind(db):
     oid = _row()
     stakes.put(oid, db, NOW, relationship="client", due_at=NOW + 6 * H, due_source="named_date",
                money_amount=2000.0, money_note="money involved", money_kind="revenue")
     briefs.refresh(now=NOW, path=db, force=True)
-    b = briefs.get(ledger.person_key("Sam Ortiz"), path=db)
-    assert b is not None
+    rev = briefs.get(ledger.person_key("Sam Ortiz"), path=db)["stakes_score"]
+    stakes.put(oid, db, NOW, money_kind="price_mention")
+    briefs.refresh(now=NOW, path=db, force=True)
+    mention = briefs.get(ledger.person_key("Sam Ortiz"), path=db)["stakes_score"]
+    assert rev - mention == 5 * stakes.urgency({"due_at": NOW + 6 * H, "due_source": "named_date"}, NOW)

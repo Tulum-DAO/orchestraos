@@ -347,15 +347,18 @@ def _today(now: int) -> str:
 
 
 MONEY_KINDS = ("revenue", "cost", "price_mention")
-# Until stakes_extract has asked Jev for money_kind on a row, its note/title stands in for "revenue".
-_REVENUE_HINT = re.compile(r"invoice|\bfees?\b|retainer|payment|\bpaid\b|\bowe[sd]?\b|commission|deposit", re.I)
+# Until stakes_extract has asked Jev for money_kind on a row, its note/title stands in for "revenue":
+# words for money owed to him, unless the same text reads as money he pays out.
+_REVENUE_HINT = re.compile(r"\binvoices?\b|\bretainers?\b|\bcommissions?\b|\bfees?\b|\bowe[sd]?\b", re.I)
+_COST_HINT = re.compile(r"\bpay(?:ing)? (?:the|for|my|our|a|an|his|her)\b|\bpaid\b|\bvendor\b|\bbill\b|\brent\b", re.I)
 
 
 def money_weight(item: Dict[str, Any]) -> int:
     """Money counts only when it is the owner's revenue, scaled by amount (gm GO msg_5902a39a). A price,
     budget or threshold mentioned in passing, or a cost, weighs nothing."""
     kind = item.get("money_kind")
-    if kind is None and _REVENUE_HINT.search(f"{item.get('money_note') or ''} {item.get('what') or ''}"):
+    text = f"{item.get('money_note') or ''} {item.get('what') or ''}"
+    if kind is None and _REVENUE_HINT.search(text) and not _COST_HINT.search(text):
         kind = "revenue" if (item.get("money_amount") or item.get("money_note")) else None
     if kind != "revenue":
         return 0
@@ -378,8 +381,9 @@ def urgency(item: Dict[str, Any], now: int) -> int:
 
 
 def _rank_key(item: Dict[str, Any], now: int):
-    """A provisional order for picking the day's top row, and the person row's stakes x urgency (the
-    tray maps it onto its card scale and adds no second urgency)."""
+    """A provisional order for picking the day's top row, and the person row's stakes x urgency. Max
+    weight 15 x urgency 5 = 75; the tray maps it onto its card scale (builder, gm msg_5902a39a) and adds
+    no second urgency. The stale cut (briefs: a third; the Old backlog lane) is a lane rule, not ageing."""
     rel_w = {"client": 6, "prospect": 5, "partner": 4, "team": 3, "vendor": 2, "personal": 2, "other": 1}
     stakes_w = rel_w.get(item.get("relationship") or "other", 1)
     stakes_w += 2 if item.get("direction") in ("promised", "asked") else 0   # his move either way

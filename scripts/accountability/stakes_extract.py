@@ -91,8 +91,15 @@ def _state(row: Dict[str, Any], ev: List[Dict[str, Any]]) -> Dict[str, Any]:
 
 
 def _money_kind(a: Dict[str, Any]) -> Optional[str]:
-    k = a.get("money_kind") or {}
-    return k.get("choice") if k.get("choice") in stakes.MONEY_KINDS and k.get("confidence", 0) >= YES else None
+    """Jev's money_kind when it is one of MONEY_KINDS at YES confidence; any other shape is undecided,
+    never an error that throws away the row's other flags."""
+    k = a.get("money_kind") if isinstance(a, dict) else None
+    if not isinstance(k, dict) or k.get("choice") not in stakes.MONEY_KINDS:
+        return None
+    try:
+        return k["choice"] if float(k.get("confidence") or 0) >= YES else None
+    except (TypeError, ValueError):
+        return None
 
 
 def extract_row(row: Dict[str, Any], ev: List[Dict[str, Any]], decide: Callable,
@@ -175,7 +182,8 @@ def run_money_kind(decide: Callable, *, now: Optional[int] = None,
     try:
         rows = [dict(r) for r in con.execute(
             "SELECT o.* FROM obligations o JOIN stakes s ON s.obligation_id=o.id"
-            " WHERE (s.money_note IS NOT NULL OR s.money_amount IS NOT NULL) AND s.money_kind IS NULL")]
+            " WHERE (s.money_note IS NOT NULL OR s.money_amount IS NOT NULL) AND s.money_kind IS NULL"
+            f" AND o.status IN ({','.join('?' * len(stakes.FEED_STATUSES))})", stakes.FEED_STATUSES)]
     finally:
         con.close()
     counts = {"rows": 0, "revenue": 0, "cost": 0, "price_mention": 0, "undecided": 0, "errors": 0}
