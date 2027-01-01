@@ -39,7 +39,8 @@ def G(monkeypatch, tmp_path):
     detector = {"second-brain-svc": {"state": "stopped", "activity": "No claude process running",
                                      "confidence": "high", "pending_menu": {"kind": "menu"}},
                 "telegram-router": {"state": "stopped", "activity": "No claude process running"},
-                "dev-demo": {"state": "stopped", "activity": "No claude process running"}}
+                "dev-demo": {"state": "stopped", "activity": "No claude process running",
+                             "confidence": "high", "pending_menu": {"kind": "menu"}}}
     monkeypatch.setattr(g, "_agent_status", lambda: types.SimpleNamespace(get_agent_status=lambda s: detector[s]))
     monkeypatch.setattr(g, "_tmux_session_names", lambda: list(detector))
     monkeypatch.setattr(g, "_live_voice_call", lambda: None)
@@ -119,7 +120,15 @@ def test_ss_failing_reads_no_service_up(G):
 def test_the_probe_replaces_the_detector_menu_flag_and_confidence(G):
     r = _rows(G)["second-brain-svc"]
     assert "has_pending_menu" not in r and r["confidence"] == "probe"
-    assert _rows(G)["dev-demo"].get("has_pending_menu") is None     # agent rows: detector fields as read
+    agent = _rows(G)["dev-demo"]
+    assert agent["has_pending_menu"] is True and agent["confidence"] == "high"   # agent rows: detector fields as read
+
+
+def test_a_sessionless_service_row_never_gains_a_confidence_key(G):
+    # The API (agent-status.ts) reads a row WITH confidence as a live tmux session and marks it alive.
+    rows = _rows(G)
+    for seat in ("fable5-serve", "arturo-proxy", "grok-bot"):
+        assert "confidence" not in rows[seat], seat
 
 
 def test_the_real_pane_probe_lists_every_window_of_the_exact_session(G, monkeypatch):

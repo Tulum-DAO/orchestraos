@@ -4803,7 +4803,8 @@ def _stamp_service_liveness(rows, reg_agents):
         # (overlay_hook_events skips a row with no state_read_at) and the waiting recheck leave this row alone.
         r.pop("has_pending_menu", None)
         r.pop("state_read_at", None)
-        r["confidence"] = "probe"
+        if "confidence" in r:       # only a pane row: the API reads a row WITH confidence as a live tmux session
+            r["confidence"] = "probe"
         r["activity"] = ("No declared probe" if what is None else
                          f"Service up ({what})" if live else f"Service down ({what})")
 
