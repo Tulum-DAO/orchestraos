@@ -7851,8 +7851,10 @@ def chat_completions():
                 # Pacing lines ("One sec.", "Working on it — X is running.") are for a stream someone hears LIVE:
                 # a turn read whole (stream=False: typed /text, Telegram; or "pace": false, the GPT-Live delegate
                 # that joins its stream into one answer) put them ahead of the answer and in the thread. The
-                # owner's rule: the answer first.
-                _pace = _sink is None and want_stream and data.get("pace", True) is not False
+                # owner's rule: the answer first. And on a live call too (2027-01-01): a real, grounded reply or silence,
+                # never a canned ack; pacing lines come back only with ARTURO_VOICE_PACING=1 (the rollback switch).
+                _pace = (_sink is None and want_stream and data.get("pace", True) is not False
+                         and os.environ.get("ARTURO_VOICE_PACING") == "1")
                 # Publish it for the turn so handler-level dispatches (_dispatch_guarded) share the
                 # same ledger rather than bypassing it. Set, never reset: the ContextVar is per
                 # request context, and generate() owns the turn.
