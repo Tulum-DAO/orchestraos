@@ -185,21 +185,78 @@ def test_connect_token_says_dead_with_exit_5(env, capsys, monkeypatch):
 
 # ---- connect_revoke.py --------------------------------------------------------------------------------
 
-def test_revoke_calls_the_provider_moves_the_token_aside_and_withdraws_the_card(env, capsys):
+def _make_prev(env, old_rt="SENTINEL-older-refresh-17cc"):
+    """A .prev beside the token (what a re-Connect or a rotation leaves): the older token is still live at Google."""
+    f = env["root"] / K.SEAT / K.TOKEN_NAME
+    cur = json.loads(f.read_text())
+    ss._write_private(f.with_name(f"{K.TOKEN_NAME}.prev"), json.dumps(dict(cur, refresh_token=old_rt)).encode())
+
+
+def _revokes(env):
+    return [f["token"] for u, f in env["google"].posts if u.endswith("/revoke")]
+
+
+def test_revoke_calls_google_first_then_deletes_the_token_and_its_prev(env, capsys):
+    _make_prev(env)
     rid = K.card(env["store"], name=K.TOKEN_NAME)          # an open re-Connect card for the same NAME
     assert connect_revoke.main([K.TOKEN_NAME, "--seat", K.SEAT]) == 0
-    url, form = env["google"].posts[-1]
-    assert url == "https://oauth2.googleapis.com/revoke" and form == {"token": K.SENTINEL_REFRESH}
-    assert not (env["root"] / K.SEAT / K.TOKEN_NAME).exists()
-    aside = [p for p in (env["root"] / K.SEAT).iterdir() if ".revoked-" in p.name]
-    assert aside and all(stat.S_IMODE(p.stat().st_mode) == 0o600 for p in aside)
-    assert [a for a in _audit(env) if a["event"] == "revoked"][-1]["name"] == K.TOKEN_NAME
+    assert _revokes(env) == [K.SENTINEL_REFRESH, "SENTINEL-older-refresh-17cc"]
+    left = sorted(p.name for p in (env["root"] / K.SEAT).iterdir())
+    assert left == [], f"every copy deleted, nothing kept aside: {left}"
+    line = [a for a in _audit(env) if a["event"] == "revoked"][-1]
+    assert line["name"] == K.TOKEN_NAME and line["files"] == [K.TOKEN_NAME, f"{K.TOKEN_NAME}.prev"]
     assert env["store"].get(rid)["status"] != "pending"
     out = capsys.readouterr()
     assert K.SENTINEL_REFRESH not in out.out + out.err
     with pytest.raises(ot.TokenError):
         ot.access_token(K.SEAT, K.TOKEN_NAME)
     _no_secret_in_audit(env)
+
+
+def test_a_revoke_google_refuses_exits_non_zero_keeps_the_token_aside_and_the_sweep_retries(env, capsys):
+    env["google"].revoke_status = 400
+    assert connect_revoke.main([K.TOKEN_NAME, "--seat", K.SEAT]) == 6
+    assert "revoke_failed" in capsys.readouterr().err
+    assert not (env["root"] / K.SEAT / K.TOKEN_NAME).exists(), "the seat can no longer use it"
+    aside = [p for p in (env["root"] / K.SEAT).iterdir() if ".revoke-pending-" in p.name]
+    assert len(aside) == 1 and stat.S_IMODE(aside[0].stat().st_mode) == 0o600
+    assert [a for a in _audit(env) if a["event"] == "revoke_failed"][-1]["provider_status"] == {K.TOKEN_NAME: 400}
+    assert not [a for a in _audit(env) if a["event"] == "revoked"]
+    ss.sweep(store=env["store"])                             # still refused: kept
+    assert aside[0].exists()
+    env["google"].revoke_status = 200
+    ss.sweep(store=env["store"])                             # confirmed: deleted
+    assert not aside[0].exists()
+    line = [a for a in _audit(env) if a["event"] == "revoked"][-1]
+    assert line["retried"] is True and line["name"] == K.TOKEN_NAME
+    _no_secret_in_audit(env)
+
+
+def test_a_secure_form_store_during_a_slow_revoke_is_not_busy(env, monkeypatch):
+    import threading
+    import time
+    started, release = threading.Event(), threading.Event()
+    real = env["google"].http_post
+
+    def slow(url, form, timeout=15.0):
+        if url.endswith("/revoke"):
+            started.set()
+            assert release.wait(30)
+        return real(url, form, timeout)
+    import connect_flow
+    monkeypatch.setattr(connect_flow, "HTTP_POST", slow)
+    t = threading.Thread(target=lambda: ot.revoke(K.SEAT, K.TOKEN_NAME))
+    t.start()
+    try:
+        assert started.wait(10)
+        form = ss.request(seat=K.SEAT, name="OTHER_PASSWORD", kind="password", label="x", purpose="",
+                          store=env["store"])
+        t0 = time.monotonic()
+        ss.submit(form, {"value": "v-example"}, store=env["store"], resume=False)
+        assert time.monotonic() - t0 < 5, "the store waited on the revoke"
+    finally:
+        release.set()
+        t.join(30)
 
 
 def test_revoke_is_own_seat_only(env, monkeypatch):

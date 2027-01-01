@@ -34,6 +34,7 @@ DOCUMENTED = {
     "token_dead": {"reason", "seat", "name"},
     "reconnect_carded": {"seat", "name", "card_id"},
     "revoked": {"fp", "seat", "name"},
+    "revoke_failed": {"fp", "seat", "name", "provider_status"},
     "read_refused": {"seat", "name", "kind"},
     # the secret store's own lines, written on the same paths
     "read": {"seat", "name", "fp"},

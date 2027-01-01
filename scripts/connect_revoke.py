@@ -3,8 +3,10 @@
 
   connect_revoke.py NAME [--seat <seat>]
 
-The seat's own NAME only. POSTs the provider's revoke endpoint, moves the stored token aside, withdraws any open
-Connect card for NAME and audits `revoked` (a fingerprint, never the token). Prints {"revoked": NAME, ...}."""
+The seat's own NAME only. POSTs the provider's revoke endpoint first (NAME and its .prev). Confirmed: both files are
+deleted, `revoked` is audited, exit 0 and {"revoked": NAME, ...} on stdout. Not confirmed: exit 6, `revoke_failed`
+is audited, the token is kept aside (0600) and the secret-store sweep retries it. Either way the seat can no longer
+use NAME and any open Connect card for it is withdrawn. No line carries the token."""
 import argparse
 import json
 import os
@@ -31,7 +33,7 @@ def main(argv=None) -> int:
         out = ot.revoke(args.seat, args.name)
     except ot.TokenError as e:
         print(f"REFUSED: {e.code}{': ' + e.detail if e.detail else ''}", file=sys.stderr)
-        return 2
+        return 6 if e.code == "revoke_failed" else 2
     except Exception as e:  # noqa: BLE001 - never echo an exception text
         print(f"REFUSED: revoke_failed: {type(e).__name__}", file=sys.stderr)
         return 2

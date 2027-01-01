@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import secrets as _secrets
 import sys
 import time
@@ -240,33 +241,67 @@ def _recard(seat: str, name: str, value: dict, now: float) -> bool:
     return True
 
 
+PENDING_RE = re.compile(r"^\.(?P<fn>[A-Z][A-Z0-9_]{1,63}(?:\.prev)?)\.revoke-pending-[0-9TZ]+-[0-9a-f]{4}$")
+
+
+def _revoke_at_provider(provider_id, token: str) -> int:
+    """POST the provider's revoke endpoint with no lock held. The HTTP status (0 = no answer)."""
+    import connect_providers as cp
+    from connect_store import ConnectError
+    try:
+        provider = cp.get(provider_id)
+    except ConnectError:
+        return 0
+    status, _ = _http_post()(provider.revoke_url, {"token": token})
+    return int(status or 0)
+
+
+def _value_of(p) -> dict | None:
+    try:
+        fd = os.open(p, os.O_RDONLY | os.O_NOFOLLOW)
+        with os.fdopen(fd, "rb") as f:
+            v = json.loads(f.read().decode("utf-8"))
+    except (OSError, ValueError, UnicodeDecodeError):
+        return None
+    return v if isinstance(v, dict) and isinstance(v.get("refresh_token"), str) and v["refresh_token"] else None
+
+
 def revoke(seat: str, name: str) -> dict:
-    """Revoke at the provider, move the stored token (and its .prev) aside, withdraw open Connect cards for NAME,
-    audit `revoked`. Returns {provider_status, moved}."""
+    """Revoke NAME (and its .prev) at the provider FIRST, with no lock held (fleet lead ruling C). Then, under a short
+    lock: on success DELETE both files and audit `revoked`; on any failure move them aside (0600,
+    .<file>.revoke-pending-<stamp>-<hex>), audit `revoke_failed` and raise TokenError revoke_failed; the sweep
+    retries (retry_pending_revokes) and deletes on success. Either way the stored NAME is gone for the seat and any
+    open Connect card for it is withdrawn. A file that changed meanwhile (a new Connect) is left alone."""
     import connect_card as cc
     if not (ss.SEAT_RE.match(seat or "") and ss.NAME_RE.match(name or "")):
         raise TokenError(400, "bad_name")
-    with ss._lock(LOCK_WAIT_S):
-        value = _load_locked(seat, name)
-        import connect_providers as cp
-        from connect_store import ConnectError
-        try:
-            provider = cp.get(value.get("provider"))
-        except ConnectError as e:
-            raise TokenError(e.status, e.code) from None
-        status, _ = _http_post()(provider.revoke_url, {"token": value["refresh_token"]})
-        fp = ss.fingerprint(value["refresh_token"].encode("utf-8"))
+    with ss._lock(LOCK_WAIT_S):                           # 1. snapshot (short)
+        kinds, _ev = _index(seat, name)
+        value = _load_locked(seat, name, kinds)
         d = ss.seat_dir(seat)
-        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S")
-        moved = []
-        for fn in (name, name + ".prev"):
+        prev = _value_of(d / f"{name}.prev")
+    targets = [(name, value)] + ([(name + ".prev", prev)] if prev and prev["refresh_token"] != value["refresh_token"]
+                                 else [])
+    statuses = {fn: _revoke_at_provider(v.get("provider"), v["refresh_token"]) for fn, v in targets}   # 2. network
+    ok = all(st == 200 for st in statuses.values())
+    done = []
+    with ss._lock(LOCK_WAIT_S):                           # 3. record (short)
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        for fn, v in targets:
             p = d / fn
-            if p.exists() and not p.is_symlink():
-                os.replace(p, d / f".{fn}.revoked-{stamp}-{_secrets.token_hex(2)}")
-                moved.append(fn)
+            now_v = _value_of(p) if p.exists() and not p.is_symlink() else None
+            if now_v is None or now_v["refresh_token"] != v["refresh_token"]:
+                continue                                   # gone, or replaced by a new Connect: not ours to touch
+            if ok:
+                p.unlink()
+            else:
+                os.replace(p, d / f".{fn}.revoke-pending-{stamp}-{_secrets.token_hex(2)}")
+            done.append(fn)
+        if ok and prev and prev["refresh_token"] == value["refresh_token"]:
+            (d / f"{name}.prev").unlink(missing_ok=True)     # a .prev copy of the same token: revoked with it
         _CACHE.pop((seat, name), None)
-        ss.audit({"event": "revoked", "seat": seat, "name": name, "fp": fp, "provider_status": status,
-                  "moved": moved})
+        ss.audit({"event": "revoked" if ok else "revoke_failed", "seat": seat, "name": name, "fp": _fp(value),
+                  "provider_status": statuses, "files": done})
     store = ss._store()
     c = store._conn()
     try:
@@ -279,4 +314,39 @@ def revoke(seat: str, name: str) -> dict:
         spec = cc.spec_of(row)
         if spec is not None and spec["name"] == name:
             store.retire(row["id"], seat, f"{name} was revoked")
-    return {"provider_status": status, "moved": moved}
+    if not ok:
+        raise TokenError(502, "revoke_failed", "the provider did not confirm the revoke: the token is kept aside "
+                         "(0600) and the sweep retries it; the seat can no longer use it")
+    return {"provider_status": statuses, "deleted": done}
+
+
+def retry_pending_revokes() -> dict:
+    """The sweep's retry of revokes the provider did not confirm: each .<file>.revoke-pending-* is POSTed again (no
+    lock held) and deleted on success (audit `revoked`, retried true), else kept (audit `revoke_failed`)."""
+    root = ss.secrets_root()
+    out = {"revoked": [], "failed": []}
+    if not ss._real_dir(root):
+        return out
+    pending = []
+    with ss._lock(LOCK_WAIT_S):
+        for d in sorted(root.iterdir()):
+            if not (ss.SEAT_RE.match(d.name) and ss._real_dir(d)):
+                continue
+            for p in sorted(d.iterdir()):
+                m = PENDING_RE.match(p.name)
+                if m and not p.is_symlink():
+                    v = _value_of(p)
+                    if v is not None:
+                        pending.append((d.name, m.group("fn"), p, v))
+    for seat, fn, p, v in pending:
+        st = _revoke_at_provider(v.get("provider"), v["refresh_token"])
+        with ss._lock(LOCK_WAIT_S):
+            name = fn[:-5] if fn.endswith(".prev") else fn
+            if st == 200:
+                p.unlink(missing_ok=True)
+                out["revoked"].append(f"{seat}/{fn}")
+            else:
+                out["failed"].append(f"{seat}/{fn}")
+            ss.audit({"event": "revoked" if st == 200 else "revoke_failed", "seat": seat, "name": name,
+                      "fp": _fp(v), "provider_status": {fn: st}, "retried": True})
+    return out

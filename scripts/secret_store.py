@@ -599,6 +599,11 @@ def sweep(store=None, now: datetime | None = None) -> dict:
         retired += connect_card.sweep(store, now)
     except Exception as e:  # noqa: BLE001 - the form sweep stands on its own
         print(f"[secret_store] connect sweep skipped: {type(e).__name__}", file=sys.stderr)
+    try:                                   # revokes the provider did not confirm are retried, deleted on success
+        import oauth_tokens
+        oauth_tokens.retry_pending_revokes()
+    except Exception as e:  # noqa: BLE001 - the form sweep stands on its own
+        print(f"[secret_store] revoke retry skipped: {type(e).__name__}", file=sys.stderr)
     root = secrets_root()
     if not _real_dir(root):                # a symlinked root is never followed, not even to delete
         return {"retired": retired, "deleted": deleted}
