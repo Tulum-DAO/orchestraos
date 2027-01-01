@@ -249,6 +249,13 @@ class Live:
                       "--reason", effect.payload["reason"]], capture_output=True, text=True, timeout=60)
             self._last_line(r, qid, "approval.py retire")
             return f"retire-{qid}"
+        if effect.kind == "note":
+            # A line on a card others still ride on (approval.py note): never a retitle, never a re-notify.
+            rid = effect.payload["request"]
+            r = _run([_sys.executable, self.cli, "note", "--id", rid, "--from", AUTHOR,
+                      "--text", effect.payload["text"]], capture_output=True, text=True, timeout=60)
+            self._last_line(r, rid, "approval.py note")
+            return f"note-{rid}"
         if effect.kind in ("offer", "remind"):
             return self._send_request(effect)
         if effect.kind == "promises":
@@ -567,6 +574,11 @@ class Live:
             qid = effect.payload["questionnaire"]
             st = self._ro(self._db(), "SELECT status FROM questionnaires WHERE id=?", (qid,))
             return f"retire-{qid}" if st == "retired" else None
+        if effect.kind == "note":
+            # approval.py appends a note to the card's summary: out once the summary carries this text.
+            rid = effect.payload["request"]
+            summary = self._ro(self._db(), "SELECT summary FROM approval_requests WHERE id=?", (rid,))
+            return f"note-{rid}" if summary and effect.payload["text"] in summary else None
         if effect.kind == "patch":
             # Reconciliation is a read of the row's evidence: confirmed only once it says this date.
             rid = self._task_row(effect.payload["cmt"])
