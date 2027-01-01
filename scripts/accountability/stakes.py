@@ -24,9 +24,9 @@ from typing import Any, Callable, Dict, Iterable, List, Optional
 from zoneinfo import ZoneInfo
 
 try:
-    from . import ledger
+    from . import ledger, wording
 except ImportError:  # run as a script
-    import ledger  # type: ignore
+    import ledger, wording  # type: ignore
 
 RELATIONSHIPS = ("client", "prospect", "partner", "team", "vendor", "personal", "other")
 # people DB tags seen 2026-12-31 -> the spec's tiers
@@ -567,7 +567,7 @@ def _contract_item(r: Dict[str, Any], ids: Dict[str, str], now: int) -> Dict[str
         offer = {"agent": r["owning_agent"], "label": r["offer"]}
     return {
         "id": r["id"],
-        "title": r["what"],
+        "title": wording.second_person(wording.absolutize(r["what"], r.get("created_at"), tz().key)[0]),
         "person_id": ids.get(ledger.person_key(r["person"] or "")),
         "person_name": r["person"],
         "company_id": None,
