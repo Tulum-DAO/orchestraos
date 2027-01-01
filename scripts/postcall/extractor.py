@@ -21,7 +21,11 @@ from postcall.extract import Extraction
 PROMPT_VERSION = "cmt-v3"
 MAX_TRANSCRIPT_CHARS = 60_000
 _OWNERS = ("shaw", "participant")
-_PREFIX = ["nice", "-n", "19", "taskset", "-c", "6,7"]  # niced and pinned, like the rest of postcall
+# Niced and pinned like the rest of postcall, with no tmux pane. Every postcall `claude -p` child reads untrusted text
+# (call transcripts, outside speakers' words): it gets NO tools, no MCP servers and no user/project settings
+# (hooks) in its own argv, whatever binary POSTCALL_CLAUDE_BIN names (#1046).
+_PREFIX = ["env", "-u", "TMUX", "-u", "TMUX_PANE", "nice", "-n", "19", "taskset", "-c", "6,7"]
+NO_TOOLS = ["--tools", "", "--strict-mcp-config", "--setting-sources", "local"]
 
 PROMPT = f"""[prompt {PROMPT_VERSION}] You extract IMMEDIATE MICRO-COMMITMENTS from this \
 conversation transcript. Capture BOTH directions:
@@ -139,7 +143,7 @@ def run(call, *, runner=None, existing=None, claude_bin=None, model=None, timeou
     """Run the extractor over one call. Never raises for CLI or output problems; returns ok=False."""
     runner = runner or subprocess.run
     prompt, truncated = build_prompt(call.transcript, existing, tuple(getattr(call, "shaw_labels", ()) or ()))
-    argv = _PREFIX + [claude_bin or os.environ.get("POSTCALL_CLAUDE_BIN", "claude"), "-p"]
+    argv = _PREFIX + [claude_bin or os.environ.get("POSTCALL_CLAUDE_BIN", "claude"), *NO_TOOLS, "-p"]
     model = model or os.environ.get("POSTCALL_EXTRACT_MODEL")
     if model:
         argv += ["--model", model]

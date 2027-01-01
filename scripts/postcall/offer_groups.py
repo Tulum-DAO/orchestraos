@@ -36,7 +36,6 @@ from postcall import effects, extractor, seats
 PROMPT_VERSION = "grp-v3"
 WINDOW_S = 7 * 86400
 DELIVERABLE_CHARS = 160
-_PREFIX = ["nice", "-n", "19", "taskset", "-c", "6,7"]
 
 
 def enabled() -> bool:
@@ -196,7 +195,8 @@ def run(new_rows, recent_rows, evidence, *, runner=None, claude_bin=None, model=
     if not new_rows:
         return []
     runner = runner or effects._run          # a CLI child keeps the sweep's lock (effects._run)
-    argv = _PREFIX + [claude_bin or os.environ.get("POSTCALL_CLAUDE_BIN", "claude"), "-p"]
+    argv = extractor._PREFIX + [claude_bin or os.environ.get("POSTCALL_CLAUDE_BIN", "claude"),
+                                *extractor.NO_TOOLS, "-p"]      # no tools: it reads call quotes (#1046)
     model = model or os.environ.get("POSTCALL_EXTRACT_MODEL")
     if model:
         argv += ["--model", model]

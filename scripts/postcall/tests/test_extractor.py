@@ -56,13 +56,16 @@ def _clean_env(monkeypatch):
 
 # --- argv / invocation -------------------------------------------------------------------------
 
+# Spelled out, not read from the module, so a weakened constant turns these tests red (#1046).
+NO_TOOLS = ["--tools", "", "--strict-mcp-config", "--setting-sources", "local"]
+
 def test_argv_is_niced_pinned_headless_and_carries_prompt_and_transcript():
     runner = _ok_runner()
     call = _call()
     extractor.run(call, runner=runner)
     argv, kw = runner.calls[0]
-    assert argv[:6] == ["nice", "-n", "19", "taskset", "-c", "6,7"]
-    assert argv[6] == "claude" and argv[7] == "-p"
+    assert argv[:11] == ["env", "-u", "TMUX", "-u", "TMUX_PANE", "nice", "-n", "19", "taskset", "-c", "6,7"]
+    assert argv[11] == "claude" and argv[12:] == NO_TOOLS + ["-p"]
     prompt = kw["input"]
     assert call.transcript in prompt
     assert extractor.PROMPT_VERSION == "cmt-v3"
@@ -82,27 +85,27 @@ def test_prompt_states_shaw_is_always_a_speaker():
 def test_claude_bin_from_param_or_env(monkeypatch):
     runner = _ok_runner()
     extractor.run(_call(), runner=runner, claude_bin="/opt/claude")
-    assert runner.calls[0][0][6] == "/opt/claude"
+    assert runner.calls[0][0][11] == "/opt/claude"
     monkeypatch.setenv("POSTCALL_CLAUDE_BIN", "/env/claude")
     extractor.run(_call(), runner=runner)
-    assert runner.calls[1][0][6] == "/env/claude"
+    assert runner.calls[1][0][11] == "/env/claude"
 
 
 def test_model_flag_absent_by_default():
     runner = _ok_runner()
     extractor.run(_call(), runner=runner)
     assert "--model" not in runner.calls[0][0]
-    assert len(runner.calls[0][0]) == 8  # prefix(6) + bin + -p; the prompt goes on stdin
+    assert len(runner.calls[0][0]) == 18  # prefix(11) + bin + no-tools(5) + -p; the prompt goes on stdin
 
 
 def test_model_flag_from_param_or_env(monkeypatch):
     runner = _ok_runner()
     extractor.run(_call(), runner=runner, model="sonnet")
     argv = runner.calls[0][0]
-    assert argv[8:10] == ["--model", "sonnet"]
+    assert argv[18:20] == ["--model", "sonnet"]
     monkeypatch.setenv("POSTCALL_EXTRACT_MODEL", "opus")
     extractor.run(_call(), runner=runner)
-    assert runner.calls[1][0][8:10] == ["--model", "opus"]
+    assert runner.calls[1][0][18:20] == ["--model", "opus"]
 
 
 def test_the_prompt_goes_on_stdin_never_in_argv():
@@ -258,3 +261,16 @@ def test_the_extractor_child_gets_no_tmux_env(monkeypatch):
     _argv, kw = runner.calls[0]
     assert "env" in kw and not [k for k in kw["env"] if k.startswith("TMUX")]
     assert kw["env"].get("PATH") == os.environ.get("PATH")
+
+
+def test_the_extractor_child_gets_no_tools_no_mcp_no_settings_and_no_pane():
+    """Its stdin carries a call transcript (outside speakers' words): the child must not be able to act,
+    whatever binary POSTCALL_CLAUDE_BIN names (#1046)."""
+    runner = _ok_runner()
+    extractor.run(_call(), runner=runner, claude_bin="/opt/any-claude")
+    argv, _kw = runner.calls[0]
+    flags = argv[argv.index("/opt/any-claude") + 1:]
+    assert flags[flags.index("--tools") + 1] == ""                  # every tool disabled
+    assert "--strict-mcp-config" in flags and flags[flags.index("--setting-sources") + 1] == "local"
+    assert flags.index("--tools") < flags.index("-p")
+    assert argv[:5] == ["env", "-u", "TMUX", "-u", "TMUX_PANE"]
