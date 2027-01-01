@@ -38,6 +38,7 @@ import {
 } from './_canonical-approvals.js';
 import { servedLink, evidenceWithoutLink, cleanSecretMenu, type CardLink } from '../lib/cardLink.js';
 import { servedJobId, servedPrepDone } from '../lib/cardJob.js';
+import { clientConnects, connectRow } from '../lib/connectCard.js';
 import { decideByText, decideByAt } from '../lib/decide-by.js';
 import { principal, installRole, type InstallRole, type Principal } from '../lib/principal.js';
 import { dismissCard, defaultDismissDeps, type DismissFields } from '../lib/approval-dismiss.js';
@@ -169,7 +170,10 @@ export function failsafeUnhydratedMultipart(row: CanonicalRow, capable: boolean)
 
 export function gateMenuRowsForClient(rows: CanonicalRow[], req: Request): CanonicalRow[] {
   const capable = clientHydratesMultipart(req);
-  return rows.map((r) => claudeAuthRow(failsafeUnhydratedMultipart(r, capable)));
+  const connects = clientConnects(req);
+  // A Connect card: the masked spec only to a client that sends the `connect` capability, a read-only notice to any
+  // other; never the expected account or the client NAME, never anything to tap (lib/connectCard.ts).
+  return rows.map((r) => connectRow(claudeAuthRow(failsafeUnhydratedMultipart(r, capable)), connects));
 }
 
 /** A sign-in card (kind 'claude_auth', scripts/auth_watch.py): nothing to tap on the web feed, it closes itself once
@@ -1053,7 +1057,7 @@ router.get('/:id/card', async (req: Request, res: Response) => {
         ids: rows.slice(0, SHORT_ID_MAX_IDS).map((r) => r.id), more: rows.length > SHORT_ID_MAX_IDS });
       return;
     }
-    res.json({ card: cardLookup(rows[0]) });
+    res.json({ card: cardLookup(rows[0], Date.now(), clientConnects(req)) });
   } catch (err: any) {
     res.status(500).json({ error: 'Failed to read the card', detail: String(err?.message || err) });
   }

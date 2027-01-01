@@ -109,6 +109,21 @@ def connect(path: Optional[str] = None):
 
 # --------------------------------------------------------------------------- pieces
 
+# The owner's own brief (gm msg_5cbd3b0b): his prep results, only-you items and owed rows that name no
+# counterpart yet (personal research, rentals) gather under one key, ranked like any person. Writers
+# keep the row's own person fields; the regrouping happens here.
+OWNER_KEY = "you"
+OWNER_DISPLAY = "You"
+
+
+def _owner_row(r: Dict[str, Any], only_you: Dict[str, int]) -> bool:
+    """An unattributed row that is his: only he can do it, someone owes it to him (until attributed), or
+    prep work came back with no card."""
+    return (bool(only_you.get(r["id"])) or r["direction"] == "owed"
+            or (r["status"] in ("delivered", "reply_offered") and not r.get("result_card_id")
+                and bool(r.get("result_ref"))))
+
+
 def _job_state(statuses: List[str], has_agent: bool) -> str:
     if "delivered" in statuses or "reply_offered" in statuses:
         return "ready"            # the work is back and waits on his look
@@ -360,7 +375,8 @@ def refresh(now: Optional[int] = None, path: Optional[str] = None, *, keys: Opti
             people: Optional[List[Dict[str, Any]]] = None, ics: Optional[str] = None,
             force: bool = False) -> Dict[str, int]:
     """Recompute briefs whose rows changed; drop briefs for people with nothing open.
-    Unattributed rows never get a brief (they wait in persons.unattributed_queue)."""
+    Unattributed rows get no person brief (they wait in persons.unattributed_queue), except the owner's own:
+    only-you items, owed rows and prep results back with no card gather on the owner brief (OWNER_KEY)."""
     now = int(now if now is not None else time.time())
     people = stakes._people_live() if people is None else people
     meetings = stakes.meetings(stakes._ics_live() if ics is None else ics, now=now)
@@ -378,6 +394,11 @@ def refresh(now: Optional[int] = None, path: Optional[str] = None, *, keys: Opti
         for r in con.execute(q):
             by_key.setdefault(r["person_key"], []).append(dict(r))
         only_you = dict(con.execute("SELECT obligation_id, only_you FROM person_row_class").fetchall())
+        for k in [k for k in by_key if persons.unattributed(k)]:
+            mine = [r for r in by_key[k] if _owner_row(r, only_you)]
+            if mine:
+                by_key.setdefault(OWNER_KEY, []).extend(mine)
+                by_key[k] = [r for r in by_key[k] if not _owner_row(r, only_you)]
         placed = {r[0] for r in con.execute("SELECT obligation_id FROM person_placement WHERE third_party=1")}
         roles = dict(con.execute("SELECT person_key, role FROM person_note").fetchall())
         ev_all: Dict[str, List[Dict[str, Any]]] = {}
@@ -408,6 +429,8 @@ def refresh(now: Optional[int] = None, path: Optional[str] = None, *, keys: Opti
                 done_7d = sum(1 for r in rows if r["status"] == "done" and r["updated_at"] >= now - DONE_WINDOW_S)
                 b = build(key, recent_rows, now=now, evidence=ev_all, only_you=only_you, meetings=meetings,
                           people_ids=ids, done_7d=done_7d, third_party=placed, role=roles.get(key))
+                if key == OWNER_KEY:
+                    b["display_name"] = OWNER_DISPLAY
                 con.execute(
                     "INSERT INTO person_brief (person_key, display_name, person_id, relationship, relationship_source,"
                     " stakes_score, next_touch_at, next_touch_kind, headline, why, jobs, only_you, owed, recent,"

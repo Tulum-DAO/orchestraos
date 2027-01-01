@@ -305,6 +305,8 @@ def _feed_row(r):
     from menu_parse import parse_menu
     import card_job
     import card_link
+    if r.get("kind") == "connect":
+        return _connect_feed_row(r, _feed_row({k: v for k, v in r.items() if k != "kind"}))
     return {"id": r["id"], "from_agent": r["from_agent"], "question": r["question"],
             "op_key": r.get("op_key"),
             "options": json.loads(r["options"]) if isinstance(r.get("options"), str) else r.get("options"),
@@ -327,6 +329,23 @@ def _feed_row(r):
             # The person-job this card belongs to and what was already done for it (card_job, contract now-tray
             # v1.6; additive, None when it has none).
             **dict(zip(("job_id", "prep_done"), card_job.row_job(r)))}
+
+
+def _connect_feed_row(r, out):
+    """A Connect card (kind 'connect') on the web feed: never the raw spec (the expected account, the domain, the
+    OAuth client NAME). menu.connect carries connect_card.served() (the masked account) and nothing is tappable; the
+    API serves it only to a client that sends the `connect` capability and a read-only notice to any other
+    (api/src/lib/connectCard.ts), as the gateway does (watch_gateway._connect_row). A row whose spec fails the
+    check is a read-only notice with no link."""
+    import connect_card
+    spec = connect_card.spec_of(r)
+    out["kind"] = "connect"
+    out["options"] = []
+    if spec is None:
+        out["menu"], out["link"] = connect_card.read_only_menu(), None
+    else:
+        out["menu"] = {"connect": connect_card.served(spec), "options": []}
+    return out
 
 
 HISTORY_LIMIT_MAX = 200   # the gateway's /history cap
