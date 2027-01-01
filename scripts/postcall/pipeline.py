@@ -1044,19 +1044,7 @@ def _apply_one(ledger, adapter, acct, reg, e, rack_id, seq):
                 # nothing is dispatched twice (issue #1027). Covered rows go back to handed; a rider no dispatch
                 # carries leaves the card, open with no card, and is decided again on its own (never handed with
                 # nothing sent).
-                free = set(_uncovered(ledger, acct, reg, riders, rid))
-                # The old grouping decisions go first: a crash before the rows are freed redoes both, never strands
-                # a freed rider under its old group.
-                state = _load_groups()
-                if [i for i in free if state.pop(i, None) is not None]:
-                    _save_groups(state)
-                for i in (oid, *riders):
-                    if (acct.get(i, path=reg) or {}).get("status") not in ("open", "offered", "declined"):
-                        continue
-                    if i in free:
-                        acct._set(i, reg, status="open", card_id=None)
-                    else:
-                        acct.mark_handed(i, path=reg)
+                _hand_or_free(acct, reg, [oid, *riders], set(_uncovered(ledger, acct, reg, riders, rid)))
                 ledger.plan(Effect(rack_id, "rack", {"request": rid, **({"seq": seq} if seq else {})}), call_id=None)
                 return
             if key is None:
@@ -1078,11 +1066,13 @@ def _apply_one(ledger, adapter, acct, reg, e, rack_id, seq):
             if not (ledger._decide(key, {**action, "obligation": oid}, rid, item, cover=cover)
                     or (ledger._commitment(key) or {}).get("decision_src") == rid):
                 raise RuntimeError(f"offer {rid}: {key} already decided elsewhere; nothing dispatched")
-            if (acct.get(oid, path=reg) or {}).get("status") in ("open", "offered", "declined"):
-                acct.mark_handed(oid, path=reg)     # a lead already closed as done stays done
-            # A Yes on a re-pushed card after an earlier Not now takes the declined riders along too.
-            for m in riders:
-                acct.mark_handed(m, path=reg)
+            # Handed: the lead (one already closed as done stays done) and the riders, declined ones too (a Yes on a
+            # re-pushed card after an earlier Not now). A row whose work changed since this dispatch was decided (a
+            # retry after a crash) is freed instead: the dispatch never carried its new work (codex #1030 r5).
+            cov = ledger.coverage()
+            moved = {i for i in (oid, *riders) if (cov.get(i) or {}).get("src") == rid
+                     and cov[i]["fp"] != _fp(acct.get(i, path=reg))}
+            _hand_or_free(acct, reg, [oid, *riders], moved)
         elif opt == 2:
             if key:
                 ledger._decide(key, {"action": "not_now"}, rid)
@@ -1100,6 +1090,22 @@ def _apply_one(ledger, adapter, acct, reg, e, rack_id, seq):
         elif opt != 2:
             return
     ledger.plan(Effect(rack_id, "rack", {"request": rid, **({"seq": seq} if seq else {})}), call_id=None)
+
+
+def _hand_or_free(acct, reg, ids, free):
+    """Each still-undecided row of `ids` (open, offered or declined) is handed, or, when in `free`, leaves its card:
+    open with no card, decided again on its own. A freed row's old grouping decision goes first, so a crash before
+    the rows are written redoes both and never strands it under its old group (codex #1030 r4)."""
+    state = _load_groups()
+    if [i for i in free if state.pop(i, None) is not None]:
+        _save_groups(state)
+    for i in ids:
+        if (acct.get(i, path=reg) or {}).get("status") not in ("open", "offered", "declined"):
+            continue
+        if i in free:
+            acct._set(i, reg, status="open", card_id=None)
+        else:
+            acct.mark_handed(i, path=reg)
 
 
 def _job_work(row, members, deliverable):

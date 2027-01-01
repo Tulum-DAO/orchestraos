@@ -250,6 +250,18 @@ def test_a_crash_after_the_decision_keeps_the_coverage_it_was_decided_with(led, 
     assert pipeline.apply_register_answers(led, world) == []
     assert led.coverage()[member]["fp"] == carried
     assert len(_dispatched(world)) == 1
+    # codex #1030 r5: the rewritten member is never handed on a dispatch that did not carry its new work; it is freed
+    # and its new work goes out on its own.
+    row = acct.get(member, path=world.register_path)
+    assert (row["status"], row["card_id"]) == ("open", None)
+    assert {r["status"] for r in _rows(world) if r["id"] != member} == {"handed"}
+    cli = FakeCli(monkeypatch, _afresh)
+    pipeline.file_register(led, world, now=NOW + 300)
+    assert cli.calls == 1 and [member] == [r["id"] for r in _new_rows(cli)]
+    world.answers[world.find(_offers(world)[-1])] = ("resumed", 1)
+    _sweep(led, world, NOW + 600)
+    first, second = _dispatched(world)
+    assert second.payload["key"].startswith(f"rework:{member}:") and second.payload["agent_work"].startswith(NEW_JOB)
 
 
 REWRITE = "Brief Rhea on who books caterers and when"
