@@ -321,3 +321,13 @@ def test_an_unreadable_card_store_never_drops_a_moot_row(led, world, monkeypatch
     for n in range(1, 3):
         pipeline.file_register(led, world, now=LATER + n * (3 * DAY + 60))
     assert acct.get(oid, path=world.register_path)["status"] == "offered"
+
+
+def test_an_owed_rows_unapplied_answer_keeps_it_on_its_card_until_applied(led, world, monkeypatch):
+    _process(led, world, _two_items(), monkeypatch)
+    pipeline.file_register(led, world, now=LATER)
+    owed = _row(world, "owed")
+    world.answers[owed["card_id"]] = ("resumed", 1)      # "Done", tapped mid-sweep: not applied yet
+    pipeline.file_register(led, world, now=LATER + 3 * DAY + 60)
+    row = acct.get(owed["id"], path=world.register_path)
+    assert (row["status"], row["card_id"]) == ("offered", owed["card_id"])
