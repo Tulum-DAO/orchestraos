@@ -333,7 +333,7 @@ def file_register(ledger, adapter, *, now=None):
             "reason": "The meeting time has passed; anything from the meeting comes from its recording.",
         }), call_id=None)
     _recover_prep(ledger, acct, reg)             # a claimed prep job is finished whatever the flags say now
-    waiting = _not_covered(ledger, acct.needing_card(path=reg, source_prefix="postcall", now=now, tz=tz))
+    waiting = _not_covered(ledger, acct, reg, acct.needing_card(path=reg, source_prefix="postcall", now=now, tz=tz))
     state, failed = None, None
     if offer_groups.enabled() and not waiting:
         _failed_batch(ledger, None)              # nothing waiting: any failure streak is over
@@ -421,7 +421,7 @@ def file_register(ledger, adapter, *, now=None):
         raise failed
 
 
-def _not_covered(ledger, waiting):
+def _not_covered(ledger, acct, reg, waiting):
     """Rows waiting for a card, less those an earlier dispatch already carries (issue #1027), whatever the flags.
     A covered row reopened by hand with the same person and work gets no card: its work is already with its
     owner. One whose work was rewritten since is no longer covered, and its old grouping decision goes with it,
@@ -436,6 +436,12 @@ def _not_covered(ledger, waiting):
             state = _load_groups() if state is None else state
             if (state.get(r["id"]) or {}).get("prep") != "claimed" and state.pop(r["id"], None) is not None:
                 _save_groups(state)
+            # Its offer still names the old work: a card asks about the work as the row says it now.
+            what = (r.get("what") or "").strip()
+            if what:
+                offer = f"want {r.get('owning_agent') or 'an agent'} to {what[:1].lower() + what[1:]}?"
+                acct._set(r["id"], reg, offer=offer)
+                r = {**r, "offer": offer}
         out.append(r)
     return out
 
@@ -1041,6 +1047,9 @@ def _apply_one(ledger, adapter, acct, reg, e, rack_id, seq):
                         acct._set(i, reg, status="open", card_id=None)
                     else:
                         acct.mark_handed(i, path=reg)
+                state = _load_groups()
+                if any(state.pop(i, None) is not None for i in list(free)):
+                    _save_groups(state)          # a freed rider's old grouping decision goes too
                 ledger.plan(Effect(rack_id, "rack", {"request": rid, **({"seq": seq} if seq else {})}), call_id=None)
                 return
             if key is None:
@@ -1228,18 +1237,22 @@ def _offer_dispatch(ledger, oid, row, rid):
     # ...decided on the first item of this row that is still undecided (a linked restatement is not).
     matched = [p for p in payloads if p.get("offer") and p["offer"] == row.get("offer")]
     ordered = matched + [p for p in payloads if p not in matched]
+    # A row a dispatch covered and whose work was rewritten since (issue #1027): never one of its recorded
+    # commitments (the old job used them, or they carry the old wording). The new work gets a fresh commitment,
+    # one per (row, work), carrying the work as the row says it now; a retry finds it again, and a second answer on
+    # the same work finds it decided.
+    base = next(((p.get("dispatch") or {}) for p in ordered if (p.get("dispatch") or {}).get("key")), None)
+    rework = f"rework:{oid}:" + hashlib.sha1((_fp(row) or "").encode()).hexdigest()[:12]
+    if base and (ledger.known(rework) or ledger.was_released(oid)):
+        if ledger.rework_commitment(rework, base["key"]) and undecided(rework):
+            return rework, {"action": "assign", "seat": work[0], "agent_work": row.get("what") or work[1],
+                            "route": work[2]}, base.get("item")
+        return None, None, None
     assign = {"action": "assign", "seat": work[0], "agent_work": work[1], "route": work[2]}
     for p in ordered:
         d = p.get("dispatch") or {}
         if d.get("key") and undecided(d["key"]):
             return d["key"], assign, d.get("item")
-    # A row a dispatch covered and whose work was rewritten since: the old job used its own commitment, so the new
-    # work gets a fresh one, one per (row, work): a second answer on the same work finds it decided (issue #1027).
-    base = next(((p.get("dispatch") or {}) for p in ordered if (p.get("dispatch") or {}).get("key")), None)
-    if base and ledger.was_released(oid):
-        key = f"rework:{oid}:" + hashlib.sha1((_fp(row) or "").encode()).hexdigest()[:12]
-        if ledger.rework_commitment(key, base["key"]) and undecided(key):
-            return key, assign, base.get("item")
     return None, None, None
 
 

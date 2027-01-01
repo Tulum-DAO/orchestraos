@@ -214,12 +214,17 @@ def test_a_yes_on_a_covered_lead_gives_an_uncovered_rider_back_never_handed_with
     card = world.find(_offers(world)[-1])
     for i in (lead, rider["id"]):
         acct.mark_offered(i, card, path=world.register_path)
+    state = pipeline._load_groups()
+    state[rider["id"]] = {"member_of": lead}                          # it rode on the lead's group (codex r2)
+    pipeline._save_groups(state)
     world.answers[card] = ("resumed", 1)
     assert pipeline.apply_register_answers(led, world) == []
     assert len(_dispatched(world)) == 1
     assert acct.get(lead, path=world.register_path)["status"] == "handed"
     back = acct.get(rider["id"], path=world.register_path)
     assert (back["status"], back["card_id"]) == ("open", None)        # decided again on its own, next sweep
+    monkeypatch.setenv("POSTCALL_OFFER_GROUPS", "1")
+    FakeCli(monkeypatch, _afresh)
     pipeline.file_register(led, world, now=NOW + 300)
     assert _offers(world)[-1].payload["obligation"] == rider["id"]
 
@@ -245,6 +250,46 @@ def test_a_crash_after_the_decision_keeps_the_coverage_it_was_decided_with(led, 
     assert pipeline.apply_register_answers(led, world) == []
     assert led.coverage()[member]["fp"] == carried
     assert len(_dispatched(world)) == 1
+
+
+REWRITE = "Brief Rhea on who books caterers and when"
+
+
+def test_a_rewritten_prep_lead_picked_as_prep_again_sends_its_new_work(led, world, monkeypatch):
+    """codex #1030 r2: the old prep decision has the same source (prep:<lead>); it is never taken for the new work."""
+    lead, members = _handed_by_prep(led, world, monkeypatch)
+
+    def again(new, recent, doc):
+        return {"groups": [{"new": new, "attach_to": "", "deliverable": NEW_JOB, "intentmagic_data": True,
+                            "agent_can_do": True, "prep": True}]}
+    FakeCli(monkeypatch, again)
+    _reopen(world, lead, what=REWRITE)
+    pipeline.file_register(led, world, now=NOW + 300)
+    pipeline.file_register(led, world, now=NOW + 600)
+    first, second = _dispatched(world)
+    assert second.payload["key"].startswith(f"rework:{lead}:") and second.payload["agent_work"].startswith(NEW_JOB)
+    assert acct.get(lead, path=world.register_path)["status"] == "handed"
+
+
+def test_with_grouping_off_a_rewritten_lead_is_asked_and_sent_as_rewritten(led, world, monkeypatch):
+    """codex #1030 r2: its recorded offer names the old work; the card and the dispatch carry the new work."""
+    lead, members = _handed_by_yes(led, world, monkeypatch)
+    monkeypatch.delenv("POSTCALL_OFFER_GROUPS")
+    _reopen(world, lead, what=REWRITE)
+    pipeline.file_register(led, world, now=NOW + 300)
+    card = _offers(world)[-1]
+    assert card.payload["obligation"] == lead and "brief rhea on who books caterers" in card.payload["question"].lower()
+    world.answers[world.find(card)] = ("resumed", 1)
+    real = acct.mark_handed
+    monkeypatch.setattr(acct, "mark_handed", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("crash")))
+    assert pipeline.apply_register_answers(led, world)                 # crash after the decision
+    monkeypatch.setattr(acct, "mark_handed", real)
+    assert pipeline.apply_register_answers(led, world) == []           # the retry finds its fresh commitment again
+    first, second = _dispatched(world)
+    assert second.payload["agent_work"] == REWRITE and DELIVERABLE not in second.payload["agent_work"]
+    assert acct.get(lead, path=world.register_path)["status"] == "handed"
+    pipeline.apply_register_answers(led, world)
+    assert len(_dispatched(world)) == 2
 
 
 def _new_rows(cli):
