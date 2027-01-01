@@ -454,9 +454,11 @@ def _canon(person_key: str, path: Optional[str] = None) -> str:
 
 def _brief_key(con, person_key: str, path: Optional[str] = None) -> str:
     """Whose brief a name opens: the spelling's own while rows still sit under it (put back by undo, the
-    alias still live), else its person's, even before the next refresh drops a just-merged brief."""
+    alias still live) and refresh still keeps a brief for it, else its person's (a just-merged spelling
+    before the next refresh, or an undone row that has since closed)."""
     raw, canon = ledger.raw_key(person_key), _canon(person_key, path)
-    if raw != canon and con.execute("SELECT 1 FROM obligations WHERE person_key=? LIMIT 1", (raw,)).fetchone():
+    if raw != canon and con.execute("SELECT 1 FROM person_brief WHERE person_key=? AND EXISTS"
+                                    " (SELECT 1 FROM obligations WHERE person_key=?)", (raw, raw)).fetchone():
         return raw
     return canon
 
