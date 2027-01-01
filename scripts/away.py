@@ -23,6 +23,7 @@ import os
 import re
 import sqlite3
 import tempfile
+import threading
 import time
 
 LEDGER = ("state", "operator-actions.jsonl")
@@ -1043,7 +1044,8 @@ def last_person_message_at(data_dir):
 #
 # One ranked list for Shaw across web, phone and watch, held here: ONE last look, ONE return window and ONE set of
 # acts (done / dismiss / snooze / less like this / accept offer), so an act on one device holds on every device.
-# Step 1 sources: away (what moved and the answers to his asks since the return opened), card (blocking cards only)
+# Step 1 sources: away (what moved and the answers to his asks since the return opened), card (the tray's card rule,
+# at most 5, the rest counted in one card_fold item)
 # and in_motion (a seat working on a turn his message or card answer opened). Meetings and obligations (step 2) and
 # learning from acts (step 3) plug into the same item model: `extra_items` takes their items, and the ordering code
 # already handles their hard rules (score_parts.rule meeting_2h / money_legal), the per-person fold and the backlog.
@@ -1070,7 +1072,8 @@ TRAY_LOCK = ("state", ".away-tray.lock")
 OPERATOR = "operator"                         # the one person today (attention's _attention_person seam)
 LOOK_REASONS = ("foreground", "tray_open", "send", "chat", "close")
 LOOK_KEEPS_RETURN = ("foreground", "tray_open")   # move last_look, never close an open return (v1.1)
-ITEM_TYPES = ("away", "meeting", "obligation", "card", "in_motion", "backlog", "person_more")
+ITEM_TYPES = ("away", "meeting", "obligation", "card", "in_motion", "backlog", "person_more", "card_fold")
+LOW_TYPES = ("card_fold", "backlog")          # always last, in this order, at score 0, and off the badge
 ACT_ACTIONS = ("done", "dismiss", "snooze", "less_like_this", "accept_offer")
 ACT_STATES = {"done": "done", "dismiss": "dismissed", "snooze": "snoozed", "less_like_this": "less_like_this",
               "accept_offer": "accepted"}
@@ -1456,9 +1459,205 @@ def promise_card_folded(row):
     return isinstance(obls, list) and any(isinstance(o, str) and o.strip() for o in obls)
 
 
-def _card_items(pending_cards, agents, now, scan, tz, gate_holds=None, hold_state_fn=None, ck=None):
-    """Blocking cards only (attention_items._blocking: an agent stopped on it), plus any whose decide-by is within
-    DECIDE_BY_WINDOW_S or past. Never a lineage card, a snoozed one, nor a promise card folded into obligations."""
+# -- the card rule (gm 12-31: the tray's own predicate, never attention_items._blocking) ----------------------------
+#
+# A pending card is its own tray item only when one of these holds (the rank order, best first):
+#   stuck         an agent waiting on you: a permission prompt, a gate hold waiting in place, a human_task that blocks
+#                 something, or a live terminal menu (origin menu_bridge, or a headless seat's held menu)
+#   decide_by     its decide-by is within DECIDE_BY_WINDOW_S, or passed less than CARD_RECENT_S ago
+#   told_you      its apr_ id (full, or the short apr_<8 hex>) is in a reply to him in the last CARD_RECENT_S, from
+#                 any seat read: its own, or the chat seat (gm) relaying another seat's card
+#   waiting_seat  younger than CARD_RECENT_S, and its seat is idle with its last turn naming it
+# Only a stuck card's why says "<seat> is waiting on you"; every other card says "<seat> will do it once you answer".
+# At most CARD_TRAY_MAX of them (ranked by rule, then newest, and served in that order); every other card is counted in
+# ONE low item, "Cards waiting (N)" (type card_fold), off the badge and after every real item. A promise card folded
+# into obligations (v1.4) is neither.
+#
+# The chat evidence (told_you, waiting_seat) lives in ONE in-process cache per seat (_card_chat), which a real tray read
+# refreshes and the fingerprint peek only reads (review #1023 r1): the two always agree, so the fingerprint never flaps
+# on a cache miss, a partial read or the hour the read's start rolls over, and a read that fails keeps the seat's last
+# evidence. A real read reuses a seat's evidence younger than CARD_CHAT_FRESH_S and reads at most CARD_READS_PER_BUILD
+# seats (the stalest first), so a tray read past the gateway's 30 s replies cache costs a few reads every few minutes,
+# not one per seat each time.
+
+CARD_TRAY_MAX = 5
+CARD_RECENT_S = 24 * 3600
+CARD_RULES = ("stuck", "decide_by", "told_you", "waiting_seat")   # best first
+CARD_SEATS_MAX = 8            # seats whose chat the card rule may read (the chat seat, then newest card first)
+CARD_READS_PER_BUILD = 4      # ...of them, at most this many per real tray read: the stalest first
+CARD_CHAT_FRESH_S = 300       # a seat's evidence this fresh is reused by a real tray read, no read
+CARD_CHAT_MAX = 256           # seats the evidence cache keeps (the oldest reads go first)
+CARD_READ_RETRY_S = 60        # a seat whose read failed is not read again for this long (it never crowds out the rest)
+CARD_INFLIGHT_MAX_S = 60      # a read marked in flight longer than this is taken as lost (reads have a 9 s budget)
+# The read's start, rounded down to the hour: the reads of one build and of the next builds inside the gateway's 30 s
+# replies cache share one key. What carries a seat's evidence from build to build is _card_chat, not that key.
+CARD_READ_STEP_S = 3600
+IDLE_STATES = ("idle", "waiting")
+CARD_FOLD_ID = "card_fold:waiting"
+APPROVALS_LIST = "/pending-approvals"   # the gateway's pending-card list (what the phone and watch draw)
+_APR = re.compile(r"\bapr_([0-9a-f]{8})(?![0-9a-f])(_[0-9A-Za-z]+)?")
+# {(data dir, seat root): {"at": epoch of the read, "told": {id: newest epoch he was told it}, "last": {ids}}}
+_card_chat = {}
+_card_chat_lock = threading.Lock()
+# Under the same lock (review #1023 r2): {(data dir, seat): read stamp} of the reads in flight, so concurrent builds
+# (web, phone and watch refetch on one tray event) never read the same stale seat twice, and {(data dir, seat): epoch}
+# before which a seat whose read failed is not read again. A read stamp is (build epoch, sequence): the order reads
+# started in, so an older read that finishes last never replaces a newer one's last turn.
+_card_inflight = {}
+_card_retry = {}
+_card_seq = [0]
+
+
+def chat_seat():
+    """The seat that talks to him for the fleet (the gateway's VOICE_BRAIN_SESSION, "gm" by default): its replies name
+    other seats' cards ("apr_1e922566 is waiting on you")."""
+    return seat_root(os.environ.get("VOICE_BRAIN_SESSION") or "gm")
+
+
+def card_short_id(cid):
+    """apr_<first 8 hex> of a card id (how seats name a card in chat), or None for any other id."""
+    m = _APR.match(str(cid or ""))
+    return f"apr_{m.group(1)}" if m else None
+
+
+def _mentions(rows):
+    """{id: newest reply epoch} of the card ids some replies name: "apr_1e922566_48290072" is a full id, a bare
+    "apr_1e922566" a short one (so a short id never matches a longer hex, and a full id only its own card)."""
+    out = {}
+    for r in rows:
+        t = epoch(r.get("ts")) or 0
+        for m in _APR.finditer(str(r.get("text") or "")):
+            n = m.group(0) if m.group(2) else f"apr_{m.group(1)}"
+            out[n] = max(out.get(n, t), t)
+    return out
+
+
+def _names(named, cid):
+    """True when `named` (ids, as _mentions spells them) names the card `cid`, by its full or its short id."""
+    return cid in named or card_short_id(cid) in named
+
+
+def card_stuck(row, kind, ctx):
+    """An agent is stopped on this card (the tray's own test; attention_items._blocking is left as it is)."""
+    import attention_items as AI
+    menu = AI._menu(row)
+    if kind == "permission":
+        gate = AI._gate_bridge(menu)
+        return gate is None or AI._gate_hold_state(gate, ctx) == "waiting"
+    if kind == "human_task":
+        return bool(row.get("blocks_what")) and row.get("feature") != "commitment"
+    if kind == "decision" and row.get("kind") == "menu" and AI._gate_bridge(menu) is None:
+        bridge = (menu or {}).get("bridge")
+        return row.get("origin") == "menu_bridge" or (isinstance(bridge, dict) and bridge.get("kind") == "headless")
+    return False
+
+
+def _seat_chat(replies_fn, seat, now):
+    """One read of a seat's chat: {"told": {id: epoch} named in his turns' replies of the last CARD_RECENT_S, "last":
+    {ids} named in its last turn}, or None when it could not be read. A partial answer is still evidence (the newest
+    items are in it).
+    The API answers at most the newest 50 replies (plus a few older turn-closing ones) of its newest 400 chat items, so
+    a mention further back in a busy day is not in one read. _card_chat_note keeps what earlier reads saw for
+    CARD_RECENT_S, so a mention read once stays found in this process after it scrolls out (a gateway restart forgets
+    it). Paging a whole day per seat would cost more reads than this rule is worth."""
+    start = (now - CARD_RECENT_S) // CARD_READ_STEP_S * CARD_READ_STEP_S
+    got = _read_replies(replies_fn, seat, start)
+    if got is None:
+        return None
+    rows = [r for r in got["replies"] if (epoch(r.get("ts")) or 0) > now - CARD_RECENT_S]
+    # A reply to him: a turn his words opened or a card answer relayed (ANSWER_OPENERS); an older API says no opener.
+    told = [r for r in rows if "opener" not in r or r.get("opener") in ANSWER_OPENERS["answer"]]
+    turns = [r.get("turn") for r in rows if isinstance(r.get("turn"), int)]
+    last = [r for r in rows if r.get("turn") == max(turns)] if turns else rows[-1:]
+    return {"told": _mentions(told), "last": set(_mentions(last))}
+
+
+def _chat_key(data_dir, seat):
+    return (os.path.realpath(str(data_dir)) if data_dir else "", seat)
+
+
+def _card_chat_note(data_dir, seat, got, now, stamp=None):
+    """Fold one read into the seat's evidence: mentions merge (the newest time per id, none older than CARD_RECENT_S),
+    the last turn is replaced, unless a read that started later (a greater `stamp`) already wrote it."""
+    k = _chat_key(data_dir, seat)
+    stamp = (now, 0) if stamp is None else stamp
+    with _card_chat_lock:
+        old = _card_chat.get(k) or {}
+        told = {n: t for n, t in (old.get("told") or {}).items() if t > now - CARD_RECENT_S}
+        for n, t in got["told"].items():
+            told[n] = max(told.get(n, t), t)
+        if old and old.get("stamp", (old["at"], 0)) > stamp:      # an older read finishing last: mentions only
+            _card_chat[k] = dict(old, told=told)
+            return
+        _card_chat[k] = {"at": now, "stamp": stamp, "told": told, "last": frozenset(got["last"])}
+        if len(_card_chat) > CARD_CHAT_MAX:
+            for kk in sorted(_card_chat, key=lambda kk: _card_chat[kk]["at"])[:len(_card_chat) - CARD_CHAT_MAX]:
+                del _card_chat[kk]
+
+
+def _card_chats(data_dir, replies_fn, wanted, now, reads):
+    """({seat: its evidence or None} for each wanted seat, {id: newest epoch} told to him by ANY seat this process read
+    in the last CARD_RECENT_S), from _card_chat. A real tray read (`reads`) first reads, through its replies_fn, the
+    CARD_READS_PER_BUILD stalest of the first CARD_SEATS_MAX wanted seats whose evidence is older than CARD_CHAT_FRESH_S
+    (never read first), skipping a seat another build is reading now and one whose read failed less than
+    CARD_READ_RETRY_S ago; a read that fails keeps the old evidence. The peek (`reads` False) only looks."""
+    if reads and replies_fn is not None:
+        first = wanted[:CARD_SEATS_MAX]
+        keys = {s: _chat_key(data_dir, s) for s in first}
+        with _card_chat_lock:               # pick and mark in flight in one step: a concurrent build picks others
+            at = {s: (_card_chat.get(keys[s]) or {}).get("at") for s in first}
+            busy = {s for s in first
+                    if keys[s] in _card_inflight and now - _card_inflight[keys[s]][0] < CARD_INFLIGHT_MAX_S}
+            stale = [s for s in first if (at[s] is None or now - at[s] >= CARD_CHAT_FRESH_S) and s not in busy
+                     and _card_retry.get(keys[s], 0) <= now]
+            stale.sort(key=lambda s: -1 if at[s] is None else at[s])    # stable: unread in wanted order, then oldest
+            picked = {}
+            for s in stale[:CARD_READS_PER_BUILD]:
+                _card_seq[0] += 1
+                picked[s] = _card_inflight[keys[s]] = (now, _card_seq[0])
+        try:
+            for s, stamp in picked.items():
+                got = _seat_chat(replies_fn, s, now)
+                if got is not None:
+                    _card_chat_note(data_dir, s, got, now, stamp)
+                    with _card_chat_lock:
+                        _card_retry.pop(keys[s], None)
+                else:
+                    with _card_chat_lock:
+                        _card_retry[keys[s]] = now + CARD_READ_RETRY_S
+                        for k in [k for k, t in _card_retry.items() if t <= now]:
+                            del _card_retry[k]
+        finally:
+            with _card_chat_lock:
+                for s, stamp in picked.items():
+                    if _card_inflight.get(keys[s]) == stamp:
+                        del _card_inflight[keys[s]]
+    root = _chat_key(data_dir, "")[0]
+    with _card_chat_lock:
+        mine = {k[1]: v for k, v in _card_chat.items() if k[0] == root}
+    told = {}
+    for ev in mine.values():
+        for n, t in ev["told"].items():
+            if t > now - CARD_RECENT_S:
+                told[n] = max(told.get(n, t), t)
+    return {s: mine.get(s) for s in wanted}, told
+
+
+def _decide_soon(due, now):
+    return due is not None and due - now <= DECIDE_BY_WINDOW_S and now - due < CARD_RECENT_S
+
+
+def _card_order(it):
+    """The cap's rank, also the served order among the admitted cards: rule (CARD_RULES), then newest, then id."""
+    return (CARD_RULES.index(it["_rule"]), -(it.get("_at") or 0), it["id"])
+
+
+def _card_items(pending_cards, agents, now, scan, tz, gate_holds=None, hold_state_fn=None, ck=None, replies_fn=None,
+                data_dir=None, card_reads=True):
+    """Every pending card the tray may hold, as items: `_rule` is the best rule that admits it (CARD_RULES), None for one
+    that only counts in the fold. Never a questionnaire, a lineage card, a snoozed one, nor a promise card folded into
+    obligations (v1.4). The cap and the fold come later (_cap_cards), after acts and scope. `card_reads` False (the
+    fingerprint peek, an act's id check): the chat evidence comes from _card_chat alone, never a read."""
     import attention_items as AI
     ck = ck or _Clock(now, tz)
     by_root = {}
@@ -1467,53 +1666,109 @@ def _card_items(pending_cards, agents, now, scan, tz, gate_holds=None, hold_stat
             by_root[a["id"]] = a.get("state")
             if a.get("tmux_session"):
                 by_root.setdefault(a["tmux_session"], a.get("state"))
-    states = dict(by_root)
-    for c in pending_cards:
-        fa = c.get("from_agent")
-        if fa and fa not in states:
-            states[fa] = by_root.get(seat_root(fa))
-    ctx = AI.Ctx(person=OPERATOR, agent_states=states, gate_holds=dict(gate_holds or {}),
+    ctx = AI.Ctx(person=OPERATOR, agent_states=dict(by_root), gate_holds=dict(gate_holds or {}),
                  hold_state_fn=hold_state_fn or (lambda _hid: None))
-    out = []
+    rows = []
     for c in pending_cards:
         kind = AI.kind_of(c)
         if kind is None or kind == "questionnaire" or is_lineage(c.get("question")) or promise_card_folded(c):
             continue
         if (epoch(c.get("snoozed_until")) or 0) > now:
             continue
-        blocks = AI._blocking(c, kind, ctx)
         due = decide_by(c.get("summary"), now, tz)
-        soon = due is not None and due - now <= DECIDE_BY_WINDOW_S
-        if not (blocks or soon):
-            continue
+        rows.append((c, kind, epoch(c.get("created_at")), due, card_stuck(c, kind, ctx)))
+    # The chats told_you / waiting_seat read: the seats of the cards no better rule admits, newest card first, behind
+    # the chat seat (it relays other seats' cards to him) while it is a live seat. Only when such a card exists.
+    want = {}
+    for c, kind, created, due, stuck in rows:
+        seat = seat_root(c.get("from_agent"))
+        if seat and not stuck and not _decide_soon(due, now):
+            want[seat] = max(want.get(seat, 0), created or 0)
+    wanted = sorted(want, key=lambda s: -want[s])
+    relay = chat_seat()
+    if wanted and any(seat_root(k) == relay for k in by_root):
+        wanted = [relay] + [s for s in wanted if s != relay]
+    chats, told = _card_chats(data_dir, replies_fn, wanted, now, card_reads) if wanted else ({}, {})
+    out = []
+    for c, kind, created, due, stuck in rows:
         seat = seat_root(c.get("from_agent")) or None
-        created = epoch(c.get("created_at"))
+        state = by_root.get(c.get("from_agent"), by_root.get(seat))
+        chat = chats.get(seat)
+        hits = []
+        if stuck:
+            hits.append("stuck")
+        if _decide_soon(due, now):
+            hits.append("decide_by")
+        if _names(told, c["id"]):
+            hits.append("told_you")
+        if (chat and created is not None and now - created < CARD_RECENT_S and state in IDLE_STATES
+                and _names(chat["last"], c["id"])):
+            hits.append("waiting_seat")
         stakes = 35 + {"high": 10, "medium": 5}.get(str(c.get("risk_level") or "").lower(), 0)
         urgency, why = 0, []
-        if blocks:
-            waited = max(0, now - (created or now))
-            urgency = 15 + min(20, int(waited // 360))           # a stuck agent climbs 1 point every 6 min
-            why.append(f"{seat or 'an agent'} is stopped on it · waiting {ck.since(created or now)}")
-        if soon:
+        waited = ck.since(created or now)
+        if "stuck" in hits:
+            urgency = 15 + min(20, int(max(0, now - (created or now)) // 360))   # a stuck agent climbs 1 point / 6 min
+            why.append(f"{seat or 'an agent'} is waiting on you · waiting {waited}")   # rule (ii) only (gm msg_6408161c)
+        if "decide_by" in hits:
             left = due - now
             urgency = max(urgency, 45 if left <= 0 else int(round(40 * (1 - left / DECIDE_BY_WINDOW_S))) + 5)
             if left > 0:
                 why.append(f"decide by · {ck.until(due)}")
             else:
                 why.append(f"overdue {_span(-left)}" if ck.today(due) else f"overdue, due {ck.at(due)}")
+        if "told_you" in hits:
+            urgency = max(urgency, 20)
+            why.append("in a reply to you")
+        if "waiting_seat" in hits:
+            urgency = max(urgency, 15)
+            why.append(f"asked {ck.ago(created)}")
+        if hits and "stuck" not in hits and seat:
+            # Never imply an idle seat is stopped (gm msg_6408161c): only a stuck card says a seat waits on you.
+            why.append(f"{seat} will do it once you answer")
+        rule = hits[0] if hits else None
         iid = f"card:{c['id']}"
-        out.append(_item("card", c["id"], title=_safe(_trim(c.get("question"), 100), scan) or "(hidden: looked like a secret)",
-                         why=" · ".join(why), stakes=stakes, urgency=urgency, at=created,
-                         due_at=due if soon else None, agent=seat, refs={"card_id": c["id"]},
-                         link={"kind": "card", "id": c["id"], "url": None},
-                         actions=[_open("Answer", f"/approvals/{c['id']}"), _act(iid, "snooze", "Later", until="1h"),
-                                  _act(iid, "dismiss", "Dismiss")]))
+        it = _item("card", c["id"], title=_safe(_trim(c.get("question"), 100), scan) or "(hidden: looked like a secret)",
+                   why=" · ".join(why), stakes=stakes, urgency=urgency, rule=rule, at=created,
+                   due_at=due if "decide_by" in hits else None, agent=seat, refs={"card_id": c["id"]},
+                   link={"kind": "card", "id": c["id"], "url": None},
+                   actions=[_open("Answer", f"/approvals/{c['id']}"), _act(iid, "snooze", "Later", until="1h"),
+                            _act(iid, "dismiss", "Dismiss")])
+        it["_rule"] = rule
+        out.append(it)
+    return out
+
+
+def _cap_cards(items, scope=None):
+    """The card cap (gm 12-31): the CARD_TRAY_MAX best admitted cards stay (_card_order), every other card goes into ONE
+    card_fold item counting them. Other items (and a card item step 2 hands in) pass through."""
+    cards = [it for it in items if it["type"] == "card" and "_rule" in it]
+    if not cards:
+        return items
+    admitted = sorted((it for it in cards if it.get("_rule")), key=_card_order)
+    keep = {it["id"] for it in admitted[:CARD_TRAY_MAX]}
+    rest = [it for it in cards if it["id"] not in keep]
+    out = [it for it in items if not (it["type"] == "card" and "_rule" in it) or it["id"] in keep]
+    if rest:
+        seats = {}
+        for it in rest:
+            seats[it.get("agent") or "other"] = seats.get(it.get("agent") or "other", 0) + 1
+        top = sorted(seats.items(), key=lambda kv: (-kv[1], kv[0]))
+        why = " · ".join(f"{s} {n}" for s, n in top[:3]) + (" · …" if len(top) > 3 else "")
+        fold = _item("card_fold", "waiting", title=f"Cards waiting ({len(rest)})", why=why, stakes=0, urgency=0,
+                     agent=scope, link={"kind": "url", "id": "approvals", "url": APPROVALS_LIST},
+                     actions=[_open("See all", APPROVALS_LIST)])
+        # card_fold {total} is the contract's field (v1.7: the clients read it); `more` mirrors it, as on person_more
+        fold["card_fold"] = {"total": len(rest)}
+        fold["more"] = {"total": len(rest)}
+        fold["new"] = any(it.get("new") for it in rest)
+        out.append(fold)
     return out
 
 
 def _moved_items(data_dir, since, now, scan, ck=None):
     """The away section's dated events since the return opened: tasks finished and messages to you (cards are their
-    own items when they block; a rotation is never work)."""
+    own items by the card rule; a rotation is never work)."""
     ck = ck or _Clock(now)
     db = _p(data_dir, ("state", "tasks.db"))
     out = []
@@ -1749,7 +2004,7 @@ def _fold_people(ranked, now, tz):
     seen, folds, out = {}, {}, []
     for it in ranked:
         pid = (it.get("person") or {}).get("id")
-        if not pid or it["type"] in ("backlog", "person_more"):
+        if not pid or it["type"] in LOW_TYPES + ("person_more",):
             out.append(it)
             continue
         seen[pid] = seen.get(pid, 0) + 1
@@ -1797,14 +2052,19 @@ def _space_types(items):
 def rank(items, now=None, tz="UTC"):
     """The served order: the away section on top (present only on a return), then the now section; each best score
     first (ties by id, so the order is stable), people folded past PERSON_MAX (v1.3), max TYPE_RUN_MAX of one type in
-    a row inside each section, and the backlog item (v1.2) always last at the lowest score."""
+    a row inside each section, and the low items always last at the lowest score: the card fold (gm 12-31), then the
+    backlog item (v1.2). The admitted cards keep the places their scores won, but fill them in the cap's rank
+    (_card_order: stuck > decide_by > told_you > waiting_seat, then newest; review #1023 r1)."""
     now = time.time() if now is None else now
-    backlog = [it for it in items if it["type"] == "backlog"][:1]
-    rest = sorted((it for it in items if it["type"] != "backlog"), key=lambda it: (-it["score"], it["id"]))
+    backlog = [next(it for it in items if it["type"] == t) for t in LOW_TYPES if any(it["type"] == t for it in items)]
+    rest = sorted((it for it in items if it["type"] not in LOW_TYPES), key=lambda it: (-it["score"], it["id"]))
     rest = _fold_people([it for it in rest if it["section"] == "away"] + [it for it in rest if it["section"] != "away"],
                         now, tz)
     out = _space_types([it for it in rest if it["section"] == "away"]) + \
         _space_types([it for it in rest if it["section"] != "away"])
+    slots = [i for i, it in enumerate(out) if it["type"] == "card" and it.get("_rule")]
+    for i, it in zip(slots, sorted((out[i] for i in slots), key=_card_order)):
+        out[i] = it
     for b in backlog:
         b["score"], b["score_parts"] = 0, dict(b.get("score_parts") or {}, rule=None)   # never raised by a hard rule
     return out + backlog
@@ -1815,8 +2075,9 @@ def _public(it):
 
 
 def _candidates(data_dir, agents, pending_cards, *, scan, now, replies_fn, tz, tz_label, write, min_away, gate_holds,
-                hold_state_fn, extra_items, unknown=None):
-    """(every item the sources give now, acts not applied, open return, last look)."""
+                hold_state_fn, extra_items, unknown=None, card_reads=True):
+    """(every item the sources give now, acts not applied, open return, last look). `card_reads` False: the card rule's
+    chat evidence comes from its cache alone (_card_items)."""
     ret, last = return_window(data_dir, now, min_away, write=write)
     since = epoch(ret["since"]) if ret else None
     ck = _Clock(now, tz, tz_label)
@@ -1825,17 +2086,18 @@ def _candidates(data_dir, agents, pending_cards, *, scan, now, replies_fn, tz, t
         items += _moved_items(data_dir, since, now, scan, ck)
         items += _down_items(data_dir, since, now, agents, ret["id"], ck)
     items += _ask_items(data_dir, agents, now, scan, replies_fn, since, ck, unknown)
-    items += _card_items(pending_cards, agents, now, scan, tz, gate_holds, hold_state_fn, ck)
+    items += _card_items(pending_cards, agents, now, scan, tz, gate_holds, hold_state_fn, ck, replies_fn, data_dir,
+                         card_reads)
     items += list(extra_items or [])          # step 2: meeting / obligation / backlog items, same shape
     return items, ret, last
 
 
 def _visible(data_dir, agents, pending_cards, *, scan, now, replies_fn, tz, write, min_away, gate_holds,
-             hold_state_fn, extra_items, tz_label=""):
+             hold_state_fn, extra_items, tz_label="", card_reads=True):
     """(every item not hidden by an act, open return, last look, acts): the tray before scope and ranking."""
     items, ret, last = _candidates(data_dir, agents, pending_cards, scan=scan, now=now, replies_fn=replies_fn, tz=tz,
                                    tz_label=tz_label, write=write, min_away=min_away, gate_holds=gate_holds,
-                                   hold_state_fn=hold_state_fn, extra_items=extra_items)
+                                   hold_state_fn=hold_state_fn, extra_items=extra_items, card_reads=card_reads)
     since = epoch(ret["since"]) if ret else None
     acts = _tray_read(data_dir, ACTS)
     ref = since if since is not None else last   # "new": since the return opened, else since the last look
@@ -1862,7 +2124,8 @@ def item_ids(data_dir, agents, pending_cards, *, scan, now=None, replies_fn=None
     unknown = []
     items, _, _ = _candidates(data_dir, agents, pending_cards, scan=scan, now=now, replies_fn=replies_fn, tz=tz,
                               tz_label="", write=False, min_away=min_away, gate_holds=gate_holds,
-                              hold_state_fn=hold_state_fn, extra_items=extra_items, unknown=unknown)
+                              hold_state_fn=hold_state_fn, extra_items=extra_items, unknown=unknown,
+                              card_reads=False)       # every card's id is present whatever rule admits it
     ids = {it["id"] for it in items}
     ids |= {f"person_more:{(it.get('person') or {}).get('id')}" for it in items if (it.get("person") or {}).get("id")}
     ids |= {f"away:reply:{seat}@*" for seat in unknown}
@@ -1876,21 +2139,24 @@ def _is_present(item_id, present):
 
 
 def tray(data_dir, agents, pending_cards, *, scan, now=None, agent=None, replies_fn=None, tz="UTC", write=True,
-         min_away=None, gate_holds=None, hold_state_fn=None, extra_items=None, tz_label=""):
+         min_away=None, gate_holds=None, hold_state_fn=None, extra_items=None, tz_label="", card_reads=True):
     """The tray object (contract v1): GET /away/tray and GET /away's `tray` key. `agent` (?agent=<seat>): that seat's
     items plus the urgent global ones (a hard rule); None is Home, fleet-wide. `write` False computes the same list
-    without opening a return (the gateway's fingerprint peek). `replies_fn` is GET /away's chat reader."""
+    without opening a return (the gateway's fingerprint peek). `replies_fn` is GET /away's chat reader. `card_reads`
+    False (the peek): the card rule reads no chat and uses the evidence the last real reads left (_card_chats)."""
     now = time.time() if now is None else now
     items, ret, last, acts = _visible(data_dir, agents, pending_cards, scan=scan, now=now, replies_fn=replies_fn, tz=tz,
                                       write=write, min_away=min_away, gate_holds=gate_holds,
-                                      hold_state_fn=hold_state_fn, extra_items=extra_items, tz_label=tz_label)
+                                      hold_state_fn=hold_state_fn, extra_items=extra_items, tz_label=tz_label,
+                                      card_reads=card_reads)
     scope = seat_root(agent) if agent else None
     if scope is not None:
         items = [it for it in items if it.get("agent") == scope or _hard(it)]
+    items = _cap_cards(items, scope)
     # A fold exists only after ranking, so its own acts (person_more "Later") apply here; its rows stay folded.
     ranked = [it for it in rank(items, now, tz) if it["type"] != "person_more" or not _hidden(acts.get(it["id"]), now)]
-    others = [it for it in ranked if it["type"] != "backlog"]
-    count = len(others) if others else len(ranked)     # the backlog counts only when it is all there is
+    others = [it for it in ranked if it["type"] not in LOW_TYPES]
+    count = len(others) if others else len(ranked)     # the low items count only when they are all there is
     hint = "minimized" if count == 0 else ("large" if ret else "small")
     return {"version": TRAY_VERSION, "now": iso(now), "last_look": None if last is None else iso(last),
             "returning": ret is not None, "return": None if ret is None else {"id": ret["id"], "since": ret["since"]},
@@ -1904,8 +2170,8 @@ def person_items(data_dir, agents, pending_cards, person_id, *, scan, now=None, 
     now = time.time() if now is None else now
     items, _, _, _ = _visible(data_dir, agents, pending_cards, scan=scan, now=now, replies_fn=replies_fn, tz=tz,
                               write=False, min_away=min_away, gate_holds=gate_holds, hold_state_fn=hold_state_fn,
-                              extra_items=extra_items, tz_label=tz_label)
-    mine = sorted((it for it in items if (it.get("person") or {}).get("id") == person_id and it["type"] != "backlog"),
+                              extra_items=extra_items, tz_label=tz_label, card_reads=False)   # cards name no person
+    mine = sorted((it for it in items if (it.get("person") or {}).get("id") == person_id and it["type"] not in LOW_TYPES),
                   key=lambda it: (-it["score"], it["id"]))
     return [_public(it) for it in mine]
 
@@ -1919,6 +2185,10 @@ def backlog_page(offset=0, limit=5, groups=None):
 
 
 def fingerprint(t):
-    """What the status stream pushes when the fleet-wide tray changes (the gateway adds changed_at)."""
+    """What the status stream pushes when the fleet-wide tray changes (the gateway adds changed_at). `card_fold` is the
+    "Cards waiting (N)" number (0 without the item): off the badge count while other items exist, but a change of it is
+    a change of the tray, so clients refetch and the title never goes stale (review #1023 r1)."""
     items = t.get("items") or []
-    return {"version": TRAY_VERSION, "top_id": items[0]["id"] if items else None, "count": int(t.get("count") or 0)}
+    fold = next((it for it in items if it.get("type") == "card_fold"), None)
+    return {"version": TRAY_VERSION, "top_id": items[0]["id"] if items else None, "count": int(t.get("count") or 0),
+            "card_fold": int(((fold or {}).get("card_fold") or {}).get("total") or 0)}   # the contract's field (v1.7)

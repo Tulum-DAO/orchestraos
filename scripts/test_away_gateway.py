@@ -23,6 +23,9 @@ def box(tmp_path, monkeypatch):
     tok = tmp_path / "gateway-token"
     tok.write_text(FLEET)
     monkeypatch.setenv("ORCHESTRA_DIR", str(data))
+    # Arm the human_task columns in the fixture: on a dev box a ~/runtime sentinel arms them, on CI nothing does, and
+    # without blocks_what a human task is never "stuck", so every card folded there (the CI red on #1023 r1-r3).
+    monkeypatch.setenv("APPROVAL_DDL_ARMED", "all")
     monkeypatch.setattr(G, "ORCH_DIR", data)
     monkeypatch.setattr(G, "TOKEN_FILE", tok)
     monkeypatch.setitem(G._agents_cache, "data", [{"id": "gm", "state": "working"}])
@@ -317,10 +320,11 @@ TRAY_READS = [("GET", "/away/tray"), ("GET", "/away/look"), ("POST", "/away/look
 
 
 def _stuck_card(agent="dev", question="Ship the tray?"):
-    """A pending approval whose agent is not working: blocking (attention_items._blocking)."""
+    """A card an agent is stopped on under the tray's card rule: a human_task that blocks something."""
     from scripts.approval_schema import ApprovalStore
     s = ApprovalStore(); s.migrate()
-    return s.create(from_agent=agent, question=question, worker_kind="pane")
+    return s.create(from_agent=agent, question=question, worker_kind="pane", kind="human_task",
+                    blocks_what="the release")
 
 
 def _read_only(box):
@@ -567,12 +571,13 @@ def test_each_sweep_notes_down_episodes_only_when_asked(box, monkeypatch):
 def test_why_lines_past_today_carry_his_zone_label(box):
     from scripts.approval_schema import ApprovalStore
     s = ApprovalStore(); s.migrate()
-    rid = s.create(from_agent="dev", question="Old question?", worker_kind="pane")
+    rid = s.create(from_agent="dev", question="Old question?", worker_kind="pane", kind="human_task",
+                   blocks_what="the release")
     con = __import__("sqlite3").connect(box["data"] / "state" / "tasks.db")
     con.execute("UPDATE approval_requests SET created_at='2020-01-06 15:00:00' WHERE id=?", (rid,))
     con.commit(); con.close()
     [it] = _call(box, "GET", "/away/tray")[1]["items"]
-    assert it["why"] == "dev is stopped on it · waiting since Mon 06 Jan 10:00 ZT"
+    assert it["why"] == "dev is waiting on you · waiting since Mon 06 Jan 10:00 ZT"
 
 
 def test_the_sweep_never_waits_on_the_tray_lock(box, monkeypatch):
@@ -619,3 +624,100 @@ def test_a_fold_dismissed_through_the_gateway_sticks_to_each_seat(box, monkeypat
     eps.append({"seat": "a4", "since": AW.iso(now - 30), "until": None})
     (box["data"] / "state" / "away-down.json").write_text(json.dumps({"episodes": eps}))
     assert [i["title"] for i in _call(box, "GET", "/away/tray")[1]["items"]] == ["a4 is down"]
+
+
+def test_a_big_pending_set_serves_at_most_five_card_items_and_one_fold(box, monkeypatch):
+    """gm 12-31: 200+ pending cards from idle seats were 200+ tray items; now at most 5 cards, the rest in ONE
+    card_fold item that the badge does not count while real items exist."""
+    from scripts.approval_schema import ApprovalStore
+    s = ApprovalStore(); s.migrate()
+    monkeypatch.setitem(G._agents_cache, "data", [{"id": f"s{n}", "state": "idle"} for n in range(6)])
+    for n in range(60):
+        s.create(from_agent=f"s{n % 6}", question=f"Plain question {n}?", worker_kind="pane")
+    for n in range(40):
+        s.create(from_agent=f"s{n % 6}", question=f"Card menu {n}?", worker_kind="node", kind="menu",
+                 op_key=f"menu-{n}", menu={"question": "Pick", "options": [{"n": "1", "label": "Yes"}]})
+    for n in range(8):
+        _stuck_card(agent=f"s{n % 6}", question=f"Blocked {n}?")
+    status, t = _call(box, "GET", "/away/tray", token="dev")
+    cards = [i for i in t["items"] if i["type"] == "card"]
+    folds = [i for i in t["items"] if i["type"] == "card_fold"]
+    assert status == 200 and len(cards) == 5 and {c["score_parts"]["rule"] for c in cards} == {"stuck"}
+    assert len(folds) == 1 and folds[0]["id"] == "card_fold:waiting" and t["items"][-1] == folds[0]
+    assert folds[0]["title"] == "Cards waiting (103)" and folds[0]["more"] == {"total": 103}
+    assert folds[0]["card_fold"] == {"total": 103}
+    assert t["count"] == 5 and G._tray_fp["fp"]["count"] == 5 and G._tray_fp["fp"]["card_fold"] == 103
+
+
+# ---- round 2 of #1023 (review r1) ----------------------------------------------------------------------------------
+
+def test_the_peek_after_a_real_read_agrees_on_a_partial_read_and_a_cold_replies_cache(box, monkeypatch):
+    """HIGH: a real tray read's card-rule evidence (here from a PARTIAL read, which the replies cache never keeps) is
+    what the peek uses; with the replies cache cold and every read missing, the peek serves the same count, top and
+    fold, changed_at does not move, and the peek reads no chat."""
+    import away as AW
+    from scripts.approval_schema import ApprovalStore
+    s = ApprovalStore(); s.migrate()
+    monkeypatch.setitem(G._agents_cache, "data", [{"id": "dev", "state": "idle"}])
+    rid = s.create(from_agent="dev", question="Pick a name?", worker_kind="pane")
+    s.create(from_agent="dev", question="Another one?", worker_kind="pane")
+    short = AW.card_short_id(rid)
+    assert short, rid
+    monkeypatch.setattr(G, "_away_replies", lambda agent, start, **_k: {
+        "ok": True, "count": 1, "partial": True,
+        "replies": [{"ts": AW.iso(__import__("time").time() - 30), "text": f"Filed {short}; waiting on it.",
+                     "turn": 3, "opener": "agent"}]})
+    status, t = _call(box, "GET", "/away/tray")
+    assert status == 200 and [i["score_parts"]["rule"] for i in t["items"] if i["type"] == "card"] == ["waiting_seat"]
+    first = dict(G._tray_fp["fp"])
+    assert (first["top_id"], first["count"], first["card_fold"]) == (f"card:{rid}", 1, 1)
+    asked = []
+    monkeypatch.setattr(G, "_away_replies", lambda agent, start, **_k: asked.append(agent))
+    G._away_replies_cache.clear()
+    G._tray_fp_refresh()
+    assert G._tray_fp["fp"] == first and asked == []
+
+
+def test_a_change_of_the_fold_number_alone_moves_the_fingerprint(box, monkeypatch):
+    """LOW: "Cards waiting (N)" is off the badge count, but its number is in the fingerprint, so clients refetch."""
+    from scripts.approval_schema import ApprovalStore
+    s = ApprovalStore(); s.migrate()
+    monkeypatch.setitem(G._agents_cache, "data", [{"id": "dev", "state": "working"}])
+    rid = _stuck_card()
+    s.create(from_agent="dev", question="Plain 1?", worker_kind="pane")
+    _call(box, "GET", "/away/tray")
+    first = dict(G._tray_fp["fp"])
+    assert (first["top_id"], first["count"], first["card_fold"]) == (f"card:{rid}", 1, 1)
+    s.create(from_agent="dev", question="Plain 2?", worker_kind="pane")
+    _call(box, "GET", "/away/tray")
+    fp = G._tray_fp["fp"]
+    assert (fp["top_id"], fp["count"], fp["card_fold"]) == (f"card:{rid}", 1, 2) and fp != first
+    assert G._tray_key(fp) != G._tray_key(first)
+
+
+def test_the_peek_never_feeds_an_older_cached_body_into_the_card_evidence(box, monkeypatch):
+    """HIGH, second layer: the peek takes replies from the cache however old; if it refreshed the card evidence from
+    them, an older whole body would undo a newer partial read and the fingerprint would flap back. It never does."""
+    import away as AW
+    import time as _time
+    from scripts.approval_schema import ApprovalStore
+    monkeypatch.setattr(AW, "CARD_CHAT_FRESH_S", 0)                  # every real read reads again
+    s = ApprovalStore(); s.migrate()
+    monkeypatch.setitem(G._agents_cache, "data", [{"id": "dev", "state": "idle"}])
+    rid = s.create(from_agent="dev", question="Pick a name?", worker_kind="pane")
+    short = AW.card_short_id(rid)
+
+    def body(text, partial):
+        return {"ok": True, "count": 1, "partial": partial,
+                "replies": [{"ts": AW.iso(_time.time() - 30), "text": text, "turn": 3, "opener": "agent"}]}
+    monkeypatch.setattr(G, "_away_replies", lambda agent, start, **_k: body(f"Filed {short}; waiting.", False))
+    first = _call(box, "GET", "/away/tray")[1]
+    assert first["items"][0]["id"] == f"card:{rid}"                  # whole read: cached, names the card
+    for k, (t, b) in list(G._away_replies_cache.items()):             # past the tray's 30 s, kept for the peek
+        G._away_replies_cache[k] = (t - 60, b)
+    monkeypatch.setattr(G, "_away_replies", lambda agent, start, **_k: body("Moved on to the docs.", True))
+    _call(box, "GET", "/away/tray")                                   # newer partial read: its last turn names nothing
+    after = dict(G._tray_fp["fp"])
+    assert (after["top_id"], after["card_fold"]) == ("card_fold:waiting", 1)   # the fold alone (it counts alone)
+    G._tray_fp_refresh()
+    assert G._tray_fp["fp"] == after

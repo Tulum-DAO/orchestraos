@@ -53,7 +53,7 @@ const ZONED = /(?:Z|[+-]\d{2}:?\d{2})$/;
 /** The Now tray's look reasons, act actions, item ids and person ids, as the gateway accepts them (scripts/away.py). */
 const LOOK_REASONS = new Set(['foreground', 'tray_open', 'send', 'chat', 'close']);
 const ACT_ACTIONS = new Set(['done', 'dismiss', 'snooze', 'less_like_this', 'accept_offer']);
-const ITEM_ID = /^(?:away|meeting|obligation|card|in_motion|backlog|person_more):[A-Za-z0-9._:@+-]{1,200}$/;
+const ITEM_ID = /^(?:away|meeting|obligation|card|in_motion|backlog|person_more|card_fold):[A-Za-z0-9._:@+-]{1,200}$/;
 const PERSON_ID = /^[A-Za-z0-9][A-Za-z0-9._:@+-]{0,127}$/;
 
 function cut(v: unknown, n: number): string | undefined {

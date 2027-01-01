@@ -148,6 +148,9 @@ test('POST /api/away/tray/act forwards item_id, action, until and reason only', 
     assert.equal((await req(deps, 'POST', '/api/away/tray/act', bad)).status, 400, JSON.stringify(bad));
   }
   assert.equal(deps.calls.length, 2);
+  // every Python ITEM_TYPES prefix passes here; the gateway answers an act on the card fold as gone (review #1023 r1)
+  await req(deps, 'POST', '/api/away/tray/act', { item_id: 'card_fold:waiting', action: 'dismiss' });
+  assert.deepEqual(JSON.parse(String(deps.calls[2].init.body)), { item_id: 'card_fold:waiting', action: 'dismiss' });
 });
 
 test('the person list and the backlog forward; their bad params never reach the gateway', async () => {
