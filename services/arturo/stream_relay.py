@@ -23,6 +23,7 @@ import os
 import re
 import threading
 import time
+import urllib.request
 from pathlib import Path
 
 from services.arturo import hume_audio, openai_live, partials_ledger, ptt_stream, voice_vendor
@@ -231,21 +232,43 @@ def _default_socket_factory(conversation_id):
 _EL_SIGNED_PREFIX = "wss://api.elevenlabs.io/v1/convai/conversation?"
 
 
+_EL_SIGNED_DEADLINE_S = 10.0
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *a, **k):   # the key header must never follow a redirect anywhere
+        return None
+
+
 def _el_signed_url(key):
     """A per-session signed URL, so the agent can require auth (platform auth on refuses a plain agent_id socket
-    even with the key header). None on any failure or a URL that is not ElevenLabs': the caller then dials the
-    plain URL + key header, which works only while the agent is open."""
+    even with the key header). The fetch never follows a redirect (the key header would go with it) and has ONE
+    overall deadline (a slow-drip reply cannot hold the call). None on any failure or a URL that is not
+    ElevenLabs': the caller then dials the plain URL + key header, which works only while the agent is open."""
     import urllib.parse
     import urllib.request
-    try:
-        req = urllib.request.Request(
-            "https://api.elevenlabs.io/v1/convai/conversation/get-signed-url?"
-            + urllib.parse.urlencode({"agent_id": EL_AGENT_ID}), headers={"xi-api-key": key})
-        with urllib.request.urlopen(req, timeout=10) as r:
-            url = json.loads(r.read().decode("utf-8")).get("signed_url")
-    except Exception as e:  # noqa: BLE001
-        log.warning(f"EL signed URL fetch failed ({type(e).__name__}); dialing the plain URL")
+    box = {}
+
+    def fetch():
+        try:
+            req = urllib.request.Request(
+                "https://api.elevenlabs.io/v1/convai/conversation/get-signed-url?"
+                + urllib.parse.urlencode({"agent_id": EL_AGENT_ID}), headers={"xi-api-key": key})
+            opener = urllib.request.build_opener(_NoRedirect)
+            with opener.open(req, timeout=_EL_SIGNED_DEADLINE_S) as r:
+                if getattr(r, "status", 200) != 200:
+                    raise OSError(f"HTTP {getattr(r, 'status', '?')}")
+                box["url"] = json.loads(r.read(65536).decode("utf-8")).get("signed_url")
+        except Exception as e:  # noqa: BLE001
+            box["err"] = type(e).__name__
+
+    t = threading.Thread(target=fetch, name="el-signed-url", daemon=True)
+    t.start()
+    t.join(_EL_SIGNED_DEADLINE_S)
+    if t.is_alive() or "err" in box:
+        log.warning(f"EL signed URL fetch failed ({box.get('err', 'deadline')}); dialing the plain URL")
         return None
+    url = box.get("url")
     if not isinstance(url, str) or not url.startswith(_EL_SIGNED_PREFIX):
         log.warning("EL signed URL not an ElevenLabs conversation URL; dialing the plain URL")
         return None
