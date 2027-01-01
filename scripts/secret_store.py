@@ -313,6 +313,8 @@ def amend_purpose(card_id: str, caller: str, purpose: str, store=None) -> None:
         name = spec["name"]
     except (KeyError, TypeError, ValueError):
         raise SecretError(409, "bad_spec", "the form's spec has no name or expiry; ask again instead")
+    if _now() > expires:
+        raise SecretError(409, "expired", "the form is past its expiry (the sweep retires it); ask again instead")
     purpose = (purpose or "").strip()
     link = spec.get("link")
     try:

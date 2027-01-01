@@ -96,7 +96,7 @@ def test_patch_summary_rewrites_both_copies_of_the_purpose_and_nothing_else(env)
     assert {k: v for k, v in spec.items() if k != "purpose"} == {k: v for k, v in before.items() if k != "purpose"}
     for col in ("status", "question", "from_agent", "op_key", "kind", "feature", "notified_at"):
         assert row.get(col) == row0.get(col), col
-    assert STALE not in json.dumps(row)
+    assert STALE not in row["summary"] and STALE not in json.dumps(json.loads(row["menu"]), ensure_ascii=False)
 
 
 @pytest.mark.parametrize("caller", [SEAT, f"{SEAT}-g17", "gm", "gm-g12"])
@@ -194,6 +194,38 @@ def test_a_form_reshaped_between_the_read_and_the_write_is_left_alone(env, monke
     assert e.value.code == "changed"
     monkeypatch.undo()
     assert _spec(env, rid)["purpose"] == "someone else's words"
+
+
+def test_the_amended_summary_is_what_request_writes_for_that_purpose(env):
+    """Byte for byte, against a form asked with the new purpose at the same moment (and with no purpose)."""
+    from datetime import datetime, timezone
+    t = datetime.now(timezone.utc).replace(microsecond=0)
+    for new in (FIXED, ""):
+        a = ss.request(SEAT, "CODE_A", "code", "Paste the code", STALE, store=env["store"], now=t)
+        ss.amend_purpose(a, SEAT, new, store=env["store"])
+        b = ss.request(SEAT, "CODE_B", "code", "Paste the code", new, store=env["store"], now=t)
+        got, want = env["store"].get(a), env["store"].get(b)
+        assert got["summary"].replace("CODE_A", "CODE_B") == want["summary"]
+        assert _spec(env, a)["purpose"] == _spec(env, b)["purpose"] == new
+        env["store"].retire(a, SEAT, "test")
+        env["store"].retire(b, SEAT, "test")
+
+
+def test_the_cli_refuses_a_seat_outside_the_circle(env):
+    rid = _form(env)
+    r = _patch(env, rid, "other-seat", "--summary", FIXED)
+    assert r.returncode == 4 and "not_author" in r.stderr
+    assert _spec(env, rid)["purpose"] == STALE
+
+
+def test_a_form_past_its_expiry_is_not_amended(env):
+    from datetime import datetime, timedelta, timezone
+    rid = ss.request(SEAT, "OLD_CODE", "code", "Paste the code", STALE, store=env["store"],
+                     now=datetime.now(timezone.utc) - timedelta(hours=25))
+    with pytest.raises(ss.SecretError) as e:
+        ss.amend_purpose(rid, SEAT, FIXED, store=env["store"])
+    assert e.value.code == "expired"
+    assert _spec(env, rid)["purpose"] == STALE
 
 
 def test_a_human_task_patch_is_unchanged(env):
