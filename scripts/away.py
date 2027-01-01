@@ -899,6 +899,18 @@ def _cards_part(data_dir, start, pending_cards, agent, scan):
             "_cards_answered": sum(1 for c in every if c["state"] == "answered")}
 
 
+def _you(text):
+    """A seat's own words on a tray row, with the owner named in the second person ("your", "you"), as the contract
+    items are (accountability.wording, OWNER_NAMES). Unchanged when the module or OWNER_NAMES is absent, or it fails."""
+    if not text:
+        return text
+    try:
+        from accountability import wording    # scripts/ is on sys.path, as the gateway imports accountability.*
+        return wording.second_person(text)
+    except Exception:   # noqa: BLE001 — wording is a nicety: never lose the row over it
+        return text
+
+
 def _safe_cards(cards, scan):
     for c in cards:
         c["title"] = _safe(c["title"], scan) or "(hidden: looked like a secret)"
@@ -1813,7 +1825,7 @@ def _moved_items(data_dir, since, now, scan, ck=None):
         who = seat_root(r.get("assigned_to")) or None
         iid = f"away:task:{r['id']}"
         out.append(_item("away", f"task:{r['id']}", section="away",
-                         title=_safe("Done: " + _trim(r.get("title"), 100), scan) or "Done: (hidden: looked like a secret)",
+                         title=_safe("Done: " + _you(_trim(r.get("title"), 100)), scan) or "Done: (hidden: looked like a secret)",
                          why=f"finished work · {ck.ago(t)}", stakes=25, urgency=15, at=t, agent=who,
                          progress={"state": "ready", "line": "done", "at": iso(t)},
                          link={"kind": "url", "id": str(r["id"]), "url": f"/tasks/{r['id']}"},
@@ -1826,7 +1838,7 @@ def _moved_items(data_dir, since, now, scan, ck=None):
         who = seat_root(r.get("from_agent")) or None
         iid = f"away:msg:{r['id']}"
         out.append(_item("away", f"msg:{r['id']}", section="away",
-                         title=_safe(f"{who}: {_trim(r.get('subject'), 100)}", scan) or f"{who}: (hidden: looked like a secret)",
+                         title=_safe(f"{who}: {_you(_trim(r.get('subject'), 100))}", scan) or f"{who}: (hidden: looked like a secret)",
                          why=f"message to you · {ck.ago(t)}", stakes=30, urgency=15, at=t, agent=who,
                          refs={"msg_id": str(r["id"])}, link={"kind": "chat", "id": who, "url": None},
                          actions=[_open("Open chat", f"/chat/{who}"), _act(iid, "dismiss", "Dismiss")]))
@@ -1987,7 +1999,7 @@ def _ask_items(data_dir, agents, now, scan, replies_fn, since, ck=None, unknown=
                 t = epoch(r.get("ts"))
                 src = f"reply:{seat}@{int(t)}"
                 out.append(_item("away", src, section="away",
-                                 title=_safe(one_line(r.get("text")), scan) or "(hidden: looked like a secret)",
+                                 title=_you(_safe(one_line(r.get("text")), scan)) or "(hidden: looked like a secret)",
                                  why=f"answer to your ask · {ck.ago(t)}", stakes=40, urgency=20, boosts=15,
                                  at=t, agent=seat, progress={"state": "ready", "line": "answered", "at": iso(t)},
                                  link={"kind": "chat", "id": seat, "url": None},
@@ -2002,7 +2014,7 @@ def _ask_items(data_dir, agents, now, scan, replies_fn, since, ck=None, unknown=
         out.append(_item("in_motion", src, title=f"{seat} is working on your ask",
                          why=f"working on your ask · {ck.since(ask_at)}", stakes=20, urgency=10, boosts=10,
                          at=at, agent=seat,
-                         progress={"state": "working", "line": _safe(_trim(line, ONE_LINE), scan) or "working on it",
+                         progress={"state": "working", "line": _you(_safe(_trim(line, ONE_LINE), scan)) or "working on it",
                                    "at": iso(at)},
                          link={"kind": "chat", "id": seat, "url": None},
                          actions=[_open("Open chat", f"/chat/{seat}"), _act(f"in_motion:{src}", "dismiss", "Dismiss")]))

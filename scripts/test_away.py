@@ -1825,6 +1825,42 @@ def test_the_answer_to_his_ask_that_landed_while_away_is_an_away_item(data):
     assert it["why"].startswith("answer to your ask · ") and it["score_parts"]["boosts"] == 15 and it["new"]
 
 
+
+def test_a_reply_row_names_the_owner_in_the_second_person(data, monkeypatch):
+    """Away reply rows and the in-motion line carry a seat's own words: they read "your"/"you", never the owner's name,
+    as the contract items do (accountability.wording, OWNER_NAMES; gm msg_7b044c74)."""
+    monkeypatch.setenv("OWNER_NAMES", "Pat Owner,Pat")
+    _person_ask(data, NOW - 4 * 3600)
+    A.record_look(data, "close", now=NOW - 3 * 3600, min_away=AWAY)
+    rows = [{"ts": _iso(NOW - 3500), "text": "Pat's invoice is sent; Pat can check it", "turn": 3, "opener": "person"}]
+    [it] = _tray(data, [{"id": "dev", "state": "idle"}], replies_fn=_replies_fn(rows))["items"]
+    assert it["title"] == "Your invoice is sent; you can check it"
+    monkeypatch.delenv("OWNER_NAMES")
+    [it] = _tray(data, [{"id": "dev", "state": "idle"}], replies_fn=_replies_fn(rows))["items"]
+    assert it["title"] == "Pat's invoice is sent; Pat can check it"      # no OWNER_NAMES: unchanged
+
+
+def test_done_task_and_message_rows_name_the_owner_in_the_second_person(data, monkeypatch):
+    """A done task's title and a seat's message subject are seat words too (review r1 M). The secret fallback is kept."""
+    monkeypatch.setenv("OWNER_NAMES", "Pat Owner,Pat")
+    A.record_look(data, "close", now=NOW - 3 * 3600, min_away=AWAY)
+    _done_task(data, "t1", NOW - 3600, title="send Pat's invoice")
+    con = sqlite3.connect(data / "state" / "tasks.db")
+    con.execute("INSERT INTO messages VALUES ('m1','dev-g3','operator','Pat can review the draft',?)", (_iso(NOW - 1800),))
+    con.commit(); con.close()
+    titles = {i["id"]: i["title"] for i in _tray(data)["items"]}
+    assert titles["away:task:t1"] == "Done: send your invoice"
+    assert titles["away:msg:m1"] == "dev: You can review the draft"
+
+
+def test_the_in_motion_line_names_the_owner_in_the_second_person(data, monkeypatch):
+    monkeypatch.setenv("OWNER_NAMES", "Pat Owner,Pat")
+    _person_ask(data, NOW - 360)
+    [it] = _tray(data, [{"id": "dev", "state": "working", "activity": "Drafting Pat's reply"}],
+                 replies_fn=lambda a, s: None)["items"]
+    assert it["progress"]["line"] == "Drafting your reply"
+
+
 # -- ordering --
 
 def _it(iid, score, *, type_=None, person=None, rule=None, section="now", agent=None):
