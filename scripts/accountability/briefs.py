@@ -85,6 +85,9 @@ def only_you_rule(what: str) -> bool:
 def connect(path: Optional[str] = None):
     con = stakes.connect(path)
     con.executescript(SCHEMA)
+    if "priority" not in {r[1] for r in con.execute("PRAGMA table_info(stakes)")}:
+        # a human-ranked stakes hint (e.g. gm's email sweep "waiting on Shaw, ranked by stakes"); 0 = none
+        ledger._add_column(con, "stakes", "priority", "INTEGER NOT NULL DEFAULT 0")
     have = {r[1] for r in con.execute("PRAGMA table_info(obligations)")}
     for col in ("job_id", "job_deliverable"):   # postcall-dev writes these when it groups rows into one job
         if col not in have:
@@ -127,9 +130,10 @@ def _when(due: Optional[int], now: int, source: Optional[str] = None) -> Optiona
 
 def _score(r: Dict[str, Any], now: int) -> float:
     """The row's stakes x urgency (stakes._rank_key); a stale row (due long gone, no fresh signal) counts
-    a third: it belongs in the "Old backlog", not in the headline."""
+    a third: it belongs in the "Old backlog", not in the headline. A human-ranked priority adds on top."""
     s = float(-stakes._rank_key(r, now)[0])
-    return s / 3 if stakes.is_stale(r, now) else s
+    s = s / 3 if stakes.is_stale(r, now) else s
+    return s + 6 * (r.get("priority") or 0)   # a human ranking outranks any inferred urgency
 
 
 STATE_BONUS = {"ready": 4, "prep": 3, "needs_you": 1, "needs_owner": 0, "parked": -100}
@@ -257,7 +261,7 @@ def _why(rel: str, row: Dict[str, Any], evidence: Dict[str, List[Dict[str, Any]]
         d = datetime.fromtimestamp(e["ts"], stakes.tz())
         place = _kind(e["source"])
         verb = {"promised": "you promised", "asked": "they asked", "owed": "they owe you"}[row["direction"]]
-        src = f"{verb} in a {d.strftime('%b %-d')} message" if place == "message" else \
+        src = f"{verb} in a {d.strftime('%b %-d')} {place}" if place in ("message", "email") else \
             f"{verb} on the {d.strftime('%b %-d')} call" if place == "call" else f"{verb} ({d.strftime('%b %-d')})"
     return " · ".join(x for x in (rel, when or "no date", src) if x)
 
@@ -268,7 +272,8 @@ def _title_key(key: str) -> str:
 
 def _kind(source: str) -> str:
     s = source or ""
-    return "call" if s.startswith("postcall") else "message" if s.startswith("intake") else "update"
+    return ("call" if s.startswith("postcall") else "message" if s.startswith("intake")
+            else "email" if s.startswith("email") else "update")
 
 
 def _clip(text: str, tail: str) -> str:
@@ -344,7 +349,7 @@ def refresh(now: Optional[int] = None, path: Optional[str] = None, *, keys: Opti
         q = ("SELECT o.id, o.person, o.person_key, o.what, o.direction, o.kind, o.owning_agent, o.offer, o.status,"
              " o.job_id, o.job_deliverable,"
              " o.card_id, o.result_card_id, o.result_ref, o.created_at, o.updated_at, s.relationship,"
-             " s.relationship_source, s.money_amount, s.blocked, s.due_at, s.due_source, s.due_why,"
+             " s.relationship_source, s.money_amount, s.blocked, s.due_at, s.due_source, s.due_why, s.priority,"
              " COALESCE(s.fyi,0) AS fyi FROM obligations o LEFT JOIN stakes s ON s.obligation_id=o.id")
         by_key: Dict[str, List[Dict[str, Any]]] = {}
         for r in con.execute(q):
