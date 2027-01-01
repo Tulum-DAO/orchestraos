@@ -181,16 +181,26 @@ def test_a_write_in_answer_changes_nothing(led, world, monkeypatch):
     assert [e for e in world.sent if e.kind in ("dispatch", "rack")] == []
 
 
-def test_an_overdue_owed_row_gets_one_reminder_and_done_closes_it(led, world, monkeypatch):
+def planted_reminder(led, world, oid, *, mark=True, at=NOW + 30 * 86400):
+    """An owed row's reminder card filed before gm msg_d65b9593 (no reminder card since): confirmed in the
+    ledger, and (mark) the row offered on it as the sweep left it."""
+    eff = effects.Effect(f"remind:{oid}", "remind", {"obligation": oid, "question": "still open: x",
+                                                      "summary": "s", "options": ["Done", "Still open", "Drop it"]})
+    led.plan(eff, call_id=None)
+    led.run_pending(world)
+    if mark:
+        acct.mark_offered(oid, world.find(eff), path=world.register_path)
+        acct.mark_reminded(oid, at, path=world.register_path)
+    return eff
+
+
+def test_done_on_an_old_reminder_card_closes_its_owed_row(led, world, monkeypatch):
     _process(led, world, _two_items(), monkeypatch)
     later = NOW + 30 * 86400
-    pipeline.file_register(led, world, now=later)
-    pipeline.file_register(led, world, now=later)
-    reminders = [e for e in world.sent if e.kind == "remind"]
     owed = next(r for r in acct.open_obligations(path=world.register_path) if r["direction"] == "owed")
-    assert [e.payload["obligation"] for e in reminders].count(owed["id"]) == 1
-    rem = next(e for e in reminders if e.payload["obligation"] == owed["id"])
-    assert rem.payload["question"].startswith("Overdue: Dana Reyes owes you")
+    rem = planted_reminder(led, world, owed["id"])
+    pipeline.file_register(led, world, now=later)
+    assert [e.kind for e in world.sent].count("remind") == 1          # only the old one: never a new reminder card
     world.answers[world.find(rem)] = ("resumed", 1)
     pipeline.apply_register_answers(led, world)
     assert acct.get(owed["id"], path=world.register_path)["status"] == "done"
@@ -308,12 +318,8 @@ def test_a_re_transcribed_call_keeps_one_row(led, world, monkeypatch):
 def test_a_done_on_a_reminder_is_not_undone_by_a_late_mark(led, world, monkeypatch):
     _process(led, world, _two_items(), monkeypatch)
     later = NOW + 30 * 86400
-    real = acct.mark_offered
-    monkeypatch.setattr(acct, "mark_offered", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("crash")))
-    with pytest.raises(RuntimeError):
-        pipeline.file_register(led, world, now=later)
-    monkeypatch.setattr(acct, "mark_offered", real)
-    rem = next(e for e in world.sent if e.kind == "remind")
+    owed = next(r for r in acct.open_obligations(path=world.register_path) if r["direction"] == "owed")
+    rem = planted_reminder(led, world, owed["id"], mark=False)     # the crash came between confirm and mark
     world.answers[world.find(rem)] = ("resumed", 1)
     pipeline.apply_register_answers(led, world)
     pipeline.file_register(led, world, now=later)
@@ -360,8 +366,7 @@ def test_a_re_transcribed_call_never_re_reminds_an_owed_row_marked_done(led, wor
                         action_type="document_send", text="Dana sends the signed contract", timeframe="tomorrow")]
     _process(led, world, owed, monkeypatch)
     later = NOW + 30 * 86400
-    pipeline.file_register(led, world, now=later)
-    rem = next(e for e in world.sent if e.kind == "remind")
+    rem = planted_reminder(led, world, _rows(world)[0]["id"])
     world.answers[world.find(rem)] = ("resumed", 1)
     pipeline.apply_register_answers(led, world)
     moved = [dict(owed[0], quote="I will get you the signed contract tomorrow.", counterpart="Dana")]

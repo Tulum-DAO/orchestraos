@@ -8,7 +8,7 @@ import os
 import re
 import time
 
-from . import calendar_ics, card, deadlines, dedupe, extract, offer_groups, participants, seats, sources
+from . import calendar_ics, card, deadlines, dedupe, extract, nudge, offer_groups, participants, seats, sources
 from .effects import Effect
 from .ledger import MAX_CALL_ATTEMPTS, _parse as ledger_parse
 
@@ -361,10 +361,9 @@ def file_register(ledger, adapter, *, now=None):
         if _close_finished_chase(ledger, adapter, acct, reg, row, now):
             continue
         if row["card_id"] is None:
-            # An owed row's first overdue reminder IS its one card (register rule 4c).
-            ev = acct.evidence(row["id"], path=reg)
-            c = _with_recording_links(card_shape.reminder_card(row, ev, decide_by=_decide_by(row, now, tz), tz=tz), ev)
-            ledger.plan(Effect(f"remind:{row['id']}", "remind", {**c, "obligation": row["id"]}), call_id=None)
+            # No reminder card (gm msg_d65b9593): an overdue owed row is the "they owe you" line on the person's
+            # brief, with a nudge drafted for him to send if he wants. A failed draft is retried next sweep.
+            _draft_nudge(acct, reg, row, now)
             continue
         _remind_quietly(ledger, adapter, acct, reg, row, now, tz)
     _drop_answered_repushes(ledger)
@@ -1208,7 +1207,8 @@ def _remind_quietly(ledger, adapter, acct, reg, row, now, tz):
         acct.mark_reminded(oid, now, path=reg)      # a rider past its date but still inside its interval holds it
         return
     if row["status"] == "offered" and row["direction"] == "owed":
-        acct._set(oid, reg, status="open", card_id=None, by_when=None)
+        acct._set(oid, reg, status="open", card_id=None)     # no card ever again: the brief line, date kept
+        _draft_nudge(acct, reg, row, now)
         reason = "Tracked on the person's brief."
     elif row["status"] == "offered" and not row["last_reminded_at"]:
         acct.mark_reminded(oid, now, path=reg)     # first overdue sighting: he still gets the interval to answer
@@ -1244,6 +1244,13 @@ def _in_grace(r, now):
     from accountability import ledger as acct
     return r["status"] == "offered" and (not r.get("last_reminded_at")
                                          or r["last_reminded_at"] > now - acct.REMINDER_EVERY_S)
+
+
+def _draft_nudge(acct, reg, row, now):
+    """Draft the row's nudge (nudge.py) and stamp the reminder once there is a draft or no tries are left."""
+    if nudge.ensure_draft(acct, reg, row, now) is not None \
+            or (nudge.get(acct, reg, row["id"]) or {}).get("attempts", 0) >= nudge.MAX_ATTEMPTS:
+        acct.mark_reminded(row["id"], now, path=reg)
 
 
 def _retire_once(ledger, eid, cid, reason):

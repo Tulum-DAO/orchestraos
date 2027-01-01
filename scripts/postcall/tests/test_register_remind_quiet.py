@@ -3,16 +3,25 @@
 A row on a card that other live rows still ride on gets one "Still open: <what>" note on that card (no
 retitle, no notify). An offer he never took is moot once its date passes: the card retires quietly and the
 row drops. A declined row is his own move: an only-you tracking line on the person's brief, and its card
-retires if it is still pending. An owed row keeps its one first reminder card; at its next reminder that card
-retires quietly and the row becomes a tracking line ("they owe you" on the person's brief: open, no card, no
-by-when). All data is synthetic."""
+retires if it is still pending. An owed row gets no reminder card (gm msg_d65b9593): one filed before that retires quietly at its next reminder,
+and the row stays the "they owe you" line on the person's brief (open, no card, date kept) with a nudge draft.
+All data is synthetic."""
 import sqlite3
 
 from accountability import ledger as acct
-from postcall import pipeline
+from postcall import nudge, pipeline
 
 from .test_register_repush import DAY, LATER, clock  # noqa: F401
-from .test_register_switch import NOW, _offered, _process, _two_items, led, register_mode, world  # noqa: F401
+from .test_register_switch import (NOW, _offered, _process, _two_items, led, planted_reminder,  # noqa: F401
+                                   register_mode, world)
+
+
+def _carded_owed(led, world, monkeypatch):
+    """The owed row on a reminder card filed before gm msg_d65b9593, reminded at LATER."""
+    _process(led, world, _two_items(), monkeypatch)
+    oid = _row(world, "owed")["id"]
+    planted_reminder(led, world, oid, at=LATER)
+    return acct.get(oid, path=world.register_path)
 
 
 def _kinds(world, kind):
@@ -90,20 +99,17 @@ def test_a_declined_row_whose_card_is_still_pending_retires_it(led, world, monke
 
 def test_an_owed_rows_reminder_card_retires_at_its_next_reminder_and_the_row_stays_tracked(led, world,
                                                                                            monkeypatch):
-    _process(led, world, _two_items(), monkeypatch)
-    pipeline.file_register(led, world, now=LATER)
-    owed = _row(world, "owed")
-    (rem,) = [e for e in _kinds(world, "remind") if e.payload["obligation"] == owed["id"]]
-    card = world.find(rem)
-    assert owed["card_id"] == card
+    owed = _carded_owed(led, world, monkeypatch)
+    card = owed["card_id"]
     for n in range(1, 5):
         pipeline.file_register(led, world, now=LATER + n * (3 * DAY + 60))
     assert _kinds(world, "repush") == []
-    assert len(_kinds(world, "remind")) == 1                    # never a second reminder card
+    assert len(_kinds(world, "remind")) == 1                    # the old card only: never a second one
     (ret,) = [e for e in _kinds(world, "retire") if e.payload["questionnaire"] == card]
     assert ret.payload["reason"] == "Tracked on the person's brief."
     row = acct.get(owed["id"], path=world.register_path)
-    assert (row["status"], row["card_id"], row["by_when"]) == ("open", None, None)
+    assert (row["status"], row["card_id"]) == ("open", None) and row["by_when"] == owed["by_when"]
+    assert nudge.get(acct, world.register_path, owed["id"])["text"]          # a draft is ready on the brief line
 
 
 def test_an_overdue_row_on_a_card_others_ride_gets_one_still_open_note(led, world, monkeypatch):
@@ -176,9 +182,7 @@ def test_a_write_in_left_for_a_person_keeps_its_row(led, world, monkeypatch):
 
 
 def test_a_failed_retire_never_puts_the_freed_owed_row_back_on_its_card(led, world, monkeypatch):
-    _process(led, world, _two_items(), monkeypatch)
-    pipeline.file_register(led, world, now=LATER)
-    owed = _row(world, "owed")
+    owed = _carded_owed(led, world, monkeypatch)
     real = world.send
 
     def send(effect):
@@ -188,7 +192,8 @@ def test_a_failed_retire_never_puts_the_freed_owed_row_back_on_its_card(led, wor
     monkeypatch.setattr(world, "send", send)
     pipeline.file_register(led, world, now=LATER + 3 * DAY + 60)
     row = acct.get(owed["id"], path=world.register_path)
-    assert (row["status"], row["card_id"], row["by_when"]) == ("open", None, None)
+    assert (row["status"], row["card_id"]) == ("open", None) and row["by_when"] == owed["by_when"]
+    assert nudge.get(acct, world.register_path, owed["id"])["text"]          # a draft is ready on the brief line
 
 
 def test_a_repush_still_open_in_the_ledger_never_goes_out(led, world, monkeypatch):
@@ -219,9 +224,7 @@ def test_a_card_gets_one_retire_when_one_row_drops_and_another_closes_as_finishe
 
 
 def test_an_owed_row_he_declined_is_never_reopened(led, world, monkeypatch):
-    _process(led, world, _two_items(), monkeypatch)
-    pipeline.file_register(led, world, now=LATER)
-    owed = _row(world, "owed")
+    owed = _carded_owed(led, world, monkeypatch)
     acct.mark_declined(owed["id"], path=world.register_path)
     pipeline.file_register(led, world, now=LATER + 3 * DAY + 60)
     row = acct.get(owed["id"], path=world.register_path)
@@ -281,9 +284,7 @@ def test_a_rider_still_inside_its_own_interval_keeps_the_card_out(led, world, mo
 
 
 def test_a_freed_owed_row_seen_again_with_a_date_gets_no_second_reminder_card(led, world, monkeypatch):
-    _process(led, world, _two_items(), monkeypatch)
-    pipeline.file_register(led, world, now=LATER)
-    owed = _row(world, "owed")
+    owed = _carded_owed(led, world, monkeypatch)
     pipeline.file_register(led, world, now=LATER + 3 * DAY + 60)
     acct._set(owed["id"], world.register_path, by_when="2026-12-01")      # a later sighting set a date again
     for n in range(2, 5):
@@ -324,9 +325,7 @@ def test_an_unreadable_card_store_never_drops_a_moot_row(led, world, monkeypatch
 
 
 def test_an_owed_rows_unapplied_answer_keeps_it_on_its_card_until_applied(led, world, monkeypatch):
-    _process(led, world, _two_items(), monkeypatch)
-    pipeline.file_register(led, world, now=LATER)
-    owed = _row(world, "owed")
+    owed = _carded_owed(led, world, monkeypatch)
     world.answers[owed["card_id"]] = ("resumed", 1)      # "Done", tapped mid-sweep: not applied yet
     pipeline.file_register(led, world, now=LATER + 3 * DAY + 60)
     row = acct.get(owed["id"], path=world.register_path)
