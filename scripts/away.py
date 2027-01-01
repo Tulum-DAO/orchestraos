@@ -1723,6 +1723,8 @@ def _cap_cards(items, scope=None):
         fold = _item("card_fold", "waiting", title=f"Cards waiting ({len(rest)})", why=why, stakes=0, urgency=0,
                      agent=scope, link={"kind": "url", "id": "approvals", "url": APPROVALS_LIST},
                      actions=[_open("See all", APPROVALS_LIST)])
+        # card_fold {total} is the contract's field (v1.7: the clients read it); `more` mirrors it, as on person_more
+        fold["card_fold"] = {"total": len(rest)}
         fold["more"] = {"total": len(rest)}
         fold["new"] = any(it.get("new") for it in rest)
         out.append(fold)

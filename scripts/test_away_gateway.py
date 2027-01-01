@@ -642,6 +642,7 @@ def test_a_big_pending_set_serves_at_most_five_card_items_and_one_fold(box, monk
     assert status == 200 and len(cards) == 5 and {c["score_parts"]["rule"] for c in cards} == {"stuck"}
     assert len(folds) == 1 and folds[0]["id"] == "card_fold:waiting" and t["items"][-1] == folds[0]
     assert folds[0]["title"] == "Cards waiting (103)" and folds[0]["more"] == {"total": 103}
+    assert folds[0]["card_fold"] == {"total": 103}
     assert t["count"] == 5 and G._tray_fp["fp"]["count"] == 5 and G._tray_fp["fp"]["card_fold"] == 103
 
 

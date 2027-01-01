@@ -1611,6 +1611,7 @@ def test_the_fold_counts_every_other_card_never_a_promise_card_folded_into_oblig
     t = _tray(data, [{"id": "busy", "state": "working"}], plain + [promise, q, lineage], now=C_NOW)
     fold = _fold(t)
     assert _rules(t) == {} and fold["more"] == {"total": 7} and fold["title"] == "Cards waiting (7)"
+    assert fold["card_fold"] == {"total": 7}                  # the contract's field (v1.7), what the clients decode
     assert "card:apr_p1" not in _ids(t) and fold["why"] == "busy 7"
 
 
