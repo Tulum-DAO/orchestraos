@@ -1,10 +1,10 @@
-"""One offer per real deliverable (gm msg_9041d3bd, Shaw 2026-12-31: "All of these are the same fucking
-offer. Also, none of them actually encapsulate the task.").
+"""One offer per real deliverable (gm msg_9041d3bd, 2026-12-31: four cards for one job, none of which named
+the job itself).
 
 Before any offer card is filed, the rows waiting for one go through ONE headless `claude -p` pass with
 the promises of the last 7 days as context. The pass decides, per waiting row:
-  - it restates a recent promise (same person, same piece of work, e.g. the 12-31 call repeating the
-    12-30 one): attach it to that row, no new card;
+  - it restates a recent promise (same person, same piece of work, e.g. a later call repeating an
+    earlier one): attach it to that row, no new card;
   - it is part of the same deliverable as other waiting rows for the same person (pull the list,
     filter it, rank it, write the note = one job): one group, one card;
   - only Shaw can do it (pay someone, a call, a meeting, a decision): no offer at all.
@@ -63,9 +63,9 @@ For each group write:
 - deliverable: what Shaw promised, end to end, in his own terms, starting with a verb and naming the \
 person: what it is, what it contains, and for what. At most {DELIVERABLE_CHARS} characters. Never a \
 sub-step and never an internal artefact ("draft an internal note", "write a checklist"). Example: \
-"Build Peter's free-trial lead pack: executive-coaching and retreat buyers, founders and CEOs, ranked \
-top prospects".
-- ready_by: when it is due, as a short phrase from what was said ("before your next call with Peter", \
+"Build Dana's trial lead pack: catering and event buyers, owners and founders, ranked top \
+prospects".
+- ready_by: when it is due, as a short phrase from what was said ("before your next call with Dana", \
 "tomorrow morning"), or "".
 - intentmagic_data: true when the work is building audiences, intent data, lead or prospect lists, or \
 other IntentMagic product or data work.
@@ -101,7 +101,7 @@ def _first(name: str) -> str:
 
 
 def _same_person(a: Dict, b: Dict) -> bool:
-    """Same person key, or the same first name (spelling variants of a surname: "Llopis" / "Yopis")."""
+    """Same person key, or the same first name (a surname heard two ways)."""
     if (a.get("person_key") or "") and a.get("person_key") == b.get("person_key"):
         return True
     return bool(_first(a.get("person"))) and _first(a.get("person")) == _first(b.get("person"))

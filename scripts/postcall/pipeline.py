@@ -459,7 +459,7 @@ _RECENT_STATUSES = ("offered", "handed", "delivered", "reply_offered")
 
 def _group_owner(g, rows):
     """Who a Yes hands the whole job to: pm-intentmagic for IntentMagic data work; else the client's own
-    seat the row already names (pm-glenn for Glenn); else postcall-dev, never a bare "gm" (gm msg_9041d3bd)."""
+    seat the row already names; else postcall-dev, never a bare "gm" (gm msg_9041d3bd)."""
     if g.intentmagic_data and seats.is_live("pm-intentmagic"):
         return "pm-intentmagic"
     for i in g.new:
@@ -503,7 +503,7 @@ def _group_offers(acct, reg, waiting, now):
         else:
             lead, members, owner = g.new[0], g.new[1:], _group_owner(g, rows)
             work = g.deliverable[:1].lower() + g.deliverable[1:]
-            due = f" {g.ready_by}" if g.ready_by else ""
+            due = f" {g.ready_by}" if g.ready_by and g.ready_by.casefold() not in work.casefold() else ""
             acct._set(lead, reg, offer=f"want {owner} to {work}{due}?", owning_agent=owner)
             for m in members:
                 acct._set(m, reg, owning_agent=owner)

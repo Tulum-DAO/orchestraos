@@ -13,13 +13,13 @@ from postcall import effects, ledger, offer_groups, pipeline
 from . import _calls
 
 NOW = 1796200000    # 2026-12-02, mid-morning local: outside quiet hours
-WHO = "Peter Lane"
+WHO = "Rhea Vance"
 PULL = "I'll pull the intent lists and filter for founders and CEOs."
 RANK = "Then I'll send you the top people most worth your time."
 TRIAL = "You can have a month of the data for free to test it."
-LEADS = "I'll put together lead lists of people looking for executive coaching."
+LEADS = "I'll put together lead lists of people looking for catering."
 PAY = "I'll pay you back the seven fifty this week."
-DELIVERABLE = "Build Peter's free-trial lead pack: executive-coaching buyers, founders and CEOs, ranked top prospects"
+DELIVERABLE = "Build Rhea's free-trial lead pack: catering buyers, founders and CEOs, ranked top prospects"
 
 
 class World(effects.Recorder):
@@ -73,16 +73,16 @@ def _item(quote, work, **kw):
     return _calls.item(quote, counterpart=WHO, agent_takeable=True, agent_work=work, **kw)
 
 
-PETER = [_item(PULL, "pull the intent lists filtered to founder and CEO titles", deliverable="intent lists",
+RHEA = [_item(PULL, "pull the intent lists filtered to founder and CEO titles", deliverable="intent lists",
                text="Pull the intent lists and filter for founders and CEOs"),
          _item(RANK, "draft a ranked top-prospects shortlist", deliverable="shortlist",
-               text="Send Peter the top people most worth his time"),
+               text="Send Rhea the top people most worth his time"),
          _item(TRIAL, "draft an internal note defining the free trial scope", deliverable="trial note",
-               text="Give Peter a month of intent data free to test"),
-         _item(LEADS, "draft a prospect lead list of executive-coaching buyers", deliverable="lead list",
-               text="Put together executive-coaching lead lists for Peter")]
-RESTATED = _item("Like I said, I'll get you those coaching buyer lists.", "draft a lead list",
-                 deliverable="buyer lists", text="Get Peter the coaching buyer lists")
+               text="Give Rhea a month of intent data free to test"),
+         _item(LEADS, "draft a prospect lead list of catering buyers", deliverable="lead list",
+               text="Put together catering lead lists for Rhea")]
+RESTATED = _item("Like I said, I'll get you those catering buyer lists.", "draft a lead list",
+                 deliverable="buyer lists", text="Get Rhea the catering buyer lists")
 
 
 def _process(led, world, items, monkeypatch, **kw):
@@ -97,18 +97,18 @@ def _rows(world):
 
 def _one_job(new, recent, doc):
     return {"groups": [{"new": new, "attach_to": "", "deliverable": DELIVERABLE,
-                        "ready_by": "before your next call with Peter", "intentmagic_data": True,
+                        "ready_by": "before your next call with Rhea", "intentmagic_data": True,
                         "agent_can_do": True}]}
 
 
 def test_four_parts_of_one_job_get_one_card_naming_the_job_and_its_owner(led, world, monkeypatch):
     cli = FakeCli(monkeypatch, _one_job)
-    _process(led, world, PETER, monkeypatch)
+    _process(led, world, RHEA, monkeypatch)
     pipeline.file_register(led, world, now=NOW)
     offers = [e for e in world.sent if e.kind == "offer"]
     assert len(offers) == 1 and cli.calls == 1
     q, body = offers[0].payload["question"], offers[0].payload["summary"]
-    assert q == f"{WHO}: want pm-intentmagic to {DELIVERABLE[:1].lower() + DELIVERABLE[1:]} before your next call with Peter?"
+    assert q == f"{WHO}: want pm-intentmagic to {DELIVERABLE[:1].lower() + DELIVERABLE[1:]} before your next call with Rhea?"
     assert "Yes hands it to pm-intentmagic" in body and "hands it to gm" not in body
     rows = _rows(world)
     assert len(rows) == 4
@@ -120,7 +120,7 @@ def test_four_parts_of_one_job_get_one_card_naming_the_job_and_its_owner(led, wo
 
 def test_yes_hands_the_whole_job_once_and_every_promise_on_the_card(led, world, monkeypatch):
     FakeCli(monkeypatch, _one_job)
-    _process(led, world, PETER, monkeypatch)
+    _process(led, world, RHEA, monkeypatch)
     pipeline.file_register(led, world, now=NOW)
     offer = next(e for e in world.sent if e.kind == "offer")
     world.answers[world.find(offer)] = ("resumed", 1)
@@ -137,7 +137,7 @@ def test_yes_hands_the_whole_job_once_and_every_promise_on_the_card(led, world, 
 
 def test_not_now_declines_every_promise_on_the_card(led, world, monkeypatch):
     FakeCli(monkeypatch, _one_job)
-    _process(led, world, PETER, monkeypatch)
+    _process(led, world, RHEA, monkeypatch)
     pipeline.file_register(led, world, now=NOW)
     offer = next(e for e in world.sent if e.kind == "offer")
     world.answers[world.find(offer)] = ("resumed", 2)
@@ -149,8 +149,8 @@ def test_not_now_declines_every_promise_on_the_card(led, world, monkeypatch):
 
 def test_a_promise_only_the_owner_can_keep_gets_no_offer(led, world, monkeypatch):
     cli = FakeCli(monkeypatch, lambda new, recent, doc: {"groups": [
-        {"new": new, "deliverable": "Pay Peter back", "agent_can_do": False}]})
-    _process(led, world, [_item(PAY, "draft a payment reminder", text="Pay Peter back the seven fifty")], monkeypatch)
+        {"new": new, "deliverable": "Pay Rhea back", "agent_can_do": False}]})
+    _process(led, world, [_item(PAY, "draft a payment reminder", text="Pay Rhea back the seven fifty")], monkeypatch)
     pipeline.file_register(led, world, now=NOW)
     pipeline.file_register(led, world, now=NOW)
     assert [e for e in world.sent if e.kind == "offer"] == [] and cli.calls == 1
@@ -160,7 +160,7 @@ def test_a_promise_only_the_owner_can_keep_gets_no_offer(led, world, monkeypatch
 
 def test_a_restatement_of_work_already_handed_gets_no_card(led, world, monkeypatch):
     FakeCli(monkeypatch, _one_job)
-    _process(led, world, PETER[:1], monkeypatch)
+    _process(led, world, RHEA[:1], monkeypatch)
     pipeline.file_register(led, world, now=NOW)
     first = next(e for e in world.sent if e.kind == "offer")
     world.answers[world.find(first)] = ("resumed", 1)
@@ -180,7 +180,7 @@ def test_a_restatement_of_work_already_handed_gets_no_card(led, world, monkeypat
 
 def test_a_restatement_of_an_open_offer_rides_on_that_card(led, world, monkeypatch):
     FakeCli(monkeypatch, _one_job)
-    _process(led, world, PETER[:1], monkeypatch)
+    _process(led, world, RHEA[:1], monkeypatch)
     pipeline.file_register(led, world, now=NOW)
     first = next(e for e in world.sent if e.kind == "offer")
     lead = first.payload["obligation"]
@@ -197,7 +197,7 @@ def test_a_restatement_of_an_open_offer_rides_on_that_card(led, world, monkeypat
 
 def test_a_failed_pass_offers_nothing_new_and_the_next_sweep_retries(led, world, monkeypatch):
     FakeCli(monkeypatch, lambda new, recent, doc: None)
-    _process(led, world, PETER, monkeypatch)
+    _process(led, world, RHEA, monkeypatch)
     with pytest.raises(pipeline.GroupingFailed):
         pipeline.file_register(led, world, now=NOW)
     assert [e for e in world.sent if e.kind == "offer"] == []  # never one card per row as a fallback
@@ -209,7 +209,7 @@ def test_a_failed_pass_offers_nothing_new_and_the_next_sweep_retries(led, world,
 
 def test_a_group_card_is_re_pushed_once_not_once_per_promise(led, world, monkeypatch):
     FakeCli(monkeypatch, _one_job)
-    _process(led, world, PETER, monkeypatch)
+    _process(led, world, RHEA, monkeypatch)
     pipeline.file_register(led, world, now=NOW)
     for later in (NOW + 86400, NOW + 86400 + 300):         # overdue since Friday: the card comes back
         pipeline.file_register(led, world, now=later)
@@ -217,8 +217,8 @@ def test_a_group_card_is_re_pushed_once_not_once_per_promise(led, world, monkeyp
 
 
 def test_the_model_cannot_drop_invent_or_mix_people():
-    rows = [{"id": "a", "person": "Peter Lane", "person_key": "peter lane", "what": "x"},
-            {"id": "b", "person": "Peter Lane", "person_key": "peter lane", "what": "y"},
+    rows = [{"id": "a", "person": "Rhea Vance", "person_key": "rhea vance", "what": "x"},
+            {"id": "b", "person": "Rhea Vance", "person_key": "rhea vance", "what": "y"},
             {"id": "c", "person": "Dana Reyes", "person_key": "dana reyes", "what": "z"}]
     recent = [{"id": "r", "person": "Dana Reyes", "person_key": "dana reyes", "what": "w"}]
     groups = offer_groups.validate({"groups": [
@@ -234,15 +234,15 @@ def test_the_model_cannot_drop_invent_or_mix_people():
 
 
 def test_spelling_variants_of_one_person_may_share_a_group():
-    rows = [{"id": "a", "person": "Glenn Llopis", "person_key": "glenn llopis"},
-            {"id": "b", "person": "Glenn Yopis", "person_key": "glenn yopis"}]
-    (g,) = offer_groups.validate({"groups": [{"new": ["a", "b"], "deliverable": "Finish Glenn's profiles"}]}, rows, [])
+    rows = [{"id": "a", "person": "Marco Bellini", "person_key": "marco bellini"},
+            {"id": "b", "person": "Marco Belini", "person_key": "marco belini"}]
+    (g,) = offer_groups.validate({"groups": [{"new": ["a", "b"], "deliverable": "Finish Marco's profiles"}]}, rows, [])
     assert g.new == ["a", "b"]
 
 
 def test_off_by_default_keeps_one_offer_per_row(led, world, monkeypatch):
     monkeypatch.delenv("POSTCALL_OFFER_GROUPS")
-    _process(led, world, PETER, monkeypatch)
+    _process(led, world, RHEA, monkeypatch)
     pipeline.file_register(led, world, now=NOW)
     assert [e.kind for e in world.sent].count("offer") == 4
 
@@ -254,7 +254,16 @@ def test_the_promises_go_on_stdin_never_argv(monkeypatch):
         seen["argv"], seen["input"] = argv, kw["input"]
         return subprocess.CompletedProcess(argv, 0, '{"groups":[]}', "")
 
-    rows = [{"id": "a", "person": WHO, "what": "Send Peter the secret-sauce list", "status": "open"}]
+    rows = [{"id": "a", "person": WHO, "what": "Send Rhea the secret-sauce list", "status": "open"}]
     offer_groups.run(rows, [], {"a": [{"excerpt": '"' + LEADS + '"', "label": "Call: Sync"}]}, runner=runner)
     assert "secret-sauce" in seen["input"] and LEADS in seen["input"]
     assert not any("secret-sauce" in a or "executive" in a for a in seen["argv"])
+
+
+def test_a_due_phrase_already_in_the_deliverable_is_not_repeated(led, world, monkeypatch):
+    FakeCli(monkeypatch, lambda new, recent, doc: {"groups": [{"new": new, "agent_can_do": True,
+        "deliverable": "Research the chamber members before the January 16 gala", "ready_by": "before the January 16 gala"}]})
+    _process(led, world, RHEA[:1], monkeypatch)
+    pipeline.file_register(led, world, now=NOW)
+    (offer,) = [e for e in world.sent if e.kind == "offer"]
+    assert offer.payload["question"].count("January 16 gala") == 1
