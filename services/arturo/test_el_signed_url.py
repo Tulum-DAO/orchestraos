@@ -19,8 +19,14 @@ SIGNED = "wss://api.elevenlabs.io/v1/convai/conversation?agent_id=a&conversation
 
 
 class FakeWs:
+    status = 101
+
     def __init__(self):
         self.sent = []
+        self.closed = False
+
+    def getstatus(self):
+        return self.status
 
     def send(self, p):
         self.sent.append(p)
@@ -32,7 +38,7 @@ class FakeWs:
         return ""
 
     def close(self):
-        pass
+        self.closed = True
 
 
 def _run(monkeypatch, fetch):
@@ -143,3 +149,22 @@ def test_a_worker_that_cannot_start_falls_back(monkeypatch):
     dialed, _ = _run(monkeypatch, lambda: Resp(json.dumps({"signed_url": SIGNED}).encode()))
     assert dialed["url"] != SIGNED
     assert sem.acquire(blocking=False) and sem.acquire(blocking=False)   # the slot was given back
+
+
+
+def test_a_redirect_reply_on_the_dial_is_closed_and_raised_never_a_hanging_socket(monkeypatch):
+    """codex r3: redirect_limit=0 still returns a 'connected' socket on a 30x; only a 101 upgrade is a session."""
+    import pytest
+    made = []
+
+    def fake_create_connection(url, header=None, timeout=None, **kw):
+        ws = FakeWs()
+        ws.status = 302
+        made.append(ws)
+        return ws
+    monkeypatch.setitem(sys.modules, "websocket", types.SimpleNamespace(create_connection=fake_create_connection))
+    monkeypatch.setattr(sr, "_el_api_key", lambda: "k")
+    monkeypatch.setattr(sr, "_el_signed_url", lambda key: SIGNED)
+    with pytest.raises(Exception) as e:
+        sr._default_socket_factory("cid-1")
+    assert "302" in str(e.value) and made[0].closed

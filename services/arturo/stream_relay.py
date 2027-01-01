@@ -229,6 +229,12 @@ def _default_socket_factory(conversation_id):
     url, header = ((signed, {}) if signed else
                    (f"wss://api.elevenlabs.io/v1/convai/conversation?agent_id={EL_AGENT_ID}", {"xi-api-key": key}))
     ws = websocket.create_connection(url, header=header, timeout=30, redirect_limit=0)
+    status = ws.getstatus() if hasattr(ws, "getstatus") else 101
+    if status != 101:                    # a 30x with redirects off still "connects": only an upgrade is a session
+        try:
+            ws.close()
+        finally:
+            raise ConnectionError(f"el socket handshake status {status} (not an upgrade)")
     ws.settimeout(None)   # same latent read-timeout class as hume (EL's ~20s pings mask it)
     return _el_sock(ws)
 
