@@ -503,11 +503,11 @@ class Ledger:
             return {r[0]: {"fp": r[1], "src": r[2], "lead": r[3]} for r in c.execute(
                 "SELECT obligation_id, fp, decision_src, lead FROM coverage WHERE released_at IS NULL")}
 
-    def was_released(self, oid):
-        """The row was covered by a dispatch and its work rewritten since (its coverage released)."""
+    def coverage_row(self, oid):
+        """The row's coverage whether or not it was released: {fp, src, released} or None."""
         with self._conn() as c:
-            return c.execute("SELECT 1 FROM coverage WHERE obligation_id=? AND released_at IS NOT NULL",
-                             (oid,)).fetchone() is not None
+            r = c.execute("SELECT fp, decision_src, released_at FROM coverage WHERE obligation_id=?", (oid,)).fetchone()
+        return {"fp": r[0], "src": r[1], "released": r[2] is not None} if r else None
 
     def rework_commitment(self, key, base_key):
         """A fresh commitment for a covered row's rewritten work (issue #1027): the old job used the row's own, so

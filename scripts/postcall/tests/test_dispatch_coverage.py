@@ -292,6 +292,67 @@ def test_with_grouping_off_a_rewritten_lead_is_asked_and_sent_as_rewritten(led, 
     assert len(_dispatched(world)) == 2
 
 
+def test_every_freed_rider_loses_its_old_group(led, world, monkeypatch):
+    """codex #1030 r3: two uncovered riders on a covered lead's card both leave the old group."""
+    lead, members = _handed_by_yes(led, world, monkeypatch)
+    monkeypatch.delenv("POSTCALL_OFFER_GROUPS")
+    _reopen(world, lead)
+    extra = [_item("And I'll map the wedding planners in the area too.", "draft a list of local wedding planners",
+                   deliverable="planner list", text="Map the wedding planners near Rhea"),
+             _item("I'll also list the venues that book caterers.", "draft a list of venues that book caterers",
+                   deliverable="venue list", text="List the venues near Rhea that book caterers")]
+    _process(led, world, extra, monkeypatch, call_id="pocket:c2", content_hash="h2")
+    riders = [r["id"] for r in _rows(world) if r["what"] in {e["commitment_text"] for e in extra}]
+    row = acct.get(lead, path=world.register_path)
+    c = card_shape.offer_card(row, acct.evidence(lead, path=world.register_path), decide_by="soon", tz="UTC")
+    led.plan(Effect(f"offer:{lead}:late", "offer", {**c, "obligation": lead}), call_id=None)
+    led.run_pending(world)
+    card = world.find(_offers(world)[-1])
+    state = pipeline._load_groups()
+    for i in (lead, *riders):
+        acct.mark_offered(i, card, path=world.register_path)
+    for i in riders:
+        state[i] = {"member_of": lead}
+    pipeline._save_groups(state)
+    world.answers[card] = ("resumed", 1)
+    assert pipeline.apply_register_answers(led, world) == []
+    assert not set(riders) & set(pipeline._load_groups())
+
+
+def test_a_crash_between_undoing_the_old_decision_and_the_release_is_redone(led, world, monkeypatch):
+    """codex #1030 r3: the release commits last, so a retry still sees the row covered and cleans up again."""
+    lead, members = _handed_by_yes(led, world, monkeypatch)
+    member = members[0]
+    _reopen(world, member, what=REWRITE)
+    real = led.release_coverage
+    monkeypatch.setattr(led, "release_coverage", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("crash")))
+    state = pipeline._load_groups()
+    with pytest.raises(RuntimeError):
+        pipeline.file_register(led, world, now=NOW + 300)
+    pipeline._save_groups(state)                                      # the state file write was lost in the crash
+    monkeypatch.setattr(led, "release_coverage", real)
+    cli = FakeCli(monkeypatch, _afresh)
+    pipeline.file_register(led, world, now=NOW + 600)
+    assert cli.calls == 1 and [member] == [r["id"] for r in _new_rows(cli)]
+    assert _offers(world)[-1].payload["obligation"] == member
+
+
+def test_a_covered_row_rewritten_on_its_own_pending_card_sends_the_new_work(led, world, monkeypatch):
+    """codex #1030 r3: still offered on its own card when another dispatch covered it, then rewritten: the Yes
+    on its own card sends the rewritten work on a fresh commitment, never its recorded one."""
+    monkeypatch.delenv("POSTCALL_OFFER_GROUPS")
+    _process(led, world, RHEA[:1], monkeypatch)
+    pipeline.file_register(led, world, now=NOW)
+    (own,) = _offers(world)
+    oid = own.payload["obligation"]
+    led.cover({oid: pipeline._fp(acct.get(oid, path=world.register_path))}, "apr_other_group", "obl_other")
+    acct._set(oid, world.register_path, what=REWRITE)
+    world.answers[world.find(own)] = ("resumed", 1)
+    assert pipeline.apply_register_answers(led, world) == []
+    (d,) = _dispatched(world)
+    assert d.payload["key"].startswith(f"rework:{oid}:") and d.payload["agent_work"] == REWRITE
+
+
 def _new_rows(cli):
     import json
     return json.loads(cli.prompts[-1].split("PROMISES:\n", 1)[1])["new"]
