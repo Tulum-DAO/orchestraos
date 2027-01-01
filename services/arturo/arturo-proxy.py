@@ -526,7 +526,13 @@ def _resolve_or_create(non_system, page="", origin="local", conv_id=""):
     # `conv_id` is stamped on the journal (on match-if-missing AND on create) → the exact client↔
     # server keying the finalize merge uses.
     from services.arturo.call_journal import find_matching_call, _atomic_write, is_probe_call
-    if is_probe_call(conv_id):
+    _canon = conv_id                 # ElevenLabs' callback carries ITS id (or none): the relay maps it to ours
+    try:
+        if _STREAM_RELAY is not None:
+            _canon = (_STREAM_RELAY.resolve(conv_id) if conv_id else _STREAM_RELAY.sole_live()) or conv_id
+    except Exception:
+        _canon = conv_id
+    if is_probe_call(conv_id) or is_probe_call(_canon):
         return None                  # a tagged test claim is never journaled: no notice, no call card, no /away anchor
     has_assistant = any(m.get("role") == "assistant" and m.get("content") for m in non_system)
     if not has_assistant:

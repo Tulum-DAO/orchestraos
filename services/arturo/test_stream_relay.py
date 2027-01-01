@@ -552,3 +552,21 @@ def test_a_probe_call_is_never_finalized_nor_bound_to_a_thread(monkeypatch, tmp_
         assert bound == [] and injected == []
     finally:
         mod._STREAM_RELAY.shutdown()
+
+
+def test_a_probe_reached_through_a_vendor_alias_or_the_sole_live_fallback_gets_no_journal(monkeypatch, tmp_path):
+    # codex r2 on #1060: ElevenLabs' callback carries ITS conversation id (or none); the relay maps it to ours only
+    # later, so the probe check must run on the resolved id too.
+    monkeypatch.setenv("ARTURO_STREAM_RELAY", "1")
+    mod = _load_proxy()
+    monkeypatch.setattr(mod, "VOICE_CALLS_DIR", tmp_path)
+    monkeypatch.setattr(mod, "ARTURO_STATE", tmp_path)
+    monkeypatch.setattr(mod._STREAM_RELAY, "resolve", lambda c: "test-alias-probe" if c == "el-conv-123" else None)
+    monkeypatch.setattr(mod._STREAM_RELAY, "sole_live", lambda: "test-alias-probe")
+    non_system = [{"role": "user", "content": "hey there arturo"}, {"role": "assistant", "content": "hi"}]
+    try:
+        for cid in ("el-conv-123", ""):
+            assert mod._resolve_or_create(non_system, page="voice", origin="funnel", conv_id=cid) is None
+        assert list(tmp_path.glob("*.json")) == []
+    finally:
+        mod._STREAM_RELAY.shutdown()
