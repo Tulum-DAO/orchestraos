@@ -9,6 +9,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 HERE = Path(__file__).resolve().parent
 ENTRY = HERE.parent / "card_reply_guard.py"
 
@@ -216,3 +218,36 @@ def test_no_card_reference_never_reads_the_transcript(tmp_path):
     assert m.run({"session_id": "s1", "last_assistant_message": "Tests pass; pushed.",
                   "transcript_path": "/nonexistent"}, env=_env(d, tmp_path)) is None
     assert calls == []
+
+
+# ---- the Now tray's words for cards are not one decision (#1044; the tripwire's false positives) ----------------
+
+@pytest.mark.parametrize("reply", [
+    "The tray shows Cards waiting (120) under the person rows.",
+    "Cards waiting 120 now, down from 138.",
+    "Cards waiting (126) is off the badge.",
+    "The card tray now shows one row per person.",
+    "Answering follows the card rule.",
+    "It's in the queue after the card links and the per-agent calls fix.",
+    "Pending cards went from 138 to 126 after the fold.",
+    "The Glenn person card is pending under his row.",
+    "The person row's card is pending under his name.",
+    "The card feed is waiting on the next refresh.",
+    "The card fold is pending until the tray rebuilds.",
+    "Pending cards dropped to 108 after the fold.",
+])
+def test_tray_words_for_cards_are_not_flagged(tmp_path, reply):
+    assert _run(tmp_path, reply) is None
+    assert _logged(tmp_path) == []
+
+
+@pytest.mark.parametrize("reply", [
+    "Your card is still waiting on your phone.",
+    "You have 3 cards waiting for you.",
+    "The approval card is pending.",
+    "The card went to your phone.",
+    "Your card went to the Approvals tab.",
+])
+def test_a_real_card_reference_is_still_flagged(tmp_path, reply):
+    assert _run(tmp_path, reply) is None
+    assert len(_logged(tmp_path)) == 1

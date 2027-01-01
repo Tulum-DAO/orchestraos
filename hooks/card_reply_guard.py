@@ -62,7 +62,14 @@ OTHER_CARD = re.compile(
     r"\b(?:sd|micro\s*sd|memory|credit|debit|payment|gift|sim|business|index|tarot|playing|graphics|video|sound|"
     r"report|score|id|key|wild|red|yellow|flash|smart|network|capture)\s+cards?\b"
     r"|\bcards?\s+(?:edge|layout|grid|component|heights?|styles?|stack|deck|reader|slot)\b"
-    r"|\b(?:ToolCard|CardChip|card\s+chip|card\s+component|cards?\s+on\s+the\s+account)\b",
+    r"|\b(?:ToolCard|CardChip|card\s+chip|card\s+component|cards?\s+on\s+the\s+account)\b"
+    # the Now tray's own words for cards as a count or a feature, not one decision (gm msg_d69b9a96; the tripwire's
+    # false positives): "Cards waiting (120)", "the card tray", "the card rule", "cards went from 138 to 126",
+    # "the person card" / "a person row"
+    r"|\bcards?\s+waiting\s*\(?\s*\d+"
+    r"|\bcards?[\s-]+(?:tray|rule|links?|fold|feed|list|count|row|chip)s?\b"
+    r"|\bcards?\s+(?:went|go|goes|dropped|drops|rose|rises|fell|falls)\s+(?:(?:down|up)\s+)?(?:from|to)\s+\d"
+    r"|\bperson\s+(?:cards?|rows?)\b",
     re.I)
 # A reply about another kind of card altogether (a memory card being copied, a payment card) or about building the
 # card UI: no sentence in it is about a decision waiting on the operator, whatever its wording.
