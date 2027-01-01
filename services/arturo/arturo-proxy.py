@@ -622,6 +622,17 @@ def _resolve_or_create(non_system, page="", origin="local", conv_id=""):
         return j.call_id
 
 
+_UTTERANCE_MERGE_S = 120.0
+
+
+def _row_ts(row):
+    try:
+        return float(row.get("ts") or 0)
+    except Exception:  # noqa: BLE001 — TypeError, ValueError, OverflowError (a 400-digit int)
+        return 0.0                        # an unreadable time is "long ago": never merged into
+from services.arturo.call_journal import repeats_or_extends as _repeats_or_extends
+
+
 def _journal_append(call_id, role, text=None, tool=None, args=None, **extra):
     # Load-modify-atomic-write one turn onto a journal by call_id (disk is source of truth — no
     # stale in-memory handle across restarts). Best-effort; never breaks the SSE stream.
@@ -646,6 +657,15 @@ def _journal_append(call_id, role, text=None, tool=None, args=None, **extra):
         else:
             if turns and turns[-1].get("role") == role and turns[-1].get("text") == (text or "")[:2000]:
                 return                    # dedup identical consecutive turn (retry)
+            # One caller utterance, one row: a vendor partial then its full text, or a re-send, with nothing said
+            # in between, keeps the FIRST row (and its time) with the fuller text (call vc_f980737b1b77fbfa).
+            if (role == "user" and turns and turns[-1].get("role") == "user"
+                    and time.time() - _row_ts(turns[-1]) <= _UTTERANCE_MERGE_S
+                    and _repeats_or_extends(turns[-1].get("text") or "", text or "")):
+                if len((text or "")[:2000]) > len(turns[-1].get("text") or ""):
+                    turns[-1]["text"] = (text or "")[:2000]
+                    _atomic_write(p, d)
+                return
             turns.append({"role": role, "text": (text or "")[:2000], "ts": time.time(), **extra})
         _atomic_write(p, d)
 
