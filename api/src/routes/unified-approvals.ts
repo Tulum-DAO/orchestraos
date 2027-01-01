@@ -37,6 +37,7 @@ import {
   type AnswerResult,
 } from './_canonical-approvals.js';
 import { servedLink, evidenceWithoutLink, cleanSecretMenu, type CardLink } from '../lib/cardLink.js';
+import { servedJobId, servedPrepDone } from '../lib/cardJob.js';
 import { decideByText, decideByAt } from '../lib/decide-by.js';
 import { principal, installRole, type InstallRole, type Principal } from '../lib/principal.js';
 import { dismissCard, defaultDismissDeps, type DismissFields } from '../lib/approval-dismiss.js';
@@ -225,6 +226,10 @@ export interface UnifiedApproval {
   evidence?: Record<string, unknown>;
   /** The card's one button {url, label} (scripts/card_link.py), or null. A secure form's is menu.secret.link. */
   link?: CardLink | null;
+  /** The person-job this card belongs to and what is already done for it (contract now-tray v1.6), each null when
+   *  it has none (lib/cardJob: the rules of scripts/card_job.py). */
+  job_id?: string | null;
+  prep_done?: string | null;
   /** The "Decide by:" opener of the card's description (lib/decide-by): the text up to the first " · ", and the
    *  instant it names when that is unambiguous (ISO with the zone's offset). Null when there is none. */
   decide_by?: string | null;
@@ -382,6 +387,9 @@ export function normalizeCanonical(r: CanonicalRow): UnifiedApproval {
     not_sent: r.not_sent ?? null,
     // The card's one button (checked by approval.py's feed; a malformed row already came through as null).
     link: cardLink(r.link),
+    // The person-job fields, checked again (lib/cardJob), null when absent (contract now-tray v1.6).
+    job_id: servedJobId(r.job_id),
+    prep_done: servedPrepDone(r.prep_done),
     ...(evidence !== undefined ? { evidence } : {}),
     ...decideBy(r.summary || r.question || '', r.created_at || ''),
   };
