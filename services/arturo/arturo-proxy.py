@@ -179,6 +179,7 @@ ENDED_ONCE_LEDGER = VOICE_CALLS_DIR / ".ended-injects.json"
 # creates NO journals — the exactly-one journal per conversation comes from the EL custom-LLM
 # callback into chat_completions (locked gate criterion). Finalize is server-driven on relay
 # close; exactly-once inject rides the ended-once ledger.
+from services.arturo.call_journal import is_probe_call as _is_probe_call  # noqa: E402 — test-*/probe-* claims
 _STREAM_RELAY = None
 if os.environ.get("ARTURO_STREAM_RELAY") == "1":
     from services.arturo import stream_relay as _stream_relay_mod
@@ -1098,8 +1099,17 @@ def finalize_from_client(client_call_id="", conv_id=""):
     # on-demand mining). The ENTIRE read-modify-write of BOTH journals is under _JOURNALS_LOCK (no
     # sleep / no IO-to-network / no inject inside the lock). Idempotent (a re-notify never re-injects).
     from services.arturo import endcall as _endcall, finalize_merge as _fm
+    from services.arturo.call_journal import is_probe_call
     import json as _json
     cpath = _client_journal_path(client_call_id, conv_id)
+    if is_probe_call(conv_id):
+        # a tagged test claim: its client journal (if any) is dropped; no merge, no gm digest, no card
+        if cpath is not None:
+            try:
+                cpath.unlink()
+            except OSError:
+                pass
+        return False
     if cpath is None or not cpath.exists():
         log.warning(f"finalize_from_client: no client journal for call_id={client_call_id!r} conv={conv_id!r}")
         return False
@@ -8426,6 +8436,7 @@ if _STREAM_RELAY is not None:
             _unclaim_call(cid)
         _thread = request.headers.get("X-Arturo-Thread")
         if (r.get("ok") and _thread and _CALL_THREADS is not None and _CALL_THREADS.thread(cid) is None
+                and not _is_probe_call(cid)
                 and not _STREAM_RELAY.agent_mode(cid) and _thread_refusal(_thread, _caller) is None):
             # (A call answered by the agent's own session lives in that agent's chat, not in an Arturo thread.)
             # The browser's call names the Arturo thread it was started from: its lines are archived there.

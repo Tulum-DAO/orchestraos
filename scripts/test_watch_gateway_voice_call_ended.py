@@ -250,3 +250,13 @@ def test_fallback_never_sends_a_call_from_before_a_corrupt_recovery(fallback, PS
         f.write("{broken")
     assert PS.recover_corrupt() is True                      # every call started before now is UNKNOWN
     assert fallback(_j(started_at=1.0)) == []
+
+
+@pytest.mark.parametrize("probe", ["test-eltranscript-b-20270101T195745Z", "probe-1"])
+def test_a_probe_calls_call_ended_writes_nothing_and_notifies_nothing(gw, probe):
+    # 2027-01-01: a tagged test claim reached the owner as a "Voice call ended" notice + a call card. A probe
+    # conversation id (call_journal.PROBE_PREFIXES) gets an ok with no journal, no finalize hop, no inject.
+    d, hops = gw
+    status, out = _post(_body(conv_id=probe, thread_id="web_k3j9x2ab"))
+    assert status == 200 and out["ok"] and out.get("probe") is True
+    assert list(d.glob("*.json")) == [] and hops == []

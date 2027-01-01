@@ -513,3 +513,42 @@ def test_a_probe_calls_fallback_miss_row_is_marked_probe(monkeypatch, tmp_path):
     rows = [json.loads(x) for x in (tmp_path / "m.jsonl").read_text().splitlines()]
     assert rows[0].get("probe") is True and "probe" not in rows[1]
     assert sr.is_probe_call("test-x") and sr.is_probe_call("probe-x") and not sr.is_probe_call("54E4F94A")
+
+
+def test_a_probe_call_is_never_finalized_nor_bound_to_a_thread(monkeypatch, tmp_path):
+    monkeypatch.setenv("ARTURO_STREAM_RELAY", "1")
+    mod = _load_proxy()
+    monkeypatch.setattr(mod, "VOICE_CALLS_DIR", tmp_path)
+    try:
+        probe = "probe-finalize-1"
+        cid = "vc_client_" + __import__("hashlib").sha1(probe.encode()).hexdigest()[:12]
+        (tmp_path / f"{cid}.json").write_text(json.dumps({"call_id": cid, "conv_id": probe, "status": "ended",
+                                                          "source": "client", "turns": [{"role": "user", "text": "hi"}]}))
+        injected = []
+        monkeypatch.setattr(mod, "_settle_for_finalize", lambda **k: None)
+        assert mod.finalize_from_client(cid, probe) is False                 # no merge, no card, no gm digest
+        assert not (tmp_path / f"{cid}.json").exists()                       # the probe's client journal is dropped
+        bound = []
+
+        class _Threads:                                   # a thread store that would bind: only the probe guard stops it
+            def thread(self, cid):
+                return None
+
+            def bind(self, *a, **k):
+                bound.append(a)
+        monkeypatch.setattr(mod, "_CALL_THREADS", _Threads())
+        monkeypatch.setattr(mod._STREAM_RELAY, "feed_audio", lambda *a, **k: {"ok": True})
+        monkeypatch.setattr(mod._STREAM_RELAY, "agent_mode", lambda cid: False)
+        monkeypatch.setattr(mod, "_thread_refusal", lambda *a, **k: None)
+        c = mod.app.test_client()
+        c.post("/ptt/stream/audio", data=b"\x00\x01" * 50, content_type="application/octet-stream",
+               headers={"X-Conversation-Id": "54E4F94A-real", "X-Arturo-Thread": "web_k3j9x2ab"},
+               environ_base={"REMOTE_ADDR": "127.0.0.1"})
+        assert len(bound) == 1                            # a real call with a thread binds
+        bound.clear()
+        c.post("/ptt/stream/audio", data=b"\x00\x01" * 50, content_type="application/octet-stream",
+               headers={"X-Conversation-Id": "test-thread-1", "X-Arturo-Thread": "web_k3j9x2ab"},
+               environ_base={"REMOTE_ADDR": "127.0.0.1"})
+        assert bound == [] and injected == []
+    finally:
+        mod._STREAM_RELAY.shutdown()

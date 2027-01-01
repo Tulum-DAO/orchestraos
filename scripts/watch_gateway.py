@@ -14991,6 +14991,10 @@ async def handle_voice_call_ended(request):
     conv_id = data.get("conv_id")
     if conv_id is not None:
         conv_id = str(conv_id)[:200]
+        from services.arturo.call_journal import is_probe_call
+        if is_probe_call(conv_id):
+            # a tagged test claim: no journal, no finalize, no notice or card the owner would see
+            return _json({"ok": True, "probe": True, "call_id": None})
     # The Arturo thread the call was started from (the dashboard's native engine): the proxy's finalize writes the
     # call's card there. Optional; a malformed one is IGNORED, never a 400 (iOS/watch post here too).
     thread_id = data.get("thread_id")
