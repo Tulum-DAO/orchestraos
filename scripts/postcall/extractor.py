@@ -15,6 +15,7 @@ import os
 import re
 import subprocess
 
+from postcall import effects
 from postcall.extract import Extraction
 
 PROMPT_VERSION = "cmt-v3"
@@ -147,7 +148,8 @@ def run(call, *, runner=None, existing=None, claude_bin=None, model=None, timeou
         # The prompt (call transcript included) goes on stdin, never in argv: argv is world-readable
         # (ps, /proc/<pid>/cmdline) and the fleet's proc snapshot writes it to disk. Stdin carries only
         # the prompt, so the CLI never reads anything else from an inherited stdin.
-        proc = runner(argv, capture_output=True, text=True, timeout=timeout, input=prompt)
+        # No TMUX* keys: a child that inherits TMUX_PANE can write into that pane (gm msg_92696688).
+        proc = runner(argv, capture_output=True, text=True, timeout=timeout, input=prompt, env=effects.headless_env())
     except subprocess.TimeoutExpired:
         return Extraction(ok=False, raw=None, error="timeout")
     except OSError as e:

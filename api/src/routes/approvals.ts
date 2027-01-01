@@ -18,7 +18,7 @@ import { Router, type Request } from 'express';
 import { readFileSync, existsSync, readdirSync } from 'fs';
 import { join } from 'path';
 import { readCanonicalPendingCached, canonicalAnswer, answerPeer, answerRefusalStatus, type CanonicalRow } from './_canonical-approvals.js';
-import { gateMenuRowsForClient } from './unified-approvals.js';
+import { gateMenuRowsForClient, cardLink } from './unified-approvals.js';
 
 const router = Router();
 const ORCHESTRA = process.env.ORCHESTRA_DIR!;
@@ -51,6 +51,8 @@ function canonicalToLegacy(r: CanonicalRow) {
     // Additive pass-through (gm-mine-menu-card seam 1): kind/menu/options for menu rows
     kind: r.kind ?? null,
     menu: r.menu ?? null,
+    // The card's one button {url, label} or null (scripts/card_link.py; contract/notes/card-links-and-secret-forms.md).
+    link: cardLink(r.link),
   };
 }
 

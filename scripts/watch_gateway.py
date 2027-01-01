@@ -645,9 +645,11 @@ def _evidence(r):
     {"due_ts","due_source"} for the countdown chip (DEC-1789352893701528)."""
     ev = r.get("evidence")
     if isinstance(ev, str) and ev:
-        try: return json.loads(ev)
+        try: ev = json.loads(ev)
         except ValueError: return None
-    return ev if isinstance(ev, dict) else None
+    # evidence.link rides out only as the checked top-level `link` (card_link), never raw in here.
+    import card_link
+    return card_link.strip_evidence(ev) if isinstance(ev, dict) else None
 
 
 # The menu column parser lives in menu_parse (dependency-free, so approval.py's pending feed can use it
@@ -1352,6 +1354,9 @@ def _client_answers_secret_forms(request):
 #: The spec keys a secure-form card is served with (secret_store.request writes exactly these). Rebuilt from this
 #: list, so a hand-written row can never carry anything else out on the card.
 SECRET_SPEC_KEYS = ("name", "kind", "fields", "purpose", "seat", "expires_at")
+#: Optional spec keys, served only when well formed (absent otherwise, so a form filed before them stays valid):
+#: digits (bool: true only for kind otp, the number pad) and link ({url, label}: card_link.served).
+SECRET_SPEC_OPTIONAL_KEYS = ("digits", "link")
 
 
 def _secret_menu(r):
@@ -1367,7 +1372,20 @@ def _secret_menu(r):
     if not (all(isinstance(out[k], str) for k in ("name", "kind", "purpose", "seat", "expires_at"))
             and isinstance(fields, list) and 1 <= len(fields) <= 4 and all(isinstance(f, str) for f in fields)):
         return None
+    if isinstance(spec.get("digits"), bool):           # the number pad: true only on an otp form
+        out["digits"] = spec["digits"] and out["kind"] == "otp"
+    import card_link
+    link = card_link.served(spec.get("link"))
+    if link is not None:
+        out["link"] = link
     return {"secret": out}
+
+
+def _card_link(r):
+    """A card's top-level `link` ({url, label} or None): its evidence.link, checked again (card_link.served). A
+    secure form's link is menu.secret.link instead, so it is None here."""
+    import card_link
+    return card_link.row_link(r)
 
 
 def _secret_detail_echo(row):
@@ -1509,6 +1527,9 @@ def _pending_rows(request):
             # The last tap was not sent and why, in plain words (approval_resume.NOTE_NOT_SENT): the card waits
             # for the same answer again. Additive, and only on such a card: every other row is unchanged.
             **({"not_sent": r["resume_error"]} if r.get("resume_error") else {}),
+            # The card's one button {url, label} (card_link), only on a card that has one: this list stays
+            # byte-identical for every other row (test_attention_compat). Absent = null = no link.
+            **({"link": lk} if (lk := _card_link(r)) else {}),
             "priority_score": _priority_score(r)} for r in rows]
     # §4.1: pending questionnaires ride the SAME queue as additive pseudo-rows
     # (kind='questionnaire'). Old clients ignore the unknown kind.
@@ -2731,6 +2752,7 @@ async def handle_history(request):
             "summary": r.get("summary"), "risk_level": r.get("risk_level"),
             "reversibility": r.get("reversibility"), "feature": r.get("feature"),
             "kind": r.get("kind"), "evidence": _evidence(r),
+            "link": _card_link(r),
             # §6.1 human_task feed export (additive; None on legacy/unarmed rows).
             "block_task": r.get("block_task"), "blocks_what": r.get("blocks_what"),
             "snoozed_until": r.get("snoozed_until"),
@@ -2816,6 +2838,7 @@ async def handle_approval_detail(request):
     from approval_schema import voice_quote, reopened_from_surface
     row["answer_quote"] = voice_quote(row)
     row["reopened_from_surface"] = reopened_from_surface(row)
+    row["link"] = _card_link(row)
     row["evidence"] = _evidence(row)
     secret_menu = _secret_menu(row) if row.get("kind") == "secret_form" else None   # from the stored JSON
     row["menu"] = _menu(row)

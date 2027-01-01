@@ -40,7 +40,11 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 KIND = "secret_form"
-SECRET_KINDS = ("password", "token", "api_key", "otp", "other")
+SECRET_KINDS = ("password", "token", "api_key", "otp", "code", "other")
+# One-time codes: deleted on their first read and after OTP_TTL_S. otp is digits only (the apps open a number pad:
+# spec digits true); code is an alphanumeric one (a Google or GitHub sign-in code, pasted: digits false).
+ONE_TIME_KINDS = ("otp", "code")
+DIGIT_KINDS = ("otp",)
 NAME_RE = re.compile(r"^[A-Z][A-Z0-9_]{1,63}$")
 FIELD_RE = re.compile(r"^[a-z][a-z0-9_]{0,31}$")
 SEAT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
@@ -215,7 +219,11 @@ def spec_of(row: dict | None) -> dict | None:
 # ---------------------------------------------------------------------------------------------------- request
 
 def request(seat: str, name: str, kind: str, label: str, purpose: str, fields: list[str] | None = None,
-            store=None, now: datetime | None = None) -> str:
+            store=None, now: datetime | None = None, link: dict | None = None) -> str:
+    """File (or give back) the secure form for seat + name. `link` {url, label}: one button on the form (a sign-in
+    page the code comes from), stored and served at menu.secret.link. A URL longer than 60 characters in the label
+    or purpose is moved into it (card_link.guard_text) and the text says "(link below)"."""
+    import card_link
     fields = fields or ["value"]
     if not SEAT_RE.match(seat or ""):
         raise SecretError(400, "bad_seat")
@@ -229,9 +237,20 @@ def request(seat: str, name: str, kind: str, label: str, purpose: str, fields: l
     label, purpose = (label or "").strip(), (purpose or "").strip()
     if not label:
         raise SecretError(400, "bad_label")
+    try:
+        if link is not None:
+            link = card_link.validate(link.get("url") if isinstance(link, dict) else None,
+                                      link.get("label") if isinstance(link, dict) else None)
+        texts, link = card_link.guard_text({"label": label, "purpose": purpose}, link,
+                                           {"label": "--label", "purpose": "--purpose"})
+    except card_link.LinkError as e:
+        raise SecretError(400, "bad_link", str(e))
+    label, purpose = texts["label"], texts["purpose"]
     expires = (now or _now()) + FORM_TTL
     spec = {"name": name, "kind": kind, "fields": fields, "purpose": purpose, "seat": seat,
-            "expires_at": expires.isoformat()}
+            "expires_at": expires.isoformat(), "digits": kind in DIGIT_KINDS}
+    if link is not None:
+        spec["link"] = link
     store = store or _store()
     # One open form per seat and NAME: asking again while one is pending gives that card. Once it is stored or
     # cancelled, a new ask is a new form (a rotation), so each card's op_key carries its own stamp: the store's
@@ -251,9 +270,11 @@ def request(seat: str, name: str, kind: str, label: str, purpose: str, fields: l
             live = (now or _now()) <= datetime.fromisoformat(was["expires_at"])
         except (KeyError, ValueError):
             live = False
-        if live and was.get("kind") == kind and list(was.get("fields") or []) == fields:
+        if live and was.get("kind") == kind and list(was.get("fields") or []) == fields \
+                and was.get("link") == spec.get("link"):
             return old["id"]
-        # An expired form, or one for another kind or other fields, is withdrawn and a new one asked.
+        # An expired form, or one for another kind, other fields or another link (a fresh sign-in URL), is
+        # withdrawn and a new one asked.
         store.retire(old["id"], seat, "expired after 24 h without a value" if not live
                      else "replaced by a new ask for the same name")
     rid = store.create(
@@ -338,7 +359,7 @@ def _store_locked(store, card_id: str, seat: str, name: str, want: list[str], va
     for aside, _prev in parked:
         aside.unlink(missing_ok=True)
     for prev, target in moved:             # a one-time code is worth nothing once replaced: keep no copy of it
-        if otp or kinds.get((seat, target.name)) == "otp":
+        if otp or kinds.get((seat, target.name)) in ONE_TIME_KINDS:
             prev.unlink(missing_ok=True)
     return fp
 
@@ -378,7 +399,7 @@ def submit(card_id: str, fields: dict, submitted_by: str = "operator", store=Non
             and seat == row.get("from_agent") and all(isinstance(f, str) and FIELD_RE.match(f) for f in want)
             and 1 <= len(want) <= MAX_FIELDS and len(set(want)) == len(want)):
         raise SecretError(404, "not_found")
-    otp = spec.get("kind") == "otp"
+    otp = spec.get("kind") in ONE_TIME_KINDS
     held = _TERM["armed"]
     with _lock(SUBMIT_LOCK_WAIT_S):
         if held:
@@ -433,7 +454,7 @@ def _file_kinds() -> dict:
 
 def read(seat: str, name: str, field: str | None = None, once: bool | None = None,
          now: float | None = None) -> str:
-    """The value for an agent, in-process. A one-time code (kind otp) is deleted on its first read and refused
+    """The value for an agent, in-process. A one-time code (kind otp or code) is deleted on its first read and refused
     (and deleted) once it is older than 10 minutes. Audited without the value."""
     if not NAME_RE.match(name or "") or (field is not None and not FIELD_RE.match(field)):
         raise SecretError(400, "bad_name")
@@ -450,7 +471,7 @@ def read(seat: str, name: str, field: str | None = None, once: bool | None = Non
     fname = name if field is None else f"{name}_{field.upper()}"
     p = d / fname
     with _lock():                          # the kind and the file are read together: no store can land between
-        otp = _file_kinds().get((seat, fname)) == "otp"
+        otp = _file_kinds().get((seat, fname)) in ONE_TIME_KINDS
         once = otp if once is None else once
         try:
             fd = os.open(p, os.O_RDONLY | os.O_NOFOLLOW)
@@ -503,7 +524,7 @@ def sweep(store=None, now: datetime | None = None) -> dict:
     if not _real_dir(root):                # a symlinked root is never followed, not even to delete
         return {"retired": retired, "deleted": deleted}
     with _lock():                          # under the store's lock: a new value never lands between check and unlink
-        otp_names = [k for k, kind in _file_kinds().items() if kind == "otp"]
+        otp_names = [k for k, kind in _file_kinds().items() if kind in ONE_TIME_KINDS]
         for seat, fname in sorted(otp_names):
             p = root / seat / fname
             if not (SEAT_RE.match(seat or "") and _real_dir(root / seat)):

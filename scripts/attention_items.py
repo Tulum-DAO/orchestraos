@@ -308,7 +308,8 @@ def from_event(ev, ctx):
         "updated_at": ev.get("updated_at"),
     }
     if kind == "done":
-        it["evidence"] = evidence
+        import card_link                                 # a card's link rides out only as its checked top-level link
+        it["evidence"] = card_link.strip_evidence(evidence)
     if kind == "on_behalf":
         it["on_behalf"] = evidence if isinstance(evidence, dict) else None
     it["push"] = _decide_push(it, ctx)

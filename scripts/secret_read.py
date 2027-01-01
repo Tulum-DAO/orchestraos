@@ -4,7 +4,8 @@
   secret_read.py NAME [--field f] [--seat <seat>] [--once]
 
 Refuses when stdout is a terminal, so the value is never shown on a screen. In Python, prefer
-secret_store.read(seat, NAME) in-process. A one-time code (kind otp) is deleted on its first read."""
+secret_store.read(seat, NAME) in-process. A one-time code (kind otp or code) is deleted on its first read, and
+refused once it is older than 10 minutes."""
 import argparse
 import os
 import sys

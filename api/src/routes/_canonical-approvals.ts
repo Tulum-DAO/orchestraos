@@ -26,6 +26,7 @@ import { createHash } from 'crypto';
 import Database from 'better-sqlite3';
 import { loadConfig } from '../lib/config.js';
 import { CODE_ROOT } from '../lib/codeRoot.js';
+import type { CardLink } from '../lib/cardLink.js';
 
 const ORCHESTRA = process.env.ORCHESTRA_DIR || loadConfig().dataDir;
 const SCRIPTS = process.env.ORCHESTRA_SCRIPTS_DIR || join(CODE_ROOT, 'scripts');   // code, not data (lib/codeRoot.ts)
@@ -60,7 +61,14 @@ export interface CanonicalRow {
   /** The row's evidence JSON as stored (a string), additive. An outward-action card carries
    *  `evidence.action` = {hash, action, state, reason, updated_at} (docs/OUTWARD_ACTIONS.md). */
   evidence?: string | null;
+  /** The card's one button (scripts/card_link.py), already checked by approval.py: https (http only for
+   *  localhost), url <= 4096, label <= 60. Null / absent when it has none. A secure form's link is
+   *  menu.secret.link instead (contract/notes/card-links-and-secret-forms.md). */
+  link?: CardLink | null;
 }
+
+/** A button on a card: open `url`, labelled `label` (checked by lib/cardLink). */
+export type { CardLink };
 
 export interface AnswerResult {
   ok: boolean;

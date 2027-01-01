@@ -147,7 +147,7 @@ async def test_history_is_the_golden_plus_only_additive_fields(seeded):
     for g, o in zip(sorted(got, key=lambda r: r["id"]), sorted(gold, key=lambda r: r["id"])):
         assert {k: g[k] for k in o} == o                     # nothing removed or changed
         assert set(g) - set(o) <= {"answered_by", "answer_surface", "answer_device", "option_n", "questions",
-                                     "question_visible"}
+                                     "question_visible", "link"}
 
 
 async def test_history_says_who_answered_and_on_which_surface(seeded):
