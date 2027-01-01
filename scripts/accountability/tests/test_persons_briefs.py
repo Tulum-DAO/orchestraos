@@ -266,3 +266,15 @@ def test_a_new_result_card_rewrites_the_brief(db):
         con.execute("UPDATE obligations SET result_card_id='apr_res' WHERE id=?", (oid,))
     assert briefs.refresh(NOW, db, people=PEOPLE, ics="")["written"] == 1
     assert briefs.get("dana reyes", db)["card_ids"] == ["apr_res"]
+
+
+def test_seen_only_stamps_and_never_refreshes(db, monkeypatch):
+    # POST /brief/<key>/seen must not scan the register or call the people API on every tap
+    _row("Dana Reyes", "send deck", "pocket:r1#a")
+    briefs.refresh(NOW, db, people=PEOPLE, ics="")
+
+    def boom(*a, **k):
+        raise AssertionError("seen() must not refresh")
+    monkeypatch.setattr(briefs, "refresh", boom)
+    assert briefs.seen("Dana Reyes", db, now=NOW + 60)["last_seen_by_shaw_at"] == NOW + 60
+    assert briefs.seen("nobody at all", db, now=NOW + 60) is None

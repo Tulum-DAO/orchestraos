@@ -14,8 +14,8 @@ The promise is the register's unit of record; the person is Shaw's unit of atten
              person's pending cards into their one row; jobs[] is capped, so its card_id can't).
 
 refresh() recomputes every person whose rows changed (a fingerprint over the rows, their stakes and
-evidence count) and drops briefs for people with nothing open; seen() stamps last_seen_by_shaw_at and
-refreshes that one person. No excerpts are stored: `what` / `offer` paraphrases and labels only.
+evidence count) and drops briefs for people with nothing open; seen() only stamps last_seen_by_shaw_at
+(None for an unknown key). No excerpts are stored: `what` / `offer` paraphrases and labels only.
 """
 from __future__ import annotations
 
@@ -449,17 +449,17 @@ def ranked(limit: int = 3, path: Optional[str] = None) -> List[Dict[str, Any]]:
 
 
 def seen(person_key: str, path: Optional[str] = None, now: Optional[int] = None) -> Optional[Dict[str, Any]]:
-    """He opened this brief: stamp it and refresh that one person."""
+    """He opened this brief: stamp it. No refresh here (a tap must not scan the register or call the
+    people API; the obligations cycle refreshes). Unknown key -> None, nothing written."""
     now = int(now if now is not None else time.time())
     key = ledger.person_key(person_key)
-    refresh(now, path, keys=[key], force=True)
     con = connect(path)
     try:
         with con:
-            con.execute("UPDATE person_brief SET last_seen_by_shaw_at=? WHERE person_key=?", (now, key))
+            hit = con.execute("UPDATE person_brief SET last_seen_by_shaw_at=? WHERE person_key=?", (now, key)).rowcount
     finally:
         con.close()
-    return get(key, path)
+    return get(key, path) if hit else None
 
 
 def main(argv=None) -> int:
