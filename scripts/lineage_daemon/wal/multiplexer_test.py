@@ -312,9 +312,9 @@ def test_mux_seat_capture_rebuilt_after_a_daemon_restart_emits_no_file_mod_flood
     store = WalStore(str(tmp_path / "r.db"))
     cap1 = M._SeatCapture(seat, store, seat_lock=None, sample_path=sample)
     cap1.tick()
-    before = sum(1 for r in store.events() if r["kind"] == "file_mod")
+    before = sum(1 for r in store.events() if r["kind"] in ("file_mod", "git"))
     assert before >= 1
     cap2 = M._SeatCapture(seat, store, seat_lock=None, sample_path=sample)   # "restart"
     cap2.tick()
-    after = sum(1 for r in store.events() if r["kind"] == "file_mod")
+    after = sum(1 for r in store.events() if r["kind"] in ("file_mod", "git"))
     assert after == before
