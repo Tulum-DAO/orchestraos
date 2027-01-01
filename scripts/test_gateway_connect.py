@@ -34,6 +34,7 @@ FUNNEL = {"Tailscale-Funnel-Request": "?1"}
 @pytest.fixture
 def env(monkeypatch, tmp_path, caplog):
     e = K.fenced(monkeypatch, tmp_path)
+    monkeypatch.setattr(G, "_connect_rate", {})
     monkeypatch.setattr(G, "resolve_principal",
                         lambda request: TOKENS.get(request.headers.get("Authorization", "")[len("Bearer "):]))
     monkeypatch.setattr(G, "_perm_pseudo_rows", lambda: [])
@@ -586,3 +587,35 @@ def test_the_losing_episode_of_a_connected_card_leaves_the_winners_token_alone(e
     assert _callbacks(env)[-1]["result"] == "already_connected"
     assert _revoked_tokens(env) == [], "revoking the loser would end the winner's grant too"
     assert json.loads((env["root"] / K.SEAT / K.TOKEN_NAME).read_text())["refresh_token"] == K.SENTINEL_REFRESH
+
+
+# ---- bounded work on the unauthenticated routes (review r1 finding 6) ----------------------------------
+
+def test_the_public_routes_are_rate_limited_before_any_store_work(env, monkeypatch):
+    monkeypatch.setattr(G, "CONNECT_RATE_PER_MIN", 2)
+    calls = []
+    monkeypatch.setattr(cf, "launch", lambda *a: calls.append("launch") or cf.page(400, "x", "y"))
+    monkeypatch.setattr(cf, "callback", lambda *a: calls.append("callback") or cf.page(400, "x", "y"))
+    for _ in range(2):
+        assert _call("GET", "/connect/google/start?t=" + "x" * 43, token=None)[0] == 400
+        assert _call("GET", "/connect/google/callback?code=x&state=y", token=None)[0] == 400
+    assert _call("GET", "/connect/google/start?t=" + "x" * 43, token=None)[0] == 429
+    assert _call("GET", "/connect/google/callback?code=x&state=y", token=None)[0] == 429
+    assert calls == ["launch", "callback", "launch", "callback"], "a refused request did no work"
+
+
+def test_a_lookup_never_scans_the_episodes(env, monkeypatch):
+    rid = K.card(env["store"])
+    st, body, _ = _start(rid, client="web")
+
+    def boom():
+        raise AssertionError("an unauthenticated lookup scanned the episode dir")
+    monkeypatch.setattr(cs, "_episodes", boom)
+    st2, _t, h = _call("GET", _path(body["launch_url"]), token=None)
+    assert st2 == 302
+    loc = _hdr(h, "Location")[0]
+    env["google"].pending_nonce = env["google"].nonce_of(loc)
+    state = parse_qs(urlsplit(loc).query)["state"][0]
+    cookie = _hdr(h, "Set-Cookie")[0].split(";", 1)[0].split("=", 1)[1]
+    assert _call("GET", "/connect/google/callback?code=x&state=" + "q" * 43, token=None)[0] == 400
+    assert _callback(state, cookie)[0] == 200, "the whole good callback ran without a scan"

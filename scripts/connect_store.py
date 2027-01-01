@@ -112,25 +112,64 @@ def _episodes():
             yield ep
 
 
+_INDEX = {"launch_hash": "L-", "state_hash": "S-"}
+_HEX64 = re.compile(r"^[0-9a-f]{64}$")
+SWEEP_EVERY_S = 60
+
+
+def _index_path(field: str, digest: str) -> Path:
+    return connect_dir() / f"{_INDEX[field]}{digest}"
+
+
+def _write_index(field: str, digest: str, ep_id: str) -> None:
+    ss._write_private(_index_path(field, digest), ep_id.encode("ascii"))
+
+
 def _find(field: str, token: str) -> dict | None:
-    """The episode whose `field` (a SHA-256 hex) matches token's hash. Every candidate is compared in constant time,
-    and the scan does not stop at the first match."""
+    """The episode whose `field` (a SHA-256 hex) matches token's hash, found through its index file (named by the
+    hash: one lookup, never a scan of the episodes, so an unauthenticated request does bounded work). The episode's
+    own hash is then compared in constant time, so a stale or forged index file finds nothing."""
     want = _hash(token)
-    found = None
-    for ep in _episodes():
-        have = ep.get(field)
-        if isinstance(have, str) and len(have) == len(want) and hmac.compare_digest(have, want):
-            found = ep
-    return found
+    try:
+        fd = os.open(_index_path(field, want), os.O_RDONLY | os.O_NOFOLLOW)
+        with os.fdopen(fd, "rb") as f:
+            ep_id = f.read(64).decode("ascii", "replace")
+    except OSError:
+        return None
+    ep = get(ep_id)
+    have = (ep or {}).get(field)
+    if isinstance(have, str) and len(have) == len(want) and hmac.compare_digest(have, want):
+        return ep
+    return None
 
 
 def _sweep_locked(now: float) -> None:
+    """Episodes older than KEEP_S and their index files go; at most once per SWEEP_EVERY_S."""
+    d = connect_dir()
+    mark = d / ".swept"
+    try:
+        if now - os.lstat(mark).st_mtime < SWEEP_EVERY_S:
+            return
+    except FileNotFoundError:
+        pass
+    live = set()
     for ep in list(_episodes()):
         if now - float(ep.get("created") or 0) > KEEP_S:
             try:
                 _path(ep["id"]).unlink()
             except OSError:
                 pass
+        else:
+            live.add(ep["id"])
+    for p in d.iterdir():
+        if p.name[:2] in ("L-", "S-") and _HEX64.match(p.name[2:]) and not p.is_symlink():
+            try:
+                if p.read_text(encoding="ascii", errors="replace")[:64] not in live:
+                    p.unlink()
+            except OSError:
+                pass
+    ss._write_private(mark, b"")
+    os.utime(mark, (now, now))
 
 
 def _read_key(p: Path) -> bytes | None:
@@ -201,6 +240,8 @@ def create(*, card_id: str, seat: str, provider: str, name: str, scopes: list, e
     with ss._lock(LOCK_WAIT_S):
         _sweep_locked(now)
         _save(ep)
+        if launch:
+            _write_index("launch_hash", ep["launch_hash"], ep["id"])
     return ep, launch
 
 
@@ -212,6 +253,7 @@ def _open_locked(ep: dict, now: float) -> dict:
     nonce = _secrets.token_urlsafe(32)
     ep.update(state_hash=_hash(state), verifier=verifier, nonce=nonce, status="opened", opened=now)
     _save(ep)
+    _write_index("state_hash", ep["state_hash"], ep["id"])
     return {"state": state, "challenge": pkce_challenge(verifier), "nonce": nonce}
 
 

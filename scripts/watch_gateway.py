@@ -2713,6 +2713,23 @@ async def handle_secret_submit(request):
 
 CONNECT_BODY_MAX_BYTES = 4096
 _CONNECT_LOOPBACK = ("127.0.0.1", "::1", "::ffff:127.0.0.1")
+#: The two unauthenticated routes (GET start, the callback) each answer at most this many requests per minute, in
+#: this process, before any store work: a real sign-in makes one of each. Over it: a 429 page, nothing read.
+CONNECT_RATE_PER_MIN = 60
+_connect_rate: dict = {}
+
+
+def _connect_rate_ok(route: str) -> bool:
+    import time as _t
+    from collections import deque
+    now = _t.monotonic()
+    q = _connect_rate.setdefault(route, deque())
+    while q and now - q[0] > 60:
+        q.popleft()
+    if len(q) >= CONNECT_RATE_PER_MIN:
+        return False
+    q.append(now)
+    return True
 
 
 def _connect_funnel(request) -> bool:
@@ -2794,6 +2811,9 @@ async def handle_connect_start_get(request):
     if _connect_funnel(request):
         _connect_log("launch", provider, "funnel")
         return _connect_response(CF.page(404, "Not found", "Connect is not served here."))
+    if not _connect_rate_ok("start"):
+        _connect_log("launch", provider, "rate_limited")
+        return _connect_response(CF.page(429, "Connect did not start", "Too many tries: wait a minute."))
     t, card = request.query.get("t"), request.query.get("card")
     if (t is None) == (card is None):
         _connect_log("launch", provider, "bad_request")
@@ -2821,6 +2841,9 @@ async def handle_connect_callback(request):
     if _connect_funnel(request):
         _connect_log("callback", provider, "funnel")
         return _connect_response(CF.page(404, "Not found", "Connect is not served here."))
+    if not _connect_rate_ok("callback"):
+        _connect_log("callback", provider, "rate_limited")
+        return _connect_response(CF.page(429, "Connect did not finish", "Too many tries: wait a minute."))
     query = {k: request.query.get(k) for k in ("code", "state", "error")}
     cookie = request.cookies.get(CS.COOKIE_NAME)
     out = await asyncio.get_event_loop().run_in_executor(None, CF.callback, provider, query, cookie)

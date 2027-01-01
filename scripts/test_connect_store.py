@@ -190,3 +190,21 @@ def test_two_first_launches_at_once_make_one_cookie_key(env, monkeypatch):
     [t.join(20) for t in ts]
     assert len(vals) == 2 and vals[0] == vals[1]
     assert writes == [1], f"the key was written {len(writes)} times"
+
+
+def test_a_forged_or_stale_index_file_finds_nothing(env):
+    ep, launch = _new()
+    forged = "f" * 43
+    cs._write_index("state_hash", cs._hash(forged), ep["id"])      # points at a real episode whose hash differs
+    assert cs.take_state(forged, "google", now=1010.0) == (None, "state_unknown")
+    cs._write_index("launch_hash", cs._hash(forged), ep["id"])
+    assert cs.launch(forged, "google", now=1010.0)[2] == "launch_unknown"
+    assert cs.launch(launch, "google", now=1010.0)[2] is None, "the real launch still works"
+
+
+def test_index_files_go_with_their_swept_episode(env):
+    old, _ = _new(now=1000.0)
+    d = env["root"] / ".connect"
+    assert (d / f"L-{old['launch_hash']}").exists()
+    _new(now=1000.0 + cs.KEEP_S + 5)
+    assert not (d / f"L-{old['launch_hash']}").exists()
