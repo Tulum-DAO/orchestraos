@@ -174,16 +174,33 @@ def _never(a: str, b: str, con: Optional[sqlite3.Connection] = None, explicit_on
             con.close()
 
 
-def never_merge(a: str, b: str, path: Optional[str] = None) -> None:
-    """Record two people that must never share a key (e.g. two different people with one first name)."""
+def never_merge(a: str, b: str, path: Optional[str] = None) -> int:
+    """Record two people that must never share a key (e.g. two different people with one first name).
+    When an alias already links them, the link on the nearer side is taken out (unalias, rows moved back)
+    until they resolve apart, so one person is never left split across two briefs. Returns links cut."""
+    ka, kb = ledger.raw_key(a), ledger.raw_key(b)
     con = ledger.connect(path)
     ensure(con)
+    cut = 0
     try:
         with con:
+            con.execute("BEGIN IMMEDIATE")
             con.execute("INSERT OR IGNORE INTO person_never_merge (a_key, b_key, at) VALUES (?,?,?)",
-                        (ledger.raw_key(a), ledger.raw_key(b), int(time.time())))
+                        (ka, kb, int(time.time())))
+            for _ in range(20):
+                ra, rb = _root(con, ka), _root(con, kb)
+                if ra is None or rb is None or ra != rb:
+                    break
+                x = next((x for x, y in ((ka, kb), (kb, ka)) if y not in _below(con, x)
+                          and con.execute("SELECT 1 FROM person_alias WHERE alias_key=?", (x,)).fetchone()), None)
+                if x is None:
+                    break
+                _unalias(con, x, record_never=False)
+                cut += 1
     finally:
         con.close()
+    reset_cache()
+    return cut
 
 
 # --------------------------------------------------------------------------- proposals (read-only)
@@ -244,7 +261,7 @@ def key_proposals(con: sqlite3.Connection, people: Iterable[Dict[str, Any]]) -> 
         words = k.split()
         first = words[0]
         if len(words) == 1:   # a lone first name: the full names that start with it
-            holders = {f for f in full_names if f != k and f.split()[0] == first}
+            holders = {f for f in full_names if f != k and f.split()[0] == first and f.split()[1] != "s"}
         else:                 # a variant spelling: same surname, first name shares its first 3 letters
             holders = {f for f in full_names if f != k and f.split()[-1] == words[-1]
                        and len(words[-1]) > 2 and not words[-1].isdigit()
@@ -438,7 +455,8 @@ def row_proposals(con: sqlite3.Connection, people: Iterable[Dict[str, Any]],
                 ctx.append(e)
         rec = {"obligation_id": r["id"], "old_person": r["person"], "old_key": k}
         if k in ambiguous:
-            hits = [c for c in ctx if _carries(c["person_key"], k) and not _never(k, c["person_key"], con)]
+            hits = [c for c in ctx if _carries(c["person_key"], k)
+                    and not _never(k, c["person_key"], con, explicit_only=True)]   # an unalias only stops key-wide folds
             if len(hits) == 1:
                 out["high"].append({**rec, "new_person": hits[0]["display"], "new_key": hits[0]["person_key"],
                                     "rule": "context_first_name"})
@@ -669,12 +687,13 @@ def apply(proposal: Dict[str, Any], levels: Iterable[str] = ("high",), path: Opt
                     if root is None:
                         continue
                     aliases += 0 if same else 1
-                    disp = _root_display(con, root, p["display"])
                     for a in sorted(_below(con, p["alias_key"])):   # the alias and every spelling under it
-                        if not _blocked(con, a):
-                            moved += _rewrite(con, a, None, disp, root, f"key:{p['rule']}", now)
+                        t = _safe_root(con, a)
+                        if t != a:
+                            moved += _rewrite(con, a, None, _root_display(con, t, p["display"] if t == root else _title(t)),
+                                              t, f"key:{p['rule']}", now)
                 for p in proposal["rows"].get(lv, []):
-                    if _never(p["old_key"], p["new_key"], con):
+                    if _never(p["old_key"], p["new_key"], con, explicit_only=True):
                         continue
                     name = p["new_person"]
                     place = unattributed(p["old_key"]) and p["rule"] in PLACEMENT_RULES
@@ -689,7 +708,8 @@ def apply(proposal: Dict[str, Any], levels: Iterable[str] = ("high",), path: Opt
                     moved += n
             if "stale" in levels:   # never part of a routine apply: gm confirms the list first
                 for st in proposal.get("stale", []):
-                    if con.execute("SELECT 1 FROM person_alias WHERE alias_key=?", (st["alias_key"],)).fetchone():
+                    if con.execute("SELECT 1 FROM person_alias WHERE alias_key=? AND person_key=?",   # still as proposed
+                                   (st["alias_key"], st["person_key"])).fetchone():
                         moved += _unalias(con, st["alias_key"], record_never=False, now=now)
                         retired += 1
             for p in proposal["rows"].get("queue", []):   # only a row still where the proposal saw it
@@ -723,10 +743,10 @@ def reapply_aliases(path: Optional[str] = None, now: Optional[int] = None) -> in
         with con:
             con.execute("BEGIN IMMEDIATE")
             for a in con.execute("SELECT alias_key, person_key, display_name, rule FROM person_alias").fetchall():
-                root = _root(con, a["alias_key"])
-                if root is None or root == a["alias_key"] or _blocked(con, a["alias_key"]):
+                t = _safe_root(con, a["alias_key"])
+                if t == a["alias_key"]:
                     continue
-                n += _rewrite(con, a["alias_key"], None, _root_display(con, root, a["display_name"]), root,
+                n += _rewrite(con, a["alias_key"], None, _root_display(con, t, a["display_name"]), t,
                               f"realias:{a['rule']}", now)
     finally:
         con.close()
@@ -735,12 +755,19 @@ def reapply_aliases(path: Optional[str] = None, now: Optional[int] = None) -> in
     return n
 
 
-def _crosses_never(raw: Dict[str, str], never: set, k: str) -> bool:
-    """True when resolving `k` would cross a never-merge pair on any link of its path to the root: some
-    spelling at or under a link's lower end is never-merge with a spelling of the rest of the group.
-    The one rule for new sightings (alias_map) and for every writer (apply, sweeps, unalias)."""
+def _safe_target(raw: Dict[str, str], never: set, k: str) -> str:
+    """Where `k` resolves without crossing a never-merge pair: follow its links up while no link splits a
+    pair (some spelling at or under the link's lower end never-merge with one elsewhere in the group);
+    stop below the first link that does. `k` itself on a cycle or when its own link crosses. The one
+    rule for new sightings (alias_map) and for every writer (apply, sweeps, unalias)."""
+    path, seen = [k], {k}
+    while path[-1] in raw and raw[path[-1]] not in seen:
+        path.append(raw[path[-1]])
+        seen.add(path[-1])
+    if path[-1] in raw:              # a cycle
+        return k
     if not never:
-        return False
+        return path[-1]
     down: Dict[str, set] = {}
     for a, t in raw.items():
         down.setdefault(t, set()).add(a)
@@ -753,23 +780,19 @@ def _crosses_never(raw: Dict[str, str], never: set, k: str) -> bool:
                     out.add(a)
                     todo.append(a)
         return out
-    path, seen = [k], {k}
-    while path[-1] in raw and raw[path[-1]] not in seen:
-        path.append(raw[path[-1]])
-        seen.add(path[-1])
     group = under(path[-1])
     for node in path[:-1]:
         sub = under(node)
         rest = group - sub
         if any(frozenset({u, v}) in never for u in sub for v in rest):
-            return True
-    return False
+            return node
+    return path[-1]
 
 
-def _blocked(con, k: str) -> bool:
+def _safe_root(con, k: str) -> str:
     raw = dict(con.execute("SELECT alias_key, person_key FROM person_alias").fetchall())
     never = {frozenset(r) for r in con.execute("SELECT a_key, b_key FROM person_never_merge")}
-    return _crosses_never(raw, never, k)
+    return _safe_target(raw, never, k)
 
 
 def _rewrite(con, old_key: str, oid: Optional[str], new_person: str, new_key: str, rule: str, now: int) -> int:
@@ -901,9 +924,9 @@ def _unalias(con, key: str, record_never: bool = True, now: Optional[int] = None
                                          "queue": list(queued) if queued else None})))
                 n += 1
     for sp in sorted(below):   # along the links that remain
-        root = _root(con, sp)
-        if root and root != sp and not _blocked(con, sp):
-            _rewrite(con, sp, None, _root_display(con, root, sp), root, "realias:unalias", now)
+        t = _safe_root(con, sp)
+        if t != sp:
+            _rewrite(con, sp, None, _root_display(con, t, _title(t)), t, "realias:unalias", now)
     return n
 
 
@@ -1052,16 +1075,10 @@ def alias_map(path: Optional[str] = None) -> Dict[str, str]:  # noqa: C901
             raw = {} if "person_alias" in str(e) else raw
         except sqlite3.Error:
             return last
-        for k in raw:              # follow chains to the root; a member of a cycle keeps its own key
-            seen, cur = {k}, raw[k]
-            while cur in raw and cur not in seen:
-                seen.add(cur)
-                cur = raw[cur]
-            if cur not in seen:
-                m[k] = cur
-        for k in list(m):          # a never-merge pair recorded after the alias: new sightings stay apart
-            if _crosses_never(raw, never, k):
-                del m[k]
+        for k in raw:              # to the root, or the deepest ancestor that crosses no never-merge pair
+            t = _safe_target(raw, never, k)
+            if t != k:
+                m[k] = t
     _CACHE.update(path=path, stamp=stamp, map=m)
     return m
 
@@ -1101,13 +1118,17 @@ def main(argv=None) -> int:
     nm.add_argument("b")
     u = sub.add_parser("undo")
     u.add_argument("obligation_id")
+    ua = sub.add_parser("unalias")
+    ua.add_argument("name")
     args = ap.parse_args(argv)
     if args.cmd == "propose":
         prop = propose()
         fd = os.open(args.out, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
+        os.fchmod(fd, 0o600)   # an older file with looser permissions gets tightened too
         with os.fdopen(fd, "w") as f:
             json.dump(prop, f, indent=1)
-        print(json.dumps({k: {lv: len(v) for lv, v in prop[k].items()} for k in prop}))
+        print(json.dumps({k: ({lv: len(v) for lv, v in prop[k].items()} if isinstance(prop[k], dict) else len(prop[k]))
+                          for k in prop}))
     elif args.cmd == "apply":
         with open(args.inp) as f:
             prop = json.load(f)
@@ -1120,6 +1141,8 @@ def main(argv=None) -> int:
         print("ok")
     elif args.cmd == "undo":
         print(undo(args.obligation_id))
+    elif args.cmd == "unalias":
+        print(json.dumps({"rows_moved_back": unalias(args.name)}))
     return 0
 
 

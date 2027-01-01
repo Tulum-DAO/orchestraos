@@ -187,8 +187,8 @@ def test_seen_stamps_the_brief(db):
 
 
 def test_only_you_rule():
-    assert briefs.only_you_rule("Call Sanjay back tomorrow")
-    assert briefs.only_you_rule("Pay Marlo the $40")
+    assert briefs.only_you_rule("Call Quenby back tomorrow")
+    assert briefs.only_you_rule("Pay Orrin the $40")
     assert not briefs.only_you_rule("Draft a reply to Juno")
 
 
