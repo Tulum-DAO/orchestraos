@@ -537,3 +537,24 @@ def test_a_row_changed_during_the_pass_is_not_grouped_on_stale_data(led, world, 
     cli.reply = _one_job
     pipeline.file_register(led, world, now=NOW + 300)             # the next sweep decides it afresh
     assert cli.calls == 2 and [e.kind for e in world.sent].count("offer") == 1
+
+
+def test_an_attach_target_whose_work_changes_during_the_pass_takes_no_rider(led, world, monkeypatch):
+    """codex #1020 r4: the target is re-checked for person and work too, inside the same transaction."""
+    FakeCli(monkeypatch, _one_job)
+    _process(led, world, RHEA[:1], monkeypatch)
+    pipeline.file_register(led, world, now=NOW)
+    first = next(e for e in world.sent if e.kind == "offer")
+    world.answers[world.find(first)] = ("resumed", 1)
+    pipeline.apply_register_answers(led, world)
+    target = first.payload["obligation"]
+
+    def reply(new, recent, doc):
+        acct._set(target, world.register_path, what="Plan the spring offsite")   # rewritten mid-pass
+        return {"groups": [{"new": new, "attach_to": target, "deliverable": DELIVERABLE, "agent_can_do": True}]}
+
+    FakeCli(monkeypatch, reply)
+    _process(led, world, [RESTATED], monkeypatch, call_id="pocket:c2", when="2026-11-25T19:00:00Z")
+    pipeline.file_register(led, world, now=NOW + 3600)
+    new = next(r for r in acct.open_obligations(path=world.register_path) if r["id"] != target)
+    assert new["status"] == "open" and new["card_id"] is None

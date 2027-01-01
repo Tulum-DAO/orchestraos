@@ -593,10 +593,11 @@ def _group_offers(acct, reg, adapter, ledger, waiting, now):
             def attach(con, tgt=tgt, cid_open=cid_open):
                 ok_status = ("offered",) if cid_open else ("handed", "delivered", "reply_offered")
                 marks = ",".join("?" * len(ok_status))
-                t = con.execute(f"SELECT status, owning_agent, card_id, result_card_id FROM obligations"
+                t = con.execute(f"SELECT status, owning_agent, card_id, result_card_id, person, what FROM obligations"
                                 f" WHERE id=? AND status IN ({marks})" + (" AND card_id=?" if cid_open else ""),
                                 (tgt, *ok_status, *((cid_open,) if cid_open else ()))).fetchone()
-                if t is None:
+                # Still the same work for the same person the pass tied it to (codex #1020 r4).
+                if t is None or _fp({"person": t[4], "what": t[5]}) != _fp(rows.get(tgt)):
                     raise _Stale(f"attach target {tgt} changed")
                 for i in g.new:
                     con.execute("UPDATE obligations SET status=?, owning_agent=?, card_id=?, result_card_id=?,"
