@@ -232,6 +232,78 @@ def test_a_revoke_google_refuses_exits_non_zero_keeps_the_token_aside_and_the_sw
     _no_secret_in_audit(env)
 
 
+DEAD = (400, {"error": "invalid_token", "error_description": "Token expired or revoked"})
+
+
+def test_a_prev_google_already_killed_counts_as_revoked(env, capsys):
+    """review r2: after a re-Connect the .prev is the dead token; Google answers 400 invalid_token for it."""
+    _make_prev(env)
+    env["google"].revoke_answers = {"SENTINEL-older-refresh-17cc": DEAD}
+    assert connect_revoke.main([K.TOKEN_NAME, "--seat", K.SEAT]) == 0
+    assert sorted(p.name for p in (env["root"] / K.SEAT).iterdir()) == [], "nothing kept aside"
+    line = [a for a in _audit(env) if a["event"] == "revoked"][-1]
+    assert line["provider_status"] == {K.TOKEN_NAME: 200, f"{K.TOKEN_NAME}.prev": 400}
+    assert not [a for a in _audit(env) if a["event"] == "revoke_failed"]
+
+
+def test_a_pending_revoke_google_answers_invalid_token_is_deleted_by_the_sweep(env):
+    env["google"].revoke_status = 503
+    assert connect_revoke.main([K.TOKEN_NAME, "--seat", K.SEAT]) == 6
+    aside = [p for p in (env["root"] / K.SEAT).iterdir() if ".revoke-pending-" in p.name]
+    assert len(aside) == 1
+    env["google"].revoke_answers = {K.SENTINEL_REFRESH: DEAD}
+    ss.sweep(store=env["store"])
+    assert not aside[0].exists()
+    assert [a for a in _audit(env) if a["event"] == "revoked"][-1]["retried"] is True
+
+
+def test_a_400_that_is_not_invalid_token_is_not_a_confirmed_revoke(env):
+    env["google"].revoke_answers = {K.SENTINEL_REFRESH: (400, {"error": "invalid_request"})}
+    assert connect_revoke.main([K.TOKEN_NAME, "--seat", K.SEAT]) == 6
+    assert [p for p in (env["root"] / K.SEAT).iterdir() if ".revoke-pending-" in p.name]
+
+
+def test_only_the_unconfirmed_file_goes_aside(env):
+    _make_prev(env)
+    env["google"].revoke_answers = {"SENTINEL-older-refresh-17cc": (503, {})}
+    assert connect_revoke.main([K.TOKEN_NAME, "--seat", K.SEAT]) == 6
+    left = sorted(p.name for p in (env["root"] / K.SEAT).iterdir())
+    assert len(left) == 1 and left[0].startswith(f".{K.TOKEN_NAME}.prev.revoke-pending-"), left
+
+
+def test_an_unconfirmed_token_replaced_mid_revoke_is_kept_aside(env, monkeypatch):
+    """review r2 low: a new Connect replaced the file while the revoke was in flight and Google did not confirm."""
+    real = env["google"].http_post
+    f = env["root"] / K.SEAT / K.TOKEN_NAME
+
+    def racing(url, form, timeout=15.0):
+        if url.endswith("/revoke"):
+            cur = json.loads(f.read_text())
+            ss._write_private(f, json.dumps(dict(cur, refresh_token="SENTINEL-new-connect-9a1b")).encode())
+            return 503, {}
+        return real(url, form, timeout)
+    import connect_flow
+    monkeypatch.setattr(connect_flow, "HTTP_POST", racing)
+    with pytest.raises(ot.TokenError):
+        ot.revoke(K.SEAT, K.TOKEN_NAME)
+    assert json.loads(f.read_text())["refresh_token"] == "SENTINEL-new-connect-9a1b", "the new Connect is untouched"
+    aside = [p for p in (env["root"] / K.SEAT).iterdir() if ".revoke-pending-" in p.name]
+    assert len(aside) == 1 and json.loads(aside[0].read_text())["refresh_token"] == K.SENTINEL_REFRESH
+    assert stat.S_IMODE(aside[0].stat().st_mode) == 0o600
+
+
+def test_a_refresh_that_lands_after_a_revoke_returns_no_token(env, monkeypatch):
+    """review r2 low: NAME revoked while its refresh was in flight: the seat gets not_connected, nothing cached."""
+    def revoke_then_answer(form):
+        (env["root"] / K.SEAT / K.TOKEN_NAME).unlink()
+        return None
+    env["google"].on_refresh = revoke_then_answer
+    with pytest.raises(ot.TokenError) as e:
+        ot.access_token(K.SEAT, K.TOKEN_NAME)
+    assert e.value.code == "not_connected"
+    assert (K.SEAT, K.TOKEN_NAME) not in ot._CACHE
+
+
 def test_a_secure_form_store_during_a_slow_revoke_is_not_busy(env, monkeypatch):
     import threading
     import time

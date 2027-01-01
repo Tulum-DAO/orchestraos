@@ -70,8 +70,9 @@ browser on the tailnet signed in as the owner (below), so a client that ignores 
 Every `/connect/*` route answers 404 to a request carrying `Tailscale-Funnel-Request`: the callback is
 tailnet-only.
 
-The two public routes do bounded work: each answers at most 60 requests a minute per gateway process (then a 429
-page, before any store work), and an episode is found by a file named after the launch token's or the state's hash,
+The two public routes do bounded work: each answers at most 60 requests a minute per tailnet login per gateway process
+(then a 429 page, before any store work; requests with no login share one bucket, so a peer cannot lock the owner
+out), and an episode is found by a file named after the launch token's or the state's hash,
 never by reading every episode.
 
 ### What the ?card= check trusts
@@ -119,8 +120,9 @@ another episode connected it), then the store.
   invalid_grant for the old one is retried once with the new one). Access tokens live in memory only; a new refresh
   token rotates the file; `invalid_grant` marks it dead and files at most one re-Connect card per NAME per 24 h.
 - `scripts/connect_revoke.py <NAME>` calls the provider's revoke endpoint first, for NAME and its `.prev`, with no
-  lock held. Confirmed: both files are deleted (`revoked`), exit 0. Not confirmed: exit 6, `revoke_failed`, the
-  files are kept aside at 0600 (`.<file>.revoke-pending-<stamp>-<hex>`) and the secret-store sweep retries them,
+  lock held. Confirmed (a 200, or a 400 `invalid_token`: the token is already dead, e.g. a `.prev` after a
+  re-Connect): the file is deleted. All confirmed: `revoked`, exit 0. Any not confirmed: exit 6, `revoke_failed`, the
+  unconfirmed files (or our copy, when a new Connect replaced the file meanwhile) are kept aside at 0600 (`.<file>.revoke-pending-<stamp>-<hex>`) and the secret-store sweep retries them,
   deleting on success. Either way the seat can no longer use NAME and any open card for it is withdrawn.
 
 ### Known limits

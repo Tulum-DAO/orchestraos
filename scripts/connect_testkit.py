@@ -81,6 +81,7 @@ class FakeGoogle:
         self.refresh_answer = None       # (status, body) for grant_type=refresh_token
         self.on_refresh = None           # called with the form before a refresh is answered (a slow or racing one)
         self.revoke_status = 200
+        self.revoke_answers = {}          # token -> (status, body) for the revoke endpoint (default revoke_status, {})
 
     def nonce_of(self, auth_url: str) -> str:
         from urllib.parse import parse_qs, urlsplit
@@ -97,7 +98,7 @@ class FakeGoogle:
     def http_post(self, url, form, timeout=15.0):
         self.posts.append((url, dict(form)))
         if url.endswith("/revoke"):
-            return self.revoke_status, {}
+            return self.revoke_answers.get(form.get("token"), (self.revoke_status, {}))
         if form.get("grant_type") == "refresh_token":
             if self.on_refresh is not None:
                 got = self.on_refresh(form)

@@ -604,6 +604,28 @@ def test_the_public_routes_are_rate_limited_before_any_store_work(env, monkeypat
     assert calls == ["launch", "callback", "launch", "callback"], "a refused request did no work"
 
 
+def test_one_peer_at_the_limit_does_not_lock_the_owner_out(env, monkeypatch):
+    monkeypatch.setattr(G, "CONNECT_RATE_PER_MIN", 2)
+    monkeypatch.setattr(cf, "launch", lambda *a: cf.page(400, "x", "y"))
+    monkeypatch.setattr(cf, "callback", lambda *a: cf.page(400, "x", "y"))
+    peer, owner = {"Tailscale-User-Login": "stranger@example.net"}, {"Tailscale-User-Login": K.OWNER}
+    for _ in range(3):
+        _call("GET", "/connect/google/start?t=" + "x" * 43, token=None, headers=peer)
+        _call("GET", "/connect/google/callback?code=x&state=y", token=None, headers=peer)
+    assert _call("GET", "/connect/google/start?t=" + "x" * 43, token=None, headers=peer)[0] == 429
+    assert _call("GET", "/connect/google/start?t=" + "x" * 43, token=None, headers=owner)[0] == 400
+    assert _call("GET", "/connect/google/callback?code=x&state=y", token=None, headers=owner)[0] == 400
+
+
+def test_the_rate_buckets_stay_bounded(env, monkeypatch):
+    monkeypatch.setattr(G, "CONNECT_RATE_KEYS", 4)
+    monkeypatch.setattr(cf, "launch", lambda *a: cf.page(400, "x", "y"))
+    for i in range(10):
+        _call("GET", "/connect/google/start?t=" + "x" * 43, token=None,
+              headers={"Tailscale-User-Login": f"peer{i}@example.net"})
+    assert len(G._connect_rate) <= 4
+
+
 def test_a_lookup_never_scans_the_episodes(env, monkeypatch):
     rid = K.card(env["store"])
     st, body, _ = _start(rid, client="web")

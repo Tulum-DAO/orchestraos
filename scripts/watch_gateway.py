@@ -2712,17 +2712,30 @@ async def handle_secret_submit(request):
 
 CONNECT_BODY_MAX_BYTES = 4096
 _CONNECT_LOOPBACK = ("127.0.0.1", "::1", "::ffff:127.0.0.1")
-#: The two unauthenticated routes (GET start, the callback) each answer at most this many requests per minute, in
-#: this process, before any store work: a real sign-in makes one of each. Over it: a 429 page, nothing read.
+#: The two unauthenticated routes (GET start, the callback) each answer at most this many requests per minute per
+#: tailnet login, in this process, before any store work: a real sign-in makes one of each. Over it: a 429 page,
+#: nothing read. The bucket is keyed by the Tailscale-User-Login that Serve sets (a client's own copy is dropped),
+#: so one peer hammering a route cannot lock the owner out; requests without a login (tagged devices) share one
+#: bucket. At most CONNECT_RATE_KEYS buckets are kept (the stalest goes first), so memory stays bounded.
 CONNECT_RATE_PER_MIN = 60
+CONNECT_RATE_KEYS = 256
 _connect_rate: dict = {}
 
 
-def _connect_rate_ok(route: str) -> bool:
+def _connect_rate_ok(route: str, request=None) -> bool:
     import time as _t
     from collections import deque
     now = _t.monotonic()
-    q = _connect_rate.setdefault(route, deque())
+    login = ""
+    if request is not None:
+        login = (request.headers.get("Tailscale-User-Login") or "").strip().lower()[:256]
+    key = (route, login)
+    q = _connect_rate.get(key)
+    if q is None:
+        if len(_connect_rate) >= CONNECT_RATE_KEYS:
+            stalest = min(_connect_rate, key=lambda k: _connect_rate[k][-1] if _connect_rate[k] else 0.0)
+            _connect_rate.pop(stalest, None)
+        q = _connect_rate[key] = deque()
     while q and now - q[0] > 60:
         q.popleft()
     if len(q) >= CONNECT_RATE_PER_MIN:
@@ -2810,7 +2823,7 @@ async def handle_connect_start_get(request):
     if _connect_funnel(request):
         _connect_log("launch", provider, "funnel")
         return _connect_response(CF.page(404, "Not found", "Connect is not served here."))
-    if not _connect_rate_ok("start"):
+    if not _connect_rate_ok("start", request):
         _connect_log("launch", provider, "rate_limited")
         return _connect_response(CF.page(429, "Connect did not start", "Too many tries: wait a minute."))
     t, card = request.query.get("t"), request.query.get("card")
@@ -2840,7 +2853,7 @@ async def handle_connect_callback(request):
     if _connect_funnel(request):
         _connect_log("callback", provider, "funnel")
         return _connect_response(CF.page(404, "Not found", "Connect is not served here."))
-    if not _connect_rate_ok("callback"):
+    if not _connect_rate_ok("callback", request):
         _connect_log("callback", provider, "rate_limited")
         return _connect_response(CF.page(429, "Connect did not finish", "Too many tries: wait a minute."))
     query = {k: request.query.get(k) for k in ("code", "state", "error")}
