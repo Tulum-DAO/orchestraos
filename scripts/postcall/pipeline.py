@@ -350,7 +350,8 @@ def file_register(ledger, adapter, *, now=None):
             c = _list_promises(c, row, [acct.get(m, path=reg) for m in members])
         c = _with_recording_links(c, ev)
         extra = {"members": members, "deliverable": g["deliverable"]} if g.get("deliverable") else {}
-        ledger.plan(Effect(f"offer:{row['id']}", "offer", {**c, "obligation": row["id"], **extra}), call_id=None)
+        ledger.plan(Effect(_offer_eid(ledger, row["id"]), "offer", {**c, "obligation": row["id"], **extra}),
+                    call_id=None)
     _mark_repushes(ledger, adapter, acct, reg)
     repushed, racks_open = _repushes_by_card(ledger, adapter), _open_racks(ledger)
     repushed_now = set()
@@ -486,6 +487,21 @@ def acct_person_key(name):
     return acct.person_key(name or "")
 
 
+def _offers_for(ledger, oid):
+    """This ledger's offer effects for one register row, oldest first: [(effect id, state)]."""
+    return [(e["effect_id"], e["state"]) for e in ledger.effects()
+            if e["kind"] == "offer" and json.loads(e["payload_json"]).get("obligation") == oid]
+
+
+def _offer_eid(ledger, oid):
+    """offer:<row>, or offer:<row>:g<n> once every earlier offer for the row was voided unsent (obsolete):
+    a re-decided group gets a card of its own instead of colliding with the dead id."""
+    prior = _offers_for(ledger, oid)
+    if not prior or any(st != "obsolete" for _, st in prior):
+        return f"offer:{oid}"
+    return f"offer:{oid}:g{len(prior) + 1}"
+
+
 def _reconcile_groups(state, waiting, acct, reg, ledger):
     """Drop saved decisions that no longer hold, so their rows are decided again, and stop any offer
     still held for a group that no longer stands (ledger.obsolete: a planned effect never goes out).
@@ -494,7 +510,7 @@ def _reconcile_groups(state, waiting, acct, reg, ledger):
     - a member whose lead will never be carded (not open-and-leading, and no card out) is orphaned;
     - a no-offer or attached row that is waiting again is re-decided."""
     ids = {r["id"] for r in waiting}
-    eff = {e["effect_id"]: e["state"] for e in ledger.effects() if e["kind"] == "offer"}
+    out = lambda oid: any(st == "confirmed" for _, st in _offers_for(ledger, oid))   # noqa: E731
     changed = False
 
     def void(lead):
@@ -503,11 +519,12 @@ def _reconcile_groups(state, waiting, acct, reg, ledger):
         for m in g.get("members") or []:
             if (state.get(m) or {}).get("member_of") == lead:
                 state.pop(m)
-        ledger.obsolete(f"offer:{lead}")
+        for eid, _st in _offers_for(ledger, lead):
+            ledger.obsolete(eid)                         # only a planned (unsent) one changes
         changed = True
 
     for lead, d in list(state.items()):
-        if d.get("lead") != lead or eff.get(f"offer:{lead}") == "confirmed":
+        if d.get("lead") != lead or out(lead):
             continue
         rows = [lead, *(d.get("members") or [])]
         fps = d.get("fps") or {}
@@ -522,7 +539,7 @@ def _reconcile_groups(state, waiting, acct, reg, ledger):
         lead = d.get("member_of")
         if lead and (state.get(lead) or {}).get("lead") == lead:
             continue                                     # the lead's group still stands (checked above)
-        if lead and eff.get(f"offer:{lead}") == "confirmed":
+        if lead and out(lead):
             continue                                     # the card is out: the member rides on it
         state.pop(i)
         changed = True
@@ -561,31 +578,48 @@ def _group_offers(acct, reg, adapter, ledger, waiting, now):
                 g.notes.append("attach target no longer takes riders")
                 if g.deliverable is None:
                     continue                     # nothing to offer on its own yet: decided on the next sweep
+        # Apply each decision in ONE register transaction, and only to rows still exactly as the pass saw
+        # them (open, no card, same person and work): a row another writer changed meanwhile is left
+        # undecided and goes to the next sweep's pass (codex #1020 r3).
         if not g.agent_can_do:
-            for i in g.new:
-                acct._set(i, reg, offer=None, owning_agent=None)
-                state[i] = {"no_offer": True, "v": offer_groups.PROMPT_VERSION}
+            if _apply_tx(acct, reg, rows, g.new, lambda con: [
+                    con.execute("UPDATE obligations SET offer=NULL, owning_agent=NULL, updated_at=? WHERE id=?",
+                                (int(time.time()), i)) for i in g.new]):
+                for i in g.new:
+                    state[i] = {"no_offer": True, "fp": fp(i), "v": offer_groups.PROMPT_VERSION}
         elif g.attach_to:
-            x = acct.get(g.attach_to, path=reg)
-            for i in g.new:
-                if x["status"] == "offered":
-                    acct._set(i, reg, owning_agent=x["owning_agent"])
-                    acct.mark_offered(i, x["card_id"], path=reg)       # rides on the card already out
-                else:
-                    acct._set(i, reg, status=x["status"], owning_agent=x["owning_agent"], card_id=x["card_id"],
-                              result_card_id=x["result_card_id"])
-                state[i] = {"attached": g.attach_to, "v": offer_groups.PROMPT_VERSION}
-        elif g.deliverable is None:
-            state[g.new[0]] = {"lead": g.new[0], "v": offer_groups.PROMPT_VERSION}
+            tgt, cid_open = g.attach_to, x["card_id"] if x["status"] == "offered" else None
+
+            def attach(con, tgt=tgt, cid_open=cid_open):
+                ok_status = ("offered",) if cid_open else ("handed", "delivered", "reply_offered")
+                marks = ",".join("?" * len(ok_status))
+                t = con.execute(f"SELECT status, owning_agent, card_id, result_card_id FROM obligations"
+                                f" WHERE id=? AND status IN ({marks})" + (" AND card_id=?" if cid_open else ""),
+                                (tgt, *ok_status, *((cid_open,) if cid_open else ()))).fetchone()
+                if t is None:
+                    raise _Stale(f"attach target {tgt} changed")
+                for i in g.new:
+                    con.execute("UPDATE obligations SET status=?, owning_agent=?, card_id=?, result_card_id=?,"
+                                " updated_at=? WHERE id=?", (t[0], t[1], t[2], t[3], int(time.time()), i))
+            if _apply_tx(acct, reg, rows, g.new, attach):
+                for i in g.new:
+                    state[i] = {"attached": g.attach_to, "fp": fp(i), "v": offer_groups.PROMPT_VERSION}
         else:
             lead, members, owner = g.new[0], g.new[1:], _group_owner(g, rows)
             work = g.deliverable[:1].lower() + g.deliverable[1:]
-            acct._set(lead, reg, offer=f"want {owner} to {work}{_due_phrase(g.new, rows, now)}?", owning_agent=owner)
-            for m in members:
-                acct._set(m, reg, owning_agent=owner)
-                state[m] = {"member_of": lead, "v": offer_groups.PROMPT_VERSION}
-            state[lead] = {"lead": lead, "members": members, "deliverable": g.deliverable, "owner": owner,
-                           "fps": {i: fp(i) for i in g.new}, "v": offer_groups.PROMPT_VERSION}
+            offer = f"want {owner} to {work}{_due_phrase(g.new, rows, now)}?"
+
+            def group(con, lead=lead, members=members, owner=owner, offer=offer):
+                t = int(time.time())
+                con.execute("UPDATE obligations SET offer=?, owning_agent=?, updated_at=? WHERE id=?",
+                            (offer, owner, t, lead))
+                for m in members:
+                    con.execute("UPDATE obligations SET owning_agent=?, updated_at=? WHERE id=?", (owner, t, m))
+            if _apply_tx(acct, reg, rows, g.new, group):
+                for m in members:
+                    state[m] = {"member_of": lead, "v": offer_groups.PROMPT_VERSION}
+                state[lead] = {"lead": lead, "members": members, "deliverable": g.deliverable, "owner": owner,
+                               "fps": {i: fp(i) for i in g.new}, "v": offer_groups.PROMPT_VERSION}
     _save_groups(state)
     return state
 
@@ -613,6 +647,35 @@ def _due_phrase(ids, rows, now):
     except (OSError, ValueError):
         label = ""
     return f" {back}" + (f" {label}" if label else "")
+
+
+class _Stale(RuntimeError):
+    """A row changed between the grouping pass and applying its decision."""
+
+
+def _apply_tx(acct, reg, rows, ids, apply):
+    """Run `apply(con)` in one IMMEDIATE transaction, only if every row in `ids` is still open, uncarded
+    and has the person and work the pass saw (`rows`). False (nothing written) when any changed."""
+    con = acct.connect(reg)
+    try:
+        con.execute("BEGIN IMMEDIATE")
+        try:
+            for i in ids:
+                cur = con.execute("SELECT person, what, status, card_id FROM obligations WHERE id=?", (i,)).fetchone()
+                if cur is None or cur[2] != "open" or cur[3] is not None \
+                        or _fp({"person": cur[0], "what": cur[1]}) != _fp(rows[i]):
+                    raise _Stale(f"row {i} changed")
+            apply(con)
+        except _Stale:
+            con.execute("ROLLBACK")
+            return False
+        except BaseException:
+            con.execute("ROLLBACK")
+            raise
+        con.execute("COMMIT")
+        return True
+    finally:
+        con.close()
 
 
 def _list_promises(c, lead, members):

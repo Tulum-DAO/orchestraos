@@ -476,3 +476,64 @@ def test_an_attach_target_that_closes_during_the_pass_is_never_copied(led, world
     new = next(r for r in acct.open_obligations(path=world.register_path) if r["id"] != target)
     assert new["status"] == "offered"                             # its own card, never "dropped" by copy
     assert [e.kind for e in world.sent].count("offer") == 2
+
+
+# codex #1020 r3
+
+
+def test_a_voided_group_re_decided_with_the_same_lead_still_gets_its_card(led, world, monkeypatch):
+    FakeCli(monkeypatch, _one_job)
+    _process(led, world, RHEA[:2], monkeypatch)
+    rows = _rows(world)
+    lead, member = rows[0]["id"], rows[1]["id"]
+    fps = {i: pipeline._fp(acct.get(i, path=world.register_path)) for i in (lead, member)}
+    pipeline._save_groups({lead: {"lead": lead, "members": [member], "deliverable": "Old job", "fps": fps},
+                           member: {"member_of": lead}})
+    led.plan(effects.Effect(f"offer:{lead}", "offer", {"question": "old", "summary": "s", "options": ["Yes", "Not now"],
+                                                      "obligation": lead, "members": [member]}), call_id=None)
+    acct._set(member, world.register_path, what="Send Rhea the revised top-people list")   # changed while held
+    FakeCli(monkeypatch, lambda new, recent, doc: {"groups": [{"new": [lead, member], "deliverable": DELIVERABLE,
+                                                              "intentmagic_data": True, "agent_can_do": True}]})
+    pipeline.file_register(led, world, now=NOW)
+    offers = [e for e in world.sent if e.kind == "offer"]
+    assert len(offers) == 1 and offers[0].payload["obligation"] == lead
+    assert offers[0].effect_id == f"offer:{lead}:g2" and offers[0].payload["question"] != "old"
+
+
+def test_an_attach_target_that_changes_between_check_and_write_is_never_copied(led, world, monkeypatch):
+    FakeCli(monkeypatch, _one_job)
+    _process(led, world, RHEA[:1], monkeypatch)
+    pipeline.file_register(led, world, now=NOW)
+    first = next(e for e in world.sent if e.kind == "offer")
+    world.answers[world.find(first)] = ("resumed", 1)
+    pipeline.apply_register_answers(led, world)
+    target = first.payload["obligation"]
+    snapshot = acct.get(target, path=world.register_path)          # handed, as the re-check sees it
+    def reply(new, recent, doc):
+        acct.mark_dropped(target, path=world.register_path)        # ...but it is dropped during the pass
+        return {"groups": [{"new": new, "attach_to": target, "deliverable": DELIVERABLE, "agent_can_do": True}]}
+
+    FakeCli(monkeypatch, reply)
+    _process(led, world, [RESTATED], monkeypatch, call_id="pocket:c2", when="2026-11-25T19:00:00Z")
+    real_get = acct.get
+    monkeypatch.setattr(acct, "get", lambda oid, path=None: snapshot if oid == target else real_get(oid, path=path))
+    pipeline.file_register(led, world, now=NOW + 3600)
+    new = next(r for r in acct.open_obligations(path=world.register_path) if r["id"] != target)
+    assert new["status"] == "open" and new["card_id"] is None        # left undecided, never "dropped"
+    assert new["id"] not in pipeline._load_groups()
+
+
+def test_a_row_changed_during_the_pass_is_not_grouped_on_stale_data(led, world, monkeypatch):
+    _process(led, world, RHEA[:2], monkeypatch)
+    member = _rows(world)[1]["id"]
+
+    def reply(new, recent, doc):
+        acct._set(member, world.register_path, what="Something else entirely")   # another writer, mid-pass
+        return _one_job(new, recent, doc)
+
+    cli = FakeCli(monkeypatch, reply)
+    pipeline.file_register(led, world, now=NOW)
+    assert [e for e in world.sent if e.kind == "offer"] == [] and pipeline._load_groups() == {}
+    cli.reply = _one_job
+    pipeline.file_register(led, world, now=NOW + 300)             # the next sweep decides it afresh
+    assert cli.calls == 2 and [e.kind for e in world.sent].count("offer") == 1
