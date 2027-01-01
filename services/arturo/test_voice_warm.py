@@ -557,3 +557,37 @@ def test_a_turn_whose_call_ended_before_it_started_spawns_nothing():
     assert out.kind == "fallback" and out.reason == "spawn_refused:ended" and chunks == []
     assert sp.procs == [] and pool.live_count() == 0
 
+
+
+# --- VOICE-WARM-USAGE: one line per pass from the CLI's result event -------------------------
+
+def _captured_result():
+    import pathlib
+    for line in (pathlib.Path(__file__).parent / "fixtures" / "cli_streams" / "claude.jsonl").read_text().splitlines():
+        if '"type": "result"' in line:
+            return json.loads(line)
+    raise AssertionError("no result event in the captured stream")
+
+
+def _usage_lines(logs):
+    return [x for x in logs if x.startswith("VOICE-WARM-USAGE")]
+
+
+def test_each_pass_logs_its_usage_from_the_result_event():
+    sp = Spawner([{"text": "It is sunny out. Enjoy it.", "result": _captured_result()}])
+    logs = []
+    run_first(make_turn(pool_for(sp), [GREET, user("weather")], logs=logs))
+    assert _usage_lines(logs) == ["VOICE-WARM-USAGE conv=conv-1 pass=first in=10 cache_read=13689 "
+                                  "cache_creation=14627 out=165 cost_usd=0.0314579"]
+
+
+def test_a_tool_round_pass_is_labelled_and_missing_usage_is_null():
+    sp = Spawner([envelope(("knowledge", {})), {"text": "Kai designs.", "result": {"type": "result", "usage": "?"}}])
+    logs = []
+    t = make_turn(pool_for(sp), [GREET, user("who is kai")], logs=logs)
+    out, _ = run_first(t)
+    t.complete(messages=_results_for(out), tools=TOOLS, tool_choice="auto")
+    assert _usage_lines(logs) == [
+        "VOICE-WARM-USAGE conv=conv-1 pass=first in=null cache_read=null cache_creation=null out=null cost_usd=null",
+        "VOICE-WARM-USAGE conv=conv-1 pass=tool-round-1 in=null cache_read=null cache_creation=null out=null "
+        "cost_usd=null"]
