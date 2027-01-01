@@ -54,6 +54,53 @@ def composer_line(session: str):
     return lines[-1].split("❯", 1)[-1].strip() if lines else None
 
 
+def composer_rows(session: str):
+    """The composer as rows: the prompt row's text after the glyph, then each continuation row below it, the
+    ones indented to exactly the column where the prompt row's text starts (a TUI that wraps a long line draws
+    it so: Grok --minimal, 80 columns). The first row that is not so indented (a footer, a rule, a blank)
+    ends it. None when there is no composer to read (as composer_line)."""
+    cap = tmux("capture-pane", "-p", "-t", session)
+    if cap.returncode != 0:
+        return None
+    lines = cap.stdout.splitlines()
+    idx = [i for i, l in enumerate(lines) if "❯" in l or l.lstrip().startswith(">")]
+    if not idx:
+        return None
+    row = lines[idx[-1]]
+    head, _, first = row.partition("❯") if "❯" in row else ("", "", row)
+    start = len(head) + (1 if "❯" in row else 0) + (len(first) - len(first.lstrip()))
+    rows = [first.strip()]
+    below = lines[idx[-1] + 1:]
+    for n, l in enumerate(below):
+        if len(l) > start and l[:start].strip() == "" and not l[start].isspace():
+            rows.append(l[start:].rstrip())
+        elif len(l) > start and l[:start + 1].strip() == "" and l.strip():
+            rows.append("\x00" + l.strip())   # indented deeper than the text: not ours, so no match (review r4)
+            break
+        elif not l.strip():
+            # a blank row (capture-pane trims it to ""): a person's draft can hold empty lines, so look past
+            # the blanks; indented text after them is more of the composer, never ours (review r5)
+            nxt = next((x for x in below[n + 1:] if x.strip()), "")
+            if len(nxt) > start and nxt[:start].strip() == "":
+                rows.append("\x00" + nxt.strip())
+            break
+        else:
+            break
+    return rows
+
+
+def _shows_ours(session: str, text: str, line=None) -> bool:
+    """The composer shows EXACTLY our text: on one row (is_ours), or wrapped over several (is_ours_wrapped).
+    ``line``: the prompt row already read this step (composer_line), so the one-row case reads no more."""
+    import inject_journal
+    if line is None:
+        line = composer_line(session)
+    rows = composer_rows(session)
+    if rows is not None and len(rows) > 1:   # more rows under the prompt row: all of them must be ours (grok r1:
+        return inject_journal.is_ours_wrapped(rows, text)     # a person's row under an exact one-row nudge)
+    return inject_journal.is_ours(line, text)
+
+
 def attached(session: str) -> bool:
     out = tmux("list-clients", "-t", session)
     return out.returncode != 0 or bool(out.stdout.strip())     # cannot tell = attached (fail closed)
@@ -119,6 +166,11 @@ def _nudge_unlocked(session: str, text: str, *, force: bool = False, settle: flo
         # used to pass, which could be a person's draft or a menu row such as "1. Yes".)
         print(f"nudge_pane: composer of {session} already holds text {before[:60]!r}; refusing", file=sys.stderr)
         return 2
+    rows = composer_rows(session)
+    if rows is not None and any(rows[1:]):
+        # an empty prompt row with a person's text under it (a draft whose first line is empty): refuse too
+        print(f"nudge_pane: composer of {session} holds text below its prompt row; refusing", file=sys.stderr)
+        return 2
     if dry_run:
         print(f"nudge_pane: DRY RUN would type into {session}")
         return 0
@@ -138,10 +190,9 @@ def _nudge_unlocked(session: str, text: str, *, force: bool = False, settle: flo
     except OSError:
         pass
     time.sleep(settle)
-    # The FIRST Enter too only on our own text: the composer must show our nudge (or, wrapped, its
-    # first row). A menu that came up, or anything else, gets no Enter; the row stays as evidence.
-    line = composer_line(session)
-    if not inject_journal.is_ours(line, text):
+    # The FIRST Enter too only on our own text: the composer must show exactly our nudge, on one row or
+    # wrapped over several. A menu that came up, or anything else, gets no Enter; the row stays as evidence.
+    if not _shows_ours(session, text):
         print(f"nudge_pane: {session}'s composer does not show our nudge after typing; no Enter", file=sys.stderr)
         return 1
     tmux("send-keys", "-t", session, "Enter")
@@ -156,14 +207,13 @@ def _nudge_unlocked(session: str, text: str, *, force: bool = False, settle: flo
             inject_journal.clear(session)    # text there (a menu, someone's words) proves nothing
             print(f"nudge_pane: submitted to {session}: {text[:70]!r}")
             return 0
-        if not inject_journal.is_ours(line, text):
+        if not _shows_ours(session, text, line):
             break                            # not EXACTLY our text: never press Enter on it
         tmux("send-keys", "-t", session, "Enter")          # bare retry, never re-send text
     # CLEAR-OWN (gm msg_2291dee3): a nudge is machine text its caller re-sends next cycle, so our own
     # unsubmitted nudge is cleared (C-u, verified) instead of left in the composer. Only when the
     # composer holds exactly OUR text and no client is attached; anything else is never touched.
-    line = composer_line(session)
-    if not attached(session) and inject_journal.is_ours(line, text):
+    if not attached(session) and _shows_ours(session, text):
         tmux("send-keys", "-t", session, "C-u")
         time.sleep(0.5)
         if composer_line(session) == "":
