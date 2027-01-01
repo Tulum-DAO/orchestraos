@@ -6568,6 +6568,16 @@ def _brain_identity_line():
     return _brain.identity_line(d, default_model=_default_models().get(provider or ""))
 
 
+def _voice_decisions_max():
+    """Pending decisions listed in a voice turn's prompt (ARTURO_VOICE_DECISIONS_MAX, default 10; 0 = all). Voice
+    only: each listed card is prompt the voice brain reads before its first word."""
+    try:
+        n = int(os.environ.get("ARTURO_VOICE_DECISIONS_MAX", "10"))
+    except ValueError:
+        n = 10
+    return n if n > 0 else None
+
+
 def build_context(calling_channel="voice"):
     """Build LEAN context for any channel — must be fast. ~5K chars max.
     calling_channel: 'voice', 'telegram', or 'dashboard'."""
@@ -6868,7 +6878,9 @@ After spawning, the session name is auto-texted to Telegram.""")
                 pass
             # Deliberation now unions LIVE PANES + the pending-approval LEDGER (spec §3.3), so Arturo
             # can deliberate an approval even when its pane is gone / it's only a bridged card.
-            _delib_blob = _delib.deliberation_context(_gw_get_fast, focused_session=_focused)
+            _delib_blob = _delib.deliberation_context(_gw_get_fast, focused_session=_focused,
+                                                      max_lines=_voice_decisions_max() if calling_channel == "voice"
+                                                      else None)
             if _delib_blob:
                 parts.append("\n" + _delib_blob +
                              "\nYou can talk the operator through these and, when he decides, act: for a live "
