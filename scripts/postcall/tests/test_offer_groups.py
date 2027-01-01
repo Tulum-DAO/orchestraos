@@ -637,3 +637,19 @@ def test_a_message_offer_carded_between_check_and_write_is_never_merged_into(led
     assert row["status"] == "open" and row["card_id"] is None          # left undecided for the next sweep
     assert dup not in pipeline._load_groups() and [e for e in world.sent if e.kind == "offer"] == []
     assert [e["source"] for e in acct.evidence(msg, path=world.register_path)] == ["intake:whatsapp"]
+
+
+def test_a_merge_never_hands_the_message_row_to_the_post_call_loop(led, world, monkeypatch):
+    """codex r1: the call was recorded BEFORE the message row, so its sighting is older; after the merge the
+    message's source still files the one card (needing_card goes by the first sighting)."""
+    _process(led, world, [RESTATED], monkeypatch)
+    dup = _rows(world)[0]["id"]
+    msg = _message_row(world)
+    FakeCli(monkeypatch, lambda new, recent, doc: {"groups": [
+        {"new": new, "attach_to": msg, "deliverable": DELIVERABLE, "agent_can_do": True}]})
+    pipeline.file_register(led, world, now=NOW)
+    assert acct.get(dup, path=world.register_path)["status"] == "dropped"
+    assert acct.needing_card(path=world.register_path, source_prefix="postcall") == []
+    assert [r["id"] for r in acct.needing_card(path=world.register_path, source_prefix="intake")] == [msg]
+    pipeline.file_register(led, world, now=NOW + 300)
+    assert [e for e in world.sent if e.kind == "offer"] == []

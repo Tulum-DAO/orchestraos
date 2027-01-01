@@ -614,7 +614,7 @@ def _group_offers(acct, reg, adapter, ledger, waiting, now):
                 if t is None or _fp({"person": t[0], "what": t[1]}) != _fp(rows.get(tgt)):
                     raise _Stale(f"merge target {tgt} changed")
                 for i in g.new:
-                    acct.merge_in(con, i, tgt, int(time.time()))
+                    acct.merge_in(con, i, tgt, int(time.time()), keep_owner=True)   # its source still files it
             if _apply_tx(acct, reg, rows, g.new, merge):
                 for i in g.new:
                     state[i] = {"merged": tgt, "fp": fp(i), "v": offer_groups.PROMPT_VERSION}
