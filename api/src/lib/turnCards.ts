@@ -7,24 +7,29 @@
  * A turn starts at a user text line that is not a mid-turn or queued line, and runs to the next one. Its
  * closing reply is its last assistant text. A card belongs to the turn when its author is the seat (its
  * -g<N> / -gen<N> generations included) and it was created between the turn's first line and its closing reply. Ids the reply
- * already names are left out (the text renders those). At most MAX_TURN_CARDS per reply.
+ * already names are left out (the text renders those): a full id, or its short form apr_<8 hex> (web and iOS draw a short
+ * id as the card's chip too, so a second chip under the reply would be a double). At most MAX_TURN_CARDS per reply.
+ *
+ * SECOND SOURCE (card guard v2, services/card-attach.ts): the card a reply is ABOUT, decided once per closing reply of
+ * an operator-opened turn and stored in <data>/state/card-attach.db (lib/cardAttachStore.ts). `attachedFor` reads it by
+ * the uuid of every assistant text of the turn, so a decided card rides on the turn's closing reply even when a later
+ * reply closed it. Created cards first (oldest first), then the attached one; no id twice, the cap covers both.
  * Fail-open: any trouble leaves the items as they were.
  */
 import Database from 'better-sqlite3';
 import { existsSync } from 'fs';
 import { join } from 'path';
+import type { AttachedFor } from './cardAttachStore.js';
+import { canonAuthor, namedIds, namesCard } from './cardAttach.js';
 
 export const MAX_TURN_CARDS = 5;
 const CLOSING_SLACK_MS = 2000;
-const FULL_ID = /\b(?:apr|qnr)_[0-9a-f]{8}_\d{1,8}\b/g;
 
 /** (agentId, fromMs, toMs) -> the seat's cards created in [fromMs, toMs) with their creation time, any order.
  *  Called ONCE per window (the whole window's range); stampCards buckets the rows per turn. */
 export type CardsFor = (agentId: string, fromMs: number, toMs: number) => { id: string; ms: number }[];
 
-export function canonAuthor(name: string): string {
-  return String(name || '').replace(/-(?:gen|g)\d+$/, '');
-}
+export { canonAuthor };
 
 function tsMs(ts: unknown): number | null {
   if (typeof ts !== 'string' || !ts) return null;
@@ -37,13 +42,13 @@ function opensTurn(it: any): boolean {
   return it?.kind === 'text' && it.role === 'user' && !it.mid_turn && !it.continues_turn && !it.queued && !it.is_system;
 }
 
-export function stampCards(items: any[], agentId: string, cardsFor: CardsFor): any[] {
+export function stampCards(items: any[], agentId: string, cardsFor: CardsFor, attachedFor?: AttachedFor): any[] {
   try {
     const starts: number[] = [];
     items.forEach((it, i) => { if (opensTurn(it)) starts.push(i); });
     if (!starts.length) return items;
     // Each turn: [its first line, its closing reply + slack), cut at the next turn's first line.
-    const turns: { closing: number; from: number; to: number }[] = [];
+    const turns: { start: number; closing: number; from: number; to: number }[] = [];
     starts.forEach((s, k) => {
       const end = k + 1 < starts.length ? starts[k + 1] : items.length;
       const from = tsMs(items[s]?.ts);
@@ -60,19 +65,38 @@ export function stampCards(items: any[], agentId: string, cardsFor: CardsFor): a
       const nextMs = k + 1 < starts.length ? tsMs(items[end]?.ts) : null;
       const to = Math.min(closingMs === null ? Number.POSITIVE_INFINITY : closingMs + CLOSING_SLACK_MS,
                           nextMs === null ? Number.POSITIVE_INFINITY : nextMs);
-      if (Number.isFinite(to)) turns.push({ closing, from, to });
+      if (Number.isFinite(to)) turns.push({ start: s, closing, from, to });
     });
     if (!turns.length) return items;
-    let rows: { id: string; ms: number }[];
+    let rows: { id: string; ms: number }[] = [];
     try {
       rows = cardsFor(agentId, Math.min(...turns.map((t) => t.from)), Math.max(...turns.map((t) => t.to)));
-    } catch { return items; }
-    if (!rows.length) return items;
+    } catch { rows = []; }
+    // The second source: every assistant text of each turn, by uuid (the decision names the reply it was made for).
+    const replyUuids = (t: { start: number; closing: number }): string[] => {
+      const out: string[] = [];
+      for (let i = t.start + 1; i <= t.closing; i++) {
+        const it = items[i];
+        if (it?.kind === 'text' && it.role === 'assistant' && typeof it.uuid === 'string' && it.uuid) out.push(it.uuid);
+      }
+      return out;
+    };
+    let attached = new Map<string, string>();
+    if (attachedFor) {
+      try { attached = attachedFor(turns.flatMap(replyUuids)); } catch { attached = new Map(); }
+    }
+    if (!rows.length && !attached.size) return items;
     const out = items.slice();
     for (const t of turns) {
-      const named = new Set(String(items[t.closing].text || '').match(FULL_ID) || []);
-      const cards = rows.filter((r) => r.ms >= t.from && r.ms < t.to && !named.has(r.id))
-        .sort((a, b) => a.ms - b.ms).slice(0, MAX_TURN_CARDS).map((r) => r.id);
+      const named = namedIds(String(items[t.closing].text || ''));
+      const created = rows.filter((r) => r.ms >= t.from && r.ms < t.to).sort((a, b) => a.ms - b.ms).map((r) => r.id);
+      // one attached card per turn at most: the latest decided reply's (review r1 M3)
+      const about = replyUuids(t).map((u) => attached.get(u)).filter((x): x is string => !!x).slice(-1);
+      const cards: string[] = [];
+      for (const id of [...created, ...about]) {
+        if (cards.length >= MAX_TURN_CARDS) break;
+        if (!cards.includes(id) && !namesCard(id, named)) cards.push(id);
+      }
       if (cards.length) out[t.closing] = { ...items[t.closing], cards };
     }
     return out;

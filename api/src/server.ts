@@ -62,6 +62,7 @@ import agentSendRouter, { defaultAgentSendDeps, postAgentMessage } from './route
 import { startReactionWake, messageTextIn } from './services/reaction-wake.js';
 import { reactionStore } from './lib/reactions-store.js';
 import { startReactDecider, feedbackLogger } from './services/react-decider.js';
+import { startCardAttach, modelAttach } from './services/card-attach.js';
 import { modelDecider } from './services/react-decider-model.js';
 import { publishReaction, onReaction } from './services/reaction-bus.js';
 import { sessionOwners } from './services/identity-store-reader.js';
@@ -343,11 +344,27 @@ const stopReactDecider = (() => {
   } catch (e) { console.warn(`[react-decider] not started: ${String(e)}`); return () => {}; }
 })();
 
+// Card attach (services/card-attach.ts, card guard v2): at a seat's Stop, the card its reply to the operator is ABOUT is
+// decided once by a fast model and rides on the reply's `cards`. Off with state/card-attach.off (any time, per reply) or
+// CARD_ATTACH=0 (at start).
+const stopCardAttach = (() => {
+  if (process.env.NODE_TEST_CONTEXT || process.env.CARD_ATTACH === '0') return () => {};
+  try {
+    const orch = ORCHESTRA_DIR_PATH;
+    const a = startCardAttach({
+      orch,
+      ownerOf: (sid) => { const o = sessionOwners(orch)?.sessions.get(sid); return o?.current ? o.root : null; },
+      model: modelAttach(orch),
+    });
+    return () => a.stop();
+  } catch (e) { console.warn(`[card-attach] not started: ${String(e)}`); return () => {}; }
+})();
+
 // PORT (supervisor) > ORCHESTRA_API_PORT (orchestra-env.sh) > [api] port in orchestra.toml.
 const PORT = process.env.PORT || process.env.ORCHESTRA_API_PORT || loadConfig().apiPort;
 const server = createServer(app);
 // Shutdown: server.close() tears the wake down too (unsubscribes from the bus, clears its pending timers).
-server.on('close', () => { stopReactionWake(); stopReactDecider(); });
+server.on('close', () => { stopReactionWake(); stopReactDecider(); stopCardAttach(); });
 
 // WebSocket terminal server on /ws/terminal. It is a shell into a seat's pane and browsers do
 // not apply the same-origin policy to WebSockets, so every handshake passes lib/ws-origin.ts.

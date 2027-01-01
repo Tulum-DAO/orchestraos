@@ -1,21 +1,28 @@
 #!/usr/bin/env python3
-"""card_reply_guard — Stop hook: a reply that talks about a card names the card's full id (card chip, 2026-12-31).
+"""card_reply_guard — Stop hook, LOG ONLY: what the old card guard would have flagged (card guard v2, 2027-01-01).
 
-The chat turns a full card id (apr_<8 hex>_<digits>, or qnr_...) into an answerable chip, so the operator can
-answer the card right there. A reply that says "it's on your card" with no id gives nothing to tap, and a
-short id (apr_7d6f3e4c) never renders a chip at all. At Stop this hook reads the turn's final reply and blocks
-the stop ONCE when:
-  - it carries a short id: the reason lists the full id of each one it can resolve; or
+History. v1 (2026-12-31) BLOCKED a reply that talked about a card with no full id (apr_<8 hex>_<digits> / qnr_...)
+until the seat re-sent it naming the card, because only a full id renders the answerable chip. v2 replaces the block:
+the API decides once which waiting card an operator-facing reply is ABOUT and attaches that card to the reply's
+`cards` (transcript.v2; api/src/services/card-attach.ts decides at the seat's Stop, api/src/lib/turnCards.ts
+stampCards reads the decision as its second source). A short id in the text already draws the chip (web, iOS).
+
+This hook NEVER blocks and never prints. For one week (until 2027-01-08) it keeps a log of the replies v1 would have
+flagged, so the attach decider can be judged against them: one JSON line per flagged reply to
+<data>/logs/card-reply-guard.jsonl (CRG_LOG overrides) with the session, time, seat, the sentence that referred to a
+card, the short ids, and whether v1 would have blocked (it needed a waiting card of the seat, or a resolvable short id).
+Then remove it from the Stop hooks; scripts/card_reply_tripwire.py keeps the daily count and the weekly attach precision.
+
+What counts as flagged (unchanged from v1, and shared with the tripwire, which imports these functions):
+  - the reply carries a short id with no full id beside it; or
   - a sentence refers to a card (an approval/decision card, "the card", "your card", the Approvals page, "tap
-    Approve", "on your phone") and the reply names no full id, while the seat has cards waiting: the reason
-    lists them (newest first, at most 5) and the `approval.py pending --grep` lookup for another seat's card.
-Never blocked: quiet and acknowledge turns (last line ⤷ quiet / ⤷ continuing), turns opened by seat or machine
-mail, sentences about the future ("it will come back on a card"), code fences, quoted lines, other kinds of
-card (SD, credit, payment, UI cards). When the seat declines a block (it meant no
-card, it answers the block with `⤷ quiet` alone), the guard stays quiet for that session for SNOOZE_S. The block
-never asks for the reply again: it has already rendered, so a re-send would show it twice.
+    Approve", "on your phone") and the reply names no full id.
+Never flagged: quiet and acknowledge turns (last line ⤷ quiet / ⤷ continuing), turns opened by seat or machine mail,
+sentences about the future ("it will come back on a card"), code fences, quoted lines, other kinds of card (SD, credit,
+payment, UI cards), JSON replies for a headless caller.
 
-Read-only on the approvals store. Fail-open on any error. All paths env-overridable (CRG_*) for hermetic tests.
+Read-only on the approvals store. Fail-open on any error: exit 0, nothing printed. All paths env-overridable (CRG_*)
+for hermetic tests.
 """
 import json
 import os
@@ -34,7 +41,6 @@ def _default_data_dir():
 
 
 MAX_LISTED = 5
-SNOOZE_S = 1800
 QUIET_MARKERS = ("⤷ quiet", "⤷ continuing")
 # Turns a seat or a daemon opened: mail, task notices, hook feedback. Their replies are bookkeeping, not answers.
 MACHINE_OPENERS = ("[MSG from", "<task-notification", "[SYSTEM NOTIFICATION", "Stop hook feedback",
@@ -71,11 +77,6 @@ OFF_TOPIC = re.compile(r"\b(?:SSD|mounted|unmounted|erased?|disk\s+utility|Time\
                        r"payment\s+(?:profile|method|setup)|card\s+number|expir(?:y|ed)\s+card)\b", re.I)
 # A SENTENCE about building the card UI (its look, not a decision): file types, units, layout words.
 UI_WORK = re.compile(r"\b(?:\w+\.(?:tsx|jsx|css|swift)|\d+\s?px|border|radius|padding|wraps\s+at|kanban|board)\b", re.I)
-# What the blocked seat does next. Its reply has ALREADY rendered in the chat: re-sending the text shows it twice
-# (Shaw caught it, gm msg_d69b9a96). So: one short line with the id, or the quiet marker, never the reply again.
-NEXT_STEP = ("Your reply is already on screen: NEVER re-send its text (a re-send shows it twice). If it is about a "
-             "card, send ONE short line naming the full apr_ id (e.g. \"That's apr_1a2b3c4d_11112222.\"). If you meant "
-             "no card, reply with `⤷ quiet` alone.")
 FUTURE = re.compile(r"\b(?:will|won't|'ll|going\s+to|once\s+it|when\s+it'?s\s+(?:done|ready)|comes?\s+back)\b", re.I)
 
 
@@ -233,54 +234,48 @@ def resolve_short(conn, short):
     return [(r[0], _title(r[1]), r[2]) for r in rows]
 
 
-def _snooze_path(env, sid):
-    sid = "".join(c for c in str(sid or "nosession") if c.isalnum() or c in "-_")[:80] or "nosession"
-    return os.path.join(_env(env, "CRG_STATE_DIR") or os.path.join(_data_dir(env), "state", "card-guard"),
-                        f"{sid}.json")
+def _log_path(env):
+    return _env(env, "CRG_LOG") or os.path.join(_data_dir(env), "logs", "card-reply-guard.jsonl")
 
 
-def _read_state(path):
+def flagged_sentence(text):
+    """The first sentence of the reply's prose that refers to a card (what the tripwire and the log show)."""
+    return next((s.strip() for s in SENTENCE.split(_prose(text))
+                 if CARD_REF.search(s) and not OTHER_CARD.search(s) and not UI_WORK.search(s) and not FUTURE.search(s)),
+                "")
+
+
+def _would_block(env, shorts, mentions):
+    """Whether v1 would have blocked: a short id it could resolve, or a card reference while the seat has cards
+    waiting. (ids it would have listed)"""
+    conn = _connect(env)
+    if conn is None:
+        return False, []
     try:
-        with open(path) as fh:
-            d = json.load(fh)
-        return d if isinstance(d, dict) else {}
-    except (OSError, ValueError):
-        return {}
-
-
-def _write_state(path, d):
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path, "w") as fh:
-        json.dump(d, fh)
+        ids = []
+        for sh in shorts:
+            ids += [fid for fid, _t, _s in resolve_short(conn, sh)]
+        if mentions:
+            ids += [cid for cid, _t in pending_cards(conn, seat_names(_seat(env), env))]
+        return bool(ids), ids
+    finally:
+        conn.close()
 
 
 def run(payload, env=None, now=None):
-    """Core, hermetic-testable. Returns {"decision": "block", "reason": ...} or None (= let the stop through)."""
+    """Core, hermetic-testable. ALWAYS returns None: the stop goes through. A reply v1 would have flagged gets one line
+    in the log (see the module docstring); nothing else happens."""
     try:
         payload = payload or {}
+        if payload.get("stop_hook_active"):        # another hook's block being answered: not a reply to the operator
+            return None
         t = time.time() if now is None else now
-        state_path = _snooze_path(env, payload.get("session_id"))
-        state = _read_state(state_path)
         text = payload.get("last_assistant_message")
         opener, read = None, False
         if not isinstance(text, str):
             opener, text = _read_turn(payload.get("transcript_path") or "")
             read = True
-        if payload.get("stop_hook_active"):
-            # The reply that answers a Stop-hook block. It answers THIS guard's block (blocked_at is recent) and still
-            # names no full id: the seat meant no card, stay quiet for the session. Either way the block is settled.
-            if (state.get("blocked_at") and t - state["blocked_at"] < 600 and (text or "").strip()
-                    and not FULL_ID.search(text)):
-                _write_state(state_path, {"snoozed_until": t + SNOOZE_S})
-            elif state.get("blocked_at"):
-                _write_state(state_path, {k: v for k, v in state.items() if k != "blocked_at"})
-            return None
-        if state.get("blocked_at"):         # an ordinary turn: any earlier block is settled
-            state = {k: v for k, v in state.items() if k != "blocked_at"}
-            _write_state(state_path, state)
         if not text or not text.strip():
-            return None
-        if state.get("snoozed_until", 0) > t:
             return None
         if text.lstrip().startswith(("{", "[{")):     # a machine reply (JSON for a headless caller), not prose
             return None
@@ -291,41 +286,22 @@ def run(payload, env=None, now=None):
         mentions = refers_to_a_card(text) and not FULL_ID.search(text)
         if not shorts and not mentions:
             return None
-        if not read:            # only now: the transcript is read when the reply might be refused
+        if not read:            # only now: the transcript is read when the reply is one v1 would have flagged
             opener, _ = _read_turn(payload.get("transcript_path") or "")
         if isinstance(opener, str) and (opener.lstrip().startswith(MACHINE_OPENERS)
                                         or opener.strip() == ACK_CONTINUE):
             return None
-        conn = _connect(env)
-        if conn is None:
-            return None
-        try:
-            parts = []
-            if shorts:
-                found = []
-                for sh in shorts:
-                    for fid, title, status in resolve_short(conn, sh):
-                        found.append(f"  {fid} ({status}) {title}")
-                if found:
-                    parts.append("Your reply names a card by its SHORT id, which renders no chip. Use the full id:\n"
-                                 + "\n".join(found))
-            if mentions:
-                mine = pending_cards(conn, seat_names(_seat(env), env))
-                if mine:
-                    parts.append(
-                        "Name the card: your reply refers to a card but carries no card id, so there is nothing to "
-                        "answer in the chat. Your waiting cards, newest first:\n"
-                        + "\n".join(f"  {cid} {title}" for cid, title in mine)
-                        + "\nIf it is another seat's card or a topic, look it up: "
-                          "python3 scripts/approval.py pending --grep <topic>")
-        finally:
-            conn.close()
-        if not parts:
-            return None
-        _write_state(state_path, {"blocked_at": t})
-        return {"decision": "block",
-                "reason": "[CARD-ID] " + "\n\n".join(parts) + "\n" + NEXT_STEP}
-    except Exception:  # noqa: BLE001 -- a reply guard must never wedge a session
+        would, ids = _would_block(env, shorts, mentions)
+        row = {"ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(t)),
+               "session": str(payload.get("session_id") or "")[:80], "seat": _seat(env),
+               "sentence": " ".join(flagged_sentence(text).split())[:240], "short_ids": shorts,
+               "would_block": would, "listed": ids[:MAX_LISTED * 2]}
+        path = _log_path(env)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "a") as fh:
+            fh.write(json.dumps(row) + "\n")
+        return None
+    except Exception:  # noqa: BLE001 -- a reply logger must never wedge a session
         return None
 
 
@@ -334,9 +310,7 @@ def main():
         payload = json.load(sys.stdin)
     except Exception:  # noqa: BLE001
         return 0
-    out = run(payload)
-    if out:
-        print(json.dumps(out))
+    run(payload)            # logs at most; never prints, never blocks
     return 0
 
 

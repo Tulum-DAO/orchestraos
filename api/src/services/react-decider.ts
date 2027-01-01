@@ -136,7 +136,13 @@ const NOT_HIS = [/^Check your inbox:/, /^Voice call ended:/, /^\[Arturo Voice\]:
 
 /** A person's message the decider may react to: the chat's own operator bubble, never machine input. */
 export function reactable(it: any): boolean {
-  if (it?.kind !== 'text' || it.role !== 'user' || !it.ref) return false;
+  return !!it?.ref && personMessage(it);
+}
+
+/** The operator's own typed message (reactable without the ref): not machine input, a command, the fleet's ack
+ *  "continue", an inbox nudge or a relayed call line. The card attach decider's "operator-opened turn" (card-attach.ts). */
+export function personMessage(it: any): boolean {
+  if (it?.kind !== 'text' || it.role !== 'user') return false;
   if (it.is_system || it.machine || it.voice_said || it.reaction_wake || it.call_id) return false;
   const t = String(it.text ?? '').trim();
   if (!t || t.startsWith('/') || /^continue\.?$/i.test(t)) return false;       // a command; the fleet's ack "continue"

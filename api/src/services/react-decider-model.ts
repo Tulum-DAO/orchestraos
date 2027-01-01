@@ -4,7 +4,8 @@
  * 0.79, gpt-4.1-mini 0.72 / 0.88 / 2.39, gpt-5.4-nano 0.75 / 1.04 / 2.23, gpt-4o-mini 0.65 / 1.42 / 2.16. The Gemini
  * models put a joke on a frustrated all-caps order (😂/💀 on "NO NOT RUNDAY"); gpt-4.1-mini read those right (🫡), so it
  * is the primary and gemini-3.5-flash-lite is hedged in when it has not answered in HEDGE_MS. First valid answer wins.
- * Keys are read by reference from <data dir>/.env.secrets at call time, never logged.
+ * Keys are read by reference from <data dir>/.env.secrets at call time, never logged. The hedged call itself
+ * (hedgedJson) is shared with the card attach decider (services/card-attach.ts), which reads its token counts.
  */
 import { readFileSync } from 'fs';
 import { join } from 'path';
@@ -99,56 +100,81 @@ function keys(orch: string): Record<string, string> {
 
 type Fetch = typeof fetch;
 
-async function callOpenAI(f: Fetch, key: string, i: DecideInput, signal: AbortSignal): Promise<string> {
+/** One JSON-only model call: the system and user text, the answer's token budget and temperature. */
+export interface JsonPrompt { system: string; user: string; maxTokens: number; temperature: number }
+/** A model's raw text with the call's token counts as the API reported them (null: not reported). */
+interface RawAnswer { text: string; tokensIn: number | null; tokensOut: number | null }
+/** The first valid answer of a hedged call: the accepted value, the model that gave it, the latency and its tokens. */
+export interface HedgedAnswer<T> { value: T; model: string; ms: number; tokensIn: number | null; tokensOut: number | null }
+
+const count = (n: unknown): number | null => (typeof n === 'number' && Number.isFinite(n) ? n : null);
+
+async function callOpenAI(f: Fetch, key: string, p: JsonPrompt, signal: AbortSignal): Promise<RawAnswer> {
   const r = await f('https://api.openai.com/v1/chat/completions', {
     method: 'POST', signal,
     headers: { Authorization: `Bearer ${key}`, 'content-type': 'application/json' },
-    body: JSON.stringify({ model: PRIMARY, temperature: 0.4, max_tokens: 60, response_format: { type: 'json_object' },
-      messages: [{ role: 'system', content: systemPrompt(i) }, { role: 'user', content: userText(i) }] }),
+    body: JSON.stringify({ model: PRIMARY, temperature: p.temperature, max_tokens: p.maxTokens, response_format: { type: 'json_object' },
+      messages: [{ role: 'system', content: p.system }, { role: 'user', content: p.user }] }),
   });
   if (!r.ok) throw new Error(`openai ${r.status}`);
   const d: any = await r.json();
-  return String(d?.choices?.[0]?.message?.content ?? '');
+  return { text: String(d?.choices?.[0]?.message?.content ?? ''),
+    tokensIn: count(d?.usage?.prompt_tokens), tokensOut: count(d?.usage?.completion_tokens) };
 }
 
-async function callGemini(f: Fetch, key: string, i: DecideInput, signal: AbortSignal): Promise<string> {
+async function callGemini(f: Fetch, key: string, p: JsonPrompt, signal: AbortSignal): Promise<RawAnswer> {
   const r = await f(`https://generativelanguage.googleapis.com/v1beta/models/${HEDGE}:generateContent`, {
     method: 'POST', signal,
     headers: { 'x-goog-api-key': key, 'content-type': 'application/json' },
-    body: JSON.stringify({ systemInstruction: { parts: [{ text: systemPrompt(i) }] },
-      contents: [{ role: 'user', parts: [{ text: userText(i) }] }],
-      generationConfig: { responseMimeType: 'application/json', temperature: 0.4, maxOutputTokens: 60,
+    body: JSON.stringify({ systemInstruction: { parts: [{ text: p.system }] },
+      contents: [{ role: 'user', parts: [{ text: p.user }] }],
+      generationConfig: { responseMimeType: 'application/json', temperature: p.temperature, maxOutputTokens: p.maxTokens,
         thinkingConfig: { thinkingLevel: 'minimal' } } }),
   });
   if (!r.ok) throw new Error(`gemini ${r.status}`);
   const d: any = await r.json();
-  return String(d?.candidates?.[0]?.content?.parts?.[0]?.text ?? '');
+  return { text: String(d?.candidates?.[0]?.content?.parts?.[0]?.text ?? ''),
+    tokensIn: count(d?.usageMetadata?.promptTokenCount), tokensOut: count(d?.usageMetadata?.candidatesTokenCount) };
 }
 
-/** The hedged decider: the primary at once, the hedge after HEDGE_MS (or at once when the primary fails), first valid
- *  answer wins, nothing after TIMEOUT_MS. Null when neither answers. */
-export function modelDecider(orch: string, f: Fetch = fetch, hedgeMs = HEDGE_MS, timeoutMs = TIMEOUT_MS): Decide {
-  return (i) => new Promise<Decision | null>((resolve) => {
+/** The hedged call, shared by the react decider and the card attach decider (services/card-attach.ts): the primary at
+ *  once, the hedge after hedgeMs (or at once when the primary fails), the first answer `accept` takes wins, nothing
+ *  after timeoutMs. Null when neither answers. Keys by reference from <orch>/.env.secrets, never logged. */
+export function hedgedJson<T>(orch: string, p: JsonPrompt, accept: (raw: string, model: string, ms: number) => T | null,
+                              f: Fetch = fetch, hedgeMs = HEDGE_MS, timeoutMs = TIMEOUT_MS): Promise<HedgedAnswer<T> | null> {
+  return new Promise<HedgedAnswer<T> | null>((resolve) => {
     const k = keys(orch);
     const ctl = new AbortController();
     const t0 = Date.now();
     let settled = false, pending = 0, hedged = false;
-    const finish = (d: Decision | null) => { if (settled) return; settled = true; clearTimeout(timer); clearTimeout(hedgeTimer); ctl.abort(); resolve(d); };
-    const run = (model: string, call: () => Promise<string>) => {
+    const finish = (d: HedgedAnswer<T> | null) => { if (settled) return; settled = true; clearTimeout(timer); clearTimeout(hedgeTimer); ctl.abort(); resolve(d); };
+    const run = (model: string, call: () => Promise<RawAnswer>) => {
       pending++;
-      call().then((raw) => { const d = parseDecision(raw, model, Date.now() - t0); if (d) finish(d); else throw new Error('bad shape'); })
+      call().then((raw) => {
+        const ms = Date.now() - t0;
+        const value = accept(raw.text, model, ms);
+        if (value !== null) finish({ value, model, ms, tokensIn: raw.tokensIn, tokensOut: raw.tokensOut });
+        else throw new Error('bad shape');
+      })
         .catch(() => { if (model === PRIMARY) startHedge(); })
         .finally(() => { pending--; if (!pending && hedged) finish(null); });
     };
     const startHedge = () => {
       if (hedged || settled) return;
       hedged = true;
-      if (k.GEMINI_API_KEY) run(HEDGE, () => callGemini(f, k.GEMINI_API_KEY, i, ctl.signal));
+      if (k.GEMINI_API_KEY) run(HEDGE, () => callGemini(f, k.GEMINI_API_KEY, p, ctl.signal));
     };
     const timer = setTimeout(() => finish(null), timeoutMs);
     const hedgeTimer = setTimeout(startHedge, hedgeMs);
-    if (k.OPENAI_API_KEY) run(PRIMARY, () => callOpenAI(f, k.OPENAI_API_KEY, i, ctl.signal));
+    if (k.OPENAI_API_KEY) run(PRIMARY, () => callOpenAI(f, k.OPENAI_API_KEY, p, ctl.signal));
     else startHedge();
     if (!k.OPENAI_API_KEY && !k.GEMINI_API_KEY) finish(null);
   });
+}
+
+/** The hedged decider: the primary at once, the hedge after HEDGE_MS (or at once when the primary fails), first valid
+ *  answer wins, nothing after TIMEOUT_MS. Null when neither answers. */
+export function modelDecider(orch: string, f: Fetch = fetch, hedgeMs = HEDGE_MS, timeoutMs = TIMEOUT_MS): Decide {
+  return (i) => hedgedJson(orch, { system: systemPrompt(i), user: userText(i), maxTokens: 60, temperature: 0.4 },
+    (raw, model, ms) => parseDecision(raw, model, ms), f, hedgeMs, timeoutMs).then((a) => a?.value ?? null);
 }
