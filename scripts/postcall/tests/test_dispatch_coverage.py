@@ -536,6 +536,30 @@ def test_a_group_yes_sends_each_member_as_the_card_showed_it(led, world, monkeyp
     assert second.payload["agent_work"].startswith(NEW_JOB)
 
 
+def test_a_member_edited_back_to_covered_work_after_its_card_still_covers_what_the_card_sent(led, world, monkeypatch):
+    """codex #1030 r11: the card sent G for a member rewritten from covered F; edited back to F before the Yes, the
+    coverage still records G (what was sent), so G is never sent again."""
+    lead, members = _handed_by_yes(led, world, monkeypatch)
+    member = members[0]
+    covered = acct.get(member, path=world.register_path)["what"]
+    _reopen(world, member, what=REWRITE)
+    FakeCli(monkeypatch, _afresh)
+    pipeline.file_register(led, world, now=NOW + 300)
+    card = _offers(world)[-1]
+    acct._set(member, world.register_path, what=covered)               # edited back before the Yes
+    world.answers[world.find(card)] = ("resumed", 1)
+    assert pipeline.apply_register_answers(led, world) == []
+    assert len(_dispatched(world)) == 2
+    sent = pipeline._fp({**acct.get(member, path=world.register_path), "what": REWRITE})
+    assert sent in led.coverage()[member]["fps"]
+    monkeypatch.delenv("POSTCALL_OFFER_GROUPS")
+    _reopen(world, member, what=REWRITE)
+    for n in range(2, 5):
+        world.answers.update({world.find(o): ("resumed", 1) for o in _offers(world)})
+        _sweep(led, world, NOW + 300 * n)
+    assert len(_dispatched(world)) == 2
+
+
 def _new_rows(cli):
     import json
     return json.loads(cli.prompts[-1].split("PROMISES:\n", 1)[1])["new"]

@@ -1079,7 +1079,7 @@ def _apply_one(ledger, adapter, acct, reg, e, rack_id, seq):
                 action = {**action, "seat": seat, "agent_work": work, "route": False}
             # Every row this dispatch carries, on the person and work it carries them (issue #1027): recorded in
             # the decision's own transaction, from the rows as they are now, before any of them is handed.
-            carried = _uncovered(ledger, acct, reg, list(dict.fromkeys([oid, *members, *riders])), rid)
+            carried = _uncovered(ledger, acct, reg, list(dict.fromkeys([oid, *members, *riders])), rid, shown)
             # On the work the card showed (a row edited since is then freed below and decided afresh, #1030 r9);
             # a card from before `filed` existed, or a rider attached later, on the row as it is now.
             cover = ({i: (filed.get(i) or {}).get("fp") or _fp(acct.get(i, path=reg)) for i in carried}, oid)
