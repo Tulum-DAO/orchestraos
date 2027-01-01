@@ -28,6 +28,11 @@ CREATE TABLE IF NOT EXISTS voice_requests (
   title TEXT, question_json TEXT NOT NULL, options_json TEXT NOT NULL, all_labels_json TEXT NOT NULL,
   candidates INTEGER, state TEXT NOT NULL, labels_json TEXT, last_error TEXT,
   created_at TEXT NOT NULL, updated_at TEXT NOT NULL, PRIMARY KEY (call_id, content_hash));
+CREATE TABLE IF NOT EXISTS coverage (
+  obligation_id TEXT NOT NULL, fp TEXT NOT NULL, decision_src TEXT NOT NULL, lead TEXT NOT NULL,
+  covered_at TEXT NOT NULL, PRIMARY KEY (obligation_id, fp));
+CREATE TABLE IF NOT EXISTS coverage_rewrites (
+  obligation_id TEXT NOT NULL, fp TEXT NOT NULL, seen_at TEXT NOT NULL, PRIMARY KEY (obligation_id, fp));
 """
 # Identity of a commitment for cross-call linking (design §5), added to rows from before it existed.
 _CMT_COLUMNS = (("owner", "TEXT"), ("counterpart", "TEXT"), ("action_type", "TEXT"), ("operation", "TEXT"),
@@ -482,6 +487,58 @@ class Ledger:
                              "ORDER BY rowid").fetchall()
         return [cmt for cmt in (json.loads(r[0]).get("cmt") for r in rows) if cmt and cmt not in done]
 
+    @staticmethod
+    def _cover(c, fps, src, lead, now):
+        """The register rows one dispatch carried (issue #1027): {row id: fingerprint it was covered on}, the
+        decision that sent it (card id, or prep:<lead>) and the job's lead row. Written in the decision's own
+        transaction (_decide cover=), so a dispatch never exists without it. Every work a row was ever dispatched on
+        stays covered (a row rewritten back to earlier work is still covered on it, codex #1030 r8)."""
+        c.executemany("INSERT OR REPLACE INTO coverage (obligation_id, fp, decision_src, lead, covered_at)"
+                      " VALUES (?,?,?,?,?)", [(i, fp, src, lead, now) for i, fp in fps.items() if fp])
+
+    def cover(self, fps, src, lead):
+        with self._conn() as c:
+            self._cover(c, fps, src, lead, _now())
+
+    def coverage(self):
+        """{row id: {fp, src, lead, fps}} for every row a dispatch covered: the latest dispatch's fingerprint, source
+        and lead, and `fps` = {every fingerprint the row was dispatched on: the decision that carried it}."""
+        out = {}
+        with self._conn() as c:
+            for oid, fp, src, lead in c.execute("SELECT obligation_id, fp, decision_src, lead FROM coverage"
+                                                " ORDER BY covered_at, rowid"):
+                prev = out.get(oid, {}).get("fps", {})
+                out[oid] = {"fp": fp, "src": src, "lead": lead, "fps": {**prev, fp: src}}
+        return out
+
+    def rewrite_seen(self, oid, fp):
+        """A covered row's rewrite to `fp` was already undone from its old grouping decision (_not_covered)."""
+        with self._conn() as c:
+            return c.execute("SELECT 1 FROM coverage_rewrites WHERE obligation_id=? AND fp=?", (oid, fp)).fetchone() \
+                is not None
+
+    def mark_rewrite_seen(self, oid, fp):
+        with self._conn() as c:
+            c.execute("INSERT OR IGNORE INTO coverage_rewrites (obligation_id, fp, seen_at) VALUES (?,?,?)",
+                      (oid, fp, _now()))
+
+    def rework_commitment(self, key, base_key):
+        """A fresh commitment for a covered row's rewritten work (issue #1027): the old job used the row's own, so
+        the new work gets one of its own, with the same owner/counterpart/due. Same key twice = one row."""
+        with self._conn() as c:
+            c.execute(f"INSERT OR IGNORE INTO commitments(key, cmt, state, {', '.join(_META)}) "
+                      f"SELECT ?, ?, 'recorded', {', '.join(_META)} FROM commitments WHERE key=?",
+                      (key, "cmt_" + secrets.token_hex(6), base_key))
+        return self.known(key)
+
+    def decided_by(self, src, keys, prefix):
+        """The commitment among `keys` (or whose key starts with `prefix`) that decision `src` assigned, or None."""
+        marks = ",".join("?" * len(keys)) or "NULL"
+        with self._conn() as c:
+            r = c.execute(f"SELECT key FROM commitments WHERE decision='assign' AND decision_src=? AND (key IN ({marks})"
+                          f" OR substr(key, 1, ?)=?) ORDER BY rowid LIMIT 1", (src, *keys, len(prefix), prefix)).fetchone()
+        return r[0] if r else None
+
     def _commitment(self, key):
         with self._conn() as c:
             c.row_factory = sqlite3.Row
@@ -535,14 +592,17 @@ class Ledger:
         with self._conn() as c:
             c.execute("UPDATE effects SET state='obsolete' WHERE effect_id=? AND state='planned'", (effect_id,))
 
-    def _reopen_not_now(self, key, src):
+    def _reopen_not_now(self, key, src, *, any_card=False):
         """Undo a "not_now" that card `src` itself recorded, so a later answer on that same (re-pushed)
-        card decides afresh. Any other decision, or one from another card, stays."""
+        card decides afresh. With `any_card`, a "not_now" from an earlier card for the same row gives way too (a
+        Yes on the row's new card after a hand reopen, #1030 r7). Any other decision stays."""
         with self._conn() as c:
             c.execute("UPDATE commitments SET decision=NULL, decision_src=NULL, decided_at=NULL, state='unreviewed' "
-                      "WHERE key=? AND decision='not_now' AND decision_src=?", (key, src))
+                      "WHERE key=? AND decision='not_now' AND (decision_src=? OR ?)", (key, src, int(any_card)))
 
-    def _decide(self, key, action, src, item=None):
+    def _decide(self, key, action, src, item=None, *, cover=None):
+        """`cover` = ({row id: fingerprint}, lead): the rows this decision's dispatch carries, recorded in the same
+        transaction (issue #1027)."""
         from .effects import Effect
         kind = action["action"]
         now = _now()
@@ -553,6 +613,8 @@ class Ledger:
                             "WHERE key=? AND decision IS NULL", (kind, src, now, kind, kind, now, key))
             if cur.rowcount != 1:
                 return False
+            if cover:
+                self._cover(c, cover[0], src, cover[1], now)
             cmt, due_ts, due_source, task_due_ts, first_call = c.execute(
                 "SELECT cmt, due_ts, due_source, task_due_ts, first_call FROM commitments WHERE key=?",
                 (key,)).fetchone()
