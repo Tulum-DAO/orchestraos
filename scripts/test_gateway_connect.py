@@ -619,3 +619,16 @@ def test_a_lookup_never_scans_the_episodes(env, monkeypatch):
     cookie = _hdr(h, "Set-Cookie")[0].split(";", 1)[0].split("=", 1)[1]
     assert _call("GET", "/connect/google/callback?code=x&state=" + "q" * 43, token=None)[0] == 400
     assert _callback(state, cookie)[0] == 200, "the whole good callback ran without a scan"
+
+
+def test_store_connected_itself_refuses_a_card_that_is_not_pending(env):
+    """Defence in depth under the callback's own re-check: the store never answers a closed card."""
+    import secret_store as ss
+    rid = K.card(env["store"])
+    env["store"].retire(rid, K.SEAT, "no longer needed")
+    with pytest.raises(ss.SecretError) as e:
+        ss.store_connected(rid, json.dumps({"refresh_token": K.SENTINEL_REFRESH}), store=env["store"], resume=False)
+    assert e.value.code == "not_pending" and not (env["root"] / K.SEAT / K.TOKEN_NAME).exists()
+    # refused BEFORE anything is written: no stored line and no rollback (record_answer's own answer-once guard
+    # would also roll a write back, but the value must never touch the disk at all)
+    assert not [a for a in _audit(env) if a.get("card_id") == rid and a["event"] in ("stored", "rolled_back")]
