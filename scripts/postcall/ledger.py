@@ -585,12 +585,13 @@ class Ledger:
         with self._conn() as c:
             c.execute("UPDATE effects SET state='obsolete' WHERE effect_id=? AND state='planned'", (effect_id,))
 
-    def _reopen_not_now(self, key, src):
+    def _reopen_not_now(self, key, src, *, any_card=False):
         """Undo a "not_now" that card `src` itself recorded, so a later answer on that same (re-pushed)
-        card decides afresh. Any other decision, or one from another card, stays."""
+        card decides afresh. With `any_card`, a "not_now" from an earlier card for the same row gives way too (a
+        Yes on the row's new card after a hand reopen, #1030 r7). Any other decision stays."""
         with self._conn() as c:
             c.execute("UPDATE commitments SET decision=NULL, decision_src=NULL, decided_at=NULL, state='unreviewed' "
-                      "WHERE key=? AND decision='not_now' AND decision_src=?", (key, src))
+                      "WHERE key=? AND decision='not_now' AND (decision_src=? OR ?)", (key, src, int(any_card)))
 
     def _decide(self, key, action, src, item=None, *, cover=None):
         """`cover` = ({row id: fingerprint}, lead): the rows this decision's dispatch carries, recorded in the same

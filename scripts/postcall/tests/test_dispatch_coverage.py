@@ -437,6 +437,26 @@ def test_a_reworked_lead_rewritten_again_in_a_crash_window_is_freed_on_the_retry
     assert len(_dispatched(world)) == 3 and third.payload["agent_work"] == "Map the wedding planners near Rhea"
 
 
+def test_a_row_reopened_after_not_now_gets_a_new_card_whose_yes_dispatches(led, world, monkeypatch):
+    """codex #1030 r7: the earlier card's "Not now" never blocks the Yes on the row's new card."""
+    monkeypatch.delenv("POSTCALL_OFFER_GROUPS")
+    _process(led, world, RHEA[:1], monkeypatch)
+    pipeline.file_register(led, world, now=NOW)
+    (first,) = _offers(world)
+    oid = first.payload["obligation"]
+    world.answers[world.find(first)] = ("resumed", 2)
+    assert pipeline.apply_register_answers(led, world) == []
+    assert acct.get(oid, path=world.register_path)["status"] == "declined"
+    _reopen(world, oid)
+    pipeline.file_register(led, world, now=NOW + 300)
+    second = _offers(world)[-1]
+    assert second is not first and second.payload["obligation"] == oid
+    world.answers[world.find(second)] = ("resumed", 1)
+    assert pipeline.apply_register_answers(led, world) == []
+    pipeline.apply_register_answers(led, world)
+    assert len(_dispatched(world)) == 1 and acct.get(oid, path=world.register_path)["status"] == "handed"
+
+
 def _new_rows(cli):
     import json
     return json.loads(cli.prompts[-1].split("PROMISES:\n", 1)[1])["new"]

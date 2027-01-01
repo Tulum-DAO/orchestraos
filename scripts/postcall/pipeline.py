@@ -1057,8 +1057,9 @@ def _apply_one(ledger, adapter, acct, reg, e, rack_id, seq):
                 return
             if key is None:
                 raise RuntimeError(f"offer {rid}: no undecided recorded item for {oid}; nothing dispatched")
-            # A Yes on a re-pushed card that was "Not now" before: this card's own earlier no gives way.
-            ledger._reopen_not_now(key, rid)
+            # A Yes on a re-pushed card that was "Not now" before, or on the row's new card after it was reopened by
+            # hand: the earlier no gives way (a "Not now" is never a dispatch, codex #1030 r7).
+            ledger._reopen_not_now(key, rid, any_card=True)
             members = [m for m in payload.get("members") or [] if acct.get(m, path=reg)]
             if payload.get("deliverable"):
                 # One job: the whole deliverable, with every promise it covers (and no other dispatch carries),
@@ -1247,7 +1248,8 @@ def _offer_dispatch(ledger, oid, row, rid):
     payloads = [json.loads(e["payload_json"]) for e in effs]
     def undecided(key):
         c = ledger._commitment(key) or {}
-        return c.get("decision") is None or c.get("decision_src") == rid
+        # A "Not now" from any card of this row leaves its commitment open to a later Yes (codex #1030 r7).
+        return c.get("decision") in (None, "not_now") or c.get("decision_src") == rid
 
     # The work Shaw said yes to: the recorded item whose offer IS the row's offer.
     work = next(((p["dispatch"]["seat"], p["dispatch"]["agent_work"], p["dispatch"].get("route"))
