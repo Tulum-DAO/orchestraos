@@ -208,7 +208,8 @@ ROUTE_SCOPES: dict[tuple[str, str], str | None] = {
     # A secure form's values, typed in the app. `approve` gets a caller here; the handler then lets only an
     # OPERATOR device through (the fleet bearer, or a device holding owner or admin), never a service token.
     ("POST", "/secret-submit"): "approve",
-    # Connect: mint a single-use launch for a connect card (a device, or the API's trusted principal for the web).
+    # Connect: mint a single-use launch for a connect card. `approve` gets a caller here; the handler then lets
+    # only an OPERATOR device through, the same rule as /secret-submit (_is_operator_device).
     ("POST", "/connect/{provider}/start"): "approve",
     ("PUT", "/questionnaires/{id}/draft"): "approve",
     ("POST", "/questionnaires/{id}/submit"): "approve",
@@ -2339,6 +2340,9 @@ _OPERATOR_SCOPES = ("*", "owner", "admin")
 
 
 def _is_operator_device(request) -> bool:
+    """THE rule for acting as the operator with a secret: POST /secret-submit (typing a value) and POST
+    /connect/<provider>/start (starting a sign-in that stores a token) both take it, and only it: the fleet bearer or
+    a device holding owner or admin. A service token holding `approve` is refused by both."""
     _, principal = _resolved_principal(request)
     scopes = (principal or {}).get("scopes") or ()
     return any(s in scopes for s in _OPERATOR_SCOPES)
@@ -2764,6 +2768,9 @@ async def handle_connect_start_post(request):
         return _json({"ok": False, "error": "not found"}, status=404)
     if not _authorized(request):
         return _json({"ok": False, "error": "unauthorized"}, status=401)
+    if not _is_operator_device(request):           # the /secret-submit rule, before the body is read
+        _connect_log("start", provider, "not_admin")
+        return _json({"ok": False, "error": "not_admin"}, status=403)
     try:
         raw = await _read_body_capped(request, CONNECT_BODY_MAX_BYTES)
         body = json.loads((raw or b"").decode("utf-8")) if raw is not None else None

@@ -23,9 +23,11 @@ import connect_flow as cf  # noqa: E402
 import connect_store as cs  # noqa: E402
 
 FLEET = {"id": "legacy", "label": "fleet", "scopes": ["*"]}
-PHONE = {"id": "dev-phone", "label": "phone", "scopes": ["read", "approve"]}
+PHONE = {"id": "dev-phone", "label": "phone", "scopes": ["read", "approve", "owner"]}
+ADMIN = {"id": "dev-admin", "label": "mac", "scopes": ["read", "approve", "admin"]}
+APPROVER = {"id": "dev-svc", "label": "api-questionnaires", "scopes": ["read", "approve"]}
 READER = {"id": "dev-read", "label": "quest", "scopes": ["read"]}
-TOKENS = {"fleet": FLEET, "phone": PHONE, "read": READER}
+TOKENS = {"fleet": FLEET, "phone": PHONE, "admin": ADMIN, "approver": APPROVER, "read": READER}
 FUNNEL = {"Tailscale-Funnel-Request": "?1"}
 
 
@@ -108,6 +110,23 @@ def test_start_needs_approve(env):
     assert _start(rid, token=None)[0] == 401
     st, body, _ = _start(rid, token="read")
     assert st == 403 and body["needed_scope"] == "approve"
+
+
+@pytest.mark.parametrize("token,allowed", [("fleet", True), ("phone", True), ("admin", True), ("approver", False),
+                                           ("read", False)])
+def test_start_and_secret_submit_take_the_same_operator_rule(env, token, allowed):
+    """One rule for both (fleet lead ruling A): the fleet bearer or a device holding owner or admin. A service token
+    with approve is refused by both, before anything is read or minted."""
+    import secret_store as ss
+    rid = K.card(env["store"])
+    st, body, _ = _start(rid, token=token)
+    assert (st == 200) is allowed, (token, st, body)
+    if not allowed and st != 401:
+        assert body["error"] in ("not_admin", "forbidden")
+    form = ss.request(seat=K.SEAT, name="OTHER_SECRET", kind="password", label="x", purpose="", store=env["store"])
+    st2, body2, _ = _call("POST", "/secret-submit", token=token,
+                          body=json.dumps({"card_id": form, "fields": {"value": "v-example"}}))
+    assert (st2 != 403) is allowed, (token, st2, body2)
 
 
 def test_start_mints_a_launch_url_and_audits_without_it(env):
