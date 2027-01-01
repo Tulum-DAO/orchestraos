@@ -109,15 +109,49 @@ def test_unproven_topic_stays_open_and_the_brief_says_you_spoke(db, tmp_path):
 
 
 def test_checked_once_per_recording_then_again_on_a_newer_one(db, tmp_path):
-    row("Call Kit about the outstanding documents")
+    oid = row("Call Kit about the outstanding documents")
     root = rec(tmp_path, "first", T0 + DAY, ["Pat Owner", "Kit Lomax"])
-    d = jev(False)
-    rc.run(d, root=root, path=db, apply=True)
-    rc.run(d, root=root, path=db, apply=True)
-    assert len(d.asked) == 1                                           # not re-asked for the same recording
-    rec(tmp_path, "second", T0 + 3 * DAY, ["Pat Owner", "Kit Lomax"])
-    rc.run(d, root=root, path=db, apply=True)
-    assert len(d.asked) == 1                                           # candidates take the FIRST later one
+    no = jev(False)
+    rc.run(no, root=root, path=db, apply=True)
+    rc.run(no, root=root, path=db, apply=True)
+    assert len(no.asked) == 1                                          # not re-asked for the same recording
+    rec(tmp_path, "second", T0 + 3 * DAY, ["Pat Owner", "Kit Lomax"], ["Hi.", "The outstanding documents."])
+    yes = jev(True)
+    out = rc.run(yes, root=root, path=db, apply=True)
+    assert len(yes.asked) == 1 and out["closed_topic"] == 1            # the newer call proves it
+    assert ledger.get(oid, db)["status"] == "done"
+
+
+def test_bold_names_outside_the_transcript_are_not_speakers(tmp_path):
+    d = tmp_path / "rec" / "summary-bold"
+    d.mkdir(parents=True)
+    (d / "meta.json").write_text(json.dumps({"created_at": "2026-12-20T15:00:00Z"}))
+    (d / "transcript.md").write_text("# x\n\n## Summary\n\n**Kit Lomax** was mentioned.\n\n## Transcript\n\n"
+                                     "**Pat Owner** _[00:00]_\nHi.\n\n**Dana Reyes** _[00:04]_\nHello.\n")
+    assert rc.recordings(str(tmp_path / "rec"))[0]["speakers"] == {"pat owner", "dana reyes"}
+
+
+def test_the_owners_own_row_never_matches(db, tmp_path):
+    oid = row("Call Pat Owner back", person="Pat Owner")
+    root = rec(tmp_path, "any", T0 + DAY, ["Pat Owner", "Kit Lomax"])
+    assert rc.run(jev(True), root=root, path=db, apply=True)["candidates"] == 0
+    assert ledger.get(oid, db)["status"] == "open"
+
+
+def test_a_row_closed_meanwhile_is_never_replaced_by_a_new_row(db, tmp_path, monkeypatch):
+    oid = row("Call Kit back")
+    root = rec(tmp_path, "race", T0 + DAY, ["Pat Owner", "Kit Lomax"])
+    real = rc.candidates
+
+    def stale(recs, path=None):
+        out = real(recs, path)
+        ledger.mark_done(oid, db)                                       # closed elsewhere after the read
+        return out
+    monkeypatch.setattr(rc, "candidates", stale)
+    before = ledger.connect(db).execute("SELECT COUNT(*) FROM obligations").fetchone()[0]
+    out = rc.run(jev(True), root=root, path=db, apply=True)
+    after = ledger.connect(db).execute("SELECT COUNT(*) FROM obligations").fetchone()[0]
+    assert after == before and out["closed_bare"] == 0 and out.get("skipped_moved") == 1
 
 
 def test_dry_run_writes_nothing(db, tmp_path):

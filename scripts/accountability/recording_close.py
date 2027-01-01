@@ -14,7 +14,10 @@ full name as a diarized speaker (`**Name**` lines in transcript.md).
     item carries a context line instead ("you spoke with Kit on Dec 28"; briefs reads `call_seen`).
 
 Each row is checked once per recording (`call_seen`), so Jev is asked again only when a newer
-recording with that person lands. The register is written only by `run(apply=True)`.
+recording with that person lands. Rows and call_seen are written only by `run(apply=True)`; opening
+the register (either mode) runs its usual migrations and creates call_seen if missing. A closed row's
+card_id is returned: the caller retires that card (the register cannot). The owner's own rows never
+match (he speaks on every recording).
 """
 from __future__ import annotations
 
@@ -27,9 +30,9 @@ from datetime import datetime
 from typing import Any, Callable, Dict, List, Optional
 
 try:
-    from . import ledger, stakes
+    from . import ledger, stakes, wording
 except ImportError:  # run as a script
-    import ledger, stakes  # type: ignore
+    import ledger, stakes, wording  # type: ignore
 
 YES = 0.7
 ROOT = "~/pocket-recordings"
@@ -41,7 +44,8 @@ _CALL = re.compile(
     r"(?:get|hop|jump) on a call with|have a call with|meet(?: with)?)\b", re.I)
 _TOPIC = re.compile(r"\b(?:about|regarding|re:|discuss|agree|go over|review|decide|confirm|finali[sz]e|"
                     r"settle|sort out|walk (?:him|her|them) through|present|pitch)\b", re.I)
-_SPEAKER = re.compile(r"^\*\*([^*]+)\*\*", re.M)
+# a diarized turn: "**Name** _[mm:ss]_" inside the transcript section (bold in a summary is not a speaker)
+_SPEAKER = re.compile(r"^\*\*([^*]+)\*\*\s+_\[\d", re.M)
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS call_seen (
@@ -88,7 +92,7 @@ def recordings(root: str = ROOT) -> List[Dict[str, Any]]:
         if not at:
             continue
         ts = int(datetime.fromisoformat(at.replace("Z", "+00:00")).timestamp())
-        speakers = {" ".join(s.split()).lower() for s in _SPEAKER.findall(text)
+        speakers = {" ".join(s.split()).lower() for s in _SPEAKER.findall(_body(text))
                     if not re.match(r"(?i)(unknown speaker|speaker_?\d)", s.strip())}
         out.append({"ts": ts, "dir": d, "speakers": speakers, "text": text})
     out.sort(key=lambda r: r["ts"])
@@ -157,14 +161,19 @@ def candidates(recs: List[Dict[str, Any]], path: Optional[str] = None) -> List[D
             CLOSE_STATUSES)]
     finally:
         con.close()
+    owners = {n.lower() for n in wording.owner_names()}
     out = []
     for r in rows:
         full = _full(r["person"])
         if not full or not is_call_row(r["what"]):
             continue
-        start = r["first_seen"] or r["created_at"]
-        rec = next((x for x in recs if x["ts"] > start and full in x["speakers"]), None)
-        if rec is None or (r["seen_ts"] is not None and rec["ts"] <= r["seen_ts"]):
+        if full in owners:
+            continue          # the owner speaks on every recording: never his own row
+        # the first recording after the row was first seen AND after the one already checked, so an
+        # unproven topic is asked again when a newer call with that person lands
+        after = max(r["first_seen"] or r["created_at"], r["seen_ts"] or 0)
+        rec = next((x for x in recs if x["ts"] > after and full in x["speakers"]), None)
+        if rec is None:
             continue
         out.append({**r, "recording": rec})
     return out
@@ -172,7 +181,7 @@ def candidates(recs: List[Dict[str, Any]], path: Optional[str] = None) -> List[D
 
 def run(decide: Callable, *, now: Optional[int] = None, path: Optional[str] = None, root: str = ROOT,
         apply: bool = False, recs: Optional[List[Dict[str, Any]]] = None) -> Dict[str, Any]:
-    """Check every candidate. apply=False is the dry run: verdicts only, nothing written."""
+    """Check every candidate. apply=False is the dry run: verdicts only, no row or call_seen written."""
     now = int(now if now is not None else time.time())
     recs = recordings(root) if recs is None else recs
     counts: Dict[str, Any] = {"candidates": 0, "closed_bare": 0, "closed_topic": 0, "unproven": 0,
@@ -195,20 +204,28 @@ def run(decide: Callable, *, now: Optional[int] = None, path: Optional[str] = No
         counts["rows"].append({"id": c["id"], "verdict": verdict, "recording": _tilde(rec["dir"]),
                                "card_id": c.get("card_id")})   # a closed row's card: the caller retires it
         if apply:
-            _apply(c, rec, verdict, quote if verdict == "closed_topic" else None, now, path)
+            if _apply(c, rec, verdict, quote if verdict == "closed_topic" else None, now, path) is False:
+                counts[verdict] -= 1
+                counts["rows"].pop()
+                counts["skipped_moved"] = counts.get("skipped_moved", 0) + 1
     return counts
 
 
 def _apply(c: Dict[str, Any], rec: Dict[str, Any], verdict: str, quote: Optional[str], now: int,
-           path: Optional[str]) -> None:
+           path: Optional[str]) -> Optional[bool]:
     where = _tilde(rec["dir"])
+    cur = ledger.get(c["id"], path)
+    if cur is None or cur["status"] not in CLOSE_STATUSES:
+        return False          # closed or moved since candidates() read it: leave it (record would add a row)
     if verdict.startswith("closed"):
         d = datetime.fromtimestamp(rec["ts"], stakes.tz())
         label = f"Call with {(c['person'] or 'them').split()[0]} ({d.strftime('%b')} {d.day})"   # owner-facing
-        ledger.record(person=c["person"], what=c["what"], direction=c["direction"], source="postcall:recording",
+        got = ledger.record(person=c["person"], what=c["what"], direction=c["direction"], source="postcall:recording",
                       source_ref=f"recording:{os.path.basename(rec['dir'].rstrip('/'))}#call-held:{c['id']}",
                       ts=rec["ts"], match_id=c["id"], similar=False, excerpt=quote or "",
                       label=label, path=path)   # the recording path stays in source_ref + call_seen
+        if got["id"] != c["id"]:
+            return False      # the row moved meanwhile (closed elsewhere): never close a stand-in
         ledger.mark_done(c["id"], path)
     con = connect(path)
     try:
