@@ -2,9 +2,11 @@
 the job itself).
 
 Before any offer card is filed, the rows waiting for one go through ONE headless `claude -p` pass with
-the promises of the last 7 days as context. The pass decides, per waiting row:
+the promises of the last 7 days as context (both directions, every source, including another source's
+rows still waiting for their own offer). The pass decides, per waiting row:
   - it restates a recent promise (same person, same piece of work, e.g. a later call repeating an
-    earlier one): attach it to that row, no new card;
+    earlier one, or a message that asked for it): attach it to that row, no new card (a row another
+    source has not carded yet is merged into it, and that source files the one card);
   - it is part of the same deliverable as other waiting rows for the same person (pull the list,
     filter it, rank it, write the note = one job): one group, one card;
   - only Shaw can do it (pay someone, a call, a meeting, a decision): no offer at all.
@@ -28,7 +30,7 @@ from typing import Dict, List, Optional
 
 from postcall import effects, extractor, seats
 
-PROMPT_VERSION = "grp-v1"
+PROMPT_VERSION = "grp-v2"
 WINDOW_S = 7 * 86400
 DELIVERABLE_CHARS = 160
 _PREFIX = ["nice", "-n", "19", "taskset", "-c", "6,7"]
@@ -51,10 +53,11 @@ class Group:
 PROMPT = f"""[prompt {PROMPT_VERSION}] You turn Shaw's promises from his calls into the REAL pieces of \
 work he owes people, so he gets ONE offer per piece of work instead of one per sub-step.
 
-You get NEW promises (each needs an offer) and RECENT promises (already offered or handed in the last \
-7 days). For EVERY new promise decide exactly one of:
-1. It is the same piece of work as a RECENT promise to the same person (restated on a later call, or a \
-sub-step of it): set attach_to to that recent id.
+You get NEW promises (each needs an offer) and RECENT ones from the last 7 days: things Shaw promised \
+or was asked to do, from his calls and his messages, already offered or handed, or still waiting for an \
+offer of their own (status "open"). For EVERY new promise decide exactly one of:
+1. It is the same piece of work as a RECENT one for the same person (restated on a later call, asked \
+in a message and promised on a call, or a sub-step of it): set attach_to to that recent id.
 2. Otherwise group it with the other NEW promises to the same person that are parts of the same \
 deliverable. Pulling a list, filtering it, ranking the top people, giving it for free as a trial and \
 writing a note about it are ONE deliverable. Different deliverables for the same person stay separate \

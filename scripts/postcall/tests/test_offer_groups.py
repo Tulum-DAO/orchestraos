@@ -558,3 +558,98 @@ def test_an_attach_target_whose_work_changes_during_the_pass_takes_no_rider(led,
     pipeline.file_register(led, world, now=NOW + 3600)
     new = next(r for r in acct.open_obligations(path=world.register_path) if r["id"] != target)
     assert new["status"] == "open" and new["card_id"] is None
+
+
+# Cross-source grouping (gm msg_f3eb59d7 (b)): a call that restates a promise Shaw's messages already
+# carry is folded into that row, so a message and a call about one job make one card, never two.
+
+
+def _message_row(world, *, what="Share the caterer prospect sheet with Rhea", direction="asked",
+                 offer="want an agent to build the caterer prospect sheet?", ref="intake:whatsapp#1"):
+    return acct.record(person=WHO, what=what, direction=direction, source="intake:whatsapp", source_ref=ref,
+                       excerpt="Can you share that caterer prospect sheet?", offer=offer, similar=False,
+                       path=world.register_path)["id"]
+
+
+def test_a_call_restating_an_open_message_offer_is_merged_into_it_with_no_card(led, world, monkeypatch):
+    msg = _message_row(world)
+    cli = FakeCli(monkeypatch, lambda new, recent, doc: {"groups": [
+        {"new": new, "attach_to": msg, "deliverable": DELIVERABLE, "agent_can_do": True}]})
+    _process(led, world, [RESTATED], monkeypatch)
+    dup = next(r["id"] for r in _rows(world) if r["id"] != msg)
+    pipeline.file_register(led, world, now=NOW)
+    pipeline.file_register(led, world, now=NOW + 300)
+    assert msg in [r["id"] for r in json.loads(cli.prompts[0].split("PROMISES:\n", 1)[1])["recent"]]
+    assert [e for e in world.sent if e.kind == "offer"] == [] and cli.calls == 1
+    (row,) = _rows(world)                                    # one row, still waiting for its own offer
+    assert row["id"] == msg and row["status"] == "open" and row["card_id"] is None and row["offer"]
+    assert sorted(e["source"] for e in acct.evidence(msg, path=world.register_path)) == ["intake:whatsapp", "postcall"]
+    assert acct.get(dup, path=world.register_path)["status"] == "dropped"
+    assert "merged" in [a["method"] for a in acct.attach_log(msg, path=world.register_path)]
+    assert acct.needing_card(path=world.register_path, source_prefix="intake") == [row]   # intake still files it
+
+
+def test_the_grouping_context_carries_asked_rows_and_open_message_offers(led, world, monkeypatch):
+    offered = _message_row(world, what="Send Rhea the venue list", ref="intake:whatsapp#2")
+    acct.mark_offered(offered, "apr_msg", path=world.register_path)
+    waiting = _message_row(world, ref="intake:whatsapp#3")
+    no_offer = _message_row(world, what="Call Rhea about dinner", offer=None, ref="intake:whatsapp#4")
+    cli = FakeCli(monkeypatch, _one_job)
+    _process(led, world, RHEA[:1], monkeypatch)
+    pipeline.file_register(led, world, now=NOW)
+    recent = [r["id"] for r in json.loads(cli.prompts[0].split("PROMISES:\n", 1)[1])["recent"]]
+    assert offered in recent and waiting in recent and no_offer not in recent
+
+
+def test_a_message_offer_carded_during_the_pass_takes_the_call_row_as_a_rider(led, world, monkeypatch):
+    msg = _message_row(world)
+
+    def reply(new, recent, doc):
+        acct.mark_offered(msg, "apr_msg", path=world.register_path)    # intake files its card mid-pass
+        return {"groups": [{"new": new, "attach_to": msg, "deliverable": DELIVERABLE, "agent_can_do": True}]}
+
+    FakeCli(monkeypatch, reply)
+    _process(led, world, [RESTATED], monkeypatch)
+    dup = next(r["id"] for r in _rows(world) if r["id"] != msg)
+    pipeline.file_register(led, world, now=NOW)
+    row = acct.get(dup, path=world.register_path)
+    assert row["status"] == "offered" and row["card_id"] == "apr_msg"   # rides on the message's card
+    assert [e for e in world.sent if e.kind == "offer"] == []
+    assert [e["source"] for e in acct.evidence(msg, path=world.register_path)] == ["intake:whatsapp"]
+
+
+def test_a_message_offer_carded_between_check_and_write_is_never_merged_into(led, world, monkeypatch):
+    msg = _message_row(world)
+    snapshot = acct.get(msg, path=world.register_path)              # open, as the re-check sees it
+
+    def reply(new, recent, doc):
+        acct.mark_offered(msg, "apr_msg", path=world.register_path)    # ...but carded before the write
+        return {"groups": [{"new": new, "attach_to": msg, "deliverable": DELIVERABLE, "agent_can_do": True}]}
+
+    FakeCli(monkeypatch, reply)
+    _process(led, world, [RESTATED], monkeypatch)
+    dup = next(r["id"] for r in _rows(world) if r["id"] != msg)
+    real_get = acct.get
+    monkeypatch.setattr(acct, "get", lambda oid, path=None: snapshot if oid == msg else real_get(oid, path=path))
+    monkeypatch.setattr(pipeline, "_waiting_elsewhere", lambda acct, reg, oid: oid == msg)
+    pipeline.file_register(led, world, now=NOW)
+    row = real_get(dup, path=world.register_path)
+    assert row["status"] == "open" and row["card_id"] is None          # left undecided for the next sweep
+    assert dup not in pipeline._load_groups() and [e for e in world.sent if e.kind == "offer"] == []
+    assert [e["source"] for e in acct.evidence(msg, path=world.register_path)] == ["intake:whatsapp"]
+
+
+def test_a_merge_never_hands_the_message_row_to_the_post_call_loop(led, world, monkeypatch):
+    """codex r1: the call was recorded BEFORE the message row, so its sighting is older; after the merge the
+    message's source still files the one card (needing_card goes by the first sighting)."""
+    _process(led, world, [RESTATED], monkeypatch)
+    dup = _rows(world)[0]["id"]
+    msg = _message_row(world)
+    FakeCli(monkeypatch, lambda new, recent, doc: {"groups": [
+        {"new": new, "attach_to": msg, "deliverable": DELIVERABLE, "agent_can_do": True}]})
+    pipeline.file_register(led, world, now=NOW)
+    assert acct.get(dup, path=world.register_path)["status"] == "dropped"
+    assert acct.needing_card(path=world.register_path, source_prefix="postcall") == []
+    assert [r["id"] for r in acct.needing_card(path=world.register_path, source_prefix="intake")] == [msg]
+    pipeline.file_register(led, world, now=NOW + 300)
+    assert [e for e in world.sent if e.kind == "offer"] == []
