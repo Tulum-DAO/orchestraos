@@ -1450,7 +1450,42 @@ def gate_menu_rows_for_client(rows, request):
     """
     capable = _client_hydrates_multipart(request)
     signs_in = request is not None and "claude_auth" in _client_capabilities(request)
-    return [_claude_auth_row(_failsafe_unhydrated_multipart(r, capable), signs_in) for r in rows]
+    connects = _client_connects(request)
+    return [_connect_row(_claude_auth_row(_failsafe_unhydrated_multipart(r, capable), signs_in), connects)
+            for r in rows]
+
+
+def _client_connects(request):
+    """True iff the client runs One-button Connect (token 'connect'): it draws menu.connect and, on a tap, calls
+    POST /connect/<provider>/start and opens the launch in the system auth session. Older clients never send it."""
+    return request is not None and "connect" in _client_capabilities(request)
+
+
+def _connect_row(row, capable):
+    """A Connect card (kind 'connect'), mirroring the secure form's gate: menu.connect (connect_card.SERVED_KEYS only,
+    rebuilt from the checked spec: never the expected account or the client) and the link with kind connect for a
+    client that sends the `connect` capability; for any other client a read-only notice whose one button is the
+    plain ?card= start (link {url, label}, no kind), which works from a browser on the tailnet signed in as the
+    owner. Nothing to tap either way: the card closes itself once connected. Other rows pass through untouched."""
+    if not isinstance(row, dict) or row.get("kind") != "connect":
+        return row
+    import connect_card as CC
+    spec = CC.spec_of(row)
+    out = dict(row)
+    out["options"] = []
+    link = row.get("link") if isinstance(row.get("link"), dict) else None
+    if capable and spec is not None:
+        out["menu"] = {"connect": {k: spec[k] for k in CC.SERVED_KEYS}, "options": []}
+    else:
+        out["menu"] = {"read_only": True, "fail_safe": True, "options": [],
+                       "notice": "Connect: open the link on a device on your tailnet, or update the app."}
+        if link is not None:
+            link = {"url": link.get("url"), "label": link.get("label")}
+    if spec is None:
+        link = None                      # a hand-written row that fails the spec check starts nothing
+    if "link" in row or link is not None:
+        out["link"] = link
+    return out
 
 
 #: The keys a sign-in card (kind 'claude_auth') is served with; rebuilt from this list, never the stored blob.
@@ -16033,6 +16068,9 @@ async def handle_gateway_capabilities(request):
     # route, so it fetches only when this is advertised, else renders a chip.
     # voice_reopen: POST /approvals/{id}/reopen exists (reopen a card the register peer answered by voice).
     body["features"] = ["menu_submit", "push", "upload_fetch", "voice_reopen", "claude_auth"]
+    # connect: /connect/* exists, and connect cards are served (menu.connect) to a client that sends
+    # X-Client-Capabilities: connect (contract/notes/connect.md).
+    body["features"].append("connect")
     # secret_submit: POST /secret-submit exists, and /pending-approvals serves secure forms to a client that sends
     # X-Client-Capabilities: secret_form.
     body["features"].append("secret_submit")

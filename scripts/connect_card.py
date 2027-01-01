@@ -25,7 +25,7 @@ import json
 import os
 import re
 import sys
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import secret_store as ss  # noqa: E402
@@ -95,3 +95,107 @@ def mask_account(email) -> str | None:
         return None
     local, _, domain = email.partition("@")
     return (local[:1] or "?") + "•••@" + domain
+
+
+# ----------------------------------------------------------------------------------------------- request
+
+CARD_TTL = timedelta(hours=24)
+
+
+class CardError(Exception):
+    def __init__(self, code: str, detail: str = ""):
+        super().__init__(code)
+        self.code, self.detail = code, detail
+
+
+def request(seat: str, provider: str, name: str, scopes: list, account: str, hd: str | None,
+            client: str | None = None, store=None, now: datetime | None = None, label: str | None = None) -> str:
+    """File (or give back) the connect card for seat + NAME. One open card per seat and NAME: asking again with the
+    same provider, scopes, account, domain and client gives the open card; anything else withdraws it and files a
+    new one. The card's link is the plain ?card= start (card_link kind connect), merged into evidence.link."""
+    import secrets as _s
+    import card_link
+    import connect_providers as cp
+    from connect_store import ConnectError
+    if not ss.SEAT_RE.match(seat or ""):
+        raise CardError("bad_seat")
+    if not ss.NAME_RE.match(name or ""):
+        raise CardError("bad_name", "NAME is UPPER_SNAKE, 2-64 characters")
+    try:
+        prov = cp.get(provider)
+        cp.scope_strings(prov, list(scopes or []))
+        cp.base_url()
+    except ConnectError as e:
+        raise CardError(e.code, e.detail)
+    if len(set(scopes)) != len(scopes) or not all(SCOPE_RE.match(x) for x in scopes):
+        raise CardError("bad_scopes")
+    if not (isinstance(account, str) and EMAIL_RE.match(account)):
+        raise CardError("bad_account", "the one account the sign-in must be: name@domain")
+    account = account.lower()
+    if hd is not None:
+        hd = hd.lower()
+        if not DOMAIN_RE.match(hd):
+            raise CardError("bad_hd", "a domain name like example.com")
+    client = client or cp.default_client_name(prov)
+    if not (isinstance(client, str) and ss.NAME_RE.match(client)):
+        raise CardError("bad_client", "name the OAuth client NAME (--client), or set providers."
+                        f"{prov.id}.client_name in state/connect.json")
+    now = now or datetime.now(timezone.utc)
+    expires = now + CARD_TTL
+    words = cp.scopes_words(prov, list(scopes))
+    spec = {"provider": prov.id, "name": name, "scopes": list(scopes), "scopes_words": words, "seat": seat,
+            "expires_at": expires.isoformat(), "account": account, "hd": hd, "client": client}
+    store = store or ss._store()
+    base = f"connect:{seat}:{name}"
+    esc = base.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    c = store._conn()
+    try:
+        rows = [dict(r) for r in c.execute(
+            "SELECT * FROM approval_requests WHERE kind=? AND status='pending' AND from_agent=? "
+            "AND op_key LIKE ? ESCAPE '\\' ORDER BY created_at DESC", [KIND, seat, esc + ":%"]).fetchall()]
+    finally:
+        c.close()
+    same = ("provider", "scopes", "account", "hd", "client")
+    for old in rows:
+        was = spec_of(old)
+        live = was is not None and not expired(was, now)
+        if live and all(was[k] == spec[k] for k in same):
+            return old["id"]
+        store.retire(old["id"], seat, "expired without a connection" if not live
+                     else "replaced by a new ask for the same name")
+    masked = mask_account(account)
+    rid = store.create(
+        from_agent=seat, question=(label or f"Connect {prov.label}: {words}").strip()[:200], worker_kind="pane",
+        op_key=f"{base}:{_s.token_hex(4)}", options=["Connect"],
+        summary=(f"{seat} asks to {words} as {masked}" + (f" ({hd})" if hd else "") + f". Stored as {name} on the "
+                 f"server; the sign-in happens with {prov.label} and the token never reaches the chat. Open until "
+                 f"{expires.strftime('%Y-%m-%d %H:%M')} UTC."),
+        kind=KIND, menu={"connect": spec}, feature="connect")
+    try:
+        link = card_link.validate(cp.start_url_for_card(prov, rid), f"Connect {prov.label}", kind="connect",
+                                  provider=prov.id)
+        store.merge_evidence(rid, "link", link)
+    except Exception as e:  # noqa: BLE001 - a capable client starts from the card id; the link is the fallback
+        print(f"[connect_card] no link on {rid}: {type(e).__name__}", file=sys.stderr)
+    return rid
+
+
+def sweep(store=None, now: datetime | None = None) -> list:
+    """Withdraw pending connect cards past their expiry."""
+    store = store or ss._store()
+    now = now or datetime.now(timezone.utc)
+    c = store._conn()
+    try:
+        rows = [dict(r) for r in c.execute(
+            "SELECT * FROM approval_requests WHERE kind=? AND status='pending'", [KIND]).fetchall()]
+    finally:
+        c.close()
+    out = []
+    for row in rows:
+        spec = spec_of(row)
+        if spec is None or expired(spec, now):
+            ok, _ = store.retire(row["id"], row.get("from_agent"), "expired without a connection: ask again if it "
+                                 "is still needed")
+            if ok:
+                out.append(row["id"])
+    return out

@@ -585,6 +585,11 @@ def sweep(store=None, now: datetime | None = None) -> dict:
                                  "expired after 24 h without a value: ask again if it is still needed")
             if ok:
                 retired.append(row["id"])
+    try:                                   # Connect cards past their expiry (connect_card.py) go the same way
+        import connect_card
+        retired += connect_card.sweep(store, now)
+    except Exception as e:  # noqa: BLE001 - the form sweep stands on its own
+        print(f"[secret_store] connect sweep skipped: {type(e).__name__}", file=sys.stderr)
     root = secrets_root()
     if not _real_dir(root):                # a symlinked root is never followed, not even to delete
         return {"retired": retired, "deleted": deleted}

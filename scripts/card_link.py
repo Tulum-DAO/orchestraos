@@ -28,6 +28,10 @@ DEFAULT_LABEL = "Open link"
 LONG_URL = 60                      # a URL longer than this never stays in a card's prose
 PLACEHOLDER = "(link below)"
 LOCAL_HOSTS = ("localhost", "127.0.0.1", "::1")
+# Connect v2 link kinds (contract/notes/connect.md): where a client opens the link. Absent = the system browser, as
+# before. `provider` only with kind connect; `signin` (bool) marks a sign-in page no client may load in a web view.
+LINK_KINDS = ("connect", "web", "external")
+PROVIDER_RE = re.compile(r"^[a-z][a-z0-9_-]{1,31}$")
 
 # A URL in prose: http(s) up to whitespace or a character that ends it in markdown / prose. A markdown link
 # [words](url) and an autolink <url> are matched whole, so their brackets never stay behind.
@@ -46,7 +50,7 @@ def _has_control(s: str) -> bool:
     return any(unicodedata.category(ch) in ("Cc", "Cf", "Zl", "Zp") for ch in s)
 
 
-def validate(url, label=None) -> dict:
+def validate(url, label=None, kind=None, provider=None, signin=None) -> dict:
     """{"url", "label"} ready to store, or LinkError. https only (http only to this machine: localhost, 127.0.0.1,
     ::1), at most MAX_URL characters, a plain-ASCII host (no look-alike letters), no user:password@ part (it can
     make one site read as another), no whitespace, control characters or backslash. The label: at most MAX_LABEL characters on one line, not itself a URL;
@@ -95,18 +99,50 @@ def validate(url, label=None) -> dict:
         raise LinkError("link label has control characters")
     if "://" in label:
         raise LinkError("link label is words for the button, not a URL")
-    return {"url": url, "label": label}
+    out = {"url": url, "label": label}
+    out.update(_extras(kind, provider, signin, strict=True))
+    return out
+
+
+def _extras(kind, provider, signin, strict: bool) -> dict:
+    """The optional keys of a link. strict (on write): a bad value is a LinkError. Not strict (on serve): a bad kind is
+    dropped back to no kind (with its provider), a bad provider or signin is dropped; never served raw."""
+    out = {}
+    if kind is not None:
+        if kind not in LINK_KINDS:
+            if strict:
+                raise LinkError(f"link kind is one of {'|'.join(LINK_KINDS)}")
+            kind = None
+        elif kind == "connect" and not (isinstance(provider, str) and PROVIDER_RE.match(provider)):
+            if strict:
+                raise LinkError("a connect link names its provider")
+            kind = None
+        else:
+            out["kind"] = kind
+            if kind == "connect":
+                out["provider"] = provider
+    if kind is None and provider is not None and strict:
+        raise LinkError("a link provider goes only with kind connect")
+    if signin is not None:
+        if isinstance(signin, bool):
+            out["signin"] = signin
+        elif strict:
+            raise LinkError("link signin is true or false")
+    return out
 
 
 def served(obj) -> dict | None:
     """What a client gets for a stored link: exactly {"url", "label"} when it passes validate(), else None (a
-    hand-written row is served without its link, never with a bad one, and never blanks the list)."""
+    hand-written row is served without its link, never with a bad one, and never blanks the list). A well-formed
+    kind / provider / signin rides along; a bad one is dropped (_extras, not strict)."""
     if not isinstance(obj, dict):
         return None
     try:
-        return validate(obj.get("url"), obj.get("label"))
+        out = validate(obj.get("url"), obj.get("label"))
     except LinkError:
         return None
+    out.update(_extras(obj.get("kind"), obj.get("provider"), obj.get("signin"), strict=False))
+    return out
 
 
 def _json_obj(v):
