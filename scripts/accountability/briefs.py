@@ -109,16 +109,19 @@ def connect(path: Optional[str] = None):
 
 # --------------------------------------------------------------------------- pieces
 
-# The owner's own brief (gm msg_5cbd3b0b): his prep results and only-you items that name no counterpart
-# (personal research, rentals) gather under one key, ranked by the same stakes rule as any person.
+# The owner's own brief (gm msg_5cbd3b0b): his prep results, only-you items and owed rows that name no
+# counterpart yet (personal research, rentals) gather under one key, ranked like any person. Writers
+# keep the row's own person fields; the regrouping happens here.
 OWNER_KEY = "you"
 OWNER_DISPLAY = "You"
 
 
 def _owner_row(r: Dict[str, Any], only_you: Dict[str, int]) -> bool:
-    """An unattributed row that is his: only he can do it, or prep work came back with no card."""
-    return bool(only_you.get(r["id"])) or (r["status"] in ("delivered", "reply_offered")
-                                          and not r.get("result_card_id") and bool(r.get("result_ref")))
+    """An unattributed row that is his: only he can do it, someone owes it to him (until attributed), or
+    prep work came back with no card."""
+    return (bool(only_you.get(r["id"])) or r["direction"] == "owed"
+            or (r["status"] in ("delivered", "reply_offered") and not r.get("result_card_id")
+                and bool(r.get("result_ref"))))
 
 
 def _job_state(statuses: List[str], has_agent: bool) -> str:
@@ -373,7 +376,7 @@ def refresh(now: Optional[int] = None, path: Optional[str] = None, *, keys: Opti
             force: bool = False) -> Dict[str, int]:
     """Recompute briefs whose rows changed; drop briefs for people with nothing open.
     Unattributed rows get no person brief (they wait in persons.unattributed_queue), except the owner's own:
-    only-you items and prep results back with no card gather on the owner brief (OWNER_KEY)."""
+    only-you items, owed rows and prep results back with no card gather on the owner brief (OWNER_KEY)."""
     now = int(now if now is not None else time.time())
     people = stakes._people_live() if people is None else people
     meetings = stakes.meetings(stakes._ics_live() if ics is None else ics, now=now)

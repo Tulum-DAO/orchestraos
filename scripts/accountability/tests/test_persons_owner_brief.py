@@ -59,6 +59,13 @@ def test_an_unattributed_only_you_item_lands_on_the_owner_brief(db):
     assert b is not None and [i["row_id"] for i in b["only_you"]] == [y]
 
 
+def test_an_unattributed_owed_row_lands_on_the_owner_brief(db):
+    w = _row("someone Dana mentioned", "send the signed lease", "postcall:c1#1", direction="owed")
+    _refresh()
+    b = briefs.get(briefs.OWNER_KEY, db)
+    assert b is not None and [o["row_id"] for o in b["owed"]] == [w]
+
+
 def test_other_unattributed_rows_stay_off_every_brief(db):
     _row("someone (community group member)", "share the vote link", "intake:wa:3")
     _refresh()
