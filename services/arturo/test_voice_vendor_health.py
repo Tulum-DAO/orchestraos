@@ -100,7 +100,8 @@ def test_a_health_check_never_changes_the_stored_preference(tmp_path):
 
 def test_vendors_with_no_probe_are_judged_by_their_keys_alone(tmp_path):
     s, calls = _store(tmp_path, [CREDIT])
-    assert s.unavailable_reason("hume") == "" and s.unavailable_reason("elevenlabs") == "" and calls == []
+    assert s.unavailable_reason("elevenlabs") == "" and calls == []
+    assert s.unavailable_reason("hume") == vv.RETIRED["hume"] and calls == []     # retired: never probed
 
 
 def test_a_store_with_no_health_file_never_probes(tmp_path):
@@ -157,7 +158,7 @@ def test_a_probe_error_never_overwrites_a_newer_call_failure(tmp_path):
     assert json.loads(hp.read_text())["openai"]["reason"] == "OpenAI is out of credit"
 
 
-# ---- reachability: Hume and ElevenLabs get a free GET probe (gm msg_3bbce67e: api.hume.ai answered 404 everywhere on
+# ---- reachability: ElevenLabs gets a free GET probe (Hume is retired) (gm msg_3bbce67e: api.hume.ai answered 404 everywhere on
 # 2027-01-01 while the keys-only check read Hume "available", so the relay fell back onto a dead vendor) ----
 GONE = (404, "")
 
@@ -178,17 +179,17 @@ def _reach_store(tmp_path, answers, clock=None):
 
 def test_a_vendor_whose_api_answers_404_reads_unreachable_and_is_cached(tmp_path):
     clock = Clock()
-    s, calls = _reach_store(tmp_path, {"hume": GONE, "elevenlabs": (200, "{}")}, clock)
-    assert s.unavailable_reason("hume") == "Hume is unreachable (HTTP 404)"
-    assert s.unavailable_reason("elevenlabs") == ""
-    assert s.unavailable_reason("hume") == "Hume is unreachable (HTTP 404)" and calls == ["hume", "elevenlabs"]
+    s, calls = _reach_store(tmp_path, {"elevenlabs": GONE}, clock)
+    assert s.unavailable_reason("elevenlabs") == "ElevenLabs is unreachable (HTTP 404)"
+    assert s.unavailable_reason("elevenlabs") == "ElevenLabs is unreachable (HTTP 404)" and calls == ["elevenlabs"]
     clock.t += vv.HEALTH_TTL_S + 1
-    assert s.unavailable_reason("hume") and calls.count("hume") == 2
+    assert s.unavailable_reason("elevenlabs") and calls.count("elevenlabs") == 2
 
 
 def test_a_server_error_or_a_network_blip_on_the_reach_probe_is_no_verdict(tmp_path):
-    s, _ = _reach_store(tmp_path, {"hume": (503, "upstream"), "elevenlabs": OSError("dns")})
-    assert s.unavailable_reason("hume") == "" and s.unavailable_reason("elevenlabs") == ""
+    for answer in ((503, "upstream"), OSError("dns")):
+        s, _ = _reach_store(tmp_path / str(id(answer)), {"elevenlabs": answer})
+        assert s.unavailable_reason("elevenlabs") == ""
 
 
 def test_an_elevenlabs_key_it_rejects_reads_unavailable(tmp_path):
@@ -202,20 +203,19 @@ def test_an_openai_404_is_still_no_verdict():
 
 def test_the_reach_probes_are_free_gets_with_the_vendor_key(monkeypatch):
     monkeypatch.setenv(vv.PROBE_ENV, "1")
-    monkeypatch.setattr(vv, "_secret", lambda k: {"HUME_CONFIG_ID": "cfg-1"}.get(k, ""))
     sent = []
 
     def fake_get(url, headers, timeout):
         sent.append((url, headers, timeout))
         return (200, "{}")
     monkeypatch.setattr(vv, "_http_get", fake_get)
-    assert vv.probe_vendor("hume", "hk") == (200, "") and vv.probe_vendor("elevenlabs", "ek") == (200, "")  # body dropped
-    (hu, hh, ht), (eu, eh, et) = sent
-    assert hu == "https://api.hume.ai/v0/evi/configs/cfg-1" and hh == {"X-Hume-Api-Key": "hk"}
+    assert vv.probe_vendor("elevenlabs", "ek") == (200, "")                   # body dropped
+    assert vv.probe_vendor("hume", "hk") is None                              # retired: no probe
+    ((eu, eh, et),) = sent
     assert eu == "https://api.elevenlabs.io/v1/convai/agents?page_size=1" and eh == {"xi-api-key": "ek"}
-    assert ht <= vv.PROBE_TIMEOUT_S and et <= vv.PROBE_TIMEOUT_S
+    assert et <= vv.PROBE_TIMEOUT_S
     monkeypatch.setenv(vv.PROBE_ENV, "0")
-    assert vv.probe_vendor("hume", "hk") is None and len(sent) == 2   # tests never probe
+    assert vv.probe_vendor("elevenlabs", "ek") is None and len(sent) == 1    # tests never probe
 
 
 def test_a_key_scoped_away_from_the_probes_endpoint_is_no_verdict(tmp_path):
@@ -233,8 +233,7 @@ def test_a_reach_probes_success_or_server_error_body_is_never_read(monkeypatch, 
     for status in (200, 503):
         monkeypatch.setattr(vv, "_http_get", lambda url, headers, timeout, s=status:
                             (s, json.dumps({"agents": [{"name": "out of credit invalid_api_key helper"}]})))
-        for vendor in ("hume", "elevenlabs"):
-            assert vv.failure_reason(vendor, *vv.probe_vendor(vendor, "k")) == ""
+        assert vv.failure_reason("elevenlabs", *vv.probe_vendor("elevenlabs", "k")) == ""
 
 
 def test_an_openai_401_about_a_permission_still_rejects_the_key():

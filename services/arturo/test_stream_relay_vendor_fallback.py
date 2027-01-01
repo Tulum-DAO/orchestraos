@@ -22,23 +22,42 @@ def _manager(tmp_path, monkeypatch, blocked, chosen="openai"):
     def openai_factory(*a, **k):
         opened.append("openai")
         raise AssertionError("never opened: it cannot serve")
-    m = sr.RelayManager(factories={"hume": hume_factory, "openai": openai_factory}, vendor_fn=lambda: chosen,
-                        vendor_check=lambda v: blocked.get(v, ""))
+
+    def el_factory(cid):
+        opened.append("elevenlabs")
+        return FakeElSocket()
+    m = sr.RelayManager(socket_factory=el_factory, factories={"hume": hume_factory, "openai": openai_factory},
+                        vendor_fn=lambda: chosen, vendor_check=lambda v: blocked.get(v, ""))
     return m, socks, opened
 
 
-def test_an_openai_call_out_of_credit_runs_on_hume_and_says_so(tmp_path, monkeypatch):
+class FakeElSocket:
+    def __init__(self):
+        import threading
+        self.closed = threading.Event()
+
+    def send(self, payload):
+        pass
+
+    def recv(self):
+        self.closed.wait(5)
+        raise RuntimeError("closed")
+
+    def close(self):
+        self.closed.set()
+
+
+def test_an_openai_call_out_of_credit_runs_on_elevenlabs_and_says_so(tmp_path, monkeypatch):
     m, socks, opened = _manager(tmp_path, monkeypatch, {"openai": OUT})
     try:
         assert m.feed_audio("c1", b"\x00" * 10) == {"ok": True}
-        assert m._holders["c1"].vendor == "hume" and opened == []
+        assert m._holders["c1"].vendor == "elevenlabs" and _wait(lambda: opened) and opened == ["elevenlabs"]
         ev = [e for e in m.buffer.since("c1", 0)[0] if isinstance(e, dict) and e.get("type") == "vendor_fallback"]
-        assert ev and ev[0]["from"] == "openai" and ev[0]["to"] == "hume"
-        assert ev[0]["message"] == "OpenAI is out of credit, so this call uses Hume."
+        assert ev and ev[0]["from"] == "openai" and ev[0]["to"] == "elevenlabs"
+        assert ev[0]["message"] == "OpenAI is out of credit, so this call uses ElevenLabs."
         row = json.loads((tmp_path / "misses.jsonl").read_text().splitlines()[0])
         assert row["outcome"] == "vendor_fallback" and row["call_id"] == "c1" and "openai" in row["why"]
-        assert _wait(lambda: socks and any(x.get("type") == "assistant_input"
-                                           and x.get("text") == ev[0]["message"] for x in socks[0].sent), timeout=5)
+        assert socks == []                                            # Hume (retired) is never dialed
         assert m.vendor_fn() == "openai"                              # the stored preference is untouched
         assert m.feed_audio("c1", b"\x00" * 10) == {"ok": True}       # later chunks: the same call, no second note
         assert len((tmp_path / "misses.jsonl").read_text().splitlines()) == 1
@@ -50,7 +69,7 @@ def test_a_cached_live_refusal_of_the_chosen_vendor_falls_back_too(tmp_path, mon
     m, _socks, _ = _manager(tmp_path, monkeypatch, {})
     try:
         m.record_vendor_refusal("openai", "openai: insufficient quota: switch vendor in Settings")
-        assert m.feed_audio("c2", b"\x00" * 10) == {"ok": True} and m._holders["c2"].vendor == "hume"
+        assert m.feed_audio("c2", b"\x00" * 10) == {"ok": True} and m._holders["c2"].vendor == "elevenlabs"
     finally:
         m.shutdown()
 
@@ -97,6 +116,6 @@ def test_a_manager_built_with_injected_sockets_never_falls_back_to_a_real_one(mo
 def test_the_live_manager_falls_back_across_every_vendor():
     m = sr.RelayManager()
     try:
-        assert m.fallback_order == sr.FALLBACK_ORDER
+        assert m.fallback_order == sr.FALLBACK_ORDER == ("elevenlabs",)     # Hume retired its voice API (2026-11-13)
     finally:
         m.shutdown()
