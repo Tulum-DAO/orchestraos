@@ -70,11 +70,19 @@ def composer_rows(session: str):
     head, _, first = row.partition("❯") if "❯" in row else ("", "", row)
     start = len(head) + (1 if "❯" in row else 0) + (len(first) - len(first.lstrip()))
     rows = [first.strip()]
-    for l in lines[idx[-1] + 1:]:
+    below = lines[idx[-1] + 1:]
+    for n, l in enumerate(below):
         if len(l) > start and l[:start].strip() == "" and not l[start].isspace():
             rows.append(l[start:].rstrip())
         elif len(l) > start and l[:start + 1].strip() == "" and l.strip():
             rows.append("\x00" + l.strip())   # indented deeper than the text: not ours, so no match (review r4)
+            break
+        elif not l.strip():
+            # a blank row (capture-pane trims it to ""): a person's draft can hold empty lines, so look past
+            # the blanks; indented text after them is more of the composer, never ours (review r5)
+            nxt = next((x for x in below[n + 1:] if x.strip()), "")
+            if len(nxt) > start and nxt[:start].strip() == "":
+                rows.append("\x00" + nxt.strip())
             break
         else:
             break
@@ -157,6 +165,11 @@ def _nudge_unlocked(session: str, text: str, *, force: bool = False, settle: flo
         # ANY text in the composer refuses: typing would append to it. (A substring of our nudge
         # used to pass, which could be a person's draft or a menu row such as "1. Yes".)
         print(f"nudge_pane: composer of {session} already holds text {before[:60]!r}; refusing", file=sys.stderr)
+        return 2
+    rows = composer_rows(session)
+    if rows is not None and any(rows[1:]):
+        # an empty prompt row with a person's text under it (a draft whose first line is empty): refuse too
+        print(f"nudge_pane: composer of {session} holds text below its prompt row; refusing", file=sys.stderr)
         return 2
     if dry_run:
         print(f"nudge_pane: DRY RUN would type into {session}")
