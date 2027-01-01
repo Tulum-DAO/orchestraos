@@ -427,6 +427,10 @@ from services.arturo import voice_guards as _voice_guards   # VQ-9 re-engagement
 # could not even import, so the gated :5071 restart would have crash-looped. Caught by the
 # semantic-recall boot proof; it must stay BELOW the import.)
 _REQ_GUARD = _voice_guards.RecentRequestGuard(ttl=15.0)
+# One ask on a call sends one message across REQUESTS (the turn ledger sees one request): a vendor re-send or the
+# caller repeating himself used to reach the same seat again, reworded (call vc_f980737b1b77fbfa, 2027-01-01).
+from services.arturo import send_ledger as _send_ledger
+_SEND_LEDGER = _send_ledger.CallSendLedger()
 # per-cid last-ANSWERED user final (ANSWERED-REPEAT guard — see chat_completions)
 _ANSWERED_FINALS = _voice_guards.AnsweredFinalMemory()
 from services.arturo import tg_outbox as _tg_outbox          # BUG-1 outbound Telegram cap + dedupe
@@ -7926,6 +7930,14 @@ def chat_completions():
                         # let a same-round twin through. reserve() claims the key here
                         # (DEC-1790305211739337).
                         _prior = _dedup.reserve(fn_name, fn_args)
+                        if _prior is None and calling_channel == "voice" and _conv_id:
+                            _sent_before = _SEND_LEDGER.prior(_conv_id, fn_name, fn_args,
+                                                              (_q0_user_turns or [""])[-1])
+                            if _sent_before is not None:
+                                log.warning(f"SEND-LEDGER: {fn_name} to "
+                                            f"{_send_ledger.recipient(fn_name, fn_args)!r} already sent on this call "
+                                            "for this ask; first receipt returned, not sent again")
+                                _prior = _send_ledger.replay_line(_sent_before)
                         if _prior is not None:
                             log.warning(f"DUP-CALL SUPPRESSED: {fn_name} not re-executed this turn. "
                                         f"reason={_prior[:90]!r} args={_log_args(fn_name, fn_args) or _dedup_argsum(fn_args)}")
@@ -7963,6 +7975,8 @@ def chat_completions():
                         # this guard exists for (peer NIT, congruence round 2).
                         if not _suppressed:
                             _dedup.record(fn_name, fn_args, result)
+                            if calling_channel == "voice" and _conv_id:
+                                _SEND_LEDGER.record(_conv_id, fn_name, fn_args, (_q0_user_turns or [""])[-1], result)
                         log.info(f"Tool result ({fn_name}): {_log_result(fn_name, result) or result[:200]}")
                         if _sink is not None:
                             _sink.result(_cid, fn_name, _tool_ok(result), result)
