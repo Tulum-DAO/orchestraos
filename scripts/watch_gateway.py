@@ -101,6 +101,12 @@ ROUTE_SCOPES: dict[tuple[str, str], str | None] = {
     ("POST", "/pair/exchange"): _PUBLIC,      # the caller has no token; that is what it wants
 
     ("GET", "/health"): _PUBLIC,              # liveness for the launcher/watchdog
+    # One-button Connect (contract/notes/connect.md). A browser on its way to or back from the provider carries no
+    # bearer, so these two are public IN THE ROUTE SENSE only: GET start takes a single-use launch token (or, with
+    # ?card=, the owner's Tailscale identity through Serve), the callback the single-use state plus the binding
+    # cookie. Both refuse any request that came through Tailscale Funnel.
+    ("GET", "/connect/{provider}/start"): _PUBLIC,
+    ("GET", "/connect/{provider}/callback"): _PUBLIC,
 
     # --- read ------------------------------------------------------------------------
     ("GET", "/gateway/capabilities"): "read",
@@ -108,6 +114,7 @@ ROUTE_SCOPES: dict[tuple[str, str], str | None] = {
     ("GET", "/pending-approvals"): "read",
     ("GET", "/history"): "read",
     ("GET", "/approvals/{id}"): "read",
+    ("GET", "/connect/episodes/{id}"): "read",          # a Connect episode's outcome: no secret in it
     ("GET", "/agents"): "read",
     ("GET", "/agent-model"): "read",
     # The seat's subagent tree and one subagent's own log: read, like /agents and /transcript.
@@ -201,6 +208,8 @@ ROUTE_SCOPES: dict[tuple[str, str], str | None] = {
     # A secure form's values, typed in the app. `approve` gets a caller here; the handler then lets only an
     # OPERATOR device through (the fleet bearer, or a device holding owner or admin), never a service token.
     ("POST", "/secret-submit"): "approve",
+    # Connect: mint a single-use launch for a connect card (a device, or the API's trusted principal for the web).
+    ("POST", "/connect/{provider}/start"): "approve",
     ("PUT", "/questionnaires/{id}/draft"): "approve",
     ("POST", "/questionnaires/{id}/submit"): "approve",
     ("POST", "/questionnaires/{id}/discard"): "approve",
@@ -2648,6 +2657,163 @@ async def handle_secret_submit(request):
         _schedule_card_chat_notice(card_id, chat, name=verdict.get("name") if isinstance(verdict.get("name"), str)
                                    else None)
     return _json(_secret_public_body(card_id, status, verdict), status=status)
+
+
+# ---------------------------------------------------------------------------
+# One-button Connect (contract/notes/connect.md; the logic is scripts/connect_flow.py, the episodes
+# scripts/connect_store.py). These handlers only check the transport, run the flow off the loop and shape the
+# response. Every /connect/* route refuses a request that came through Tailscale Funnel (the callback is
+# tailnet-only). No code, state, token, verifier or nonce reaches a log line: the one line per request names the
+# route, the provider and the result code. The access log's copy of the query string is redacted (below).
+# ---------------------------------------------------------------------------
+
+CONNECT_BODY_MAX_BYTES = 4096
+_CONNECT_LOOPBACK = ("127.0.0.1", "::1", "::ffff:127.0.0.1")
+
+
+def _connect_funnel(request) -> bool:
+    return bool(request.headers.get("Tailscale-Funnel-Request"))
+
+
+def _connect_log(route, provider, result):
+    log.info(f"[connect] {route} provider={provider} result={result}")
+
+
+def _connect_response(out):
+    """aiohttp response for a connect_flow.Outcome: no-store, no referrer, and for a page a CSP with no source but
+    its own inline style and (only when it posts to the dashboard) one nonce'd script."""
+    from aiohttp import web
+    import connect_store as CS
+    if out.kind == "json":
+        resp = web.json_response(out.body, status=out.status)
+    elif out.kind == "redirect":
+        resp = web.Response(status=out.status)
+        resp.headers["Location"] = out.location
+    else:
+        resp = web.Response(status=out.status, text=out.html or "", content_type="text/html", charset="utf-8")
+        resp.headers["Content-Security-Policy"] = (
+            "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; "
+            "frame-ancestors 'none'" + (f"; script-src 'nonce-{out.csp_nonce}'" if out.csp_nonce else ""))
+    resp.headers["Cache-Control"] = "no-store"
+    resp.headers["Referrer-Policy"] = "no-referrer"
+    resp.headers["X-Content-Type-Options"] = "nosniff"
+    if out.cookie:
+        resp.set_cookie(CS.COOKIE_NAME, out.cookie, max_age=CS.EPISODE_TTL_S, path="/", secure=True,
+                        httponly=True, samesite="Lax")
+    elif out.clear_cookie:
+        resp.del_cookie(CS.COOKIE_NAME, path="/", secure=True, httponly=True, samesite="Lax")
+    return resp
+
+
+def _connect_owner(request):
+    """The owner's Tailscale login for the ?card= start, or None. Only a request that came through Tailscale Serve
+    counts: it arrives from loopback, and Serve sets Tailscale-User-Login (and drops a copy the client sent)."""
+    import connect_flow as CF
+    if str(getattr(request, "remote", "") or "") not in _CONNECT_LOOPBACK:
+        return None
+    login = (request.headers.get("Tailscale-User-Login") or "").strip().lower()
+    return login if login and login in CF.owner_logins() else None
+
+
+async def handle_connect_start_post(request):
+    import asyncio
+    import connect_flow as CF
+    provider = request.match_info.get("provider", "")
+    if _connect_funnel(request):
+        _connect_log("start", provider, "funnel")
+        return _json({"ok": False, "error": "not found"}, status=404)
+    if not _authorized(request):
+        return _json({"ok": False, "error": "unauthorized"}, status=401)
+    try:
+        raw = await _read_body_capped(request, CONNECT_BODY_MAX_BYTES)
+        body = json.loads((raw or b"").decode("utf-8")) if raw is not None else None
+    except Exception:  # noqa: BLE001 — a fixed code, never the parser's text
+        body = None
+    if not isinstance(body, dict):
+        return _json({"ok": False, "error": "bad_body"}, status=400)
+    client = body.get("client") if body.get("client") in ("app", "web") else "app"
+    _, principal = _resolved_principal(request)
+    device = _answer_device(request) or str((principal or {}).get("id") or "?")
+    out = await asyncio.get_event_loop().run_in_executor(
+        None, lambda: CF.start(body.get("card"), provider, device, client))
+    _connect_log("start", provider, out.body.get("error") or "minted")
+    return _connect_response(out)
+
+
+async def handle_connect_start_get(request):
+    import asyncio
+    import connect_flow as CF
+    provider = request.match_info.get("provider", "")
+    if _connect_funnel(request):
+        _connect_log("launch", provider, "funnel")
+        return _connect_response(CF.page(404, "Not found", "Connect is not served here."))
+    t, card = request.query.get("t"), request.query.get("card")
+    if (t is None) == (card is None):
+        _connect_log("launch", provider, "bad_request")
+        return _connect_response(CF.page(400, "Connect did not start", "Open Connect from its card."))
+    if t is not None:
+        out = await asyncio.get_event_loop().run_in_executor(None, CF.launch, t, provider)
+        _connect_log("launch", provider, out.status)
+        return _connect_response(out)
+    owner = _connect_owner(request)
+    if owner is None:
+        _connect_log("card-start", provider, "not_owner")
+        return _connect_response(CF.page(403, "Connect did not start",
+                                         "Open this link on a device on your tailnet, signed in as the owner."))
+    out = await asyncio.get_event_loop().run_in_executor(
+        None, lambda: CF.start_by_card(card, provider, "tailnet:owner"))
+    _connect_log("card-start", provider, out.status)
+    return _connect_response(out)
+
+
+async def handle_connect_callback(request):
+    import asyncio
+    import connect_flow as CF
+    import connect_store as CS
+    provider = request.match_info.get("provider", "")
+    if _connect_funnel(request):
+        _connect_log("callback", provider, "funnel")
+        return _connect_response(CF.page(404, "Not found", "Connect is not served here."))
+    query = {k: request.query.get(k) for k in ("code", "state", "error")}
+    cookie = request.cookies.get(CS.COOKIE_NAME)
+    out = await asyncio.get_event_loop().run_in_executor(None, CF.callback, provider, query, cookie)
+    _connect_log("callback", provider, out.status)
+    return _connect_response(out)
+
+
+async def handle_connect_episode(request):
+    import asyncio
+    import connect_flow as CF
+    if _connect_funnel(request):
+        return _json({"ok": False, "error": "not found"}, status=404)
+    if not _authorized(request):
+        return _json({"ok": False, "error": "unauthorized"}, status=401)
+    out = await asyncio.get_event_loop().run_in_executor(None, CF.status, request.match_info.get("id", ""))
+    return _connect_response(out)
+
+
+class _ConnectQueryRedactor(logging.Filter):
+    """The access log prints each request line. On /connect/ it would carry a launch token, a state or a code, so
+    everything after the '?' of a /connect/ path is replaced before the record is emitted."""
+    _RE = re.compile(r"(/connect/[^\s?\"]*)\?[^\s\"]*")
+
+    def filter(self, record):
+        try:
+            msg = record.getMessage()
+            if "/connect/" in msg:
+                record.msg, record.args = self._RE.sub(r"\1?[redacted]", msg), ()
+            fl = getattr(record, "first_request_line", None)
+            if isinstance(fl, str) and "/connect/" in fl:
+                record.first_request_line = self._RE.sub(r"\1?[redacted]", fl)
+        except Exception:  # noqa: BLE001 — a filter never drops a record
+            pass
+        return True
+
+
+def _install_connect_log_redaction():
+    lg = logging.getLogger("aiohttp.access")
+    if not any(isinstance(f, _ConnectQueryRedactor) for f in lg.filters):
+        lg.addFilter(_ConnectQueryRedactor())
 
 
 async def handle_answer(request):
@@ -17256,6 +17422,12 @@ def build_app():
     app.router.add_get("/pending-approvals", handle_pending)
     app.router.add_post("/approval-answers", handle_answer)
     app.router.add_post("/secret-submit", handle_secret_submit)
+    # One-button Connect. The episodes route first: /connect/episodes/... is never a provider.
+    _install_connect_log_redaction()
+    app.router.add_get("/connect/episodes/{id}", handle_connect_episode, allow_head=False)
+    app.router.add_post("/connect/{provider}/start", handle_connect_start_post)
+    app.router.add_get("/connect/{provider}/start", handle_connect_start_get, allow_head=False)
+    app.router.add_get("/connect/{provider}/callback", handle_connect_callback, allow_head=False)
     app.router.add_get("/history", handle_history)
     app.router.add_get("/approvals/{id}", handle_approval_detail)
     app.router.add_get("/attention", handle_attention)

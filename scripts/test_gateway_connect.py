@@ -1,0 +1,347 @@
+"""One-button Connect: the gateway pair (watch_gateway /connect/*, scripts/connect_flow.py).
+
+Runs the REAL app (scope middleware included) against a scratch data dir, a scratch approvals db and a FakeGoogle
+injected in process (connect_testkit.fenced). No live DB, no network, no real Google. The browser-binding cookie is
+carried by hand (the test server is plain http, so a client cookie jar would drop a Secure cookie).
+"""
+import asyncio
+import json
+import logging
+import os
+import sqlite3
+import sys
+from urllib.parse import parse_qs, urlsplit
+
+import aiohttp
+import pytest
+from aiohttp.test_utils import TestClient, TestServer
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import connect_testkit as K  # noqa: E402
+import scripts.watch_gateway as G  # noqa: E402
+import connect_flow as cf  # noqa: E402
+import connect_store as cs  # noqa: E402
+
+FLEET = {"id": "legacy", "label": "fleet", "scopes": ["*"]}
+PHONE = {"id": "dev-phone", "label": "phone", "scopes": ["read", "approve"]}
+READER = {"id": "dev-read", "label": "quest", "scopes": ["read"]}
+TOKENS = {"fleet": FLEET, "phone": PHONE, "read": READER}
+FUNNEL = {"Tailscale-Funnel-Request": "?1"}
+
+
+@pytest.fixture
+def env(monkeypatch, tmp_path, caplog):
+    e = K.fenced(monkeypatch, tmp_path)
+    monkeypatch.setattr(G, "resolve_principal",
+                        lambda request: TOKENS.get(request.headers.get("Authorization", "")[len("Bearer "):]))
+    monkeypatch.setattr(G, "_perm_pseudo_rows", lambda: [])
+    caplog.set_level(logging.DEBUG)
+    e["caplog"] = caplog
+    return e
+
+
+def _call(method, path, token="phone", headers=None, body=None):
+    """(status, parsed body or text, response headers as a list of (k, v))."""
+    async def go():
+        async with TestClient(TestServer(G.build_app()), cookie_jar=aiohttp.DummyCookieJar()) as c:
+            h = dict(headers or {})
+            if token:
+                h["Authorization"] = f"Bearer {token}"
+            r = await c.request(method, path, headers=h, data=body, allow_redirects=False)
+            raw = await r.read()
+            try:
+                parsed = json.loads(raw)
+            except ValueError:
+                parsed = raw.decode("utf-8", "replace")
+            return r.status, parsed, list(r.headers.items())
+    return asyncio.run(go())
+
+
+def _hdr(headers, name):
+    return [v for k, v in headers if k.lower() == name.lower()]
+
+
+def _path(url):
+    p = urlsplit(url)
+    return p.path + ("?" + p.query if p.query else "")
+
+
+def _start(rid, token="phone", client=None):
+    body = {"card": rid, **({"client": client} if client else {})}
+    return _call("POST", "/connect/google/start", token=token, body=json.dumps(body))
+
+
+def _launch(env, rid, client=None):
+    """POST start, then GET the launch URL: (auth URL, state, cookie, episode id)."""
+    st, body, _ = _start(rid, client=client)
+    assert st == 200, body
+    assert body["launch_url"].startswith(K.BASE + "/connect/google/start?t=")
+    st, _txt, h = _call("GET", _path(body["launch_url"]), token=None)
+    assert st == 302, _txt
+    loc = _hdr(h, "Location")[0]
+    cookie = _hdr(h, "Set-Cookie")[0]
+    value = cookie.split(";", 1)[0].split("=", 1)[1]
+    state = parse_qs(urlsplit(loc).query)["state"][0]
+    env["google"].pending_nonce = env["google"].nonce_of(loc)
+    return loc, state, value, body["episode"]
+
+
+def _callback(state, cookie, code=K.SENTINEL_CODE, extra=""):
+    q = f"code={code}&state={state}{extra}"
+    headers = {"Cookie": f"{cs.COOKIE_NAME}={cookie}"} if cookie is not None else {}
+    return _call("GET", f"/connect/google/callback?{q}", token=None, headers=headers)
+
+
+def _audit(env):
+    p = env["root"] / "audit.jsonl"
+    return [json.loads(line) for line in p.read_text().splitlines()] if p.exists() else []
+
+
+def _callbacks(env):
+    return [a for a in _audit(env) if a["event"] == "connect_callback"]
+
+
+# ---- POST /connect/<provider>/start ---------------------------------------------------------------------
+
+def test_start_needs_approve(env):
+    rid = K.card(env["store"])
+    assert _start(rid, token=None)[0] == 401
+    st, body, _ = _start(rid, token="read")
+    assert st == 403 and body["needed_scope"] == "approve"
+
+
+def test_start_mints_a_launch_url_and_audits_without_it(env):
+    rid = K.card(env["store"])
+    st, body, _ = _start(rid)
+    assert st == 200 and body["episode"].startswith("cep_") and body["expires_at"]
+    t = parse_qs(urlsplit(body["launch_url"]).query)["t"][0]
+    started = [a for a in _audit(env) if a["event"] == "connect_started"]
+    assert started and started[-1]["episode"] == body["episode"] and started[-1]["scopes"] == ["gmail.readonly"]
+    assert started[-1]["device"] == "dev-phone:phone" and started[-1]["seat"] == K.SEAT
+    assert t not in (env["root"] / "audit.jsonl").read_text()
+
+
+def test_start_refuses_what_is_not_a_live_connect_card(env):
+    plain = env["store"].create(from_agent=K.SEAT, question="q", worker_kind="pane", options=["ok"])
+    assert _start(plain)[0] == 404
+    assert _start("apr_nope")[0] == 404
+    assert _start("../x")[0] == 404
+    assert _start(K.card(env["store"], expires_in_s=-5))[0] == 410
+    st, body, _ = _call("POST", "/connect/google/start", body="not json")
+    assert st == 400 and body["error"] == "bad_body"
+
+
+def test_start_without_a_base_url_or_a_client_is_refused_before_anything_is_minted(env, monkeypatch):
+    rid = K.card(env["store"])
+    monkeypatch.delenv("ORCHESTRA_CONNECT_BASE_URL")
+    st, body, _ = _start(rid)
+    assert st == 503 and body["error"] == "not_configured"
+    monkeypatch.setenv("ORCHESTRA_CONNECT_BASE_URL", K.BASE)
+    rid2 = K.card(env["store"], client="GOOGLE_CLIENT_NONE")
+    st, body, _ = _start(rid2)
+    assert st == 503 and body["error"] == "client_missing"
+    assert not [a for a in _audit(env) if a["event"] == "connect_started"]
+
+
+# ---- GET /connect/<provider>/start?t= ------------------------------------------------------------------
+
+def test_launch_redirects_to_google_with_pkce_and_sets_the_binding_cookie(env):
+    rid = K.card(env["store"])
+    loc, state, cookie, ep_id = _launch(env, rid)
+    q = {k: v[0] for k, v in parse_qs(urlsplit(loc).query).items()}
+    assert loc.startswith("https://accounts.google.com/o/oauth2/v2/auth?")
+    assert q["redirect_uri"] == K.BASE + "/connect/google/callback" and q["client_id"] == K.CLIENT_ID
+    assert q["code_challenge_method"] == "S256" and q["login_hint"] == K.ACCOUNT and q["hd"] == K.HD
+    ep = cs.get(ep_id)
+    assert q["code_challenge"] == cs.pkce_challenge(ep["verifier"]) and ep["verifier"] not in loc
+    assert cookie == cs.cookie_value(state)
+
+
+def test_the_cookie_is_host_only_secure_httponly_lax(env):
+    rid = K.card(env["store"])
+    st, body, _ = _start(rid)
+    st, _t, h = _call("GET", _path(body["launch_url"]), token=None)
+    c = _hdr(h, "Set-Cookie")[0]
+    low = c.lower()
+    assert c.startswith("__Host-connect=") and "secure" in low and "httponly" in low
+    assert "samesite=lax" in low and "path=/" in low and "domain" not in low
+
+
+def test_a_launch_token_is_single_use(env):
+    rid = K.card(env["store"])
+    st, body, _ = _start(rid)
+    assert _call("GET", _path(body["launch_url"]), token=None)[0] == 302
+    st, txt, h = _call("GET", _path(body["launch_url"]), token=None)
+    assert st == 400 and not _hdr(h, "Location")
+
+
+def test_a_launch_token_expires(env, monkeypatch):
+    rid = K.card(env["store"])
+    st, body, _ = _start(rid)
+    real = cs._now
+    monkeypatch.setattr(cs, "_now", lambda: real() + cs.LAUNCH_TTL_S + 1)
+    st, _t, h = _call("GET", _path(body["launch_url"]), token=None)
+    assert st == 410 and not _hdr(h, "Location")
+    assert _callbacks(env)[-1]["result"] == "expired"
+
+
+def test_an_unknown_launch_token_or_a_bad_query_is_refused(env):
+    assert _call("GET", "/connect/google/start?t=" + "x" * 43, token=None)[0] == 400
+    assert _call("GET", "/connect/google/start", token=None)[0] == 400
+    assert _call("GET", "/connect/google/start?t=abc&card=apr_x", token=None)[0] == 400
+    assert _callbacks(env)[-1]["result"] == "launch_unknown"
+
+
+# ---- GET /connect/<provider>/start?card= (the tailnet identity) -----------------------------------------
+
+def test_the_card_link_starts_for_the_owner_through_serve(env):
+    rid = K.card(env["store"])
+    st, _t, h = _call("GET", f"/connect/google/start?card={rid}", token=None,
+                      headers={"Tailscale-User-Login": K.OWNER})
+    assert st == 302 and _hdr(h, "Location")[0].startswith("https://accounts.google.com/")
+    assert _hdr(h, "Set-Cookie")
+
+
+@pytest.mark.parametrize("headers", [{}, {"Tailscale-User-Login": "guest@example.org"},
+                                     {"Tailscale-User-Login": "stranger@example.net"}])
+def test_the_card_link_refuses_anyone_but_the_owner(env, headers):
+    rid = K.card(env["store"])
+    st, _t, h = _call("GET", f"/connect/google/start?card={rid}", token=None, headers=headers)
+    assert st == 403 and not _hdr(h, "Location")
+
+
+def test_the_card_link_refuses_a_request_that_did_not_come_through_serve(env, monkeypatch):
+    monkeypatch.setattr(G, "_CONNECT_LOOPBACK", ("192.0.2.1",))
+    rid = K.card(env["store"])
+    st, _t, _h = _call("GET", f"/connect/google/start?card={rid}", token=None,
+                       headers={"Tailscale-User-Login": K.OWNER})
+    assert st == 403
+
+
+# ---- Funnel -------------------------------------------------------------------------------------------
+
+def test_every_connect_route_refuses_a_funnel_request(env):
+    rid = K.card(env["store"])
+    st, body, _ = _start(rid)
+    assert st == 200
+    t_path = _path(body["launch_url"])
+    owner = {"Tailscale-User-Login": K.OWNER, **FUNNEL}
+    assert _call("POST", "/connect/google/start", body=json.dumps({"card": rid}), headers=FUNNEL)[0] == 404
+    assert _call("GET", t_path, token=None, headers=FUNNEL)[0] == 404
+    assert _call("GET", f"/connect/google/start?card={rid}", token=None, headers=owner)[0] == 404
+    assert _call("GET", "/connect/google/callback?code=x&state=y", token=None, headers=FUNNEL)[0] == 404
+    assert _call("GET", f"/connect/episodes/{body['episode']}", headers=FUNNEL)[0] == 404
+    # the Funnel refusal burned nothing: the same launch still opens from the tailnet
+    assert _call("GET", t_path, token=None)[0] == 302
+
+
+# ---- GET /connect/<provider>/callback: state and cookie -------------------------------------------------
+
+def test_an_unknown_state_is_refused(env):
+    st, txt, h = _callback("z" * 43, "c" * 64)
+    assert st == 400 and "not one the server started" in txt
+    assert _callbacks(env)[-1]["result"] == "state_unknown"
+    assert env["google"].posts == [], "no exchange for an unknown state"
+
+
+def test_a_state_is_used_once(env):
+    rid = K.card(env["store"])
+    _loc, state, cookie, ep_id = _launch(env, rid, client="web")
+    _callback(state, cookie)
+    n = len(env["google"].posts)
+    st, _t, _h = _callback(state, cookie)
+    assert st == 400 and _callbacks(env)[-1]["result"] == "state_used"
+    assert len(env["google"].posts) == n, "a used state never reaches the token endpoint again"
+
+
+def test_an_expired_state_is_refused(env, monkeypatch):
+    rid = K.card(env["store"])
+    _loc, state, cookie, ep_id = _launch(env, rid, client="web")
+    real = cs._now
+    monkeypatch.setattr(cs, "_now", lambda: real() + cs.EPISODE_TTL_S + 1)
+    st, _t, _h = _callback(state, cookie)
+    assert st == 410 and _callbacks(env)[-1]["result"] == "expired" and env["google"].posts == []
+
+
+def test_a_missing_cookie_fails_and_burns_the_state(env):
+    rid = K.card(env["store"])
+    _loc, state, cookie, ep_id = _launch(env, rid, client="web")
+    st, _t, _h = _callback(state, None)
+    assert st == 400 and _callbacks(env)[-1]["result"] == "cookie_mismatch" and env["google"].posts == []
+    assert _callback(state, cookie)[0] == 400 and _callbacks(env)[-1]["result"] == "state_used"
+    assert cs.get(ep_id)["status"] == "failed"
+
+
+def test_a_cookie_from_another_browser_fails(env):
+    rid = K.card(env["store"])
+    _loc, state, cookie, ep_id = _launch(env, rid, client="web")
+    rid2 = K.card(env["store"], name="GMAIL_TOKEN_B")
+    _loc2, _state2, cookie2, _ = _launch(env, rid2, client="web")
+    st, _t, _h = _callback(state, cookie2)
+    assert st == 400 and _callbacks(env)[-1]["result"] == "cookie_mismatch" and env["google"].posts == []
+
+
+def test_a_provider_error_fails(env):
+    rid = K.card(env["store"])
+    _loc, state, cookie, ep_id = _launch(env, rid, client="web")
+    # an error beside a code (a confused or hostile redirect) is still the provider's refusal: no exchange
+    st, _t, _h = _call("GET", f"/connect/google/callback?error=access_denied&code=x&state={state}", token=None,
+                       headers={"Cookie": f"{cs.COOKIE_NAME}={cookie}"})
+    assert st == 400 and _callbacks(env)[-1]["result"] == "provider_error" and env["google"].posts == []
+
+
+def test_the_exchange_sends_the_pkce_verifier_the_code_and_the_exact_redirect(env):
+    rid = K.card(env["store"])
+    loc, state, cookie, ep_id = _launch(env, rid, client="web")
+    verifier = cs.get(ep_id)["verifier"]
+    _callback(state, cookie)
+    url, form = env["google"].posts[0]
+    assert url == "https://oauth2.googleapis.com/token"
+    assert form["grant_type"] == "authorization_code" and form["code"] == K.SENTINEL_CODE
+    assert form["code_verifier"] == verifier
+    assert cs.pkce_challenge(form["code_verifier"]) == parse_qs(urlsplit(loc).query)["code_challenge"][0]
+    assert form["redirect_uri"] == K.BASE + "/connect/google/callback"
+    assert form["client_id"] == K.CLIENT_ID and form["client_secret"] == K.SENTINEL_SECRET
+
+
+def test_a_failed_exchange_fails(env):
+    env["google"].status = 400
+    rid = K.card(env["store"])
+    _loc, state, cookie, ep_id = _launch(env, rid, client="web")
+    st, _t, _h = _callback(state, cookie)
+    assert st == 400 and _callbacks(env)[-1]["result"] == "exchange_failed"
+
+
+def test_the_app_gets_the_done_hop_with_no_secret(env):
+    env["google"].status = 400
+    rid = K.card(env["store"])
+    _loc, state, cookie, ep_id = _launch(env, rid)
+    st, _t, h = _callback(state, cookie)
+    loc = _hdr(h, "Location")[0]
+    assert st == 302 and loc == f"orchestraos://connect/done?episode={ep_id}&result=failed"
+    assert any("__Host-connect=" in c and "Max-Age=0" in c for c in _hdr(h, "Set-Cookie")), "cookie cleared"
+
+
+# ---- GET /connect/episodes/<id> -----------------------------------------------------------------------
+
+def test_the_episode_status_is_read_scope_and_carries_no_secret(env):
+    rid = K.card(env["store"])
+    _loc, state, cookie, ep_id = _launch(env, rid)
+    assert _call("GET", f"/connect/episodes/{ep_id}", token=None)[0] == 401
+    st, body, _ = _call("GET", f"/connect/episodes/{ep_id}", token="read")
+    assert st == 200 and body["state"] == "opened" and body["episode"] == ep_id
+    assert not ({"verifier", "nonce", "state_hash", "launch_hash"} & set(body))
+    assert _call("GET", "/connect/episodes/cep_nope", token="read")[0] == 404
+
+
+# ---- logs ---------------------------------------------------------------------------------------------
+
+def test_the_access_log_never_carries_the_query_of_a_connect_route(env):
+    rid = K.card(env["store"])
+    _loc, state, cookie, _ep = _launch(env, rid, client="web")
+    _callback(state, cookie)
+    msgs = [r.getMessage() for r in env["caplog"].records if r.name == "aiohttp.access"]
+    assert any("/connect/google/callback?[redacted]" in m for m in msgs), "the redactor ran on a real access line"
+    for r in env["caplog"].records:
+        text = r.getMessage() + str(getattr(r, "first_request_line", ""))
+        assert state not in text and K.SENTINEL_CODE not in text, r.name
