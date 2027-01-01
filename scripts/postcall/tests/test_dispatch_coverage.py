@@ -352,8 +352,9 @@ def test_a_crash_between_undoing_the_old_decision_and_noting_the_rewrite_is_redo
 
 
 def test_a_covered_row_rewritten_on_its_own_pending_card_sends_the_new_work(led, world, monkeypatch):
-    """codex #1030 r3: still offered on its own card when another dispatch covered it, then rewritten: the Yes
-    on its own card sends the rewritten work on a fresh commitment, never its recorded one."""
+    """codex #1030 r3 + r9: still offered on its own card when another dispatch covered the work that card shows, then
+    rewritten: the Yes sends nothing twice and frees the row; its rewritten work goes out on its own fresh commitment,
+    never its recorded one."""
     monkeypatch.delenv("POSTCALL_OFFER_GROUPS")
     _process(led, world, RHEA[:1], monkeypatch)
     pipeline.file_register(led, world, now=NOW)
@@ -363,6 +364,12 @@ def test_a_covered_row_rewritten_on_its_own_pending_card_sends_the_new_work(led,
     acct._set(oid, world.register_path, what=REWRITE)
     world.answers[world.find(own)] = ("resumed", 1)
     assert pipeline.apply_register_answers(led, world) == []
+    assert _dispatched(world) == []
+    row = acct.get(oid, path=world.register_path)
+    assert (row["status"], row["card_id"]) == ("open", None)
+    pipeline.file_register(led, world, now=NOW + 300)
+    world.answers[world.find(_offers(world)[-1])] = ("resumed", 1)
+    _sweep(led, world, NOW + 600)
     (d,) = _dispatched(world)
     assert d.payload["key"].startswith(f"rework:{oid}:") and d.payload["agent_work"] == REWRITE
 
@@ -476,6 +483,33 @@ def test_a_row_rewritten_back_to_work_already_dispatched_is_still_covered(led, w
     _reopen(world, lead, what=REWRITE)                                 # and back to the rework's work again
     _sweep(led, world, NOW + 1800)
     assert len(_offers(world)) == offers and len(_dispatched(world)) == 2
+
+
+def test_a_row_edited_while_its_card_is_pending_is_covered_on_what_the_card_showed(led, world, monkeypatch):
+    """codex #1030 r9: the Yes sends and covers the work the card showed; the row's later edit is freed and decided
+    afresh, never marked covered."""
+    lead, members = _handed_by_yes(led, world, monkeypatch)
+    _reopen(world, lead, what=REWRITE)
+    FakeCli(monkeypatch, _afresh)
+    pipeline.file_register(led, world, now=NOW + 300)
+    card = _offers(world)[-1]
+    assert card.payload["obligation"] == lead and card.payload["deliverable"] == NEW_JOB
+    shown = pipeline._fp(acct.get(lead, path=world.register_path))
+    later = "Map the wedding planners near Rhea"
+    acct._set(lead, world.register_path, what=later)                   # edited while the card waits
+    world.answers[world.find(card)] = ("resumed", 1)
+    assert pipeline.apply_register_answers(led, world) == []
+    second = _dispatched(world)[-1]
+    assert len(_dispatched(world)) == 2 and second.payload["agent_work"].startswith(NEW_JOB)
+    fps = led.coverage()[lead]["fps"]
+    assert shown in fps and pipeline._fp(acct.get(lead, path=world.register_path)) not in fps
+    row = acct.get(lead, path=world.register_path)
+    assert (row["status"], row["card_id"]) == ("open", None)          # freed: the later edit is decided afresh
+    FakeCli(monkeypatch, _afresh)
+    pipeline.file_register(led, world, now=NOW + 600)
+    world.answers[world.find(_offers(world)[-1])] = ("resumed", 1)
+    _sweep(led, world, NOW + 900)
+    assert len(_dispatched(world)) == 3
 
 
 def _new_rows(cli):

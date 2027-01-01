@@ -353,6 +353,9 @@ def file_register(ledger, adapter, *, now=None):
             c = _list_promises(c, row, [acct.get(m, path=reg) for m in members])
         c = _with_recording_links(c, ev)
         extra = {"members": members, "deliverable": g["deliverable"]} if g.get("deliverable") else {}
+        # Each row's work as this card shows it: a Yes covers and sends this, whatever a hand edit says later (#1030 r9).
+        extra["filed"] = {r["id"]: {"fp": _fp(r), "what": r.get("what")}
+                          for r in [row, *[acct.get(m, path=reg) for m in members]] if r}
         ledger.plan(Effect(_offer_eid(ledger, row["id"]), "offer", {**c, "obligation": row["id"], **extra}),
                     call_id=None)
     _mark_repushes(ledger, adapter, acct, reg)
@@ -450,12 +453,14 @@ def _not_covered(ledger, acct, reg, waiting):
     return out
 
 
-def _uncovered(ledger, acct, reg, ids, src):
-    """`ids` less the rows a dispatch other than `src` already carries with their person and work unchanged."""
+def _uncovered(ledger, acct, reg, ids, src, fps=None):
+    """`ids` less the rows a dispatch other than `src` already carries on their work: `fps` {row: fingerprint}
+    where given (the work a card showed), else the row as it is now."""
     cov = ledger.coverage()
     out = []
     for i in ids:
-        if (cov.get(i) or {}).get("fps", {}).get(_fp(acct.get(i, path=reg))) in (None, src):
+        fp = (fps or {}).get(i) or _fp(acct.get(i, path=reg))
+        if (cov.get(i) or {}).get("fps", {}).get(fp) in (None, src):
             out.append(i)
     return out
 
@@ -1033,7 +1038,8 @@ def _apply_one(ledger, adapter, acct, reg, e, rack_id, seq):
         return
     if e["kind"] == "offer":
         row = acct.get(oid, path=reg) or {}
-        key, action, item = _offer_dispatch(ledger, oid, row, rid)
+        filed = json.loads(e["payload_json"]).get("filed") or {}
+        key, action, item = _offer_dispatch(ledger, oid, row, rid, filed.get(oid))
         # A retry after a crash finds the decision this same card already made on this row, whatever the row says
         # now (it may have been rewritten again meanwhile): the rows are then handed or freed, never stuck (codex
         # #1030 r6). Card ids are unique per card; only prep sources repeat, and prep never comes here.
@@ -1045,12 +1051,14 @@ def _apply_one(ledger, adapter, acct, reg, e, rack_id, seq):
         if opt == 1:
             payload = json.loads(e["payload_json"])
             riders = _riders(acct, reg, rid, oid, ("offered", "declined"))
-            if not _uncovered(ledger, acct, reg, [oid], rid):
-                # An earlier dispatch already carries this work unchanged (a card filed before it was covered):
+            shown = {i: (filed.get(i) or {}).get("fp") for i in [oid, *riders] if (filed.get(i) or {}).get("fp")}
+            if not _uncovered(ledger, acct, reg, [oid], rid, shown):
+                # An earlier dispatch already carries the work this card shows (a card filed before it was covered):
                 # nothing is dispatched twice (issue #1027). Covered rows go back to handed; a rider no dispatch
-                # carries leaves the card, open with no card, and is decided again on its own (never handed with
-                # nothing sent).
-                _hand_or_free(acct, reg, [oid, *riders], set(_uncovered(ledger, acct, reg, riders, rid)))
+                # carries, or a row edited since the card was filed, leaves the card, open with no card, and is
+                # decided again on its own (never handed with nothing sent).
+                edited = {i for i, f in shown.items() if f != _fp(acct.get(i, path=reg))}
+                _hand_or_free(acct, reg, [oid, *riders], set(_uncovered(ledger, acct, reg, riders, rid, shown)) | edited)
                 ledger.plan(Effect(rack_id, "rack", {"request": rid, **({"seq": seq} if seq else {})}), call_id=None)
                 return
             if key is None:
@@ -1069,7 +1077,9 @@ def _apply_one(ledger, adapter, acct, reg, e, rack_id, seq):
             # Every row this dispatch carries, on the person and work it carries them (issue #1027): recorded in
             # the decision's own transaction, from the rows as they are now, before any of them is handed.
             carried = _uncovered(ledger, acct, reg, list(dict.fromkeys([oid, *members, *riders])), rid)
-            cover = ({i: _fp(acct.get(i, path=reg)) for i in carried}, oid)
+            # On the work the card showed (a row edited since is then freed below and decided afresh, #1030 r9);
+            # a card from before `filed` existed, or a rider attached later, on the row as it is now.
+            cover = ({i: (filed.get(i) or {}).get("fp") or _fp(acct.get(i, path=reg)) for i in carried}, oid)
             if not (ledger._decide(key, {**action, "obligation": oid}, rid, item, cover=cover)
                     or (ledger._commitment(key) or {}).get("decision_src") == rid):
                 raise RuntimeError(f"offer {rid}: {key} already decided elsewhere; nothing dispatched")
@@ -1237,10 +1247,12 @@ def _recorded_keys(ledger, oid):
                         if e["kind"] == "obligation" and e["state"] == "confirmed" and e["external_id"] == oid) if k]
 
 
-def _offer_dispatch(ledger, oid, row, rid):
+def _offer_dispatch(ledger, oid, row, rid, filed=None):
     """(commitment key, assign action, item) for the offer Shaw answered: the recorded item whose
     offer IS the row's offer; else the row's own offer (one another source added) to its owning
-    agent, on the row's first undecided item from this ledger."""
+    agent, on the row's first undecided item from this ledger. `filed` = the row's {fp, what} as the answered
+    card showed it (None: the row as it is now)."""
+    fp, what = ((filed or {}).get("fp") or _fp(row)), ((filed or {}).get("what") or row.get("what"))
     effs = [e for e in ledger.effects() if e["kind"] == "obligation" and e["state"] == "confirmed"
             and e["external_id"] == oid]
     payloads = [json.loads(e["payload_json"]) for e in effs]
@@ -1269,14 +1281,14 @@ def _offer_dispatch(ledger, oid, row, rid):
     # one per (row, work), carrying the work as the row says it now; a retry finds it again, and a second answer on
     # the same work finds it decided.
     base = next(((p.get("dispatch") or {}) for p in ordered if (p.get("dispatch") or {}).get("key")), None)
-    rework = f"rework:{oid}:" + hashlib.sha1((_fp(row) or "").encode()).hexdigest()[:12]
+    rework = f"rework:{oid}:" + hashlib.sha1((fp or "").encode()).hexdigest()[:12]
     # Dispatched before on other work than it says now: rewritten after its dispatch (even one with this same
     # source: prep:<lead> repeats), or while it sat on its own card.
     cov = ledger.coverage().get(oid)
-    moved = bool(cov) and _fp(row) not in cov["fps"]
+    moved = bool(cov) and fp not in cov["fps"]
     if base and (ledger.known(rework) or moved):
         if ledger.rework_commitment(rework, base["key"]) and undecided(rework):
-            return rework, {"action": "assign", "seat": work[0], "agent_work": row.get("what") or work[1],
+            return rework, {"action": "assign", "seat": work[0], "agent_work": what or work[1],
                             "route": work[2]}, base.get("item")
         return None, None, None
     assign = {"action": "assign", "seat": work[0], "agent_work": work[1], "route": work[2]}
