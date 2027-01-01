@@ -251,18 +251,14 @@ def _el_client_data(conversation_id):
 
 # One random token per relay call (our call id -> token), minted when RelayManager CREATES the call (the
 # gateway-authenticated first chunk, under the relay lock), only READ when an EL socket opens, so a reconnect
-# reuses it and a socket that completes after end() finds none; dropped at end(). No time-based expiry (a live
-# call never loses its token); the size cap only guards a runaway, far above any real call count.
+# reuses it and a socket that completes after end() finds none; dropped at end(). No expiry and no eviction: a
+# live call never loses its token, and the table lives exactly as long as the relay's own call records.
 _CLM_TOKENS = {}
 _CLM_LOCK = threading.Lock()
-_CLM_TOKENS_MAX = 10000
 
 
 def mint_clm_token(conversation_id):
     with _CLM_LOCK:
-        _CLM_TOKENS.pop(conversation_id, None)
-        while len(_CLM_TOKENS) >= _CLM_TOKENS_MAX:
-            _CLM_TOKENS.pop(next(iter(_CLM_TOKENS)))
         tok = _CLM_TOKENS[conversation_id] = secrets.token_urlsafe(24)
         return tok
 

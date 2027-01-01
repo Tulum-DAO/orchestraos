@@ -219,3 +219,15 @@ def test_relay_creation_mints_the_token_before_any_socket():
         assert sr.clm_token_for("created-cid") is None
     finally:
         getattr(m, "shutdown", lambda: None)()
+
+
+
+def test_no_live_token_is_ever_evicted_by_table_size():
+    """codex r2: no size cap evicts a live call's token."""
+    tok = sr.mint_clm_token("oldest-live")
+    for k in range(12000):
+        sr.mint_clm_token(f"bulk-{k}")
+    assert sr.clm_token_ok("oldest-live", tok)
+    for k in range(12000):
+        sr.drop_clm_token(f"bulk-{k}")
+    sr.drop_clm_token("oldest-live")
