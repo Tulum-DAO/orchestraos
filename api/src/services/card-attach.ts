@@ -37,6 +37,7 @@
  * score, candidate ids, model, tokens, latency). No message text is logged. The weekly precision section of scripts/card_reply_tripwire.py reads it.
  */
 import Database from 'better-sqlite3';
+import { execFile } from 'child_process';
 import { appendFileSync, closeSync, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, watch,
   type FSWatcher } from 'fs';
 import { dirname, join } from 'path';
@@ -47,6 +48,7 @@ import { ATTACH_SYSTEM, attachUserText, bareShortIds, candidatesFor, canonAuthor
   type AttachAnswer, type PendingCard } from '../lib/cardAttach.js';
 import { hasDecision, putDecision, type AttachRow } from '../lib/cardAttachStore.js';
 import { coerceTags, defaultResolveTags } from '../lib/agent-scope.js';
+import { resolveMsgStorePath } from '../routes/messages.js';
 
 export type AttachModel = (p: JsonPrompt) => Promise<HedgedAnswer<AttachAnswer> | null>;
 
@@ -73,6 +75,10 @@ export interface CardAttachDeps {
   noWatch?: boolean;
   /** How long after a Stop the transcript is read (the CLI's last line lands with the hook). */
   settleMs?: number;
+  /** One line to gm when the pane watcher fails (once per outage; gm condition (a), msg_68c9713c). Default: msg_store. */
+  alert?: (subject: string, body: string) => void;
+  /** First re-watch delay after a watcher error; doubles up to WATCH_RETRY_MAX_MS. */
+  retryMs?: number;
   env?: NodeJS.ProcessEnv;
 }
 
@@ -80,6 +86,20 @@ export interface TurnInput { agent: string; session: string | null; opener: any;
 
 /** A reply older than this when it is decided is backlog (a restart, a late event): never decided. */
 export const STALE_MS = 10 * 60_000;
+/** A failed pane watcher is re-armed after 30 s, then 60 s, ... up to 10 min between tries, until it holds. */
+export const WATCH_RETRY_MS = 30_000;
+export const WATCH_RETRY_MAX_MS = 10 * 60_000;
+
+/** The default alert: one msg_store mail to gm, fire and forget (never blocks or throws into the API). */
+export function defaultAlert(orch: string, env: NodeJS.ProcessEnv = process.env): (subject: string, body: string) => void {
+  return (subject, body) => {
+    try {
+      const bus = resolveMsgStorePath(env, import.meta.url);
+      execFile('python3', [bus, 'send', '--from', 'card-attach', '--to', 'gm', '--type', 'status', '--priority', 'medium',
+        '--subject', subject, '--body', body], { cwd: orch, timeout: 15_000 }, () => { /* best effort */ });
+    } catch { /* an alert must never take the API down */ }
+  };
+}
 const TAIL_BYTES = 512 << 10;
 const SETTLE_MS = 750;
 
@@ -279,7 +299,30 @@ export function startCardAttach(deps: CardAttachDeps): { stop: () => void; onPan
 
   let watcher: FSWatcher | null = null;
   const timers = new Map<string, NodeJS.Timeout>();
-  if (!deps.noWatch) {
+  const alert = deps.alert ?? defaultAlert(deps.orch, env);
+  const firstRetry = deps.retryMs ?? WATCH_RETRY_MS;
+  let retry: NodeJS.Timeout | null = null;
+  let delay = firstRetry;
+  let down = false;          // an outage is open: alerted once, re-watching with backoff
+  let stopped = false;
+  // A watcher error no longer stops the feature until a restart (gm condition (a)): one mail to gm per outage, then
+  // the watch is re-armed with backoff; the first watch that holds again closes the outage (logged, no second mail).
+  const failed = (why: string) => {
+    try { watcher?.close(); } catch { /* already gone */ }
+    watcher = null;
+    if (stopped) return;
+    log({ outcome: 'watch', reason: 'error', error: why.slice(0, 200), retry_ms: delay });
+    if (!down) {
+      down = true;
+      alert('card-attach: pane watcher failed, retrying',
+        `The card attach pane watcher stopped (${why.slice(0, 200)}). No reply gets a card chip until it re-arms; ` +
+        `retrying every ${Math.round(delay / 1000)} s, backing off to ${WATCH_RETRY_MAX_MS / 60_000} min. One mail per outage.`);
+    }
+    retry = setTimeout(() => { retry = null; arm(); }, delay);
+    delay = Math.min(delay * 2, WATCH_RETRY_MAX_MS);
+  };
+  function arm(): void {
+    if (stopped) return;
     try {
       mkdirSync(panes, { recursive: true });
       watcher = watch(panes, (_type, name) => {
@@ -288,12 +331,18 @@ export function startCardAttach(deps: CardAttachDeps): { stop: () => void; onPan
         clearTimeout(timers.get(f));
         timers.set(f, setTimeout(() => { timers.delete(f); void track(onPaneEvent(join(panes, f))).catch(() => {}); }, 15));
       });
-      watcher.on('error', (e) => console.warn(`[card-attach] watch stopped: ${String(e)}`));
-    } catch (e) { console.warn(`[card-attach] not watching: ${String(e)}`); }
+      watcher.on('error', (e) => failed(String(e)));
+      if (down) { down = false; log({ outcome: 'watch', reason: 'recovered' }); }
+      delay = firstRetry;
+    } catch (e) { failed(String(e)); }
   }
+  if (!deps.noWatch) arm();
 
   return {
-    stop: () => { watcher?.close(); for (const t of timers.values()) clearTimeout(t); timers.clear(); },
+    stop: () => {
+      stopped = true; watcher?.close(); if (retry) clearTimeout(retry);
+      for (const t of timers.values()) clearTimeout(t); timers.clear();
+    },
     onPaneEvent,
     decideTurn,
     inflight: async () => { while (work.size) await Promise.all([...work]); },

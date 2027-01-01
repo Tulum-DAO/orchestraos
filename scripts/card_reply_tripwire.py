@@ -21,6 +21,10 @@ PRECISION (weekly). Over the last --days (default 7) of <data>/logs/card-attach.
                  decision row of the same seat (its next operator-opened reply), at most 30 minutes. "Answered" =
                  answered_at (submitted_at for a questionnaire) inside that span, answered_by the operator or unset.
   suspect        attaches that are dismissed or other-answered (each counted once); precision = 1 - suspect/attaches.
+  right          attaches - suspect.
+  missed         a SKIP row (it attached nothing) with candidates, where the operator answered one of those candidates
+                 inside the same conversation turn (the span above): the chip it could have drawn (gm msg_68c9713c (b)).
+  The headline: "attached N (right R), skipped S (missed M)".
 The section is read-only on the approvals store and prints "no card attach log" when the log is absent.
 
   python3 scripts/card_reply_tripwire.py                 # report on stdout
@@ -202,9 +206,12 @@ def precision(log_path, db_path, days=7, now=None):
     rows.sort(key=lambda r: r["_t"])
     attaches = [r for r in rows if r.get("outcome") == "attach" and r.get("card_id")]
     skips = Counter(str(r.get("reason") or "?") for r in rows if r.get("outcome") == "skip")
+    skip_rows = [r for r in rows if r.get("outcome") == "skip"]
     ids = set()
     for r in attaches:
         ids.add(r["card_id"])
+        ids.update(c for c in (r.get("candidates") or []) if isinstance(c, str))
+    for r in skip_rows:
         ids.update(c for c in (r.get("candidates") or []) if isinstance(c, str))
     cards = _card_rows(db_path, sorted(ids))
     dismissed, other, answered, suspect = [], [], [], set()
@@ -230,8 +237,21 @@ def precision(log_path, db_path, days=7, now=None):
                 other.append(dict(a, other_card=c))
                 suspect.add(k)
                 break
+    missed = []
+    for r in skip_rows:
+        t0 = r["_t"]
+        nxt = next((q["_t"] for q in rows if q["_t"] > t0 and q.get("agent") == r.get("agent")
+                    and q.get("reason") != "off"), None)
+        t_end = min(t0 + TURN_SPAN_S, nxt) if nxt is not None else t0 + TURN_SPAN_S
+        for c in r.get("candidates") or []:
+            y = cards.get(c) or {}
+            y_ans = y.get("answered_at")
+            if y_ans is not None and t0 <= y_ans <= t_end and _by_operator(y):
+                missed.append(dict(r, answered_card=c))
+                break
     return {
         "days": days, "rows": len(rows), "attaches": len(attaches),
+        "right": len(attaches) - len(suspect), "skipped": len(skip_rows), "missed": missed,
         "resolved": sum(1 for r in rows if r.get("outcome") == "resolved"),
         "skips": dict(skips.most_common()),
         "model_calls": sum(1 for r in rows if r.get("model")),
@@ -247,13 +267,18 @@ def precision_report(p):
         return "card attach precision: no card attach log"
     prec = "n/a" if p["precision"] is None else f"{p['precision']:.0%}"
     skips = ", ".join(f"{k} {v}" for k, v in p["skips"].items()) or "none"
-    lines = [f"card attach precision, last {p['days']} days: {p['attaches']} attached, precision {prec} "
+    lines = [f"card attach, last {p['days']} days: attached {p['attaches']} (right {p['right']}), "
+             f"skipped {p['skipped']} (missed {len(p['missed'])})",
+             f"card attach precision, last {p['days']} days: {p['attaches']} attached, precision {prec} "
              f"({p['suspect']} suspect: {len(p['dismissed'])} dismissed, {len(p['other'])} other card answered; "
              f"{p['answered']} attached cards answered)",
              f"- resolved short ids: {p['resolved']}; skips: {skips}",
              f"- model calls {p['model_calls']}, tokens {p['tokens_in']} in / {p['tokens_out']} out"]
     for a in p["dismissed"][:20]:
         lines.append(f"- dismissed: {a.get('ts')} {a.get('agent')} {a.get('card_id')}")
+    for a in p["missed"][:20]:
+        lines.append(f"- missed: {a.get('ts')} {a.get('agent')} skipped ({a.get('reason')}), "
+                     f"answered {a.get('answered_card')}")
     for a in p["other"][:20]:
         lines.append(f"- other card answered: {a.get('ts')} {a.get('agent')} attached {a.get('card_id')}, "
                      f"answered {a.get('other_card')}")
