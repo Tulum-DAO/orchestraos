@@ -55,7 +55,8 @@ VENDOR_COPY = {
 # or from a cheap probe. A verdict is trusted for HEALTH_TTL_S, then asked again. Only credit / quota / key failures
 # are verdicts; a rate limit or a network blip says nothing (the vendor stays available).
 HEALTH_TTL_S = 600.0
-PROBE_TIMEOUT_S = 2.0   # the native health check waits on it (API ready: 4 s)
+PROBE_RETRY_S = 60.0       # a probe that raised (timeout, DNS): no verdict, asked again after this, not on every poll
+PROBE_TIMEOUT_S = 2.0   # native healthz waits at most 1.5 s for the check (then no verdict)
 PROVIDER = {"openai": "OpenAI", "hume": "Hume", "elevenlabs": "ElevenLabs"}
 _CREDIT_CODES = ("insufficient_quota", "credit_balance_exhausted", "billing_hard_limit_reached", "zero_credits")
 _AUTH_CODES = ("invalid_api_key", "account_deactivated")
@@ -69,7 +70,11 @@ def failure_reason(vendor, status, body):
     blob = str(body or "").lower()
     if any(c in blob for c in _CREDIT_CODES) or "out of credit" in blob:
         return f"{name} is out of credit"
-    if status in (401, 403) or any(c in blob for c in _AUTH_CODES):
+    if any(c in blob for c in _AUTH_CODES):
+        return f"{name} rejected the key"
+    # 401 is the key itself. A 403 (or a 401 about a model) can be the PROBE's model or scope only (a project key kept to
+    # the realtime models): it says nothing about calls, so it is no verdict.
+    if status == 401 and "model" not in blob and "scope" not in blob:
         return f"{name} rejected the key"
     return ""
 
@@ -104,15 +109,31 @@ def _read_health(path):
         return {}
 
 
-def _write_health(path, vendor, reason, now, source):
+def _write_health(path, vendor, reason, now, source, ttl=None):
+    """One vendor's verdict, under a cross-process lock (a probe's "available" never overwrites a failure a call
+    recorded between its read and its write), through a per-thread temp file. Never raises."""
+    import fcntl
     path = Path(path)
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        d = _read_health(path)
-        d[vendor] = {"reason": reason, "at": now, "source": source}
-        tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
-        tmp.write_text(json.dumps(d))
-        tmp.replace(path)
+        with open(f"{path}.lock", "a") as lk:
+            fcntl.flock(lk, fcntl.LOCK_EX)
+            try:
+                d = _read_health(path)
+                old = d.get(vendor)
+                if (source == "probe" and not reason and isinstance(old, dict) and old.get("reason")
+                        and old.get("source") == "call" and isinstance(old.get("at"), (int, float))
+                        and old["at"] > now):
+                    return                        # a call recorded a failure after this probe started: it stands
+                e = {"reason": reason, "at": now, "source": source}
+                if ttl is not None:
+                    e["ttl"] = ttl
+                d[vendor] = e
+                tmp = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+                tmp.write_text(json.dumps(d))
+                tmp.replace(path)
+            finally:
+                fcntl.flock(lk, fcntl.LOCK_UN)
     except OSError:
         pass
 
@@ -136,6 +157,14 @@ def _secret(k):
     return os.environ.get(k, "")
 
 
+def _fresh(e, now):
+    """A stored verdict still to be trusted: younger than its ttl (HEALTH_TTL_S unless it carries a shorter one)."""
+    if not isinstance(e, dict) or not isinstance(e.get("at"), (int, float)):
+        return False
+    ttl = e.get("ttl") if isinstance(e.get("ttl"), (int, float)) else HEALTH_TTL_S
+    return -5.0 <= now - e["at"] < ttl                   # a few seconds of clock skew between processes is fine
+
+
 class VendorStore:
     def __init__(self, path=DEFAULT_PATH, log_path=DEFAULT_LOG, creds=_secret, health_path=None, prober=None,
                  clock=time.time):
@@ -155,20 +184,21 @@ class VendorStore:
         if self.health_path is None:
             return ""
         hp = self.health_path() if callable(self.health_path) else self.health_path
-        now = self.clock()
         e = _read_health(hp).get(vendor)
-        if isinstance(e, dict) and isinstance(e.get("at"), (int, float)) and 0 <= now - e["at"] < HEALTH_TTL_S:
+        if _fresh(e, self.clock()):
             return str(e.get("reason") or "")
         if self.prober is None:
             return ""
         with self._probe_lock:
+            now = self.clock()
             e = _read_health(hp).get(vendor)                         # another thread may have probed meanwhile
-            if isinstance(e, dict) and isinstance(e.get("at"), (int, float)) and 0 <= now - e["at"] < HEALTH_TTL_S:
+            if _fresh(e, now):
                 return str(e.get("reason") or "")
             keys = REQUIRED.get(vendor) or []
             try:
                 got = self.prober(vendor, self.creds(keys[0]) if keys else "")
-            except Exception:  # noqa: BLE001 — a network blip is no verdict; asked again next time
+            except Exception:  # noqa: BLE001 — a network blip is no verdict; asked again in PROBE_RETRY_S, not per poll
+                _write_health(hp, vendor, "", now, "probe-error", ttl=PROBE_RETRY_S)
                 return ""
             if got is None:
                 return ""

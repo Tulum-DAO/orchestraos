@@ -128,3 +128,22 @@ def test_tests_never_probe_and_the_live_store_reads_the_file_the_env_names(tmp_p
     monkeypatch.setattr(vv._default, "creds", lambda k: "x")
     vv.record_failure("openai", 429, "insufficient_quota")
     assert vv.unavailable_reason("openai") == "OpenAI is out of credit" and json.loads(hp.read_text())["openai"]
+
+
+def test_a_key_without_access_to_the_probe_model_is_no_verdict(tmp_path):
+    # A project key kept to the realtime models gets 403 model_not_found from the chat probe: it still serves calls.
+    no_model = (403, json.dumps({"error": {"code": "model_not_found",
+                                           "message": "Project p does not have access to model gpt-4o-mini"}}))
+    s, _ = _store(tmp_path, [no_model])
+    assert s.unavailable_reason("openai") == ""
+    assert vv.failure_reason("openai", 403, "{}") == ""                 # a bare 403 says nothing either
+    assert vv.failure_reason("openai", 401, "{}") == "OpenAI rejected the key"
+
+
+def test_a_probe_that_raises_is_asked_again_soon_not_on_every_poll(tmp_path):
+    clock = Clock()
+    s, calls = _store(tmp_path, [OSError("dns"), CREDIT], clock)
+    assert s.unavailable_reason("openai") == "" and len(calls) == 1
+    assert s.unavailable_reason("openai") == "" and len(calls) == 1         # no probe storm while it keeps failing
+    clock.t += vv.PROBE_RETRY_S + 1
+    assert s.unavailable_reason("openai") == "OpenAI is out of credit" and len(calls) == 2

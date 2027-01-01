@@ -217,7 +217,7 @@ def test_health_says_live_is_off_when_the_openai_key_is_out_of_credit(monkeypatc
     # The key is present but cannot serve: /health says so in plain words, so the dashboard's call button is disabled
     # with the reason (handsFreeTitle) instead of a call that fails mid-way.
     mod = _load_proxy(monkeypatch, tmp_path, "openai")
-    vv._default.health_path = tmp_path / "vendor-health.json"
+    monkeypatch.setattr(vv._default, "health_path", tmp_path / "vendor-health.json")
     vv.record_failure("openai", 429, "insufficient_quota", path=tmp_path / "vendor-health.json")
     try:
         j = mod.app.test_client().get("/health").get_json()

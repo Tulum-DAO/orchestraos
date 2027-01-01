@@ -121,7 +121,7 @@ export function nativeHealthUrl(env: NodeJS.ProcessEnv = process.env): string {
   return `http://127.0.0.1:${Number.isInteger(port) && port > 0 && port < 65536 ? port : 5076}/native/healthz`;
 }
 
-export async function fetchNativeHealth(url = nativeHealthUrl(), timeoutMs = 4000): Promise<NativeHealth | 'down' | 'timeout'> {
+export async function fetchNativeHealth(url = nativeHealthUrl(), timeoutMs = 2500): Promise<NativeHealth | 'down' | 'timeout'> {
   try {
     const r = await fetch(url, { signal: AbortSignal.timeout(timeoutMs) });
     if (!r.ok) return 'down';
