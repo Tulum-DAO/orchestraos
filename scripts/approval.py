@@ -1226,6 +1226,23 @@ def main(argv=None):
             print(f"REFUSED: only the author of {args.id} or gm may patch it; patch with --from set to your "
                   f"own seat (if you are the author or gm), otherwise ask that seat", file=sys.stderr)
             return 4
+        row = store.get(args.id)
+        if row is not None and row.get("kind") == "secret_form":
+            # A secure form: --summary is its PURPOSE (the words above the fixed "Stored as ..." lines), held
+            # in the summary and in menu.secret; both change together. Nothing else on a form is patched.
+            other = sorted(k for k in fields if k != "summary")
+            if other or "summary" not in fields:
+                print(f"REFUSED: on a secure form patch changes only its purpose: pass --summary (or "
+                      f"--summary-file) alone{'; not ' + ', '.join(other) if other else ''}", file=sys.stderr)
+                return 4
+            import secret_store
+            try:
+                secret_store.amend_purpose(args.id, args.from_agent, fields["summary"], store=store)
+            except secret_store.SecretError as e:
+                print(f"REFUSED: {e.code}{': ' + e.detail if e.detail else ''}", file=sys.stderr)
+                return 4
+            print(args.id)
+            return 0
         ok = store.update_fields(args.id, caller=args.from_agent, **fields)
         if not ok:
             # Say why: a silent exit 4 had a client agent retry the same patch for several turns.
