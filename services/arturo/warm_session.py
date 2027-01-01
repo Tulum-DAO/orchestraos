@@ -40,6 +40,10 @@ class SpawnRefused(RuntimeError):
     its can_spawn check said no. The caller answers this turn another way."""
 
 
+class SessionBusy(RuntimeError):
+    """The process is serving another turn and did not come free within lock_timeout."""
+
+
 class SessionGone(RuntimeError):
     """A turn that continues a process (owner=) found it gone or replaced: starting one, or writing
     to the one that replaced it, would hand the middle of a turn to a process that never saw it."""
@@ -202,7 +206,8 @@ class WarmPool:
     def turn(self, key: Key, text: str, argv: Optional[list] = None,
              env: Optional[dict] = None, version: Optional[int] = None,
              owner: Optional[WarmSession] = None,
-             on_session: Optional[Callable[[WarmSession], None]] = None) -> Iterator[str]:
+             on_session: Optional[Callable[[WarmSession], None]] = None,
+             lock_timeout: Optional[float] = None) -> Iterator[str]:
         """`argv` is used only if this turn has to START a process — the system prompt (with
         the conversation so far) is fixed at spawn, and a live session already has it.
 
@@ -215,8 +220,16 @@ class WarmPool:
 
         owner: this message continues a turn already on THAT process (a tool result). If the key
         now holds another process, or none, SessionGone: never a fresh one, never the replacement.
-        on_session(session) is told which process serves the turn, once it holds it.
+        on_session(session) is told which process serves the turn, once it holds it; if it raises,
+        the turn is abandoned like any other (that process is discarded). lock_timeout: wait at most
+        this long for a process busy with another turn (SessionBusy), rather than forever.
         """
+        def acquire(session):
+            if lock_timeout is None:
+                session.lock.acquire()
+            elif not session.lock.acquire(timeout=lock_timeout):
+                raise SessionBusy(str(self._conv(key)))
+
         self.evict_idle()
         if owner is not None:
             with self._lock:
@@ -224,7 +237,7 @@ class WarmPool:
             if current is not owner or not owner.alive():
                 raise SessionGone(str(self._conv(key)))
             session = owner
-            session.lock.acquire()
+            acquire(session)
             with self._lock:
                 current = self._sessions.get(key)
             if current is not owner or not owner.alive():
@@ -232,7 +245,7 @@ class WarmPool:
                 raise SessionGone(str(self._conv(key)))
         else:
             session, _fresh = self._get(key, argv=argv, env=env, version=version)
-            session.lock.acquire()
+            acquire(session)
         if owner is None and version is not None and session.version != version:
             # It was busy when we looked, and the turn we waited on left it out of step.
             session.lock.release()
@@ -241,9 +254,7 @@ class WarmPool:
                     del self._sessions[key]
             session.kill()
             session, _fresh = self._get(key, argv=argv, env=env, version=version)
-            session.lock.acquire()
-        if on_session is not None:
-            on_session(session)
+            acquire(session)
         # From here the process holds a turn the archive does not have yet; sync() stamps it
         # once the turn is recorded. A turn that is never recorded leaves it unusable.
         session.version = None
@@ -256,6 +267,8 @@ class WarmPool:
                 session.lock.release()
 
         try:
+            if on_session is not None:
+                on_session(session)
             for line in session.turn(text):
                 if _is_turn_end(line):
                     state["finished"] = True

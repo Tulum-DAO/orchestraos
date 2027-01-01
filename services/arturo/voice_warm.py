@@ -41,7 +41,7 @@ from .brain import NATIVE_MARKUP_FALLBACK, make_response, parse_cli_reply, tool_
 from .cli_events import read_events, TextDelta, TurnEnd, StreamError
 from .stream_sanitize import PassClassifier, StreamingSanitizer, StreamDivergence, PROSE
 from .text_stream import _prose_safe_len, warm_argv
-from .warm_session import SessionGone, SpawnRefused
+from .warm_session import SessionBusy, SessionGone, SpawnRefused
 
 FLAG = "ARTURO_VOICE_WARM"
 
@@ -144,6 +144,8 @@ class VoiceWarmTurn:
         self.first_byte_s, self.spawn_first_byte_s, self.spawn_grace_s = (
             first_byte_s, spawn_first_byte_s, spawn_grace_s)
         self._respawn, self._call_live = respawn, call_live
+        # Read at the start of the turn: a call that ends at any point after this is never respawned.
+        self._epoch = pool.epoch(key[0])
         self._user_text = _text(self._raw[-1].get("content")) if self._raw else ""
         prior = self._view(self._raw[:-1])
         self.version = fingerprint(static, self._tools_block, prior)
@@ -168,10 +170,10 @@ class VoiceWarmTurn:
         Start-up lines (system/hook events) do not count."""
         def fire():
             fired.set()
+            # Only this turn's own process. Before it holds one (still waiting on a busy process, or
+            # spawning) there is nothing of its own to kill: on_session refuses whatever it gets late.
             if self._session is not None:
                 self._pool.discard(self.key, owner=self._session)
-            else:
-                self._pool.discard(self.key)
         timer = threading.Timer(limit, fire)
         timer.daemon = True
         timer.start()
@@ -200,11 +202,15 @@ class VoiceWarmTurn:
             limit = self.first_byte_s if age is not None and age >= self.spawn_grace_s else self.spawn_first_byte_s
             owner = None
 
+        fired = threading.Event()
+
         def on_session(session):
             self._session = session
-        fired = threading.Event()
+            if fired.is_set():
+                raise SessionBusy("watchdog fired before the process was ours")
         lines = self._watched(self._pool.turn(self.key, message, argv=self._argv, env=self._env,
-                                              version=version, owner=owner, on_session=on_session), limit, fired)
+                                              version=version, owner=owner, on_session=on_session,
+                                              lock_timeout=limit), limit, fired)
         events = read_events("claude", lines)
         classifier, sanitizer = PassClassifier(), StreamingSanitizer()
         verdict, raw, fed, san = None, "", 0, ""
@@ -243,6 +249,8 @@ class VoiceWarmTurn:
             failure = f"spawn_refused:{e}"
         except SessionGone:
             failure = "session_gone"
+        except SessionBusy:
+            failure = "busy"
         except Exception as e:  # noqa: BLE001 — a broken pipe is a failed pass
             failure = f"stream_failed:{type(e).__name__}"
         finally:
@@ -415,8 +423,7 @@ class VoiceWarmTurn:
         self._log(f"VOICE-WARM-DISCARD {why}")
         if why in ("fenced_tools", "reply_mismatch") and self._respawn is not None and self._call_live():
             argv = self._argv_for(nxt)
-            epoch = self._pool.epoch(self.key[0])     # a call that ends before this runs is not restarted
-            self._respawn(lambda: self._prewarm(argv, nxt_version, epoch))
+            self._respawn(lambda: self._prewarm(argv, nxt_version, self._epoch))
 
     def _prewarm(self, argv, version, epoch):
         try:

@@ -502,3 +502,45 @@ def test_a_respawn_scheduled_before_the_call_ended_never_spawns_after_it():
     pool.discard_conversation("conv-1")          # the call ends before the respawn runs
     queued[0]()
     assert pool.live_count() == 0 and len(sp.procs) == 1, "an ended call's process was started again"
+
+
+# --- review round 2 (codex): call end mid-turn; a watchdog while waiting on a busy process --
+
+def test_a_call_that_ends_during_the_turn_is_never_respawned():
+    sp = Spawner([envelope(("knowledge", {})), "Kai designs things."])
+    pool = pool_for(sp)
+
+    def live_then_ended():
+        pool.discard_conversation("conv-1")      # teardown lands right after the liveness check
+        return True
+    t = make_turn(pool, [GREET, user("who is kai")], fenced=True, respawn=lambda fn: fn(), call_live=live_then_ended)
+    out, _ = run_first(t)
+    t.complete(messages=_results_for(out), tools=TOOLS, tool_choice="auto")
+    t.end_turn("Kai designs things.", completed=True, cancelled=False)
+    assert pool.live_count() == 0 and len(sp.procs) == 1
+
+
+def test_a_turn_waiting_on_a_busy_process_times_out_without_touching_it():
+    gate = threading.Event()
+    sp = Spawner([{"text": "Turn A is long. It keeps talking.", "pause_after": 2, "gate": gate}, "B never asked."])
+    pool = pool_for(sp)
+    a = make_turn(pool, [GREET, user("A")])
+    gen_a = a.first_pass([{}] * 3)
+    th = threading.Thread(target=lambda: list(gen_a), daemon=True)
+    th.start()
+    deadline = time.time() + 5
+    while not sp.procs or not sp.procs[0].written:
+        assert time.time() < deadline
+        time.sleep(0.01)
+    time.sleep(0.2)                                # A holds its process mid-turn
+    b = make_turn(pool, [GREET, user("A")], first_byte_s=0.3, spawn_first_byte_s=0.3)
+    box = {}
+    tb = threading.Thread(target=lambda: box.update(out=run_first(b)), daemon=True)
+    tb.start()
+    tb.join(3)
+    assert "out" in box, "a turn waiting on another turn's process must not hang"
+    assert box["out"][0].kind == "fallback" and box["out"][1] == []
+    assert not sp.procs[0].killed, "B's watchdog killed A's process"
+    gate.set()
+    th.join(5)
+    assert len(sp.procs) == 1 and pool.live_count() == 1
