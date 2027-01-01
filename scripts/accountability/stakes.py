@@ -420,7 +420,8 @@ def tray_feed(now: Optional[int] = None, path: Optional[str] = None, *,
         q = ("SELECT o.id, o.person, o.what, o.direction, o.kind, o.by_when, o.owning_agent, o.offer,"
              " o.status, o.card_id, o.result_card_id, o.created_at, s.relationship, s.relationship_source,"
              " s.money_amount, s.money_currency, s.money_note, s.money_kind, s.blocked, s.blocked_note, s.due_at,"
-             " s.due_source, s.due_why, s.top_today, COALESCE(s.fyi,0) AS fyi"
+             " s.due_source, s.due_why, s.top_today, COALESCE(s.fyi,0) AS fyi,"
+             " (SELECT MIN(e.ts) FROM evidence e WHERE e.obligation_id=o.id) AS first_seen"
              " FROM obligations o LEFT JOIN stakes s ON s.obligation_id=o.id"
              f" WHERE o.status IN ({','.join('?' * len(FEED_STATUSES))})")
         rows = [dict(r) for r in con.execute(q, FEED_STATUSES)]
@@ -567,7 +568,9 @@ def _contract_item(r: Dict[str, Any], ids: Dict[str, str], now: int) -> Dict[str
         offer = {"agent": r["owning_agent"], "label": r["offer"]}
     return {
         "id": r["id"],
-        "title": wording.second_person(wording.absolutize(r["what"], r.get("created_at"), tz().key)[0]),
+        # pinned against the first sighting, as briefs._worded does, so the tray and the brief agree
+        "title": wording.second_person(wording.absolutize(
+            r["what"], r.get("first_seen") or r.get("created_at"), tz().key)[0]),
         "person_id": ids.get(ledger.person_key(r["person"] or "")),
         "person_name": r["person"],
         "company_id": None,

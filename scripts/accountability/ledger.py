@@ -226,7 +226,9 @@ def _same_side(a: str, b: str) -> bool:
 
 
 def _norm_what(what: str) -> str:
-    return re.sub(r"\s+", " ", re.sub(r"[^a-z0-9 ]", " ", (what or "").lower())).strip()
+    # Day words and the dates record() pins them to never count toward a match: two different asks
+    # on one day must not look alike, and a stored "tomorrow" still matches its pinned repeat.
+    return re.sub(r"\s+", " ", re.sub(r"[^a-z0-9 ]", " ", wording.strip_days(what or "").lower())).strip()
 
 
 def _tokens(what: str) -> set:
@@ -346,8 +348,8 @@ def record(*, person: str, what: str, direction: str, source: str, source_ref: s
                 return {"id": hit[0], "attached": False, "new_evidence": False}
             target, method, score = None, None, None
             seen = ts if ts is not None else now   # no sighting time: it is being seen now
-            # "tomorrow" is only true on the day it was said: pin it to its date, and let it be the
-            # by-when when the caller named none.
+            # "tomorrow" is only true on the day it was said: pin it to its date. A forward word
+            # (today/tonight/tomorrow) is the by-when when the caller named none; a past one never is.
             what, named = wording.absolutize(what, seen)
             by_when = by_when or named
             if match_id:

@@ -36,6 +36,9 @@ def db(tmp_path, monkeypatch):
     ("Send Pat the deck", "Send you the deck"),
     ("Patricia sends the plan", "Patricia sends the plan"),          # a longer name is not the owner
     ("Dana sends the plan", "Dana sends the plan"),
+    ("Pat Lomax sends the plan", "Pat Lomax sends the plan"),        # another person with the first name
+    ("Pat-Vell sends the plan", "Pat-Vell sends the plan"),
+    ("Pat sends the plan", "You send the plan"),
 ])
 def test_owner_name_reads_as_you(src, want):
     assert wording.second_person(src) == want
@@ -52,12 +55,20 @@ def test_no_owner_names_leaves_text(monkeypatch):
     ("Call Dana tomorrow morning at 10:30", "Call Dana Thu Dec 10 morning at 10:30", "2026-12-10"),
     ("Send the deck today", "Send the deck Wed Dec 9", "2026-12-09"),
     ("Send it tonight", "Send it Wed Dec 9 evening", "2026-12-09"),
-    ("Finish what Dana asked this morning", "Finish what Dana asked Wed Dec 9 morning", "2026-12-09"),
-    ("Reply to the note from yesterday", "Reply to the note from Tue Dec 8", "2026-12-08"),
+    ("Finish what Dana asked this morning", "Finish what Dana asked Wed Dec 9 morning", None),   # a reference
+    ("Reply to the note from yesterday", "Reply to the note from Tue Dec 8", None),            # never a deadline
     ("Tomorrow: send the plan", "Thu Dec 10: send the plan", "2026-12-10"),
 ])
 def test_relative_words_pinned_to_the_sighting_day(src, want, day):
     assert wording.absolutize(src, DEC9, TZ) == (want, day)
+
+
+@pytest.mark.parametrize("src", [
+    "Watch the Today Show clip", "Check today's numbers", "Send it the day after tomorrow",
+    'Dana wrote "see you tomorrow" on the card', "Plan the Tomorrowland tour",
+])
+def test_names_possessives_and_quotes_are_left_alone(src):
+    assert wording.absolutize(src, DEC9, TZ) == (src, None)
 
 
 def test_no_relative_word_or_no_anchor_is_unchanged():
@@ -74,6 +85,32 @@ def test_record_pins_tomorrow_and_fills_by_when(db):
     row = ledger.get(oid, db)
     assert row["what"] == "Call Dana Thu Dec 10 morning at 10:30"
     assert row["by_when"] == "2026-12-10"
+
+
+def test_record_past_word_never_fills_by_when(db):
+    oid = ledger.record(person="Dana Reyes", what="Dana to send the invoice she mentioned yesterday",
+                        direction="owed", source="postcall", source_ref="pocket:p1#a", ts=DEC9, now=DEC9)["id"]
+    row = ledger.get(oid, db)
+    assert row["by_when"] is None and "Tue Dec 8" in row["what"]
+    assert ledger.reminders_due(DEC9 + 3600, TZ, db) == []
+
+
+def test_two_different_asks_on_one_day_stay_two_rows(db):
+    pairs = [("Send the logo tomorrow", "Pay the rent tomorrow"), ("Send invoice today", "Book flight today")]
+    for i, (a, b) in enumerate(pairs):
+        ra = ledger.record(person="Dana Reyes", what=a, direction="promised", source="intake:whatsapp",
+                           source_ref=f"wa:d{i}a", ts=DEC9, now=DEC9)
+        rb = ledger.record(person="Dana Reyes", what=b, direction="promised", source="intake:whatsapp",
+                           source_ref=f"wa:d{i}b", ts=DEC9 + 60, now=DEC9 + 60)
+        assert ra["id"] != rb["id"], (a, b)
+
+
+def test_a_stored_relative_row_still_absorbs_its_pinned_repeat(db):
+    oid = _stored(db, "Call Dana tomorrow about the venue", "promised", "pocket:s1#a")
+    later = DEC9 + 2 * 86400
+    res = ledger.record(person="Dana Reyes", what="Call Dana tomorrow about the venue", direction="promised",
+                        source="intake:whatsapp", source_ref="wa:s1", ts=later, now=later)
+    assert res["id"] == oid and res["attached"]
 
 
 def test_record_keeps_a_callers_by_when(db):
@@ -120,3 +157,19 @@ def test_tray_titles_say_your_and_carry_the_pinned_date(db):
     con.close()
     item = stakes._contract_item(dict(ledger.get(oid, db), top_today=False), {}, NOW)
     assert item["title"] == "Get the team to fill out your form Thu Dec 10"
+
+
+def test_tray_and_brief_pin_against_the_same_first_sighting(db):
+    from accountability import stakes
+    oid = _stored(db, "Call Dana tomorrow about the venue", "promised", "pocket:t1#a")
+    con = sqlite3.connect(db)
+    with con:   # a backfilled row: stored days after the message it came from
+        con.execute("UPDATE obligations SET created_at=? WHERE id=?", (DEC9 + 5 * 86400, oid))
+    con.close()
+    feed = {r["id"]: r for r in stakes.tray_feed(NOW, db, horizon="all")}
+    title = stakes._contract_item(feed[oid], {}, NOW)["title"]
+    briefs.refresh(NOW, db, people=PEOPLE, ics="", force=True)
+    b = briefs.get("dana reyes", db)
+    texts = [j["deliverable"] for j in b["jobs"]] + [i["what"] for i in b["only_you"]]
+    assert title == "Call Dana Thu Dec 10 about the venue"
+    assert title in texts
