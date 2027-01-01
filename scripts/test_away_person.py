@@ -122,7 +122,7 @@ def test_five_people_with_obligations_are_three_person_rows_the_top_by_stakes(da
         {"id": "open", "label": "Open", "method": "GET", "path": "/brief/pat-example", "body": None},
         {"id": "snooze", "label": "Later", "method": "POST", "path": "/away/tray/act",
          "body": {"item_id": "person:pat-example", "action": "snooze", "until": "1h"}}]
-    assert pat["score"] == 44 and pat["link"] == {"kind": "person", "id": "pat-example", "url": None}
+    assert pat["score"] == 59 and pat["link"] == {"kind": "person", "id": "pat-example", "url": None}
     assert not any(k.startswith("_") for r in rows for k in r)
 
 

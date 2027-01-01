@@ -1579,7 +1579,7 @@ def test_at_most_five_cards_ranked_stuck_decide_by_told_you_waiting_seat_then_ne
              _card_row("apr_a0000003_3", created=C_NOW - 300),                        # told_you, older
              _card_row("apr_a0000004_4", created=C_NOW - 400, summary=soon),          # decide_by
              _card_row("apr_a0000005_5", created=C_NOW - 500, summary=soon),          # decide_by, older
-             _stuck_row("apr_a0000006_6", created=C_NOW - 80_000),                   # stuck, oldest of all
+             _stuck_row("apr_a0000006_6", created=C_NOW - 80_000, risk="high"),      # stuck (not a chore), oldest
              _card_row("apr_a0000007_7", created=C_NOW - 700)]                        # no rule
     rows = [_reply("apr_a0000002 and apr_a0000003 are on your phone.", 600, turn=1),
             _reply("Posted apr_a0000001, waiting.", 60, turn=2, opener="agent")]
@@ -1592,7 +1592,7 @@ def test_at_most_five_cards_ranked_stuck_decide_by_told_you_waiting_seat_then_ne
     A.record_act(data, "card:apr_a0000006_6", "dismiss", now=C_NOW)
     t = _tray(data, agents, cards, now=C_NOW, replies_fn=_chat(rows))
     assert "card:apr_a0000001_1" in _rules(t) and len(_rules(t)) == 5 and _fold(t)["more"]["total"] == 1
-    # inside one rule, the newest win the places
+    # inside one rank, the newest win the places (bare stuck rows: all device chores, one rank)
     many = [_stuck_row(f"apr_b000000{n}_{n}", created=C_NOW - n * 600) for n in (3, 1, 7, 5, 2, 6, 4)]
     assert set(_rules(_tray(data, agents, many, now=C_NOW))) == {f"card:apr_b000000{n}_{n}" for n in range(1, 6)}
     # an agent scope caps that seat's cards and folds only that seat's rest
@@ -1695,11 +1695,12 @@ def test_rule_told_you_reads_the_chat_seat_for_another_seats_card(data, monkeypa
     assert _rules(t) == {"card:apr_0a0b0c0d_7": "told_you"} and [a for a, _ in fn.calls] == ["relay", "busy"]
 
 
-def test_the_served_order_of_the_admitted_cards_is_the_caps_rank_not_the_score(data):
-    """LOW-MEDIUM: stuck > decide_by > told_you > waiting_seat, then newest, in the served list too."""
+def test_the_admitted_cards_are_served_by_score_the_caps_rank_only_admits(data):
+    """The ranking ticket (gm msg_0a315fa6) replaced review #1023 r1's slot refill: the cap's rank (stuck > decide_by >
+    told_you > waiting_seat, then newest) picks which cards pass CARD_TRAY_MAX; the served order is the score's."""
     agents = [{"id": "dev", "state": "idle"}, {"id": "busy", "state": "working"}]
     due = "Decide by: " + A.iso(C_NOW + 6900) + " · If no answer: x"            # 1 h 55 min left: urgency 7
-    cards = [_stuck_row("apr_0000aaaa_1", agent="busy", created=C_NOW - 60),          # stuck 1 min: urgency 15
+    cards = [_stuck_row("apr_0000aaaa_1", agent="busy", created=C_NOW - 60),          # a bare stuck chore: urgency 10
              _card_row("apr_0000bbbb_2", agent="busy", created=C_NOW - 120, summary=due),
              _card_row("apr_0000cccc_3", agent="busy", created=C_NOW - 180),          # told_you: urgency 20
              _card_row("apr_0000dddd_4", agent="dev", created=C_NOW - 240)]           # waiting_seat: urgency 15
@@ -1707,15 +1708,28 @@ def test_the_served_order_of_the_admitted_cards_is_the_caps_rank_not_the_score(d
              "dev": [_reply("Filed apr_0000dddd; waiting on it.", 60, turn=2, opener="agent")]}
     t = _tray(data, agents, cards, extra_items=[_it("obligation:o1", 48)], now=C_NOW, replies_fn=_chat(chats))
     served = [it for it in t["items"] if it["type"] == "card"]
-    assert [it["score_parts"]["rule"] for it in served] == ["stuck", "decide_by", "told_you", "waiting_seat"]
-    # by score alone told_you would come first and decide_by last; the other items keep their places
-    assert max(served, key=lambda it: it["score"])["score_parts"]["rule"] == "told_you"
-    assert min(served, key=lambda it: it["score"])["score_parts"]["rule"] == "decide_by"
-    assert _ids(t).index("obligation:o1") == 2
-    # inside one rule: newest first, whatever the ids say
-    many = [_stuck_row(f"apr_0000eee{n}_{n}", created=C_NOW - (4 - n) * 60) for n in (1, 2, 3)]
-    assert [it["id"] for it in _tray(data, agents, many, now=C_NOW)["items"]] == \
-        [f"card:apr_0000eee{n}_{n}" for n in (3, 2, 1)]
+    assert [it["score_parts"]["rule"] for it in served] == ["told_you", "waiting_seat", "stuck", "decide_by"]
+    assert [it["score"] for it in served] == sorted((it["score"] for it in served), reverse=True)
+    assert _ids(t).index("obligation:o1") == 2                                  # 55, 50, then the 48 item
+    # the cap's rank inside one rule is still newest first: of six stuck cards (risk high, so not chores) the five
+    # newest pass the cap and the oldest goes into the fold
+    many = [_stuck_row(f"apr_0000eee{n}_{n}", created=C_NOW - (7 - n) * 60, risk="high") for n in range(1, 7)]
+    t = _tray(data, agents, many, now=C_NOW)
+    assert sorted(it["id"] for it in t["items"] if it["type"] == "card") == \
+        [f"card:apr_0000eee{n}_{n}" for n in range(2, 7)]
+    assert next(it for it in t["items"] if it["type"] == "card_fold")["card_fold"] == {"total": 1}
+
+
+def test_stuck_chores_never_push_an_overdue_decide_by_card_into_the_fold(data):
+    """Review r1 (ranking ticket): a chore capped at STUCK_CHORE_URGENCY ranks after every rule for the cap too."""
+    agents = [{"id": "dev", "state": "idle"}]
+    chores = [_stuck_row(f"apr_0000c0{n}0_{n}", created=C_NOW - n * 60) for n in range(1, 7)]
+    late = _card_row("apr_0000dddd_9", created=C_NOW - 3 * 3600,
+                     summary="Decide by: " + A.iso(C_NOW - 540) + " · If no answer: x")
+    t = _tray(data, agents, chores + [late], now=C_NOW)
+    ids = [it["id"] for it in t["items"] if it["type"] == "card"]
+    assert ids[0] == "card:apr_0000dddd_9" and len(ids) == A.CARD_TRAY_MAX
+    assert next(it for it in t["items"] if it["type"] == "card_fold")["card_fold"] == {"total": 2}
 
 
 def test_the_card_rule_reuses_its_evidence_and_reads_a_few_stale_seats_per_build(data):
@@ -2288,3 +2302,18 @@ def test_a_seat_whose_read_fails_backs_off_and_never_crowds_out_the_others(data)
 def test_the_fingerprint_reads_the_contract_field_card_fold_total():
     fold = {"id": A.CARD_FOLD_ID, "type": "card_fold", "card_fold": {"total": 7}}
     assert A.fingerprint({"items": [fold], "count": 1})["card_fold"] == 7
+
+
+def test_a_chore_the_agent_named_to_him_ranks_as_told_you_for_the_cap(data):
+    """review r2 (ranking): a chore that is also told_you scores like one (urgency 20) and takes a told_you cap rank,
+    not the chores' last rank, so a waiting_seat card (50) never keeps a place over it (55)."""
+    agents = [{"id": "dev", "state": "idle"}]
+    chore = _stuck_row("apr_c0c0c0c0_1", created=C_NOW - 68 * 86400)
+    waiting = [_card_row(f"apr_d000000{n}_{n}", created=C_NOW - n * 30) for n in range(1, 6)]
+    rows = [_reply("apr_c0c0c0c0 is on your phone.", 600, turn=1),
+            _reply("Posted " + " ".join(f"apr_d000000{n}" for n in range(1, 6)) + ", waiting.", 60, turn=2,
+                   opener="agent")]
+    t = _tray(data, agents, [chore] + waiting, now=C_NOW, replies_fn=_chat(rows))
+    got = {it["id"]: it for it in t["items"] if it["type"] == "card"}
+    assert "card:apr_c0c0c0c0_1" in got and got["card:apr_c0c0c0c0_1"]["score"] == 55, got.keys()
+    assert len(got) == A.CARD_TRAY_MAX
