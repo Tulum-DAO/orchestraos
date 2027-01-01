@@ -196,8 +196,33 @@ def read_view(path, name: str, now: datetime | None = None) -> View:
     spoken = [y for y in (strip_citations(x) for x in body) if y]        # the cap counts what the model gets
     if not spoken:
         return View(name, EMPTY, path, as_of=as_of, stale_after=stale_after, sources=sources, detail="citations only")
-    lines = _cap_lines(spoken, CAPS.get(name, VOICE_CAP))
-    return View(name, status, path, as_of=as_of, stale_after=stale_after, sources=sources, lines=lines)
+    kept = [y for y in spoken if not _names_retired_vendor(y)]
+    dropped = len(spoken) - len(kept)
+    detail = f"dropped {dropped} line(s) naming a retired voice vendor" if dropped else ""
+    if not kept:
+        return View(name, EMPTY, path, as_of=as_of, stale_after=stale_after, sources=sources, detail=detail)
+    lines = _cap_lines(kept, CAPS.get(name, VOICE_CAP))
+    return View(name, status, path, as_of=as_of, stale_after=stale_after, sources=sources, lines=lines, detail=detail)
+
+
+def _retired_vendor_pattern():
+    """One word-bounded, case-blind pattern over voice_vendor.RETIRED (hume: "Hume", "HUME's"; never "exhumed").
+    None when the table can't be read: the reader stays total and drops nothing."""
+    try:
+        from services.arturo import voice_vendor
+        names = [n for n in voice_vendor.RETIRED if isinstance(n, str) and n.strip()]
+        if not names:
+            return None
+        return re.compile(r"\b(?:" + "|".join(re.escape(n.strip()) for n in names) + r")\b", re.IGNORECASE)
+    except Exception:
+        return None
+
+
+def _names_retired_vendor(line: str) -> bool:
+    """A view line that names a retired voice vendor is never read to Arturo: it can only offer a dead option
+    (2027-01-01: an old card's "a move to Hume" reached a call after Hume retired its voice API)."""
+    pat = _retired_vendor_pattern()
+    return bool(pat and pat.search(line))
 
 
 def read_all(orchestra_dir, now: datetime | None = None) -> list:
