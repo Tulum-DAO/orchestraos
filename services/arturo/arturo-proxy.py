@@ -185,6 +185,7 @@ if os.environ.get("ARTURO_STREAM_RELAY") == "1":
     from services.arturo import stream_relay as _stream_relay_mod
 
     def _relay_finalize(_cid):
+        _voice_warm_end(_cid)
         call_id = _find_live_by_conv_id(_cid)
         if call_id:
             _finalize_journal_file(VOICE_CALLS_DIR / f"{call_id}.json")
@@ -416,6 +417,7 @@ def _aname():
 
 _named = _assistant_name.named
 from services.arturo import warm_session as _warm_session   # one live CLI per conversation
+from services.arturo import voice_warm as _voice_warm       # ARTURO_VOICE_WARM: one warm CLI per live call
 from services.arturo import cli_events as _cli_events
 _VQ6 = _vq6.InflightRegistry()
 from services.arturo import voice_guards as _voice_guards   # VQ-9 re-engagement-filler suppression
@@ -7378,6 +7380,15 @@ def _no_turn_carried_over():
         _TEAM_TURN.set(None)
 
 
+# Voice pass-2: a reply saying any of these escalates to gm instead of being spoken (the warm path holds a first
+# sentence that says one, so the same check decides the whole reply).
+_CANT_ANSWER_PHRASES = [
+    "i don't have", "i don't know", "i can't find", "i need to check",
+    "i'm not sure", "i don't see", "no information", "not in my context",
+    "i'll need to", "let me ask", "i need more context",
+]
+
+
 @app.route("/v1/chat/completions", methods=["POST"])
 def chat_completions():
     if not check_auth():
@@ -7801,6 +7812,11 @@ def chat_completions():
             _sup = _VQ6.register_and_supersede(_vq6_key, _vq6_entry, _user_msg or "")
             if _sup is not None:
                 log.info("VQ-6: superseded an in-flight partial response (full utterance arrived)")
+                if _voice_warm.enabled() and _conv_id:
+                    # the partial's warm process is killed, never reused: its pass ends and it says nothing more
+                    _voice_warm_end(_conv_id)
+                    if _STREAM_RELAY is not None:
+                        _voice_warm_end(_STREAM_RELAY.resolve(_conv_id))
         except Exception as _ve:
             log.error(f"VQ-6 register error: {_ve}")
 
@@ -7814,6 +7830,13 @@ def chat_completions():
     else:
         active_tools = _bound_tools()
 
+    # ARTURO_VOICE_WARM: this turn on the call's warm CLI (voice_warm.py). None = today's cold path, untouched.
+    _vw = _voice_warm_turn(calling_channel, want_stream, _conv_id, _is_hume_clm, context, non_system, active_tools,
+                           _vq6_entry, _fence_turn)
+
+    def _gen_brain():
+        return _vw if _vw is not None else _turn_brain()
+
     def generate():
         nonlocal active_tools          # the G1' history fence narrows it mid-turn
         if _lost_notice:
@@ -7821,15 +7844,37 @@ def chat_completions():
         _gen_t0 = time.time()
         log.info(f"generate() START: channel={calling_channel}, history={len(final_messages)} msgs")
         try:
-            # First call — with tools, force tool_choice auto
-            response = _turn_brain().complete(
-                model=LLM_MODEL,
-                messages=final_messages,
-                max_tokens=1024,
-                temperature=0.7,
-                tools=active_tools if active_tools else None,
-                tool_choice="auto" if active_tools else None,
-            )
+            response = None
+            if _vw is not None:
+                # The warm process's first pass: prose is spoken as it streams; a tool envelope or an unspoken reply
+                # comes back as a response for the code below; a failure before any word runs the cold call below.
+                _wout = yield from _vw.first_pass(final_messages)
+                if _wout.kind == "cancelled":
+                    log.info("VQ-6: warm partial superseded mid-stream — aborting")
+                    yield make_sse_done()
+                    return
+                if _wout.kind == "after_speech":
+                    yield make_sse_done()
+                    return
+                if _wout.kind == "spoken":
+                    log.info(f"No tool call (warm, streamed). "
+                             f"Response: {'[private]' if _turn_private() else _vw.spoken[:100]}")
+                    _log_voice_turn(user_msg=_user_msg, assistant_msg=_vw.spoken[:500], tool_calls=[],
+                                    tool_results=[], finish_reason="stop")
+                    log.info(f"generate() DONE in {time.time() - _gen_t0:.2f}s")
+                    yield make_sse_done()
+                    return
+                response = _wout.response
+            if response is None:
+                # First call — with tools, force tool_choice auto
+                response = _turn_brain().complete(
+                    model=LLM_MODEL,
+                    messages=final_messages,
+                    max_tokens=1024,
+                    temperature=0.7,
+                    tools=active_tools if active_tools else None,
+                    tool_choice="auto" if active_tools else None,
+                )
 
             choice = response.choices[0]
 
@@ -7843,7 +7888,7 @@ def chat_completions():
             if not choice.message.tool_calls and not (choice.message.content or "").strip():
                 log.warning("Empty response with no tools — retrying with tool_choice=required")
                 try:
-                    response = _turn_brain().complete(
+                    response = _gen_brain().complete(
                         model=LLM_MODEL,
                         messages=final_messages,
                         max_tokens=1024,
@@ -7886,6 +7931,9 @@ def chat_completions():
                     is_status_q = any(kw in gm_prompt for kw in status_keywords)
                     if is_status_q and calling_channel == "voice":
                         log.warning(f"GUARDRAIL: Blocked gm_command for status question on voice: {gm_prompt[:100]}")
+                        if _vw is not None and _vw.spoken:
+                            # words already went out from the warm process: a cold redirect reply would be a second one
+                            raise _voice_warm.AfterSpeech("gm_status_redirect")
                         retry_msgs = final_messages + [{"role": "assistant", "content": None, "tool_calls": [
                             _tool_call_msg(tool_calls[0], name="gm_command")
                         ]}, {"role": "tool", "tool_call_id": tool_calls[0].id,
@@ -8119,7 +8167,7 @@ def chat_completions():
                         break
 
                     # Ask model: do you need more tools, or are you ready to answer?
-                    followup_resp = _turn_brain().complete(
+                    followup_resp = _gen_brain().complete(
                         model=LLM_MODEL,
                         messages=loop_messages,
                         max_tokens=1024,
@@ -8165,7 +8213,7 @@ def chat_completions():
                         # Retry once WITHOUT tools; if still empty, say something rather than nothing.
                         log.warning(f"EMPTY-AFTER-TOOLS: {tool_names} follow-up had no text — retrying without tools")
                         try:
-                            _rr = _turn_brain().complete(
+                            _rr = _gen_brain().complete(
                                 model=LLM_MODEL,
                                 messages=loop_messages + [{"role": "system", "content":
                                     "Answer the operator now, in one or two short spoken sentences, using "
@@ -8206,7 +8254,7 @@ def chat_completions():
                 else:
                     # Hit MAX_TOOL_ROUNDS — force a final answer without tools
                     log.warning(f"Hit max tool rounds ({MAX_TOOL_ROUNDS}). Forcing final answer.")
-                    stream_resp = _turn_brain().complete(
+                    stream_resp = _gen_brain().complete(
                         model=LLM_MODEL, messages=loop_messages,
                         max_tokens=1024, temperature=0.7, stream=True,
                     )
@@ -8250,11 +8298,7 @@ def chat_completions():
                     return
 
                 # Voice pass-2: if Jarvis admits it can't answer, escalate to GM via async
-                cant_answer_phrases = [
-                    "i don't have", "i don't know", "i can't find", "i need to check",
-                    "i'm not sure", "i don't see", "no information", "not in my context",
-                    "i'll need to", "let me ask", "i need more context",
-                ]
+                cant_answer_phrases = _CANT_ANSWER_PHRASES
                 if voice_pass1 and content and any(p in content.lower() for p in cant_answer_phrases):
                     log.info(f"Voice pass-2: Jarvis can't answer from context — escalating to GM via async")
                     # VQ-6 commit-gate: abort before dispatching the escalation if superseded.
@@ -8305,9 +8349,17 @@ def chat_completions():
             log.info(f"generate() DONE in {time.time() - _gen_t0:.2f}s")
             yield make_sse_done()
 
+        except _voice_warm.AfterSpeech as _as:
+            # Spoken = committed: a warm failure after words went out ends the turn with what was said.
+            log.warning(f"VOICE-WARM-AFTER-SPEECH {_as.reason}: the turn ends with what was said")
+            yield make_sse_done()
         except Exception as e:
             import traceback as _tb
             log.error(f"generate() EXCEPTION after {time.time() - _gen_t0:.2f}s: {e}\n{_tb.format_exc()[:600]}")
+            if _vw is not None and _vw.spoken:
+                log.warning("VOICE-WARM-AFTER-SPEECH exception: the turn ends with what was said")
+                yield make_sse_done()
+                return
             if _BRAIN_THIS_TURN.get() is not None or _brain.STRICT_TURN.get():
                 # A chosen brain's failure is an error for the turn, not "I hit a snag" saved as a reply.
                 _brain.TURN_FAILURE.set({"code": "brain_failed"})
@@ -8387,9 +8439,30 @@ def chat_completions():
                     except Exception as _afe:
                         log.error(f"answered-final record error: {_afe}")
 
+    def _voice_warm_tee(gen):
+        # What the vendor heard, for the warm session's next version; and whether the turn finished.
+        spoken, completed = [], False
+        try:
+            for chunk in gen:
+                if isinstance(chunk, str) and chunk.startswith("data: ") and "[DONE]" not in chunk:
+                    try:
+                        c = json.loads(chunk[6:].strip()).get("choices", [{}])[0].get("delta", {}).get("content", "")
+                        if c:
+                            spoken.append(c)
+                    except Exception:
+                        pass
+                yield chunk
+            completed = True
+        finally:
+            try:
+                _vw.end_turn("".join(spoken), completed,
+                             bool(_vq6_entry is not None and _vq6_entry["cancelled"]))
+            except Exception as _ete:  # noqa: BLE001 — never breaks what ElevenLabs receives
+                log.error(f"voice warm end_turn error: {_ete!r}")
+
     if want_stream:
         return Response(
-            _journaling(generate()),
+            _journaling(_voice_warm_tee(generate()) if _vw is not None else generate()),
             mimetype="text/event-stream",
             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no", "Connection": "keep-alive"},
         )
@@ -8428,8 +8501,10 @@ def finalize_call():
         return jsonify({"ok": False, "error": "conv_id or call_id required"}), 400
     # G1': the call is over, so its caller record goes (conv_id may be the vendor's id).
     _end_call(conv_id)
+    _voice_warm_end(conv_id)
     if _STREAM_RELAY is not None and conv_id:
         try:
+            _voice_warm_end(_STREAM_RELAY.resolve(conv_id))
             _end_call(_STREAM_RELAY.resolve(conv_id))
         except Exception as _re_e:  # noqa: BLE001 — finalize must never fail on this
             log.warning(f"/finalize-call: relay resolve failed: {_re_e}")
@@ -8640,6 +8715,7 @@ if _STREAM_RELAY is not None:
             return jsonify({"ok": False, "error": "not this call's caller"}), 403
         ended = _STREAM_RELAY.end(cid)
         _end_call(cid)
+        _voice_warm_end(cid)
         return jsonify({"ok": True, "ended": ended}), 200
 
     # --- runtime voice-vendor preference (spec §4.1). Loopback-only; the gateway holds the Bearer.
@@ -9495,6 +9571,98 @@ def _spawn_warm(argv, env=None):
 _WARM_POOL = _warm_session.WarmPool(spawn=_spawn_warm, argv_for=lambda key: [],
                                     idle_ttl_s=300.0, max_age_s=600.0, max_sessions=8)
 atexit.register(_WARM_POOL.close_all)
+
+
+def _spawn_voice_warm(argv, env=None):
+    """A live call's warm CLI: interactive, so no heavy flock, but niced so it never starves the box."""
+    return _spawn_warm(["nice", "-n", "5", *argv], env=env)
+
+
+def _voice_warm_mem_refusal():
+    """A new voice process is refused while MemAvailable is under 2 GB (the turn runs cold)."""
+    try:
+        with open("/proc/meminfo") as f:
+            for line in f:
+                if line.startswith("MemAvailable:"):
+                    return "mem_low" if int(line.split()[1]) * 1024 < (2 << 30) else None
+    except (OSError, ValueError, IndexError):
+        return None
+    return None
+
+
+# The voice twin (voice_warm.py, ARTURO_VOICE_WARM=1): one process per live call, keyed by the call. At most
+# three, and a fourth call is refused (it runs cold) rather than evicting a live one; 5-minute idle backstop, a
+# 15-minute age bound (respawned seeded). The call's end discards it (_voice_warm_end).
+_VOICE_WARM = _warm_session.WarmPool(spawn=_spawn_voice_warm, argv_for=lambda key: [],
+                                     idle_ttl_s=300.0, max_age_s=900.0, max_sessions=3, evict=False,
+                                     can_spawn=_voice_warm_mem_refusal)
+atexit.register(_VOICE_WARM.close_all)
+
+
+def _voice_warm_end(cid):
+    """The call is over: its warm process goes (relay close, /finalize-call, /ptt/stream/end)."""
+    if cid:
+        try:
+            _VOICE_WARM.discard_conversation(cid)
+        except Exception as e:  # noqa: BLE001 — a call end never fails on this; idle eviction is the backstop
+            log.warning(f"voice warm discard failed: {e!r}")
+
+
+def _voice_warm_turn(calling_channel, want_stream, conv_id, is_hume, context, non_system, tools, vq6_entry,
+                     fence_turn):
+    """This turn's VoiceWarmTurn, or None: the flag is off, or the turn is not an ElevenLabs relay voice turn on a
+    claude runtime brain. None keeps the turn on today's cold path, untouched."""
+    if not _voice_warm.enabled() or calling_channel != "voice" or not want_stream or not conv_id or is_hume:
+        return None
+    turn_brain = _turn_brain()
+    if getattr(turn_brain, "kind", "") != "runtime" or getattr(turn_brain, "runtime", "") != "claude":
+        return None
+    if not non_system or non_system[-1].get("role") != "user":
+        return None
+    parts = _voice_warm.split_context(context)
+    if parts is None:
+        log.warning("VOICE-WARM-SKIP no_static_head")
+        return None
+    call_key = conv_id
+    if _STREAM_RELAY is not None:
+        try:
+            call_key = _STREAM_RELAY.resolve(conv_id) or conv_id
+        except Exception:  # noqa: BLE001
+            pass
+    env = dict(os.environ)
+    for k in ("CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT"):
+        env.pop(k, None)
+    fenced = bool(fence_turn is not None and fence_turn.get("voice") and _is_fleet(fence_turn))
+
+    def view(raw):
+        # final_messages[1:-1] exactly as chat_completions builds it: the 20-message trim, the scrub, the fence.
+        v = _voice_guards.scrub_history(list(raw)[-19:])
+        return _fence_history(v) if fenced else v
+
+    def call_live():
+        try:
+            return _STREAM_RELAY is None or bool(_STREAM_RELAY.resolve(conv_id))
+        except Exception:  # noqa: BLE001
+            return False
+
+    def secs(name, default):
+        try:
+            return float(os.environ.get(name, default))
+        except ValueError:
+            return default
+
+    return _voice_warm.VoiceWarmTurn(
+        pool=_VOICE_WARM, key=(call_key, "claude", getattr(turn_brain, "_model_flag", "") or ""),
+        brain=turn_brain, static=parts[0], live=parts[1], raw_messages=non_system, view=view, tools=tools,
+        cold=_turn_brain, sse=make_sse_chunk, log=log.info,
+        cancel=vq6_entry["cancel"] if vq6_entry is not None else None,
+        is_pause=_voice_guards.is_pause_turn,
+        cant_answer=lambda s: any(p in (s or "").lower() for p in _CANT_ANSWER_PHRASES),
+        strip_fillers=_voice_guards.strip_leading_fillers, env=env, fenced=fenced,
+        first_byte_s=secs("ARTURO_VOICE_WARM_FIRST_BYTE_S", 4.0),
+        spawn_first_byte_s=secs("ARTURO_VOICE_WARM_SPAWN_FIRST_BYTE_S", 6.0),
+        respawn=lambda fn: _threading.Thread(target=fn, daemon=True, name="voice-warm-respawn").start(),
+        call_live=call_live)
 
 
 def _card_refusal(conversation_id, card_answer):
