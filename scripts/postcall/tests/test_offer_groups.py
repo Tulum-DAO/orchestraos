@@ -31,6 +31,12 @@ class World(effects.Recorder):
     def request_answer(self, external_id):
         return self.answers.get(external_id, ("pending", None))
 
+    def send(self, effect):
+        # approval.py retire takes only a pending card, which then reads as retired.
+        if effect.kind == "retire" and self.request_answer(effect.payload["questionnaire"])[0] == "pending":
+            self.answers[effect.payload["questionnaire"]] = ("retired", None)
+        return super().send(effect)
+
 
 @pytest.fixture(autouse=True)
 def grouping_on(monkeypatch, tmp_path):
@@ -208,13 +214,19 @@ def test_a_failed_pass_offers_nothing_new_and_the_next_sweep_retries(led, world,
     assert [e.kind for e in world.sent].count("offer") == 1
 
 
-def test_a_group_card_is_re_pushed_once_not_once_per_promise(led, world, monkeypatch):
+def test_a_group_card_whose_promises_all_pass_retires_once_and_is_never_re_pushed(led, world, monkeypatch):
+    """gm msg_cfa1b79f: no re-push. Every promise on the card is past its date, so none keeps it out for the
+    others: after one reminder interval the card retires once and its rows drop."""
     FakeCli(monkeypatch, _one_job)
     _process(led, world, RHEA, monkeypatch)
     pipeline.file_register(led, world, now=NOW)
-    for later in (NOW + 86400, NOW + 86400 + 300):         # overdue since Friday: the card comes back
+    for later in (NOW + 86400, NOW + 86400 + 300, NOW + 4 * 86400 + 600, NOW + 4 * 86400 + 900):
         pipeline.file_register(led, world, now=later)
-    assert len([e for e in world.sent if e.kind == "repush"]) == 1
+    assert [e for e in world.sent if e.kind in ("repush", "note")] == []
+    (offer,) = [e for e in world.sent if e.kind == "offer"]
+    assert [e.payload["questionnaire"] for e in world.sent if e.kind == "retire"] == [world.find(offer)]
+    ids = [offer.payload["obligation"], *offer.payload["members"]]
+    assert len(ids) > 1 and {acct.get(i, path=world.register_path)["status"] for i in ids} == {"dropped"}
 
 
 def test_bad_model_output_fails_the_whole_pass_never_one_card_per_row():
@@ -345,10 +357,11 @@ def test_a_later_yes_after_not_now_hands_the_declined_members_too(led, world, mo
     pipeline.apply_register_answers(led, world)
     assert {r["status"] for r in _rows(world)} == {"declined"}
     # The card comes back (a confirmed repush = its next generation) and this time Shaw says Yes.
-    led.plan(effects.Effect(f"repush:{offer.payload['obligation']}:s1", "repush",
-                            {"request": apr, "seq": 1, "title": "t", "obligation": offer.payload["obligation"]}),
-             call_id=None)
-    led.run_pending(world)
+    # (Sent before reminders stopped re-pushing: recorded as out, since no sweep sends one now.)
+    rp = effects.Effect(f"repush:{offer.payload['obligation']}:s1", "repush",
+                        {"request": apr, "seq": 1, "title": "t", "obligation": offer.payload["obligation"]})
+    led.plan(rp, call_id=None)
+    led._set_effect(rp.effect_id, "confirmed", world.send(rp))
     world.answers[apr] = ("resumed", 1)
     pipeline.apply_register_answers(led, world)
     assert {r["status"] for r in _rows(world)} == {"handed"}

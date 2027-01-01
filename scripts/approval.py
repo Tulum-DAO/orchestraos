@@ -303,7 +303,10 @@ def _feed_row(r):
     Options decoded, `menu` through the SAME parser the gateway's /pending-approvals uses (menu_parse, never
     `import watch_gateway`: see the `pending` branch)."""
     from menu_parse import parse_menu
+    import card_job
     import card_link
+    if r.get("kind") == "connect":
+        return _connect_feed_row(r, _feed_row({k: v for k, v in r.items() if k != "kind"}))
     return {"id": r["id"], "from_agent": r["from_agent"], "question": r["question"],
             "op_key": r.get("op_key"),
             "options": json.loads(r["options"]) if isinstance(r.get("options"), str) else r.get("options"),
@@ -322,7 +325,27 @@ def _feed_row(r):
             "evidence": card_link.strip_evidence(r.get("evidence")),
             # The card's one button {url, label} (card_link; additive, None when it has none). A secure form's
             # link is menu.secret.link instead.
-            "link": card_link.row_link(r)}
+            "link": card_link.row_link(r),
+            # The person-job this card belongs to and what was already done for it (card_job, contract now-tray
+            # v1.6; additive, None when it has none).
+            **dict(zip(("job_id", "prep_done"), card_job.row_job(r)))}
+
+
+def _connect_feed_row(r, out):
+    """A Connect card (kind 'connect') on the web feed: never the raw spec (the expected account, the domain, the
+    OAuth client NAME). menu.connect carries connect_card.served() (the masked account) and nothing is tappable; the
+    API serves it only to a client that sends the `connect` capability and a read-only notice to any other
+    (api/src/lib/connectCard.ts), as the gateway does (watch_gateway._connect_row). A row whose spec fails the
+    check is a read-only notice with no link."""
+    import connect_card
+    spec = connect_card.spec_of(r)
+    out["kind"] = "connect"
+    out["options"] = []
+    if spec is None:
+        out["menu"], out["link"] = connect_card.read_only_menu(), None
+    else:
+        out["menu"] = {"connect": connect_card.served(spec), "options": []}
+    return out
 
 
 HISTORY_LIMIT_MAX = 200   # the gateway's /history cap
@@ -703,6 +726,12 @@ def main(argv=None):
                          "page. A URL longer than 60 characters in the question or summary moves here by itself")
     pr.add_argument("--link-label", dest="link_label", default=None, metavar="WORDS",
                     help="the button's words, at most 60 characters (default 'Open link'), e.g. 'Open Google sign-in'")
+    pr.add_argument("--job-id", dest="job_id", default=None, metavar="JOB_ID",
+                    help="the person-job this card belongs to (intake-dev's person brief: job_<id>); served as the "
+                         "card's job_id, so the Now tray folds the card into that person's row")
+    pr.add_argument("--prep-done", dest="prep_done", default=None, metavar="WORDS",
+                    help="what is already done for that job, one line of at most 300 characters (needs --job-id); "
+                         "served as the card's prep_done (the 'already done' block)")
     pr.add_argument("--run-on", dest="run_on", default="approve",
                     help="comma-separated answers that mean RUN (default approve; an option n for a menu card)")
     # Evidence-attached completion brief (spec §3.4 — the anti-"claiming done").
@@ -908,7 +937,13 @@ def main(argv=None):
         # A link is one button on the card; a long URL in the prose is moved into it (card_link.guard_text), so the
         # card's text never shows a URL the phone can neither tap nor copy (operator report 2026-12-31). A reply
         # card's summary opens with the exact text the person signs (--send-payload), so it is left as written.
+        import card_job
         import card_link
+        try:
+            job = card_job.from_args(args.job_id, args.prep_done)
+        except card_job.JobError as e:
+            print(f"[approval] bad job: {e}", file=sys.stderr)
+            return 2
         try:
             link = card_link.from_args(args.link_url, args.link_label)
             texts = {"question": args.question} if args.send_payload else {"question": args.question,
@@ -1070,6 +1105,8 @@ def main(argv=None):
             evidence = {"send": payload}
         if link is not None:                    # served as the row's top-level `link` (card_link)
             evidence = {**(evidence or {}), "link": link}
+        if job:                                 # served as the row's top-level job_id / prep_done (card_job)
+            evidence = {**(evidence or {}), **job}
         report = {}
         rid = store.create(from_agent=args.from_agent, question=args.question,
                            worker_kind=args.worker_kind, op_key=args.op_key,

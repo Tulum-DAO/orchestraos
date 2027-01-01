@@ -16,7 +16,8 @@ const MAX_URL = 4096;
 const MAX_LABEL = 60;
 const DEFAULT_LABEL = 'Open link';
 const LOCAL_HOSTS = new Set(['localhost', '127.0.0.1', '::1']);
-const CONTROL = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u;
+/** Control, invisible format (e.g. a right-to-left override) and line/paragraph separator characters. */
+export const CONTROL = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u;
 const SPACE = /\s/u;
 
 /** {url, label} as stored and served, or null when it is not a link a card may carry. */

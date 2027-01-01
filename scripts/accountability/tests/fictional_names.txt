@@ -1,0 +1,31 @@
+# Invented names for fixtures (the repo is public). A persons test may use only these; add new ones
+# here, never a name taken from the register, the people store or contacts.
+Alex
+Alexander
+Dana
+Danna
+Dee
+Juno
+Kit
+Kitson
+Lomax
+Mark
+Moreau
+Okafor
+Orrin
+Ortiz
+Owner
+Pat
+Patricia
+Petrov
+Quenby
+Quillon
+Reyes
+Reyz
+Ruiz
+Sam
+Sammy
+Samuel
+Tesso
+Tomas
+Vell

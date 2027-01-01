@@ -1,14 +1,12 @@
-"""Old reminders go quiet (gm msg_bc4cb48e, after a reminder card was re-sent seven times).
+"""Finished chases close, new rows still get their first card (gm msg_bc4cb48e; re-sends retired by gm msg_cfa1b79f).
 
-A reminder card is re-sent at most REPUSH_MAX times, and never once its row's by-when is more than
-REPUSH_STALE_AFTER_S past; the row stays open on the register either way. A chase whose same person
-and same work already has a done or delivered row is closed as done instead of re-sent, with an
-attach_log line naming that row. The cap is per card, never a quota: a new row still gets its first
-card. All data is synthetic."""
+A chase whose same person and same work already has a done or delivered row is closed as done at its
+reminder, with an attach_log line naming that row. Going quiet is never a quota: a new row still gets its
+first card. All data is synthetic."""
 import pytest
 
 from accountability import ledger as acct
-from postcall import pipeline
+from postcall import nudge, pipeline
 
 from .test_register_repush import DAY, RepushWorld, _repushes, clock  # noqa: F401
 from .test_register_switch import NOW, _process, _two_items, led, register_mode  # noqa: F401
@@ -24,45 +22,26 @@ def _owed(world):
 
 
 def _carded_owed(led, world, monkeypatch, at=NOW, **call):
-    """The owed row's first overdue reminder is its one card."""
+    """The owed row on a reminder card filed before gm msg_d65b9593 (no reminder card since)."""
+    from .test_register_switch import planted_reminder
     _process(led, world, _two_items(), monkeypatch, **call)
-    pipeline.file_register(led, world, now=at)
+    planted_reminder(led, world, _owed(world)["id"], at=at)
     row = _owed(world)
     assert row["card_id"] and row["status"] == "offered"
     return row
 
 
-def test_a_reminder_card_is_re_sent_at_most_twice_and_its_row_stays_open(led, world, monkeypatch):
-    # Due 12-01, so every sweep here (to 12-14) is inside the 14 days: only the cap stops the third.
-    row = _carded_owed(led, world, monkeypatch, when="2026-11-30T19:00:00Z")
-    for n in range(1, 5):
-        pipeline.file_register(led, world, now=NOW + n * (3 * DAY + 60))
-    assert [e.payload["seq"] for e in _repushes(world, row["id"])] == [1, 2]
-    after = acct.get(row["id"], path=world.register_path)
-    assert after["status"] == "offered" and after["card_id"] == row["card_id"]
-    assert row["id"] in {r["id"] for r in acct.open_obligations(path=world.register_path)}
-
-
-def test_the_cap_never_stops_a_new_row_getting_its_first_card(led, world, monkeypatch):
+def test_a_new_overdue_owed_row_gets_a_nudge_draft_and_never_a_card(led, world, monkeypatch):
     _carded_owed(led, world, monkeypatch)
     for n in range(1, 4):
         pipeline.file_register(led, world, now=NOW + n * (3 * DAY + 60))
     later = NOW + 10 * DAY
-    acct.record(person="Lee Park", what="Lee sends the venue shortlist", direction="owed", source="postcall",
-                source_ref="pocket:c9#1", ts=later - 3 * DAY, by_when="2026-12-10", path=world.register_path)
+    oid = acct.record(person="Lee Park", what="Lee sends the venue shortlist", direction="owed", source="postcall",
+                      source_ref="pocket:c9#1", ts=later - 3 * DAY, by_when="2026-12-10",
+                      path=world.register_path)["id"]
     pipeline.file_register(led, world, now=later)
-    fresh = [e for e in world.sent if e.kind == "remind" and "venue shortlist" in e.payload["question"]]
-    assert len(fresh) == 1
-
-
-def test_no_re_send_once_the_by_when_is_more_than_fourteen_days_past(led, world, monkeypatch):
-    row = _carded_owed(led, world, monkeypatch)
-    due = acct.get(row["id"], path=world.register_path)["by_when"]
-    assert due and due[:10] == "2026-11-25"          # "tomorrow" from the 11-24 call
-    pipeline.file_register(led, world, now=NOW + 3 * DAY + 60)           # 12-05: 10 days past, re-sent
-    pipeline.file_register(led, world, now=NOW + 12 * DAY)               # 12-14: 19 days past, quiet
-    assert [e.payload["seq"] for e in _repushes(world, row["id"])] == [1]
-    assert acct.get(row["id"], path=world.register_path)["status"] == "offered"
+    assert [e for e in world.sent if e.kind == "remind" and e.payload["obligation"] == oid] == []
+    assert nudge.get(acct, world.register_path, oid)["text"]
 
 
 def _finished_twin(world, row, status="delivered"):
@@ -110,8 +89,8 @@ def test_a_finished_row_for_other_work_or_another_person_closes_nothing(led, wor
                            source_ref="msg:lee", ts=1796000000, similar=False, path=world.register_path)["id"]
     acct.mark_done(stranger, path=world.register_path)
     pipeline.file_register(led, world, now=NOW + 3 * DAY + 60)
-    assert [e.payload["seq"] for e in _repushes(world, row["id"])] == [1]
-    assert acct.get(row["id"], path=world.register_path)["status"] == "offered"
+    assert acct.get(row["id"], path=world.register_path)["status"] == "open"      # a tracking line, not done
+    assert [a for a in acct.attach_log(row["id"], path=world.register_path) if a["method"] == "finished_twin"] == []
 
 
 def test_a_row_closed_as_a_twin_never_closes_a_later_one(led, world, monkeypatch):
@@ -126,9 +105,9 @@ def test_a_row_closed_as_a_twin_never_closes_a_later_one(led, world, monkeypatch
     last = row(26, "pocket:c#1", "2026-11-28")        # 11-27: 26 days after the finished one
     pipeline.file_register(led, world, now=NOW)
     assert acct.get(middle, path=world.register_path)["status"] == "done"
-    assert acct.get(last, path=world.register_path)["status"] == "offered"     # its own reminder card
-    assert [e.payload["obligation"] for e in world.sent if e.kind == "remind"
-            and e.payload["obligation"] == last] == [last]
+    assert acct.get(last, path=world.register_path)["status"] == "open"        # its own brief line, no card
+    assert [e for e in world.sent if e.kind == "remind"] == []
+    assert nudge.get(acct, world.register_path, last)["text"]
 
 
 def test_a_by_when_that_is_not_a_real_date_never_stops_the_sweep(led, world, monkeypatch):
@@ -136,4 +115,5 @@ def test_a_by_when_that_is_not_a_real_date_never_stops_the_sweep(led, world, mon
     row = _carded_owed(led, world, monkeypatch)
     acct._set(row["id"], world.register_path, by_when="2026-11-31 10:00")
     pipeline.file_register(led, world, now=NOW + 3 * DAY + 60)
-    assert [e.payload["seq"] for e in _repushes(world, row["id"])] == [1]
+    assert _repushes(world) == []
+    assert acct.get(row["id"], path=world.register_path)["status"] == "open"

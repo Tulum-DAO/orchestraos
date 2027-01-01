@@ -184,12 +184,29 @@ def _widen_direction(con: sqlite3.Connection) -> None:
 
 # --------------------------------------------------------------------------- matching
 
-def person_key(name: str) -> str:
+def raw_key(name: str) -> str:
+    """The spelling's own key, before the person spine (persons.person_alias) is consulted."""
     s = (name or "").strip().lower()
     digits = re.sub(r"\D", "", s)
     if digits and len(digits) >= 7 and not re.search(r"[a-z]", s):
         return digits[-10:]  # a phone number: compare the national part
     return re.sub(r"\s+", " ", re.sub(r"[^a-z0-9 ]", " ", s)).strip()
+
+
+def person_key(name: str, path: Optional[str] = None) -> str:
+    """The canonical key: a known alias ("Dana", "Dana Reyz") maps to its person ("dana reyes"), by the
+    aliases of the register at `path` (default: the live one)."""
+    k = raw_key(name)
+    try:
+        from . import persons
+    except ImportError:  # run as a script
+        import persons  # type: ignore
+    return persons.alias_map(path).get(k, k)
+
+
+def _con_path(con: sqlite3.Connection) -> Optional[str]:
+    r = con.execute("PRAGMA database_list").fetchone()
+    return (r[2] if r else None) or None
 
 
 def _same_person(a: str, b: str) -> bool:
@@ -252,12 +269,13 @@ def _can_absorb(con: sqlite3.Connection, r: Any, ts: Optional[int]) -> bool:
 def find_match(con: sqlite3.Connection, person: str, what: str,
                direction: str = "promised", ts: Optional[int] = None,
                exclude: Optional[str] = None) -> Optional[Dict[str, Any]]:
-    pk = person_key(person)
+    pk = person_key(person, _con_path(con))
+    own = raw_key(person)   # a row put back under its own spelling (persons.undo) while the alias stays live
     best, best_score = None, 0.0
     sts = MATCHABLE_STATUSES + FINISHED_STATUSES
     marks = ",".join("?" * len(sts))
     for r in con.execute(f"SELECT * FROM obligations WHERE status IN ({marks})", sts):
-        if r["id"] == exclude or not _same_person(pk, r["person_key"]) \
+        if r["id"] == exclude or not (_same_person(pk, r["person_key"]) or _same_person(own, r["person_key"])) \
                 or not _same_side(direction, r["direction"]) or not _can_absorb(con, r, ts):
             continue
         s = similarity(what, r["what"])
@@ -268,24 +286,24 @@ def find_match(con: sqlite3.Connection, person: str, what: str,
 
 # --------------------------------------------------------------------------- writes
 
-def _named_person(name: str) -> bool:
+def _named_person(name: str, path: Optional[str] = None) -> bool:
     """A real counterpart: not blank, and not the neutral placeholder."""
     s = (name or "").strip()
-    return bool(s) and person_key(s) != person_key(UNKNOWN_PERSON)
+    return bool(s) and person_key(s, path) != person_key(UNKNOWN_PERSON, path)
 
 
-def _take_person(stored: str, sighted: str, replace_person: bool) -> bool:
+def _take_person(stored: str, sighted: str, replace_person: bool, path: Optional[str] = None) -> bool:
     """The placeholder yields to a real name. A real name changes only when the caller
     says this sighting is the authority for the counterpart."""
-    if not _named_person(sighted) or person_key(stored or "") == person_key(sighted):
+    if not _named_person(sighted, path) or person_key(stored or "", path) == person_key(sighted, path):
         return False
-    if person_key(stored or "") == person_key(UNKNOWN_PERSON):
+    if person_key(stored or "", path) == person_key(UNKNOWN_PERSON, path):
         return True
     return bool(replace_person)
 
 
-def _new_id(person: str, what: str, source_ref: str) -> str:
-    h = hashlib.sha256(f"{person_key(person)}|{_norm_what(what)}|{source_ref}".encode()).hexdigest()
+def _new_id(person: str, what: str, source_ref: str, path: Optional[str] = None) -> str:
+    h = hashlib.sha256(f"{person_key(person, path)}|{_norm_what(what)}|{source_ref}".encode()).hexdigest()
     return "obl_" + h[:12]
 
 
@@ -335,12 +353,12 @@ def record(*, person: str, what: str, direction: str, source: str, source_ref: s
             if target is not None and target["status"] in FINISHED_STATUSES:
                 method = "follow_up"   # never extends the finished row's window (_last_seen)
             if target is None:
-                oid = _new_id(person, what, source_ref)
+                oid = _new_id(person, what, source_ref, path)
                 con.execute(
                     "INSERT INTO obligations (id, person, person_key, what, direction, kind, by_when,"
                     " owning_agent, offer, status, event, created_at, updated_at)"
                     " VALUES (?,?,?,?,?,?,?,?,?, 'open', ?, ?, ?)",
-                    (oid, person, person_key(person), what, direction, kind, by_when,
+                    (oid, person, person_key(person, path), what, direction, kind, by_when,
                      owning_agent if offer else None, offer or None, 1 if event else 0, now, now))
                 attached = False
             else:
@@ -348,9 +366,9 @@ def record(*, person: str, what: str, direction: str, source: str, source_ref: s
                 # Fill gaps only; an existing card's offer is never rewritten.
                 # The placeholder takes a real name. Another source never replaces one.
                 sets, vals = ["updated_at=?"], [now]
-                if _take_person(target.get("person") or "", person, replace_person):
+                if _take_person(target.get("person") or "", person, replace_person, path):
                     sets += ["person=?", "person_key=?"]
-                    vals += [person, person_key(person)]
+                    vals += [person, person_key(person, path)]
                 if not target.get("by_when") and by_when:
                     sets.append("by_when=?"); vals.append(by_when)
                 # A later sighting can be the first time the row has a deadline. Flag it then.

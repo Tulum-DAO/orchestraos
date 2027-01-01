@@ -101,6 +101,12 @@ ROUTE_SCOPES: dict[tuple[str, str], str | None] = {
     ("POST", "/pair/exchange"): _PUBLIC,      # the caller has no token; that is what it wants
 
     ("GET", "/health"): _PUBLIC,              # liveness for the launcher/watchdog
+    # One-button Connect (contract/notes/connect.md). A browser on its way to or back from the provider carries no
+    # bearer, so these two are public IN THE ROUTE SENSE only: GET start takes a single-use launch token (or, with
+    # ?card=, the owner's Tailscale identity through Serve), the callback the single-use state plus the binding
+    # cookie. Both refuse any request that came through Tailscale Funnel.
+    ("GET", "/connect/{provider}/start"): _PUBLIC,
+    ("GET", "/connect/{provider}/callback"): _PUBLIC,
 
     # --- read ------------------------------------------------------------------------
     ("GET", "/gateway/capabilities"): "read",
@@ -108,6 +114,7 @@ ROUTE_SCOPES: dict[tuple[str, str], str | None] = {
     ("GET", "/pending-approvals"): "read",
     ("GET", "/history"): "read",
     ("GET", "/approvals/{id}"): "read",
+    ("GET", "/connect/episodes/{id}"): "read",          # a Connect episode's outcome: no secret in it
     ("GET", "/agents"): "read",
     ("GET", "/agent-model"): "read",
     # The seat's subagent tree and one subagent's own log: read, like /agents and /transcript.
@@ -137,6 +144,11 @@ ROUTE_SCOPES: dict[tuple[str, str], str | None] = {
     ("POST", "/away/look"): "read",
     ("GET", "/away/tray/person/{person_id}"): "read",
     ("GET", "/away/tray/backlog"): "read",
+    # Person briefs (contract now-tray v1.6; intake-dev's accountability.briefs): reading one is read, as the tray is.
+    # POST .../seen is a self-report like POST /away/look: it stamps that the person opened the brief (last_seen) and
+    # refreshes that one brief, nothing else.
+    ("GET", "/brief/{person_key}"): "read",
+    ("POST", "/brief/{person_key}/seen"): "read",
     # An act (done / dismiss / snooze / less_like_this / accept_offer) is `read`, like POST /attention/seen: it
     # changes only what the person's own tray shows (on all his devices, which is the point), answers no card (card
     # answers stay on /approval-answers under `approve`) and touches no agent. The one act that will start an agent's
@@ -201,6 +213,9 @@ ROUTE_SCOPES: dict[tuple[str, str], str | None] = {
     # A secure form's values, typed in the app. `approve` gets a caller here; the handler then lets only an
     # OPERATOR device through (the fleet bearer, or a device holding owner or admin), never a service token.
     ("POST", "/secret-submit"): "approve",
+    # Connect: mint a single-use launch for a connect card. `approve` gets a caller here; the handler then lets
+    # only an OPERATOR device through, the same rule as /secret-submit (_is_operator_device).
+    ("POST", "/connect/{provider}/start"): "approve",
     ("PUT", "/questionnaires/{id}/draft"): "approve",
     ("POST", "/questionnaires/{id}/submit"): "approve",
     ("POST", "/questionnaires/{id}/discard"): "approve",
@@ -1388,6 +1403,13 @@ def _card_link(r):
     return card_link.row_link(r)
 
 
+def _card_job(r):
+    """A card's (job_id, prep_done): its evidence.job_id / evidence.prep_done checked again (card_job.row_job), each
+    None when absent or malformed (contract now-tray v1.6: the person-job a card belongs to, and what is done)."""
+    import card_job
+    return card_job.row_job(r)
+
+
 def _secret_detail_echo(row):
     """A secure form opened by id (a push tap) on an app that cannot answer it: the question with nothing to press
     and no form spec, like the multi-part read-only echo (_failsafe_unhydrated_multipart)."""
@@ -1441,7 +1463,41 @@ def gate_menu_rows_for_client(rows, request):
     """
     capable = _client_hydrates_multipart(request)
     signs_in = request is not None and "claude_auth" in _client_capabilities(request)
-    return [_claude_auth_row(_failsafe_unhydrated_multipart(r, capable), signs_in) for r in rows]
+    connects = _client_connects(request)
+    return [_connect_row(_claude_auth_row(_failsafe_unhydrated_multipart(r, capable), signs_in), connects)
+            for r in rows]
+
+
+def _client_connects(request):
+    """True iff the client runs One-button Connect (token 'connect'): it draws menu.connect and, on a tap, calls
+    POST /connect/<provider>/start and opens the launch in the system auth session. Older clients never send it."""
+    return request is not None and "connect" in _client_capabilities(request)
+
+
+def _connect_row(row, capable):
+    """A Connect card (kind 'connect'), mirroring the secure form's gate: menu.connect (connect_card.SERVED_KEYS only,
+    rebuilt from the checked spec: never the expected account or the client) and the link with kind connect for a
+    client that sends the `connect` capability; for any other client a read-only notice whose one button is the
+    plain ?card= start (link {url, label}, no kind), which works from a browser on the tailnet signed in as the
+    owner. Nothing to tap either way: the card closes itself once connected. Other rows pass through untouched."""
+    if not isinstance(row, dict) or row.get("kind") != "connect":
+        return row
+    import connect_card as CC
+    spec = CC.spec_of(row)
+    out = dict(row)
+    out["options"] = []
+    link = row.get("link") if isinstance(row.get("link"), dict) else None
+    if capable and spec is not None:
+        out["menu"] = {"connect": CC.served(spec), "options": []}
+    else:
+        out["menu"] = CC.read_only_menu()
+        if link is not None:
+            link = {"url": link.get("url"), "label": link.get("label")}
+    if spec is None:
+        link = None                      # a hand-written row that fails the spec check starts nothing
+    if "link" in row or link is not None:
+        out["link"] = link
+    return out
 
 
 #: The keys a sign-in card (kind 'claude_auth') is served with; rebuilt from this list, never the stored blob.
@@ -1530,6 +1586,9 @@ def _pending_rows(request):
             # The card's one button {url, label} (card_link), only on a card that has one: this list stays
             # byte-identical for every other row (test_attention_compat). Absent = null = no link.
             **({"link": lk} if (lk := _card_link(r)) else {}),
+            # The person-job it belongs to and what is already done (card_job, contract now-tray v1.6), each only on
+            # a card that has it: every other row stays byte-identical (test_attention_compat).
+            **{k: v for k, v in zip(("job_id", "prep_done"), _card_job(r)) if v is not None},
             "priority_score": _priority_score(r)} for r in rows]
     # §4.1: pending questionnaires ride the SAME queue as additive pseudo-rows
     # (kind='questionnaire'). Old clients ignore the unknown kind.
@@ -1758,6 +1817,11 @@ def apply_answer(store, rid, answer, *, text=None, option_n=None,
     if _r0 is not None and _r0.get("kind") == "claude_auth":
         return {"ok": False, "status": 423, "error": "Sign in to Claude from the card's Start button or the dashboard: "
                 "this card closes itself once you are signed in.", "id": rid}
+    # A Connect card closes itself once the provider's token is stored (secret_store.store_connected), never on a
+    # tap: an Approve would only hide the card with nothing connected. 423, never 409 (409 reads "already answered").
+    if _r0 is not None and _r0.get("kind") == "connect":
+        return {"ok": False, "status": 423, "error": "Connect from the card's Connect button: this card closes itself "
+                "once the account is connected.", "id": rid}
     if _r0 is not None and answer in ("done", "cant", "snooze"):
         return {"ok": False, "status": 400,
                 "error": "done|cant|snooze are human_task-only verbs", "id": rid}
@@ -2290,6 +2354,9 @@ _OPERATOR_SCOPES = ("*", "owner", "admin")
 
 
 def _is_operator_device(request) -> bool:
+    """THE rule for acting as the operator with a secret: POST /secret-submit (typing a value) and POST
+    /connect/<provider>/start (starting a sign-in that stores a token) both take it, and only it: the fleet bearer or
+    a device holding owner or admin. A service token holding `approve` is refused by both."""
     _, principal = _resolved_principal(request)
     scopes = (principal or {}).get("scopes") or ()
     return any(s in scopes for s in _OPERATOR_SCOPES)
@@ -2650,6 +2717,207 @@ async def handle_secret_submit(request):
     return _json(_secret_public_body(card_id, status, verdict), status=status)
 
 
+# ---------------------------------------------------------------------------
+# One-button Connect (contract/notes/connect.md; the logic is scripts/connect_flow.py, the episodes
+# scripts/connect_store.py). These handlers only check the transport, run the flow off the loop and shape the
+# response. Every /connect/* route refuses a request that came through Tailscale Funnel (the callback is
+# tailnet-only). No code, state, token, verifier or nonce reaches a log line: the one line per request names the
+# route, the provider and the result code. The access log's copy of the query string is redacted (below).
+# ---------------------------------------------------------------------------
+
+CONNECT_BODY_MAX_BYTES = 4096
+_CONNECT_LOOPBACK = ("127.0.0.1", "::1", "::ffff:127.0.0.1")
+#: The two unauthenticated routes (GET start, the callback) each answer at most this many requests per minute per
+#: tailnet login, in this process, before any store work: a real sign-in makes one of each. Over it: a 429 page,
+#: nothing read. The bucket is keyed by the Tailscale-User-Login that Serve sets (a client's own copy is dropped),
+#: so one peer hammering a route cannot lock the owner out; requests without a login (tagged devices) share one
+#: bucket. The header is trusted only from loopback (as _connect_owner does); a direct caller, possible when the
+#: gateway host is set off loopback, is keyed by its address and cannot claim a login. At most CONNECT_RATE_KEYS buckets are kept (the stalest goes first), so memory stays bounded.
+CONNECT_RATE_PER_MIN = 60
+CONNECT_RATE_KEYS = 256
+_connect_rate: dict = {}
+
+
+def _connect_rate_ok(route: str, request=None) -> bool:
+    import time as _t
+    from collections import deque
+    now = _t.monotonic()
+    who = ""
+    if request is not None:
+        remote = str(getattr(request, "remote", "") or "")
+        if remote in _CONNECT_LOOPBACK:                    # through Serve: the login header is Serve's, not the client's
+            who = "login:" + (request.headers.get("Tailscale-User-Login") or "").strip().lower()[:256]
+        else:                                              # a direct caller (host set off loopback): its address only
+            who = "addr:" + remote[:64]
+    key = (route, who)
+    q = _connect_rate.get(key)
+    if q is None:
+        if len(_connect_rate) >= CONNECT_RATE_KEYS:
+            stalest = min(_connect_rate, key=lambda k: _connect_rate[k][-1] if _connect_rate[k] else 0.0)
+            _connect_rate.pop(stalest, None)
+        q = _connect_rate[key] = deque()
+    while q and now - q[0] > 60:
+        q.popleft()
+    if len(q) >= CONNECT_RATE_PER_MIN:
+        return False
+    q.append(now)
+    return True
+
+
+def _connect_funnel(request) -> bool:
+    return bool(request.headers.get("Tailscale-Funnel-Request"))
+
+
+def _connect_log(route, provider, result):
+    log.info(f"[connect] {route} provider={provider} result={result}")
+
+
+def _connect_response(out):
+    """aiohttp response for a connect_flow.Outcome: no-store, no referrer, and for a page a CSP with no source but
+    its own inline style and (only when it posts to the dashboard) one nonce'd script."""
+    from aiohttp import web
+    import connect_store as CS
+    if out.kind == "json":
+        resp = web.json_response(out.body, status=out.status)
+    elif out.kind == "redirect":
+        resp = web.Response(status=out.status)
+        resp.headers["Location"] = out.location
+    else:
+        resp = web.Response(status=out.status, text=out.html or "", content_type="text/html", charset="utf-8")
+        resp.headers["Content-Security-Policy"] = (
+            "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; "
+            "frame-ancestors 'none'" + (f"; script-src 'nonce-{out.csp_nonce}'" if out.csp_nonce else ""))
+    resp.headers["Cache-Control"] = "no-store"
+    resp.headers["Referrer-Policy"] = "no-referrer"
+    resp.headers["X-Content-Type-Options"] = "nosniff"
+    if out.cookie:
+        resp.set_cookie(CS.COOKIE_NAME, out.cookie, max_age=CS.EPISODE_TTL_S, path="/", secure=True,
+                        httponly=True, samesite="Lax")
+    elif out.clear_cookie:
+        resp.del_cookie(CS.COOKIE_NAME, path="/", secure=True, httponly=True, samesite="Lax")
+    return resp
+
+
+def _connect_owner(request):
+    """The owner's Tailscale login for the ?card= start, or None. Only a request that came through Tailscale Serve
+    counts: it arrives from loopback, and Serve sets Tailscale-User-Login (and drops a copy the client sent)."""
+    import connect_flow as CF
+    if str(getattr(request, "remote", "") or "") not in _CONNECT_LOOPBACK:
+        return None
+    login = (request.headers.get("Tailscale-User-Login") or "").strip().lower()
+    return login if login and login in CF.owner_logins() else None
+
+
+async def handle_connect_start_post(request):
+    import asyncio
+    import connect_flow as CF
+    provider = request.match_info.get("provider", "")
+    if _connect_funnel(request):
+        _connect_log("start", provider, "funnel")
+        return _json({"ok": False, "error": "not found"}, status=404)
+    if not _authorized(request):
+        return _json({"ok": False, "error": "unauthorized"}, status=401)
+    if not _is_operator_device(request):           # the /secret-submit rule, before the body is read
+        _connect_log("start", provider, "not_admin")
+        return _json({"ok": False, "error": "not_admin"}, status=403)
+    try:
+        raw = await _read_body_capped(request, CONNECT_BODY_MAX_BYTES)
+        body = json.loads((raw or b"").decode("utf-8")) if raw is not None else None
+    except Exception:  # noqa: BLE001 — a fixed code, never the parser's text
+        body = None
+    if not isinstance(body, dict):
+        return _json({"ok": False, "error": "bad_body"}, status=400)
+    client = body.get("client") if body.get("client") in ("app", "web") else "app"
+    _, principal = _resolved_principal(request)
+    device = _answer_device(request) or str((principal or {}).get("id") or "?")
+    out = await asyncio.get_event_loop().run_in_executor(
+        None, lambda: CF.start(body.get("card"), provider, device, client))
+    _connect_log("start", provider, out.body.get("error") or "minted")
+    return _connect_response(out)
+
+
+async def handle_connect_start_get(request):
+    import asyncio
+    import connect_flow as CF
+    provider = request.match_info.get("provider", "")
+    if _connect_funnel(request):
+        _connect_log("launch", provider, "funnel")
+        return _connect_response(CF.page(404, "Not found", "Connect is not served here."))
+    if not _connect_rate_ok("start", request):
+        _connect_log("launch", provider, "rate_limited")
+        return _connect_response(CF.page(429, "Connect did not start", "Too many tries: wait a minute."))
+    t, card = request.query.get("t"), request.query.get("card")
+    if (t is None) == (card is None):
+        _connect_log("launch", provider, "bad_request")
+        return _connect_response(CF.page(400, "Connect did not start", "Open Connect from its card."))
+    if t is not None:
+        out = await asyncio.get_event_loop().run_in_executor(None, CF.launch, t, provider)
+        _connect_log("launch", provider, out.status)
+        return _connect_response(out)
+    owner = _connect_owner(request)
+    if owner is None:
+        _connect_log("card-start", provider, "not_owner")
+        return _connect_response(CF.page(403, "Connect did not start",
+                                         "Open this link on a device on your tailnet, signed in as the owner."))
+    out = await asyncio.get_event_loop().run_in_executor(
+        None, lambda: CF.start_by_card(card, provider, "tailnet:owner"))
+    _connect_log("card-start", provider, out.status)
+    return _connect_response(out)
+
+
+async def handle_connect_callback(request):
+    import asyncio
+    import connect_flow as CF
+    import connect_store as CS
+    provider = request.match_info.get("provider", "")
+    if _connect_funnel(request):
+        _connect_log("callback", provider, "funnel")
+        return _connect_response(CF.page(404, "Not found", "Connect is not served here."))
+    if not _connect_rate_ok("callback", request):
+        _connect_log("callback", provider, "rate_limited")
+        return _connect_response(CF.page(429, "Connect did not finish", "Too many tries: wait a minute."))
+    query = {k: request.query.get(k) for k in ("code", "state", "error")}
+    cookie = request.cookies.get(CS.COOKIE_NAME)
+    out = await asyncio.get_event_loop().run_in_executor(None, CF.callback, provider, query, cookie)
+    _connect_log("callback", provider, out.status)
+    return _connect_response(out)
+
+
+async def handle_connect_episode(request):
+    import asyncio
+    import connect_flow as CF
+    if _connect_funnel(request):
+        return _json({"ok": False, "error": "not found"}, status=404)
+    if not _authorized(request):
+        return _json({"ok": False, "error": "unauthorized"}, status=401)
+    out = await asyncio.get_event_loop().run_in_executor(None, CF.status, request.match_info.get("id", ""))
+    return _connect_response(out)
+
+
+class _ConnectQueryRedactor(logging.Filter):
+    """The access log prints each request line. On /connect/ it would carry a launch token, a state or a code, so
+    everything after the '?' of a /connect/ path is replaced before the record is emitted."""
+    _RE = re.compile(r"(/connect/[^\s?\"]*)\?[^\s\"]*")
+
+    def filter(self, record):
+        try:
+            msg = record.getMessage()
+            if "/connect/" in msg:
+                record.msg, record.args = self._RE.sub(r"\1?[redacted]", msg), ()
+            fl = getattr(record, "first_request_line", None)
+            if isinstance(fl, str) and "/connect/" in fl:
+                record.first_request_line = self._RE.sub(r"\1?[redacted]", fl)
+        except Exception:  # noqa: BLE001 — a filter never drops a record
+            pass
+        return True
+
+
+def _install_connect_log_redaction():
+    lg = logging.getLogger("aiohttp.access")
+    if not any(isinstance(f, _ConnectQueryRedactor) for f in lg.filters):
+        lg.addFilter(_ConnectQueryRedactor())
+
+
 async def handle_answer(request):
     if not _authorized(request):
         return _json({"ok": False, "error": "unauthorized"}, status=401)
@@ -2753,6 +3021,7 @@ async def handle_history(request):
             "reversibility": r.get("reversibility"), "feature": r.get("feature"),
             "kind": r.get("kind"), "evidence": _evidence(r),
             "link": _card_link(r),
+            **dict(zip(("job_id", "prep_done"), _card_job(r))),     # null when absent (card_job, now-tray v1.6)
             # §6.1 human_task feed export (additive; None on legacy/unarmed rows).
             "block_task": r.get("block_task"), "blocks_what": r.get("blocks_what"),
             "snoozed_until": r.get("snoozed_until"),
@@ -2839,6 +3108,7 @@ async def handle_approval_detail(request):
     row["answer_quote"] = voice_quote(row)
     row["reopened_from_surface"] = reopened_from_surface(row)
     row["link"] = _card_link(row)
+    row["job_id"], row["prep_done"] = _card_job(row)                 # null when absent (card_job, now-tray v1.6)
     row["evidence"] = _evidence(row)
     secret_menu = _secret_menu(row) if row.get("kind") == "secret_form" else None   # from the stored JSON
     row["menu"] = _menu(row)
@@ -5510,10 +5780,25 @@ def _tray_build(agent=None, *, write=True, replies_fn=None, pending=None, agents
     tz, label = _tray_tz()
     tray = AW.tray(ORCH_DIR, (_agents_cache["data"] or []) if agents is None else agents, pending, scan=_away_scan,
                    agent=agent, replies_fn=replies_fn, tz=tz, tz_label=label, write=write, gate_holds=gate_holds,
-                   hold_state_fn=hold_state_fn, card_reads=card_reads)
+                   hold_state_fn=hold_state_fn, card_reads=card_reads, briefs=_tray_briefs())
     if agent is None:
         _tray_fp_note(tray)
     return tray
+
+
+def _tray_briefs():
+    """intake-dev's accountability.briefs (person briefs, contract v1.6), imported lazily, or None: not installed yet,
+    failing to import, missing ranked/get/seen, or ORCHESTRA_TRAY_BRIEFS=0 (scripts/conftest.py sets it, so no test
+    reads the live register: a test that wants briefs hands in its own). None is the v1.5 tray exactly (no person
+    rows, no job-card fold) and GET /brief answers 404."""
+    if os.environ.get("ORCHESTRA_TRAY_BRIEFS", "1") == "0":
+        return None
+    try:
+        # `accountability.*`, as the modules import each other (scripts/ is on sys.path): one module copy, not two
+        from accountability import briefs
+    except Exception:  # noqa: BLE001 -- absent (main before PR #1024) or broken: the v1.5 tray
+        return None
+    return briefs if all(callable(getattr(briefs, n, None)) for n in ("ranked", "get", "seen")) else None
 
 
 def _tray_fp_background() -> bool:
@@ -5682,7 +5967,7 @@ def _tray_item_ids(expand=None):
     gate_holds, hold_state_fn = _sup_hold_states()
     return AW.item_ids(ORCH_DIR, _agents_cache["data"] or [], store.pending_to_notify(), scan=_away_scan,
                        replies_fn=_tray_replies_fn(None, AWAY_REPLIES_PEEK_S), tz=_tray_tz()[0],
-                       gate_holds=gate_holds, hold_state_fn=hold_state_fn, expand=expand)
+                       gate_holds=gate_holds, hold_state_fn=hold_state_fn, expand=expand, briefs=_tray_briefs())
 
 
 async def handle_away_tray_person(request):
@@ -5704,7 +5989,8 @@ async def handle_away_tray_person(request):
         tz, label = _tray_tz()
         return AW.person_items(ORCH_DIR, agents, store.pending_to_notify(), pid, scan=_away_scan,
                                replies_fn=_tray_replies_fn(_time.monotonic() + AWAY_REPLIES_BUDGET_S),
-                               tz=tz, tz_label=label, gate_holds=gate_holds, hold_state_fn=hold_state_fn)
+                               tz=tz, tz_label=label, gate_holds=gate_holds, hold_state_fn=hold_state_fn,
+                               briefs=_tray_briefs())
     items = await asyncio.get_event_loop().run_in_executor(None, _build)
     return _json({"ok": True, "person_id": pid, "count": len(items), "items": items})
 
@@ -5723,6 +6009,53 @@ async def handle_away_tray_backlog(request):
     if offset < 0 or not 1 <= limit <= 50:
         return _json({"ok": False, "error": "offset must be >= 0 and limit 1..50"}, status=400)
     return _json({"ok": True, **AW.backlog_page(offset, limit)})
+
+
+# ── Person briefs (contract now-tray v1.6; intake-dev's accountability.briefs, schema locked msg_424a0bab) ──────────
+# GET /brief/<person_key>: the person's brief, read-only (briefs.get resolves any spelling of the key, an alias or the
+# tray's "-" form included). POST /brief/<person_key>/seen: the client sends it when the brief is actually OPENED
+# (never on a prefetch): briefs.seen stamps last_seen_by_shaw_at, refreshes that one person and returns the brief.
+# Same auth and scope as the tray (read). With no briefs module (main before PR #1024, or one that fails): 404.
+
+#: Any spelling of a person: letters (any script), digits, spaces and a few name marks; never a slash or a control.
+_BRIEF_KEY_RE = re.compile(r"[^\W_][\w .'@+,-]{0,127}")
+
+
+async def _brief_call(request, method):
+    import asyncio
+    if not _authorized(request):
+        return _json({"ok": False, "error": "unauthorized"}, status=401)
+    key = request.match_info.get("person_key") or ""
+    if not _BRIEF_KEY_RE.fullmatch(key):
+        return _json({"ok": False, "error": "person_key must be a person's name or key"}, status=400)
+    briefs = _tray_briefs()
+    if briefs is None:
+        return _json({"ok": False, "error": "person briefs are not available"}, status=404)
+
+    def _call():
+        return getattr(briefs, method)(key)
+    try:
+        brief = await asyncio.get_event_loop().run_in_executor(None, _call)
+    except Exception as e:  # noqa: BLE001 -- the register failing is "not available", never a 500
+        log.warning(f"brief {method}: {type(e).__name__}: {e}")
+        return _json({"ok": False, "error": "person briefs are not available"}, status=404)
+    if not isinstance(brief, dict):
+        return _json({"ok": False, "error": "no brief for that person"}, status=404)
+    if method == "seen":
+        import away as AW
+        AW.ranked_cache_clear()     # a refreshed brief can change its person row's headline: the next build reads it
+        _tray_fp_stale()
+    return _json({"ok": True, **brief})
+
+
+async def handle_brief(request):
+    """GET /brief/<person_key> -> {ok, ...brief}; 404 {ok: false, error} when there is none or no briefs module."""
+    return await _brief_call(request, "get")
+
+
+async def handle_brief_seen(request):
+    """POST /brief/<person_key>/seen -> {ok, ...brief} with last_seen_by_shaw_at stamped; 404 as GET."""
+    return await _brief_call(request, "seen")
 
 
 # ---------------------------------------------------------------------------
@@ -15862,6 +16195,9 @@ async def handle_gateway_capabilities(request):
     # route, so it fetches only when this is advertised, else renders a chip.
     # voice_reopen: POST /approvals/{id}/reopen exists (reopen a card the register peer answered by voice).
     body["features"] = ["menu_submit", "push", "upload_fetch", "voice_reopen", "claude_auth"]
+    # connect: /connect/* exists, and connect cards are served (menu.connect) to a client that sends
+    # X-Client-Capabilities: connect (contract/notes/connect.md).
+    body["features"].append("connect")
     # secret_submit: POST /secret-submit exists, and /pending-approvals serves secure forms to a client that sends
     # X-Client-Capabilities: secret_form.
     body["features"].append("secret_submit")
@@ -17256,6 +17592,12 @@ def build_app():
     app.router.add_get("/pending-approvals", handle_pending)
     app.router.add_post("/approval-answers", handle_answer)
     app.router.add_post("/secret-submit", handle_secret_submit)
+    # One-button Connect. The episodes route first: /connect/episodes/... is never a provider.
+    _install_connect_log_redaction()
+    app.router.add_get("/connect/episodes/{id}", handle_connect_episode, allow_head=False)
+    app.router.add_post("/connect/{provider}/start", handle_connect_start_post)
+    app.router.add_get("/connect/{provider}/start", handle_connect_start_get, allow_head=False)
+    app.router.add_get("/connect/{provider}/callback", handle_connect_callback, allow_head=False)
     app.router.add_get("/history", handle_history)
     app.router.add_get("/approvals/{id}", handle_approval_detail)
     app.router.add_get("/attention", handle_attention)
@@ -17305,6 +17647,8 @@ def build_app():
     app.router.add_post("/away/tray/act", handle_away_tray_act)
     app.router.add_get("/away/tray/person/{person_id}", handle_away_tray_person)
     app.router.add_get("/away/tray/backlog", handle_away_tray_backlog)
+    app.router.add_get("/brief/{person_key}", handle_brief)
+    app.router.add_post("/brief/{person_key}/seen", handle_brief_seen)
     app.router.add_get("/voice-memory", handle_voice_memory)
     app.router.add_post("/agent-message", handle_agent_message)
     app.router.add_post("/agent-send-now", handle_agent_send_now)

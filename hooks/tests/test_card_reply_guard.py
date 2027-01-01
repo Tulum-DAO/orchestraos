@@ -123,10 +123,10 @@ def test_a_declined_block_snoozes_the_session(tmp_path):
     p = {"session_id": "s1", "last_assistant_message": reply, "transcript_path": _transcript(tmp_path, "hi", reply)}
     assert m.run(p, env=env, now=1000)                                           # blocked once
     # the CLI writes the block's reason as the next user row: the answering reply's opener is the feedback
-    answer = {"session_id": "s1", "stop_hook_active": True, "last_assistant_message": reply,
-              "transcript_path": _transcript(tmp_path, "Stop hook feedback:\n[CARD-ID] Name the card", reply,
+    answer = {"session_id": "s1", "stop_hook_active": True, "last_assistant_message": "⤷ quiet",
+              "transcript_path": _transcript(tmp_path, "Stop hook feedback:\n[CARD-ID] Name the card", "⤷ quiet",
                                              name="answer.jsonl")}
-    assert m.run(answer, env=env, now=1010) is None                              # re-sent unchanged: meant no card
+    assert m.run(answer, env=env, now=1010) is None                              # ⤷ quiet alone: meant no card
     assert m.run(p, env=env, now=1100) is None                                   # snoozed
     assert m.run(p, env=env, now=1000 + 10 + m.SNOOZE_S + 1)                     # snooze over
 
@@ -272,3 +272,66 @@ def test_an_interrupted_block_is_settled_by_the_next_ordinary_turn(tmp_path):
     assert m.run(dict(p, last_assistant_message="Tests pass."), env=env, now=1020) is None
     assert m.run(dict(p, stop_hook_active=True, last_assistant_message="Mail read."), env=env, now=1030) is None
     assert m.run(p, env=env, now=1100)                       # the mail digest's block did not snooze the guard
+
+
+# ---- the block never asks for the reply again (gm msg_d69b9a96: Shaw saw an answer rendered twice) -------------
+
+def test_the_block_never_asks_to_re_send_the_reply(tmp_path):
+    out = _run(tmp_path, "Your card is still waiting.")
+    reason = out["reason"]
+    assert "re-send it unchanged" not in reason and "Re-send the reply" not in reason
+    assert "NEVER re-send" in reason and "already on screen" in reason
+    assert "`⤷ quiet` alone" in reason and "ONE short line" in reason
+
+
+def test_a_short_id_block_never_asks_to_re_send_the_reply(tmp_path):
+    reason = _run(tmp_path, "That's apr_1a2b3c4d, still open.")["reason"]
+    assert "NEVER re-send" in reason and "re-send it unchanged" not in reason
+
+
+def test_the_quiet_answer_to_a_block_renders_nothing_new(tmp_path):
+    """The declining answer is the quiet marker alone: the guard lets it through (no second block, no second
+    bubble) and snoozes the session."""
+    d = _data(tmp_path)
+    m = _mod()
+    env = _env(d, tmp_path)
+    reply = "Your card is still waiting."
+    p = {"session_id": "s1", "last_assistant_message": reply, "transcript_path": _transcript(tmp_path, "hi", reply)}
+    assert m.run(p, env=env, now=1000)
+    quiet = dict(p, stop_hook_active=True, last_assistant_message="⤷ quiet")
+    assert m.run(quiet, env=env, now=1005) is None
+    assert m.run(p, env=env, now=1100) is None                                   # snoozed
+
+
+# ---- the Now tray's words for cards are not one decision (the tripwire's false positives) -------------------
+
+import pytest  # noqa: E402
+
+
+@pytest.mark.parametrize("reply", [
+    "The tray shows Cards waiting (120) under the person rows.",
+    "Cards waiting 120 now, down from 138.",
+    "Cards waiting (126) is off the badge.",
+    "The card tray now shows one row per person.",
+    "Answering follows the card rule.",
+    "It's in the queue after the card links and the per-agent calls fix.",
+    "Pending cards went from 138 to 126 after the fold.",
+    "The Glenn person card is pending under his row.",
+    "The person row's card is pending under his name.",
+    "The card feed is waiting on the next refresh.",
+    "The card fold is pending until the tray rebuilds.",
+    "Pending cards dropped to 108 after the fold.",
+])
+def test_tray_words_for_cards_pass(tmp_path, reply):
+    assert _run(tmp_path, reply) is None
+
+
+@pytest.mark.parametrize("reply", [
+    "Your card is still waiting on your phone.",
+    "You have 3 cards waiting for you.",
+    "The approval card is pending.",
+    "The card went to your phone.",
+    "Your card went to the Approvals tab.",
+])
+def test_a_real_card_reference_is_still_caught(tmp_path, reply):
+    assert _run(tmp_path, reply)

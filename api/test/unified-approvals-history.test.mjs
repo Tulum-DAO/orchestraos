@@ -268,8 +268,9 @@ test('the pending list: items carry decide_by / decide_by_at and are otherwise u
   const p = body.items.find((i) => i.id === ids.pending);
   assert.ok(p, 'the pending card is listed');
   assert.deepEqual(Object.keys(p).sort(), ['agent_id', 'created_at', 'decide_by', 'decide_by_at', 'description',
-    'evidence_summary', 'id', 'kind', 'link', 'menu', 'not_sent', 'onepager_url', 'op_key', 'options', 'qa_verdict', 'risk_level',
-    'sandbox_result', 'snoozed_until', 'source', 'status', 'title', 'type', 'updated_at', 'urgency']);
+    'evidence_summary', 'id', 'job_id', 'kind', 'link', 'menu', 'not_sent', 'onepager_url', 'op_key', 'options',
+    'prep_done', 'qa_verdict', 'risk_level', 'sandbox_result', 'snoozed_until', 'source', 'status', 'title', 'type',
+    'updated_at', 'urgency']);
   assert.equal(p.status, 'pending');
   assert.equal(p.title, 'still waiting?');
   assert.equal(p.description, 'Decide by: Fri Dec 4, 12:00 PM · If no answer: nothing changes');
@@ -278,6 +279,8 @@ test('the pending list: items carry decide_by / decide_by_at and are otherwise u
   assert.equal(p.decide_by_at, null);
   assert.equal(p.not_sent, null);                    // only a card whose last tap was refused carries words
   assert.equal(p.link, null);                        // no button on a card filed without one
+  assert.equal(p.job_id, null);                      // no person-job (contract now-tray v1.6)
+  assert.equal(p.prep_done, null);
   assert.ok(!body.items.some((i) => i.id === ids.approve), 'answered cards stay out of the pending list');
 });
 

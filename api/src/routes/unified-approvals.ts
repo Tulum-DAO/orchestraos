@@ -37,6 +37,8 @@ import {
   type AnswerResult,
 } from './_canonical-approvals.js';
 import { servedLink, evidenceWithoutLink, cleanSecretMenu, type CardLink } from '../lib/cardLink.js';
+import { servedJobId, servedPrepDone } from '../lib/cardJob.js';
+import { clientConnects, connectRow } from '../lib/connectCard.js';
 import { decideByText, decideByAt } from '../lib/decide-by.js';
 import { principal, installRole, type InstallRole, type Principal } from '../lib/principal.js';
 import { dismissCard, defaultDismissDeps, type DismissFields } from '../lib/approval-dismiss.js';
@@ -168,7 +170,10 @@ export function failsafeUnhydratedMultipart(row: CanonicalRow, capable: boolean)
 
 export function gateMenuRowsForClient(rows: CanonicalRow[], req: Request): CanonicalRow[] {
   const capable = clientHydratesMultipart(req);
-  return rows.map((r) => claudeAuthRow(failsafeUnhydratedMultipart(r, capable)));
+  const connects = clientConnects(req);
+  // A Connect card: the masked spec only to a client that sends the `connect` capability, a read-only notice to any
+  // other; never the expected account or the client NAME, never anything to tap (lib/connectCard.ts).
+  return rows.map((r) => connectRow(claudeAuthRow(failsafeUnhydratedMultipart(r, capable)), connects));
 }
 
 /** A sign-in card (kind 'claude_auth', scripts/auth_watch.py): nothing to tap on the web feed, it closes itself once
@@ -225,6 +230,10 @@ export interface UnifiedApproval {
   evidence?: Record<string, unknown>;
   /** The card's one button {url, label} (scripts/card_link.py), or null. A secure form's is menu.secret.link. */
   link?: CardLink | null;
+  /** The person-job this card belongs to and what is already done for it (contract now-tray v1.6), each null when
+   *  it has none (lib/cardJob: the rules of scripts/card_job.py). */
+  job_id?: string | null;
+  prep_done?: string | null;
   /** The "Decide by:" opener of the card's description (lib/decide-by): the text up to the first " · ", and the
    *  instant it names when that is unambiguous (ISO with the zone's offset). Null when there is none. */
   decide_by?: string | null;
@@ -382,6 +391,9 @@ export function normalizeCanonical(r: CanonicalRow): UnifiedApproval {
     not_sent: r.not_sent ?? null,
     // The card's one button (checked by approval.py's feed; a malformed row already came through as null).
     link: cardLink(r.link),
+    // The person-job fields, checked again (lib/cardJob), null when absent (contract now-tray v1.6).
+    job_id: servedJobId(r.job_id),
+    prep_done: servedPrepDone(r.prep_done),
     ...(evidence !== undefined ? { evidence } : {}),
     ...decideBy(r.summary || r.question || '', r.created_at || ''),
   };
@@ -1045,7 +1057,7 @@ router.get('/:id/card', async (req: Request, res: Response) => {
         ids: rows.slice(0, SHORT_ID_MAX_IDS).map((r) => r.id), more: rows.length > SHORT_ID_MAX_IDS });
       return;
     }
-    res.json({ card: cardLookup(rows[0]) });
+    res.json({ card: cardLookup(rows[0], Date.now(), clientConnects(req)) });
   } catch (err: any) {
     res.status(500).json({ error: 'Failed to read the card', detail: String(err?.message || err) });
   }

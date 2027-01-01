@@ -8,7 +8,7 @@ import os
 import re
 import time
 
-from . import calendar_ics, card, deadlines, dedupe, extract, offer_groups, participants, seats, sources
+from . import calendar_ics, card, deadlines, dedupe, extract, nudge, offer_groups, participants, seats, sources
 from .effects import Effect
 from .ledger import MAX_CALL_ATTEMPTS, _parse as ledger_parse
 
@@ -328,10 +328,8 @@ def file_register(ledger, adapter, *, now=None):
         # A register card is an approval request: card_answers() reads questionnaires only.
         if not cid or adapter.request_answer(cid)[0] != "pending":
             continue
-        ledger.plan(Effect(f"retire-event:{row['id']}", "retire", {
-            "questionnaire": cid,
-            "reason": "The meeting time has passed; anything from the meeting comes from its recording.",
-        }), call_id=None)
+        _retire_once(ledger, f"retire-event:{row['id']}", cid,
+                     "The meeting time has passed; anything from the meeting comes from its recording.")
     _recover_prep(ledger, acct, reg)             # a claimed prep job is finished whatever the flags say now
     waiting = _not_covered(ledger, acct, reg, acct.needing_card(path=reg, source_prefix="postcall", now=now, tz=tz))
     state, failed = None, None
@@ -359,56 +357,33 @@ def file_register(ledger, adapter, *, now=None):
         ledger.plan(Effect(_offer_eid(ledger, row["id"]), "offer", {**c, "obligation": row["id"], **extra}),
                     call_id=None)
     _mark_repushes(ledger, adapter, acct, reg)
-    repushed, racks_open = _repushes_by_card(ledger, adapter), _open_racks(ledger)
-    repushed_now = set()
+    to_draft = []
     for row in acct.reminders_due(now, tz, path=reg, source_prefix="postcall"):
         if _close_finished_chase(ledger, adapter, acct, reg, row, now):
             continue
         if row["card_id"] is None:
-            # An owed row's first overdue reminder IS its one card (register rule 4c).
-            ev = acct.evidence(row["id"], path=reg)
-            c = _with_recording_links(card_shape.reminder_card(row, ev, decide_by=_decide_by(row, now, tz), tz=tz), ev)
-            ledger.plan(Effect(f"remind:{row['id']}", "remind", {**c, "obligation": row["id"]}), call_id=None)
+            # No reminder card (gm msg_d65b9593): an overdue owed row is the "they owe you" line on the person's
+            # brief, with a nudge drafted for him to send if he wants (after this sweep's cards are out, below).
+            to_draft.append(row)
             continue
-        # A carded row re-pushes its SAME card (rule 4a, approval.py repush): at overdue, then at most
-        # every REMINDER_EVERY_S from the last one that went OUT. Nothing new while a repush is still
-        # on its way (held by quiet hours, retrying) or an answer on this card is still being acked.
-        prior = repushed.get(row["card_id"], [])
-        if row["card_id"] in racks_open or any(r["state"] in _OPEN_STATES for r in prior):
-            continue
-        if row["card_id"] in repushed_now:
-            continue            # a group's rows share one card: it is re-pushed once, not once per row
-        if any(r["state"] == "gone" for r in prior):
-            continue            # approval.py said this card can never be re-pushed (retired, closed)
-        if sum(r["state"] == "confirmed" for r in prior) >= REPUSH_MAX:
-            continue            # re-sent enough: the card goes quiet, the row stays open on the register
-        if _long_past(acct, row["by_when"], now, tz):
-            continue            # due long ago: no more re-sends, the row stays open on the register
-        ended = [r["created"] for r in prior if r["state"] in _ENDED_UNSENT]
-        if ended and max(ended) > now - acct.REMINDER_EVERY_S:
-            continue            # a slot that ended without going out waits the reminder interval, not one sweep
-        out = [r["delivered"] for r in prior if r["state"] == "confirmed"]
-        if None in out or (out and max(out) > now - acct.REMINDER_EVERY_S):
-            continue            # the last one's push is not known to have gone, or went too recently
-        seq = max((r["payload"]["seq"] for r in prior), default=0) + 1
-        repushed_now.add(row["card_id"])
-        ledger.plan(Effect(f"repush:{row['id']}:s{seq}", "repush", {
-            "request": row["card_id"], "seq": seq, "title": _still_open(row), "obligation": row["id"],
-            "answered_at": adapter.card_answered_at(row["card_id"])}),
-            call_id=None)
+        _remind_quietly(ledger, adapter, acct, reg, row, now, tz)
     _drop_answered_repushes(ledger)
     ledger.run_pending(adapter)
     _mark_repushes(ledger, adapter, acct, reg)
+    for row in to_draft[:NUDGES_PER_SWEEP]:      # a CLI pass each: the rest wait for the next sweep
+        _draft_nudge(acct, reg, row, now)
     answered, cov = _answered_cards(ledger), ledger.coverage()
     # A row another dispatch carries unchanged is never put (back) on a card (issue #1027).
     elsewhere = lambda r, rid: (cov.get(r["id"]) or {}).get("fps", {}).get(_fp(r)) not in (None, rid)   # noqa: E731
     pending = {}
+    retiring = {json.loads(e["payload_json"]).get("questionnaire") for e in ledger.effects() if e["kind"] == "retire"}
 
     def still_pending(rid):
         """This re-mark is only the crash-between-confirm-and-mark repair: onto a card that can still be answered,
         never a retired, expired or answered one (a row freed by a retire stays free)."""
         if rid not in pending:
-            pending[rid] = adapter.request_answer(rid)[0] == "pending"
+            # A card this ledger set out to retire is never re-marked onto, even while that retire retries.
+            pending[rid] = rid not in retiring and adapter.request_answer(rid)[0] == "pending"
         return pending[rid]
     for e in ledger.effects():
         if e["kind"] not in ("offer", "remind") or e["state"] != "confirmed":
@@ -872,20 +847,7 @@ def _list_promises(c, lead, members):
     return {**c, "summary": c["summary"].replace(one, "\n".join(lines), 1)}
 
 
-# Old reminders go quiet (after one card was re-sent seven times): a card is re-sent at
-# most REPUSH_MAX times, and not once its row's by-when is REPUSH_STALE_AFTER_S past. Per card, never a
-# quota: a new row's first card is untouched, and the row stays open for the update and the briefing.
-REPUSH_MAX = 2
-REPUSH_STALE_AFTER_S = 14 * 86400
 _FINISHED = ("done", "delivered", "reply_offered")
-
-
-def _long_past(acct, by_when, now, tz):
-    """The by-when is more than REPUSH_STALE_AFTER_S behind now. One that is no real date is not."""
-    try:
-        return acct._event_passed(by_when, now - REPUSH_STALE_AFTER_S, tz)
-    except ValueError:
-        return False
 
 
 def _finished_twin(acct, reg, row):
@@ -927,16 +889,9 @@ def _close_finished_chase(ledger, adapter, acct, reg, row, now):
     if cid and _riders(acct, reg, cid, row["id"], ("open", "offered", "declined")):
         return True             # other promises still ride on this card: it stays out for them
     if cid and adapter.request_answer(cid)[0] == "pending":
-        ledger.plan(Effect(f"retire-finished:{row['id']}", "retire", {
-            "questionnaire": cid, "reason": "Already done: the same work is finished on another item."}),
-            call_id=None)
+        _retire_once(ledger, f"retire-finished:{row['id']}", cid,
+                     "Already done: the same work is finished on another item.")
     return True
-
-
-_OPEN_STATES = ("planned", "sent")
-# A repush slot that ended without the push going out: retries used up, set aside because the card
-# showed an answer not yet acked (a write-in waits for a hand), or dropped for an answer since the read.
-_ENDED_UNSENT = ("failed", "obsolete", "dropped")
 
 
 def _repushes_by_card(ledger, adapter=None):
@@ -958,12 +913,6 @@ def _repushes_by_card(ledger, adapter=None):
             out.setdefault(p["request"], []).append({"payload": p, "state": e["state"], "delivered": at,
                                                      "created": _parse(e["created_at"]).timestamp()})
     return out
-
-
-def _open_racks(ledger):
-    """Cards with an ack still on its way."""
-    return {json.loads(e["payload_json"])["request"] for e in ledger.effects()
-            if e["kind"] == "rack" and e["state"] in _OPEN_STATES}
 
 
 def _card_seq(repushed, rid):
@@ -995,15 +944,6 @@ def _mark_repushes(ledger, adapter, acct, reg):
         row = acct.get(last["payload"]["obligation"], path=reg)
         if row and (row["last_reminded_at"] or 0) < int(last["delivered"]):
             acct.mark_reminded(row["id"], now=int(last["delivered"]), path=reg)
-
-
-def _still_open(row):
-    """The re-pushed card's new title: what is still open, in the register's own words."""
-    what = " ".join(str(row.get("what") or "").split())
-    if row.get("direction") == "owed":
-        what = f"{row.get('person') or 'someone'} owes you {what[:1].lower() + what[1:]}"
-    title = f"still open: {what}"
-    return title if len(title) <= 120 else title[:119].rstrip() + "…"
 
 
 def apply_register_answers(ledger, adapter):
@@ -1242,6 +1182,101 @@ def _recover_prep(ledger, acct, reg):
         changed = True
     if changed:
         _save_groups(state)
+
+
+def _remind_quietly(ledger, adapter, acct, reg, row, now, tz):
+    """An overdue carded row never re-pushes, retitles or files a card (gm msg_cfa1b79f, as intake 3d40fed4).
+
+    A card other live rows still ride on (rows not past their own date) gets one "Still open: <what>" note
+    (no retitle, no notify). Otherwise the card retires quietly while it is still pending: an offer he never
+    took is moot one reminder interval after its first overdue sighting (card retired first, the row dropped on a
+    pass that sees it gone), so an offer filed after its date still gets time; an owed row's reminder card gives way to a tracking line ("they owe you" on the
+    person's brief: open, no card, date kept; no reminder card is ever filed for it, a nudge is drafted next sweep); a declined row is his own
+    move (only-you line). An answer on the card not applied here yet is left for apply_register_answers."""
+    oid, cid = row["id"], row["card_id"]
+    status, opt = adapter.request_answer(cid)
+    if opt is not None and (cid not in _answered_cards(ledger) or adapter.card_has_new_answer(cid)):
+        return                  # a Yes / Not now / write-in still to apply (or left for a person): never overwrite it
+    today = acct._today(now, tz)
+    riders = [r for r in (acct.get(x, path=reg) for x in _riders(acct, reg, cid, oid, ("open", "offered", "declined")))
+              if r]
+    if any(not _past(r, today) for r in riders):
+        ledger.plan(Effect(f"note-still-open:{oid}", "note", {
+            "request": cid, "text": f"Still open: {' '.join(str(row['what']).split())}", "obligation": oid}),
+            call_id=None)
+        acct.mark_reminded(oid, now, path=reg)
+        return
+    if any(_in_grace(r, now) for r in riders):
+        acct.mark_reminded(oid, now, path=reg)      # a rider past its date but still inside its interval holds it
+        return
+    if row["status"] == "offered" and row["direction"] == "owed":
+        acct._set(oid, reg, status="open", card_id=None)     # no card ever again: the brief line, date kept
+        reason = "Tracked on the person's brief."
+    elif row["status"] == "offered" and not row["last_reminded_at"]:
+        acct.mark_reminded(oid, now, path=reg)     # first overdue sighting: he still gets the interval to answer
+        return
+    elif row["status"] == "offered" and status == "pending":
+        # Retire first; the row drops on a later pass that sees the card gone, so an answer that lands before
+        # the retire (or while a failed retire waits) is still applied to a live row.
+        _retire_once(ledger, f"retire-overdue:{cid}", cid, "Its date has passed.")
+        return
+    elif row["status"] == "offered":
+        if status in _CARD_GONE:
+            acct.mark_dropped(oid, path=reg)
+        return                  # "missing" (an unreadable store) or anything else unknown: hold, never drop
+    else:
+        _track_only_you(acct, reg, oid, now)
+        acct.mark_reminded(oid, now, path=reg)
+        reason = "Tracked on the person's brief."
+    if status == "pending":
+        _retire_once(ledger, f"retire-overdue:{cid}", cid, reason)
+
+
+# Card states that can never be answered again: a moot row on one drops. Anything else (missing) holds.
+_CARD_GONE = ("retired", "expired", "discarded", "resolved_elsewhere")
+
+
+def _past(r, today):
+    """Past its by-when on reminders_due's own cut-off (None is never past)."""
+    return bool(r.get("by_when")) and r["by_when"] < today
+
+
+def _in_grace(r, now):
+    """An offered row past its date still inside its interval after its first overdue sighting."""
+    from accountability import ledger as acct
+    return r["status"] == "offered" and (not r.get("last_reminded_at")
+                                         or r["last_reminded_at"] > now - acct.REMINDER_EVERY_S)
+
+
+NUDGES_PER_SWEEP = 5
+
+
+def _draft_nudge(acct, reg, row, now):
+    """Draft the row's nudge (nudge.py) and stamp the reminder once there is a draft or no tries are left."""
+    if nudge.ensure_draft(acct, reg, row, now) is not None \
+            or (nudge.get(acct, reg, row["id"]) or {}).get("attempts", 0) >= nudge.MAX_ATTEMPTS:
+        acct.mark_reminded(row["id"], now, path=reg)
+
+
+def _retire_once(ledger, eid, cid, reason):
+    """Plan a quiet retire of card `cid` unless this ledger already has one for it (one per card)."""
+    if any(e["kind"] == "retire" and json.loads(e["payload_json"]).get("questionnaire") == cid
+           for e in ledger.effects()):
+        return
+    ledger.plan(Effect(eid, "retire", {"questionnaire": cid, "reason": reason}), call_id=None)
+
+
+def _track_only_you(acct, reg, oid, now):
+    """His own move past its date: the person's brief lists it with the only-you items (as intake 3d40fed4)."""
+    con = acct.connect(reg)
+    try:
+        with con:
+            con.execute("CREATE TABLE IF NOT EXISTS person_row_class (obligation_id TEXT PRIMARY KEY,"
+                        " only_you INTEGER NOT NULL, source TEXT NOT NULL, at INTEGER NOT NULL)")
+            con.execute("INSERT OR REPLACE INTO person_row_class (obligation_id, only_you, source, at)"
+                        " VALUES (?,1,'reminder',?)", (oid, int(now)))
+    finally:
+        con.close()
 
 
 def _riders(acct, reg, rid, oid, statuses=("offered",)):

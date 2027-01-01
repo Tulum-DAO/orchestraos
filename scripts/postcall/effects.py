@@ -195,11 +195,6 @@ class Shadow:
         return None
 
 
-# approval.py repush refuses a card outside pending/resumed. Only "answered" is on its way back (resumed
-# once its answer is handed over); any other status (retired, resolved_elsewhere, expired) never returns.
-_REPUSH_NEVER = _re.compile(r"only a pending or resumed card can be repushed")
-_REPUSH_LATER = _re.compile(r" is answered\b")
-
 
 class Live:
     throttled = True        # ledger holds its cards in quiet hours; no daily cap (gm msg_e9abc29d)
@@ -249,12 +244,17 @@ class Live:
                       "--reason", effect.payload["reason"]], capture_output=True, text=True, timeout=60)
             self._last_line(r, qid, "approval.py retire")
             return f"retire-{qid}"
+        if effect.kind == "note":
+            # A line on a card others still ride on (approval.py note): never a retitle, never a re-notify.
+            rid = effect.payload["request"]
+            r = _run([_sys.executable, self.cli, "note", "--id", rid, "--from", AUTHOR,
+                      "--text", effect.payload["text"]], capture_output=True, text=True, timeout=60)
+            self._last_line(r, rid, "approval.py note")
+            return f"note-{rid}"
         if effect.kind in ("offer", "remind"):
             return self._send_request(effect)
         if effect.kind == "promises":
             return self._send_promises(effect)
-        if effect.kind == "repush":
-            return self._send_repush(effect)
         if effect.kind == "rack":
             rid = effect.payload["request"]
             if self._card_seq(rid) > effect.payload.get("seq", 0):
@@ -287,31 +287,6 @@ class Live:
         kw = self._summary(argv, p["summary"])
         r = _run(argv + [p["question"]], capture_output=True, text=True, timeout=120, **kw)
         return self._last_line(r, "apr_", "approval.py request")
-
-    def _send_repush(self, effect):
-        """An overdue reminder: the SAME card back to pending with a new title (approval.py repush).
-
-        When the payload recorded answered_at, that stamp is passed as --if-answered-at (none when the
-        read saw no answer), so an answer that landed since is refused instead of cleared. Exit 0 =
-        pushed (now or before), 6 = the card is updated and the backstop delivers the push, 7 = an
-        earlier try may have gone: all three mean the reminder is out. Exit 4 whose stderr contains
-        answered-since means the card was answered after the read: Dropped, so it is not retried and
-        the next sweep applies the answer. Any other exit 4, and anything else, raises."""
-        p = effect.payload
-        argv = [_sys.executable, self.cli, "repush", "--id", p["request"], "--from", AUTHOR,
-                "--title", p["title"], "--seq", str(p["seq"])]
-        if "answered_at" in p and self._cli_knows("--if-answered-at"):
-            argv += ["--if-answered-at", p["answered_at"] if p["answered_at"] else "none"]
-        r = _run(argv, capture_output=True, text=True, timeout=120)
-        err = r.stderr or ""
-        if r.returncode == 4 and "answered-since" in err:
-            raise Dropped(err.strip()[-300:])
-        if r.returncode == 4 and _REPUSH_NEVER.search(err) and not _REPUSH_LATER.search(err):
-            raise CardGone(err.strip()[-300:])
-        if r.returncode not in (0, 6, 7):
-            raise RuntimeError(f"approval.py repush failed rc={r.returncode}: {err[-300:]}")
-        # 6: the push is the backstop's to deliver later; its time is the card's notified_at, read later.
-        return f"repush-{p['request']}-s{p['seq']}" + ("-deferred" if r.returncode == 6 else "")
 
     def card_seq(self, rid):
         return self._card_seq(rid)
@@ -565,8 +540,14 @@ class Live:
             return f"qack-{qid}" if st == "resumed" else None
         if effect.kind == "retire":
             qid = effect.payload["questionnaire"]
-            st = self._ro(self._db(), "SELECT status FROM questionnaires WHERE id=?", (qid,))
+            table = "approval_requests" if qid.startswith("apr_") else "questionnaires"    # register cards are requests
+            st = self._ro(self._db(), f"SELECT status FROM {table} WHERE id=?", (qid,))
             return f"retire-{qid}" if st == "retired" else None
+        if effect.kind == "note":
+            # approval.py appends a note to the card's summary: out once the summary carries this text.
+            rid = effect.payload["request"]
+            summary = self._ro(self._db(), "SELECT summary FROM approval_requests WHERE id=?", (rid,))
+            return f"note-{rid}" if summary and effect.payload["text"] in summary else None
         if effect.kind == "patch":
             # Reconciliation is a read of the row's evidence: confirmed only once it says this date.
             rid = self._task_row(effect.payload["cmt"])
