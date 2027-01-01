@@ -336,7 +336,7 @@ def file_register(ledger, adapter, *, now=None):
     state, failed = None, None
     if offer_groups.enabled() and waiting:
         try:
-            state = _group_offers(acct, reg, waiting, now)
+            state = _group_offers(acct, reg, adapter, waiting, now)
         except GroupingFailed as e:
             state, failed = _load_groups(), e      # rows decided before still go out; the rest wait
         waiting = [acct.get(r["id"], path=reg) or r for r in waiting
@@ -441,8 +441,10 @@ def _save_groups(data):
     os.replace(tmp, path)
 
 
-def _recent_rows(acct, reg, now, exclude):
-    """Shaw's promises of the last 7 days that already have a card or an owner: the grouping context."""
+def _recent_rows(acct, reg, adapter, now, exclude):
+    """Shaw's promises of the last 7 days that already have a card or an owner: the grouping context.
+    An offered row whose card can no longer be answered (retired, expired) is left out: nothing may
+    ride on a dead card."""
     con = acct.connect(reg)
     try:
         marks = ",".join("?" * len(_RECENT_STATUSES))
@@ -451,7 +453,12 @@ def _recent_rows(acct, reg, now, exclude):
             f" AND status IN ({marks}) ORDER BY created_at", (now - offer_groups.WINDOW_S, *_RECENT_STATUSES))]
     finally:
         con.close()
-    return [r for r in rows if r["id"] not in exclude]
+    return [r for r in rows if r["id"] not in exclude
+            and (r["status"] != "offered" or _card_open(adapter, r.get("card_id")))]
+
+
+def _card_open(adapter, cid):
+    return bool(cid) and adapter.request_answer(cid)[0] == "pending"
 
 
 _RECENT_STATUSES = ("offered", "handed", "delivered", "reply_offered")
@@ -469,21 +476,55 @@ def _group_owner(g, rows):
     return "postcall-dev"
 
 
-def _group_offers(acct, reg, waiting, now):
+def _reconcile_groups(state, waiting, acct, reg):
+    """Drop saved decisions that no longer hold for a row still waiting for a card, so it is decided
+    again: a member whose lead will never be carded (dropped, declined, deleted, or no longer a lead),
+    a no-offer or attached row that is waiting again (its offer came back, or the attach never landed)."""
+    ids = {r["id"] for r in waiting}
+    changed = False
+    for i in list(ids):
+        d = state.get(i)
+        if d is None or d.get("lead") == i:
+            continue
+        lead = d.get("member_of")
+        if lead:
+            lrow = acct.get(lead, path=reg)
+            alive = lrow is not None and ((lrow["status"] == "open" and lead in ids
+                                           and (state.get(lead) or {}).get("lead") == lead)
+                                          or (lrow["status"] == "offered" and lrow["card_id"]))
+            if alive:
+                continue
+        state.pop(i)
+        changed = True
+    return changed
+
+
+def _group_offers(acct, reg, adapter, waiting, now):
     """Decide each waiting row once (state file, keyed by row id): lead of a group, member riding on a
     lead's card, attached to a recent row that already is this work, or no offer (only Shaw can do it).
-    Returns the state. Raises GroupingFailed when the pass fails; decided rows are never re-asked."""
+    Returns the state. Raises GroupingFailed when the pass fails; a decision stays until it no longer
+    holds (_reconcile_groups)."""
     state = _load_groups()
+    if _reconcile_groups(state, waiting, acct, reg):
+        _save_groups(state)
     todo = [r for r in waiting if r["id"] not in state]
     if not todo:
         return state
-    recent = _recent_rows(acct, reg, now, {r["id"] for r in todo})
+    recent = _recent_rows(acct, reg, adapter, now, {r["id"] for r in todo})
     rows = {r["id"]: {**r, "person_key": acct.person_key(r.get("person") or "")} for r in todo + recent}
     ev = {i: acct.evidence(i, path=reg) for i in rows}
-    groups = offer_groups.run([rows[r["id"]] for r in todo], [rows[r["id"]] for r in recent], ev)
+    try:
+        groups = offer_groups.run([rows[r["id"]] for r in todo], [rows[r["id"]] for r in recent], ev)
+    except Exception as e:                       # noqa: BLE001 - any failure of the pass holds, never crashes filing
+        raise GroupingFailed(f"offer grouping pass failed: {e!r}") from e
     if groups is None:
         raise GroupingFailed("offer grouping pass failed")
     for g in groups:
+        if g.attach_to and g.agent_can_do:
+            x = acct.get(g.attach_to, path=reg)
+            if x is None or (x["status"] == "offered" and not _card_open(adapter, x["card_id"])):
+                g.attach_to = None               # its card cannot be answered any more: a card of its own
+                g.notes.append("attach target's card is closed")
         if not g.agent_can_do:
             for i in g.new:
                 acct._set(i, reg, offer=None, owning_agent=None)
@@ -575,6 +616,8 @@ def _close_finished_chase(ledger, adapter, acct, reg, row, now):
         con.close()
     acct.mark_done(row["id"], path=reg)
     cid = row.get("card_id")
+    if cid and _riders(acct, reg, cid, row["id"], ("open", "offered", "declined")):
+        return True             # other promises still ride on this card: it stays out for them
     if cid and adapter.request_answer(cid)[0] == "pending":
         ledger.plan(Effect(f"retire-finished:{row['id']}", "retire", {
             "questionnaire": cid, "reason": "Already done: the same work is finished on another item."}),
@@ -714,8 +757,10 @@ def _apply_one(ledger, adapter, acct, reg, e, rack_id, seq):
             if not (ledger._decide(key, {**action, "obligation": oid}, rid, item)
                     or (ledger._commitment(key) or {}).get("decision_src") == rid):
                 raise RuntimeError(f"offer {rid}: {key} already decided elsewhere; nothing dispatched")
-            acct.mark_handed(oid, path=reg)
-            for m in _riders(acct, reg, rid, oid):
+            if (acct.get(oid, path=reg) or {}).get("status") in ("open", "offered", "declined"):
+                acct.mark_handed(oid, path=reg)     # a lead already closed as done stays done
+            # A Yes on a re-pushed card after an earlier Not now takes the declined riders along too.
+            for m in _riders(acct, reg, rid, oid, ("offered", "declined")):
                 acct.mark_handed(m, path=reg)
         elif opt == 2:
             if key:
@@ -735,12 +780,13 @@ def _apply_one(ledger, adapter, acct, reg, e, rack_id, seq):
     ledger.plan(Effect(rack_id, "rack", {"request": rid, **({"seq": seq} if seq else {})}), call_id=None)
 
 
-def _riders(acct, reg, rid, oid):
-    """Other rows riding on this offer card (a group's members, a restatement attached to it), still offered."""
+def _riders(acct, reg, rid, oid, statuses=("offered",)):
+    """Other rows riding on this offer card (a group's members, a restatement attached to it) in `statuses`."""
     con = acct.connect(reg)
     try:
-        return [r[0] for r in con.execute("SELECT id FROM obligations WHERE card_id=? AND status='offered'"
-                                          " AND id<>?", (rid, oid))]
+        marks = ",".join("?" * len(statuses))
+        return [r[0] for r in con.execute(f"SELECT id FROM obligations WHERE card_id=? AND id<>?"
+                                          f" AND status IN ({marks})", (rid, oid, *statuses))]
     finally:
         con.close()
 

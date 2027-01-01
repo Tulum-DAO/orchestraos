@@ -233,7 +233,11 @@ def test_the_model_cannot_drop_invent_or_mix_people():
     assert sorted(g.new[0] for g in forgot) == ["a", "b", "c"]
 
 
-def test_spelling_variants_of_one_person_may_share_a_group():
+def test_spelling_variants_of_one_person_may_share_a_group(tmp_path, monkeypatch):
+    client = tmp_path / "clients" / "acme" / "client.json"
+    client.parent.mkdir(parents=True)
+    client.write_text(json.dumps({"contacts": [{"name": "Marco Bellini", "aliases": ["Marco Belini", "Marco"]}]}))
+    monkeypatch.setenv("POSTCALL_CLIENTS_DIR", str(tmp_path / "clients"))
     rows = [{"id": "a", "person": "Marco Bellini", "person_key": "marco bellini"},
             {"id": "b", "person": "Marco Belini", "person_key": "marco belini"}]
     (g,) = offer_groups.validate({"groups": [{"new": ["a", "b"], "deliverable": "Finish Marco's profiles"}]}, rows, [])
@@ -267,3 +271,100 @@ def test_a_due_phrase_already_in_the_deliverable_is_not_repeated(led, world, mon
     pipeline.file_register(led, world, now=NOW)
     (offer,) = [e for e in world.sent if e.kind == "offer"]
     assert offer.payload["question"].count("January 16 gala") == 1
+
+
+# codex #1020 r1
+
+
+@pytest.mark.parametrize("bad", [{"groups": [{"new": 42}]}, {"groups": [{"new": [{}]}]},
+                                 {"groups": [{"new": ["x"], "attach_to": ["r"]}]}, {"groups": [7]}])
+def test_malformed_model_output_never_crashes_filing(led, world, monkeypatch, bad):
+    FakeCli(monkeypatch, lambda new, recent, doc: {**bad, "groups": [
+        {**g, "new": new if g.get("new") == ["x"] else g["new"]} if isinstance(g, dict) else g for g in bad["groups"]]})
+    _process(led, world, RHEA[:1], monkeypatch)
+    pipeline.file_register(led, world, now=NOW)         # no TypeError: the row just keeps its own offer
+    assert [e.kind for e in world.sent].count("offer") == 1
+
+
+def test_an_orphaned_member_is_decided_again(led, world, monkeypatch):
+    cli = FakeCli(monkeypatch, _one_job)
+    _process(led, world, RHEA[:2], monkeypatch)
+    rows = _rows(world)
+    lead, member = rows[0]["id"], rows[1]["id"]
+    # The pass saved the group, then the lead was dropped before its card went out.
+    pipeline._save_groups({lead: {"lead": lead, "members": [member], "deliverable": DELIVERABLE},
+                           member: {"member_of": lead}})
+    acct.mark_dropped(lead, path=world.register_path)
+    pipeline.file_register(led, world, now=NOW)
+    assert cli.calls == 1 and member in cli.prompts[0]
+    assert [e.payload["obligation"] for e in world.sent if e.kind == "offer"] == [member]
+
+
+def test_a_later_yes_after_not_now_hands_the_declined_members_too(led, world, monkeypatch):
+    FakeCli(monkeypatch, _one_job)
+    _process(led, world, RHEA, monkeypatch)
+    pipeline.file_register(led, world, now=NOW)
+    offer = next(e for e in world.sent if e.kind == "offer")
+    apr = world.find(offer)
+    world.answers[apr] = ("resumed", 2)
+    pipeline.apply_register_answers(led, world)
+    assert {r["status"] for r in _rows(world)} == {"declined"}
+    # The card comes back (a confirmed repush = its next generation) and this time Shaw says Yes.
+    led.plan(effects.Effect(f"repush:{offer.payload['obligation']}:s1", "repush",
+                            {"request": apr, "seq": 1, "title": "t", "obligation": offer.payload["obligation"]}),
+             call_id=None)
+    led.run_pending(world)
+    world.answers[apr] = ("resumed", 1)
+    pipeline.apply_register_answers(led, world)
+    assert {r["status"] for r in _rows(world)} == {"handed"}
+
+
+def test_two_people_sharing_a_first_name_are_never_one_person():
+    rows = [{"id": "a", "person": "Alex Smith", "person_key": "alex smith"},
+            {"id": "b", "person": "Alex Jones", "person_key": "alex jones"}]
+    recent = [{"id": "r", "person": "Alex Smith", "person_key": "alex smith"}]
+    groups = offer_groups.validate({"groups": [{"new": ["a", "b"], "deliverable": "One job"}]}, rows, recent)
+    assert sorted(tuple(g.new) for g in groups) == [("a",), ("b",)]
+    (g,) = offer_groups.validate({"groups": [{"new": ["b"], "attach_to": "r", "deliverable": "x"}]}, rows[1:], recent)
+    assert g.attach_to is None
+
+
+def test_nothing_rides_on_a_card_that_can_no_longer_be_answered(led, world, monkeypatch):
+    FakeCli(monkeypatch, _one_job)
+    _process(led, world, RHEA[:1], monkeypatch)
+    pipeline.file_register(led, world, now=NOW)
+    first = next(e for e in world.sent if e.kind == "offer")
+    lead = first.payload["obligation"]
+    world.answers[world.find(first)] = ("retired", None)       # retired, row still offered
+    cli = FakeCli(monkeypatch, lambda new, recent, doc: {"groups": [
+        {"new": new, "attach_to": lead, "deliverable": DELIVERABLE, "agent_can_do": True}]})
+    _process(led, world, [RESTATED], monkeypatch, call_id="pocket:c2", when="2026-11-25T19:00:00Z")
+    pipeline.file_register(led, world, now=NOW + 3600)
+    assert lead not in cli.prompts[0]                          # a dead card is not offered as context
+    assert [e.kind for e in world.sent].count("offer") == 2    # the restatement gets a card of its own
+
+
+def test_a_finished_member_never_retires_the_card_the_others_ride_on(led, world, monkeypatch):
+    FakeCli(monkeypatch, _one_job)
+    _process(led, world, RHEA, monkeypatch)
+    pipeline.file_register(led, world, now=NOW)
+    offer = next(e for e in world.sent if e.kind == "offer")
+    member = next(r for r in _rows(world) if r["id"] != offer.payload["obligation"])
+    monkeypatch.setattr(pipeline, "_finished_twin", lambda a, r, row: {"id": "t", "what": row["what"]}
+                        if row["id"] == member["id"] else None)
+    pipeline.file_register(led, world, now=NOW + 86400)
+    assert [e for e in led.effects() if e["kind"] == "retire"] == []
+    assert acct.get(member["id"], path=world.register_path)["status"] == "done"
+
+
+def test_the_grouping_cli_keeps_the_sweep_lock(monkeypatch):
+    seen = {}
+    monkeypatch.setattr(effects, "_LOCK_FD", 97)
+
+    def fake_run(argv, **kw):
+        seen.update(kw)
+        return subprocess.CompletedProcess(argv, 0, '{"groups":[]}', "")
+
+    monkeypatch.setattr(offer_groups.subprocess, "run", fake_run)
+    offer_groups.run([{"id": "a", "person": WHO, "what": "w", "status": "open"}], [], {})
+    assert 97 in seen.get("pass_fds", ())

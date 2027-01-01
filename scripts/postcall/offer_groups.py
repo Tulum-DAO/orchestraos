@@ -14,7 +14,8 @@ work (which names pm-intentmagic as the owner). The pipeline turns groups into c
 
 The model's output is never trusted: ids it invents are dropped, a waiting row it forgets becomes its
 own group with its old offer, an attach to a different person is refused, and a group that mixes
-people is split back into single rows. A failed run returns None and the caller files nothing this
+people is split back into single rows. Two names are one person only when the person key matches or
+one client contact lists both (name + aliases); a shared first name is never enough. A failed run returns None and the caller files nothing this
 sweep (it retries on the next one); it never falls back to one card per row.
 
 On by POSTCALL_OFFER_GROUPS=1. The subprocess is injected (`runner`) so tests never reach the CLI."""
@@ -24,7 +25,7 @@ import subprocess
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional
 
-from postcall import extractor
+from postcall import effects, extractor, seats
 
 PROMPT_VERSION = "grp-v1"
 WINDOW_S = 7 * 86400
@@ -96,38 +97,50 @@ def build_prompt(new_rows, recent_rows, evidence) -> str:
     return PROMPT + "\nPROMISES:\n" + json.dumps(doc, ensure_ascii=False, indent=1) + "\n"
 
 
-def _first(name: str) -> str:
-    return (name or "").split()[0].casefold() if (name or "").split() else ""
+def _alias_sets():
+    """Every client contact's names (name + aliases), normalized: the only proof that two spellings
+    are one person. A shared first name is never enough (two different Alexes)."""
+    import glob
+    out = []
+    for path in sorted(glob.glob(os.path.join(seats.clients_dir(), "*", "client.json"))):
+        client = seats._load(path)
+        if isinstance(client, dict):
+            out.extend(n for n in seats._contacts(client) if len(n) > 1)
+    return out
 
 
-def _same_person(a: Dict, b: Dict) -> bool:
-    """Same person key, or the same first name (a surname heard two ways)."""
+def _same_person(a: Dict, b: Dict, aliases=None) -> bool:
+    """Same person key, or both names listed for one client contact."""
     if (a.get("person_key") or "") and a.get("person_key") == b.get("person_key"):
         return True
-    return bool(_first(a.get("person"))) and _first(a.get("person")) == _first(b.get("person"))
+    na, nb = seats._norm(a.get("person")), seats._norm(b.get("person"))
+    return bool(na and nb) and any(na in names and nb in names for names in (aliases or ()))
 
 
 def validate(parsed, new_rows, recent_rows) -> List[Group]:
     """The model's groups, checked: every waiting row exactly once, nothing invented, one person per group."""
     new = {r["id"]: r for r in new_rows}
     recent = {r["id"]: r for r in recent_rows}
+    aliases = _alias_sets()
     seen, out = set(), []
-    for g in (parsed or {}).get("groups") or []:
-        if not isinstance(g, dict):
+    groups = parsed.get("groups") if isinstance(parsed, dict) else None
+    for g in groups if isinstance(groups, list) else []:
+        if not isinstance(g, dict) or not isinstance(g.get("new"), list):
             continue
-        ids = [i for i in dict.fromkeys(g.get("new") or []) if i in new and i not in seen]
+        ids = [i for i in dict.fromkeys(x for x in g["new"] if isinstance(x, str)) if i in new and i not in seen]
         if not ids:
             continue
-        deliverable = " ".join(str(g.get("deliverable") or "").split())[:DELIVERABLE_CHARS].strip() or None
-        grp = Group(new=ids, deliverable=deliverable, ready_by=" ".join(str(g.get("ready_by") or "").split()),
+        text = lambda v: " ".join(v.split()) if isinstance(v, str) else ""   # noqa: E731
+        deliverable = text(g.get("deliverable"))[:DELIVERABLE_CHARS].strip() or None
+        grp = Group(new=ids, deliverable=deliverable, ready_by=text(g.get("ready_by")),
                     intentmagic_data=g.get("intentmagic_data") is True, agent_can_do=g.get("agent_can_do") is not False)
-        att = g.get("attach_to") or None
+        att = g.get("attach_to") if isinstance(g.get("attach_to"), str) else None
         if att:
-            if att in recent and all(_same_person(new[i], recent[att]) for i in ids):
+            if att in recent and all(_same_person(new[i], recent[att], aliases) for i in ids):
                 grp.attach_to = att
             else:
                 grp.notes.append(f"attach_to {att} refused (unknown or another person)")
-        if not all(_same_person(new[ids[0]], new[i]) for i in ids):
+        if not all(_same_person(new[ids[0]], new[i], aliases) for i in ids):
             for i in ids:                        # two people in one group: back to single rows
                 out.append(Group(new=[i], notes=["split: group mixed people"]))
                 seen.add(i)
@@ -150,7 +163,7 @@ def run(new_rows, recent_rows, evidence, *, runner=None, claude_bin=None, model=
     """Group the waiting rows. None when the CLI or its output failed (the caller retries next sweep)."""
     if not new_rows:
         return []
-    runner = runner or subprocess.run
+    runner = runner or effects._run          # a CLI child keeps the sweep's lock (effects._run)
     argv = _PREFIX + [claude_bin or os.environ.get("POSTCALL_CLAUDE_BIN", "claude"), "-p"]
     model = model or os.environ.get("POSTCALL_EXTRACT_MODEL")
     if model:
@@ -166,4 +179,7 @@ def run(new_rows, recent_rows, evidence, *, runner=None, claude_bin=None, model=
     parsed = extractor.parse_output(proc.stdout)
     if not isinstance(parsed, dict) or not isinstance(parsed.get("groups"), list):
         return None
-    return validate(parsed, new_rows, recent_rows)
+    try:
+        return validate(parsed, new_rows, recent_rows)
+    except (TypeError, ValueError, AttributeError, KeyError):
+        return None                          # output we cannot read is a failed pass, never a crash
