@@ -380,8 +380,30 @@ test('gm condition (a): a watcher that cannot arm mails gm ONCE, retries with ba
     assert.ok(rows().filter((r) => r.outcome === 'watch' && r.reason === 'error').length >= 2, 'it kept retrying');
     rmSync(panes);
     mkdirSync(panes);
-    await new Promise((r) => setTimeout(r, 400));          // the next retry (backoff <= 320 ms here) arms it
+    const until = Date.now() + 5000;                       // the next retry (backoff, doubling) arms it
+    while (!rows().some((r) => r.reason === 'recovered') && Date.now() < until) await new Promise((r) => setTimeout(r, 20));
     assert.ok(rows().some((r) => r.outcome === 'watch' && r.reason === 'recovered'), 'the recovery is logged');
     assert.equal(alerts.length, 1, 'no second mail on recovery');
+  } finally { a.stop(); }
+});
+
+test('review r1 M1: the watched panes dir removed (no watcher error on Linux) still mails once and re-arms', async () => {
+  const orch = testTmpDir('card-attach-gone-');
+  const panes = join(orch, 'state', 'agent-events', 'panes');
+  mkdirSync(panes, { recursive: true });
+  const alerts: string[] = [];
+  const a = startCardAttach({ orch, settleMs: 0, env: {}, retryMs: 30, model: async () => null,
+    alert: (subject) => { alerts.push(subject); } });
+  try {
+    await new Promise((r) => setTimeout(r, 50));
+    rmSync(panes, { recursive: true });                    // the watch ends; only a rename event for 'panes' arrives
+    const deadline = Date.now() + 3000;
+    while (!alerts.length && Date.now() < deadline) await new Promise((r) => setTimeout(r, 20));
+    assert.equal(alerts.length, 1, 'the removal opened an outage');
+    const rows = () => readFileSync(join(orch, 'logs', 'card-attach.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+    const until = Date.now() + 3000;                       // arm() re-creates the dir itself on the next retry
+    while (!rows().some((r) => r.reason === 'recovered') && Date.now() < until) await new Promise((r) => setTimeout(r, 20));
+    assert.ok(rows().some((r) => r.outcome === 'watch' && r.reason === 'recovered'));
+    assert.equal(alerts.length, 1);
   } finally { a.stop(); }
 });

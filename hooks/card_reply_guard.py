@@ -239,16 +239,19 @@ def _log_path(env):
 
 
 LOG_KEEP_S = 7 * 86400   # the log holds reply sentences: rows older than 7 days are dropped (gm condition (c))
+LOG_PRUNE_SLACK_S = 86400   # ...once the oldest row is a day past that: about one rewrite a day (review r1 M2)
 
 
-def _prune_log(path, now, keep_s=LOG_KEEP_S):
-    """Drop rows older than keep_s, only when the OLDEST row is past it (one line read per call otherwise). A row
-    whose ts cannot be read is dropped with the old ones. Atomic: tmp + rename."""
+def _prune_log(path, now, keep_s=LOG_KEEP_S, slack_s=LOG_PRUNE_SLACK_S):
+    """Drop rows older than keep_s, only when the OLDEST row is older than keep_s + slack_s (one line read per call
+    otherwise, so the rewrite, and its small race with another seat's append, happens about once a day). A row whose
+    ts cannot be read is dropped with the old ones. Atomic: tmp + rename."""
     cutoff = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now - keep_s))
+    trigger = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now - keep_s - slack_s))
     try:
         with open(path) as fh:
             first = fh.readline()
-        if not first or str(json.loads(first).get("ts") or "") >= cutoff:
+        if not first or str(json.loads(first).get("ts") or "") >= trigger:
             return
     except (OSError, ValueError, AttributeError):
         pass

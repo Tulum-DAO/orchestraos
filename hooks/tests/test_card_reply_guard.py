@@ -258,7 +258,7 @@ def test_the_log_keeps_seven_days_only(tmp_path):
     """gm condition (c): the log holds reply sentences, so a row older than 7 days is dropped on the next write."""
     log = tmp_path / "guard.jsonl"
     now = time.time()
-    old = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now - 8 * 86400))
+    old = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now - 9 * 86400))
     recent = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now - 86400))
     log.write_text(json.dumps({"ts": old, "sentence": "old"}) + "\n" + json.dumps({"ts": recent, "sentence": "recent"}) + "\n")
     assert _run(tmp_path, "Your card is still waiting.", opener="status?") is None
@@ -274,3 +274,14 @@ def test_a_log_with_nothing_old_is_not_rewritten(tmp_path):
     ino = os.stat(log).st_ino
     _run(tmp_path, "Your card is still waiting.", opener="status?")
     assert os.stat(log).st_ino == ino and len(_logged(tmp_path)) == 2
+
+
+def test_a_row_just_past_seven_days_waits_for_the_daily_prune(tmp_path):
+    """Review r1 M2: the rewrite waits until the oldest row is a day past 7 days, so it runs about daily, not on
+    every write once the log is a week old."""
+    log = tmp_path / "guard.jsonl"
+    edge = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 7 * 86400 - 3600))
+    log.write_text(json.dumps({"ts": edge, "sentence": "edge"}) + "\n")
+    ino = os.stat(log).st_ino
+    _run(tmp_path, "Your card is still waiting.", opener="status?")
+    assert os.stat(log).st_ino == ino and _logged(tmp_path)[0]["sentence"] == "edge"

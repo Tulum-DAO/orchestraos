@@ -189,7 +189,7 @@ def test_the_headline_counts_right_and_missed(tmp_path):
     candidates inside its turn (before the seat's next decision row, at most 30 min)."""
     log, db = _precision_fixture(tmp_path)
     p = T.precision(log, db, days=7, now=NOW)
-    assert p["right"] == 1 and p["skipped"] == 3 and p["missed"] == []
+    assert p["right"] == 1 and p["skipped"] == 1 and p["missed"] == []          # only r4 had candidates
     t = NOW - 3600
     c = sqlite3.connect(db)
     # X answered by the operator 50 s after gm's model-null skip (r4 at t+300; gm's next row r5 at t+400): missed
@@ -200,7 +200,7 @@ def test_the_headline_counts_right_and_missed(tmp_path):
     p = T.precision(log, db, days=7, now=NOW)
     assert [(m["reply_uuid"], m["answered_card"]) for m in p["missed"]] == [("r4", X)]
     text = T.precision_report(p)
-    assert text.splitlines()[0].endswith("attached 3 (right 2), skipped 3 (missed 1)")
+    assert text.splitlines()[0].endswith("attached 3 (right 2), skipped 1 (missed 1)")
     assert f"- missed: " in text and f"answered {X}" in text
     # answered AFTER the seat's next decision row (r5 at t+400): not this skip's turn
     c = sqlite3.connect(db)

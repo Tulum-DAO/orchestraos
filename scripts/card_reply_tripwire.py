@@ -24,7 +24,8 @@ PRECISION (weekly). Over the last --days (default 7) of <data>/logs/card-attach.
   right          attaches - suspect.
   missed         a SKIP row (it attached nothing) with candidates, where the operator answered one of those candidates
                  inside the same conversation turn (the span above): the chip it could have drawn (gm msg_68c9713c (b)).
-  The headline: "attached N (right R), skipped S (missed M)".
+  The headline: "attached N (right R), skipped S (missed M)"; S counts only skips that HAD candidates (a skip with
+  none, e.g. no-candidates or off, could never have been missed; review r1 L6).
 The section is read-only on the approvals store and prints "no card attach log" when the log is absent.
 
   python3 scripts/card_reply_tripwire.py                 # report on stdout
@@ -251,7 +252,8 @@ def precision(log_path, db_path, days=7, now=None):
                 break
     return {
         "days": days, "rows": len(rows), "attaches": len(attaches),
-        "right": len(attaches) - len(suspect), "skipped": len(skip_rows), "missed": missed,
+        "right": len(attaches) - len(suspect), "skipped": sum(1 for r in skip_rows if r.get("candidates")),
+        "missed": missed,
         "resolved": sum(1 for r in rows if r.get("outcome") == "resolved"),
         "skips": dict(skips.most_common()),
         "model_calls": sum(1 for r in rows if r.get("model")),

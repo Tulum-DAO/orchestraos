@@ -327,6 +327,8 @@ export function startCardAttach(deps: CardAttachDeps): { stop: () => void; onPan
       mkdirSync(panes, { recursive: true });
       watcher = watch(panes, (_type, name) => {
         const f = String(name ?? '');
+        // the watched dir itself went away (removed or replaced): Linux ends the watch with no 'error' (review r1 M1)
+        if (!existsSync(panes)) { failed('panes dir removed'); return; }
         if (!/^\d+\.json$/.test(f)) return;           // <pane>.json only
         clearTimeout(timers.get(f));
         timers.set(f, setTimeout(() => { timers.delete(f); void track(onPaneEvent(join(panes, f))).catch(() => {}); }, 15));
