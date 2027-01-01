@@ -19,6 +19,10 @@
  *   event: setting  data: { key, value, changedBy, changedAt }  — an Everyone setting changed (routes/settings.ts)
  *   event: send     data: { seat, client_send_id, state, ts }     — a named send finished (routes/agent-send.ts; no words)
  *                   + { message_id, delivered_at } when a queued (delivered-steer) send went into the agent
+ *   event: tray     data: { version, top_id, count, changed_at } — the Now tray's fleet-wide top or count changed
+ *                   (the gateway's GET /agents `tray`); a client refetches GET /api/away/tray[?agent=]. Never a poll.
+ *                   A client ALSO refetches the tray when it connects or reconnects (it may have missed changes); a
+ *                   new client is sent the current fingerprint, when this stream holds one, right after the snapshot.
  *
  * HEADLESS SEATS are left out (<data dir>/state/headless-seats.json, scripts/headless_switch.py): telemetryd
  * reads a seat from its pane, and a headless seat's pane holds its supervisor, not the agent, so its words
@@ -34,7 +38,10 @@ import os from 'os';
 import chokidar from 'chokidar';
 import type { Response } from 'express';
 import { dataDir } from '../lib/config.js';
-import { fetchGatewayStates, fetchGatewayMenus, menuAnsweredAt, onMenuAnswered, waitingFor, type DetectorStatus } from './agent-status.js';
+import {
+  fetchGatewayStates, fetchGatewayMenus, gatewayTrayFingerprint, menuAnsweredAt, onMenuAnswered, waitingFor,
+  type DetectorStatus, type TrayFingerprint,
+} from './agent-status.js';
 import { gatewayChips } from '../lib/gatewayChips.js';
 import {
   buildNeedsYou, countPendingApprovalsByAgent, countPendingQuestionsByAgent, countInboxByAgent,
@@ -288,11 +295,12 @@ async function pollGatewayOnce(): Promise<void> {
   gatewayPolling = true;
   try {
     // Status/activity only on this tick. Menus are fetched cheaply for a short, stale, flagged list.
-    const map = await fetchGatewayStates({ includeMenus: false });
+    const map = await fetchGatewayStates({ includeMenus: false, trayListeners: clients.size > 0 });
     if (!map) { gatewayOk = false; return; }
     gatewayOk = true;
     const now = Date.now();
     noteSteerDelivered(map, now);
+    noteTray(gatewayTrayFingerprint());
 
     const toRefresh: string[] = [];
     for (const [session, st] of map) {
@@ -564,6 +572,7 @@ export function addStatusSSEClient(res: Response, canSee?: (id: string) => boole
     writeSnapshotChunks(res, snapshot);
     if (lastAlerts) writeFlushed(res, `event: alerts\ndata: ${JSON.stringify(lastAlerts)}\n\n`);
     for (const d of freshSteps(readSteps(), Date.now() / 1000)) writeFlushed(res, `event: step\ndata: ${JSON.stringify(d)}\n\n`);
+    if (lastTray) writeFlushed(res, trayFrame(lastTray));
   } catch {
     /* snapshot best-effort */
   }
@@ -634,4 +643,35 @@ export function noteSteerDelivered(map: Map<string, DetectorStatus>, now: number
  *  The words never ride the stream; a client fetches GET /api/agents/:id/send/:client_send_id for the full answer. */
 export function broadcastSend(ev: SendEvent): void {
   send(`event: send\ndata: ${JSON.stringify(ev)}\n\n`);
+}
+
+// ── The Now tray (contract now-tray addendum: push, never a poll) ──────────────────────────────────────────────────
+// The gateway keeps the fleet-wide fingerprint and carries it on GET /agents, which this stream already polls each
+// second (the steer "delivered" precedent). A change of top_id or count goes out once as `event: tray`; a client then
+// refetches GET /api/away/tray for its own scope.
+
+/** top_id|count of the fingerprint last broadcast (null before the first), and that fingerprint (a new client's). */
+let lastTrayKey: string | null = null;
+let lastTray: TrayFingerprint | null = null;
+
+function trayFrame(fp: TrayFingerprint): string {
+  const ev = { version: fp.version, top_id: fp.top_id, count: fp.count, changed_at: fp.changed_at };
+  return `event: tray\ndata: ${JSON.stringify(ev)}\n\n`;
+}
+
+/** One `event: tray` frame to every client. */
+export function broadcastTray(fp: TrayFingerprint): void {
+  send(trayFrame(fp));
+}
+
+/** Broadcasts the fingerprint when its top or count differs from the last one sent; true when it did (exported for
+ *  tests). A missing fingerprint (an older gateway, no tray built yet) sends nothing and forgets nothing. */
+export function noteTray(fp: TrayFingerprint | null): boolean {
+  if (!fp) return false;
+  const key = `${fp.top_id ?? ''}|${fp.count}`;
+  if (key === lastTrayKey) return false;
+  lastTrayKey = key;
+  lastTray = fp;
+  broadcastTray(fp);
+  return true;
 }

@@ -109,3 +109,66 @@ test('GET /api/away forwards since; a malformed or repeated since is refused wit
   assert.equal((await req(deps, 'GET', `/api/away?since=${since}&since=${since}`)).status, 400);
   assert.equal(deps.calls.length, 1);
 });
+
+// ---- the Now tray (contract now-tray v1.4): thin forwarders, the gateway builds and holds everything ------------
+
+test('GET /api/away/tray forwards the scope; a bad agent is refused without calling the gateway', async () => {
+  const deps = makeDeps();
+  await req(deps, 'GET', '/api/away/tray');
+  await req(deps, 'GET', '/api/away/tray?agent=pm-intentmagic');
+  assert.deepEqual(deps.calls.map((c) => c.url), ['http://gw.test/away/tray', 'http://gw.test/away/tray?agent=pm-intentmagic']);
+  assert.equal((deps.calls[0].init.headers as any).Authorization, 'Bearer test-token');
+  for (const bad of ['../x', '-lead']) assert.equal((await req(deps, 'GET', `/api/away/tray?agent=${bad}`)).status, 400);
+  assert.equal(deps.calls.length, 2);
+});
+
+test('GET and POST /api/away/look: only the reason rides, as the web surface, never a device', async () => {
+  const deps = makeDeps();
+  await req(deps, 'GET', '/api/away/look');
+  assert.equal(deps.calls[0].url, 'http://gw.test/away/look');
+  await req(deps, 'POST', '/api/away/look', { reason: 'send', device: '42:Forged', last_look: '2020-01-01T00:00:00Z' });
+  assert.equal(deps.calls[1].url, 'http://gw.test/away/look');
+  assert.equal(deps.calls[1].init.method, 'POST');
+  assert.deepEqual(JSON.parse(String(deps.calls[1].init.body)), { reason: 'send' });
+  assert.equal((deps.calls[1].init.headers as any)['X-Surface'], 'web');
+  await req(deps, 'POST', '/api/away/look', {});
+  assert.deepEqual(JSON.parse(String(deps.calls[2].init.body)), { reason: 'foreground' });
+  assert.equal((await req(deps, 'POST', '/api/away/look', { reason: 'peek' })).status, 400);
+  assert.equal(deps.calls.length, 3);
+});
+
+test('POST /api/away/tray/act forwards item_id, action, until and reason only', async () => {
+  const deps = makeDeps();
+  await req(deps, 'POST', '/api/away/tray/act', { item_id: 'card:apr_1', action: 'snooze', until: 'tonight', device: 'x', by: 'y' });
+  assert.equal(deps.calls[0].url, 'http://gw.test/away/tray/act');
+  assert.deepEqual(JSON.parse(String(deps.calls[0].init.body)), { item_id: 'card:apr_1', action: 'snooze', until: 'tonight' });
+  await req(deps, 'POST', '/api/away/tray/act', { item_id: 'obligation:obl_7', action: 'dismiss', reason: 'not_mine' });
+  assert.deepEqual(JSON.parse(String(deps.calls[1].init.body)), { item_id: 'obligation:obl_7', action: 'dismiss', reason: 'not_mine' });
+  for (const bad of [{ item_id: 'card:a', action: 'explode' }, { item_id: '../x', action: 'done' }, { action: 'done' }]) {
+    assert.equal((await req(deps, 'POST', '/api/away/tray/act', bad)).status, 400, JSON.stringify(bad));
+  }
+  assert.equal(deps.calls.length, 2);
+});
+
+test('the person list and the backlog forward; their bad params never reach the gateway', async () => {
+  const deps = makeDeps();
+  await req(deps, 'GET', '/api/away/tray/person/p_ana');
+  await req(deps, 'GET', '/api/away/tray/backlog?offset=5&limit=5');
+  await req(deps, 'GET', '/api/away/tray/backlog');
+  assert.deepEqual(deps.calls.map((c) => c.url), [
+    'http://gw.test/away/tray/person/p_ana', 'http://gw.test/away/tray/backlog?offset=5&limit=5',
+    'http://gw.test/away/tray/backlog']);
+  assert.equal((await req(deps, 'GET', '/api/away/tray/person/-x')).status, 400);
+  assert.equal((await req(deps, 'GET', '/api/away/tray/backlog?limit=-1')).status, 400);
+  assert.equal(deps.calls.length, 3);
+});
+
+test('a tray forwarder passes the gateway status through and is a 502 with no token', async () => {
+  const forbidden = makeDeps({ fetchJson: async () => ({ status: 403, body: { ok: false, needed_scope: 'message' } }) });
+  const r = await req(forbidden, 'POST', '/api/away/tray/act', { item_id: 'card:a', action: 'accept_offer' });
+  assert.equal(r.status, 403);
+  assert.equal(r.json.needed_scope, 'message');
+  const noTok = makeDeps({ token: () => '' });
+  assert.equal((await req(noTok, 'GET', '/api/away/tray')).status, 502);
+  assert.equal(noTok.calls.length, 0);
+});

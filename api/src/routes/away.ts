@@ -6,6 +6,18 @@
  *        whole card (scripts/away.py), replies included, so the web and the apps get the same body.
  *   POST /api/presence {client_id, label}  -> gateway POST /presence {"foreground": true, "surface": "web", ...}
  *
+ * The "Now" tray (contract now-tray v1.4; the gateway builds and holds it all, scripts/away.py tray):
+ *   GET  /api/away/tray[?agent=<id>]                     -> gateway GET /away/tray (the same object GET /away's `tray`)
+ *   GET  /api/away/look                                   -> gateway GET /away/look {last_look, device}
+ *   POST /api/away/look {reason}                          -> gateway POST /away/look {reason}, X-Surface: web
+ *   POST /api/away/tray/act {item_id, action, until?, reason?} -> gateway POST /away/tray/act (those keys only)
+ *        -> {ok, item_id, state}: done | dismissed | snoozed (+ until) | less_like_this | accepted, or "gone" when the
+ *        item has already left the tray (answered or dismissed elsewhere): nothing is stored, the client drops it.
+ *        404 only for a malformed id or an unknown item type.
+ *   GET  /api/away/tray/person/:personId                  -> gateway GET /away/tray/person/<id>
+ *   GET  /api/away/tray/backlog[?offset=&limit=]           -> gateway GET /away/tray/backlog
+ * The web holds the fleet bearer, so the gateway stamps no device for it (never a device the browser names).
+ *
  * Thin bearer-holding forwarders: the browser never sees the gateway token, and the web dashboard carries no
  * device token, so presence is keyed on surface "web" + the browser's own client_id (webos-dev's option a).
  * Only foreground, surface, client_id and label are forwarded; "viewing" never rides this route, so a
@@ -38,6 +50,11 @@ const ANCHORS = new Set(['action', 'screen']);
 const AGENT_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/;
 /** An ISO time that names its zone. */
 const ZONED = /(?:Z|[+-]\d{2}:?\d{2})$/;
+/** The Now tray's look reasons, act actions, item ids and person ids, as the gateway accepts them (scripts/away.py). */
+const LOOK_REASONS = new Set(['foreground', 'tray_open', 'send', 'chat', 'close']);
+const ACT_ACTIONS = new Set(['done', 'dismiss', 'snooze', 'less_like_this', 'accept_offer']);
+const ITEM_ID = /^(?:away|meeting|obligation|card|in_motion|backlog|person_more):[A-Za-z0-9._:@+-]{1,200}$/;
+const PERSON_ID = /^[A-Za-z0-9][A-Za-z0-9._:@+-]{0,127}$/;
 
 function cut(v: unknown, n: number): string | undefined {
   if (typeof v !== 'string') return undefined;
@@ -88,6 +105,69 @@ export function createAwayRouter(deps: AwayDeps = defaultAwayDeps()): Router {
     await forward(res, '/presence', {
       method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
     });
+  });
+
+  // ---- the Now tray: thin forwarders; the gateway validates everything again and owns the state ----------------
+
+  router.get('/away/tray', async (req, res) => {
+    const agent = req.query.agent;
+    if (agent !== undefined && (typeof agent !== 'string' || !AGENT_ID.test(agent))) {
+      res.status(400).json({ ok: false, error: 'agent must be an agent id' }); return;
+    }
+    const one = typeof agent === 'string' ? `?agent=${encodeURIComponent(agent)}` : '';
+    await forward(res, `/away/tray${one}`, { method: 'GET' });
+  });
+
+  router.get('/away/look', async (_req, res) => {
+    await forward(res, '/away/look', { method: 'GET' });
+  });
+
+  router.post('/away/look', async (req, res) => {
+    const b = (req.body && typeof req.body === 'object') ? req.body : {};
+    const reason = b.reason === undefined ? 'foreground' : b.reason;
+    if (typeof reason !== 'string' || !LOOK_REASONS.has(reason)) {
+      res.status(400).json({ ok: false, error: `reason must be one of ${[...LOOK_REASONS].join(' | ')}` }); return;
+    }
+    await forward(res, '/away/look', {
+      method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Surface': 'web' },
+      body: JSON.stringify({ reason }),
+    });
+  });
+
+  router.post('/away/tray/act', async (req, res) => {
+    const b = (req.body && typeof req.body === 'object') ? req.body : {};
+    if (typeof b.item_id !== 'string' || !ITEM_ID.test(b.item_id) || typeof b.action !== 'string'
+        || !ACT_ACTIONS.has(b.action)) {
+      res.status(400).json({ ok: false, error: 'item_id and action are required' }); return;
+    }
+    const body: Record<string, string> = { item_id: b.item_id, action: b.action };
+    const until = cut(b.until, 64);
+    const reason = cut(b.reason, 32);
+    if (until) body.until = until;
+    if (reason) body.reason = reason;
+    await forward(res, '/away/tray/act', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+    });
+  });
+
+  router.get('/away/tray/person/:personId', async (req, res) => {
+    const pid = String(req.params.personId || '');
+    if (!PERSON_ID.test(pid)) { res.status(400).json({ ok: false, error: 'person_id must be a person id' }); return; }
+    await forward(res, `/away/tray/person/${encodeURIComponent(pid)}`, { method: 'GET' });
+  });
+
+  router.get('/away/tray/backlog', async (req, res) => {
+    const q = new URLSearchParams();
+    for (const k of ['offset', 'limit']) {
+      const v = req.query[k];
+      if (v === undefined) continue;
+      if (typeof v !== 'string' || !/^\d{1,4}$/.test(v)) {
+        res.status(400).json({ ok: false, error: 'offset and limit must be integers' }); return;
+      }
+      q.set(k, v);
+    }
+    const qs = q.toString();
+    await forward(res, `/away/tray/backlog${qs ? `?${qs}` : ''}`, { method: 'GET' });
   });
 
   return router;

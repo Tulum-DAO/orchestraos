@@ -163,6 +163,26 @@ export function gatewayRowToStatus(row: any): DetectorStatus | null {
   return st;
 }
 
+/** The Now tray's fleet-wide fingerprint as the gateway's GET /agents carries it (scripts/watch_gateway.py
+ *  _tray_fp_current): the status stream turns a change of top_id or count into its `tray` event. */
+export interface TrayFingerprint { version: number; top_id: string | null; count: number; changed_at: string | null }
+
+/** A well-formed fingerprint, or null (absent: an older gateway, or no tray built yet). */
+export function parseTrayFingerprint(v: any): TrayFingerprint | null {
+  if (!v || typeof v !== 'object') return null;
+  const count = v.count;
+  if (typeof count !== 'number' || !Number.isInteger(count) || count < 0) return null;
+  const top = v.top_id;
+  if (top !== null && (typeof top !== 'string' || top.length > 256)) return null;
+  const version = typeof v.version === 'number' && Number.isFinite(v.version) ? v.version : 1;
+  const changed = typeof v.changed_at === 'string' && v.changed_at.length <= 64 ? v.changed_at : null;
+  return { version, top_id: top, count, changed_at: changed };
+}
+
+let trayFingerprint: TrayFingerprint | null = null;
+/** The fingerprint from the last /agents read (null before one, or when the gateway sent none). */
+export function gatewayTrayFingerprint(): TrayFingerprint | null { return trayFingerprint; }
+
 /** Swappable boundaries, so the tests prove what runs (and that the scan does NOT). */
 export const statusDeps = {
   fetch: (url: string, init?: any): Promise<any> => fetch(url, init),
@@ -186,8 +206,8 @@ export const statusDeps = {
  *  The 1s stream poller passes includeMenus:false — fetching up to MENU_FETCH_MAX /agent-screen
  *  rows every second was the main API CPU cost when many seats had a pending menu. /api/agents
  *  still fetches menus (default). */
-export function fetchGatewayStates(opts?: { includeMenus?: boolean }): Promise<Map<string, DetectorStatus> | null> {
-  return fromGateway(opts?.includeMenus !== false).then((map) => {
+export function fetchGatewayStates(opts?: { includeMenus?: boolean; trayListeners?: boolean }): Promise<Map<string, DetectorStatus> | null> {
+  return fromGateway(opts?.includeMenus !== false, opts?.trayListeners === true).then((map) => {
     // This cache is the /api/agents list's too: keep the menus already read, without reading a screen per second.
     if (map) { sharedMenusFor(map); cache = { at: statusDeps.now(), eventMtime: cache.eventMtime, data: map }; }
     return map;
@@ -206,15 +226,19 @@ function sharedMenusFor(map: Map<string, DetectorStatus>): string[] {
   return stale;
 }
 
-async function fromGateway(includeMenus = true): Promise<Map<string, DetectorStatus> | null> {
+async function fromGateway(includeMenus = true, trayListeners = false): Promise<Map<string, DetectorStatus> | null> {
   const token = statusDeps.readToken();
   if (!token) return null;
   const headers = { Authorization: `Bearer ${token}` };
   try {
-    const r = await statusDeps.fetch(`${gatewayUrl()}/agents`, { headers, signal: AbortSignal.timeout(8000) });
+    // X-Tray-Listeners: the status stream has clients, so the gateway keeps the Now tray's fingerprint fresh for them.
+    // Without it (the /api/agents list, a stream with nobody on it) the gateway runs no tray peek for this read.
+    const agentsHeaders = trayListeners ? { ...headers, 'X-Tray-Listeners': '1' } : headers;
+    const r = await statusDeps.fetch(`${gatewayUrl()}/agents`, { headers: agentsHeaders, signal: AbortSignal.timeout(8000) });
     if (!r || !r.ok) return null;
     const body = await r.json();
     try { gatewayChips.ingest(body); } catch { /* keep last chips */ }
+    trayFingerprint = parseTrayFingerprint(body?.tray);
     const rows: any[] = Array.isArray(body?.agents) ? body.agents : [];
     const map = new Map<string, DetectorStatus>();
     for (const row of rows) { const st = gatewayRowToStatus(row); if (st) map.set(st.session, st); }

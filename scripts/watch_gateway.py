@@ -129,6 +129,20 @@ ROUTE_SCOPES: dict[tuple[str, str], str | None] = {
     ("GET", "/pipeline"): "read",
     ("GET", "/briefing"): "read",
     ("GET", "/away"): "read",
+    # The "Now" tray (scripts/away.py tray; contract now-tray v1.4). Reading it is read. It shares ONE last look and
+    # ONE return window for the person across web, phone and watch: POST /away/look is a self-report like /presence
+    # (it moves only when the caller says it looked, and the return it opens or closes is that person's own view).
+    ("GET", "/away/tray"): "read",
+    ("GET", "/away/look"): "read",
+    ("POST", "/away/look"): "read",
+    ("GET", "/away/tray/person/{person_id}"): "read",
+    ("GET", "/away/tray/backlog"): "read",
+    # An act (done / dismiss / snooze / less_like_this / accept_offer) is `read`, like POST /attention/seen: it
+    # changes only what the person's own tray shows (on all his devices, which is the point), answers no card (card
+    # answers stay on /approval-answers under `approve`) and touches no agent. The one act that will start an agent's
+    # work, accept_offer, is checked against `message` inside the handler, the verb that sending work takes, never
+    # granted by `read`. TODO(step 2): a done or reasoned dismiss that writes intake-dev's register gets its own check.
+    ("POST", "/away/tray/act"): "read",
     ("GET", "/voice-memory"): "read",
     ("GET", "/agent-screen"): "read",
     ("GET", "/transcript"): "read",
@@ -4749,8 +4763,21 @@ def _refresh_agents_cache():
         _agents_cache["at"] = _time.time()
         _agents_cache["reg_mtime"] = reg_mtime
         _agents_cache["event_mtime"] = event_mtime
+        _tray_note_down(data)
     finally:
         _agents_cache["refreshing"] = False
+
+
+def _tray_note_down(rows):
+    """Each sweep records seats going down and coming back (away.note_down), the Now tray's "failed" items. Off under
+    tests unless asked (ORCHESTRA_TRAY_DOWN_NOTES=0 in scripts/conftest.py); never breaks a sweep."""
+    if os.environ.get("ORCHESTRA_TRAY_DOWN_NOTES", "1") == "0":
+        return
+    try:
+        import away as AW
+        AW.note_down(ORCH_DIR, rows or [], wait=False)   # never waits on the tray lock: a busy one skips this sweep
+    except Exception as e:  # noqa: BLE001
+        log.warning(f"tray down notes: {type(e).__name__}: {e}")
 
 
 USAGE_CACHE_S = 60
@@ -5036,6 +5063,12 @@ async def handle_agents(request):
         rows = [{**r, "steer_delivered": per[r.get("tmux_session")]}
                 if isinstance(r, dict) and r.get("tmux_session") in per else r for r in rows]
     body = {"ok": True, "agents": rows, "as_of": _agents_cache["at"]}
+    # The Now tray's fleet-wide fingerprint {version, top_id, count, changed_at} (None before the first build): the
+    # API's status-stream poll turns a change into its `tray` event for the web, as it does steer_delivered.
+    if request.headers.get("X-Tray-Listeners") == "1":
+        import time as _t
+        _tray_stream_seen["at"] = _t.time()        # the API's status stream has clients: it listens for `tray`
+    body["tray"] = _tray_fp_current()
     # The same rows as GET /usage, for a caller that holds the usage verb: /agents itself is a
     # read route, and read alone does not show plan usage.
     if _may_see_usage(request):
@@ -5268,6 +5301,34 @@ AWAY_REPLIES_TIMEOUT_S = 2           # gm 12-02: past it the card says the repli
 # 10 s, the rest of the card needs the remainder); a read starts only with AWAY_REPLIES_MIN_S left.
 AWAY_REPLIES_BUDGET_S = 7.0
 AWAY_REPLIES_MIN_S = 0.5
+# The API forwards GET /away with a 10 s timeout: the card's replies have their 7 s, the tray's own reads (what the card
+# did not already read) get what is left of this, so the whole answer stays inside the forward.
+AWAY_TOTAL_BUDGET_S = 9.0
+# One replies cache for the card, the tray and the fingerprint peek (review #1019 r1 / gm msg_c66596c5), keyed on
+# (agent, start second): a tray read reuses a read this fresh; the peek never reads and keeps the last good read of each
+# (however old: an expired entry must not flip the fingerprint; review #1019 r2), the cache holding the newest 64.
+AWAY_REPLIES_CACHE_S = 30.0
+AWAY_REPLIES_PEEK_S = float("inf")
+AWAY_REPLIES_CACHE_MAX = 64
+_away_replies_cache = {}
+_away_replies_cache_lock = _threading.Lock()
+
+
+def _replies_cache_put(agent, start, body):
+    import time as _time
+    with _away_replies_cache_lock:
+        _away_replies_cache[(agent, int(start))] = (_time.monotonic(), body)
+        if len(_away_replies_cache) > AWAY_REPLIES_CACHE_MAX:
+            for k in sorted(_away_replies_cache, key=lambda k: _away_replies_cache[k][0])[
+                    :len(_away_replies_cache) - AWAY_REPLIES_CACHE_MAX]:
+                del _away_replies_cache[k]
+
+
+def _replies_cache_get(agent, start, max_age):
+    import time as _time
+    with _away_replies_cache_lock:
+        hit = _away_replies_cache.get((agent, int(start)))
+    return hit[1] if hit and _time.monotonic() - hit[0] <= max_age else None
 
 
 def _away_replies_within(deadline, since=None):
@@ -5282,6 +5343,8 @@ def _away_replies_within(deadline, since=None):
         t0 = _time.monotonic()
         left = deadline - t0
         got = None if left < AWAY_REPLIES_MIN_S else _away_replies(agent, start, timeout=left)
+        if got is not None and not got.get("partial"):
+            _replies_cache_put(agent, start, got)          # whole reads only: the tray and the peek reuse them
         if got is None or got.get("partial"):
             import away as AW
             log.warning("away replies %s: agent=%s since=%s read=%d(%s) elapsed=%.2fs budget_left=%.2fs",
@@ -5330,13 +5393,304 @@ async def handle_away(request):
         return _json({"ok": False, "error": "since must be an ISO 8601 time with a zone"}, status=400)
     agents = _agents_cache["data"] or []
     import time as _time
-    replies_fn = _away_replies_within(_time.monotonic() + AWAY_REPLIES_BUDGET_S, since)
+    t0 = _time.monotonic()
+    replies_fn = _away_replies_within(t0 + AWAY_REPLIES_BUDGET_S, since)
 
     def _build():
         store = ApprovalStore(); store.migrate()
-        return AW.build(ORCH_DIR, agents, store.pending_to_notify(), mode=mode, scan=_away_scan, agent=agent,
+        pending = store.pending_to_notify()
+        card = AW.build(ORCH_DIR, agents, pending, mode=mode, scan=_away_scan, agent=agent,
                         since=since, replies_fn=replies_fn)
+        # The Now tray rides GET /away too (contract now-tray v1: one new key, the same object as GET /away/tray). A
+        # tray read: it can open a return. Built after the card: it reuses the card's reads (the shared cache) and reads
+        # the rest inside AWAY_TOTAL_BUDGET_S. A tray that fails is null; the card is served as before, never a 500.
+        try:
+            card["tray"] = _tray_build(agent=agent, replies_fn=_tray_replies_fn(t0 + AWAY_TOTAL_BUDGET_S),
+                                       pending=pending, agents=agents)
+        except Exception as e:  # noqa: BLE001
+            log.warning(f"away: tray failed, served null: {type(e).__name__}: {e}")
+            card["tray"] = None
+        return card
     return _json(await asyncio.get_event_loop().run_in_executor(None, _build))
+
+
+# ── The "Now" tray (contract now-tray v1 + addendum + v1.1..v1.4, step 1; scripts/away.py tray) ─────────────────────
+# One ranked list for the person, the same on web, phone and watch, with ONE last look, ONE return window and ONE set
+# of acts held here. Clients never poll (Shaw 12-02): the fleet-wide fingerprint {version, top_id, count, changed_at}
+# rides GET /events (the apps) and GET /agents (the API turns it into its status-stream `tray` event for the web), and
+# a client refetches GET /away/tray on it. The fingerprint is kept from every fleet-wide build: a tray read, and a
+# background peek (write=False: it never opens a return) when it is older than TRAY_FP_REFRESH_S, kicked by the
+# /events and /agents loops that already run.
+
+TRAY_FP_REFRESH_S = 20.0
+_tray_fp = {"fp": None, "at": 0.0, "refreshing": False, "peek_at": 0.0}
+_tray_fp_lock = _threading.Lock()
+_TRAY_PERSON_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:@+-]{0,127}")
+
+
+def _tray_tz():
+    """(zone, label) his snooze presets, decide-by times and why-line clock times are read in
+    (limit_event.operator_zone: the location file, state/shaw-location.json)."""
+    try:
+        import limit_event
+        tz, label = limit_event.operator_zone()
+        return tz, label
+    except Exception:  # noqa: BLE001 -- an unreadable location is UTC, never a failed tray
+        return "UTC", "UTC"
+
+
+def _tray_replies_fn(reads_until=None, max_age=AWAY_REPLIES_CACHE_S):
+    """A tray's replies_fn: the shared cache first (a read no older than max_age), then, when reads_until (monotonic)
+    is given, a read of its own inside it (which fills the cache). reads_until None: the cache only, never a read."""
+    inner = _away_replies_within(reads_until) if reads_until is not None else None
+
+    def replies(agent, start):
+        hit = _replies_cache_get(agent, start, max_age)
+        if hit is not None:
+            return hit
+        return inner(agent, start) if inner is not None else None
+    return replies
+
+
+def _tray_fp_note(tray):
+    """Keep the fleet-wide fingerprint; changed_at moves only when the top item or the count does."""
+    import away as AW
+    import time as _time
+    fp = AW.fingerprint(tray)
+    with _tray_fp_lock:
+        cur = _tray_fp["fp"]
+        if cur is None or (cur["top_id"], cur["count"]) != (fp["top_id"], fp["count"]):
+            _tray_fp["fp"] = dict(fp, changed_at=tray.get("now"))
+        _tray_fp["at"] = _time.time()
+        return dict(_tray_fp["fp"])
+
+
+def _tray_build(agent=None, *, write=True, replies_fn=None, pending=None, agents=None):
+    """The tray object (sync: run it in the executor). A fleet-wide build (agent None) also refreshes the fingerprint."""
+    import away as AW
+    import time as _time
+    if pending is None:
+        store = ApprovalStore(); store.migrate()
+        pending = store.pending_to_notify()
+    if replies_fn is None:
+        replies_fn = _tray_replies_fn(_time.monotonic() + AWAY_REPLIES_BUDGET_S)
+    gate_holds, hold_state_fn = _sup_hold_states()
+    tz, label = _tray_tz()
+    tray = AW.tray(ORCH_DIR, (_agents_cache["data"] or []) if agents is None else agents, pending, scan=_away_scan,
+                   agent=agent, replies_fn=replies_fn, tz=tz, tz_label=label, write=write, gate_holds=gate_holds,
+                   hold_state_fn=hold_state_fn)
+    if agent is None:
+        _tray_fp_note(tray)
+    return tray
+
+
+def _tray_fp_background() -> bool:
+    """The background peek is on unless ORCHESTRA_TRAY_FP_BACKGROUND=0 (scripts/conftest.py sets it for every test
+    that does not ask for it, so no /agents or /events test builds a tray off the request path)."""
+    return os.environ.get("ORCHESTRA_TRAY_FP_BACKGROUND", "1") != "0"
+
+
+def _tray_fp_refresh():
+    try:
+        # The peek never reads a chat: it takes the replies the card and tray reads left in the cache.
+        _tray_build(write=False, replies_fn=_tray_replies_fn(None, AWAY_REPLIES_PEEK_S))
+    except Exception as e:  # noqa: BLE001 -- a failed peek keeps the last fingerprint
+        log.warning(f"tray fingerprint: {type(e).__name__}: {e}")
+    finally:
+        _tray_fp["refreshing"] = False
+
+
+def _tray_fp_stale():
+    """Ask the next /events or /agents tick for a fresh peek (after an act, a look, or a card change)."""
+    _tray_fp["at"] = 0.0
+
+
+#: Who is listening for the fingerprint: open GET /events streams (the apps), and the API's status-stream poll while it
+#: has clients (it sends X-Tray-Listeners: 1 on its GET /agents). With neither, no peek runs: the API's 1 s /agents
+#: poll alone never keeps it going (gm msg_c66596c5). A client refetches GET /away/tray when it connects or reconnects,
+#: so a fingerprint missed while nobody listened costs nothing.
+_events_listeners = {"n": 0}
+_tray_stream_seen = {"at": 0.0}
+TRAY_STREAM_LISTENER_S = 5.0
+TRAY_FP_MIN_GAP_S = 5.0          # at most one peek this often, however many acts, looks and card changes ask
+
+
+def _tray_has_listeners() -> bool:
+    import time as _time
+    return _events_listeners["n"] > 0 or _time.time() - _tray_stream_seen["at"] < TRAY_STREAM_LISTENER_S
+
+
+def _tray_fp_current():
+    """The fleet-wide fingerprint now (None before the first build). On demand: a peek starts only while someone
+    listens (_tray_has_listeners), when the fingerprint is older than TRAY_FP_REFRESH_S (or was marked stale), and no
+    sooner than TRAY_FP_MIN_GAP_S after the last one."""
+    import asyncio
+    import time as _time
+    now = _time.time()
+    if (_tray_fp_background() and _tray_has_listeners() and not _tray_fp["refreshing"]
+            and now - _tray_fp["at"] > TRAY_FP_REFRESH_S and now - _tray_fp.get("peek_at", 0.0) >= TRAY_FP_MIN_GAP_S):
+        _tray_fp["refreshing"] = True
+        _tray_fp["peek_at"] = now
+        try:
+            asyncio.get_event_loop().run_in_executor(None, _tray_fp_refresh)
+        except RuntimeError:
+            _tray_fp["refreshing"] = False
+    fp = _tray_fp["fp"]
+    return dict(fp) if fp else None
+
+
+def _tray_agent_query(request):
+    """(seat | None, error | None) from ?agent= (the same ids GET /away takes)."""
+    agent = request.query.get("agent")
+    if agent is not None and not _AWAY_AGENT_RE.fullmatch(agent):
+        return None, "agent must be an agent id"
+    return agent, None
+
+
+async def handle_away_tray(request):
+    """GET /away/tray[?agent=<seat>]: the tray object alone (the same one GET /away carries as `tray`). A tray read:
+    when he has been away min_away_s since the last look, it opens a return (v1.1)."""
+    import asyncio
+    if not _authorized(request):
+        return _json({"ok": False, "error": "unauthorized"}, status=401)
+    agent, err = _tray_agent_query(request)
+    if err:
+        return _json({"ok": False, "error": err}, status=400)
+    tray = await asyncio.get_event_loop().run_in_executor(None, lambda: _tray_build(agent=agent))
+    return _json({"ok": True, **tray})
+
+
+async def handle_away_look(request):
+    """GET /away/look -> {ok, last_look, device}. POST /away/look {reason} -> {ok, last_look, device}: "I looked now",
+    ONE last look across web, phone and watch. reason: foreground | tray_open (keep an open return) or send | chat |
+    close (close it); default foreground. The device is the caller's token ("<id>:<label>", None for the fleet
+    bearer), never the body; the surface is the X-Surface header, a hint only."""
+    import asyncio
+    import away as AW
+    if not _authorized(request):
+        return _json({"ok": False, "error": "unauthorized"}, status=401)
+    if request.method == "GET":
+        return _json({"ok": True, **AW.get_look(ORCH_DIR)})
+    try:
+        data = await request.json()
+    except Exception:
+        data = {}
+    if not isinstance(data, dict):
+        return _json({"ok": False, "error": "bad json"}, status=400)
+    reason = data.get("reason") or "foreground"
+    if reason not in AW.LOOK_REASONS:
+        return _json({"ok": False, "error": "reason must be one of " + " | ".join(AW.LOOK_REASONS)}, status=400)
+    device = _answer_device(request)
+    surface = AW.norm_surface(request.headers.get("X-Surface")) if request.headers.get("X-Surface") else None
+    try:
+        got = await asyncio.get_event_loop().run_in_executor(
+            None, lambda: AW.record_look(ORCH_DIR, reason, device=device, surface=surface))
+    except OSError as e:
+        return _json({"ok": False, "error": f"write failed: {e}"}, status=500)
+    _tray_fp_stale()
+    return _json({"ok": True, **got})
+
+
+async def handle_away_tray_act(request):
+    """POST /away/tray/act {item_id, action, until?, reason?} -> {ok, item_id, state}; state "gone" when the item has
+    left the tray (nothing stored: the client drops it), 404 for a malformed id or unknown type. Held here, so one act hides
+    (or snoozes) the item on every device and in every scope. accept_offer needs `message` (it hands work to an
+    agent), checked here, never granted by the route's `read`."""
+    import asyncio
+    import away as AW
+    from scripts.device_tokens import scopes_allow
+    if not _authorized(request):
+        return _json({"ok": False, "error": "unauthorized"}, status=401)
+    try:
+        data = await request.json()
+    except Exception:
+        return _json({"ok": False, "error": "bad json"}, status=400)
+    if not isinstance(data, dict):
+        return _json({"ok": False, "error": "bad json"}, status=400)
+    action = data.get("action")
+    if action == "accept_offer":
+        resolved, principal = _resolved_principal(request)
+        if not resolved:
+            principal = resolve_principal(request)
+        if not (principal and scopes_allow(principal.get("scopes") or [], "message")):
+            return _json({"ok": False, "error": "forbidden", "needed_scope": "message"}, status=403)
+    device = _answer_device(request)
+    tz, _label = _tray_tz()
+
+    def _act():
+        # An id the tray's sources no longer produce answers "gone" and stores nothing (register rows, meetings and a
+        # reply item whose replies are not cached are taken); an act whose item is still present is never pruned; a
+        # down fold's act is stored on each of its episodes too (away.record_act present / expand).
+        expand = {}
+        present = _tray_item_ids(expand)
+        return AW.record_act(ORCH_DIR, data.get("item_id"), action, until=data.get("until"),
+                             reason=data.get("reason"), device=device, tz=tz, present=present, expand=expand)
+    try:
+        got = await asyncio.get_event_loop().run_in_executor(None, _act)
+    except AW.UnknownItem as e:
+        # Malformed, or no such item type. A well-formed id no longer in the tray answers 200 state "gone" (drop it).
+        return _json({"ok": False, "error": str(e)}, status=404)
+    except ValueError as e:
+        return _json({"ok": False, "error": str(e)}, status=400)
+    except OSError as e:
+        return _json({"ok": False, "error": f"write failed: {e}"}, status=500)
+    _tray_fp_stale()
+    out = {"ok": True, "item_id": got["item_id"], "state": got["state"]}
+    if got.get("until"):
+        out["until"] = got["until"]
+    return _json(out)
+
+
+def _tray_item_ids(expand=None):
+    """The ids an act may name now (away.item_ids over the fleet, from the cached replies: no chat read).
+    TODO(step 2): pass the meeting / obligation / backlog items as extra_items once they are built (meetings are
+    taken meanwhile through away.OPEN_ACT_TYPES)."""
+    import away as AW
+    store = ApprovalStore(); store.migrate()
+    gate_holds, hold_state_fn = _sup_hold_states()
+    return AW.item_ids(ORCH_DIR, _agents_cache["data"] or [], store.pending_to_notify(), scan=_away_scan,
+                       replies_fn=_tray_replies_fn(None, AWAY_REPLIES_PEEK_S), tz=_tray_tz()[0],
+                       gate_holds=gate_holds, hold_state_fn=hold_state_fn, expand=expand)
+
+
+async def handle_away_tray_person(request):
+    """GET /away/tray/person/<person_id>: that person's full ranked list (what a person_more item folded), same Item
+    shape. Opens no return."""
+    import asyncio
+    import away as AW
+    import time as _time
+    if not _authorized(request):
+        return _json({"ok": False, "error": "unauthorized"}, status=401)
+    pid = request.match_info.get("person_id") or ""
+    if not _TRAY_PERSON_RE.fullmatch(pid):
+        return _json({"ok": False, "error": "person_id must be a person id"}, status=400)
+    agents = _agents_cache["data"] or []
+
+    def _build():
+        store = ApprovalStore(); store.migrate()
+        gate_holds, hold_state_fn = _sup_hold_states()
+        tz, label = _tray_tz()
+        return AW.person_items(ORCH_DIR, agents, store.pending_to_notify(), pid, scan=_away_scan,
+                               replies_fn=_tray_replies_fn(_time.monotonic() + AWAY_REPLIES_BUDGET_S),
+                               tz=tz, tz_label=label, gate_holds=gate_holds, hold_state_fn=hold_state_fn)
+    items = await asyncio.get_event_loop().run_in_executor(None, _build)
+    return _json({"ok": True, "person_id": pid, "count": len(items), "items": items})
+
+
+async def handle_away_tray_backlog(request):
+    """GET /away/tray/backlog?offset=&limit=: the old-backlog triage list, grouped by person (v1.2). Step 1 serves the
+    empty list: intake-dev's register feeds it in step 2."""
+    import away as AW
+    if not _authorized(request):
+        return _json({"ok": False, "error": "unauthorized"}, status=401)
+    try:
+        offset = int(request.query.get("offset") or 0)
+        limit = int(request.query.get("limit") or 5)
+    except ValueError:
+        return _json({"ok": False, "error": "offset and limit must be integers"}, status=400)
+    if offset < 0 or not 1 <= limit <= 50:
+        return _json({"ok": False, "error": "offset must be >= 0 and limit 1..50"}, status=400)
+    return _json({"ok": True, **AW.backlog_page(offset, limit)})
 
 
 # ---------------------------------------------------------------------------
@@ -16089,15 +16443,24 @@ async def handle_events(request):
     last = None
     last_beat = 0.0
     seen_seq = 0                                  # the first frame carries the deliveries still shown
+    last_tray = None                              # (top_id, count) of the tray fingerprint last sent
+    # A listener for the tray fingerprint while this stream is open (_tray_has_listeners). A client refetches GET
+    # /away/tray on connect and reconnect: this first frame carries the fingerprint as it stands, if any.
+    _events_listeners["n"] += 1
     try:
         while not (stop is not None and stop.is_set()):
             digest = await until_stop(asyncio.get_event_loop().run_in_executor(None, _events_digest, store))
             now = time.time()
             seq, went = _steer_delivered_since(seen_seq, now=now)
-            if digest != last or went:
+            if last is not None and digest != last:
+                _tray_fp_stale()                  # a card came or went: the tray may have changed
+            tray_fp = _tray_fp_current()
+            tray_key = (tray_fp["top_id"], tray_fp["count"]) if tray_fp else None
+            if digest != last or went or tray_key != last_tray:
                 changed = digest != last
                 last = digest
                 seen_seq = seq
+                last_tray = tray_key
                 pending_n = digest.split("|", 1)[0]
                 n = len(pending_n.split(",")) if pending_n else 0
                 try:
@@ -16109,6 +16472,10 @@ async def handle_events(request):
                     # Queued messages that went (ids and times, never words): the Queued chip under each goes.
                     payload['delivered'] = [{"session": it["session"], "message_id": it["message_id"], "at": it["at"]}
                                             for it in went]
+                if tray_fp:
+                    # The Now tray's fleet-wide fingerprint: a client refetches GET /away/tray when top_id or count
+                    # differs from what it drew (contract now-tray addendum: push, never a poll).
+                    payload['tray'] = tray_fp
                 await until_stop(resp.write(f"data: {json.dumps(payload)}\n\n".encode()))
                 last_beat = now
             elif now - last_beat >= EVENTS_KEEPALIVE_S:
@@ -16121,6 +16488,8 @@ async def handle_events(request):
         pass   # the gateway is shutting down
     except (ConnectionResetError, asyncio.CancelledError):
         pass   # client went away — normal lifecycle, not an error
+    finally:
+        _events_listeners["n"] -= 1
     return resp
 
 
@@ -16898,6 +17267,12 @@ def build_app():
     app.router.add_get("/pipeline", handle_pipeline)
     app.router.add_get("/briefing", handle_briefing)
     app.router.add_get("/away", handle_away)
+    app.router.add_get("/away/tray", handle_away_tray)
+    app.router.add_get("/away/look", handle_away_look)
+    app.router.add_post("/away/look", handle_away_look)
+    app.router.add_post("/away/tray/act", handle_away_tray_act)
+    app.router.add_get("/away/tray/person/{person_id}", handle_away_tray_person)
+    app.router.add_get("/away/tray/backlog", handle_away_tray_backlog)
     app.router.add_get("/voice-memory", handle_voice_memory)
     app.router.add_post("/agent-message", handle_agent_message)
     app.router.add_post("/agent-send-now", handle_agent_send_now)
