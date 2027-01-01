@@ -1051,7 +1051,8 @@ def _apply_one(ledger, adapter, acct, reg, e, rack_id, seq):
         if opt == 1:
             payload = json.loads(e["payload_json"])
             riders = _riders(acct, reg, rid, oid, ("offered", "declined"))
-            shown = {i: (filed.get(i) or {}).get("fp") for i in [oid, *riders] if (filed.get(i) or {}).get("fp")}
+            members = [m for m in payload.get("members") or [] if acct.get(m, path=reg)]
+            shown = {i: (filed.get(i) or {}).get("fp") for i in [oid, *members, *riders] if (filed.get(i) or {}).get("fp")}
             if not _uncovered(ledger, acct, reg, [oid], rid, shown):
                 # An earlier dispatch already carries the work this card shows (a card filed before it was covered):
                 # nothing is dispatched twice (issue #1027). Covered rows go back to handed; a rider no dispatch
@@ -1066,11 +1067,13 @@ def _apply_one(ledger, adapter, acct, reg, e, rack_id, seq):
             # A Yes on a re-pushed card that was "Not now" before, or on the row's new card after it was reopened by
             # hand: the earlier no gives way (a "Not now" is never a dispatch, codex #1030 r7).
             ledger._reopen_not_now(key, rid, any_card=True)
-            members = [m for m in payload.get("members") or [] if acct.get(m, path=reg)]
             if payload.get("deliverable"):
-                # One job: the whole deliverable, with every promise it covers (and no other dispatch carries),
-                # to the group's owner.
-                work = _job_work(row, [acct.get(m, path=reg) for m in _uncovered(ledger, acct, reg, members, rid)],
+                # One job: the whole deliverable, with every promise it covers (and no other dispatch carries), as
+                # the card showed them (a row edited since is freed below, #1030 r10), to the group's owner.
+                def as_shown(i):
+                    r = acct.get(i, path=reg) or {}
+                    return {**r, "what": (filed.get(i) or {}).get("what") or r.get("what")}
+                work = _job_work(as_shown(oid), [as_shown(m) for m in _uncovered(ledger, acct, reg, members, rid, shown)],
                                  payload["deliverable"])
                 seat = row.get("owning_agent") or action["seat"]
                 action = {**action, "seat": seat, "agent_work": work, "route": False}

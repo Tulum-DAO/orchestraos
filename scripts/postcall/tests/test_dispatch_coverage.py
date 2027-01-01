@@ -512,6 +512,30 @@ def test_a_row_edited_while_its_card_is_pending_is_covered_on_what_the_card_show
     assert len(_dispatched(world)) == 3
 
 
+def test_a_group_yes_sends_each_member_as_the_card_showed_it(led, world, monkeypatch):
+    """codex #1030 r10: the job text and the coverage both follow the card; a member edited while it waited is
+    freed and decided afresh, never sent twice."""
+    FakeCli(monkeypatch, _job(False))
+    _process(led, world, RHEA, monkeypatch)
+    pipeline.file_register(led, world, now=NOW)
+    (offer,) = _offers(world)
+    member = offer.payload["members"][0]
+    shown = acct.get(member, path=world.register_path)["what"]
+    acct._set(member, world.register_path, what=REWRITE)
+    world.answers[world.find(offer)] = ("resumed", 1)
+    assert pipeline.apply_register_answers(led, world) == []
+    (d,) = _dispatched(world)
+    assert shown in d.payload["agent_work"] and REWRITE not in d.payload["agent_work"]
+    row = acct.get(member, path=world.register_path)
+    assert (row["status"], row["card_id"]) == ("open", None)
+    FakeCli(monkeypatch, _afresh)
+    pipeline.file_register(led, world, now=NOW + 300)
+    world.answers[world.find(_offers(world)[-1])] = ("resumed", 1)
+    _sweep(led, world, NOW + 600)
+    first, second = _dispatched(world)
+    assert second.payload["agent_work"].startswith(NEW_JOB)
+
+
 def _new_rows(cli):
     import json
     return json.loads(cli.prompts[-1].split("PROMISES:\n", 1)[1])["new"]
