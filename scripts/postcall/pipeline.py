@@ -443,19 +443,34 @@ def _save_groups(data):
 
 
 def _recent_rows(acct, reg, adapter, now, exclude):
-    """Shaw's promises of the last 7 days that already have a card or an owner: the grouping context.
-    An offered row whose card can no longer be answered (retired, expired) is left out: nothing may
-    ride on a dead card."""
+    """The grouping context: everything Shaw promised or was asked in the last 7 days, from any source,
+    that already has a card or an owner, plus another source's rows still waiting for their own offer
+    (a message about the same job: the call row is merged into it, gm msg_f3eb59d7). An offered row whose
+    card can no longer be answered (retired, expired) is left out: nothing may ride on a dead card."""
     con = acct.connect(reg)
     try:
         marks = ",".join("?" * len(_RECENT_STATUSES))
         rows = [dict(r) for r in con.execute(
-            f"SELECT {acct._PUBLIC_COLS} FROM obligations WHERE direction='promised' AND created_at>=?"
-            f" AND status IN ({marks}) ORDER BY created_at", (now - offer_groups.WINDOW_S, *_RECENT_STATUSES))]
+            f"SELECT {acct._PUBLIC_COLS} FROM obligations o WHERE direction IN ('promised','asked')"
+            f" AND created_at>=? AND (status IN ({marks}) OR ({_WAITING_ELSEWHERE})) ORDER BY created_at",
+            (now - offer_groups.WINDOW_S, *_RECENT_STATUSES))]
     finally:
         con.close()
     return [r for r in rows if r["id"] not in exclude
             and (r["status"] != "offered" or _card_open(adapter, r.get("card_id")))]
+
+
+# Open, with an offer and no card yet, and first seen by another source: that source's loop files it.
+_WAITING_ELSEWHERE = ("o.status='open' AND o.offer IS NOT NULL AND o.card_id IS NULL AND COALESCE((SELECT source"
+                      " FROM evidence e WHERE e.obligation_id=o.id ORDER BY e.id LIMIT 1), '') NOT LIKE 'postcall%'")
+
+
+def _waiting_elsewhere(acct, reg, oid):
+    con = acct.connect(reg)
+    try:
+        return con.execute(f"SELECT 1 FROM obligations o WHERE id=? AND {_WAITING_ELSEWHERE}", (oid,)).fetchone() is not None
+    finally:
+        con.close()
 
 
 def _card_open(adapter, cid):
@@ -572,7 +587,8 @@ def _group_offers(acct, reg, adapter, ledger, waiting, now):
             # Re-read the target now (the pass can take minutes; other writers share the register).
             x = acct.get(g.attach_to, path=reg)
             ok = x is not None and ((x["status"] == "offered" and _card_open(adapter, x["card_id"]))
-                                    or x["status"] in ("handed", "delivered", "reply_offered"))
+                                    or x["status"] in ("handed", "delivered", "reply_offered")
+                                    or _waiting_elsewhere(acct, reg, x["id"]))
             if not ok:
                 g.attach_to = None
                 g.notes.append("attach target no longer takes riders")
@@ -587,6 +603,21 @@ def _group_offers(acct, reg, adapter, ledger, waiting, now):
                                 (int(time.time()), i)) for i in g.new]):
                 for i in g.new:
                     state[i] = {"no_offer": True, "fp": fp(i), "v": offer_groups.PROMPT_VERSION}
+        elif g.attach_to and x["status"] == "open":
+            # Another source's row still waiting for its own offer: fold the call rows into it (one row,
+            # every evidence line, no card from here); that source files the one card.
+            tgt = g.attach_to
+
+            def merge(con, tgt=tgt):
+                t = con.execute(f"SELECT person, what FROM obligations o WHERE id=? AND {_WAITING_ELSEWHERE}",
+                                (tgt,)).fetchone()
+                if t is None or _fp({"person": t[0], "what": t[1]}) != _fp(rows.get(tgt)):
+                    raise _Stale(f"merge target {tgt} changed")
+                for i in g.new:
+                    acct.merge_in(con, i, tgt, int(time.time()), keep_owner=True)   # its source still files it
+            if _apply_tx(acct, reg, rows, g.new, merge):
+                for i in g.new:
+                    state[i] = {"merged": tgt, "fp": fp(i), "v": offer_groups.PROMPT_VERSION}
         elif g.attach_to:
             tgt, cid_open = g.attach_to, x["card_id"] if x["status"] == "offered" else None
 
