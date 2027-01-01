@@ -212,8 +212,12 @@ def test_a_superseded_partial_is_killed_and_never_falls_back(monkeypatch, tmp_pa
     it = iter(r1.response)
     first = next(it)
     assert b"Partial answer starts." in first
-    full = _say(mod, [GREET, user("what is the status of the deploy")])
-    assert full == "Full answer now. Here it is."
+    box = {}
+    th = threading.Thread(target=lambda: box.update(full=_say(mod, [GREET, user("what is the status of the deploy")])),
+                          daemon=True)
+    th.start()
+    th.join(10)
+    assert box.get("full") == "Full answer now. Here it is.", "the full utterance waited on the partial's process"
     gate.set()
     rest = b"".join(it)
     assert b"[DONE]" in rest and b"keeps going" not in rest
