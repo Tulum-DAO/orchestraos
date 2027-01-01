@@ -1,0 +1,43 @@
+# Common words that are also someone's name somewhere: scripts/scan_real_names.py skips them.
+# PUBLIC FILE: non-person tokens only (ordinary words, places, products). A false positive that is a
+# person's name goes in the LOCAL <ORCHESTRA_DIR>/config/name-scan.allow, never here.
+association
+business
+coaching
+estate
+group
+network
+partners
+photo
+support
+sixty
+sweet
+green
+stone
+meta
+meta ai
+tulum
+dharma
+pocket
+step
+admin
+counter
+char
+apple
+trip
+area
+cancun
+diamond
+sacred
+dragon
+rental
+herb
+planet
+boxing
+banjo
+electric
+# Ordinary English words that are also first names. Listed as the WORDS ("mark as read", "pay the
+# bill", "chase the reply"); a line that means the person is still a name, rename it.
+mark
+bill
+chase

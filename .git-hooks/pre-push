@@ -13,6 +13,11 @@
 # public repo, and a sign-off that does not match the author also fails the DCO check. Addresses
 # listed in the LOCAL git config `orchestra.privateEmail` (never tracked) are refused anywhere in a
 # pushed commit's message.
+#
+# After the secret scan (and in its place when detect-secrets is missing or nothing changed),
+# scripts/scan_real_names.py refuses a real person's name in the added lines or commit messages of
+# the pushed range. Its names come only from this machine's private stores; a clone without them
+# passes with a note.
 set -euo pipefail
 
 cd "$(git rev-parse --show-toplevel)"
@@ -26,6 +31,15 @@ push_base() {     # $1 local sha, $2 remote sha -> the base of the pushed range,
     base="$(git merge-base "$1" origin/HEAD 2>/dev/null || git merge-base "$1" origin/main 2>/dev/null || true)"
   fi
   printf '%s' "$base"
+}
+
+name_scan_then_exit() {   # the real-name scan of the pushed range, then the hook's exit
+  if [ -f scripts/scan_real_names.py ]; then
+    printf '%s\n' "$refs" | python3 scripts/scan_real_names.py --pre-push || exit 1
+  else
+    echo "pre-push: scripts/scan_real_names.py is not in this tree - skipping the real-name scan" >&2
+  fi
+  exit 0
 }
 
 mapfile -t private < <(git config --get-all orchestra.privateEmail 2>/dev/null || true)
@@ -60,7 +74,7 @@ HOOK=detect-secrets-hook
 [ -x .venv/bin/detect-secrets-hook ] && HOOK=.venv/bin/detect-secrets-hook
 if ! command -v "$HOOK" >/dev/null 2>&1; then
   echo "pre-push: detect-secrets not installed (run \`orchestra init\` or pip install detect-secrets) — skipping scan" >&2
-  exit 0
+  name_scan_then_exit
 fi
 
 full=0
@@ -91,7 +105,7 @@ else
     [ -f "$f" ] && targets+=("$f")
   done
   if [ "${#targets[@]}" -eq 0 ]; then
-    exit 0
+    name_scan_then_exit
   fi
   what="${#targets[@]} changed file(s)"
 fi
@@ -110,4 +124,4 @@ if ! "$HOOK" --baseline .secrets.baseline "${targets[@]}"; then
   echo "Review with: detect-secrets scan --all-files --baseline .secrets.baseline" >&2
   exit 1
 fi
-exit 0
+name_scan_then_exit
