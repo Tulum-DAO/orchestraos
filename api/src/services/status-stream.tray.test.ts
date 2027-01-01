@@ -26,7 +26,7 @@ const trays = (frames: string[]) => frames.filter((f) => f.startsWith('event: tr
 
 test('a change of top or count is one `event: tray`; a repeat or a missing fingerprint sends nothing', () => {
   const frames = client();
-  const a = { version: 1, top_id: 'card:apr_1', count: 2, changed_at: '2026-12-31T19:40:00Z' };
+  const a = { version: 1, top_id: 'card:apr_1', count: 2, card_fold: 0, changed_at: '2026-12-31T19:40:00Z' };
   assert.equal(noteTray(a), true);
   assert.equal(noteTray({ ...a, changed_at: '2026-12-31T19:41:00Z' }), false);    // same top and count
   assert.equal(noteTray(null), false);
@@ -35,17 +35,32 @@ test('a change of top or count is one `event: tray`; a repeat or a missing finge
   assert.deepEqual(trays(frames), [a, { ...a, count: 1 }, { ...a, count: 1, top_id: 'away:task:t1' }]);
 });
 
+test('a change of the "Cards waiting (N)" number alone is news too (it is off the count; review #1023 r1)', () => {
+  const frames = client();
+  frames.length = 0;
+  const a = { version: 1, top_id: 'card:apr_fold', count: 1, card_fold: 4, changed_at: '2026-12-31T19:50:00Z' };
+  assert.equal(noteTray(a), true);
+  assert.equal(noteTray({ ...a, changed_at: '2026-12-31T19:51:00Z' }), false);
+  assert.equal(noteTray({ ...a, card_fold: 5 }), true);
+  assert.deepEqual(trays(frames), [a, { ...a, card_fold: 5 }]);
+});
+
 test('an empty tray is news too, and the frame carries only the fingerprint fields', () => {
   const frames = client();
   frames.length = 0;                                  // what it was sent on connect (the last test's fingerprint)
   assert.equal(noteTray({ version: 1, top_id: null, count: 0, changed_at: null, extra: 'x' } as any), true);
-  assert.deepEqual(trays(frames), [{ version: 1, top_id: null, count: 0, changed_at: null }]);
+  assert.deepEqual(trays(frames), [{ version: 1, top_id: null, count: 0, card_fold: 0, changed_at: null }]);
 });
 
 test('the gateway fingerprint is parsed strictly', () => {
-  assert.deepEqual(parseTrayFingerprint({ version: 1, top_id: 'card:a', count: 3, changed_at: '2026-12-31T19:40:00Z' }),
-    { version: 1, top_id: 'card:a', count: 3, changed_at: '2026-12-31T19:40:00Z' });
-  assert.deepEqual(parseTrayFingerprint({ top_id: null, count: 0 }), { version: 1, top_id: null, count: 0, changed_at: null });
+  assert.deepEqual(parseTrayFingerprint({ version: 1, top_id: 'card:a', count: 3, card_fold: 7,
+    changed_at: '2026-12-31T19:40:00Z' }), { version: 1, top_id: 'card:a', count: 3, card_fold: 7,
+    changed_at: '2026-12-31T19:40:00Z' });
+  // an older gateway sends no card_fold, and a bad one reads as 0
+  assert.deepEqual(parseTrayFingerprint({ top_id: null, count: 0 }),
+    { version: 1, top_id: null, count: 0, card_fold: 0, changed_at: null });
+  assert.equal(parseTrayFingerprint({ top_id: null, count: 0, card_fold: -2 })!.card_fold, 0);
+  assert.equal(parseTrayFingerprint({ top_id: null, count: 0, card_fold: '3' })!.card_fold, 0);
   for (const bad of [null, undefined, 'x', { count: -1, top_id: null }, { count: 1.5, top_id: null },
     { count: 1, top_id: 7 }, { count: '2', top_id: 'a' }]) {
     assert.equal(parseTrayFingerprint(bad), null, JSON.stringify(bad));
@@ -55,7 +70,8 @@ test('the gateway fingerprint is parsed strictly', () => {
 test('the /agents read keeps the gateway fingerprint for the stream poll (and forgets it when none comes)', async () => {
   const { statusDeps, fetchGatewayStates, gatewayTrayFingerprint } = await import('./agent-status.js');
   const saved = { fetch: statusDeps.fetch, readToken: statusDeps.readToken };
-  let tray: unknown = { version: 1, top_id: 'in_motion:dev@1', count: 1, changed_at: '2026-12-31T19:40:00Z' };
+  let tray: unknown = { version: 1, top_id: 'in_motion:dev@1', count: 1, card_fold: 0,
+    changed_at: '2026-12-31T19:40:00Z' };
   statusDeps.readToken = () => 'tok';
   statusDeps.fetch = async () => ({ ok: true, json: async () => ({ ok: true, agents: [], as_of: 1, tray }) });
   try {
@@ -71,7 +87,7 @@ test('the /agents read keeps the gateway fingerprint for the stream poll (and fo
 });
 
 test('a client that connects is sent the current fingerprint right away (it refetches the tray on connect)', () => {
-  const fp = { version: 1, top_id: 'card:apr_connect', count: 4, changed_at: '2026-12-31T20:00:00Z' };
+  const fp = { version: 1, top_id: 'card:apr_connect', count: 4, card_fold: 0, changed_at: '2026-12-31T20:00:00Z' };
   noteTray(fp);
   const frames = client();
   assert.deepEqual(trays(frames), [fp]);

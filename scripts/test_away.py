@@ -1538,11 +1538,15 @@ def test_rule_told_you_is_its_id_full_or_short_in_a_reply_to_him_in_the_last_day
     by = {it["id"]: it for it in t["items"]}
     assert by["card:apr_aaaaaaaa_00000001"]["why"] == "in a reply to you · busy will do it once you answer"
     assert _fold(t)["more"]["total"] == 3
-    # one read per seat, from the hour a day ago: every build of that hour asks the same cache key
+    # one read per seat, from the hour a day ago: the reads inside the gateway's replies cache share one key
     assert fn.calls == [("busy", (C_NOW - 86400) // 3600 * 3600)]
     _tray(data, [{"id": "busy", "state": "working"}], cards, now=C_NOW + 1200, replies_fn=fn)
     assert fn.calls[1] == fn.calls[0]
-    # unreadable replies admit nothing by these rules (and fail nothing)
+    # a read that fails keeps the seat's last evidence (review #1023 r1: no flapping on a miss)
+    assert _rules(_tray(data, [{"id": "busy", "state": "working"}], cards, now=C_NOW + 1800,
+                        replies_fn=lambda a, s: None)) == _rules(t)
+    # with no evidence ever read, unreadable replies admit nothing by these rules (and fail nothing)
+    A._card_chat.clear()
     assert _rules(_tray(data, [{"id": "busy", "state": "working"}], cards, now=C_NOW,
                         replies_fn=lambda a, s: None)) == {}
 
@@ -1628,6 +1632,120 @@ def test_the_fold_is_last_off_the_badge_and_opens_the_approvals_list(data):
     assert _ids(t) == [A.CARD_FOLD_ID] and t["count"] == 1
     present = A.item_ids(data, agents, cards, scan=no_secrets, now=C_NOW, min_away=AWAY)
     assert A.CARD_FOLD_ID not in present and {f"card:apr_w{n}" for n in range(3)} <= present
+
+
+# -- review #1023 r1 --
+
+def test_the_peek_agrees_with_the_last_real_read_on_a_miss_a_partial_read_and_the_hour_rollover(data):
+    """HIGH: the card rule's chat evidence is one in-process cache per seat that real reads refresh; the peek
+    (card_reads False) reads no chat and never drops a card because a replies read missed, came back partial, or the
+    read's start key rolled over to the next hour."""
+    hour = C_NOW // 3600 * 3600 + 3600                     # the read's start key rolls over here
+    now = hour - 10
+    agents = [{"id": "idle1", "state": "idle"}, {"id": "busy", "state": "working"}]
+    cards = [_card_row("apr_1a2b3c4d_1", agent="idle1", created=now - 600),     # waiting_seat
+             _card_row("apr_5e6f7a8b_2", agent="busy", created=now - 9000),     # told_you
+             _card_row("apr_9c0d1e2f_3", agent="busy", created=now - 9000)]     # folded
+    chats = {"idle1": [{"ts": A.iso(now - 60), "text": "Posted apr_1a2b3c4d; waiting.", "turn": 3, "opener": "agent"}],
+             "busy": [{"ts": A.iso(now - 3600), "text": "apr_5e6f7a8b is on your phone.", "turn": 2,
+                       "opener": "person"}]}
+
+    def partial(agent, start):                               # the API's newest-400 cut: never in the replies cache
+        return {"ok": True, "replies": chats[agent], "count": 1, "partial": True}
+    real = _tray(data, agents, cards, now=now, replies_fn=partial)
+    assert _rules(real) == {"card:apr_1a2b3c4d_1": "waiting_seat", "card:apr_5e6f7a8b_2": "told_you"}
+    assert A.fingerprint(real) == {"version": 1, "top_id": real["items"][0]["id"], "count": 2, "card_fold": 1}
+    reads = []
+
+    def miss(agent, start):
+        reads.append(agent)
+        return None
+    for later in (now + 5, now + 20):                        # before and after the hour's rollover
+        peek = _tray(data, agents, cards, now=later, replies_fn=miss, write=False, card_reads=False)
+        assert A.fingerprint(peek) == A.fingerprint(real) and _ids(peek) == _ids(real)
+    assert reads == []                                       # the peek never reads a chat
+    # a real read past CARD_CHAT_FRESH_S whose reads all miss tries them and keeps the same evidence
+    again = _tray(data, agents, cards, now=now + A.CARD_CHAT_FRESH_S + 20, replies_fn=miss)
+    assert sorted(reads) == ["busy", "idle1"] and A.fingerprint(again) == A.fingerprint(real)
+
+
+def test_rule_told_you_reads_the_chat_seat_for_another_seats_card(data, monkeypatch):
+    """MEDIUM: gm naming another seat's card to him (by its short id) admits it; one extra read, the chat seat first."""
+    monkeypatch.delenv("VOICE_BRAIN_SESSION", raising=False)
+    old = dict(agent="busy", created=C_NOW - 5 * 86400)
+    cards = [_card_row("apr_0a0b0c0d_7", **old), _card_row("apr_0e0f0a0b_8", **old)]
+    chats = {"gm": [_reply("busy filed apr_0a0b0c0d for you; it is waiting.", 1800, turn=4)],
+             "busy": [_reply("Working on the migration.", 600, turn=2, opener="agent")]}
+    agents = [{"id": "gm", "state": "working"}, {"id": "busy", "state": "working"}]
+    fn = _chat(chats)
+    t = _tray(data, agents, cards, now=C_NOW, replies_fn=fn)
+    assert _rules(t) == {"card:apr_0a0b0c0d_7": "told_you"} and _fold(t)["more"]["total"] == 1
+    assert [a for a, _ in fn.calls] == ["gm", "busy"]
+    # no live chat seat: it is not read, and nothing relays
+    A._card_chat.clear()
+    fn = _chat(chats)
+    assert _rules(_tray(data, agents[1:], cards, now=C_NOW, replies_fn=fn)) == {}
+    assert [a for a, _ in fn.calls] == ["busy"]
+    # the chat seat is the gateway's VOICE_BRAIN_SESSION
+    A._card_chat.clear()
+    monkeypatch.setenv("VOICE_BRAIN_SESSION", "relay")
+    fn = _chat({"relay": chats["gm"], "busy": chats["busy"]})
+    t = _tray(data, [{"id": "relay", "state": "idle"}] + agents[1:], cards, now=C_NOW, replies_fn=fn)
+    assert _rules(t) == {"card:apr_0a0b0c0d_7": "told_you"} and [a for a, _ in fn.calls] == ["relay", "busy"]
+
+
+def test_the_served_order_of_the_admitted_cards_is_the_caps_rank_not_the_score(data):
+    """LOW-MEDIUM: stuck > decide_by > told_you > waiting_seat, then newest, in the served list too."""
+    agents = [{"id": "dev", "state": "idle"}, {"id": "busy", "state": "working"}]
+    due = "Decide by: " + A.iso(C_NOW + 6900) + " · If no answer: x"            # 1 h 55 min left: urgency 7
+    cards = [_stuck_row("apr_0000aaaa_1", agent="busy", created=C_NOW - 60),          # stuck 1 min: urgency 15
+             _card_row("apr_0000bbbb_2", agent="busy", created=C_NOW - 120, summary=due),
+             _card_row("apr_0000cccc_3", agent="busy", created=C_NOW - 180),          # told_you: urgency 20
+             _card_row("apr_0000dddd_4", agent="dev", created=C_NOW - 240)]           # waiting_seat: urgency 15
+    chats = {"busy": [_reply("apr_0000cccc is on your phone.", 600, turn=1)],
+             "dev": [_reply("Filed apr_0000dddd; waiting on it.", 60, turn=2, opener="agent")]}
+    t = _tray(data, agents, cards, extra_items=[_it("obligation:o1", 48)], now=C_NOW, replies_fn=_chat(chats))
+    served = [it for it in t["items"] if it["type"] == "card"]
+    assert [it["score_parts"]["rule"] for it in served] == ["stuck", "decide_by", "told_you", "waiting_seat"]
+    # by score alone told_you would come first and decide_by last; the other items keep their places
+    assert max(served, key=lambda it: it["score"])["score_parts"]["rule"] == "told_you"
+    assert min(served, key=lambda it: it["score"])["score_parts"]["rule"] == "decide_by"
+    assert _ids(t).index("obligation:o1") == 2
+    # inside one rule: newest first, whatever the ids say
+    many = [_stuck_row(f"apr_0000eee{n}_{n}", created=C_NOW - (4 - n) * 60) for n in (1, 2, 3)]
+    assert [it["id"] for it in _tray(data, agents, many, now=C_NOW)["items"]] == \
+        [f"card:apr_0000eee{n}_{n}" for n in (3, 2, 1)]
+
+
+def test_the_card_rule_reuses_its_evidence_and_reads_a_few_stale_seats_per_build(data):
+    """LOW-MEDIUM cost: a real read reuses a seat's evidence younger than CARD_CHAT_FRESH_S and reads at most
+    CARD_READS_PER_BUILD seats, the never-read then the stalest first."""
+    seats = [f"s{n}" for n in range(6)]
+    agents = [{"id": s, "state": "working"} for s in seats]
+    cards = [_card_row(f"apr_00{n}0ffff_{n}", agent=s, created=C_NOW - 600 - n) for n, s in enumerate(seats)]
+    fn = _chat({})
+    per = A.CARD_READS_PER_BUILD
+    _tray(data, agents, cards, now=C_NOW, replies_fn=fn)
+    assert len(fn.calls) < len(seats)                                 # never one read per seat in one build
+    assert [a for a, _ in fn.calls] == seats[:per]                   # the newest cards' seats first
+    _tray(data, agents, cards, now=C_NOW + 30, replies_fn=fn)
+    assert [a for a, _ in fn.calls[per:]] == seats[per:]             # then the seats never read, nothing else
+    n = len(fn.calls)
+    for k in range(5):                                                # inside CARD_CHAT_FRESH_S: no read at all
+        _tray(data, agents, cards, now=C_NOW + 60 + k * 30, replies_fn=fn)
+    assert len(fn.calls) == n
+    _tray(data, agents, cards, now=C_NOW + A.CARD_CHAT_FRESH_S + 1, replies_fn=fn)
+    assert [a for a, _ in fn.calls[n:]] == seats[:per]               # stale again: the oldest reads, no more
+
+
+def test_the_fold_number_is_in_the_fingerprint_but_off_the_count(data):
+    """LOW: a change of "Cards waiting (N)" changes the fingerprint (clients refetch) and never the badge count."""
+    agents = [{"id": "dev", "state": "working"}]
+    base = [_stuck_row("apr_s1")] + [_card_row(f"apr_w{n}") for n in range(2)]
+    a = A.fingerprint(_tray(data, agents, base, now=C_NOW))
+    b = A.fingerprint(_tray(data, agents, base + [_card_row("apr_w9")], now=C_NOW))
+    assert (a["top_id"], a["count"]) == (b["top_id"], b["count"]) == ("card:apr_s1", 1)
+    assert (a["card_fold"], b["card_fold"]) == (2, 3) and a != b
 
 
 def test_a_promise_card_with_obligation_ids_is_never_a_card_item(data):
@@ -1768,8 +1886,8 @@ def test_an_agent_scope_keeps_its_items_and_the_urgent_global_ones(data):
 
 def test_the_fingerprint_is_the_top_and_the_count(data):
     t = _tray(data, [{"id": "dev", "state": "idle"}], [_stuck_row("apr_a")])
-    assert A.fingerprint(t) == {"version": 1, "top_id": "card:apr_a", "count": 1}
-    assert A.fingerprint(_tray(data)) == {"version": 1, "top_id": None, "count": 0}
+    assert A.fingerprint(t) == {"version": 1, "top_id": "card:apr_a", "count": 1, "card_fold": 0}
+    assert A.fingerprint(_tray(data)) == {"version": 1, "top_id": None, "count": 0, "card_fold": 0}
 
 
 def test_every_served_item_has_the_contract_fields_and_nothing_private(data):

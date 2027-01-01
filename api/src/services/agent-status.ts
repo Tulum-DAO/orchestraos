@@ -164,8 +164,11 @@ export function gatewayRowToStatus(row: any): DetectorStatus | null {
 }
 
 /** The Now tray's fleet-wide fingerprint as the gateway's GET /agents carries it (scripts/watch_gateway.py
- *  _tray_fp_current): the status stream turns a change of top_id or count into its `tray` event. */
-export interface TrayFingerprint { version: number; top_id: string | null; count: number; changed_at: string | null }
+ *  _tray_fp_current): the status stream turns a change of top_id, count or card_fold (the "Cards waiting (N)" number,
+ *  off the count; 0 from an older gateway) into its `tray` event. */
+export interface TrayFingerprint {
+  version: number; top_id: string | null; count: number; card_fold?: number; changed_at: string | null;
+}
 
 /** A well-formed fingerprint, or null (absent: an older gateway, or no tray built yet). */
 export function parseTrayFingerprint(v: any): TrayFingerprint | null {
@@ -176,7 +179,8 @@ export function parseTrayFingerprint(v: any): TrayFingerprint | null {
   if (top !== null && (typeof top !== 'string' || top.length > 256)) return null;
   const version = typeof v.version === 'number' && Number.isFinite(v.version) ? v.version : 1;
   const changed = typeof v.changed_at === 'string' && v.changed_at.length <= 64 ? v.changed_at : null;
-  return { version, top_id: top, count, changed_at: changed };
+  const fold = Number.isInteger(v.card_fold) && v.card_fold >= 0 ? v.card_fold : 0;
+  return { version, top_id: top, count, card_fold: fold, changed_at: changed };
 }
 
 let trayFingerprint: TrayFingerprint | null = null;

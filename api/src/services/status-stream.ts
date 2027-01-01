@@ -19,8 +19,9 @@
  *   event: setting  data: { key, value, changedBy, changedAt }  — an Everyone setting changed (routes/settings.ts)
  *   event: send     data: { seat, client_send_id, state, ts }     — a named send finished (routes/agent-send.ts; no words)
  *                   + { message_id, delivered_at } when a queued (delivered-steer) send went into the agent
- *   event: tray     data: { version, top_id, count, changed_at } — the Now tray's fleet-wide top or count changed
- *                   (the gateway's GET /agents `tray`); a client refetches GET /api/away/tray[?agent=]. Never a poll.
+ *   event: tray     data: { version, top_id, count, card_fold, changed_at } — the Now tray's fleet-wide top, count
+ *                   or "Cards waiting (N)" number changed (the gateway's GET /agents `tray`); a client refetches
+ *                   GET /api/away/tray[?agent=]. Never a poll.
  *                   A client ALSO refetches the tray when it connects or reconnects (it may have missed changes); a
  *                   new client is sent the current fingerprint, when this stream holds one, right after the snapshot.
  *
@@ -647,15 +648,17 @@ export function broadcastSend(ev: SendEvent): void {
 
 // ── The Now tray (contract now-tray addendum: push, never a poll) ──────────────────────────────────────────────────
 // The gateway keeps the fleet-wide fingerprint and carries it on GET /agents, which this stream already polls each
-// second (the steer "delivered" precedent). A change of top_id or count goes out once as `event: tray`; a client then
-// refetches GET /api/away/tray for its own scope.
+// second (the steer "delivered" precedent). A change of top_id, count or card_fold goes out once as `event: tray`; a
+// client then refetches GET /api/away/tray for its own scope.
 
-/** top_id|count of the fingerprint last broadcast (null before the first), and that fingerprint (a new client's). */
+/** top_id|count|card_fold of the fingerprint last broadcast (null before the first), and that fingerprint (a new
+ *  client's). */
 let lastTrayKey: string | null = null;
 let lastTray: TrayFingerprint | null = null;
 
 function trayFrame(fp: TrayFingerprint): string {
-  const ev = { version: fp.version, top_id: fp.top_id, count: fp.count, changed_at: fp.changed_at };
+  const ev = { version: fp.version, top_id: fp.top_id, count: fp.count, card_fold: fp.card_fold ?? 0,
+    changed_at: fp.changed_at };
   return `event: tray\ndata: ${JSON.stringify(ev)}\n\n`;
 }
 
@@ -664,11 +667,12 @@ export function broadcastTray(fp: TrayFingerprint): void {
   send(trayFrame(fp));
 }
 
-/** Broadcasts the fingerprint when its top or count differs from the last one sent; true when it did (exported for
- *  tests). A missing fingerprint (an older gateway, no tray built yet) sends nothing and forgets nothing. */
+/** Broadcasts the fingerprint when its top, count or card fold differs from the last one sent; true when it did
+ *  (exported for tests). A missing fingerprint (an older gateway, no tray built yet) sends nothing and forgets
+ *  nothing. */
 export function noteTray(fp: TrayFingerprint | null): boolean {
   if (!fp) return false;
-  const key = `${fp.top_id ?? ''}|${fp.count}`;
+  const key = `${fp.top_id ?? ''}|${fp.count}|${fp.card_fold ?? 0}`;
   if (key === lastTrayKey) return false;
   lastTrayKey = key;
   lastTray = fp;

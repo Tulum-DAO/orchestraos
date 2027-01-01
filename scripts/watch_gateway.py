@@ -5452,21 +5452,30 @@ def _tray_replies_fn(reads_until=None, max_age=AWAY_REPLIES_CACHE_S):
     return replies
 
 
+def _tray_key(fp):
+    """What a fingerprint change is: the top item, the count, or the "Cards waiting (N)" number (review #1023 r1: the
+    fold is off the count but its title must not go stale)."""
+    return (fp["top_id"], fp["count"], fp.get("card_fold", 0)) if fp else None
+
+
 def _tray_fp_note(tray):
-    """Keep the fleet-wide fingerprint; changed_at moves only when the top item or the count does."""
+    """Keep the fleet-wide fingerprint; changed_at moves only when the top item, the count or the card fold's number
+    does."""
     import away as AW
     import time as _time
     fp = AW.fingerprint(tray)
     with _tray_fp_lock:
         cur = _tray_fp["fp"]
-        if cur is None or (cur["top_id"], cur["count"]) != (fp["top_id"], fp["count"]):
+        if cur is None or _tray_key(cur) != _tray_key(fp):
             _tray_fp["fp"] = dict(fp, changed_at=tray.get("now"))
         _tray_fp["at"] = _time.time()
         return dict(_tray_fp["fp"])
 
 
-def _tray_build(agent=None, *, write=True, replies_fn=None, pending=None, agents=None):
-    """The tray object (sync: run it in the executor). A fleet-wide build (agent None) also refreshes the fingerprint."""
+def _tray_build(agent=None, *, write=True, replies_fn=None, pending=None, agents=None, card_reads=True):
+    """The tray object (sync: run it in the executor). A fleet-wide build (agent None) also refreshes the fingerprint.
+    `card_reads` False (the peek): the card rule takes its chat evidence from away's own cache, the one every real
+    read refreshes, so the peek and a real read always agree (review #1023 r1)."""
     import away as AW
     import time as _time
     if pending is None:
@@ -5478,7 +5487,7 @@ def _tray_build(agent=None, *, write=True, replies_fn=None, pending=None, agents
     tz, label = _tray_tz()
     tray = AW.tray(ORCH_DIR, (_agents_cache["data"] or []) if agents is None else agents, pending, scan=_away_scan,
                    agent=agent, replies_fn=replies_fn, tz=tz, tz_label=label, write=write, gate_holds=gate_holds,
-                   hold_state_fn=hold_state_fn)
+                   hold_state_fn=hold_state_fn, card_reads=card_reads)
     if agent is None:
         _tray_fp_note(tray)
     return tray
@@ -5493,7 +5502,7 @@ def _tray_fp_background() -> bool:
 def _tray_fp_refresh():
     try:
         # The peek never reads a chat: it takes the replies the card and tray reads left in the cache.
-        _tray_build(write=False, replies_fn=_tray_replies_fn(None, AWAY_REPLIES_PEEK_S))
+        _tray_build(write=False, replies_fn=_tray_replies_fn(None, AWAY_REPLIES_PEEK_S), card_reads=False)
     except Exception as e:  # noqa: BLE001 -- a failed peek keeps the last fingerprint
         log.warning(f"tray fingerprint: {type(e).__name__}: {e}")
     finally:
@@ -16443,7 +16452,7 @@ async def handle_events(request):
     last = None
     last_beat = 0.0
     seen_seq = 0                                  # the first frame carries the deliveries still shown
-    last_tray = None                              # (top_id, count) of the tray fingerprint last sent
+    last_tray = None                              # _tray_key of the tray fingerprint last sent
     # A listener for the tray fingerprint while this stream is open (_tray_has_listeners). A client refetches GET
     # /away/tray on connect and reconnect: this first frame carries the fingerprint as it stands, if any.
     _events_listeners["n"] += 1
@@ -16455,7 +16464,7 @@ async def handle_events(request):
             if last is not None and digest != last:
                 _tray_fp_stale()                  # a card came or went: the tray may have changed
             tray_fp = _tray_fp_current()
-            tray_key = (tray_fp["top_id"], tray_fp["count"]) if tray_fp else None
+            tray_key = _tray_key(tray_fp)
             if digest != last or went or tray_key != last_tray:
                 changed = digest != last
                 last = digest
@@ -16473,8 +16482,8 @@ async def handle_events(request):
                     payload['delivered'] = [{"session": it["session"], "message_id": it["message_id"], "at": it["at"]}
                                             for it in went]
                 if tray_fp:
-                    # The Now tray's fleet-wide fingerprint: a client refetches GET /away/tray when top_id or count
-                    # differs from what it drew (contract now-tray addendum: push, never a poll).
+                    # The Now tray's fleet-wide fingerprint: a client refetches GET /away/tray when top_id, count or
+                    # card_fold differs from what it drew (contract now-tray addendum: push, never a poll).
                     payload['tray'] = tray_fp
                 await until_stop(resp.write(f"data: {json.dumps(payload)}\n\n".encode()))
                 last_beat = now
