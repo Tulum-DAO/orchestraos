@@ -536,3 +536,16 @@ def test_readers_ignore_the_baseline_row_as_a_working_set_path(tmp_path):
     rows = list(store.events())
     assert _working_set_from_events(rows) == []
     assert _parse_body_ref(rows[0]["body_ref"]) == (None, None)
+
+
+def test_old_snapshots_are_pruned_and_a_reused_one_is_kept(tmp_path):
+    from lineage_daemon.wal.enrichers import prune_snapshots, write_snapshot
+    d = tmp_path / "gitsnap"
+    old = write_snapshot(str(d), "/c", {"a": "??"}, "a" * 64)
+    reused = write_snapshot(str(d), "/c", {"b": "??"}, "b" * 64)
+    past = 1_000_000_000
+    os.utime(old, (past, past))
+    os.utime(reused, (past, past))
+    write_snapshot(str(d), "/c", {"b": "??"}, "b" * 64)          # a baseline reuses this map: touched
+    assert prune_snapshots(str(d)) == 1
+    assert sorted(os.listdir(d)) == ["b" * 64 + ".json.gz"]

@@ -96,10 +96,38 @@ def status_digest(status):
     return hashlib.sha256("\n".join(lines).encode()).hexdigest()
 
 
+SNAPSHOT_KEEP_S = 14 * 86400   # a baseline map older than this is pruned (nothing reads them today; review r1 M)
+
+
+def prune_snapshots(snap_dir, keep_s=SNAPSHOT_KEEP_S, now=None):
+    """Drop baseline maps (and stray tmp files) not touched for keep_s. Returns the count removed."""
+    now = time.time() if now is None else now
+    n = 0
+    try:
+        entries = list(os.scandir(snap_dir))
+    except OSError:
+        return 0
+    for e in entries:
+        if ".json.gz" not in e.name:
+            continue
+        try:
+            if now - e.stat().st_mtime > keep_s:
+                os.unlink(e.path)
+                n += 1
+        except OSError:
+            pass
+    return n
+
+
 def write_snapshot(snap_dir, cwd, status, digest):
-    """Write the baseline map once per digest (tmp + rename). Returns the path, or None."""
+    """Write the baseline map once per digest (tmp + rename). Returns the path, or None.
+    A map already written is touched, so a digest still in use is never pruned."""
     path = os.path.join(snap_dir, f"{digest}.json.gz")
     if os.path.exists(path):
+        try:
+            os.utime(path)
+        except OSError:
+            pass
         return path
     tmp = f"{path}.tmp.{os.getpid()}"
     try:
@@ -108,6 +136,7 @@ def write_snapshot(snap_dir, cwd, status, digest):
             fh.write(json.dumps({"cwd": cwd, "status": status},
                                 sort_keys=True).encode())
         os.replace(tmp, path)
+        prune_snapshots(snap_dir)
         return path
     except OSError:
         try:
@@ -146,8 +175,9 @@ class GitEnricher:
         # the shared tree, measured 2026-09-20). `sample_path` is a per-(root) sidecar JSON
         # {sid, head, status} written after each successful sample and loaded here. It is
         # keyed by sid: a rotated seat's live sid gets its own baseline once (the WAL for a
-        # new sid must carry the dirty set it started under), then deltas. None (default,
-        # the long-lived daemon and the mux) keeps the documented in-memory behaviour.
+        # new sid must carry the dirty set it started under, as ONE baseline event), then
+        # deltas. The mux and run_capture pass it; None (WalTailer without one, tests) keeps
+        # the sample in memory, so a fresh instance records one baseline event again.
         self._sample_path = sample_path
         if sample_path:
             self._load_sample()
