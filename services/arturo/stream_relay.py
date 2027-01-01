@@ -225,7 +225,21 @@ def _default_socket_factory(conversation_id):
         f"wss://api.elevenlabs.io/v1/convai/conversation?agent_id={EL_AGENT_ID}",
         header={"xi-api-key": _el_api_key()}, timeout=30)
     ws.settimeout(None)   # same latent read-timeout class as hume (EL's ~20s pings mask it)
+    init = _el_client_data(conversation_id)
+    if init is not None:
+        ws.send(json.dumps(init))
     return _el_sock(ws)
+
+
+def _el_client_data(conversation_id):
+    """ARTURO_RELAY_CLM_ID=1: hand ElevenLabs OUR call id at session start. EL's custom-LLM callbacks carry
+    no conversation id of their own (see sole_live), so this is what lets each callback name its call: EL
+    passes custom_llm_extra_body to the custom LLM as `elevenlabs_extra_body` (the agent must allow the
+    custom_llm_extra_body override). Off by default: nothing new is sent."""
+    if os.environ.get("ARTURO_RELAY_CLM_ID", "0") != "1" or not conversation_id:
+        return None
+    return {"type": "conversation_initiation_client_data",
+            "custom_llm_extra_body": {"conversation_id": str(conversation_id)}}
 
 
 def hume_socket_factory(conversation_id, resumed_chat_group_id=None, agent=None):

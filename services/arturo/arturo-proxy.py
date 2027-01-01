@@ -7217,7 +7217,9 @@ def _clm_conversation_id(data, metadata, args):
     """Task 8: resolve the CLM callback's conversation id across BOTH vendors. EL stamps it in
     the body (system__conversation_id / conversation_id / metadata); Hume's CLM carries it ONLY
     as the ?custom_session_id= query param — the body fallback chain wins, query is last."""
-    cid = (data.get("system__conversation_id") or data.get("conversation_id")
+    extra = data.get("elevenlabs_extra_body")          # the relay's own call id (ARTURO_RELAY_CLM_ID)
+    extra_cid = extra.get("conversation_id") if isinstance(extra, dict) else None
+    cid = (data.get("system__conversation_id") or data.get("conversation_id") or extra_cid
            or (metadata or {}).get("conversation_id") or args.get("custom_session_id") or "")
     return str(cid)[:200] if cid else ""
 
