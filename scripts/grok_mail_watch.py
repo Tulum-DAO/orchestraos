@@ -192,6 +192,45 @@ def composer_text(capture: str):
 
 PLACEHOLDERS = {"Build anything"}
 _GRAY = re.compile(r"\x1b\[38;5;(\d+)m")
+_SGR_PARAMS = re.compile(r"\x1b\[([0-9;]*)m")
+
+
+def _head_before_text(rest: str) -> str:
+    """The raw prefix of ``rest`` before its first visible character: SGR sequences, spaces and
+    the box border only. (A text that starts with '[' must not be found inside an ESC[ sequence.)"""
+    i = 0
+    while i < len(rest):
+        m = _SGR.match(rest, i)
+        if m:
+            i = m.end()
+        elif rest[i] in (" ", BORDER):
+            i += 1
+        else:
+            break
+    return rest[:i]
+
+
+def _dim_at_end(head: str) -> bool:
+    """True when the SGR state at the end of ``head`` is dim (faint). Grok --minimal draws its
+    suggestion ghost (a predicted next prompt) in dim italic, ESC[2;3m, while text a person typed
+    is plain. 38/48 colour arguments are skipped so a colour 2 (ESC[38;5;2m) is not read as dim."""
+    dim = False
+    for m in _SGR_PARAMS.finditer(head):
+        ps = m.group(1).split(";") if m.group(1) else ["0"]
+        i = 0
+        while i < len(ps):
+            p = ps[i] or "0"
+            if p in ("38", "48", "58"):
+                i += 3 if i + 1 < len(ps) and ps[i + 1] == "5" else 5
+                continue
+            if p == "0":
+                dim = False
+            elif p == "2":
+                dim = True
+            elif p == "22":
+                dim = False
+            i += 1
+    return dim
 
 
 def composer_is_placeholder(session: str) -> bool:
@@ -210,9 +249,12 @@ def composer_is_placeholder(session: str) -> bool:
     if plain in PLACEHOLDERS:
         return True
     # placeholder text is drawn in dim gray (256-color 232-243) right before it starts
-    head = rest[:rest.find(plain[0])] if plain[0] in rest else ""
+    head = _head_before_text(rest)
     grays = _GRAY.findall(head)
-    return bool(grays) and 232 <= int(grays[-1]) <= 243
+    if grays and 232 <= int(grays[-1]) <= 243:
+        return True
+    # --minimal: the suggestion ghost starts under SGR dim; Enter on it submits nothing (#1028)
+    return _dim_at_end(all_lines[i].split(PROMPT, 1)[0] + head)
 
 def pane_blocker(session: str, client_quiet: float):
     """None when the pane is safe to type into, else a short reason."""
