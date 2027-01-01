@@ -118,5 +118,8 @@ export ARTURO_ORPHAN_END="${ARTURO_ORPHAN_END:-1}"
 # Context views (state/context/*.md, context_files.py) go into build_context on fleet turns. ON by default:
 # the views have fed the chat side since late November. Kill switch = 0 (turn text byte-identical).
 export ARTURO_CONTEXT_FILES="${ARTURO_CONTEXT_FILES:-1}"
+# Live-partials spend across all calls: one line to this seat the first time a UTC day passes
+# ARTURO_PARTIALS_DAILY_ALARM_S (default 3000 Scribe seconds). Empty = counted, nobody mailed.
+export ARTURO_PARTIALS_ALARM_TO="${ARTURO_PARTIALS_ALARM_TO-gm}"
 echo "run.sh: launching single Arturo instance on :5071 (ARTURO_GM_INJECT=$ARTURO_GM_INJECT, VOICE_BRAIN_SESSION=$VOICE_BRAIN_SESSION, ARTURO_SEMANTIC_RECALL=$ARTURO_SEMANTIC_RECALL, ARTURO_DISPATCHER=$ARTURO_DISPATCHER, ARTURO_ENDED_ONCE=$ARTURO_ENDED_ONCE, ARTURO_STREAM_RELAY=$ARTURO_STREAM_RELAY, ARTURO_STREAM_PARTIALS=$ARTURO_STREAM_PARTIALS, ARTURO_STREAM_IDLE_CLOSE=$ARTURO_STREAM_IDLE_CLOSE, ARTURO_STREAM_SPEAKING=$ARTURO_STREAM_SPEAKING, VOICE_DAILY_CAP_MIN=$VOICE_DAILY_CAP_MIN)"
 exec python3 services/arturo/arturo-proxy.py

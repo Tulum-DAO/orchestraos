@@ -261,9 +261,10 @@ class PartialsEngine:
     """
 
     def __init__(self, scribe_fn, emit_fn, cadence_s=1.5, bytes_per_s=32000, max_bytes=1_000_000,
-                 window_s=12.0, budget_s=300.0):
+                 window_s=12.0, budget_s=300.0, on_billed=None):
         self.scribe_fn = scribe_fn
         self.emit_fn = emit_fn
+        self.on_billed = on_billed    # called with each window's billed seconds (the daily ledger); never raises out
         self.cadence_bytes = int(cadence_s * bytes_per_s)
         self.bytes_per_s = bytes_per_s
         self.window_bytes = int(window_s * bytes_per_s)
@@ -330,6 +331,11 @@ class PartialsEngine:
             self._active += 1
             snap_turn = self._turn
             self._scribe_seconds_used += window_seconds   # billed at dispatch, capped by the gate
+        if self.on_billed is not None:
+            try:
+                self.on_billed(window_seconds)
+            except Exception:
+                pass
 
         def _work():
             try:
