@@ -42,12 +42,17 @@ What a client receives depends on the capability it sends:
 
 | Client | `menu` | top-level `link` | `options` |
 |---|---|---|---|
-| sends `X-Client-Capabilities: connect` | `{"connect": {provider, name, scopes_words, seat, expires_at}, "options": []}` | `{url, label, kind: "connect", provider}` | `[]` |
+| sends `X-Client-Capabilities: connect` | `{"connect": {provider, name, scopes_words, seat, expires_at, account_masked}, "options": []}` | gateway: `{url, label, kind: "connect", provider}`; API: `{url, label}` | `[]` |
 | any other | `{"read_only": true, "fail_safe": true, "options": [], "notice": "..."}` | `{url, label}` (the plain link below) | `[]` |
 
-Served through the gateway's one chokepoint (`gate_menu_rows_for_client`): `GET /pending-approvals`,
-`GET /attention`, `GET /approvals/{id}`. The card's expected account and its OAuth client NAME are never served.
-`GET /gateway/capabilities` lists `"connect"` in `features`.
+`account_masked` is the expected account with all but its first letter hidden (`r•••@example.com`). The card's
+expected account, its domain and its OAuth client NAME are never served, on any route.
+
+- Gateway: through its one chokepoint (`gate_menu_rows_for_client`): `GET /pending-approvals`, `GET /attention`,
+  `GET /approvals/{id}`. `GET /gateway/capabilities` lists `"connect"` in `features`.
+- Web (the API): `approval.py pending --json` carries the masked form; `GET /api/approvals/unified` (and legacy
+  `GET /api/approvals`), `GET /api/approvals/unified/{id}/card` and `GET /api/agents/{seat}/decisions` gate it by the
+  same capability header (api/src/lib/connectCard.ts). The API does not serve `link.kind` yet.
 
 `link.url` is always the plain start: `https://<gateway host>/connect/<provider>/start?card=<id>`. It works from a
 browser on the tailnet signed in as the owner (below), so a client that ignores `kind` can still connect.
@@ -56,14 +61,26 @@ browser on the tailnet signed in as the owner (below), so a client that ignores 
 
 | Route | Scope | Authority | Answer |
 |---|---|---|---|
-| `POST /connect/<provider>/start` `{card, client?: "app"\|"web"}` | `approve` | the bearer | `{ok, launch_url, episode, expires_at}`; 404 not a live connect card, 409 `already_connected`, 410 `expired`, 503 `not_configured` / `client_missing` |
-| `GET /connect/<provider>/start?t=<launch>` | public (route sense) | the single-use launch token (120 s) | 302 to the provider + the binding cookie; 400 / 410 page |
-| `GET /connect/<provider>/start?card=<id>` | public (route sense) | the request came through Tailscale Serve (a loopback peer) with `Tailscale-User-Login` an admin login of `state/tailscale-users` | as `?t=`; 403 page otherwise |
-| `GET /connect/<provider>/callback?code&state` | public (route sense) | the single-use state plus the binding cookie | see below |
+| `POST /connect/<provider>/start` `{card, client?: "app"\|"web"}` | `approve`, then an operator device only | the bearer, under the same rule as `POST /secret-submit`: the fleet bearer or a device holding `owner` or `admin` (a service token with `approve` gets 403 `not_admin`) | `{ok, launch_url, episode, expires_at}`; 404 not a live connect card, 409 `already_connected`, 410 `expired`, 503 `not_configured` / `client_missing` |
+| `GET /connect/<provider>/start?t=<launch>` | public (route sense) | the single-use launch token (120 s) | 302 to the provider + the binding cookie; 400 / 410 page; 429 over the rate limit |
+| `GET /connect/<provider>/start?card=<id>` | public (route sense) | a loopback peer sending `Tailscale-User-Login` with an admin login of `state/tailscale-users` (see "What the ?card= check trusts") | as `?t=`; 403 page otherwise |
+| `GET /connect/<provider>/callback?code&state` | public (route sense) | the single-use state plus the binding cookie | see below; 429 over the rate limit |
 | `GET /connect/episodes/<id>` | `read` | the bearer | `{ok, episode, state: pending\|opened\|ok\|failed\|expired, reason?, account_masked?, expires_at, provider, card_id}` |
 
 Every `/connect/*` route answers 404 to a request carrying `Tailscale-Funnel-Request`: the callback is
 tailnet-only.
+
+The two public routes do bounded work: each answers at most 60 requests a minute per gateway process (then a 429
+page, before any store work), and an episode is found by a file named after the launch token's or the state's hash,
+never by reading every episode.
+
+### What the ?card= check trusts
+
+The gateway listens on 127.0.0.1, and Tailscale Serve reaches it from there with `Tailscale-User-Login` set (Serve
+drops a copy a client sent). The gateway cannot tell Serve from any other local process: **any process on the
+gateway's machine (any seat, any local proxy) can send that header and pass the owner check.** What it gets is the
+start of a sign-in, nothing more: the callback still needs the provider to vouch, in a signed id_token, for the
+card's exact account (and domain), so no one can connect an account other than the card's.
 
 ### The app flow
 
@@ -87,7 +104,8 @@ state; HttpOnly, Secure, SameSite=Lax, Path=/), the provider's `error`, the toke
 the exact redirect and the PKCE S256 verifier, server to server), the id_token (RS256 against the provider's JWKS;
 iss, aud, exp, nonce, email_verified; email == the card's account; hd == the card's domain, and a consumer card
 refuses a token with an hd), the granted scopes (a grant missing one is failed, never narrowed), the refresh token,
-then the store.
+then the card again (still pending and unexpired, or the callback fails `card_closed`, `already_connected` when
+another episode connected it), then the store.
 
 ## Storage and refresh
 
@@ -95,10 +113,23 @@ then the store.
   kind `oauth_refresh`, together with the card's answer (or neither). The value is
   `{refresh_token, provider, client_ref, scopes, account, hd, obtained_at}`.
 - `secret_read.py` / `secret_store.read` refuse kind `oauth_refresh`. A seat gets an access token with
-  `scripts/connect_token.py <NAME>` (pipe only, own seat); `scripts/oauth_tokens.py` is the one refresh owner
-  (under the store lock; access tokens in memory only; a new refresh token rotates the file; `invalid_grant` marks
-  it dead and files at most one re-Connect card per NAME per 24 h).
-- `scripts/connect_revoke.py <NAME>` revokes at the provider, moves the token aside and withdraws any open card.
+  `scripts/connect_token.py <NAME>` (pipe only, own seat); `scripts/oauth_tokens.py` is the one refresh owner. The
+  store lock is never held across the provider call: it reads under the lock, refreshes with no lock held, then
+  records under the lock with a fingerprint compare (a token someone else changed meanwhile is kept, and an
+  invalid_grant for the old one is retried once with the new one). Access tokens live in memory only; a new refresh
+  token rotates the file; `invalid_grant` marks it dead and files at most one re-Connect card per NAME per 24 h.
+- `scripts/connect_revoke.py <NAME>` calls the provider's revoke endpoint first, for NAME and its `.prev`, with no
+  lock held. Confirmed: both files are deleted (`revoked`), exit 0. Not confirmed: exit 6, `revoke_failed`, the
+  files are kept aside at 0600 (`.<file>.revoke-pending-<stamp>-<hex>`) and the secret-store sweep retries them,
+  deleting on success. Either way the seat can no longer use NAME and any open card for it is withdrawn.
+
+### Known limits
+
+- A refresh token the server got but did not store (the losing episode when two finish for one card, or a card
+  withdrawn or expired during the sign-in) is dropped, not revoked: Google's revoke ends the whole grant for that
+  client and account, which would also end a token stored for the same account.
+- The `.prev` left by a rotation or a re-Connect stays valid at the provider until `connect_revoke.py` (which
+  revokes it too) or the provider expires it.
 - Episodes live in `<data_dir>/state/secrets/.connect/` (0700 / 0600, no symlink followed, the store lock): the
   launch token and the state are kept only as hashes; the verifier and nonce are dropped when the episode ends.
 
@@ -122,6 +153,7 @@ entered once through the secure form:
 `connect_started {episode, seat, provider, scopes, device, card_id}`, `connect_launched {episode, provider, via}`,
 `connect_callback {result, provider, episode?, stage?}` with result `ok | launch_unknown | state_unknown |
 state_used | expired | cookie_mismatch | identity_mismatch | account_mismatch | hd_mismatch | scope_narrowed |
-provider_error | exchange_failed | already_connected | store_failed`, `stored {fp, kind: oauth_refresh, surface:
-connect | refresh}`, `token_refreshed {fp}`, `token_dead {reason}`, `reconnect_carded`, `revoked {fp}`,
-`read_refused`. None carries a code, state, token, verifier or nonce.
+provider_error | exchange_failed | already_connected | card_closed | store_failed`, `stored {fp, kind:
+oauth_refresh, surface: connect | refresh}`, `token_refreshed {fp}`, `token_dead {reason}`, `reconnect_carded`,
+`revoked {fp, provider_status, files | retried}`, `revoke_failed {fp, provider_status}`, `read_refused`. None
+carries a code, state, token, verifier or nonce.
