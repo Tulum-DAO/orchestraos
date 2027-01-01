@@ -240,6 +240,31 @@ def test_a_menu_that_changed_under_us_is_not_overwritten(store, monkeypatch):
     assert json.loads(_row(store, rid)["menu"])["options"] == ["changed"]
 
 
+def test_cli_asks_the_outward_ledger(store, monkeypatch, capsys):
+    import approval
+    monkeypatch.setattr(approval, "_caller_identities", lambda: {"intake-g6"})
+    monkeypatch.setattr(approval, "_ledger_has_card", lambda rid: True)
+    rid = _card(store)
+    assert approval.main(["retitle", "--id", rid, "--from", "intake-g6", "--title", TITLE]) == 4
+    assert "ledger row" in capsys.readouterr().err
+    assert _row(store, rid)["question"] == SWEPT
+
+
+def test_evidence_that_changed_under_us_is_not_overwritten(store, monkeypatch):
+    """An outward mirror landing between the read and the write: the compare-and-set sees it."""
+    import seat_identity
+    rid = _card(store)
+    real = seat_identity.may_patch
+
+    def racing(reg, caller, author):
+        _set(store, rid, evidence=json.dumps({"action": {"kind": "email"}}))
+        return real(reg, caller, author)
+    monkeypatch.setattr(seat_identity, "may_patch", racing)
+    ok, why, _ = store.retitle(rid, "intake-g6", TITLE)
+    assert not ok and "changed under us" in why
+    assert _row(store, rid)["question"] == SWEPT
+
+
 def test_cli_interposer_guard_refuses_a_from_that_is_not_the_caller(store, monkeypatch, capsys):
     import approval
     monkeypatch.setattr(approval, "_caller_identities", lambda: {"postcall"})

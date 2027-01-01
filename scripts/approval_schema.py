@@ -553,8 +553,9 @@ def retitle_card(c, rid, caller, title, reg, now_iso=None, ledger_has_card=None)
         sets.append("menu=?")
         vals.append(json.dumps(menu))
     res = c.execute(f"UPDATE approval_requests SET {', '.join(sets)} WHERE id=? AND status='pending' "
-                    f"AND question IS ? AND COALESCE(menu, '') = COALESCE(?, '')",
-                    vals + [rid, row["question"], row.get("menu")])
+                    f"AND question IS ? AND COALESCE(menu, '') = COALESCE(?, '') "
+                    f"AND COALESCE(evidence, '') = COALESCE(?, '')",
+                    vals + [rid, row["question"], row.get("menu"), row.get("evidence")])
     c.commit()
     if res.rowcount != 1:
         now = c.execute("SELECT status FROM approval_requests WHERE id=?", [rid]).fetchone()
