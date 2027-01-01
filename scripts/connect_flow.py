@@ -38,8 +38,9 @@ MAX_RESPONSE_BYTES = 256 * 1024
 #: connect_callback results (the audit's vocabulary, contract/notes/connect.md)
 RESULTS = ("ok", "launch_unknown", "state_unknown", "state_used", "expired", "cookie_mismatch", "identity_mismatch",
            "account_mismatch", "hd_mismatch", "scope_narrowed", "provider_error", "exchange_failed",
-           # not in the design's list: a second episode for a card another episode already connected
-           "already_connected")
+           # not in the design's list: a second episode for a card another episode already connected, and a
+           # store that failed after every check passed (nothing stored: the card stays open)
+           "already_connected", "store_failed")
 REASON_WORDS = {
     "launch_unknown": "this sign-in link is not valid any more",
     "launch_used": "this sign-in link was already used",
@@ -326,9 +327,27 @@ def _verify_identity(provider, ep: dict, client_id: str, body: dict):
                      fetch=lambda url: JWKS_FETCH(url))
 
 
-def _deliver(provider, ep: dict, body: dict, claims: dict):
-    """Store the refresh token and answer the card. Built in a later step: until then nothing is stored."""
-    raise ConnectError(500, "store_failed")
+def _resume(card_id: str, store=None) -> None:
+    """Resume the asking seat, as a secure form's submit does (approval_resume.fire_resume)."""
+    ss._resume(card_id, store or _approvals())
+
+
+def _deliver(provider, ep: dict, body: dict, claims: dict) -> str:
+    """Store the refresh token by reference (secret_store.store_connected: kind oauth_refresh under the card's seat
+    and NAME, the card answered in the same locked step) and resume the seat. Returns the masked account."""
+    from datetime import datetime, timezone
+    account = str(claims.get("email") or "").lower()
+    value = {"refresh_token": body["refresh_token"], "provider": provider.id,
+             "client_ref": {"seat": cp.config()["client_seat"], "name": _card_client(ep)},
+             "scopes": list(ep["scopes"]), "account": account, "hd": claims.get("hd"),
+             "obtained_at": datetime.now(timezone.utc).isoformat()}
+    store = _approvals()
+    try:
+        ss.store_connected(ep["card_id"], json.dumps(value), surface="connect", store=store, resume=False)
+    except ss.SecretError as e:
+        raise ConnectError(e.status, e.code) from None
+    _resume(ep["card_id"], store)
+    return cc.mask_account(account)
 
 
 def callback(provider_id: str, query: dict, cookie) -> Outcome:
@@ -366,7 +385,7 @@ def callback(provider_id: str, query: dict, cookie) -> Outcome:
     except ConnectError as e:
         if e.code == "not_pending":
             return _fail(ep, "already_connected", provider)
-        return _fail(ep, "exchange_failed", provider)
+        return _fail(ep, "store_failed", provider)
     cs.finish(ep["id"], "ok", account_masked=masked)
     _audit("connect_callback", episode=ep["id"], provider=provider.id, result="ok")
     return _finish_page(ep, "ok", provider, masked)

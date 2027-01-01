@@ -1245,9 +1245,10 @@ class ApprovalStore:
                 return False
             # A secure-form card (kind 'secret_form') is answered only by secret_store.submit, after the value is
             # on disk: any other writer (an Approve tap, the ntfy listener, a script) would close it with no value.
+            # A Connect card (kind 'connect') likewise, only by secret_store.store_connected once the token is stored.
             if not secret_stored:
                 k = c.execute("SELECT kind FROM approval_requests WHERE id=?", [rid]).fetchone()
-                if k is not None and k[0] == "secret_form":
+                if k is not None and k[0] in ("secret_form", "connect"):
                     return False
             # A sign-in card (kind 'claude_auth') is never answered by a tap: the server closes it once the sign-in
             # is verified (resolve_server_card). An Approve on it would only hide the warning with nobody signed in.

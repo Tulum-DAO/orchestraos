@@ -1767,6 +1767,11 @@ def apply_answer(store, rid, answer, *, text=None, option_n=None,
     if _r0 is not None and _r0.get("kind") == "claude_auth":
         return {"ok": False, "status": 423, "error": "Sign in to Claude from the card's Start button or the dashboard: "
                 "this card closes itself once you are signed in.", "id": rid}
+    # A Connect card closes itself once the provider's token is stored (secret_store.store_connected), never on a
+    # tap: an Approve would only hide the card with nothing connected. 423, never 409 (409 reads "already answered").
+    if _r0 is not None and _r0.get("kind") == "connect":
+        return {"ok": False, "status": 423, "error": "Connect from the card's Connect button: this card closes itself "
+                "once the account is connected.", "id": rid}
     if _r0 is not None and answer in ("done", "cant", "snooze"):
         return {"ok": False, "status": 400,
                 "error": "done|cant|snooze are human_task-only verbs", "id": rid}

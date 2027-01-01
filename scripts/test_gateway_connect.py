@@ -387,3 +387,139 @@ def test_a_narrowed_grant_fails_rather_than_narrows(env):
     st, _t, _h = _callback(state, cookie)
     assert st == 400 and _callbacks(env)[-1]["result"] == "scope_narrowed"
     assert not (env["root"] / K.SEAT / K.TOKEN_NAME).exists()
+
+
+# ---- the store, the card and the resume ---------------------------------------------------------------
+
+import stat  # noqa: E402
+import secret_store as ss  # noqa: E402
+
+
+def _connected(env, client="app"):
+    rid = K.card(env["store"])
+    _loc, state, cookie, ep_id = _launch(env, rid, client=client)
+    st, txt, h = _callback(state, cookie)
+    return rid, ep_id, st, txt, h
+
+
+def test_a_good_callback_stores_the_refresh_token_by_reference_and_answers_the_card(env):
+    rid, ep_id, st, _t, h = _connected(env)
+    assert st == 302 and _hdr(h, "Location")[0] == f"orchestraos://connect/done?episode={ep_id}&result=ok"
+    f = env["root"] / K.SEAT / K.TOKEN_NAME
+    assert stat.S_IMODE(f.stat().st_mode) == 0o600
+    value = json.loads(f.read_text())
+    assert value["refresh_token"] == K.SENTINEL_REFRESH and value["account"] == K.ACCOUNT and value["hd"] == K.HD
+    assert value["client_ref"] == {"seat": K.CLIENT_SEAT, "name": K.CLIENT_NAME}
+    assert value["scopes"] == ["gmail.readonly"] and value["provider"] == "google"
+    row = env["store"].get(rid)
+    assert row["status"] == "answered" and row["answer"] == "connected"
+    assert f"connect_token.py {K.TOKEN_NAME}" in row["answer_text"] and "r•••@example.com" in row["answer_text"]
+    stored = [a for a in _audit(env) if a["event"] == "stored"][-1]
+    assert stored["kind"] == "oauth_refresh" and stored["surface"] == "connect" and stored["card_id"] == rid
+    assert _callbacks(env)[-1]["result"] == "ok"
+    assert env["resumed"] == [rid]
+    st, body, _ = _call("GET", f"/connect/episodes/{ep_id}", token="read")
+    assert body["state"] == "ok" and body["account_masked"] == "r•••@example.com"
+
+
+def test_a_browser_gets_a_page_and_the_web_a_post_to_its_own_origin_only(env, monkeypatch):
+    _rid, _ep, st, txt, _h = _connected(env, client="web")
+    assert st == 200 and "Google connected" in txt and "postMessage" not in txt
+    monkeypatch.setenv("ORCHESTRA_CONNECT_DASHBOARD_ORIGIN", "https://dash.example.org")
+    rid = K.card(env["store"], name="GMAIL_TOKEN_B")
+    _loc, state, cookie, _ = _launch(env, rid, client="web")
+    st, txt, h = _callback(state, cookie)
+    assert '"https://dash.example.org"' in txt and "'*'" not in txt and '"*"' not in txt
+    csp = _hdr(h, "Content-Security-Policy")[0]
+    assert "script-src 'nonce-" in csp and "default-src 'none'" in csp
+
+
+def test_the_refresh_token_is_never_read_raw(env, capsys, monkeypatch):
+    _connected(env)
+    with pytest.raises(ss.SecretError) as e:
+        ss.read(K.SEAT, K.TOKEN_NAME)
+    assert e.value.code == "oauth_refresh_refused"
+    import secret_read
+    monkeypatch.setattr(sys.stdout, "isatty", lambda: False, raising=False)
+    assert secret_read.main([K.TOKEN_NAME, "--seat", K.SEAT]) == 2
+    out = capsys.readouterr()
+    assert K.SENTINEL_REFRESH not in out.out + out.err and "connect_token.py" in out.err
+
+
+def test_a_card_connects_once(env):
+    rid = K.card(env["store"])
+    loc, state, cookie, ep1 = _launch(env, rid, client="web")
+    loc2, state2, cookie2, ep2 = _launch(env, rid, client="web")        # a second tap before the first finished
+    env["google"].pending_nonce = env["google"].nonce_of(loc)
+    assert _callback(state, cookie)[0] == 200
+    env["google"].pending_nonce = env["google"].nonce_of(loc2)
+    fp = [a for a in _audit(env) if a["event"] == "stored"][-1]["fp"]
+    st, txt, _h = _callback(state2, cookie2)
+    assert st == 400 and _callbacks(env)[-1]["result"] == "already_connected"
+    assert [a["fp"] for a in _audit(env) if a["event"] == "stored"] == [fp], "one store, no second value"
+    assert not (env["root"] / K.SEAT / f"{K.TOKEN_NAME}.prev").exists()
+    st, body, _ = _start(rid)
+    assert st == 409 and body["error"] == "already_connected"
+
+
+def test_a_tap_never_answers_a_connect_card(env):
+    rid = K.card(env["store"])
+    assert env["store"].record_answer(rid, "approve", "ok") is False
+    st, body, _ = _call("POST", "/approval-answers", body=json.dumps({"id": rid, "answer": "approve"}))
+    assert st == 423 and env["store"].get(rid)["status"] == "pending"
+
+
+def test_a_store_that_cannot_answer_the_card_rolls_the_file_back(env, monkeypatch):
+    from approval_schema import ApprovalStore
+    monkeypatch.setattr(ApprovalStore, "record_answer", lambda self, *a, **k: False)
+    rid = K.card(env["store"])
+    _loc, state, cookie, ep_id = _launch(env, rid, client="web")
+    st, _t, _h = _callback(state, cookie)
+    assert st == 400 and _callbacks(env)[-1]["result"] == "already_connected"
+    assert not (env["root"] / K.SEAT / K.TOKEN_NAME).exists()
+    assert [a for a in _audit(env) if a["event"] == "rolled_back"]
+    assert env["resumed"] == []
+
+
+def test_a_grant_without_a_refresh_token_stores_nothing(env):
+    env["google"].refresh = None
+    rid = K.card(env["store"])
+    _loc, state, cookie, _ep = _launch(env, rid, client="web")
+    assert _callback(state, cookie)[0] == 400 and _callbacks(env)[-1]["result"] == "exchange_failed"
+    assert env["store"].get(rid)["status"] == "pending"
+
+
+def test_no_secret_reaches_a_log_stdout_a_response_the_db_or_the_audit(env, capfd):
+    """SENTINEL: the client secret, the code, the refresh and access tokens, and the episode's state, verifier and
+    nonce appear nowhere but in the files that must hold them (the token file and the client files)."""
+    rid = K.card(env["store"])
+    st, body, _ = _start(rid, client="web")
+    st2, txt2, h2 = _call("GET", _path(body["launch_url"]), token=None)
+    loc = _hdr(h2, "Location")[0]
+    state = parse_qs(urlsplit(loc).query)["state"][0]
+    cookie = _hdr(h2, "Set-Cookie")[0].split(";", 1)[0].split("=", 1)[1]
+    env["google"].pending_nonce = env["google"].nonce_of(loc)
+    ep = cs.get(body["episode"])
+    verifier, nonce = ep["verifier"], ep["nonce"]
+    st3, txt3, h3 = _callback(state, cookie)
+    st4, body4, _ = _call("GET", f"/connect/episodes/{body['episode']}", token="read")
+    assert st3 == 200 and body4["state"] == "ok"
+    needles = list(K.secret_values()) + [state, verifier, nonce]
+    hits = []
+    for r in env["caplog"].records:
+        text = r.getMessage() + str(getattr(r, "first_request_line", ""))
+        hits += [f"log:{r.name}" for n in needles if n in text]
+    out = capfd.readouterr()
+    hits += ["stdout/stderr" for n in needles if n in out.out + out.err]
+    for resp in (body, txt3, body4, json.dumps(h3)):
+        hits += ["response" for n in needles if n in (resp if isinstance(resp, str) else json.dumps(resp))]
+    con = sqlite3.connect(env["db"])
+    for (t,) in con.execute("SELECT name FROM sqlite_master WHERE type='table'"):
+        for row in con.execute(f"SELECT * FROM {t}"):
+            hits += [f"db:{t}" for n in needles if any(n in str(v) for v in row)]
+    audit = (env["root"] / "audit.jsonl").read_text()
+    hits += ["audit" for n in needles if n in audit]
+    for p in (env["root"] / ".connect").glob("cep_*.json"):
+        hits += [f"episode:{p.name}" for n in needles if n in p.read_text()]
+    assert hits == [], f"a secret leaked into {sorted(set(hits))}"
+    assert K.SENTINEL_REFRESH in (env["root"] / K.SEAT / K.TOKEN_NAME).read_text(), "positive control"

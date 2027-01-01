@@ -59,6 +59,11 @@ OTP_TTL_S = 600
 # A submit waits this long for the store lock, then refuses (nothing written): with the card read and the answer
 # (each up to a 30 s sqlite busy wait) the API's 75 s timeout (secrets.ts SECRET_STORE_TIMEOUT_MS) always sees a verdict.
 SUBMIT_LOCK_WAIT_S = 10
+# One-button Connect (contract/notes/connect.md): a provider's refresh token, stored by the gateway's callback
+# (store_connected), never typed. Nobody reads it raw: read() refuses this kind, and oauth_tokens.py (the one refresh
+# owner, behind connect_token.py) reads it in-process under the store lock.
+OAUTH_KIND = "oauth_refresh"
+CONNECT_CARD_KIND = "connect"
 
 
 class SecretError(Exception):
@@ -298,8 +303,10 @@ def _resume(card_id: str, store) -> None:
 
 
 def _store_locked(store, card_id: str, seat: str, name: str, want: list[str], values: dict, spec: dict, otp: bool,
-                  submitted_by: str, surface: str = "web", device: str | None = None) -> str:
-    """Files, audit line and answer under the lock, or the full rollback of all three. Returns the fingerprint."""
+                  submitted_by: str, surface: str = "web", device: str | None = None, answer: str = "secret_stored",
+                  text_fn=None) -> str:
+    """Files, audit line and answer under the lock, or the full rollback of all three. Returns the fingerprint.
+    `answer` and `text_fn(fp)` (the answer text the seat is resumed with) default to the secure form's."""
     d = seat_dir(seat)
     written, moved, parked, audited = [], [], [], False
     attempt = _secrets.token_hex(8)            # the rollback cancels THIS attempt's line, not a later resubmit's
@@ -327,9 +334,10 @@ def _store_locked(store, card_id: str, seat: str, name: str, want: list[str], va
         audit({"event": "stored", "seat": seat, "name": name, "kind": spec.get("kind"), "card_id": card_id,
                "attempt": attempt, "fields": want, "bytes": [len(values[f]) for f in want], "fp": fp,
                "submitted_by": submitted_by, "surface": surface})
-        text = (f"stored as {name} (fp {fp}): read it with scripts/secret_read.py {name}"
-                f"{' --field <f>' if want != ['value'] else ''}; never echo, commit or mail it")
-        applied = store.record_answer(card_id, "secret_stored", text, surface=surface,
+        text = text_fn(fp) if text_fn is not None else (
+            f"stored as {name} (fp {fp}): read it with scripts/secret_read.py {name}"
+            f"{' --field <f>' if want != ['value'] else ''}; never echo, commit or mail it")
+        applied = store.record_answer(card_id, answer, text, surface=surface,
                                       answered_by="operator", device=device, secret_stored=True)
         if not applied:
             raise SecretError(409, "not_pending")
@@ -415,6 +423,44 @@ def submit(card_id: str, fields: dict, submitted_by: str = "operator", store=Non
             "bytes": [len(values[f]) for f in want], "fp": fp}
 
 
+def store_connected(card_id: str, value_json: str, surface: str = "connect", store=None, resume: bool = True) -> dict:
+    """One-button Connect: store a provider's refresh token for one `connect` card and answer it, exactly as a secure
+    form's submit does (_store_locked: the file, the .prev move, the audit line and the answer land together or roll
+    back together). The value is the JSON {refresh_token, client_ref, scopes, account, hd, obtained_at, provider},
+    stored as <seat>/<NAME> under kind oauth_refresh, where seat and NAME come from the card. Returns {name, fp}.
+    Raises SecretError; no message ever carries the value."""
+    import connect_card
+    store = store or _store()
+    row = store.get(card_id)
+    spec = connect_card.spec_of(row)
+    if spec is None:
+        raise SecretError(404, "not_found")
+    if row.get("status") != "pending":
+        raise SecretError(409, "not_pending")
+    try:
+        value = json.loads(value_json) if isinstance(value_json, str) else None
+    except ValueError:
+        value = None
+    if not (isinstance(value, dict) and isinstance(value.get("refresh_token"), str) and value["refresh_token"]):
+        raise SecretError(400, "bad_value")
+    b = value_json.encode("utf-8")
+    if len(b) > MAX_VALUE_BYTES:
+        raise SecretError(400, "bad_value")
+    seat, name = spec["seat"], spec["name"]
+    masked = connect_card.mask_account(value.get("account")) or "?"
+    label = {"google": "Google"}.get(spec["provider"], spec["provider"])
+
+    def text(fp):
+        return (f"connected {label} as {name} (fp {fp}, account {masked}): get an access token with "
+                f"scripts/connect_token.py {name}; the refresh token itself is never read, echoed or mailed")
+    with _lock(SUBMIT_LOCK_WAIT_S):
+        fp = _store_locked(store, card_id, seat, name, ["value"], {"value": b}, {"kind": OAUTH_KIND}, False,
+                           "connect", surface, None, answer="connected", text_fn=text)
+    if resume:
+        _resume(card_id, store)
+    return {"name": name, "fp": fp, "seat": seat}
+
+
 # ---------------------------------------------------------------------------------------------------- read
 
 def _stored_events() -> list[dict]:
@@ -455,7 +501,14 @@ def _file_kinds() -> dict:
 def read(seat: str, name: str, field: str | None = None, once: bool | None = None,
          now: float | None = None) -> str:
     """The value for an agent, in-process. A one-time code (kind otp or code) is deleted on its first read and refused
-    (and deleted) once it is older than 10 minutes. Audited without the value."""
+    (and deleted) once it is older than 10 minutes. A Connect refresh token (kind oauth_refresh) is refused: get an
+    access token with connect_token.py. Audited without the value."""
+    _read_checks(seat, name, field)        # before the lock: a read never creates the secrets tree
+    with _lock():                          # the kind and the file are read together: no store can land between
+        return _read_nolock(seat, name, field, once, now)
+
+
+def _read_checks(seat: str, name: str, field: str | None) -> Path:
     if not NAME_RE.match(name or "") or (field is not None and not FIELD_RE.match(field)):
         raise SecretError(400, "bad_name")
     if not SEAT_RE.match(seat or ""):
@@ -468,28 +521,40 @@ def read(seat: str, name: str, field: str | None = None, once: bool | None = Non
             raise SecretError(404, "not_found")
         if not _stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
             raise SecretError(500, "symlink_refused")
+    return d
+
+
+def _read_nolock(seat: str, name: str, field: str | None = None, once: bool | None = None,
+                 now: float | None = None, allow_oauth: bool = False) -> str:
+    """read() for a caller that already holds the store lock. allow_oauth: oauth_tokens.py only."""
+    d = _read_checks(seat, name, field)
     fname = name if field is None else f"{name}_{field.upper()}"
     p = d / fname
-    with _lock():                          # the kind and the file are read together: no store can land between
-        otp = _file_kinds().get((seat, fname)) in ONE_TIME_KINDS
-        once = otp if once is None else once
-        try:
-            fd = os.open(p, os.O_RDONLY | os.O_NOFOLLOW)
-        except FileNotFoundError:
-            raise SecretError(404, "not_found")
-        except OSError as e:
-            if e.errno == errno.ELOOP:
-                raise SecretError(500, "symlink_refused")
-            raise
-        with os.fdopen(fd, "rb") as f:
-            st = os.fstat(f.fileno())
-            data = f.read()
-        if otp and (now or time.time()) - st.st_mtime > OTP_TTL_S:
-            p.unlink(missing_ok=True)
-            audit({"event": "expired_otp", "seat": seat, "name": fname})
-            raise SecretError(410, "expired")
-        if once:
-            p.unlink(missing_ok=True)
+    kind = _file_kinds().get((seat, fname))
+    if kind == OAUTH_KIND and not allow_oauth:
+        audit({"event": "read_refused", "seat": seat, "name": fname, "kind": OAUTH_KIND})
+        raise SecretError(403, "oauth_refresh_refused",
+                          f"a Connect refresh token is never read raw: scripts/connect_token.py {fname}")
+    otp = kind in ONE_TIME_KINDS
+    once = otp if once is None else once
+    try:
+        fd = os.open(p, os.O_RDONLY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        raise SecretError(404, "not_found")
+    except OSError as e:
+        if e.errno == errno.ELOOP:
+            raise SecretError(500, "symlink_refused")
+        raise
+    with os.fdopen(fd, "rb") as f:
+        st = os.fstat(f.fileno())
+        data = f.read()
+    if otp and (now or time.time()) - st.st_mtime > OTP_TTL_S:
+        p.unlink(missing_ok=True)
+        audit({"event": "expired_otp", "seat": seat, "name": fname})
+        raise SecretError(410, "expired")
+    if once:
+        p.unlink(missing_ok=True)
+    if not allow_oauth:                    # oauth_tokens audits its own token_refreshed line
         audit({"event": "read", "seat": seat, "name": fname, "fp": fingerprint(data), "once": bool(once)})
     return data.decode("utf-8")
 
