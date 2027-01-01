@@ -231,8 +231,16 @@ export function startCardAttach(deps: CardAttachDeps): { stop: () => void; onPan
       // b. candidates
       // only cards in the seat's client scope, and never a card whose text carries a secret: card text goes to the
       // model too (review r1 H1, M1)
-      const scope = clientOf(t.agent);
-      const cards = pending().filter((c) => clientOf(c.from_agent) === scope
+      // one registry read per author per decision, not per card (review r2 M-NEW-1: up to 700 waiting cards)
+      const scopes = new Map<string, string>();
+      const scopeOf = (a: string): string => {
+        const k = canonAuthor(a);
+        let v = scopes.get(k);
+        if (v === undefined) { v = clientOf(k); scopes.set(k, v); }
+        return v;
+      };
+      const scope = scopeOf(t.agent);
+      const cards = pending().filter((c) => scopeOf(c.from_agent) === scope
         && !sensitive(`${c.title ?? ''}\n${c.summary ?? ''}\n${c.rest ?? ''}`));
       const cands = candidatesFor(cards, t.agent, operator, reply);
       const ids = cands.map((c) => c.id);

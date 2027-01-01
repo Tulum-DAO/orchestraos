@@ -39,7 +39,7 @@ import { paneInfo, forgetPane, childPids, procArgv, liveGeminiSid } from '../lib
 import { transcriptMarkdown, DEFAULT_LAST_TURNS } from '../lib/transcriptMarkdown.js';
 import { getRegistry } from '../services/state-reader.js';
 import { stampCards, defaultCardsFor } from '../lib/turnCards.js';
-import { defaultAttachedFor, attachVersion } from '../lib/cardAttachStore.js';
+import { defaultAttachedFor, attachSig } from '../lib/cardAttachStore.js';
 import { isJsonBody } from '../lib/mailSenders.js';
 import { principal } from '../lib/principal.js';
 import { readGatewayToken } from '../lib/gateway-token.js';
@@ -3514,7 +3514,7 @@ function firstPageValidity(agentId: string, sid: string | null, current: string)
     fileSig(join(dir, 'registry.json')),          // whose mail is drawn (lib/mailSenders.ts)
     fileSig(store), fileSig(`${store}-wal`),
     callsSig(callsDir(dir)), fileSig(join(dir, 'state', 'voice-call-handoffs.json')), fileSig(join(dir, 'state', 'voice-call-ratings.json')),
-    `attach:${attachVersion(sid)}`,               // a card decided for one of its replies (services/card-attach.ts)
+    `attach:${attachSig(sid, dir)}`,              // a card decided for one of its replies, or the kill switch (services/card-attach.ts)
   ].join('|');
 }
 

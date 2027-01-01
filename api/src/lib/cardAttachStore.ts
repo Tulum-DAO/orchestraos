@@ -102,13 +102,24 @@ export function attachVersion(session: string | null): number {
   return session ? versions.get(session) ?? 0 : 0;
 }
 
+/** The kill switch (state/card-attach.off or CARD_ATTACH=0): no new decision, and no decided chip is shown. */
+export function attachOff(orch: string, env: NodeJS.ProcessEnv = process.env): boolean {
+  return env.CARD_ATTACH === '0' || existsSync(join(orch, 'state', 'card-attach.off'));
+}
+
+/** What a kept first page and an open stream key on: the session's version AND the kill switch, so turning the switch
+ *  on drops chips already on screen, with no restart (review r2 M-NEW-2). */
+export function attachSig(session: string | null, orch: string, env: NodeJS.ProcessEnv = process.env): string {
+  return `${attachVersion(session)}${attachOff(orch, env) ? ':off' : ''}`;
+}
+
 /** The live reader for stampCards: the attached card of each uuid. A store not made yet is nothing (never created
  *  by a read). */
 export function defaultAttachedFor(orch: string, env: NodeJS.ProcessEnv = process.env): AttachedFor {
   return (uuids) => {
     const out = new Map<string, string>();
     // The kill switch hides every decided chip at once, not only new decisions (review r1 M2): no restart, no db edit.
-    if (env.CARD_ATTACH === '0' || existsSync(join(orch, 'state', 'card-attach.off'))) return out;
+    if (attachOff(orch, env)) return out;
     const want = [...new Set(uuids.filter((u) => typeof u === 'string' && u))];
     if (!want.length) return out;
     try {

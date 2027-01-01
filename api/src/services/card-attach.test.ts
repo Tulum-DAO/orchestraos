@@ -318,6 +318,29 @@ test('M1: a card of another client scope is never a candidate', async () => {
   for (const c of b.calls) assert.equal(c.user.includes(CODEX), false);
 });
 
+test('r2 M-NEW-1: the client scope is read once per author per decision, not once per card', async () => {
+  const many = Array.from({ length: 40 }, (_, i) => ({ id: `apr_7777${String(i).padStart(4, '0')}_${i}`,
+    from_agent: i % 2 ? 'acme-dev' : 'intake-dev', title: `Approve item ${i}?`, created_at: '2027-01-01T09:00:00Z' }));
+  const seen: string[] = [];
+  const a = attach(() => `{"id": "${CODEX}", "confidence": 0.95}`, { pending: [...many, ...PENDING],
+    clientOf: (ag) => { seen.push(ag); return ''; } });
+  await a.decideTurn(turn('what about the Codex top-up', 'The Codex top-up is waiting on you.'));
+  assert.ok(seen.length > 0);
+  assert.equal(seen.length, new Set(seen).size, `one read per author: ${seen.join(',')}`);
+  assert.ok(seen.length <= 2 + new Set(PENDING.map((p: any) => p.from_agent)).size);
+});
+
+test('r2 M-NEW-2: a kept first page keys on the kill switch too', async () => {
+  const { attachSig } = await import('../lib/cardAttachStore.js');
+  const before = attachSig('sid-x', dir, {});
+  writeFileSync(join(dir, 'state', 'card-attach.off'), '');
+  const onFile = attachSig('sid-x', dir, {});
+  rmSync(join(dir, 'state', 'card-attach.off'));
+  assert.notEqual(onFile, before);
+  assert.notEqual(attachSig('sid-x', dir, { CARD_ATTACH: '0' }), before);
+  assert.equal(attachSig('sid-x', dir, {}), before);
+});
+
 test('M2: the kill switch hides chips already attached, and they come back when it is lifted', async () => {
   const a = attach(() => `{"id": "${CODEX}", "confidence": 0.95}`);
   const t = turn('what about the Codex top-up', 'The Codex top-up is waiting on you.');

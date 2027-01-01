@@ -4,7 +4,7 @@
 import { testTmpDir } from '../lib/testTmp.js';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, writeFileSync, appendFileSync } from 'node:fs';
+import { mkdirSync, writeFileSync, appendFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import Database from 'better-sqlite3';
 
@@ -63,4 +63,26 @@ test('a card decided AFTER the reply was sent arrives live: the unchanged log is
   assert.equal(last.type, 'snapshot');
   assert.deepEqual(last.items.find((i: any) => i.uuid === 'q2')?.cards, ['apr_5e5e5e5e_42']);
   assert.deepEqual(last.render_items.find((n: any) => n.kind === 'assistant')?.cards, ['apr_5e5e5e5e_42']);
+});
+
+test('the kill switch reaches an open stream: the chip goes at once, and comes back when lifted (review r2 M-NEW-2)', async () => {
+  const { putDecision } = await import('../lib/cardAttachStore.js');
+  const f = join(dir, 'sid3.jsonl');
+  writeFileSync(f, user('k1', 30, 'what about the top-up') + said('k2', 35, 'The top-up is waiting on you.'));
+  putDecision(dir, { reply_uuid: 'k2', agent: 'gm', session: 'sid3', reply_ts: T(35), card_id: 'apr_6f6f6f6f_43',
+    reason: 'attach', score: 0.9, model: 'fixture', tokens_in: 1, tokens_out: 1, why: null, decided_at: T(36) });
+  const t = new TranscriptTailer({ agentId: 'gm', resolve: () => ({ path: f, sid: 'sid3' }) });
+  const got: any[] = [];
+  t.subscribe((ev: any) => got.push(ev));
+  assert.deepEqual(got[0].items.find((i: any) => i.uuid === 'k2')?.cards, ['apr_6f6f6f6f_43']);
+  const off = join(dir, 'state', 'card-attach.off');
+  writeFileSync(off, '');
+  try {
+    t.tick();
+    const last = got[got.length - 1];
+    assert.equal(got.length, 2, 'the unchanged log is re-read when the switch flips');
+    assert.equal(last.items.find((i: any) => i.uuid === 'k2')?.cards, undefined);
+  } finally { rmSync(off, { force: true }); }
+  t.tick();
+  assert.deepEqual(got[got.length - 1].items.find((i: any) => i.uuid === 'k2')?.cards, ['apr_6f6f6f6f_43']);
 });

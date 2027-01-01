@@ -45,7 +45,7 @@ import { stampRefs } from '../lib/messageRef.js';
 import { stampReplyTo } from '../lib/reply-to-store.js';
 import { stripReactionEchoes, storeReactedRefs } from '../lib/reaction-echo.js';
 import { dataDir } from '../lib/config.js';
-import { attachVersion } from '../lib/cardAttachStore.js';
+import { attachSig } from '../lib/cardAttachStore.js';
 
 const TAIL_REACTED = storeReactedRefs(dataDir());
 
@@ -153,8 +153,8 @@ export class TranscriptTailer {
   private interrupted: Interrupted;
   private interruptedSig = '';
   private rulesSig = '';
-  /** The card attach store's version for this session (lib/cardAttachStore.ts attachVersion) at the last read. */
-  private attachSig = 0;
+  /** The card attach store's version for this session plus the kill switch (lib/cardAttachStore.ts attachSig) at the last read. */
+  private attachSig = '';
   /** The last read's REFINISH check (chat-transcript awaitsCalls): a recent relayed ask whose call record had not landed.
    *  While set, an unchanged log is read again once the call journals move, so the ask reaches the stream (review r3). */
   private callsDue: (() => boolean) | null = null;
@@ -248,8 +248,8 @@ export class TranscriptTailer {
     // with the log unchanged: the store's version for this session makes the beat re-read, and the `cards` compare
     // below re-sends the reply. (`cards` itself is stamped inside normalizeTranscriptFile: its finishWindow runs
     // stampCards with both sources, the same pass the poll route's windows get.)
-    let asig = 0;
-    try { asig = attachVersion(sid); } catch { asig = 0; }
+    let asig = '';
+    try { asig = attachSig(sid, dataDir()); } catch { asig = ''; }
     if (!rotated && path === this.path && size === this.fileSize && isig === this.interruptedSig && rsig === this.rulesSig && !due
         && asig === this.attachSig) {
       return { rotated: false, fresh: 0 };
