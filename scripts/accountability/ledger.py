@@ -41,6 +41,11 @@ import time
 from datetime import datetime
 from typing import Any, Dict, List, Optional
 
+try:
+    from . import wording
+except ImportError:  # loaded by path (postcall, peer_api)
+    import wording  # type: ignore
+
 DEFAULT_DB = "~/.orchestra/state/accountability/obligations.db"
 QUIET_START_MIN = 22 * 60
 QUIET_END_MIN = 7 * 60 + 30
@@ -221,7 +226,9 @@ def _same_side(a: str, b: str) -> bool:
 
 
 def _norm_what(what: str) -> str:
-    return re.sub(r"\s+", " ", re.sub(r"[^a-z0-9 ]", " ", (what or "").lower())).strip()
+    # Day words and the dates record() pins them to never count toward a match: two different asks
+    # on one day must not look alike, and a stored "tomorrow" still matches its pinned repeat.
+    return re.sub(r"\s+", " ", re.sub(r"[^a-z0-9 ]", " ", wording.strip_days(what or "").lower())).strip()
 
 
 def _tokens(what: str) -> set:
@@ -341,6 +348,10 @@ def record(*, person: str, what: str, direction: str, source: str, source_ref: s
                 return {"id": hit[0], "attached": False, "new_evidence": False}
             target, method, score = None, None, None
             seen = ts if ts is not None else now   # no sighting time: it is being seen now
+            # "tomorrow" is only true on the day it was said: pin it to its date. A forward word
+            # (today/tonight/tomorrow) is the by-when when the caller named none; a past one never is.
+            what, named = wording.absolutize(what, seen)
+            by_when = by_when or named
             if match_id:
                 r = con.execute("SELECT * FROM obligations WHERE id=?", (match_id,)).fetchone()
                 if (r is not None and _can_absorb(con, r, seen)
