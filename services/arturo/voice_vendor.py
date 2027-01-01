@@ -55,7 +55,7 @@ VENDOR_COPY = {
 # or from a cheap probe. A verdict is trusted for HEALTH_TTL_S, then asked again. Only credit / quota / key failures
 # are verdicts; a rate limit or a network blip says nothing (the vendor stays available).
 HEALTH_TTL_S = 600.0
-PROBE_TIMEOUT_S = 4.0
+PROBE_TIMEOUT_S = 2.0   # the native health check waits on it (API ready: 4 s)
 PROVIDER = {"openai": "OpenAI", "hume": "Hume", "elevenlabs": "ElevenLabs"}
 _CREDIT_CODES = ("insufficient_quota", "credit_balance_exhausted", "billing_hard_limit_reached", "zero_credits")
 _AUTH_CODES = ("invalid_api_key", "account_deactivated")

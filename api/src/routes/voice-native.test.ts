@@ -63,7 +63,7 @@ process.env.WATCH_GATEWAY_URL = `http://127.0.0.1:${gwPort}`;
 
 const { bridgeBrowserSocket, UPSTREAM_HANDSHAKE_MS, MAX_PENDING_BYTES } = await import('./voice-live.js');
 const { setupVoiceNativeWebSocket, VOICE_NATIVE_PATH, createVoiceNativeRouter, voiceNativeReady, fetchNativeHealth,
-  validateCallEnded, nativeRejection, realCallEndedDeps, NATIVE_DOWN, NATIVE_OFF, NATIVE_SLOW, NATIVE_NOT_SET_UP,
+  validateCallEnded, nativeRejection, realCallEndedDeps, NATIVE_DOWN, NATIVE_OFF, NATIVE_SLOW, NATIVE_NOT_SET_UP, NATIVE_VENDOR_OUT,
   nativeHealthUrl, fitReason, ConvSeen } = await import('./voice-native.js');
 
 const proxy = createServer((_req, res) => { res.writeHead(404); res.end(); });
@@ -238,6 +238,17 @@ test('voiceNativeReady: ok / switched off / down / timeout / no bearer', { timeo
   assert.deepEqual(await voiceNativeReady(d('down')), { ok: false, reason: NATIVE_DOWN });
   assert.deepEqual(await voiceNativeReady(d('timeout')), { ok: false, reason: NATIVE_SLOW });
   assert.deepEqual(await voiceNativeReady(d({ ok: true, enabled: true }, false)), { ok: false, reason: NATIVE_NOT_SET_UP });
+});
+
+test('voiceNativeReady: GPT-Live that cannot serve is not ready, with the reason and the vendor', async () => {
+  const d = (h: any) => ({ hasGatewayToken: () => true, health: async () => h });
+  assert.deepEqual(await voiceNativeReady(d({ ok: true, enabled: true, available: false, reason: 'OpenAI is out of credit',
+    unavailable_vendor: 'openai' })), { ok: false, reason: 'OpenAI is out of credit', unavailable_vendor: 'openai' });
+  assert.deepEqual(await voiceNativeReady(d({ ok: true, enabled: true, available: false })),
+    { ok: false, reason: NATIVE_VENDOR_OUT });
+  assert.deepEqual(await voiceNativeReady(d({ ok: true, enabled: true, available: true })), { ok: true });
+  assert.deepEqual(await voiceNativeReady(d({ ok: true, enabled: false, available: false, reason: 'x' })),
+    { ok: false, reason: NATIVE_OFF });                                  // switched off says so first
 });
 
 test('fetchNativeHealth: a real answer, a refused port, and a server that never answers (timeout)', { timeout: 8000 }, async () => {

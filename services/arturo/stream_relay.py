@@ -338,6 +338,25 @@ def _opens_with(words, target, n):
     hits = sum(1 for x, y in zip(a, b) if x == y)
     return hits >= len(b) - (1 if len(b) >= 3 else 0)
 SUPERSEDE_VENDORS = ("hume", "openai")              # vendors whose CLM requests feed SUPERSEDE / ASYNC-HOLD
+# A NEW conversation whose chosen vendor cannot serve (no credit, key rejected, refused live, over its cap) runs on the
+# next one that can, for THIS call only: the stored preference is never changed. One spoken line says so (Hume), the
+# app gets a vendor_fallback event, and a miss row is filed.
+FALLBACK_ORDER = ("hume", "elevenlabs")
+MISSES_ENV = "ARTURO_MISSES_FILE"                    # default <ORCHESTRA_DIR>/state/arturo-misses.jsonl (native's too)
+FALLBACK_SAY_FOR_S = 20.0
+
+
+def _record_vendor_miss(cid, chosen, used, why):
+    path = Path(os.environ.get(MISSES_ENV) or Path(os.environ.get("ORCHESTRA_DIR") or ORCHESTRA_DIR)
+                / "state" / "arturo-misses.jsonl")
+    row = {"ts": time.time(), "call_id": str(cid), "ask": "", "what_ran": [], "outcome": "vendor_fallback",
+           "why": f"{chosen} unavailable ({why}); this call used {used}", "fix_owner": None, "filed_by": "relay"}
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(path, "a") as f:
+            f.write(json.dumps(row) + "\n")
+    except OSError as e:
+        log.warning(f"relay {cid}: vendor-fallback miss row not written: {type(e).__name__}")
 _ACK_RE = re.compile(r"\b(i'?m on it|on it|done|sent|i'?ve (sent|started|messaged|checked|done))\b", re.I)
 
 
@@ -1226,6 +1245,7 @@ class _Holder:
                 _msg = ("hume: out of credits — add credits at platform.hume.ai/billing "
                         "or switch vendor")
                 self.m.record_vendor_refusal(self.vendor, _msg)
+                voice_vendor.record_failure("hume", 0, "out of credit")
                 if not self._credit_alerted:
                     self._credit_alerted = True
                     self.m.buffer.put(self.cid, {"type": "vendor_unavailable", "message": _msg})
@@ -1414,6 +1434,7 @@ class _Holder:
             if code in ("insufficient_quota", "invalid_api_key", "billing_hard_limit_reached"):
                 _msg = f"openai: {code.replace('_', ' ')}: switch vendor in Settings"
                 self.m.record_vendor_refusal(self.vendor, _msg)
+                voice_vendor.record_failure("openai", 0, code)     # every process: the next call is refused up front
                 if not self._credit_alerted:
                     self._credit_alerted = True
                     self.m.buffer.put(self.cid, {"type": "vendor_unavailable", "message": _msg})
@@ -2444,27 +2465,23 @@ class RelayManager:
         # on the next conversation), so mid-call feeds are never refused by a preference flip.
         with self._lock:
             live = self._holders.get(conversation_id)
+        fell = None
         if live is None:
             vendor = self.vendor_fn()
-            reason = self.vendor_check(vendor)
-            if reason:
-                return {"ok": False, "error": "vendor_unavailable", "message": reason}
-            refusal = self.vendor_refusal(vendor)
-            if refusal:
-                # live credit/auth refusal cached from the socket path: a flip to a
-                # known-dead vendor is refused VISIBLY at claim, not greeting-then-silence
-                return {"ok": False, "error": "vendor_unavailable", "message": refusal}
-            if self.usage is not None and self.usage.over_cap(vendor):
-                # spec §4.6: at 100% of the daily cap NEW conversations are refused visibly
-                # (live calls run to completion; only fresh claims stop).
-                return {"ok": False, "error": "vendor_unavailable",
-                        "message": f"{vendor} daily voice cap reached"}
+            why = self._vendor_blocked(vendor)
+            if why:
+                # the next vendor that can serve, for this call only; none -> refused VISIBLY with the reason
+                alt = next((v for v in FALLBACK_ORDER if v != vendor and not self._vendor_blocked(v)), None)
+                if alt is None:
+                    return {"ok": False, "error": "vendor_unavailable", "message": why}
+                fell, vendor = (vendor, alt, why), alt
         else:
             vendor = live.vendor
         if not self.registry.claim(conversation_id):
             return {"ok": False, "error": "capacity"}    # REJECT-NEW; live never evicted
         with self._lock:
             h = self._holders.get(conversation_id)
+            created = h is None
             if h is None:
                 h = self._holders[conversation_id] = _Holder(conversation_id, self, vendor, agent=agent)
                 _dev = normalize_surface(surface_device)
@@ -2474,7 +2491,43 @@ class RelayManager:
             self._last_contact[conversation_id] = time.time()
         h.touch_call()
         h.feed(pcm)
+        if fell and created:
+            self._note_fallback(conversation_id, *fell)
         return {"ok": True}
+
+    def _vendor_blocked(self, vendor):
+        """"" or why a NEW conversation cannot start on `vendor`: no keys / no credit (vendor_check, which asks the
+        shared health check), a live credit/auth refusal cached from the socket path (spec §6), or its daily cap
+        (spec §4.6: live calls run to completion; only fresh claims stop)."""
+        reason = self.vendor_check(vendor)
+        if reason:
+            return reason
+        refusal = self.vendor_refusal(vendor)
+        if refusal:
+            return refusal
+        if self.usage is not None and self.usage.over_cap(vendor):
+            return f"{vendor} daily voice cap reached"
+        return ""
+
+    def _note_fallback(self, cid, chosen, used, why):
+        name = voice_vendor.PROVIDER.get(used, used)
+        msg = f"{why}, so this call uses {name}."
+        log.warning(f"relay {cid}: VENDOR-FALLBACK {chosen} -> {used}: {why} (stored preference unchanged)")
+        self.buffer.put(cid, {"type": "vendor_fallback", "from": chosen, "to": used, "message": msg})
+        _record_vendor_miss(cid, chosen, used, why)
+        if used == "hume":                        # Hume speaks a given line verbatim (assistant_input)
+            threading.Thread(target=self._say_fallback, args=(cid, msg), daemon=True,
+                             name="vendor-fallback-say").start()
+
+    def _say_fallback(self, cid, msg, sleep=time.sleep, clock=time.monotonic):
+        end = clock() + FALLBACK_SAY_FOR_S
+        while clock() < end:
+            r = self.try_speak(cid, msg)
+            if r in ("spoken", "gone"):
+                return r
+            sleep(0.5)
+        log.info(f"relay {cid}: VENDOR-FALLBACK line not spoken (the app showed it)")
+        return None
 
     def note_clm_reply(self, conversation_id, text, request_t0, streamed_at=None):
         """HUME-RECOVERY entry point (flag ARTURO_HUME_RECOVERY, default on in run.sh)."""
