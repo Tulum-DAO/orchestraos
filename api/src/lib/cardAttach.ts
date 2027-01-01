@@ -107,6 +107,7 @@ export function canonAuthor(name: string): string {
  *  `pending` is newest first. */
 export function candidatesFor(pending: PendingCard[], agent: string, operatorText: string, replyText: string): PendingCard[] {
   const me = canonAuthor(agent);
+  // (the caller has already dropped cards outside the seat's client scope and cards whose text carries a secret)
   const ranked = rankByWords(pending, `${operatorText}\n${replyText}`, RANK_LIMIT, REPLY_STOP);
   const mine = pending.filter((p) => canonAuthor(p.from_agent) === me);
   const out: PendingCard[] = [];
@@ -121,6 +122,9 @@ export function candidatesFor(pending: PendingCard[], agent: string, operatorTex
 }
 
 const one = (s: unknown, n: number) => String(s ?? '').replace(/\s+/g, ' ').trim().slice(0, n);
+/** Card text as the model may see it: every link replaced by <link> (seats put sign-in links in card text on purpose,
+ *  and a link can carry a token), then cut to n chars. */
+const cardText = (s: unknown, n: number) => one(String(s ?? '').replace(/\b(?:https?|wss?|file):\/\/\S+|\bwww\.\S+/gi, '<link>'), n);
 
 export const ATTACH_SYSTEM = `You decide which ONE waiting card an AI agent's reply to the operator is about, so his chat can show that card, answerable, under the reply.
 
@@ -140,7 +144,7 @@ Answer null when:
 Answer with JSON only: {"id": "<an id from the list>" or null, "confidence": 0.0-1.0, "why": "<at most 12 words>"}`;
 
 export function attachUserText(operatorText: string, replyText: string, cands: PendingCard[]): string {
-  const list = cands.map((c) => `- ${c.id} | ${one(c.title, 160)}${c.summary ? ` | ${one(c.summary, 200)}` : ''}`).join('\n');
+  const list = cands.map((c) => `- ${c.id} | ${cardText(c.title, 160)}${c.summary ? ` | ${cardText(c.summary, 200)}` : ''}`).join('\n');
   return `The operator's message:\n${String(operatorText ?? '').slice(0, 1200)}\n\nThe agent's reply:\n${String(replyText ?? '').slice(0, 2500)}\n\nWaiting cards:\n${list}`;
 }
 

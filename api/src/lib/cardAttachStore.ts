@@ -104,9 +104,11 @@ export function attachVersion(session: string | null): number {
 
 /** The live reader for stampCards: the attached card of each uuid. A store not made yet is nothing (never created
  *  by a read). */
-export function defaultAttachedFor(orch: string): AttachedFor {
+export function defaultAttachedFor(orch: string, env: NodeJS.ProcessEnv = process.env): AttachedFor {
   return (uuids) => {
     const out = new Map<string, string>();
+    // The kill switch hides every decided chip at once, not only new decisions (review r1 M2): no restart, no db edit.
+    if (env.CARD_ATTACH === '0' || existsSync(join(orch, 'state', 'card-attach.off'))) return out;
     const want = [...new Set(uuids.filter((u) => typeof u === 'string' && u))];
     if (!want.length) return out;
     try {

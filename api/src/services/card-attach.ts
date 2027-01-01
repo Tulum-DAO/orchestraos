@@ -43,9 +43,10 @@ import { dirname, join } from 'path';
 import { logParser, stripPageContext } from '../routes/chat-transcript.js';
 import { personMessage, sensitive } from './react-decider.js';
 import { hedgedJson, type HedgedAnswer, type JsonPrompt } from './react-decider-model.js';
-import { ATTACH_SYSTEM, attachUserText, bareShortIds, candidatesFor, FULL_ID, judge, parseAttach, quietReply,
+import { ATTACH_SYSTEM, attachUserText, bareShortIds, candidatesFor, canonAuthor, FULL_ID, judge, parseAttach, quietReply,
   type AttachAnswer, type PendingCard } from '../lib/cardAttach.js';
 import { hasDecision, putDecision, type AttachRow } from '../lib/cardAttachStore.js';
+import { coerceTags, defaultResolveTags } from '../lib/agent-scope.js';
 
 export type AttachModel = (p: JsonPrompt) => Promise<HedgedAnswer<AttachAnswer> | null>;
 
@@ -64,6 +65,9 @@ export interface CardAttachDeps {
   pending?: () => PendingCard[];
   /** Full ids that start with a short id (any status), newest first. Default: the approvals store. */
   resolveShort?: (short: string) => string[];
+  /** A seat's client scope: its `client:<x>` tag, '' when it has none. Default: the registry + state tags, as the
+   *  agents routes scope them (lib/agent-scope.ts). A card is a candidate only for a seat of the same scope. */
+  clientOf?: (agent: string) => string;
   now?: () => number;
   /** Tests: no fs.watch, the caller runs onPaneEvent itself. */
   noWatch?: boolean;
@@ -124,6 +128,14 @@ export function defaultResolveShort(orch: string, env: NodeJS.ProcessEnv = proce
   });
 }
 
+/** A seat's `client:<x>` tag ('' when none), by its canonical id (a generation id resolves to its root). */
+export function defaultClientOf(agent: string): string {
+  try {
+    const tag = coerceTags(defaultResolveTags(canonAuthor(agent))).find((t) => t.startsWith('client:'));
+    return tag ?? '';
+  } catch { return ''; }
+}
+
 /** The server's own opener rule (lib/turnCards.ts opensTurn). */
 function opensTurn(it: any): boolean {
   return it?.kind === 'text' && it.role === 'user' && !it.mid_turn && !it.continues_turn && !it.queued && !it.is_system;
@@ -169,6 +181,7 @@ export function startCardAttach(deps: CardAttachDeps): { stop: () => void; onPan
   const pending = deps.pending ?? defaultPending(deps.orch, env);
   const resolveShort = deps.resolveShort ?? defaultResolveShort(deps.orch, env);
   const settleMs = deps.settleMs ?? SETTLE_MS;
+  const clientOf = deps.clientOf ?? defaultClientOf;
   const busy = new Set<string>();
   const work = new Set<Promise<unknown>>();
   const track = <T>(p: Promise<T>): Promise<T> => { work.add(p); p.finally(() => work.delete(p)).catch(() => {}); return p; };
@@ -194,8 +207,8 @@ export function startCardAttach(deps: CardAttachDeps): { stop: () => void; onPan
       const row: AttachRow = { ...base, card_id: card, reason, score: null, model: null, tokens_in: null, tokens_out: null,
         why: null, decided_at: new Date(now()).toISOString(), ...rest };
       putDecision(deps.orch, row);
-      log({ reply_uuid: uuid, agent: t.agent, session: t.session, outcome: !card ? 'skip' : reason === 'short-id' ? 'resolved' : 'attach',
-        reason, card_id: card, score: row.score, candidates: candidates ?? [], model: row.model,
+      log({ reply_uuid: uuid, agent: t.agent, session: t.session, outcome: reason === 'short-id' ? 'resolved' : !card ? 'skip' : 'attach',
+        reason, card_id: card ?? (reason === 'short-id' ? row.why : null), score: row.score, candidates: candidates ?? [], model: row.model,
         tokens_in: row.tokens_in, tokens_out: row.tokens_out, latency_ms: now() - t0 });
       return row;
     };
@@ -209,12 +222,19 @@ export function startCardAttach(deps: CardAttachDeps): { stop: () => void; onPan
       // a. a short id names its card: resolved without a model call (the text draws the chip itself)
       const shorts = bareShortIds(reply);
       if (shorts.length) {
+        // audit only: the text's short id draws the chip, so the row attaches nothing (card_id null, the full id in
+        // why). A resolved id of any status or scope never becomes a chip (review r1 M3).
         const full = [...new Set(shorts.flatMap((s) => resolveShort(s).slice(0, 1)))];
-        return full.length === 1 ? done(full[0], 'short-id') : done(null, 'short-id-unresolved');
+        return full.length === 1 ? done(null, 'short-id', { why: full[0], candidates: full }) : done(null, 'short-id-unresolved');
       }
       if (sensitive(operator) || sensitive(reply)) return done(null, 'sensitive');
       // b. candidates
-      const cands = candidatesFor(pending(), t.agent, operator, reply);
+      // only cards in the seat's client scope, and never a card whose text carries a secret: card text goes to the
+      // model too (review r1 H1, M1)
+      const scope = clientOf(t.agent);
+      const cards = pending().filter((c) => clientOf(c.from_agent) === scope
+        && !sensitive(`${c.title ?? ''}\n${c.summary ?? ''}\n${c.rest ?? ''}`));
+      const cands = candidatesFor(cards, t.agent, operator, reply);
       const ids = cands.map((c) => c.id);
       if (!cands.length) return done(null, 'no-candidates');
       if (off()) { busy.delete(uuid); log({ ...base, outcome: 'skip', reason: 'off' }); return null; }

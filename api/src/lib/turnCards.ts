@@ -90,7 +90,8 @@ export function stampCards(items: any[], agentId: string, cardsFor: CardsFor, at
     for (const t of turns) {
       const named = namedIds(String(items[t.closing].text || ''));
       const created = rows.filter((r) => r.ms >= t.from && r.ms < t.to).sort((a, b) => a.ms - b.ms).map((r) => r.id);
-      const about = replyUuids(t).map((u) => attached.get(u)).filter((x): x is string => !!x);
+      // one attached card per turn at most: the latest decided reply's (review r1 M3)
+      const about = replyUuids(t).map((u) => attached.get(u)).filter((x): x is string => !!x).slice(-1);
       const cards: string[] = [];
       for (const id of [...created, ...about]) {
         if (cards.length >= MAX_TURN_CARDS) break;

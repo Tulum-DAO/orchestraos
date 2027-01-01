@@ -66,7 +66,8 @@ function fakeFetch(answer: (user: string, system: string) => string) {
   return { f, calls };
 }
 
-function attach(answer: (user: string, system: string) => string, opts: { pending?: any[]; env?: NodeJS.ProcessEnv } = {}) {
+function attach(answer: (user: string, system: string) => string,
+                opts: { pending?: any[]; env?: NodeJS.ProcessEnv; clientOf?: (a: string) => string } = {}) {
   const ff = fakeFetch(answer);
   const a = startCardAttach({
     orch: dir, noWatch: true, settleMs: 0, now: () => NOW, env: opts.env ?? {},
@@ -74,6 +75,7 @@ function attach(answer: (user: string, system: string) => string, opts: { pendin
     pending: () => opts.pending ?? PENDING,
     resolveShort: (s) => PENDING.filter((p) => p.id.startsWith(`${s}_`)).map((p) => p.id),
     ownerOf: (sid) => (sid === 'sess-1' ? 'gm' : null),
+    clientOf: opts.clientOf ?? (() => ''),
   });
   return { ...a, calls: ff.calls };
 }
@@ -135,11 +137,14 @@ test('a short id resolves to its full id with no model call, and never a double 
   const a = attach(() => { throw new Error('the model must not be called'); });
   const t = turn('what about the Codex top-up', 'It is card apr_23d5fcc0, the Codex top-up.');
   const row = await a.decideTurn(t);
-  assert.equal(row?.card_id, CODEX);
+  assert.equal(row?.card_id, null, 'audit only: a resolved short id never becomes a chip (review r1 M3)');
+  assert.equal(row?.why, CODEX);
   assert.equal(row?.reason, 'short-id');
   assert.equal(a.calls.length, 0);
   assert.equal(rendered(t).cards, undefined, 'the text\'s short id is the chip; no second one under the reply');
-  assert.equal(logRows().find((r) => r.reply_uuid === t.reply.uuid).outcome, 'resolved');
+  const lr = logRows().find((r) => r.reply_uuid === t.reply.uuid);
+  assert.equal(lr.outcome, 'resolved');
+  assert.equal(lr.card_id, CODEX);
 });
 
 test('two plausible, confidence 0.7, malformed JSON, a timeout, a failed call: nothing', async () => {
@@ -265,8 +270,74 @@ test('the trigger: a Stop in the pane file decides the transcript\'s last turn',
   writeFileSync(join(panes, '7.json'), JSON.stringify({ pane: '%7', session_id: 'sess-1', transcript_path: f, event: 'Stop' }));
   await a.onPaneEvent(join(panes, '7.json'));
   assert.equal(getDecision(dir, 'a2')?.card_id, CODEX);
-  writeFileSync(join(panes, '8.json'), JSON.stringify({ pane: '%8', session_id: 'someone-else', transcript_path: f, event: 'Stop' }));
+  // a session no seat owns: a FRESH transcript and reply uuid, so only ownerOf can stop it (review r1 L1)
+  const f2 = join(dir, 'other-session.jsonl');
+  writeFileSync(f2, readFileSync(f, 'utf-8').replaceAll('"a2"', '"b2"').replaceAll('"a1"', '"b1"'));
+  writeFileSync(join(panes, '8.json'), JSON.stringify({ pane: '%8', session_id: 'someone-else', transcript_path: f2, event: 'Stop' }));
   await a.onPaneEvent(join(panes, '8.json'));
   assert.equal(a.calls.length, 1, 'a session no seat owns is not decided');
+  assert.equal(getDecision(dir, 'b2'), null);
   closeAttachStores();
+});
+
+
+// ---- review r1 -------------------------------------------------------------------------------------------------------
+
+test('H1: a card whose text carries a secret never reaches the model; links in card text are masked', async () => {
+  const secretCard = { id: 'apr_44440000_5', from_agent: 'billing-pm', title: 'Top up Codex credits by $50?',
+    summary: 'Codex balance low. api_key: sk-fixture-abcdefghijklmnopqrstuvwxyz0123456789 ', created_at: '2027-01-01T10:06:00Z' };
+  const linkCard = { id: 'apr_55550000_6', from_agent: 'billing-pm', title: 'Sign in to the Codex billing page',
+    summary: 'Open https://billing.example.com/login?state=abc123tok&code=zzz then top up.', created_at: '2027-01-01T10:07:00Z' };
+  const a = attach(() => '{"id": null, "confidence": 0.9}', { pending: [secretCard, linkCard, ...PENDING] });
+  await a.decideTurn(turn('what about the Codex top-up', 'The Codex top-up is waiting on you.'));
+  assert.equal(a.calls.length >= 1, true);
+  for (const c of a.calls) {
+    assert.equal(c.user.includes('apr_44440000_5'), false, 'the secret card is not a candidate');
+    assert.equal(c.user.includes('sk-fixture'), false);
+    assert.equal(c.user.includes('billing.example.com'), false, 'a link never reaches the model');
+    assert.equal(c.user.includes('abc123tok'), false);
+  }
+  assert.equal(a.calls.some((c) => c.user.includes('apr_55550000_6') && c.user.includes('<link>')), true);
+});
+
+test('M1: a card of another client scope is never a candidate', async () => {
+  const theirs = { id: 'apr_66660000_7', from_agent: 'acme-dev', title: 'Top up Codex credits by $50 for Acme?',
+    created_at: '2027-01-01T10:08:00Z' };
+  const scope = (agent: string) => (agent === 'acme-dev' ? 'client:acme' : '');
+  const a = attach(() => `{"id": "apr_66660000_7", "confidence": 0.95}`, { pending: [theirs, ...PENDING], clientOf: scope });
+  const t = turn('what about the Codex top-up', 'The Codex top-up is waiting on you.');
+  const row = await a.decideTurn(t);
+  for (const c of a.calls) assert.equal(c.user.includes('apr_66660000_7'), false);
+  assert.notEqual(row?.card_id, 'apr_66660000_7');
+  // and a client seat sees only its own client's cards
+  const b = attach(() => `{"id": "${CODEX}", "confidence": 0.95}`, { pending: [theirs, ...PENDING],
+    clientOf: (ag) => (ag === 'acme-dev' || ag === 'gm' ? 'client:acme' : '') });
+  const t2 = turn('what about the Codex top-up', 'The Codex top-up is waiting on you.');
+  const row2 = await b.decideTurn(t2);
+  assert.equal(row2?.card_id ?? null, null, 'CODEX is another scope for this seat: not-a-candidate');
+  for (const c of b.calls) assert.equal(c.user.includes(CODEX), false);
+});
+
+test('M2: the kill switch hides chips already attached, and they come back when it is lifted', async () => {
+  const a = attach(() => `{"id": "${CODEX}", "confidence": 0.95}`);
+  const t = turn('what about the Codex top-up', 'The Codex top-up is waiting on you.');
+  assert.equal((await a.decideTurn(t))?.card_id, CODEX);
+  assert.deepEqual(rendered(t).cards, [CODEX]);
+  writeFileSync(join(dir, 'state', 'card-attach.off'), '');
+  assert.equal(rendered(t).cards, undefined);
+  rmSync(join(dir, 'state', 'card-attach.off'));
+  assert.deepEqual(rendered(t).cards, [CODEX]);
+  const envOff = stampCards([{ ...t.opener }, { ...t.reply }], 'gm', () => [], defaultAttachedFor(dir, { CARD_ATTACH: '0' }))[1];
+  assert.equal(envOff.cards, undefined);
+});
+
+test('M3: at most one attached card per turn (the latest decided reply)', async () => {
+  const a = attach((user) => (user.includes('Rotate the staging key when you can') ? '{"id": "apr_33330000_4", "confidence": 0.95}'
+    : `{"id": "${CODEX}", "confidence": 0.95}`));
+  const t1 = turn('what is waiting?', 'The Codex top-up is waiting on you.');
+  const t2 = { ...t1, reply: { ...t1.reply, uuid: `reply-${++n}`, text: 'Rotate the staging key when you can.', ts: '2027-01-01T11:59:40Z' } };
+  assert.equal((await a.decideTurn(t1))?.card_id, CODEX);
+  assert.equal((await a.decideTurn(t2))?.card_id, 'apr_33330000_4');
+  const items = stampCards([{ ...t1.opener }, { ...t1.reply }, { ...t2.reply }], 'gm', () => [], defaultAttachedFor(dir));
+  assert.deepEqual(items[2].cards, ['apr_33330000_4']);
 });
