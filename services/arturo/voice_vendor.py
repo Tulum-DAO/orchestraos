@@ -80,8 +80,9 @@ def failure_reason(vendor, status, body):
         return f"{name} rejected the key"
     # 401 is the key itself. A 403 (or a 401 about a model) can be the PROBE's model or scope only (a project key kept to
     # the realtime models): it says nothing about calls, so it is no verdict.
-    # A 401 about a missing permission is the probe's endpoint too (a key scoped to what calls need).
-    if status == 401 and "model" not in blob and "scope" not in blob and "permission" not in blob:
+    # A reach probe's 401 about a missing permission is the probe's endpoint too (a key scoped to what calls need).
+    scoped = vendor in REACH_PROBED and "permission" in blob
+    if status == 401 and "model" not in blob and "scope" not in blob and not scoped:
         return f"{name} rejected the key"
     if status == 404 and vendor in REACH_PROBED:
         return f"{name} is unreachable (HTTP 404)"
@@ -118,11 +119,15 @@ def probe_vendor(vendor, key):
     (status, body) or None when this vendor has no probe."""
     if os.environ.get(PROBE_ENV, "1") == "0":
         return None
-    if vendor == "hume":
-        url = HUME_PROBE_URL.format(config_id=_secret("HUME_CONFIG_ID"))
-        return _http_get(url, {"X-Hume-Api-Key": key}, PROBE_TIMEOUT_S)
-    if vendor == "elevenlabs":
-        return _http_get(ELEVENLABS_PROBE_URL, {"xi-api-key": key}, PROBE_TIMEOUT_S)
+    if vendor in REACH_PROBED:
+        if vendor == "hume":
+            got = _http_get(HUME_PROBE_URL.format(config_id=_secret("HUME_CONFIG_ID")), {"X-Hume-Api-Key": key},
+                            PROBE_TIMEOUT_S)
+        else:
+            got = _http_get(ELEVENLABS_PROBE_URL, {"xi-api-key": key}, PROBE_TIMEOUT_S)
+        # Only a 4xx says anything. A success or a server error is no verdict, and its body is never read: a listing
+        # can carry any words (an agent named "out of credit helper" must not disable the vendor).
+        return got if 400 <= got[0] < 500 else (got[0], "")
     if vendor != "openai":
         return None
     body = json.dumps({"model": OPENAI_PROBE_MODEL, "messages": [{"role": "user", "content": "."}], "max_tokens": 1})

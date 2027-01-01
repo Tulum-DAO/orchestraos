@@ -209,7 +209,7 @@ def test_the_reach_probes_are_free_gets_with_the_vendor_key(monkeypatch):
         sent.append((url, headers, timeout))
         return (200, "{}")
     monkeypatch.setattr(vv, "_http_get", fake_get)
-    assert vv.probe_vendor("hume", "hk") == (200, "{}") and vv.probe_vendor("elevenlabs", "ek") == (200, "{}")
+    assert vv.probe_vendor("hume", "hk") == (200, "") and vv.probe_vendor("elevenlabs", "ek") == (200, "")  # body dropped
     (hu, hh, ht), (eu, eh, et) = sent
     assert hu == "https://api.hume.ai/v0/evi/configs/cfg-1" and hh == {"X-Hume-Api-Key": "hk"}
     assert eu == "https://api.elevenlabs.io/v1/convai/agents?page_size=1" and eh == {"xi-api-key": "ek"}
@@ -224,3 +224,19 @@ def test_a_key_scoped_away_from_the_probes_endpoint_is_no_verdict(tmp_path):
                                           "The API key you used is missing the permission user_read to execute this operation."}}))
     s, _ = _reach_store(tmp_path, {"elevenlabs": scoped})
     assert s.unavailable_reason("elevenlabs") == ""
+
+
+def test_a_reach_probes_success_or_server_error_body_is_never_read(monkeypatch, tmp_path):
+    # codex r1 on #1054: a 200 listing whose text says "out of credit" (an agent's name) must not disable the vendor.
+    monkeypatch.setenv(vv.PROBE_ENV, "1")
+    monkeypatch.setattr(vv, "_secret", lambda k: "x")
+    for status in (200, 503):
+        monkeypatch.setattr(vv, "_http_get", lambda url, headers, timeout, s=status:
+                            (s, json.dumps({"agents": [{"name": "out of credit invalid_api_key helper"}]})))
+        for vendor in ("hume", "elevenlabs"):
+            assert vv.failure_reason(vendor, *vv.probe_vendor(vendor, "k")) == ""
+
+
+def test_an_openai_401_about_a_permission_still_rejects_the_key():
+    body = json.dumps({"error": {"message": "You have insufficient permissions for this operation."}})
+    assert vv.failure_reason("openai", 401, body) == "OpenAI rejected the key"
