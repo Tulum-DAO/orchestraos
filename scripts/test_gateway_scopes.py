@@ -52,9 +52,12 @@ def test_every_declared_scope_is_a_known_verb_or_public():
 
 
 def test_the_only_public_routes_are_the_three_that_must_be():
-    """Each one is unauthenticated BY NECESSITY, and that list should never grow quietly."""
+    """Each one is unauthenticated BY NECESSITY, and that list should never grow quietly. The two Connect routes
+    are a browser on its way to or back from the provider (no bearer); each carries its own single-use authority
+    (a launch token, or the state plus the binding cookie) and refuses Funnel: test_gateway_connect.py."""
     public = {f"{m} {p}" for (m, p), v in G.ROUTE_SCOPES.items() if v is None}
-    assert public == {"GET /gateway/identity", "POST /pair/exchange", "GET /health"}, public
+    assert public == {"GET /gateway/identity", "POST /pair/exchange", "GET /health",
+                      "GET /connect/{provider}/start", "GET /connect/{provider}/callback"}, public
 
 
 def test_the_dangerous_verbs_are_not_filed_under_read():

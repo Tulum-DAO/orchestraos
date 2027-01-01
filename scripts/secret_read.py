@@ -35,7 +35,8 @@ def main(argv=None) -> int:
     try:
         v = ss.read(args.seat, args.name, field=args.field, once=True if args.once else None)
     except ss.SecretError as e:
-        print(f"REFUSED: {e.code}", file=sys.stderr)
+        # A Connect refresh token (kind oauth_refresh) is refused here: connect_token.py hands out an access token.
+        print(f"REFUSED: {e.code}" + (f": {e.detail}" if e.code == "oauth_refresh_refused" else ""), file=sys.stderr)
         return 2
     sys.stdout.write(v)
     return 0
