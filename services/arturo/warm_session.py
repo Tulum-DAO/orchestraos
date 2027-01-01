@@ -35,6 +35,16 @@ from typing import Callable, Dict, Iterator, Optional, Tuple
 Key = Tuple[str, str, str]   # (conversation_id, provider, model)
 
 
+class SpawnRefused(RuntimeError):
+    """The pool will not start a process now: it is at its cap and may not evict (evict=False), or
+    its can_spawn check said no. The caller answers this turn another way."""
+
+
+class SessionGone(RuntimeError):
+    """A turn that continues a live process (require_live) found none to continue: starting one
+    would hand a fresh process the middle of a turn it never saw."""
+
+
 class WarmSession:
     """One live CLI process. Serves one turn at a time."""
 
@@ -98,8 +108,13 @@ class WarmPool:
     def __init__(self, spawn: Callable, argv_for: Callable[[Key], list],
                  clock: Callable[[], float] = time.monotonic,
                  idle_ttl_s: float = 300.0, max_age_s: float = 600.0, max_sessions: int = 8,
-                 env_for: Optional[Callable[[Key], dict]] = None):
+                 env_for: Optional[Callable[[Key], dict]] = None, evict: bool = True,
+                 can_spawn: Optional[Callable[[], Optional[str]]] = None):
+        """evict=False: at the cap a new process is refused (SpawnRefused), never made room for by
+        killing another conversation's. can_spawn() returns a reason to refuse, or None."""
         self._spawn = spawn
+        self.evict = evict
+        self._can_spawn = can_spawn
         self._argv_for = argv_for
         self._env_for = env_for
         self._clock = clock
@@ -128,6 +143,10 @@ class WarmPool:
             if s is not None:
                 return s, False
             self._make_room()
+            if self._can_spawn is not None:
+                reason = self._can_spawn()
+                if reason:
+                    raise SpawnRefused(reason)
             if env is None and self._env_for:
                 env = self._env_for(key)
             proc = self._spawn(argv if argv is not None else self._argv_for(key), env=env)
@@ -137,9 +156,29 @@ class WarmPool:
             return s, True
 
     def _make_room(self):
+        if not self.evict:
+            for k in [k for k, s in self._sessions.items() if not s.alive()]:
+                self._sessions.pop(k).kill()
+            if len(self._sessions) >= self.max_sessions:
+                raise SpawnRefused("cap")
+            return
         while len(self._sessions) >= self.max_sessions:
             oldest = min(self._sessions, key=lambda k: self._sessions[k].last_used)
             self._sessions.pop(oldest).kill()
+
+    def live_count(self) -> int:
+        with self._lock:
+            return sum(1 for s in self._sessions.values() if s.alive())
+
+    def in_step(self, key: Key, version=None) -> Optional[float]:
+        """The age of the live session a turn at `version` would reuse, or None if it would start one."""
+        with self._lock:
+            s = self._sessions.get(key)
+            if s is None or not s.alive() or s.age() > self.max_age_s:
+                return None
+            if version is not None and s.version != version:
+                return None
+            return s.age()
 
     def has(self, key: Key) -> bool:
         with self._lock:
@@ -147,7 +186,8 @@ class WarmPool:
             return bool(s and s.alive() and s.age() <= self.max_age_s)
 
     def turn(self, key: Key, text: str, argv: Optional[list] = None,
-             env: Optional[dict] = None, version: Optional[int] = None) -> Iterator[str]:
+             env: Optional[dict] = None, version: Optional[int] = None,
+             require_live: bool = False) -> Iterator[str]:
         """`argv` is used only if this turn has to START a process — the system prompt (with
         the conversation so far) is fixed at spawn, and a live session already has it.
 
@@ -157,9 +197,17 @@ class WarmPool:
         conversation could wait on the lock forever ("the third response never populates",
         2026-09-30). And a turn dropped BEFORE its result leaves the rest of its answer in the
         pipe, where the next turn would read it as its own — so that session is discarded.
+
+        require_live: this message continues a turn already on the process (a tool result), so a
+        process started now would get it without the question: SessionGone instead.
         """
         self.evict_idle()
-        session, _fresh = self._get(key, argv=argv, env=env, version=version)
+        if require_live and self.in_step(key) is None:
+            raise SessionGone(str(key[0] if isinstance(key, tuple) and key else key))
+        session, fresh = self._get(key, argv=argv, env=env, version=version)
+        if require_live and fresh:
+            self.discard(key)
+            raise SessionGone(str(key[0] if isinstance(key, tuple) and key else key))
         session.lock.acquire()
         if version is not None and session.version != version:
             # It was busy when we looked, and the turn we waited on left it out of step.
