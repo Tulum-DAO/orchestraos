@@ -24,6 +24,7 @@ import threading
 from pathlib import Path
 
 from services.arturo import assistant_name as _assistant_name
+from services.arturo import brain as _brain
 
 log = logging.getLogger("arturo.helpers")
 
@@ -149,7 +150,7 @@ class HelperRun:
                 self.proc.kill()
 
     def run(self, on_step=None):
-        env = {k: v for k, v in os.environ.items() if k not in ("CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT")}
+        env = _brain.cli_env(("CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT"))
         own_dir = self.cwd is None
         workdir = self.cwd or tempfile.mkdtemp(prefix="arturo-helper-")
         with self._lock:
