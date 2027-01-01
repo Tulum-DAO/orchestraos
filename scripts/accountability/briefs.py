@@ -25,12 +25,13 @@ import os
 import re
 import sqlite3
 import time
+from datetime import datetime
 from typing import Any, Callable, Dict, Iterable, List, Optional
 
 try:
-    from . import ledger, persons, stakes, wording
+    from . import ledger, persons, recording_close, stakes, wording
 except ImportError:  # run as a script
-    import ledger, persons, stakes, wording  # type: ignore
+    import ledger, persons, recording_close, stakes, wording  # type: ignore
 
 HEADLINE_CHARS = 90
 LIST_CAP = 5   # a brief shows at most this many jobs / only-you / owed items; counts carry the totals
@@ -182,16 +183,30 @@ def _worded(r: Dict[str, Any], evidence: Dict[str, List[Dict[str, Any]]]) -> Dic
         if out.get(col):
             out[col] = wording.second_person(wording.absolutize(out[col], anchor, stakes.tz().key)[0])
     return out
+# an evidence row with no label never reaches the owner as a blank line
+_EMPTY_LABEL = {"due": "due date updated"}
+
+
+def _spoke(rs: List[Dict[str, Any]], spoke: Dict[str, int]) -> Optional[str]:
+    """"you spoke with Kit on Dec 28": the latest recorded call that did not prove a row's topic."""
+    hits = [(spoke[r["id"]], r) for r in rs if spoke.get(r["id"])]
+    if not hits:
+        return None
+    ts, r = max(hits, key=lambda h: h[0])
+    first = (r.get("person") or "them").split()[0]
+    day = datetime.fromtimestamp(ts, stakes.tz())
+    return f"you spoke with {first} on {day.strftime('%b')} {day.day}"
 
 
 def build(key: str, rows: List[Dict[str, Any]], *, now: int, evidence: Dict[str, List[Dict[str, Any]]],
           only_you: Dict[str, int], meetings: List[Dict[str, Any]], people_ids: Dict[str, str],
           done_7d: int = 0, third_party: Optional[set] = None, role: Optional[str] = None,
-          drafts: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
+          drafts: Optional[Dict[str, str]] = None, spoke: Optional[Dict[str, int]] = None) -> Dict[str, Any]:
     """One brief from the person's live rows (already joined with stakes). `drafts`: nudge text by row id."""
     third_party = third_party or set()
     drafts = drafts or {}
     rows = [_worded(r, evidence) for r in rows]
+    spoke = spoke or {}
     live = [r for r in rows if r["status"] in LIVE and not r.get("fyi")]
     names = [r["person"] for r in live if r["id"] not in third_party] or [_title_key(key)]
     display = max(names, key=lambda n: (len(n.split()), len(n)))
@@ -225,6 +240,7 @@ def build(key: str, rows: List[Dict[str, Any]], *, now: int, evidence: Dict[str,
             "_due_source": due_row.get("due_source") if due else None,
             "row_ids": [r["id"] for r in rs], "card_id": lead.get("card_id"),
             **({"third_party": lead["person"]} if lead["id"] in third_party else {}),
+            **({"context": _spoke(rs, spoke)} if _spoke(rs, spoke) else {}),
             "score": max(_score(r, now) for r in rs) + min(len(rs) - 1, 3)
                      + STATE_BONUS[_job_state([r["status"] for r in rs], bool(agent))],
         })
@@ -237,13 +253,16 @@ def build(key: str, rows: List[Dict[str, Any]], *, now: int, evidence: Dict[str,
             it["third_party"] = r["person"]       # "someone Dana mentioned"
         if r["direction"] == "owed" and r["status"] == "open" and drafts.get(r["id"]):
             it["draft"] = drafts[r["id"]]         # "draft ready": a nudge he can send himself
+        if _spoke([r], spoke):                    # a recorded call with them; the topic not proven
+            it["context"] = _spoke([r], spoke)
         return it
 
     events = []
     for r in rows:
         for e in evidence.get(r["id"], []):
             if e.get("ts"):
-                events.append({"at": e["ts"], "kind": _kind(e["source"]), "label": (e.get("label") or "")[:80]})
+                label = (e.get("label") or "").strip() or _EMPTY_LABEL.get(e.get("source"), r["what"])
+                events.append({"at": e["ts"], "kind": _kind(e["source"]), "label": label[:80]})
         if r["status"] in ("delivered", "reply_offered", "done") and r.get("result_ref"):
             events.append({"at": r["updated_at"], "kind": "delivered", "label": r["what"][:80]})
     seen_ev, recent = set(), []
@@ -424,6 +443,7 @@ def refresh(now: Optional[int] = None, path: Optional[str] = None, *, keys: Opti
             by_key.setdefault(r["person_key"], []).append(dict(r))
         only_you = dict(con.execute("SELECT obligation_id, only_you FROM person_row_class").fetchall())
         drafts = dict(con.execute("SELECT obligation_id, text FROM nudge_draft WHERE text IS NOT NULL").fetchall())
+        spoke = recording_close.spoke_lines(path)
         for k in [k for k in by_key if persons.unattributed(k)]:
             mine = [r for r in by_key[k] if _owner_row(r, only_you)]
             if mine:
@@ -452,13 +472,14 @@ def refresh(now: Optional[int] = None, path: Optional[str] = None, *, keys: Opti
                 ev_counts = {r["id"]: len(ev_all.get(r["id"], [])) for r in recent_rows}
                 fp = _fingerprint(recent_rows, ev_counts, only_you, f"{day}:{now // 3600}",
                                   [roles.get(key), sorted(placed & {r["id"] for r in recent_rows}), ids.get(key),
-                                   meet_sig, sorted((r["id"], drafts[r["id"]]) for r in recent_rows if r["id"] in drafts)])
+                                   meet_sig, sorted((r["id"], drafts[r["id"]]) for r in recent_rows if r["id"] in drafts),
+                                   sorted((r["id"], spoke[r["id"]]) for r in recent_rows if r["id"] in spoke)])
                 if not force and old.get(key) == fp:
                     out["unchanged"] += 1
                     continue
                 done_7d = sum(1 for r in rows if r["status"] == "done" and r["updated_at"] >= now - DONE_WINDOW_S)
                 b = build(key, recent_rows, now=now, evidence=ev_all, only_you=only_you, meetings=meetings,
-                          people_ids=ids, done_7d=done_7d, third_party=placed, role=roles.get(key), drafts=drafts)
+                          people_ids=ids, done_7d=done_7d, third_party=placed, role=roles.get(key), drafts=drafts, spoke=spoke)
                 if key == OWNER_KEY:
                     b["display_name"] = OWNER_DISPLAY
                 con.execute(

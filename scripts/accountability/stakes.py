@@ -89,6 +89,8 @@ def connect(path: Optional[str] = None):
     for col in ("extracted_at INTEGER", "cleared_as TEXT", "money_kind TEXT"):
         if col.split()[0] not in have:
             ledger._add_column(con, "stakes", *col.split())
+    if "priority" not in have:   # a human ranking; < 0 = parked by the owner (briefs adds it too)
+        ledger._add_column(con, "stakes", "priority", "INTEGER NOT NULL DEFAULT 0")
     return con
 
 
@@ -420,7 +422,7 @@ def tray_feed(now: Optional[int] = None, path: Optional[str] = None, *,
         q = ("SELECT o.id, o.person, o.what, o.direction, o.kind, o.by_when, o.owning_agent, o.offer,"
              " o.status, o.card_id, o.result_card_id, o.created_at, s.relationship, s.relationship_source,"
              " s.money_amount, s.money_currency, s.money_note, s.money_kind, s.blocked, s.blocked_note, s.due_at,"
-             " s.due_source, s.due_why, s.top_today, COALESCE(s.fyi,0) AS fyi,"
+             " s.due_source, s.due_why, s.top_today, COALESCE(s.fyi,0) AS fyi, COALESCE(s.priority,0) AS priority,"
              " (SELECT MIN(e.ts) FROM evidence e WHERE e.obligation_id=o.id) AS first_seen"
              " FROM obligations o LEFT JOIN stakes s ON s.obligation_id=o.id"
              f" WHERE o.status IN ({','.join('?' * len(FEED_STATUSES))})")
@@ -433,6 +435,8 @@ def tray_feed(now: Optional[int] = None, path: Optional[str] = None, *,
             continue
         r["top_today"] = r["top_today"] == today
         r["lane"] = "yours" if r["status"] in YOURS_STATUSES else "agent" if r["status"] == "handed" else "parked"
+        if r["priority"] < 0:
+            r["lane"] = "parked"            # the owner parked it (not now): kept, never pushed at him
         r["stale"] = is_stale(r, now)
         due_today = (r["lane"] == "yours" and not r["stale"] and r["due_at"] is not None
                      and r["due_at"] <= eod)
@@ -462,7 +466,7 @@ def pick_top_today(now: Optional[int] = None, path: Optional[str] = None) -> Lis
         rows = {r["id"]: r for r in tray_feed(now, path, horizon="all")}
         return sorted((oid for oid in picked if oid in rows), key=lambda oid: _rank_key(rows[oid], now))
     live = [r for r in tray_feed(now, path, horizon="all")
-            if r["status"] in ("open", "offered") and not r["stale"]]
+            if r["status"] in ("open", "offered") and not r["stale"] and r["lane"] != "parked"]
     live.sort(key=lambda it: _rank_key(it, now))
     ids = [r["id"] for r in live[:TOP_N]]
     for oid in ids:
