@@ -402,6 +402,14 @@ def file_register(ledger, adapter, *, now=None):
     answered, cov = _answered_cards(ledger), ledger.coverage()
     # A row another dispatch carries unchanged is never put (back) on a card (issue #1027).
     elsewhere = lambda r, rid: (cov.get(r["id"]) or {}).get("fps", {}).get(_fp(r)) not in (None, rid)   # noqa: E731
+    pending = {}
+
+    def still_pending(rid):
+        """This re-mark is only the crash-between-confirm-and-mark repair: onto a card that can still be answered,
+        never a retired, expired or answered one (a row freed by a retire stays free)."""
+        if rid not in pending:
+            pending[rid] = adapter.request_answer(rid)[0] == "pending"
+        return pending[rid]
     for e in ledger.effects():
         if e["kind"] not in ("offer", "remind") or e["state"] != "confirmed":
             continue
@@ -412,14 +420,17 @@ def file_register(ledger, adapter, *, now=None):
         if row is None:
             continue
         if e["kind"] == "offer":
-            if row["card_id"] is None and row["status"] == "open" and not elsewhere(row, e["external_id"]):
+            if row["card_id"] is None and row["status"] == "open" and not elsewhere(row, e["external_id"]) \
+                    and still_pending(e["external_id"]):
                 acct.mark_offered(oid, e["external_id"], path=reg)
             # The other promises of the same deliverable ride on the lead's one card.
             for m in json.loads(e["payload_json"]).get("members") or []:
                 mrow = acct.get(m, path=reg)
-                if mrow and mrow["card_id"] is None and mrow["status"] == "open" and not elsewhere(mrow, e["external_id"]):
+                if mrow and mrow["card_id"] is None and mrow["status"] == "open" and not elsewhere(mrow, e["external_id"]) \
+                        and still_pending(e["external_id"]):
                     acct.mark_offered(m, e["external_id"], path=reg)
-        elif e["kind"] == "remind" and row["card_id"] is None and row["status"] == "open":
+        elif e["kind"] == "remind" and row["card_id"] is None and row["status"] == "open" \
+                and still_pending(e["external_id"]):
             acct.mark_offered(oid, e["external_id"], path=reg)     # the reminder is the owed row's card
             acct.mark_reminded(oid, now=now, path=reg)
     if failed is not None:

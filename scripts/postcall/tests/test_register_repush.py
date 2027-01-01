@@ -478,3 +478,19 @@ def test_a_gone_repush_is_reported_by_the_ledger(tmp_path, monkeypatch):
     led.run_pending(effects.Live())
     assert [g["effect_id"] for g in led.gone_effects()] == ["repush:obl_synthetic:s1"]
     assert led.failed_effects() == []
+
+
+def test_an_owed_row_freed_from_its_retired_reminder_card_stays_free(led, world, monkeypatch):
+    """A retire turned the owed row into a tracking line (open, no card, no due): the post-run re-mark never puts it
+    back on the retired reminder card, and no new reminder goes out."""
+    _process(led, world, _two_items(), monkeypatch)
+    pipeline.file_register(led, world, now=LATER)
+    owed = next(r for r in acct.open_obligations(path=world.register_path) if r["direction"] == "owed")
+    rem = next(e for e in world.sent if e.kind == "remind" and e.payload["obligation"] == owed["id"])
+    world.answers[world.find(rem)] = ("retired", None)
+    acct._set(owed["id"], world.register_path, status="open", card_id=None, by_when=None)
+    for n in range(1, 4):
+        pipeline.file_register(led, world, now=LATER + n * DAY)
+    row = acct.get(owed["id"], path=world.register_path)
+    assert (row["status"], row["card_id"]) == ("open", None)
+    assert [e.kind for e in world.sent].count("remind") == 1
