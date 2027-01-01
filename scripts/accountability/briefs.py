@@ -29,6 +29,7 @@ except ImportError:  # run as a script
     import ledger, persons, stakes  # type: ignore
 
 HEADLINE_CHARS = 90
+LIST_CAP = 5   # a brief shows at most this many jobs / only-you / owed items; counts carry the totals
 DONE_WINDOW_S = 7 * 86400
 LIVE = ("open", "offered", "declined", "handed", "delivered", "reply_offered")
 
@@ -141,7 +142,7 @@ STATE_BONUS = {"ready": 4, "prep": 3, "needs_you": 1, "needs_owner": 0, "parked"
 
 def build(key: str, rows: List[Dict[str, Any]], *, now: int, evidence: Dict[str, List[Dict[str, Any]]],
           only_you: Dict[str, int], meetings: List[Dict[str, Any]], people_ids: Dict[str, str],
-          done_7d: int = 0, third_party: Optional[set] = None) -> Dict[str, Any]:
+          done_7d: int = 0, third_party: Optional[set] = None, role: Optional[str] = None) -> Dict[str, Any]:
     """One brief from the person's live rows (already joined with stakes)."""
     third_party = third_party or set()
     live = [r for r in rows if r["status"] in LIVE and not r.get("fyi")]
@@ -228,7 +229,7 @@ def build(key: str, rows: List[Dict[str, Any]], *, now: int, evidence: Dict[str,
     else:
         head, w, tail, lead_row = "", None, "", None
     headline = _clip(head, "".join(f" · {x}" for x in (tail, w) if x))
-    why = _why(rel, lead_row, evidence, w, now) if lead_row else rel
+    why = _why(_why_rel(rel, role), lead_row, evidence, w, now) if lead_row else _why_rel(rel, role)
 
     return {
         "person_key": key, "display_name": display, "person_id": people_ids.get(key),
@@ -236,13 +237,15 @@ def build(key: str, rows: List[Dict[str, Any]], *, now: int, evidence: Dict[str,
         "stakes_score": max([j["score"] for j in jobs if j["state"] != "parked"]
                             + [_score(r, now) for r in yours] + [0.0]),
         "next_touch_at": nxt[0], "next_touch_kind": nxt[1], "headline": headline, "why": why,
-        "jobs": [{k: v for k, v in j.items() if k not in ("score", "_due_source")} for j in jobs],
-        "only_you": [item(r) for r in sorted(yours, key=lambda r: r.get("due_at") or 1 << 62)],
-        "owed": [item(r) for r in owed],
+        "role": role,
+        "jobs": [{k: v for k, v in j.items() if k not in ("score", "_due_source")} for j in jobs[:LIST_CAP]],
+        "only_you": [item(r) for r in sorted(yours, key=lambda r: r.get("due_at") or 1 << 62)][:LIST_CAP],
+        "owed": [item(r) for r in owed][:LIST_CAP],
         "recent": recent,
         "counts": {"promised": sum(r["direction"] == "promised" for r in live),
                    "asked": sum(r["direction"] == "asked" for r in live),
-                   "owed": len(owed), "done_7d": done_7d},
+                   "owed": len(owed), "done_7d": done_7d,
+                   "jobs": len(jobs), "only_you": len(yours)},
     }
 
 
@@ -250,14 +253,20 @@ def _agent_label(seat: Optional[str]) -> str:
     return {"pm-intentmagic": "IntentMagic agent"}.get(seat or "", "an agent")
 
 
+def _why_rel(rel: str, role: Optional[str]) -> str:
+    return f"{rel} ({role})" if role else rel
+
+
 def _why(rel: str, row: Dict[str, Any], evidence: Dict[str, List[Dict[str, Any]]], when: Optional[str],
          now: int) -> str:
     """"client · due Thu · you promised on Tue's call": relationship, due, and where it came from."""
     from datetime import datetime
     evs = sorted((e for e in evidence.get(row["id"], []) if e.get("ts")), key=lambda e: e["ts"])
+    said = [e for e in evs if _kind(e["source"]) in ("call", "message", "email")]
+    evs = said or evs   # a due-date fix or a fleet update is not where the ask was said
     src = ""
     if evs:
-        e = evs[0]
+        e = evs[-1]   # the latest sighting: the ask as last stated
         d = datetime.fromtimestamp(e["ts"], stakes.tz())
         place = _kind(e["source"])
         verb = {"promised": "you promised", "asked": "they asked", "owed": "they owe you"}[row["direction"]]
@@ -356,6 +365,7 @@ def refresh(now: Optional[int] = None, path: Optional[str] = None, *, keys: Opti
             by_key.setdefault(r["person_key"], []).append(dict(r))
         only_you = dict(con.execute("SELECT obligation_id, only_you FROM person_row_class").fetchall())
         placed = {r[0] for r in con.execute("SELECT obligation_id FROM person_placement WHERE third_party=1")}
+        roles = dict(con.execute("SELECT person_key, role FROM person_note").fetchall())
         ev_all: Dict[str, List[Dict[str, Any]]] = {}
         for e in con.execute("SELECT obligation_id, source, label, ts FROM evidence"):
             ev_all.setdefault(e["obligation_id"], []).append(dict(e))
@@ -380,7 +390,7 @@ def refresh(now: Optional[int] = None, path: Optional[str] = None, *, keys: Opti
                     continue
                 done_7d = sum(1 for r in rows if r["status"] == "done" and r["updated_at"] >= now - DONE_WINDOW_S)
                 b = build(key, recent_rows, now=now, evidence=ev_all, only_you=only_you, meetings=meetings,
-                          people_ids=ids, done_7d=done_7d, third_party=placed)
+                          people_ids=ids, done_7d=done_7d, third_party=placed, role=roles.get(key))
                 con.execute(
                     "INSERT INTO person_brief (person_key, display_name, person_id, relationship, relationship_source,"
                     " stakes_score, next_touch_at, next_touch_kind, headline, why, jobs, only_you, owed, recent,"

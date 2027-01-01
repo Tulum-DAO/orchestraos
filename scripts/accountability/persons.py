@@ -64,6 +64,12 @@ CREATE TABLE IF NOT EXISTS person_never_merge (
   at    INTEGER NOT NULL,
   PRIMARY KEY (a_key, b_key)
 );
+CREATE TABLE IF NOT EXISTS person_note (
+  person_key TEXT PRIMARY KEY,
+  role       TEXT NOT NULL,
+  source     TEXT NOT NULL,
+  at         INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS unattributed_queue (
   obligation_id TEXT PRIMARY KEY,
   candidates    TEXT NOT NULL DEFAULT '[]',

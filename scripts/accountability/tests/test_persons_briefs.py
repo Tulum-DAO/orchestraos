@@ -151,7 +151,7 @@ def test_rows_sharing_a_card_are_one_job_and_calls_are_only_you(db):
     assert br["jobs"][0]["state"] == "needs_you" and br["jobs"][0]["card_id"] == "apr_one"
     assert [o["row_id"] for o in br["only_you"]] == [c]
     assert [o["row_id"] for o in br["owed"]] == [d]
-    assert br["counts"] == {"promised": 3, "asked": 0, "owed": 1, "done_7d": 0}
+    assert br["counts"] == {"promised": 3, "asked": 0, "owed": 1, "done_7d": 0, "jobs": 1, "only_you": 1}
     assert len(br["headline"]) <= briefs.HEADLINE_CHARS
 
 
@@ -226,3 +226,19 @@ def test_when_is_absolute_and_inferred_dues_have_no_clock_time():
     assert briefs._when(due, NOW, "relationship_default") == "due Sat Jan 2"
     assert briefs._when(due, NOW, "before_meeting") == "due Sat Jan 2 8:58 pm"
     assert briefs._when(NOW - 86400, NOW, "named_date").startswith("was due Dec 31")
+
+
+def test_lists_are_capped_and_counts_carry_totals(db):
+    for i in range(8):
+        _row("Dana Reyes", f"build deliverable number {i} for the launch", f"pocket:r{i}#a")
+    br = _brief(db, "dana reyes")
+    assert len(br["jobs"]) == briefs.LIST_CAP and br["counts"]["jobs"] == 8
+
+
+def test_role_note_shows_in_why(db):
+    _row("Dana Reyes", "send deck", "pocket:r1#a")
+    con = briefs.connect(db)
+    with con:
+        con.execute("INSERT INTO person_note (person_key, role, source, at) VALUES ('dana reyes','CEO, Acme','gm',1)")
+    con.close()
+    assert _brief(db, "dana reyes")["why"].split(" · ")[0].endswith("(CEO, Acme)")
