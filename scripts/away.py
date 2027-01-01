@@ -1996,12 +1996,14 @@ PERSON_ROWS = 3
 RANKED_CACHE_S = 15.0                         # one ranked() per data dir this often: a peek, an act's id check, a
 _RANKED_CACHE = {}                            # person list and a real read share it, so they agree (review #1033 r1)
 _RANKED_LOCK = threading.Lock()
+_RANKED_GEN = [0]                             # bumped by every clear: a ranked() read before it never writes back
 
 
 def ranked_cache_clear():
     """Forget the cached ranked() (a brief was just refreshed: POST /brief/<key>/seen)."""
     with _RANKED_LOCK:
         _RANKED_CACHE.clear()
+        _RANKED_GEN[0] += 1
 
 
 def person_slug(key):
@@ -2020,13 +2022,15 @@ def _brief_ranked(briefs, n=PERSON_ROWS, data_dir=None):
         hit = _RANKED_CACHE.get(key)
         if hit is not None and t - hit[0] < RANKED_CACHE_S and hit[2] is briefs:
             return hit[1]
+        gen = _RANKED_GEN[0]
     try:
         got = briefs.ranked(n)
         got = [b for b in (got or []) if isinstance(b, dict) and b.get("person_key")][:n]
     except Exception:  # noqa: BLE001 -- the register failing never fails the tray
         got = []
     with _RANKED_LOCK:
-        _RANKED_CACHE[key] = (t, got, briefs)
+        if _RANKED_GEN[0] == gen:             # a clear (seen) during the call: serve it, do not cache old data
+            _RANKED_CACHE[key] = (t, got, briefs)
     return got
 
 

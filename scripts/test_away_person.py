@@ -6,7 +6,7 @@
   P2  a card that is one of a shown person's jobs folds into the row: never a card item, never in "Cards waiting (N)",
       stacked with the card cap (#1023) and person_more; a snoozed row keeps its cards folded; a chat scope shows no
       person row and keeps those cards as cards.
-  P3  acts (dismiss / snooze / done) work on person ids, on every device.
+  P3  snooze is the only act on a person id (every device); dismiss / done / less_like_this are refused (400).
   P4  GET /brief/<key> (any spelling) and POST /brief/<key>/seen, read scope, 404 when there is none.
   P5  no briefs module, or one that raises: the v1.5 tray exactly, and /brief answers 404.
 
@@ -416,10 +416,27 @@ def test_ranked_is_read_once_per_window_and_the_peek_agrees_with_a_real_read(dat
     A.item_ids(data, AGENTS, cards, scan=no_secrets, now=C_NOW, min_away=AWAY, briefs=fb)
     A.person_items(data, AGENTS, cards, "pat-example", scan=no_secrets, now=C_NOW, min_away=AWAY, briefs=fb)
     assert fb.ranked_calls == 1 and A.fingerprint(real) == A.fingerprint(peek) and _ids(real) == _ids(peek)
-    t = [A.RANKED_CACHE_S + 100.0]
-    monkeypatch.setattr(A.time, "monotonic", lambda: t[0] + 1e6)
+    later = A.time.monotonic() + A.RANKED_CACHE_S + 1.0     # past the window on any host (monotonic counts from boot)
+    monkeypatch.setattr(A.time, "monotonic", lambda: later)
     _tray(data, cards, briefs=fb)
     assert fb.ranked_calls == 2                                                    # the window passed: read again
+
+
+def test_a_ranked_read_that_a_clear_overtakes_is_served_but_never_cached(data):
+    """seen() clears the cache while a slow ranked() is running: that older result must not be written back."""
+    class ClearedMidCall(CountingBriefs):
+        def ranked(self, limit=3):
+            got = super().ranked(limit)
+            if self.ranked_calls == 1:
+                A.ranked_cache_clear()                     # POST /brief/<key>/seen lands during the first call
+            return got
+    fb = ClearedMidCall([_brief("pat example", 44.0, cards=["apr_j1"])])
+    cards = [_stuck_row("apr_j1")]
+    assert _people(_tray(data, cards, briefs=fb))                                  # the first build still has its row
+    _tray(data, cards, briefs=fb)
+    assert fb.ranked_calls == 2                                                    # not cached: read again
+    _tray(data, cards, briefs=fb)
+    assert fb.ranked_calls == 2                                                    # the clean read was cached
 
 
 def test_post_seen_clears_the_ranked_cache(box, monkeypatch):
