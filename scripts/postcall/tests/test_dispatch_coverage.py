@@ -355,6 +355,52 @@ def test_a_covered_row_rewritten_on_its_own_pending_card_sends_the_new_work(led,
     assert d.payload["key"].startswith(f"rework:{oid}:") and d.payload["agent_work"] == REWRITE
 
 
+def test_a_covered_row_reopened_is_never_put_back_on_an_older_unanswered_card(led, world, monkeypatch):
+    """codex #1030 r4: the post-run re-mark loop never puts a row another dispatch carries back on a card."""
+    monkeypatch.delenv("POSTCALL_OFFER_GROUPS")
+    _process(led, world, RHEA[:1], monkeypatch)
+    pipeline.file_register(led, world, now=NOW)
+    (own,) = _offers(world)                                  # sent, never answered
+    oid = own.payload["obligation"]
+    led.cover({oid: pipeline._fp(acct.get(oid, path=world.register_path))}, "apr_other_group", "obl_other")
+    _reopen(world, oid)
+    pipeline.file_register(led, world, now=NOW + 300)
+    row = acct.get(oid, path=world.register_path)
+    assert (row["status"], row["card_id"]) == ("open", None)
+
+
+def test_a_crash_before_a_rider_is_freed_never_strands_it_in_its_old_group(led, world, monkeypatch):
+    """codex #1030 r4: the rider's old grouping entry goes before the rider is freed."""
+    lead, members = _handed_by_yes(led, world, monkeypatch)
+    monkeypatch.delenv("POSTCALL_OFFER_GROUPS")
+    _reopen(world, lead)
+    extra = _item("And I'll map the wedding planners in the area too.", "draft a list of local wedding planners",
+                  deliverable="planner list", text="Map the wedding planners near Rhea")
+    _process(led, world, [extra], monkeypatch, call_id="pocket:c2", content_hash="h2")
+    (rider,) = [r["id"] for r in _rows(world) if r["what"] == "Map the wedding planners near Rhea"]
+    row = acct.get(lead, path=world.register_path)
+    c = card_shape.offer_card(row, acct.evidence(lead, path=world.register_path), decide_by="soon", tz="UTC")
+    led.plan(Effect(f"offer:{lead}:late", "offer", {**c, "obligation": lead}), call_id=None)
+    led.run_pending(world)
+    card = world.find(_offers(world)[-1])
+    for i in (lead, rider):
+        acct.mark_offered(i, card, path=world.register_path)
+    state = pipeline._load_groups()
+    state[rider] = {"member_of": lead}
+    pipeline._save_groups(state)
+    real = acct._set
+
+    def crash_after_freeing(oid, path=None, **cols):
+        real(oid, path, **cols)
+        if oid == rider:
+            raise RuntimeError("crash")
+    monkeypatch.setattr(acct, "_set", crash_after_freeing)
+    world.answers[card] = ("resumed", 1)
+    assert pipeline.apply_register_answers(led, world)                 # the crash is reported
+    monkeypatch.setattr(acct, "_set", real)
+    assert rider not in pipeline._load_groups()
+
+
 def _new_rows(cli):
     import json
     return json.loads(cli.prompts[-1].split("PROMISES:\n", 1)[1])["new"]

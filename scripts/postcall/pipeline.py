@@ -396,7 +396,10 @@ def file_register(ledger, adapter, *, now=None):
     _drop_answered_repushes(ledger)
     ledger.run_pending(adapter)
     _mark_repushes(ledger, adapter, acct, reg)
-    answered = _answered_cards(ledger)
+    answered, cov = _answered_cards(ledger), ledger.coverage()
+    # A row another dispatch carries unchanged is never put (back) on a card (issue #1027).
+    elsewhere = lambda r, rid: (cov.get(r["id"]) or {}).get("src") not in (None, rid) \
+        and cov[r["id"]]["fp"] == _fp(r)                                          # noqa: E731
     for e in ledger.effects():
         if e["kind"] not in ("offer", "remind") or e["state"] != "confirmed":
             continue
@@ -407,12 +410,12 @@ def file_register(ledger, adapter, *, now=None):
         if row is None:
             continue
         if e["kind"] == "offer":
-            if row["card_id"] is None and row["status"] == "open":
+            if row["card_id"] is None and row["status"] == "open" and not elsewhere(row, e["external_id"]):
                 acct.mark_offered(oid, e["external_id"], path=reg)
             # The other promises of the same deliverable ride on the lead's one card.
             for m in json.loads(e["payload_json"]).get("members") or []:
                 mrow = acct.get(m, path=reg)
-                if mrow and mrow["card_id"] is None and mrow["status"] == "open":
+                if mrow and mrow["card_id"] is None and mrow["status"] == "open" and not elsewhere(mrow, e["external_id"]):
                     acct.mark_offered(m, e["external_id"], path=reg)
         elif e["kind"] == "remind" and row["card_id"] is None and row["status"] == "open":
             acct.mark_offered(oid, e["external_id"], path=reg)     # the reminder is the owed row's card
@@ -1042,6 +1045,11 @@ def _apply_one(ledger, adapter, acct, reg, e, rack_id, seq):
                 # carries leaves the card, open with no card, and is decided again on its own (never handed with
                 # nothing sent).
                 free = set(_uncovered(ledger, acct, reg, riders, rid))
+                # The old grouping decisions go first: a crash before the rows are freed redoes both, never strands
+                # a freed rider under its old group.
+                state = _load_groups()
+                if [i for i in free if state.pop(i, None) is not None]:
+                    _save_groups(state)
                 for i in (oid, *riders):
                     if (acct.get(i, path=reg) or {}).get("status") not in ("open", "offered", "declined"):
                         continue
@@ -1049,9 +1057,6 @@ def _apply_one(ledger, adapter, acct, reg, e, rack_id, seq):
                         acct._set(i, reg, status="open", card_id=None)
                     else:
                         acct.mark_handed(i, path=reg)
-                state = _load_groups()
-                if [i for i in free if state.pop(i, None) is not None]:
-                    _save_groups(state)          # a freed rider's old grouping decision goes too
                 ledger.plan(Effect(rack_id, "rack", {"request": rid, **({"seq": seq} if seq else {})}), call_id=None)
                 return
             if key is None:
