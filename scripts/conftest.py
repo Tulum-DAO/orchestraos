@@ -46,6 +46,10 @@ os.environ.setdefault("APPROVAL_RESUME_BLOCK_REAL_SEAMS", "1")
 # ...and answer telemetry: tests must not write the prod answer-telemetry.jsonl.
 _TMP_ANSWER_TELEMETRY = Path(tempfile.gettempdir()) / "answer-telemetry-TESTS.jsonl"
 os.environ.setdefault("ANSWER_TELEMETRY_PATH", str(_TMP_ANSWER_TELEMETRY))
+# ...and the gateway's Now-tray fingerprint peek (watch_gateway._tray_fp_current): off, so no /agents or /events test
+# builds a tray in the background (it reads the card store and the chat replies over loopback). Tests that want it
+# set ORCHESTRA_TRAY_FP_BACKGROUND=1 with their own fenced data dir.
+os.environ.setdefault("ORCHESTRA_TRAY_FP_BACKGROUND", "0")
 
 
 # --- MANDATORY prod-registry hermeticity guard (gm msg_fcb0ec90, 2026-08-31) ---

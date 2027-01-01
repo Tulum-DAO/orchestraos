@@ -28,6 +28,12 @@ def box(tmp_path, monkeypatch):
     monkeypatch.setitem(G._agents_cache, "data", [{"id": "gm", "state": "working"}])
     monkeypatch.setattr(G, "_tmux_session_names", lambda: {"gm"})
     monkeypatch.setattr(G, "_protected_refusal", lambda request, session: None)
+    # The chat replies come from the API over loopback: never the live one from a test (a test that reads replies
+    # sets its own). The Now tray's fingerprint is module state: each test starts with none.
+    monkeypatch.setattr(G, "_away_replies", lambda agent, start, **_k: None)
+    monkeypatch.setitem(G._tray_fp, "fp", None)
+    monkeypatch.setitem(G._tray_fp, "at", 0.0)
+    monkeypatch.setitem(G._tray_fp, "refreshing", False)
     store = DeviceStore(data / "state" / "devices")
     dev_id, dev_tok = store.mint("iPad", ["read", "message"])
     return {"data": data, "dev_id": dev_id, "dev": dev_tok, "fleet": FLEET}
@@ -294,3 +300,171 @@ def test_an_unread_or_partial_replies_read_logs_one_line_that_names_itself(monke
     assert len(lines) == 2
     assert lines[0].startswith("away replies unread: agent=pm-x since=1970-01-01T00:01:40Z read=1(look) elapsed=")
     assert lines[1].startswith("away replies partial: agent=pm-x since=1970-01-01T00:00:50Z read=2(action) elapsed=")
+
+
+# ---- the Now tray (contract now-tray v1..v1.4, step 1) ----------------------------------------------------------
+
+TRAY_READS = [("GET", "/away/tray"), ("GET", "/away/look"), ("POST", "/away/look"),
+              ("GET", "/away/tray/person/{person_id}"), ("GET", "/away/tray/backlog")]
+
+
+def _stuck_card(agent="dev", question="Ship the tray?"):
+    """A pending approval whose agent is not working: blocking (attention_items._blocking)."""
+    from scripts.approval_schema import ApprovalStore
+    s = ApprovalStore(); s.migrate()
+    return s.create(from_agent=agent, question=question, worker_kind="pane")
+
+
+def _read_only(box):
+    return DeviceStore(box["data"] / "state" / "devices").mint("Watch", ["read"])[1]
+
+
+def test_the_tray_routes_declare_their_scopes_and_refuse_anonymous(box):
+    for route in TRAY_READS + [("POST", "/away/tray/act")]:
+        assert G.ROUTE_SCOPES[route] == "read", route
+    for method, path in (("GET", "/away/tray"), ("GET", "/away/look"), ("POST", "/away/look"),
+                         ("POST", "/away/tray/act"), ("GET", "/away/tray/person/p_ana"), ("GET", "/away/tray/backlog")):
+        assert _call(box, method, path, token=None, body={} if method == "POST" else None)[0] == 401, path
+
+
+def test_get_away_tray_is_the_tray_object_and_get_away_carries_the_same(box):
+    rid = _stuck_card()
+    status, t = _call(box, "GET", "/away/tray", token="dev")
+    assert status == 200 and t["ok"] and t["version"] == 1 and t["scope"] == {"agent": None}
+    assert [i["id"] for i in t["items"]] == [f"card:{rid}"] and t["count"] == 1 and t["state_hint"] == "small"
+    status, card = _call(box, "GET", "/away", token="dev")
+    assert status == 200 and [i["id"] for i in card["tray"]["items"]] == [f"card:{rid}"]
+    assert set(card["tray"]) == set(t) - {"ok"}
+
+
+def test_the_look_device_comes_from_the_token_never_the_body(box):
+    status, got = _call(box, "POST", "/away/look", token="dev", body={"reason": "foreground", "device": "evil:Fake"},
+                        headers={"X-Surface": "phone"})
+    assert status == 200 and got["device"] == f"{box['dev_id']}:iPad" and got["last_look"]
+    assert _call(box, "GET", "/away/look", token="dev")[1]["device"] == f"{box['dev_id']}:iPad"
+    stored = json.loads((box["data"] / "state" / "away-look.json").read_text())["operator"]
+    assert stored["device"] == f"{box['dev_id']}:iPad" and stored["surface"] == "phone" and "evil" not in json.dumps(stored)
+    status, got = _call(box, "POST", "/away/look", body={"device": "42:My Phone"})     # fleet bearer: no device
+    assert status == 200 and got["device"] is None
+    assert _call(box, "POST", "/away/look", body={"reason": "peek"})[0] == 400
+
+
+def test_a_look_from_any_device_opens_and_closes_the_one_return(box, monkeypatch):
+    import away as AW
+    monkeypatch.setattr(AW, "min_away_s", lambda: 0)
+    _call(box, "POST", "/away/look", token="dev", body={"reason": "close"})
+    _call(box, "POST", "/away/look", body={"reason": "foreground"})                 # the web, later
+    t = _call(box, "GET", "/away/tray", token="dev")[1]
+    assert t["returning"] is True and t["return"]["id"]
+    _call(box, "POST", "/away/look", token="dev", body={"reason": "send"})
+    ret = json.loads((box["data"] / "state" / "away-return.json").read_text())["operator"]
+    assert ret["id"] == t["return"]["id"] and ret["closed_at"]
+
+
+def test_an_act_hides_the_item_on_every_device_and_in_every_scope(box):
+    rid = _stuck_card()
+    iid = f"card:{rid}"
+    assert iid in [i["id"] for i in _call(box, "GET", "/away/tray", token="dev")[1]["items"]]
+    status, got = _call(box, "POST", "/away/tray/act", token="dev", body={"item_id": iid, "action": "dismiss"})
+    assert status == 200 and got == {"ok": True, "item_id": iid, "state": "dismissed"}
+    for token in ("dev", "fleet"):
+        assert _call(box, "GET", "/away/tray", token=token)[1]["items"] == []
+    assert _call(box, "GET", "/away/tray", params={"agent": "dev"})[1]["items"] == []
+    acts = json.loads((box["data"] / "state" / "away-tray-acts.json").read_text())
+    assert acts[iid]["device"] == f"{box['dev_id']}:iPad"
+
+
+def test_the_act_device_comes_from_the_token_never_the_body(box):
+    _call(box, "POST", "/away/tray/act", body={"item_id": "card:x", "action": "done", "device": "9:Forged"})
+    acts = json.loads((box["data"] / "state" / "away-tray-acts.json").read_text())
+    assert acts["card:x"]["device"] is None
+
+
+def test_a_snooze_answers_its_end_and_a_bad_act_is_a_400(box):
+    status, got = _call(box, "POST", "/away/tray/act", body={"item_id": "card:x", "action": "snooze", "until": "1h"})
+    assert status == 200 and got["state"] == "snoozed" and got["until"]
+    for bad in ({"item_id": "card:x", "action": "explode"}, {"item_id": "../etc", "action": "done"},
+                {"item_id": "card:x", "action": "snooze", "until": "whenever"}, {"item_id": "card:x"}):
+        assert _call(box, "POST", "/away/tray/act", body=bad)[0] == 400, bad
+
+
+def test_accept_offer_needs_message_a_read_only_device_can_still_dismiss(box):
+    box["ro"] = _read_only(box)
+    status, got = _call(box, "POST", "/away/tray/act", token="ro", body={"item_id": "card:x", "action": "accept_offer"})
+    assert status == 403 and got["needed_scope"] == "message"
+    assert not (box["data"] / "state" / "away-tray-acts.json").exists()
+    assert _call(box, "POST", "/away/tray/act", token="ro", body={"item_id": "card:x", "action": "dismiss"})[0] == 200
+    status, got = _call(box, "POST", "/away/tray/act", token="dev", body={"item_id": "card:y", "action": "accept_offer"})
+    assert status == 200 and got["state"] == "accepted"
+
+
+def test_the_agent_scope_and_its_refusals(box):
+    mine, theirs = _stuck_card("dev"), _stuck_card("other", "Other thing?")
+    t = _call(box, "GET", "/away/tray", params={"agent": "dev-g4"})[1]
+    assert t["scope"] == {"agent": "dev"} and [i["id"] for i in t["items"]] == [f"card:{mine}"]
+    assert f"card:{theirs}" in [i["id"] for i in _call(box, "GET", "/away/tray")[1]["items"]]
+    for bad in ("../x", "-lead", "a b"):
+        assert _call(box, "GET", "/away/tray", params={"agent": bad})[0] == 400, bad
+
+
+def test_the_person_list_and_the_backlog(box):
+    status, got = _call(box, "GET", "/away/tray/person/p_ana")
+    assert status == 200 and got == {"ok": True, "person_id": "p_ana", "count": 0, "items": []}
+    assert _call(box, "GET", "/away/tray/person/-x")[0] == 400
+    status, got = _call(box, "GET", "/away/tray/backlog", params={"offset": "0", "limit": "5"})
+    assert status == 200 and got["groups"] == [] and got["total"] == 0
+    assert _call(box, "GET", "/away/tray/backlog", params={"limit": "500"})[0] == 400
+
+
+def test_a_fleet_read_keeps_the_fingerprint_and_agents_and_events_carry_it(box, monkeypatch):
+    rid = _stuck_card()
+    _call(box, "GET", "/away/tray", params={"agent": "other"})             # a scoped read keeps no fingerprint
+    assert G._tray_fp["fp"] is None
+    _call(box, "GET", "/away/tray")
+    fp = G._tray_fp["fp"]
+    assert (fp["version"], fp["top_id"], fp["count"]) == (1, f"card:{rid}", 1) and fp["changed_at"]
+    monkeypatch.setattr(G, "overlay_hook_events", lambda rows, *a, **k: rows)
+    monkeypatch.setitem(G._tray_fp, "at", 1e18)                              # fresh: no background peek here
+    assert _call(box, "GET", "/agents")[1]["tray"] == fp
+
+    async def first_event():
+        async with TestClient(TestServer(G.build_app())) as c:
+            r = await c.get("/events", headers={"Authorization": f"Bearer {FLEET}"})
+            line = await asyncio.wait_for(r.content.readline(), 5)
+            r.close()
+            return json.loads(line.decode()[len("data: "):])
+    assert asyncio.run(first_event())["tray"] == fp
+
+
+def test_changed_at_moves_only_when_the_top_or_the_count_does(box):
+    _stuck_card()
+    _call(box, "GET", "/away/tray")
+    first = dict(G._tray_fp["fp"])
+    import time as _time
+    _time.sleep(0.01)
+    _call(box, "GET", "/away/tray")
+    assert G._tray_fp["fp"] == first
+    rid2 = _stuck_card("dev2", "Second?")
+    _call(box, "GET", "/away/tray")
+    assert G._tray_fp["fp"]["count"] == 2 and G._tray_fp["fp"]["changed_at"] >= first["changed_at"]
+    assert rid2
+
+
+def test_the_background_peek_builds_the_fingerprint_and_opens_no_return(box, monkeypatch):
+    import away as AW
+    monkeypatch.setattr(AW, "min_away_s", lambda: 0)
+    monkeypatch.setenv("ORCHESTRA_TRAY_FP_BACKGROUND", "1")
+    _call(box, "POST", "/away/look", body={"reason": "close"})
+    rid = _stuck_card()
+    G._tray_fp_refresh()
+    assert G._tray_fp["fp"]["top_id"] == f"card:{rid}" and G._tray_fp["refreshing"] is False
+    assert not (box["data"] / "state" / "away-return.json").exists()
+
+
+def test_an_act_or_a_look_asks_for_a_fresh_fingerprint(box):
+    G._tray_fp["at"] = 123.0
+    _call(box, "POST", "/away/tray/act", body={"item_id": "card:x", "action": "dismiss"})
+    assert G._tray_fp["at"] == 0.0
+    G._tray_fp["at"] = 123.0
+    _call(box, "POST", "/away/look", body={"reason": "tray_open"})
+    assert G._tray_fp["at"] == 0.0
