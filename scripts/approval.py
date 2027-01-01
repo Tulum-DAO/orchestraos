@@ -890,6 +890,10 @@ def main(argv=None):
                     help="repush only if the card's answered_at is still what you read: 'none' (no answer since it "
                          "was filed or last repushed) or the exact stamp; otherwise exit 4 'REFUSED: answered-since "
                          "...' and nothing changes. Pass --seq with it.")
+    rtt = sub.add_parser("retitle")  # a SILENT title change on a pending card: no push (gm msg_94884b0c)
+    rtt.add_argument("--id", required=True)
+    rtt.add_argument("--from", dest="from_agent", required=True)
+    rtt.add_argument("--title", required=True, help="the card's new title; the old one goes on a history line")
     cm = sub.add_parser("close-menu")  # a menu card answered another way
     cm.add_argument("--id", required=True)
     cm.add_argument("--from", dest="from_agent", required=True)
@@ -1331,6 +1335,23 @@ def main(argv=None):
         print(json.dumps({"id": args.id, "seq": seq, "card": "updated" if changed else "unchanged (retry)",
                           "push": pushed}))
         return 0 if pushed in ("sent", "already", "not_pending") else 7 if pushed == "uncertain" else 6
+    if args.cmd == "retitle":
+        # Same row, same status, new title, the old one on a RETITLED history line. SILENT: no approval_notify and
+        # notified_at untouched, so nothing pushes and the card is not pending-again (a reminder is `repush`).
+        # The patch circle: the author, its current generation, or gm.
+        if args.id.startswith("qnr_"):
+            print("REFUSED: retitle covers approval cards (apr_) only", file=sys.stderr)
+            return 4
+        if not _authorship_guard(args.from_agent, advice=False):
+            print(f"REFUSED: only the author of {args.id}, its current generation, or gm may retitle it; pass "
+                  f"--from set to your own seat", file=sys.stderr)
+            return 4
+        ok, why, changed = store.retitle(args.id, args.from_agent, args.title)
+        if not ok:
+            print(f"REFUSED: {why}", file=sys.stderr)
+            return 4
+        print(json.dumps({"id": args.id, "card": "retitled" if changed else "unchanged (same title)", "push": "none"}))
+        return 0
     if args.cmd == "close-menu":
         # A PENDING kind='menu' card whose question was answered another way. Bridge rows: the
         # owner pane is READ (capture only, never keys) and a menu still on screen refuses.

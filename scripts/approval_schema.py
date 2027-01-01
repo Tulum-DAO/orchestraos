@@ -479,6 +479,68 @@ def repush_card(c, rid, caller, title, reg, seq=None, now_iso=None, ledger_has_c
     return True, None, seq, True
 
 
+def retitle_card(c, rid, caller, title, reg, now_iso=None):
+    """THE one RETITLE transition (gm msg_94884b0c): a SILENT title change on a pending card. Same row, same status,
+    the new title in `question` (and a menu card's own menu.question), the old one on a RETITLED history line in the
+    summary. Nothing else moves: notified_at, created_at, expires_at and every answer column are untouched, so no
+    notifier fires and the card is not pending-again. The caller sends no push.
+    The patch circle (seat_identity.may_patch): the author, its bare root or current generation, or gm. Refused: a
+    card that is not pending, a safety-gate, human_task, pane-bridged or headless card, a multi-part menu (each part
+    keeps its own question), a secure form or Connect card (their text is fixed; `patch --summary` rewrites a form's
+    purpose), and a card whose title changed between our read and our write.
+    Returns (ok, reason, changed): changed False = the card already had this title (nothing written)."""
+    title = " ".join(str(title or "").split())
+    if not title:
+        return False, "a title is required: the text the card shows", False
+    row = c.execute("SELECT * FROM approval_requests WHERE id=?", [rid]).fetchone()
+    if not row:
+        return False, f"no card {rid}", False
+    row = dict(row)
+    import seat_identity
+    ok, why = seat_identity.may_patch(reg, caller, row["from_agent"])
+    if not ok:
+        return False, (why or f"{caller} may not retitle {rid}").replace("may not patch", "may not retitle"), False
+    if row["status"] != "pending":
+        return False, f"{rid} is {row['status']}, not pending: only a pending card can be retitled", False
+    kind = row.get("kind") or ""
+    if kind in ("secret_form", "connect"):
+        return False, (f"{rid} is a {'secure form' if kind == 'secret_form' else 'Connect card'}: its text is "
+                       f"fixed{'; patch --summary rewrites its purpose' if kind == 'secret_form' else ''}"), False
+    menu = None
+    if row.get("menu"):
+        try:
+            menu = json.loads(row["menu"])
+        except ValueError:
+            menu = None
+        if not isinstance(menu, dict):
+            return False, f"{rid}: its menu is not a JSON object, so its question cannot be updated", False
+    bridged = row.get("origin") in ("menu_bridge", "headless") or bool((menu or {}).get("source_session")) \
+        or "bridge" in (menu or {}) or str(row.get("op_key") or "").startswith("menu:")
+    if is_gate_row(row) or kind == "human_task" or bridged:
+        what = ("a safety-gate" if is_gate_row(row) else "a human_task" if kind == "human_task"
+                else "a pane-bridged or headless")
+        return False, f"{rid} is {what} card: its question belongs to its own answer path", False
+    if isinstance((menu or {}).get("parts"), list) and len(menu["parts"]) > 1:
+        return False, f"{rid} is a multi-part menu: each part keeps its own question, so one title cannot replace them", False
+    if title == row["question"]:
+        return True, None, False
+    stamp = now_iso or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    line = f"\n\n— RETITLED {stamp} by {caller} (no push): title was: {row['question']}"
+    sets, vals = ["question=?", "summary=COALESCE(summary, question, '') || ?"], [title, line]
+    if menu is not None and "question" in menu:     # the app shows a menu card's own question
+        menu["question"] = title
+        sets.append("menu=?")
+        vals.append(json.dumps(menu))
+    res = c.execute(f"UPDATE approval_requests SET {', '.join(sets)} WHERE id=? AND status='pending' "
+                    f"AND question IS ? AND COALESCE(menu, '') = COALESCE(?, '')",
+                    vals + [rid, row["question"], row.get("menu")])
+    c.commit()
+    if res.rowcount != 1:
+        now = c.execute("SELECT status FROM approval_requests WHERE id=?", [rid]).fetchone()
+        return False, f"{rid} changed under us (now {now['status'] if now else 'gone'}): not retitled", False
+    return True, None, True
+
+
 def _iso(ts):
     try:
         d = datetime.fromisoformat(str(ts).replace("Z", "+00:00"))
@@ -1159,6 +1221,15 @@ class ApprovalStore:
         try:
             return repush_card(c, rid, caller, title, seat_identity.registry_beside(self.db_path), seq, now_iso,
                                ledger_has_card=ledger_has_card, if_answered_at=if_answered_at)
+        finally:
+            c.close()
+
+    def retitle(self, rid, caller, title, now_iso=None):
+        """See retitle_card. Returns (ok, reason, changed)."""
+        import seat_identity
+        c = self._conn()
+        try:
+            return retitle_card(c, rid, caller, title, seat_identity.registry_beside(self.db_path), now_iso)
         finally:
             c.close()
 
