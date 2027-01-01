@@ -16,6 +16,7 @@ guard_text()  the authoring guard: a URL longer than LONG_URL characters in a ca
 """
 from __future__ import annotations
 
+import ipaddress
 import json
 import re
 import unicodedata
@@ -72,6 +73,11 @@ def validate(url, label=None) -> dict:
         raise LinkError("link url has no host")
     if not parts.netloc.isascii():      # the host is the operator's safety check: no look-alike letters
         raise LinkError("link url host must be plain ASCII (write an international name in its xn-- form)")
+    if "[" in parts.netloc:             # a bracketed host is an IPv6 address, nothing else (api/src/lib/cardLink.ts agrees)
+        try:
+            ipaddress.IPv6Address(host)
+        except ValueError:
+            raise LinkError("link url has a bracketed host that is not an IPv6 address") from None
     if parts.username is not None or parts.password is not None or "@" in parts.netloc:
         raise LinkError("link url carries a user or password before the host (user@host): refused")
     if scheme == "http" and host not in LOCAL_HOSTS:

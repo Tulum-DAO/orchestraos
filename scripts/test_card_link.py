@@ -83,6 +83,7 @@ def test_http_is_allowed_only_to_this_machine(url):
     ("https://example.com/" + "x" * 4090, "4096"),
     ("https://evil.example.net\\accounts.example.com/x", "backslash"),
     ("https://accounts.exa\u043cple.com/x", "ASCII"),          # a Cyrillic look-alike letter in the host
+    ("https://[v1.x]/", "IPv6"),
     ("", "empty"),
     (None, "empty"),
 ])
@@ -505,3 +506,17 @@ def test_a_hand_written_digits_true_is_served_only_on_an_otp_form(env, monkeypat
     assert next(r for r in body["pending"] if r["id"] == rid)["menu"]["secret"]["digits"] is False
     otp = _form(env, name="SMS_CODE", kind="otp")
     assert A._feed_row(env["store"].get(otp))["menu"]["secret"]["digits"] is True
+
+
+def test_the_same_edge_cases_as_the_api_validator():
+    """api/src/lib/cardLink.test.ts holds the same vectors: the two validators must agree on them."""
+    emoji = "\U0001F511"
+    assert card_link.validate(LONG, emoji * 60)
+    with pytest.raises(card_link.LinkError):
+        card_link.validate(LONG, emoji * 61)
+    assert card_link.validate("https://example.com/" + emoji * (4096 - 20), "x")
+    for url in ("https://[1.2.3.4]/", "https://[1:2]/", "https://[:::]/", "https://[v1.x]/"):
+        with pytest.raises(card_link.LinkError):
+            card_link.validate(url, "x")
+    assert card_link.validate("https://[2001:db8::1]:8443/x", "x")
+    assert card_link.validate("https://example.com:000443/x", "x")

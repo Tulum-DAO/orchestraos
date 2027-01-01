@@ -137,6 +137,15 @@ def test_done_seen_from_linked_card(ctx):
     assert I.from_event(ev, ctx3)["state"] == "resolved"
 
 
+def test_a_done_items_evidence_never_carries_a_raw_link(ctx):
+    link = {"url": "https://example.com/x", "label": "Open"}
+    ev = {"id": "evt_2", "kind": "done", "agent": "gm", "created_at": T, "title": "Shipped",
+          "evidence": json.dumps({"brief": "did it", "link": link})}
+    assert I.from_event(ev, ctx)["evidence"] == {"brief": "did it"}
+    ev["evidence"] = json.dumps({"link": link})
+    assert I.from_event(ev, ctx)["evidence"] is None
+
+
 def test_actions_per_kind(ctx):
     by = {it["id"]: it for it in sample_items(ctx)}
     assert [a["type"] for a in by["apr_1"]["actions"]] == ["approve", "deny", "respond"]

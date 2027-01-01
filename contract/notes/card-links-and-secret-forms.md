@@ -17,7 +17,7 @@ to something".
 
 | Key | Type | Rule |
 |---|---|---|
-| `url` | string | `https://` with a host; `http://` only for `localhost`, `127.0.0.1` or `::1`. At most 4096 characters. No whitespace, control characters or backslash (a browser reads `\` as `/`). A plain-ASCII host: an international name is written in its `xn--` form, so the host a client shows can not use look-alike letters. No `user:password@` before the host (refused: it can make one site read as another). |
+| `url` | string | `https://` with a host; `http://` only for `localhost`, `127.0.0.1` or `::1`. At most 4096 characters. No whitespace, control characters or backslash (a browser reads `\` as `/`). A plain-ASCII host: an international name is written in its `xn--` form, so the host a client shows can not use look-alike letters. A bracketed host is an IPv6 address and nothing else. Lengths count characters (code points: an emoji is one). No `user:password@` before the host (refused: it can make one site read as another). |
 | `label` | string | The button's words, one line, at most 60 characters, never a URL. `"Open link"` when the author gave none. |
 
 Every value a client receives has both keys as strings and has passed these rules on the server twice: when the card

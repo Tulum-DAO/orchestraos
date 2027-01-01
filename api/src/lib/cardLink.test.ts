@@ -20,6 +20,18 @@ test('a good link passes as exactly {url, label}, the label defaulting and folde
   assert.equal(servedLink({ url: 'https://xn--mnchen-3ya.example/x', label: 'x' })?.url, 'https://xn--mnchen-3ya.example/x');
 });
 
+test('lengths count code points and bracketed hosts must be IPv6, as in Python', () => {
+  const emoji = '\u{1F511}';
+  assert.ok(servedLink({ url: LONG, label: emoji.repeat(60) }), '60 emoji fit a 60-character label');
+  assert.equal(servedLink({ url: LONG, label: emoji.repeat(61) }), null);
+  assert.ok(servedLink({ url: 'https://example.com/' + emoji.repeat(4096 - 20), label: 'x' }));
+  for (const url of ['https://[1.2.3.4]/', 'https://[1:2]/', 'https://[:::]/', 'https://[v1.x]/']) {
+    assert.equal(servedLink({ url, label: 'x' }), null, url);
+  }
+  assert.ok(servedLink({ url: 'https://[2001:db8::1]:8443/x', label: 'x' }));
+  assert.ok(servedLink({ url: 'https://example.com:000443/x', label: 'x' }), 'leading zeros in a port, as Python takes them');
+});
+
 test('http only to this machine', () => {
   for (const url of ['http://localhost:8085/cb?code=x', 'http://127.0.0.1/cb', 'http://[::1]:9/cb']) {
     assert.ok(servedLink({ url, label: 'x' }), url);

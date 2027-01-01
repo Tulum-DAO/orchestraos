@@ -8,6 +8,8 @@
  *   user:password@ part, no whitespace, control characters or backslash. The label: at most 60 characters on one
  *   line, not a URL; "Open link" when empty.
  */
+import { isIP } from 'net';
+
 export interface CardLink { url: string; label: string }
 
 const MAX_URL = 4096;
@@ -23,21 +25,24 @@ export function servedLink(v: unknown): CardLink | null {
   const { url: rawUrl, label: rawLabel } = v as Record<string, unknown>;
   if (typeof rawUrl !== 'string') return null;
   const url = rawUrl.trim();
-  if (!url || url.length > MAX_URL || SPACE.test(url) || CONTROL.test(url) || url.includes('\\')) return null;
+  // lengths in code points, as Python's len() counts them (an emoji is 1, not 2)
+  if (!url || [...url].length > MAX_URL || SPACE.test(url) || CONTROL.test(url) || url.includes('\\')) return null;
   const m = /^(https?):\/\/([^/?#]*)/i.exec(url);
   if (!m) return null;
   const scheme = m[1].toLowerCase();
   const authority = m[2];
   // eslint-disable-next-line no-control-regex
   if (!authority || authority.includes('@') || !/^[\x00-\x7f]*$/.test(authority)) return null;
-  const hp = /^(?:\[([0-9a-fA-F:.]+)\]|([^:[\]]+))(?::(\d{0,5}))?$/.exec(authority);
+  const hp = /^(?:\[([^\]]*)\]|([^:[\]]+))(?::(\d*))?$/.exec(authority);
   if (!hp) return null;
+  // a bracketed host must be a real IPv6 address (Python's urlsplit refuses any other)
+  if (hp[1] !== undefined && isIP(hp[1]) !== 6) return null;
   const host = (hp[1] ?? hp[2] ?? '').toLowerCase();
   if (!host || (hp[3] !== undefined && hp[3] !== '' && Number(hp[3]) > 65535)) return null;
   if (scheme === 'http' && !LOCAL_HOSTS.has(host)) return null;
   if (rawLabel != null && typeof rawLabel !== 'string') return null;
   const label = String(rawLabel ?? '').split(/\s+/u).filter(Boolean).join(' ') || DEFAULT_LABEL;
-  if (label.length > MAX_LABEL || CONTROL.test(label) || label.includes('://')) return null;
+  if ([...label].length > MAX_LABEL || CONTROL.test(label) || label.includes('://')) return null;
   return { url, label };
 }
 
