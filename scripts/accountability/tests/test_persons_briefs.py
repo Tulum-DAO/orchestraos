@@ -204,3 +204,25 @@ def test_sole_counterpart_is_brief_placement_not_identity(db):
     job = next(j for j in br["jobs"] if a in j["row_ids"])
     assert job["third_party"] == "someone Dana mentioned"
     assert persons.undo(a, db) and ledger.get(a)["person"] == ledger.UNKNOWN_PERSON
+
+
+def test_job_id_groups_a_prep_job_without_a_card(db):
+    a = _row("Dana Reyes", "pull the list", "pocket:r1#a")
+    b = _row("Dana Reyes", "write the note", "pocket:r1#b")
+    briefs.connect(db).close()
+    for oid in (a, b):
+        ledger._set(oid, owning_agent="pm-client", status="handed")
+    con = sqlite3.connect(db)
+    with con:
+        con.execute("UPDATE obligations SET job_id='job_abc', job_deliverable='lead pack for Dana' WHERE id IN (?,?)", (a, b))
+    br = _brief(db, "Dana Reyes")
+    assert [(j["job_id"], j["deliverable"], j["state"]) for j in br["jobs"]] == [("job_abc", "lead pack for Dana", "prep")]
+
+
+def test_when_is_absolute_and_inferred_dues_have_no_clock_time():
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    due = int(datetime(2027, 1, 2, 20, 58, tzinfo=ZoneInfo("America/New_York")).timestamp())
+    assert briefs._when(due, NOW, "relationship_default") == "due Sat Jan 2"
+    assert briefs._when(due, NOW, "before_meeting") == "due Sat Jan 2 8:58 pm"
+    assert briefs._when(NOW - 86400, NOW, "named_date").startswith("was due Dec 31")

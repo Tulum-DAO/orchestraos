@@ -85,6 +85,10 @@ def only_you_rule(what: str) -> bool:
 def connect(path: Optional[str] = None):
     con = stakes.connect(path)
     con.executescript(SCHEMA)
+    have = {r[1] for r in con.execute("PRAGMA table_info(obligations)")}
+    for col in ("job_id", "job_deliverable"):   # postcall-dev writes these when it groups rows into one job
+        if col not in have:
+            ledger._add_column(con, "obligations", col, "TEXT")
     if "why" not in {r[1] for r in con.execute("PRAGMA table_info(person_brief)")}:
         ledger._add_column(con, "person_brief", "why", "TEXT NOT NULL DEFAULT ''")
     persons.ensure(con)
@@ -103,10 +107,22 @@ def _job_state(statuses: List[str], has_agent: bool) -> str:
     return "needs_you" if has_agent else "needs_owner"
 
 
-def _when(due: Optional[int], now: int) -> Optional[str]:
+# A clock time only when a person or a meeting set it; an inferred due (relationship default, nudge) or a
+# system-set by_when shows the day alone: "8:58 pm" would be invented precision (gm msg_bd5dcc43).
+_TIMED_SOURCES = ("before_meeting", "named_date", "shaw_promise")
+
+
+def _when(due: Optional[int], now: int, source: Optional[str] = None) -> Optional[str]:
+    """Absolute, never relative ("due Fri Jan 2", "was due Dec 30"): stored text must not go stale
+    ("tomorrow" is wrong the next day). None once a week gone."""
+    from datetime import datetime
     if not due or due < now - stakes.STALE_INFERRED_S:
-        return None               # a week gone: "overdue" says nothing useful any more
-    return stakes._when_label(due, now)
+        return None
+    d = datetime.fromtimestamp(due, stakes.tz())
+    day = d.strftime("%a %b %-d")
+    timed = source in _TIMED_SOURCES and not (d.hour == stakes.END_OF_DAY_H and d.minute == 0)
+    at = f" {stakes._hm(due)}" if timed else ""
+    return f"was due {d.strftime('%b %-d')}" if due < now else f"due {day}{at}"
 
 
 def _score(r: Dict[str, Any], now: int) -> float:
@@ -139,8 +155,8 @@ def build(key: str, rows: List[Dict[str, Any]], *, now: int, evidence: Dict[str,
     work = [r for r in mine if r not in yours]
 
     groups: Dict[str, List[Dict[str, Any]]] = {}
-    for r in work:
-        groups.setdefault(r.get("card_id") or r["id"], []).append(r)
+    for r in work:   # postcall's job_id first (a prep job has no card), then a shared card, else the row
+        groups.setdefault(r.get("job_id") or r.get("card_id") or r["id"], []).append(r)
     jobs = []
     for jid, rs in groups.items():
         rs.sort(key=lambda r: stakes._rank_key(r, now))
@@ -150,10 +166,11 @@ def build(key: str, rows: List[Dict[str, Any]], *, now: int, evidence: Dict[str,
         due_row = next((r for r in rs if r.get("due_at") == due), lead)
         agent = next((r["owning_agent"] for r in rs if r.get("owning_agent")), None)
         jobs.append({
-            "job_id": "job_" + hashlib.sha1(f"{key}|{jid}".encode()).hexdigest()[:12],
-            "deliverable": lead["what"], "owning_agent": agent,
+            "job_id": jid if jid.startswith("job_") else "job_" + hashlib.sha1(f"{key}|{jid}".encode()).hexdigest()[:12],
+            "deliverable": next((r["job_deliverable"] for r in rs if r.get("job_deliverable")), lead["what"]), "owning_agent": agent,
             "state": _job_state([r["status"] for r in rs], bool(agent)),
             "due_at": due, "due_why": due_row.get("due_why") if due else None,
+            "_due_source": due_row.get("due_source") if due else None,
             "row_ids": [r["id"] for r in rs], "card_id": lead.get("card_id"),
             **({"third_party": lead["person"]} if lead["id"] in third_party else {}),
             "score": max(_score(r, now) for r in rs) + min(len(rs) - 1, 3)
@@ -162,7 +179,8 @@ def build(key: str, rows: List[Dict[str, Any]], *, now: int, evidence: Dict[str,
     jobs.sort(key=lambda j: (-j["score"], j["due_at"] or 1 << 62))
 
     def item(r):
-        it = {"row_id": r["id"], "what": r["what"], "due_at": r.get("due_at"), "when": _when(r.get("due_at"), now)}
+        it = {"row_id": r["id"], "what": r["what"], "due_at": r.get("due_at"),
+              "when": _when(r.get("due_at"), now, r.get("due_source"))}
         if r["id"] in third_party:
             it["third_party"] = r["person"]       # "someone Dana mentioned"
         return it
@@ -194,12 +212,13 @@ def build(key: str, rows: List[Dict[str, Any]], *, now: int, evidence: Dict[str,
 
     top = next((j for j in jobs if j["state"] != "parked"), None)
     if top:
-        head, w = top["deliverable"], _when(top["due_at"], now)
+        head, w = top["deliverable"], _when(top["due_at"], now, top.get("_due_source"))
         tail = {"ready": "ready for you", "prep": f"{_agent_label(top['owning_agent'])} on it",
                 "needs_you": "say yes to start"}.get(top["state"], "")
         lead_row = next(r for r in live if r["id"] == top["row_ids"][0])
     elif yours:
-        head, w, tail, lead_row = yours[0]["what"], _when(yours[0].get("due_at"), now), "only you", yours[0]
+        head, w, tail, lead_row = (yours[0]["what"], _when(yours[0].get("due_at"), now, yours[0].get("due_source")),
+                                   "only you", yours[0])
     elif owed:
         head, w, tail, lead_row = f"waiting on them: {owed[0]['what']}", None, "", owed[0]
     else:
@@ -213,7 +232,7 @@ def build(key: str, rows: List[Dict[str, Any]], *, now: int, evidence: Dict[str,
         "stakes_score": max([j["score"] for j in jobs if j["state"] != "parked"]
                             + [_score(r, now) for r in yours] + [0.0]),
         "next_touch_at": nxt[0], "next_touch_kind": nxt[1], "headline": headline, "why": why,
-        "jobs": [{k: v for k, v in j.items() if k != "score"} for j in jobs],
+        "jobs": [{k: v for k, v in j.items() if k not in ("score", "_due_source")} for j in jobs],
         "only_you": [item(r) for r in sorted(yours, key=lambda r: r.get("due_at") or 1 << 62)],
         "owed": [item(r) for r in owed],
         "recent": recent,
@@ -236,13 +255,10 @@ def _why(rel: str, row: Dict[str, Any], evidence: Dict[str, List[Dict[str, Any]]
     if evs:
         e = evs[0]
         d = datetime.fromtimestamp(e["ts"], stakes.tz())
-        day = "today" if now - e["ts"] < 86400 and d.date() == datetime.fromtimestamp(now, stakes.tz()).date() \
-            else d.strftime("%a") if now - e["ts"] < 6 * 86400 else d.strftime("%b %-d")
-        place = "call" if _kind(e["source"]) == "call" else "message" if _kind(e["source"]) == "message" else "update"
-        poss = "" if day in ("today",) or day[0].isdigit() or " " in day else "'s"
-        prep = "in" if place == "message" else "on"
-        src = ({"promised": "you promised", "asked": "they asked", "owed": "they owe you"}[row["direction"]]
-               + (f" {prep} {day}{poss} {place}" if poss else f" on {day} ({place})"))
+        place = _kind(e["source"])
+        verb = {"promised": "you promised", "asked": "they asked", "owed": "they owe you"}[row["direction"]]
+        src = f"{verb} in a {d.strftime('%b %-d')} message" if place == "message" else \
+            f"{verb} on the {d.strftime('%b %-d')} call" if place == "call" else f"{verb} ({d.strftime('%b %-d')})"
     return " · ".join(x for x in (rel, when or "no date", src) if x)
 
 
@@ -326,6 +342,7 @@ def refresh(now: Optional[int] = None, path: Optional[str] = None, *, keys: Opti
     out = {"written": 0, "unchanged": 0, "dropped": 0}
     try:
         q = ("SELECT o.id, o.person, o.person_key, o.what, o.direction, o.kind, o.owning_agent, o.offer, o.status,"
+             " o.job_id, o.job_deliverable,"
              " o.card_id, o.result_card_id, o.result_ref, o.created_at, o.updated_at, s.relationship,"
              " s.relationship_source, s.money_amount, s.blocked, s.due_at, s.due_source, s.due_why,"
              " COALESCE(s.fyi,0) AS fyi FROM obligations o LEFT JOIN stakes s ON s.obligation_id=o.id")
