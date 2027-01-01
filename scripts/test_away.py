@@ -1245,3 +1245,350 @@ def test_the_answer_kept_ahead_of_fifty_later_mail_replies_is_the_outcome(data, 
     o = A.build(data, [{"id": "gm", "state": "working"}], [], scan=no_secrets, agent="gm", now=NOW,
                 replies_fn=_from(_turns(rows)))["anchor"]["outcome"]
     assert (o["state"], o["answer"]) == ("done", A.one_line(DRAFT))
+
+
+# ---- the Now tray (contract now-tray v1..v1.4, step 1) ------------------------------------------------------------
+
+AWAY = 1800                    # min_away_s for every tray test (passed in: no config read)
+NOW = T0 + 100_000
+
+
+def _tray(d, agents=(), cards=(), now=NOW, **kw):
+    kw.setdefault("min_away", AWAY)
+    return A.tray(d, list(agents), list(cards), scan=no_secrets, now=now, **kw)
+
+
+def _ids(t):
+    return [it["id"] for it in t["items"]]
+
+
+def _card_row(cid, *, agent="dev", created=NOW - 600, kind=None, summary=None, feature=None, evidence=None,
+              question="ship it?", risk=None, blocks=None):
+    return {"id": cid, "from_agent": agent, "question": question, "created_at": _iso(created), "kind": kind,
+            "summary": summary, "feature": feature, "evidence": None if evidence is None else json.dumps(evidence),
+            "risk_level": risk, "blocks_what": blocks, "menu": None}
+
+
+def _done_task(d, tid, at, title="ship the tray", who="dev"):
+    con = sqlite3.connect(d / "state" / "tasks.db")
+    con.execute("INSERT INTO tasks VALUES (?,?,?,?,?)", (tid, title, "done", who, _iso(at)))
+    con.commit(); con.close()
+
+
+def _person_ask(d, at, target="dev", said="build the tray"):
+    _ledger(d, at, target=target, said=said, device="dev1:iPhone", surface="phone")
+
+
+# -- last look and the return window --
+
+def test_one_last_look_for_every_device_and_the_device_is_what_the_caller_passed(data):
+    assert A.get_look(data) == {"last_look": None, "device": None}
+    got = A.record_look(data, "foreground", device="dev1:iPhone", now=NOW, min_away=AWAY)
+    assert got == {"last_look": _iso(NOW), "device": "dev1:iPhone"}
+    A.record_look(data, "tray_open", device=None, now=NOW + 5, min_away=AWAY)      # the web (fleet bearer)
+    assert A.get_look(data) == {"last_look": _iso(NOW + 5), "device": None}
+    with pytest.raises(ValueError):
+        A.record_look(data, "peek", now=NOW, min_away=AWAY)
+
+
+def test_a_read_opens_a_return_after_min_away_with_since_the_previous_look(data):
+    A.record_look(data, "foreground", now=NOW - AWAY + 10, min_away=AWAY)
+    t = _tray(data)
+    assert t["returning"] is False and t["return"] is None            # 29:50 away: not a return
+    A.record_look(data, "foreground", now=NOW - AWAY - 100, min_away=AWAY)   # (a look further back)
+    t = _tray(data, now=NOW + 1)
+    assert t["returning"] is True and t["return"]["since"] == _iso(NOW - AWAY - 100)
+    assert t["last_look"] == _iso(NOW - AWAY - 100)
+
+
+def test_no_look_ever_is_no_return(data):
+    t = _tray(data)
+    assert t["returning"] is False and t["last_look"] is None and t["state_hint"] == "minimized" and t["count"] == 0
+
+
+@pytest.mark.parametrize("order", ["read_then_look", "look_then_read"])
+def test_the_away_section_survives_either_order_of_read_and_look(data, order):
+    """v1.1: the client renders from GET then POSTs a foreground look; either order keeps the away section."""
+    left = NOW - 3 * 3600
+    A.record_look(data, "close", now=left, min_away=AWAY)
+    _done_task(data, "t1", NOW - 3600)
+    if order == "read_then_look":
+        first = _tray(data)
+        assert first["returning"] and "away:task:t1" in _ids(first)
+        A.record_look(data, "foreground", now=NOW + 1, min_away=AWAY)
+    else:
+        A.record_look(data, "foreground", now=NOW, min_away=AWAY)
+    t = _tray(data, now=NOW + 2)
+    assert t["returning"] is True and t["return"]["since"] == _iso(left) and t["state_hint"] == "large"
+    assert _ids(t)[0] == "away:task:t1" and t["items"][0]["section"] == "away" and t["items"][0]["new"] is True
+    A.record_look(data, "tray_open", now=NOW + 3, min_away=AWAY)           # tray_open keeps it too
+    assert _tray(data, now=NOW + 4)["returning"] is True
+
+
+@pytest.mark.parametrize("reason", ["send", "chat", "close"])
+def test_send_chat_and_close_close_the_return(data, reason):
+    A.record_look(data, "close", now=NOW - 3 * 3600, min_away=AWAY)
+    _done_task(data, "t1", NOW - 3600)
+    assert _tray(data)["returning"] is True
+    A.record_look(data, reason, now=NOW + 1, min_away=AWAY)
+    t = _tray(data, now=NOW + 2)
+    assert t["returning"] is False and "away:task:t1" not in _ids(t)
+
+
+def test_a_return_left_open_is_replaced_by_the_next_absence(data):
+    A.record_look(data, "close", now=NOW - 3 * 3600, min_away=AWAY)
+    first = _tray(data)["return"]
+    A.record_look(data, "foreground", now=NOW + 10, min_away=AWAY)        # he looked, never sent or closed
+    later = NOW + 10 + 2 * 3600
+    t = _tray(data, now=later)
+    assert t["returning"] and t["return"]["id"] != first["id"] and t["return"]["since"] == _iso(NOW + 10)
+
+
+def test_a_peek_computes_the_return_but_never_stores_it(data):
+    A.record_look(data, "close", now=NOW - 3 * 3600, min_away=AWAY)
+    assert _tray(data, write=False)["returning"] is True
+    assert not (data / "state" / "away-return.json").exists()
+
+
+# -- acts --
+
+def test_dismiss_done_and_less_like_this_hide_an_item_snooze_until_it_ends(data):
+    cards = [_card_row(f"apr_{k}") for k in "abcd"]
+    agents = [{"id": "dev", "state": "idle"}]
+    assert sorted(_ids(_tray(data, agents, cards))) == [f"card:apr_{k}" for k in "abcd"]
+    A.record_act(data, "card:apr_a", "dismiss", now=NOW)
+    A.record_act(data, "card:apr_b", "done", now=NOW)
+    A.record_act(data, "card:apr_c", "less_like_this", now=NOW)
+    got = A.record_act(data, "card:apr_d", "snooze", until="1h", now=NOW)
+    assert got["state"] == "snoozed" and got["until"] == _iso(NOW + 3600)
+    assert _ids(_tray(data, agents, cards, now=NOW + 60)) == []
+    assert _ids(_tray(data, agents, cards, now=NOW + 3601)) == ["card:apr_d"]
+    log = [json.loads(l) for l in (data / "state" / "away-tray-acts.jsonl").read_text().splitlines()]
+    assert [(r["item_id"], r["type"], r["action"]) for r in log][0] == ("card:apr_a", "card", "dismiss")
+
+
+def test_accept_offer_keeps_the_item_and_shows_it_in_progress(data):
+    A.record_act(data, "card:apr_a", "accept_offer", device="dev1:iPhone", now=NOW)
+    [it] = _tray(data, [{"id": "dev", "state": "idle"}], [_card_row("apr_a")])["items"]
+    assert it["progress"]["state"] == "in_progress" and it["progress"]["line"] == "in progress · dev"
+
+
+def test_snooze_presets_read_in_his_zone():
+    tz = "America/Cancun"                                                   # UTC-5, no DST
+    noon = A.epoch("2026-12-31T17:00:00Z")                                  # 12:00 local
+    assert A.snooze_until("tonight", noon, tz) == A.epoch("2027-01-01T01:00:00Z")      # 20:00 local
+    assert A.snooze_until("tomorrow", noon, tz) == A.epoch("2027-01-01T13:00:00Z")     # 08:00 local
+    late = A.epoch("2027-01-01T03:00:00Z")                                  # 22:00 local: tonight is over
+    assert A.snooze_until("tonight", late, tz) == A.epoch("2027-01-01T13:00:00Z")
+    assert A.snooze_until("2027-01-01T00:00:00Z", noon, tz) == A.epoch("2027-01-01T00:00:00Z")
+
+
+@pytest.mark.parametrize("kw", [
+    dict(item_id="nope", action="dismiss"), dict(item_id="card:../x", action="dismiss"),
+    dict(item_id="card:a", action="explode"), dict(item_id="card:a", action="done", reason="dropped"),
+    dict(item_id="card:a", action="dismiss", reason="Not Mine!"), dict(item_id="card:a", action="snooze", until="soon"),
+    dict(item_id="card:a", action="snooze", until="2020-01-01T00:00:00Z"),
+    dict(item_id="card:a", action="snooze", until="2026-12-31T10:00:00"),     # unzoned
+    dict(item_id="card:a", action="dismiss", until="1h"),
+])
+def test_a_bad_act_is_refused_and_writes_nothing(data, kw):
+    with pytest.raises(ValueError):
+        A.record_act(data, kw.pop("item_id"), kw.pop("action"), now=NOW, **kw)
+    assert not (data / "state" / "away-tray-acts.json").exists()
+
+
+def test_dismiss_reasons_are_kept_for_the_register_rows(data):
+    got = A.record_act(data, "obligation:obl_1", "dismiss", reason="not_mine", now=NOW)
+    assert got["reason"] == "not_mine" and got["state"] == "dismissed"
+
+
+# -- sources --
+
+def test_away_items_come_only_on_a_return_and_only_after_its_since(data):
+    A.record_look(data, "close", now=NOW - 3 * 3600, min_away=AWAY)
+    _done_task(data, "old", NOW - 4 * 3600)
+    _done_task(data, "new", NOW - 3600)
+    con = sqlite3.connect(data / "state" / "tasks.db")
+    con.execute("INSERT INTO messages VALUES ('m1','dev-g3','operator','tray is ready',?)", (_iso(NOW - 1800),))
+    con.commit(); con.close()
+    t = _tray(data)
+    assert _ids(t) == ["away:msg:m1", "away:task:new"]
+    msg = t["items"][0]
+    assert msg["agent"] == "dev" and msg["refs"] == {"msg_id": "m1"} and msg["why"] == "message to you · 30 min ago"
+    assert msg["score"] == sum(v for k, v in msg["score_parts"].items() if k != "rule")
+    A.record_look(data, "send", now=NOW + 1, min_away=AWAY)
+    assert _ids(_tray(data, now=NOW + 2)) == []                            # not returning: no away section
+
+
+def test_only_blocking_cards_and_near_decide_by_cards_show(data):
+    agents = [{"id": "dev", "state": "idle"}, {"id": "busy", "state": "working"}]
+    soon = "Decide by: 2026-12-31T20:00:00Z · If no answer: nothing happens"
+    later = "Decide by: 2027-01-05T20:00:00Z · If no answer: nothing happens"
+    now = A.epoch("2026-12-31T19:00:00Z")
+    cards = [_card_row("apr_stuck", created=now - 600),                            # dev idle on it: blocking
+             _card_row("apr_busy", agent="busy", created=now - 600),               # its agent works on: not blocking
+             _card_row("apr_soon", agent="busy", created=now - 600, summary=soon),   # decide-by in 60 min
+             _card_row("apr_later", agent="busy", created=now - 600, summary=later),
+             _card_row("apr_task", kind="human_task", created=now - 600),           # blocks nothing
+             _card_row("apr_lineage", question="moved to generation 12", created=now - 600)]
+    t = _tray(data, agents, cards, now=now)
+    assert sorted(_ids(t)) == ["card:apr_soon", "card:apr_stuck"]
+    by = {it["id"]: it for it in t["items"]}
+    assert by["card:apr_soon"]["due_at"] == "2026-12-31T20:00:00Z" and "decide by · in 1 h" in by["card:apr_soon"]["why"]
+    assert by["card:apr_stuck"]["why"] == "dev is stopped on it · waiting 10 min"
+    assert by["card:apr_stuck"]["actions"][0] == {"id": "open", "label": "Answer", "method": "GET",
+                                                   "path": "/approvals/apr_stuck", "body": None}
+
+
+def test_a_promise_card_with_obligation_ids_is_never_a_card_item(data):
+    """v1.4: the call's obligations show instead (step 2); a promise card with no known ids stays a normal card."""
+    now = A.epoch("2026-12-31T19:00:00Z")
+    soon = "Decide by: 2026-12-31T20:00:00Z · If no answer: it stays on your list"
+    folded = _card_row("apr_p1", kind="human_task", feature="post_call_promises", summary=soon, blocks="Ana",
+                       evidence={"obligations": ["obl_1", "obl_2"], "call_id": "c1"})
+    bare = _card_row("apr_p2", kind="human_task", feature="post_call_promises", summary=soon, blocks="Ana",
+                     evidence={"obligations": [], "call_id": "c2"})
+    assert _ids(_tray(data, [], [folded, bare], now=now)) == ["card:apr_p2"]
+    assert A.promise_card_folded(folded) and not A.promise_card_folded(bare)
+    assert not A.promise_card_folded(dict(folded, feature="commitment"))
+
+
+@pytest.mark.parametrize("text,want", [
+    ("Decide by: Wed 31 Dec 15:00 Tulum · If no answer: x", "2026-12-31T20:00:00Z"),
+    ("Decide by: Wed Dec 31, 3:00 PM Tulum · If no answer: x", "2026-12-31T20:00:00Z"),
+    ("Decide by: 2026-12-31T20:00:00Z · If no answer: x", "2026-12-31T20:00:00Z"),
+    ("Decide by: Thu 01 Jan 09:30 Tulum · If no answer: x", "2027-01-01T14:30:00Z"),    # the nearest year
+    ("Decide by: end of the week · If no answer: x", None),
+    ("Ship it? · Decide by: Wed 31 Dec 15:00", None),                                    # not the first line's head
+])
+def test_decide_by_reads_the_fleet_shapes_in_his_zone(text, want):
+    got = A.decide_by(text, A.epoch("2026-12-31T17:00:00Z"), "America/Cancun")
+    assert (None if got is None else A.iso(got)) == want
+
+
+def _replies_fn(rows):
+    return lambda agent, start: {"ok": True, "replies": rows, "count": len(rows), "partial": False}
+
+
+def test_a_seat_working_on_his_ask_is_in_motion_with_its_latest_progress_line(data):
+    _person_ask(data, NOW - 360)
+    rows = [{"ts": _iso(NOW - 300), "text": "On it.\n\n⤷ continuing", "turn": 7, "opener": "person"},
+            {"ts": _iso(NOW - 60), "text": "alarm digest sent", "turn": 8, "opener": "agent"}]       # a mail turn
+    t = _tray(data, [{"id": "dev", "state": "working", "activity": "Active turn (Bash)"}], replies_fn=_replies_fn(rows))
+    [it] = t["items"]
+    assert it["id"] == f"in_motion:dev@{int(NOW - 360)}" and it["type"] == "in_motion" and it["section"] == "now"
+    assert it["progress"]["state"] == "working" and it["progress"]["line"] == "On it."
+    assert it["why"] == "working on your ask · 6 min" and it["agent"] == "dev"
+    # an idle seat, or a seat that answered him, is not in motion
+    assert _tray(data, [{"id": "dev", "state": "idle"}], replies_fn=_replies_fn(rows))["items"] == []
+    done = rows + [{"ts": _iso(NOW - 30), "text": "Tray built: 3 routes", "turn": 7, "opener": "person"}]
+    assert _tray(data, [{"id": "dev", "state": "working"}], replies_fn=_replies_fn(done))["items"] == []
+
+
+def test_unreadable_replies_still_show_a_working_seat_in_motion(data):
+    _person_ask(data, NOW - 360)
+    [it] = _tray(data, [{"id": "dev", "state": "working", "activity": "Active turn (Bash)"}],
+                 replies_fn=lambda a, s: None)["items"]
+    assert it["progress"]["line"] == "Active turn (Bash)"
+
+
+def test_the_answer_to_his_ask_that_landed_while_away_is_an_away_item(data):
+    _person_ask(data, NOW - 4 * 3600)
+    A.record_look(data, "close", now=NOW - 3 * 3600, min_away=AWAY)
+    rows = [{"ts": _iso(NOW - 3500), "text": "**Rental options**: 3 found under 12k", "turn": 3, "opener": "person"}]
+    t = _tray(data, [{"id": "dev", "state": "idle"}], replies_fn=_replies_fn(rows))
+    [it] = t["items"]
+    assert it["id"] == f"away:reply:dev@{int(NOW - 3500)}" and it["title"] == "Rental options: 3 found under 12k"
+    assert it["why"].startswith("answer to your ask · ") and it["score_parts"]["boosts"] == 15 and it["new"]
+
+
+# -- ordering --
+
+def _it(iid, score, *, type_=None, person=None, rule=None, section="now", agent=None):
+    type_ = type_ or iid.split(":", 1)[0]
+    it = A._item(type_, iid.split(":", 1)[1], title=iid, why="", stakes=score, urgency=0, rule=rule,
+                 section=section, agent=agent,
+                 person=None if person is None else {"id": person, "name": person.title(), "relationship": "client"})
+    return it
+
+
+def test_never_more_than_two_of_one_type_in_a_row(data):
+    items = [_it("card:a", 90), _it("card:b", 80), _it("card:c", 70), _it("card:d", 60), _it("in_motion:x", 10)]
+    assert [i["id"] for i in A.rank(items, NOW)] == ["card:a", "card:b", "in_motion:x", "card:c", "card:d"]
+
+
+def test_a_third_row_for_one_person_folds_into_person_more_at_that_rank(data):
+    items = [_it("obligation:a", 90, person="ana"), _it("obligation:b", 80, person="ana"),
+             _it("card:z", 75), _it("obligation:c", 70, person="ana"), _it("in_motion:y", 65),
+             _it("obligation:d", 60, person="ana")]
+    out = A.rank(items, NOW)
+    assert [i["id"] for i in out] == ["obligation:a", "obligation:b", "card:z", "person_more:ana", "in_motion:y"]
+    fold = out[3]
+    assert fold["title"] == "Ana: +2 more" and fold["more"] == {"total": 2, "item_ids": ["obligation:c", "obligation:d"]}
+    assert fold["score"] == 70 and fold["person"] == {"id": "ana", "name": "Ana", "relationship": "client"}
+    assert fold["actions"][0]["path"] == "/away/tray/person/ana"
+
+
+def test_a_hard_rule_item_is_never_folded_even_as_a_persons_third(data):
+    items = [_it("obligation:a", 90, person="ana"), _it("obligation:b", 80, person="ana"),
+             _it("meeting:m", 70, person="ana", rule="meeting_2h"), _it("obligation:c", 60, person="ana"),
+             _it("obligation:d", 50, person="ana", rule="money_legal")]
+    out = [i["id"] for i in A.rank(items, NOW)]
+    assert "meeting:m" in out and "obligation:d" in out and "person_more:ana" in out and "obligation:c" not in out
+
+
+def test_the_backlog_is_always_last_lowest_and_counted_only_alone(data):
+    backlog = _it("backlog:obligations", 99, rule="money_legal")
+    out = A.rank([backlog, _it("card:a", 10)], NOW)
+    assert [i["id"] for i in out] == ["card:a", "backlog:obligations"]
+    assert out[-1]["score"] == 0 and out[-1]["score_parts"]["rule"] is None
+    t = _tray(data, [{"id": "dev", "state": "idle"}], [_card_row("apr_a")], extra_items=[_it("backlog:obligations", 5)])
+    assert _ids(t) == ["card:apr_a", "backlog:obligations"] and t["count"] == 1
+    t = _tray(data, extra_items=[_it("backlog:obligations", 5)])
+    assert t["count"] == 1 and t["state_hint"] == "small"
+
+
+def test_person_more_counts_as_one_and_acting_on_a_folded_row_drops_n(data):
+    extra = [_it(f"obligation:{k}", 90 - n, person="ana") for n, k in enumerate("abcd")]
+    t = _tray(data, extra_items=[dict(e) for e in extra])
+    assert t["count"] == 3 and t["items"][2]["more"]["total"] == 2
+    A.record_act(data, "obligation:c", "done", now=NOW)
+    t = _tray(data, extra_items=[dict(e) for e in extra])
+    assert t["items"][2]["more"] == {"total": 1, "item_ids": ["obligation:d"]} and t["count"] == 3   # N drops by one
+    assert t["items"][2]["title"] == "Ana: +1 more"
+    assert [i["id"] for i in A.person_items(data, [], [], "ana", scan=no_secrets, now=NOW, min_away=AWAY,
+                                            extra_items=[dict(e) for e in extra])] == \
+        ["obligation:a", "obligation:b", "obligation:d"]
+
+
+def test_the_away_section_stays_on_top(data):
+    items = [_it("card:a", 95), _it("away:x", 40, section="away"), _it("away:y", 30, section="away"),
+             _it("away:z", 20, section="away")]
+    assert [i["id"] for i in A.rank(items, NOW)] == ["away:x", "away:y", "away:z", "card:a"]
+
+
+def test_an_agent_scope_keeps_its_items_and_the_urgent_global_ones(data):
+    extra = [_it("card:mine", 50, agent="dev"), _it("card:theirs", 60, agent="other"),
+             _it("meeting:m", 40, rule="meeting_2h"), _it("obligation:o", 30, rule="money_legal"),
+             _it("obligation:p", 90)]
+    t = _tray(data, extra_items=extra, agent="dev-g7")
+    assert t["scope"] == {"agent": "dev"} and sorted(_ids(t)) == ["card:mine", "meeting:m", "obligation:o"]
+    assert _tray(data, extra_items=[dict(e) for e in extra])["scope"] == {"agent": None}
+
+
+def test_the_fingerprint_is_the_top_and_the_count(data):
+    t = _tray(data, [{"id": "dev", "state": "idle"}], [_card_row("apr_a")])
+    assert A.fingerprint(t) == {"version": 1, "top_id": "card:apr_a", "count": 1}
+    assert A.fingerprint(_tray(data)) == {"version": 1, "top_id": None, "count": 0}
+
+
+def test_every_served_item_has_the_contract_fields_and_nothing_private(data):
+    A.record_look(data, "close", now=NOW - 3 * 3600, min_away=AWAY)
+    _done_task(data, "t1", NOW - 3600)
+    t = _tray(data, [{"id": "dev", "state": "idle"}], [_card_row("apr_a")])
+    want = {"id", "type", "section", "title", "why", "score", "score_parts", "due_at", "due_source", "person",
+            "company", "agent", "progress", "refs", "link", "actions", "new"}
+    for it in t["items"]:
+        assert set(it) == want, it
+        assert set(it["score_parts"]) == {"stakes", "urgency", "boosts", "rule"} and 0 <= it["score"] <= 100
+    assert set(t) == {"version", "now", "last_look", "returning", "return", "state_hint", "count", "scope", "items"}

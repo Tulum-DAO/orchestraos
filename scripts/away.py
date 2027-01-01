@@ -1037,3 +1037,633 @@ def last_person_message_at(data_dir):
                     out[target] = at
     _LAST_SENT_CACHE[str(data_dir)] = (key, out)
     return dict(out)
+
+
+# ---- the "Now" tray (contract now-tray v1 + addendum + v1.1..v1.4; step 1) ------------------------------------
+#
+# One ranked list for Shaw across web, phone and watch, held here: ONE last look, ONE return window and ONE set of
+# acts (done / dismiss / snooze / less like this / accept offer), so an act on one device holds on every device.
+# Step 1 sources: away (what moved and the answers to his asks since the return opened), card (blocking cards only)
+# and in_motion (a seat working on a turn his message or card answer opened). Meetings and obligations (step 2) and
+# learning from acts (step 3) plug into the same item model: `extra_items` takes their items, and the ordering code
+# already handles their hard rules (score_parts.rule meeting_2h / money_legal), the per-person fold and the backlog.
+
+TRAY_VERSION = 1
+LOOK = ("state", "away-look.json")            # {"operator": {last_look, device, surface, reason}}
+RETURN = ("state", "away-return.json")        # {"operator": {id, since, opened_at, closed_at}}
+ACTS = ("state", "away-tray-acts.json")       # {item_id: {action, state, at, device, until?, reason?}}
+ACT_LOG = ("state", "away-tray-acts.jsonl")   # every act, appended: step 3 learns from it (per person and type)
+TRAY_LOCK = ("state", ".away-tray.lock")
+OPERATOR = "operator"                         # the one person today (attention's _attention_person seam)
+LOOK_REASONS = ("foreground", "tray_open", "send", "chat", "close")
+LOOK_KEEPS_RETURN = ("foreground", "tray_open")   # move last_look, never close an open return (v1.1)
+ITEM_TYPES = ("away", "meeting", "obligation", "card", "in_motion", "backlog", "person_more")
+ACT_ACTIONS = ("done", "dismiss", "snooze", "less_like_this", "accept_offer")
+ACT_STATES = {"done": "done", "dismiss": "dismissed", "snooze": "snoozed", "less_like_this": "less_like_this",
+              "accept_offer": "accepted"}
+HIDING_ACTIONS = ("done", "dismiss", "less_like_this")
+HARD_RULES = ("meeting_2h", "money_legal")    # always in, never folded; the backlog is never raised by them
+SNOOZE_PRESETS = ("1h", "tonight", "tomorrow")
+TONIGHT_HOUR = 20                             # "tonight": 20:00 in his zone (past it: tomorrow morning)
+MORNING_HOUR = 8                              # "tomorrow": 08:00 in his zone
+SNOOZE_MAX_S = 30 * 86400
+ACTS_KEEP_S = 60 * 86400                      # an act older than this is pruned (its item is long gone)
+DECIDE_BY_WINDOW_S = 2 * 3600                 # a card whose decide-by is this close (or past) is urgent
+ASK_LOOKBACK_S = 12 * 3600                    # his asks (messages, card answers) this recent can be in motion
+ASK_SEATS_MAX = 8                             # ...on at most this many seats, newest first (one replies read each)
+REPLY_ITEMS_PER_SEAT = 3
+TYPE_RUN_MAX = 2                              # max 2 of one type in a row
+PERSON_MAX = 2                                # max 2 items per person; the rest fold into person_more (v1.3)
+WORKING_STATES = ("working", "thinking")
+_ITEM_ID = re.compile(r"^(?:%s):[A-Za-z0-9._:@+-]{1,200}$" % "|".join(ITEM_TYPES))
+_REASON = re.compile(r"^[a-z_]{1,32}$")
+
+
+def _tray_read(data_dir, parts):
+    try:
+        with open(_p(data_dir, parts)) as f:
+            got = json.load(f)
+        return got if isinstance(got, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _tray_write(data_dir, parts, obj):
+    path = _p(data_dir, parts)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), suffix=".tmp")
+    with os.fdopen(fd, "w") as f:
+        json.dump(obj, f)
+    os.replace(tmp, path)
+
+
+class _TrayLock:
+    """One writer at a time across the gateway's executor threads (look, return, acts are read-modify-write)."""
+
+    def __init__(self, data_dir):
+        self.path = _p(data_dir, TRAY_LOCK)
+
+    def __enter__(self):
+        import fcntl
+        os.makedirs(os.path.dirname(self.path), exist_ok=True)
+        self.fd = os.open(self.path, os.O_RDWR | os.O_CREAT, 0o600)
+        fcntl.flock(self.fd, fcntl.LOCK_EX)
+        return self
+
+    def __exit__(self, *exc):
+        import fcntl
+        fcntl.flock(self.fd, fcntl.LOCK_UN)
+        os.close(self.fd)
+        return False
+
+
+# -- last look + the return window ------------------------------------------------------------------------------
+
+def get_look(data_dir):
+    """GET /away/look: {last_look, device} (both None before the first look)."""
+    row = _tray_read(data_dir, LOOK).get(OPERATOR) or {}
+    return {"last_look": row.get("last_look"), "device": row.get("device")}
+
+
+def _open_return(data_dir, last, now, min_away, write):
+    """The open return, opening one when he has been away: now - last >= min_away and no return is open, or the open
+    one predates this absence (he left again without a send, chat or close; a return must not live for days).
+    `write` False: the return a read would open, computed and not stored (the fingerprint's peek)."""
+    cur = _tray_read(data_dir, RETURN).get(OPERATOR)
+    open_ = cur if isinstance(cur, dict) and cur.get("since") and not cur.get("closed_at") else None
+    if last is not None and now - last >= min_away and (open_ is None or last > (epoch(open_.get("opened_at")) or 0)):
+        rid = "ret_" + hashlib.sha256(f"{last}|{now}".encode()).hexdigest()[:12]
+        open_ = {"id": rid, "since": iso(last), "opened_at": iso(now), "closed_at": None}
+        if write:
+            _tray_write(data_dir, RETURN, {OPERATOR: open_})
+    return open_
+
+
+def return_window(data_dir, now=None, min_away=None, write=True):
+    """(open return | None, last_look epoch | None) for a tray read (v1.1): a read that finds him away opens a return
+    with since = the last look before it, and every read while it is open builds the away section from that since."""
+    now = time.time() if now is None else now
+    min_away = min_away_s() if min_away is None else min_away
+    if not write:
+        last = epoch((_tray_read(data_dir, LOOK).get(OPERATOR) or {}).get("last_look"))
+        return _open_return(data_dir, last, now, min_away, False), last
+    with _TrayLock(data_dir):
+        last = epoch((_tray_read(data_dir, LOOK).get(OPERATOR) or {}).get("last_look"))
+        return _open_return(data_dir, last, now, min_away, True), last
+
+
+def record_look(data_dir, reason, *, device=None, surface=None, now=None, min_away=None):
+    """POST /away/look: "I looked now", one last_look for every device. `device` is the gateway's "<id>:<label>" from
+    the caller's token (None for the fleet bearer), never the body. foreground / tray_open open a return when he was
+    away (so a look that lands before the tray read keeps the away section: the race is safe either way) and keep an
+    open one; send / chat / close close it. Returns {last_look, device}."""
+    if reason not in LOOK_REASONS:
+        raise ValueError("reason must be one of " + " | ".join(LOOK_REASONS))
+    now = time.time() if now is None else now
+    min_away = min_away_s() if min_away is None else min_away
+    with _TrayLock(data_dir):
+        looks = _tray_read(data_dir, LOOK)
+        prev = epoch((looks.get(OPERATOR) or {}).get("last_look"))
+        if reason in LOOK_KEEPS_RETURN:
+            _open_return(data_dir, prev, now, min_away, True)
+        else:
+            cur = _tray_read(data_dir, RETURN).get(OPERATOR)
+            if isinstance(cur, dict) and not cur.get("closed_at"):
+                _tray_write(data_dir, RETURN, {OPERATOR: dict(cur, closed_at=iso(now))})
+        looks[OPERATOR] = {"last_look": iso(now), "device": device,
+                           "surface": _trim(surface, 16) if surface else None, "reason": reason}
+        _tray_write(data_dir, LOOK, looks)
+    return {"last_look": iso(now), "device": device}
+
+
+# -- acts -------------------------------------------------------------------------------------------------------
+
+def _zone(tz):
+    from zoneinfo import ZoneInfo
+    try:
+        return ZoneInfo(tz or "UTC")
+    except Exception:  # noqa: BLE001 -- an unknown zone name reads as UTC, never a crash
+        return ZoneInfo("UTC")
+
+
+def snooze_until(until, now=None, tz="UTC"):
+    """Epoch a snooze ends: a preset (1h | tonight | tomorrow, in his zone `tz`) or an ISO time with a zone, in the
+    future and at most SNOOZE_MAX_S ahead. ValueError otherwise."""
+    now = time.time() if now is None else now
+    if until in (None, "", "1h"):
+        return now + 3600
+    if until in ("tonight", "tomorrow"):
+        z = _zone(tz)
+        local = _dt.datetime.fromtimestamp(now, z)
+        tonight = local.replace(hour=TONIGHT_HOUR, minute=0, second=0, microsecond=0)
+        if until == "tonight" and local < tonight:
+            return tonight.timestamp()
+        morning = (local + _dt.timedelta(days=1)).replace(hour=MORNING_HOUR, minute=0, second=0, microsecond=0)
+        return morning.timestamp()
+    s = str(until)
+    if len(s) > 64 or not re.search(r"(?:Z|[+-]\d{2}:?\d{2})$", s):
+        raise ValueError("until must be 1h | tonight | tomorrow or an ISO 8601 time with a zone")
+    t = epoch(s)
+    if t is None or t <= now or t - now > SNOOZE_MAX_S:
+        raise ValueError("until must be in the future and within 30 days")
+    return t
+
+
+def record_act(data_dir, item_id, action, *, until=None, reason=None, device=None, now=None, tz="UTC"):
+    """POST /away/tray/act: one act on one item, held here so it holds on every device (item ids are the same in
+    every scope). Returns {item_id, state, ...}. ValueError on a bad id, action, snooze or reason.
+    TODO(step 2): done on "obligation:<id>" writes back to intake-dev's register (stakes.tray_done), and dismiss
+    with reason not_mine | dropped records dismiss:<reason> there; accept_offer hands the offer to its agent."""
+    if not isinstance(item_id, str) or not _ITEM_ID.match(item_id):
+        raise ValueError("item_id must be <type>:<source id>")
+    if action not in ACT_ACTIONS:
+        raise ValueError("action must be one of " + " | ".join(ACT_ACTIONS))
+    if reason is not None and (action != "dismiss" or not isinstance(reason, str) or not _REASON.match(reason)):
+        raise ValueError("reason is for dismiss only: a short lowercase word")
+    now = time.time() if now is None else now
+    row = {"action": action, "state": ACT_STATES[action], "at": iso(now), "device": device}
+    if action == "snooze":
+        row["until"] = iso(snooze_until(until, now, tz))
+    elif until is not None:
+        raise ValueError("until is for snooze only")
+    if reason:
+        row["reason"] = reason
+    with _TrayLock(data_dir):
+        acts = _tray_read(data_dir, ACTS)
+        acts = {k: v for k, v in acts.items() if isinstance(v, dict) and (epoch(v.get("at")) or 0) > now - ACTS_KEEP_S}
+        acts[item_id] = row
+        _tray_write(data_dir, ACTS, acts)
+        path = _p(data_dir, ACT_LOG)
+        with open(path, "a") as f:
+            f.write(json.dumps({"item_id": item_id, "type": item_id.split(":", 1)[0], **row}) + "\n")
+    return {"item_id": item_id, **row}
+
+
+def _hidden(act, now):
+    """True when this act hides its item now: done, dismiss and less-like-this for good, a snooze until it ends."""
+    if not isinstance(act, dict):
+        return False
+    if act.get("action") in HIDING_ACTIONS:
+        return True
+    return act.get("action") == "snooze" and (epoch(act.get("until")) or 0) > now
+
+
+# -- items ------------------------------------------------------------------------------------------------------
+
+def _act(iid, action, label, **body):
+    return {"id": action, "label": label, "method": "POST", "path": "/away/tray/act",
+            "body": {"item_id": iid, "action": action, **body}}
+
+
+def _open(label, path):
+    return {"id": "open", "label": label, "method": "GET", "path": path, "body": None}
+
+
+def _item(type_, source_id, *, title, why, stakes, urgency, boosts=0, rule=None, section="now", at=None,
+          due_at=None, due_source=None, person=None, company=None, agent=None, progress=None, refs=None, link=None,
+          actions=None):
+    """One tray Item (contract shape). Keys starting with "_" are the builder's own and never served."""
+    iid = f"{type_}:{source_id}"
+    score = max(0, min(100, int(round(stakes + urgency + boosts))))
+    return {"id": iid, "type": type_, "section": section, "title": title, "why": why, "score": score,
+            "score_parts": {"stakes": stakes, "urgency": urgency, "boosts": boosts, "rule": rule},
+            "due_at": None if due_at is None else iso(due_at), "due_source": due_source, "person": person,
+            "company": company, "agent": agent, "progress": progress, "refs": refs or {}, "link": link,
+            "actions": actions if actions is not None else [_act(iid, "dismiss", "Dismiss")], "new": False,
+            "_at": at}
+
+
+def _ago(now, t):
+    s = max(0, int(now - t))
+    if s < 60:
+        return "just now"
+    if s < 3600:
+        return f"{s // 60} min ago"
+    if s < 86400:
+        return f"{s // 3600} h ago"
+    return f"{s // 86400} d ago"
+
+
+def _span(s):
+    s = max(0, int(s))
+    if s < 3600:
+        return f"{max(1, s // 60)} min"
+    return f"{s // 3600} h {s % 3600 // 60} min" if s % 3600 >= 60 else f"{s // 3600} h"
+
+
+_MONTHS = {m: i for i, m in enumerate(("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov",
+                                       "dec"), 1)}
+_DECIDE_HEAD = re.compile(r"^Decide by:\s*(?P<by>.*?)\s*(?:·|$)")
+# "Wed 31 Dec 15:00 Tulum" (postcall card, jev alarm) and "Wed Dec 31, 3:00 PM Tulum" (promise push).
+_DAY_MONTH = re.compile(r"(?P<d>\d{1,2})\s+(?P<m>[A-Za-z]{3})[a-z]*\.?,?\s+(?:(?P<y>\d{4})\s+)?"
+                        r"(?P<h>\d{1,2}):(?P<mi>\d{2})\s*(?P<ap>[AaPp][Mm])?")
+_MONTH_DAY = re.compile(r"(?P<m>[A-Za-z]{3})[a-z]*\.?\s+(?P<d>\d{1,2}),?\s+(?:(?P<y>\d{4}),?\s+)?"
+                        r"(?P<h>\d{1,2}):(?P<mi>\d{2})\s*(?P<ap>[AaPp][Mm])?")
+
+
+def decide_by(summary, now=None, tz="UTC"):
+    """Epoch of a card's "Decide by:" (the summary's first line, the fleet's card shape), or None when the line is
+    absent or its time is free text this cannot read. An ISO time with a zone, or a day, month and clock time read in
+    his zone `tz` (the year that puts it nearest now)."""
+    first = str(summary or "").split("\n", 1)[0]
+    m = _DECIDE_HEAD.match(first)
+    if not m:
+        return None
+    text = m.group("by").strip()
+    iso_t = re.match(r"\d{4}-\d{2}-\d{2}T[\d:.]+(?:Z|[+-]\d{2}:?\d{2})", text)
+    if iso_t:
+        return epoch(iso_t.group(0))
+    now = time.time() if now is None else now
+    for rx in (_DAY_MONTH, _MONTH_DAY):
+        g = rx.search(text)
+        if not g or g.group("m").lower()[:3] not in _MONTHS:
+            continue
+        hour, minute = int(g.group("h")), int(g.group("mi"))
+        ap = (g.group("ap") or "").lower()
+        if ap:
+            if not 1 <= hour <= 12:
+                return None
+            hour = hour % 12 + (12 if ap == "pm" else 0)
+        z = _zone(tz)
+        years = [int(g.group("y"))] if g.group("y") else [_dt.datetime.fromtimestamp(now, z).year + k for k in (-1, 0, 1)]
+        best = None
+        for y in years:
+            try:
+                t = _dt.datetime(y, _MONTHS[g.group("m").lower()[:3]], int(g.group("d")), hour, minute, tzinfo=z).timestamp()
+            except ValueError:
+                continue
+            if best is None or abs(t - now) < abs(best - now):
+                best = t
+        return best
+    return None
+
+
+def _evidence(row):
+    ev = row.get("evidence")
+    if isinstance(ev, str):
+        try:
+            ev = json.loads(ev)
+        except ValueError:
+            return {}
+    return ev if isinstance(ev, dict) else {}
+
+
+PROMISE_FEATURE = "post_call_promises"
+
+
+def promise_card_folded(row):
+    """v1.4: a post-call promise card whose obligation ids are known folds into those obligations and is never a card
+    item. Step 1 excludes it when its evidence carries obligation ids.
+    TODO(step 2): fold only ids the register knows (a card whose ids are not in it yet stays a card), emit each as an
+    obligation item with refs.card_id = this card and "from your call with <person>" in its why, and close the card
+    once every obligation it carries is done or dismissed."""
+    if row.get("feature") != PROMISE_FEATURE:
+        return False
+    obls = _evidence(row).get("obligations")
+    return isinstance(obls, list) and any(isinstance(o, str) and o.strip() for o in obls)
+
+
+def _card_items(pending_cards, agents, now, scan, tz, gate_holds=None, hold_state_fn=None):
+    """Blocking cards only (attention_items._blocking: an agent stopped on it), plus any whose decide-by is within
+    DECIDE_BY_WINDOW_S or past. Never a lineage card, a snoozed one, nor a promise card folded into obligations."""
+    import attention_items as AI
+    by_root = {}
+    for a in agents or []:
+        if isinstance(a, dict) and a.get("id"):
+            by_root[a["id"]] = a.get("state")
+            if a.get("tmux_session"):
+                by_root.setdefault(a["tmux_session"], a.get("state"))
+    states = dict(by_root)
+    for c in pending_cards:
+        fa = c.get("from_agent")
+        if fa and fa not in states:
+            states[fa] = by_root.get(seat_root(fa))
+    ctx = AI.Ctx(person=OPERATOR, agent_states=states, gate_holds=dict(gate_holds or {}),
+                 hold_state_fn=hold_state_fn or (lambda _hid: None))
+    out = []
+    for c in pending_cards:
+        kind = AI.kind_of(c)
+        if kind is None or kind == "questionnaire" or is_lineage(c.get("question")) or promise_card_folded(c):
+            continue
+        if (epoch(c.get("snoozed_until")) or 0) > now:
+            continue
+        blocks = AI._blocking(c, kind, ctx)
+        due = decide_by(c.get("summary"), now, tz)
+        soon = due is not None and due - now <= DECIDE_BY_WINDOW_S
+        if not (blocks or soon):
+            continue
+        seat = seat_root(c.get("from_agent")) or None
+        created = epoch(c.get("created_at"))
+        stakes = 35 + {"high": 10, "medium": 5}.get(str(c.get("risk_level") or "").lower(), 0)
+        urgency, why = 0, []
+        if blocks:
+            waited = max(0, now - (created or now))
+            urgency = 15 + min(20, int(waited // 360))           # a stuck agent climbs 1 point every 6 min
+            why.append(f"{seat or 'an agent'} is stopped on it · waiting {_span(waited)}")
+        if soon:
+            left = due - now
+            urgency = max(urgency, 45 if left <= 0 else int(round(40 * (1 - left / DECIDE_BY_WINDOW_S))) + 5)
+            why.append(f"overdue {_span(-left)}" if left <= 0 else f"decide by · in {_span(left)}")
+        iid = f"card:{c['id']}"
+        out.append(_item("card", c["id"], title=_safe(_trim(c.get("question"), 100), scan) or "(hidden: looked like a secret)",
+                         why=" · ".join(why), stakes=stakes, urgency=urgency, at=created,
+                         due_at=due if soon else None, agent=seat, refs={"card_id": c["id"]},
+                         link={"kind": "card", "id": c["id"], "url": None},
+                         actions=[_open("Answer", f"/approvals/{c['id']}"), _act(iid, "snooze", "Later", until="1h"),
+                                  _act(iid, "dismiss", "Dismiss")]))
+    return out
+
+
+def _moved_items(data_dir, since, now, scan):
+    """The away section's dated events since the return opened: tasks finished and messages to you (cards are their
+    own items when they block; a rotation is never work)."""
+    db = _p(data_dir, ("state", "tasks.db"))
+    out = []
+    for r in _rows(db, "SELECT id, title, assigned_to, completed_at FROM tasks WHERE status IN ('done','completed') "
+                       "AND completed_at IS NOT NULL ORDER BY completed_at DESC LIMIT 50"):
+        t = epoch(r.get("completed_at"))
+        if t is None or t <= since or is_lineage(r.get("title")):
+            continue
+        who = seat_root(r.get("assigned_to")) or None
+        iid = f"away:task:{r['id']}"
+        out.append(_item("away", f"task:{r['id']}", section="away",
+                         title=_safe("Done: " + _trim(r.get("title"), 100), scan) or "Done: (hidden: looked like a secret)",
+                         why=f"finished work · {_ago(now, t)}", stakes=25, urgency=15, at=t, agent=who,
+                         progress={"state": "ready", "line": "done", "at": iso(t)},
+                         link={"kind": "url", "id": str(r["id"]), "url": f"/tasks/{r['id']}"},
+                         actions=[_open("Open", f"/tasks/{r['id']}"), _act(iid, "dismiss", "Dismiss")]))
+    for r in _rows(db, "SELECT id, from_agent, subject, created_at FROM messages WHERE to_agent='operator' "
+                       "ORDER BY created_at DESC LIMIT 50"):
+        t = epoch(r.get("created_at"))
+        if t is None or t <= since or is_lineage(r.get("subject")):
+            continue
+        who = seat_root(r.get("from_agent")) or None
+        iid = f"away:msg:{r['id']}"
+        out.append(_item("away", f"msg:{r['id']}", section="away",
+                         title=_safe(f"{who}: {_trim(r.get('subject'), 100)}", scan) or f"{who}: (hidden: looked like a secret)",
+                         why=f"message to you · {_ago(now, t)}", stakes=30, urgency=15, at=t, agent=who,
+                         refs={"msg_id": str(r["id"])}, link={"kind": "chat", "id": who, "url": None},
+                         actions=[_open("Open chat", f"/chat/{who}"), _act(iid, "dismiss", "Dismiss")]))
+    return out
+
+
+def _asks(data_dir, now):
+    """{seat root: (epoch, kind)} of his newest ask per seat within ASK_LOOKBACK_S (a message he sent it, or his answer
+    on one of its cards), the ASK_SEATS_MAX newest seats."""
+    out = {}
+    for target, at in last_person_message_at(data_dir).items():
+        t, root = epoch(at), seat_root(target)
+        if t is not None and now - t <= ASK_LOOKBACK_S and (root not in out or t > out[root][0]):
+            out[root] = (t, "message")
+    sql = ("SELECT from_agent, answered_at FROM approval_requests WHERE answered_at IS NOT NULL "
+           "AND answered_by='operator' AND COALESCE(answer_surface,'') != 'agent_cli' "
+           "AND COALESCE(status,'') != 'discarded' AND answered_at > ? ORDER BY answered_at DESC LIMIT 200")
+    for r in _rows(_p(data_dir, ("state", "tasks.db")), sql, (iso(max(now - ASK_LOOKBACK_S - 1, 0)),)):
+        t, root = epoch(r.get("answered_at")), seat_root(r.get("from_agent"))
+        if t is not None and root and now - t <= ASK_LOOKBACK_S and (root not in out or t > out[root][0]):
+            out[root] = (t, "answer")
+    return dict(sorted(out.items(), key=lambda kv: -kv[1][0])[:ASK_SEATS_MAX])
+
+
+def _ask_items(data_dir, agents, now, scan, replies_fn, since):
+    """The answers to his asks that landed since the return opened (`since`; None: not returning, no away items) and
+    the seats still working on one (in_motion, one progress line each from the turn's latest reply)."""
+    rows = {a.get("id"): a for a in agents or [] if isinstance(a, dict)}
+    out = []
+    for seat, (ask_at, kind) in _asks(data_dir, now).items():
+        got = _read_replies(replies_fn, seat, ask_at) if replies_fn is not None else None
+        replies = None if got is None else [r for r in got["replies"] if (epoch(r.get("ts")) or 0) > ask_at]
+        turns = _answering_turns(replies, kind) if replies else None
+        if replies is not None and turns is None:
+            turns = [[r] for r in replies]              # an older API: every reply is its own turn
+        closings = [t[-1] for t in (turns or []) if not is_ack(t[-1].get("text"))]
+        if since is not None:
+            for r in [c for c in closings if (epoch(c.get("ts")) or 0) > since][-REPLY_ITEMS_PER_SEAT:]:
+                t = epoch(r.get("ts"))
+                src = f"reply:{seat}@{int(t)}"
+                out.append(_item("away", src, section="away",
+                                 title=_safe(one_line(r.get("text")), scan) or "(hidden: looked like a secret)",
+                                 why=f"answer to your ask · {_ago(now, t)}", stakes=40, urgency=20, boosts=15,
+                                 at=t, agent=seat, progress={"state": "ready", "line": "answered", "at": iso(t)},
+                                 link={"kind": "chat", "id": seat, "url": None},
+                                 actions=[_open("Open chat", f"/chat/{seat}"), _act(f"away:{src}", "dismiss", "Dismiss")]))
+        row = rows.get(seat) or {}
+        if closings or row.get("state") not in WORKING_STATES:
+            continue                                     # answered, or not working: nothing in motion for him
+        last = (turns or [[None]])[-1][-1] if turns else None
+        line = one_line(last.get("text")) if last else (str(row.get("activity") or "").strip() or "working on it")
+        at = (epoch(last.get("ts")) if last else None) or ask_at
+        src = f"{seat}@{int(ask_at)}"
+        out.append(_item("in_motion", src, title=f"{seat} is working on your ask",
+                         why=f"working on your ask · {_span(now - ask_at)}", stakes=20, urgency=10, boosts=10,
+                         at=at, agent=seat,
+                         progress={"state": "working", "line": _safe(_trim(line, ONE_LINE), scan) or "working on it",
+                                   "at": iso(at)},
+                         link={"kind": "chat", "id": seat, "url": None},
+                         actions=[_open("Open chat", f"/chat/{seat}"), _act(f"in_motion:{src}", "dismiss", "Dismiss")]))
+    return out
+
+
+# -- ordering ---------------------------------------------------------------------------------------------------
+
+def _hard(it):
+    return (it.get("score_parts") or {}).get("rule") in HARD_RULES
+
+
+def _fold_why(members, now, tz):
+    z = _zone(tz)
+    end_of_day = _dt.datetime.fromtimestamp(now, z).replace(hour=23, minute=59, second=59).timestamp()
+    overdue = today = 0
+    for m in members:
+        d = epoch(m.get("due_at"))
+        if d is None:
+            continue
+        if d < now:
+            overdue += 1
+        elif d <= end_of_day:
+            today += 1
+    bits = ([f"{overdue} overdue"] if overdue else []) + ([f"{today} due today"] if today else [])
+    return " · ".join(bits) or f"{len(members)} more"
+
+
+def _fold_people(ranked, now, tz):
+    """v1.3: a person contributes at most PERSON_MAX items; the rest fold into ONE person_more item at the rank of
+    their 3rd-best row. A hard-rule item stands on its own (never folded), though it counts toward the two."""
+    seen, folds, out = {}, {}, []
+    for it in ranked:
+        pid = (it.get("person") or {}).get("id")
+        if not pid or it["type"] in ("backlog", "person_more"):
+            out.append(it)
+            continue
+        seen[pid] = seen.get(pid, 0) + 1
+        if seen[pid] <= PERSON_MAX or _hard(it):
+            out.append(it)
+            continue
+        if pid not in folds:
+            folds[pid] = {"_members": [], "_person": it["person"]}
+            out.append(folds[pid])
+        folds[pid]["_members"].append(it)
+    for i, it in enumerate(out):
+        if "_members" not in it:
+            continue
+        members, person = it["_members"], it["_person"]
+        pid = person["id"]
+        name = person.get("name") or pid
+        fold = _item("person_more", pid, title=f"{name}: +{len(members)} more", why=_fold_why(members, now, tz),
+                     stakes=members[0]["score_parts"]["stakes"], urgency=members[0]["score_parts"]["urgency"],
+                     boosts=members[0]["score_parts"]["boosts"],
+                     person={k: person.get(k) for k in ("id", "name", "relationship")},
+                     actions=[_open("Show all", f"/away/tray/person/{pid}"),
+                              _act(f"person_more:{pid}", "snooze", "Later", until="1h")])
+        fold["score"] = members[0]["score"]
+        fold["more"] = {"total": len(members), "item_ids": [m["id"] for m in members]}
+        fold["new"] = any(m.get("new") for m in members)
+        out[i] = fold
+    return out
+
+
+def _space_types(items):
+    """Max TYPE_RUN_MAX of one type in a row: the best item that would not make a longer run goes next (when every
+    remaining item would, the best one goes anyway)."""
+    out, pool = [], list(items)
+    while pool:
+        run = out[-TYPE_RUN_MAX:]
+        pick = next((it for it in pool if not (len(run) == TYPE_RUN_MAX and all(r["type"] == it["type"] for r in run))),
+                    pool[0])
+        out.append(pick)
+        pool.remove(pick)
+    return out
+
+
+def rank(items, now=None, tz="UTC"):
+    """The served order: the away section on top (present only on a return), then the now section; each best score
+    first (ties by id, so the order is stable), people folded past PERSON_MAX (v1.3), max TYPE_RUN_MAX of one type in
+    a row inside each section, and the backlog item (v1.2) always last at the lowest score."""
+    now = time.time() if now is None else now
+    backlog = [it for it in items if it["type"] == "backlog"][:1]
+    rest = sorted((it for it in items if it["type"] != "backlog"), key=lambda it: (-it["score"], it["id"]))
+    rest = _fold_people([it for it in rest if it["section"] == "away"] + [it for it in rest if it["section"] != "away"],
+                        now, tz)
+    out = _space_types([it for it in rest if it["section"] == "away"]) + \
+        _space_types([it for it in rest if it["section"] != "away"])
+    for b in backlog:
+        b["score"], b["score_parts"] = 0, dict(b.get("score_parts") or {}, rule=None)   # never raised by a hard rule
+    return out + backlog
+
+
+def _public(it):
+    return {k: v for k, v in it.items() if not k.startswith("_")}
+
+
+def _visible(data_dir, agents, pending_cards, *, scan, now, replies_fn, tz, write, min_away, gate_holds,
+             hold_state_fn, extra_items):
+    """(every item not hidden by an act, open return, last look): the tray before scope and ranking."""
+    ret, last = return_window(data_dir, now, min_away, write=write)
+    since = epoch(ret["since"]) if ret else None
+    items = []
+    if since is not None:
+        items += _moved_items(data_dir, since, now, scan)
+    items += _ask_items(data_dir, agents, now, scan, replies_fn, since)
+    items += _card_items(pending_cards, agents, now, scan, tz, gate_holds, hold_state_fn)
+    items += list(extra_items or [])          # step 2: meeting / obligation / backlog items, same shape
+    acts = _tray_read(data_dir, ACTS)
+    ref = since if since is not None else last   # "new": since the return opened, else since the last look
+    out = []
+    for it in items:
+        act = acts.get(it["id"])
+        if _hidden(act, now):
+            continue
+        it["new"] = ref is None or (it.get("_at") is not None and it["_at"] > ref)
+        if isinstance(act, dict) and act.get("action") == "accept_offer" and it.get("progress") is None:
+            it["progress"] = {"state": "in_progress", "line": f"in progress · {it.get('agent') or 'an agent'}",
+                              "at": act.get("at")}
+        out.append(it)
+    return out, ret, last
+
+
+def tray(data_dir, agents, pending_cards, *, scan, now=None, agent=None, replies_fn=None, tz="UTC", write=True,
+         min_away=None, gate_holds=None, hold_state_fn=None, extra_items=None):
+    """The tray object (contract v1): GET /away/tray and GET /away's `tray` key. `agent` (?agent=<seat>): that seat's
+    items plus the urgent global ones (a hard rule); None is Home, fleet-wide. `write` False computes the same list
+    without opening a return (the gateway's fingerprint peek). `replies_fn` is GET /away's chat reader."""
+    now = time.time() if now is None else now
+    items, ret, last = _visible(data_dir, agents, pending_cards, scan=scan, now=now, replies_fn=replies_fn, tz=tz,
+                                write=write, min_away=min_away, gate_holds=gate_holds, hold_state_fn=hold_state_fn,
+                                extra_items=extra_items)
+    scope = seat_root(agent) if agent else None
+    if scope is not None:
+        items = [it for it in items if it.get("agent") == scope or _hard(it)]
+    ranked = rank(items, now, tz)
+    others = [it for it in ranked if it["type"] != "backlog"]
+    count = len(others) if others else len(ranked)     # the backlog counts only when it is all there is
+    hint = "minimized" if count == 0 else ("large" if ret else "small")
+    return {"version": TRAY_VERSION, "now": iso(now), "last_look": None if last is None else iso(last),
+            "returning": ret is not None, "return": None if ret is None else {"id": ret["id"], "since": ret["since"]},
+            "state_hint": hint, "count": count, "scope": {"agent": scope}, "items": [_public(it) for it in ranked]}
+
+
+def person_items(data_dir, agents, pending_cards, person_id, *, scan, now=None, replies_fn=None, tz="UTC",
+                 min_away=None, gate_holds=None, hold_state_fn=None, extra_items=None):
+    """GET /away/tray/person/<id>: that person's full ranked list (folded or not), same Item shape; a read that
+    opens no return."""
+    now = time.time() if now is None else now
+    items, _, _ = _visible(data_dir, agents, pending_cards, scan=scan, now=now, replies_fn=replies_fn, tz=tz,
+                           write=False, min_away=min_away, gate_holds=gate_holds, hold_state_fn=hold_state_fn,
+                           extra_items=extra_items)
+    mine = sorted((it for it in items if (it.get("person") or {}).get("id") == person_id and it["type"] != "backlog"),
+                  key=lambda it: (-it["score"], it["id"]))
+    return [_public(it) for it in mine]
+
+
+def backlog_page(offset=0, limit=5, groups=None):
+    """GET /away/tray/backlog: intake-dev's stale overdue obligations grouped by person, paged by person (v1.2).
+    TODO(step 2): read the groups from intake-dev's register; step 1 serves the empty list."""
+    groups = list(groups or [])
+    return {"total": sum(int(g.get("total") or 0) for g in groups), "people": len(groups),
+            "offset": offset, "limit": limit, "groups": groups[offset:offset + limit]}
+
+
+def fingerprint(t):
+    """What the status stream pushes when the fleet-wide tray changes (the gateway adds changed_at)."""
+    items = t.get("items") or []
+    return {"version": TRAY_VERSION, "top_id": items[0]["id"] if items else None, "count": int(t.get("count") or 0)}
