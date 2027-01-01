@@ -89,3 +89,6 @@ Shorter URLs stay in the text as written. Not guarded yet (follow-up): `approval
 written; its question is still guarded.
 
 A secure form asked again with a different link (a fresh sign-in URL) withdraws the open form and files a new one.
+
+Connect (`link.kind`, the `connect` card, its capability and the episode status route): see
+[connect.md](connect.md). It adds optional link keys and changes nothing above.
