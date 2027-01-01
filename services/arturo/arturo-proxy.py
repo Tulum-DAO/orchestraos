@@ -5095,6 +5095,8 @@ def _resolve_agent_names(tool, args, seats=None):
             out[k] = _spoken_to_seat(v, live) or v    # not running here (maybe on the Mac): this install's style
             continue
         if conf == "ask":
+            if k == "from_agent":
+                continue    # the SENDER is a label (a call off the dashboard is re-signed "arturo"): never a refusal
             return out, (f"NOT RUN: I'm not sure which agent '{v}' means: {', '.join(seat)}. Ask the operator "
                          "which one (say the names naturally).")
         if conf in ("prefix", "fuzzy") and tool == "kill_agent":

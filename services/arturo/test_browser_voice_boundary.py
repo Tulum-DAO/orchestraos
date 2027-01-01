@@ -110,6 +110,21 @@ def test_names_resolve_in_every_tool_that_names_an_agent(P):
     assert P._resolve_agent_names("answer_menu", {"session": "gm", "option": "1"}, seats=SEATS)[0]["session"] == "gm"
 
 
+def test_a_sender_name_that_matches_several_seats_never_refuses_the_message(P):
+    # Call vc_f980737b1b77fbfa (2027-01-01): the voice brain signed agent_message "arturo" / "jarvis"; each prefixes
+    # several seats, so every send came back "NOT RUN: I'm not sure which agent 'arturo' means", the brain retried
+    # round after round, and the caller only heard "Working on it — agent_message is running." The sender is a label
+    # (a call off the dashboard is re-signed "arturo" anyway): it is resolved when sure, never a reason to refuse.
+    seats = SEATS + ["arturo-native", "arturo-context-dev", "jarvis-service", "jarvis-v2-mock"]
+    for sender in ("arturo", "jarvis", "ops a"):
+        a, refusal = P._resolve_agent_names("agent_message", {"from_agent": sender, "to_agent": "pm first project",
+                                                              "subject": "s"}, seats=seats)
+        assert refusal is None and a["from_agent"] == sender and a["to_agent"] == "pm-first-project"
+    _, refusal = P._resolve_agent_names("agent_message", {"from_agent": "gm", "to_agent": "ops a", "subject": "s"},
+                                        seats=seats)
+    assert refusal.startswith("NOT RUN") and "ops-a" in refusal                 # the RECIPIENT is still asked about
+
+
 def test_two_seats_that_sound_alike_are_a_question_not_a_guess(P):
     _, refusal = P._resolve_agent_names("kill_agent", {"session_name": "ops a"}, seats=SEATS)
     assert refusal.startswith("NOT RUN") and "ops-a" in refusal and "ops_a" in refusal and "Ask the operator" in refusal
