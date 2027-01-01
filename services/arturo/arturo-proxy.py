@@ -524,7 +524,9 @@ def _resolve_or_create(non_system, page="", origin="local", conv_id=""):
     # `origin` is stamped on a NEW journal (funnel|local|test) and gates gm injection at finalize.
     # `conv_id` is stamped on the journal (on match-if-missing AND on create) → the exact client↔
     # server keying the finalize merge uses.
-    from services.arturo.call_journal import find_matching_call, _atomic_write
+    from services.arturo.call_journal import find_matching_call, _atomic_write, is_probe_call
+    if is_probe_call(conv_id):
+        return None                  # a tagged test claim is never journaled: no notice, no call card, no /away anchor
     has_assistant = any(m.get("role") == "assistant" and m.get("content") for m in non_system)
     if not has_assistant:
         # Capture hole: when the operator talks over the greeting, Hume's history holds

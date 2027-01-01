@@ -483,3 +483,33 @@ def test_journal_surface_watch_is_relay():
 def test_journal_surface_non_relay_consults_fallback():
     sentinel = {"device": "web", "via": "inference"}
     assert sr.journal_surface(None, lambda: sentinel) is sentinel
+
+
+def test_a_probe_call_never_gets_a_journal(monkeypatch, tmp_path):
+    """2027-01-01: a tagged test claim (conv id test-eltranscript-b-...) got a call journal, so the owner saw a
+    "Voice call ended" notice and a call card for a call he never made, and /away anchored on it. A call whose
+    conversation id is a probe id (test-* / probe-*) is never journaled: nothing downstream can surface it."""
+    monkeypatch.setenv("ARTURO_STREAM_RELAY", "1")
+    mod = _load_proxy()
+    monkeypatch.setattr(mod, "VOICE_CALLS_DIR", tmp_path)
+    monkeypatch.setattr(mod, "ARTURO_STATE", tmp_path)
+    non_system = [{"role": "user", "content": "hey shaw arturo here what do you need"},
+                  {"role": "assistant", "content": "Looks like my own greeting came back."}]
+    try:
+        for probe in ("test-eltranscript-b-20270101T195745Z", "probe-1"):
+            mod._STREAM_RELAY.registry.claim(probe)
+            assert mod._resolve_or_create(non_system, page="voice", origin="funnel", conv_id=probe) is None
+        assert list(tmp_path.glob("*.json")) == []
+        real = mod._resolve_or_create(non_system, page="voice", origin="funnel", conv_id="54E4F94A-7DA5")
+        assert real and (tmp_path / f"{real}.json").exists()                  # a real call still journals
+    finally:
+        mod._STREAM_RELAY.shutdown()
+
+
+def test_a_probe_calls_fallback_miss_row_is_marked_probe(monkeypatch, tmp_path):
+    monkeypatch.setenv(sr.MISSES_ENV, str(tmp_path / "m.jsonl"))
+    sr._record_vendor_miss("test-vendorfallback-1", "openai", "elevenlabs", "OpenAI is out of credit")
+    sr._record_vendor_miss("54E4F94A", "openai", "elevenlabs", "OpenAI is out of credit")
+    rows = [json.loads(x) for x in (tmp_path / "m.jsonl").read_text().splitlines()]
+    assert rows[0].get("probe") is True and "probe" not in rows[1]
+    assert sr.is_probe_call("test-x") and sr.is_probe_call("probe-x") and not sr.is_probe_call("54E4F94A")

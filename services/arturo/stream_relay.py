@@ -346,11 +346,16 @@ MISSES_ENV = "ARTURO_MISSES_FILE"                    # default <ORCHESTRA_DIR>/s
 FALLBACK_SAY_FOR_S = 20.0
 
 
+from services.arturo.call_journal import is_probe_call  # noqa: E402 — a tagged test claim: its miss rows say probe
+
+
 def _record_vendor_miss(cid, chosen, used, why):
     path = Path(os.environ.get(MISSES_ENV) or Path(os.environ.get("ORCHESTRA_DIR") or ORCHESTRA_DIR)
                 / "state" / "arturo-misses.jsonl")
     row = {"ts": time.time(), "call_id": str(cid), "ask": "", "what_ran": [], "outcome": "vendor_fallback",
            "why": f"{chosen} unavailable ({why}); this call used {used}", "fix_owner": None, "filed_by": "relay"}
+    if is_probe_call(cid):
+        row["probe"] = True
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         with open(path, "a") as f:
