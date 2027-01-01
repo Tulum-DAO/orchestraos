@@ -473,10 +473,23 @@ class CliFailed(RuntimeError):
         super().__init__(f"{cli} exited {returncode}: {(output or '').strip()[:300]}")
 
 
-def run_command(spec: CommandSpec, timeout: float) -> str:
+# Every agent CLI Arturo starts runs without the CLI's auto-memory. Started from the service's working directory,
+# the claude CLI otherwise sends that directory's auto-memory index with every prompt (measured ~3.7K tokens), and
+# `--setting-sources ""` does not stop it: it is not Arturo's context, and it changes whenever a note is saved.
+CLI_ENV = {"CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1"}
+
+
+def cli_env(unset=()) -> dict:
+    """This process's environment minus `unset`, plus CLI_ENV: what an agent CLI Arturo starts runs with."""
     env = dict(os.environ)
-    for k in spec.env_unset:
+    for k in unset:
         env.pop(k, None)
+    env.update(CLI_ENV)
+    return env
+
+
+def run_command(spec: CommandSpec, timeout: float) -> str:
+    env = cli_env(spec.env_unset)
     try:
         r = subprocess.run(spec.argv, input=spec.stdin, capture_output=True, text=True,
                            timeout=timeout, env=env, cwd=tempfile.gettempdir())
