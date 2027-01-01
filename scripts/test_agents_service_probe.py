@@ -36,7 +36,8 @@ def G(monkeypatch, tmp_path):
         "grok-bot": {"runtime": "service", "tmux_session": "grok-bot"},                   # no declared probe
         "dev-demo": {"runtime": "claude", "tmux_session": "dev-demo"},                    # an agent seat
     }}))
-    detector = {"second-brain-svc": {"state": "stopped", "activity": "No claude process running"},
+    detector = {"second-brain-svc": {"state": "stopped", "activity": "No claude process running",
+                                     "confidence": "high", "pending_menu": {"kind": "menu"}},
                 "telegram-router": {"state": "stopped", "activity": "No claude process running"},
                 "dev-demo": {"state": "stopped", "activity": "No claude process running"}}
     monkeypatch.setattr(g, "_agent_status", lambda: types.SimpleNamespace(get_agent_status=lambda s: detector[s]))
@@ -56,6 +57,7 @@ def G(monkeypatch, tmp_path):
         raise AssertionError(f"unexpected subprocess {argv}")
     monkeypatch.setattr("subprocess.run", fake_run)
     g._panes = {"telegram-router"}
+    g._real_pane_has_child = g._pane_has_child
     monkeypatch.setattr(g, "_pane_has_child", lambda tmux: tmux in g._panes)
     return g
 
@@ -112,3 +114,41 @@ def test_ss_failing_reads_no_service_up(G):
     r = _rows(G)
     assert r["second-brain-svc"]["state"] == "offline"
     assert r["fable5-serve"]["activity"] == "Service down (port 5174)"
+
+
+def test_the_probe_replaces_the_detector_menu_flag_and_confidence(G):
+    r = _rows(G)["second-brain-svc"]
+    assert "has_pending_menu" not in r and r["confidence"] == "probe"
+    assert _rows(G)["dev-demo"].get("has_pending_menu") is None     # agent rows: detector fields as read
+
+
+def test_the_real_pane_probe_lists_every_window_of_the_exact_session(G, monkeypatch):
+    calls = []
+    monkeypatch.setattr(G, "_tmux", lambda *a, **k: calls.append(a) or types.SimpleNamespace(stdout="111\n222\n"))
+
+    def run(argv, *a, **k):
+        assert argv[:2] == ["pgrep", "-P"], argv
+        calls.append(tuple(argv))
+        return types.SimpleNamespace(stdout="4242\n" if argv[2] == "222" else "")
+    monkeypatch.setattr("subprocess.run", run)
+    assert G._real_pane_has_child("telegram-router") is True
+    assert calls == [("list-panes", "-s", "-t", "=telegram-router:", "-F", "#{pane_pid}"),
+                     ("pgrep", "-P", "111"), ("pgrep", "-P", "222")]
+    monkeypatch.setattr("subprocess.run", lambda argv, *a, **k: types.SimpleNamespace(stdout=""))
+    assert G._real_pane_has_child("telegram-router") is False         # panes, but no child process
+
+
+def test_the_real_pane_probe_reads_down_and_says_why_on_error(G, monkeypatch, capsys):
+    def boom(*a, **k):
+        raise OSError("no tmux")
+    monkeypatch.setattr(G, "_tmux", boom)
+    assert G._real_pane_has_child("telegram-router") is False
+    assert "pane probe telegram-router: OSError" in capsys.readouterr().out
+
+
+def test_an_import_failure_is_printed_once(G, monkeypatch, capsys):
+    monkeypatch.setitem(sys.modules, "scripts.identity_store.status_reconcile", None)
+    _rows(G)
+    _rows(G)
+    assert capsys.readouterr().out.count("service probes skipped") == 1
+    assert _rows(G)["second-brain-svc"]["state"] == "stopped"           # rows stay as the detector read them
