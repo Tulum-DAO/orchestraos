@@ -1,5 +1,6 @@
 """The real cmt-v2 extractor (design §2): argv shape, failure vs. empty, output parsing, shape
 validation. Every test injects a fake `runner`; the real `claude` CLI is never invoked."""
+import os
 import json
 import subprocess
 from types import SimpleNamespace
@@ -246,3 +247,14 @@ def test_default_extractor_delegates_to_run(monkeypatch):
     monkeypatch.setattr(extractor, "run", lambda call, **kw: seen.append(call) or "sentinel")
     call = _call()
     assert extractor.default_extractor(call) == "sentinel" and seen == [call]
+
+
+def test_the_extractor_child_gets_no_tmux_env(monkeypatch):
+    """A manual run from a seat pane must not hand the headless CLI that pane (gm msg_8567ba74)."""
+    monkeypatch.setenv("TMUX", "/tmp/tmux-1/default,1,0")
+    monkeypatch.setenv("TMUX_PANE", "%7")
+    runner = _ok_runner()
+    extractor.run(_call(), runner=runner)
+    _argv, kw = runner.calls[0]
+    assert "env" in kw and not [k for k in kw["env"] if k.startswith("TMUX")]
+    assert kw["env"].get("PATH") == os.environ.get("PATH")
