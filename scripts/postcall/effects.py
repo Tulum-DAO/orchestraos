@@ -101,6 +101,12 @@ def _run(argv, **kw):
     return _subprocess.run(argv, **kw)
 
 
+def headless_env():
+    """The environment for a headless `claude -p` child: no TMUX* keys. A child that inherits TMUX_PANE
+    can write into that pane (it hijacked gm's chat on 12-30, gm msg_92696688)."""
+    return {k: v for k, v in _os.environ.items() if not k.startswith("TMUX")}
+
+
 AUTHOR = "postcall-dev"  # gm ruling msg_92221c61 §9.1; a service identity at rollout
 _MODES = ("shadow", "live")
 # The checkout this file lives in: <repo>/scripts/postcall/effects.py. The CLIs default to its copies.
