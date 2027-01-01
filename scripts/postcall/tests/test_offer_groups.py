@@ -336,6 +336,7 @@ def test_the_grouping_child_gets_no_tools_no_mcp_no_settings_and_no_pane():
     assert flags[flags.index("--tools") + 1] == ""                  # every tool disabled
     assert "--strict-mcp-config" in flags and flags[flags.index("--setting-sources") + 1] == "local"
     assert flags.index("--tools") < flags.index("-p")
+    assert flags == ["--tools", "", "--strict-mcp-config", "--setting-sources", "local", "-p"]   # whole, once
     assert argv[:5] == ["env", "-u", "TMUX", "-u", "TMUX_PANE"]
 
 
