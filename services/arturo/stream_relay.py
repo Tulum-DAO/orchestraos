@@ -16,11 +16,13 @@ Nothing here writes CallJournals — the exactly-one journal per conversation is
 the EL custom-LLM callback path (chat_completions), a locked gm gate criterion.
 """
 import base64
+import hmac
 import json
 import math
 import logging
 import os
 import re
+import secrets
 import threading
 import time
 from pathlib import Path
@@ -235,11 +237,46 @@ def _el_client_data(conversation_id):
     """ARTURO_RELAY_CLM_ID=1: hand ElevenLabs OUR call id at session start. EL's custom-LLM callbacks carry
     no conversation id of their own (see sole_live), so this is what lets each callback name its call: EL
     passes custom_llm_extra_body to the custom LLM as `elevenlabs_extra_body` (the agent must allow the
-    custom_llm_extra_body override). Off by default: nothing new is sent."""
+    custom_llm_extra_body override). The agent is open to any client, so the id travels with a per-call
+    token only this process mints; the proxy believes the id only with it (RelayManager.verify_clm).
+    Off by default: nothing new is sent."""
     if os.environ.get("ARTURO_RELAY_CLM_ID", "0") != "1" or not conversation_id:
         return None
     return {"type": "conversation_initiation_client_data",
-            "custom_llm_extra_body": {"conversation_id": str(conversation_id)}}
+            "custom_llm_extra_body": {"conversation_id": str(conversation_id),
+                                      "call_token": _clm_token(str(conversation_id))}}
+
+
+# One random token per live relay call (our call id -> (token, minted)). Minted when the call's EL socket
+# opens (after the gateway-authenticated first chunk created the call), reused on a reconnect of the same
+# call, dropped when the call ends; a lapsed entry (a call that never ended) goes after the TTL.
+_CLM_TOKENS = {}
+_CLM_LOCK = threading.Lock()
+_CLM_TOKEN_TTL_S = 6 * 3600
+
+
+def _clm_token(conversation_id, now=None):
+    now = time.time() if now is None else now
+    with _CLM_LOCK:
+        for k in [k for k, (_, ts) in _CLM_TOKENS.items() if now - ts > _CLM_TOKEN_TTL_S]:
+            del _CLM_TOKENS[k]
+        entry = _CLM_TOKENS.get(conversation_id)
+        if entry is None:
+            entry = _CLM_TOKENS[conversation_id] = (secrets.token_urlsafe(24), now)
+        return entry[0]
+
+
+def clm_token_ok(conversation_id, token):
+    if not conversation_id or not isinstance(token, str) or not token:
+        return False
+    with _CLM_LOCK:
+        entry = _CLM_TOKENS.get(conversation_id)
+    return entry is not None and hmac.compare_digest(entry[0].encode(), token.encode())
+
+
+def drop_clm_token(conversation_id):
+    with _CLM_LOCK:
+        _CLM_TOKENS.pop(conversation_id, None)
 
 
 def hume_socket_factory(conversation_id, resumed_chat_group_id=None, agent=None):
@@ -2452,6 +2489,15 @@ class RelayManager:
             for el_id in [k for k, v in self._el_map.items() if v == conversation_id]:
                 del self._el_map[el_id]
 
+    def verify_clm(self, conversation_id, token):
+        """A custom-LLM callback's extra-body id is believed only for a LIVE relay call presenting that
+        call's own token (_el_client_data); anything else is not this call."""
+        if not conversation_id:
+            return False
+        with self._lock:
+            live = conversation_id in self._surface
+        return live and not self._tombstoned(conversation_id) and clm_token_ok(conversation_id, token)
+
     def resolve(self, callback_conv_id):
         """Resolve a custom-LLM callback's conversation id to OUR conversation_id: our own id
         passes through (live only); EL's id resolves via the metadata mapping; unknown -> None."""
@@ -2644,6 +2690,7 @@ class RelayManager:
             for el_id in [k for k, v in self._el_map.items() if v == conversation_id]:
                 del self._el_map[el_id]
             self._tombstones[conversation_id] = time.time()   # block late-callback resurrection
+        drop_clm_token(conversation_id)     # an ended call's token never names a call again
         self.buffer.drop(conversation_id)   # downlink hygiene: a reused cid at cursor=0 must
                                             # never replay this dead conversation's events
         self.registry.release(conversation_id)

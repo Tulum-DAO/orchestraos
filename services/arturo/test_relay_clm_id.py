@@ -53,16 +53,41 @@ def _dial(monkeypatch, env):
         monkeypatch.delenv("ARTURO_RELAY_CLM_ID", raising=False)
     else:
         monkeypatch.setenv("ARTURO_RELAY_CLM_ID", env)
-    sr._default_socket_factory("3F5D7981-AAAA-BBBB-CCCC-000000000001")
+    sr._default_socket_factory(CID)
     return captured["ws"].sent
 
 
-def test_flag_on_sends_our_call_id_as_custom_llm_extra_body_first(monkeypatch):
+CID = "3F5D7981-AAAA-BBBB-CCCC-000000000001"
+
+
+def _live_relay(*cids):
+    import threading
+    relay = sr.RelayManager.__new__(sr.RelayManager)
+    relay._lock = threading.Lock()
+    relay._surface = {c: {} for c in cids}
+    relay._el_map = {}
+    relay._tombstones = {}
+    relay.tombstone_ttl_s = 60
+    return relay
+
+
+def test_flag_on_sends_our_call_id_and_its_token_first(monkeypatch):
     sent = _dial(monkeypatch, "1")
     assert len(sent) == 1
     msg = json.loads(sent[0])
-    assert msg == {"type": "conversation_initiation_client_data",
-                   "custom_llm_extra_body": {"conversation_id": "3F5D7981-AAAA-BBBB-CCCC-000000000001"}}
+    assert msg["type"] == "conversation_initiation_client_data"
+    body = msg["custom_llm_extra_body"]
+    assert body["conversation_id"] == CID and len(body["call_token"]) >= 24
+    assert sr.clm_token_ok(CID, body["call_token"])
+    sr.drop_clm_token(CID)
+
+
+def test_a_reconnect_of_the_same_call_reuses_its_token_and_calls_differ(monkeypatch):
+    a = json.loads(_dial(monkeypatch, "1")[0])["custom_llm_extra_body"]["call_token"]
+    b = json.loads(_dial(monkeypatch, "1")[0])["custom_llm_extra_body"]["call_token"]
+    assert a == b and sr._clm_token("other-call") != a
+    sr.drop_clm_token(CID)
+    sr.drop_clm_token("other-call")
 
 
 def test_flag_off_sends_nothing(monkeypatch):
@@ -70,26 +95,80 @@ def test_flag_off_sends_nothing(monkeypatch):
     assert _dial(monkeypatch, "0") == []
 
 
-def test_proxy_reads_the_id_from_elevenlabs_extra_body():
+def test_proxy_believes_the_extra_body_id_only_with_the_live_calls_token():
     mod = _load_proxy()
-    body = {"messages": [], "elevenlabs_extra_body": {"conversation_id": "our-cid-1"}}
-    assert mod._clm_conversation_id(body, {}, {}) == "our-cid-1"
+    relay = _live_relay("our-cid-1")
+    tok = sr._clm_token("our-cid-1")
+    ok = {"elevenlabs_extra_body": {"conversation_id": "our-cid-1", "call_token": tok}}
+    assert mod._clm_conversation_id(ok, {}, {}, verify=relay.verify_clm) == "our-cid-1"
+    # forged: right call id, no token / a wrong token / another call's token
+    other = sr._clm_token("their-cid")
+    for bad_tok in (None, "", "x" * 32, other):
+        forged = {"elevenlabs_extra_body": {"conversation_id": "our-cid-1", "call_token": bad_tok}}
+        assert mod._clm_conversation_id(forged, {}, {}, verify=relay.verify_clm) == ""
+    # no verifier (no relay in this process): never believed
+    assert mod._clm_conversation_id(ok, {}, {}) == ""
+    sr.drop_clm_token("our-cid-1")
+    sr.drop_clm_token("their-cid")
+
+
+def test_a_token_from_an_ended_call_is_refused():
+    mod = _load_proxy()
+    relay = _live_relay("our-cid-2")
+    tok = sr._clm_token("our-cid-2")
+    body = {"elevenlabs_extra_body": {"conversation_id": "our-cid-2", "call_token": tok}}
+    assert mod._clm_conversation_id(body, {}, {}, verify=relay.verify_clm) == "our-cid-2"
+    relay._surface.pop("our-cid-2")                  # the call ended (RelayManager.end drops the token too)
+    sr.drop_clm_token("our-cid-2")
+    assert mod._clm_conversation_id(body, {}, {}, verify=relay.verify_clm) == ""
+    relay._surface["our-cid-2"] = {}                 # even if the id comes back live, the old token is dead
+    assert mod._clm_conversation_id(body, {}, {}, verify=relay.verify_clm) == ""
+
+
+def test_end_drops_the_token_and_the_ended_call_is_refused():
+    """A real RelayManager.end(): the token of the ended call never names a call again (replay refused)."""
+    mod = _load_proxy()
+    m = sr.RelayManager(socket_factory=lambda cid: None)
+    try:
+        with m._lock:
+            m._surface["our-cid-3"] = {}
+        tok = sr._clm_token("our-cid-3")
+        body = {"elevenlabs_extra_body": {"conversation_id": "our-cid-3", "call_token": tok}}
+        assert mod._clm_conversation_id(body, {}, {}, verify=m.verify_clm) == "our-cid-3"
+        m.end("our-cid-3")
+        assert not sr.clm_token_ok("our-cid-3", tok)
+        with m._lock:
+            m._surface["our-cid-3"] = {}                # a reused id is live again: the old token is still dead
+        assert mod._clm_conversation_id(body, {}, {}, verify=m.verify_clm) == ""
+    finally:
+        getattr(m, "shutdown", lambda: None)()
 
 
 def test_a_body_id_still_wins_and_a_bad_extra_body_is_ignored():
     mod = _load_proxy()
+    relay = _live_relay("ours")
     assert mod._clm_conversation_id({"system__conversation_id": "el1",
-                                     "elevenlabs_extra_body": {"conversation_id": "ours"}}, {}, {}) == "el1"
+                                     "elevenlabs_extra_body": {"conversation_id": "ours"}}, {}, {},
+                                    verify=relay.verify_clm) == "el1"
     for bad in ("x", ["a"], {"conversation_id": None}, {"conversation_id": ""}, None):
-        assert mod._clm_conversation_id({"elevenlabs_extra_body": bad}, {}, {}) == ""
+        assert mod._clm_conversation_id({"elevenlabs_extra_body": bad}, {}, {}, verify=relay.verify_clm) == ""
 
 
-def test_the_extra_body_id_resolves_a_live_relay_call_exactly():
+def test_our_id_resolves_a_live_relay_call_exactly():
     """Our own id passes RelayManager.resolve() for a live call: the warm key and the caller record both use it."""
-    relay = sr.RelayManager.__new__(sr.RelayManager)
-    import threading
-    relay._lock = threading.Lock()
-    relay._surface = {"our-cid-1": {}}
-    relay._el_map = {}
+    relay = _live_relay("our-cid-1")
     assert relay.resolve("our-cid-1") == "our-cid-1"
     assert relay.resolve("someone-else") is None
+
+
+def test_a_valid_token_for_a_call_that_is_not_live_is_refused():
+    """The token alone is not enough: the id must be a live relay call in THIS relay (not ended, not tombstoned)."""
+    mod = _load_proxy()
+    relay = _live_relay()                                   # no live calls
+    tok = sr._clm_token("ghost-cid")
+    body = {"elevenlabs_extra_body": {"conversation_id": "ghost-cid", "call_token": tok}}
+    assert mod._clm_conversation_id(body, {}, {}, verify=relay.verify_clm) == ""
+    relay._surface["ghost-cid"] = {}
+    relay._tombstones["ghost-cid"] = __import__("time").time()   # ended moments ago
+    assert mod._clm_conversation_id(body, {}, {}, verify=relay.verify_clm) == ""
+    sr.drop_clm_token("ghost-cid")
