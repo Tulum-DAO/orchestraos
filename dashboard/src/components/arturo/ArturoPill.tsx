@@ -578,7 +578,7 @@ export function ArturoPill() {
                 dimmed, saying why, when a call can't start). Its icons crossfade in place. */}
             <RoundAction className="circle-btn white" callIcon={<AudioLines size={16} />}
               view={roundView({ hasContent: !!arturoComposerText(draft, attachments.length), sending: busy,
-                                call: { inCall, available: handsFreeReady(health), reason: callUnavailableReason(health, handsFreeTitle(handsFreeReady(health), aname), aname) } },
+                                call: { inCall, available: handsFreeReady(health), reason: callUnavailableReason(health, handsFreeTitle(handsFreeReady(health), aname, health?.live_reason), aname) } },
                               { agent: aname })}
               onAction={(mode) => { if (mode === 'send') void send(); else if (mode === 'call' || mode === 'end') void toggleCall(); }} />
           </div>

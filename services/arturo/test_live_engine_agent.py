@@ -211,3 +211,16 @@ def test_the_line_uses_the_provider_title_and_is_empty_without_a_voice():
 
 def test_explicit_instructions_are_left_as_given():
     assert ol.session_start("Only this.", voice="ash")["session"]["instructions"] == "Only this."
+
+
+def test_health_says_live_is_off_when_the_openai_key_is_out_of_credit(monkeypatch, tmp_path):
+    # The key is present but cannot serve: /health says so in plain words, so the dashboard's call button is disabled
+    # with the reason (handsFreeTitle) instead of a call that fails mid-way.
+    mod = _load_proxy(monkeypatch, tmp_path, "openai")
+    vv._default.health_path = tmp_path / "vendor-health.json"
+    vv.record_failure("openai", 429, "insufficient_quota", path=tmp_path / "vendor-health.json")
+    try:
+        j = mod.app.test_client().get("/health").get_json()
+        assert j["live"] is False and j["live_engine"] is None and j["live_reason"] == "OpenAI is out of credit"
+    finally:
+        mod._STREAM_RELAY.shutdown()
