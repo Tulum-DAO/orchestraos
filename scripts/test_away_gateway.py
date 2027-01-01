@@ -23,6 +23,9 @@ def box(tmp_path, monkeypatch):
     tok = tmp_path / "gateway-token"
     tok.write_text(FLEET)
     monkeypatch.setenv("ORCHESTRA_DIR", str(data))
+    # Arm the human_task columns in the fixture: on a dev box a ~/runtime sentinel arms them, on CI nothing does, and
+    # without blocks_what a human task is never "stuck", so every card folded there (the CI red on #1023 r1-r3).
+    monkeypatch.setenv("APPROVAL_DDL_ARMED", "all")
     monkeypatch.setattr(G, "ORCH_DIR", data)
     monkeypatch.setattr(G, "TOKEN_FILE", tok)
     monkeypatch.setitem(G._agents_cache, "data", [{"id": "gm", "state": "working"}])
