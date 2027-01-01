@@ -1269,6 +1269,11 @@ def _card_row(cid, *, agent="dev", created=NOW - 600, kind=None, summary=None, f
             "risk_level": risk, "blocks_what": blocks, "menu": None}
 
 
+def _stuck_row(cid, **kw):
+    """A card an agent is stopped on under the tray's card rule: a human_task that blocks something."""
+    return _card_row(cid, kind="human_task", blocks="the release", **kw)
+
+
 def _done_task(d, tid, at, title="ship the tray", who="dev"):
     con = sqlite3.connect(d / "state" / "tasks.db")
     con.execute("INSERT INTO tasks VALUES (?,?,?,?,?)", (tid, title, "done", who, _iso(at)))
@@ -1353,7 +1358,7 @@ def test_a_peek_computes_the_return_but_never_stores_it(data):
 # -- acts --
 
 def test_dismiss_done_and_less_like_this_hide_an_item_snooze_until_it_ends(data):
-    cards = [_card_row(f"apr_{k}") for k in "abcd"]
+    cards = [_stuck_row(f"apr_{k}") for k in "abcd"]
     agents = [{"id": "dev", "state": "idle"}]
     assert sorted(_ids(_tray(data, agents, cards))) == [f"card:apr_{k}" for k in "abcd"]
     A.record_act(data, "card:apr_a", "dismiss", now=NOW)
@@ -1369,7 +1374,7 @@ def test_dismiss_done_and_less_like_this_hide_an_item_snooze_until_it_ends(data)
 
 def test_accept_offer_keeps_the_item_and_shows_it_in_progress(data):
     A.record_act(data, "card:apr_a", "accept_offer", device="dev1:iPhone", now=NOW)
-    [it] = _tray(data, [{"id": "dev", "state": "idle"}], [_card_row("apr_a")])["items"]
+    [it] = _tray(data, [{"id": "dev", "state": "idle"}], [_stuck_row("apr_a")])["items"]
     assert it["progress"]["state"] == "in_progress" and it["progress"]["line"] == "in progress · dev"
 
 
@@ -1420,24 +1425,194 @@ def test_away_items_come_only_on_a_return_and_only_after_its_since(data):
     assert _ids(_tray(data, now=NOW + 2)) == []                            # not returning: no away section
 
 
-def test_only_blocking_cards_and_near_decide_by_cards_show(data):
-    agents = [{"id": "dev", "state": "idle"}, {"id": "busy", "state": "working"}]
-    soon = "Decide by: 2026-12-31T20:00:00Z · If no answer: nothing happens"
-    later = "Decide by: 2027-01-05T20:00:00Z · If no answer: nothing happens"
-    now = A.epoch("2026-12-31T19:00:00Z")
-    cards = [_card_row("apr_stuck", created=now - 600),                            # dev idle on it: blocking
-             _card_row("apr_busy", agent="busy", created=now - 600),               # its agent works on: not blocking
-             _card_row("apr_soon", agent="busy", created=now - 600, summary=soon),   # decide-by in 60 min
-             _card_row("apr_later", agent="busy", created=now - 600, summary=later),
-             _card_row("apr_task", kind="human_task", created=now - 600),           # blocks nothing
-             _card_row("apr_lineage", question="moved to generation 12", created=now - 600)]
-    t = _tray(data, agents, cards, now=now)
-    assert sorted(_ids(t)) == ["card:apr_soon", "card:apr_stuck"]
+# -- the card rule (gm 12-31): the tray's own predicate, at most 5 cards, the rest in one card_fold item --
+
+C_NOW = A.epoch("2026-12-31T19:00:00Z")
+
+
+def _rules(t):
+    """{card id: admitting rule} of the card items served."""
+    return {it["id"]: it["score_parts"]["rule"] for it in t["items"] if it["type"] == "card"}
+
+
+def _fold(t):
+    got = [it for it in t["items"] if it["type"] == "card_fold"]
+    return got[0] if got else None
+
+
+def _menu_row(cid, bridge=None, origin=None, **kw):
+    menu = {"question": "Go?", "options": [{"n": "1", "label": "Yes"}]}
+    if bridge is not None:
+        menu["bridge"] = bridge
+    return dict(_card_row(cid, kind="menu", **kw), menu=json.dumps(menu), origin=origin)
+
+
+def test_rule_stuck_is_a_prompt_a_waiting_gate_hold_a_blocking_task_or_a_live_menu(data):
+    agents = [{"id": "dev", "state": "idle"}]
+    c = dict(created=C_NOW - 600)
+    stuck = [dict(_card_row("perm:dev:1", **c), menu=json.dumps({"options": [{"n": "1", "label": "Allow"}]})),
+             _menu_row("apr_permmenu", bridge={"permission": True}, **c),
+             _menu_row("apr_gatewait", bridge={"kind": "gate", "hold_id": "h_wait", "permission": True}, **c),
+             _stuck_row("apr_task", **c),
+             _menu_row("apr_live", origin="menu_bridge", **c),
+             _menu_row("apr_headless", bridge={"kind": "headless"}, **c)]
+    not_stuck = [_card_row("apr_plain", **c),                                  # idle seat, but nothing names it
+                 _menu_row("apr_cardmenu", **c),                               # a structured card menu: nobody parked
+                 _menu_row("apr_gateopen", bridge={"kind": "gate", "hold_id": "h_open", "permission": True}, **c),
+                 _card_row("apr_noblock", kind="human_task", **c),
+                 dict(_stuck_row("apr_commit", **c), feature="commitment")]
+    t = _tray(data, agents, stuck + not_stuck, now=C_NOW, gate_holds={"h_wait": "waiting", "h_open": "open"})
+    want = ["perm:dev:1", "apr_permmenu", "apr_gatewait", "apr_task", "apr_live", "apr_headless"]
+    got = _rules(t)
+    assert len(got) == A.CARD_TRAY_MAX and set(got.values()) == {"stuck"}
+    assert set(got) < {f"card:{k}" for k in want}
+    assert _fold(t)["more"]["total"] == len(not_stuck) + 1                    # the sixth stuck card overflows
+    # without the cap's pressure: none of the others is admitted (an idle seat alone admits nothing)
+    t2 = _tray(data, agents, not_stuck, now=C_NOW, gate_holds={"h_open": "open"})
+    assert _rules(t2) == {} and _fold(t2)["more"]["total"] == len(not_stuck)
     by = {it["id"]: it for it in t["items"]}
-    assert by["card:apr_soon"]["due_at"] == "2026-12-31T20:00:00Z" and "decide by · in 1 h" in by["card:apr_soon"]["why"]
-    assert by["card:apr_stuck"]["why"] == "dev is stopped on it · waiting 10 min"
-    assert by["card:apr_stuck"]["actions"][0] == {"id": "open", "label": "Answer", "method": "GET",
-                                                   "path": "/approvals/apr_stuck", "body": None}
+    assert by["card:apr_task"]["why"] == "dev is stopped on it · waiting 10 min"
+    assert by["card:apr_task"]["actions"][0] == {"id": "open", "label": "Answer", "method": "GET",
+                                                 "path": "/approvals/apr_task", "body": None}
+    # attention_items._blocking is unchanged: it still calls the plain approval and the card menu blocking
+    import attention_items as AI
+    ctx = AI.Ctx(person="operator", agent_states={"dev": "idle"})
+    assert AI._blocking(_card_row("apr_plain"), "decision", ctx) and AI._blocking(_menu_row("apr_m"), "decision", ctx)
+
+
+def test_rule_decide_by_is_within_two_hours_or_overdue_less_than_a_day(data):
+    def due(cid, at):
+        return _card_row(cid, agent="busy", created=C_NOW - 90_000, summary=f"Decide by: {A.iso(at)} · If no answer: x")
+    cards = [due("apr_in1h", C_NOW + 3600), due("apr_in3h", C_NOW + 3 * 3600),
+             due("apr_over1h", C_NOW - 3600), due("apr_over25h", C_NOW - 25 * 3600)]
+    t = _tray(data, [{"id": "busy", "state": "working"}], cards, now=C_NOW)
+    assert _rules(t) == {"card:apr_in1h": "decide_by", "card:apr_over1h": "decide_by"}
+    by = {it["id"]: it for it in t["items"]}
+    assert by["card:apr_in1h"]["due_at"] == A.iso(C_NOW + 3600) and "decide by · in 1 h" in by["card:apr_in1h"]["why"]
+    assert by["card:apr_over1h"]["why"] == "overdue 1 h"
+    assert _fold(t)["more"]["total"] == 2
+
+
+def _chat(rows):
+    calls = []
+
+    def fn(agent, start):
+        calls.append((agent, start))
+        mine = rows.get(agent) if isinstance(rows, dict) else rows
+        return {"ok": True, "replies": mine or [], "count": len(mine or []), "partial": False}
+    fn.calls = calls
+    return fn
+
+
+def _reply(text, ago, turn=1, opener="person"):
+    return {"ts": A.iso(C_NOW - ago), "text": text, "turn": turn, "opener": opener}
+
+
+def test_rule_told_you_is_its_id_full_or_short_in_a_reply_to_him_in_the_last_day(data):
+    old = dict(created=C_NOW - 5 * 86400)                                     # any age: he was told
+    cards = [_card_row("apr_aaaaaaaa_00000001", agent="busy", **old), _card_row("apr_bbbbbbbb_00000002", agent="busy", **old),
+             _card_row("apr_cccccccc_00000003", agent="busy", **old), _card_row("apr_dddddddd_00000004", agent="busy", **old),
+             _card_row("apr_eeeeeeee_00000005", agent="busy", **old)]
+    rows = [_reply("Card apr_aaaaaaaa_00000001 is on your phone.", 3600),        # full id, his turn
+            _reply("Answer **apr_bbbbbbbb** when you can.", 7200, turn=2, opener="approval"),   # short id, a card answer
+            _reply("apr_cccccccc is waiting.", 90_000, turn=0),                  # older than a day
+            _reply("Filed apr_dddddddd for gm.", 600, turn=3, opener="agent"),   # a mail turn: not a reply to him
+            _reply("see apr_eeeeeeee0 and apr_eeeeeeee_00000009", 600, turn=4)]   # a longer hex, another card's full id
+    fn = _chat(rows)
+    t = _tray(data, [{"id": "busy", "state": "working"}], cards, now=C_NOW, replies_fn=fn)
+    assert _rules(t) == {"card:apr_aaaaaaaa_00000001": "told_you", "card:apr_bbbbbbbb_00000002": "told_you"}
+    by = {it["id"]: it for it in t["items"]}
+    assert by["card:apr_aaaaaaaa_00000001"]["why"] == "busy told you about it"
+    assert _fold(t)["more"]["total"] == 3
+    # one read per seat, from the hour a day ago: every build of that hour asks the same cache key
+    assert fn.calls == [("busy", (C_NOW - 86400) // 3600 * 3600)]
+    _tray(data, [{"id": "busy", "state": "working"}], cards, now=C_NOW + 1200, replies_fn=fn)
+    assert fn.calls[1] == fn.calls[0]
+    # unreadable replies admit nothing by these rules (and fail nothing)
+    assert _rules(_tray(data, [{"id": "busy", "state": "working"}], cards, now=C_NOW,
+                        replies_fn=lambda a, s: None)) == {}
+
+
+def test_rule_waiting_seat_is_a_young_card_its_idle_seat_named_in_its_last_turn(data):
+    young = dict(created=C_NOW - 3600)
+    cards = [_card_row("apr_11111111_1", agent="idle1", **young),            # idle, last turn names it: in
+             _card_row("apr_22222222_2", agent="busy", **young),             # its seat is working: out
+             _card_row("apr_33333333_3", agent="idle2", **young),            # named only in an earlier turn: out
+             _card_row("apr_44444444_4", agent="idle3", created=C_NOW - 90_000)]   # older than a day: out
+    chats = {"idle1": [_reply("Posted apr_11111111 for gm; waiting on it.", 300, turn=5, opener="agent")],
+             "busy": [_reply("Posted apr_22222222, waiting.", 300, turn=5, opener="agent")],
+             "idle2": [_reply("Posted apr_33333333.", 900, turn=4, opener="agent"),
+                       _reply("Moving on to the next bug.", 300, turn=5, opener="agent")],
+             "idle3": [_reply("Still waiting on apr_44444444.", 300, turn=9, opener="agent")]}
+    agents = [{"id": "idle1", "state": "idle"}, {"id": "busy", "state": "working"},
+              {"id": "idle2", "state": "idle"}, {"id": "idle3", "state": "waiting"}]
+    t = _tray(data, agents, cards, now=C_NOW, replies_fn=_chat(chats))
+    assert _rules(t) == {"card:apr_11111111_1": "waiting_seat"}
+    assert [it["why"] for it in t["items"] if it["type"] == "card"] == ["idle1 is waiting on it · asked 1 h ago"]
+    assert _fold(t)["more"]["total"] == 3
+
+
+def test_at_most_five_cards_ranked_stuck_decide_by_told_you_waiting_seat_then_newest(data):
+    agents = [{"id": "dev", "state": "idle"}]
+    soon = "Decide by: " + A.iso(C_NOW + 1800) + " · If no answer: x"
+    cards = [_card_row("apr_a0000001_1", created=C_NOW - 100),                        # waiting_seat, newest of all
+             _card_row("apr_a0000002_2", created=C_NOW - 200),                        # told_you
+             _card_row("apr_a0000003_3", created=C_NOW - 300),                        # told_you, older
+             _card_row("apr_a0000004_4", created=C_NOW - 400, summary=soon),          # decide_by
+             _card_row("apr_a0000005_5", created=C_NOW - 500, summary=soon),          # decide_by, older
+             _stuck_row("apr_a0000006_6", created=C_NOW - 80_000),                   # stuck, oldest of all
+             _card_row("apr_a0000007_7", created=C_NOW - 700)]                        # no rule
+    rows = [_reply("apr_a0000002 and apr_a0000003 are on your phone.", 600, turn=1),
+            _reply("Posted apr_a0000001, waiting.", 60, turn=2, opener="agent")]
+    t = _tray(data, agents, cards, now=C_NOW, replies_fn=_chat(rows))
+    assert _rules(t) == {"card:apr_a0000006_6": "stuck", "card:apr_a0000004_4": "decide_by",
+                         "card:apr_a0000005_5": "decide_by", "card:apr_a0000002_2": "told_you",
+                         "card:apr_a0000003_3": "told_you"}
+    assert _fold(t)["more"]["total"] == 2                                             # the waiting_seat one and the rest
+    # a dismissed admitted card frees its place for the next by rank, and leaves the fold
+    A.record_act(data, "card:apr_a0000006_6", "dismiss", now=C_NOW)
+    t = _tray(data, agents, cards, now=C_NOW, replies_fn=_chat(rows))
+    assert "card:apr_a0000001_1" in _rules(t) and len(_rules(t)) == 5 and _fold(t)["more"]["total"] == 1
+    # inside one rule, the newest win the places
+    many = [_stuck_row(f"apr_b000000{n}_{n}", created=C_NOW - n * 600) for n in (3, 1, 7, 5, 2, 6, 4)]
+    assert set(_rules(_tray(data, agents, many, now=C_NOW))) == {f"card:apr_b000000{n}_{n}" for n in range(1, 6)}
+    # an agent scope caps that seat's cards and folds only that seat's rest
+    t = _tray(data, agents, cards + [_card_row("apr_other", agent="other")], now=C_NOW, replies_fn=_chat(rows),
+              agent="dev")
+    assert len(_rules(t)) == 5 and _fold(t)["more"]["total"] == 1 and _fold(t)["agent"] == "dev"
+
+
+def test_the_fold_counts_every_other_card_never_a_promise_card_folded_into_obligations(data):
+    soon = "Decide by: " + A.iso(C_NOW + 1800) + " · If no answer: it stays on your list"
+    promise = _card_row("apr_p1", kind="human_task", feature="post_call_promises", summary=soon, blocks="Ana",
+                        evidence={"obligations": ["obl_1"], "call_id": "c1"})
+    plain = [_card_row(f"apr_f{n}", agent="busy", created=C_NOW - n * 60) for n in range(1, 8)]
+    q = dict(_card_row("qnr_1"), kind="questionnaire")
+    lineage = _card_row("apr_lin", question="moved to generation 12")
+    t = _tray(data, [{"id": "busy", "state": "working"}], plain + [promise, q, lineage], now=C_NOW)
+    fold = _fold(t)
+    assert _rules(t) == {} and fold["more"] == {"total": 7} and fold["title"] == "Cards waiting (7)"
+    assert "card:apr_p1" not in _ids(t) and fold["why"] == "busy 7"
+
+
+def test_the_fold_is_last_off_the_badge_and_opens_the_approvals_list(data):
+    agents = [{"id": "dev", "state": "idle"}]
+    cards = [_stuck_row("apr_s1")] + [_card_row(f"apr_w{n}") for n in range(3)]
+    extra = [_it("backlog:obligations", 99), _it("obligation:o1", 1)]
+    t = _tray(data, agents, cards, extra_items=extra, now=C_NOW)
+    assert _ids(t)[-2:] == [A.CARD_FOLD_ID, "backlog:obligations"] and A.CARD_FOLD_ID == "card_fold:waiting"
+    assert t["count"] == 2                                                      # the stuck card and the obligation
+    fold = _fold(t)
+    assert fold["score"] == 0 and fold["score_parts"]["rule"] is None and fold["section"] == "now"
+    assert fold["actions"] == [{"id": "open", "label": "See all", "method": "GET", "path": "/pending-approvals",
+                                "body": None}]
+    assert fold["link"] == {"kind": "url", "id": "approvals", "url": "/pending-approvals"}
+    assert A.fingerprint(t)["count"] == 2
+    # alone, it is what the badge counts; an act cannot hide it (it is not an item a card act names)
+    t = _tray(data, [{"id": "dev", "state": "working"}], [_card_row("apr_w0")], now=C_NOW)
+    assert _ids(t) == [A.CARD_FOLD_ID] and t["count"] == 1
+    present = A.item_ids(data, agents, cards, scan=no_secrets, now=C_NOW, min_away=AWAY)
+    assert A.CARD_FOLD_ID not in present and {f"card:apr_w{n}" for n in range(3)} <= present
 
 
 def test_a_promise_card_with_obligation_ids_is_never_a_card_item(data):
@@ -1542,7 +1717,7 @@ def test_the_backlog_is_always_last_lowest_and_counted_only_alone(data):
     out = A.rank([backlog, _it("card:a", 10)], NOW)
     assert [i["id"] for i in out] == ["card:a", "backlog:obligations"]
     assert out[-1]["score"] == 0 and out[-1]["score_parts"]["rule"] is None
-    t = _tray(data, [{"id": "dev", "state": "idle"}], [_card_row("apr_a")], extra_items=[_it("backlog:obligations", 5)])
+    t = _tray(data, [{"id": "dev", "state": "idle"}], [_stuck_row("apr_a")], extra_items=[_it("backlog:obligations", 5)])
     assert _ids(t) == ["card:apr_a", "backlog:obligations"] and t["count"] == 1
     t = _tray(data, extra_items=[_it("backlog:obligations", 5)])
     assert t["count"] == 1 and t["state_hint"] == "small"
@@ -1577,7 +1752,7 @@ def test_an_agent_scope_keeps_its_items_and_the_urgent_global_ones(data):
 
 
 def test_the_fingerprint_is_the_top_and_the_count(data):
-    t = _tray(data, [{"id": "dev", "state": "idle"}], [_card_row("apr_a")])
+    t = _tray(data, [{"id": "dev", "state": "idle"}], [_stuck_row("apr_a")])
     assert A.fingerprint(t) == {"version": 1, "top_id": "card:apr_a", "count": 1}
     assert A.fingerprint(_tray(data)) == {"version": 1, "top_id": None, "count": 0}
 
@@ -1585,7 +1760,7 @@ def test_the_fingerprint_is_the_top_and_the_count(data):
 def test_every_served_item_has_the_contract_fields_and_nothing_private(data):
     A.record_look(data, "close", now=NOW - 3 * 3600, min_away=AWAY)
     _done_task(data, "t1", NOW - 3600)
-    t = _tray(data, [{"id": "dev", "state": "idle"}], [_card_row("apr_a")])
+    t = _tray(data, [{"id": "dev", "state": "idle"}], [_stuck_row("apr_a")])
     want = {"id", "type", "section", "title", "why", "score", "score_parts", "due_at", "due_source", "person",
             "company", "agent", "progress", "refs", "link", "actions", "new"}
     for it in t["items"]:
@@ -1647,7 +1822,7 @@ def test_old_acts_are_pruned_but_never_while_their_item_is_present(data):
     acts = json.loads((data / "state" / "away-tray-acts.json").read_text())
     assert sorted(acts) == ["card:new", "card:old_here"]
     # a card dismissed 60+ days ago and still pending stays hidden
-    assert _ids(_tray(data, [{"id": "dev", "state": "idle"}], [_card_row("old_here")], now=later)) == []
+    assert _ids(_tray(data, [{"id": "dev", "state": "idle"}], [_stuck_row("old_here")], now=later)) == []
 
 
 def test_the_act_map_is_capped_oldest_gone_first(data, monkeypatch):

@@ -317,10 +317,11 @@ TRAY_READS = [("GET", "/away/tray"), ("GET", "/away/look"), ("POST", "/away/look
 
 
 def _stuck_card(agent="dev", question="Ship the tray?"):
-    """A pending approval whose agent is not working: blocking (attention_items._blocking)."""
+    """A card an agent is stopped on under the tray's card rule: a human_task that blocks something."""
     from scripts.approval_schema import ApprovalStore
     s = ApprovalStore(); s.migrate()
-    return s.create(from_agent=agent, question=question, worker_kind="pane")
+    return s.create(from_agent=agent, question=question, worker_kind="pane", kind="human_task",
+                    blocks_what="the release")
 
 
 def _read_only(box):
@@ -567,7 +568,8 @@ def test_each_sweep_notes_down_episodes_only_when_asked(box, monkeypatch):
 def test_why_lines_past_today_carry_his_zone_label(box):
     from scripts.approval_schema import ApprovalStore
     s = ApprovalStore(); s.migrate()
-    rid = s.create(from_agent="dev", question="Old question?", worker_kind="pane")
+    rid = s.create(from_agent="dev", question="Old question?", worker_kind="pane", kind="human_task",
+                   blocks_what="the release")
     con = __import__("sqlite3").connect(box["data"] / "state" / "tasks.db")
     con.execute("UPDATE approval_requests SET created_at='2020-01-06 15:00:00' WHERE id=?", (rid,))
     con.commit(); con.close()
@@ -619,3 +621,25 @@ def test_a_fold_dismissed_through_the_gateway_sticks_to_each_seat(box, monkeypat
     eps.append({"seat": "a4", "since": AW.iso(now - 30), "until": None})
     (box["data"] / "state" / "away-down.json").write_text(json.dumps({"episodes": eps}))
     assert [i["title"] for i in _call(box, "GET", "/away/tray")[1]["items"]] == ["a4 is down"]
+
+
+def test_a_big_pending_set_serves_at_most_five_card_items_and_one_fold(box, monkeypatch):
+    """gm 12-31: 200+ pending cards from idle seats were 200+ tray items; now at most 5 cards, the rest in ONE
+    card_fold item that the badge does not count while real items exist."""
+    from scripts.approval_schema import ApprovalStore
+    s = ApprovalStore(); s.migrate()
+    monkeypatch.setitem(G._agents_cache, "data", [{"id": f"s{n}", "state": "idle"} for n in range(6)])
+    for n in range(60):
+        s.create(from_agent=f"s{n % 6}", question=f"Plain question {n}?", worker_kind="pane")
+    for n in range(40):
+        s.create(from_agent=f"s{n % 6}", question=f"Card menu {n}?", worker_kind="node", kind="menu",
+                 op_key=f"menu-{n}", menu={"question": "Pick", "options": [{"n": "1", "label": "Yes"}]})
+    for n in range(8):
+        _stuck_card(agent=f"s{n % 6}", question=f"Blocked {n}?")
+    status, t = _call(box, "GET", "/away/tray", token="dev")
+    cards = [i for i in t["items"] if i["type"] == "card"]
+    folds = [i for i in t["items"] if i["type"] == "card_fold"]
+    assert status == 200 and len(cards) == 5 and {c["score_parts"]["rule"] for c in cards} == {"stuck"}
+    assert len(folds) == 1 and folds[0]["id"] == "card_fold:waiting" and t["items"][-1] == folds[0]
+    assert folds[0]["title"] == "Cards waiting (103)" and folds[0]["more"] == {"total": 103}
+    assert t["count"] == 5 and G._tray_fp["fp"]["count"] == 5
