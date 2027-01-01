@@ -50,7 +50,7 @@ def test_tick_captures_all_three_sources(tmp_path):
     n = tailer.tick()
     kinds = {r["kind"] for r in store.events()}
     assert n >= 3
-    assert {"tool_call", "file_mod", "proc"} <= kinds
+    assert {"tool_call", "git", "proc"} <= kinds      # git = the dirty set's baseline event
 
 
 def test_second_tick_is_quiet_when_nothing_changed(tmp_path):

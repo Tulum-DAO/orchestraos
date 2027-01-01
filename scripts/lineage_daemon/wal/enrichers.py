@@ -9,9 +9,18 @@ ProcEnricher: reads the EXISTING state/agent-events/panes/*.json Tier-0 hook
 
 CPU discipline (the operator-standing): these are called on beat cadence (poll >= 5s),
 one cheap subprocess (git) or a small directory scan per sample. Last-sample
-state is held in memory by the long-lived daemon; a daemon restart re-emits the
-current dirty set once (append-only, harmless at capture stage — documented).
+state is held in memory by the long-lived daemon (and in the per-root sidecar when
+the caller passes sample_path).
+
+BASELINE SNAPSHOT: the first sample for a sid (no sidecar baseline for it, or a fresh
+in-memory enricher) does NOT emit one file_mod row per dirty path. It emits ONE `git`
+event, summary "baseline <N> dirty paths <sha12>", integrity = status_digest() of the
+whole set, body_ref "snap:<file>" = a gzip JSON {cwd, status: {path: code}} named by that
+digest (so seats sharing a tree share one file). Measured 2027-01-01: a new sid on the
+shared private tree wrote 32,284 file_mod rows (~13 MB with indexes); 89% of gm.db rows
+were file_mod. Later samples emit per-path deltas exactly as before.
 """
+import gzip
 import hashlib
 import json
 import os
@@ -81,6 +90,73 @@ class TTLRunCache:
         self._d.clear()
 
 
+def status_digest(status):
+    """sha256 of a {path: code} dirty set, order-free: sorted "<code>\0<path>" lines."""
+    lines = sorted(f"{code}\0{path}" for path, code in status.items())
+    return hashlib.sha256("\n".join(lines).encode()).hexdigest()
+
+
+SNAPSHOT_KEEP_S = 14 * 86400   # a baseline map older than this is pruned (nothing reads them today; review r1 M)
+
+
+def prune_snapshots(snap_dir, keep_s=SNAPSHOT_KEEP_S, now=None):
+    """Drop baseline maps (and stray tmp files) not touched for keep_s. Returns the count removed."""
+    now = time.time() if now is None else now
+    n = 0
+    try:
+        entries = list(os.scandir(snap_dir))
+    except OSError:
+        return 0
+    for e in entries:
+        if ".json.gz" not in e.name:
+            continue
+        try:
+            if now - e.stat().st_mtime > keep_s:
+                os.unlink(e.path)
+                n += 1
+        except OSError:
+            pass
+    return n
+
+
+def write_snapshot(snap_dir, cwd, status, digest):
+    """Write the baseline map once per digest (tmp + rename). Returns the path, or None.
+    A map already written is touched, so a digest still in use is never pruned."""
+    path = os.path.join(snap_dir, f"{digest}.json.gz")
+    if os.path.exists(path):
+        try:
+            os.utime(path)
+        except OSError:
+            pass
+        return path
+    tmp = f"{path}.tmp.{os.getpid()}"
+    try:
+        os.makedirs(snap_dir, exist_ok=True)
+        with gzip.GzipFile(tmp, "wb", mtime=0) as fh:
+            fh.write(json.dumps({"cwd": cwd, "status": status},
+                                sort_keys=True).encode())
+        os.replace(tmp, path)
+        prune_snapshots(snap_dir)
+        return path
+    except OSError:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        return None
+
+
+def read_snapshot(body_ref):
+    """The {path: code} map behind a baseline event's body_ref, or None."""
+    if not body_ref or not body_ref.startswith("snap:"):
+        return None
+    try:
+        with gzip.open(body_ref[5:], "rb") as fh:
+            return json.loads(fh.read().decode()).get("status")
+    except (OSError, ValueError, AttributeError):
+        return None
+
+
 class GitEnricher:
     def __init__(self, store, lineage_root, generation, sid, cwd, runtime="claude",
                  run_cache=None, min_interval_s=0.0, clock=None, sample_path=None):
@@ -92,17 +168,23 @@ class GitEnricher:
         self._runtime = runtime
         self._last_status = {}   # path -> status code
         self._last_head = None
+        self._have_baseline = False   # True once this sid's dirty set is recorded
         # Requirement (b) — deltas since the LAST SAMPLE, across constructions. The per-beat
         # ensure-capture caller builds a NEW enricher every pass; with an in-memory-only last
         # sample every pass re-emitted the whole dirty set (11,627 file_mod rows per tick on
         # the shared tree, measured 2026-09-20). `sample_path` is a per-(root) sidecar JSON
         # {sid, head, status} written after each successful sample and loaded here. It is
         # keyed by sid: a rotated seat's live sid gets its own baseline once (the WAL for a
-        # new sid must carry the dirty set it started under), then deltas. None (default,
-        # the long-lived daemon and the mux) keeps the documented in-memory behaviour.
+        # new sid must carry the dirty set it started under, as ONE baseline event), then
+        # deltas. The mux and run_capture pass it; None (WalTailer without one, tests) keeps
+        # the sample in memory, so a fresh instance records one baseline event again.
         self._sample_path = sample_path
         if sample_path:
             self._load_sample()
+        # Baseline maps live beside the sidecar (the wal dir), else beside the store's db.
+        base = os.path.dirname(sample_path) if sample_path else \
+            (os.path.dirname(getattr(store, "path", "") or "") or None)
+        self._snap_dir = os.path.join(base, "gitsnap") if base else None
         # F2 CPU lever 2: minimum wall-clock seconds between git samples. The
         # fleet-observer (telemetryd mux) sets this to 60s so its per-cwd git
         # status (the ~68%-of-a-core cost) runs at durable-audit cadence, not
@@ -129,6 +211,7 @@ class GitEnricher:
                 return
             self._last_status = dict(d["status"])
             self._last_head = d.get("head")
+            self._have_baseline = True
         except (OSError, ValueError, TypeError):
             return
 
@@ -162,7 +245,7 @@ class GitEnricher:
     def _porcelain(self):
         out = self._run_cached("status", "--porcelain", "-z")
         if out is None:
-            return {}
+            return None      # git failed: no sample (an empty set would read as "all clean")
         status = {}
         for entry in out.split("\0"):
             if not entry or len(entry) < 4:
@@ -212,8 +295,25 @@ class GitEnricher:
                          body_ref=f"git:{self._cwd}@{head}", integrity=head)
             self._last_head = head
             n += 1
-        # working-tree changes -> file_mod events (new or changed vs last sample)
         status = self._porcelain()
+        if status is None:
+            return n
+        # First sample for this sid: ONE baseline event for the whole dirty set. It is
+        # recorded (and the sidecar saved) only after the append lands, so a raise
+        # retries the baseline next sample rather than falling through to per-path rows.
+        if not self._have_baseline:
+            if status:
+                digest = status_digest(status)
+                snap = write_snapshot(self._snap_dir, self._cwd, status, digest) \
+                    if self._snap_dir else None
+                self._append("git", f"baseline {len(status)} dirty paths {digest[:12]}",
+                             body_ref=f"snap:{snap}" if snap else None, integrity=digest)
+                n += 1
+            self._have_baseline = True
+            self._last_status = status
+            self._save_sample()
+            return n
+        # working-tree changes -> file_mod events (new or changed vs last sample)
         for path, code in status.items():
             if self._last_status.get(path) == code:
                 continue

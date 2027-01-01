@@ -275,12 +275,12 @@ def test_git_enricher_per_item_no_double_capture_on_midloop_raise():
         repo = os.path.join(tmp, "repo")
         os.mkdir(repo)
         _git(repo, "init")  # no commit -> no HEAD -> no git event to offset counting
+        st = _FlakyStore(os.path.join(tmp, "wal.db"), fail_on=3)  # 3rd file_mod raises
+        en = GitEnricher(st, "l", 1, "sid", repo)
+        en.sample()         # baseline on the clean tree: no event; later paths are deltas
         for name in ("a.txt", "b.txt", "c.txt", "d.txt"):
             with open(os.path.join(repo, name), "w") as fh:
                 fh.write("x")
-
-        st = _FlakyStore(os.path.join(tmp, "wal.db"), fail_on=3)  # 3rd file_mod raises
-        en = GitEnricher(st, "l", 1, "sid", repo)
 
         with pytest.raises(RuntimeError):
             en.sample()

@@ -8,7 +8,10 @@ enricher_proc: consumes the EXISTING state/agent-events/panes/*.json Tier-0 hook
   proc events for the matching seat sid, deduped vs last sample.
 """
 import json
+import os
 import subprocess
+
+import pytest
 
 from lineage_daemon.wal.store import WalStore
 from lineage_daemon.wal.enrichers import GitEnricher, ProcEnricher
@@ -30,9 +33,10 @@ def test_git_enricher_emits_file_mod_for_new_file(tmp_path):
     repo = tmp_path / "repo"
     repo.mkdir()
     _git(repo, "init")
-    (repo / "a.txt").write_text("hello")
     store = _store(tmp_path)
     en = GitEnricher(store, "ios-watch-dev", 6, "sid", str(repo))
+    en.sample()                                      # baseline: a clean tree, no event
+    (repo / "a.txt").write_text("hello")
     n = en.sample()
     mods = [r for r in store.events() if r["kind"] == "file_mod"]
     assert n >= 1
@@ -146,9 +150,9 @@ def test_git_enricher_dedups_git_exec_per_cwd_within_a_tick(tmp_path, monkeypatc
     e1.sample()
     e2.sample()
 
-    # both lineages still captured their own file_mod events (no lost capture)
-    assert any(r["kind"] == "file_mod" for r in s1.events())
-    assert any(r["kind"] == "file_mod" for r in s2.events())
+    # both lineages still captured their own baseline (no lost capture)
+    assert any(r["summary"].startswith("baseline") for r in s1.events())
+    assert any(r["summary"].startswith("baseline") for r in s2.events())
     # but git executed ONCE per distinct (cwd,args) despite two enrichers/cwd:
     # pre-fix the second enricher re-ran every git call (duplicates in `calls`).
     assert len(calls) == len(set(calls)), f"git re-executed for same (cwd,args): {calls}"
@@ -240,7 +244,8 @@ def test_git_enricher_fresh_instance_with_sample_path_emits_only_deltas(tmp_path
     sample = str(tmp_path / "root.gitsample.json")
     en1 = GitEnricher(store, "root", 1, "sidA", str(repo), sample_path=sample)
     n1 = en1.sample()
-    assert n1 >= 2                                   # first sample: the dirty set, once
+    assert n1 == 1                                   # first sample: ONE baseline event
+    assert [r["summary"].split()[:3] for r in store.events()] == [["baseline", "2", "dirty"]]
     # a NEW instance (a new beat pass) over the same seat + sid: nothing changed -> 0
     en2 = GitEnricher(store, "root", 1, "sidA", str(repo), sample_path=sample)
     assert en2.sample() == 0
@@ -262,7 +267,9 @@ def test_git_enricher_sample_path_is_keyed_by_sid_so_a_rotated_seat_re_baselines
     GitEnricher(store, "root", 1, "sidA", str(repo), sample_path=sample).sample()
     # same root, NEW sid (a rotation): the live sid's WAL needs its own baseline, once
     n = GitEnricher(store, "root", 2, "sidB", str(repo), sample_path=sample).sample()
-    assert n >= 1
+    assert n == 1
+    assert [r["sid"] for r in store.events() if r["summary"].startswith("baseline")] == ["sidA", "sidB"]
+    assert not any(r["kind"] == "file_mod" for r in store.events())
     # and a second pass on sidB is quiet
     assert GitEnricher(store, "root", 2, "sidB", str(repo), sample_path=sample).sample() == 0
 
@@ -274,8 +281,8 @@ def test_git_enricher_without_sample_path_is_unchanged_in_memory_behaviour(tmp_p
     (repo / "a.txt").write_text("hello")
     store = _store(tmp_path)
     GitEnricher(store, "root", 1, "sidA", str(repo)).sample()
-    # no sample_path: a fresh instance still re-emits (the documented daemon-restart case)
-    assert GitEnricher(store, "root", 1, "sidA", str(repo)).sample() >= 1
+    # no sample_path: a fresh instance has no baseline, so it records one again (one event)
+    assert GitEnricher(store, "root", 1, "sidA", str(repo)).sample() == 1
 
 
 def test_git_enricher_unreadable_sample_file_is_fail_soft(tmp_path):
@@ -316,7 +323,7 @@ def test_git_enricher_default_clock_is_wall_time_not_zero(tmp_path):
     (repo / "a.txt").write_text("hello")
     store = _store(tmp_path)
     GitEnricher(store, "root", 1, "sidA", str(repo)).sample()
-    rows = [r for r in store.events() if r["kind"] == "file_mod"]
+    rows = [r for r in store.events() if r["kind"] in ("file_mod", "git")]
     assert rows and all(r["ts"] > 1_600_000_000 for r in rows)
 
 
@@ -380,8 +387,8 @@ def test_ttl_cache_runs_git_status_at_most_once_per_ttl_per_cwd_across_ticks(tmp
     _drive(seats, cache, now, ticks=16, step=8.0, start_offsets=[0, 8, 16, 24, 32, 40])  # 0..120 s
     statuses = [a for a in calls if a and a[0] == "status"]
     assert len(statuses) <= 3, f"{len(statuses)} git status in 120 s across 6 seats: {calls}"
-    for st, _ in seats:                      # every seat still captured its own file_mod
-        assert any(r["kind"] == "file_mod" for r in st.events())
+    for st, _ in seats:                      # every seat still captured its own baseline
+        assert any(r["summary"].startswith("baseline") for r in st.events())
 
 
 def test_per_tick_clear_is_the_runaway_this_replaces(tmp_path, monkeypatch):
@@ -430,3 +437,115 @@ def test_multiplexer_shares_one_ttl_cache_across_ticks(tmp_path):
     mux._enricher_run_cache[("cwd", ("status",))] = "fresh"
     mux.tick()
     assert ("cwd", ("status",)) in mux._enricher_run_cache
+
+
+# ---- BASELINE SNAPSHOT (orchestra-builder msg_53ac2acd, gm GO lever b, 2027-01-01): a new sid on the
+# shared private tree wrote its whole dirty set as 32,284 file_mod rows (~13 MB with indexes); file_mod
+# was 89% of gm.db. The first sample for a sid is now ONE `git` event whose body_ref names a gzip map. ----
+
+def _dirty_repo(tmp_path, n):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init")
+    for i in range(n):
+        (repo / f"f{i:04d}.txt").write_text("x")
+    return repo
+
+
+def test_first_sample_is_one_baseline_event_whatever_the_dirty_set_size(tmp_path):
+    from lineage_daemon.wal.enrichers import read_snapshot, status_digest
+    repo = _dirty_repo(tmp_path, 500)
+    store = _store(tmp_path)
+    sample = str(tmp_path / "root.gitsample.json")
+    en = GitEnricher(store, "root", 1, "sidA", str(repo), sample_path=sample)
+    assert en.sample() == 1
+    rows = list(store.events())
+    assert len(rows) == 1 and rows[0]["kind"] == "git"
+    status = en._porcelain()
+    digest = status_digest(status)
+    assert rows[0]["summary"] == f"baseline 500 dirty paths {digest[:12]}"
+    assert rows[0]["integrity"] == digest
+    assert read_snapshot(rows[0]["body_ref"]) == status          # the map behind the ref is whole
+    assert rows[0]["body_ref"] == f"snap:{tmp_path / 'gitsnap' / (digest + '.json.gz')}"
+
+
+def test_baseline_then_per_path_deltas_as_before(tmp_path):
+    repo = _dirty_repo(tmp_path, 3)
+    store = _store(tmp_path)
+    sample = str(tmp_path / "root.gitsample.json")
+    GitEnricher(store, "root", 1, "sidA", str(repo), sample_path=sample).sample()
+    (repo / "new.txt").write_text("y")
+    assert GitEnricher(store, "root", 1, "sidA", str(repo), sample_path=sample).sample() == 1
+    mods = [r["summary"] for r in store.events() if r["kind"] == "file_mod"]
+    assert mods == ["?? new.txt"]
+
+
+def test_two_seats_on_one_tree_share_one_snapshot_file(tmp_path):
+    repo = _dirty_repo(tmp_path, 4)
+    s1, s2 = WalStore(str(tmp_path / "a.db")), WalStore(str(tmp_path / "b.db"))
+    GitEnricher(s1, "ra", 1, "sidA", str(repo), sample_path=str(tmp_path / "ra.gitsample.json")).sample()
+    GitEnricher(s2, "rb", 1, "sidB", str(repo), sample_path=str(tmp_path / "rb.gitsample.json")).sample()
+    (r1,), (r2,) = list(s1.events()), list(s2.events())
+    assert r1["body_ref"] == r2["body_ref"]
+    assert len(os.listdir(tmp_path / "gitsnap")) == 1
+
+
+def test_a_failed_baseline_append_retries_the_baseline_not_per_path_rows(tmp_path):
+    class Flaky(WalStore):
+        fail = True
+        def append(self, **kw):
+            if self.fail:
+                raise RuntimeError("injected")
+            return super().append(**kw)
+    repo = _dirty_repo(tmp_path, 5)
+    store = Flaky(str(tmp_path / "l.db"))
+    sample = str(tmp_path / "root.gitsample.json")
+    en = GitEnricher(store, "root", 1, "sidA", str(repo), sample_path=sample)
+    with pytest.raises(RuntimeError):
+        en.sample()
+    assert not os.path.exists(sample)                 # nothing recorded for the sid
+    store.fail = False
+    assert en.sample() == 1
+    assert [r["kind"] for r in store.events()] == ["git"]
+
+
+def test_a_failed_git_status_records_nothing_so_the_next_pass_is_not_a_flood(tmp_path, monkeypatch):
+    from lineage_daemon.wal import enrichers as E
+    repo = _dirty_repo(tmp_path, 5)
+    store = _store(tmp_path)
+    sample = str(tmp_path / "root.gitsample.json")
+    real = E._run
+    broken = [True]
+    monkeypatch.setattr(E, "_run", lambda cwd, *a: None if broken[0] else real(cwd, *a))
+    assert GitEnricher(store, "root", 1, "sidA", str(repo), sample_path=sample).sample() == 0
+    broken[0] = False
+    assert GitEnricher(store, "root", 1, "sidA", str(repo), sample_path=sample).sample() == 1
+    broken[0] = True                                  # git fails mid-life: the sample must survive
+    assert GitEnricher(store, "root", 1, "sidA", str(repo), sample_path=sample).sample() == 0
+    broken[0] = False
+    assert GitEnricher(store, "root", 1, "sidA", str(repo), sample_path=sample).sample() == 0
+    assert not any(r["kind"] == "file_mod" for r in store.events())
+
+
+def test_readers_ignore_the_baseline_row_as_a_working_set_path(tmp_path):
+    from lineage_daemon.wal.probe import _working_set_from_events
+    from lineage_daemon.wal.continue_capsule import _parse_body_ref
+    repo = _dirty_repo(tmp_path, 3)
+    store = _store(tmp_path)
+    GitEnricher(store, "root", 1, "sidA", str(repo)).sample()
+    rows = list(store.events())
+    assert _working_set_from_events(rows) == []
+    assert _parse_body_ref(rows[0]["body_ref"]) == (None, None)
+
+
+def test_old_snapshots_are_pruned_and_a_reused_one_is_kept(tmp_path):
+    from lineage_daemon.wal.enrichers import prune_snapshots, write_snapshot
+    d = tmp_path / "gitsnap"
+    old = write_snapshot(str(d), "/c", {"a": "??"}, "a" * 64)
+    reused = write_snapshot(str(d), "/c", {"b": "??"}, "b" * 64)
+    past = 1_000_000_000
+    os.utime(old, (past, past))
+    os.utime(reused, (past, past))
+    write_snapshot(str(d), "/c", {"b": "??"}, "b" * 64)          # a baseline reuses this map: touched
+    assert prune_snapshots(str(d)) == 1
+    assert sorted(os.listdir(d)) == ["b" * 64 + ".json.gz"]
