@@ -44,3 +44,23 @@ test('a later reply takes the turn\'s cards: the earlier sent reply is re-sent w
   assert.equal(last.items.find((i: any) => i.uuid === 'p2')?.cards, undefined);
   assert.deepEqual(last.items.find((i: any) => i.uuid === 'p3')?.cards, ['apr_1a2b3c4d_11112222']);
 });
+
+test('a card decided AFTER the reply was sent arrives live: the unchanged log is re-read and the reply re-sent', async () => {
+  const { putDecision } = await import('../lib/cardAttachStore.js');
+  const f = join(dir, 'sid2.jsonl');
+  writeFileSync(f, user('q1', 20, 'what about the top-up') + said('q2', 25, 'The top-up is waiting on you.'));
+  const t = new TranscriptTailer({ agentId: 'gm', resolve: () => ({ path: f, sid: 'sid2' }) });
+  const got: any[] = [];
+  t.subscribe((ev: any) => got.push(ev));
+  assert.equal(got[0].items.find((i: any) => i.uuid === 'q2')?.cards, undefined);
+  t.tick();
+  assert.equal(got.length, 1, 'nothing changed: nothing sent');
+  putDecision(dir, { reply_uuid: 'q2', agent: 'gm', session: 'sid2', reply_ts: T(25), card_id: 'apr_5e5e5e5e_42',
+    reason: 'attach', score: 0.9, model: 'fixture', tokens_in: 1, tokens_out: 1, why: null, decided_at: T(26) });
+  t.tick();
+  const last = got[got.length - 1];
+  assert.equal(got.length, 2);
+  assert.equal(last.type, 'snapshot');
+  assert.deepEqual(last.items.find((i: any) => i.uuid === 'q2')?.cards, ['apr_5e5e5e5e_42']);
+  assert.deepEqual(last.render_items.find((n: any) => n.kind === 'assistant')?.cards, ['apr_5e5e5e5e_42']);
+});

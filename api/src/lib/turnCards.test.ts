@@ -113,3 +113,45 @@ test('the transcript route stamps it on the item and the render node', () => {
   assert.deepEqual(it.cards, ['apr_00000002_2', 'qnr_00000004_4']);
   assert.deepEqual(node.cards, ['apr_00000002_2', 'qnr_00000004_4']);
 });
+
+// ---- card guard v2: the attach store is the second source; a short id names its card ------------------------------
+
+const replyU = (ts: string, uuid: string, text = 'done') => ({ kind: 'text', role: 'assistant', text, ts, uuid });
+
+test('a short id in the reply names that card: no second chip under it', () => {
+  const at = Date.parse('2026-12-31T10:00:01Z');
+  const items = [user('2026-12-31T10:00:00Z'), reply('2026-12-31T10:00:09Z', 'Filed it as apr_0000000c.')];
+  const out = stampCards(items, 'gm', () => [{ id: 'apr_0000000c_77', ms: at }, { id: 'apr_0000000d_78', ms: at + 1 }]);
+  assert.deepEqual(out[1].cards, ['apr_0000000d_78']);
+});
+
+test('the attach store rides on the closing reply: created first, then the attached one, no id twice, cap 5', () => {
+  const at = Date.parse('2026-12-31T10:00:01Z');
+  const created = ['apr_000000e1_1', 'apr_000000e2_2'];
+  const items = [user('2026-12-31T10:00:00Z'), replyU('2026-12-31T10:00:03Z', 'r-mid', 'working'),
+    replyU('2026-12-31T10:00:09Z', 'r-close'), user('2026-12-31T11:00:00Z'), replyU('2026-12-31T11:00:09Z', 'r-2')];
+  const store = new Map([['r-mid', 'apr_000000f1_9'], ['r-2', 'apr_000000e1_1']]);
+  let asked: string[] = [];
+  const out = stampCards(items, 'gm', () => created.map((id, i) => ({ id, ms: at + i })),
+    (uuids) => { asked = uuids; return new Map([...store].filter(([u]) => uuids.includes(u))); });
+  assert.deepEqual(asked.sort(), ['r-2', 'r-close', 'r-mid']);                  // every reply of every turn, one read
+  assert.equal(out[1].cards, undefined);                                        // decided on a mid reply: moves to the closing one
+  assert.deepEqual(out[2].cards, [...created, 'apr_000000f1_9']);
+  assert.deepEqual(out[4].cards, ['apr_000000e1_1']);                           // turn 2: the attached card alone
+  // the cap covers both sources; an attached card already created is not drawn twice
+  const five = Array.from({ length: 5 }, (_, i) => `apr_000000a${i}_${i}`);
+  const capped = stampCards([user('2026-12-31T10:00:00Z'), replyU('2026-12-31T10:00:09Z', 'x')], 'gm',
+    () => five.map((id, i) => ({ id, ms: at + i })), () => new Map([['x', 'apr_000000ff_5']]));
+  assert.deepEqual(capped[1].cards, five);
+  const dup = stampCards([user('2026-12-31T10:00:00Z'), replyU('2026-12-31T10:00:09Z', 'x')], 'gm',
+    () => [{ id: five[0], ms: at }], () => new Map([['x', five[0]]]));
+  assert.deepEqual(dup[1].cards, [five[0]]);
+  // the text names the attached card (full or short): left out
+  const named = stampCards([user('2026-12-31T10:00:00Z'), replyU('2026-12-31T10:00:09Z', 'x', 'see apr_000000ff')], 'gm',
+    () => [], () => new Map([['x', 'apr_000000ff_5']]));
+  assert.equal(named[1].cards, undefined);
+  // an attach reader that throws leaves the created cards
+  const thrown = stampCards([user('2026-12-31T10:00:00Z'), replyU('2026-12-31T10:00:09Z', 'x')], 'gm',
+    () => [{ id: five[0], ms: at }], () => { throw new Error('x'); });
+  assert.deepEqual(thrown[1].cards, [five[0]]);
+});

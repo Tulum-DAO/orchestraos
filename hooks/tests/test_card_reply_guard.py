@@ -1,5 +1,6 @@
-"""card_reply_guard: a final reply that refers to a card must name its full id (the id is what renders the
-answerable chip); a short id is expanded; quiet, machine and off-topic replies pass; the seat can decline once."""
+"""card_reply_guard (card guard v2): the hook NEVER blocks and never prints. A reply v1 would have refused (a card
+reference with no full id, a short id) is logged, with whether v1 would have blocked and what it would have listed;
+quiet, machine and off-topic replies are not even logged. The attach itself is the API's (services/card-attach.ts)."""
 import importlib.util
 import json
 import os
@@ -47,7 +48,12 @@ def _data(tmp_path):
 
 
 def _env(d, tmp_path, seat="planner"):
-    return {"ORCHESTRA_DIR": str(d), "CRG_SEAT": seat, "CRG_STATE_DIR": str(tmp_path / "guard-state")}
+    return {"ORCHESTRA_DIR": str(d), "CRG_SEAT": seat, "CRG_LOG": str(tmp_path / "guard.jsonl")}
+
+
+def _logged(tmp_path):
+    p = tmp_path / "guard.jsonl"
+    return [json.loads(l) for l in p.read_text().splitlines()] if p.exists() else []
 
 
 def _transcript(tmp_path, opener, reply, name="t.jsonl"):
@@ -66,148 +72,139 @@ def _run(tmp_path, reply, opener="what's waiting on me?", seat="planner", **payl
     return m.run(p, env=_env(d, tmp_path, seat))
 
 
-def test_a_card_reference_without_an_id_is_refused_with_the_seats_cards_newest_first(tmp_path):
-    out = _run(tmp_path, 'There\'s an "Install now / Not yet" card on your phone and watch.')
-    assert out and out["decision"] == "block" and "[CARD-ID]" in out["reason"]
-    r = out["reason"]
-    assert MINE in r and MINE_OLD in r and r.index(MINE) < r.index(MINE_OLD)    # own cards, any generation
-    assert OTHER not in r                                                        # another seat's card: not attached
-    assert "apr_77777777_5" not in r                                             # answered cards are not listed
-    assert "approval.py pending --grep" in r                                     # the lookup for another seat's card
-    assert QNR in r and r.index(QNR) < r.index(MINE)                             # questionnaires too, by time
+# Every reply the v1 guard refused, with what v1 listed: (reply, opener, seat, ids v1 put in its reason).
+V1_BLOCKED = [
+    ('There\'s an "Install now / Not yet" card on your phone and watch.', "what's waiting on me?", "planner",
+     [QNR, MINE, MINE_OLD]),
+    ("Its one decision is card **apr_9e9e9e9e**: the cloud bill.", "what's waiting on me?", "planner", [OTHER]),
+    ("I left the card as it is.", "hi", "planner", [MINE]),
+    ("Fill in qnr_5a5a5a5a when you can.", "what's waiting on me?", "planner", [QNR]),
+    ("Your card is still waiting.", "continue, what's on my card?", "planner", [MINE]),
+    ("Pushed ApprovalRow.tsx. Your card is still waiting.", "status?", "planner", [MINE]),
+    ("The approval card asks whether to accept the 12% margin.", "status?", "planner", [MINE]),
+    ("Your card's waiting on your phone.", "status?", "planner", [MINE]),
+]
 
 
-def test_a_full_id_passes(tmp_path):
-    assert _run(tmp_path, f"Your card {MINE} is waiting on your phone.") is None
-    assert _run(tmp_path, f"The card {OTHER} is gm's bill.") is None             # any author's id renders the chip
+def test_no_input_v1_refused_is_blocked_now_each_is_logged(tmp_path):
+    for i, (reply, opener, seat, ids) in enumerate(V1_BLOCKED):
+        case = tmp_path / f"c{i}"
+        case.mkdir()
+        assert _run(case, reply, opener=opener, seat=seat) is None, reply
+        rows = _logged(case)
+        assert len(rows) == 1, reply
+        r = rows[0]
+        assert r["would_block"] is True and r["session"] == "s1" and r["seat"] == seat, reply
+        for cid in ids:
+            assert cid in r["listed"], (reply, cid)
 
 
-def test_a_short_id_is_expanded_to_the_full_one(tmp_path):
-    out = _run(tmp_path, "Its one decision is card **apr_9e9e9e9e**: the cloud bill.")
-    assert out and OTHER in out["reason"] and "SHORT id" in out["reason"]
+def test_v1_listing_rules_still_hold_in_the_log(tmp_path):
+    _run(tmp_path, 'There\'s an "Install now / Not yet" card on your phone and watch.')
+    r = _logged(tmp_path)[0]
+    assert r["listed"].index(QNR) < r["listed"].index(MINE) < r["listed"].index(MINE_OLD)   # newest first
+    assert OTHER not in r["listed"] and "apr_77777777_5" not in r["listed"]   # another seat's / answered: never
+    assert "card on your phone" in r["sentence"]
 
 
-def test_short_and_full_of_the_same_card_pass(tmp_path):
-    assert _run(tmp_path, f"apr_9e9e9e9e (full id {OTHER}) is the bill.") is None
+def test_a_short_id_is_logged_with_its_full_id(tmp_path):
+    _run(tmp_path, "Its one decision is card **apr_9e9e9e9e**: the cloud bill.")
+    r = _logged(tmp_path)[0]
+    assert r["short_ids"] == ["apr_9e9e9e9e"] and r["listed"] == [OTHER]
 
 
-def test_no_card_waiting_means_nothing_to_name(tmp_path):
+def test_not_flagged_is_not_logged(tmp_path):
+    for reply in (f"Your card {MINE} is waiting on your phone.", f"The card {OTHER} is gm's bill.",
+                  f"apr_9e9e9e9e (full id {OTHER}) is the bill.", "Your card is still waiting.\n\n⤷ quiet",
+                  "Your card is still waiting.\n\n⤷ continuing", '[{"agent":"gm","summary":"hold until the card"}]',
+                  "What it finds will come back to you on a card.",
+                  "Nothing on the card has been touched; the copy to the SSD is verified.",
+                  "The payment setup didn't finish, for example a credit card that didn't verify.",
+                  "The status chip wraps so the cards start at different heights.", "The card edge now lines up.",
+                  "Fixed the card chip so it wraps at 390 px.", "Done.\n```\napprove the card\n```",
+                  "Done.\n> tap Approve on the card", "Fixed the card's border radius in ApprovalRow.",
+                  "The approval card now wraps at 390px.", "Added a card to the board for the launch.",
+                  "Tests pass; pushed."):
+        assert _run(tmp_path, reply) is None
+    for opener in ("[MSG from gm | high] (sent 0m ago) review this", "<task-notification>\n<task-id>x</task-id>",
+                   "continue"):
+        assert _run(tmp_path, "Your card is still waiting.", opener=opener) is None
+    assert _logged(tmp_path) == []
+
+
+def test_no_card_waiting_is_logged_as_not_blocking(tmp_path):
     assert _run(tmp_path, "The approval card is retired.", seat="newcomer") is None
+    r = _logged(tmp_path)[0]
+    assert r["would_block"] is False and r["listed"] == []
 
 
-def test_quiet_ack_and_machine_turns_pass(tmp_path):
-    ref = "Your card is still waiting."
-    assert _run(tmp_path, ref + "\n\n⤷ quiet") is None
-    assert _run(tmp_path, ref + "\n\n⤷ continuing") is None
-    assert _run(tmp_path, ref, opener="[MSG from gm | high] (sent 0m ago) review this") is None
-    assert _run(tmp_path, ref, opener="<task-notification>\n<task-id>x</task-id>") is None
-    assert _run(tmp_path, '[{"agent":"gm","summary":"hold until the card is approved"}]') is None
+def test_another_hooks_block_being_answered_is_not_logged(tmp_path):
+    assert _run(tmp_path, "Your card is still waiting.", stop_hook_active=True) is None
+    assert _logged(tmp_path) == []
 
 
-def test_future_cards_other_cards_code_and_quotes_pass(tmp_path):
-    assert _run(tmp_path, "What it finds will come back to you on a card.") is None
-    assert _run(tmp_path, "Nothing on the card has been touched; the copy to the SSD is verified.") is None
-    assert _run(tmp_path, "The payment setup didn't finish, for example a credit card that didn't verify.") is None
-    assert _run(tmp_path, "The status chip wraps so the cards start at different heights.") is None
-    assert _run(tmp_path, "The card edge now lines up with the map.") is None
-    assert _run(tmp_path, "Fixed the card chip so it wraps at 390 px.") is None
-    assert _run(tmp_path, "Done.\n```\napprove the card\n```") is None
-    assert _run(tmp_path, "Done.\n> tap Approve on the card") is None
-
-
-def test_a_declined_block_snoozes_the_session(tmp_path):
+def test_the_deployed_form_prints_nothing_and_exits_0(tmp_path):
     d = _data(tmp_path)
-    m = _mod()
-    env = _env(d, tmp_path)
-    reply = "I left the card as it is."
-    p = {"session_id": "s1", "last_assistant_message": reply, "transcript_path": _transcript(tmp_path, "hi", reply)}
-    assert m.run(p, env=env, now=1000)                                           # blocked once
-    # the CLI writes the block's reason as the next user row: the answering reply's opener is the feedback
-    answer = {"session_id": "s1", "stop_hook_active": True, "last_assistant_message": reply,
-              "transcript_path": _transcript(tmp_path, "Stop hook feedback:\n[CARD-ID] Name the card", reply,
-                                             name="answer.jsonl")}
-    assert m.run(answer, env=env, now=1010) is None                              # re-sent unchanged: meant no card
-    assert m.run(p, env=env, now=1100) is None                                   # snoozed
-    assert m.run(p, env=env, now=1000 + 10 + m.SNOOZE_S + 1)                     # snooze over
-
-
-def test_the_answer_with_the_id_does_not_snooze(tmp_path):
-    d = _data(tmp_path)
-    m = _mod()
-    env = _env(d, tmp_path)
-    reply = "I left the card as it is."
-    p = {"session_id": "s1", "last_assistant_message": reply, "transcript_path": _transcript(tmp_path, "hi", reply)}
-    assert m.run(p, env=env, now=1000)
-    fixed = f"I left the card {MINE} as it is."
-    assert m.run(dict(p, stop_hook_active=True, last_assistant_message=fixed), env=env, now=1010) is None
-    assert m.run(p, env=env, now=1100)                                           # not snoozed: it named the card
-
-
-def test_transcript_fallback_and_fail_open(tmp_path):
-    d = _data(tmp_path)
-    m = _mod()
-    reply = "Your card is still waiting."
-    out = m.run({"session_id": "s1", "transcript_path": _transcript(tmp_path, "status?", reply)},
-                env=_env(d, tmp_path))
-    assert out and MINE in out["reason"]
-    assert m.run({"session_id": "s1", "last_assistant_message": reply},
-                 env={"ORCHESTRA_DIR": str(tmp_path / "nowhere"), "CRG_SEAT": "planner",
-                      "CRG_STATE_DIR": str(tmp_path / "gs")}) is None
-
-
-def test_the_deployed_form_prints_the_block_json(tmp_path):
-    d = _data(tmp_path)
-    reply = "Your card is still waiting."
-    payload = {"session_id": "s9", "last_assistant_message": reply,
-               "transcript_path": _transcript(tmp_path, "status?", reply)}
     env = {k: v for k, v in os.environ.items() if k not in ("TMUX", "TMUX_PANE")}
     env.update(_env(d, tmp_path))
-    r = subprocess.run([sys.executable, str(ENTRY)], input=json.dumps(payload), capture_output=True, text=True,
-                       env=env, timeout=30)
-    assert r.returncode == 0
-    out = json.loads(r.stdout)
-    assert out["decision"] == "block" and MINE in out["reason"]
+    for i, (reply, opener, _seat, _ids) in enumerate(V1_BLOCKED):
+        payload = {"session_id": f"s{i}", "last_assistant_message": reply,
+                   "transcript_path": _transcript(tmp_path, opener, reply, name=f"t{i}.jsonl")}
+        r = subprocess.run([sys.executable, str(ENTRY)], input=json.dumps(payload), capture_output=True, text=True,
+                           env=env, timeout=30)
+        assert r.returncode == 0 and r.stdout == "" and r.stderr == "", reply
+    assert len(_logged(tmp_path)) == len(V1_BLOCKED)
 
 
-def test_short_questionnaire_id_is_expanded(tmp_path):
-    out = _run(tmp_path, "Fill in qnr_5a5a5a5a when you can.")
-    assert out and QNR in out["reason"]
-
-
-def test_ui_work_on_the_card_passes(tmp_path):
-    assert _run(tmp_path, "Fixed the card's border radius in ApprovalRow.") is None
-    assert _run(tmp_path, "The approval card now wraps at 390px.") is None
-    assert _run(tmp_path, "Added a card to the board for the launch.") is None
-
-
-def test_a_human_prompt_starting_with_continue_is_not_exempt(tmp_path):
-    assert _run(tmp_path, "Your card is still waiting.", opener="continue, what's on my card?")
-    assert _run(tmp_path, "Your card is still waiting.", opener="continue") is None   # the ack marker's injection
-
-
-def test_another_hooks_block_after_a_fixed_reply_does_not_snooze(tmp_path):
+def test_no_code_path_returns_or_prints_a_block(tmp_path, monkeypatch, capsys):
+    """Every branch, every failure: run() is None and main() prints nothing (the DB gone, a bad registry, a throw)."""
     d = _data(tmp_path)
     m = _mod()
+    (d / "registry.json").write_text(json.dumps({"agents": ["planner"]}))
     env = _env(d, tmp_path)
-    reply = "I left the card as it is."
-    p = {"session_id": "s1", "last_assistant_message": reply, "transcript_path": _transcript(tmp_path, "hi", reply)}
-    assert m.run(p, env=env, now=1000)
-    fixed = f"I left the card {MINE} as it is."
-    assert m.run(dict(p, stop_hook_active=True, last_assistant_message=fixed), env=env, now=1010) is None
-    # the mail digest blocks the next stop; its answer names no card id
-    assert m.run(dict(p, stop_hook_active=True, last_assistant_message="Mail read."), env=env, now=1020) is None
-    assert m.run(p, env=env, now=1100)                                           # still guarded, not snoozed
+    for reply, opener, _seat, _ids in V1_BLOCKED:
+        p = {"session_id": "s1", "last_assistant_message": reply, "transcript_path": _transcript(tmp_path, opener, reply)}
+        assert m.run(p, env=env) is None
+        assert m.run({"session_id": "s1", "transcript_path": p["transcript_path"]}, env=env) is None   # transcript read
+        assert m.run(p, env={"ORCHESTRA_DIR": str(tmp_path / "nowhere"), "CRG_SEAT": "planner",
+                             "CRG_LOG": str(tmp_path / "x.jsonl")}) is None
+        monkeypatch.setattr(m, "_would_block", lambda *a: (_ for _ in ()).throw(RuntimeError("boom")))
+        assert m.run(p, env=env) is None
+        monkeypatch.undo()
+        monkeypatch.setattr(sys, "stdin", __import__("io").StringIO(json.dumps(p)))
+        monkeypatch.setenv("ORCHESTRA_DIR", str(d))
+        monkeypatch.setenv("CRG_SEAT", "planner")
+        monkeypatch.setenv("CRG_LOG", str(tmp_path / "main.jsonl"))
+        assert m.main() == 0
+        monkeypatch.undo()
+    out = capsys.readouterr()
+    assert out.out == ""
+    src = ENTRY.read_text()
+    assert '"block"' not in src and "'block'" not in src        # no block decision anywhere in the hook
 
 
 def test_the_seat_resolves_through_the_registry(tmp_path):
     d = _data(tmp_path)
     (d / "registry.json").write_text(json.dumps({"agents": {
         "planner": {"tmux_session": "plan-pane", "lineage_root": "planner"}}}))
-    m = _mod()
     reply = "Your card is still waiting."
-    out = m.run({"session_id": "s1", "last_assistant_message": reply,
-                 "transcript_path": _transcript(tmp_path, "status?", reply)}, env=_env(d, tmp_path, seat="plan-pane"))
-    assert out and MINE in out["reason"]
+    assert _mod().run({"session_id": "s1", "last_assistant_message": reply,
+                       "transcript_path": _transcript(tmp_path, "status?", reply)},
+                      env=_env(d, tmp_path, seat="plan-pane")) is None
+    assert MINE in _logged(tmp_path)[0]["listed"]
+
+
+def test_a_predecessor_under_another_name_counts_as_the_seat(tmp_path):
+    d = _data(tmp_path)
+    c = sqlite3.connect(d / "state" / "tasks.db")
+    c.execute("INSERT INTO approval_requests VALUES (?,?,?,?,?)",
+              ("apr_dddddddd_7", "dev17", "Old dev card", "pending", "2026-12-31T13:00:00Z"))
+    c.commit(); c.close()
+    (d / "registry.json").write_text(json.dumps({"agents": {"dev17": {"succeeded_by": "dev18"}, "dev18": {}}}))
+    assert _mod().run({"session_id": "s1", "last_assistant_message": "Your card is still waiting.",
+                       "transcript_path": _transcript(tmp_path, "status?", "x")},
+                      env=_env(d, tmp_path, seat="dev18")) is None
+    assert "apr_dddddddd_7" in _logged(tmp_path)[0]["listed"]
 
 
 def test_no_card_reference_never_reads_the_transcript(tmp_path):
@@ -219,56 +216,3 @@ def test_no_card_reference_never_reads_the_transcript(tmp_path):
     assert m.run({"session_id": "s1", "last_assistant_message": "Tests pass; pushed.",
                   "transcript_path": "/nonexistent"}, env=_env(d, tmp_path)) is None
     assert calls == []
-
-
-def test_a_ui_word_elsewhere_in_the_reply_does_not_hide_a_card(tmp_path):
-    assert _run(tmp_path, "Pushed ApprovalRow.tsx. Your card is still waiting.")
-    assert _run(tmp_path, "The approval card asks whether to accept the 12% margin.")
-    assert _run(tmp_path, "Your card's waiting on your phone.")
-
-
-def test_an_empty_answer_to_the_block_settles_it(tmp_path):
-    d = _data(tmp_path)
-    m = _mod()
-    env = _env(d, tmp_path)
-    reply = "I left the card as it is."
-    p = {"session_id": "s1", "last_assistant_message": reply, "transcript_path": _transcript(tmp_path, "hi", reply)}
-    assert m.run(p, env=env, now=1000)
-    assert m.run(dict(p, stop_hook_active=True, last_assistant_message=""), env=env, now=1010) is None
-    assert m.run(dict(p, last_assistant_message="Tests pass."), env=env, now=1020) is None     # ordinary turn
-    assert m.run(dict(p, stop_hook_active=True, last_assistant_message="Mail read."), env=env, now=1030) is None
-    assert m.run(p, env=env, now=1100)                                           # not snoozed
-
-
-def test_a_malformed_registry_keeps_the_guard_on(tmp_path):
-    d = _data(tmp_path)
-    (d / "registry.json").write_text(json.dumps({"agents": ["planner"]}))
-    assert _mod().run({"session_id": "s1", "last_assistant_message": "Your card is still waiting.",
-                       "transcript_path": _transcript(tmp_path, "status?", "x")}, env=_env(d, tmp_path))
-    (d / "registry.json").write_text(json.dumps({"agents": {"planner": {"succeeded_by": ["x"]}, "y": 3}}))
-    assert _mod().run({"session_id": "s2", "last_assistant_message": "Your card is still waiting.",
-                       "transcript_path": _transcript(tmp_path, "status?", "x")}, env=_env(d, tmp_path))
-
-
-def test_a_predecessor_under_another_name_counts_as_the_seat(tmp_path):
-    d = _data(tmp_path)
-    c = sqlite3.connect(d / "state" / "tasks.db")
-    c.execute("INSERT INTO approval_requests VALUES (?,?,?,?,?)",
-              ("apr_dddddddd_7", "dev17", "Old dev card", "pending", "2026-12-31T13:00:00Z"))
-    c.commit(); c.close()
-    (d / "registry.json").write_text(json.dumps({"agents": {"dev17": {"succeeded_by": "dev18"}, "dev18": {}}}))
-    out = _mod().run({"session_id": "s1", "last_assistant_message": "Your card is still waiting.",
-                      "transcript_path": _transcript(tmp_path, "status?", "x")}, env=_env(d, tmp_path, seat="dev18"))
-    assert out and "apr_dddddddd_7" in out["reason"]
-
-
-def test_an_interrupted_block_is_settled_by_the_next_ordinary_turn(tmp_path):
-    d = _data(tmp_path)
-    m = _mod()
-    env = _env(d, tmp_path)
-    reply = "I left the card as it is."
-    p = {"session_id": "s1", "last_assistant_message": reply, "transcript_path": _transcript(tmp_path, "hi", reply)}
-    assert m.run(p, env=env, now=1000)                       # blocked; the operator interrupts, no answer runs
-    assert m.run(dict(p, last_assistant_message="Tests pass."), env=env, now=1020) is None
-    assert m.run(dict(p, stop_hook_active=True, last_assistant_message="Mail read."), env=env, now=1030) is None
-    assert m.run(p, env=env, now=1100)                       # the mail digest's block did not snooze the guard

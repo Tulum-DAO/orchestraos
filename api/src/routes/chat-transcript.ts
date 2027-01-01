@@ -39,6 +39,7 @@ import { paneInfo, forgetPane, childPids, procArgv, liveGeminiSid } from '../lib
 import { transcriptMarkdown, DEFAULT_LAST_TURNS } from '../lib/transcriptMarkdown.js';
 import { getRegistry } from '../services/state-reader.js';
 import { stampCards, defaultCardsFor } from '../lib/turnCards.js';
+import { defaultAttachedFor, attachVersion } from '../lib/cardAttachStore.js';
 import { isJsonBody } from '../lib/mailSenders.js';
 import { principal } from '../lib/principal.js';
 import { readGatewayToken } from '../lib/gateway-token.js';
@@ -56,6 +57,7 @@ router.param('id', agentScopeParam);
 const HOME = process.env.HOME || homedir();
 const ORCH_DIR = dataDir();
 const CARDS_FOR = defaultCardsFor(ORCH_DIR);   // cards created this turn (lib/turnCards.ts)
+const ATTACHED_FOR = defaultAttachedFor(ORCH_DIR);   // the card a reply is about (services/card-attach.ts, card guard v2)
 const reactedRefs = storeReactedRefs(ORCH_DIR);
 const CLAUDE_PROJECTS = join(HOME, '.claude', 'projects');
 const GEMINI_BRAIN = join(HOME, '.gemini', 'antigravity-cli', 'brain');
@@ -3305,8 +3307,9 @@ function finishWindow(windowed: any[], agentId: string, includeQueued: boolean,
     windowed = mergeInterruptedTurns(windowed, readInterruptedTurns(agentId));
   }
   windowed = stampImages(tagSynthetics(settleIngestedQueuedCommands(windowed)), agentId);
-  // Cards the seat posted during a turn ride on that turn's closing reply (lib/turnCards.ts). Fail-open.
-  windowed = stampCards(windowed, agentId, CARDS_FOR);
+  // Cards the seat posted during a turn ride on that turn's closing reply (lib/turnCards.ts), and the card the reply is
+  // about, decided once by services/card-attach.ts (its stored decision, never decided here). Fail-open.
+  windowed = stampCards(windowed, agentId, CARDS_FOR, ATTACHED_FOR);
   // reply_to (reply threads P1): the operator's message whose words are a recorded send carries the uuid and excerpt
   // of the message it answered (lib/reply-to-store.ts). The SSE tailer stamps its own items the same way. Fail-open.
   windowed = stampReplyTo(windowed, agentId);
@@ -3494,7 +3497,7 @@ function callsSigNow(dir: string): string {
 
 /** Everything the first page is made of, as one string: the log's identity and bytes, the
  *  lineage store, the seat's queued rows, its cut turns and warm-up mark, its settings, the
- *  compaction store and its call journals. The kept page (services/transcript-first-page-cache.ts)
+ *  compaction store and its call journals, the card attach decisions of its session. The kept page (services/transcript-first-page-cache.ts)
  *  is served while this is the string it was built under. Not covered: a referenced image
  *  appearing on disk later (its id is stable; it shows with the next change). */
 function firstPageValidity(agentId: string, sid: string | null, current: string): string {
@@ -3511,6 +3514,7 @@ function firstPageValidity(agentId: string, sid: string | null, current: string)
     fileSig(join(dir, 'registry.json')),          // whose mail is drawn (lib/mailSenders.ts)
     fileSig(store), fileSig(`${store}-wal`),
     callsSig(callsDir(dir)), fileSig(join(dir, 'state', 'voice-call-handoffs.json')), fileSig(join(dir, 'state', 'voice-call-ratings.json')),
+    `attach:${attachVersion(sid)}`,               // a card decided for one of its replies (services/card-attach.ts)
   ].join('|');
 }
 
