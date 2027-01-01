@@ -496,7 +496,7 @@ def test_a_probe_call_never_gets_a_journal(monkeypatch, tmp_path):
     non_system = [{"role": "user", "content": "hey shaw arturo here what do you need"},
                   {"role": "assistant", "content": "Looks like my own greeting came back."}]
     try:
-        for probe in ("test-eltranscript-b-20270101T195745Z", "probe-1"):
+        for probe in ("test-eltranscript-b-example", "probe-1"):
             mod._STREAM_RELAY.registry.claim(probe)
             assert mod._resolve_or_create(non_system, page="voice", origin="funnel", conv_id=probe) is None
         assert list(tmp_path.glob("*.json")) == []
