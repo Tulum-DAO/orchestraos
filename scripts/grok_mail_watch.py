@@ -191,50 +191,51 @@ def composer_text(capture: str):
 
 
 PLACEHOLDERS = {"Build anything"}
-_GRAY = re.compile(r"\x1b\[38;5;(\d+)m")
 _SGR_PARAMS = re.compile(r"\x1b\[([0-9;]*)m")
 
 
-def _head_before_text(rest: str) -> str:
-    """The raw prefix of ``rest`` before its first visible character: SGR sequences, spaces and
-    the box border only. (A text that starts with '[' must not be found inside an ESC[ sequence.)"""
-    i = 0
-    while i < len(rest):
-        m = _SGR.match(rest, i)
-        if m:
-            i = m.end()
-        elif rest[i] in (" ", BORDER):
-            i += 1
-        else:
-            break
-    return rest[:i]
-
-
-def _sgr_dim(dim: bool, params: str) -> bool:
-    """The dim (faint) state after one SGR sequence with these params. 38/48/58 colour arguments
-    are skipped, so a colour 2 (ESC[38;5;2m) is not read as dim; 0, empty and 22 end dim."""
+def _sgr_apply(st: dict, params: str) -> None:
+    """Update ``st`` (dim, italic, gray) for one SGR sequence. gray = a 256-colour foreground 232-243 (the boxed
+    TUI's hint); any other foreground (30-37, 90-97, 38;5;n, 38;2;r;g;b) or 39 ends it. 48/58 arguments are
+    skipped, so a colour number is never read as an attribute; 0 and an empty ESC[m reset everything."""
     ps = params.split(";") if params else ["0"]
     i = 0
     while i < len(ps):
         p = ps[i] or "0"
-        if p in ("38", "48", "58"):
+        if p == "38":
+            if i + 2 < len(ps) and ps[i + 1] == "5" and ps[i + 2].isdigit():
+                st["gray"] = 232 <= int(ps[i + 2]) <= 243
+                i += 3
+            else:
+                st["gray"] = False
+                i += 5 if i + 1 < len(ps) and ps[i + 1] == "2" else len(ps)
+            continue
+        if p in ("48", "58"):
             i += 3 if i + 1 < len(ps) and ps[i + 1] == "5" else 5
             continue
-        if p in ("0", "22"):
-            dim = False
+        if p == "0":
+            st.update(dim=False, italic=False, gray=False)
         elif p == "2":
-            dim = True
+            st["dim"] = True
+        elif p == "22":
+            st["dim"] = False
+        elif p == "3":
+            st["italic"] = True
+        elif p == "23":
+            st["italic"] = False
+        elif p == "39" or p.isdigit() and (30 <= int(p) <= 37 or 90 <= int(p) <= 97):
+            st["gray"] = False
         i += 1
-    return dim
 
 
-def _all_text_dim(before: str, rest: str) -> bool:
-    """True when every visible character of ``rest`` (the composer after the glyph) is drawn dim,
-    with the SGR state carried from ``before`` (the line up to the glyph). Grok --minimal draws its
-    suggestion ghost (a predicted next prompt) dim italic, ESC[2;3m; a person's draft is plain, and
-    one plain character anywhere (a draft after a dim chip) means typed. Any escape that is not a
-    plain SGR fails closed (not the ghost): an unread reset must never make a draft look empty."""
-    dim, seen = False, False
+def _all_text_faint(before: str, rest: str) -> bool:
+    """True when every visible character of ``rest`` (the composer after the glyph) is hint-styled, with the SGR
+    state carried from ``before`` (the line up to the glyph). Hint-styled = dim AND italic (Grok --minimal's
+    suggestion ghost, a predicted next prompt, is ESC[2;3m) or the boxed TUI's gray (256-colour 232-243). A
+    person's draft is plain: one plain character anywhere (a draft after a dim or gray chip) means typed, and so
+    does any escape that is not a plain SGR (fail closed: an unread reset must never make a draft look empty)."""
+    st = {"dim": False, "italic": False, "gray": False}
+    seen = False
     for part, is_rest in ((before, False), (rest, True)):
         i = 0
         while i < len(part):
@@ -242,11 +243,11 @@ def _all_text_dim(before: str, rest: str) -> bool:
                 m = _SGR_PARAMS.match(part, i)
                 if not m:
                     return False
-                dim = _sgr_dim(dim, m.group(1))
+                _sgr_apply(st, m.group(1))
                 i = m.end()
                 continue
             if is_rest and part[i] not in (" ", BORDER):
-                if not dim:
+                if not (st["dim"] and st["italic"] or st["gray"]):
                     return False
                 seen = True
             i += 1
@@ -268,13 +269,9 @@ def composer_is_placeholder(session: str) -> bool:
         return True
     if plain in PLACEHOLDERS:
         return True
-    # placeholder text is drawn in dim gray (256-color 232-243) right before it starts
-    head = _head_before_text(rest)
-    grays = _GRAY.findall(head)
-    if grays and 232 <= int(grays[-1]) <= 243:
-        return True
-    # --minimal: the suggestion ghost is drawn all dim; Enter on it submits nothing (#1028)
-    return _all_text_dim(all_lines[i].split(PROMPT, 1)[0], rest)
+    # a hint is drawn whole in gray (boxed TUI) or dim italic (the --minimal suggestion ghost, on which Enter
+    # submits nothing: #1028); one plain character means a person typed
+    return _all_text_faint(all_lines[i].split(PROMPT, 1)[0], rest)
 
 def pane_blocker(session: str, client_quiet: float):
     """None when the pane is safe to type into, else a short reason."""

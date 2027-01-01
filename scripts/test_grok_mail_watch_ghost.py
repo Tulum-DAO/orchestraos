@@ -44,23 +44,29 @@ def _fake_tmux(monkeypatch, ansi: str, clients: str = ""):
 @pytest.mark.parametrize("line,want", [
     (GHOST, True),                                                    # the ghost: dim italic
     (TYPED, False),                                                   # a person's draft: plain
-    ("\x1b[0m❯ \x1b[2m[fleet-mail] dim only", True),              # dim without italic
+    ("\x1b[0m❯ \x1b[2m[a dim chip alone", False),                  # dim without italic is not the ghost (r2)
     ("\x1b[0m❯ \x1b[3m[an italic word someone typed", False),     # italic alone is not the ghost
-    ("\x1b[0m❯ \x1b[38;5;2mgreen typed text", False),             # colour 2 is not SGR 2
-    ("\x1b[0m❯ \x1b[38;2;2;2;2mtruecolour typed text", False),    # 38;2;r;g;b args are skipped
-    ("\x1b[0m❯ \x1b[2m\x1b[22mdim switched off", False),          # 22 ends dim
-    ("\x1b[0m❯ \x1b[2m\x1b[0mreset after dim", False),            # 0 ends dim
-    ("\x1b[0m❯ \x1b[2;3m\x1b[mbare reset after dim", False),      # ESC[m is a reset
-    ("\x1b[0m❯ \x1b[38;5;240mSome gray hint", True),              # the old 256-gray rule stands
-    ("\x1b[0m❯ \x1b[38;5;240m[a gray hint with a bracket", True), # its prefix is not cut at ESC[
+    ("\x1b[0m❯ \x1b[38;5;2;3mgreen italic typed", False),         # colour 2 is not SGR 2
+    ("\x1b[0m❯ \x1b[38;2;2;3;2mtruecolour typed text", False),    # 38;2;r;g;b args are skipped
+    ("\x1b[0m❯ \x1b[2;3m\x1b[22mdim switched off", False),        # 22 ends dim
+    ("\x1b[0m❯ \x1b[2;3m\x1b[23mitalic switched off", False),     # 23 ends italic
+    ("\x1b[0m❯ \x1b[2;3m\x1b[0mreset after the ghost style", False),  # 0 resets
+    ("\x1b[0m❯ \x1b[2;3m\x1b[mbare reset", False),                 # ESC[m is a reset
+    ("\x1b[0m❯ \x1b[38;5;240mSome gray hint", True),              # the boxed gray hint stands
+    ("\x1b[0m❯ \x1b[38;5;240m[a gray hint with a bracket", True), # ...whatever its first character
     ("\x1b[0m❯ ", True),                                         # empty
     # review r1: ONE plain character anywhere means a person typed (a draft after a dim chip)
-    ("\x1b[0m❯ \x1b[2m[Pasted text #1 +20 lines]\x1b[0m please also fix", False),
+    ("\x1b[0m❯ \x1b[2;3m[Pasted text #1 +20 lines]\x1b[0m please also fix", False),
     ("\x1b[0m❯ \x1b[2;3mghost text\x1b[0m   ", True),              # trailing blanks after a reset
-    ("\x1b[2m❯ ghost carried from before the glyph", True),       # state carried in from the line
-    ("\x1b[2m❯ \x1b[0mplain after a dim glyph", False),
-    ("\x1b[2m❯ \x1b[0;4:3mtypo draft", False),                    # an unparsed escape fails closed
+    ("\x1b[2;3m❯ ghost carried from before the glyph", True),     # state carried in from the line
+    ("\x1b[2;3m❯ \x1b[0mplain after a dim glyph", False),
+    ("\x1b[2;3m❯ \x1b[0;4:3mtypo draft", False),                  # an unparsed escape fails closed
     ("\x1b[0m❯ \x1b[2;3mghost \x1b]8;;https://x.test\x07link", False),  # OSC 8: fail closed
+    # review r2: the gray rule reads every character too
+    ("\x1b[0m❯ \x1b[38;5;240m[Pasted text #1 +20 lines]\x1b[39m please also fix", False),
+    ("\x1b[0m❯ \x1b[38;5;240m\x1b[39m[typed after a gray reset", False),
+    ("\x1b[0m❯ \x1b[38;5;240m\x1b[0;4:3mtypo draft", False),     # an unparsed escape after gray
+    ("\x1b[0m❯ \x1b[38;5;240mgray \x1b[37mthen white", False),   # another foreground ends gray
 ])
 def test_placeholder_reader_on_minimal_composer_shapes(monkeypatch, line, want):
     _fake_tmux(monkeypatch, _screen(line))
@@ -70,13 +76,6 @@ def test_placeholder_reader_on_minimal_composer_shapes(monkeypatch, line, want):
 def test_boxed_build_anything_placeholder_unchanged(monkeypatch):
     _fake_tmux(monkeypatch, "╭──╮\n│ ❯ Build anything │\n╰──╯")
     assert GMW.composer_is_placeholder("grok-seat") is True
-
-
-def test_text_starting_with_a_bracket_is_not_found_inside_the_escape(monkeypatch):
-    """The old head used rest.find(plain[0]); a ghost starting with '[' matched the '[' of ESC[ and
-    the SGR before the text was never read."""
-    assert GMW._head_before_text(" \x1b[2;3m[fleet-mail] x") == " \x1b[2;3m"
-    assert GMW._head_before_text(" [typed") == " "
 
 
 def _idle(monkeypatch):
