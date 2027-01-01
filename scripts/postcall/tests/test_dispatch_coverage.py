@@ -13,8 +13,8 @@ from accountability import card_shape
 from postcall import pipeline
 from postcall.effects import Effect
 
-from .test_offer_groups import (DELIVERABLE, NOW, RHEA, FakeCli, _process, _rows, grouping_on, led,  # noqa: F401
-                                world)
+from .test_offer_groups import (DELIVERABLE, NOW, RHEA, FakeCli, _item, _process, _rows, grouping_on,  # noqa: F401
+                                led, world)
 
 NEW_JOB = "Write Rhea's catering market brief: who books caterers and when"
 
@@ -179,6 +179,27 @@ def test_a_group_yes_lists_no_covered_row_in_its_job(led, world, monkeypatch):
     assert pipeline._uncovered(led, acct, world.register_path, members, led.coverage()[members[0]]["src"]) == members
     acct._set(members[0], world.register_path, what="Something else now")       # rewritten: no longer covered
     assert pipeline._uncovered(led, acct, world.register_path, members, "apr_other") == members
+
+
+def test_a_group_card_filed_before_the_coverage_sends_its_job_without_the_covered_member(led, world, monkeypatch):
+    lead, members = _handed_by_yes(led, world, monkeypatch)
+    monkeypatch.delenv("POSTCALL_OFFER_GROUPS")
+    covered = acct.get(members[0], path=world.register_path)
+    extra = _item("And I'll map the wedding planners in the area too.", "draft a list of local wedding planners",
+                  deliverable="planner list", text="Map the wedding planners near Rhea")
+    _process(led, world, [extra], monkeypatch, call_id="pocket:c2", content_hash="h2")
+    (new,) = [r for r in _rows(world) if r["what"] == "Map the wedding planners near Rhea"]
+    # One card for the new row that also lists the covered member (filed by code from before the coverage).
+    c = card_shape.offer_card(new, acct.evidence(new["id"], path=world.register_path), decide_by="soon", tz="UTC")
+    led.plan(Effect(f"offer:{new['id']}", "offer", {**c, "obligation": new["id"], "members": [covered["id"]],
+                                                    "deliverable": NEW_JOB}), call_id=None)
+    led.run_pending(world)
+    world.answers[world.find(_offers(world)[-1])] = ("resumed", 1)
+    assert pipeline.apply_register_answers(led, world) == []
+    pipeline.apply_register_answers(led, world)
+    first, second = _dispatched(world)
+    assert second.payload["agent_work"].startswith(NEW_JOB) and covered["what"] not in second.payload["agent_work"]
+    assert led.coverage()[covered["id"]]["src"] == led._commitment(first.payload["key"])["decision_src"]
 
 
 def _new_rows(cli):
