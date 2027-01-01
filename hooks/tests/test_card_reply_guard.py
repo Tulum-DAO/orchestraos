@@ -317,7 +317,10 @@ import pytest  # noqa: E402
     "It's in the queue after the card links and the per-agent calls fix.",
     "Pending cards went from 138 to 126 after the fold.",
     "The Glenn person card is pending under his row.",
-    "Each person row opens the brief.",
+    "The person row's card is pending under his name.",
+    "The card feed is waiting on the next refresh.",
+    "The card fold is pending until the tray rebuilds.",
+    "Pending cards dropped to 108 after the fold.",
 ])
 def test_tray_words_for_cards_pass(tmp_path, reply):
     assert _run(tmp_path, reply) is None
@@ -327,6 +330,8 @@ def test_tray_words_for_cards_pass(tmp_path, reply):
     "Your card is still waiting on your phone.",
     "You have 3 cards waiting for you.",
     "The approval card is pending.",
+    "The card went to your phone.",
+    "Your card went to the Approvals tab.",
 ])
 def test_a_real_card_reference_is_still_caught(tmp_path, reply):
     assert _run(tmp_path, reply)

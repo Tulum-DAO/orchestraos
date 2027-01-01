@@ -62,7 +62,7 @@ OTHER_CARD = re.compile(
     # "the person card" / "a person row"
     r"|\bcards?\s+waiting\s*\(?\s*\d+"
     r"|\bcards?[\s-]+(?:tray|rule|links?|fold|feed|list|count|row|chip)s?\b"
-    r"|\bcards?\s+(?:went|go|goes|dropped|drops|rose|rises|fell|falls)\s+(?:from|to|down|up)\b"
+    r"|\bcards?\s+(?:went|go|goes|dropped|drops|rose|rises|fell|falls)\s+(?:(?:down|up)\s+)?(?:from|to)\s+\d"
     r"|\bperson\s+(?:cards?|rows?)\b",
     re.I)
 # A reply about another kind of card altogether (a memory card being copied, a payment card) or about building the
