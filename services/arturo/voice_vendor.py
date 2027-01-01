@@ -121,7 +121,7 @@ def _write_health(path, vendor, reason, now, source, ttl=None):
             try:
                 d = _read_health(path)
                 old = d.get(vendor)
-                if (source == "probe" and not reason and isinstance(old, dict) and old.get("reason")
+                if (source in ("probe", "probe-error") and not reason and isinstance(old, dict) and old.get("reason")
                         and old.get("source") == "call" and isinstance(old.get("at"), (int, float))
                         and old["at"] > now):
                     return                        # a call recorded a failure after this probe started: it stands

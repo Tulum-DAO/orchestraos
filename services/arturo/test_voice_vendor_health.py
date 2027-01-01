@@ -147,3 +147,11 @@ def test_a_probe_that_raises_is_asked_again_soon_not_on_every_poll(tmp_path):
     assert s.unavailable_reason("openai") == "" and len(calls) == 1         # no probe storm while it keeps failing
     clock.t += vv.PROBE_RETRY_S + 1
     assert s.unavailable_reason("openai") == "OpenAI is out of credit" and len(calls) == 2
+
+
+def test_a_probe_error_never_overwrites_a_newer_call_failure(tmp_path):
+    hp = tmp_path / "vendor-health.json"
+    vv._write_health(hp, "openai", "OpenAI is out of credit", 10.0, "call")
+    for source in ("probe", "probe-error"):                   # both started at t=5, before the call's failure
+        vv._write_health(hp, "openai", "", 5.0, source, ttl=vv.PROBE_RETRY_S)
+    assert json.loads(hp.read_text())["openai"]["reason"] == "OpenAI is out of credit"

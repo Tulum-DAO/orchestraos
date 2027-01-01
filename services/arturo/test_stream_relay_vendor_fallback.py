@@ -74,3 +74,29 @@ def test_a_working_chosen_vendor_is_used_as_before(tmp_path, monkeypatch):
         assert not any(x.get("type") == "assistant_input" for s in socks for x in s.sent)
     finally:
         m.shutdown()
+
+
+def test_a_manager_built_with_injected_sockets_never_falls_back_to_a_real_one(monkeypatch):
+    # Tests that hand the relay their own sockets mean "only these vendors exist": a blocked vendor is refused,
+    # never swapped for a default factory that dials the real vendor.
+    dialed = []
+    monkeypatch.setattr(sr, "_default_socket_factory", lambda cid: dialed.append("elevenlabs"))
+    monkeypatch.setattr(sr, "hume_socket_factory", lambda *a, **k: dialed.append("hume"))
+    for chosen, kw in (("elevenlabs", {"socket_factory": lambda cid: FakeHumeSocket()}),
+                       ("hume", {"factories": {"hume": lambda cid, resumed_chat_group_id=None: FakeHumeSocket()},
+                                 "vendor_fn": lambda: "hume"})):
+        m = sr.RelayManager(vendor_check=lambda v, c=chosen: "out of credit" if v == c else "", **kw)
+        try:
+            r = m.feed_audio("c1", b"\x00" * 10)
+            assert r["ok"] is False and r["error"] == "vendor_unavailable"
+        finally:
+            m.shutdown()
+    assert dialed == []
+
+
+def test_the_live_manager_falls_back_across_every_vendor():
+    m = sr.RelayManager()
+    try:
+        assert m.fallback_order == sr.FALLBACK_ORDER
+    finally:
+        m.shutdown()

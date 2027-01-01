@@ -2305,6 +2305,10 @@ class RelayManager:
         self.factories = dict(factories or {})
         self.factories.setdefault("hume", hume_socket_factory)
         self.factories.setdefault("openai", openai_live.openai_socket_factory)
+        # Injected sockets mean "only these vendors exist": fall back only among them, never to a default factory
+        # that dials the real vendor. The live manager (nothing injected) falls back across every vendor.
+        _injected = set(factories or ()) | ({"elevenlabs"} if socket_factory is not None else set())
+        self.fallback_order = tuple(v for v in FALLBACK_ORDER if not _injected or v in _injected)
         self.openai_delegate = None   # (cid, messages) -> reply text: the proxy wires its own CLM endpoint
         self.agent_calls = None       # services/arturo/agent_call (the proxy wires it): calls answered by the agent
         self.journal_hook = None      # (cid, role, text, **meta): the proxy wires its call journal
@@ -2471,7 +2475,7 @@ class RelayManager:
             why = self._vendor_blocked(vendor)
             if why:
                 # the next vendor that can serve, for this call only; none -> refused VISIBLY with the reason
-                alt = next((v for v in FALLBACK_ORDER if v != vendor and not self._vendor_blocked(v)), None)
+                alt = next((v for v in self.fallback_order if v != vendor and not self._vendor_blocked(v)), None)
                 if alt is None:
                     return {"ok": False, "error": "vendor_unavailable", "message": why}
                 fell, vendor = (vendor, alt, why), alt
