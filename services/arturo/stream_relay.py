@@ -25,7 +25,7 @@ import threading
 import time
 from pathlib import Path
 
-from services.arturo import hume_audio, openai_live, ptt_stream, voice_vendor
+from services.arturo import hume_audio, openai_live, partials_ledger, ptt_stream, voice_vendor
 from services.arturo.voice_vendor import _secret
 
 import sys
@@ -476,10 +476,7 @@ class _Holder:
         # The Scribe partials fork is EL-only: Hume ships native interim user_messages
         # (verbose_transcription), so the O(T^2) re-STT fork stays forced OFF for hume.
         if manager.partials_enabled and vendor == "elevenlabs":
-            self.partials = ptt_stream.PartialsEngine(
-                scribe_fn=manager.scribe_fn,
-                emit_fn=lambda e: manager.buffer.put(self.cid, e),
-                cadence_s=manager.partials_cadence_s, bytes_per_s=BYTES_PER_S)
+            self.partials = _partials_engine(manager, self.cid)
         self._lock = threading.Lock()
         self._closed = False
         self._reconnecting = False
@@ -2287,6 +2284,16 @@ def heard_part(text, span_t0, span_pcm, now):
         return text
     keep = max(1, math.ceil(len(words) * heard_s / sent_s))     # a word begun counts as heard
     return " ".join(words[:keep])
+
+
+def _partials_engine(manager, cid):
+    """The EL live-partials engine for one conversation: windowed + budget-capped per call, and every billed window
+    counted in the daily ledger (partials_ledger: one alarm line when a day passes its limit)."""
+    return ptt_stream.PartialsEngine(
+        scribe_fn=manager.scribe_fn,
+        emit_fn=lambda e: manager.buffer.put(cid, e),
+        cadence_s=manager.partials_cadence_s, bytes_per_s=BYTES_PER_S,
+        on_billed=partials_ledger.add)
 
 
 class RelayManager:
