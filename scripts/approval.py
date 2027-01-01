@@ -28,14 +28,15 @@ def _human_task_title(task, delegated_by, feature):
 
 def _menu_text_refs(menu, flag):
     """(holder, key, flag words) for every text of a menu a person reads: its question, each part's question, and
-    each option's label / detail / description (flat options and parts[].options). The card-link guard runs over
+    each part's tab label, and each option's label / detail / description / preview (flat options and
+    parts[].options; a preview shows folded on phone and watch). The card-link guard runs over
     these (card_link): no long URL stays in a menu's text."""
     refs = []
 
     def opts(lst, where):
         for i, o in enumerate(lst if isinstance(lst, list) else [], 1):
             if isinstance(o, dict):
-                refs.extend((o, k, f"{where} option {i} {k}") for k in ("label", "detail", "description")
+                refs.extend((o, k, f"{where} option {i} {k}") for k in ("label", "detail", "description", "preview")
                             if isinstance(o.get(k), str))
     if not isinstance(menu, dict):
         return refs
@@ -46,6 +47,8 @@ def _menu_text_refs(menu, flag):
         if isinstance(part, dict):
             if isinstance(part.get("question"), str):
                 refs.append((part, "question", f"{flag} part {j} question"))
+            if isinstance(part.get("tab_label"), str):
+                refs.append((part, "tab_label", f"{flag} part {j} tab_label"))
             opts(part.get("options"), f"{flag} part {j}")
     return refs
 

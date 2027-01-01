@@ -34,7 +34,7 @@ sees where it goes.
 
 | Card | Path | Served by |
 |---|---|---|
-| Any approval card (approve/deny, menu, reply card) | top-level **`link`** on the card row: `{url, label}`, or `null` / absent when it has none | gateway `GET /pending-approvals` (absent when none: that list stays byte-identical for the installed apps), `GET /approvals/{id}`, `GET /history`, `GET /attention` (the waiting item's `card`); API `GET /api/approvals/unified` (and history, and `/api/approvals/unified/{id}/card`), `GET /api/agents/{seat}/decisions`, legacy `GET /api/approvals`; `approval.py pending --json` / `history --json` |
+| Any approval card (approve/deny, menu, reply card, completion, human task) | top-level **`link`** on the card row: `{url, label}`, or `null` / absent when it has none | gateway `GET /pending-approvals` (absent when none: that list stays byte-identical for the installed apps), `GET /approvals/{id}`, `GET /history`, `GET /attention` (the waiting item's `card`); API `GET /api/approvals/unified` (and history, and `/api/approvals/unified/{id}/card`), `GET /api/agents/{seat}/decisions`, legacy `GET /api/approvals`; `approval.py pending --json` / `history --json` |
 | Secure form (`kind: "secret_form"`) | **`menu.secret.link`**: `{url, label}`, absent when the form has none | the same routes (the gateway only to a client that sends `X-Client-Capabilities: secret_form`) |
 
 A secure form's top-level `link` is always `null`: its link is `menu.secret.link`, so a client never draws two
@@ -81,7 +81,7 @@ The authoring guard (card_link.guard_text) runs over the text a person reads on 
 
 | Command | Text guarded |
 |---|---|
-| `approval.py request` | the question, `--summary`, `--options` labels, and in `--menu-json` the question, each part's question, and every option's `label`, `detail` and `description` (flat `options` and `parts[].options`) |
+| `approval.py request` | the question, `--summary`, `--options` labels, and in `--menu-json` the question, each part's question, each part's `tab_label`, and every option's `label`, `detail`, `description` and `preview` (flat `options` and `parts[].options`) |
 | `approval.py complete` | the title (question) and `--summary` |
 | `approval.py human-task` | `--task`, `--summary` and the `--blocks` label |
 | secure form (`secret_request.py` / `secret_store.request`) | the label and purpose |

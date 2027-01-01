@@ -705,7 +705,7 @@ def test_repush_replaces_the_cards_own_link_and_refuses_a_different_one(env, mon
                               evidence={"link": {"url": LONG, "label": "Open Google sign-in"}})
     rc, _, err = _cli(env, monkeypatch, capsys, "repush", "--id", rid, "--from", SEAT,
                       "--title", f"still open: {OTHER_LONG}")
-    assert rc == 2 and "--title" in err
+    assert rc == 2 and "--title" in err and "not the card's link" in err     # the card HAS a button, another URL
     assert env["store"].get(rid)["question"] == "Connect?"
     rc, out, err = _cli(env, monkeypatch, capsys, "repush", "--id", rid, "--from", SEAT,
                         "--title", f"still open: {LONG}", "--seq", "1")
@@ -749,6 +749,20 @@ def test_menu_part_questions_and_part_option_descriptions_are_guarded(env, monke
     assert rc == 0, err
     part = json.loads(env["store"].get(rid)["menu"])["parts"][0]
     assert part["question"] == "First, open (link below)" and part["options"][0]["description"] == "it is (link below)"
+
+
+def test_a_menu_option_preview_and_a_part_tab_label_are_guarded(env, monkeypatch, capsys):
+    menu = {"question": "Pick", "options": [{"n": "1", "label": "A", "preview": f"see {LONG}"}],
+            "parts": [{"question": "Part", "tab_label": f"tab {LONG}", "options": [{"n": "1", "label": "Ok"}]}]}
+    rc, rid, err = _request(env, monkeypatch, capsys, "Pick", "--from", SEAT, "--worker-kind", "pane",
+                            "--menu-json", json.dumps(menu), "--link-url", LONG)
+    assert rc == 0, err
+    m = json.loads(env["store"].get(rid)["menu"])
+    assert m["options"][0]["preview"] == "see (link below)" and m["parts"][0]["tab_label"] == "tab (link below)"
+    menu["options"][0]["preview"] = f"see {OTHER_LONG}"
+    rc, _, err = _request(env, monkeypatch, capsys, "Pick", "--from", SEAT, "--worker-kind", "pane",
+                          "--menu-json", json.dumps(menu), "--link-url", LONG)
+    assert rc == 2 and "option 1 preview" in err
 
 
 @pytest.mark.parametrize("opt,flag", [({"label": f"Open {OTHER_LONG}"}, "--menu-json option 2 label"),

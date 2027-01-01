@@ -273,6 +273,9 @@ def guard_fixed(texts: dict, link: dict | None = None, field_names: dict | None 
              for u, _ in _long_urls(v) if link is None or u != link["url"]]
     if stray:
         where = ", ".join(dict.fromkeys(names.get(k, k) for k, _ in stray))
+        if link is not None:                # the card has a button, for another URL
+            raise LinkError(f"{where} carries a {len(stray[0][1])}-character URL that is not the card's link (a card "
+                            f"holds one link): take it out of the text")
         raise LinkError(f"{where} carries a {len(stray[0][1])}-character URL and {what} has no link button for "
                         f"it: {NO_LINK_HERE}")
     return guard_text(texts, link, names)[0]
