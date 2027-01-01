@@ -494,7 +494,7 @@ def test_a_store_that_cannot_answer_the_card_rolls_the_file_back(env, monkeypatc
     rid = K.card(env["store"])
     _loc, state, cookie, ep_id = _launch(env, rid, client="web")
     st, _t, _h = _callback(state, cookie)
-    assert st == 400 and _callbacks(env)[-1]["result"] == "already_connected"
+    assert st == 400 and _callbacks(env)[-1]["result"] == "card_closed"
     assert not (env["root"] / K.SEAT / K.TOKEN_NAME).exists()
     assert [a for a in _audit(env) if a["event"] == "rolled_back"]
     assert env["resumed"] == []
@@ -542,3 +542,47 @@ def test_no_secret_reaches_a_log_stdout_a_response_the_db_or_the_audit(env, capf
         hits += [f"episode:{p.name}" for n in needles if n in p.read_text()]
     assert hits == [], f"a secret leaked into {sorted(set(hits))}"
     assert K.SENTINEL_REFRESH in (env["root"] / K.SEAT / K.TOKEN_NAME).read_text(), "positive control"
+
+
+# ---- the card is looked at again right before the store (review r1 finding 5) --------------------------
+
+def _revoked_tokens(env):
+    return [f["token"] for u, f in env["google"].posts if u.endswith("/revoke")]
+
+
+def test_a_card_withdrawn_during_the_sign_in_stores_nothing(env):
+    rid = K.card(env["store"])
+    _loc, state, cookie, ep_id = _launch(env, rid, client="web")
+    ok, _why = env["store"].retire(rid, K.SEAT, "no longer needed")
+    assert ok
+    st, _t, _h = _callback(state, cookie)
+    assert st == 400 and _callbacks(env)[-1]["result"] == "card_closed"
+    assert not (env["root"] / K.SEAT / K.TOKEN_NAME).exists()
+    assert _revoked_tokens(env) == [], "never revoked: Google would end the whole grant for this account"
+
+
+def test_a_card_that_expired_during_the_sign_in_stores_nothing(env):
+    rid = K.card(env["store"])
+    _loc, state, cookie, ep_id = _launch(env, rid, client="web")
+    con = sqlite3.connect(env["db"])
+    menu = json.loads(con.execute("SELECT menu FROM approval_requests WHERE id=?", [rid]).fetchone()[0])
+    menu["connect"]["expires_at"] = "2020-01-01T00:00:00+00:00"
+    con.execute("UPDATE approval_requests SET menu=? WHERE id=?", [json.dumps(menu), rid])
+    con.commit()
+    con.close()
+    st, _t, _h = _callback(state, cookie)
+    assert st == 400 and _callbacks(env)[-1]["result"] == "card_closed"
+    assert not (env["root"] / K.SEAT / K.TOKEN_NAME).exists() and _revoked_tokens(env) == []
+
+
+def test_the_losing_episode_of_a_connected_card_leaves_the_winners_token_alone(env):
+    rid = K.card(env["store"])
+    loc, state, cookie, _ = _launch(env, rid, client="web")
+    loc2, state2, cookie2, _ = _launch(env, rid, client="web")
+    env["google"].pending_nonce = env["google"].nonce_of(loc)
+    assert _callback(state, cookie)[0] == 200
+    env["google"].pending_nonce = env["google"].nonce_of(loc2)
+    assert _callback(state2, cookie2)[0] == 400
+    assert _callbacks(env)[-1]["result"] == "already_connected"
+    assert _revoked_tokens(env) == [], "revoking the loser would end the winner's grant too"
+    assert json.loads((env["root"] / K.SEAT / K.TOKEN_NAME).read_text())["refresh_token"] == K.SENTINEL_REFRESH

@@ -38,9 +38,10 @@ MAX_RESPONSE_BYTES = 256 * 1024
 #: connect_callback results (the audit's vocabulary, contract/notes/connect.md)
 RESULTS = ("ok", "launch_unknown", "state_unknown", "state_used", "expired", "cookie_mismatch", "identity_mismatch",
            "account_mismatch", "hd_mismatch", "scope_narrowed", "provider_error", "exchange_failed",
-           # not in the design's list: a second episode for a card another episode already connected, and a
-           # store that failed after every check passed (nothing stored: the card stays open)
-           "already_connected", "store_failed")
+           # not in the design's list: a second episode for a card another episode already connected, a card
+           # withdrawn or expired while the operator was signing in, and a store that failed after every check
+           # passed (nothing stored: the card stays open)
+           "already_connected", "card_closed", "store_failed")
 REASON_WORDS = {
     "launch_unknown": "this sign-in link is not valid any more",
     "launch_used": "this sign-in link was already used",
@@ -56,6 +57,7 @@ REASON_WORDS = {
     "exchange_failed": "the server could not complete the sign-in with the provider",
     "store_failed": "the token could not be stored",
     "already_connected": "this card is already connected",
+    "card_closed": "the card was withdrawn or expired while you were signing in",
 }
 
 
@@ -350,6 +352,16 @@ def _deliver(provider, ep: dict, body: dict, claims: dict) -> str:
     return cc.mask_account(account)
 
 
+def _card_closed(ep: dict, provider) -> str | None:
+    """None while the episode's card is still pending and unexpired; else already_connected (another episode
+    connected it) or card_closed (withdrawn, answered otherwise, expired, gone)."""
+    try:
+        _load_card(ep["card_id"], provider.id, _approvals())
+        return None
+    except ConnectError as e:
+        return "already_connected" if e.code == "already_connected" else "card_closed"
+
+
 def callback(provider_id: str, query: dict, cookie) -> Outcome:
     """GET /connect/<provider>/callback?code&state (or ?error&state). Order: the state (burned here, pass or fail),
     the expiry, the cookie, the provider's error, the exchange, the id_token, the scopes, the store."""
@@ -380,11 +392,18 @@ def callback(provider_id: str, query: dict, cookie) -> Outcome:
         return _fail(ep, "scope_narrowed", provider)
     if not isinstance(body.get("refresh_token"), str) or not body["refresh_token"]:
         return _fail(ep, "exchange_failed", provider)
+    # The card may have been answered, withdrawn or expired while the operator was on the provider's pages: look
+    # again right before storing. A token that is not stored is dropped, NOT revoked: Google's revoke ends the whole
+    # grant for this client and account, which would also kill a token stored for the same account (the winning
+    # episode's, or an earlier Connect's). contract/notes/connect.md lists it as a known limit.
+    closed = _card_closed(ep, provider)
+    if closed:
+        return _fail(ep, closed, provider)
     try:
         masked = _deliver(provider, ep, body, claims)
     except ConnectError as e:
         if e.code == "not_pending":
-            return _fail(ep, "already_connected", provider)
+            return _fail(ep, _card_closed(ep, provider) or "card_closed", provider)
         return _fail(ep, "store_failed", provider)
     cs.finish(ep["id"], "ok", account_masked=masked)
     _audit("connect_callback", episode=ep["id"], provider=provider.id, result="ok")
