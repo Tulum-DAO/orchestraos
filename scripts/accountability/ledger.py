@@ -553,15 +553,19 @@ def merge(dup: str, into: str, now: Optional[int] = None, path: Optional[str] = 
     con = connect(path)
     try:
         with con:
-            for e in con.execute("SELECT source, source_ref FROM evidence WHERE obligation_id=?",
-                                 (dup,)).fetchall():
-                con.execute("INSERT INTO attach_log (obligation_id, source, source_ref, method, score, at)"
-                            " VALUES (?,?,?,?,?,?)", (into, e["source"], e["source_ref"], "merged", None, now))
-            con.execute("UPDATE evidence SET obligation_id=? WHERE obligation_id=?", (into, dup))
-            con.execute("UPDATE obligations SET status='dropped', updated_at=? WHERE id=?", (now, dup))
-            con.execute("UPDATE obligations SET updated_at=? WHERE id=?", (now, into))
+            merge_in(con, dup, into, now)
     finally:
         con.close()
+
+
+def merge_in(con, dup: str, into: str, now: int) -> None:
+    """merge() inside the caller's open transaction on `con` (the caller checks and commits)."""
+    for e in con.execute("SELECT source, source_ref FROM evidence WHERE obligation_id=?", (dup,)).fetchall():
+        con.execute("INSERT INTO attach_log (obligation_id, source, source_ref, method, score, at)"
+                    " VALUES (?,?,?,?,?,?)", (into, e[0], e[1], "merged", None, now))
+    con.execute("UPDATE evidence SET obligation_id=? WHERE obligation_id=?", (into, dup))
+    con.execute("UPDATE obligations SET status='dropped', updated_at=? WHERE id=?", (now, dup))
+    con.execute("UPDATE obligations SET updated_at=? WHERE id=?", (now, into))
 
 
 def get(oid: str, path: Optional[str] = None) -> Optional[Dict[str, Any]]:
