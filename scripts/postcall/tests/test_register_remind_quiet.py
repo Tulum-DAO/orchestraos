@@ -144,3 +144,104 @@ def test_the_live_adapter_sends_a_note_and_finds_it_on_the_card(tmp_path, monkey
     assert live.find(eff) == "note-apr_synthetic"
     monkeypatch.setattr(live, "_ro", lambda path, sql, args: "Body only")
     assert live.find(eff) is None
+
+
+# --- review round 1 (fenced Claude) -------------------------------------------------------------------
+
+def _seen_overdue(led, world, monkeypatch):
+    """An offered row past its date, first overdue sighting already stamped."""
+    offer, apr = _offered(led, world, monkeypatch)
+    pipeline.file_register(led, world, now=LATER)
+    assert acct.get(offer.payload["obligation"], path=world.register_path)["last_reminded_at"] == LATER
+    return offer.payload["obligation"], apr
+
+
+def test_a_yes_not_applied_yet_is_never_overwritten_by_a_drop(led, world, monkeypatch):
+    oid, apr = _seen_overdue(led, world, monkeypatch)
+    world.answers[apr] = ("resumed", 1)          # tapped while the sweep was busy: not applied yet
+    pipeline.file_register(led, world, now=LATER + 3 * DAY + 60)
+    assert acct.get(oid, path=world.register_path)["status"] == "offered"
+    assert _kinds(world, "retire") == []
+    pipeline.apply_register_answers(led, world)
+    assert acct.get(oid, path=world.register_path)["status"] == "handed"
+
+
+def test_a_write_in_left_for_a_person_keeps_its_row(led, world, monkeypatch):
+    oid, apr = _seen_overdue(led, world, monkeypatch)
+    world.answers[apr] = ("resumed", 4)
+    pipeline.apply_register_answers(led, world)
+    pipeline.file_register(led, world, now=LATER + 3 * DAY + 60)
+    assert acct.get(oid, path=world.register_path)["status"] != "dropped"
+
+
+def test_a_failed_retire_never_puts_the_freed_owed_row_back_on_its_card(led, world, monkeypatch):
+    _process(led, world, _two_items(), monkeypatch)
+    pipeline.file_register(led, world, now=LATER)
+    owed = _row(world, "owed")
+    real = world.send
+
+    def send(effect):
+        if effect.kind == "retire":
+            raise RuntimeError("approval.py retire failed rc=1: busy")
+        return real(effect)
+    monkeypatch.setattr(world, "send", send)
+    pipeline.file_register(led, world, now=LATER + 3 * DAY + 60)
+    row = acct.get(owed["id"], path=world.register_path)
+    assert (row["status"], row["card_id"], row["by_when"]) == ("open", None, None)
+
+
+def test_a_repush_still_open_in_the_ledger_never_goes_out(led, world, monkeypatch):
+    from postcall.effects import Effect
+    offer, apr = _offered(led, world, monkeypatch)
+    led.plan(Effect(f"repush:{offer.payload['obligation']}:s1", "repush",
+                    {"request": apr, "seq": 1, "title": "still open: x", "obligation": offer.payload["obligation"]}),
+             call_id=None)
+    pipeline.file_register(led, world, now=NOW + 60)
+    assert _kinds(world, "repush") == []
+    assert [e["state"] for e in led.effects() if e["kind"] == "repush"] == ["obsolete"]
+
+
+def test_a_card_gets_one_retire_when_one_row_drops_and_another_closes_as_finished(led, world, monkeypatch):
+    oid, apr = _seen_overdue(led, world, monkeypatch)
+    rider = acct.record(person="Dana Reyes", what="Dana gets the venue shortlist", direction="promised",
+                        source="postcall", source_ref="pocket:rider#2", ts=NOW, similar=False,
+                        path=world.register_path)["id"]
+    acct._set(rider, world.register_path, status="offered", card_id=apr, by_when="2026-11-30",
+              last_reminded_at=LATER)
+    twin = acct.record(person="Dana Reyes", what="Dana gets the venue shortlist", direction="promised",
+                       source="message", source_ref="msg:twin-2", ts=NOW, similar=False, path=world.register_path)["id"]
+    acct.mark_done(twin, path=world.register_path)
+    pipeline.file_register(led, world, now=LATER + 3 * DAY + 60)
+    assert [e["effect_id"].split(":")[0] for e in led.effects()
+            if e["kind"] == "retire" and __import__("json").loads(e["payload_json"])["questionnaire"] == apr] \
+        in (["retire-overdue"], ["retire-finished"])
+
+
+def test_an_owed_row_he_declined_is_never_reopened(led, world, monkeypatch):
+    _process(led, world, _two_items(), monkeypatch)
+    pipeline.file_register(led, world, now=LATER)
+    owed = _row(world, "owed")
+    acct.mark_declined(owed["id"], path=world.register_path)
+    pipeline.file_register(led, world, now=LATER + 3 * DAY + 60)
+    row = acct.get(owed["id"], path=world.register_path)
+    assert (row["status"], row["card_id"]) == ("declined", owed["card_id"])
+
+
+def test_a_rider_due_later_today_still_keeps_the_card_out(led, world, monkeypatch):
+    import datetime as dt
+    from zoneinfo import ZoneInfo
+    offer, apr = _offered(led, world, monkeypatch)
+    oid = offer.payload["obligation"]
+    at = LATER + 3 * DAY + 60
+    local = dt.datetime.fromtimestamp(at, ZoneInfo(pipeline._owner_tz()))
+    earlier_today = (local - dt.timedelta(minutes=1)).strftime("%Y-%m-%d %H:%M")
+    assert earlier_today[:10] == local.strftime("%Y-%m-%d")
+    rider = acct.record(person="Dana Reyes", what="Send Dana the venue shortlist", direction="promised",
+                        source="postcall", source_ref="pocket:rider#3", ts=NOW, similar=False,
+                        path=world.register_path)["id"]
+    acct._set(rider, world.register_path, status="offered", card_id=apr, by_when=earlier_today)
+    acct._set(oid, world.register_path, what="  Send   the pricing deck  ", last_reminded_at=LATER)
+    pipeline.file_register(led, world, now=at)
+    assert [e for e in _kinds(world, "retire") if e.payload["questionnaire"] == apr] == []
+    assert [e.payload["text"] for e in _kinds(world, "note") if e.payload["obligation"] == oid] == \
+        ["Still open: Send the pricing deck"]

@@ -195,10 +195,241 @@ class Shadow:
         return None
 
 
-# approval.py repush refuses a card outside pending/resumed. Only "answered" is on its way back (resumed
-# once its answer is handed over); any other status (retired, resolved_elsewhere, expired) never returns.
-_REPUSH_NEVER = _re.compile(r"only a pending or resumed card can be repushed")
-_REPUSH_LATER = _re.compile(r" is answered\b")
+
+class Live:
+    throttled = True        # ledger holds its cards in quiet hours; no daily cap (gm msg_e9abc29d)
+    """Files through the approval CLI (never by writing its DB). find() is a read-only lookup by op_key,
+    any status, so recovery sees writes that landed but were never recorded (design §1)."""
+
+    def __init__(self):
+        from accountability import ledger as acct
+        self.cli = _os.environ.get("POSTCALL_APPROVAL_CLI") or _os.path.join(REPO, "scripts", "approval.py")
+        self.msg_cli = _os.environ.get("POSTCALL_MSG_CLI") or _os.path.join(REPO, "msg_store.py")
+        self.register_path = acct.db_path()     # THE obligations register (ACCOUNTABILITY_DB)
+
+    def _db(self):
+        return _os.environ.get("APPROVAL_DB_PATH") or _os.path.expanduser("~/.orchestra/state/tasks.db")
+
+    def _msg_db(self):
+        return msg_db_path()
+
+    @staticmethod
+    def _last_line(r, prefix, what):
+        out = (r.stdout or "").strip().splitlines()
+        if r.returncode != 0 or not out or not out[-1].startswith(prefix):
+            raise RuntimeError(f"{what} failed rc={r.returncode}: {(r.stderr or '')[-300:]}")
+        return out[-1]
+
+    def send(self, effect):
+        if effect.kind == "task":
+            return self._send_task(effect)
+        if effect.kind == "dispatch":
+            return self._send_dispatch(effect)
+        if effect.kind in ("results", "notice"):
+            p = effect.payload
+            return self._message(effect, p["to"], "reply", p["subject"], p["body"])
+        if effect.kind == "duenote":
+            return self._send_duenote(effect)
+        if effect.kind == "patch":
+            return self._send_patch(effect)
+        if effect.kind == "qack":
+            qid = effect.payload["questionnaire"]
+            r = _run([_sys.executable, self.cli, "qack", "--from", AUTHOR, qid], capture_output=True, text=True, timeout=60)
+            if r.returncode != 0:
+                raise RuntimeError(f"approval.py qack failed rc={r.returncode}: {(r.stderr or '')[-300:]}")
+            return f"qack-{qid}"
+        if effect.kind == "retire":
+            qid = effect.payload["questionnaire"]
+            r = _run([_sys.executable, self.cli, "retire", "--id", qid, "--from", AUTHOR,
+                      "--reason", effect.payload["reason"]], capture_output=True, text=True, timeout=60)
+            self._last_line(r, qid, "approval.py retire")
+            return f"retire-{qid}"
+        if effect.kind == "note":
+            # A line on a card others still ride on (approval.py note): never a retitle, never a re-notify.
+            rid = effect.payload["request"]
+            r = _run([_sys.executable, self.cli, "note", "--id", rid, "--from", AUTHOR,
+                      "--text", effect.payload["text"]], capture_output=True, text=True, timeout=60)
+            self._last_line(r, rid, "approval.py note")
+            return f"note-{rid}"
+        if effect.kind in ("offer", "remind"):
+            return self._send_request(effect)
+        if effect.kind == "promises":
+            return self._send_promises(effect)
+        if effect.kind == "rack":
+            rid = effect.payload["request"]
+            if self._card_seq(rid) > effect.payload.get("seq", 0):
+                return f"rack-{rid}-superseded"     # the card was re-pushed since: that answer is history
+            r = _run([_sys.executable, self.cli, "ack", rid, "--from", AUTHOR], capture_output=True, text=True,
+                     timeout=60)
+            if r.returncode != 0:
+                raise RuntimeError(f"approval.py ack failed rc={r.returncode}: {(r.stderr or '')[-300:]}")
+            return f"rack-{rid}"
+        if effect.kind not in ("card", "voiceq"):
+            raise NotImplementedError(f"live adapter: {effect.kind} not wired yet")
+        p = effect.payload
+        with _tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
+            _json.dump(p["questions"], f)
+            qfile = f.name
+        try:
+            argv = [_sys.executable, self.cli, "questionnaire", "--from", AUTHOR, "--title", p["title"],
+                    "--feature", "post_call", "--op-key", effect.effect_id, "--questions-json", "@" + qfile]
+            kw = self._summary(argv, p["summary"])
+            r = _run(argv, capture_output=True, text=True, timeout=120, **kw)
+        finally:
+            _os.unlink(qfile)
+        return self._last_line(r, "qnr_", "approval.py questionnaire")
+
+    def _send_request(self, effect):
+        """An offer or overdue reminder from the register: one menu card, op_key = the effect id."""
+        p = effect.payload
+        argv = [_sys.executable, self.cli, "request", "--from", AUTHOR, "--worker-kind", "node",
+                "--op-key", effect.effect_id, "--feature", "post_call", "--options", ",".join(p["options"])]
+        kw = self._summary(argv, p["summary"])
+        r = _run(argv + [p["question"]], capture_output=True, text=True, timeout=120, **kw)
+        return self._last_line(r, "apr_", "approval.py request")
+
+    def card_seq(self, rid):
+        return max((e.payload["seq"] for e in self.sent if e.kind == "repush" and e.payload["request"] == rid),
+                   default=0)
+
+    def card_has_new_answer(self, rid):
+        """An answer showing on the card that this generation's ack has not taken yet."""
+        if self.request_answer(rid)[1] is None:
+            return False
+        seq = self.card_seq(rid)
+        return not any(e.kind == "rack" and e.payload["request"] == rid and e.payload.get("seq", 0) == seq
+                       for e in self.sent)
+
+    def card_notified_at(self, rid):
+        return None
+
+    def card_answered_at(self, rid):
+        """The card's answered_at, or None when it has never been answered. Read-only."""
+        return None
+
+
+# --- mode + adapters ---------------------------------------------------------------------------
+import json as _json
+import os as _os
+import re as _re
+import sqlite3 as _sqlite3
+import subprocess as _subprocess
+import sys as _sys
+import tempfile as _tempfile
+
+_LOCK_FD = None  # the sweep lock while a sweep holds it (set_lock_fd); passed to every CLI child
+
+
+def set_lock_fd(fd):
+    global _LOCK_FD
+    _LOCK_FD = fd
+
+
+def lock_fd():
+    return _LOCK_FD
+
+
+def _run(argv, **kw):
+    """subprocess.run for a CLI child. Under a sweep the child inherits the lock fd (pass_fds), so the
+    lock stays held until the last child exits even if the sweeper dies (design §1)."""
+    if _LOCK_FD is not None:
+        kw["pass_fds"] = tuple(kw.get("pass_fds") or ()) + (_LOCK_FD,)
+    return _subprocess.run(argv, **kw)
+
+
+def headless_env():
+    """The environment for a headless `claude -p` child: no TMUX* keys. A child that inherits TMUX_PANE
+    can write into that pane (it hijacked gm's chat on 12-30, gm msg_92696688)."""
+    return {k: v for k, v in _os.environ.items() if not k.startswith("TMUX")}
+
+
+AUTHOR = "postcall-dev"  # gm ruling msg_92221c61 §9.1; a service identity at rollout
+_MODES = ("shadow", "live")
+# The checkout this file lives in: <repo>/scripts/postcall/effects.py. The CLIs default to its copies.
+REPO = _os.path.dirname(_os.path.dirname(_os.path.dirname(_os.path.abspath(__file__))))
+
+
+def state_dir():
+    return _os.environ.get("POSTCALL_STATE_DIR") or _os.path.expanduser("~/.orchestra/state/postcall")
+
+
+def mode():
+    """'live' only when gm has written exactly `live` to MODE; anything else (missing, unreadable,
+    garbage) is shadow. POSTCALL_MODE=test is honoured for the test suite only."""
+    if _os.environ.get("POSTCALL_MODE") == "test":
+        return "test"
+    try:
+        with open(_os.path.join(state_dir(), "MODE")) as f:
+            value = f.read().strip()
+    except OSError:
+        return "shadow"
+    return value if value in _MODES else "shadow"
+
+
+def ledger_path(which):
+    d = _os.path.join(state_dir(), which)
+    _os.makedirs(d, exist_ok=True)
+    return _os.path.join(d, "ledger.db")
+
+
+def msg_db_path():
+    """The message bus DB (read-only use here: reconcile lookups and seat replies)."""
+    if _os.environ.get("MSG_DB_PATH"):
+        return _os.environ["MSG_DB_PATH"]
+    base = _os.environ.get("ORCHESTRA_DIR") or _os.environ.get("ORCH_DIR") or _os.path.expanduser("~/.orchestra")
+    return _os.path.join(base, "state", "tasks.db")
+
+
+class Shadow:
+    """Writes what WOULD be sent to shadow.jsonl. Never calls approval.py, msg_store or the network."""
+
+    def __init__(self, path):
+        self.path = path
+        _os.makedirs(_os.path.dirname(path), exist_ok=True)
+        self.register_path = _os.path.join(_os.path.dirname(path), "obligations.db")
+
+    def _rows(self):
+        try:
+            with open(self.path) as f:
+                return [_json.loads(line) for line in f if line.strip()]
+        except FileNotFoundError:
+            return []
+
+    def send(self, effect):
+        ext = f"shadow-{len(self._rows()) + 1}"
+        with open(self.path, "a") as f:
+            f.write(_json.dumps({"effect_id": effect.effect_id, "kind": effect.kind, "external_id": ext,
+                                 "payload": effect.payload}, sort_keys=True) + "\n")
+        return ext
+
+    def find(self, effect):
+        for row in self._rows():
+            if row["effect_id"] == effect.effect_id:
+                return row["external_id"]
+        return None
+
+    def card_answers(self, external_id):
+        return "pending", {}  # nobody answers a shadow card
+
+    def voice_answers(self, qid):
+        return "pending", {}
+
+    def request_answer(self, external_id):
+        return "pending", None
+
+    def card_seq(self, rid):
+        return max((r["payload"]["seq"] for r in self._rows()
+                    if r["kind"] == "repush" and r["payload"]["request"] == rid), default=0)
+
+    def card_has_new_answer(self, rid):
+        return False
+
+    def card_notified_at(self, rid):
+        return None
+
+    def card_answered_at(self, rid):
+        return None
+
 
 
 class Live:
@@ -260,8 +491,6 @@ class Live:
             return self._send_request(effect)
         if effect.kind == "promises":
             return self._send_promises(effect)
-        if effect.kind == "repush":
-            return self._send_repush(effect)
         if effect.kind == "rack":
             rid = effect.payload["request"]
             if self._card_seq(rid) > effect.payload.get("seq", 0):

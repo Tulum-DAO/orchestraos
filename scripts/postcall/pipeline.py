@@ -376,12 +376,14 @@ def file_register(ledger, adapter, *, now=None):
     # A row another dispatch carries unchanged is never put (back) on a card (issue #1027).
     elsewhere = lambda r, rid: (cov.get(r["id"]) or {}).get("fps", {}).get(_fp(r)) not in (None, rid)   # noqa: E731
     pending = {}
+    retiring = {json.loads(e["payload_json"]).get("questionnaire") for e in ledger.effects() if e["kind"] == "retire"}
 
     def still_pending(rid):
         """This re-mark is only the crash-between-confirm-and-mark repair: onto a card that can still be answered,
         never a retired, expired or answered one (a row freed by a retire stays free)."""
         if rid not in pending:
-            pending[rid] = adapter.request_answer(rid)[0] == "pending"
+            # A card this ledger set out to retire is never re-marked onto, even while that retire retries.
+            pending[rid] = rid not in retiring and adapter.request_answer(rid)[0] == "pending"
         return pending[rid]
     for e in ledger.effects():
         if e["kind"] not in ("offer", "remind") or e["state"] != "confirmed":
@@ -887,9 +889,8 @@ def _close_finished_chase(ledger, adapter, acct, reg, row, now):
     if cid and _riders(acct, reg, cid, row["id"], ("open", "offered", "declined")):
         return True             # other promises still ride on this card: it stays out for them
     if cid and adapter.request_answer(cid)[0] == "pending":
-        ledger.plan(Effect(f"retire-finished:{row['id']}", "retire", {
-            "questionnaire": cid, "reason": "Already done: the same work is finished on another item."}),
-            call_id=None)
+        _retire_once(ledger, f"retire-finished:{row['id']}", cid,
+                     "Already done: the same work is finished on another item.")
     return True
 
 
@@ -1186,20 +1187,26 @@ def _recover_prep(ledger, acct, reg):
 def _remind_quietly(ledger, adapter, acct, reg, row, now, tz):
     """An overdue carded row never re-pushes, retitles or files a card (gm msg_cfa1b79f, as intake 3d40fed4).
 
-    A card other live rows still ride on (rows not past their own date) gets one "Still open: <what>" note (no retitle, no notify). Otherwise
-    the card retires quietly while it is still pending: an offer he never took is moot (row dropped) one reminder
-    interval after its first overdue sighting, so an offer filed after its date still gets time; an owed
-    row's reminder card gives way to a tracking line ("they owe you" on the person's brief: open, no card, no
-    by-when, so no reminder card is filed again); a declined row is his own move (only-you line)."""
+    A card other live rows still ride on (rows not past their own date) gets one "Still open: <what>" note
+    (no retitle, no notify). Otherwise the card retires quietly while it is still pending: an offer he never
+    took is moot (row dropped) one reminder interval after its first overdue sighting, so an offer filed after
+    its date still gets time; an owed row's reminder card gives way to a tracking line ("they owe you" on the
+    person's brief: open, no card, no by-when, so no reminder card is filed again); a declined row is his own
+    move (only-you line). An answer on the card not applied here yet is left for apply_register_answers."""
     oid, cid = row["id"], row["card_id"]
+    status, opt = adapter.request_answer(cid)
+    if opt is not None and cid not in _answered_cards(ledger):
+        return                  # a Yes / Not now / write-in still to apply (or left for a person): never overwrite it
+    today = acct._today(now, tz)
     riding = [r for r in (acct.get(x, path=reg) for x in _riders(acct, reg, cid, oid, ("open", "offered", "declined")))
-              if r and not _overdue(acct, r.get("by_when"), now, tz)]
+              if r and not (r.get("by_when") and r["by_when"] < today)]    # reminders_due's own cut-off
     if riding:
         ledger.plan(Effect(f"note-still-open:{oid}", "note", {
-            "request": cid, "text": f"Still open: {row['what']}", "obligation": oid}), call_id=None)
+            "request": cid, "text": f"Still open: {' '.join(str(row['what']).split())}", "obligation": oid}),
+            call_id=None)
         acct.mark_reminded(oid, now, path=reg)
         return
-    if row["direction"] == "owed":
+    if row["status"] == "offered" and row["direction"] == "owed":
         acct._set(oid, reg, status="open", card_id=None, by_when=None)
         reason = "Tracked on the person's brief."
     elif row["status"] == "offered" and not row["last_reminded_at"]:
@@ -1212,18 +1219,16 @@ def _remind_quietly(ledger, adapter, acct, reg, row, now, tz):
         _track_only_you(acct, reg, oid, now)
         acct.mark_reminded(oid, now, path=reg)
         reason = "Tracked on the person's brief."
-    if adapter.request_answer(cid)[0] == "pending":
-        # Keyed by card: a group's rows going moot together retire their one card once.
-        ledger.plan(Effect(f"retire-overdue:{cid}", "retire", {"questionnaire": cid, "reason": reason}),
-                    call_id=None)
+    if status == "pending":
+        _retire_once(ledger, f"retire-overdue:{cid}", cid, reason)
 
 
-def _overdue(acct, by_when, now, tz):
-    """The row's own by-when has passed. None, or one that is no real date, has not."""
-    try:
-        return bool(by_when) and acct._event_passed(by_when, now, tz)
-    except ValueError:
-        return False
+def _retire_once(ledger, eid, cid, reason):
+    """Plan a quiet retire of card `cid` unless this ledger already has one for it (one per card)."""
+    if any(e["kind"] == "retire" and json.loads(e["payload_json"]).get("questionnaire") == cid
+           for e in ledger.effects()):
+        return
+    ledger.plan(Effect(eid, "retire", {"questionnaire": cid, "reason": reason}), call_id=None)
 
 
 def _track_only_you(acct, reg, oid, now):
