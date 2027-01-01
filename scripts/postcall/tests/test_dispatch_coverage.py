@@ -127,15 +127,11 @@ def test_a_rewritten_covered_row_leaves_its_old_group_and_is_decided_afresh(led,
     assert led._commitment(dispatched[0].payload["key"])["decision_src"] == job_key["decision_src"]  # never re-decided
     rest = [i for i in (lead, *members) if i != member]
     assert all(led.coverage()[i]["src"] == job_key["decision_src"] for i in rest)    # the old job stays covered
-    if which == "lead":
-        # The lead's own commitment went with the old job: nothing is dispatched twice, and the Yes that cannot be
-        # sent is reported (the sweep's errors), never silently dropped.
-        assert len(dispatched) == 1
-        assert any("nothing dispatched" in err for err in pipeline.apply_register_answers(led, world))
-        return
     first, second = dispatched
     assert second.payload["agent_work"].startswith(NEW_JOB)
     assert second.payload["key"] != first.payload["key"]
+    if which == "lead":                  # its own commitment went with the old job: the new work gets a fresh one
+        assert second.payload["key"].startswith(f"rework:{member}:")
     assert led.coverage()[member]["fp"] == pipeline._fp(acct.get(member, path=world.register_path))
     assert led.coverage()[member]["src"] == world.find(offer)
 
@@ -200,6 +196,55 @@ def test_a_group_card_filed_before_the_coverage_sends_its_job_without_the_covere
     first, second = _dispatched(world)
     assert second.payload["agent_work"].startswith(NEW_JOB) and covered["what"] not in second.payload["agent_work"]
     assert led.coverage()[covered["id"]]["src"] == led._commitment(first.payload["key"])["decision_src"]
+
+
+def test_a_yes_on_a_covered_lead_gives_an_uncovered_rider_back_never_handed_with_nothing_sent(led, world, monkeypatch):
+    lead, members = _handed_by_yes(led, world, monkeypatch)
+    monkeypatch.delenv("POSTCALL_OFFER_GROUPS")
+    _reopen(world, lead)
+    extra = _item("And I'll map the wedding planners in the area too.", "draft a list of local wedding planners",
+                  deliverable="planner list", text="Map the wedding planners near Rhea")
+    _process(led, world, [extra], monkeypatch, call_id="pocket:c2", content_hash="h2")
+    (rider,) = [r for r in _rows(world) if r["what"] == "Map the wedding planners near Rhea"]
+    # A card for the covered lead filed before the coverage, with the new row riding on it.
+    row = acct.get(lead, path=world.register_path)
+    c = card_shape.offer_card(row, acct.evidence(lead, path=world.register_path), decide_by="soon", tz="UTC")
+    led.plan(Effect(f"offer:{lead}:late", "offer", {**c, "obligation": lead}), call_id=None)
+    led.run_pending(world)
+    card = world.find(_offers(world)[-1])
+    for i in (lead, rider["id"]):
+        acct.mark_offered(i, card, path=world.register_path)
+    world.answers[card] = ("resumed", 1)
+    assert pipeline.apply_register_answers(led, world) == []
+    assert len(_dispatched(world)) == 1
+    assert acct.get(lead, path=world.register_path)["status"] == "handed"
+    back = acct.get(rider["id"], path=world.register_path)
+    assert (back["status"], back["card_id"]) == ("open", None)        # decided again on its own, next sweep
+    pipeline.file_register(led, world, now=NOW + 300)
+    assert _offers(world)[-1].payload["obligation"] == rider["id"]
+
+
+def test_a_crash_after_the_decision_keeps_the_coverage_it_was_decided_with(led, world, monkeypatch):
+    """codex #1030 r1: the coverage is written with the decision, from the rows as the dispatch carried them; a
+    crash before the rows are handed, then a rewrite, never records work the dispatch did not carry."""
+    FakeCli(monkeypatch, _job(False))
+    _process(led, world, RHEA, monkeypatch)
+    pipeline.file_register(led, world, now=NOW)
+    (offer,) = _offers(world)
+    card = world.find(offer)
+    member = offer.payload["members"][0]
+    carried = pipeline._fp(acct.get(member, path=world.register_path))
+    world.answers[card] = ("resumed", 1)
+    real = acct.mark_handed
+    monkeypatch.setattr(acct, "mark_handed", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("crash")))
+    assert pipeline.apply_register_answers(led, world)                 # the crash is reported
+    monkeypatch.setattr(acct, "mark_handed", real)
+    cov = led.coverage()
+    assert set(cov) == {offer.payload["obligation"], *offer.payload["members"]} and cov[member]["fp"] == carried
+    acct._set(member, world.register_path, what="Brief Rhea on who books caterers and when")
+    assert pipeline.apply_register_answers(led, world) == []
+    assert led.coverage()[member]["fp"] == carried
+    assert len(_dispatched(world)) == 1
 
 
 def _new_rows(cli):

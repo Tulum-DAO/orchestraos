@@ -1030,9 +1030,16 @@ def _apply_one(ledger, adapter, acct, reg, e, rack_id, seq):
             riders = _riders(acct, reg, rid, oid, ("offered", "declined"))
             if not _uncovered(ledger, acct, reg, [oid], rid):
                 # An earlier dispatch already carries this work unchanged (a card filed before it was covered):
-                # the rows go back to handed and nothing is dispatched twice (issue #1027).
+                # nothing is dispatched twice (issue #1027). Covered rows go back to handed; a rider no dispatch
+                # carries leaves the card, open with no card, and is decided again on its own (never handed with
+                # nothing sent).
+                free = set(_uncovered(ledger, acct, reg, riders, rid))
                 for i in (oid, *riders):
-                    if (acct.get(i, path=reg) or {}).get("status") in ("open", "offered", "declined"):
+                    if (acct.get(i, path=reg) or {}).get("status") not in ("open", "offered", "declined"):
+                        continue
+                    if i in free:
+                        acct._set(i, reg, status="open", card_id=None)
+                    else:
                         acct.mark_handed(i, path=reg)
                 ledger.plan(Effect(rack_id, "rack", {"request": rid, **({"seq": seq} if seq else {})}), call_id=None)
                 return
@@ -1048,7 +1055,11 @@ def _apply_one(ledger, adapter, acct, reg, e, rack_id, seq):
                                  payload["deliverable"])
                 seat = row.get("owning_agent") or action["seat"]
                 action = {**action, "seat": seat, "agent_work": work, "route": False}
-            if not (ledger._decide(key, {**action, "obligation": oid}, rid, item)
+            # Every row this dispatch carries, on the person and work it carries them (issue #1027): recorded in
+            # the decision's own transaction, from the rows as they are now, before any of them is handed.
+            carried = _uncovered(ledger, acct, reg, list(dict.fromkeys([oid, *members, *riders])), rid)
+            cover = ({i: _fp(acct.get(i, path=reg)) for i in carried}, oid)
+            if not (ledger._decide(key, {**action, "obligation": oid}, rid, item, cover=cover)
                     or (ledger._commitment(key) or {}).get("decision_src") == rid):
                 raise RuntimeError(f"offer {rid}: {key} already decided elsewhere; nothing dispatched")
             if (acct.get(oid, path=reg) or {}).get("status") in ("open", "offered", "declined"):
@@ -1056,9 +1067,6 @@ def _apply_one(ledger, adapter, acct, reg, e, rack_id, seq):
             # A Yes on a re-pushed card after an earlier Not now takes the declined riders along too.
             for m in riders:
                 acct.mark_handed(m, path=reg)
-            # Every row this dispatch carried, on the person and work it carried (issue #1027).
-            carried = _uncovered(ledger, acct, reg, list(dict.fromkeys([oid, *members, *riders])), rid)
-            ledger.cover({i: _fp(acct.get(i, path=reg)) for i in carried}, rid, oid)
         elif opt == 2:
             if key:
                 ledger._decide(key, {"action": "not_now"}, rid)
@@ -1116,18 +1124,13 @@ def _dispatch_prep(ledger, lead, d):
     """The one dispatch for a claimed prep job (its rows are already handed), on the frozen commitment: a
     retry finds its own decision ("prep:<lead>") and plans nothing new."""
     rid, c = f"prep:{lead}", d["claim"]
+    fps = d.get("fps") or {}
+    cover = ({i: fps.get(i) for i in [lead, *(d.get("members") or [])]}, lead)    # on the claimed work (#1027)
     if not (ledger._decide(c["key"], {"action": "assign", "seat": c["seat"], "agent_work": c["work"],
-                                      "route": False, "obligation": lead}, rid, c["item"])
+                                      "route": False, "obligation": lead}, rid, c["item"], cover=cover)
             or (ledger._commitment(c["key"]) or {}).get("decision_src") == rid):
         raise RuntimeError(f"prep {lead}: {c['key']} already decided elsewhere; nothing dispatched")
-    _cover_prep(ledger, lead, d)
     d["prep"] = "dispatched"
-
-
-def _cover_prep(ledger, lead, d):
-    """Every row the prep dispatch carried, on the person and work it was claimed on (issue #1027)."""
-    fps = d.get("fps") or {}
-    ledger.cover({i: fps.get(i) for i in [lead, *(d.get("members") or [])]}, f"prep:{lead}", lead)
 
 
 def _claim_held(acct, reg, d):
@@ -1153,7 +1156,6 @@ def _recover_prep(ledger, acct, reg):
         ids = [lead, *(d.get("members") or [])]
         rows = [acct.get(i, path=reg) for i in ids]
         if (ledger._commitment(d["claim"]["key"]) or {}).get("decision_src") == f"prep:{lead}":
-            _cover_prep(ledger, lead, d)
             d["prep"] = "dispatched"             # decided before the crash: its dispatch is in the effect log
         elif _claim_held(acct, reg, d):
             _dispatch_prep(ledger, lead, d)
@@ -1225,11 +1227,19 @@ def _offer_dispatch(ledger, oid, row, rid):
         work = (owner, work[1], False)
     # ...decided on the first item of this row that is still undecided (a linked restatement is not).
     matched = [p for p in payloads if p.get("offer") and p["offer"] == row.get("offer")]
-    for p in matched + [p for p in payloads if p not in matched]:
+    ordered = matched + [p for p in payloads if p not in matched]
+    assign = {"action": "assign", "seat": work[0], "agent_work": work[1], "route": work[2]}
+    for p in ordered:
         d = p.get("dispatch") or {}
         if d.get("key") and undecided(d["key"]):
-            return d["key"], {"action": "assign", "seat": work[0], "agent_work": work[1],
-                              "route": work[2]}, d.get("item")
+            return d["key"], assign, d.get("item")
+    # A row a dispatch covered and whose work was rewritten since: the old job used its own commitment, so the new
+    # work gets a fresh one, one per (row, work): a second answer on the same work finds it decided (issue #1027).
+    base = next(((p.get("dispatch") or {}) for p in ordered if (p.get("dispatch") or {}).get("key")), None)
+    if base and ledger.was_released(oid):
+        key = f"rework:{oid}:" + hashlib.sha1((_fp(row) or "").encode()).hexdigest()[:12]
+        if ledger.rework_commitment(key, base["key"]) and undecided(key):
+            return key, assign, base.get("item")
     return None, None, None
 
 

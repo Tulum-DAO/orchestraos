@@ -485,20 +485,38 @@ class Ledger:
                              "ORDER BY rowid").fetchall()
         return [cmt for cmt in (json.loads(r[0]).get("cmt") for r in rows) if cmt and cmt not in done]
 
-    def cover(self, fps, src, lead):
+    @staticmethod
+    def _cover(c, fps, src, lead, now):
         """The register rows one dispatch carried (issue #1027): {row id: fingerprint it was covered on}, the
-        decision that sent it (card id, or prep:<lead>) and the job's lead row. A row covered again by a later
-        dispatch takes the new one."""
-        now = _now()
+        decision that sent it (card id, or prep:<lead>) and the job's lead row. Written in the decision's own
+        transaction (_decide cover=), so a dispatch never exists without it. A row covered again takes the new one."""
+        c.executemany("INSERT OR REPLACE INTO coverage (obligation_id, fp, decision_src, lead, covered_at)"
+                      " VALUES (?,?,?,?,?)", [(i, fp, src, lead, now) for i, fp in fps.items() if fp])
+
+    def cover(self, fps, src, lead):
         with self._conn() as c:
-            c.executemany("INSERT OR REPLACE INTO coverage (obligation_id, fp, decision_src, lead, covered_at)"
-                          " VALUES (?,?,?,?,?)", [(i, fp, src, lead, now) for i, fp in fps.items() if fp])
+            self._cover(c, fps, src, lead, _now())
 
     def coverage(self):
         """{row id: {fp, src, lead}} for every row a dispatch still covers."""
         with self._conn() as c:
             return {r[0]: {"fp": r[1], "src": r[2], "lead": r[3]} for r in c.execute(
                 "SELECT obligation_id, fp, decision_src, lead FROM coverage WHERE released_at IS NULL")}
+
+    def was_released(self, oid):
+        """The row was covered by a dispatch and its work rewritten since (its coverage released)."""
+        with self._conn() as c:
+            return c.execute("SELECT 1 FROM coverage WHERE obligation_id=? AND released_at IS NOT NULL",
+                             (oid,)).fetchone() is not None
+
+    def rework_commitment(self, key, base_key):
+        """A fresh commitment for a covered row's rewritten work (issue #1027): the old job used the row's own, so
+        the new work gets one of its own, with the same owner/counterpart/due. Same key twice = one row."""
+        with self._conn() as c:
+            c.execute(f"INSERT OR IGNORE INTO commitments(key, cmt, state, {', '.join(_META)}) "
+                      f"SELECT ?, ?, 'recorded', {', '.join(_META)} FROM commitments WHERE key=?",
+                      (key, "cmt_" + secrets.token_hex(6), base_key))
+        return self.known(key)
 
     def release_coverage(self, oid, fp):
         """A covered row whose work was rewritten is no longer covered on that fingerprint (kept as history)."""
@@ -566,7 +584,9 @@ class Ledger:
             c.execute("UPDATE commitments SET decision=NULL, decision_src=NULL, decided_at=NULL, state='unreviewed' "
                       "WHERE key=? AND decision='not_now' AND decision_src=?", (key, src))
 
-    def _decide(self, key, action, src, item=None):
+    def _decide(self, key, action, src, item=None, *, cover=None):
+        """`cover` = ({row id: fingerprint}, lead): the rows this decision's dispatch carries, recorded in the same
+        transaction (issue #1027)."""
         from .effects import Effect
         kind = action["action"]
         now = _now()
@@ -577,6 +597,8 @@ class Ledger:
                             "WHERE key=? AND decision IS NULL", (kind, src, now, kind, kind, now, key))
             if cur.rowcount != 1:
                 return False
+            if cover:
+                self._cover(c, cover[0], src, cover[1], now)
             cmt, due_ts, due_source, task_due_ts, first_call = c.execute(
                 "SELECT cmt, due_ts, due_source, task_due_ts, first_call FROM commitments WHERE key=?",
                 (key,)).fetchone()
