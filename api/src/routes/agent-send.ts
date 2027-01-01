@@ -231,6 +231,9 @@ export interface MsgStoreSendResult {
 export interface AgentSendDeps {
   /** Check if an agent exists in the registry. */
   agentExists(agentId: string): boolean;
+  /** True for a registry seat whose runtime is "service" (a proxy or daemon registered as a seat): nothing reads
+   *  words there, so a send is refused. Optional: absent = no seat is a service. */
+  isService?(agentId: string): boolean;
   /** agent id -> tmux session (registry.tmux_session, falls back to the id itself). */
   resolveSession(agentId: string): string;
   /** Calls watch_gateway.py POST /agent-message. Never throws — network/auth
@@ -252,6 +255,13 @@ export interface AgentSendDeps {
 function realAgentExists(agentId: string): boolean {
   return !!(getRegistry() as any)?.agents?.[agentId];
 }
+
+function realIsService(agentId: string): boolean {
+  return (getRegistry() as any)?.agents?.[agentId]?.runtime === 'service';
+}
+
+/** The one refusal for a send to a service seat (the gateway's /agent-message answers the same words). */
+export const SERVICE_SEAT_REFUSAL = "This is a service, not an agent: it can't read messages.";
 
 function realResolveSession(agentId: string): string {
   const registry = getRegistry() as any;
@@ -360,6 +370,7 @@ async function realMsgStoreSend(params: { fromAgent: string; toAgent: string; bo
 
 export const defaultAgentSendDeps: AgentSendDeps = {
   agentExists: realAgentExists,
+  isService: realIsService,
   resolveSession: realResolveSession,
   gatewayInject: realGatewayInject,
   msgStoreSend: realMsgStoreSend,
@@ -470,6 +481,13 @@ export async function handleAgentSend(deps: AgentSendDeps, req: Request, res: Re
 
   if (!deps.agentExists(agentId)) {
     res.status(404).json({ ok: false, error: 'unknown agent', agent: agentId });
+    return;
+  }
+
+  // A service seat never reads words: refused before the gateway, so nothing is typed and the durable fallback
+  // below never parks the text in a mailbox nobody reads (gm msg_99e0f9fd).
+  if (deps.isService?.(agentId)) {
+    res.status(403).json({ ok: false, delivered: false, reason: 'service_seat', error: SERVICE_SEAT_REFUSAL, agent: agentId });
     return;
   }
 

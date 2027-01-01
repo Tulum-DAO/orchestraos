@@ -10394,6 +10394,24 @@ def _schedule_person_kick(loop):
 
 
 # Delivery model: see docs/DELIVERY.md
+SERVICE_SEAT_REFUSAL = "This is a service, not an agent: it can't read messages."
+
+
+def _service_seat_for(session):
+    """The registry seat whose runtime is "service" (a proxy or daemon registered as a seat) and whose id or tmux
+    session is `session`; None for every other seat, and on any error (the send path then runs as before)."""
+    try:
+        reg = _load_json(ORCH_DIR / "registry.json") or {}
+        agents = reg.get("agents", {}) if isinstance(reg, dict) else {}
+        for sid, meta in (agents.items() if isinstance(agents, dict) else ()):
+            if isinstance(meta, dict) and meta.get("runtime") == "service" \
+                    and session in (sid, meta.get("tmux_session")):
+                return sid
+    except Exception:  # noqa: BLE001
+        pass
+    return None
+
+
 async def handle_agent_message(request):
     """POST /agent-message {session, text, accepts?:["held"]} -> verified inject,
     or (mid-turn working + accepts:["held"]) a durable-first accept-and-hold."""
@@ -10423,6 +10441,13 @@ async def handle_agent_message(request):
     refusal = _protected_refusal(request, session)
     if refusal is not None:
         return _json(refusal, status=403)
+    svc = _service_seat_for(session)
+    if svc:
+        # A proxy or daemon registered as a seat: nothing in its pane reads words, so a send is refused, never typed
+        # or parked in a mailbox nobody reads (gm msg_99e0f9fd). One answer for the web, the phone and the watch.
+        log.info(f"AGENT-MESSAGE -> {session}: refused, runtime service ({svc}) {_caller_desc(request)}")
+        return _json({"ok": False, "delivered": False, "reason": "service_seat", "error": SERVICE_SEAT_REFUSAL,
+                      "activity": SERVICE_SEAT_REFUSAL}, status=403)
     # A headless seat is known by its switch, not by tmux: its words go to the supervisor's socket, so the tmux
     # session list (a subprocess, ~5 ms) is only asked for a pane seat.
     if not _headless_seat_for(session) and session not in _tmux_session_names():
