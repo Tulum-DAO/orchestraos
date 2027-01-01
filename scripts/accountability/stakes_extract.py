@@ -36,6 +36,13 @@ QUESTIONS: Dict[str, Any] = {
               "instructions": ("Is money at stake in `task`: a payment, invoice, price, quote, fee, deposit, "
                                "loan or deal value?"),
               "criteria": {"true": "money is involved", "false": "no money involved"}},
+    "money_kind": {"type": "choice",
+                   "instructions": ("If money is at stake in `task`, whose money is it? Revenue = money coming to the "
+                                    "owner (his invoice, fee, retainer, commission, a payment owed to him, a deal he "
+                                    "earns on). Cost = money the owner pays. A price, budget, rent, threshold or "
+                                    "figure only mentioned, with no money changing hands with the owner, is a mention."),
+                   "criteria": {"revenue": "money comes to the owner", "cost": "the owner pays",
+                                "price_mention": "a figure mentioned, not the owner's money"}},
     "blocked": {"type": "choice",
                 "instructions": ("Is someone waiting on the owner and unable to move until he acts on `task`?"),
                 "criteria": {"person": "a person is waiting on him to proceed",
@@ -83,6 +90,11 @@ def _state(row: Dict[str, Any], ev: List[Dict[str, Any]]) -> Dict[str, Any]:
     return {"task": row["what"], "person": row["person"], "evidence": "\n".join(reversed(lines))}
 
 
+def _money_kind(a: Dict[str, Any]) -> Optional[str]:
+    k = a.get("money_kind") or {}
+    return k.get("choice") if k.get("choice") in stakes.MONEY_KINDS and k.get("confidence", 0) >= YES else None
+
+
 def extract_row(row: Dict[str, Any], ev: List[Dict[str, Any]], decide: Callable,
                 *, ask_relationship: bool) -> Dict[str, Any]:
     qs = dict(QUESTIONS)
@@ -99,6 +111,9 @@ def extract_row(row: Dict[str, Any], ev: List[Dict[str, Any]], decide: Callable,
     if a["money"]["noul"] >= YES:
         amt = money_amount(row["what"] + "\n" + "\n".join(e.get("excerpt") or "" for e in ev))
         out["money_note"] = "money involved"
+        kind = _money_kind(a)
+        if kind:
+            out["money_kind"] = kind
         if amt:
             out["money_amount"], out["money_currency"] = amt["amount"], amt["currency"]
     if ask_relationship:
@@ -151,6 +166,35 @@ def run(decide: Callable, *, now: Optional[int] = None, path: Optional[str] = No
     return counts
 
 
+def run_money_kind(decide: Callable, *, now: Optional[int] = None,
+                   path: Optional[str] = None) -> Dict[str, int]:
+    """Ask only money_kind on rows that already carry money (extracted before the question existed).
+    A row Jev cannot call keeps money_kind NULL, so the note/title stand-in still applies to it."""
+    now = int(now if now is not None else time.time())
+    con = stakes.connect(path)
+    try:
+        rows = [dict(r) for r in con.execute(
+            "SELECT o.* FROM obligations o JOIN stakes s ON s.obligation_id=o.id"
+            " WHERE (s.money_note IS NOT NULL OR s.money_amount IS NOT NULL) AND s.money_kind IS NULL")]
+    finally:
+        con.close()
+    counts = {"rows": 0, "revenue": 0, "cost": 0, "price_mention": 0, "undecided": 0, "errors": 0}
+    qs = {"money_kind": QUESTIONS["money_kind"]}
+    for row in rows:
+        try:
+            kind = _money_kind(decide(_state(row, ledger.evidence(row["id"], path)), qs)["answers"])
+        except Exception:
+            counts["errors"] += 1
+            continue
+        counts["rows"] += 1
+        if kind:
+            stakes.put(row["id"], path, now, money_kind=kind)
+            counts[kind] += 1
+        else:
+            counts["undecided"] += 1
+    return counts
+
+
 def live_decide(state, questions):
     import sys
     sys.path.insert(0, os.path.expanduser("~/orchestra-overlay/scripts"))
@@ -163,5 +207,6 @@ if __name__ == "__main__":
     import json
     ap = argparse.ArgumentParser(description="Fill stakes flags (money/blocked/fyi/nudge) via Jev.")
     ap.add_argument("--limit", type=int)
+    ap.add_argument("--money-kind", action="store_true", help="only ask money_kind on rows that carry money")
     a = ap.parse_args()
-    print(json.dumps(run(live_decide, limit=a.limit)))
+    print(json.dumps(run_money_kind(live_decide) if a.money_kind else run(live_decide, limit=a.limit)))

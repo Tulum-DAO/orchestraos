@@ -45,7 +45,8 @@ PREP_S = 2 * 3600            # due before a meeting = start minus prep time
 MEETING_HORIZON_S = 14 * 86400
 END_OF_DAY_H = 18            # a bare date is due at the end of his working day
 DAY_START_H = 6
-# Overdue keeps rising and never fades (spec). A row whose due is long gone moves to ONE "Old
+# Overdue urgency decays with age (gm GO msg_5902a39a, the single ageing rule for person rows): a
+# commitment a day late outranks one two weeks late. A row whose due is long gone moves to ONE "Old
 # backlog" tray item for triage (gm msg_91fd7f84): an inferred due 7 days gone, a named or promised
 # date 14 days gone. A fresh signal brings it back with a recomputed due.
 STALE_INFERRED_S = 7 * 86400
@@ -59,6 +60,7 @@ CREATE TABLE IF NOT EXISTS stakes (
   money_amount        REAL,
   money_currency      TEXT,
   money_note          TEXT,
+  money_kind          TEXT,
   blocked             TEXT NOT NULL DEFAULT 'none' CHECK (blocked IN ('none','person','agent')),
   blocked_note        TEXT,
   fyi                 INTEGER NOT NULL DEFAULT 0,
@@ -84,7 +86,7 @@ def connect(path: Optional[str] = None):
     con = ledger.connect(path)
     con.executescript(_SCHEMA)
     have = {r[1] for r in con.execute("PRAGMA table_info(stakes)")}
-    for col in ("extracted_at INTEGER", "cleared_as TEXT"):
+    for col in ("extracted_at INTEGER", "cleared_as TEXT", "money_kind TEXT"):
         if col.split()[0] not in have:
             ledger._add_column(con, "stakes", *col.split())
     return con
@@ -309,7 +311,7 @@ def infer_due(row: Dict[str, Any], *, relationship: str, seen: int, now: int,
 
 _COLS = ("relationship", "relationship_source", "money_amount", "money_currency", "money_note",
          "blocked", "blocked_note", "fyi", "nudge", "due_at", "due_source", "due_why", "top_today",
-         "extracted_at", "cleared_as")
+         "extracted_at", "cleared_as", "money_kind")
 
 
 def put(oid: str, path: Optional[str] = None, now: Optional[int] = None, **vals) -> None:
@@ -344,17 +346,47 @@ def _today(now: int) -> str:
     return datetime.fromtimestamp(now, tz()).strftime("%Y-%m-%d")
 
 
-def _rank_key(item: Dict[str, Any], now: int):
-    """A provisional order for picking the day's top row (the tray's own score is the builder's)."""
-    rel_w = {"client": 6, "prospect": 5, "partner": 4, "team": 3, "vendor": 2, "personal": 2, "other": 1}
-    stakes_w = rel_w.get(item.get("relationship") or "other", 1)
-    stakes_w += 2 if item.get("direction") == "promised" else 0
-    stakes_w += 2 if item.get("money_amount") else 0
-    stakes_w += 1 if item.get("blocked") not in (None, "none") else 0
+MONEY_KINDS = ("revenue", "cost", "price_mention")
+# Until stakes_extract has asked Jev for money_kind on a row, its note/title stands in for "revenue".
+_REVENUE_HINT = re.compile(r"invoice|\bfees?\b|retainer|payment|\bpaid\b|\bowe[sd]?\b|commission|deposit", re.I)
+
+
+def money_weight(item: Dict[str, Any]) -> int:
+    """Money counts only when it is the owner's revenue, scaled by amount (gm GO msg_5902a39a). A price,
+    budget or threshold mentioned in passing, or a cost, weighs nothing."""
+    kind = item.get("money_kind")
+    if kind is None and _REVENUE_HINT.search(f"{item.get('money_note') or ''} {item.get('what') or ''}"):
+        kind = "revenue" if (item.get("money_amount") or item.get("money_note")) else None
+    if kind != "revenue":
+        return 0
+    amt = item.get("money_amount")
+    if not amt:
+        return 1          # revenue with no amount written: a weaker signal than any known sum
+    return 3 if amt < 1000 else 5 if amt < 10000 else 6
+
+
+def urgency(item: Dict[str, Any], now: int) -> int:
+    """5 due within 2 h or under a day late, then decaying with lateness: 4 (< 3 d), 3 (< 7 d), 2 (older).
+    A due we inferred ourselves (relationship_default) is a guess, not a commitment: capped at 3."""
     due = item.get("due_at")
     hours = (due - now) / 3600 if due else 999
-    urg = 5 if hours < 2 else 3 if hours < 12 else 2 if hours < 36 else 1
-    return (-(stakes_w * urg), due or 1 << 62)
+    if hours < 0:
+        u = 5 if hours > -24 else 4 if hours > -72 else 3 if hours > -168 else 2
+    else:
+        u = 5 if hours < 2 else 3 if hours < 12 else 2 if hours < 36 else 1
+    return min(u, 3) if item.get("due_source") == "relationship_default" else u
+
+
+def _rank_key(item: Dict[str, Any], now: int):
+    """A provisional order for picking the day's top row, and the person row's stakes x urgency (the
+    tray maps it onto its card scale and adds no second urgency)."""
+    rel_w = {"client": 6, "prospect": 5, "partner": 4, "team": 3, "vendor": 2, "personal": 2, "other": 1}
+    stakes_w = rel_w.get(item.get("relationship") or "other", 1)
+    stakes_w += 2 if item.get("direction") in ("promised", "asked") else 0   # his move either way
+    stakes_w += money_weight(item)
+    stakes_w += 1 if item.get("blocked") not in (None, "none") else 0
+    due = item.get("due_at")
+    return (-(stakes_w * urgency(item, now)), due or 1 << 62)
 
 
 FEED_STATUSES = ("open", "offered", "declined", "handed", "delivered", "reply_offered")
@@ -383,7 +415,7 @@ def tray_feed(now: Optional[int] = None, path: Optional[str] = None, *,
     try:
         q = ("SELECT o.id, o.person, o.what, o.direction, o.kind, o.by_when, o.owning_agent, o.offer,"
              " o.status, o.card_id, o.result_card_id, o.created_at, s.relationship, s.relationship_source,"
-             " s.money_amount, s.money_currency, s.money_note, s.blocked, s.blocked_note, s.due_at,"
+             " s.money_amount, s.money_currency, s.money_note, s.money_kind, s.blocked, s.blocked_note, s.due_at,"
              " s.due_source, s.due_why, s.top_today, COALESCE(s.fyi,0) AS fyi"
              " FROM obligations o LEFT JOIN stakes s ON s.obligation_id=o.id"
              f" WHERE o.status IN ({','.join('?' * len(FEED_STATUSES))})")
