@@ -303,3 +303,13 @@ def test_the_live_adapter_finds_a_retired_request_card(tmp_path, monkeypatch):
     eff = Effect("retire-overdue:apr_synthetic", "retire", {"questionnaire": "apr_synthetic", "reason": "r"})
     assert live.find(eff) == "retire-apr_synthetic"
     assert "approval_requests" in seen[0]
+
+
+def test_a_card_is_retired_once_whichever_path_asks(led, world, monkeypatch):
+    """A retire-event or retire-finished for a card a moot row already asked to retire adds no second retire."""
+    pipeline._retire_once(led, "retire-overdue:apr_x", "apr_x", "Its date has passed.")
+    pipeline._retire_once(led, "retire-finished:obl_y", "apr_x", "Already done.")
+    pipeline._retire_once(led, "retire-event:obl_z", "apr_x", "The meeting time has passed.")
+    pipeline._retire_once(led, "retire-event:obl_w", "apr_other", "The meeting time has passed.")
+    assert sorted(e["effect_id"] for e in led.effects() if e["kind"] == "retire") == \
+        ["retire-event:obl_w", "retire-overdue:apr_x"]
