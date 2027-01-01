@@ -328,10 +328,8 @@ def file_register(ledger, adapter, *, now=None):
         # A register card is an approval request: card_answers() reads questionnaires only.
         if not cid or adapter.request_answer(cid)[0] != "pending":
             continue
-        ledger.plan(Effect(f"retire-event:{row['id']}", "retire", {
-            "questionnaire": cid,
-            "reason": "The meeting time has passed; anything from the meeting comes from its recording.",
-        }), call_id=None)
+        _retire_once(ledger, f"retire-event:{row['id']}", cid,
+                     "The meeting time has passed; anything from the meeting comes from its recording.")
     _recover_prep(ledger, acct, reg)             # a claimed prep job is finished whatever the flags say now
     waiting = _not_covered(ledger, acct, reg, acct.needing_card(path=reg, source_prefix="postcall", now=now, tz=tz))
     state, failed = None, None
@@ -1189,17 +1187,17 @@ def _remind_quietly(ledger, adapter, acct, reg, row, now, tz):
 
     A card other live rows still ride on (rows not past their own date) gets one "Still open: <what>" note
     (no retitle, no notify). Otherwise the card retires quietly while it is still pending: an offer he never
-    took is moot (row dropped) one reminder interval after its first overdue sighting, so an offer filed after
-    its date still gets time; an owed row's reminder card gives way to a tracking line ("they owe you" on the
+    took is moot one reminder interval after its first overdue sighting (card retired first, the row dropped on a
+    pass that sees it gone), so an offer filed after its date still gets time; an owed row's reminder card gives way to a tracking line ("they owe you" on the
     person's brief: open, no card, no by-when, so no reminder card is filed again); a declined row is his own
     move (only-you line). An answer on the card not applied here yet is left for apply_register_answers."""
     oid, cid = row["id"], row["card_id"]
     status, opt = adapter.request_answer(cid)
-    if opt is not None and cid not in _answered_cards(ledger):
+    if opt is not None and (cid not in _answered_cards(ledger) or adapter.card_has_new_answer(cid)):
         return                  # a Yes / Not now / write-in still to apply (or left for a person): never overwrite it
     today = acct._today(now, tz)
     riding = [r for r in (acct.get(x, path=reg) for x in _riders(acct, reg, cid, oid, ("open", "offered", "declined")))
-              if r and not (r.get("by_when") and r["by_when"] < today)]    # reminders_due's own cut-off
+              if r and _holds_card(r, today, now)]
     if riding:
         ledger.plan(Effect(f"note-still-open:{oid}", "note", {
             "request": cid, "text": f"Still open: {' '.join(str(row['what']).split())}", "obligation": oid}),
@@ -1212,15 +1210,30 @@ def _remind_quietly(ledger, adapter, acct, reg, row, now, tz):
     elif row["status"] == "offered" and not row["last_reminded_at"]:
         acct.mark_reminded(oid, now, path=reg)     # first overdue sighting: he still gets the interval to answer
         return
+    elif row["status"] == "offered" and status == "pending":
+        # Retire first; the row drops on a later pass that sees the card gone, so an answer that lands before
+        # the retire (or while a failed retire waits) is still applied to a live row.
+        _retire_once(ledger, f"retire-overdue:{cid}", cid, "Its date has passed.")
+        return
     elif row["status"] == "offered":
         acct.mark_dropped(oid, path=reg)
-        reason = "Its date has passed."
+        return
     else:
         _track_only_you(acct, reg, oid, now)
         acct.mark_reminded(oid, now, path=reg)
         reason = "Tracked on the person's brief."
     if status == "pending":
         _retire_once(ledger, f"retire-overdue:{cid}", cid, reason)
+
+
+def _holds_card(r, today, now):
+    """A rider keeps its card out while it is before its own date (reminders_due's cut-off), or an offered
+    rider is still inside its own interval after its first overdue sighting."""
+    if not (r.get("by_when") and r["by_when"] < today):
+        return True
+    from accountability import ledger as acct
+    return r["status"] == "offered" and (not r.get("last_reminded_at")
+                                         or r["last_reminded_at"] > now - acct.REMINDER_EVERY_S)
 
 
 def _retire_once(ledger, eid, cid, reason):

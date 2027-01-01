@@ -540,7 +540,8 @@ class Live:
             return f"qack-{qid}" if st == "resumed" else None
         if effect.kind == "retire":
             qid = effect.payload["questionnaire"]
-            st = self._ro(self._db(), "SELECT status FROM questionnaires WHERE id=?", (qid,))
+            table = "approval_requests" if qid.startswith("apr_") else "questionnaires"    # register cards are requests
+            st = self._ro(self._db(), f"SELECT status FROM {table} WHERE id=?", (qid,))
             return f"retire-{qid}" if st == "retired" else None
         if effect.kind == "note":
             # approval.py appends a note to the card's summary: out once the summary carries this text.

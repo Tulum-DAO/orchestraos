@@ -245,3 +245,59 @@ def test_a_rider_due_later_today_still_keeps_the_card_out(led, world, monkeypatc
     assert [e for e in _kinds(world, "retire") if e.payload["questionnaire"] == apr] == []
     assert [e.payload["text"] for e in _kinds(world, "note") if e.payload["obligation"] == oid] == \
         ["Still open: Send the pricing deck"]
+
+
+# --- review round 2 ---------------------------------------------------------------------------------
+
+def test_a_moot_offer_drops_only_once_its_card_is_gone_so_a_late_yes_still_hands_it(led, world, monkeypatch):
+    oid, apr = _seen_overdue(led, world, monkeypatch)
+    real = world.send
+
+    def send(effect):
+        if effect.kind == "retire":
+            raise RuntimeError("approval.py retire failed rc=1: busy")
+        return real(effect)
+    monkeypatch.setattr(world, "send", send)
+    pipeline.file_register(led, world, now=LATER + 3 * DAY + 60)
+    assert acct.get(oid, path=world.register_path)["status"] == "offered"     # retire planned, row kept
+    world.answers[apr] = ("resumed", 1)
+    pipeline.apply_register_answers(led, world)
+    assert acct.get(oid, path=world.register_path)["status"] == "handed"
+
+
+def test_a_rider_still_inside_its_own_interval_keeps_the_card_out(led, world, monkeypatch):
+    oid, apr = _seen_overdue(led, world, monkeypatch)
+    rider = acct.record(person="Dana Reyes", what="Send Dana the venue shortlist", direction="promised",
+                        source="postcall", source_ref="pocket:rider#4", ts=NOW, similar=False,
+                        path=world.register_path)["id"]
+    at = LATER + 3 * DAY + 60
+    acct._set(rider, world.register_path, status="offered", card_id=apr, by_when="2026-12-20",
+              last_reminded_at=at - DAY)                  # its own first overdue sighting was yesterday
+    pipeline.file_register(led, world, now=at)
+    assert [e for e in _kinds(world, "retire") if e.payload["questionnaire"] == apr] == []
+    assert acct.get(oid, path=world.register_path)["status"] == "offered"
+
+
+def test_a_freed_owed_row_seen_again_with_a_date_gets_no_second_reminder_card(led, world, monkeypatch):
+    _process(led, world, _two_items(), monkeypatch)
+    pipeline.file_register(led, world, now=LATER)
+    owed = _row(world, "owed")
+    pipeline.file_register(led, world, now=LATER + 3 * DAY + 60)
+    acct._set(owed["id"], world.register_path, by_when="2026-12-01")      # a later sighting set a date again
+    for n in range(2, 5):
+        pipeline.file_register(led, world, now=LATER + n * (3 * DAY + 60))
+    assert len(_kinds(world, "remind")) == 1
+    row = acct.get(owed["id"], path=world.register_path)
+    assert (row["status"], row["card_id"]) == ("open", None)
+
+
+def test_the_live_adapter_finds_a_retired_request_card(tmp_path, monkeypatch):
+    from postcall import effects
+    from postcall.effects import Effect
+    live = effects.Live.__new__(effects.Live)
+    seen = []
+    monkeypatch.setattr(live, "_db", lambda: str(tmp_path / "approvals.db"))
+    monkeypatch.setattr(live, "_ro", lambda path, sql, args: seen.append(sql) or "retired")
+    eff = Effect("retire-overdue:apr_synthetic", "retire", {"questionnaire": "apr_synthetic", "reason": "r"})
+    assert live.find(eff) == "retire-apr_synthetic"
+    assert "approval_requests" in seen[0]
