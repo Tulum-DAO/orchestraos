@@ -184,12 +184,23 @@ def _widen_direction(con: sqlite3.Connection) -> None:
 
 # --------------------------------------------------------------------------- matching
 
-def person_key(name: str) -> str:
+def raw_key(name: str) -> str:
+    """The spelling's own key, before the person spine (persons.person_alias) is consulted."""
     s = (name or "").strip().lower()
     digits = re.sub(r"\D", "", s)
     if digits and len(digits) >= 7 and not re.search(r"[a-z]", s):
         return digits[-10:]  # a phone number: compare the national part
     return re.sub(r"\s+", " ", re.sub(r"[^a-z0-9 ]", " ", s)).strip()
+
+
+def person_key(name: str) -> str:
+    """The canonical key: a known alias ("Dana", "Dana Reyz") maps to its person ("dana reyes")."""
+    k = raw_key(name)
+    try:
+        from . import persons
+    except ImportError:  # run as a script
+        import persons  # type: ignore
+    return persons.alias_map().get(k, k)
 
 
 def _same_person(a: str, b: str) -> bool:
