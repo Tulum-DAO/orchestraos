@@ -4734,6 +4734,7 @@ def compute_agents():
     _AGENT_PANES.update(panes)
     _stamp_last_user_message(out)
     _stamp_lineage(out, reg_agents)
+    _stamp_service_liveness(out, reg_agents)
     _stamp_chips(out, {name: meta for name, meta in sess_meta.values()})
     _stamp_org(out, reg_agents)
 
@@ -4741,6 +4742,86 @@ def compute_agents():
             "working": 5, "idle": 6, "offline": 7}
     out.sort(key=lambda a: (rank.get(a["state"], 9), -a.get("last_used_ts", 0), a["id"]))
     return out
+
+
+def _listening_ports():
+    """The set of TCP ports something listens on, from ONE `ss -ltn` (a refresh probes every service
+    against this snapshot, not one ss per row). None when ss fails: then nothing is read as up."""
+    import subprocess
+    try:
+        r = subprocess.run(["ss", "-ltn"], capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if r.returncode != 0:
+        return None
+    ports = set()
+    for ln in r.stdout.splitlines()[1:]:
+        cols = ln.split()
+        if len(cols) >= 4 and cols[3].rpartition(":")[2].isdigit():
+            ports.add(int(cols[3].rpartition(":")[2]))
+    return ports
+
+
+_SERVICE_PROBE_WARNED: list = []   # the import failure is printed once, not on every refresh
+
+
+def _stamp_service_liveness(rows, reg_agents):
+    """A seat whose registry runtime is "service" (a proxy or daemon registered as a seat) never runs an
+    agent CLI, so the detector reads it stopped (pane, no CLI) or offline (no pane) even while it serves.
+    Its liveness is its DECLARED probe (identity_store/status_reconcile.py SERVICE_PROBES, the table the
+    reconciler uses): up -> idle "Service up (port N)"; probe fails -> offline "Service down (port N)";
+    no declared probe -> offline "No declared probe". Never fails /agents."""
+    svc = [r for r in rows if isinstance(reg_agents.get(r.get("id")), dict)
+           and reg_agents[r["id"]].get("runtime") == "service"]
+    if not svc:
+        return
+    try:
+        from scripts.identity_store.status_reconcile import SERVICE_PROBES, service_is_live
+    except Exception as e:  # noqa: BLE001 — the rows stay as the detector read them
+        if not _SERVICE_PROBE_WARNED:
+            _SERVICE_PROBE_WARNED.append(type(e).__name__)
+            print(f"[agents] service probes skipped: {type(e).__name__}", flush=True)
+        return
+    ports = _listening_ports()
+    for r in svc:
+        probe = SERVICE_PROBES.get(r["id"]) or {}
+        tmux = r.get("tmux_session") or r["id"]
+        try:
+            live, _why = service_is_live(
+                r["id"], port_listening_fn=lambda p: ports is not None and p in ports,
+                pane_has_child_fn=lambda _seat, _t=tmux: _pane_has_child(_t))
+        except Exception:  # noqa: BLE001
+            continue
+        if not probe:
+            what = None
+        elif "port" in probe:
+            what = f"port {probe['port']}"
+        else:
+            what = "its pane process"
+        r["state"] = "idle" if live else "offline"
+        # The probe is the reading now: drop the detector's menu flag and read time so the hook overlay
+        # (overlay_hook_events skips a row with no state_read_at) and the waiting recheck leave this row alone.
+        r.pop("has_pending_menu", None)
+        r.pop("state_read_at", None)
+        if "confidence" in r:       # only a pane row: the API reads a row WITH confidence as a live tmux session
+            r["confidence"] = "probe"
+        r["activity"] = ("No declared probe" if what is None else
+                         f"Service up ({what})" if live else f"Service down ({what})")
+
+
+def _pane_has_child(tmux):
+    """By effect: a pane of this session (any window: -s) has a live child process (the service). The target is
+    '=NAME:' (_st): measured, a bare '=NAME' prefix-matches another session for list-panes. False on any error."""
+    import subprocess
+    try:
+        r = _tmux("list-panes", "-s", "-t", _st(tmux), "-F", "#{pane_pid}")
+        for pp in (r.stdout or "").split():
+            kids = subprocess.run(["pgrep", "-P", pp.strip()], capture_output=True, text=True, timeout=5)
+            if kids.stdout.strip():
+                return True
+    except Exception as e:  # noqa: BLE001
+        print(f"[agents] pane probe {tmux}: {type(e).__name__}", flush=True)
+    return False
 
 
 def _pane_sessions():
