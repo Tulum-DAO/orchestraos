@@ -54,7 +54,7 @@ def test_route_an_explicit_null_brain_is_a_default_pick_and_clears_it(P):  # noq
 # A typed turn with no pick runs on it through the same per-turn path a pick uses, but it is not a pick: the thread
 # keeps no brain for it. Voice, the after-call answer and the canary (text_turn called directly) are untouched.
 
-TERRA = {"provider": "codex", "model": "gpt-5.6-terra"}
+TERRA = {"provider": "codex", "model": "gpt-6.1-terra"}
 
 
 def test_parse_brain_spec(P):  # noqa: F811
@@ -82,7 +82,7 @@ def test_a_pick_still_wins_over_the_text_default(P):  # noqa: F811
     P._TEXT_DEFAULT = TERRA
     r = _post(P, {"text": "hi", "conversation_id": "d", "brain": {"provider": "claude", "model": ""}})
     assert r.get_json()["reply_text"] == "from the chosen brain"
-    assert not any("--model=gpt-5.6-terra" in argv for argv in P._test.calls["runner"])
+    assert not any("--model=gpt-6.1-terra" in argv for argv in P._test.calls["runner"])
 
 
 def test_an_unavailable_text_default_falls_back_to_the_install_default_and_says_so(P, caplog):  # noqa: F811
@@ -133,7 +133,7 @@ def test_a_turn_with_no_brain_field_answers_on_the_saved_pick_and_leaves_it(P): 
     P._test.calls["runner"].clear()
     r = _post(P, {"text": "from the phone", "conversation_id": "s2"})
     assert r.get_json()["reply_text"] == "from the chosen brain"
-    assert any("--model=gpt-5.6-terra" in argv for argv in P._test.calls["runner"])
+    assert any("--model=gpt-6.1-terra" in argv for argv in P._test.calls["runner"])
     assert _saved(P) == TERRA
 
 

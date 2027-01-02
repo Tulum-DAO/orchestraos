@@ -144,9 +144,9 @@ def _probes(*authed_ids):
 
 def test_pool_builds_a_strict_runtime_brain_for_the_requested_provider_and_model():
     pool = B.BrainPool(probes=lambda: _probes("codex"), api_key="")
-    b = pool.get("codex", "gpt-5.6-terra")
+    b = pool.get("codex", "gpt-6.1-terra")
     assert b.kind == "runtime" and b.runtime == "codex" and b.cli == "codex"
-    assert b.model == "gpt-5.6-terra" and b.strict is True
+    assert b.model == "gpt-6.1-terra" and b.strict is True
 
 
 def test_pool_reuses_the_instance_for_the_same_key_and_splits_by_model():

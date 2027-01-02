@@ -149,7 +149,7 @@ def test_a_codex_turn_runs_whole_through_the_tool_loop(P, monkeypatch):
                         lambda **kw: (_ for _ in ()).throw(AssertionError("codex must not take the cold stream")))
     with P.app.test_client() as c:
         r = c.post("/text/stream", json={"text": "check which agents are running", "conversation_id": "c7",
-                                         "brain": {"provider": "codex", "model": "gpt-5.6-terra"}})
+                                         "brain": {"provider": "codex", "model": "gpt-6.1-terra"}})
         end = _turn_end(_events(r))
     assert end["tools_called"] == ["list_agents"]
 
