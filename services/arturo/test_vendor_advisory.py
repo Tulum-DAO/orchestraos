@@ -130,3 +130,19 @@ def test_the_settings_route_asks_for_a_recheck(monkeypatch, tmp_path):
     monkeypatch.setattr(mod._voice_vendor, "state", lambda **kw: (seen.append(kw), {"vendor": "elevenlabs"})[1])
     r = mod.app.test_client().get("/ptt/vendor", environ_base={"REMOTE_ADDR": "127.0.0.1"})
     assert r.status_code == 200 and seen == [{"recheck": True}]
+
+
+def test_a_probe_another_process_is_running_is_not_repeated(tmp_path):
+    # Cross-process: while another process holds the vendor's probe claim, a read answers from the stored verdict and
+    # starts no probe of its own (no storm across the relay and native processes).
+    import fcntl
+    clock = Clock()
+    s, calls = _store(tmp_path, [CREDIT, OK], clock)
+    s.state()
+    assert len(calls) == 1
+    clock.t += vv.RECHECK_MIN_S + 1
+    with open(f"{tmp_path / 'vendor-health.json'}.probe-openai.lock", "a") as other:
+        fcntl.flock(other, fcntl.LOCK_EX)                           # another process is probing openai right now
+        row = _row(s.state(recheck=True))
+        assert len(calls) == 1 and "out of credit" in row["subtitle"]
+    assert _row(s.state(recheck=True))["subtitle"] == vv.VENDOR_COPY["openai"]["subtitle"] and len(calls) == 2
