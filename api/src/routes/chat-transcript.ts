@@ -1713,10 +1713,18 @@ export function narrationFromThinking(o: any, items: any[], redacted: Set<string
 
 /** Claude Code's own filler in the assistant's place (model "<synthetic>", not an API error): `claude --resume` of a
  *  session whose last turn was cut writes "No response requested." The seat never said it, so the chat never draws it
- *  as a reply (it was drawn as the agent's bubble). API-error and usage-limit rows (isApiErrorMessage true) are
- *  the harness telling the person something real: they stay. */
+ *  as a reply (it was drawn as the agent's bubble). API-error and usage-limit rows are the harness telling the person
+ *  something real: they stay, by the flag (isApiErrorMessage) or, for an older CLI that did not write it, by their
+ *  words. Only a text-only row is dropped: a harness row carrying a tool call keeps it. The live step's turn-end scan
+ *  (services/live-step.ts) reads raw lines and still counts the filler as the turn's end, on purpose. */
+const HARNESS_NOTICE = /^(API Error:|Claude AI usage limit reached|You've hit your\b|You're out of (extra usage|usage)|Login expired|Credit balance is too low|There's an issue with the selected model|The model's tool call could not be parsed|Request timed out)/i;
+
 export function isSyntheticFiller(o: any): boolean {
-  return o?.type === 'assistant' && o.message?.model === '<synthetic>' && o.isApiErrorMessage !== true;
+  if (o?.type !== 'assistant' || o.message?.model !== '<synthetic>' || o.isApiErrorMessage === true) return false;
+  const c = o.message?.content;
+  const blocks = typeof c === 'string' ? [{ type: 'text', text: c }] : Array.isArray(c) ? c : [];
+  if (!blocks.length || !blocks.every((b: any) => b && b.type === 'text')) return false;
+  return !blocks.some((b: any) => HARNESS_NOTICE.test(String(b.text ?? '').trim()));
 }
 
 // keepSidechain: a subagent's own log (<sid>/subagents/agent-<id>.jsonl) is sidechain on every row; its
