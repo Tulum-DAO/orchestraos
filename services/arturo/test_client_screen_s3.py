@@ -147,3 +147,40 @@ def test_disabled_is_said_as_screen_unavailable():
     line = client_screen.refusal("disabled")
     assert "screen" in line.lower() and "unavailable" in line.lower()
     assert line != client_screen.refusal("no-such-code")       # its own reason, not the generic line
+
+
+# ---- codex-arturo msg_37c2303b: a binding is immutable; evicted ids never rebind ------------------------------------------
+def test_binding_the_same_utterance_again_keeps_the_first_revision():
+    s, _, sid, call = _call()
+    assert s.bind_utterance(call, "fleet", "u1") == 1
+    s.post(sid, "fleet", _obs(2, route="/approvals/apr_A", entity=APR_A))
+    assert s.bind_utterance(call, "fleet", "u1") == 1
+    rec, _ = s.reference(call, "fleet", "u1")
+    assert rec["revision"] == 1 and rec["changed_since"] is True
+
+
+def test_a_refusal_bound_to_an_utterance_is_kept_too():
+    s, _ = _store()
+    sid = s.open_session("fleet", device="web")
+    call = s.open_voice("fleet", client_session_id=sid)
+    assert s.bind_utterance(call, "fleet", "u1") == "missing"
+    s.post(sid, "fleet", _obs(1))
+    assert s.bind_utterance(call, "fleet", "u1") == "missing"
+    assert s.reference(call, "fleet", "u1") == (None, "missing")
+
+
+def test_an_evicted_utterance_is_refused_and_never_rebound():
+    s, _, _, call = _call()
+    s.bind_utterance(call, "fleet", "u0")
+    for i in range(1, client_screen.MAX_UTTERANCES + 1):
+        s.bind_utterance(call, "fleet", f"u{i}")
+    assert s.reference(call, "fleet", "u0") == (None, "evicted")
+    assert s.bind_utterance(call, "fleet", "u0") == "evicted"
+    assert s.reference(call, "fleet", "u0") == (None, "evicted")
+    assert "unavailable" in client_screen.refusal("evicted").lower()
+
+
+def test_a_strangers_bind_never_touches_the_calls_utterances():
+    s, _, sid, call = _call()
+    assert s.bind_utterance(call, "device:stranger", "u1") == "unauthorized"
+    assert s.bind_utterance(call, "fleet", "u1") == 1
