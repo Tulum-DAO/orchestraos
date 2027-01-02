@@ -60,3 +60,18 @@ def test_played_speech_still_counts_as_spoken():
     assert len(g.release(claim_gate.HOLD_S + 0.01)) == 1 and g.spoke is True
     g.feed_transcript("I've sent it to gm.")
     assert g.blocked and g.kept_text("I checked the list. ") == "I checked the list."
+
+
+def test_speech_and_silence_released_in_one_batch_still_count_as_speech():
+    # test review msg_e744a248: a first- or last-frame-only check would miss these mixed batches
+    for frames in ((_pcm(), SILENCE), (SILENCE, _pcm())):
+        g = _gate(backed=False)
+        for i, f in enumerate(frames):
+            g.feed_audio(f, i * 0.05)
+        assert len(g.release(claim_gate.HOLD_S + 0.1)) == 2 and g.spoke is True
+        w = _gate(backed=True)                           # no words yet: the utterance is late
+        for i, f in enumerate(frames):
+            w.feed_audio(f, i * 0.05)
+        w.release(claim_gate.HOLD_S + 0.1)
+        w.feed_transcript("Sure")
+        assert w.late == 1
