@@ -4000,9 +4000,9 @@ def _gm_said(store, gm_answers_mod, question_id):
         return ""
     try:
         first = gm_answers_mod.take_spoken(store, r["id"])
-    except Exception as e:  # noqa: BLE001 — the answer is still said; at worst the sweep says it once more
+    except Exception as e:  # noqa: BLE001 — unmarked: said, but never framed as news (the sweep may have said it)
         log.warning(f"gm_command: could not mark {r.get('id')} spoken: {e}")
-        first = True
+        first = False
     answer = r["body"].strip()
     log.info(f"gm_command: reply {r['id']} to {question_id} said in the call (first={first})")
     head = ("gm says:\n" if first else
@@ -4011,6 +4011,31 @@ def _gm_said(store, gm_answers_mod, question_id):
 
 
 READ_CHAT_BUDGET_TOKENS = 1500
+REPLIES_TO_ARTURO_MAX = 5
+REPLIES_TO_ARTURO_BODY = 600
+
+
+def _replies_to_arturo(store, agent_id):
+    """The agent's msg_store replies to arturo, newest last, with ids and times, for a verified fleet/owner caller.
+    The chat shows only what the agent said to the operator; its answer to a question arturo asked (a machine turn
+    there) is here. "" for anyone else, or when there is none."""
+    p = (_TEAM_TURN.get() or {}).get("principal") or ""
+    if not (p == "fleet" or p.startswith("owner:")):
+        return ""
+    try:
+        rows = store.query(to_agent="arturo", from_agent=agent_id, type="reply", limit=REPLIES_TO_ARTURO_MAX)
+    except Exception as e:  # noqa: BLE001 — the chat and inbox still answer
+        return f"({agent_id} replies to you could not be read: {type(e).__name__})"
+    if not rows:
+        return ""
+    lines = [f"{agent_id.upper()} REPLIES TO YOU (msg_store, newest last; an answer to a question you asked is here, "
+             "not in the chat):"]
+    for r in sorted(rows, key=lambda r: str(r.get("created_at") or "")):
+        body = " ".join(_thread_ctx._redact(str(r.get("body") or "")).split())
+        if len(body) > REPLIES_TO_ARTURO_BODY:
+            body = body[:REPLIES_TO_ARTURO_BODY].rstrip() + " ..."
+        lines.append(f"- [{str(r.get('created_at') or '')[:19]}Z] {r.get('id')} {str(r.get('subject') or '')[:90]}: {body}")
+    return "\n".join(lines)
 
 
 def _agent_chat_for_turn(agent_id):
@@ -6552,7 +6577,8 @@ def _execute_tool_raw(name, args, user_turns=None):
                 for m in pending[:5]:
                     parts.append(f"  [{m.get('priority','?')}] from {m.get('from_agent','?')}: {m.get('subject','')[:60]}")
                 chat = _strip_fleet_noise(_agent_chat_for_turn(agent_id) or "")
-                return "\n".join(([chat, ""] if chat else []) + parts)
+                said = _replies_to_arturo(store, agent_id)
+                return "\n".join(([chat, ""] if chat else []) + ([said, ""] if said else []) + parts)
         except Exception as e:
             return f"Failed to read messages: {e}"
 

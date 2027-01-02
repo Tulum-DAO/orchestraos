@@ -111,46 +111,56 @@ def _question_by_subject(store, reply, gm, asker):
     return fits[0] if len(fits) == 1 else None
 
 
-def take_spoken(store, reply_id):
-    """Mark a reply said in its call, atomically: True for exactly one of gm_command and the native sweep, so an
-    answer is never said twice as news. A store without a connection (tests' fakes): a read then a stamp."""
+def _mark_spoken(store, reply_id, take):
+    """take=True: set spoken_in_call if unset, True only for the one caller that set it. take=False: clear it. Under
+    BEGIN IMMEDIATE (one writer at a time across processes), parsed in Python so any stored shape (NULL, '', 'null',
+    a list, bad JSON) is handled; any failure means "not yours" (fail closed: an answer is never said twice as news)."""
     import sqlite3
     conn_of = getattr(store, "_conn", None)
-    if conn_of is not None:
-        conn = conn_of()
+    if conn_of is None:                                    # tests' fakes: no connection, no concurrency
+        had = bool(_meta((store.get(reply_id) or {}).get("metadata")).get("spoken_in_call"))
+        if take and had:
+            return False
+        store.stamp_metadata(reply_id, spoken_in_call=bool(take))
+        return True
+    conn = conn_of()
+    try:
+        conn.isolation_level = None
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute("SELECT metadata FROM messages WHERE id = ?", [reply_id]).fetchone()
+        if row is None:
+            conn.execute("ROLLBACK")
+            return False
+        md = _meta(row[0])
+        if take and md.get("spoken_in_call"):
+            conn.execute("ROLLBACK")
+            return False
+        if take:
+            md["spoken_in_call"] = True
+        else:
+            md.pop("spoken_in_call", None)
+        conn.execute("UPDATE messages SET metadata = ? WHERE id = ?", [json.dumps(md), reply_id])
+        conn.execute("COMMIT")
+        return True
+    except sqlite3.Error as e:
+        log.warning(f"gm answers: spoken mark on {reply_id} failed: {e!r}")
         try:
-            cur = conn.execute(
-                "UPDATE messages SET metadata = json_set(COALESCE(NULLIF(metadata, ''), '{}'), '$.spoken_in_call', "
-                "json('true')) WHERE id = ? AND COALESCE(json_extract(NULLIF(metadata, ''), '$.spoken_in_call'), 0) = 0",
-                [reply_id])
-            conn.commit()
-            return cur.rowcount > 0
-        except sqlite3.Error as e:                         # unparsable metadata: fall back to the plain stamp
-            log.warning(f"gm answers: atomic spoken mark failed on {reply_id}: {e!r}")
-        finally:
-            conn.close()
-    if _meta((store.get(reply_id) or {}).get("metadata")).get("spoken_in_call"):
+            conn.execute("ROLLBACK")
+        except sqlite3.Error:
+            pass
         return False
-    store.stamp_metadata(reply_id, spoken_in_call=True)
-    return True
+    finally:
+        conn.close()
+
+
+def take_spoken(store, reply_id):
+    """Mark a reply said in its call: True for exactly one of gm_command and the native sweep."""
+    return _mark_spoken(store, reply_id, True)
 
 
 def release_spoken(store, reply_id):
     """Undo take_spoken when the answer could not be queued after all."""
-    import sqlite3
-    conn_of = getattr(store, "_conn", None)
-    if conn_of is not None:
-        conn = conn_of()
-        try:
-            conn.execute("UPDATE messages SET metadata = json_remove(metadata, '$.spoken_in_call') WHERE id = ? "
-                         "AND metadata IS NOT NULL AND metadata != ''", [reply_id])
-            conn.commit()
-            return
-        except sqlite3.Error as e:
-            log.warning(f"gm answers: could not release {reply_id}: {e!r}")
-        finally:
-            conn.close()
-    store.stamp_metadata(reply_id, spoken_in_call=False)
+    _mark_spoken(store, reply_id, False)
 
 
 def reply_for(store, question, gm="gm", asker="arturo"):
