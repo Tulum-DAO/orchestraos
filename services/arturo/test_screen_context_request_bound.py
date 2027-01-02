@@ -209,3 +209,22 @@ def test_a_text_prompt_never_carries_another_clients_screen(P, monkeypatch):
     _setup(P, monkeypatch, tool=False)
     tool, prompt = _ask(P, "web_prompt_only", GM)
     assert tool == "" and A not in prompt and "entity=agent:gm" in prompt
+
+
+def test_a_streamed_turn_reads_the_page_it_came_from_and_keeps_it_on_fallback(P, monkeypatch):
+    fetched = _setup(P, monkeypatch)
+    monkeypatch.setattr(P, "_stamped_principal", lambda req: "fleet")
+    got = {}
+
+    def fake_stream_turn(**kw):
+        got["tool"] = kw["run_tools"]([{"name": "read_screen_context", "arguments": {}}])[0]["result"]
+        got["fallback"] = kw["fallback"]()                  # the whole-reply path continues THIS turn
+        yield {"event": "turn.end", "data": {"turn_id": "t", "conversation_id": "web_s1", "reply_text": "ok",
+                                             "tools_called": [], "brain": {}}}
+    monkeypatch.setattr(P._text_stream, "stream_turn", fake_stream_turn)
+    with P.app.test_client() as c:
+        c.post("/text/stream", json={"text": "what is this", "conversation_id": "web_s1", "context": GM}).get_data()
+    assert "agent 'gm'" in got["tool"] and A not in got["tool"]
+    fb_tool = "\n".join(str(m.get("content") or "") for m in P._test_seen[-1] if m.get("role") == "tool")
+    assert "agent 'gm'" in fb_tool and A not in fb_tool
+    assert f"/approvals/{A}" not in fetched
