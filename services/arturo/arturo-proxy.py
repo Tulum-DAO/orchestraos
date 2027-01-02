@@ -3999,13 +3999,15 @@ def _gm_said(store, gm_answers_mod, question_id):
     if not r:
         return ""
     try:
-        store.stamp_metadata(r["id"], spoken_in_call=True)
+        first = gm_answers_mod.take_spoken(store, r["id"])
     except Exception as e:  # noqa: BLE001 — the answer is still said; at worst the sweep says it once more
         log.warning(f"gm_command: could not mark {r.get('id')} spoken: {e}")
+        first = True
     answer = r["body"].strip()
-    log.info(f"gm_command: reply {r['id']} to {question_id} said in the call")
-    return ("gm says:\n"
-            + (answer[:3000] + "\n... (truncated)" if len(answer) > 3000 else answer))
+    log.info(f"gm_command: reply {r['id']} to {question_id} said in the call (first={first})")
+    head = ("gm says:\n" if first else
+            "gm says (you already told the operator this in the call; repeat it only because they asked):\n")
+    return head + (answer[:3000] + "\n... (truncated)" if len(answer) > 3000 else answer)
 
 
 READ_CHAT_BUDGET_TOKENS = 1500

@@ -88,22 +88,69 @@ def _subjects_match(reply_subject, question_subject):
     m = _VOICE_TAG.match(q)
     if not m or not r.startswith(m.group(0)):
         return False
+    start = len(q) - len(q[m.end():].lstrip())              # the question's words start here (the space is not one)
     n = min(len(r), len(q))
-    return n - m.end() >= min(SUBJECT_MATCH_MIN, len(q) - m.end()) and n > m.end() and r[:n] == q[:n]
+    return n > start and n - start >= min(SUBJECT_MATCH_MIN, len(q) - start) and r[:n] == q[:n]
 
 
 def _question_by_subject(store, reply, gm, asker):
-    """The newest voice question arturo sent gm before this reply whose subject the reply's names; None if none."""
-    best = None
+    """The one voice question arturo sent gm before this reply whose subject the reply's names. None if none, or if
+    the subject fits more than one and names none of them exactly ("re: ... Please check" after "Please check the
+    backend" and "Please check the frontend"): an answer is never handed to a question it may not be about."""
+    if not _VOICE_TAG.match(_bare_subject(reply.get("subject"))):
+        return None                                        # no voice tag: not a call's question, no query
+    fits = []
     for q in store.query(from_agent=asker, to_agent=gm, type="task", limit=QUESTIONS_MAX,
                          tenant_id=reply.get("tenant_id")):
         if str(q.get("created_at") or "") > str(reply.get("created_at") or ""):
             continue
-        if not _meta(q.get("metadata")).get("voice_call") or not _subjects_match(reply.get("subject"), q.get("subject")):
-            continue
-        if best is None or str(q.get("created_at") or "") > str(best.get("created_at") or ""):
-            best = q
-    return best
+        if _meta(q.get("metadata")).get("voice_call") and _subjects_match(reply.get("subject"), q.get("subject")):
+            fits.append(q)
+    if len(fits) > 1:
+        fits = [q for q in fits if _bare_subject(q.get("subject")) == _bare_subject(reply.get("subject"))]
+    return fits[0] if len(fits) == 1 else None
+
+
+def take_spoken(store, reply_id):
+    """Mark a reply said in its call, atomically: True for exactly one of gm_command and the native sweep, so an
+    answer is never said twice as news. A store without a connection (tests' fakes): a read then a stamp."""
+    import sqlite3
+    conn_of = getattr(store, "_conn", None)
+    if conn_of is not None:
+        conn = conn_of()
+        try:
+            cur = conn.execute(
+                "UPDATE messages SET metadata = json_set(COALESCE(NULLIF(metadata, ''), '{}'), '$.spoken_in_call', "
+                "json('true')) WHERE id = ? AND COALESCE(json_extract(NULLIF(metadata, ''), '$.spoken_in_call'), 0) = 0",
+                [reply_id])
+            conn.commit()
+            return cur.rowcount > 0
+        except sqlite3.Error as e:                         # unparsable metadata: fall back to the plain stamp
+            log.warning(f"gm answers: atomic spoken mark failed on {reply_id}: {e!r}")
+        finally:
+            conn.close()
+    if _meta((store.get(reply_id) or {}).get("metadata")).get("spoken_in_call"):
+        return False
+    store.stamp_metadata(reply_id, spoken_in_call=True)
+    return True
+
+
+def release_spoken(store, reply_id):
+    """Undo take_spoken when the answer could not be queued after all."""
+    import sqlite3
+    conn_of = getattr(store, "_conn", None)
+    if conn_of is not None:
+        conn = conn_of()
+        try:
+            conn.execute("UPDATE messages SET metadata = json_remove(metadata, '$.spoken_in_call') WHERE id = ? "
+                         "AND metadata IS NOT NULL AND metadata != ''", [reply_id])
+            conn.commit()
+            return
+        except sqlite3.Error as e:
+            log.warning(f"gm answers: could not release {reply_id}: {e!r}")
+        finally:
+            conn.close()
+    store.stamp_metadata(reply_id, spoken_in_call=False)
 
 
 def reply_for(store, question, gm="gm", asker="arturo"):
@@ -120,7 +167,7 @@ def reply_for(store, question, gm="gm", asker="arturo"):
                           tenant_id=q.get("tenant_id"))
     for r in reversed(replies):                            # oldest first
         if (r.get("body") or "").strip() and _subjects_match(r.get("subject"), q.get("subject")):
-            named = _question_by_subject(store, r, gm, asker)
+            named = _question_of(store, r, gm, asker)     # a reply's own link outranks its subject
             if named is not None and named.get("id") == q.get("id"):
                 return r
     return None
@@ -157,9 +204,11 @@ def _speak(store, r, q, call, principal, speak_live):
         return "call_live"
     if not _meta((q or {}).get("metadata")).get("promised"):
         return "proxy_waiting"                            # gm_command is still waiting, or spoke this reply itself
+    if not take_spoken(store, r.get("id")):
+        return "call_live"                                # gm_command said it (or another sweep is saying it)
     if not speak_live(call, principal, r.get("id"), body[:ANSWER_MAX]):
+        release_spoken(store, r.get("id"))                # not queued: free for the next sweep
         return "call_live"
-    store.stamp_metadata(r.get("id"), spoken_in_call=True)
     log.info(f"gm answers: {r.get('id')} (call {call}) -> spoken_live")
     return "spoken_live"
 
