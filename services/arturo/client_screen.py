@@ -28,6 +28,8 @@ HISTORY = 32                  # acknowledged revisions kept per session (an utte
 ACK_EVIDENCE = 4096           # acknowledged revision NUMBERS kept per session: tells "dropped out" from "never acked"
 MAX_SESSIONS = 1024           # least recently active sessions are dropped beyond this
 MAX_CALLS = 1024
+MAX_UTTERANCES = 256          # utterance bindings kept per call (S3)
+MODES = ("follow", "disabled")   # set by name; "pinned" is entered only by pin()
 
 FIELDS = ("client_session_id", "principal", "device", "revision", "route", "entity", "overlay", "selection",
           "captured_at", "received_at", "expires_at", "sharing", "foreground")
@@ -46,6 +48,7 @@ _REFUSALS = {
     "closed": "Screen unavailable: that call has ended.",
     "unknown_session": "Screen unavailable: I don't know that app session.",
     "invalid": "Screen unavailable: your app sent a screen I couldn't read.",
+    "disabled": "Screen unavailable: you've turned screen context off for this call.",
 }
 
 
@@ -109,6 +112,15 @@ def _pinned(revision):
     if revision is None or (isinstance(revision, int) and not isinstance(revision, bool) and revision >= 1):
         return revision
     raise ValueError("revision")
+
+
+def _target(rec):
+    """What a page points at, for "did the screen change": a heartbeat (new revision, same page) is not a change."""
+    return (rec.get("route"), _key(rec.get("entity")), _key(rec.get("overlay")), _key(rec.get("selection")))
+
+
+def _key(ref):
+    return (ref.get("kind"), ref.get("id")) if isinstance(ref, dict) else None
 
 
 def serialize(rec, path):
@@ -211,7 +223,8 @@ class ScreenStore:
             if s["principal"] != principal:
                 raise Unauthorized(client_session_id)
             vid = secrets.token_urlsafe(18)
-            self._calls[vid] = {"principal": principal, "client_session_id": client_session_id, "closed": False}
+            self._calls[vid] = {"principal": principal, "client_session_id": client_session_id, "closed": False,
+                                "mode": "follow", "pin": None, "utterances": OrderedDict()}
             while len(self._calls) > MAX_CALLS:
                 self._calls.popitem(last=False)
             return vid
@@ -236,4 +249,106 @@ class ScreenStore:
                 return None, "unauthorized"
             if c["closed"]:
                 return None, "closed"
+            if c["mode"] == "disabled":
+                return None, "disabled"
             return self._lookup(c["client_session_id"], principal, revision)
+
+    # ---- S3: utterance-bound references, screen vs discussion target, modes ---------------------------------------------
+    def _call_refusal(self, c, principal):
+        if c is None:
+            return "unknown_session"
+        if c["principal"] != principal:
+            return "unauthorized"
+        if c["closed"]:
+            return "closed"
+        if c["mode"] == "disabled":
+            return "disabled"
+        return None
+
+    def bind_utterance(self, voice_session_id, principal, utterance_id):
+        """Bind an utterance to the revision acknowledged NOW (the server calls this when the caller speaks). Returns
+        that revision, or the refusal code the utterance is bound to instead (never a page posted later)."""
+        with self._lock:
+            c = self._calls.get(voice_session_id)
+            why = self._call_refusal(c, principal)
+            if why is None:
+                rec, why = self._lookup(c["client_session_id"], principal, None)
+                bound = rec["revision"] if rec else why
+            else:
+                bound = why
+            if c is not None and c["principal"] == principal:
+                u = c["utterances"]
+                u[str(utterance_id)] = bound
+                while len(u) > MAX_UTTERANCES:
+                    u.popitem(last=False)
+            return bound
+
+    def reference(self, voice_session_id, principal, utterance_id):
+        """(record, None) for the observation bound to that utterance, with record["changed_since"] = whether the
+        client's latest acknowledged page shows a different target (the caller's "this" may then mean either:
+        clarify). Else (None, code)."""
+        with self._lock:
+            c = self._calls.get(voice_session_id)
+            why = self._call_refusal(c, principal)
+            if why:
+                return None, why
+            bound = c["utterances"].get(str(utterance_id))
+            if bound is None:
+                return None, "unacknowledged"
+            if isinstance(bound, str):
+                return None, bound
+            rec, why = self._lookup(c["client_session_id"], principal, bound)
+            if why:
+                return None, why
+            latest = self._sessions[c["client_session_id"]]["history"][-1]
+            rec["changed_since"] = _target(latest) != _target(rec)
+            return rec, None
+
+    def focus(self, voice_session_id, principal):
+        """{"mode", "screen", "discussion"}: what the call's client shows (None when unreadable or disabled) and the
+        subject, which only pin() sets. Navigation never changes "discussion"."""
+        with self._lock:
+            c = self._owned(voice_session_id, principal)
+            screen = None
+            if self._call_refusal(c, principal) is None:
+                rec, _ = self._lookup(c["client_session_id"], principal, None)
+                if rec:
+                    screen = copy.deepcopy(rec["overlay"] or rec["entity"])
+            mode = "pinned" if c["pin"] is not None and c["mode"] != "disabled" else c["mode"]
+            return {"mode": mode, "screen": screen, "discussion": copy.deepcopy(c["pin"])}
+
+    def set_mode(self, voice_session_id, principal, mode):
+        """"follow" (clears any pin) or "disabled" (every screen read refuses; a pin stays the subject)."""
+        if mode not in MODES:
+            raise ValueError(f"unknown mode {mode!r}")
+        with self._lock:
+            c = self._owned(voice_session_id, principal)
+            c["mode"] = mode
+            if mode == "follow":
+                c["pin"] = None
+
+    def pin(self, voice_session_id, principal, entity):
+        """Make a typed entity the call's discussion target until clear(); the screen stays separate."""
+        ent = _entity(entity.get("kind"), entity.get("id")) if isinstance(entity, dict) else None
+        if ent is None:
+            raise ValueError("pin needs a typed entity {kind, id}")
+        with self._lock:
+            c = self._owned(voice_session_id, principal)
+            c["pin"] = ent
+            if c["mode"] != "disabled":
+                c["mode"] = "follow"
+
+    def clear(self, voice_session_id, principal):
+        with self._lock:
+            c = self._owned(voice_session_id, principal)
+            c["pin"] = None
+            if c["mode"] != "disabled":
+                c["mode"] = "follow"
+
+    def _owned(self, voice_session_id, principal):
+        c = self._calls.get(voice_session_id)
+        if c is None:
+            raise UnknownSession(voice_session_id)
+        if c["principal"] != principal:
+            raise Unauthorized(voice_session_id)
+        return c
