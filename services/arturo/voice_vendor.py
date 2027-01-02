@@ -255,15 +255,15 @@ class VendorStore:
             # Held by another process -> answer from the stored verdict (or none) and start no probe.
             import fcntl
             try:
+                Path(hp).parent.mkdir(parents=True, exist_ok=True)
                 claim = open(f"{hp}.probe-{vendor}.lock", "a")
+            except OSError:                                        # no claim possible: never probe without one
+                return str(e.get("reason") or "") if _fresh(e, now) else ""
+            try:
+                fcntl.flock(claim, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except OSError:
-                claim = None
-            if claim is not None:
-                try:
-                    fcntl.flock(claim, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                except OSError:
-                    claim.close()
-                    return str(e.get("reason") or "") if _fresh(e, now) else ""
+                claim.close()
+                return str(e.get("reason") or "") if _fresh(e, now) else ""
             try:
                 e = _read_health(hp).get(vendor)                     # another process may have just written one
                 if trusted(e, now):
@@ -280,8 +280,7 @@ class VendorStore:
                 _write_health(hp, vendor, reason, now, "probe")
                 return reason
             finally:
-                if claim is not None:
-                    claim.close()                                    # closing the file releases the flock
+                claim.close()                                        # closing the file releases the flock
 
     def _reason(self, vendor, un=None):
         """THE selectability predicate: "" = set() accepts it. Row `available` and set() both use
