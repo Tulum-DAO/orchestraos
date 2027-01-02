@@ -259,3 +259,35 @@ def test_serialize_knows_only_the_two_paths():
     rec, _ = s.lookup(sid, "fleet")
     with pytest.raises(ValueError):
         client_screen.serialize(rec, path="elsewhere")
+
+
+# ---- codex-arturo msg_c9ce8e5e: pinned revision shapes, gaps, unrepresentable timestamps -----------------------------------
+@pytest.mark.parametrize("bad", [True, 1.0, "1", 0, -1, None, [1]])
+def test_a_pinned_revision_of_the_wrong_shape_is_refused_on_both_read_apis(bad):
+    s, _ = _store()
+    sid = s.open_session("fleet", device="web")
+    s.post(sid, "fleet", _obs(1))
+    call = s.open_voice("fleet", client_session_id=sid)
+    if bad is None:                                              # None means "latest", the one allowed non-int
+        assert s.lookup(sid, "fleet", revision=bad)[1] is None
+        return
+    assert s.lookup(sid, "fleet", revision=bad) == (None, "invalid")
+    assert s.lookup_voice(call, "fleet", revision=bad) == (None, "invalid")
+
+
+def test_a_skipped_revision_reads_as_never_acknowledged_even_after_eviction():
+    s, _ = _store()
+    sid = s.open_session("fleet", device="web")
+    s.post(sid, "fleet", _obs(1))
+    for rev in range(3, client_screen.HISTORY + 4):                 # revision 2 is never sent; 1 drops out of history
+        s.post(sid, "fleet", _obs(rev))
+    assert s.lookup(sid, "fleet", revision=2) == (None, "unacknowledged")
+    assert s.lookup(sid, "fleet", revision=1) == (None, "expired")
+
+
+@pytest.mark.parametrize("cap", [10 ** 400, float("inf"), float("-inf"), float("nan")])
+def test_an_unrepresentable_capture_time_is_invalid_not_a_crash(cap):
+    s, _ = _store()
+    sid = s.open_session("fleet", device="web")
+    assert s.post(sid, "fleet", _obs(1, captured_at=cap)) == {"refused": "invalid"}
+    assert s.lookup(sid, "fleet") == (None, "missing")
