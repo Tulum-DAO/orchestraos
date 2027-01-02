@@ -24,7 +24,11 @@ test('every assistant item carries the model that wrote it; user items never', (
 });
 
 test('Claude Code\'s <synthetic> placeholder is not a model', () => {
-  const { items } = normalizeTranscript([claude('user', 'x'), claude('assistant', 'harness note', '<synthetic>')], 'gm', 's', 150) as any;
+  // an API-error row: kept (chat-transcript.synthetic.test.ts), and still never stamped as a model
+  const row = JSON.parse(claude('assistant', 'API Error: 529 overloaded', '<synthetic>'));
+  row.isApiErrorMessage = true;
+  const { items } = normalizeTranscript([claude('user', 'x'), JSON.stringify(row)], 'gm', 's', 150) as any;
+  assert.ok(items.some((i: any) => i.role === 'assistant'), 'the API-error row is drawn');
   assert.ok(items.every((i: any) => i.model === undefined));
 });
 

@@ -1711,6 +1711,23 @@ export function narrationFromThinking(o: any, items: any[], redacted: Set<string
   return out;
 }
 
+/** Claude Code's own filler in the assistant's place (model "<synthetic>", not an API error): `claude --resume` of a
+ *  session whose last turn was cut writes "No response requested." The seat never said it, so the chat never draws it
+ *  as a reply (it was drawn as the agent's bubble). Only that one wording is dropped, in a text-only row: every other
+ *  <synthetic> row (an API error or a usage-limit notice, flagged isApiErrorMessage or, from an older CLI, not) is the
+ *  harness telling the person something real and stays. A list of notices to keep would go stale; the filler is one
+ *  string. The live step's turn-end scan (services/live-step.ts) reads raw lines and still counts the filler as the
+ *  turn's end, on purpose. */
+const FILLER_TEXT = /^No response requested\.?$/;
+
+export function isSyntheticFiller(o: any): boolean {
+  if (o?.type !== 'assistant' || o.message?.model !== '<synthetic>' || o.isApiErrorMessage === true) return false;
+  const c = o.message?.content;
+  const blocks = typeof c === 'string' ? [{ type: 'text', text: c }] : Array.isArray(c) ? c : [];
+  if (!blocks.length) return false;
+  return blocks.every((b: any) => b && b.type === 'text' && FILLER_TEXT.test(String(b.text ?? '').trim()));
+}
+
 // keepSidechain: a subagent's own log (<sid>/subagents/agent-<id>.jsonl) is sidechain on every row; its
 // view keeps them. The seat's chat never does.
 function normalizeClaudeEntry(o: any, keepSidechain = false): any[] {
@@ -1719,6 +1736,7 @@ function normalizeClaudeEntry(o: any, keepSidechain = false): any[] {
   if (t === 'attachment') return queuedCommandItems(o);
   if (t !== 'user' && t !== 'assistant') return [];
   if ((o.isSidechain === true && !keepSidechain) || o.isCompactSummary === true) return [];
+  if (isSyntheticFiller(o)) return [];
   // The harness writes its own notes as type:'user' with isMeta:true -- the image-size
   // note after a photo is read, stop-hook feedback, a loaded skill's body, local-command
   // caveats. The operator, 2026-10-08: rendered as user rows, they "look like messages that come
