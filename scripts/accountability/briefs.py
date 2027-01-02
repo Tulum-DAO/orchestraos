@@ -218,7 +218,9 @@ def build(key: str, rows: List[Dict[str, Any]], *, now: int, evidence: Dict[str,
 
     owed = [r for r in live if r["direction"] == "owed"]
     mine = [r for r in live if r["direction"] != "owed"]
-    yours = [r for r in mine if only_you.get(r["id"]) == 1 and not r.get("card_id") and not r.get("owning_agent")]
+    # A declined row marked only-you is his own move though it keeps its card and seat (issue #1043 item 3).
+    yours = [r for r in mine if only_you.get(r["id"]) == 1
+             and (r["status"] == "declined" or (not r.get("card_id") and not r.get("owning_agent")))]
     work = [r for r in mine if r not in yours]
 
     groups: Dict[str, List[Dict[str, Any]]] = {}

@@ -7213,11 +7213,21 @@ def ptt_turn(audio_bytes, filename, conversation_id, turn_id, content_type="audi
 SSE_MODEL = "arturo-proxy"
 
 
-def _clm_conversation_id(data, metadata, args):
+def _clm_conversation_id(data, metadata, args, verify=None):
     """Task 8: resolve the CLM callback's conversation id across BOTH vendors. EL stamps it in
     the body (system__conversation_id / conversation_id / metadata); Hume's CLM carries it ONLY
     as the ?custom_session_id= query param — the body fallback chain wins, query is last."""
-    cid = (data.get("system__conversation_id") or data.get("conversation_id")
+    # The relay's own call id (ARTURO_RELAY_CLM_ID), believed only with that live call's token: the EL agent
+    # is open to any client, and any client can set an extra body.
+    extra = data.get("elevenlabs_extra_body")
+    extra_cid = None
+    if isinstance(extra, dict) and extra.get("conversation_id"):
+        cand = str(extra.get("conversation_id"))[:200]
+        if verify is not None and verify(cand, extra.get("call_token")):
+            extra_cid = cand
+        else:
+            log.warning("CLM-ID-REJECTED: extra-body call id without a live relay call's token")
+    cid = (data.get("system__conversation_id") or data.get("conversation_id") or extra_cid
            or (metadata or {}).get("conversation_id") or args.get("custom_session_id") or "")
     return str(cid)[:200] if cid else ""
 
@@ -7430,7 +7440,8 @@ def chat_completions():
     # spine) — and rekey the VQ-6 in-flight registry to conv_id so /finalize-call's settle can
     # detect THIS call's live generation. Absent on legacy/probe traffic → fall back as before
     # (Hume: the query param, Task 8).
-    _conv_id = _clm_conversation_id(data, metadata, request.args)
+    _conv_id = _clm_conversation_id(data, metadata, request.args,
+                                    verify=getattr(_STREAM_RELAY, "verify_clm", None))
     _CALLER_CONV.set(_conv_id)
     # G1': a vendor callback of a relay call runs with that call's recorded caller. The id is
     # resolved EXACTLY (Hume: our id; ElevenLabs: its id through the relay's map), never by
