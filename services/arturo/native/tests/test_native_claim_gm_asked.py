@@ -95,11 +95,11 @@ def test_kept_text_is_what_came_before_the_claims_sentence():
 def test_spoke_resets_per_utterance():
     gate = claim_gate.ClaimGate(is_backed=lambda k: True)
     gate.feed_transcript("Hello there. ")
-    gate.feed_audio(b"\0" * 320, 0.0)
+    gate.feed_audio(b"\x01\x00" * 160, 0.0)       # speech: all-zero PCM is the silence between utterances (#1104)
     assert gate.release(1.0) and gate.spoke
     gate.end_utterance(2.0)
     assert not gate.spoke
-    gate.feed_audio(b"\0" * 320, 3.0)
+    gate.feed_audio(b"\x01\x00" * 160, 3.0)
     gate.release(3.5)
     gate.barge()
     assert not gate.spoke
