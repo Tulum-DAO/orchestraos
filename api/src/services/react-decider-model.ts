@@ -122,19 +122,24 @@ async function callOpenAI(f: Fetch, key: string, p: JsonPrompt, signal: AbortSig
     tokensIn: count(d?.usage?.prompt_tokens), tokensOut: count(d?.usage?.completion_tokens) };
 }
 
-async function callGemini(f: Fetch, key: string, p: JsonPrompt, signal: AbortSignal): Promise<RawAnswer> {
-  const r = await f(`https://generativelanguage.googleapis.com/v1beta/models/${HEDGE}:generateContent`, {
+async function callGemini(f: Fetch, key: string, p: JsonPrompt, signal: AbortSignal, model = HEDGE,
+                          thinking = 'minimal'): Promise<RawAnswer> {
+  const r = await f(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, {
     method: 'POST', signal,
     headers: { 'x-goog-api-key': key, 'content-type': 'application/json' },
     body: JSON.stringify({ systemInstruction: { parts: [{ text: p.system }] },
       contents: [{ role: 'user', parts: [{ text: p.user }] }],
       generationConfig: { responseMimeType: 'application/json', temperature: p.temperature, maxOutputTokens: p.maxTokens,
-        thinkingConfig: { thinkingLevel: 'minimal' } } }),
+        thinkingConfig: { thinkingLevel: thinking } } }),
   });
   if (!r.ok) throw new Error(`gemini ${r.status}`);
   const d: any = await r.json();
   return { text: String(d?.candidates?.[0]?.content?.parts?.[0]?.text ?? ''),
-    tokensIn: count(d?.usageMetadata?.promptTokenCount), tokensOut: count(d?.usageMetadata?.candidatesTokenCount) };
+    // thinking is billed as output: counted in (review #1083 r1), 0 or absent at the react decider's minimal level
+    tokensIn: count(d?.usageMetadata?.promptTokenCount),
+    // a thinking loop cut at the cap reports thoughts with no candidates count: those tokens are still billed (r2)
+    tokensOut: count(d?.usageMetadata?.candidatesTokenCount) === null && count(d?.usageMetadata?.thoughtsTokenCount) === null ? null
+      : (count(d?.usageMetadata?.candidatesTokenCount) ?? 0) + (count(d?.usageMetadata?.thoughtsTokenCount) ?? 0) };
 }
 
 /** The hedged call, shared by the react decider and the card attach decider (services/card-attach.ts): the primary at
@@ -177,4 +182,28 @@ export function hedgedJson<T>(orch: string, p: JsonPrompt, accept: (raw: string,
 export function modelDecider(orch: string, f: Fetch = fetch, hedgeMs = HEDGE_MS, timeoutMs = TIMEOUT_MS): Decide {
   return (i) => hedgedJson(orch, { system: systemPrompt(i), user: userText(i), maxTokens: 60, temperature: 0.4 },
     (raw, model, ms) => parseDecision(raw, model, ms), f, hedgeMs, timeoutMs).then((a) => a?.value ?? null);
+}
+
+/** ONE named Gemini model, no hedge: the card attach's second judge for another seat's card (services/card-attach.ts,
+ *  gm msg_894eddfe: flash-lite read shared words as a shared subject). Null on no key, an error, a timeout or an answer
+ *  `accept` refuses. Keys by reference from <orch>/.env.secrets, never logged. */
+export async function singleJson<T>(orch: string, model: string, p: JsonPrompt, accept: (raw: string, model: string, ms: number) => T | null,
+                                    f: Fetch = fetch, timeoutMs = 10_000, thinking = 'low'): Promise<HedgedAnswer<T> | null> {
+  const key = keys(orch).GEMINI_API_KEY;
+  if (!key) return null;
+  const ac = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  // its own timer, not only the abort: a fetch that ignored the signal must not hold the caller (review #1083 r1)
+  const late = new Promise<never>((_res, rej) => { timer = setTimeout(() => { ac.abort(); rej(new Error('timeout')); }, timeoutMs); });
+  const t0 = Date.now();
+  try {
+    const raw = await Promise.race([callGemini(f, key, p, ac.signal, model, thinking), late]);
+    const ms = Date.now() - t0;
+    const value = accept(raw.text, model, ms);
+    return value === null ? null : { value, model, ms, tokensIn: raw.tokensIn, tokensOut: raw.tokensOut };
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
 }

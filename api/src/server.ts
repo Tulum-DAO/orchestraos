@@ -62,7 +62,7 @@ import agentSendRouter, { defaultAgentSendDeps, postAgentMessage } from './route
 import { startReactionWake, messageTextIn } from './services/reaction-wake.js';
 import { reactionStore } from './lib/reactions-store.js';
 import { startReactDecider, feedbackLogger } from './services/react-decider.js';
-import { startCardAttach, modelAttach } from './services/card-attach.js';
+import { startCardAttach, modelAttach, strongAttach } from './services/card-attach.js';
 import { modelDecider } from './services/react-decider-model.js';
 import { publishReaction, onReaction } from './services/reaction-bus.js';
 import { sessionOwners } from './services/identity-store-reader.js';
@@ -355,6 +355,7 @@ const stopCardAttach = (() => {
       orch,
       ownerOf: (sid) => { const o = sessionOwners(orch)?.sessions.get(sid); return o?.current ? o.root : null; },
       model: modelAttach(orch),
+      strong: strongAttach(orch),   // every pick must pass it (gm msg_894eddfe)
     });
     return () => a.stop();
   } catch (e) { console.warn(`[card-attach] not started: ${String(e)}`); return () => {}; }
