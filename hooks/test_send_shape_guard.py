@@ -93,6 +93,26 @@ def test_two_sends_on_one_line_is_REFUSED_even_when_both_look_legitimate():
                     "python3 msg_store.py send --from gm --to b --subject s --body b") is not None
 
 
+REPLY_REFUSED = [
+    # `reply` is a send too (2027-01-02): the banner's linked-reply line refuses on a bad --body-file.
+    ("reply_with_stderr_thrown_away",
+     "python3 msg_store.py reply --message-id msg_abc123 --body-file /tmp/a.txt 2>/dev/null"),
+    ("reply_with_stdout_thrown_away",
+     "python3 msg_store.py reply --message-id msg_abc123 --body-file /tmp/a.txt >/dev/null"),
+    ("two_replies_on_one_line",
+     "python3 msg_store.py reply --message-id m1 --body-file /tmp/a.txt ; "
+     "python3 msg_store.py reply --message-id m2 --body-file /tmp/b.txt"),
+    ("a_send_and_a_reply_on_one_line",
+     "python3 msg_store.py send --from gm --to a --subject s --body b && "
+     "python3 msg_store.py reply --message-id m1 --body-file /tmp/a.txt"),
+]
+
+
+@pytest.mark.parametrize("name,cmd", REPLY_REFUSED, ids=[r[0] for r in REPLY_REFUSED])
+def test_a_reply_is_held_to_the_send_shape(name, cmd):
+    assert _verdict(cmd) is not None, f"{name}: the guard ALLOWED a reply in the stray-fragment shape"
+
+
 # ───────────────── GREEN: the false-positive cases gm required be proven ─────────────────
 
 LEGAL = [
@@ -116,6 +136,11 @@ LEGAL = [
     # the router's linked-reply line (2027-01-02) and a send that links with --reply-to
     ("banner_reply_with_a_body_file",
      "python3 /opt/orchestra/orchestraos/msg_store.py reply --message-id msg_abc123 --body-file /tmp/a.txt"),
+    ("cd_then_reply",
+     "cd ~/orchestraos && python3 msg_store.py reply --message-id msg_abc123 --body-file /tmp/a.txt"),
+    ("reply_named_inside_a_quoted_body",
+     "python3 msg_store.py send --from devex-review --to gm --subject s "
+     "--body 'use msg_store.py reply --message-id X; msg_store.py reply 2>/dev/null is refused'"),
     ("send_reply_to_with_a_body_file",
      "python3 msg_store.py send --from devex-review --to gm --type reply --subject 're: s' "
      "--body-file /tmp/a.txt --reply-to msg_abc123"),

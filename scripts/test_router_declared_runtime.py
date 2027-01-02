@@ -322,6 +322,18 @@ def test_agy_cleanup_sends_nothing_when_the_message_is_gone_or_there_is_no_store
         assert sent == []
 
 
+def test_an_old_trailer_injection_whose_subject_holds_the_words_to_reply_is_still_ours(mr):
+    """The older router's injection is rebuilt from the new one by cutting at " To reply: ". A subject
+    may hold those words; the cut is at the LAST one, or the rebuilt line loses its " — Read" part
+    and the composer is never cleared (fenced review r2 of #1095)."""
+    msg = dict(FIXTURE_MSG, subject="ship it To reply: later")
+    expected = mr.format_injection(msg, _Store({msg["id"]: msg}))
+    typed = (f"[MSG from gm | medium] (sent 0m ago) ship it To reply: later \u2014 Read /tmp/agent-msg-msg_fixture_0001.md "
+             f"and act on it. To reply: python3 {mr.MSG_STORE_CLI} send --from YOUR_AGENT_ID --to gm --type reply "
+             f"--subject 're: ship it To reply: later' --body 'your reply'")
+    assert mr._composer_is_exactly_this_injection(typed, mr._legacy_injection(expected, msg))
+
+
 def test_the_injection_trailer_carries_no_prompt_glyph(mr):
     """The fixed trailer (" — Read ... To reply: ...") wraps onto lines of its own in a composer, and
     every pane reader takes the LAST line holding the runtime's prompt glyph as the input line. A
