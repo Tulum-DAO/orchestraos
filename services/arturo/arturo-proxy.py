@@ -8748,7 +8748,7 @@ if _STREAM_RELAY is not None:
     def ptt_vendor_get():
         if not _relay_loopback_ok():
             return jsonify({"ok": False, "error": "loopback only"}), 403
-        return jsonify({"ok": True, **_voice_vendor.state()}), 200
+        return jsonify({"ok": True, **_voice_vendor.state(recheck=True)}), 200     # Settings asks: re-probe a bad verdict
 
     @app.route("/ptt/vendor", methods=["PUT"])
     def ptt_vendor_put():

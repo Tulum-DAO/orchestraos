@@ -59,6 +59,11 @@ VENDOR_COPY = {
 # (and, for Hume / ElevenLabs, an API that answers 404)
 # are verdicts; a rate limit or a network blip says nothing (the vendor stays available).
 HEALTH_TTL_S = 600.0
+# A verdict that says the vendor CANNOT serve is asked again after BAD_VERDICT_TTL_S: credits can land at any moment and
+# the picker must follow within a minute (Shaw 2027-01-02: "a server side indication, not a hardwired blocker").
+BAD_VERDICT_TTL_S = 60.0
+# A Settings read (GET /ptt/vendor) re-asks a bad verdict at once, but at most this often per vendor (no probe storm).
+RECHECK_MIN_S = 15.0
 PROBE_RETRY_S = 60.0       # a probe that raised (timeout, DNS): no verdict, asked again after this, not on every poll
 PROBE_TIMEOUT_S = 2.0   # native healthz waits at most 1.5 s for the check (then no verdict)
 PROVIDER = {"openai": "OpenAI", "hume": "Hume", "elevenlabs": "ElevenLabs"}
@@ -70,6 +75,17 @@ OPENAI_PROBE_MODEL = os.environ.get("ARTURO_VENDOR_PROBE_MODEL", "gpt-4o-mini")
 # api.hume.ai answered 404 on every path while a keys-only check read Hume "available"; Hume had retired it).
 ELEVENLABS_PROBE_URL = "https://api.elevenlabs.io/v1/convai/agents?page_size=1"   # calls are ConvAI: convai_read
 REACH_PROBED = ("elevenlabs",)
+
+
+def advisory(reason):
+    """An out-of-credit verdict is ADVISORY: the vendor stays selectable with a note, and a call start still reads the
+    verdict and falls back per call. Key rejected / unreachable / retired / missing key stay blocking."""
+    return bool(reason) and str(reason).endswith(" is out of credit")
+
+
+def advisory_note(vendor):
+    name = PROVIDER.get(vendor, vendor)
+    return f"{name} said it was out of credit. You can still pick it; a call falls back to another voice if it still is."
 
 
 def failure_reason(vendor, status, body):
@@ -193,7 +209,8 @@ def _fresh(e, now):
     """A stored verdict still to be trusted: younger than its ttl (HEALTH_TTL_S unless it carries a shorter one)."""
     if not isinstance(e, dict) or not isinstance(e.get("at"), (int, float)):
         return False
-    ttl = e.get("ttl") if isinstance(e.get("ttl"), (int, float)) else HEALTH_TTL_S
+    ttl = (e.get("ttl") if isinstance(e.get("ttl"), (int, float))
+           else BAD_VERDICT_TTL_S if e.get("reason") else HEALTH_TTL_S)
     return -5.0 <= now - e["at"] < ttl                   # a few seconds of clock skew between processes is fine
 
 
@@ -210,21 +227,29 @@ class VendorStore:
         self.clock = clock
         self._probe_lock = threading.Lock()
 
-    def _health(self, vendor):
+    def _health(self, vendor, recheck=False):
         """"" or why this vendor cannot serve: a fresh verdict from the shared file, else one probe (one at a time;
-        its verdict is kept for HEALTH_TTL_S whatever it was, so a call start pays for at most one probe)."""
+        a good verdict is kept for HEALTH_TTL_S, a bad one for BAD_VERDICT_TTL_S, so a call start pays for at most one
+        probe). recheck=True (a Settings read) re-asks a fresh BAD verdict now, at most every RECHECK_MIN_S per vendor."""
         if self.health_path is None:
             return ""
         hp = self.health_path() if callable(self.health_path) else self.health_path
+
+        def trusted(e, now):
+            if not _fresh(e, now):
+                return False
+            # A bad verdict at least RECHECK_MIN_S old is asked again for this read. The verdict's own time is the rate
+            # limit, so it holds across processes and every poller.
+            return not (recheck and e.get("reason") and self.prober is not None and now - e["at"] >= RECHECK_MIN_S)
         e = _read_health(hp).get(vendor)
-        if _fresh(e, self.clock()):
+        if trusted(e, self.clock()):
             return str(e.get("reason") or "")
         if self.prober is None:
             return ""
         with self._probe_lock:
             now = self.clock()
             e = _read_health(hp).get(vendor)                         # another thread may have probed meanwhile
-            if _fresh(e, now):
+            if trusted(e, now):
                 return str(e.get("reason") or "")
             keys = REQUIRED.get(vendor) or []
             try:
@@ -240,11 +265,12 @@ class VendorStore:
 
     def _reason(self, vendor, un=None):
         """THE selectability predicate: "" = set() accepts it. Row `available` and set() both use
-        this, so a row can never say selectable and then be refused."""
+        this, so a row can never say selectable and then be refused. An advisory verdict (out of credit) never blocks."""
         if vendor not in REQUIRED:
             return f"unknown vendor {vendor!r}"
         un = self.unavailable() if un is None else un
-        return un.get(vendor, "")
+        r = un.get(vendor, "")
+        return "" if advisory(r) else r
 
     def vendors(self, un=None):
         """Rows to render. When present, a row's `available`/`reason` are authoritative; the old
@@ -256,7 +282,10 @@ class VendorStore:
         for vid in REQUIRED:
             copy = VENDOR_COPY.get(vid) or {"title": vid, "subtitle": ""}
             reason = self._reason(vid, un)
-            out.append({"id": vid, "title": copy["title"], "subtitle": copy["subtitle"],
+            # An advisory verdict rides the SUBTITLE: both apps show it under the option, and iOS disables any row
+            # whose reason is non-blank, so `reason` stays "" and the row stays selectable.
+            subtitle = advisory_note(vid) if advisory(un.get(vid, "")) else copy["subtitle"]
+            out.append({"id": vid, "title": copy["title"], "subtitle": subtitle,
                         "available": not reason, "reason": reason})
         return out
 
@@ -270,7 +299,7 @@ class VendorStore:
         v = self._read().get("vendor")
         return v if v in REQUIRED else DEFAULT_VENDOR
 
-    def unavailable(self):
+    def unavailable(self, recheck=False):
         out = {}
         for vendor, keys in REQUIRED.items():
             if vendor in RETIRED:
@@ -280,16 +309,17 @@ class VendorStore:
             if missing:
                 out[vendor] = "missing " + ", ".join(missing)
             else:
-                why = self._health(vendor)
+                why = self._health(vendor, recheck=recheck)
                 if why:
                     out[vendor] = why
         return out
 
-    def state(self):
+    def state(self, recheck=False):
         d = self._read()
-        un = self.unavailable()
-        d["allowed"] = [v for v in LEGACY if v not in un]
-        d["unavailable"] = {v: r for v, r in un.items() if v in LEGACY}
+        un = self.unavailable(recheck=recheck)
+        blocking = {v: r for v, r in un.items() if not advisory(r)}      # old clients never grey an advisory verdict
+        d["allowed"] = [v for v in LEGACY if v not in blocking]
+        d["unavailable"] = {v: r for v, r in blocking.items() if v in LEGACY}
         d["vendors"] = self.vendors(un)
         return d
 
@@ -331,8 +361,8 @@ def get_vendor():
     return _default.get()
 
 
-def state():
-    return _default.state()
+def state(recheck=False):
+    return _default.state(recheck=recheck)
 
 
 def unavailable_reason(vendor):
