@@ -1,0 +1,7 @@
+• Model changed to gpt-6.1-terra medium
+  Local  ^x b cycle
+────────────────────────────────────────────────────────────────────────────────
+› Ask Codex to do anything
+────────────────────────────────────────────────────────────────────────────────
+  GPT-6.1 Terra medium · ~/repos/orchestraos
+  ← for agents · ? for shortcuts

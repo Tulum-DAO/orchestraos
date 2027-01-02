@@ -15,6 +15,16 @@ Measured by effect on codex 0.153.4 (a fenced scratch seat, 2026-10-22):
 
 The digits are read from the captured picker, never assumed: a row's number is whatever the
 screen shows for the requested id, and a picker that does not list it is closed and refused.
+
+Codex 0.180.0 (measured on a throwaway pane, 2027-01-02; scripts/fixtures/codex/*_0.180.0*):
+- The footer is `enter select · esc back` (model list) and `enter default · s session · esc back`
+  (reasoning list), not "Press enter to confirm or esc to go back".
+- Rows carry display names (`4. GPT-6.1 Terra`), not ids; the id is the name lower-cased with
+  spaces as hyphens (gpt-6.1-terra), the same rule the old id rows already satisfy. The
+  reasoning title names the model the same way ("Select Reasoning Level for GPT-6.1 Terra").
+- The model list shows 8 rows and a `↓` line when more sit below; a row off screen is not listed.
+- A digit still picks at once and, on the reasoning list, is the `enter default` pick: it
+  rewrites config.toml exactly as before (so the restore below still applies).
 """
 from __future__ import annotations
 
@@ -31,7 +41,8 @@ from scripts import agent_model as AM
 KEYS = ("model", "model_reasoning_effort")
 JOURNAL_NAME = ".orchestra-model-switch.pending.json"
 
-_ROW = re.compile(r"^\s*(?:[›>❯]\s*)?(\d{1,2})\.\s+(\S+)(.*)$")
+_ROW = re.compile(r"^\s*(?:[›>❯]\s*)?(\d{1,2})\.\s+(.+?)(?:\s{2,}|\s*$)")
+_ROW_TAGS = re.compile(r"(?:\s*\((?:current|default)\))+\s*$", re.I)
 _EFFORT_LABEL = {"low": "low", "medium": "medium", "high": "high", "xhigh": "extra high",
                  "extra high": "extra high", "minimal": "minimal"}
 
@@ -53,6 +64,9 @@ def rollout_for_sid(sid: str, home: Path | None = None) -> Path | None:
 # --- the picker on screen ---------------------------------------------------------------------
 
 PICKER_FOOTER = "Press enter to confirm or esc to go back"
+# 0.153 draws PICKER_FOOTER; 0.180 draws `enter select · esc back` / `enter default · s session · esc back`.
+_FOOTER = re.compile(re.escape(PICKER_FOOTER) + r"|^\s*enter\b.*·\s*esc back\s*$")
+MORE_BELOW = "↓"
 
 
 def picker_live(screen: str) -> bool:
@@ -60,7 +74,12 @@ def picker_live(screen: str) -> bool:
     picker replaces the composer at the bottom, and once it closes the composer is back there.
     A picker still visible higher up (or in an old capture) is not open."""
     lines = [ln for ln in (screen or "").splitlines() if ln.strip()]
-    return bool(lines) and PICKER_FOOTER in lines[-1]
+    return bool(lines) and bool(_FOOTER.search(lines[-1]))
+
+
+def model_id(label: str) -> str:
+    """The id a picker row names: `GPT-6.1 Terra` -> gpt-6.1-terra; an id row stays itself."""
+    return re.sub(r"\s+", "-", _ROW_TAGS.sub("", label).strip()).lower()
 
 
 def _section(screen: str, title_re: str) -> list[str] | None:
@@ -82,16 +101,27 @@ def model_rows(screen: str) -> dict[str, str] | None:
     for ln in body:
         m = _ROW.match(ln)
         if m:
-            rows.setdefault(m.group(2), m.group(1))
+            rows.setdefault(model_id(m.group(2)), m.group(1))
     return rows
+
+
+def more_below(screen: str) -> bool:
+    """The open model list says more rows sit below the ones on screen (0.180's `↓` line)."""
+    body = _section(screen, r"Select Model and Effort")
+    return bool(body) and any(ln.strip() == MORE_BELOW for ln in body)
 
 
 def effort_rows(screen: str, model: str) -> dict[str, str] | None:
     """{effort label (lowercase, "(default)" dropped): digit} from "Select Reasoning Level for
     <model>"; None when that picker (for that model) is not on screen."""
-    body = _section(screen, r"Select Reasoning Level for\s+" + re.escape(model) + r"\b")
-    if body is None:
+    if not picker_live(screen):
         return None
+    lines = screen.splitlines()
+    idx = [i for i, ln in enumerate(lines) if re.search(r"Select Reasoning Level for\s+\S", ln)]
+    # The title names the model by id (0.153) or by display name (0.180): compare as ids.
+    if not idx or model_id(re.split(r"Select Reasoning Level for\s+", lines[idx[-1]], 1)[1]) != model:
+        return None
+    body = lines[idx[-1] + 1:]
     rows = {}
     for ln in body:
         m = re.match(r"^\s*(?:[›>❯]\s*)?(\d{1,2})\.\s+(.+?)\s{2,}", ln + "  ")
@@ -388,7 +418,8 @@ def switch_live(*, model: str, config_path: Path, lock_path: Path, send, keys, c
                     result = (502, {"ok": False, "error": "the model picker did not open"})
                 elif model not in rows:
                     result = (422, {"ok": False, "error": "not in this agent's model picker",
-                                    "offered": sorted(rows)})
+                                    "offered": sorted(rows),
+                                    **({"more_below": True} if more_below(capture() or "") else {})})
                 elif len(rows[model]) != 1:
                     # A two-digit row would go in as two keys: the first picks another row.
                     result = (422, {"ok": False, "error": "this model's picker row cannot be "

@@ -6,6 +6,7 @@ The stand-in pane draws the two pickers exactly as codex 0.153.4 drew them in th
 Every file is under tmp_path.
 """
 import json
+from pathlib import Path
 
 import pytest
 
@@ -80,8 +81,8 @@ class FakeCodex:
             return
         if "Select Model and Effort" in self.screen:
             row = {m.group(1): m.group(2) for m in map(C._ROW.match, self.screen.splitlines()) if m}
-            self.chosen = row[k]
-            self.screen = EFFORT_SCREEN.format(model=self.chosen)
+            self.chosen = C.model_id(row[k])
+            self.screen = self.effort_screen(row[k])
         elif "Select Reasoning Level" in self.screen:
             effort = {"1": "low", "2": "medium", "3": "high", "4": "xhigh"}[k]
             text = self.config.read_text()
@@ -95,6 +96,9 @@ class FakeCodex:
                 f.write(json.dumps({"type": "event_msg", "payload": {"type": "thread_settings_applied",
                         "thread_id": self.thread, "thread_settings": ts}}) + "\n")
             self.screen = f"• Model changed to {self.chosen} {effort}\n› Ask Codex to do anything\n"
+
+    def effort_screen(self, label):
+        return EFFORT_SCREEN.format(model=self.chosen)
 
     def capture(self):
         return self.screen
@@ -417,3 +421,71 @@ def test_an_effort_named_in_another_spelling_of_the_same_level_confirms(tmp_path
 def test_an_effort_field_that_cannot_be_read_with_confidence_never_fails_the_switch(tmp_path):
     c = FakeCodex(tmp_path, applies_effort="ultra-ish")
     assert c.run("gpt-5.6-terra", effort="high")[0] == 200
+
+
+# --- codex 0.180.0: footers, display-name rows, a scrolling list (real captures) ------------------
+
+FIX = Path(__file__).parent / "fixtures" / "codex"
+MODELS_0180 = (FIX / "picker_models_0.180.0.pane.txt").read_text()
+EFFORT_0180 = (FIX / "picker_effort_0.180.0.pane.txt").read_text()
+ADVANCED_0180 = (FIX / "picker_advanced_0.180.0.pane.txt").read_text()
+PICKED_0180 = (FIX / "picked_0.180.0.pane.txt").read_text()
+
+
+class FakeCodex0180(FakeCodex):
+    """Draws the pickers as codex 0.180.0 drew them: display names, the new footers, and a
+    reasoning title that names the model by its display name."""
+
+    def __init__(self, tmp_path, **kw):
+        kw.setdefault("picker", MODELS_0180)
+        super().__init__(tmp_path, **kw)
+
+    def effort_screen(self, label):
+        label = C._ROW_TAGS.sub("", label).strip()
+        return EFFORT_0180.replace("GPT-6.1 Terra", label)
+
+
+def test_the_0180_model_rows_parse_to_ids():
+    assert C.model_rows(MODELS_0180) == {
+        "gpt-6.3-astra": "1", "gpt-6.2-astra": "2", "gpt-6.2-sol": "3", "gpt-6.1-terra": "4",
+        "gpt-6.1-sol": "5", "gpt-6-astra": "6", "gpt-6-sol": "7", "gpt-6-luna": "8"}
+
+
+@pytest.mark.parametrize("screen", [MODELS_0180, EFFORT_0180, ADVANCED_0180])
+def test_the_0180_footers_mean_a_picker_is_open(screen):
+    assert C.picker_live(screen)
+
+
+def test_a_0180_picker_above_the_composer_is_not_open():
+    assert not C.picker_live(MODELS_0180 + PICKED_0180)
+    assert C.model_rows(MODELS_0180 + PICKED_0180) is None
+
+
+def test_the_0180_reasoning_title_names_the_model_by_display_name():
+    rows = C.effort_rows(EFFORT_0180, "gpt-6.1-terra")
+    assert rows["low"] == "1" and rows["(default)"] == "1"
+    assert (rows["medium"], rows["high"], rows["extra high"]) == ("2", "3", "4")
+    assert C.effort_rows(EFFORT_0180, "gpt-6.1-sol") is None
+    assert C.effort_rows(EFFORT_0180, "gpt-6.1") is None
+
+
+def test_a_0180_codex_switches_through_the_display_name_picker(tmp_path):
+    c = FakeCodex0180(tmp_path)
+    status, body = c.run(model="gpt-6.1-terra", effort="high")
+    assert status == 200, body
+    assert body["model"] == "gpt-6.1-terra" and body["effort"] == "high"
+    assert c.keyed[:2] == ["4", "3"]
+    assert c.config.read_text() == CONFIG
+
+
+def test_a_0180_model_below_the_fold_is_refused_and_says_more_rows_exist(tmp_path):
+    c = FakeCodex0180(tmp_path)
+    status, body = c.run(model="gpt-5.6-luna")
+    assert status == 422 and body["more_below"] is True
+    assert "gpt-6.1-terra" in body["offered"]
+    assert c.keyed == ["Escape"]
+
+
+def test_an_id_row_still_parses_as_itself():
+    assert C.model_id("gpt-5.6-luna (current)") == "gpt-5.6-luna"
+    assert C.model_id("GPT-6 Astra (current)") == "gpt-6-astra"
