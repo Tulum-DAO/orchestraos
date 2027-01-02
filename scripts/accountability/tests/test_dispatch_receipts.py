@@ -43,21 +43,7 @@ def _scratch_bus(path):
     return MessageStore(db_path=path)
 
 
-# Register schema "dispatch_attempt v1" (agreed with intake-dev, msg_28a60ecb / msg_e9d54b65). intake-dev's
-# ledger.connect() migration creates it; until that lands these tests build it here, never in production code.
-V1 = """
-ALTER TABLE obligations ADD COLUMN revision INTEGER NOT NULL DEFAULT 0;
-CREATE TABLE IF NOT EXISTS dispatch_attempt (
-  attempt_id TEXT PRIMARY KEY, obligation_id TEXT NOT NULL, revision INTEGER NOT NULL, job_id TEXT,
-  source TEXT NOT NULL, recipient TEXT NOT NULL, state TEXT NOT NULL, seq INTEGER NOT NULL DEFAULT 0,
-  msg_id TEXT, dispatched_at INTEGER, receipt_at INTEGER, due_sent TEXT, accepted_at INTEGER, accepted_by TEXT,
-  rejected_at INTEGER, reason TEXT, result_ref TEXT, delivered_at INTEGER, verified_at INTEGER,
-  verify_ok INTEGER, verify_evidence TEXT, reply_seen TEXT NOT NULL DEFAULT '[]',
-  created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
-CREATE UNIQUE INDEX IF NOT EXISTS one_live ON dispatch_attempt(obligation_id, revision)
-  WHERE state IN ('queued','dispatched','accepted','in_progress','blocked','delivered','verified');
-CREATE INDEX IF NOT EXISTS by_msg ON dispatch_attempt(msg_id);
-"""
+# Register schema "dispatch_attempt v1" comes from ledger.connect() (intake-dev, #1101 6ce9d698).
 
 
 @pytest.fixture(autouse=True)
@@ -67,21 +53,13 @@ def env(tmp_path, monkeypatch):
     (tmp_path / "bus").mkdir()
     monkeypatch.setenv("ACCOUNTABILITY_DB", reg)
     monkeypatch.setenv("MSG_DB_PATH", bus)
-    con = ledger.connect(reg)
-    if "revision" not in [r[1] for r in con.execute("PRAGMA table_info(obligations)")]:
-        con.executescript(V1)
-    con.close()
+    ledger.connect(reg).close()
     return {"reg": reg, "bus": bus, "store": _scratch_bus(bus)}
 
 
 def _revise(dispatch, oid):
-    """Stands in for intake-dev's ledger.revise(oid, why): bump the revision and end the live attempts."""
-    con = ledger.connect()
-    with con:
-        n = con.execute("UPDATE obligations SET revision=revision+1 WHERE id=? RETURNING revision",
-                        (oid,)).fetchone()[0]
-        dispatch.end_live(con, oid, "superseded", f"revised:{n}:test")
-    con.close()
+    """The ask was revised: ledger.revise bumps the revision and ends the live attempts (reason revised:<n>:<why>)."""
+    assert ledger.revise(oid, "test") is not None
 
 
 @pytest.fixture

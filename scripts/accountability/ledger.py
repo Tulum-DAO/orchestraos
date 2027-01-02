@@ -437,15 +437,11 @@ def record(*, person: str, what: str, direction: str, source: str, source_ref: s
 
 
 def _end_live(con: sqlite3.Connection, oid: str, to: str, reason: str) -> int:
-    """End the row's live dispatch attempts inside the caller's transaction (dispatch_attempt v1). Before
-    accountability.dispatch exists there can be no attempts, so there is nothing to end."""
+    """End the row's live dispatch attempts inside the caller's transaction (dispatch_attempt v1)."""
     try:
         from . import dispatch
-    except ImportError:
-        try:
-            import dispatch  # type: ignore
-        except ImportError:
-            return 0
+    except ImportError:  # loaded by path (postcall, peer_api)
+        import dispatch  # type: ignore
     return dispatch.end_live(con, oid, to, reason)
 
 
