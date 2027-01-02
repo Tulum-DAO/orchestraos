@@ -170,7 +170,24 @@ def test_repro_D_the_gm_page_fetches_exactly_gm(P, monkeypatch):
 # ---- refusals and route forms ------------------------------------------------------------------------------------
 
 def test_agent_and_agents_routes_are_the_same_agent():
-    assert surface.route_kind("/agent/gm") == surface.route_kind("/agents/gm") == ("agent", "gm")
+    assert surface.request_entity({"route": "/agent/gm"}) == surface.request_entity({"route": "/agents/gm"}) \
+        == ("agent", "gm")
+
+
+def test_the_voice_resolver_keeps_its_route_rules(tmp_path):
+    # the /agent alias is a typed turn's page only: the surface report's /agent/<id> route still falls through to
+    # its focused entity, as on main (voice gets the alias deliberately, with its own change)
+    p = tmp_path / "active-surface.json"
+    p.write_text(json.dumps({"devices": {}, "current": {"route": "/agent/gm", "updated_at": time.time(),
+                                                        "focused": {"kind": "approval", "id": A}}}))
+    fetched = []
+
+    def gw(path, timeout=None):
+        fetched.append(path)
+        return {"id": A} if path == f"/approvals/{A}" else None
+    assert surface.route_kind("/agent/gm") == (None, None)
+    out = surface.resolve_screen(p, gw_get=gw, focus_path=tmp_path / "focus.json")
+    assert fetched == [f"/approvals/{A}"] and f"approval {A}" in out
 
 
 def test_a_missing_or_dismissed_page_refuses_before_any_fetch(P, monkeypatch):

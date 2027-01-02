@@ -142,7 +142,7 @@ def route_kind(route):
     parts = route.strip("/").split("/")
     head = parts[0] if parts else ""
     ident = parts[1] if len(parts) > 1 else None
-    if head in ("agents", "agent") and ident:           # the dashboard has both: /agents/<id> and /agent/<id>
+    if head == "agents" and ident:
         return ("agent", ident)
     if head in ("approvals", "history") and ident:
         return ("approval", ident)
@@ -499,7 +499,10 @@ def request_entity(page):
     kind, ident = _REQUEST_KINDS.get(str(page.get("entityKind") or "")), page.get("entityId")
     if kind and isinstance(ident, str) and ident:
         return kind, ident
-    return route_kind(page.get("route"))
+    route = page.get("route")
+    if isinstance(route, str) and route.startswith("/agent/"):   # the dashboard has both /agents/<id> and /agent/<id>;
+        route = "/agents/" + route[len("/agent/"):]              # only a typed turn's page reads the alias (voice: its own change)
+    return route_kind(route)
 
 
 def resolve_request_screen(bound, gw_get=None, voice_calls_dir=None, now=None):
