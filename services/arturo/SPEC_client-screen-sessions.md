@@ -1,0 +1,89 @@
+# SPEC: client screen sessions (ARTURO-V3 P1.1 slice S2)
+
+This is the interface contract for the session-bound screen. The server rules live in
+`services/arturo/client_screen.py` and are pinned by `services/arturo/test_client_screen_s2.py`. The gateway
+`/surface` store, the web dashboard and the iOS app are built against this document. Change the module, its tests
+and this file together.
+
+## 1. Goal
+Arturo answers "what am I looking at?" from the screen of **the client that asked**: the tab that sent the typed
+turn, or the app that opened the voice call. It never uses another client's page, an install-wide "current screen"
+or the most recent post from any device. When the right screen is not known, Arturo says the screen is unavailable.
+
+## 2. Sessions (server-issued)
+- Each app instance or browser tab asks the gateway for its own `client_session_id` once, when it starts. A reload
+  or a new tab gets a new one; web keeps it in `sessionStorage`, not in `localStorage`.
+  - `POST /surface/session` with body `{"device": "web" | "ios" | "watch"}` and the gateway's normal auth.
+  - The answer is `{"ok": true, "client_session_id": "<opaque, at least 16 chars>"}`.
+- The principal comes from the request's auth, never from the body. A session belongs to the principal that opened
+  it, and no other principal can post to it, read it or bind a call to it.
+- A session the server no longer knows (after a gateway restart, or an evicted idle tab) refuses with
+  `unknown_session`. The client then opens a new session and posts again from revision 1.
+
+## 3. Observations (client -> server)
+`POST /surface` with:
+
+| field | type | rule |
+|---|---|---|
+| `client_session_id` | string | the one issued in section 2 |
+| `revision` | int >= 1 | strictly increasing per session; each post, heartbeat included, takes the next number |
+| `route` | string | starts with `/`, at most 200 chars, query string dropped |
+| `entity` | `{kind, id}` or null | kind is `agent`, `approval` or `project`; id matches `[A-Za-z0-9][A-Za-z0-9_.:-]{0,79}` |
+| `overlay` | `{kind, id}` or null | the top layer when one covers the route (for example the GM overlay: `{"kind":"agent","id":"gm"}`) |
+| `selection` | `{kind, id}` or null | the card or row the user selected (kind is a lower-case word) |
+| `captured_at` | number (epoch s) | when the client rendered this view. It is informational only and never used for expiry |
+| `sharing` | bool | false when the user turned screen context off |
+| `foreground` | bool | false when the app or tab is hidden |
+
+The gateway answers `{"ok": true, "client_session_id", "revision", "received_at"}`, where `received_at` is the
+server's clock. A refusal is `{"ok": false, "refused": "<code>"}`:
+- `reordered`: the revision is not newer than the last acknowledged one. The newer record stays.
+- `invalid`: a field breaks the table above. Nothing changes.
+- `unauthorized`: the session belongs to another principal.
+- `unknown_session`: see section 2.
+
+When to post:
+- On every change of route, entity, overlay or selection.
+- At least every 60 s while the client is foreground and sharing, as a heartbeat. A record expires
+  `RECORD_TTL_S` = 120 s after the server receives it.
+- Once with `foreground: false` when the app or tab is hidden, and once with `sharing: false` when the user turns
+  screen context off.
+
+A post with no `client_session_id` (the legacy `{device, route, hint}` or `{device, stack}` shapes) keeps working for
+older builds. It never feeds a session and can never answer a typed turn or a call's screen read.
+
+## 4. Voice calls
+- A call is opened with the `client_session_id` of the client that places it: as a query parameter on the native
+  socket, or in the relay's call start. The server binds a `voice_session_id` to that client session.
+- Binding a call to a session of another principal is refused (`Unauthorized`). Binding to an unknown session is
+  refused too (`UnknownSession`).
+- During the call, the call's screen is that one client's latest acknowledged record. Posts from other tabs or
+  devices never reach it, in any order. After the call closes, reads refuse with `closed`.
+
+## 5. Reads (server side)
+`lookup(client_session_id, principal, revision=None)` and `lookup_voice(voice_session_id, principal, revision=None)`
+return `(record, None)` or `(None, code)`. The checks run in this order:
+1. `unknown_session`
+2. `unauthorized`
+3. `closed` (calls only)
+4. `missing` (nothing posted yet)
+5. `unacknowledged` (a pinned revision the server never acknowledged), or `expired` when it was acknowledged but has
+   dropped out of the kept history (`HISTORY` = 32)
+6. `expired` (server receive time + `RECORD_TTL_S` has passed)
+7. `backgrounded`
+8. `sharing_off`
+
+`refusal(code)` is what the caller hears. It always says the screen is unavailable. A read returns a copy: changing
+it changes nothing in the store.
+
+## 6. One wire shape
+`serialize(record, path)`, with `path` set to `relay` or `native`, returns exactly these fields on both paths:
+`client_session_id, principal, device, revision, route, entity, overlay, selection, captured_at, received_at,
+expires_at, sharing, foreground`.
+
+## 7. Not in S2
+- **Utterance binding, follow/pin/clear/disabled modes:** slice S3 binds the revision acknowledged for an utterance
+  through `revision=`.
+- **Authorization of typed entity ids:** waits for the P0.1 principal design.
+- **Wiring:** the gateway endpoint and the client changes are built by their owners on this contract. Native and relay
+  wiring follow once the gateway store exists. iOS stays mockup-only until device acceptance.
