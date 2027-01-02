@@ -84,6 +84,13 @@ CREATE TABLE IF NOT EXISTS deliveries (
     client_event_id TEXT NOT NULL DEFAULT '',
     updated   REAL NOT NULL
 );
+CREATE TABLE IF NOT EXISTS spoken (
+    conversation_id TEXT NOT NULL,
+    seq       INTEGER NOT NULL,
+    text      TEXT NOT NULL,
+    ts        REAL NOT NULL,
+    PRIMARY KEY (conversation_id, seq)
+);
 """
 
 
@@ -294,7 +301,8 @@ class ToolLedger:
 
     def redact_conversation(self, conversation_id):
         """A call that turned private (private_scope.py S4): the tools it ran BEFORE keep their arg keys and outcome
-        only, its queued notes keep no text, and the deleted text is not left in free pages or the WAL. Returns the
+        only, its queued notes keep no text, what Arturo said is deleted, and the deleted text is not left in free
+        pages or the WAL. Returns the
         rows changed."""
         c = self._connect()
         try:
@@ -319,6 +327,7 @@ class ToolLedger:
                            (conversation_id,)).rowcount or 0
             n += c.execute("UPDATE call_outcomes SET result_json = '{}' WHERE conversation_id = ?",
                            (conversation_id,)).rowcount or 0
+            n += c.execute("DELETE FROM spoken WHERE conversation_id = ?", (conversation_id,)).rowcount or 0
             tasks = "SELECT task_id FROM tool_calls WHERE conversation_id = ? AND task_id IS NOT NULL"
             n += c.execute(f"UPDATE model_claims SET text = '' WHERE task_id IN ({tasks})",
                            (conversation_id,)).rowcount or 0
@@ -338,6 +347,36 @@ class ToolLedger:
             raise
         finally:
             c.close()
+
+    def record_spoken(self, conversation_id, rows):
+        """What Arturo said on a call, one row per transcript row the phone was sent ({text, ts}, in order). Rewritten
+        whole each time (a row grows while it streams); an empty row (withdrawn by the claim gate) is no row. The
+        phone commits a row late and can post its journal without its last one: finalize folds these in."""
+        c = self._connect()
+        try:
+            c.execute("BEGIN IMMEDIATE")
+            for seq, r in enumerate(rows):
+                text = (r.get("text") or "").strip()
+                if text:
+                    c.execute("INSERT INTO spoken (conversation_id, seq, text, ts) VALUES (?, ?, ?, ?) "
+                              "ON CONFLICT (conversation_id, seq) DO UPDATE SET text = excluded.text, ts = excluded.ts",
+                              (conversation_id, seq, text, float(r.get("ts") or self.clock())))
+                else:
+                    c.execute("DELETE FROM spoken WHERE conversation_id = ? AND seq = ?", (conversation_id, seq))
+            c.execute("COMMIT")
+        except Exception:
+            try:
+                c.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
+            raise
+        finally:
+            c.close()
+
+    def spoken_for(self, conversation_id):
+        with self._connect() as c:
+            return [dict(r) for r in c.execute("SELECT seq, text, ts FROM spoken WHERE conversation_id = ? ORDER BY seq",
+                                               (conversation_id,))]
 
     def calls(self):
         with self._connect() as c:
