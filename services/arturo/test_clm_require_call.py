@@ -91,3 +91,29 @@ def test_flag_off_answers_as_today(monkeypatch, tmp_path):
     mod = _load(monkeypatch, tmp_path, seen)
     monkeypatch.delenv("ARTURO_CLM_REQUIRE_CALL", raising=False)
     assert _post(mod, {"messages": [GREET, ASK]}).status_code == 200 and len(seen) == 1
+
+
+def test_flag_on_refuses_even_when_no_relay_runs(monkeypatch, tmp_path, caplog):
+    # Fail closed: with no relay in this process there is no live relay call, so no ElevenLabs callback is answered.
+    seen = []
+    mod = _load(monkeypatch, tmp_path, seen)
+    monkeypatch.setattr(mod, "_STREAM_RELAY", None)
+    monkeypatch.setenv("ARTURO_CLM_REQUIRE_CALL", "1")
+    with caplog.at_level(logging.WARNING, logger="custom-llm"):
+        r = _post(mod, {"messages": [GREET, ASK], "system__conversation_id": "live-call-1"})
+    assert r.status_code == 403 and seen == []
+    assert any("CLM-REFUSED" in rec.getMessage() for rec in caplog.records)
+
+
+def test_a_refused_callback_leaves_no_caller_conversation_behind(monkeypatch, tmp_path):
+    # The refusal comes before any state is touched: the request's caller-conversation stays unset.
+    seen = []
+    mod = _load(monkeypatch, tmp_path, seen)
+    monkeypatch.setenv("ARTURO_CLM_REQUIRE_CALL", "1")
+    tok = mod._CALLER_CONV.set(None)
+    try:
+        r = _post(mod, {"messages": [GREET, ASK], "system__conversation_id": "not-ours"})
+        assert r.status_code == 403
+        assert mod._CALLER_CONV.get() is None
+    finally:
+        mod._CALLER_CONV.reset(tok)
