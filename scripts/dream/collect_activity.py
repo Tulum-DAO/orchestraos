@@ -117,6 +117,11 @@ def _turn_facts(o, agent, ref):
         texts = []
     uuid = o.get("uuid")
     out = []
+    if str(o.get("entrypoint") or "").startswith("sdk"):
+        # A headless run: its user turns are a program's prompts to a model, not anyone's words, whatever
+        # else the turn is flagged as (hook, sidechain). Programs build them from private sources (messages,
+        # recordings), so the text must not become a fact.
+        return []
     for part, t in enumerate(texts):
         if is_shaw_text(t):
             fa = _fact(o.get("timestamp", ""), "cli", agent, "prompt", t, actor=turn_author(o, t))
