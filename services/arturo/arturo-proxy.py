@@ -3949,13 +3949,16 @@ def _ask_brain(prompt, question):
         for k in [k for k, v in _GM_ASKED.items() if now - v[1] > GM_ASK_DEDUPE_S]:
             del _GM_ASKED[k]
         prior = _GM_ASKED.get(key) if call else None
-    if prior:
-        return f"That question already went to gm ({prior[0]}); {promise}"
     try:
         if str(_REPO_ROOT) not in _sys.path:
             _sys.path.insert(0, str(_REPO_ROOT))
         from msg_store import MessageStore
+        from services.arturo import gm_answers as _gm_answers
         store = MessageStore()
+        if prior:
+            # asked again ("did it come back?"): the reply to THAT message, if it has landed since; never the chat
+            said = _gm_said(store, _gm_answers, prior[0])
+            return said or f"That question already went to gm ({prior[0]}); {promise} (No reply to {prior[0]} yet.)"
         tag = " ".join(x for x in (f"thread {thread}" if thread else "", f"call {call}" if call else "") if x)
         subject = f"[voice{(' ' + tag) if tag else ''}] {' '.join(str(question).split())[:70]}"
         body = (f"{prompt}\n\nAnswer with a msg_store reply to this message. A reply within {GM_ASK_WAIT_S} s is "
@@ -3974,10 +3977,9 @@ def _ask_brain(prompt, question):
     deadline = now + GM_ASK_WAIT_S
     while conv and _gm_ask_now() < deadline:
         try:
-            for m in store.thread(conv):
-                if m.get("id") != mid and m.get("from_agent") == VOICE_BRAIN_SESSION and (m.get("body") or "").strip():
-                    answer = m["body"].strip()
-                    return "gm says:\n" + (answer[:3000] + "\n... (truncated)" if len(answer) > 3000 else answer)
+            said = _gm_said(store, _gm_answers, mid)
+            if said:
+                return said
         except Exception as e:  # noqa: BLE001 — the promise still stands
             log.warning(f"gm_command: reading the reply failed: {e}")
             break
@@ -3987,7 +3989,23 @@ def _ask_brain(prompt, question):
             store.stamp_metadata(mid, promised=True)
         except Exception as e:  # noqa: BLE001 — unmarked, the reply still reaches the thread after the call
             log.warning(f"gm_command: could not mark {mid} promised: {e}")
-    return promise
+    return f"{promise} (No reply to {mid} yet.)" if conv else promise
+
+
+def _gm_said(store, gm_answers_mod, question_id):
+    """gm's reply to exactly this question (linked, or a fresh "re: [voice ...]" message naming it) as the tool's
+    answer, stamped spoken so the native sweep never says it again; "" when none has landed."""
+    r = gm_answers_mod.reply_for(store, question_id, gm=VOICE_BRAIN_SESSION, asker="arturo")
+    if not r:
+        return ""
+    try:
+        store.stamp_metadata(r["id"], spoken_in_call=True)
+    except Exception as e:  # noqa: BLE001 — the answer is still said; at worst the sweep says it once more
+        log.warning(f"gm_command: could not mark {r.get('id')} spoken: {e}")
+    answer = r["body"].strip()
+    log.info(f"gm_command: reply {r['id']} to {question_id} said in the call")
+    return ("gm says:\n"
+            + (answer[:3000] + "\n... (truncated)" if len(answer) > 3000 else answer))
 
 
 READ_CHAT_BUDGET_TOKENS = 1500

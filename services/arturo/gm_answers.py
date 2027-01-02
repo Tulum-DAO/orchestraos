@@ -26,6 +26,7 @@ Never raises into its caller: a sweep that cannot read or write leaves the reply
 """
 import json
 import logging
+import re
 
 log = logging.getLogger("arturo.gm_answers")
 
@@ -56,13 +57,72 @@ def _meta(raw):
 
 
 def _question_of(store, reply, gm, asker):
-    """The message gm answered: the reply's parent, else the first message in its conversation; only a question
-    arturo sent to gm (its metadata is what lets the answer into a thread)."""
+    """The message gm answered: the reply's parent, else the first message in its conversation, else (a reply sent as a
+    fresh message, as the delivery banner's "send --type reply" line does: no parent, its own conversation) the voice
+    question its "re: [voice ...]" subject names. Only a question arturo sent to gm (its metadata is what lets the
+    answer into a thread)."""
     q = store.get(reply["parent_id"]) if reply.get("parent_id") else None
     if q is None and reply.get("conversation_id"):
         q = next(iter(store.thread(reply["conversation_id"], limit=1)), None)
     if q and q.get("from_agent") == asker and q.get("to_agent") == gm:
         return q
+    return _question_by_subject(store, reply, gm, asker)
+
+
+QUESTIONS_MAX = 200
+SUBJECT_MATCH_MIN = 12     # characters of the question past its "[voice ... call <id>]" tag that must agree
+_VOICE_TAG = re.compile(r"\[voice [^\]]*\bcall [^\]\s]+\]")
+
+
+def _bare_subject(subject):
+    s = " ".join(str(subject or "").split())
+    while s[:3].lower() == "re:":
+        s = s[3:].lstrip()
+    return s
+
+
+def _subjects_match(reply_subject, question_subject):
+    """A reply's subject names a question when both carry the same voice tag (so the same call) and one is a prefix of
+    the other past it: gm_command cuts its question at 70 characters, a reply's subject may be cut shorter or longer."""
+    r, q = _bare_subject(reply_subject), _bare_subject(question_subject)
+    m = _VOICE_TAG.match(q)
+    if not m or not r.startswith(m.group(0)):
+        return False
+    n = min(len(r), len(q))
+    return n - m.end() >= min(SUBJECT_MATCH_MIN, len(q) - m.end()) and n > m.end() and r[:n] == q[:n]
+
+
+def _question_by_subject(store, reply, gm, asker):
+    """The newest voice question arturo sent gm before this reply whose subject the reply's names; None if none."""
+    best = None
+    for q in store.query(from_agent=asker, to_agent=gm, type="task", limit=QUESTIONS_MAX,
+                         tenant_id=reply.get("tenant_id")):
+        if str(q.get("created_at") or "") > str(reply.get("created_at") or ""):
+            continue
+        if not _meta(q.get("metadata")).get("voice_call") or not _subjects_match(reply.get("subject"), q.get("subject")):
+            continue
+        if best is None or str(q.get("created_at") or "") > str(best.get("created_at") or ""):
+            best = q
+    return best
+
+
+def reply_for(store, question, gm="gm", asker="arturo"):
+    """gm's answer to one question (an id or its row): a reply in its conversation, else the oldest reply from gm after
+    it whose subject names this question and no newer one. None when there is none yet."""
+    q = store.get(question) if isinstance(question, str) else question
+    if not q:
+        return None
+    if q.get("conversation_id"):
+        for m in store.thread(q["conversation_id"]):
+            if m.get("id") != q.get("id") and m.get("from_agent") == gm and (m.get("body") or "").strip():
+                return m
+    replies = store.query(to_agent=asker, from_agent=gm, type="reply", since=q.get("created_at"), limit=REPLIES_MAX,
+                          tenant_id=q.get("tenant_id"))
+    for r in reversed(replies):                            # oldest first
+        if (r.get("body") or "").strip() and _subjects_match(r.get("subject"), q.get("subject")):
+            named = _question_by_subject(store, r, gm, asker)
+            if named is not None and named.get("id") == q.get("id"):
+                return r
     return None
 
 

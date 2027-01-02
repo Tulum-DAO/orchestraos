@@ -463,7 +463,8 @@ def _gm_command(P, monkeypatch, st):
 def test_gm_command_that_answers_itself_never_marks_the_question_promised(P, monkeypatch):
     st = _AskStore([{"id": "msg_r1", "from_agent": "gm", "body": "It is the backend."}])
     out = _gm_command(P, monkeypatch, st)
-    assert out.startswith("gm says:") and st.stamped == []
+    assert out.startswith("gm says:") and ("msg_q1", {"promised": True}) not in st.stamped
+    assert st.stamped == [("msg_r1", {"spoken_in_call": True})]      # said here: the native sweep never says it again
 
 
 def test_gm_command_that_gives_up_marks_the_question_promised(P, monkeypatch):
@@ -519,9 +520,9 @@ def test_a_late_banner_reply_while_the_call_is_up_is_spoken(store, threads):
 
 def test_a_reply_about_another_call_or_another_question_is_never_matched(store):
     q = ask_live(store, Q1)
-    other = banner_reply(store, "re: [voice call native-000000000000] Please search the agent registry", "x")
-    wrong = banner_reply(store, f"re: [voice call {LIVE_CALL}] Something else entirely", "y")
-    plain = banner_reply(store, "re: Please search the agent registry", "z")           # no voice tag
+    other = banner_reply(store, "re: [voice call native-000000000000] Please search the agent registry", "Nothing for that call.")
+    wrong = banner_reply(store, f"re: [voice call {LIVE_CALL}] Something else entirely", "A different answer.")
+    plain = banner_reply(store, "re: Please search the agent registry", "No voice tag here.")           # no voice tag
     for r in (other, wrong, plain):
         assert gm_answers._question_of(store, store.get(r), "gm", "arturo") is None
     assert gm_answers.reply_for(store, q) is None
