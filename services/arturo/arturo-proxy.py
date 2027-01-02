@@ -7443,6 +7443,13 @@ def chat_completions():
                 _voice_call_id = _STREAM_RELAY.resolve(_conv_id)
             except Exception as _rse:  # noqa: BLE001
                 log.warning(f"caller record: relay resolve failed: {_rse}")
+        # ARTURO_CLM_REQUIRE_CALL: an ElevenLabs callback is answered only for a LIVE relay call (a direct or
+        # leaked session never reaches the brain). Hume / GPT-Live relay callbacks carry custom_session_id and
+        # X-Arturo-Test probes are ours: neither is an ElevenLabs callback.
+        if (os.environ.get("ARTURO_CLM_REQUIRE_CALL", "0") == "1" and _STREAM_RELAY is not None
+                and not _is_hume_clm and _origin != "test" and not _voice_call_id):
+            log.warning("CLM-REFUSED: ElevenLabs callback names no live relay call")
+            return jsonify({"error": {"message": "no live call"}}), 403
         _rec_principal = _call_principal(_voice_call_id) if _voice_call_id else None
         if _full_class(_rec_principal):
             try:
