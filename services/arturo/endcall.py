@@ -46,6 +46,8 @@ def build_full_transcript(turns, max_chars=6000):
             txt = sanitize_summary(t.get("text", "")).replace("\n", " ")
             if txt:
                 lines.append(f"{who}: {txt}")
+    if unanswered_tail(turns)[1]:
+        lines.append(NO_REPLY_LINE)          # a reader never pairs the last words with an earlier reply
     body = "\n".join(lines)
     if len(body) > max_chars:
         body = body[:max_chars] + "\n…(truncated — full transcript in the linked JSON)"
@@ -63,6 +65,26 @@ def bare_sound(text):
     # spaces may sit between the sounds
     words = re.findall(r"\w+", (text or "").lower().replace("-", ""))
     return bool(words) and all(re.fullmatch(SOUND, w) for w in words)
+
+
+NO_REPLY_LINE = "(no reply to the operator's last words before the call ended)"
+# A closing word is no ask: "thanks", "okay, bye!", "that's all".
+_CLOSER = re.compile(r"^(?:(?:ok(?:ay)?|alright|all right|cool|great|perfect|awesome|nice|got it|good|sounds good|"
+                     r"thanks?|thank you|bye|goodbye|see you|later|that's (?:all|it))[\s,.!]*)+$", re.I)
+
+
+def unanswered_tail(turns):
+    """(the turns before it, the ask) when the operator's last words in the call got no reply after them, else (turns,
+    None). A hesitation sound is no reply and a closing word is no ask. A real call (2027-01-02): the journal ended on
+    "What approval am I looking at?" and its tool run, and the summary paired that ask with the reply before it."""
+    for i in range(len(turns) - 1, -1, -1):
+        t = turns[i]
+        text = " ".join(str(t.get("text") or "").split())
+        if t.get("role") == "arturo" and text and not bare_sound(text):
+            return turns, None
+        if t.get("role") == "user" and text:
+            return (turns, None) if _CLOSER.match(text) else (turns[:i], text)
+    return turns, None
 
 
 def spoken_turns(turns):

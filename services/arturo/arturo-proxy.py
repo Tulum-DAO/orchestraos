@@ -978,18 +978,21 @@ def _gm_call_note(turns, summary):
     if os.environ.get("ARTURO_GM_DIGEST", "1") != "1":
         return _endcall.sanitize_summary(f"FYI, handled by {_aname()}: {summary}"), None
     owner = _owner_label()
+    # The digest is written from the answered part only, and an unanswered ask is stated as such: the model paired a
+    # trailing ask with the reply before it (a real call, 2027-01-02).
+    answered, ask = _endcall.unanswered_tail(turns)
     try:
-        transcript = _endcall.build_full_transcript(turns, max_chars=8000)
+        transcript = _endcall.build_full_transcript(answered, max_chars=8000)
         resp = brain.complete(model=LLM_MODEL, timeout=45, messages=[
             {"role": "system", "content": _gm_digest_system(owner)},
             {"role": "user", "content": transcript}])
         digest = _endcall.sanitize_summary((resp.choices[0].message.content or "").strip())
         if _endcall.digest_is_grounded(digest, turns,
                                        wrapper_words=_endcall.DIGEST_FRAME_WORDS + (_aname(),) + tuple(owner.split())):
-            return digest, None
+            return (_endcall.sanitize_summary(f"{digest} Unanswered: {ask!r}") if ask else digest), None
         if digest:
             log.warning("gm digest rejected as ungrounded; sending literal transcript")
-            return summary, transcript
+            return summary, _endcall.build_full_transcript(turns, max_chars=8000)
     except Exception as e:  # noqa: BLE001 — the headline still informs the GM
         log.warning(f"gm digest failed, sending the headline: {e!r}")
     return _endcall.sanitize_summary(f"FYI, handled by {_aname()}: {summary}"), None
@@ -1228,6 +1231,12 @@ def finalize_from_client(client_call_id="", conv_id=""):
         # overlapping server journal (the time-window fallback) and recovers a role this journal lacks from it, so
         # merged user/arturo lines may be another call's; they stay in the journal and the gm record only.
         own_turns = list(client["own_turns"] if "own_turns" in client else client.get("turns", []))
+        # What Arturo said that the phone never committed (its last reply, when the caller hung up after it): folded in
+        # from the native server's own record where the phone has no row, never twice (a re-notify merges again). The
+        # journal and the gm record only: the thread keeps the phone's own lines.
+        _said = _fm.native_spoken_turns(conv, NATIVE_TOOL_LEDGER)
+        if _said:
+            client["turns"] = _fm.fold_native_replies(client.get("turns", []), _said)
         # the spelling lexicon over the whole call: lines from before a mid-call correction are fixed here (the native
         # server fixed every line after it as it went out), in the journal, the gm record and the thread alike
         own_turns = _spell_turns(own_turns)
