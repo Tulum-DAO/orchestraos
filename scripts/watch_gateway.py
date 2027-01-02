@@ -758,9 +758,23 @@ def _is_reply_card(row):
         return False
 
 
+def _operator_name():
+    """The operator's own name, as the API's callContext.operatorName reads it (the operator_store name fact,
+    <data dir>/state/arturo/operator.json); else None, and the caller says "the operator". Mail he may read names
+    him, never "the operator"."""
+    try:
+        d = json.loads((Path(ORCH_DIR) / "state" / "arturo" / "operator.json").read_text())
+        v = ((d.get("facts") or {}).get("name") or {}).get("value")
+        if isinstance(v, str) and v.strip():
+            return " ".join(v.split())[:40]
+    except Exception:  # noqa: BLE001 -- absent or unreadable: the generic word
+        pass
+    return None
+
+
 def _card_question_body(row, text):
     q = (_menu(row) or {}).get("question") or row.get("question") or "(decision)"
-    return (f"[CARD QUESTION {row['id']}] On your card '{q}' (still open), the operator asked: {text}\n"
+    return (f"[CARD QUESTION {row['id']}] On your card '{q}' (still open), {_operator_name() or 'the operator'} asked: {text}\n"
             "Answer him in your chat; the card stays open for his pick. If his words ask for a choice the card does "
             "not offer, retire it and post one that does.")
 
@@ -772,7 +786,7 @@ def _send_card_question(row, text):
     from msg_store import MessageStore
     short = text if len(text) <= 120 else text[:117] + "..."
     r = MessageStore().send(from_agent="approval-loop", to_agent=row["from_agent"], type="card_question",
-                            subject=f"The operator asked about {row['id']} (still open): {short}",
+                            subject=f"{_operator_name() or 'The operator'} asked about {row['id']} (still open): {short}",
                             body=_card_question_body(row, text), priority="high",
                             metadata={"approval_id": row["id"], "card_question": True})
     return (r or {}).get("id") if isinstance(r, dict) else r

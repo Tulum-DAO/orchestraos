@@ -128,12 +128,34 @@ def test_a_question_that_cannot_be_sent_records_nothing_and_says_so(store, monke
     assert row["status"] == "pending" and "asked" not in json.loads(row.get("evidence") or "{}")
 
 
-def test_the_mail_is_a_machine_line_from_approval_loop_never_his_own_words_in_that_chat():
+def test_the_mail_is_a_machine_line_from_approval_loop_never_his_own_words_in_that_chat(tmp_path, monkeypatch):
+    monkeypatch.setattr(G, "ORCH_DIR", tmp_path)           # no operator_store name: the generic words
     row = {"id": "apr_00000000_1", "from_agent": "dev-demo", "question": MENU["question"], "menu": json.dumps(MENU)}
     body = G._card_question_body(row, QUESTION)
     assert body.startswith("[CARD QUESTION apr_00000000_1] On your card 'Refresh cadence for the sample audience?' "
                            "(still open), the operator asked: ")
     assert "retire it and post one that does" in body
+
+
+def test_mail_he_may_read_names_him_from_the_operator_store(tmp_path, monkeypatch):
+    """gm 2027-01-02: the operator is never "the operator" in anything he reads; the name comes from the operator_store
+    name fact (the same file the API's callContext.operatorName reads)."""
+    (tmp_path / "state" / "arturo").mkdir(parents=True)
+    (tmp_path / "state" / "arturo" / "operator.json").write_text(json.dumps({"facts": {"name": {"value": "Dana"}}}))
+    monkeypatch.setattr(G, "ORCH_DIR", tmp_path)
+    row = {"id": "apr_00000000_1", "from_agent": "dev-demo", "question": MENU["question"], "menu": json.dumps(MENU)}
+    assert "(still open), Dana asked: " in G._card_question_body(row, QUESTION)
+    seen = {}
+
+    class _Store:
+        def send(self, **kw):
+            seen.update(kw)
+            return "msg_x"
+    sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    import msg_store
+    monkeypatch.setattr(msg_store, "MessageStore", lambda *a, **k: _Store())     # never the live store
+    G._send_card_question(row, QUESTION)
+    assert seen["subject"].startswith("Dana asked about apr_00000000_1 (still open): ")
 
 
 @pytest.mark.parametrize("text,want", [
