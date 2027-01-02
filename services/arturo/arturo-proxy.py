@@ -5567,9 +5567,11 @@ def _execute_tool_raw(name, args, user_turns=None):
         # screen's live data via the local gateway. /agents pane-capture (~1s) runs under the
         # keepalive filler cover. Never guesses on a dead route.
         try:
-            from services.arturo.surface import resolve_screen
-            return resolve_screen(ARTURO_STATE / "active-surface.json",
-                                  voice_calls_dir=VOICE_CALLS_DIR)
+            from services.arturo.surface import page_current, resolve_screen
+            # A typed turn's own page (sent with it) is the latest screen; a voice turn has none and reads the
+            # surface the app reports.
+            return resolve_screen(ARTURO_STATE / "active-surface.json", voice_calls_dir=VOICE_CALLS_DIR,
+                                  current=page_current((_TEAM_TURN.get() or {}).get("page")))
         except Exception as e:
             return f"Couldn't read your screen context: {e}"
 
@@ -9287,6 +9289,7 @@ def text_turn(text, conversation_id, brain=None, context=None, principal=None, t
         team_turn = _begin_team_turn(conversation_id, step, principal, operator_text)
         team_tok = _TEAM_TURN.set(team_turn)
     team_turn["screen_refs"] = _screen_cards.refs(screen)
+    team_turn["page"] = page_ctx                      # read_screen_context answers from the page this turn came from
     if private:
         team_turn["private"] = True
         if known:
@@ -10143,6 +10146,7 @@ def text_stream_endpoint():
         # bare model with no identity and no tools.
         _stream_context = _as_turn(_team_turn, _context_as, chosen, calling_channel="text")
         _team_turn["screen_refs"] = _screen_cards.refs(screen)
+        _team_turn["page"] = page_ctx
         _sc = _screen_cards.cards_block(screen)
         if _sc:
             _stream_context = f"{_stream_context}\n\n{_sc}" if _stream_context else _sc

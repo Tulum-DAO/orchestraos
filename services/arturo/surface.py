@@ -349,14 +349,32 @@ def build_turn_context(surface_path, gw_get=None, recent_events=None, voice_call
     return blob, screen_focus
 
 
-def resolve_screen(surface_path, gw_get=None, voice_calls_dir=None, focus_path=None, now=None):
+_PAGE_KINDS = {"agent": "agent", "agents": "agent", "approval": "approval", "approvals": "approval",
+               "project": "project", "projects": "project"}
+
+
+def page_current(page, now=None):
+    """A typed turn's own page context ({route, entityKind, entityId}) as a surface `current`, or None when it
+    names no route. It was sent WITH this turn, so it is newer than any stored surface report: a phone that left a call
+    on an approval kept reporting that approval after the operator moved on (the app reports its screen during a call)."""
+    if not isinstance(page, dict) or not isinstance(page.get("route"), str) or not page["route"].startswith("/"):
+        return None
+    cur = {"route": page["route"], "updated_at": time.time() if now is None else now}
+    kind, ident = _PAGE_KINDS.get(str(page.get("entityKind") or "")), page.get("entityId")
+    if kind and isinstance(ident, str) and ident:
+        cur["focused"] = {"kind": kind, "id": ident}
+    return cur
+
+
+def resolve_screen(surface_path, gw_get=None, voice_calls_dir=None, focus_path=None, now=None, current=None):
     """Mode 2 (read_screen_context tool): resolve what the operator is looking at RIGHT NOW into a
     text blob Gemini can analyze, the cards on screen (when the slot is fresh and carries them)
-    after it. `gw_get`/`voice_calls_dir` are injectable for tests.
+    after it. `gw_get`/`voice_calls_dir` are injectable for tests. `current` (page_current) is the
+    turn's own page and wins over the stored surface report.
     Returns a human/agent-readable string. Never guesses on a dead/unknown route."""
-    out = _resolve_screen_page(surface_path, gw_get, voice_calls_dir, focus_path)
+    out = _resolve_screen_page(surface_path, gw_get, voice_calls_dir, focus_path, current=current)
     try:
-        cur = json.loads(Path(surface_path).read_text()).get("current") or {}
+        cur = current if current is not None else json.loads(Path(surface_path).read_text()).get("current") or {}
     except Exception:
         cur = {}
     fresh = (now or time.time()) - (cur.get("updated_at") or 0) <= STALE_S
@@ -364,10 +382,10 @@ def resolve_screen(surface_path, gw_get=None, voice_calls_dir=None, focus_path=N
     return f"{out}\n\n{block}" if block else out
 
 
-def _resolve_screen_page(surface_path, gw_get=None, voice_calls_dir=None, focus_path=None):
+def _resolve_screen_page(surface_path, gw_get=None, voice_calls_dir=None, focus_path=None, current=None):
     """resolve_screen's page part (unchanged)."""
     gw_get = gw_get or _gw_get
-    route = _current_route(surface_path)
+    route = current.get("route") if current is not None else _current_route(surface_path)
     kind, ident = route_kind(route)
     if kind is None and route:
         # gm-mine-menu-card seam 3: route_kind() only resolves an id-bearing
@@ -389,7 +407,8 @@ def _resolve_screen_page(surface_path, gw_get=None, voice_calls_dir=None, focus_
         # The dashboard opens an agent as an overlay without changing the URL: its surface names the
         # agent as the focused entity on a bare /agents (or any) route. Still only an EXPLICIT entity.
         try:
-            ent = (json.loads(Path(surface_path).read_text()).get("current") or {}).get("focused") or {}
+            ent = ((current if current is not None else json.loads(Path(surface_path).read_text()).get("current"))
+                   or {}).get("focused") or {}
         except Exception:
             ent = {}
         if ent.get("kind") in ("agent", "approval", "project") and ent.get("id"):
