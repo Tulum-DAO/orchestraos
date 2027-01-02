@@ -2,6 +2,7 @@ import { Router, type Request, type Response } from 'express';
 import { writeFileSync, readFileSync, existsSync, mkdirSync, readdirSync, renameSync } from 'fs';
 import { routeTask } from '../lib/taskRouting.js';
 import { join } from 'path';
+import { isSafeName } from '../lib/agentPaths.js';
 import { getAllTasks, getPendingContext, getCompletedReports, getRegistry } from '../services/state-reader.js';
 import { gatewayAgentMessage } from '../lib/gatewayMessage.js';
 import { logInteraction } from '../services/learning.js';
@@ -393,6 +394,8 @@ router.post('/', (req: Request, res: Response) => {
 router.patch('/:id', (req: Request, res: Response) => {
   try {
     const taskId = req.params.id;
+    // A name, never a path (P0.1, R18): Express decodes the param, so ..%2Fx reached any .json outside tasks/.
+    if (!isSafeName(taskId)) { res.status(400).json({ error: 'bad task id' }); return; }
     const taskFile = join(TASKS_DIR, `${taskId}.json`);
 
     if (!existsSync(taskFile)) {
@@ -420,6 +423,8 @@ router.patch('/:id', (req: Request, res: Response) => {
 router.delete('/:id', (req: Request, res: Response) => {
   try {
     const taskId = req.params.id;
+    // A name, never a path (P0.1, R18): Express decodes the param, so ..%2Fx reached any .json outside tasks/.
+    if (!isSafeName(taskId)) { res.status(400).json({ error: 'bad task id' }); return; }
     const taskFile = join(TASKS_DIR, `${taskId}.json`);
 
     if (!existsSync(taskFile)) {

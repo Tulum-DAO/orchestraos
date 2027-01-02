@@ -47,6 +47,7 @@ def test_post_refuses_a_path_in_the_attempt_id(tmp_path, monkeypatch):
     assert r.status == 400
     assert not (tmp_path / "escaped_client.json").exists()
     assert not any(tmp_path.rglob("escaped_client.json"))
+    assert _post("att-1\n", [{"timestamp": 1}]).status == 400   # a trailing newline is not a name either
 
 
 def test_view_refuses_a_path_and_reads_nothing_outside(tmp_path, monkeypatch):

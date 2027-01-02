@@ -2,7 +2,7 @@ import { Router, type Request, type Response } from 'express';
 import { execFileSync } from 'child_process';
 import { readFileSync, existsSync } from 'fs';
 import { join, dirname } from 'path';
-import { isSafeAgentId, containedPath } from '../lib/agentPaths.js';
+import { isSafeAgentId, isSafeName, containedPath } from '../lib/agentPaths.js';
 import { fileURLToPath } from 'url';
 import Database from 'better-sqlite3';
 import { loadConfig } from '../lib/config.js';
@@ -304,6 +304,8 @@ router.get('/pair/:a/:b', (req: Request, res: Response) => {
 // GET /api/messages/thread/:conversationId — get full conversation thread
 router.get('/thread/:conversationId', (req: Request, res: Response) => {
   const { conversationId } = req.params;
+  // A name, never a path (P0.1, R18): Express decodes the param, so ..%2Fx arrived here as ../x and read any .jsonl.
+  if (!isSafeName(conversationId)) { res.status(400).json({ error: 'bad conversation id' }); return; }
 
   // Read conversation JSONL directly for structured data
   const convFile = join(ORCHESTRA, 'state', 'conversations', `${conversationId}.jsonl`);

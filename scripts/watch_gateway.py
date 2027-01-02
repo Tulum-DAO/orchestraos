@@ -18000,6 +18000,11 @@ def build_app():
 
 
 
+# A telemetry attempt id is a file name, never a path (ARTURO-V3 P0.1, R18): it was pasted into
+# state/telemetry/<id>_client.json on write and read, so ../ walked out of the directory.
+_TELEMETRY_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]{0,127}$")
+
+
 async def handle_telemetry(request):
     from aiohttp import web
     import hmac
@@ -18011,6 +18016,8 @@ async def handle_telemetry(request):
     attempt_id = request.query.get("attempt_id")
     if not attempt_id:
         return web.Response(status=400, text="missing attempt_id")
+    if not _TELEMETRY_ID_RE.fullmatch(attempt_id):
+        return web.Response(status=400, text="bad attempt_id")
 
     try:
         data = await request.json()
@@ -18099,6 +18106,8 @@ async def handle_telemetry_view(request):
     import json
     import asyncio
     attempt_id = request.match_info["id"]
+    if not _TELEMETRY_ID_RE.fullmatch(attempt_id):
+        return web.Response(status=400, text="bad attempt id")
     loop = asyncio.get_running_loop()
     events = await loop.run_in_executor(None, load_telemetry_events, attempt_id)
     
