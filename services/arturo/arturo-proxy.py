@@ -7442,25 +7442,28 @@ def chat_completions():
     # (Hume: the query param, Task 8).
     _conv_id = _clm_conversation_id(data, metadata, request.args,
                                     verify=getattr(_STREAM_RELAY, "verify_clm", None))
-    _CALLER_CONV.set(_conv_id)
     # G1': a vendor callback of a relay call runs with that call's recorded caller. The id is
     # resolved EXACTLY (Hume: our id; ElevenLabs: its id through the relay's map), never by
     # "the only live call". In-process turns (the nonce) keep the record their caller set.
     _voice_call_id = None
     _lost_notice = None
-    if not hmac.compare_digest(request.headers.get("X-Arturo-Internal", ""), _INTERNAL_NONCE):
+    _internal_turn = hmac.compare_digest(request.headers.get("X-Arturo-Internal", ""), _INTERNAL_NONCE)
+    if not _internal_turn:
         if _STREAM_RELAY is not None and _conv_id:
             try:
                 _voice_call_id = _STREAM_RELAY.resolve(_conv_id)
             except Exception as _rse:  # noqa: BLE001
                 log.warning(f"caller record: relay resolve failed: {_rse}")
         # ARTURO_CLM_REQUIRE_CALL: an ElevenLabs callback is answered only for a LIVE relay call (a direct or
-        # leaked session never reaches the brain). Hume / GPT-Live relay callbacks carry custom_session_id and
-        # X-Arturo-Test probes are ours: neither is an ElevenLabs callback.
-        if (os.environ.get("ARTURO_CLM_REQUIRE_CALL", "0") == "1" and _STREAM_RELAY is not None
+        # leaked session never reaches the brain; with no relay in this process there is none, so it fails
+        # closed). Refused before any state is set. Hume / GPT-Live relay callbacks carry custom_session_id;
+        # X-Arturo-Test probes are exempt, which needs the bearer and a header ElevenLabs never sends.
+        if (os.environ.get("ARTURO_CLM_REQUIRE_CALL", "0") == "1"
                 and not _is_hume_clm and _origin != "test" and not _voice_call_id):
             log.warning("CLM-REFUSED: ElevenLabs callback names no live relay call")
             return jsonify({"error": {"message": "no live call"}}), 403
+    _CALLER_CONV.set(_conv_id)
+    if not _internal_turn:
         _rec_principal = _call_principal(_voice_call_id) if _voice_call_id else None
         if _full_class(_rec_principal):
             try:
