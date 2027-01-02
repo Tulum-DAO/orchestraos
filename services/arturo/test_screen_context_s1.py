@@ -56,6 +56,12 @@ def test_text_a_dismissal_carrying_its_route_still_refuses_as_dismissed(P, monke
     assert fetched == [] and tool == surface.REFUSALS["dismissed"]
 
 
+def test_a_dismissed_screen_puts_nothing_of_the_page_in_the_prompt(P, monkeypatch):
+    _setup(P, monkeypatch, tool=False)
+    tool, prompt = _ask(P, "web_dismissed_prompt", dict(GM, dismissed=True))
+    assert tool == "" and "[Context:" not in prompt and "entity=agent:gm" not in prompt
+
+
 def test_stream_an_explicit_dismissal_refuses_as_dismissed(P, monkeypatch):
     fetched = _setup(P, monkeypatch)
     got = _stream(P, monkeypatch, "web_s_dismissed", DISMISSED)
