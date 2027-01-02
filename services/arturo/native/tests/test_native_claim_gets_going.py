@@ -38,6 +38,14 @@ def test_the_thing_is_going_is_a_progress_claim(said):
     "Let's get that going.",
     "It takes a while to get going.",
     "The conversation is getting going.",
+    # codex r1 on #1096: the future and questions were newly blocked
+    "I'll be getting that going tomorrow.",
+    "Is it getting going?",
+    "Am I getting that going?",
+    "Should I be getting that going?",
+    "Isn't that getting going?",
+    "Does that get going on its own?",
+    "You're getting that going, right?",
 ])
 def test_the_future_a_condition_or_a_question_is_not(said):
     assert claim_gate.claim_kinds(said) == []
