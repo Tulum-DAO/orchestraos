@@ -398,7 +398,11 @@ def _resolve_screen_page(surface_path, gw_get=None, voice_calls_dir=None, focus_
         if not route:
             return "the operator isn't looking at anything in the app right now."
         return f"the operator is on {route}, but I can't resolve that screen."
+    return _describe(kind, ident, route, gw_get, voice_calls_dir)
 
+
+def _describe(kind, ident, route, gw_get, voice_calls_dir=None):
+    """The screen the resolved entity is: its live data via the gateway (unchanged from _resolve_screen_page)."""
     if kind == "agent":
         pane = gw_get(f"/agent-screen?session={ident}&lines=60")
         agents = gw_get("/agents")
@@ -465,3 +469,52 @@ def _resolve_screen_page(surface_path, gw_get=None, voice_calls_dir=None, focus_
         return "\n".join(parts)
 
     return f"the operator is on {route}, but I can't resolve that screen."
+
+
+# ---- a typed turn's screen: the page its own request carried, and nothing else -----------------------------------------
+# read_screen_context on a typed turn (/text, /text/stream) answered from the install-wide surface report: a phone that
+# had shown an approval kept that report, and a new thread opened on an agent's chat in the browser described that
+# approval (2027-01-02). A typed turn's screen is the page its request carried, validated and held by the server for the
+# turn. The surface report (any device's) and the stored voice focus are never the authority and never the fallback.
+REQUEST_TTL_S = STALE_S
+_REQUEST_KINDS = {"agent": "agent", "agents": "agent", "approval": "approval", "approvals": "approval",
+                  "project": "project", "projects": "project"}
+REFUSALS = {
+    "no_context": "I can't see your screen for this message: no page came with it (its page context is off or it was "
+                  "sent from outside the app). Tell me what you're looking at, or turn the page context back on.",
+    "expired": "The page this message came from is too old to trust now, so I won't guess what's on your screen. Ask "
+               "again from the page you're on.",
+    "no_entity": "I can see you're on {route}, but that page names nothing I can look up, so I won't guess.",
+}
+
+
+def bind_request_page(page, received_at):
+    """What the server keeps for a typed turn: a copy of its validated page context and when the server received it."""
+    return {"page": dict(page) if isinstance(page, dict) else None, "received_at": float(received_at)}
+
+
+def request_entity(page):
+    """(kind, id) the page names. Its entity is the top-most layer (the dashboard opens an agent as an overlay over any
+    route), so it wins over the route; else the route's own entity; else (None, None)."""
+    kind, ident = _REQUEST_KINDS.get(str(page.get("entityKind") or "")), page.get("entityId")
+    if kind and isinstance(ident, str) and ident:
+        return kind, ident
+    route = page.get("route")
+    if isinstance(route, str) and route.startswith("/agent/"):   # the dashboard has both /agents/<id> and /agent/<id>;
+        route = "/agents/" + route[len("/agent/"):]              # only a typed turn's page reads the alias (voice: its own change)
+    return route_kind(route)
+
+
+def resolve_request_screen(bound, gw_get=None, voice_calls_dir=None, now=None):
+    """(text, source) for a typed turn's read_screen_context. source = "request_context" or "refused:<code>". Every
+    check runs BEFORE any gateway fetch; age is from the server's receive time, never the client's clock."""
+    page = (bound or {}).get("page")
+    if not isinstance(page, dict) or not isinstance(page.get("route"), str) or not page["route"].startswith("/"):
+        return REFUSALS["no_context"], "refused:no_context"
+    age = (time.time() if now is None else now) - float((bound or {}).get("received_at") or 0)
+    if age > REQUEST_TTL_S:
+        return REFUSALS["expired"], "refused:expired"
+    kind, ident = request_entity(page)
+    if kind is None:
+        return REFUSALS["no_entity"].format(route=page["route"]), "refused:no_entity"
+    return _describe(kind, ident, page["route"], gw_get or _gw_get, voice_calls_dir), "request_context"

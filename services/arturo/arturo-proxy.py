@@ -4090,6 +4090,9 @@ def _log_result(name, result):
     g = _app_group(name)
     if g is not None:
         return g.log_result(name, result)
+    if name == "read_screen_context":
+        # what is on the operator's screen (a card, a pane, a transcript) never goes to a log line: its size only
+        return f"[screen read] {len(str(result or ''))} chars"
     if _turn_private() or _private_scope.private_tool(name):
         return f"[private {name}] outcome={'error' if str(result or '').startswith(('ERROR', 'error', 'NOT RUN')) else 'ok'}"
     return None
@@ -5567,7 +5570,14 @@ def _execute_tool_raw(name, args, user_turns=None):
         # screen's live data via the local gateway. /agents pane-capture (~1s) runs under the
         # keepalive filler cover. Never guesses on a dead route.
         try:
-            from services.arturo.surface import resolve_screen
+            from services.arturo.surface import resolve_screen, resolve_request_screen
+            bound = (_TEAM_TURN.get() or {}).get("screen")
+            if bound is not None:
+                # A typed turn: the page its own request carried, and nothing else. The install-wide surface report
+                # (another device's screen) and the stored voice focus are never read for it.
+                text, source = resolve_request_screen(bound, voice_calls_dir=VOICE_CALLS_DIR)
+                _log_screen_source(source, bound)
+                return text
             return resolve_screen(ARTURO_STATE / "active-surface.json",
                                   voice_calls_dir=VOICE_CALLS_DIR)
         except Exception as e:
@@ -8960,6 +8970,22 @@ def _screen_of(page_ctx):
     return picked, None
 
 
+def _surface_mod():
+    from services.arturo import surface
+    return surface
+
+
+def _log_screen_source(source, bound):
+    """One line per typed-turn screen read: where it came from and why, with ids hashed and no page content."""
+    import hashlib as _hl
+    h = lambda v: _hl.sha1(str(v).encode()).hexdigest()[:10] if v else "-"   # noqa: E731
+    turn = _TEAM_TURN.get() or {}
+    page = bound.get("page") or {}
+    kind, ident = _surface_mod().request_entity(page) if page.get("route") else (None, None)
+    log.info(f"SCREEN-CONTEXT source={source} turn={h(bound.get('turn_id'))} thread={h(turn.get('conversation_id'))} "
+             f"entity={kind or '-'}:{h(ident)} age_s={time.time() - float(bound.get('received_at') or 0):.1f}")
+
+
 def _valid_context(ctx):
     if not isinstance(ctx, dict) or not isinstance(ctx.get("route"), str) or not ctx["route"]:
         return False
@@ -9150,7 +9176,7 @@ def _onboarding_progress_ctx():
 
 
 def text_turn(text, conversation_id, brain=None, context=None, principal=None, turn_id=None, card_answer=None,
-              record=True, brain_said=True, text_default=False, private=False):
+              record=True, brain_said=True, text_default=False, private=False, received_at=None):
     """Returns (http_status, {ok, reply_text, conversation_id, brain, tools_called}).
     `brain` = {provider, model} names this turn's brain (None = the default); `context` = the
     web client's ArturoContext {route, entityKind?, entityId?, hint?} (None = none).
@@ -9287,6 +9313,12 @@ def text_turn(text, conversation_id, brain=None, context=None, principal=None, t
         team_turn = _begin_team_turn(conversation_id, step, principal, operator_text)
         team_tok = _TEAM_TURN.set(team_turn)
     team_turn["screen_refs"] = _screen_cards.refs(screen)
+    # A client's typed turn (received_at: when /text got it, server time, before any lock wait): read_screen_context
+    # answers from the page THIS request carried and nothing else (surface.resolve_request_screen). A stream that fell
+    # back here keeps the page and receive time it bound. A turn the server runs itself (the native after-call answer)
+    # has no request and binds nothing.
+    if received_at is not None:
+        team_turn.setdefault("screen", dict(_surface_mod().bind_request_page(page_ctx, received_at), turn_id=turn_id))
     if private:
         team_turn["private"] = True
         if known:
@@ -10045,6 +10077,7 @@ def text_stream_endpoint():
     text_in = (data.get("text") or "").strip()
     conversation_id = (data.get("conversation_id") or "").strip()[:200] or f"text_{int(time.time())}_{_uuid.uuid4().hex[:8]}"
     brain_req, page_ctx = data.get("brain"), data.get("context")
+    _received_at = time.time()               # the page's age is counted from here (server time)
 
     # Validation answers with an ordinary JSON status — a client that got a bad request never
     # opened a stream, and an SSE body carrying a 400 would be read as a turn that started.
@@ -10124,6 +10157,7 @@ def text_stream_endpoint():
         # the fallback), and published to the threads that run its tools.
         _team_turn = _begin_team_turn(conversation_id, _onb_step_of(text_in),
                                       _stamped_principal(request), _operator_text_of(text_in))
+        _team_turn["screen"] = dict(_surface_mod().bind_request_page(page_ctx, _received_at), turn_id=tid)
         _known = (data.get("private") is True or _private_scope.private_context(page_ctx)
                   or _call_state(conversation_id) == "private")
         if _known or _call_private(conversation_id):
@@ -10349,6 +10383,7 @@ def text_endpoint():
         _live_steps.clear("arturo")                  # the turn is over: no current step
         return resp
     data = request.get_json(silent=True) or {}
+    received_at = time.time()                # the page's age counts from here, before the lock wait
     cid = (data.get("conversation_id") or "").strip()[:200]
     principal = _stamped_principal(request)
     if _onboarding_refusal(data.get("text"), cid, principal):
@@ -10379,7 +10414,7 @@ def text_endpoint():
                                      brain=data.get("brain"), context=data.get("context"),
                                      principal=principal, **({"turn_id": tid} if tid else {}),
                                      card_answer=data.get("card_answer"), brain_said="brain" in data,
-                                     text_default=True, private=data.get("private") is True)
+                                     text_default=True, private=data.get("private") is True, received_at=received_at)
         finally:
             if turn is not None:
                 _TURN_DEDUP.reset(ledger_tok)
