@@ -7,6 +7,8 @@ missing state is refused: the caller hears "screen unavailable", never another c
 Module under test: services/arturo/client_screen.py (new). The gateway /surface store and the clients are built on
 this contract (the interface contract goes to gm with the S2 PR); these tests pin the server's rules only.
 """
+import json
+
 import pytest
 
 from services.arturo import client_screen
@@ -92,6 +94,17 @@ def test_an_old_record_expires_by_the_servers_receive_time_not_the_clients_clock
     assert s.lookup(sid, "fleet") == (None, "expired")
 
 
+def test_a_client_clock_in_the_past_neither_expires_a_fresh_record_nor_keeps_an_old_one():
+    s, clock = _store()
+    sid = s.open_session("fleet", device="web")
+    s.post(sid, "fleet", _obs(1, captured_at=T0 - 10_000))
+    clock[0] = T0 + client_screen.RECORD_TTL_S - 1
+    rec, why = s.lookup(sid, "fleet")
+    assert why is None and rec["revision"] == 1
+    clock[0] = T0 + client_screen.RECORD_TTL_S + 1
+    assert s.lookup(sid, "fleet") == (None, "expired")
+
+
 def test_another_principal_can_never_read_a_session():
     s, _ = _store()
     sid = s.open_session("fleet", device="web")
@@ -118,6 +131,20 @@ def test_a_voice_session_reads_only_its_originating_client():
     call = s.open_voice("fleet", client_session_id=web)
     rec, why = s.lookup_voice(call, "fleet")
     assert why is None and rec["route"] == "/agent/gm" and rec["client_session_id"] == web
+
+
+def test_two_tabs_on_one_account_and_one_device_never_read_each_others_call():
+    # the old install-wide per-device slot ("the latest web page") must fail this: same principal, same device
+    s, _ = _store()
+    tab_a, tab_b = s.open_session("fleet", device="web"), s.open_session("fleet", device="web")
+    s.post(tab_a, "fleet", _obs(1, route="/agent/gm"))
+    call = s.open_voice("fleet", client_session_id=tab_a)
+    s.post(tab_b, "fleet", _obs(5, route="/approvals/apr_B", entity=("approval", "apr_B")))
+    rec, why = s.lookup_voice(call, "fleet")
+    assert why is None and rec["client_session_id"] == tab_a and rec["route"] == "/agent/gm"
+    s.post(tab_a, "fleet", _obs(2, route="/projects/p1", entity=("project", "p1")))
+    rec, _ = s.lookup_voice(call, "fleet")
+    assert rec["route"] == "/projects/p1" and rec["revision"] == 2
 
 
 def test_both_update_orders_give_each_call_its_own_client():
@@ -158,7 +185,7 @@ def test_relay_and_native_serialize_the_same_fields():
     s.post(sid, "fleet", _obs(1, overlay={"kind": "agent", "id": "gm"}, selection={"kind": "card", "id": "c1"}))
     rec, _ = s.lookup(sid, "fleet")
     relay, native = client_screen.serialize(rec, path="relay"), client_screen.serialize(rec, path="native")
-    assert relay == native and set(relay) == FIELDS
+    assert json.dumps(relay) == json.dumps(native) and set(relay) == FIELDS     # byte for byte, key order included
 
 
 def test_every_refusal_is_said_as_screen_unavailable():
