@@ -95,8 +95,8 @@ expires_at, sharing, foreground`.
   utterance_id)`. It binds the revision acknowledged at that moment, or the refusal at that moment; a page posted
   later never answers for it. A binding is immutable: binding the same id again returns the first binding, a
   refusal included. The call keeps `MAX_UTTERANCES` = 256 bindings. An id evicted past that reads and binds as
-  `evicted` and is never bound anew. Evicted ids are remembered up to `EVICTED_IDS` = 4096; ids older than that are
-  assumed never reused (the server issues fresh utterance ids). `reference(...)` reads that revision and sets `changed_since` when the client's latest
+  `evicted` and is never bound anew. Evicted ids are never forgotten. Once `EVICTED_IDS` = 4096 ids are evicted, the call takes no new
+  bindings (`call_full`), so a retry of an old utterance can never read a later page. `reference(...)` reads that revision and sets `changed_since` when the client's latest
   page points somewhere else (route, entity, overlay or selection). A heartbeat with the same page is not a change. On
   `changed_since` Arturo asks which one was meant instead of guessing.
 - **A fresh "what am I looking at":** reads `lookup_voice`, the call's latest acknowledged revision only.

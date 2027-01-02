@@ -29,7 +29,7 @@ ACK_EVIDENCE = 4096           # acknowledged revision NUMBERS kept per session: 
 MAX_SESSIONS = 1024           # least recently active sessions are dropped beyond this
 MAX_CALLS = 1024
 MAX_UTTERANCES = 256          # utterance bindings kept per call (S3)
-EVICTED_IDS = 4096            # evicted utterance ids remembered per call, so they are refused, never rebound
+EVICTED_IDS = 4096            # evicted utterance ids per call; never forgotten: past this a call takes no new bindings
 MODES = ("follow", "disabled")   # set by name; "pinned" is entered only by pin()
 
 FIELDS = ("client_session_id", "principal", "device", "revision", "route", "entity", "overlay", "selection",
@@ -51,6 +51,7 @@ _REFUSALS = {
     "invalid": "Screen unavailable: your app sent a screen I couldn't read.",
     "disabled": "Screen unavailable: you've turned screen context off for this call.",
     "evicted": "Screen unavailable: that moment of the call is too far back for me to check.",
+    "call_full": "Screen unavailable: this call is too long for me to track the screen any further.",
 }
 
 
@@ -284,6 +285,8 @@ class ScreenStore:
                 return c["utterances"][uid]
             if uid in c["evicted"]:
                 return "evicted"
+            if len(c["evicted"]) >= EVICTED_IDS:     # forgetting a tombstone would let an old retry rebind: stop instead
+                return "call_full"
             why = self._call_refusal(c, principal)
             if why is None:
                 rec, why = self._lookup(c["client_session_id"], principal, None)
@@ -295,8 +298,6 @@ class ScreenStore:
             while len(u) > MAX_UTTERANCES:
                 old, _ = u.popitem(last=False)
                 c["evicted"][old] = True
-                while len(c["evicted"]) > EVICTED_IDS:
-                    c["evicted"].popitem(last=False)
             return bound
 
     def reference(self, voice_session_id, principal, utterance_id):
