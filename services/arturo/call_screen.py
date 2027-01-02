@@ -132,6 +132,13 @@ class CallScreen:
         with self._lock:
             self._turn = (dict(self._record) if self._record else None, float(now))
 
+    def open_turn(self, now):
+        """The caller's first words on a call where no turn was signalled yet (the caller spoke first): snapshot now.
+        A turn already open keeps its snapshot."""
+        with self._lock:
+            if self._turn is None:
+                self._turn = (dict(self._record) if self._record else None, float(now))
+
     def turn(self, now):
         """The current turn's snapshot ({record, at}); a call whose first turn never signalled snapshots now."""
         with self._lock:

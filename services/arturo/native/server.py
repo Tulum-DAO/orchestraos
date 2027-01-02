@@ -549,6 +549,7 @@ class NativeCall:
         self.feed_sent = 0
         self._host = self._host_pending = None                     # the host app's page: sent / latest wanted
         self._host_sends = 0
+        self._host_opened = False                                  # the opening host page was taken (only it is sent)
         self._snapshot = None                                      # None | "fetching" | text to send | "done"
         self.downlink = DownlinkPacer(self.binding.conversation_id)
         # the caller's own words never wait behind paced audio (a call on 2026-11-30: seconds of Arturo's audio sat
@@ -835,6 +836,8 @@ class NativeCall:
         elif t == "session.input_transcript.delta":
             if self._heard_first is None:
                 self._heard_first = now
+            if getattr(self, "screen", None) is not None:   # the caller spoke first: this turn reads the record now
+                self.screen.open_turn(time.time())
             self.arturo_text = ""
             self._arturo_row_done = True
             fresh = self._user_row_done
@@ -952,6 +955,7 @@ class NativeCall:
         if self._host is not None:                       # what the rejected session was told, the new one is told again
             self._host_pending = self._host_pending or self._host
             self._host = None
+            self._host_sends = 0                         # (the opening page, once more, to the new session)
         tools, opening = self._start_args
         self.backend_fallback = "sent"
         try:
@@ -1186,8 +1190,9 @@ class NativeCall:
             host = host_page.from_frame(d)
         except Exception:  # noqa: BLE001 — a malformed client frame never ends a call
             return
-        if host is None:
-            return
+        if host is None or getattr(self, "_host_opened", False):
+            return                                   # a later page inside the host app is a navigation: nothing sent
+        self._host_opened = True
         self._host_pending = host
         if host["app"] == host_page.TRACKER_APP and self._snapshot is None:
             self._snapshot = "fetching"
