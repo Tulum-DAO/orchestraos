@@ -113,6 +113,12 @@ LEGAL = [
     ("acks_compound_with_a_read",
      "python3 msg_store.py ack --message-id m1; python3 msg_store.py inbox --agent devex-review"),
     ("no_msg_store_at_all", "git status --short && ls -la"),
+    # the router's linked-reply line (2027-01-02) and a send that links with --reply-to
+    ("banner_reply_with_a_body_file",
+     "python3 /opt/orchestra/orchestraos/msg_store.py reply --message-id msg_abc123 --body-file /tmp/a.txt"),
+    ("send_reply_to_with_a_body_file",
+     "python3 msg_store.py send --from devex-review --to gm --type reply --subject 're: s' "
+     "--body-file /tmp/a.txt --reply-to msg_abc123"),
 ]
 
 

@@ -1147,11 +1147,14 @@ def stuck_own_message(session: str, runtime: str = DEFAULT_RUNTIME) -> str | Non
 
 
 # The shape of a router injection (format_injection): the marker, the subject, " — Read
-# /tmp/agent-msg-<id>.md and act on it. To reply: python3 <msg_store> send --from <seat> --to <X>
-# --type reply --subject '<...>' --body 'your reply'". Checked as a whole, not by its two ends.
+# /tmp/agent-msg-<id>.md and act on it. To reply: python3 <msg_store> reply --message-id <id> --body-file YOUR_REPLY_FILE".
+# Checked as a whole, not by its two ends. The older trailer ("send --from <seat> --to <X> --type reply --subject
+# '<...>' --body 'your reply'") is still matched, here and in the equality check (_legacy_injection): a composer
+# can hold one typed before this change.
 _INJECTION_RE = re.compile(
     r"^\[MSG from \S+ \| \S+\].*? \u2014 Read /tmp/agent-msg-[A-Za-z0-9_]+\.md and act on it\. "
-    r"To reply: python3 \S+ send --from \S+ --to \S+ --type reply --subject '[^']{0,80}' --body 'your reply'$")
+    r"To reply: python3 \S+ (?:reply --message-id [A-Za-z0-9_]+ --body-file YOUR_REPLY_FILE"
+    r"|send --from \S+ --to \S+ --type reply --subject '[^']{0,80}' --body 'your reply')$")
 
 
 def _is_exactly_one_injection(content: str) -> bool:
@@ -1205,6 +1208,15 @@ def _composer_is_exactly_this_injection(content: str, expected: str) -> bool:
     def tail(m):
         return m.group(3)
     return got.group(1) == exp.group(1) and middle(got) == middle(exp) and tail(got) == tail(exp)
+
+
+def _legacy_injection(expected: str, msg) -> str:
+    """The same injection with the trailer the router wrote before 2027-01-02 ("send --from YOUR_AGENT_ID ...
+    --body 'your reply'"), so an injection typed by the older router is still provably ours and clears."""
+    head = expected.split(" To reply: ", 1)[0]
+    return (f"{head} To reply: python3 {MSG_STORE_CLI} send "
+            f"--from YOUR_AGENT_ID --to {msg['from_agent']} --type reply "
+            f"--subject 're: {(msg.get('subject') or '')[:40]}' --body 'your reply'")
 
 
 # agy draws its composer box with full-width, unindented runs of U+2500 (every real capture under
@@ -1276,7 +1288,9 @@ def cleanup_stuck_injection(session: str, store,
             msg = store.get(ref.group(1)) if (store is not None and ref) else None
         except Exception:  # noqa: BLE001 — a store error is "not provably ours": zero keys
             msg = None
-        if not msg or not _composer_is_exactly_this_injection(stuck, format_injection(msg, store)):
+        expected = format_injection(msg, store) if msg else ""
+        if not msg or not (_composer_is_exactly_this_injection(stuck, expected)
+                           or _composer_is_exactly_this_injection(stuck, _legacy_injection(expected, msg))):
             log(f"CLEANUP skipped {session}: the agy composer is not exactly the outstanding "
                 f"injection (edited, or the message is gone); zero keys, a person clears it")
             return False
@@ -2241,9 +2255,9 @@ def format_injection(msg, store) -> str:
     return (
         f"[MSG from {msg['from_agent']} | {msg['priority']}]{prefix_str} "
         f"{(msg.get('subject') or 'message')[:80]} — Read {msg_file} and act on it. "
-        f"To reply: python3 {MSG_STORE_CLI} send "
-        f"--from YOUR_AGENT_ID --to {msg['from_agent']} --type reply "
-        f"--subject 're: {(msg.get('subject') or '')[:40]}' --body 'your reply'"
+        # `reply` links the answer to this row (parent_id, same conversation): a `send --type reply` started a new
+        # thread, and a reader that follows the link (Arturo's reply wait) never saw it (gm P0 2027-01-02).
+        f"To reply: python3 {MSG_STORE_CLI} reply --message-id {msg['id']} --body-file YOUR_REPLY_FILE"
     )
 
 

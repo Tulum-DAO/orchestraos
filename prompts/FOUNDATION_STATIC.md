@@ -26,6 +26,13 @@ python3 $ORCHESTRA_ROOT/msg_store.py inbox --agent YOUR_ID          # your messa
 python3 $ORCHESTRA_ROOT/msg_store.py ack --message-id MSG_ID        # after you have handled one
 ```
 
+Answer a message you received with `reply`, never a fresh `send`: it links your answer to the question
+(same thread), which is how the asker finds it. Write the body to a file first:
+
+```bash
+python3 $ORCHESTRA_ROOT/msg_store.py reply --message-id MSG_ID --body-file /path/to/answer.txt
+```
+
 When you finish a task, send the result to your parent as a `--type status` message. The
 dashboard's Inbox shows these, which is where the operator reads them.
 
