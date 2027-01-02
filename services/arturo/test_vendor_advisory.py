@@ -146,3 +146,27 @@ def test_a_probe_another_process_is_running_is_not_repeated(tmp_path):
         row = _row(s.state(recheck=True))
         assert len(calls) == 1 and "out of credit" in row["subtitle"]
     assert _row(s.state(recheck=True))["subtitle"] == vv.VENDOR_COPY["openai"]["subtitle"] and len(calls) == 2
+
+
+def test_a_missing_health_dir_is_made_before_the_claim_and_an_unopenable_claim_never_probes(tmp_path, monkeypatch):
+    clock = Clock()
+    calls = []
+
+    def prober(vendor, key):
+        calls.append(vendor)
+        return CREDIT
+    hp = tmp_path / "not-yet" / "vendor-health.json"                   # its directory does not exist yet
+    s = vv.VendorStore(path=tmp_path / "v.json", log_path=tmp_path / "v.log", creds=lambda k: "k",
+                       health_path=hp, prober=prober, clock=clock)
+    assert s.unavailable_reason("openai") == "OpenAI is out of credit" and len(calls) == 1
+    assert (hp.parent / "vendor-health.json.probe-openai.lock").exists()   # the claim was really taken
+    clock.t += vv.BAD_VERDICT_TTL_S + 1
+    real_open = open
+
+    def no_claim(path, *a, **k):
+        if str(path).endswith(".probe-openai.lock"):
+            raise OSError("read-only")
+        return real_open(path, *a, **k)
+    monkeypatch.setattr("builtins.open", no_claim)
+    s.unavailable_reason("openai")
+    assert len(calls) == 1                                            # no claim, no probe
