@@ -121,7 +121,7 @@ def test_the_bound_page_shares_nothing_with_the_request():
     bound = surface.bind_request_page(page, time.time())
     page["cards"].append({"id": "injected"})
     page["entityId"] = "other"
-    assert bound["page"]["cards"] == [{"id": "c1"}] and bound["page"]["entityId"] == "gm"
+    assert [dict(c) for c in bound["page"]["cards"]] == [{"id": "c1"}] and bound["page"]["entityId"] == "gm"
 
 
 def test_the_bound_page_cannot_be_changed_in_place():
