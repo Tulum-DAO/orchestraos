@@ -489,7 +489,8 @@ def reassign(oid: str, seat: str, *, expect_card: Optional[str] = None,
     """Move a row to another owning seat ONLY if it still carries the card the caller read and its
     status is one of `statuses` (default: work not finished, open / offered / declined / handed; a
     caller may narrow it, never widen it). False when the row moved meanwhile.
-    The stored `offer` text is left as it is; a caller that re-cards writes a new one."""
+    The stored `offer` text is left as it is; a caller that re-cards writes a new one. When the owning seat
+    really changes, the old recipient's live dispatch attempts are cancelled in the same transaction."""
     statuses = tuple(statuses)
     if not statuses or not set(statuses) <= set(MATCHABLE_STATUSES):
         raise ValueError(f"statuses must be a subset of {MATCHABLE_STATUSES}, not {statuses!r}")
@@ -497,9 +498,12 @@ def reassign(oid: str, seat: str, *, expect_card: Optional[str] = None,
     con = connect(path)
     try:
         with con:
+            was = con.execute("SELECT owning_agent FROM obligations WHERE id=?", (oid,)).fetchone()
             n = con.execute(f"UPDATE obligations SET owning_agent=?, updated_at=? WHERE id=?"
                             f" AND status IN ({marks}) AND card_id IS ?",
                             (seat, int(time.time()), oid, *statuses, expect_card)).rowcount
+            if n == 1 and was is not None and was[0] != seat:   # the old recipient can no longer accept or deliver
+                _end_live(con, oid, "cancelled", f"reassigned:{seat}"[:200])
         return n == 1
     finally:
         con.close()
@@ -515,7 +519,8 @@ def mark_handed(oid: str, path: Optional[str] = None) -> None:
 
 def mark_delivered(oid: str, result_card_id: str, result_ref: str = "",
                    path: Optional[str] = None) -> None:
-    _set(oid, path, status="delivered", result_card_id=result_card_id, result_ref=result_ref)
+    _set(oid, path, _end=("cancelled", "row_delivered"), status="delivered", result_card_id=result_card_id,
+         result_ref=result_ref)
 
 
 def mark_reply_offered(oid: str, path: Optional[str] = None) -> None:
@@ -563,8 +568,9 @@ def _revise_in(con: sqlite3.Connection, oid: str, why: str, now: int) -> Optiona
 
 
 def revise(oid: str, why: str, now: Optional[int] = None, path: Optional[str] = None) -> Optional[int]:
-    """The ask itself changed (a moved date, a reworked deliverable): bump the row's revision and supersede its
-    live dispatch attempts (their reason carries `why`). Returns the new revision, or None for a missing row. Never called by
+    """The ask itself changed (a reworked deliverable, a different ask): bump the row's revision and supersede its
+    live dispatch attempts (their reason carries `why`). A moved date is not a new ask: update_due never revises, and
+    dispatch tells the recipient about the new date instead. Returns the new revision, or None for a missing row. Never called by
     housekeeping (alias moves, wording repairs, record()'s by-when gap fill): those are not a new ask."""
     now_i = int(now if now is not None else time.time())
     con = connect(path)
@@ -607,7 +613,6 @@ def update_due(oid: str, by_when: str, evidence: str = "", now: Optional[int] = 
                     "UPDATE obligations SET by_when=?, updated_at=?"
                     + (", event=1" if flag else "") + " WHERE id=?",
                     (by_when, now_i, oid))
-            _revise_in(con, oid, "due moved", now_i)   # the ask changed: a live hand-off is superseded
             if evidence:
                 ref = _due_source_ref(con, oid, by_when, now_i)
                 con.execute(

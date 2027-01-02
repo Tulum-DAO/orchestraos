@@ -108,9 +108,10 @@ options `Send this reply / Edit / Not now` once a send path is armed (one send p
 The register owns the schema; `accountability/dispatch.py` (postcall-dev) owns every read and write of the rows.
 Contract agreed in the P0.4 thread (msg_c50703c9) and named in `docs/DESIGN_p04-dispatch-receipts.md`.
 
-- `obligations.revision INTEGER NOT NULL DEFAULT 0` is the ask's version. `ledger.revise(oid, why)` bumps it, and
-  so does `update_due` when the date moves. Housekeeping never bumps it: alias moves, wording repairs, and
-  `record()` filling an empty by-when.
+- `obligations.revision INTEGER NOT NULL DEFAULT 0` is the ask's version. Only `ledger.revise(oid, why)` bumps it,
+  for a changed deliverable or ask. A moved date is not a new ask: `update_due` never revises, so accepted work keeps
+  going and dispatch sends the same recipient a due-change notice (postcall's duenote pattern). Housekeeping never
+  bumps it either: alias moves, wording repairs, and `record()` filling an empty by-when.
 - `dispatch_attempt` has these columns:
   - `attempt_id`, `obligation_id`, `revision`, `job_id`, `source`, `recipient`
   - `state`, `seq`, `msg_id`, `dispatched_at` (the dispatch message was recorded), `receipt_at` (bus delivery stamp)
@@ -124,8 +125,12 @@ Contract agreed in the P0.4 thread (msg_c50703c9) and named in `docs/DESIGN_p04-
   | `merge_in` (and `merge`), on the dup | superseded | `merged_into:<id>` |
   | `mark_done` | cancelled | `row_done` |
   | `mark_dropped` | cancelled | `row_dropped` |
+  | `mark_delivered` (intake's `--deliver`) | cancelled | `row_delivered` |
+  | `reassign`, only when the owning seat changes | cancelled | `reassigned:<seat>` |
   | `revise` | superseded | `revised:<n>:<why>` |
 
-  Until `dispatch.py` exists the hooks do nothing (no attempt can exist yet).
+  Until `dispatch.py` exists the hooks do nothing (no attempt can exist yet). Once it is on main, the import in
+  `_end_live` becomes unconditional, so a broken module fails loudly. `mark_delivered`'s cancel holds until
+  intake's `--deliver` goes through the attempt itself (after the `_hand` switch).
 - Placement: connect() adds the column and the table to a live register on first open. That is a runtime change,
   so it reaches intake, postcall and the gateway only with the P0 phase card.

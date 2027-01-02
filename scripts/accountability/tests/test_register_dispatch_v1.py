@@ -79,12 +79,14 @@ def test_revise_bumps_the_counter_and_a_missing_row_is_none(db):
     assert ledger.revise("obl_missing", "x", now=NOW, path=db) is None
 
 
-def test_a_moved_due_date_is_a_new_revision(db):
+def test_a_moved_due_date_never_revises_or_ends_a_live_attempt(db, calls):
+    """A reschedule keeps accepted work going: the recipient gets a due-change notice from dispatch, not a new
+    hand-off (postcall-dev review S1 on #1101)."""
     oid = _row(db, "send the venue shortlist", "v1:3")
     assert ledger.update_due(oid, "2027-01-09", evidence="moved to friday", now=NOW, path=db) is True
-    assert ledger.get(oid, path=db)["revision"] == 1
-    assert ledger.update_due(oid, "2027-01-09", now=NOW, path=db) is False     # the same date again: no revision
-    assert ledger.get(oid, path=db)["revision"] == 1
+    r = ledger.get(oid, path=db)
+    assert r["by_when"] == "2027-01-09" and r["revision"] == 0
+    assert calls == []
 
 
 def test_record_housekeeping_never_revises(db):
@@ -117,3 +119,20 @@ def test_without_the_dispatch_module_the_hooks_do_nothing(db):
     ledger.merge(a, b, now=NOW, path=db)
     ledger.mark_done(b, path=db)
     assert ledger.get(a, path=db)["status"] == "dropped" and ledger.get(b, path=db)["status"] == "done"
+
+
+def test_reassign_to_another_seat_cancels_the_old_recipients_attempt(db, calls):
+    oid = _row(db, "send the venue shortlist", "v1:30")
+    assert ledger.reassign(oid, "gm", path=db) is True                    # the same seat: no change of owner
+    assert calls == []
+    assert ledger.reassign(oid, "postcall-dev", path=db) is True
+    assert calls == [(oid, "cancelled", "reassigned:postcall-dev", True)]
+    assert ledger.reassign(oid, "grok-gm", expect_card="apr_other", path=db) is False   # row moved: nothing ends
+    assert len(calls) == 1
+
+
+def test_mark_delivered_cancels_a_live_attempt(db, calls):
+    oid = _row(db, "send the venue shortlist", "v1:31")
+    ledger.mark_delivered(oid, "apr_result", "https://example.test/doc", path=db)
+    assert ledger.get(oid, path=db)["status"] == "delivered"
+    assert calls == [(oid, "cancelled", "row_delivered", True)]
