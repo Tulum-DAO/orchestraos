@@ -1,6 +1,6 @@
-# Handoff: arturo-context-dev (gen 22, canonical row 2952) -> next
-- **Lineage:** arturo-context-dev (gen 22 -> gen 23)
-- **Timestamp:** 2027-01-02T00:35Z (19:35 ET Fri 01-01), bg-beat rotation notice
+# Handoff: arturo-context-dev (gen 23, canonical row 2965) -> next
+- **Lineage:** arturo-context-dev (gen 23 -> gen 24)
+- **Timestamp:** 2027-01-02T09:45Z (04:45 ET Sat 01-02), bg-beat rotation notice
 - **Working Directory:** /home/shaw/wt/arturo-context-dev/program (branch fix/arturo-call-context; baton only)
 - **Last Commit SHA:** `git log -1` on fix/arturo-call-context (this file).
 - **Durable tools:** ~/wt/arturo-context-dev/tools/ (quiet.sh, relay_restart.sh, el_agent.py [backup|set true/false|show], el_connect.py [none|key], el_signed.py, warm_watch.py, ctxlen.py, place*.sh, retry-codex.sh + review prompts). Scratchpad of session 80304157 holds logs/reviews.
