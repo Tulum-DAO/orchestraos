@@ -5666,7 +5666,7 @@ def _execute_tool_raw(name, args, user_turns=None):
         # screen's live data via the local gateway. /agents pane-capture (~1s) runs under the
         # keepalive filler cover. Never guesses on a dead route.
         try:
-            from services.arturo.surface import resolve_screen, resolve_request_screen
+            from services.arturo.surface import resolve_request_screen
             _turn = _TEAM_TURN.get() or {}
             bound = _turn.get("screen")
             if bound is None and _turn.get("voice"):
@@ -5679,8 +5679,11 @@ def _execute_tool_raw(name, args, user_turns=None):
                 text, source = resolve_request_screen(bound, voice_calls_dir=VOICE_CALLS_DIR)
                 _log_screen_source(source, bound)
                 return text
-            return resolve_screen(ARTURO_STATE / "active-surface.json",
-                                  voice_calls_dir=VOICE_CALLS_DIR)
+            # A turn that came from no client request and no call (the native after-call answer, deep-think runs):
+            # no screen. The install-wide surface report and the stored focus are never the fallback (P1.1 S1).
+            from services.arturo.surface import REFUSALS as _REFUSALS
+            _log_screen_source("refused:no_request", {"received_at": time.time()})
+            return _REFUSALS["no_request"]
         except Exception as e:
             return f"Couldn't read your screen context: {e}"
 
@@ -9072,6 +9075,8 @@ def _log_screen_source(source, bound):
 
 
 def _valid_context(ctx):
+    if isinstance(ctx, dict) and ctx.get("dismissed") is True and "route" not in ctx:
+        return True                              # the client's explicit "screen off for this message" (P1.1 S1)
     if not isinstance(ctx, dict) or not isinstance(ctx.get("route"), str) or not ctx["route"]:
         return False
     for k in _CTX_FIELDS:
@@ -9326,7 +9331,7 @@ def text_turn(text, conversation_id, brain=None, context=None, principal=None, t
         log.info(f"PRIVATE-TURN {conversation_id}: a brain that keeps sessions is not used; the default answers")
         chosen, chosen_id = None, None
     # Screen-context P2 (N6): the page a turn came from never sets the thread's project; browsing is not a subject change.
-    if page_ctx is not None:
+    if page_ctx is not None and page_ctx.get("dismissed") is not True:   # a dismissed screen puts nothing in the prompt
         # After split_marker (the marker is anchored to the first line), and stored exactly as
         # the client-prepended line was, so model input and history stay byte-identical.
         text = f"{_context_line(page_ctx)}\n{text}"
@@ -10255,7 +10260,8 @@ def text_stream_endpoint():
         version = _THREADS.turn_count(conversation_id)          # before the history: see prewarm
         history = [] if _team_turn.get("private") else _conversation_history(conversation_id)
         effective = _effective_brain(turn_brain)
-        body_text = f"{_context_line(page_ctx)}\n{text_in}" if page_ctx is not None else text_in
+        body_text = (f"{_context_line(page_ctx)}\n{text_in}"
+                     if page_ctx is not None and page_ctx.get("dismissed") is not True else text_in)
         # The authoritative context — who Arturo is and what is live on this box — is built by
         # build_context(), the same call the tool loop makes. Streaming without it answers as a
         # bare model with no identity and no tools.
