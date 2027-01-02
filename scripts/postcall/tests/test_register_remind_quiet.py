@@ -329,3 +329,134 @@ def test_an_owed_rows_unapplied_answer_keeps_it_on_its_card_until_applied(led, w
     pipeline.file_register(led, world, now=LATER + 3 * DAY + 60)
     row = acct.get(owed["id"], path=world.register_path)
     assert (row["status"], row["card_id"]) == ("offered", owed["card_id"])
+
+
+# --- issue #1043 (follow-ups from the #1041 reviews) -----------------------------------------------------
+
+def _sweep(led, world, at):
+    """One sweep as its own process: a failed effect is tried once per sweep (Ledger._failed_this_run)."""
+    led._failed_this_run.clear()
+    pipeline.file_register(led, world, now=at)
+
+
+def _failing_retires(world, monkeypatch):
+    real = world.send
+
+    def send(effect):
+        if effect.kind == "retire":
+            raise RuntimeError("approval.py retire failed rc=1: busy")
+        return real(effect)
+    monkeypatch.setattr(world, "send", send)
+    return real
+
+
+def test_a_row_re_offered_on_a_new_card_gets_a_fresh_interval_on_it(led, world, monkeypatch):
+    """1. The grace clock is the card's: an old stamp from an earlier card never retires the new one at once."""
+    oid, apr = _seen_overdue(led, world, monkeypatch)                  # stamped LATER on the first card
+    world.answers[apr] = ("answered", 2)                               # Not now, applied
+    pipeline.apply_register_answers(led, world)
+    pipeline.file_register(led, world, now=LATER + 600)
+    acct._set(oid, world.register_path, status="open", card_id=None)   # reopened by hand: offered again
+    at = LATER + 4 * DAY
+    pipeline.file_register(led, world, now=at)                          # files the new card
+    new = acct.get(oid, path=world.register_path)
+    assert new["status"] == "offered" and new["card_id"] not in (None, apr)
+    pipeline.file_register(led, world, now=at + 600)
+    assert [e for e in _kinds(world, "retire") if e.payload["questionnaire"] == new["card_id"]] == []
+    # Its first overdue sighting on the new card (marked after this sweep's sends), not the old card's stamp.
+    assert acct.get(oid, path=world.register_path)["last_reminded_at"] == at + 600
+
+
+def test_a_failed_retire_is_tried_again_after_an_interval_and_the_row_then_drops(led, world, monkeypatch):
+    """2. A retire that ended failed never leaves the moot row offered on a live card for good."""
+    from postcall import ledger as pledger
+    oid, apr = _seen_overdue(led, world, monkeypatch)
+    real = _failing_retires(world, monkeypatch)
+    at = LATER + 3 * DAY + 60
+    for n in range(pledger.MAX_EFFECT_ATTEMPTS + 1):                  # planned, then tried on each later sweep
+        _sweep(led, world, at + n * 600)
+    assert [e["state"] for e in led.effects() if e["kind"] == "retire"] == ["failed"]
+    monkeypatch.setattr(world, "send", real)                           # the card store is back
+    _sweep(led, world, at + DAY)                   # inside the interval: held
+    assert [e["state"] for e in led.effects() if e["kind"] == "retire"] == ["failed"]
+    for n in range(1, 4):
+        _sweep(led, world, at + 3 * DAY + 60 + n * 600)
+    assert sorted(e["state"] for e in led.effects() if e["kind"] == "retire") == ["confirmed", "failed"]
+    assert world.answers[apr] == ("retired", None)
+    assert acct.get(oid, path=world.register_path)["status"] == "dropped"
+
+
+def test_a_card_whose_retires_keep_failing_is_left_for_the_alarm(led, world, monkeypatch):
+    """2b. Retries are capped: after RETIRE_TRIES failed retires nothing more is planned (the alarm lists them)."""
+    from postcall import ledger as pledger
+    oid, apr = _seen_overdue(led, world, monkeypatch)
+    _failing_retires(world, monkeypatch)
+    t = LATER + 3 * DAY + 60
+    for _ in range(pipeline.RETIRE_TRIES + 2):
+        for n in range(pledger.MAX_EFFECT_ATTEMPTS + 1):
+            _sweep(led, world, t + n * 600)
+        t += 3 * DAY + 3600
+    states = [e["state"] for e in led.effects() if e["kind"] == "retire"]
+    assert states == ["failed"] * pipeline.RETIRE_TRIES
+    assert acct.get(oid, path=world.register_path)["status"] == "offered"
+
+
+
+def test_an_obsolete_retire_is_planned_again_only_after_an_interval(led, world, monkeypatch):
+    """2c. A retire voided unsent (obsolete) counts as a try: planned again one interval later, never at once."""
+    import sqlite3 as _sq
+    oid, apr = _seen_overdue(led, world, monkeypatch)
+    _failing_retires(world, monkeypatch)
+    at = LATER + 3 * DAY + 60
+    _sweep(led, world, at)
+    con = _sq.connect(led.path)
+    with con:
+        con.execute("UPDATE effects SET state='obsolete' WHERE kind='retire'")
+    con.close()
+    _sweep(led, world, at + 600)
+    assert [e["state"] for e in led.effects() if e["kind"] == "retire"] == ["obsolete"]
+    _sweep(led, world, at + 3 * DAY + 60)
+    assert sorted(e["effect_id"] for e in led.effects() if e["kind"] == "retire") == \
+        [f"retire-overdue:{apr}", f"retire-overdue:{apr}:r2"]
+
+def test_a_dateless_declined_rider_never_holds_the_card_live(led, world, monkeypatch):
+    """4. Only an offered rider keeps the card live: a declined one with no date does not, so the moot card retires."""
+    oid, apr = _seen_overdue(led, world, monkeypatch)
+    rider = acct.record(person="Dana Reyes", what="Send Dana the venue shortlist", direction="promised",
+                        source="postcall", source_ref="pocket:rider#5", ts=NOW, similar=False,
+                        path=world.register_path)["id"]
+    acct._set(rider, world.register_path, status="declined", card_id=apr, by_when=None)
+    pipeline.file_register(led, world, now=LATER + 3 * DAY + 60)
+    assert [e for e in _kinds(world, "note") if e.payload["obligation"] == oid] == []
+    assert [e.payload["questionnaire"] for e in _kinds(world, "retire")] == [apr]
+
+
+def test_no_still_open_note_lands_on_a_card_that_is_no_longer_pending(led, world, monkeypatch):
+    """4b. A note goes only on a pending card; on an answered one the row takes its usual path."""
+    offer, apr = _offered(led, world, monkeypatch)
+    oid = offer.payload["obligation"]
+    rider = acct.record(person="Dana Reyes", what="Send Dana the venue shortlist", direction="promised",
+                        source="postcall", source_ref="pocket:rider#6", ts=NOW, similar=False,
+                        path=world.register_path)["id"]
+    acct._set(rider, world.register_path, status="offered", card_id=apr, by_when=None)
+    world.answers[apr] = ("expired", None)
+    for n in range(3):
+        pipeline.file_register(led, world, now=LATER + n * (3 * DAY + 60))
+    assert [e for e in _kinds(world, "note") if e.payload["obligation"] == oid] == []
+    assert acct.get(oid, path=world.register_path)["status"] == "dropped"
+
+
+def test_a_rider_no_postcall_sweep_stamps_starts_its_own_interval_and_then_lets_go(led, world, monkeypatch):
+    """5. A rider first seen by another source is stamped here at its first overdue sighting, so it holds the
+    card for one interval, never forever."""
+    oid, apr = _seen_overdue(led, world, monkeypatch)
+    rider = acct.record(person="Dana Reyes", what="Send Dana the venue shortlist", direction="promised",
+                        source="message", source_ref="msg:rider-7", ts=NOW, similar=False,
+                        path=world.register_path)["id"]
+    acct._set(rider, world.register_path, status="offered", card_id=apr, by_when="2026-11-30")
+    at = LATER + 3 * DAY + 60
+    pipeline.file_register(led, world, now=at)
+    assert acct.get(rider, path=world.register_path)["last_reminded_at"] == at
+    assert [e for e in _kinds(world, "retire") if e.payload["questionnaire"] == apr] == []
+    pipeline.file_register(led, world, now=at + 3 * DAY + 60)
+    assert [e.payload["questionnaire"] for e in _kinds(world, "retire")] == [apr]

@@ -229,6 +229,20 @@ def test_a_group_card_whose_promises_all_pass_retires_once_and_is_never_re_pushe
     assert len(ids) > 1 and {acct.get(i, path=world.register_path)["status"] for i in ids} == {"dropped"}
 
 
+
+def test_every_promise_marked_onto_the_group_card_starts_a_fresh_reminder_clock(led, world, monkeypatch):
+    """#1043: the lead and every member lose an earlier card's stamp when they go on this card."""
+    FakeCli(monkeypatch, _one_job)
+    _process(led, world, RHEA, monkeypatch)
+    for r in acct.open_obligations(path=world.register_path):
+        acct._set(r["id"], world.register_path, last_reminded_at=NOW - 30 * 86400)   # stale, from an old card
+    pipeline.file_register(led, world, now=NOW)
+    (offer,) = [e for e in world.sent if e.kind == "offer"]
+    ids = [offer.payload["obligation"], *offer.payload["members"]]
+    assert len(ids) > 1
+    rows = [acct.get(i, path=world.register_path) for i in ids]
+    assert [(r["card_id"], r["last_reminded_at"]) for r in rows] == [(world.find(offer), None)] * len(ids)
+
 def test_bad_model_output_fails_the_whole_pass_never_one_card_per_row():
     rows = [{"id": "a", "person": "Rhea Vance", "person_key": "rhea vance", "what": "x"},
             {"id": "b", "person": "Rhea Vance", "person_key": "rhea vance", "what": "y"},
