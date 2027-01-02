@@ -43,8 +43,8 @@ def test_an_utterance_binds_the_revision_acknowledged_when_it_was_said():
 
 def test_utterance_ids_are_issued_by_the_server_in_order():
     s, _, _, call = _call()
-    ids = [s.open_utterance(call, "fleet")[0] for _ in range(3)]
-    assert ids == sorted(ids) and len(set(ids)) == 3 and all(isinstance(i, int) for i in ids)
+    ids = [s.open_utterance(call, "fleet")[0] for _ in range(client_screen.MAX_UTTERANCES + 10)]
+    assert ids == sorted(ids) and len(set(ids)) == len(ids) and all(isinstance(i, int) for i in ids)
 
 
 def test_a_reference_says_when_the_screen_changed_since_the_utterance():
