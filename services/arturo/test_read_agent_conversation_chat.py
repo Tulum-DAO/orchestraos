@@ -95,3 +95,26 @@ def test_a_fleet_read_of_gm_names_gms_replies_to_arturo(P, replies_store, monkey
 def test_an_unverified_caller_never_sees_gms_replies_to_arturo(P, replies_store, monkeypatch):
     out = _run(P, "device:dev_voice", lambda agent, limit: ITEMS, monkeypatch)
     assert "Morgan" not in out and "msg_7d38cc41" not in out
+
+
+def test_gms_replies_are_read_only_from_this_installs_tenants_and_subjects_are_redacted(P, monkeypatch):
+    # codex r3 on #1092: no tenant scope (another tenant's reply could show) and the subject went out unredacted
+    key = "sk-ant-api03-" + "a" * 40
+    rows = [dict(REPLIES[0], tenant_id="shaw", subject=f"re: [voice call native-769adde9596d] key {key}"),
+            dict(REPLIES[0], id="msg_other_tenant", tenant_id="someone-else", body="Another tenant's answer.")]
+    asked = []
+
+    class _Store:
+        def inbox(self, agent, tenant_id=None):
+            return []
+
+        def read_tenants(self):
+            return ["shaw"]
+
+        def query(self, to_agent=None, from_agent=None, type=None, limit=100, tenant_id=None, **kw):
+            asked.append(tenant_id)
+            return [r for r in rows if tenant_id is not None and r["tenant_id"] == tenant_id]
+    monkeypatch.setitem(sys.modules, "msg_store", types.SimpleNamespace(MessageStore=_Store))
+    out = _run(P, "fleet", lambda agent, limit: ITEMS, monkeypatch)
+    assert asked == ["shaw"] and "msg_other_tenant" not in out and "Another tenant" not in out
+    assert key not in out and "msg_7d38cc41_90440988" in out
