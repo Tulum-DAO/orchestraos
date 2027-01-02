@@ -106,11 +106,12 @@ def test_flag_on_refuses_even_when_no_relay_runs(monkeypatch, tmp_path, caplog):
 
 
 def test_a_refused_callback_leaves_no_caller_conversation_behind(monkeypatch, tmp_path):
-    # The refusal comes before any state is touched: the request's caller-conversation stays unset.
+    # The refusal comes before any state is set, and a keep-alive thread's previous caller conversation does not
+    # survive into it either: the refused request ends with no caller conversation at all.
     seen = []
     mod = _load(monkeypatch, tmp_path, seen)
     monkeypatch.setenv("ARTURO_CLM_REQUIRE_CALL", "1")
-    tok = mod._CALLER_CONV.set(None)
+    tok = mod._CALLER_CONV.set("previous-call")
     try:
         r = _post(mod, {"messages": [GREET, ASK], "system__conversation_id": "not-ours"})
         assert r.status_code == 403
