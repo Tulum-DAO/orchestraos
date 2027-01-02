@@ -63,6 +63,8 @@ test('with nothing stored, each row reads its built-in default', async () => {
   assert.deepEqual(await v('general.defaultChatStyle'), { value: 'bubbles', source: 'builtin' });
   assert.deepEqual(await v('general.sidebarRows'), { value: '1', source: 'builtin' });
   assert.deepEqual(await v('general.sidebarContext'), { value: true, source: 'builtin' });
+  assert.deepEqual(await v('voice.micMode'), { value: 'hold', source: 'builtin' });
+  assert.deepEqual(await v('voice.accentVoice'), { value: '#000000', source: 'builtin' });
   assert.deepEqual([(await v('notifications.level')).value, (await v('notifications.level')).source], ['all', 'builtin']);
   assert.deepEqual(await v('notifications.agentOverrides'), { value: {}, source: 'builtin' });
   assert.deepEqual([(await v('notifications.quietHours')).value, (await v('notifications.quietHours')).source], [null, 'builtin']);
@@ -74,6 +76,8 @@ const CASES: [string, unknown, unknown, string][] = [
   ['general.sidebarRows', '2', 2, 'state/users/operator/prefs.json'],
   ['general.sidebarContext', false, 'hide', 'state/users/operator/prefs.json'],
   ['general.timeZone', 'Europe/Berlin', 'Mars/Base', 'orchestra.toml'],
+  ['voice.micMode', 'toggle', 'push', 'state/users/operator/prefs.json'],
+  ['voice.accentVoice', '#1a2B3c', '#12345', 'state/users/operator/prefs.json'],
   ['voice.newAgentsTakeCalls', false, 'no', 'state/agent-calls.json'],
   ['voice.dailyLimitMin', 45, 0, 'state/voice-limits.json'],
   ['agents.autoCompact', true, 1, 'state/seat-settings-default.json'],
@@ -96,6 +100,18 @@ test('local stores: validators reject bad input; good values round-trip into the
     assert.ok(existsSync(join(ctx.dataDir, file)), `${key} wrote ${file}`);
   }
   assert.match(readFileSync(ctx.configPath, 'utf-8'), /# Your timezone, as an IANA name\ntimezone = "Europe\/Berlin"/);
+});
+
+test('voice accent: only #rrggbb; a stored value of another shape reads the built-in', async () => {
+  const { ctx } = makeCtx();
+  const e = settingEntry('voice.accentVoice')!;
+  for (const bad of ['000000', '#00000g', '#0000000', 'red', 0, null]) assert.ok(e.validate(bad), String(bad));
+  assert.equal(e.scope, 'user');
+  assert.equal(e.admin, false);
+  mkdirSync(join(ctx.dataDir, 'state', 'users', 'operator'), { recursive: true });
+  writeFileSync(join(ctx.dataDir, 'state', 'users', 'operator', 'prefs.json'), JSON.stringify({ accent_voice: 'red', mic_mode: 'push' }));
+  assert.deepEqual(await e.read(ctx), { value: '#000000', source: 'builtin' });
+  assert.deepEqual(await settingEntry('voice.micMode')!.read(ctx), { value: 'hold', source: 'builtin' });
 });
 
 test('default model: one per runtime, the rest built in', async () => {
