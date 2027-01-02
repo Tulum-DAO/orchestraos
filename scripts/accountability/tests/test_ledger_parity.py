@@ -129,3 +129,77 @@ def test_the_rows_every_copy_writes_are_byte_identical(db):
     _scenarios(db)
     digest = hashlib.sha256(json.dumps(_dump(db), sort_keys=True, default=str).encode()).hexdigest()[:16]
     assert digest == ROW_DIGEST
+
+
+# ---- merge_in contract (postcall-dev review, ARTURO-V3 P0.3) ----------------------------------------------------
+
+def _pair(db, card=True):
+    a = _rec(db, person="Juno Petrov", what="draft the pricing memo", direction="promised", source="intake:imessage",
+             source_ref=f"{TAG}:30", ts=NOW - 6 * H, offer="want an agent to do it?", owning_agent="gm")
+    b = _rec(db, person="Juno Petrov", what="pricing memo draft for Juno", direction="promised",
+             source="postcall:recording", source_ref=f"{TAG}:31", ts=NOW - 5 * H, similar=False,
+             source_category="call-external")
+    if card:
+        ledger._set(a["id"], db, card_id="apr_dup_card")
+        ledger._set(b["id"], db, card_id="apr_target_card", status="offered")
+    return a["id"], b["id"]
+
+
+def _merge_in(db, dup, into, keep_owner):
+    con = ledger.connect(db)
+    try:
+        with con:
+            ledger.merge_in(con, dup, into, NOW, keep_owner=keep_owner)
+    finally:
+        con.close()
+
+
+def _ev_rows(db, oid):
+    con = sqlite3.connect(db)
+    try:
+        return [tuple(r) for r in con.execute(
+            "SELECT source, source_ref, sender, label, ts, excerpt, added_at, source_category FROM evidence"
+            " WHERE obligation_id=? ORDER BY id", (oid,))]
+    finally:
+        con.close()
+
+
+def test_merge_is_merge_in_without_keep_owner(tmp_path, monkeypatch, db):
+    dup, into = _pair(db)
+    ledger.merge(dup, into, now=NOW, path=db)
+    other = str(tmp_path / "other" / "obligations.db")
+    d2, i2 = _pair(other)
+    _merge_in(other, d2, i2, keep_owner=False)
+    assert _dump(db) == _dump(other)
+
+
+def test_keep_owner_keeps_every_evidence_column_and_the_count(db):
+    dup, into = _pair(db)
+    before = sorted(_ev_rows(db, dup) + _ev_rows(db, into), key=repr)
+    _merge_in(db, dup, into, keep_owner=True)
+    after = _ev_rows(db, into)
+    assert sorted(after, key=repr) == before and len(after) == 2     # only ids change
+    assert _ev_rows(db, dup) == []
+    assert [r[1] for r in after] == [f"{TAG}:31", f"{TAG}:30"]       # the target's own sighting stays first
+
+
+def test_merge_in_never_touches_the_target_card_fields_or_the_dup_card(db):
+    dup, into = _pair(db)
+    keep = ("status", "card_id", "owning_agent", "offer")
+    target_before = {k: ledger.get(into, path=db)[k] for k in keep}
+    _merge_in(db, dup, into, keep_owner=True)
+    assert {k: ledger.get(into, path=db)[k] for k in keep} == target_before
+    d = ledger.get(dup, path=db)
+    assert d["status"] == "dropped" and d["card_id"] == "apr_dup_card"   # a dropped dup keeps its card id
+
+
+def test_keep_owner_onto_a_target_with_no_evidence_puts_the_dup_sighting_first(db):
+    """Edge, pinned as today's behaviour: with no sighting of its own the target's first sighting becomes the
+    dup's, so the filing source flips. postcall only merges into rows that have evidence."""
+    dup, into = _pair(db, card=False)
+    con = sqlite3.connect(db)
+    with con:
+        con.execute("DELETE FROM evidence WHERE obligation_id=?", (into,))
+    con.close()
+    _merge_in(db, dup, into, keep_owner=True)
+    assert [r[0] for r in _ev_rows(db, into)] == ["intake:imessage"]
