@@ -4023,18 +4023,24 @@ def _replies_to_arturo(store, agent_id):
     if not (p == "fleet" or p.startswith("owner:")):
         return ""
     try:
-        rows = store.query(to_agent="arturo", from_agent=agent_id, type="reply", limit=REPLIES_TO_ARTURO_MAX)
+        from services.arturo import gm_answers as _ga
+        rows = []
+        for tenant in _ga._read_tenants(store):           # this install's tenants only, one strict query each
+            rows += store.query(to_agent="arturo", from_agent=agent_id, type="reply", limit=REPLIES_TO_ARTURO_MAX,
+                                tenant_id=tenant)
+        rows = sorted(rows, key=lambda r: str(r.get("created_at") or ""))[-REPLIES_TO_ARTURO_MAX:]
     except Exception as e:  # noqa: BLE001 — the chat and inbox still answer
         return f"({agent_id} replies to you could not be read: {type(e).__name__})"
     if not rows:
         return ""
     lines = [f"{agent_id.upper()} REPLIES TO YOU (msg_store, newest last; an answer to a question you asked is here, "
              "not in the chat):"]
-    for r in sorted(rows, key=lambda r: str(r.get("created_at") or "")):
+    for r in rows:
         body = " ".join(_thread_ctx._redact(str(r.get("body") or "")).split())
         if len(body) > REPLIES_TO_ARTURO_BODY:
             body = body[:REPLIES_TO_ARTURO_BODY].rstrip() + " ..."
-        lines.append(f"- [{str(r.get('created_at') or '')[:19]}Z] {r.get('id')} {str(r.get('subject') or '')[:90]}: {body}")
+        subject = " ".join(_thread_ctx._redact(str(r.get("subject") or "")).split())[:90]   # redacted before the cut
+        lines.append(f"- [{str(r.get('created_at') or '')[:19]}Z] {r.get('id')} {subject}: {body}")
     return "\n".join(lines)
 
 
