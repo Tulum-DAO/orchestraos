@@ -4,6 +4,8 @@
 import json
 import os
 import time
+import types
+from collections.abc import Mapping
 import urllib.request
 import urllib.error
 from pathlib import Path
@@ -487,12 +489,28 @@ REFUSALS = {
     "expired": "The page this message came from is too old to trust now, so I won't guess what's on your screen. Ask "
                "again from the page you're on.",
     "no_entity": "I can see you're on {route}, but that page names nothing I can look up, so I won't guess.",
+    "dismissed": "You've turned the screen off for this message, so I won't look at it. Tell me what you're looking "
+                 "at, or turn the page context back on.",
+    "no_request": "Screen unavailable: this wasn't asked from a page of your app, so there's no screen to read. Tell me "
+                  "what you're looking at.",
 }
 
 
+def _frozen(v):
+    """A read-only deep copy: nothing the request (or anything later) does to its own objects reaches the turn."""
+    if isinstance(v, dict):
+        return types.MappingProxyType({k: _frozen(x) for k, x in v.items()})
+    if isinstance(v, (list, tuple)):
+        return tuple(_frozen(x) for x in v)
+    return v
+
+
 def bind_request_page(page, received_at):
-    """What the server keeps for a typed turn: a copy of its validated page context and when the server received it."""
-    return {"page": dict(page) if isinstance(page, dict) else None, "received_at": float(received_at)}
+    """What the server keeps for a typed turn: a read-only deep copy of its validated page context (or the client's
+    explicit dismissal: {"dismissed": true}, with or without its route) and when the server received it."""
+    if isinstance(page, dict) and page.get("dismissed") is True:
+        return {"page": None, "dismissed": True, "received_at": float(received_at)}
+    return {"page": _frozen(page) if isinstance(page, dict) else None, "received_at": float(received_at)}
 
 
 def request_entity(page):
@@ -502,6 +520,8 @@ def request_entity(page):
     if kind and isinstance(ident, str) and ident:
         return kind, ident
     route = page.get("route")
+    if route in ("/agent", "/agent/"):                           # the GM page with no id (AgentPage defaults to gm)
+        return "agent", "gm"
     if isinstance(route, str) and route.startswith("/agent/"):   # the dashboard has both /agents/<id> and /agent/<id>;
         route = "/agents/" + route[len("/agent/"):]              # only a typed turn's page reads the alias (voice: its own change)
     return route_kind(route)
@@ -510,8 +530,10 @@ def request_entity(page):
 def resolve_request_screen(bound, gw_get=None, voice_calls_dir=None, now=None):
     """(text, source) for a typed turn's read_screen_context. source = "request_context" or "refused:<code>". Every
     check runs BEFORE any gateway fetch; age is from the server's receive time, never the client's clock."""
+    if (bound or {}).get("dismissed"):
+        return REFUSALS["dismissed"], "refused:dismissed"
     page = (bound or {}).get("page")
-    if not isinstance(page, dict) or not isinstance(page.get("route"), str) or not page["route"].startswith("/"):
+    if not isinstance(page, Mapping) or not isinstance(page.get("route"), str) or not page["route"].startswith("/"):
         call = (bound or {}).get("source") in ("native", "relay", "voice")      # a voice call's own record (P2)
         return REFUSALS["no_context_call" if call else "no_context"], "refused:no_context"
     age = (time.time() if now is None else now) - float((bound or {}).get("received_at") or 0)

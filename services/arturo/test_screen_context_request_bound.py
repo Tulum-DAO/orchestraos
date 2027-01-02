@@ -269,13 +269,8 @@ def test_the_text_endpoint_counts_the_pages_age_from_before_the_lock_wait(P, mon
     assert seen["received_at"] is not None and seen["called_at"] - seen["received_at"] >= 0.15
 
 
-def test_a_turn_not_from_a_client_request_reads_as_before(P, monkeypatch):
-    # the native server's after-call answer runs text_turn itself, with no request and no page: as before (voice parity
-    # is the next PR), never a "no page came with it" refusal
-    _setup(P, monkeypatch)
-    code, _ = P.text_turn("What am I looking at?", "native_after_call", principal="fleet", record=False)
-    tool = "\n".join(str(m.get("content") or "") for m in P._test_seen[-1] if m.get("role") == "tool")
-    assert code == 200 and f"approval {A}" in tool and surface.REFUSALS["no_context"] not in tool
+# test_a_turn_not_from_a_client_request_reads_as_before pinned the install-wide fallback for a server-run turn; P1.1 S1
+# (section E.1) removes it: test_screen_context_s1.py::test_a_server_run_turn_with_no_request_page_is_unavailable_...
 
 
 def test_no_log_line_carries_the_screens_content(P, monkeypatch, caplog):
