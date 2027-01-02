@@ -212,6 +212,25 @@ def test_a_send_whose_HEREDOC_quotes_the_phrase_is_ALLOWED():
                     f"the bad line was python3 {_P} --from x\nEOF") is None
 
 
+def test_an_UNQUOTED_heredoc_quoting_a_redirected_reply_is_ALLOWED():
+    """A heredoc body is data whatever the quoting (gm msg_93da5aa7): words in it are not an invocation."""
+    assert _verdict("true || cat <<EOF\npython3 msg_store.py reply --message-id m --body-file f 2>/dev/null\n"
+                    "python3 msg_store.py send --from a --to b --body x\nEOF") is None
+    assert _verdict('cat <<"EOF"\npython3 msg_store.py send --from a --to b 2>/dev/null\nEOF') is None
+    assert _verdict("cat <<-EOF\npython3 msg_store.py send --from a --to b 2>/dev/null\nEOF") is None
+
+
+def test_an_UNQUOTED_heredoc_that_RUNS_a_send_is_still_REFUSED():
+    """An unquoted body is expanded: a command substitution in it runs, so it is scanned as written."""
+    assert _verdict("cat <<EOF\n$(python3 msg_store.py send --from a --to b --body x 2>/dev/null)\nEOF") is not None
+    assert _verdict("cat <<EOF\n`python3 msg_store.py reply --message-id m --body-file f >/dev/null`\nEOF") is not None
+
+
+def test_a_real_send_next_to_a_heredoc_is_still_REFUSED():
+    """Blanking a body must not hide the command line the heredoc belongs to."""
+    assert _verdict("python3 msg_store.py send --from a --to b --body-file /dev/stdin 2>/dev/null <<EOF\nhi\nEOF") is not None
+
+
 def test_the_fix_did_NOT_blind_R1_two_REAL_invocations_still_refused():
     """The half that matters: quoting-awareness must not become a way to hide a real second
     send. Two unquoted invocations still refuse."""

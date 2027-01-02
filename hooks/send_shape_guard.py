@@ -178,6 +178,15 @@ def _invocation_span(cmd: str, start: int) -> str:
     return cmd[start:i]
 
 
+def _blank_heredoc(m) -> str:
+    """re.sub callback: a heredoc with its body removed, unless the body is unquoted and carries a
+    command substitution (`$(` or a backtick), which the shell runs while expanding it."""
+    quoted, body = m.group(1), m.group(3)
+    if not quoted and ("$(" in body or "`" in body):
+        return m.group(0)
+    return "<<'HEREDOC'"
+
+
 def fail_open_fields(payload, exc) -> tuple:
     """(command_to_hash, detail_label) for a FAIL_OPEN record. Extracted so it can be GRADED.
 
@@ -210,9 +219,11 @@ def refusal_for(payload) -> str | None:
         if not isinstance(cmd, str) or "msg_store.py" not in cmd:
             return None
 
-        # A QUOTED heredoc body is not shell-interpreted and cannot contain a real invocation;
-        # blank it so a `send` or a `>` mentioned inside prose cannot trip either rule.
-        scan = re.sub(r"<<-?\s*'(\w+)'\n.*?\n\1(?=\n|$)", "<<'HEREDOC'", cmd, flags=re.S)
+        # A heredoc body is data, never a command, whatever the quoting: blank it so a `send` or a
+        # `>` mentioned inside prose cannot trip either rule. One exception: an UNQUOTED body is
+        # expanded, so a `$(...)` or a backtick in it RUNS; such a body is kept and scanned (gm
+        # msg_93da5aa7: an unquoted heredoc quoting a redirected send was refused as a send).
+        scan = re.sub(r"<<-?\s*(['\"]?)(\w+)\1\n(.*?)\n\2(?=\n|$)", _blank_heredoc, cmd, flags=re.S)
 
         # Only matches at real command positions count. A match inside a quoted argument is
         # someone TALKING about a send, not making one.
