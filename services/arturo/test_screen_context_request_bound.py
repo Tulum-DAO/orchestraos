@@ -71,7 +71,8 @@ def _brain(P, tool=True, pause_s=0.0):
 def _ask(P, conv, page, text="What am I looking at?"):
     seen = P._test_seen
     n = len(seen)
-    code, _ = P.text_turn(text, conv, principal="fleet", context=page, turn_id=f"turn-{conv}-{n}")
+    code, _ = P.text_turn(text, conv, principal="fleet", context=page, turn_id=f"turn-{conv}-{n}",
+                          received_at=time.time())                # what the /text endpoint passes
     assert code == 200
     msgs = seen[-1] if len(seen) > n else []
     tool = "\n".join(str(m.get("content") or "") for m in msgs if m.get("role") == "tool")
@@ -228,3 +229,42 @@ def test_a_streamed_turn_reads_the_page_it_came_from_and_keeps_it_on_fallback(P,
     fb_tool = "\n".join(str(m.get("content") or "") for m in P._test_seen[-1] if m.get("role") == "tool")
     assert "agent 'gm'" in fb_tool and A not in fb_tool
     assert f"/approvals/{A}" not in fetched
+
+
+def test_the_text_endpoint_counts_the_pages_age_from_before_the_lock_wait(P, monkeypatch):
+    seen = {}
+
+    def fake_text_turn(*a, **kw):
+        seen["received_at"], seen["called_at"] = kw.get("received_at"), time.time()
+        return 200, {"ok": True, "reply_text": "ok"}
+    monkeypatch.setattr(P, "text_turn", fake_text_turn)
+    real_acquire = P._TURN_LOCKS.acquire
+
+    def slow_acquire(cid):
+        time.sleep(0.2)                                     # another turn on this conversation holds the lock
+        return real_acquire(cid)
+    monkeypatch.setattr(P._TURN_LOCKS, "acquire", slow_acquire)
+    with P.app.test_client() as c:
+        c.post("/text", json={"text": "what is this", "conversation_id": "web_lock", "context": GM},
+               environ_base={"REMOTE_ADDR": "127.0.0.1"})
+    assert seen["received_at"] is not None and seen["called_at"] - seen["received_at"] >= 0.15
+
+
+def test_a_turn_not_from_a_client_request_reads_as_before(P, monkeypatch):
+    # the native server's after-call answer runs text_turn itself, with no request and no page: as before (voice parity
+    # is the next PR), never a "no page came with it" refusal
+    _setup(P, monkeypatch)
+    code, _ = P.text_turn("What am I looking at?", "native_after_call", principal="fleet", record=False)
+    tool = "\n".join(str(m.get("content") or "") for m in P._test_seen[-1] if m.get("role") == "tool")
+    assert code == 200 and f"approval {A}" in tool and surface.REFUSALS["no_context"] not in tool
+
+
+def test_no_log_line_carries_the_screens_content(P, monkeypatch, caplog):
+    import logging
+    caplog.set_level(logging.DEBUG)
+    _setup(P, monkeypatch)
+    _ask(P, "web_logs", APPROVAL_B)
+    voice_turn = {"conversation_id": "call_v2", "principal": "fleet", "step": None, "started": time.time()}
+    P._as_turn(voice_turn, P.execute_tool, "read_screen_context", {})
+    text = "\n".join(r.getMessage() for r in caplog.records)
+    assert "apr_synthB" not in text and A not in text and "Synthetic card" not in text

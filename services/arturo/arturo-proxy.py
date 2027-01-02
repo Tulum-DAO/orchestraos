@@ -4090,6 +4090,9 @@ def _log_result(name, result):
     g = _app_group(name)
     if g is not None:
         return g.log_result(name, result)
+    if name == "read_screen_context":
+        # what is on the operator's screen (a card, a pane, a transcript) never goes to a log line: its size only
+        return f"[screen read] {len(str(result or ''))} chars"
     if _turn_private() or _private_scope.private_tool(name):
         return f"[private {name}] outcome={'error' if str(result or '').startswith(('ERROR', 'error', 'NOT RUN')) else 'ok'}"
     return None
@@ -9173,7 +9176,7 @@ def _onboarding_progress_ctx():
 
 
 def text_turn(text, conversation_id, brain=None, context=None, principal=None, turn_id=None, card_answer=None,
-              record=True, brain_said=True, text_default=False, private=False):
+              record=True, brain_said=True, text_default=False, private=False, received_at=None):
     """Returns (http_status, {ok, reply_text, conversation_id, brain, tools_called}).
     `brain` = {provider, model} names this turn's brain (None = the default); `context` = the
     web client's ArturoContext {route, entityKind?, entityId?, hint?} (None = none).
@@ -9185,7 +9188,6 @@ def text_turn(text, conversation_id, brain=None, context=None, principal=None, t
     # The parameter names are the wire names; inside, they are renamed at once so neither can be
     # confused with the module-global `brain` or with the directive `context` built further down.
     brain_req, page_ctx = brain, context
-    received_at = time.time()                # the page's age is counted from here (server time), never the client's
     chosen, chosen_id = None, None
     if brain_req is not None:
         chosen, chosen_id, refusal = _resolve_turn_brain(brain_req)
@@ -9311,9 +9313,12 @@ def text_turn(text, conversation_id, brain=None, context=None, principal=None, t
         team_turn = _begin_team_turn(conversation_id, step, principal, operator_text)
         team_tok = _TEAM_TURN.set(team_turn)
     team_turn["screen_refs"] = _screen_cards.refs(screen)
-    # read_screen_context answers from the page THIS request carried and nothing else (surface.resolve_request_screen);
-    # a stream that fell back here keeps the page and receive time it bound
-    team_turn.setdefault("screen", dict(_surface_mod().bind_request_page(page_ctx, received_at), turn_id=turn_id))
+    # A client's typed turn (received_at: when /text got it, server time, before any lock wait): read_screen_context
+    # answers from the page THIS request carried and nothing else (surface.resolve_request_screen). A stream that fell
+    # back here keeps the page and receive time it bound. A turn the server runs itself (the native after-call answer)
+    # has no request and binds nothing.
+    if received_at is not None:
+        team_turn.setdefault("screen", dict(_surface_mod().bind_request_page(page_ctx, received_at), turn_id=turn_id))
     if private:
         team_turn["private"] = True
         if known:
@@ -10378,6 +10383,7 @@ def text_endpoint():
         _live_steps.clear("arturo")                  # the turn is over: no current step
         return resp
     data = request.get_json(silent=True) or {}
+    received_at = time.time()                # the page's age counts from here, before the lock wait
     cid = (data.get("conversation_id") or "").strip()[:200]
     principal = _stamped_principal(request)
     if _onboarding_refusal(data.get("text"), cid, principal):
@@ -10408,7 +10414,7 @@ def text_endpoint():
                                      brain=data.get("brain"), context=data.get("context"),
                                      principal=principal, **({"turn_id": tid} if tid else {}),
                                      card_answer=data.get("card_answer"), brain_said="brain" in data,
-                                     text_default=True, private=data.get("private") is True)
+                                     text_default=True, private=data.get("private") is True, received_at=received_at)
         finally:
             if turn is not None:
                 _TURN_DEDUP.reset(ledger_tok)
