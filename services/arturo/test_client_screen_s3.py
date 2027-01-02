@@ -184,3 +184,15 @@ def test_a_strangers_bind_never_touches_the_calls_utterances():
     s, _, sid, call = _call()
     assert s.bind_utterance(call, "device:stranger", "u1") == "unauthorized"
     assert s.bind_utterance(call, "fleet", "u1") == 1
+
+
+def test_an_old_retry_past_every_limit_is_refused_never_rebound():
+    # codex-arturo msg_7ce66dbd: forgetting the eviction evidence let a retry of u0 bind a later page
+    s, _, sid, call = _call()
+    assert s.bind_utterance(call, "fleet", "u0") == 1
+    s.post(sid, "fleet", _obs(2, route="/approvals/apr_A", entity=APR_A))
+    cap = client_screen.MAX_UTTERANCES + client_screen.EVICTED_IDS
+    results = [s.bind_utterance(call, "fleet", f"u{i}") for i in range(1, cap + 50)]
+    assert results[-1] == "call_full" and "unavailable" in client_screen.refusal("call_full").lower()
+    assert s.bind_utterance(call, "fleet", "u0") == "evicted"
+    assert s.reference(call, "fleet", "u0") == (None, "evicted")
