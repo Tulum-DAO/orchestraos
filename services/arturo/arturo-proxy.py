@@ -2739,16 +2739,36 @@ def _effective_focus_agent(gw_get):
     then the freshest live agent (the §0a fixture: the operator was on the Arturo page but meant the GM's
     just-produced output — the freshest agent covers that). Returns (focused_agent, named_agents)."""
     focused, named = None, []
-    try:
-        # the agent this turn's OWN screen names (a typed turn's page, a voice call's record at turn start); never the
-        # install-wide surface report or the stored voice focus (screen-context P2)
-        bound = (_TEAM_TURN.get() or {}).get("screen") or {}
-        page = bound.get("page") or {}
-        kind, ident = _surface_mod().request_entity(page) if page.get("route") else (None, None)
-        if kind == "agent":
-            focused = ident
-    except Exception:
-        pass
+    turn = _TEAM_TURN.get() or {}
+    if "screen" in turn or turn.get("voice"):
+        try:
+            # a turn with its OWN screen (a typed turn's page, a voice call's record at turn start): the agent it
+            # names, never the install-wide surface report or the stored voice focus (screen-context P2)
+            page = (turn.get("screen") or {}).get("page") or {}
+            kind, ident = _surface_mod().request_entity(page) if page.get("route") else (None, None)
+            if kind == "agent":
+                focused = ident
+        except Exception:
+            pass
+    else:
+        # a server-run turn (no client request, no call): unchanged
+        try:
+            from services.arturo.surface import current_focus
+            ent = (current_focus(ARTURO_STATE / "focus.json") or {}).get("entity") or {}
+            if ent.get("kind") == "agent":
+                focused = str(ent.get("id", "")).split(":", 1)[-1] or None
+            elif ent.get("kind") == "content" and ent.get("from_agent"):
+                focused = ent["from_agent"]
+        except Exception:
+            pass
+        if not focused:
+            try:
+                doc = json.loads((ARTURO_STATE / "active-surface.json").read_text())
+                e = (doc.get("current") or {}).get("entity") or {}
+                if e.get("kind") == "agent" and e.get("id"):
+                    focused = e["id"]
+            except Exception:
+                pass
     try:
         ag = gw_get("/agents")
         rows = ag.get("agents") if isinstance(ag, dict) else None

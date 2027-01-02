@@ -184,6 +184,14 @@ def test_the_resolvers_focused_agent_is_the_turns_own_screen(P, monkeypatch):
     assert P._as_turn(_voice(call_screen.bound(None, time.time(), "native")), P._effective_focus_agent, gw) == (None, [])
 
 
+def test_a_server_run_turns_focused_agent_is_unchanged(P, monkeypatch):
+    # codex round 2 on P2: a turn with no client request and no call keeps today's focus (the stored voice focus)
+    P.ARTURO_STATE.mkdir(parents=True, exist_ok=True)
+    surface.assert_focus({"kind": "agent", "id": "agent_a"}, "voice", focus_path=P.ARTURO_STATE / "focus.json")
+    server_run = {"conversation_id": "srv_1", "principal": "fleet", "step": None, "started": time.time()}
+    assert P._as_turn(server_run, P._effective_focus_agent, lambda path: None)[0] == "agent_a"
+
+
 # ---- text: the page a turn came from never changes the thread's subject (N6) -----------------------------------------
 
 def test_a_typed_turn_from_an_agents_page_does_not_set_the_thread_project(P, monkeypatch):
