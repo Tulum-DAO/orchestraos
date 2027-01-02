@@ -978,18 +978,21 @@ def _gm_call_note(turns, summary):
     if os.environ.get("ARTURO_GM_DIGEST", "1") != "1":
         return _endcall.sanitize_summary(f"FYI, handled by {_aname()}: {summary}"), None
     owner = _owner_label()
+    # The digest is written from the answered part only, and an unanswered ask is stated as such: the model paired a
+    # trailing ask with the reply before it (call native-6e84552fb1b8).
+    answered, ask = _endcall.unanswered_tail(turns)
     try:
-        transcript = _endcall.build_full_transcript(turns, max_chars=8000)
+        transcript = _endcall.build_full_transcript(answered, max_chars=8000)
         resp = brain.complete(model=LLM_MODEL, timeout=45, messages=[
             {"role": "system", "content": _gm_digest_system(owner)},
             {"role": "user", "content": transcript}])
         digest = _endcall.sanitize_summary((resp.choices[0].message.content or "").strip())
         if _endcall.digest_is_grounded(digest, turns,
                                        wrapper_words=_endcall.DIGEST_FRAME_WORDS + (_aname(),) + tuple(owner.split())):
-            return digest, None
+            return (_endcall.sanitize_summary(f"{digest} Unanswered: {ask!r}") if ask else digest), None
         if digest:
             log.warning("gm digest rejected as ungrounded; sending literal transcript")
-            return summary, transcript
+            return summary, _endcall.build_full_transcript(turns, max_chars=8000)
     except Exception as e:  # noqa: BLE001 — the headline still informs the GM
         log.warning(f"gm digest failed, sending the headline: {e!r}")
     return _endcall.sanitize_summary(f"FYI, handled by {_aname()}: {summary}"), None

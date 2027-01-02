@@ -132,7 +132,9 @@ def summarize(merged_turns):
     n_tools = sum(1 for t in merged_turns if t.get("role") == "tool")
     last_arturo = next((t.get("text", "") for t in reversed(merged_turns)
                         if t.get("role") == "arturo"), "")
-    return f"Voice call: {n_turns} turns, {n_tools} tool runs.\n{last_arturo}"
+    from services.arturo.endcall import unanswered_tail
+    ask = unanswered_tail(merged_turns)[1]          # never headline a reply to words it did not follow
+    return f"Voice call: {n_turns} turns, {n_tools} tool runs.\n{f'Unanswered: {ask}' if ask else last_arturo}"
 
 
 def native_tool_turns(conv_id, ledger_path):
