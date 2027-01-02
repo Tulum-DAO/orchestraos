@@ -133,6 +133,7 @@ export function answerPeer(req: {
  *  else 400. */
 export function answerRefusalStatus(result: AnswerResult): number {
   if (result.unconfirmed) return 504;   // timed out: the answer may well be saved (answerFailure)
+  if (result.error === 'question_not_sent') return 502;   // his question could not be mailed: nothing was recorded
   return result.error === 'agent_cannot_answer_gate_card' || result.error === 'agent_cannot_send' ? 403 : 400;
 }
 

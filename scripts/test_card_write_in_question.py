@@ -31,6 +31,13 @@ def store(tmp_path):
     return s
 
 
+@pytest.fixture(autouse=True)
+def a_person(monkeypatch):
+    """The caller is a person unless a test says otherwise (the same check as a reply card's Send)."""
+    import answer_caller
+    monkeypatch.setattr(answer_caller, "self_caller", lambda: answer_caller.PERSON)
+
+
 @pytest.fixture
 def sent(monkeypatch):
     out = []
@@ -124,7 +131,7 @@ def test_the_mail_is_a_machine_line_from_approval_loop_never_his_own_words_in_th
     body = G._card_question_body(row, QUESTION)
     assert body.startswith("[CARD QUESTION apr_00000000_1] On your card 'Refresh cadence for the sample audience?' "
                            "(still open), the operator asked: ")
-    assert "do not re-post it" in body
+    assert "retire it and post one that does" in body
 
 
 @pytest.mark.parametrize("text,want", [
@@ -133,3 +140,32 @@ def test_the_mail_is_a_machine_line_from_approval_loop_never_his_own_words_in_th
     ("is it? weekly then", False)])
 def test_the_question_test(text, want):
     assert G._is_question_words(text) is want
+
+
+def test_an_agent_claiming_to_be_the_operator_never_sends_a_question(store, sent, monkeypatch):
+    import answer_caller
+    monkeypatch.setattr(answer_caller, "self_caller", lambda: answer_caller.Caller(("dev-demo",), False, "process"))
+    rid = _card(store)
+    r = _answer(store, rid, option_n="4", answer_text="does it work?")
+    assert not r.get("asked") and sent == []
+
+
+def test_a_spoken_write_in_relayed_by_friday_is_answered_as_before(store, sent):
+    rid = _card(store)
+    r = G.apply_answer(store, rid, "option", fire=False, surface="friday_voice", answered_by="operator",
+                       option_n="4", answer_text="is that the daily one?")
+    assert not r.get("asked") and sent == []
+
+
+def test_a_reply_cards_write_in_is_an_edit_never_a_question(store, sent, monkeypatch):
+    monkeypatch.setattr(G, "_is_reply_card", lambda row: True)
+    rid = _card(store)
+    r = _answer(store, rid, option_n="4", answer_text="can you make it shorter?")
+    assert r["applied"] is True and sent == []
+
+
+def test_a_card_no_longer_waiting_gets_no_question(store, sent):
+    rid = _card(store)
+    assert _answer(store, rid, option_n="1")["applied"] is True
+    r = _answer(store, rid, option_n="4", answer_text="wait, does it work?")
+    assert not r.get("asked") and r["applied"] is False and sent == []

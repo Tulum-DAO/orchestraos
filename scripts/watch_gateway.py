@@ -736,20 +736,33 @@ def _is_question_words(text):
     return bool(t) and bool(_QUESTION_TAIL.search(t))
 
 
-def _is_card_question(row, option_n, text, answered_by):
+def _is_card_question(row, option_n, text, answered_by, surface=None):
     if row is None or row.get("kind") != "menu" or row.get("status") != "pending":
         return False
     if answered_by != "operator" or _is_terminal_menu(row) or _is_gate_row(row):
+        return False
+    # friday relays spoken words and reads a pending card as refused (review #1089 r1); a reply card's write-in is an
+    # edit of the reply, never a question to its author
+    if surface == "friday_voice" or _is_reply_card(row):
         return False
     if option_n is None or option_n != _free_text_option_n(row):
         return False
     return _is_question_words(text)
 
 
+def _is_reply_card(row):
+    try:
+        import send_approval
+        return send_approval.payload_of(row) is not None
+    except Exception:  # noqa: BLE001 -- unreadable: not a reply card
+        return False
+
+
 def _card_question_body(row, text):
     q = (_menu(row) or {}).get("question") or row.get("question") or "(decision)"
     return (f"[CARD QUESTION {row['id']}] On your card '{q}' (still open), the operator asked: {text}\n"
-            "Answer him in your chat. The card stays open for his pick: do not re-post it.")
+            "Answer him in your chat; the card stays open for his pick. If his words ask for a choice the card does "
+            "not offer, retire it and post one that does.")
 
 
 def _send_card_question(row, text):
@@ -1967,7 +1980,8 @@ def apply_answer(store, rid, answer, *, text=None, option_n=None,
 
     # A write-in that is a QUESTION keeps the decision open (gm msg_bd1ba385, Shaw twice on 01-02): his words go to
     # the card's author as a question and the card stays pending with its options, so his pick lands on the same card.
-    if answer == "option" and _is_card_question(row, resolved_option_n, text, answered_by):
+    if answer == "option" and _is_card_question(row, resolved_option_n, text, answered_by, surface) \
+            and _gate_answer_refusal(store, row, caller) is None:      # a person, by the same check as Send (r1)
         return _route_card_question(store, row, text, surface=surface, device=device)
 
     # "Send this reply" on a reply card is a person's pick, checked BEFORE the answer is recorded (review #763 r3):
