@@ -71,7 +71,7 @@ def _question_of(store, reply, gm, asker):
 
 QUESTIONS_MAX = 200
 SUBJECT_MATCH_MIN = 12     # characters of the question past its "[voice ... call <id>]" tag that must agree
-_VOICE_TAG = re.compile(r"\[voice [^\]]*\bcall [^\]\s]+\]")
+_VOICE_TAG = re.compile(r"\[voice [^\]]*?\bcall [^\]\s]+(?: ask ([a-z0-9]{6,}))?\]")   # gm_command's tag
 
 
 def _bare_subject(subject):
@@ -81,13 +81,22 @@ def _bare_subject(subject):
     return s
 
 
+def _token_of(subject):
+    """The ask token in a subject's voice tag ("[voice call <id> ask <token>]"), or None."""
+    m = _VOICE_TAG.match(_bare_subject(subject))
+    return m.group(1) if m else None
+
+
 def _subjects_match(reply_subject, question_subject):
-    """A reply's subject names a question when both carry the same voice tag (so the same call) and one is a prefix of
-    the other past it: gm_command cuts its question at 70 characters, a reply's subject may be cut shorter or longer."""
+    """A reply's subject names a question when both carry the same voice tag (so the same call). A tag with an ask
+    token is the whole match (the words may be cut or gone). A tag without one (asked before tokens): one subject is a
+    prefix of the other past it, since gm_command cuts its question at 70 characters."""
     r, q = _bare_subject(reply_subject), _bare_subject(question_subject)
     m = _VOICE_TAG.match(q)
     if not m or not r.startswith(m.group(0)):
         return False
+    if m.group(1):
+        return True                                        # same call AND same ask token
     start = len(q) - len(q[m.end():].lstrip())              # the question's words start here (the space is not one)
     n = min(len(r), len(q))
     return n > start and n - start >= min(SUBJECT_MATCH_MIN, len(q) - start) and r[:n] == q[:n]
@@ -99,12 +108,16 @@ def _question_by_subject(store, reply, gm, asker):
     backend" and "Please check the frontend"): an answer is never handed to a question it may not be about."""
     if not _VOICE_TAG.match(_bare_subject(reply.get("subject"))):
         return None                                        # no voice tag: not a call's question, no query
+    tok = _token_of(reply.get("subject"))
     fits = []
     for q in store.query(from_agent=asker, to_agent=gm, type="task", limit=QUESTIONS_MAX,
                          tenant_id=reply.get("tenant_id")):
         if str(q.get("created_at") or "") > str(reply.get("created_at") or ""):
             continue
-        if _meta(q.get("metadata")).get("voice_call") and _subjects_match(reply.get("subject"), q.get("subject")):
+        qmeta = _meta(q.get("metadata"))
+        if tok and qmeta.get("ask_token") != tok:
+            continue                                       # a tokened answer names exactly one ask, never by words
+        if qmeta.get("voice_call") and _subjects_match(reply.get("subject"), q.get("subject")):
             fits.append(q)
     if len(fits) > 1:
         fits = [q for q in fits if _bare_subject(q.get("subject")) == _bare_subject(reply.get("subject"))]

@@ -241,7 +241,9 @@ def test_gm_command_tags_its_question_with_the_caller(P, monkeypatch):
     monkeypatch.setattr(P, "_gm_ask_now", lambda: 0.0)
     P._as_turn({"principal": "fleet", "voice": True, "conversation_id": CALL, "thread_id": THREAD},
                P.execute_tool, "gm_command", {"prompt": "q?"})
-    assert sent[0]["metadata"] == {"voice_call": CALL, "thread_id": THREAD, "principal": "fleet"}
+    meta = dict(sent[0]["metadata"])
+    assert len(meta.pop("ask_token")) == 8                         # the token its answer carries back
+    assert meta == {"voice_call": CALL, "thread_id": THREAD, "principal": "fleet"}
 
 
 from services.arturo.test_text_turn_brain import P  # noqa: E402,F401 — the shared proxy fixture

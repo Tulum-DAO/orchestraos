@@ -142,6 +142,7 @@ ARTURO_LOGS = ORCHESTRA_DIR / "logs" / "arturo"
 import threading as _threading
 import uuid as _uuid
 import sys as _sys
+import secrets as _secrets
 # Run as a bare script so the `services` package isn't importable by default — add the CODE
 # root (this checkout) so `services.arturo.*` resolves both as-script and as-module. Never
 # the data dir: with the code/data split (`orchestra init` puts data outside the checkout)
@@ -3959,13 +3960,18 @@ def _ask_brain(prompt, question):
             # asked again ("did it come back?"): the reply to THAT message, if it has landed since; never the chat
             said = _gm_said(store, _gm_answers, prior[0])
             return said or f"That question already went to gm ({prior[0]}); {promise} (No reply to {prior[0]} yet.)"
-        tag = " ".join(x for x in (f"thread {thread}" if thread else "", f"call {call}" if call else "") if x)
+        # the ask token: gm's answer carries it back (the link, or this tag in its subject), so the call never takes
+        # another gm message for the answer (Shaw 2027-01-02: match on the token, never on recency)
+        ask = _secrets.token_hex(4) if call else ""
+        tag = " ".join(x for x in (f"thread {thread}" if thread else "", f"call {call}" if call else "",
+                                   f"ask {ask}" if ask else "") if x)
         subject = f"[voice{(' ' + tag) if tag else ''}] {' '.join(str(question).split())[:70]}"
-        body = (f"{prompt}\n\nAnswer with a msg_store reply to this message. A reply within {GM_ASK_WAIT_S} s is "
-                f"spoken in the call; later, put the answer in the operator's chat"
+        body = (f"{prompt}\n\nAnswer with `msg_store.py reply` to this message (it keeps the link); a fresh send must "
+                f"keep this subject's [voice ...{(' ask ' + ask) if ask else ''}] tag. A reply while the call is up is "
+                f"spoken in it; after it, the answer goes to the operator's chat"
                 f"{(' (thread ' + thread + ')') if thread else ''}.")
         mid = store.send(from_agent="arturo", to_agent=VOICE_BRAIN_SESSION, type="task", subject=subject, body=body,
-                         priority="high", metadata={"voice_call": call, "thread_id": thread,
+                         priority="high", metadata={"voice_call": call, "thread_id": thread, "ask_token": ask,
                                                     # who asked: gm_answers posts a late reply only into their thread
                                                     "principal": turn.get("principal")})
         with _GM_ASKED_LOCK:
