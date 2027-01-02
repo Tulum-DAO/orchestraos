@@ -19,10 +19,10 @@ if (!process.env.ORCHESTRA_CONFIG) {
 // Fixture key names only (the fake fetch below answers; nothing leaves the process).
 writeFileSync(join(dir, '.env.secrets'), 'OPENAI_API_KEY=fixture\nGEMINI_API_KEY=fixture\n');
 
-const { startCardAttach, modelAttach, lastTurn, tailItems } = await import('./card-attach.js');
+const { startCardAttach, modelAttach, strongAttach, lastTurn, tailItems } = await import('./card-attach.js');
 const { getDecision, closeAttachStores, defaultAttachedFor } = await import('../lib/cardAttachStore.js');
 const { stampCards } = await import('../lib/turnCards.js');
-const { candidatesFor, parseAttach, judge } = await import('../lib/cardAttach.js');
+const { candidatesFor, parseAttach, judge, ownCard } = await import('../lib/cardAttach.js');
 
 const CODEX = 'apr_23d5fcc0_199724';
 const PENDING = [
@@ -67,11 +67,15 @@ function fakeFetch(answer: (user: string, system: string) => string) {
 }
 
 function attach(answer: (user: string, system: string) => string,
-                opts: { pending?: any[]; env?: NodeJS.ProcessEnv; clientOf?: (a: string) => string } = {}) {
+                opts: { pending?: any[]; env?: NodeJS.ProcessEnv; clientOf?: (a: string) => string;
+                        strong?: ((user: string, system: string) => string) | null } = {}) {
   const ff = fakeFetch(answer);
+  // the second judge (gemini-3.5-flash) answers like the first unless a test gives it its own answer; null = none
+  const sf = opts.strong === undefined ? ff : opts.strong === null ? null : fakeFetch(opts.strong);
   const a = startCardAttach({
     orch: dir, noWatch: true, settleMs: 0, now: () => NOW, env: opts.env ?? {},
     model: modelAttach(dir, ff.f, 50, 300),
+    strong: sf ? strongAttach(dir, sf.f, 300) : null,
     pending: () => opts.pending ?? PENDING,
     resolveShort: (s) => PENDING.filter((p) => p.id.startsWith(`${s}_`)).map((p) => p.id),
     ownerOf: (sid) => (sid === 'sess-1' ? 'gm' : null),
@@ -104,7 +108,7 @@ test("today's false triggers attach nothing (the model says null; a tempted weak
   }
   // the tray-ish cards were candidates (the model saw the temptation and said no)
   assert.ok(a.calls[0].user.includes('apr_11110000_1') && a.calls[0].user.includes('apr_11110000_2'));
-  const weak = attach(() => '{"id": "apr_11110000_1", "confidence": 0.79, "why": "tray"}');
+  const weak = attach(() => '{"id": "apr_11110000_1", "confidence": 0.79, "subject": "the Codex top-up", "why": "tray"}');
   const t = turn('how does the tray look now?', 'The card tray now shows one row per person.');
   await weak.decideTurn(t);
   assert.equal(getDecision(dir, t.reply.uuid)?.reason, 'weak');
@@ -113,24 +117,28 @@ test("today's false triggers attach nothing (the model says null; a tempted weak
 
 test('the Codex top-up: exactly that card rides on the reply, with its tokens logged', async () => {
   const a = attach((user) => (user.includes('Codex top-up')
-    ? `{"id": "${CODEX}", "confidence": 0.93, "why": "reply discusses the Codex top-up card"}` : '{"id": null, "confidence": 0.9}'));
+    ? `{"id": "${CODEX}", "confidence": 0.93, "subject": "the Codex top-up", "why": "reply discusses the Codex top-up card"}` : '{"id": null, "confidence": 0.9}'));
   const t = turn('what about the Codex top-up', 'The Codex balance is under $5, so the reviewers stop soon. Approving the $50 top-up keeps them running; I would do it today.');
   const row = await a.decideTurn(t);
   assert.equal(row?.card_id, CODEX);
-  assert.equal(a.calls.length, 1);
+  assert.equal(a.calls.length, 2, 'the first judge, then the second on its pick');
+  assert.ok(a.calls[1].url.includes('gemini-3.5-flash:generateContent'));
   assert.deepEqual(rendered(t).cards, [CODEX]);
   const log = logRows().find((r) => r.reply_uuid === t.reply.uuid);
   assert.equal(log.outcome, 'attach');
   assert.equal(log.card_id, CODEX);
-  assert.equal(log.model, 'gpt-4.1-mini');
-  assert.equal(log.tokens_in, 512);
-  assert.equal(log.tokens_out, 21);
+  assert.equal(log.model, 'gpt-4.1-mini+gemini-3.5-flash');
+  assert.ok(log.tokens_in > 512 && log.tokens_out > 21, 'both judges\' tokens');
   assert.ok(log.candidates.includes(CODEX) && log.candidates.length <= 8);
   assert.equal(typeof log.latency_ms, 'number');
   assert.equal(log.text, undefined, 'no message text in the log');
+  // both verdicts and the subject, for the weekly precision line (gm msg_b1e65cd9)
+  assert.deepEqual(log.first, { id: CODEX, confidence: 0.93, subject: 'the Codex top-up' });
+  assert.deepEqual(log.second, { id: CODEX, confidence: 0.93, subject: 'the Codex top-up' });
+  assert.equal(log.cross, true);                      // CODEX is billing-pm's card under gm's reply
   // decided once: a second Stop for the same reply neither calls the model nor changes it
   await a.decideTurn(t);
-  assert.equal(a.calls.length, 1);
+  assert.equal(a.calls.length, 2);
 });
 
 test('a short id resolves to its full id with no model call, and never a double chip', async () => {
@@ -151,8 +159,8 @@ test('two plausible, confidence 0.7, malformed JSON, a timeout, a failed call: n
   const cases: [string, string][] = [
     [`{"id": ["${CODEX}", "apr_22220000_3"], "confidence": 0.9, "why": "both"}`, 'two-ids'],
     [`{"id": "${CODEX} or apr_22220000_3", "confidence": 0.9, "why": "either"}`, 'two-ids'],
-    [`{"id": "${CODEX}", "confidence": 0.7, "why": "maybe"}`, 'weak'],
-    ['{"id": "apr_99999999_9", "confidence": 0.95}', 'not-a-candidate'],
+    [`{"id": "${CODEX}", "confidence": 0.7, "subject": "the Codex top-up", "why": "maybe"}`, 'weak'],
+    ['{"id": "apr_99999999_9", "confidence": 0.95, "subject": "the Codex top-up"}', 'not-a-candidate'],
     ['{"id": "apr_23d5fcc0_199724", "confidence": ', 'no-answer'],
     ['not json at all', 'no-answer'],
     ['hang', 'no-answer'],
@@ -185,7 +193,7 @@ test('a reply that already names the full id, a quiet reply, a secret: decided n
 });
 
 test('the kill switch file (and CARD_ATTACH=0): nothing attached, no model call, nothing stored', async () => {
-  const a = attach(() => `{"id": "${CODEX}", "confidence": 0.95}`);
+  const a = attach(() => `{"id": "${CODEX}", "confidence": 0.95, "subject": "the Codex top-up"}`);
   writeFileSync(join(dir, 'state', 'card-attach.off'), '');
   const t = turn('what about the Codex top-up', 'The Codex top-up is waiting on you.');
   assert.equal(await a.decideTurn(t), null);
@@ -193,17 +201,17 @@ test('the kill switch file (and CARD_ATTACH=0): nothing attached, no model call,
   assert.equal(getDecision(dir, t.reply.uuid), null);
   assert.equal(logRows().find((r) => r.reply_uuid === t.reply.uuid).reason, 'off');
   rmSync(join(dir, 'state', 'card-attach.off'));
-  const envOff = attach(() => `{"id": "${CODEX}", "confidence": 0.95}`, { env: { CARD_ATTACH: '0' } });
+  const envOff = attach(() => `{"id": "${CODEX}", "confidence": 0.95, "subject": "the Codex top-up"}`, { env: { CARD_ATTACH: '0' } });
   const t2 = turn('what about the Codex top-up', 'The Codex top-up is waiting on you.');
   assert.equal(await envOff.decideTurn(t2), null);
   assert.equal(envOff.calls.length, 0);
   // switched back on, the same reply is decided (the switch never stored a decision)
-  const on = attach(() => `{"id": "${CODEX}", "confidence": 0.95}`);
+  const on = attach(() => `{"id": "${CODEX}", "confidence": 0.95, "subject": "the Codex top-up"}`);
   assert.equal((await on.decideTurn(t2))?.card_id, CODEX);
 });
 
 test('a turn opened by mail, a task notice, hook feedback or "continue": no decision at all', async () => {
-  const a = attach(() => `{"id": "${CODEX}", "confidence": 0.95}`);
+  const a = attach(() => `{"id": "${CODEX}", "confidence": 0.95, "subject": "the Codex top-up"}`);
   for (const op of ['[MSG from gm | high] (sent 0m ago) top up Codex?', '<task-notification>\n<task-id>x</task-id>',
                     'Stop hook feedback:\n[QUEUE-DIGEST] 3 new', 'continue']) {
     const t = turn(op, 'The Codex top-up is waiting on you.');
@@ -214,12 +222,12 @@ test('a turn opened by mail, a task notice, hook feedback or "continue": no deci
 });
 
 test('no candidate card: nothing, no model call; a stale reply is never decided', async () => {
-  const a = attach(() => `{"id": "${CODEX}", "confidence": 0.95}`, { pending: [] });
+  const a = attach(() => `{"id": "${CODEX}", "confidence": 0.95, "subject": "the Codex top-up"}`, { pending: [] });
   const t = turn('what about the Codex top-up', 'The Codex top-up is waiting on you.');
   await a.decideTurn(t);
   assert.equal(getDecision(dir, t.reply.uuid)?.reason, 'no-candidates');
   assert.equal(a.calls.length, 0);
-  const b = attach(() => `{"id": "${CODEX}", "confidence": 0.95}`);
+  const b = attach(() => `{"id": "${CODEX}", "confidence": 0.95, "subject": "the Codex top-up"}`);
   const old = turn('what about the Codex top-up', 'The Codex top-up is waiting on you.');
   old.reply.ts = '2027-01-01T11:00:00Z';
   assert.equal(await b.decideTurn(old), null);
@@ -246,8 +254,12 @@ test('candidates: the words ranking top 5 then the seat\'s own cards, at most 8,
 test('the answer is read strictly', () => {
   assert.equal(parseAttach('{"confidence": 0.9}'), null);                  // no id field
   assert.equal(parseAttach('{"id": null}'), null);                         // no confidence
-  assert.deepEqual(judge(parseAttach(`{"id": "${CODEX}", "confidence": 0.8}`)!, new Set([CODEX])), { card: CODEX, reason: 'attach' });
-  assert.equal(judge(parseAttach(`{"id": "${CODEX}", "confidence": 0.8}`)!, new Set()).reason, 'not-a-candidate');
+  assert.deepEqual(judge(parseAttach(`{"id": "${CODEX}", "confidence": 0.8, "subject": "the Codex top-up"}`)!, new Set([CODEX])), { card: CODEX, reason: 'attach' });
+  // no shared subject named (missing, null, "none" or a word): words, not a subject (gm msg_894eddfe)
+  for (const sub of ['', ', "subject": null', ', "subject": "none"', ', "subject": "UI"']) {
+    assert.equal(judge(parseAttach(`{"id": "${CODEX}", "confidence": 0.95${sub}}`)!, new Set([CODEX])).reason, 'no-subject', sub);
+  }
+  assert.equal(judge(parseAttach(`{"id": "${CODEX}", "confidence": 0.8, "subject": "the Codex top-up"}`)!, new Set()).reason, 'not-a-candidate');
   assert.equal(judge(parseAttach('{"id": "none", "confidence": 1}')!, new Set([CODEX])).reason, 'model-null');
 });
 
@@ -263,7 +275,7 @@ test('the trigger: a Stop in the pane file decides the transcript\'s last turn',
   assert.equal(turnRead?.reply.uuid, 'a2');
   const panes = join(dir, 'state', 'agent-events', 'panes');
   mkdirSync(panes, { recursive: true });
-  const a = attach(() => `{"id": "${CODEX}", "confidence": 0.9}`);
+  const a = attach(() => `{"id": "${CODEX}", "confidence": 0.9, "subject": "the Codex top-up"}`);
   writeFileSync(join(panes, '7.json'), JSON.stringify({ pane: '%7', session_id: 'sess-1', transcript_path: f, event: 'PostToolUse' }));
   await a.onPaneEvent(join(panes, '7.json'));
   assert.equal(a.calls.length, 0, 'only a Stop decides');
@@ -275,7 +287,7 @@ test('the trigger: a Stop in the pane file decides the transcript\'s last turn',
   writeFileSync(f2, readFileSync(f, 'utf-8').replaceAll('"a2"', '"b2"').replaceAll('"a1"', '"b1"'));
   writeFileSync(join(panes, '8.json'), JSON.stringify({ pane: '%8', session_id: 'someone-else', transcript_path: f2, event: 'Stop' }));
   await a.onPaneEvent(join(panes, '8.json'));
-  assert.equal(a.calls.length, 1, 'a session no seat owns is not decided');
+  assert.equal(a.calls.length, 2, 'a session no seat owns is not decided (the 2 calls are a2\'s two judges)');
   assert.equal(getDecision(dir, 'b2'), null);
   closeAttachStores();
 });
@@ -304,13 +316,13 @@ test('M1: a card of another client scope is never a candidate', async () => {
   const theirs = { id: 'apr_66660000_7', from_agent: 'acme-dev', title: 'Top up Codex credits by $50 for Acme?',
     created_at: '2027-01-01T10:08:00Z' };
   const scope = (agent: string) => (agent === 'acme-dev' ? 'client:acme' : '');
-  const a = attach(() => `{"id": "apr_66660000_7", "confidence": 0.95}`, { pending: [theirs, ...PENDING], clientOf: scope });
+  const a = attach(() => `{"id": "apr_66660000_7", "confidence": 0.95, "subject": "the Codex top-up"}`, { pending: [theirs, ...PENDING], clientOf: scope });
   const t = turn('what about the Codex top-up', 'The Codex top-up is waiting on you.');
   const row = await a.decideTurn(t);
   for (const c of a.calls) assert.equal(c.user.includes('apr_66660000_7'), false);
   assert.notEqual(row?.card_id, 'apr_66660000_7');
   // and a client seat sees only its own client's cards
-  const b = attach(() => `{"id": "${CODEX}", "confidence": 0.95}`, { pending: [theirs, ...PENDING],
+  const b = attach(() => `{"id": "${CODEX}", "confidence": 0.95, "subject": "the Codex top-up"}`, { pending: [theirs, ...PENDING],
     clientOf: (ag) => (ag === 'acme-dev' || ag === 'gm' ? 'client:acme' : '') });
   const t2 = turn('what about the Codex top-up', 'The Codex top-up is waiting on you.');
   const row2 = await b.decideTurn(t2);
@@ -318,11 +330,56 @@ test('M1: a card of another client scope is never a candidate', async () => {
   for (const c of b.calls) assert.equal(c.user.includes(CODEX), false);
 });
 
+test('gm msg_894eddfe: tonight\'s cross-agent pick on shared words is refused by the second judge', async () => {
+  // intake-dev's mobile-friendly IntentMagic pages card under an ios-watch-dev reply about the iOS app's sheet UI
+  const theirs = { id: 'apr_0072235e_76343773', from_agent: 'intake-dev-g3', title: 'Done: Make mobile-friendly versions of the biopharma and health preview pages — review?',
+    summary: 'Decide by: today · If no answer: the work waits for you here\n\nThe IntentMagic biopharma and health preview pages now read well on a phone.', created_at: '2027-01-01T11:00:00Z' };
+  const words = `{"id": "${theirs.id}", "confidence": 0.9, "subject": "mobile UI fixes", "why": "reply discusses mobile-friendly versions and UI fixes"}`;
+  const t = () => ({ ...turn('Nope.', 'Found it: the blobs at the sheet\'s corners were the page\'s own glass buttons; on the phone they now fade with the dim.'), agent: 'ios-watch-dev' });
+  const refused = attach(() => words, { pending: [theirs], strong: () => '{"id": null, "confidence": 1, "subject": null, "why": "an iOS sheet fix; no card is about it"}' });
+  const t1 = t();
+  const row = await refused.decideTurn(t1);
+  assert.equal(row?.card_id, null);
+  assert.equal(row?.reason, 'second-model-null');
+  assert.equal(refused.calls.length, 1, 'the first judge here; the second judge answered on its own fetch');
+  assert.equal(rendered(t1).cards, undefined, 'no chip');
+  // the first judge's prompt carries who filed each card and who replied, and the card's summary past the title
+  assert.ok(refused.calls[0].user.includes('filed by intake-dev |') && refused.calls[0].user.includes('reply (from ios-watch-dev)'));
+  assert.ok(refused.calls[0].user.includes('read well on a phone'));
+  // no second judge: nothing attaches, whoever filed the card
+  const none = attach(() => words, { pending: [theirs], strong: null });
+  assert.equal((await none.decideTurn(t()))?.reason, 'second-no-judge');
+  // the two judges naming different cards: nothing
+  const own = { id: 'apr_12340000_1', from_agent: 'ios-watch-dev', title: 'Install build 212?', created_at: '2027-01-01T10:00:00Z' };
+  const split = attach(() => words, { pending: [theirs, own], strong: () => `{"id": "${own.id}", "confidence": 0.95, "subject": "build 212"}` });
+  assert.equal((await split.decideTurn(t()))?.reason, 'second-disagree');
+});
+
+test('gm msg_894eddfe: a cross-agent card on the SAME subject attaches when both judges name it; the seat\'s own card needs both too', async () => {
+  const theirs = { id: 'apr_c318cdf3_74272812', from_agent: 'ios-watch-dev', title: 'Install build 403 on your iPhone?', created_at: '2027-01-01T11:00:00Z' };
+  const same = `{"id": "${theirs.id}", "confidence": 0.95, "subject": "the iPhone update to build 403"}`;
+  const a = attach(() => same, { pending: [theirs] });
+  const t = turn('is the phone update ready?', 'Yes: tap Install on the card and the iPhone moves to build 403.');
+  const row = await a.decideTurn(t);
+  assert.equal(row?.card_id, theirs.id);
+  assert.equal(row?.reason, 'attach-cross');
+  assert.ok(String(row?.why).startsWith('subject: the iPhone update to build 403'));
+  assert.deepEqual(rendered(t).cards, [theirs.id]);
+  // the seat's own card, first judge yes, second judge no: nothing (the eval's own-card wrong pick)
+  const own = attach(() => `{"id": "apr_22220000_3", "confidence": 0.95, "subject": "merge #1040"}`,
+    { strong: () => '{"id": null, "confidence": 0.95, "subject": null, "why": "a card still to come"}' });
+  assert.equal((await own.decideTurn(turn('status?', 'The secure form is with gm for LOOK; no install until it passes.')))?.reason, 'second-model-null');
+  // a delegated card is the delegating seat's own
+  assert.equal(ownCard({ id: 'x', from_agent: 'intake-dev', title: 't', summary: 'a\n\n**Delegated by:** gm-g12 — this authority' }, 'gm'), true);
+  assert.equal(ownCard({ id: 'x', from_agent: 'intake-dev', title: '(delegated by gm) do it' }, 'gm-g3'), true);
+  assert.equal(ownCard({ id: 'x', from_agent: 'intake-dev', title: 'do it' }, 'gm'), false);
+});
+
 test('r2 M-NEW-1: the client scope is read once per author per decision, not once per card', async () => {
   const many = Array.from({ length: 40 }, (_, i) => ({ id: `apr_7777${String(i).padStart(4, '0')}_${i}`,
     from_agent: i % 2 ? 'acme-dev' : 'intake-dev', title: `Approve item ${i}?`, created_at: '2027-01-01T09:00:00Z' }));
   const seen: string[] = [];
-  const a = attach(() => `{"id": "${CODEX}", "confidence": 0.95}`, { pending: [...many, ...PENDING],
+  const a = attach(() => `{"id": "${CODEX}", "confidence": 0.95, "subject": "the Codex top-up"}`, { pending: [...many, ...PENDING],
     clientOf: (ag) => { seen.push(ag); return ''; } });
   await a.decideTurn(turn('what about the Codex top-up', 'The Codex top-up is waiting on you.'));
   assert.ok(seen.length > 0);
@@ -342,7 +399,7 @@ test('r2 M-NEW-2: a kept first page keys on the kill switch too', async () => {
 });
 
 test('M2: the kill switch hides chips already attached, and they come back when it is lifted', async () => {
-  const a = attach(() => `{"id": "${CODEX}", "confidence": 0.95}`);
+  const a = attach(() => `{"id": "${CODEX}", "confidence": 0.95, "subject": "the Codex top-up"}`);
   const t = turn('what about the Codex top-up', 'The Codex top-up is waiting on you.');
   assert.equal((await a.decideTurn(t))?.card_id, CODEX);
   assert.deepEqual(rendered(t).cards, [CODEX]);
@@ -355,8 +412,8 @@ test('M2: the kill switch hides chips already attached, and they come back when 
 });
 
 test('M3: at most one attached card per turn (the latest decided reply)', async () => {
-  const a = attach((user) => (user.includes('Rotate the staging key when you can') ? '{"id": "apr_33330000_4", "confidence": 0.95}'
-    : `{"id": "${CODEX}", "confidence": 0.95}`));
+  const a = attach((user) => (user.includes('Rotate the staging key when you can') ? '{"id": "apr_33330000_4", "confidence": 0.95, "subject": "the Codex top-up"}'
+    : `{"id": "${CODEX}", "confidence": 0.95, "subject": "the Codex top-up"}`));
   const t1 = turn('what is waiting?', 'The Codex top-up is waiting on you.');
   const t2 = { ...t1, reply: { ...t1.reply, uuid: `reply-${++n}`, text: 'Rotate the staging key when you can.', ts: '2027-01-01T11:59:40Z' } };
   assert.equal((await a.decideTurn(t1))?.card_id, CODEX);

@@ -34,7 +34,8 @@
  *
  * KILL SWITCH: `state/card-attach.off` (checked per reply: no attach, no model call, no restart) and CARD_ATTACH=0.
  * AUDIT: `logs/card-attach.jsonl`, one row per decided reply (outcome attach, resolved (a short id) or skip; reason,
- * score, candidate ids, model, tokens, latency). No message text is logged. The weekly precision section of scripts/card_reply_tripwire.py reads it.
+ * score, candidate ids, model, tokens, latency; for a judged reply `cross` and each judge's {id, confidence, subject},
+ * the subject being the model's short name for what both are about). No message text is logged. The weekly precision section of scripts/card_reply_tripwire.py reads it.
  */
 import Database from 'better-sqlite3';
 import { execFile } from 'child_process';
@@ -43,8 +44,8 @@ import { appendFileSync, closeSync, existsSync, fstatSync, mkdirSync, openSync, 
 import { dirname, join } from 'path';
 import { logParser, stripPageContext } from '../routes/chat-transcript.js';
 import { personMessage, sensitive } from './react-decider.js';
-import { hedgedJson, type HedgedAnswer, type JsonPrompt } from './react-decider-model.js';
-import { ATTACH_SYSTEM, attachUserText, bareShortIds, candidatesFor, canonAuthor, FULL_ID, judge, parseAttach, quietReply,
+import { hedgedJson, singleJson, type HedgedAnswer, type JsonPrompt } from './react-decider-model.js';
+import { ATTACH_SYSTEM, attachUserText, bareShortIds, candidatesFor, canonAuthor, FULL_ID, judge, ownCard, parseAttach, quietReply,
   type AttachAnswer, type PendingCard } from '../lib/cardAttach.js';
 import { hasDecision, putDecision, type AttachRow } from '../lib/cardAttachStore.js';
 import { coerceTags, defaultResolveTags } from '../lib/agent-scope.js';
@@ -57,10 +58,47 @@ export function modelAttach(orch: string, f: typeof fetch = fetch, hedgeMs?: num
   return (p) => hedgedJson(orch, p, (raw) => parseAttach(raw), f, hedgeMs, timeoutMs);
 }
 
+/** The second judge (gm msg_894eddfe): gemini-3.5-flash on its own, the same prompt, a strict reading. $1.50 / $9 per M
+ *  tokens (2026-12), about $0.005-0.01 a check with its thinking; it runs only when the first judge picks a card. */
+export const STRONG_MODEL = 'gemini-3.5-flash';
+export function strongAttach(orch: string, f: typeof fetch = fetch, timeoutMs?: number): AttachModel {
+  return (p) => singleJson(orch, STRONG_MODEL, p, (raw) => parseAttach(raw), f, timeoutMs);
+}
+
+export const ATTACH_MAX_TOKENS = 200;
+
+/** One reply's verdict over its candidates: the first judge (the cheap hedged call) picks; ANY pick stands only when the
+ *  second judge (the strong model), asked on its own, names the same card with its confidence and a subject (judge()).
+ *  The eval (gm msg_894eddfe) found the cheap judge alone wrong on the seat's own card too (a build card under a reply
+ *  about other work), and picks are rare (6 of 36 replies), so every pick is checked. No second judge: nothing attaches.
+ *  `cross` marks a pick of another seat's card (ownCard), for the audit and the eval's split. */
+export const STRONG_MAX_TOKENS = 2048;   // gemini 3.x counts its thinking in the output budget
+export async function verdict(model: AttachModel, strong: AttachModel | null, agent: string, operator: string, reply: string,
+                              cands: PendingCard[]): Promise<{ card: string | null; reason: string; a: HedgedAnswer<AttachAnswer> | null;
+                                s: HedgedAnswer<AttachAnswer> | null; cross: boolean }> {
+  const ids = new Set(cands.map((c) => c.id));
+  const prompt: JsonPrompt = { system: ATTACH_SYSTEM, user: attachUserText(operator, reply, cands, agent), maxTokens: ATTACH_MAX_TOKENS, temperature: 0 };
+  let a: HedgedAnswer<AttachAnswer> | null = null;
+  try { a = await model(prompt); } catch { a = null; }
+  if (!a) return { card: null, reason: 'no-answer', a, s: null, cross: false };
+  const v = judge(a.value, ids);
+  if (!v.card) return { card: null, reason: v.reason, a, s: null, cross: false };
+  const cross = !ownCard(cands.find((c) => c.id === v.card)!, agent);
+  if (!strong) return { card: null, reason: 'second-no-judge', a, s: null, cross };
+  let s2: HedgedAnswer<AttachAnswer> | null = null;
+  try { s2 = await strong({ ...prompt, maxTokens: STRONG_MAX_TOKENS }); } catch { s2 = null; }
+  if (!s2) return { card: null, reason: 'second-no-answer', a, s: null, cross };
+  const w = judge(s2.value, ids);
+  if (w.card !== v.card) return { card: null, reason: w.card ? 'second-disagree' : `second-${w.reason}`, a, s: s2, cross };
+  return { card: v.card, reason: cross ? 'attach-cross' : 'attach', a, s: s2, cross };
+}
+
 export interface CardAttachDeps {
   /** <data dir>: state/agent-events/panes, state/card-attach.off, state/card-attach.db, logs/card-attach.jsonl. */
   orch: string;
   model: AttachModel;
+  /** The second judge every pick must pass (strongAttach). Absent: nothing attaches. */
+  strong?: AttachModel | null;
   /** The seat that owns a session id, only while that session is the seat's current one. */
   ownerOf?: (sid: string) => string | null;
   /** Waiting cards and questionnaires, newest first. Default: the approvals store, read-only. */
@@ -222,14 +260,15 @@ export function startCardAttach(deps: CardAttachDeps): { stop: () => void; onPan
     if (off()) { log({ ...base, outcome: 'skip', reason: 'off' }); return null; }
     busy.add(uuid);
     const t0 = now();
-    const done = (card: string | null, reason: string, extra: Partial<AttachRow> & { candidates?: string[] } = {}): AttachRow => {
+    const done = (card: string | null, reason: string, extra: Partial<AttachRow> & { candidates?: string[] } = {},
+                  judges: Record<string, unknown> = {}): AttachRow => {
       const { candidates, ...rest } = extra;
       const row: AttachRow = { ...base, card_id: card, reason, score: null, model: null, tokens_in: null, tokens_out: null,
         why: null, decided_at: new Date(now()).toISOString(), ...rest };
       putDecision(deps.orch, row);
       log({ reply_uuid: uuid, agent: t.agent, session: t.session, outcome: reason === 'short-id' ? 'resolved' : !card ? 'skip' : 'attach',
         reason, card_id: card ?? (reason === 'short-id' ? row.why : null), score: row.score, candidates: candidates ?? [], model: row.model,
-        tokens_in: row.tokens_in, tokens_out: row.tokens_out, latency_ms: now() - t0 });
+        tokens_in: row.tokens_in, tokens_out: row.tokens_out, latency_ms: now() - t0, ...judges });
       return row;
     };
     try {
@@ -266,15 +305,20 @@ export function startCardAttach(deps: CardAttachDeps): { stop: () => void; onPan
       const ids = cands.map((c) => c.id);
       if (!cands.length) return done(null, 'no-candidates');
       if (off()) { busy.delete(uuid); log({ ...base, outcome: 'skip', reason: 'off' }); return null; }
-      // c. one model call
-      let a: HedgedAnswer<AttachAnswer> | null = null;
-      try { a = await deps.model({ system: ATTACH_SYSTEM, user: attachUserText(operator, reply, cands), maxTokens: 120, temperature: 0 }); }
-      catch { a = null; }
-      const tokens = { model: a?.model ?? null, tokens_in: a?.tokensIn ?? null, tokens_out: a?.tokensOut ?? null };
-      if (!a) return done(null, 'no-answer', { ...tokens, candidates: ids });
+      // c. the judge (verdict): one cheap call; any pick is re-judged by the strong model
+      const r = await verdict(deps.model, deps.strong ?? null, t.agent, operator, reply, cands);
+      const models = [r.a?.model, r.s?.model].filter(Boolean).join('+') || null;
+      const sum = (x: number | null | undefined, y: number | null | undefined) => (x == null && y == null ? null : (x ?? 0) + (y ?? 0));
+      const tokens = { model: models, tokens_in: sum(r.a?.tokensIn, r.s?.tokensIn), tokens_out: sum(r.a?.tokensOut, r.s?.tokensOut) };
       if (off()) { busy.delete(uuid); log({ ...base, outcome: 'skip', reason: 'off', ...tokens }); return null; }
-      const v = judge(a.value, new Set(ids));
-      return done(v.card, v.reason, { ...tokens, score: a.value.confidence, why: a.value.why || null, candidates: ids });
+      if (!r.a) return done(null, 'no-answer', { ...tokens, candidates: ids });
+      const by = r.s ?? r.a;
+      const why = [by.value.subject ? `subject: ${by.value.subject}` : '', by.value.why].filter(Boolean).join(' · ') || null;
+      // both verdicts and the named subject go to the audit (gm msg_b1e65cd9: the weekly precision line reads drift there)
+      const judges = { cross: r.cross, first: { id: r.a.value.id, confidence: r.a.value.confidence, subject: r.a.value.subject || null },
+        second: r.s ? { id: r.s.value.id, confidence: r.s.value.confidence, subject: r.s.value.subject || null } : null };
+      return done(r.card, r.reason, { ...tokens, score: r.card ? Math.min(r.a.value.confidence, r.s?.value.confidence ?? 1) : r.a.value.confidence,
+        why, candidates: ids }, judges);
     } finally {
       busy.delete(uuid);
     }

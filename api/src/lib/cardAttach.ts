@@ -11,7 +11,9 @@
  *    summary / task / blocks 1, word starts only, stop words out; for a reply's words also REPLY_STOP);
  *  - the candidate set (the seat's own waiting cards UNION the words ranking's top 5, at most MAX_CANDIDATES);
  *  - the model's prompt and the strict reading of its answer: ONE id from the candidates, confidence at least
- *    MIN_CONFIDENCE, or nothing.
+ *    MIN_CONFIDENCE and the shared subject named (the same product, project, person or job: gm msg_894eddfe), or
+ *    nothing; which card is the seat's own (ownCard: filed or delegated by it; another seat's pick is re-judged by a
+ *    stronger model in services/card-attach.ts).
  */
 
 export const FULL_ID = /\b(?:apr|qnr)_[0-9a-f]{8}_\d{1,8}\b/g;
@@ -128,9 +130,11 @@ const cardText = (s: unknown, n: number) => one(String(s ?? '').replace(/\b(?:ht
 
 export const ATTACH_SYSTEM = `You decide which ONE waiting card an AI agent's reply to the operator is about, so his chat can show that card, answerable, under the reply.
 
-A card is a decision or approval waiting on the operator (listed below with its id, title and summary).
+A card is a decision or approval waiting on the operator (listed below with its id, the agent that filed it, its title and summary).
 
 Pick a card only when the reply is clearly about THAT card's decision: it points him at it ("it's on your card", "approve it when you can", "the card is waiting"), or it discusses the very thing the card asks him to decide, in answer to his message.
+
+The reply and the card must be about the SAME subject: the same product or app, project, client, person or job. Learn the card's subject from its whole summary and the agent that filed it, not from its title alone. Shared words are not a shared subject: mobile UI fixes in one app and mobile-friendly web pages of another product are two subjects; a build of one app and a build of another are two subjects. A card filed by a different agent than the one replying is about that agent's work: pick it only when the reply is about that very same subject.
 
 The card must match the specifics the reply discusses: a card about another build number, version, person, amount or account is a different card, however close its topic.
 
@@ -141,14 +145,35 @@ Answer null when:
 - two or more cards fit about equally;
 - you are unsure.
 
-Answer with JSON only: {"id": "<an id from the list>" or null, "confidence": 0.0-1.0, "why": "<at most 12 words>"}`;
+Answer with JSON only: {"id": "<an id from the list>" or null, "confidence": 0.0-1.0, "subject": "<the one product, project, person or job that BOTH the reply and the card are about, e.g. 'the OrchestraOS iOS app build 404'>" or null, "why": "<at most 12 words>"}`;
 
-export function attachUserText(operatorText: string, replyText: string, cands: PendingCard[]): string {
-  const list = cands.map((c) => `- ${c.id} | ${cardText(c.title, 160)}${c.summary ? ` | ${cardText(c.summary, 200)}` : ''}`).join('\n');
-  return `The operator's message:\n${String(operatorText ?? '').slice(0, 1200)}\n\nThe agent's reply:\n${String(replyText ?? '').slice(0, 2500)}\n\nWaiting cards:\n${list}`;
+/** The model's user text: the operator's message, the reply (with the agent that wrote it) and each candidate with the
+ *  agent that filed it and its summary (to SUMMARY_CHARS), so the judge reads each card's subject, not its title alone
+ *  (gm msg_894eddfe). */
+export const SUMMARY_CHARS = 700;
+export function attachUserText(operatorText: string, replyText: string, cands: PendingCard[], agent = ''): string {
+  const list = cands.map((c) => `- ${c.id} | filed by ${canonAuthor(c.from_agent) || 'unknown'} | ${cardText(c.title, 160)}`
+    + `${c.summary ? ` | ${cardText(c.summary, SUMMARY_CHARS)}` : ''}${c.rest ? ` | ${cardText(c.rest, 200)}` : ''}`).join('\n');
+  const who = canonAuthor(agent);
+  return `The operator's message:\n${String(operatorText ?? '').slice(0, 1200)}\n\nThe agent's reply${who ? ` (from ${who})` : ''}:\n`
+    + `${String(replyText ?? '').slice(0, 2500)}\n\nWaiting cards:\n${list}`;
 }
 
-export interface AttachAnswer { id: string | null; confidence: number; why: string; ids: number }
+/** The seat a card was delegated by, from the stamp approval.py writes ("**Delegated by:** <seat>" in the summary, or a
+ *  title led by "(delegated by <seat>)"); '' when there is none. */
+export function delegatedBy(p: PendingCard): string {
+  const m = /\*\*Delegated by:\*\*\s*([A-Za-z0-9_.-]+)/.exec(String(p.summary ?? ''))
+    ?? /^\(delegated by ([A-Za-z0-9_.-]+)\)/.exec(String(p.title ?? ''));
+  return m ? m[1] : '';
+}
+
+/** A card is the replying seat's own when it filed it or delegated it. Another seat's card needs the second judge. */
+export function ownCard(p: PendingCard, agent: string): boolean {
+  const me = canonAuthor(agent);
+  return !!me && (canonAuthor(p.from_agent) === me || canonAuthor(delegatedBy(p)) === me);
+}
+
+export interface AttachAnswer { id: string | null; confidence: number; why: string; ids: number; subject: string }
 
 /** The model's JSON, strictly: `id` a string or null, `confidence` a number. `ids` counts the card ids the id field
  *  holds (two in one string, or an array, is two). Null when it is not the shape. */
@@ -163,22 +188,26 @@ export function parseAttach(raw: string): AttachAnswer | null {
   const c = Number(o.confidence);
   if (o.confidence === undefined || o.confidence === null || !Number.isFinite(c)) return null;
   const why = one(o.why, 200);
+  const subject = typeof o.subject === 'string' && !/^(null|none|n\/a)?$/i.test(o.subject.trim()) ? one(o.subject, 160) : '';
   const confidence = Math.max(0, Math.min(1, c));
   if (o.id === null || (typeof o.id === 'string' && /^(null|none|n\/a)?$/i.test(o.id.trim()))) {
-    return { id: null, confidence, why, ids: 0 };
+    return { id: null, confidence, why, ids: 0, subject };
   }
-  if (Array.isArray(o.id)) return { id: null, confidence, why, ids: o.id.length };
+  if (Array.isArray(o.id)) return { id: null, confidence, why, ids: o.id.length, subject };
   if (typeof o.id !== 'string') return null;
   const found = o.id.match(FULL_ID) ?? [];
-  return { id: found.length === 1 ? found[0] : (found.length ? null : o.id.trim()), confidence, why, ids: found.length };
+  return { id: found.length === 1 ? found[0] : (found.length ? null : o.id.trim()), confidence, why, ids: found.length, subject };
 }
 
-/** What the answer attaches: exactly one id, in the candidate set, at MIN_CONFIDENCE or above. `reason` names the
- *  outcome for the audit (attach, model-null, two-ids, not-a-candidate, weak). */
+/** What the answer attaches: exactly one id, in the candidate set, at MIN_CONFIDENCE or above, with the shared subject
+ *  named (gm msg_894eddfe: a pick that cannot name what both are about is words, not a subject). `reason` names the
+ *  outcome for the audit (attach, model-null, two-ids, not-a-candidate, weak, no-subject). */
+export const MIN_SUBJECT_CHARS = 4;
 export function judge(a: AttachAnswer, candidateIds: Set<string>): { card: string | null; reason: string } {
   if (a.ids > 1) return { card: null, reason: 'two-ids' };
   if (!a.id) return { card: null, reason: 'model-null' };
   if (!candidateIds.has(a.id)) return { card: null, reason: 'not-a-candidate' };
   if (a.confidence < MIN_CONFIDENCE) return { card: null, reason: 'weak' };
+  if ((a.subject ?? '').length < MIN_SUBJECT_CHARS) return { card: null, reason: 'no-subject' };
   return { card: a.id, reason: 'attach' };
 }
