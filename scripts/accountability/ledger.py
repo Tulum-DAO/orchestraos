@@ -88,6 +88,7 @@ CREATE TABLE IF NOT EXISTS obligations (
   result_ref    TEXT,
   last_reminded_at INTEGER,
   event         INTEGER NOT NULL DEFAULT 0,
+  revision      INTEGER NOT NULL DEFAULT 0,
   created_at    INTEGER NOT NULL,
   updated_at    INTEGER NOT NULL
 );
@@ -113,6 +114,36 @@ CREATE TABLE IF NOT EXISTS attach_log (
   score         REAL,
   at            INTEGER NOT NULL
 );
+-- dispatch_attempt v1 (ARTURO-V3 P0.4): one correlated hand-off per (obligation, revision). The register
+-- creates it; accountability/dispatch.py owns every read and write of it (docs/DESIGN_p04-dispatch-receipts.md).
+CREATE TABLE IF NOT EXISTS dispatch_attempt (
+  attempt_id      TEXT PRIMARY KEY,
+  obligation_id   TEXT NOT NULL,
+  revision        INTEGER NOT NULL,
+  job_id          TEXT,
+  source          TEXT NOT NULL,
+  recipient       TEXT NOT NULL,
+  state           TEXT NOT NULL,
+  seq             INTEGER NOT NULL DEFAULT 0,
+  msg_id          TEXT,
+  dispatched_at   INTEGER,
+  receipt_at      INTEGER,
+  accepted_at     INTEGER,
+  accepted_by     TEXT,
+  rejected_at     INTEGER,
+  reason          TEXT,
+  result_ref      TEXT,
+  delivered_at    INTEGER,
+  verified_at     INTEGER,
+  verify_ok       INTEGER,
+  verify_evidence TEXT,
+  reply_seen      TEXT NOT NULL DEFAULT '[]',
+  created_at      INTEGER NOT NULL,
+  updated_at      INTEGER NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS dispatch_attempt_one_live ON dispatch_attempt(obligation_id, revision)
+  WHERE state IN ('queued','dispatched','accepted','in_progress','blocked','delivered','verified');
+CREATE INDEX IF NOT EXISTS dispatch_attempt_msg ON dispatch_attempt(msg_id);
 """
 
 _STOP = {"the", "a", "an", "to", "of", "for", "on", "in", "and", "or", "with", "about", "my",
@@ -144,6 +175,8 @@ def connect(path: Optional[str] = None) -> sqlite3.Connection:
         con.execute("ALTER TABLE obligations ADD COLUMN last_reminded_at INTEGER")
     if "event" not in have:
         con.execute("ALTER TABLE obligations ADD COLUMN event INTEGER NOT NULL DEFAULT 0")
+    if "revision" not in have:   # the ask's version: bumped only by revise() (dispatch_attempt v1)
+        con.execute("ALTER TABLE obligations ADD COLUMN revision INTEGER NOT NULL DEFAULT 0")
     if "source_category" not in {r[1] for r in con.execute("PRAGMA table_info(evidence)")}:
         _add_column(con, "evidence", "source_category", "TEXT")
     _widen_direction(con)
@@ -402,13 +435,28 @@ def record(*, person: str, what: str, direction: str, source: str, source_ref: s
         con.close()
 
 
-def _set(oid: str, path: Optional[str] = None, **cols) -> None:
+def _end_live(con: sqlite3.Connection, oid: str, to: str, reason: str) -> int:
+    """End the row's live dispatch attempts inside the caller's transaction (dispatch_attempt v1). Before
+    accountability.dispatch exists there can be no attempts, so there is nothing to end."""
+    try:
+        from . import dispatch
+    except ImportError:
+        try:
+            import dispatch  # type: ignore
+        except ImportError:
+            return 0
+    return dispatch.end_live(con, oid, to, reason)
+
+
+def _set(oid: str, path: Optional[str] = None, _end: Optional[tuple] = None, **cols) -> None:
     cols["updated_at"] = int(time.time())
     con = connect(path)
     try:
         with con:
             n = con.execute(f"UPDATE obligations SET {', '.join(f'{k}=?' for k in cols)} WHERE id=?",
                             (*cols.values(), oid)).rowcount
+            if n == 1 and _end:
+                _end_live(con, oid, *_end)
         if n != 1:
             raise KeyError(f"no obligation {oid}")
     finally:
@@ -476,11 +524,11 @@ def mark_reply_offered(oid: str, path: Optional[str] = None) -> None:
 
 
 def mark_done(oid: str, path: Optional[str] = None) -> None:
-    _set(oid, path, status="done")
+    _set(oid, path, _end=("cancelled", "row_done"), status="done")
 
 
 def mark_dropped(oid: str, path: Optional[str] = None) -> None:
-    _set(oid, path, status="dropped")
+    _set(oid, path, _end=("cancelled", "row_dropped"), status="dropped")
 
 
 _DUE_DATE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
@@ -504,6 +552,27 @@ def _due_source_ref(con: sqlite3.Connection, oid: str, by_when: str, now: int) -
         n += 1
         ref = f"{base}:{n}"
     return ref
+
+
+def _revise_in(con: sqlite3.Connection, oid: str, why: str, now: int) -> Optional[int]:
+    if con.execute("UPDATE obligations SET revision=revision+1, updated_at=? WHERE id=?", (now, oid)).rowcount != 1:
+        return None
+    n = con.execute("SELECT revision FROM obligations WHERE id=?", (oid,)).fetchone()[0]
+    _end_live(con, oid, "superseded", f"revised:{n}:{why}"[:200])
+    return n
+
+
+def revise(oid: str, why: str, now: Optional[int] = None, path: Optional[str] = None) -> Optional[int]:
+    """The ask itself changed (a moved date, a reworked deliverable): bump the row's revision and supersede its
+    live dispatch attempts (their reason carries `why`). Returns the new revision, or None for a missing row. Never called by
+    housekeeping (alias moves, wording repairs, record()'s by-when gap fill): those are not a new ask."""
+    now_i = int(now if now is not None else time.time())
+    con = connect(path)
+    try:
+        with con:
+            return _revise_in(con, oid, why, now_i)
+    finally:
+        con.close()
 
 
 def update_due(oid: str, by_when: str, evidence: str = "", now: Optional[int] = None,
@@ -538,6 +607,7 @@ def update_due(oid: str, by_when: str, evidence: str = "", now: Optional[int] = 
                     "UPDATE obligations SET by_when=?, updated_at=?"
                     + (", event=1" if flag else "") + " WHERE id=?",
                     (by_when, now_i, oid))
+            _revise_in(con, oid, "due moved", now_i)   # the ask changed: a live hand-off is superseded
             if evidence:
                 ref = _due_source_ref(con, oid, by_when, now_i)
                 con.execute(
@@ -556,7 +626,7 @@ def update_due(oid: str, by_when: str, evidence: str = "", now: Optional[int] = 
 # --------------------------------------------------------------------------- reads
 
 _PUBLIC_COLS = ("id, person, what, direction, kind, event, by_when, owning_agent, offer, status, card_id,"
-                " result_card_id, result_ref, last_reminded_at, created_at, updated_at")
+                " result_card_id, result_ref, last_reminded_at, revision, created_at, updated_at")
 
 
 def duplicate_offers(path: Optional[str] = None) -> List[Dict[str, Any]]:
@@ -607,6 +677,7 @@ def merge_in(con, dup: str, into: str, now: int, keep_owner: bool = False) -> No
     con.execute("UPDATE evidence SET obligation_id=? WHERE obligation_id=?", (into, dup))
     con.execute("UPDATE obligations SET status='dropped', updated_at=? WHERE id=?", (now, dup))
     con.execute("UPDATE obligations SET updated_at=? WHERE id=?", (now, into))
+    _end_live(con, dup, "superseded", f"merged_into:{into}")
 
 
 def get(oid: str, path: Optional[str] = None) -> Optional[Dict[str, Any]]:

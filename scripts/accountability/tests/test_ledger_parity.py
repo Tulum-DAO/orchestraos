@@ -15,7 +15,9 @@ NOW = 1798905600          # 2027-01-02 16:00Z
 H = 3600
 DAY = 86400
 TAG = "parityfx"
-ROW_DIGEST = "3450b6a2a1409e12"  # pragma: allowlist secret (a row digest, not a secret)
+# 0fbe3ec1: dispatch_attempt v1 added obligations.revision (0 on every fixture row); without that column the
+# rows still hash to the 2027-01-02 value 3450b6a2 (P0.4 register PR).
+ROW_DIGEST = "0fbe3ec19deb5539"  # pragma: allowlist secret (a row digest, not a secret)
 
 
 @pytest.fixture()
