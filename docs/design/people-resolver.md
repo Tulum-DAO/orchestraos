@@ -1,0 +1,29 @@
+# P1.3 — shared people resolver (design and red contract)
+
+**Development only; B1 C2 E2 R04 R05 R07 R08 R16.** This delivery defines a read-only contract, synthetic corpus and deliberately failing stub; it installs no HTTP route. Acceptance is ART-3: resolve independently of screen state, return competing names, and reveal nothing from changed or inaccessible references. `intake-dev` remains the single writer of `persons.py`; `orchestraos-builder` owns the API adapter. No ledger convergence or identity migration belongs to this change.
+
+## Boundary and inputs
+
+Propose `POST /api/people/resolve` before `/:id` routes. Authenticated intake, postcall, gateway, people_sync and Arturo services may call with delegated record-read authority; authenticated UI readers use the same scope. Service identity grants no broader access. The server supplies principal `{id, role, tenant_id, client_scope, authenticated}` from P0.1, never from request JSON. Missing identity returns 401, insufficient capability 403; both expose no candidates. The fixture `Access` protocol represents record, audience and source authorization, not a production authenticator.
+
+Body: `{query, event_at, kind?, channel?, account_id?, thread_key?, match_mode?, reference_version?}`. Event time is required UTC; malformed requests return 400. Identity constraints, never-merge rules, screen verdicts and speaker-attribution evidence are server-owned adapter inputs (the corpus places them in request dictionaries solely as a test seam). Screen state and commitment extraction are not resolution inputs. No commitment is required.
+
+Normalize read-only snapshots from intake, postcall and gateway `scripts/accountability/ledger.py`: `obligations.person/person_key`, `evidence.source/source_ref/ts` and identity-rule provenance. Inspect `persons.py` aliases/never-merge mappings through its owner's adapter, not a second implementation. Preserve postcall's `merge_in` behavior untouched. People API (`api/src/routes/people.ts`) contributes tenant-scoped `person_*` IDs and parsed JSON `aliases`/`company_slugs`; a company slug is a relationship hint, never proof of person/organization equivalence. No raw stores or private examples are used in this corpus.
+
+## Resolution and output
+
+Filter authorized records **and their evidence** before matching, ranking, counting or explaining. P0.2's effective screen must be pass for the current content and policy versions. Map rejected/failed/stale states to hold, missing decisions to unknown; neither enters matching. Unknown source families remain unavailable. Production integration must additionally honor postcall attribution readiness. Recheck permissions and versions on read; do not reuse a globally cached match set.
+
+Bridge writer-local keys to tenant-scoped stable IDs using reviewed, reversible crosswalks. Keep original spelling separate from normalized aliases. Match identifiers within `(tenant, channel, account, thread)` namespaces; an identical thread string across accounts/channels proves nothing. Apply half-open effective intervals `[from, to)` at event time to aliases and directed employer roles. Similar spelling is evidence for review, never equivalence; explicit never-merge constraints override inferred alias chains. Conflicting speaker attribution abstains. Corrections invalidate derived matches without rewriting source text; merging/splitting remains an owner-reviewed operation.
+
+Return `{status: matched|ambiguous|abstain, candidates, reason}`. Each candidate has `{id, kind, confidence, reasons, source_anchors, roles}`; kinds are person, organization, engagement, project, agent and platform_account. Stable IDs do not derive from mutable names. Confidence is a documented evidence score, not a probability (fixture convention: exact name .95, explicit alias .90, spelling similarity .50). Multiple plausible identities remain competing candidates; no selected-id side channel. Reasons distinguish authoritative records, instructions, reports, derived facts and inference. A source anchor includes writer, record ID, version, exact turn/timecode when available, original text and evidence class; otherwise return the containing record with an explicit limitation. Roles retain effective dates, verification and source reference.
+
+Invisible candidates must not affect counts, ambiguity, reasons, excerpts or ranking; hidden-only and nonexistent queries have the same response. Authorization also applies to role targets and anchors. No private existence diagnostic is returned. Rate limits and timing analysis remain integration work, not proven here.
+
+## Build pins and evidence
+
+- Fresh `origin/main` base: `39c0e3dc6d570ff93d5a6976adb979f861bfa3f3`.
+- P0.1: `art0/p0.1-access-enforcement`, `08dc6efe12557ea5666eef292db4c7652bdf0748`, verified in its owner's `p01` checkout. Dependency only; not cherry-picked.
+- P0.2 tracker row has null branch/base/receipt. Read-only discovery found `~/wt/intake-dev/p02-jev`, branch `build/p02-jev-versioned`, head `c5a1f4427cfaad579b427b21c4f3c723f410a4d7`. Its `screening.state()` exposes pass/unknown/stale_policy/stale_content/failed/rejected. This pin is observed, not tracker acceptance or release approval.
+
+Python stdlib unittest keeps fixtures independent of API services and aligns with the three Python ledger adapters. Run `~/.orchestra/scripts/heavy python3 -m unittest discover -s tests/people_resolver -v`. All resolver cases intentionally fail ordinary assertions against an unimplemented response: no xfail and no live imports. These are executable acceptance specifications, **not proof of working isolation or HTTP enforcement**. After owner review, connect the API and single-writer resolver, add transport/authentication integration tests, and require the same corpus green before any release proposal.

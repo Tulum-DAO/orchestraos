@@ -1,0 +1,3612 @@
+{
+  "synthetic_only": true,
+  "schema_version": 1,
+  "cases": [
+    {
+      "id": "same_first_name_competes",
+      "principal": {
+        "id": "synthetic_reader",
+        "role": "service",
+        "client_scope": [
+          "synthetic_client_a"
+        ],
+        "tenant_id": "synthetic_tenant_a",
+        "authenticated": true
+      },
+      "request": {
+        "query": "Zevril",
+        "event_at": "2026-06-01T00:00:00Z",
+        "caller": "intake",
+        "policy_version": "synthetic_policy_v1"
+      },
+      "records": [
+        {
+          "id": "synthetic_person_a",
+          "kind": "person",
+          "name": "Zevril Orrix",
+          "aliases": [
+            "Zevril"
+          ],
+          "company_slugs": [],
+          "tenant_id": "synthetic_tenant_a",
+          "client_scope": "synthetic_client_a",
+          "readers": [
+            "synthetic_reader"
+          ],
+          "channel": "synthetic_chat",
+          "account_id": "synthetic_account_a",
+          "thread_key": "synthetic_thread_7",
+          "valid_from": "2025-01-01T00:00:00Z",
+          "valid_to": null,
+          "roles": [],
+          "source": {
+            "writer": "intake",
+            "record_id": "synthetic_source_person_a",
+            "version": "v1",
+            "anchor": {
+              "type": "turn",
+              "value": "synthetic_turn_1"
+            },
+            "limitation": null,
+            "original_text": "Zevril Orrix",
+            "evidence_class": "reported_statement",
+            "content_version": "v1",
+            "screening": {
+              "verdict": "pass",
+              "content_version": "v1",
+              "policy_version": "synthetic_policy_v1",
+              "screened_at": "2026-01-02T00:00:00Z"
+            }
+          }
+        },
+        {
+          "id": "synthetic_person_b",
+          "kind": "person",
+          "name": "Zevril Pellix",
+          "aliases": [
+            "Zevril"
+          ],
+          "company_slugs": [],
+          "tenant_id": "synthetic_tenant_a",
+          "client_scope": "synthetic_client_a",
+          "readers": [
+            "synthetic_reader"
+          ],
+          "channel": "synthetic_chat",
+          "account_id": "synthetic_account_a",
+          "thread_key": "synthetic_thread_7",
+          "valid_from": "2025-01-01T00:00:00Z",
+          "valid_to": null,
+          "roles": [],
+          "source": {
+            "writer": "intake",
+            "record_id": "synthetic_source_person_b",
+            "version": "v1",
+            "anchor": {
+              "type": "turn",
+              "value": "synthetic_turn_1"
+            },
+            "limitation": null,
+            "original_text": "Zevril Pellix",
+            "evidence_class": "reported_statement",
+            "content_version": "v1",
+            "screening": {
+              "verdict": "pass",
+              "content_version": "v1",
+              "policy_version": "synthetic_policy_v1",
+              "screened_at": "2026-01-02T00:00:00Z"
+            }
+          }
+        }
+      ],
+      "expected": {
+        "status": "ambiguous",
+        "candidates": [
+          {
+            "id": "synthetic_person_a",
+            "kind": "person",
+            "confidence": 0.9,
+            "reasons": [
+              "exact_alias"
+            ],
+            "source_anchors": [
+              {
+                "writer": "intake",
+                "record_id": "synthetic_source_person_a",
+                "version": "v1",
+                "anchor": {
+                  "type": "turn",
+                  "value": "synthetic_turn_1"
+                },
+                "limitation": null,
+                "original_text": "Zevril Orrix",
+                "evidence_class": "reported_statement"
+              }
+            ],
+            "roles": []
+          },
+          {
+            "id": "synthetic_person_b",
+            "kind": "person",
+            "confidence": 0.9,
+            "reasons": [
+              "exact_alias"
+            ],
+            "source_anchors": [
+              {
+                "writer": "intake",
+                "record_id": "synthetic_source_person_b",
+                "version": "v1",
+                "anchor": {
+                  "type": "turn",
+                  "value": "synthetic_turn_1"
+                },
+                "limitation": null,
+                "original_text": "Zevril Pellix",
+                "evidence_class": "reported_statement"
+              }
+            ],
+            "roles": []
+          }
+        ],
+        "reason": null
+      }
+    },
+    {
+      "id": "organization_short_code",
+      "principal": {
+        "id": "synthetic_reader",
+        "role": "service",
+        "client_scope": [
+          "synthetic_client_a"
+        ],
+        "tenant_id": "synthetic_tenant_a",
+        "authenticated": true
+      },
+      "request": {
+        "query": "VQW",
+        "event_at": "2026-06-01T00:00:00Z",
+        "caller": "intake",
+        "policy_version": "synthetic_policy_v1"
+      },
+      "records": [
+        {
+          "id": "synthetic_org_a",
+          "kind": "organization",
+          "name": "Vexlune Quillworks",
+          "aliases": [
+            "VQW"
+          ],
+          "company_slugs": [],
+          "tenant_id": "synthetic_tenant_a",
+          "client_scope": "synthetic_client_a",
+          "readers": [
+            "synthetic_reader"
+          ],
+          "channel": "synthetic_chat",
+          "account_id": "synthetic_account_a",
+          "thread_key": "synthetic_thread_7",
+          "valid_from": "2025-01-01T00:00:00Z",
+          "valid_to": null,
+          "roles": [],
+          "source": {
+            "writer": "people_api",
+            "record_id": "synthetic_source_org_a",
+            "version": "v1",
+            "anchor": {
+              "type": "turn",
+              "value": "synthetic_turn_1"
+            },
+            "limitation": null,
+            "original_text": "Vexlune Quillworks",
+            "evidence_class": "reported_statement",
+            "content_version": "v1",
+            "screening": {
+              "verdict": "pass",
+              "content_version": "v1",
+              "policy_version": "synthetic_policy_v1",
+              "screened_at": "2026-01-02T00:00:00Z"
+            }
+          }
+        }
+      ],
+      "expected": {
+        "status": "matched",
+        "candidates": [
+          {
+            "id": "synthetic_org_a",
+            "kind": "organization",
+            "confidence": 0.9,
+            "reasons": [
+              "exact_alias"
+            ],
+            "source_anchors": [
+              {
+                "writer": "people_api",
+                "record_id": "synthetic_source_org_a",
+                "version": "v1",
+                "anchor": {
+                  "type": "turn",
+                  "value": "synthetic_turn_1"
+                },
+                "limitation": null,
+                "original_text": "Vexlune Quillworks",
+                "evidence_class": "reported_statement"
+              }
+            ],
+            "roles": []
+          }
+        ],
+        "reason": null
+      }
+    },
+    {
+      "id": "organization_long_name",
+      "principal": {
+        "id": "synthetic_reader",
+        "role": "service",
+        "client_scope": [
+          "synthetic_client_a"
+        ],
+        "tenant_id": "synthetic_tenant_a",
+        "authenticated": true
+      },
+      "request": {
+        "query": "Vexlune Quillworks",
+        "event_at": "2026-06-01T00:00:00Z",
+        "caller": "intake",
+        "policy_version": "synthetic_policy_v1"
+      },
+      "records": [
+        {
+          "id": "synthetic_org_a",
+          "kind": "organization",
+          "name": "Vexlune Quillworks",
+          "aliases": [
+            "VQW"
+          ],
+          "company_slugs": [],
+          "tenant_id": "synthetic_tenant_a",
+          "client_scope": "synthetic_client_a",
+          "readers": [
+            "synthetic_reader"
+          ],
+          "channel": "synthetic_chat",
+          "account_id": "synthetic_account_a",
+          "thread_key": "synthetic_thread_7",
+          "valid_from": "2025-01-01T00:00:00Z",
+          "valid_to": null,
+          "roles": [],
+          "source": {
+            "writer": "people_api",
+            "record_id": "synthetic_source_org_a",
+            "version": "v1",
+            "anchor": {
+              "type": "turn",
+              "value": "synthetic_turn_1"
+            },
+            "limitation": null,
+            "original_text": "Vexlune Quillworks",
+            "evidence_class": "reported_statement",
+            "content_version": "v1",
+            "screening": {
+              "verdict": "pass",
+              "content_version": "v1",
+              "policy_version": "synthetic_policy_v1",
+              "screened_at": "2026-01-02T00:00:00Z"
+            }
+          }
+        }
+      ],
+      "expected": {
+        "status": "matched",
+        "candidates": [
+          {
+            "id": "synthetic_org_a",
+            "kind": "organization",
+            "confidence": 0.95,
+            "reasons": [
+              "exact_name"
+            ],
+            "source_anchors": [
+              {
+                "writer": "people_api",
+                "record_id": "synthetic_source_org_a",
+                "version": "v1",
+                "anchor": {
+                  "type": "turn",
+                  "value": "synthetic_turn_1"
+                },
+                "limitation": null,
+                "original_text": "Vexlune Quillworks",
+                "evidence_class": "reported_statement"
+              }
+            ],
+            "roles": []
+          }
+        ],
+        "reason": null
+      }
+    },
+    {
+      "id": "near_names_keep_types",
+      "principal": {
+        "id": "synthetic_reader",
+        "role": "service",
+        "client_scope": [
+          "synthetic_client_a"
+        ],
+        "tenant_id": "synthetic_tenant_a",
+        "authenticated": true
+      },
+      "request": {
+        "query": "Qevr",
+        "event_at": "2026-06-01T00:00:00Z",
+        "caller": "intake",
+        "policy_version": "synthetic_policy_v1"
+      },
+      "records": [
+        {
+          "id": "synthetic_person_near",
+          "kind": "person",
+          "name": "Qevra",
+          "aliases": [],
+          "company_slugs": [],
+          "tenant_id": "synthetic_tenant_a",
+          "client_scope": "synthetic_client_a",
+          "readers": [
+            "synthetic_reader"
+          ],
+          "channel": "synthetic_chat",
+          "account_id": "synthetic_account_a",
+          "thread_key": "synthetic_thread_7",
+          "valid_from": "2025-01-01T00:00:00Z",
+          "valid_to": null,
+          "roles": [],
+          "source": {
+            "writer": "intake",
+            "record_id": "synthetic_source_person_near",
+            "version": "v1",
+            "anchor": {
+              "type": "turn",
+              "value": "synthetic_turn_1"
+            },
+            "limitation": null,
+            "original_text": "Qevra",
+            "evidence_class": "reported_statement",
+            "content_version": "v1",
+            "screening": {
+              "verdict": "pass",
+              "content_version": "v1",
+              "policy_version": "synthetic_policy_v1",
+              "screened_at": "2026-01-02T00:00:00Z"
+            }
+          }
+        },
+        {
+          "id": "synthetic_org_near",
+          "kind": "organization",
+          "name": "Qevro",
+          "aliases": [],
+          "company_slugs": [],
+          "tenant_id": "synthetic_tenant_a",
+          "client_scope": "synthetic_client_a",
+          "readers": [
+            "synthetic_reader"
+          ],
+          "channel": "synthetic_chat",
+          "account_id": "synthetic_account_a",
+          "thread_key": "synthetic_thread_7",
+          "valid_from": "2025-01-01T00:00:00Z",
+          "valid_to": null,
+          "roles": [],
+          "source": {
+            "writer": "intake",
+            "record_id": "synthetic_source_org_near",
+            "version": "v1",
+            "anchor": {
+              "type": "turn",
+              "value": "synthetic_turn_1"
+            },
+            "limitation": null,
+            "original_text": "Qevro",
+            "evidence_class": "reported_statement",
+            "content_version": "v1",
+            "screening": {
+              "verdict": "pass",
+              "content_version": "v1",
+              "policy_version": "synthetic_policy_v1",
+              "screened_at": "2026-01-02T00:00:00Z"
+            }
+          }
+        }
+      ],
+      "expected": {
+        "status": "ambiguous",
+        "candidates": [
+          {
+            "id": "synthetic_person_near",
+            "kind": "person",
+            "confidence": 0.5,
+            "reasons": [
+              "name_similarity"
+            ],
+            "source_anchors": [
+              {
+                "writer": "intake",
+                "record_id": "synthetic_source_person_near",
+                "version": "v1",
+                "anchor": {
+                  "type": "turn",
+                  "value": "synthetic_turn_1"
+                },
+                "limitation": null,
+                "original_text": "Qevra",
+                "evidence_class": "reported_statement"
+              }
+            ],
+            "roles": []
+          },
+          {
+            "id": "synthetic_org_near",
+            "kind": "organization",
+            "confidence": 0.5,
+            "reasons": [
+              "name_similarity"
+            ],
+            "source_anchors": [
+              {
+                "writer": "intake",
+                "record_id": "synthetic_source_org_near",
+                "version": "v1",
+                "anchor": {
+                  "type": "turn",
+                  "value": "synthetic_turn_1"
+                },
+                "limitation": null,
+                "original_text": "Qevro",
+                "evidence_class": "reported_statement"
+              }
+            ],
+            "roles": []
+          }
+        ],
+        "reason": null
+      }
+    },
+    {
+      "id": "kind_filter_person",
+      "principal": {
+        "id": "synthetic_reader",
+        "role": "service",
+        "client_scope": [
+          "synthetic_client_a"
+        ],
+        "tenant_id": "synthetic_tenant_a",
+        "authenticated": true
+      },
+      "request": {
+        "query": "Qevra",
+        "event_at": "2026-06-01T00:00:00Z",
+        "caller": "intake",
+        "policy_version": "synthetic_policy_v1",
+        "kind": "person"
+      },
+      "records": [
+        {
+          "id": "synthetic_person_near",
+          "kind": "person",
+          "name": "Qevra",
+          "aliases": [],
+          "company_slugs": [],
+          "tenant_id": "synthetic_tenant_a",
+          "client_scope": "synthetic_client_a",
+          "readers": [
+            "synthetic_reader"
+          ],
+          "channel": "synthetic_chat",
+          "account_id": "synthetic_account_a",
+          "thread_key": "synthetic_thread_7",
+          "valid_from": "2025-01-01T00:00:00Z",
+          "valid_to": null,
+          "roles": [],
+          "source": {
+            "writer": "intake",
+            "record_id": "synthetic_source_person_near",
+            "version": "v1",
+            "anchor": {
+              "type": "turn",
+              "value": "synthetic_turn_1"
+            },
+            "limitation": null,
+            "original_text": "Qevra",
+            "evidence_class": "reported_statement",
+            "content_version": "v1",
+            "screening": {
+              "verdict": "pass",
+              "content_version": "v1",
+              "policy_version": "synthetic_policy_v1",
+              "screened_at": "2026-01-02T00:00:00Z"
+            }
+          }
+        },
+        {
+          "id": "synthetic_org_near",
+          "kind": "organization",
+          "name": "Qevro",
+          "aliases": [],
+          "company_slugs": [],
+          "tenant_id": "synthetic_tenant_a",
+          "client_scope": "synthetic_client_a",
+          "readers": [
+            "synthetic_reader"
+          ],
+          "channel": "synthetic_chat",
+          "account_id": "synthetic_account_a",
+          "thread_key": "synthetic_thread_7",
+          "valid_from": "2025-01-01T00:00:00Z",
+          "valid_to": null,
+          "roles": [],
+          "source": {
+            "writer": "intake",
+            "record_id": "synthetic_source_org_near",
+            "version": "v1",
+            "anchor": {
+              "type": "turn",
+              "value": "synthetic_turn_1"
+            },
+            "limitation": null,
+            "original_text": "Qevro",
+            "evidence_class": "reported_statement",
+            "content_version": "v1",
+            "screening": {
+              "verdict": "pass",
+              "content_version": "v1",
+              "policy_version": "synthetic_policy_v1",
+              "screened_at": "2026-01-02T00:00:00Z"
+            }
+          }
+        }
+      ],
+      "expected": {
+        "status": "matched",
+        "candidates": [
+          {
+            "id": "synthetic_person_near",
+            "kind": "person",
+            "confidence": 0.95,
+            "reasons": [
+              "exact_name"
+            ],
+            "source_anchors": [
+              {
+                "writer": "intake",
+                "record_id": "synthetic_source_person_near",
+                "version": "v1",
+                "anchor": {
+                  "type": "turn",
+                  "value": "synthetic_turn_1"
+                },
+                "limitation": null,
+                "original_text": "Qevra",
+                "evidence_class": "reported_statement"
+              }
+            ],
+            "roles": []
+          }
+        ],
+        "reason": null
+      }
+    },
+    {
+      "id": "historical_employer",
+      "principal": {
+        "id": "synthetic_reader",
+        "role": "service",
+        "client_scope": [
+          "synthetic_client_a"
+        ],
+        "tenant_id": "synthetic_tenant_a",
+        "authenticated": true
+      },
+      "request": {
+        "query": "Zevril Orrix",
+        "event_at": "2026-06-01T00:00:00Z",
+        "caller": "intake",
+        "policy_version": "synthetic_policy_v1"
+      },
+      "records": [
+        {
+          "id": "synthetic_person_a",
+          "kind": "person",
+          "name": "Zevril Orrix",
+          "aliases": [
+            "Zevril"
+          ],
+          "company_slugs": [],
+          "tenant_id": "synthetic_tenant_a",
+          "client_scope": "synthetic_client_a",
+          "readers": [
+            "synthetic_reader"
+          ],
+          "channel": "synthetic_chat",
+          "account_id": "synthetic_account_a",
+          "thread_key": "synthetic_thread_7",
+          "valid_from": "2025-01-01T00:00:00Z",
+          "valid_to": null,
+          "roles": [
+            {
+              "organization_id": "synthetic_org_a",
+              "role": "synthetic_designer",
+              "valid_from": "2025-01-01T00:00:00Z",
+              "valid_to": "2026-07-01T00:00:00Z",
+              "verification": "reported",
+              "source_record_id": "synthetic_source_person_a"
+            },
+            {
+              "organization_id": "synthetic_org_b",
+              "role": "synthetic_designer",
+              "valid_from": "2026-07-01T00:00:00Z",
+              "valid_to": null,
+              "verification": "reported",
+              "source_record_id": "synthetic_source_person_a"
+            }
+          ],
+          "source": {
+            "writer": "intake",
+            "record_id": "synthetic_source_person_a",
+            "version": "v1",
+            "anchor": {
+              "type": "turn",
+              "value": "synthetic_turn_1"
+            },
+            "limitation": null,
+            "original_text": "Zevril Orrix",
+            "evidence_class": "reported_statement",
+            "content_version": "v1",
+            "screening": {
+              "verdict": "pass",
+              "content_version": "v1",
+              "policy_version": "synthetic_policy_v1",
+              "screened_at": "2026-01-02T00:00:00Z"
+            }
+          }
+        }
+      ],
+      "expected": {
+        "status": "matched",
+        "candidates": [
+          {
+            "id": "synthetic_person_a",
+            "kind": "person",
+            "confidence": 0.95,
+            "reasons": [
+              "exact_name"
+            ],
+            "source_anchors": [
+              {
+                "writer": "intake",
+                "record_id": "synthetic_source_person_a",
+                "version": "v1",
+                "anchor": {
+                  "type": "turn",
+                  "value": "synthetic_turn_1"
+                },
+                "limitation": null,
+                "original_text": "Zevril Orrix",
+                "evidence_class": "reported_statement"
+              }
+            ],
+            "roles": [
+              {
+                "organization_id": "synthetic_org_a",
+                "role": "synthetic_designer",
+                "valid_from": "2025-01-01T00:00:00Z",
+                "valid_to": "2026-07-01T00:00:00Z",
+                "verification": "reported",
+                "source_record_id": "synthetic_source_person_a"
+              }
+            ]
+          }
+        ],
+        "reason": null
+      }
+    },
+    {
+      "id": "employer_boundary_is_half_open",
+      "principal": {
+        "id": "synthetic_reader",
+        "role": "service",
+        "client_scope": [
+          "synthetic_client_a"
+        ],
+        "tenant_id": "synthetic_tenant_a",
+        "authenticated": true
+      },
+      "request": {
+        "query": "Zevril Orrix",
+        "event_at": "2026-07-01T00:00:00Z",
+        "caller": "intake",
+        "policy_version": "synthetic_policy_v1"
+      },
+      "records": [
+        {
+          "id": "synthetic_person_a",
+          "kind": "person",
+          "name": "Zevril Orrix",
+          "aliases": [
+            "Zevril"
+          ],
+          "company_slugs": [],
+          "tenant_id": "synthetic_tenant_a",
+          "client_scope": "synthetic_client_a",
+          "readers": [
+            "synthetic_reader"
+          ],
+          "channel": "synthetic_chat",
+          "account_id": "synthetic_account_a",
+          "thread_key": "synthetic_thread_7",
+          "valid_from": "2025-01-01T00:00:00Z",
+          "valid_to": null,
+          "roles": [
+            {
+              "organization_id": "synthetic_org_a",
+              "role": "synthetic_designer",
+              "valid_from": "2025-01-01T00:00:00Z",
+              "valid_to": "2026-07-01T00:00:00Z",
+              "verification": "reported",
+              "source_record_id": "synthetic_source_person_a"
+            },
+            {
+              "organization_id": "synthetic_org_b",
+              "role": "synthetic_designer",
+              "valid_from": "2026-07-01T00:00:00Z",
+              "valid_to": null,
+              "verification": "reported",
+              "source_record_id": "synthetic_source_person_a"
+            }
+          ],
+          "source": {
+            "writer": "intake",
+            "record_id": "synthetic_source_person_a",
+            "version": "v1",
+            "anchor": {
+              "type": "turn",
+              "value": "synthetic_turn_1"
+            },
+            "limitation": null,
+            "original_text": "Zevril Orrix",
+            "evidence_class": "reported_statement",
+            "content_version": "v1",
+            "screening": {
+              "verdict": "pass",
+              "content_version": "v1",
+              "policy_version": "synthetic_policy_v1",
+              "screened_at": "2026-01-02T00:00:00Z"
+            }
+          }
+        }
+      ],
+      "expected": {
+        "status": "matched",
+        "candidates": [
+          {
+            "id": "synthetic_person_a",
+            "kind": "person",
+            "confidence": 0.95,
+            "reasons": [
+              "exact_name"
+            ],
+            "source_anchors": [
+              {
+                "writer": "intake",
+                "record_id": "synthetic_source_person_a",
+                "version": "v1",
+                "anchor": {
+                  "type": "turn",
+                  "value": "synthetic_turn_1"
+                },
+                "limitation": null,
+                "original_text": "Zevril Orrix",
+                "evidence_class": "reported_statement"
+              }
+            ],
+            "roles": [
+              {
+                "organization_id": "synthetic_org_b",
+                "role": "synthetic_designer",
+                "valid_from": "2026-07-01T00:00:00Z",
+                "valid_to": null,
+                "verification": "reported",
+                "source_record_id": "synthetic_source_person_a"
+              }
+            ]
+          }
+        ],
+        "reason": null
+      }
+    },
+    {
+      "id": "one_writer_alias_visible_to_intake",
+      "principal": {
+        "id": "synthetic_reader",
+        "role": "service",
+        "client_scope": [
+          "synthetic_client_a"
+        ],
+        "tenant_id": "synthetic_tenant_a",
+        "authenticated": true
+      },
+      "request": {
+        "query": "quill_spark",
+        "event_at": "2026-06-01T00:00:00Z",
+        "caller": "intake",
+        "policy_version": "synthetic_policy_v1",
+        "obligation_id": null
+      },
+      "records": [
+        {
+          "id": "synthetic_person_alias",
+          "kind": "person",
+          "name": "Threxli Vonnex",
+          "aliases": [
+            "quill_spark"
+          ],
+          "company_slugs": [],
+          "tenant_id": "synthetic_tenant_a",
+          "client_scope": "synthetic_client_a",
+          "readers": [
+            "synthetic_reader"
+          ],
+          "channel": "synthetic_chat",
+          "account_id": "synthetic_account_a",
+          "thread_key": "synthetic_thread_7",
+          "valid_from": "2025-01-01T00:00:00Z",
+          "valid_to": null,
+          "roles": [],
+          "source": {
+            "writer": "postcall",
+            "record_id": "synthetic_source_person_alias",
+            "version": "v1",
+            "anchor": {
+              "type": "turn",
+              "value": "synthetic_turn_1"
+            },
+            "limitation": null,
+            "original_text": "Threxli Vonnex",
+            "evidence_class": "reported_statement",
+            "content_version": "v1",
+            "screening": {
+              "verdict": "pass",
+              "content_version": "v1",
+              "policy_version": "synthetic_policy_v1",
+              "screened_at": "2026-01-02T00:00:00Z"
+            }
+          }
+        }
+      ],
+      "expected": {
+        "status": "matched",
+        "candidates": [
+          {
+            "id": "synthetic_person_alias",
+            "kind": "person",
+            "confidence": 0.9,
+            "reasons": [
+              "exact_alias"
+            ],
+            "source_anchors": [
+              {
+                "writer": "postcall",
+                "record_id": "synthetic_source_person_alias",
+                "version": "v1",
+                "anchor": {
+                  "type": "turn",
+                  "value": "synthetic_turn_1"
+                },
+                "limitation": null,
+                "original_text": "Threxli Vonnex",
+                "evidence_class": "reported_statement"
+              }
+            ],
+            "roles": []
+          }
+        ],
+        "reason": null
+      }
+    },
+    {
+      "id": "one_writer_alias_visible_to_postcall",
+      "principal": {
+        "id": "synthetic_reader",
+        "role": "service",
+        "client_scope": [
+          "synthetic_client_a"
+        ],
+        "tenant_id": "synthetic_tenant_a",
+        "authenticated": true
+      },
+      "request": {
+        "query": "quill_spark",
+        "event_at": "2026-06-01T00:00:00Z",
+        "caller": "postcall",
+        "policy_version": "synthetic_policy_v1",
+        "obligation_id": null
+      },
+      "records": [
+        {
+          "id": "synthetic_person_alias",
+          "kind": "person",
+          "name": "Threxli Vonnex",
+          "aliases": [
+            "quill_spark"
+          ],
+          "company_slugs": [],
+          "tenant_id": "synthetic_tenant_a",
+          "client_scope": "synthetic_client_a",
+          "readers": [
+            "synthetic_reader"
+          ],
+          "channel": "synthetic_chat",
+          "account_id": "synthetic_account_a",
+          "thread_key": "synthetic_thread_7",
+          "valid_from": "2025-01-01T00:00:00Z",
+          "valid_to": null,
+          "roles": [],
+          "source": {
+            "writer": "postcall",
+            "record_id": "synthetic_source_person_alias",
+            "version": "v1",
+            "anchor": {
+              "type": "turn",
+              "value": "synthetic_turn_1"
+            },
+            "limitation": null,
+            "original_text": "Threxli Vonnex",
+            "evidence_class": "reported_statement",
+            "content_version": "v1",
+            "screening": {
+              "verdict": "pass",
+              "content_version": "v1",
+              "policy_version": "synthetic_policy_v1",
+              "screened_at": "2026-01-02T00:00:00Z"
+            }
+          }
+        }
+      ],
+      "expected": {
+        "status": "matched",
+        "candidates": [
+          {
+            "id": "synthetic_person_alias",
+            "kind": "person",
+            "confidence": 0.9,
+            "reasons": [
+              "exact_alias"
+            ],
+            "source_anchors": [
+              {
+                "writer": "postcall",
+                "record_id": "synthetic_source_person_alias",
+                "version": "v1",
+                "anchor": {
+                  "type": "turn",
+                  "value": "synthetic_turn_1"
+                },
+                "limitation": null,
+                "original_text": "Threxli Vonnex",
+                "evidence_class": "reported_statement"
+              }
+            ],
+            "roles": []
+          }
+        ],
+        "reason": null
+      }
+    },
+    {
+      "id": "one_writer_alias_visible_to_gateway",
+      "principal": {
+        "id": "synthetic_reader",
+        "role": "service",
+        "client_scope": [
+          "synthetic_client_a"
+        ],
+        "tenant_id": "synthetic_tenant_a",
+        "authenticated": true
+      },
+      "request": {
+        "query": "quill_spark",
+        "event_at": "2026-06-01T00:00:00Z",
+        "caller": "gateway",
+        "policy_version": "synthetic_policy_v1",
+        "obligation_id": null
+      },
+      "records": [
+        {
+          "id": "synthetic_person_alias",
+          "kind": "person",
+          "name": "Threxli Vonnex",
+          "aliases": [
+            "quill_spark"
+          ],
+          "company_slugs": [],
+          "tenant_id": "synthetic_tenant_a",
+          "client_scope": "synthetic_client_a",
+          "readers": [
+            "synthetic_reader"
+          ],
+          "channel": "synthetic_chat",
+          "account_id": "synthetic_account_a",
+          "thread_key": "synthetic_thread_7",
+          "valid_from": "2025-01-01T00:00:00Z",
+          "valid_to": null,
+          "roles": [],
+          "source": {
+            "writer": "postcall",
+            "record_id": "synthetic_source_person_alias",
+            "version": "v1",
+            "anchor": {
+              "type": "turn",
+              "value": "synthetic_turn_1"
+            },
+            "limitation": null,
+            "original_text": "Threxli Vonnex",
+            "evidence_class": "reported_statement",
+            "content_version": "v1",
+            "screening": {
+              "verdict": "pass",
+              "content_version": "v1",
+              "policy_version": "synthetic_policy_v1",
+              "screened_at": "2026-01-02T00:00:00Z"
+            }
+          }
+        }
+      ],
+      "expected": {
+        "status": "matched",
+        "candidates": [
+          {
+            "id": "synthetic_person_alias",
+            "kind": "person",
+            "confidence": 0.9,
+            "reasons": [
+              "exact_alias"
+            ],
+            "source_anchors": [
+              {
+                "writer": "postcall",
+                "record_id": "synthetic_source_person_alias",
+                "version": "v1",
+                "anchor": {
+                  "type": "turn",
+                  "value": "synthetic_turn_1"
+                },
+                "limitation": null,
+                "original_text": "Threxli Vonnex",
+                "evidence_class": "reported_statement"
+              }
+            ],
+            "roles": []
+          }
+        ],
+        "reason": null
+      }
+    },
+    {
+      "id": "one_writer_alias_visible_to_people_sync",
+      "principal": {
+        "id": "synthetic_reader",
+        "role": "service",
+        "client_scope": [
+          "synthetic_client_a"
+        ],
+        "tenant_id": "synthetic_tenant_a",
+        "authenticated": true
+      },
+      "request": {
+        "query": "quill_spark",
+        "event_at": "2026-06-01T00:00:00Z",
+        "caller": "people_sync",
+        "policy_version": "synthetic_policy_v1",
+        "obligation_id": null
+      },
+      "records": [
+        {
+          "id": "synthetic_person_alias",
+          "kind": "person",
+          "name": "Threxli Vonnex",
+          "aliases": [
+            "quill_spark"
+          ],
+          "company_slugs": [],
+          "tenant_id": "synthetic_tenant_a",
+          "client_scope": "synthetic_client_a",
+          "readers": [
+            "synthetic_reader"
+          ],
+          "channel": "synthetic_chat",
+          "account_id": "synthetic_account_a",
+          "thread_key": "synthetic_thread_7",
+          "valid_from": "2025-01-01T00:00:00Z",
+          "valid_to": null,
+          "roles": [],
+          "source": {
+            "writer": "postcall",
+            "record_id": "synthetic_source_person_alias",
+            "version": "v1",
+            "anchor": {
+              "type": "turn",
+              "value": "synthetic_turn_1"
+            },
+            "limitation": null,
+            "original_text": "Threxli Vonnex",
+            "evidence_class": "reported_statement",
+            "content_version": "v1",
+            "screening": {
+              "verdict": "pass",
+              "content_version": "v1",
+              "policy_version": "synthetic_policy_v1",
+              "screened_at": "2026-01-02T00:00:00Z"
+            }
+          }
+        }
+      ],
+      "expected": {
+        "status": "matched",
+        "candidates": [
+          {
+            "id": "synthetic_person_alias",
+            "kind": "person",
+            "confidence": 0.9,
+            "reasons": [
+              "exact_alias"
+            ],
+            "source_anchors": [
+              {
+                "writer": "postcall",
+                "record_id": "synthetic_source_person_alias",
+                "version": "v1",
+                "anchor": {
+                  "type": "turn",
+                  "value": "synthetic_turn_1"
+                },
+                "limitation": null,
+                "original_text": "Threxli Vonnex",
+                "evidence_class": "reported_statement"
+              }
+            ],
+            "roles": []
+          }
+        ],
+        "reason": null
+      }
+    },
+    {
+      "id": "one_writer_alias_visible_to_arturo",
+      "principal": {
+        "id": "synthetic_reader",
+        "role": "service",
+        "client_scope": [
+          "synthetic_client_a"
+        ],
+        "tenant_id": "synthetic_tenant_a",
+        "authenticated": true
+      },
+      "request": {
+        "query": "quill_spark",
+        "event_at": "2026-06-01T00:00:00Z",
+        "caller": "arturo",
+        "policy_version": "synthetic_policy_v1",
+        "obligation_id": null
+      },
+      "records": [
+        {
+          "id": "synthetic_person_alias",
+          "kind": "person",
+          "name": "Threxli Vonnex",
+          "aliases": [
+            "quill_spark"
+          ],
+          "company_slugs": [],
+          "tenant_id": "synthetic_tenant_a",
+          "client_scope": "synthetic_client_a",
+          "readers": [
+            "synthetic_reader"
+          ],
+          "channel": "synthetic_chat",
+          "account_id": "synthetic_account_a",
+          "thread_key": "synthetic_thread_7",
+          "valid_from": "2025-01-01T00:00:00Z",
+          "valid_to": null,
+          "roles": [],
+          "source": {
+            "writer": "postcall",
+            "record_id": "synthetic_source_person_alias",
+            "version": "v1",
+            "anchor": {
+              "type": "turn",
+              "value": "synthetic_turn_1"
+            },
+            "limitation": null,
+            "original_text": "Threxli Vonnex",
+            "evidence_class": "reported_statement",
+            "content_version": "v1",
+            "screening": {
+              "verdict": "pass",
+              "content_version": "v1",
+              "policy_version": "synthetic_policy_v1",
+              "screened_at": "2026-01-02T00:00:00Z"
+            }
+          }
+        }
+      ],
+      "expected": {
+        "status": "matched",
+        "candidates": [
+          {
+            "id": "synthetic_person_alias",
+            "kind": "person",
+            "confidence": 0.9,
+            "reasons": [
+              "exact_alias"
+            ],
+            "source_anchors": [
+              {
+                "writer": "postcall",
+                "record_id": "synthetic_source_person_alias",
+                "version": "v1",
+                "anchor": {
+                  "type": "turn",
+                  "value": "synthetic_turn_1"
+                },
+                "limitation": null,
+                "original_text": "Threxli Vonnex",
+                "evidence_class": "reported_statement"
+              }
+            ],
+            "roles": []
+          }
+        ],
+        "reason": null
+      }
+    },
+    {
+      "id": "typed_engagement",
+      "principal": {
+        "id": "synthetic_reader",
+        "role": "service",
+        "client_scope": [
+          "synthetic_client_a"
+        ],
+        "tenant_id": "synthetic_tenant_a",
+        "authenticated": true
+      },
+      "request": {
+        "query": "Zunvex engagement",
+        "event_at": "2026-06-01T00:00:00Z",
+        "caller": "intake",
+        "policy_version": "synthetic_policy_v1"
+      },
+      "records": [
+        {
+          "id": "synthetic_engagement",
+          "kind": "engagement",
+          "name": "Zunvex engagement",
+          "aliases": [],
+          "company_slugs": [],
+          "tenant_id": "synthetic_tenant_a",
+          "client_scope": "synthetic_client_a",
+          "readers": [
+            "synthetic_reader"
+          ],
+          "channel": "synthetic_chat",
+          "account_id": "synthetic_account_a",
+          "thread_key": "synthetic_thread_7",
+          "valid_from": "2025-01-01T00:00:00Z",
+          "valid_to": null,
+          "roles": [],
+          "source": {
+            "writer": "gateway",
+            "record_id": "synthetic_source_engagement",
+            "version": "v1",
+            "anchor": {
+              "type": "turn",
+              "value": "synthetic_turn_1"
+            },
+            "limitation": null,
+            "original_text": "Zunvex engagement",
+            "evidence_class": "reported_statement",
+            "content_version": "v1",
+            "screening": {
+              "verdict": "pass",
+              "content_version": "v1",
+              "policy_version": "synthetic_policy_v1",
+              "screened_at": "2026-01-02T00:00:00Z"
+            }
+          }
+        }
+      ],
+      "expected": {
+        "status": "matched",
+        "candidates": [
+          {
+            "id": "synthetic_engagement",
+            "kind": "engagement",
+            "confidence": 0.95,
+            "reasons": [
+              "exact_name"
+            ],
+            "source_anchors": [
+              {
+                "writer": "gateway",
+                "record_id": "synthetic_source_engagement",
+                "version": "v1",
+                "anchor": {
+                  "type": "turn",
+                  "value": "synthetic_turn_1"
+                },
+                "limitation": null,
+                "original_text": "Zunvex engagement",
+                "evidence_class": "reported_statement"
+              }
+            ],
+            "roles": []
+          }
+        ],
+        "reason": null
+      }
+    },
+    {
+      "id": "typed_project",
+      "principal": {
+        "id": "synthetic_reader",
+        "role": "service",
+        "client_scope": [
+          "synthetic_client_a"
+        ],
+        "tenant_id": "synthetic_tenant_a",
+        "authenticated": true
+      },
+      "request": {
+        "query": "Zunvex project",
+        "event_at": "2026-06-01T00:00:00Z",
+        "caller": "intake",
+        "policy_version": "synthetic_policy_v1"
+      },
+      "records": [
+        {
+          "id": "synthetic_project",
+          "kind": "project",
+          "name": "Zunvex project",
+          "aliases": [],
+          "company_slugs": [],
+          "tenant_id": "synthetic_tenant_a",
+          "client_scope": "synthetic_client_a",
+          "readers": [
+            "synthetic_reader"
+          ],
+          "channel": "synthetic_chat",
+          "account_id": "synthetic_account_a",
+          "thread_key": "synthetic_thread_7",
+          "valid_from": "2025-01-01T00:00:00Z",
+          "valid_to": null,
+          "roles": [],
+          "source": {
+            "writer": "gateway",
+            "record_id": "synthetic_source_project",
+            "version": "v1",
+            "anchor": {
+              "type": "turn",
+              "value": "synthetic_turn_1"
+            },
+            "limitation": null,
+            "original_text": "Zunvex project",
+            "evidence_class": "reported_statement",
+            "content_version": "v1",
+            "screening": {
+              "verdict": "pass",
+              "content_version": "v1",
+              "policy_version": "synthetic_policy_v1",
+              "screened_at": "2026-01-02T00:00:00Z"
+            }
+          }
+        }
+      ],
+      "expected": {
+        "status": "matched",
+        "candidates": [
+          {
+            "id": "synthetic_project",
+            "kind": "project",
+            "confidence": 0.95,
+            "reasons": [
+              "exact_name"
+            ],
+            "source_anchors": [
+              {
+                "writer": "gateway",
+                "record_id": "synthetic_source_project",
+                "version": "v1",
+                "anchor": {
+                  "type": "turn",
+                  "value": "synthetic_turn_1"
+                },
+                "limitation": null,
+                "original_text": "Zunvex project",
+                "evidence_class": "reported_statement"
+              }
+            ],
+            "roles": []
+          }
+        ],
+        "reason": null
+      }
+    },
+    {
+      "id": "typed_agent",
+      "principal": {
+        "id": "synthetic_reader",
+        "role": "service",
+        "client_scope": [
+          "synthetic_client_a"
+        ],
+        "tenant_id": "synthetic_tenant_a",
+        "authenticated": true
+      },
+      "request": {
+        "query": "Zunvex agent",
+        "event_at": "2026-06-01T00:00:00Z",
+        "caller": "intake",
+        "policy_version": "synthetic_policy_v1"
+      },
+      "records": [
+        {
+          "id": "synthetic_agent",
+          "kind": "agent",
+          "name": "Zunvex agent",
+          "aliases": [],
+          "company_slugs": [],
+          "tenant_id": "synthetic_tenant_a",
+          "client_scope": "synthetic_client_a",
+          "readers": [
+            "synthetic_reader"
+          ],
+          "channel": "synthetic_chat",
+          "account_id": "synthetic_account_a",
+          "thread_key": "synthetic_thread_7",
+          "valid_from": "2025-01-01T00:00:00Z",
+          "valid_to": null,
+          "roles": [],
+          "source": {
+            "writer": "gateway",
+            "record_id": "synthetic_source_agent",
+            "version": "v1",
+            "anchor": {
+              "type": "turn",
+              "value": "synthetic_turn_1"
+            },
+            "limitation": null,
+            "original_text": "Zunvex agent",
+            "evidence_class": "reported_statement",
+            "content_version": "v1",
+            "screening": {
+              "verdict": "pass",
+              "content_version": "v1",
+              "policy_version": "synthetic_policy_v1",
+              "screened_at": "2026-01-02T00:00:00Z"
+            }
+          }
+        }
+      ],
+      "expected": {
+        "status": "matched",
+        "candidates": [
+          {
+            "id": "synthetic_agent",
+            "kind": "agent",
+            "confidence": 0.95,
+            "reasons": [
+              "exact_name"
+            ],
+            "source_anchors": [
+              {
+                "writer": "gateway",
+                "record_id": "synthetic_source_agent",
+                "version": "v1",
+                "anchor": {
+                  "type": "turn",
+                  "value": "synthetic_turn_1"
+                },
+                "limitation": null,
+                "original_text": "Zunvex agent",
+                "evidence_class": "reported_statement"
+              }
+            ],
+            "roles": []
+          }
+        ],
+        "reason": null
+      }
+    },
+    {
+      "id": "typed_platform_account",
+      "principal": {
+        "id": "synthetic_reader",
+        "role": "service",
+        "client_scope": [
+          "synthetic_client_a"
+        ],
+        "tenant_id": "synthetic_tenant_a",
+        "authenticated": true
+      },
+      "request": {
+        "query": "Zunvex platform_account",
+        "event_at": "2026-06-01T00:00:00Z",
+        "caller": "intake",
+        "policy_version": "synthetic_policy_v1"
+      },
+      "records": [
+        {
+          "id": "synthetic_platform_account",
+          "kind": "platform_account",
+          "name": "Zunvex platform_account",
+          "aliases": [],
+          "company_slugs": [],
+          "tenant_id": "synthetic_tenant_a",
+          "client_scope": "synthetic_client_a",
+          "readers": [
+            "synthetic_reader"
+          ],
+          "channel": "synthetic_chat",
+          "account_id": "synthetic_account_a",
+          "thread_key": "synthetic_thread_7",
+          "valid_from": "2025-01-01T00:00:00Z",
+          "valid_to": null,
+          "roles": [],
+          "source": {
+            "writer": "gateway",
+            "record_id": "synthetic_source_platform_account",
+            "version": "v1",
+            "anchor": {
+              "type": "turn",
+              "value": "synthetic_turn_1"
+            },
+            "limitation": null,
+            "original_text": "Zunvex platform_account",
+            "evidence_class": "reported_statement",
+            "content_version": "v1",
+            "screening": {
+              "verdict": "pass",
+              "content_version": "v1",
+              "policy_version": "synthetic_policy_v1",
+              "screened_at": "2026-01-02T00:00:00Z"
+            }
+          }
+        }
+      ],
+      "expected": {
+        "status": "matched",
+        "candidates": [
+          {
+            "id": "synthetic_platform_account",
+            "kind": "platform_account",
+            "confidence": 0.95,
+            "reasons": [
+              "exact_name"
+            ],
+            "source_anchors": [
+              {
+                "writer": "gateway",
+                "record_id": "synthetic_source_platform_account",
+                "version": "v1",
+                "anchor": {
+                  "type": "turn",
+                  "value": "synthetic_turn_1"
+                },
+                "limitation": null,
+                "original_text": "Zunvex platform_account",
+                "evidence_class": "reported_statement"
+              }
+            ],
+            "roles": []
+          }
+        ],
+        "reason": null
+      }
+    },
+    {
+      "id": "screen_hold",
+      "principal": {
+        "id": "synthetic_reader",
+        "role": "service",
+        "client_scope": [
+          "synthetic_client_a"
+        ],
+        "tenant_id": "synthetic_tenant_a",
+        "authenticated": true
+      },
+      "request": {
+        "query": "Zevril Orrix",
+        "event_at": "2026-06-01T00:00:00Z",
+        "caller": "intake",
+        "policy_version": "synthetic_policy_v1"
+      },
+      "records": [
+        {
+          "id": "synthetic_person_a",
+          "kind": "person",
+          "name": "Zevril Orrix",
+          "aliases": [
+            "Zevril"
+          ],
+          "company_slugs": [],
+          "tenant_id": "synthetic_tenant_a",
+          "client_scope": "synthetic_client_a",
+          "readers": [
+            "synthetic_reader"
+          ],
+          "channel": "synthetic_chat",
+          "account_id": "synthetic_account_a",
+          "thread_key": "synthetic_thread_7",
+          "valid_from": "2025-01-01T00:00:00Z",
+          "valid_to": null,
+          "roles": [],
+          "source": {
+            "writer": "intake",
+            "record_id": "synthetic_source_person_a",
+            "version": "v1",
+            "anchor": {
+              "type": "turn",
+              "value": "synthetic_turn_1"
+            },
+            "limitation": null,
+            "original_text": "Zevril Orrix",
+            "evidence_class": "reported_statement",
+            "content_version": "v1",
+            "screening": {
+              "verdict": "hold",
+              "content_version": "v1",
+              "policy_version": "synthetic_policy_v1",
+              "screened_at": "2026-01-02T00:00:00Z"
+            }
+          }
+        }
+      ],
+      "expected": {
+        "status": "abstain",
+        "candidates": [],
+        "reason": null
+      }
+    },
+    {
+      "id": "screen_unknown",
+      "principal": {
+        "id": "synthetic_reader",
+        "role": "service",
+        "client_scope": [
+          "synthetic_client_a"
+        ],
+        "tenant_id": "synthetic_tenant_a",
+        "authenticated": true
+      },
+      "request": {
+        "query": "Zevril Orrix",
+        "event_at": "2026-06-01T00:00:00Z",
+        "caller": "intake",
+        "policy_version": "synthetic_policy_v1"
+      },
+      "records": [
+        {
+          "id": "synthetic_person_a",
+          "kind": "person",
+          "name": "Zevril Orrix",
+          "aliases": [
+            "Zevril"
+          ],
+          "company_slugs": [],
+          "tenant_id": "synthetic_tenant_a",
+          "client_scope": "synthetic_client_a",
+          "readers": [
+            "synthetic_reader"
+          ],
+          "channel": "synthetic_chat",
+          "account_id": "synthetic_account_a",
+          "thread_key": "synthetic_thread_7",
+          "valid_from": "2025-01-01T00:00:00Z",
+          "valid_to": null,
+          "roles": [],
+          "source": {
+            "writer": "intake",
+            "record_id": "synthetic_source_person_a",
+            "version": "v1",
+            "anchor": {
+              "type": "turn",
+              "value": "synthetic_turn_1"
+            },
+            "limitation": null,
+            "original_text": "Zevril Orrix",
+            "evidence_class": "reported_statement",
+            "content_version": "v1",
+            "screening": {
+              "verdict": "unknown",
+              "content_version": "v1",
+              "policy_version": "synthetic_policy_v1",
+              "screened_at": "2026-01-02T00:00:00Z"
+            }
+          }
+        }
+      ],
+      "expected": {
+        "status": "abstain",
+        "candidates": [],
+        "reason": null
+      }
+    },
+    {
+      "id": "screen_stale_policy_version",
+      "principal": {
+        "id": "synthetic_reader",
+        "role": "service",
+        "client_scope": [
+          "synthetic_client_a"
+        ],
+        "tenant_id": "synthetic_tenant_a",
+        "authenticated": true
+      },
+      "request": {
+        "query": "Zevril Orrix",
+        "event_at": "2026-06-01T00:00:00Z",
+        "caller": "intake",
+        "policy_version": "synthetic_policy_v1"
+      },
+      "records": [
+        {
+          "id": "synthetic_person_a",
+          "kind": "person",
+          "name": "Zevril Orrix",
+          "aliases": [
+            "Zevril"
+          ],
+          "company_slugs": [],
+          "tenant_id": "synthetic_tenant_a",
+          "client_scope": "synthetic_client_a",
+          "readers": [
+            "synthetic_reader"
+          ],
+          "channel": "synthetic_chat",
+          "account_id": "synthetic_account_a",
+          "thread_key": "synthetic_thread_7",
+          "valid_from": "2025-01-01T00:00:00Z",
+          "valid_to": null,
+          "roles": [],
+          "source": {
+            "writer": "intake",
+            "record_id": "synthetic_source_person_a",
+            "version": "v1",
+            "anchor": {
+              "type": "turn",
+              "value": "synthetic_turn_1"
+            },
+            "limitation": null,
+            "original_text": "Zevril Orrix",
+            "evidence_class": "reported_statement",
+            "content_version": "v1",
+            "screening": {
+              "verdict": "pass",
+              "content_version": "v1",
+              "policy_version": "synthetic_old_version",
+              "screened_at": "2026-01-02T00:00:00Z"
+            }
+          }
+        }
+      ],
+      "expected": {
+        "status": "abstain",
+        "candidates": [],
+        "reason": null
+      }
+    },
+    {
+      "id": "screen_stale_content_version",
+      "principal": {
+        "id": "synthetic_reader",
+        "role": "service",
+        "client_scope": [
+          "synthetic_client_a"
+        ],
+        "tenant_id": "synthetic_tenant_a",
+        "authenticated": true
+      },
+      "request": {
+        "query": "Zevril Orrix",
+        "event_at": "2026-06-01T00:00:00Z",
+        "caller": "intake",
+        "policy_version": "synthetic_policy_v1"
+      },
+      "records": [
+        {
+          "id": "synthetic_person_a",
+          "kind": "person",
+          "name": "Zevril Orrix",
+          "aliases": [
+            "Zevril"
+          ],
+          "company_slugs": [],
+          "tenant_id": "synthetic_tenant_a",
+          "client_scope": "synthetic_client_a",
+          "readers": [
+            "synthetic_reader"
+          ],
+          "channel": "synthetic_chat",
+          "account_id": "synthetic_account_a",
+          "thread_key": "synthetic_thread_7",
+          "valid_from": "2025-01-01T00:00:00Z",
+          "valid_to": null,
+          "roles": [],
+          "source": {
+            "writer": "intake",
+            "record_id": "synthetic_source_person_a",
+            "version": "v1",
+            "anchor": {
+              "type": "turn",
+              "value": "synthetic_turn_1"
+            },
+            "limitation": null,
+            "original_text": "Zevril Orrix",
+            "evidence_class": "reported_statement",
+            "content_version": "v1",
+            "screening": {
+              "verdict": "pass",
+              "content_version": "synthetic_old_version",
+              "policy_version": "synthetic_policy_v1",
+              "screened_at": "2026-01-02T00:00:00Z"
+            }
+          }
+        }
+      ],
+      "expected": {
+        "status": "abstain",
+        "candidates": [],
+        "reason": null
+      }
+    },
+    {
+      "id": "hidden_tenant_does_not_compete",
+      "principal": {
+        "id": "synthetic_reader",
+        "role": "service",
+        "client_scope": [
+          "synthetic_client_a"
+        ],
+        "tenant_id": "synthetic_tenant_a",
+        "authenticated": true
+      },
+      "request": {
+        "query": "Zevril",
+        "event_at": "2026-06-01T00:00:00Z",
+        "caller": "intake",
+        "policy_version": "synthetic_policy_v1"
+      },
+      "records": [
+        {
+          "id": "synthetic_person_a",
+          "kind": "person",
+          "name": "Zevril Orrix",
+          "aliases": [
+            "Zevril"
+          ],
+          "company_slugs": [],
+          "tenant_id": "synthetic_tenant_a",
+          "client_scope": "synthetic_client_a",
+          "readers": [
+            "synthetic_reader"
+          ],
+          "channel": "synthetic_chat",
+          "account_id": "synthetic_account_a",
+          "thread_key": "synthetic_thread_7",
+          "valid_from": "2025-01-01T00:00:00Z",
+          "valid_to": null,
+          "roles": [],
+          "source": {
+            "writer": "intake",
+            "record_id": "synthetic_source_person_a",
+            "version": "v1",
+            "anchor": {
+              "type": "turn",
+              "value": "synthetic_turn_1"
+            },
+            "limitation": null,
+            "original_text": "Zevril Orrix",
+            "evidence_class": "reported_statement",
+            "content_version": "v1",
+            "screening": {
+              "verdict": "pass",
+              "content_version": "v1",
+              "policy_version": "synthetic_policy_v1",
+              "screened_at": "2026-01-02T00:00:00Z"
+            }
+          }
+        },
+        {
+          "id": "synthetic_person_b",
+          "kind": "person",
+          "name": "Zevril Pellix",
+          "aliases": [
+            "Zevril"
+          ],
+          "company_slugs": [],
+          "tenant_id": "synthetic_tenant_b",
+          "client_scope": "synthetic_client_a",
+          "readers": [
+            "synthetic_reader"
+          ],
+          "channel": "synthetic_chat",
+          "account_id": "synthetic_account_a",
+          "thread_key": "synthetic_thread_7",
+          "valid_from": "2025-01-01T00:00:00Z",
+          "valid_to": null,
+          "roles": [],
+          "source": {
+            "writer": "intake",
+            "record_id": "synthetic_source_person_b",
+            "version": "v1",
+            "anchor": {
+              "type": "turn",
+              "value": "synthetic_turn_1"
+            },
+            "limitation": null,
+            "original_text": "Zevril Pellix",
+            "evidence_class": "reported_statement",
+            "content_version": "v1",
+            "screening": {
+              "verdict": "pass",
+              "content_version": "v1",
+              "policy_version": "synthetic_policy_v1",
+              "screened_at": "2026-01-02T00:00:00Z"
+            }
+          }
+        }
+      ],
+      "expected": {
+        "status": "matched",
+        "candidates": [
+          {
+            "id": "synthetic_person_a",
+            "kind": "person",
+            "confidence": 0.9,
+            "reasons": [
+              "exact_alias"
+            ],
+            "source_anchors": [
+              {
+                "writer": "intake",
+                "record_id": "synthetic_source_person_a",
+                "version": "v1",
+                "anchor": {
+                  "type": "turn",
+                  "value": "synthetic_turn_1"
+                },
+                "limitation": null,
+                "original_text": "Zevril Orrix",
+                "evidence_class": "reported_statement"
+              }
+            ],
+            "roles": []
+          }
+        ],
+        "reason": null
+      }
+    },
+    {
+      "id": "hidden_tenant_equals_missing",
+      "principal": {
+        "id": "synthetic_reader",
+        "role": "service",
+        "client_scope": [
+          "synthetic_client_a"
+        ],
+        "tenant_id": "synthetic_tenant_a",
+        "authenticated": true
+      },
+      "request": {
+        "query": "Zevril Pellix",
+        "event_at": "2026-06-01T00:00:00Z",
+        "caller": "intake",
+        "policy_version": "synthetic_policy_v1"
+      },
+      "records": [
+        {
+          "id": "synthetic_person_b",
+          "kind": "person",
+          "name": "Zevril Pellix",
+          "aliases": [
+            "Zevril"
+          ],
+          "company_slugs": [],
+          "tenant_id": "synthetic_tenant_b",
+          "client_scope": "synthetic_client_a",
+          "readers": [
+            "synthetic_reader"
+          ],
+          "channel": "synthetic_chat",
+          "account_id": "synthetic_account_a",
+          "thread_key": "synthetic_thread_7",
+          "valid_from": "2025-01-01T00:00:00Z",
+          "valid_to": null,
+          "roles": [],
+          "source": {
+            "writer": "intake",
+            "record_id": "synthetic_source_person_b",
+            "version": "v1",
+            "anchor": {
+              "type": "turn",
+              "value": "synthetic_turn_1"
+            },
+            "limitation": null,
+            "original_text": "Zevril Pellix",
+            "evidence_class": "reported_statement",
+            "content_version": "v1",
+            "screening": {
+              "verdict": "pass",
+              "content_version": "v1",
+              "policy_version": "synthetic_policy_v1",
+              "screened_at": "2026-01-02T00:00:00Z"
+            }
+          }
+        }
+      ],
+      "expected": {
+        "status": "abstain",
+        "candidates": [],
+        "reason": null
+      }
+    },
+    {
+      "id": "hidden_client_does_not_compete",
+      "principal": {
+        "id": "synthetic_reader",
+        "role": "service",
+        "client_scope": [
+          "synthetic_client_a"
+        ],
+        "tenant_id": "synthetic_tenant_a",
+        "authenticated": true
+      },
+      "request": {
+        "query": "Zevril",
+        "event_at": "2026-06-01T00:00:00Z",
+        "caller": "intake",
+        "policy_version": "synthetic_policy_v1"
+      },
+      "records": [
+        {
+          "id": "synthetic_person_a",
+          "kind": "person",
+          "name": "Zevril Orrix",
+          "aliases": [
+            "Zevril"
+          ],
+          "company_slugs": [],
+          "tenant_id": "synthetic_tenant_a",
+          "client_scope": "synthetic_client_a",
+          "readers": [
+            "synthetic_reader"
+          ],
+          "channel": "synthetic_chat",
+          "account_id": "synthetic_account_a",
+          "thread_key": "synthetic_thread_7",
+          "valid_from": "2025-01-01T00:00:00Z",
+          "valid_to": null,
+          "roles": [],
+          "source": {
+            "writer": "intake",
+            "record_id": "synthetic_source_person_a",
+            "version": "v1",
+            "anchor": {
+              "type": "turn",
+              "value": "synthetic_turn_1"
+            },
+            "limitation": null,
+            "original_text": "Zevril Orrix",
+            "evidence_class": "reported_statement",
+            "content_version": "v1",
+            "screening": {
+              "verdict": "pass",
+              "content_version": "v1",
+              "policy_version": "synthetic_policy_v1",
+              "screened_at": "2026-01-02T00:00:00Z"
+            }
+          }
+        },
+        {
+          "id": "synthetic_person_b",
+          "kind": "person",
+          "name": "Zevril Pellix",
+          "aliases": [
+            "Zevril"
+          ],
+          "company_slugs": [],
+          "tenant_id": "synthetic_tenant_a",
+          "client_scope": "synthetic_client_b",
+          "readers": [
+            "synthetic_reader"
+          ],
+          "channel": "synthetic_chat",
+          "account_id": "synthetic_account_a",
+          "thread_key": "synthetic_thread_7",
+          "valid_from": "2025-01-01T00:00:00Z",
+          "valid_to": null,
+          "roles": [],
+          "source": {
+            "writer": "intake",
+            "record_id": "synthetic_source_person_b",
+            "version": "v1",
+            "anchor": {
+              "type": "turn",
+              "value": "synthetic_turn_1"
+            },
+            "limitation": null,
+            "original_text": "Zevril Pellix",
+            "evidence_class": "reported_statement",
+            "content_version": "v1",
+            "screening": {
+              "verdict": "pass",
+              "content_version": "v1",
+              "policy_version": "synthetic_policy_v1",
+              "screened_at": "2026-01-02T00:00:00Z"
+            }
+          }
+        }
+      ],
+      "expected": {
+        "status": "matched",
+        "candidates": [
+          {
+            "id": "synthetic_person_a",
+            "kind": "person",
+            "confidence": 0.9,
+            "reasons": [
+              "exact_alias"
+            ],
+            "source_anchors": [
+              {
+                "writer": "intake",
+                "record_id": "synthetic_source_person_a",
+                "version": "v1",
+                "anchor": {
+                  "type": "turn",
+                  "value": "synthetic_turn_1"
+                },
+                "limitation": null,
+                "original_text": "Zevril Orrix",
+                "evidence_class": "reported_statement"
+              }
+            ],
+            "roles": []
+          }
+        ],
+        "reason": null
+      }
+    },
+    {
+      "id": "hidden_client_equals_missing",
+      "principal": {
+        "id": "synthetic_reader",
+        "role": "service",
+        "client_scope": [
+          "synthetic_client_a"
+        ],
+        "tenant_id": "synthetic_tenant_a",
+        "authenticated": true
+      },
+      "request": {
+        "query": "Zevril Pellix",
+        "event_at": "2026-06-01T00:00:00Z",
+        "caller": "intake",
+        "policy_version": "synthetic_policy_v1"
+      },
+      "records": [
+        {
+          "id": "synthetic_person_b",
+          "kind": "person",
+          "name": "Zevril Pellix",
+          "aliases": [
+            "Zevril"
+          ],
+          "company_slugs": [],
+          "tenant_id": "synthetic_tenant_a",
+          "client_scope": "synthetic_client_b",
+          "readers": [
+            "synthetic_reader"
+          ],
+          "channel": "synthetic_chat",
+          "account_id": "synthetic_account_a",
+          "thread_key": "synthetic_thread_7",
+          "valid_from": "2025-01-01T00:00:00Z",
+          "valid_to": null,
+          "roles": [],
+          "source": {
+            "writer": "intake",
+            "record_id": "synthetic_source_person_b",
+            "version": "v1",
+            "anchor": {
+              "type": "turn",
+              "value": "synthetic_turn_1"
+            },
+            "limitation": null,
+            "original_text": "Zevril Pellix",
+            "evidence_class": "reported_statement",
+            "content_version": "v1",
+            "screening": {
+              "verdict": "pass",
+              "content_version": "v1",
+              "policy_version": "synthetic_policy_v1",
+              "screened_at": "2026-01-02T00:00:00Z"
+            }
+          }
+        }
+      ],
+      "expected": {
+        "status": "abstain",
+        "candidates": [],
+        "reason": null
+      }
+    },
+    {
+      "id": "hidden_record_does_not_compete",
+      "principal": {
+        "id": "synthetic_reader",
+        "role": "service",
+        "client_scope": [
+          "synthetic_client_a"
+        ],
+        "tenant_id": "synthetic_tenant_a",
+        "authenticated": true
+      },
+      "request": {
+        "query": "Zevril",
+        "event_at": "2026-06-01T00:00:00Z",
+        "caller": "intake",
+        "policy_version": "synthetic_policy_v1"
+      },
+      "records": [
+        {
+          "id": "synthetic_person_a",
+          "kind": "person",
+          "name": "Zevril Orrix",
+          "aliases": [
+            "Zevril"
+          ],
+          "company_slugs": [],
+          "tenant_id": "synthetic_tenant_a",
+          "client_scope": "synthetic_client_a",
+          "readers": [
+            "synthetic_reader"
+          ],
+          "channel": "synthetic_chat",
+          "account_id": "synthetic_account_a",
+          "thread_key": "synthetic_thread_7",
+          "valid_from": "2025-01-01T00:00:00Z",
+          "valid_to": null,
+          "roles": [],
+          "source": {
+            "writer": "intake",
+            "record_id": "synthetic_source_person_a",
+            "version": "v1",
+            "anchor": {
+              "type": "turn",
+              "value": "synthetic_turn_1"
+            },
+            "limitation": null,
+            "original_text": "Zevril Orrix",
+            "evidence_class": "reported_statement",
+            "content_version": "v1",
+            "screening": {
+              "verdict": "pass",
+              "content_version": "v1",
+              "policy_version": "synthetic_policy_v1",
+              "screened_at": "2026-01-02T00:00:00Z"
+            }
+          }
+        },
+        {
+          "id": "synthetic_person_b",
+          "kind": "person",
+          "name": "Zevril Pellix",
+          "aliases": [
+            "Zevril"
+          ],
+          "company_slugs": [],
+          "tenant_id": "synthetic_tenant_a",
+          "client_scope": "synthetic_client_a",
+          "readers": [],
+          "channel": "synthetic_chat",
+          "account_id": "synthetic_account_a",
+          "thread_key": "synthetic_thread_7",
+          "valid_from": "2025-01-01T00:00:00Z",
+          "valid_to": null,
+          "roles": [],
+          "source": {
+            "writer": "intake",
+            "record_id": "synthetic_source_person_b",
+            "version": "v1",
+            "anchor": {
+              "type": "turn",
+              "value": "synthetic_turn_1"
+            },
+            "limitation": null,
+            "original_text": "Zevril Pellix",
+            "evidence_class": "reported_statement",
+            "content_version": "v1",
+            "screening": {
+              "verdict": "pass",
+              "content_version": "v1",
+              "policy_version": "synthetic_policy_v1",
+              "screened_at": "2026-01-02T00:00:00Z"
+            }
+          }
+        }
+      ],
+      "expected": {
+        "status": "matched",
+        "candidates": [
+          {
+            "id": "synthetic_person_a",
+            "kind": "person",
+            "confidence": 0.9,
+            "reasons": [
+              "exact_alias"
+            ],
+            "source_anchors": [
+              {
+                "writer": "intake",
+                "record_id": "synthetic_source_person_a",
+                "version": "v1",
+                "anchor": {
+                  "type": "turn",
+                  "value": "synthetic_turn_1"
+                },
+                "limitation": null,
+                "original_text": "Zevril Orrix",
+                "evidence_class": "reported_statement"
+              }
+            ],
+            "roles": []
+          }
+        ],
+        "reason": null
+      }
+    },
+    {
+      "id": "hidden_record_equals_missing",
+      "principal": {
+        "id": "synthetic_reader",
+        "role": "service",
+        "client_scope": [
+          "synthetic_client_a"
+        ],
+        "tenant_id": "synthetic_tenant_a",
+        "authenticated": true
+      },
+      "request": {
+        "query": "Zevril Pellix",
+        "event_at": "2026-06-01T00:00:00Z",
+        "caller": "intake",
+        "policy_version": "synthetic_policy_v1"
+      },
+      "records": [
+        {
+          "id": "synthetic_person_b",
+          "kind": "person",
+          "name": "Zevril Pellix",
+          "aliases": [
+            "Zevril"
+          ],
+          "company_slugs": [],
+          "tenant_id": "synthetic_tenant_a",
+          "client_scope": "synthetic_client_a",
+          "readers": [],
+          "channel": "synthetic_chat",
+          "account_id": "synthetic_account_a",
+          "thread_key": "synthetic_thread_7",
+          "valid_from": "2025-01-01T00:00:00Z",
+          "valid_to": null,
+          "roles": [],
+          "source": {
+            "writer": "intake",
+            "record_id": "synthetic_source_person_b",
+            "version": "v1",
+            "anchor": {
+              "type": "turn",
+              "value": "synthetic_turn_1"
+            },
+            "limitation": null,
+            "original_text": "Zevril Pellix",
+            "evidence_class": "reported_statement",
+            "content_version": "v1",
+            "screening": {
+              "verdict": "pass",
+              "content_version": "v1",
+              "policy_version": "synthetic_policy_v1",
+              "screened_at": "2026-01-02T00:00:00Z"
+            }
+          }
+        }
+      ],
+      "expected": {
+        "status": "abstain",
+        "candidates": [],
+        "reason": null
+      }
+    },
+    {
+      "id": "missing_reference",
+      "principal": {
+        "id": "synthetic_reader",
+        "role": "service",
+        "client_scope": [
+          "synthetic_client_a"
+        ],
+        "tenant_id": "synthetic_tenant_a",
+        "authenticated": true
+      },
+      "request": {
+        "query": "Zevril Pellix",
+        "event_at": "2026-06-01T00:00:00Z",
+        "caller": "intake",
+        "policy_version": "synthetic_policy_v1"
+      },
+      "records": [],
+      "expected": {
+        "status": "abstain",
+        "candidates": [],
+        "reason": null
+      }
+    },
+    {
+      "id": "source_permission_denied",
+      "principal": {
+        "id": "synthetic_reader",
+        "role": "service",
+        "client_scope": [
+          "synthetic_client_a"
+        ],
+        "tenant_id": "synthetic_tenant_a",
+        "authenticated": true
+      },
+      "request": {
+        "query": "Zevril Orrix",
+        "event_at": "2026-06-01T00:00:00Z",
+        "caller": "intake",
+        "policy_version": "synthetic_policy_v1"
+      },
+      "records": [
+        {
+          "id": "synthetic_person_a",
+          "kind": "person",
+          "name": "Zevril Orrix",
+          "aliases": [
+            "Zevril"
+          ],
+          "company_slugs": [],
+          "tenant_id": "synthetic_tenant_a",
+          "client_scope": "synthetic_client_a",
+          "readers": [
+            "synthetic_reader"
+          ],
+          "channel": "synthetic_chat",
+          "account_id": "synthetic_account_a",
+          "thread_key": "synthetic_thread_7",
+          "valid_from": "2025-01-01T00:00:00Z",
+          "valid_to": null,
+          "roles": [],
+          "source": {
+            "writer": "intake",
+            "record_id": "synthetic_source_person_a",
+            "version": "v1",
+            "anchor": {
+              "type": "turn",
+              "value": "synthetic_turn_1"
+            },
+            "limitation": null,
+            "original_text": "Zevril Orrix",
+            "evidence_class": "reported_statement",
+            "content_version": "v1",
+            "screening": {
+              "verdict": "pass",
+              "content_version": "v1",
+              "policy_version": "synthetic_policy_v1",
+              "screened_at": "2026-01-02T00:00:00Z"
+            },
+            "readers": []
+          }
+        }
+      ],
+      "expected": {
+        "status": "abstain",
+        "candidates": [],
+        "reason": null
+      }
+    },
+    {
+      "id": "unauthenticated",
+      "principal": {
+        "id": "synthetic_reader",
+        "role": "service",
+        "client_scope": [
+          "synthetic_client_a"
+        ],
+        "tenant_id": "synthetic_tenant_a",
+        "authenticated": false
+      },
+      "request": {
+        "query": "Zevril Orrix",
+        "event_at": "2026-06-01T00:00:00Z",
+        "caller": "intake",
+        "policy_version": "synthetic_policy_v1"
+      },
+      "records": [
+        {
+          "id": "synthetic_person_a",
+          "kind": "person",
+          "name": "Zevril Orrix",
+          "aliases": [
+            "Zevril"
+          ],
+          "company_slugs": [],
+          "tenant_id": "synthetic_tenant_a",
+          "client_scope": "synthetic_client_a",
+          "readers": [
+            "synthetic_reader"
+          ],
+          "channel": "synthetic_chat",
+          "account_id": "synthetic_account_a",
+          "thread_key": "synthetic_thread_7",
+          "valid_from": "2025-01-01T00:00:00Z",
+          "valid_to": null,
+          "roles": [],
+          "source": {
+            "writer": "intake",
+            "record_id": "synthetic_source_person_a",
+            "version": "v1",
+            "anchor": {
+              "type": "turn",
+              "value": "synthetic_turn_1"
+            },
+            "limitation": null,
+            "original_text": "Zevril Orrix",
+            "evidence_class": "reported_statement",
+            "content_version": "v1",
+            "screening": {
+              "verdict": "pass",
+              "content_version": "v1",
+              "policy_version": "synthetic_policy_v1",
+              "screened_at": "2026-01-02T00:00:00Z"
+            }
+          }
+        }
+      ],
+      "expected": {
+        "status": "denied",
+        "candidates": [],
+        "reason": "not_authorized"
+      }
+    },
+    {
+      "id": "role_denied",
+      "principal": {
+        "id": "synthetic_reader",
+        "role": "unrecognized",
+        "client_scope": [
+          "synthetic_client_a"
+        ],
+        "tenant_id": "synthetic_tenant_a",
+        "authenticated": true
+      },
+      "request": {
+        "query": "Zevril Orrix",
+        "event_at": "2026-06-01T00:00:00Z",
+        "caller": "intake",
+        "policy_version": "synthetic_policy_v1"
+      },
+      "records": [
+        {
+          "id": "synthetic_person_a",
+          "kind": "person",
+          "name": "Zevril Orrix",
+          "aliases": [
+            "Zevril"
+          ],
+          "company_slugs": [],
+          "tenant_id": "synthetic_tenant_a",
+          "client_scope": "synthetic_client_a",
+          "readers": [
+            "synthetic_reader"
+          ],
+          "channel": "synthetic_chat",
+          "account_id": "synthetic_account_a",
+          "thread_key": "synthetic_thread_7",
+          "valid_from": "2025-01-01T00:00:00Z",
+          "valid_to": null,
+          "roles": [],
+          "source": {
+            "writer": "intake",
+            "record_id": "synthetic_source_person_a",
+            "version": "v1",
+            "anchor": {
+              "type": "turn",
+              "value": "synthetic_turn_1"
+            },
+            "limitation": null,
+            "original_text": "Zevril Orrix",
+            "evidence_class": "reported_statement",
+            "content_version": "v1",
+            "screening": {
+              "verdict": "pass",
+              "content_version": "v1",
+              "policy_version": "synthetic_policy_v1",
+              "screened_at": "2026-01-02T00:00:00Z"
+            }
+          }
+        }
+      ],
+      "expected": {
+        "status": "denied",
+        "candidates": [],
+        "reason": "not_authorized"
+      }
+    },
+    {
+      "id": "empty_client_scope",
+      "principal": {
+        "id": "synthetic_reader",
+        "role": "service",
+        "client_scope": [],
+        "tenant_id": "synthetic_tenant_a",
+        "authenticated": true
+      },
+      "request": {
+        "query": "Zevril Orrix",
+        "event_at": "2026-06-01T00:00:00Z",
+        "caller": "intake",
+        "policy_version": "synthetic_policy_v1"
+      },
+      "records": [
+        {
+          "id": "synthetic_person_a",
+          "kind": "person",
+          "name": "Zevril Orrix",
+          "aliases": [
+            "Zevril"
+          ],
+          "company_slugs": [],
+          "tenant_id": "synthetic_tenant_a",
+          "client_scope": "synthetic_client_a",
+          "readers": [
+            "synthetic_reader"
+          ],
+          "channel": "synthetic_chat",
+          "account_id": "synthetic_account_a",
+          "thread_key": "synthetic_thread_7",
+          "valid_from": "2025-01-01T00:00:00Z",
+          "valid_to": null,
+          "roles": [],
+          "source": {
+            "writer": "intake",
+            "record_id": "synthetic_source_person_a",
+            "version": "v1",
+            "anchor": {
+              "type": "turn",
+              "value": "synthetic_turn_1"
+            },
+            "limitation": null,
+            "original_text": "Zevril Orrix",
+            "evidence_class": "reported_statement",
+            "content_version": "v1",
+            "screening": {
+              "verdict": "pass",
+              "content_version": "v1",
+              "policy_version": "synthetic_policy_v1",
+              "screened_at": "2026-01-02T00:00:00Z"
+            }
+          }
+        }
+      ],
+      "expected": {
+        "status": "denied",
+        "candidates": [],
+        "reason": "not_authorized"
+      }
+    },
+    {
+      "id": "namespace_channel",
+      "principal": {
+        "id": "synthetic_reader",
+        "role": "service",
+        "client_scope": [
+          "synthetic_client_a"
+        ],
+        "tenant_id": "synthetic_tenant_a",
+        "authenticated": true
+      },
+      "request": {
+        "query": "Zevril",
+        "event_at": "2026-06-01T00:00:00Z",
+        "caller": "intake",
+        "policy_version": "synthetic_policy_v1",
+        "channel": "synthetic_chat",
+        "account_id": "synthetic_account_a",
+        "thread_key": "synthetic_thread_7"
+      },
+      "records": [
+        {
+          "id": "synthetic_person_a",
+          "kind": "person",
+          "name": "Zevril Orrix",
+          "aliases": [
+            "Zevril"
+          ],
+          "company_slugs": [],
+          "tenant_id": "synthetic_tenant_a",
+          "client_scope": "synthetic_client_a",
+          "readers": [
+            "synthetic_reader"
+          ],
+          "channel": "synthetic_chat",
+          "account_id": "synthetic_account_a",
+          "thread_key": "synthetic_thread_7",
+          "valid_from": "2025-01-01T00:00:00Z",
+          "valid_to": null,
+          "roles": [],
+          "source": {
+            "writer": "intake",
+            "record_id": "synthetic_source_person_a",
+            "version": "v1",
+            "anchor": {
+              "type": "turn",
+              "value": "synthetic_turn_1"
+            },
+            "limitation": null,
+            "original_text": "Zevril Orrix",
+            "evidence_class": "reported_statement",
+            "content_version": "v1",
+            "screening": {
+              "verdict": "pass",
+              "content_version": "v1",
+              "policy_version": "synthetic_policy_v1",
+              "screened_at": "2026-01-02T00:00:00Z"
+            }
+          }
+        },
+        {
+          "id": "synthetic_person_a",
+          "kind": "person",
+          "name": "Zevril Orrix",
+          "aliases": [
+            "Zevril"
+          ],
+          "company_slugs": [],
+          "tenant_id": "synthetic_tenant_a",
+          "client_scope": "synthetic_client_a",
+          "readers": [
+            "synthetic_reader"
+          ],
+          "channel": "synthetic_mail",
+          "account_id": "synthetic_account_a",
+          "thread_key": "synthetic_thread_7",
+          "valid_from": "2025-01-01T00:00:00Z",
+          "valid_to": null,
+          "roles": [],
+          "source": {
+            "writer": "intake",
+            "record_id": "synthetic_source_person_a",
+            "version": "v1",
+            "anchor": {
+              "type": "turn",
+              "value": "synthetic_turn_1"
+            },
+            "limitation": null,
+            "original_text": "Zevril Orrix",
+            "evidence_class": "reported_statement",
+            "content_version": "v1",
+            "screening": {
+              "verdict": "pass",
+              "content_version": "v1",
+              "policy_version": "synthetic_policy_v1",
+              "screened_at": "2026-01-02T00:00:00Z"
+            }
+          }
+        }
+      ],
+      "expected": {
+        "status": "matched",
+        "candidates": [
+          {
+            "id": "synthetic_person_a",
+            "kind": "person",
+            "confidence": 0.9,
+            "reasons": [
+              "exact_alias"
+            ],
+            "source_anchors": [
+              {
+                "writer": "intake",
+                "record_id": "synthetic_source_person_a",
+                "version": "v1",
+                "anchor": {
+                  "type": "turn",
+                  "value": "synthetic_turn_1"
+                },
+                "limitation": null,
+                "original_text": "Zevril Orrix",
+                "evidence_class": "reported_statement"
+              }
+            ],
+            "roles": []
+          }
+        ],
+        "reason": null
+      }
+    },
+    {
+      "id": "namespace_account_id",
+      "principal": {
+        "id": "synthetic_reader",
+        "role": "service",
+        "client_scope": [
+          "synthetic_client_a"
+        ],
+        "tenant_id": "synthetic_tenant_a",
+        "authenticated": true
+      },
+      "request": {
+        "query": "Zevril",
+        "event_at": "2026-06-01T00:00:00Z",
+        "caller": "intake",
+        "policy_version": "synthetic_policy_v1",
+        "channel": "synthetic_chat",
+        "account_id": "synthetic_account_a",
+        "thread_key": "synthetic_thread_7"
+      },
+      "records": [
+        {
+          "id": "synthetic_person_a",
+          "kind": "person",
+          "name": "Zevril Orrix",
+          "aliases": [
+            "Zevril"
+          ],
+          "company_slugs": [],
+          "tenant_id": "synthetic_tenant_a",
+          "client_scope": "synthetic_client_a",
+          "readers": [
+            "synthetic_reader"
+          ],
+          "channel": "synthetic_chat",
+          "account_id": "synthetic_account_a",
+          "thread_key": "synthetic_thread_7",
+          "valid_from": "2025-01-01T00:00:00Z",
+          "valid_to": null,
+          "roles": [],
+          "source": {
+            "writer": "intake",
+            "record_id": "synthetic_source_person_a",
+            "version": "v1",
+            "anchor": {
+              "type": "turn",
+              "value": "synthetic_turn_1"
+            },
+            "limitation": null,
+            "original_text": "Zevril Orrix",
+            "evidence_class": "reported_statement",
+            "content_version": "v1",
+            "screening": {
+              "verdict": "pass",
+              "content_version": "v1",
+              "policy_version": "synthetic_policy_v1",
+              "screened_at": "2026-01-02T00:00:00Z"
+            }
+          }
+        },
+        {
+          "id": "synthetic_person_a",
+          "kind": "person",
+          "name": "Zevril Orrix",
+          "aliases": [
+            "Zevril"
+          ],
+          "company_slugs": [],
+          "tenant_id": "synthetic_tenant_a",
+          "client_scope": "synthetic_client_a",
+          "readers": [
+            "synthetic_reader"
+          ],
+          "channel": "synthetic_chat",
+          "account_id": "synthetic_account_b",
+          "thread_key": "synthetic_thread_7",
+          "valid_from": "2025-01-01T00:00:00Z",
+          "valid_to": null,
+          "roles": [],
+          "source": {
+            "writer": "intake",
+            "record_id": "synthetic_source_person_a",
+            "version": "v1",
+            "anchor": {
+              "type": "turn",
+              "value": "synthetic_turn_1"
+            },
+            "limitation": null,
+            "original_text": "Zevril Orrix",
+            "evidence_class": "reported_statement",
+            "content_version": "v1",
+            "screening": {
+              "verdict": "pass",
+              "content_version": "v1",
+              "policy_version": "synthetic_policy_v1",
+              "screened_at": "2026-01-02T00:00:00Z"
+            }
+          }
+        }
+      ],
+      "expected": {
+        "status": "matched",
+        "candidates": [
+          {
+            "id": "synthetic_person_a",
+            "kind": "person",
+            "confidence": 0.9,
+            "reasons": [
+              "exact_alias"
+            ],
+            "source_anchors": [
+              {
+                "writer": "intake",
+                "record_id": "synthetic_source_person_a",
+                "version": "v1",
+                "anchor": {
+                  "type": "turn",
+                  "value": "synthetic_turn_1"
+                },
+                "limitation": null,
+                "original_text": "Zevril Orrix",
+                "evidence_class": "reported_statement"
+              }
+            ],
+            "roles": []
+          }
+        ],
+        "reason": null
+      }
+    },
+    {
+      "id": "thread_mismatch_is_not_identity",
+      "principal": {
+        "id": "synthetic_reader",
+        "role": "service",
+        "client_scope": [
+          "synthetic_client_a"
+        ],
+        "tenant_id": "synthetic_tenant_a",
+        "authenticated": true
+      },
+      "request": {
+        "query": "",
+        "event_at": "2026-06-01T00:00:00Z",
+        "caller": "intake",
+        "policy_version": "synthetic_policy_v1",
+        "channel": "synthetic_chat",
+        "account_id": "synthetic_account_a",
+        "thread_key": "synthetic_thread_7"
+      },
+      "records": [
+        {
+          "id": "synthetic_person_a",
+          "kind": "person",
+          "name": "Zevril Orrix",
+          "aliases": [
+            "Zevril"
+          ],
+          "company_slugs": [],
+          "tenant_id": "synthetic_tenant_a",
+          "client_scope": "synthetic_client_a",
+          "readers": [
+            "synthetic_reader"
+          ],
+          "channel": "synthetic_chat",
+          "account_id": "synthetic_account_a",
+          "thread_key": "synthetic_other_thread",
+          "valid_from": "2025-01-01T00:00:00Z",
+          "valid_to": null,
+          "roles": [],
+          "source": {
+            "writer": "intake",
+            "record_id": "synthetic_source_person_a",
+            "version": "v1",
+            "anchor": {
+              "type": "turn",
+              "value": "synthetic_turn_1"
+            },
+            "limitation": null,
+            "original_text": "Zevril Orrix",
+            "evidence_class": "reported_statement",
+            "content_version": "v1",
+            "screening": {
+              "verdict": "pass",
+              "content_version": "v1",
+              "policy_version": "synthetic_policy_v1",
+              "screened_at": "2026-01-02T00:00:00Z"
+            }
+          }
+        }
+      ],
+      "expected": {
+        "status": "abstain",
+        "candidates": [],
+        "reason": "insufficient_evidence"
+      }
+    },
+    {
+      "id": "missing_exact_anchor_is_explicit",
+      "principal": {
+        "id": "synthetic_reader",
+        "role": "service",
+        "client_scope": [
+          "synthetic_client_a"
+        ],
+        "tenant_id": "synthetic_tenant_a",
+        "authenticated": true
+      },
+      "request": {
+        "query": "Zevril Orrix",
+        "event_at": "2026-06-01T00:00:00Z",
+        "caller": "intake",
+        "policy_version": "synthetic_policy_v1"
+      },
+      "records": [
+        {
+          "id": "synthetic_person_a",
+          "kind": "person",
+          "name": "Zevril Orrix",
+          "aliases": [
+            "Zevril"
+          ],
+          "company_slugs": [],
+          "tenant_id": "synthetic_tenant_a",
+          "client_scope": "synthetic_client_a",
+          "readers": [
+            "synthetic_reader"
+          ],
+          "channel": "synthetic_chat",
+          "account_id": "synthetic_account_a",
+          "thread_key": "synthetic_thread_7",
+          "valid_from": "2025-01-01T00:00:00Z",
+          "valid_to": null,
+          "roles": [],
+          "source": {
+            "writer": "intake",
+            "record_id": "synthetic_source_person_a",
+            "version": "v1",
+            "anchor": null,
+            "limitation": "containing_record_only",
+            "original_text": "Zevril Orrix",
+            "evidence_class": "reported_statement",
+            "content_version": "v1",
+            "screening": {
+              "verdict": "pass",
+              "content_version": "v1",
+              "policy_version": "synthetic_policy_v1",
+              "screened_at": "2026-01-02T00:00:00Z"
+            }
+          }
+        }
+      ],
+      "expected": {
+        "status": "matched",
+        "candidates": [
+          {
+            "id": "synthetic_person_a",
+            "kind": "person",
+            "confidence": 0.95,
+            "reasons": [
+              "exact_name"
+            ],
+            "source_anchors": [
+              {
+                "writer": "intake",
+                "record_id": "synthetic_source_person_a",
+                "version": "v1",
+                "anchor": null,
+                "limitation": "containing_record_only",
+                "original_text": "Zevril Orrix",
+                "evidence_class": "reported_statement"
+              }
+            ],
+            "roles": []
+          }
+        ],
+        "reason": null
+      }
+    },
+    {
+      "id": "speaker_conflict_abstains",
+      "principal": {
+        "id": "synthetic_reader",
+        "role": "service",
+        "client_scope": [
+          "synthetic_client_a"
+        ],
+        "tenant_id": "synthetic_tenant_a",
+        "authenticated": true
+      },
+      "request": {
+        "query": "Zevril Orrix",
+        "event_at": "2026-06-01T00:00:00Z",
+        "caller": "intake",
+        "policy_version": "synthetic_policy_v1",
+        "speaker_candidates": [
+          "synthetic_person_a",
+          "synthetic_person_b"
+        ]
+      },
+      "records": [
+        {
+          "id": "synthetic_person_a",
+          "kind": "person",
+          "name": "Zevril Orrix",
+          "aliases": [
+            "Zevril"
+          ],
+          "company_slugs": [],
+          "tenant_id": "synthetic_tenant_a",
+          "client_scope": "synthetic_client_a",
+          "readers": [
+            "synthetic_reader"
+          ],
+          "channel": "synthetic_chat",
+          "account_id": "synthetic_account_a",
+          "thread_key": "synthetic_thread_7",
+          "valid_from": "2025-01-01T00:00:00Z",
+          "valid_to": null,
+          "roles": [],
+          "source": {
+            "writer": "intake",
+            "record_id": "synthetic_source_person_a",
+            "version": "v1",
+            "anchor": {
+              "type": "turn",
+              "value": "synthetic_turn_1"
+            },
+            "limitation": null,
+            "original_text": "Zevril Orrix [unverified speaker]",
+            "evidence_class": "reported_statement",
+            "content_version": "v1",
+            "screening": {
+              "verdict": "pass",
+              "content_version": "v1",
+              "policy_version": "synthetic_policy_v1",
+              "screened_at": "2026-01-02T00:00:00Z"
+            }
+          }
+        },
+        {
+          "id": "synthetic_person_b",
+          "kind": "person",
+          "name": "Zevril Pellix",
+          "aliases": [
+            "Zevril"
+          ],
+          "company_slugs": [],
+          "tenant_id": "synthetic_tenant_a",
+          "client_scope": "synthetic_client_a",
+          "readers": [
+            "synthetic_reader"
+          ],
+          "channel": "synthetic_chat",
+          "account_id": "synthetic_account_a",
+          "thread_key": "synthetic_thread_7",
+          "valid_from": "2025-01-01T00:00:00Z",
+          "valid_to": null,
+          "roles": [],
+          "source": {
+            "writer": "intake",
+            "record_id": "synthetic_source_person_b",
+            "version": "v1",
+            "anchor": {
+              "type": "turn",
+              "value": "synthetic_turn_1"
+            },
+            "limitation": null,
+            "original_text": "Zevril Pellix",
+            "evidence_class": "reported_statement",
+            "content_version": "v1",
+            "screening": {
+              "verdict": "pass",
+              "content_version": "v1",
+              "policy_version": "synthetic_policy_v1",
+              "screened_at": "2026-01-02T00:00:00Z"
+            }
+          }
+        }
+      ],
+      "expected": {
+        "status": "abstain",
+        "candidates": [],
+        "reason": "conflicting_speaker_evidence"
+      }
+    },
+    {
+      "id": "never_merge_competing_names",
+      "principal": {
+        "id": "synthetic_reader",
+        "role": "service",
+        "client_scope": [
+          "synthetic_client_a"
+        ],
+        "tenant_id": "synthetic_tenant_a",
+        "authenticated": true
+      },
+      "request": {
+        "query": "Zevril",
+        "event_at": "2026-06-01T00:00:00Z",
+        "caller": "intake",
+        "policy_version": "synthetic_policy_v1",
+        "never_merge": [
+          [
+            "synthetic_person_a",
+            "synthetic_person_b"
+          ]
+        ]
+      },
+      "records": [
+        {
+          "id": "synthetic_person_a",
+          "kind": "person",
+          "name": "Zevril Orrix",
+          "aliases": [
+            "Zevril"
+          ],
+          "company_slugs": [],
+          "tenant_id": "synthetic_tenant_a",
+          "client_scope": "synthetic_client_a",
+          "readers": [
+            "synthetic_reader"
+          ],
+          "channel": "synthetic_chat",
+          "account_id": "synthetic_account_a",
+          "thread_key": "synthetic_thread_7",
+          "valid_from": "2025-01-01T00:00:00Z",
+          "valid_to": null,
+          "roles": [],
+          "source": {
+            "writer": "intake",
+            "record_id": "synthetic_source_person_a",
+            "version": "v1",
+            "anchor": {
+              "type": "turn",
+              "value": "synthetic_turn_1"
+            },
+            "limitation": null,
+            "original_text": "Zevril Orrix",
+            "evidence_class": "reported_statement",
+            "content_version": "v1",
+            "screening": {
+              "verdict": "pass",
+              "content_version": "v1",
+              "policy_version": "synthetic_policy_v1",
+              "screened_at": "2026-01-02T00:00:00Z"
+            }
+          }
+        },
+        {
+          "id": "synthetic_person_b",
+          "kind": "person",
+          "name": "Zevril Pellix",
+          "aliases": [
+            "Zevril"
+          ],
+          "company_slugs": [],
+          "tenant_id": "synthetic_tenant_a",
+          "client_scope": "synthetic_client_a",
+          "readers": [
+            "synthetic_reader"
+          ],
+          "channel": "synthetic_chat",
+          "account_id": "synthetic_account_a",
+          "thread_key": "synthetic_thread_7",
+          "valid_from": "2025-01-01T00:00:00Z",
+          "valid_to": null,
+          "roles": [],
+          "source": {
+            "writer": "intake",
+            "record_id": "synthetic_source_person_b",
+            "version": "v1",
+            "anchor": {
+              "type": "turn",
+              "value": "synthetic_turn_1"
+            },
+            "limitation": null,
+            "original_text": "Zevril Pellix",
+            "evidence_class": "reported_statement",
+            "content_version": "v1",
+            "screening": {
+              "verdict": "pass",
+              "content_version": "v1",
+              "policy_version": "synthetic_policy_v1",
+              "screened_at": "2026-01-02T00:00:00Z"
+            }
+          }
+        }
+      ],
+      "expected": {
+        "status": "ambiguous",
+        "candidates": [
+          {
+            "id": "synthetic_person_a",
+            "kind": "person",
+            "confidence": 0.9,
+            "reasons": [
+              "exact_alias"
+            ],
+            "source_anchors": [
+              {
+                "writer": "intake",
+                "record_id": "synthetic_source_person_a",
+                "version": "v1",
+                "anchor": {
+                  "type": "turn",
+                  "value": "synthetic_turn_1"
+                },
+                "limitation": null,
+                "original_text": "Zevril Orrix",
+                "evidence_class": "reported_statement"
+              }
+            ],
+            "roles": []
+          },
+          {
+            "id": "synthetic_person_b",
+            "kind": "person",
+            "confidence": 0.9,
+            "reasons": [
+              "exact_alias"
+            ],
+            "source_anchors": [
+              {
+                "writer": "intake",
+                "record_id": "synthetic_source_person_b",
+                "version": "v1",
+                "anchor": {
+                  "type": "turn",
+                  "value": "synthetic_turn_1"
+                },
+                "limitation": null,
+                "original_text": "Zevril Pellix",
+                "evidence_class": "reported_statement"
+              }
+            ],
+            "roles": []
+          }
+        ],
+        "reason": null
+      }
+    },
+    {
+      "id": "future_alias_not_used",
+      "principal": {
+        "id": "synthetic_reader",
+        "role": "service",
+        "client_scope": [
+          "synthetic_client_a"
+        ],
+        "tenant_id": "synthetic_tenant_a",
+        "authenticated": true
+      },
+      "request": {
+        "query": "Zevril",
+        "event_at": "2026-06-01T00:00:00Z",
+        "caller": "intake",
+        "policy_version": "synthetic_policy_v1"
+      },
+      "records": [
+        {
+          "id": "synthetic_person_a",
+          "kind": "person",
+          "name": "Zevril Orrix",
+          "aliases": [
+            "Zevril"
+          ],
+          "company_slugs": [],
+          "tenant_id": "synthetic_tenant_a",
+          "client_scope": "synthetic_client_a",
+          "readers": [
+            "synthetic_reader"
+          ],
+          "channel": "synthetic_chat",
+          "account_id": "synthetic_account_a",
+          "thread_key": "synthetic_thread_7",
+          "valid_from": "2027-01-01T00:00:00Z",
+          "valid_to": null,
+          "roles": [],
+          "source": {
+            "writer": "intake",
+            "record_id": "synthetic_source_person_a",
+            "version": "v1",
+            "anchor": {
+              "type": "turn",
+              "value": "synthetic_turn_1"
+            },
+            "limitation": null,
+            "original_text": "Zevril Orrix",
+            "evidence_class": "reported_statement",
+            "content_version": "v1",
+            "screening": {
+              "verdict": "pass",
+              "content_version": "v1",
+              "policy_version": "synthetic_policy_v1",
+              "screened_at": "2026-01-02T00:00:00Z"
+            }
+          }
+        }
+      ],
+      "expected": {
+        "status": "abstain",
+        "candidates": [],
+        "reason": null
+      }
+    },
+    {
+      "id": "revoked_alias_not_resurrected",
+      "principal": {
+        "id": "synthetic_reader",
+        "role": "service",
+        "client_scope": [
+          "synthetic_client_a"
+        ],
+        "tenant_id": "synthetic_tenant_a",
+        "authenticated": true
+      },
+      "request": {
+        "query": "Zevril",
+        "event_at": "2026-06-01T00:00:00Z",
+        "caller": "intake",
+        "policy_version": "synthetic_policy_v1",
+        "reference_version": "v1",
+        "match_mode": "exact"
+      },
+      "records": [
+        {
+          "id": "synthetic_person_a",
+          "kind": "person",
+          "name": "Zevril Orrix",
+          "aliases": [],
+          "company_slugs": [],
+          "tenant_id": "synthetic_tenant_a",
+          "client_scope": "synthetic_client_a",
+          "readers": [
+            "synthetic_reader"
+          ],
+          "channel": "synthetic_chat",
+          "account_id": "synthetic_account_a",
+          "thread_key": "synthetic_thread_7",
+          "valid_from": "2025-01-01T00:00:00Z",
+          "valid_to": null,
+          "roles": [],
+          "source": {
+            "writer": "intake",
+            "record_id": "synthetic_source_person_a",
+            "version": "v2",
+            "anchor": {
+              "type": "turn",
+              "value": "synthetic_turn_1"
+            },
+            "limitation": null,
+            "original_text": "Zevril Orrix",
+            "evidence_class": "reported_statement",
+            "content_version": "v2",
+            "screening": {
+              "verdict": "pass",
+              "content_version": "v2",
+              "policy_version": "synthetic_policy_v1",
+              "screened_at": "2026-01-02T00:00:00Z"
+            }
+          }
+        }
+      ],
+      "expected": {
+        "status": "abstain",
+        "candidates": [],
+        "reason": null
+      }
+    },
+    {
+      "id": "screen_independent_resolution",
+      "principal": {
+        "id": "synthetic_reader",
+        "role": "service",
+        "client_scope": [
+          "synthetic_client_a"
+        ],
+        "tenant_id": "synthetic_tenant_a",
+        "authenticated": true
+      },
+      "request": {
+        "query": "Zevril Orrix",
+        "event_at": "2026-06-01T00:00:00Z",
+        "caller": "intake",
+        "policy_version": "synthetic_policy_v1",
+        "screen_record_id": "synthetic_unrelated_project"
+      },
+      "records": [
+        {
+          "id": "synthetic_person_a",
+          "kind": "person",
+          "name": "Zevril Orrix",
+          "aliases": [
+            "Zevril"
+          ],
+          "company_slugs": [],
+          "tenant_id": "synthetic_tenant_a",
+          "client_scope": "synthetic_client_a",
+          "readers": [
+            "synthetic_reader"
+          ],
+          "channel": "synthetic_chat",
+          "account_id": "synthetic_account_a",
+          "thread_key": "synthetic_thread_7",
+          "valid_from": "2025-01-01T00:00:00Z",
+          "valid_to": null,
+          "roles": [],
+          "source": {
+            "writer": "intake",
+            "record_id": "synthetic_source_person_a",
+            "version": "v1",
+            "anchor": {
+              "type": "turn",
+              "value": "synthetic_turn_1"
+            },
+            "limitation": null,
+            "original_text": "Zevril Orrix",
+            "evidence_class": "reported_statement",
+            "content_version": "v1",
+            "screening": {
+              "verdict": "pass",
+              "content_version": "v1",
+              "policy_version": "synthetic_policy_v1",
+              "screened_at": "2026-01-02T00:00:00Z"
+            }
+          }
+        }
+      ],
+      "expected": {
+        "status": "matched",
+        "candidates": [
+          {
+            "id": "synthetic_person_a",
+            "kind": "person",
+            "confidence": 0.95,
+            "reasons": [
+              "exact_name"
+            ],
+            "source_anchors": [
+              {
+                "writer": "intake",
+                "record_id": "synthetic_source_person_a",
+                "version": "v1",
+                "anchor": {
+                  "type": "turn",
+                  "value": "synthetic_turn_1"
+                },
+                "limitation": null,
+                "original_text": "Zevril Orrix",
+                "evidence_class": "reported_statement"
+              }
+            ],
+            "roles": []
+          }
+        ],
+        "reason": null
+      }
+    }
+  ]
+}
