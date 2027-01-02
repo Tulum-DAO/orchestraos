@@ -31,7 +31,7 @@ or the most recent post from any device. When the right screen is not known, Art
 | `entity` | `{kind, id}` or null | kind is `agent`, `approval` or `project`; id matches `[A-Za-z0-9][A-Za-z0-9_.:-]{0,79}` |
 | `overlay` | `{kind, id}` or null | the top layer when one covers the route (for example the GM overlay: `{"kind":"agent","id":"gm"}`) |
 | `selection` | `{kind, id}` or null | the card or row the user selected (kind is a lower-case word) |
-| `captured_at` | number (epoch s) | when the client rendered this view. It is informational only and never used for expiry |
+| `captured_at` | finite number (epoch s) | when the client rendered this view. It is informational only and never used for expiry |
 | `sharing` | bool | false when the user turned screen context off |
 | `foreground` | bool | false when the app or tab is hidden |
 
@@ -72,8 +72,11 @@ return `(record, None)` or `(None, code)`. The checks run in this order:
 2. `unauthorized`
 3. `closed` (calls only)
 4. `missing` (nothing posted yet)
-5. `unacknowledged` (a pinned revision the server never acknowledged), or `expired` when it was acknowledged but has
-   dropped out of the kept history (`HISTORY` = 32)
+5. `invalid` when a pinned revision is not a positive integer (a bool, float or string is refused). Then
+   `unacknowledged` for a revision the server never acknowledged, gaps included (revisions only have to increase).
+   `expired` is for one that was acknowledged but has dropped out of the kept history (`HISTORY` = 32). The server
+   keeps the last `ACK_EVIDENCE` = 4096 acknowledged numbers per session; anything older than that reads as `expired`,
+   because it can no longer be told apart.
 6. `expired` (server receive time + `RECORD_TTL_S` has passed)
 7. `backgrounded`
 8. `sharing_off`

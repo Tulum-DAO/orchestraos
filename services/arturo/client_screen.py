@@ -14,6 +14,7 @@ The relay and native paths serialize the SAME fields (serialize). In-memory and 
 and the clients are built on this contract; this module pins the server's rules.
 """
 import copy
+import math
 import re
 import secrets
 import threading
@@ -24,6 +25,7 @@ from services.arturo.call_screen import _entity, _route
 
 RECORD_TTL_S = 120            # a record older than this (server receive time) is expired; clients re-post while shown
 HISTORY = 32                  # acknowledged revisions kept per session (an utterance may bind an earlier one, S3)
+ACK_EVIDENCE = 4096           # acknowledged revision NUMBERS kept per session: tells "dropped out" from "never acked"
 MAX_SESSIONS = 1024           # least recently active sessions are dropped beyond this
 MAX_CALLS = 1024
 
@@ -88,12 +90,25 @@ def _observation(obs):
     cap = obs.get("captured_at")
     if not isinstance(cap, (int, float)) or isinstance(cap, bool):
         raise ValueError("captured_at")
+    try:
+        cap = float(cap)
+    except OverflowError:
+        raise ValueError("captured_at") from None
+    if not math.isfinite(cap):
+        raise ValueError("captured_at")
     sharing, foreground = obs.get("sharing"), obs.get("foreground")
     if not isinstance(sharing, bool) or not isinstance(foreground, bool):
         raise ValueError("flags")
     return {"revision": rev, "route": route, "entity": entity, "overlay": _ref(obs.get("overlay")),
-            "selection": _ref(obs.get("selection")), "captured_at": float(cap), "sharing": sharing,
+            "selection": _ref(obs.get("selection")), "captured_at": cap, "sharing": sharing,
             "foreground": foreground}
+
+
+def _pinned(revision):
+    """A pinned revision: None (latest) or a positive int (never a bool, a float or a string). Else ValueError."""
+    if revision is None or (isinstance(revision, int) and not isinstance(revision, bool) and revision >= 1):
+        return revision
+    raise ValueError("revision")
 
 
 def serialize(rec, path):
@@ -121,7 +136,7 @@ class ScreenStore:
         sid = secrets.token_urlsafe(18)
         with self._lock:
             self._sessions[sid] = {"principal": principal, "device": device, "last": None,
-                                   "history": deque(maxlen=HISTORY)}
+                                   "history": deque(maxlen=HISTORY), "acked": deque(maxlen=ACK_EVIDENCE)}
             while len(self._sessions) > MAX_SESSIONS:
                 self._sessions.popitem(last=False)
         return sid
@@ -144,6 +159,7 @@ class ScreenStore:
             rec = dict(o, client_session_id=client_session_id, principal=s["principal"], device=s["device"],
                        received_at=now, expires_at=now + RECORD_TTL_S)
             s["history"].append(rec)
+            s["acked"].append(o["revision"])
             s["last"] = o["revision"]
             self._sessions.move_to_end(client_session_id)
             return {"client_session_id": client_session_id, "revision": o["revision"], "received_at": now}
@@ -155,6 +171,10 @@ class ScreenStore:
             return self._lookup(client_session_id, principal, revision)
 
     def _lookup(self, sid, principal, revision):
+        try:
+            revision = _pinned(revision)
+        except ValueError:
+            return None, "invalid"
         s = self._sessions.get(sid)
         if s is None:
             return None, "unknown_session"
@@ -167,8 +187,12 @@ class ScreenStore:
         else:
             rec = next((r for r in s["history"] if r["revision"] == revision), None)
             if rec is None:
-                acked_once = isinstance(revision, int) and not isinstance(revision, bool) and 1 <= revision <= s["last"]
-                return None, "expired" if acked_once and s["history"][0]["revision"] > revision else "unacknowledged"
+                # acknowledged but dropped out of the history -> expired; never acknowledged -> unacknowledged. Older
+                # than the kept evidence (ACK_EVIDENCE acknowledgements ago) cannot be told apart: it reads as expired.
+                acked = s["acked"]
+                if revision in acked or (len(acked) == acked.maxlen and revision < acked[0]):
+                    return None, "expired"
+                return None, "unacknowledged"
         if float(self._clock()) > rec["expires_at"]:
             return None, "expired"
         if not rec["foreground"]:
@@ -200,6 +224,10 @@ class ScreenStore:
 
     def lookup_voice(self, voice_session_id, principal, revision=None):
         """(record, None) from the call's originating client only, else (None, code)."""
+        try:
+            revision = _pinned(revision)
+        except ValueError:
+            return None, "invalid"
         with self._lock:
             c = self._calls.get(voice_session_id)
             if c is None:
