@@ -170,3 +170,34 @@ def test_a_missing_health_dir_is_made_before_the_claim_and_an_unopenable_claim_n
     monkeypatch.setattr("builtins.open", no_claim)
     s.unavailable_reason("openai")
     assert len(calls) == 1                                            # no claim, no probe
+
+
+def test_a_probe_another_thread_is_running_never_holds_up_a_call_start(tmp_path):
+    # In-process too: while one thread probes, a call start on another thread answers from the stored verdict at once
+    # (it never waits out the other thread's probe) and starts no probe of its own.
+    import threading
+    import time
+    clock = Clock()
+    started, release, calls = threading.Event(), threading.Event(), []
+
+    def prober(vendor, key):
+        calls.append(vendor)
+        if len(calls) == 1:
+            return CREDIT
+        started.set()
+        release.wait(5)
+        return OK
+    s = vv.VendorStore(path=tmp_path / "v.json", log_path=tmp_path / "v.log", creds=lambda k: "k",
+                       health_path=tmp_path / "vendor-health.json", prober=prober, clock=clock)
+    assert s.unavailable_reason("openai") == "OpenAI is out of credit"
+    clock.t += vv.BAD_VERDICT_TTL_S + 1                                # stale: the next read probes
+    t = threading.Thread(target=s.unavailable_reason, args=("openai",))
+    t.start()
+    try:
+        assert started.wait(5)                                          # that thread is mid-probe now
+        t0 = time.monotonic()
+        s.unavailable_reason("openai")
+        assert time.monotonic() - t0 < 0.5 and len(calls) == 2          # no wait, no second probe
+    finally:
+        release.set()
+        t.join(5)
