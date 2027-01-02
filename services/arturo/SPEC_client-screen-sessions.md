@@ -42,6 +42,11 @@ server's clock. A refusal is `{"ok": false, "refused": "<code>"}`:
 - `unauthorized`: the session belongs to another principal.
 - `unknown_session`: see section 2.
 
+Dismissal ("screen off for this message"): a typed turn sends `context: {"dismissed": true}`, with or without its
+route. The server then drops everything screen-derived for that turn together: the context line, the cards on screen,
+the host app's page data and its finance snapshot (never fetched). `read_screen_context` answers with the `dismissed`
+refusal. This is the P1.1 S1 rule (#1102). Privacy markers in the context still apply.
+
 When to post:
 - On every change of route, entity, overlay or selection.
 - At least every 60 s while the client is foreground and sharing, as a heartbeat. A record expires
