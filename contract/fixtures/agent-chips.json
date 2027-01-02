@@ -21,14 +21,14 @@
    "id": "mobile-dev",
    "state": "waiting",
    "provider": "codex",
-   "model": "gpt-5.6-terra",
+   "model": "gpt-6.1-terra",
    "context_pct_of_window": 41
   },
   "chip": {
    "name": "mobile-dev",
    "kind": "agent",
    "provider": "codex",
-   "model_label": "GPT-5.6 Terra",
+   "model_label": "GPT-6.1 Terra",
    "status": "needs_you",
    "context_left_pct": 59
   }

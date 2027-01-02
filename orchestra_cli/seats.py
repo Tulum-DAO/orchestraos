@@ -28,7 +28,7 @@ def _write_json(path: Path, obj) -> None:
     tmp = real.with_suffix(".json.tmp"); tmp.write_text(json.dumps(obj, indent=2) + "\n"); os.replace(tmp, real)
 
 
-DEFAULT_MODEL = {"claude": "claude-opus-5-5[1m]", "gemini": "gemini-3.7-flash", "codex": "gpt-5.6-terra",
+DEFAULT_MODEL = {"claude": "claude-opus-5-5[1m]", "gemini": "gemini-3.7-flash", "codex": "gpt-6-astra",
                  "grok": "grok-4.7"}
 
 
