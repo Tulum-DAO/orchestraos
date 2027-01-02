@@ -298,7 +298,8 @@ def test_agy_cleanup_sends_nothing_when_a_person_typed_after_our_marker(mr, fixt
 @pytest.mark.parametrize("fixture", ["agy/stuck_subject_edited_1.3.3.pane", "agy/stuck_words_before_read_1.3.3.pane",
                                      "agy/stuck_plus_indented_border_and_draft_1.3.3.pane",
                                      "agy/stuck_bracket_in_subject_1.3.3.pane", "agy/stuck_sent_token_in_subject_1.3.3.pane",
-                                     "agy/stuck_edited_store_path_1.3.3.pane"])
+                                     "agy/stuck_edited_store_path_1.3.3.pane",
+                                     "agy/stuck_subject_edited_legacy_trailer_1.3.3.pane"])
 def test_agy_cleanup_sends_nothing_unless_the_composer_is_exactly_the_outstanding_injection(mr, fixture):
     """codex peer review, round 3: the shape check accepts an edit inside the subject span or
     words before " — Read", and an indented run of box characters typed by a person. The cleanup
@@ -331,11 +332,14 @@ def test_the_injection_trailer_carries_no_prompt_glyph(mr):
         assert sig["prompt_char"] not in tail, (runtime, tail)
 
 
-def test_agy_cleanup_clears_one_complete_wrapped_injection(mr):
+@pytest.mark.parametrize("fixture", ["agy/stuck_full_injection_1.3.3.pane",
+                                     "agy/stuck_full_injection_legacy_trailer_1.3.3.pane"])
+def test_agy_cleanup_clears_one_complete_wrapped_injection(mr, fixture):
     """SYNTHETIC (real chrome): the full injection template wrapped over three lines, nothing
-    appended: the end anchor matches through the wrap and one C-u clears it."""
+    appended: the end anchor matches through the wrap and one C-u clears it. The older router's
+    trailer (before 2027-01-02) clears too."""
     sent = []
-    screen(mr, "agy/stuck_full_injection_1.3.3.pane", sent)
+    screen(mr, fixture, sent)
     idle = (FIX / "agy/idle_after_turn_1.3.3.pane.txt").read_text()
     stuck_tmux = mr.tmux
 

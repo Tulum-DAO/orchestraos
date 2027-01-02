@@ -1576,6 +1576,10 @@ class MessageStore:
                     )
 
             conn.commit()
+            # The same first look send() gets: the router banner's "To reply:" line is `reply`, so without these
+            # every seat-to-seat answer waited for the next router beat.
+            deliver_at_send(self.db_path, reply_id, orig.get("priority", "medium"), orig["from_agent"])
+            kick_router_after_send(self.db_path)
             return reply_id
         finally:
             conn.close()
@@ -2307,10 +2311,13 @@ def main():
         print(json.dumps(store.queued_open(sender=args.sender), indent=1))
 
     elif args.command == "reply":
-        if args.body is None and args.body_file is None:
-            print(json.dumps({"replied": False, "error": "one of --body / --body-file is required. NOTHING WAS SENT."}))
+        if (args.body is None) == (args.body_file is None):
+            print(json.dumps({"replied": False, "error": "exactly one of --body / --body-file is required. NOTHING WAS SENT."}))
             sys.exit(2)
-        body = _from_file(args.body_file, args.body, "body", key="replied") if args.body_file is not None else args.body
+        body = _from_file(args.body_file, None, "body", key="replied") if args.body_file is not None else args.body
+        if not body.strip():
+            print(json.dumps({"replied": False, "error": "the reply body is empty. NOTHING WAS SENT."}))
+            sys.exit(2)
         result = store.reply(args.message_id, body, close=args.close)
         print(json.dumps({"replied": True, "id": result}, default=str))
 

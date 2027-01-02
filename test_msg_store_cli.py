@@ -239,14 +239,35 @@ def test_reply_to_an_unknown_message_sends_nothing(store_env):
     assert sqlite3.connect(str(db)).execute("select count(*) from messages").fetchone()[0] == before
 
 
-@pytest.mark.parametrize("extra", [["--body", "x", "--body-file", "/dev/null"], [], ["--body-file", "/nonexistent/x"]])
-def test_reply_refuses_both_bodies_none_or_an_unreadable_file(store_env, extra):
+@pytest.mark.parametrize("extra", [["--body", "x", "--body-file", "/dev/null"], [], ["--body-file", "/nonexistent/x"],
+                                   ["--body", "", "--body-file", "EMPTY"], ["--body", "  "], ["--body-file", "EMPTY"],
+                                   ["--body-file", "DIR"], ["--body", "x", "--body-file", "FULL"]])
+def test_reply_refuses_both_bodies_none_empty_or_an_unreadable_file(store_env, tmp_path, extra):
     store, data_dir, db = store_env
     qid = _question(store)
+    (tmp_path / "empty.txt").write_text("\n")
+    (tmp_path / "full.txt").write_text("an answer")
+    paths = {"EMPTY": str(tmp_path / "empty.txt"), "FULL": str(tmp_path / "full.txt"), "DIR": str(tmp_path)}
+    extra = [paths.get(a, a) for a in extra]
     before = sqlite3.connect(str(db)).execute("select count(*) from messages").fetchone()[0]
     res = _run_cli("reply", "--message-id", qid, *extra, data_dir=data_dir)
     assert res.returncode == 2 and json.loads(res.stdout)["replied"] is False
     assert sqlite3.connect(str(db)).execute("select count(*) from messages").fetchone()[0] == before
+
+
+def test_a_reply_gets_the_same_first_look_as_a_send(store_env, monkeypatch):
+    """store.reply() starts send-time delivery and kicks the router, as send() does: the banner's "To reply:" line
+    is `reply`, so without them every seat-to-seat answer waited for the next router beat."""
+    import msg_store
+    store, _, _ = store_env
+    qid = store.send(from_agent="arturo", to_agent="gm", type="task_request", subject="Is the build green?",
+                     body="asked in a call", priority="high")
+    calls = []
+    monkeypatch.setattr(msg_store, "deliver_at_send", lambda *a, **k: calls.append(("deliver", a)))
+    monkeypatch.setattr(msg_store, "kick_router_after_send", lambda *a, **k: calls.append(("kick", a)))
+    rid = store.reply(qid, "answer")
+    assert [c[0] for c in calls] == ["deliver", "kick"]
+    assert calls[0][1][1:] == (rid, "high", "arturo")
 
 
 def _router():
