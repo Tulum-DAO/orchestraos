@@ -68,18 +68,19 @@ older builds. It never feeds a session and can never answer a typed turn or a ca
 ## 5. Reads (server side)
 `lookup(client_session_id, principal, revision=None)` and `lookup_voice(voice_session_id, principal, revision=None)`
 return `(record, None)` or `(None, code)`. The checks run in this order:
-1. `unknown_session`
-2. `unauthorized`
-3. `closed` (calls only)
-4. `missing` (nothing posted yet)
-5. `invalid` when a pinned revision is not a positive integer (a bool, float or string is refused). Then
-   `unacknowledged` for a revision the server never acknowledged, gaps included (revisions only have to increase).
+1. `invalid` when a pinned revision is not a positive integer (a bool, float or string is refused). This is checked
+   before anything else, so it wins even for an unknown session or another principal; it is still fail-closed.
+2. `unknown_session`
+3. `unauthorized`
+4. `closed` (calls only)
+5. `missing` (nothing posted yet)
+6. `unacknowledged` for a revision the server never acknowledged, gaps included (revisions only have to increase).
    `expired` is for one that was acknowledged but has dropped out of the kept history (`HISTORY` = 32). The server
    keeps the last `ACK_EVIDENCE` = 4096 acknowledged numbers per session; anything older than that reads as `expired`,
    because it can no longer be told apart.
-6. `expired` (server receive time + `RECORD_TTL_S` has passed)
-7. `backgrounded`
-8. `sharing_off`
+7. `expired` (server receive time + `RECORD_TTL_S` has passed)
+8. `backgrounded`
+9. `sharing_off`
 
 `refusal(code)` is what the caller hears. It always says the screen is unavailable. A read returns a copy: changing
 it changes nothing in the store.
