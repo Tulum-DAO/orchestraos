@@ -5567,7 +5567,14 @@ def _execute_tool_raw(name, args, user_turns=None):
         # screen's live data via the local gateway. /agents pane-capture (~1s) runs under the
         # keepalive filler cover. Never guesses on a dead route.
         try:
-            from services.arturo.surface import resolve_screen
+            from services.arturo.surface import resolve_screen, resolve_request_screen
+            bound = (_TEAM_TURN.get() or {}).get("screen")
+            if bound is not None:
+                # A typed turn: the page its own request carried, and nothing else. The install-wide surface report
+                # (another device's screen) and the stored voice focus are never read for it.
+                text, source = resolve_request_screen(bound, voice_calls_dir=VOICE_CALLS_DIR)
+                _log_screen_source(source, bound)
+                return text
             return resolve_screen(ARTURO_STATE / "active-surface.json",
                                   voice_calls_dir=VOICE_CALLS_DIR)
         except Exception as e:
@@ -8960,6 +8967,22 @@ def _screen_of(page_ctx):
     return picked, None
 
 
+def _surface_mod():
+    from services.arturo import surface
+    return surface
+
+
+def _log_screen_source(source, bound):
+    """One line per typed-turn screen read: where it came from and why, with ids hashed and no page content."""
+    import hashlib as _hl
+    h = lambda v: _hl.sha1(str(v).encode()).hexdigest()[:10] if v else "-"   # noqa: E731
+    turn = _TEAM_TURN.get() or {}
+    page = bound.get("page") or {}
+    kind, ident = _surface_mod().request_entity(page) if page.get("route") else (None, None)
+    log.info(f"SCREEN-CONTEXT source={source} turn={h(bound.get('turn_id'))} thread={h(turn.get('conversation_id'))} "
+             f"entity={kind or '-'}:{h(ident)} age_s={time.time() - float(bound.get('received_at') or 0):.1f}")
+
+
 def _valid_context(ctx):
     if not isinstance(ctx, dict) or not isinstance(ctx.get("route"), str) or not ctx["route"]:
         return False
@@ -9162,6 +9185,7 @@ def text_turn(text, conversation_id, brain=None, context=None, principal=None, t
     # The parameter names are the wire names; inside, they are renamed at once so neither can be
     # confused with the module-global `brain` or with the directive `context` built further down.
     brain_req, page_ctx = brain, context
+    received_at = time.time()                # the page's age is counted from here (server time), never the client's
     chosen, chosen_id = None, None
     if brain_req is not None:
         chosen, chosen_id, refusal = _resolve_turn_brain(brain_req)
@@ -9287,6 +9311,9 @@ def text_turn(text, conversation_id, brain=None, context=None, principal=None, t
         team_turn = _begin_team_turn(conversation_id, step, principal, operator_text)
         team_tok = _TEAM_TURN.set(team_turn)
     team_turn["screen_refs"] = _screen_cards.refs(screen)
+    # read_screen_context answers from the page THIS request carried and nothing else (surface.resolve_request_screen);
+    # a stream that fell back here keeps the page and receive time it bound
+    team_turn.setdefault("screen", dict(_surface_mod().bind_request_page(page_ctx, received_at), turn_id=turn_id))
     if private:
         team_turn["private"] = True
         if known:
@@ -10045,6 +10072,7 @@ def text_stream_endpoint():
     text_in = (data.get("text") or "").strip()
     conversation_id = (data.get("conversation_id") or "").strip()[:200] or f"text_{int(time.time())}_{_uuid.uuid4().hex[:8]}"
     brain_req, page_ctx = data.get("brain"), data.get("context")
+    _received_at = time.time()               # the page's age is counted from here (server time)
 
     # Validation answers with an ordinary JSON status — a client that got a bad request never
     # opened a stream, and an SSE body carrying a 400 would be read as a turn that started.
@@ -10124,6 +10152,7 @@ def text_stream_endpoint():
         # the fallback), and published to the threads that run its tools.
         _team_turn = _begin_team_turn(conversation_id, _onb_step_of(text_in),
                                       _stamped_principal(request), _operator_text_of(text_in))
+        _team_turn["screen"] = dict(_surface_mod().bind_request_page(page_ctx, _received_at), turn_id=tid)
         _known = (data.get("private") is True or _private_scope.private_context(page_ctx)
                   or _call_state(conversation_id) == "private")
         if _known or _call_private(conversation_id):
