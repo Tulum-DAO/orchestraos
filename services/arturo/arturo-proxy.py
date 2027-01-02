@@ -7461,6 +7461,7 @@ def chat_completions():
         if (os.environ.get("ARTURO_CLM_REQUIRE_CALL", "0") == "1"
                 and not _is_hume_clm and _origin != "test" and not _voice_call_id):
             log.warning("CLM-REFUSED: ElevenLabs callback names no live relay call")
+            _CALLER_CONV.set(None)   # a keep-alive thread's previous caller conversation never outlives a refusal
             return jsonify({"error": {"message": "no live call"}}), 403
     _CALLER_CONV.set(_conv_id)
     if not _internal_turn:
