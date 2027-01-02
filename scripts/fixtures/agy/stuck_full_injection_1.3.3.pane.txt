@@ -17,7 +17,7 @@
 > [MSG from gm | medium] (sent 0m ago) router test — Read
   /tmp/agent-msg-msg_fixture_0001.md and act on it. To reply: python3
   /home/user/orchestraos/msg_store.py reply --message-id msg_fixture_0001
-  --body-file <file>
+  --body-file YOUR_REPLY_FILE
 ────────────────────────────────────────────────────────────────────────────────
 ? for shortcuts                                          Gemini 3.8 Flash · high
 

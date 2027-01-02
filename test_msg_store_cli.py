@@ -258,7 +258,7 @@ def _router():
 
 
 def test_the_reply_line_the_router_injects_links_when_run_as_written(store_env, tmp_path):
-    """End to end: the exact "To reply:" command from format_injection, with only <file> filled in."""
+    """End to end: the exact "To reply:" command from format_injection, with only YOUR_REPLY_FILE filled in."""
     import re
     import shlex
     store, data_dir, _ = store_env
@@ -267,10 +267,10 @@ def test_the_reply_line_the_router_injects_links_when_run_as_written(store_env, 
     line = mr.format_injection(store.get(qid), store)
     try:
         m = re.search(r"To reply: (python3 .+)$", line)
-        assert m and f"reply --message-id {qid} --body-file <file>" in m.group(1), line
+        assert m and f"reply --message-id {qid} --body-file YOUR_REPLY_FILE" in m.group(1), line
         f = tmp_path / "a.txt"
         f.write_text("answer")
-        argv = [a if a != "<file>" else str(f) for a in shlex.split(m.group(1))]
+        argv = [a if a != "YOUR_REPLY_FILE" else str(f) for a in shlex.split(m.group(1))]
         assert argv[1].endswith("msg_store.py")
         res = _run_cli(*argv[2:], data_dir=data_dir)
         assert res.returncode == 0, res.stderr

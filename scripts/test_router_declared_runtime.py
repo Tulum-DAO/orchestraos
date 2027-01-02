@@ -321,6 +321,16 @@ def test_agy_cleanup_sends_nothing_when_the_message_is_gone_or_there_is_no_store
         assert sent == []
 
 
+def test_the_injection_trailer_carries_no_prompt_glyph(mr):
+    """The fixed trailer (" — Read ... To reply: ...") wraps onto lines of its own in a composer, and
+    every pane reader takes the LAST line holding the runtime's prompt glyph as the input line. A
+    '>' in the trailer (a "<file>" placeholder) made agy's last wrapped line the "prompt", so a
+    stuck injection was never found and the cleanup sent nothing."""
+    tail = mr.format_injection(dict(FIXTURE_MSG), _Store()).split(" — Read ", 1)[1]
+    for runtime, sig in mr.PROMPT_SIGNATURES.items():
+        assert sig["prompt_char"] not in tail, (runtime, tail)
+
+
 def test_agy_cleanup_clears_one_complete_wrapped_injection(mr):
     """SYNTHETIC (real chrome): the full injection template wrapped over three lines, nothing
     appended: the end anchor matches through the wrap and one C-u clears it."""

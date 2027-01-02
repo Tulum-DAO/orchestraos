@@ -1147,12 +1147,12 @@ def stuck_own_message(session: str, runtime: str = DEFAULT_RUNTIME) -> str | Non
 
 
 # The shape of a router injection (format_injection): the marker, the subject, " — Read
-# /tmp/agent-msg-<id>.md and act on it. To reply: python3 <msg_store> reply --message-id <id> --body-file <file>".
+# /tmp/agent-msg-<id>.md and act on it. To reply: python3 <msg_store> reply --message-id <id> --body-file YOUR_REPLY_FILE".
 # Checked as a whole, not by its two ends. The older trailer ("send --from <seat> --to <X> --type reply --subject
 # '<...>' --body 'your reply'") is still matched: a composer can hold one typed before this change.
 _INJECTION_RE = re.compile(
     r"^\[MSG from \S+ \| \S+\].*? \u2014 Read /tmp/agent-msg-[A-Za-z0-9_]+\.md and act on it\. "
-    r"To reply: python3 \S+ (?:reply --message-id [A-Za-z0-9_]+ --body-file <file>"
+    r"To reply: python3 \S+ (?:reply --message-id [A-Za-z0-9_]+ --body-file YOUR_REPLY_FILE"
     r"|send --from \S+ --to \S+ --type reply --subject '[^']{0,80}' --body 'your reply')$")
 
 
@@ -2245,7 +2245,7 @@ def format_injection(msg, store) -> str:
         f"{(msg.get('subject') or 'message')[:80]} — Read {msg_file} and act on it. "
         # `reply` links the answer to this row (parent_id, same conversation): a `send --type reply` started a new
         # thread, and a reader that follows the link (Arturo's reply wait) never saw it (gm P0 2027-01-02).
-        f"To reply: python3 {MSG_STORE_CLI} reply --message-id {msg['id']} --body-file <file>"
+        f"To reply: python3 {MSG_STORE_CLI} reply --message-id {msg['id']} --body-file YOUR_REPLY_FILE"
     )
 
 

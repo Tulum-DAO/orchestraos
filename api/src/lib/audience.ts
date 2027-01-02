@@ -134,7 +134,7 @@ export function wakeKind(text: unknown): WakeKind | null {
  *   (a) router-injected (message-router.py format_injection, the common shape since the drain hook yields to it):
  *       "[MSG from identity-store | prio]( [FINAL])?( [LOOP-SUSPECT depth=N])? ((sent Nm ago)|[SENT Nm AGO — ...])
  *       [PROMOTE] you are canonical ... — Read /tmp/agent-msg-ID.md and act on it." plus the router's own
- *       " To reply: python3 <path>/msg_store.py reply --message-id ID --body-file <file>" tail (before 2027-01-02:
+ *       " To reply: python3 <path>/msg_store.py reply --message-id ID --body-file YOUR_REPLY_FILE" tail (before 2027-01-02:
  *       " ... send --from YOUR_AGENT_ID --to identity-store --type reply --subject 're: ...' --body 'your reply'");
  *   (b) the Stop hook's digest of exactly ONE pending row, that row the notice:
  *       "Stop hook feedback:\n[QUEUE-DIGEST] 1 pending message(s) for R older than Ns — batch-process now (...):\n
@@ -142,7 +142,7 @@ export function wakeKind(text: unknown): WakeKind | null {
  * Anchored at both ends: a digest that also lists other mail, or a prompt that carries anything after the envelope,
  * is not the wake alone.
  */
-const PROMOTE_MAIL = /^\[MSG from identity-store \| [a-z]+\](?: \[FINAL\])?(?: \[LOOP-SUSPECT depth=\d+\])?(?: \(sent \d+m ago\)| \[SENT \d+m AGO\b[^\]]*\])? \[PROMOTE\] you are canonical\b[^\n]*? — Read \/tmp\/agent-msg-[\w.-]+\.md and act on it\.(?: To reply: python3 \S+ (?:reply --message-id [\w.-]+ --body-file <file>|send --from YOUR_AGENT_ID --to identity-store --type reply --subject '[^'\n]*' --body 'your reply'))?/;
+const PROMOTE_MAIL = /^\[MSG from identity-store \| [a-z]+\](?: \[FINAL\])?(?: \[LOOP-SUSPECT depth=\d+\])?(?: \(sent \d+m ago\)| \[SENT \d+m AGO\b[^\]]*\])? \[PROMOTE\] you are canonical\b[^\n]*? — Read \/tmp\/agent-msg-[\w.-]+\.md and act on it\.(?: To reply: python3 \S+ (?:reply --message-id [\w.-]+ --body-file YOUR_REPLY_FILE|send --from YOUR_AGENT_ID --to identity-store --type reply --subject '[^'\n]*' --body 'your reply'))?/;
 const PROMOTE_DIGEST = /^Stop hook feedback:\n\[QUEUE-DIGEST\] 1 pending message\(s\) for [\w.-]+ older than \d+s — batch-process now \([^\n]*\):\n {2}msg_\w+ \| identity-store \| \[PROMOTE\] you are canonical\b[^\n]*$/;
 
 /** The promote wake and nothing else, in either shape. */
