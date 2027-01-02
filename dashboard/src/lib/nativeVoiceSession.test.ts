@@ -90,7 +90,7 @@ test('open sends start first; state makes the call live and sends the page conte
   assert.deepEqual(JSON.parse(ws.sent[0] as string), { type: 'start', settle: 'fast' });
   assert.ok(ev.includes('state live'));
   assert.ok(ev.includes('connected native-0123456789ab'));
-  assert.deepEqual(JSON.parse(ws.sent[1] as string), { type: 'context', page: 'Approvals' });
+  assert.deepEqual(JSON.parse(ws.sent[1] as string), { type: 'context', page: 'Approvals', route: '/approvals' });
   s.sendContext({ route: '/approvals' });            // an exact repeat is skipped
   s.sendContext({ route: '/settings' });             // a page the server drops is never sent
   s.sendContext({ route: '/agents' });

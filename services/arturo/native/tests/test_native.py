@@ -1873,11 +1873,12 @@ def test_a_fallback_that_cannot_connect_takes_the_notice_path(tmp_path, monkeypa
 
 def test_the_fallback_session_starts_clean_and_keeps_the_first_sessions_seconds(tmp_path, monkeypatch):
     # review of d88f04e: the swap kept session.started (appends before the new session started), the context the
-    # rejected session was told was never re-sent, and the usage counter restarting at 0 dropped its seconds.
+    # rejected session was told was never re-sent, and the usage counter restarting at 0 dropped its seconds. (The
+    # screen itself is no longer an append: screen-context P2; the host page is.)
     async def go():
         call, first = _fallback_call(tmp_path, monkeypatch)
         call.session.started = True
-        call._context, call._host = "ctx-key", "host-page"
+        call._host = "host-page"
         call.session.cost.on_frame({"type": "session.usage.updated", "usage": {"seconds": 2}})
         call.on_frame("in", REJECTED)
         await call._fallback_task
@@ -1885,7 +1886,6 @@ def test_the_fallback_session_starts_clean_and_keeps_the_first_sessions_seconds(
 
     call = _run(go())
     assert call.session.started is False
-    assert (call._context, call._context_pending) == (None, "ctx-key")
     assert (call._host, call._host_pending) == (None, "host-page")
     call.session.cost.on_frame({"type": "session.usage.updated", "usage": {"seconds": 5}})
     assert call.session.cost.billed_seconds == 7.0
@@ -1961,17 +1961,15 @@ def test_the_cut_greeting_leaves_nothing_held_and_its_words_are_not_shown(tmp_pa
     assert barged == [1] and rows == []
 
 
-def test_a_newer_pending_context_is_not_replaced_by_the_one_already_sent(tmp_path, monkeypatch):
+def test_a_newer_pending_host_page_is_not_replaced_by_the_one_already_sent(tmp_path, monkeypatch):
     async def go():
         call, first = _fallback_call(tmp_path, monkeypatch)
-        call._context, call._context_pending = "old-page", "new-page"
         call._host, call._host_pending = "old-host", "new-host"
         call.on_frame("in", REJECTED)
         await call._fallback_task
         return call
 
     call = _run(go())
-    assert (call._context, call._context_pending) == (None, "new-page")
     assert (call._host, call._host_pending) == (None, "new-host")
 
 

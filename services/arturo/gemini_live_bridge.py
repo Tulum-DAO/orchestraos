@@ -240,31 +240,10 @@ class GeminiLiveSession:
         self.page, self.surface_desc = self._load_surface_context()
 
     def _load_surface_context(self) -> tuple[str, str]:
-        surface_paths = [
-            ORCHESTRA_DIR / "state" / "arturo" / "active-surface.json",
-            ORCHESTRA_DIR / "state" / "surface.json",
-        ]
-        route = "/arturo"
-        desc = ""
-        for p in surface_paths:
-            if p.exists():
-                try:
-                    data = json.loads(p.read_text())
-                    cur = data.get("current") or {}
-                    route = cur.get("route") or route
-                    hint = (cur.get("hint") or "").strip()
-                    focused = cur.get("focused")
-                    device = cur.get("device", "ios")
-                    desc_parts = [f"the operator is looking at {route} on {device}"]
-                    if hint:
-                        desc_parts.append(f'hint: "{hint}"')
-                    if focused:
-                        desc_parts.append(f"focused div/element: {focused}")
-                    desc = " — ".join(desc_parts)
-                    break
-                except Exception as e:
-                    log.warning(f"Error reading surface file {p}: {e}")
-        return route, desc
+        """(page for the call record, screen line for the prompt). Screen-context P2: the install-wide surface report
+        (any device's screen) never reaches a voice prompt, and this bridge gets no call-scoped record, so no screen
+        line; the call record keeps the default page."""
+        return "/arturo", ""
 
     def _write_live_call_journal(self, status: str = "live"):
         now = time.time()

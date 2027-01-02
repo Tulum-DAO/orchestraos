@@ -70,7 +70,7 @@ def test_a_tracker_call_tells_the_voice_brain(P, monkeypatch, tmp_path):
     fresh.ARTURO_STATE = P.ARTURO_STATE
     fresh._tracker_snapshot = P._tracker_snapshot
     out = fresh.build_context(calling_channel="voice")
-    assert "OPERATOR'S SCREEN: /spending-tracker/home" in out
+    assert "OPERATOR'S SCREEN" not in out                # screen-context P2: no install-wide screen line in a voice prompt
     assert 'on its "Spending · Home" page' in out and "Balance now $8,000.00.\nEND OF PAGE DATA" in out
     assert "unpaid bills $1,500.00.\nEND OF FINANCE DATA" in out
     assert "OPERATOR'S APP" not in fresh.build_context(calling_channel="text")

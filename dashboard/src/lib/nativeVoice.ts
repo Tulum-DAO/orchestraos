@@ -42,11 +42,30 @@ export function pageForRoute(route: string): { page: NativePage; agent?: string 
   return null;
 }
 
-/** {"type":"context","page",agent?} for a route, or null (unmapped page). A browser sends no `device`. */
+const ID_RE = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,79}$/;
+const ENTITY_KINDS: Record<string, 'agent' | 'approval' | 'project'> = {
+  agent: 'agent', agents: 'agent', approvals: 'approval', history: 'approval', projects: 'project',
+};
+
+/** The entity a route names ({kind, id}), or undefined. The server keeps it as the call's screen record. */
+export function entityForRoute(route: string): { kind: 'agent' | 'approval' | 'project'; id: string } | undefined {
+  const seg = (route || '/').split('?')[0].split('/').filter(Boolean);
+  const kind = ENTITY_KINDS[seg[0] || ''];
+  let id = '';
+  try { id = decodeURIComponent(seg[1] || ''); } catch { id = ''; }
+  return kind && ID_RE.test(id) ? { kind, id } : undefined;
+}
+
+/** {"type":"context","page",agent?,route,entity?} for a route, or null (unmapped page). A browser sends no `device`.
+ *  page/agent stay for an older server; a newer one keeps route + entity as the call's own screen record (a navigation
+ *  reaches no model; the caller's next turn reads it). */
 export function contextFrame(route: string): string | null {
   const p = pageForRoute(route);
   if (!p) return null;
-  return JSON.stringify(p.agent ? { type: 'context', page: p.page, agent: p.agent } : { type: 'context', page: p.page });
+  const path = (route || '/').split('?')[0] || '/';
+  const entity = entityForRoute(route);
+  return JSON.stringify({ type: 'context', page: p.page, ...(p.agent ? { agent: p.agent } : {}), route: path,
+                          ...(entity ? { entity } : {}) });
 }
 
 // ── up: mic audio ────────────────────────────────────────────────────────────────────────────────────────────────

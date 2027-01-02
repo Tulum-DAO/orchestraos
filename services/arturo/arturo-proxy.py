@@ -2740,23 +2740,36 @@ def _effective_focus_agent(gw_get):
     then the freshest live agent (the §0a fixture: the operator was on the Arturo page but meant the GM's
     just-produced output — the freshest agent covers that). Returns (focused_agent, named_agents)."""
     focused, named = None, []
-    try:
-        from services.arturo.surface import current_focus
-        ent = (current_focus(ARTURO_STATE / "focus.json") or {}).get("entity") or {}
-        if ent.get("kind") == "agent":
-            focused = str(ent.get("id", "")).split(":", 1)[-1] or None
-        elif ent.get("kind") == "content" and ent.get("from_agent"):
-            focused = ent["from_agent"]
-    except Exception:
-        pass
-    if not focused:
+    turn = _TEAM_TURN.get() or {}
+    if "screen" in turn or turn.get("voice"):
         try:
-            doc = json.loads((ARTURO_STATE / "active-surface.json").read_text())
-            e = (doc.get("current") or {}).get("entity") or {}
-            if e.get("kind") == "agent" and e.get("id"):
-                focused = e["id"]
+            # a turn with its OWN screen (a typed turn's page, a voice call's record at turn start): the agent it
+            # names, never the install-wide surface report or the stored voice focus (screen-context P2)
+            page = (turn.get("screen") or {}).get("page") or {}
+            kind, ident = _surface_mod().request_entity(page) if page.get("route") else (None, None)
+            if kind == "agent":
+                focused = ident
         except Exception:
             pass
+    else:
+        # a server-run turn (no client request, no call): unchanged
+        try:
+            from services.arturo.surface import current_focus
+            ent = (current_focus(ARTURO_STATE / "focus.json") or {}).get("entity") or {}
+            if ent.get("kind") == "agent":
+                focused = str(ent.get("id", "")).split(":", 1)[-1] or None
+            elif ent.get("kind") == "content" and ent.get("from_agent"):
+                focused = ent["from_agent"]
+        except Exception:
+            pass
+        if not focused:
+            try:
+                doc = json.loads((ARTURO_STATE / "active-surface.json").read_text())
+                e = (doc.get("current") or {}).get("entity") or {}
+                if e.get("kind") == "agent" and e.get("id"):
+                    focused = e["id"]
+            except Exception:
+                pass
     try:
         ag = gw_get("/agents")
         rows = ag.get("agents") if isinstance(ag, dict) else None
@@ -4421,6 +4434,18 @@ def _voice_turn(cid, principal, surface=None):
             "finished": False, "fenced": False}
 
 
+def _relay_call_screen(call_id, vendor_conv_id=None):
+    """A relay call's screen at this turn's start (the proxy's receipt of its brain request): the newest /surface post
+    tagged with the call's own id (the gateway's per-call sidecar), never the device's general slot. A call that posted
+    none binds no page (read_screen_context refuses no_context). Screen-context P2."""
+    from services.arturo import call_screen as _cs
+    try:
+        rec = _cs.from_sidecars(_cs.sidecar_paths(VOICE_CALLS_DIR, call_id, vendor_conv_id))
+    except Exception:  # noqa: BLE001 — an unreadable sidecar is no screen, never a guess
+        rec = None
+    return _cs.bound(rec, time.time(), "relay")
+
+
 _FENCE_PLACEHOLDER = "[an earlier tool result, withheld from this voice turn]"
 
 
@@ -5379,7 +5404,8 @@ def _project_of_agent(agent_id):
 
 
 def _note_page_project(conversation_id, page_ctx):
-    """Remember the project of the page this turn came from (an agent's page or a project's page)."""
+    """Remember the project of an entity the conversation is about (an agent's or a project's). Never called with the
+    page a turn came from (screen-context P2): only from grounded evidence or an explicit mention (v3 C6)."""
     if not conversation_id or not isinstance(page_ctx, dict):
         return
     kind, eid, route = page_ctx.get("entityKind"), page_ctx.get("entityId"), str(page_ctx.get("route") or "")
@@ -5641,10 +5667,15 @@ def _execute_tool_raw(name, args, user_turns=None):
         # keepalive filler cover. Never guesses on a dead route.
         try:
             from services.arturo.surface import resolve_screen, resolve_request_screen
-            bound = (_TEAM_TURN.get() or {}).get("screen")
+            _turn = _TEAM_TURN.get() or {}
+            bound = _turn.get("screen")
+            if bound is None and _turn.get("voice"):
+                # screen-context P2: a voice turn with no call record (no frame, no tagged post) reads no screen
+                from services.arturo import call_screen as _call_screen
+                bound = _call_screen.bound(None, time.time(), "voice")
             if bound is not None:
-                # A typed turn: the page its own request carried, and nothing else. The install-wide surface report
-                # (another device's screen) and the stored voice focus are never read for it.
+                # A typed turn: the page its own request carried; a voice turn: its call's own record at turn start.
+                # The install-wide surface report (another device's screen) and the stored voice focus are never read.
                 text, source = resolve_request_screen(bound, voice_calls_dir=VOICE_CALLS_DIR)
                 _log_screen_source(source, bound)
                 return text
@@ -6996,10 +7027,15 @@ After spawning, the session name is auto-texted to Telegram.""")
     # the app RIGHT NOW, so Arturo can ground "what am I looking at". Arturo KNOWS but does not
     # narrate navigation (no proactive announcements). Omitted entirely if the file is missing/
     # malformed (never inject garbage). Voice channel only.
+    # Screen-context P2: a voice prompt carries at most a one-line descriptor of the CALL's own screen record (kind, id,
+    # revision, age; built by the server from the record, never card text and never the client's title), bound at the
+    # turn's start. The install-wide surface report and the stored voice focus never reach a voice prompt. A turn with
+    # no call record gets no screen line at all.
     if calling_channel == "voice":
         try:
-            from services.arturo.surface import readout_line as _readout
-            _line = _readout(ARTURO_STATE / "active-surface.json")
+            from services.arturo import call_screen as _call_screen
+            _line = _call_screen.descriptor_line(((_TEAM_TURN.get() or {}).get("screen") or {}).get("record"),
+                                                 time.time())
             if _line:
                 parts.append("\n" + _line)
         except Exception:
@@ -7014,39 +7050,16 @@ After spawning, the session name is auto-texted to Telegram.""")
             pass
 
         # Voice Deliberation Mode (spec §5): surface any agent PARKED on a decision menu into the
-        # per-turn context so Arturo can raise it + deliberate. Focused agent (from the surface
-        # stack) gets the full menu; others are named. Cheap (one /agents boolean scan + one full
-        # menu fetch). Degrades silently if the gateway is unreachable.
+        # per-turn context so Arturo can raise it + deliberate; the roster only (screen-context P2, S10): no agent gets
+        # its full menu because a screen or a stored voice focus showed it (page content reaches the model only through
+        # read_screen_context). Degrades silently if the gateway is unreachable.
         try:
             from services.arturo import surface as _surface, deliberation as _delib
             _focused = None
-            try:
-                _fdoc = json.loads((ARTURO_STATE / "active-surface.json").read_text())
-                _ent = (_fdoc.get("current") or {}).get("entity") or {}
-                if _ent.get("kind") == "agent":
-                    _focused = _ent.get("id")
-            except Exception:
-                _focused = None
             # SHORT timeout (reviewer note): this runs every voice turn — a slow gateway must
             # degrade to None, never stall the latency wall. 3s cap per GET vs the default 10s.
             def _gw_get_fast(path):
                 return _surface._gw_get(path, timeout=3)
-            # Voice-asserted focus (spec §3.2) is a first-class switch: if the operator voice-focused an
-            # entity more recently than his screen, it becomes the effective top-of-mind. Hydrate it
-            # (approval → question/from_agent/feature) and let a focused AGENT drive the menu detail.
-            try:
-                _vf = _surface.current_focus(ARTURO_STATE / "focus.json")
-                if _vf:
-                    _vent = _vf.get("entity") or {}
-                    if _vent.get("kind") == "agent":
-                        _focused = str(_vent.get("id", "")).split(":", 1)[-1] or _focused
-                    elif _vent.get("kind") == "content" and _vent.get("from_agent"):
-                        _focused = _vent["from_agent"]
-                    _fb = _surface._voice_focus_block(_vent, _gw_get_fast)
-                    if _fb:
-                        parts.append("\nIN FRONT OF YOU (voice-asserted focus — heaviest):\n" + _fb)
-            except Exception:
-                pass
             # Deliberation now unions LIVE PANES + the pending-approval LEDGER (spec §3.3), so Arturo
             # can deliberate an approval even when its pane is gone / it's only a bridged card.
             _delib_blob = _delib.deliberation_context(_gw_get_fast, focused_session=_focused,
@@ -7555,6 +7568,7 @@ def chat_completions():
             _vt = _voice_turn(_voice_call_id, _rec_principal, _surf)
             if _conv_id and _conv_id != _voice_call_id:
                 _vt["vendor_conv_id"] = _conv_id     # the vendor's id (ElevenLabs posts the transcript under it)
+            _vt["screen"] = _relay_call_screen(_voice_call_id, _conv_id)
             _cstate = _call_state(_voice_call_id)
             if _cstate == "unknown" and not _private_scope.private_context(
                     _host_page.surface_host(ARTURO_STATE / "active-surface.json") if _surf == "web" else None):
@@ -9311,8 +9325,7 @@ def text_turn(text, conversation_id, brain=None, context=None, principal=None, t
     if private and _keeps_sessions(chosen or _turn_brain()):
         log.info(f"PRIVATE-TURN {conversation_id}: a brain that keeps sessions is not used; the default answers")
         chosen, chosen_id = None, None
-    if not private:
-        _note_page_project(conversation_id, page_ctx)
+    # Screen-context P2 (N6): the page a turn came from never sets the thread's project; browsing is not a subject change.
     if page_ctx is not None:
         # After split_marker (the marker is anchored to the first line), and stored exactly as
         # the client-prepended line was, so model input and history stay byte-identical.
