@@ -3958,7 +3958,11 @@ def _ask_brain(prompt, question):
         store = MessageStore()
         if prior:
             # asked again ("did it come back?"): the reply to THAT message, if it has landed since; never the chat
-            said = _gm_said(store, _gm_answers, prior[0])
+            try:
+                said = _gm_said(store, _gm_answers, prior[0])
+            except Exception as e:  # noqa: BLE001 — unreadable: the promise still stands
+                log.warning(f"gm_command: reading the reply to {prior[0]} failed: {e}")
+                said = ""
             return said or f"That question already went to gm ({prior[0]}); {promise} (No reply to {prior[0]} yet.)"
         # the ask token: gm's answer carries it back (the link, or this tag in its subject), so the call never takes
         # another gm message for the answer (Shaw 2027-01-02: match on the token, never on recency)

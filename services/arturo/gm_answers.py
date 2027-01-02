@@ -183,6 +183,8 @@ def reply_for(store, question, gm="gm", asker="arturo"):
         for m in store.thread(q["conversation_id"]):
             if m.get("id") != q.get("id") and m.get("from_agent") == gm and (m.get("body") or "").strip():
                 return m
+    if not hasattr(store, "query"):
+        return None                                        # a store that can only read links (older fakes)
     replies = store.query(to_agent=asker, from_agent=gm, type="reply", since=q.get("created_at"), limit=REPLIES_MAX,
                           tenant_id=q.get("tenant_id"))
     for r in reversed(replies):                            # oldest first
