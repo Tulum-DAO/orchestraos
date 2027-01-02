@@ -1,8 +1,9 @@
-# Handoff: arturo-context-dev (gen row 2205) -> next
-- **Lineage:** arturo-context-dev (gen row 2205 -> next)
-- **Timestamp:** 2026-12-04T21:1xZ (16:1x Tulum Fri 12-04), bg-beat rotation notice
+# Handoff: arturo-context-dev (gen 22, canonical row 2952) -> next
+- **Lineage:** arturo-context-dev (gen 22 -> gen 23)
+- **Timestamp:** 2027-01-02T00:35Z (19:35 ET Fri 01-01), bg-beat rotation notice
 - **Working Directory:** /home/shaw/wt/arturo-context-dev/program (branch fix/arturo-call-context; baton only)
 - **Last Commit SHA:** `git log -1` on fix/arturo-call-context (this file).
+- **Durable tools:** ~/wt/arturo-context-dev/tools/ (quiet.sh, relay_restart.sh, el_agent.py [backup|set true/false|show], el_connect.py [none|key], el_signed.py, warm_watch.py, ctxlen.py, place*.sh, retry-codex.sh + review prompts). Scratchpad of session 80304157 holds logs/reviews.
 
 ## HAZARD (read first)
 - **01-02 ~00:25Z (gen 22):** #1078 main merged in (8f7c3b58, LAND_CHAIN 1de0e227,06e115a0,d3b8f54c,ebcc2aa8,1438162c; conflict = both added fns after the EL factory, kept both; test stubs _el_signed_url); CI rerun + codex delta pending. B = PR #1082 (worktree clmreq, branch feat/arturo-clm-require-call, head 827bded6, flag ARTURO_CLM_REQUIRE_CALL off; 4 tests + 2 sabotages red). Codex ran OUT OF CREDITS mid-review (codex-shawcole "workspace is out of credits", default login out too) ~00:20Z; delayed retry script scratchpad retry-codex.sh (sleep 20 min, then #1082 review -> review-req2.txt and #1078 merge delta -> review-1078-merge.txt). If still out: memory says identify the window; fenced Claude reviewer only while codex is out, and say so. FLIP ORDER (needs gm BEFORE): merge #1078 then #1082 -> EL override custom_llm_extra_body=true -> place both (AST scan) -> run.sh ARTURO_RELAY_CLM_ID=1 + ARTURO_CLM_REQUIRE_CALL=1 -> quiet restart -> verify (relay probe warm keyed + fleet tools; direct session refused 403).
@@ -119,7 +120,8 @@
 - Card tools: request/get/ack/pending --grep = /home/shaw/orchestraos/scripts/approval.py; note/retire/merge_card.py = ~/scripts/agent-orchestra/scripts/. ~/orchestraos (live tree) is dirty and behind: never pull it.
 
 ## 1. Current Goal & Phase State
-- **Goal (gm, Shaw upset about voice latency):** measure where each reply's seconds go, fix the live-transcript lag, make interrupting Arturo cut him; message tools re-cut user-agnostic. Decide-by for both cards: **Tue 12-01 12:00 Tulum (17:00Z)**.
+- **Goal:** Arturo latency on OUR pipeline (Shaw 01-01: "the speed up is on our end and server pipeline, not elevenlabs") + the EL caller-id gap (warm never engages on real EL calls; EL calls run non-fleet, 7 tools) + defense in depth after the EL exposure (CLOSED 00:00:53Z, Shaw informational card apr_c30d5ebb_48202837).
+- **Phase:** #1078 (call id + token) and #1082 (require-call guard) built, awaiting codex (out of credits ~00:20Z) + CI, then gm BEFORE + flip.
 
 ## 2. Open Loops (in order)
 - [ ] **F UPDATE (gen 2429, 12-04 21:xxZ):** Telegram notice BUILT 8365956 (aftercall): posted after-call answer -> tg-notify.sh once, principal fleet only; log AFTER-CALL-NOTIFY. No thread push exists (pushes are card-only) -> told gm msg_e677d2d1 (offered gateway /push/thread via builder). 16 after-call tests pass, sabotage red. Codex review running (scratchpad codex-F.out, session 4fd7bc7e). NEXT: codex verdict -> full services/arturo once -> push -> PR -> card draft to gm (#841 first or same deploy).
@@ -190,16 +192,16 @@
 4. **Parallel tracks on named T2s** — gm rule msg_92b9405e (Shaw).
 
 ## 4. Declared First Effect
-`for pr in 1067 1069 1071; do gh pr view $pr --repo Tulum-DAO/orchestraos --json headRefOid,statusCheckRollup --jq '.headRefOid[:8]+" "+([.statusCheckRollup[]|.conclusion//.status]|group_by(.)|map({(.[0]):length})|add|tostring)'; done`
+`for pr in 1078 1082; do gh pr view $pr --repo Tulum-DAO/orchestraos --json headRefOid,mergeable,statusCheckRollup --jq '"\(.headRefOid[:8]) \(.mergeable) "+([.statusCheckRollup[]|.conclusion//.status//.state]|group_by(.)|map({(.[0]):length})|add|tostring)'; done; python3 ~/wt/arturo-context-dev/tools/el_agent.py show`
 
 ## 5. Next 3 Immediate Actions
-1. Merge #1067/#1069/#1071 at their verified heads on CI 20/20.
-2. One relay place (patches) + native restart for #1064 #1065 #1067 #1069 #1071, BEFORE/AFTER to gm, verify by effect.
-3. Read scratchpad gptlive-waits.md (or redo) and send gm the GPT-Live wait fix list; watch for Shaw's answer on the GPT-Live question.
+1. Codex: retry (`~/wt/arturo-context-dev/tools/retry-codex.sh` minus its sleep, or run its two codex commands): #1082 full review (prompt review-req-prompt.txt) + #1078 merge-resolution delta (review-1078-merge-prompt.txt). If codex is still out, name the window (memory review-provider-and-limit-reporting) and use a fenced read-only Claude reviewer, saying so. Fix any BLOCK red-first + sabotage.
+2. CI 20/20 on both -> merge #1078 (--match-head-commit 8f7c3b58... full sha), then #1082 (merge main in with a literal LAND_CHAIN if CONFLICTING; both touch chat_completions near the resolve block). BEFORE to gm: EL override custom_llm_extra_body=true (el_agent.py needs a new "override" verb or a one-off PATCH {"platform_settings":{"overrides":{"custom_llm_extra_body":true}}}, save config first, read back), place both as patches onto live ~/orchestraos files (AST undefined-name scan vs live: memory patch-placement-undefined-names), run.sh `ARTURO_RELAY_CLM_ID=1` + `ARTURO_CLM_REQUIRE_CALL=1`, quiet relay restart (Shaw is on active chat: quiet check each time).
+3. Verify by effect: relay probe (`cd ~/wt/arturo-eltiming-dev/evidence && python3 relay_multi.py test-<id> out.jsonl w1`) shows VOICE-WARM-TURN spawn/reuse + warm first byte ~3 s; relay probe is X-Surface test (non-fleet device) so fleet tools need a gateway-stamped call: check _TEAM_TURN via log on Shaw's next real call; a direct EL request with no verified id -> 403 CLM-REFUSED (loopback synthetic like scratchpad stranger.py, without X-Arturo-Test). Restart warm_watch.py and report Shaw's first 3 real calls to gm (AFTER-SPEECH 0, counts, 0 claude after hang-up, journal rows).
 
 ## 6. Grounding Canary Questions
-1. **Q1:** Why does switching the stored voice vendor to Hume not fix dashboard Call-button calls? (msg_1f094c10_27123100)
-2. **Q2:** What did gm rule about merging #998 and where must it be mentioned? (msg_6896abdc_90382151)
-3. **Q3:** Which probe answer did the fenced review say must NOT count as "key rejected", and why? (commit 13994363)
-4. **Q4:** In what order did #958 and #956 merge, and who ruled there is no card? (msg_7f410c39_75822152)
-5. **Q5:** What two fields on /native/ready must stay stable, and who keys on them? (msg_52120fe7_27234200)
+1. **Q1:** Why did warm voice never engage on real ElevenLabs calls, and which paths go through the relay? (msg_b7a86d61_44847028)
+2. **Q2:** What happened when enable_auth was first set true, and what fixed it? (msg_882b8c64_45905084)
+3. **Q3:** Which live-only defect did the warm A/B expose and where was it fixed? (msg_130e48e8_44008475)
+4. **Q4:** What three conditions did gm set before flipping caller attribution on EL calls? (msg_c3a9df5c_44908339)
+5. **Q5:** What did the CLI inject into Arturo's prompt on every spawn, and which variable removes it? (msg_e6f3a32a_45507795)
