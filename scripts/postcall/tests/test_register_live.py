@@ -51,5 +51,6 @@ def test_a_handed_offer_dispatch_tells_the_seat_the_return_contract(request, mon
         "decision_src": "apr_1", "item": ITEM, "obligation": "obl_000000000001"}))
     with sqlite3.connect(os.environ["MSG_DB_PATH"]) as c:
         body = c.execute("SELECT body FROM messages WHERE id=?", (mid,)).fetchone()[0]
-    assert 'reply to intake-dev: "obligation obl_000000000001: delivered"' in body
-    assert "Reply to: postcall-dev." not in body
+    # One return path (ARTURO-V3 P0.4): the answer goes on the dispatch message, never another seat's inbox.
+    assert "Obligation: obl_000000000001." in body and "msg_store.py reply --message-id" in body
+    assert "intake-dev" not in body and "Reply to: postcall-dev." not in body

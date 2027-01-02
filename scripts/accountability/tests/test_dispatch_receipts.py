@@ -43,6 +43,23 @@ def _scratch_bus(path):
     return MessageStore(db_path=path)
 
 
+# Register schema "dispatch_attempt v1" (agreed with intake-dev, msg_28a60ecb / msg_e9d54b65). intake-dev's
+# ledger.connect() migration creates it; until that lands these tests build it here, never in production code.
+V1 = """
+ALTER TABLE obligations ADD COLUMN revision INTEGER NOT NULL DEFAULT 0;
+CREATE TABLE IF NOT EXISTS dispatch_attempt (
+  attempt_id TEXT PRIMARY KEY, obligation_id TEXT NOT NULL, revision INTEGER NOT NULL, job_id TEXT,
+  source TEXT NOT NULL, recipient TEXT NOT NULL, state TEXT NOT NULL, seq INTEGER NOT NULL DEFAULT 0,
+  msg_id TEXT, dispatched_at INTEGER, receipt_at INTEGER, due_sent TEXT, accepted_at INTEGER, accepted_by TEXT,
+  rejected_at INTEGER, reason TEXT, result_ref TEXT, delivered_at INTEGER, verified_at INTEGER,
+  verify_ok INTEGER, verify_evidence TEXT, reply_seen TEXT NOT NULL DEFAULT '[]',
+  created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+CREATE UNIQUE INDEX IF NOT EXISTS one_live ON dispatch_attempt(obligation_id, revision)
+  WHERE state IN ('queued','dispatched','accepted','in_progress','blocked','delivered','verified');
+CREATE INDEX IF NOT EXISTS by_msg ON dispatch_attempt(msg_id);
+"""
+
+
 @pytest.fixture(autouse=True)
 def env(tmp_path, monkeypatch):
     reg = str(tmp_path / "acct" / "obligations.db")
@@ -50,7 +67,21 @@ def env(tmp_path, monkeypatch):
     (tmp_path / "bus").mkdir()
     monkeypatch.setenv("ACCOUNTABILITY_DB", reg)
     monkeypatch.setenv("MSG_DB_PATH", bus)
+    con = ledger.connect(reg)
+    if "revision" not in [r[1] for r in con.execute("PRAGMA table_info(obligations)")]:
+        con.executescript(V1)
+    con.close()
     return {"reg": reg, "bus": bus, "store": _scratch_bus(bus)}
+
+
+def _revise(dispatch, oid):
+    """Stands in for intake-dev's ledger.revise(oid, why): bump the revision and end the live attempts."""
+    con = ledger.connect()
+    with con:
+        n = con.execute("UPDATE obligations SET revision=revision+1 WHERE id=? RETURNING revision",
+                        (oid,)).fetchone()[0]
+        dispatch.end_live(con, oid, "superseded", f"revised:{n}:test")
+    con.close()
 
 
 @pytest.fixture
@@ -107,6 +138,22 @@ def test_an_illegal_or_stale_move_is_refused(env, dispatch):
     with pytest.raises(dispatch.StaleTransition):                    # the seq moved: a second writer lost
         dispatch.transition(a["attempt_id"], "dispatched", expect=("queued",), seq=a["seq"], now=NOW)
     assert _attempts(dispatch, oid)[0]["state"] == "cancelled"
+
+
+def test_a_writer_holding_an_old_seq_loses_even_when_the_state_still_matches(env, dispatch, transport):
+    oid = _row()
+    dispatch.queue(oid, recipient="seat-alpha", source="postcall", now=NOW)
+    dispatch.send_pending(transport, sender=SENDER, now=NOW)
+    (a,) = _attempts(dispatch, oid)
+    _reply(env, a["msg_id"], "accept")
+    _reply(env, a["msg_id"], "progress")
+    dispatch.collect(transport, sender=SENDER, now=NOW + 10)
+    (a,) = _attempts(dispatch, oid)
+    assert a["state"] == "in_progress"
+    dispatch.transition(a["attempt_id"], "in_progress", expect=("in_progress",), seq=a["seq"], now=NOW + 20)
+    with pytest.raises(dispatch.StaleTransition):                    # read the same row, wrote second
+        dispatch.transition(a["attempt_id"], "blocked", expect=("in_progress",), seq=a["seq"], now=NOW + 20)
+    assert _attempts(dispatch, oid)[0]["state"] == "in_progress"
 
 
 # --- the transport -------------------------------------------------------------------------------------
@@ -199,12 +246,29 @@ def test_a_late_reply_to_a_superseded_revision_is_stale(env, dispatch, transport
     dispatch.queue(oid, recipient="seat-alpha", source="postcall", now=NOW)
     dispatch.send_pending(transport, sender=SENDER, now=NOW)
     (old,) = _attempts(dispatch, oid)
-    ledger._set(oid, None, what="Dana gets the venue shortlist and the floor plan")   # the work was revised
-    dispatch.revise(oid, now=NOW + 30)
+    _revise(dispatch, oid)                                             # the ask was revised
     _reply(env, old["msg_id"], "delivered https://example.invalid/old")
     dispatch.collect(transport, sender=SENDER, now=NOW + 60)
-    assert _attempts(dispatch, oid)[0]["state"] == "superseded"
+    assert (_attempts(dispatch, oid)[0]["state"], _attempts(dispatch, oid)[0]["reason"]) == ("superseded", "revised:1:test")
     assert ledger.get(oid)["status"] != "delivered"
+
+
+def test_a_row_closed_elsewhere_cancels_its_live_attempt_so_a_late_result_is_stale(env, dispatch, transport):
+    oid = _row()
+    dispatch.queue(oid, recipient="seat-alpha", source="postcall", now=NOW)
+    dispatch.send_pending(transport, sender=SENDER, now=NOW)
+    (a,) = _attempts(dispatch, oid)
+    _reply(env, a["msg_id"], "accept")
+    dispatch.collect(transport, sender=SENDER, now=NOW + 10)
+    con = ledger.connect()
+    with con:                                                          # intake-dev's mark_done hook, in-transaction
+        assert dispatch.end_live(con, oid, "cancelled", "row_done") == 1
+    con.close()
+    _reply(env, a["msg_id"], "delivered https://example.invalid/late")
+    dispatch.collect(transport, sender=SENDER, now=NOW + 20)
+    (a,) = _attempts(dispatch, oid)
+    assert (a["state"], a["reason"], a["result_ref"]) == ("cancelled", "row_done", None)
+    assert ledger.get(oid)["result_ref"] is None
 
 
 # --- the decisive test ------------------------------------------------------------------------------------
@@ -263,3 +327,21 @@ def test_only_one_attempt_per_revision_is_live_at_a_time(env, dispatch):
     assert dispatch.queue(oid, recipient="seat-alpha", source="postcall", now=NOW + 5)["attempt_id"] == a["attempt_id"]
     with pytest.raises(dispatch.StaleTransition):                     # another seat while one is live: refused
         dispatch.queue(oid, recipient="seat-beta", source="intake", now=NOW + 5)
+
+
+def test_a_delivered_reply_never_lands_on_a_row_whose_revision_moved_without_the_hook(env, dispatch, transport):
+    """Belt and braces: even if some writer bumps the revision without ending the attempt, the result is refused."""
+    oid = _row()
+    dispatch.queue(oid, recipient="seat-alpha", source="postcall", now=NOW)
+    dispatch.send_pending(transport, sender=SENDER, now=NOW)
+    (a,) = _attempts(dispatch, oid)
+    _reply(env, a["msg_id"], "accept")
+    dispatch.collect(transport, sender=SENDER, now=NOW + 10)
+    con = ledger.connect()
+    with con:
+        con.execute("UPDATE obligations SET revision=revision+1 WHERE id=?", (oid,))
+    con.close()
+    _reply(env, a["msg_id"], "delivered https://example.invalid/old-ask")
+    dispatch.collect(transport, sender=SENDER, now=NOW + 20)
+    assert _attempts(dispatch, oid)[0]["state"] == "accepted"
+    assert ledger.get(oid)["status"] == "handed" and ledger.get(oid)["result_ref"] is None

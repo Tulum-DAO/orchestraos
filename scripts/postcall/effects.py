@@ -429,9 +429,12 @@ class Live:
             "Scope: drafts, research or internal artefacts only; never send anything as Shaw.",
             f"Idempotency key: {effect.effect_id}. If you already have it, reply with the existing result.",
             "Later due changes arrive as duenote:<cmt>:s<seq>; apply only a higher seq."] + (
-            [f"Obligation: {p['obligation']}. When it is done, reply to intake-dev: \"obligation {p['obligation']}: "
-             "delivered\" + the path + a one-line summary + the reply text for the other person, if any."]
-            if p.get("obligation") else ["Reply to: postcall-dev."]))
+            [f"Obligation: {p['obligation']}" + (f" (attempt {p['attempt']})" if p.get("attempt") else "") + "."]
+            if p.get("obligation") else []) + [
+            # One return path (ARTURO-V3 P0.4): the answer goes on this message, which is what the collector reads.
+            "Answer on THIS message (msg_store.py reply --message-id <this message id> --body-file <file>), first "
+            "line: accept | reject: <why> | progress | blocked: <why> | delivered <path or link> + a one-line "
+            "summary + the reply text for the other person, if any | failed: <why>."])
         subject = (f"seat {lost} not live, please route: {p['agent_work']}" if lost
                    else f"please route: {p['agent_work']}" if p.get("route") else p["agent_work"])
         return self._message(effect, p["seat"], "task", subject, body)
