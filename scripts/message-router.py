@@ -1213,7 +1213,7 @@ def _composer_is_exactly_this_injection(content: str, expected: str) -> bool:
 def _legacy_injection(expected: str, msg) -> str:
     """The same injection with the trailer the router wrote before 2027-01-02 ("send --from YOUR_AGENT_ID ...
     --body 'your reply'"), so an injection typed by the older router is still provably ours and clears."""
-    head = expected.split(" To reply: ", 1)[0]
+    head = expected.rsplit(" To reply: ", 1)[0]   # the last one: a subject may hold the words
     return (f"{head} To reply: python3 {MSG_STORE_CLI} send "
             f"--from YOUR_AGENT_ID --to {msg['from_agent']} --type reply "
             f"--subject 're: {(msg.get('subject') or '')[:40]}' --body 'your reply'")

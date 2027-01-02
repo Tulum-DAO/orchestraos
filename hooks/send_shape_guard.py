@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""PreToolUse(Bash) guard: refuse a `msg_store.py send` whose SHAPE is the stray-fragment shape.
+"""PreToolUse(Bash) guard: refuse a `msg_store.py send` (or `reply`) whose SHAPE is the stray-fragment shape.
 
 WHY THIS IS A HOOK AND NOT A NOTE (gm ruling msg_999a3ecd, 2026-09-26). Six instances across
 three seats in five days, every one a compound line, five of six with the send's own output
@@ -27,8 +27,11 @@ If a future instance arrives that is a single un-redirected send alongside an un
 this narrowing is what let it through, and the fix is to widen R1 to trailing commands.
 
 WHAT IT DOES NOT DO — SCOPE, stated so the gap is enumerated rather than discovered:
-  * SEND ONLY. `ack`, `get`, `inbox`, `reply` and every read stay legal in compound lines, in
-    pipes and in for-loops. gm runs acks in loops; those must pass and are tested.
+  * SEND AND REPLY ONLY. `ack`, `get`, `inbox` and every read stay legal in compound lines, in
+    pipes and in for-loops. gm runs acks in loops; those must pass and are tested. `reply` joined
+    `send` on 2027-01-02 (gm msg_93a352ca): the router's banner now tells every seat to answer
+    with `reply --body-file`, whose refusals ("unreadable file, NOTHING WAS SENT", an empty body)
+    are exactly what a redirect hides. A send and a reply on one line count as two.
   * It is NOT an identity check. The g62 forgery (msg_bc8e8998, 3,082 bytes stored as
     fleet-resume-dev asserting what it never said) was an INVERTED --from/--to on what may well
     have been a single clean line. This guard cannot see that and must not be credited with it:
@@ -99,9 +102,9 @@ def record(verdict: str, cmd: str, detail: str = "") -> None:
     except Exception:       # noqa: BLE001 — a record must never change a verdict
         pass
 
-# A `msg_store.py send` invocation. The subcommand must be the next word after the script so
-# `... msg_store.py inbox` and a bare mention in prose do not match.
-SEND_RE = re.compile(r"msg_store\.py\s+send\b")
+# A `msg_store.py send` or `reply` invocation. The subcommand must be the next word after the script
+# so `... msg_store.py inbox` and a bare mention in prose do not match.
+SEND_RE = re.compile(r"msg_store\.py\s+(?:send|reply)\b")
 
 # Output redirection applying to THIS invocation: >/dev/null, 2>/dev/null, &>/dev/null, >file,
 # 1>&2 etc. Deliberately broad on the redirect side — a send whose output goes anywhere the
@@ -221,7 +224,7 @@ def refusal_for(payload) -> str | None:
 
         if len(sends) > 1:
             record("REFUSE", cmd, f"rule=R1 sends={len(sends)}")
-            return (f"{len(sends)} `msg_store.py send` invocations on ONE line. That is the "
+            return (f"{len(sends)} `msg_store.py send`/`reply` invocations on ONE line. That is the "
                     f"stray-fragment shape: six instances across three seats came from exactly "
                     f"this, one of which put a 3,082-byte forged message in the store under a "
                     f"seat that never said it.")
@@ -280,8 +283,8 @@ def main() -> int:
         return 0
     sys.stderr.write(
         "BLOCKED by send-shape-guard: " + why + "\n"
-        "FIX: put the `msg_store.py send` on its OWN Bash call, with nothing else on the line "
-        "and no redirect. Reads (ack/get/inbox) stay legal in compound lines and loops.\n")
+        "FIX: put the `msg_store.py send` (or `reply`) on its OWN Bash call, with nothing else on the "
+        "line and no redirect. Reads (ack/get/inbox) stay legal in compound lines and loops.\n")
     return 2
 
 
