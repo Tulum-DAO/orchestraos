@@ -671,3 +671,37 @@ def test_a_short_backchannel_never_drops_a_finished_answer(tmp_path, monkeypatch
     _run(go())
     assert len(got_audio) == 30, f"{len(got_audio)}/30 frames of the answer reached the phone"
     assert _report(tmp_path)["barge_dropped_audio_s"] == 0.0
+
+
+def test_the_first_turn_reads_the_record_it_started_with(tmp_path, monkeypatch):
+    # codex on P2: the caller spoke first (Arturo had not spoken, so no new_turn); a navigation mid-turn is for the
+    # next turn, not this one
+    monkeypatch.setattr(srv, "CONTEXT_ENABLED", False)
+
+    async def go():
+        server = _server(tmp_path, monkeypatch, CountingProvider)
+        c = await _client(server)
+        try:
+            ws, got, rt = await _open(c)
+            await ws.send_str(json.dumps({"type": "start"}))
+            for _ in range(100):
+                if any(m.get("type") == "state" for m in got):
+                    break
+                await asyncio.sleep(0.02)
+            p = FakeProvider.instances[0]
+            p.push({"type": "session.started"})
+            await ws.send_str(json.dumps({"type": "context", "route": "/agents/gm", "entity": {"kind": "agent", "id": "gm"}}))
+            await asyncio.sleep(0.2)
+            p.push({"type": "session.input_transcript.delta", "delta": "what is this"})
+            await asyncio.sleep(0.2)
+            await ws.send_str(json.dumps({"type": "context", "route": "/approvals/apr_b",
+                                          "entity": {"kind": "approval", "id": "apr_b"}}))
+            await asyncio.sleep(0.2)
+            conv = next(iter(server.calls))
+            out = server._screen_of(conv)
+            await _hang_up(ws, rt)
+            return out
+        finally:
+            await c.close()
+    out = _run(go())
+    assert out["page"]["entityId"] == "gm", out

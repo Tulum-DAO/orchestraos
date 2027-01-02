@@ -182,3 +182,21 @@ def test_off_when_native_context_is_off(monkeypatch):
     c._on_context(FRAME)
     _flush(c)
     assert _appends(c) == []
+
+
+def test_a_later_host_page_never_replaces_the_one_the_call_opened_on(monkeypatch):
+    # codex on P2: the opening page arrived before session.started, a navigation inside the app came next; only the
+    # opening page may be appended (a later page is a navigation and reaches no model)
+    async def go():
+        c = _call(monkeypatch)
+        c.session.started = False
+        c._on_context(FRAME)
+        later = json.loads(json.dumps(FRAME))
+        later["host"]["summary"] = "LATER PAGE"
+        c._on_context(later)
+        c.session.started = True
+        for _ in range(3):
+            _flush(c)
+        return _appends(c)
+    sent = asyncio.run(go())
+    assert len(sent) == 1 and "LATER PAGE" not in sent[0] and "November 2026" in sent[0]
