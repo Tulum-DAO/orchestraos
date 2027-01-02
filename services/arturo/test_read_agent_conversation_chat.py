@@ -117,4 +117,4 @@ def test_gms_replies_are_read_only_from_this_installs_tenants_and_subjects_are_r
     monkeypatch.setitem(sys.modules, "msg_store", types.SimpleNamespace(MessageStore=_Store))
     out = _run(P, "fleet", lambda agent, limit: ITEMS, monkeypatch)
     assert asked == ["shaw"] and "msg_other_tenant" not in out and "Another tenant" not in out
-    assert key not in out and "msg_7d38cc41_90440988" in out
+    assert "sk-ant-api03" not in out and "msg_7d38cc41_90440988" in out     # not even the cut-off head
