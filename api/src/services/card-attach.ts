@@ -35,7 +35,8 @@
  * KILL SWITCH: `state/card-attach.off` (checked per reply: no attach, no model call, no restart) and CARD_ATTACH=0.
  * AUDIT: `logs/card-attach.jsonl`, one row per decided reply (outcome attach, resolved (a short id) or skip; reason,
  * score, candidate ids, model, tokens, latency; for a judged reply `cross` and each judge's {id, confidence, subject},
- * the subject being the model's short name for what both are about). No message text is logged. The weekly precision section of scripts/card_reply_tripwire.py reads it.
+ * the subject being the model's short name for what both are about: it may name a product or a person, and is dropped
+ * when it looks like a secret). No message text itself is logged. The weekly precision section of scripts/card_reply_tripwire.py reads it.
  */
 import Database from 'better-sqlite3';
 import { execFile } from 'child_process';
@@ -312,11 +313,13 @@ export function startCardAttach(deps: CardAttachDeps): { stop: () => void; onPan
       const tokens = { model: models, tokens_in: sum(r.a?.tokensIn, r.s?.tokensIn), tokens_out: sum(r.a?.tokensOut, r.s?.tokensOut) };
       if (off()) { busy.delete(uuid); log({ ...base, outcome: 'skip', reason: 'off', ...tokens }); return null; }
       if (!r.a) return done(null, 'no-answer', { ...tokens, candidates: ids });
+      // a subject (and a why) is the model's words: scanned like message text before it is stored or logged (review #1083 r1)
+      const subj = (x: string) => (x && !sensitive(x) ? x : null);
       const by = r.s ?? r.a;
-      const why = [by.value.subject ? `subject: ${by.value.subject}` : '', by.value.why].filter(Boolean).join(' · ') || null;
+      const why = [subj(by.value.subject) ? `subject: ${by.value.subject}` : '', subj(by.value.why) ?? ''].filter(Boolean).join(' · ') || null;
       // both verdicts and the named subject go to the audit (gm msg_b1e65cd9: the weekly precision line reads drift there)
-      const judges = { cross: r.cross, first: { id: r.a.value.id, confidence: r.a.value.confidence, subject: r.a.value.subject || null },
-        second: r.s ? { id: r.s.value.id, confidence: r.s.value.confidence, subject: r.s.value.subject || null } : null };
+      const judges = { cross: r.cross, first: { id: r.a.value.id, confidence: r.a.value.confidence, subject: subj(r.a.value.subject) },
+        second: r.s ? { id: r.s.value.id, confidence: r.s.value.confidence, subject: subj(r.s.value.subject) } : null };
       return done(r.card, r.reason, { ...tokens, score: r.card ? Math.min(r.a.value.confidence, r.s?.value.confidence ?? 1) : r.a.value.confidence,
         why, candidates: ids }, judges);
     } finally {

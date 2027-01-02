@@ -135,7 +135,10 @@ async function callGemini(f: Fetch, key: string, p: JsonPrompt, signal: AbortSig
   if (!r.ok) throw new Error(`gemini ${r.status}`);
   const d: any = await r.json();
   return { text: String(d?.candidates?.[0]?.content?.parts?.[0]?.text ?? ''),
-    tokensIn: count(d?.usageMetadata?.promptTokenCount), tokensOut: count(d?.usageMetadata?.candidatesTokenCount) };
+    // thinking is billed as output: counted in (review #1083 r1), 0 or absent at the react decider's minimal level
+    tokensIn: count(d?.usageMetadata?.promptTokenCount),
+    tokensOut: count(d?.usageMetadata?.candidatesTokenCount) === null ? null
+      : (count(d?.usageMetadata?.candidatesTokenCount) ?? 0) + (count(d?.usageMetadata?.thoughtsTokenCount) ?? 0) };
 }
 
 /** The hedged call, shared by the react decider and the card attach decider (services/card-attach.ts): the primary at
@@ -188,10 +191,12 @@ export async function singleJson<T>(orch: string, model: string, p: JsonPrompt, 
   const key = keys(orch).GEMINI_API_KEY;
   if (!key) return null;
   const ac = new AbortController();
-  const timer = setTimeout(() => ac.abort(), timeoutMs);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  // its own timer, not only the abort: a fetch that ignored the signal must not hold the caller (review #1083 r1)
+  const late = new Promise<never>((_res, rej) => { timer = setTimeout(() => { ac.abort(); rej(new Error('timeout')); }, timeoutMs); });
   const t0 = Date.now();
   try {
-    const raw = await callGemini(f, key, p, ac.signal, model, thinking);
+    const raw = await Promise.race([callGemini(f, key, p, ac.signal, model, thinking), late]);
     const ms = Date.now() - t0;
     const value = accept(raw.text, model, ms);
     return value === null ? null : { value, model, ms, tokensIn: raw.tokensIn, tokensOut: raw.tokensOut };
