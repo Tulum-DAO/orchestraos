@@ -246,7 +246,12 @@ class VendorStore:
             return str(e.get("reason") or "")
         if self.prober is None:
             return ""
-        with self._probe_lock:
+        # One probe at a time in this process too, and never waited on: a call start on another thread answers from
+        # the stored verdict (or none) instead of sitting out that probe.
+        if not self._probe_lock.acquire(blocking=False):
+            e, now = _read_health(hp).get(vendor), self.clock()
+            return str(e.get("reason") or "") if _fresh(e, now) else ""
+        try:
             now = self.clock()
             e = _read_health(hp).get(vendor)                         # another thread may have probed meanwhile
             if trusted(e, now):
@@ -281,6 +286,8 @@ class VendorStore:
                 return reason
             finally:
                 claim.close()                                        # closing the file releases the flock
+        finally:
+            self._probe_lock.release()
 
     def _reason(self, vendor, un=None):
         """THE selectability predicate: "" = set() accepts it. Row `available` and set() both use
