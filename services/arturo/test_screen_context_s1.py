@@ -28,6 +28,7 @@ def _stream(P, monkeypatch, conv, page):
     got = {}
 
     def fake_stream_turn(**kw):
+        got["messages"] = kw["messages"]
         got["tool"] = kw["run_tools"]([{"name": "read_screen_context", "arguments": {}}])[0]["result"]
         yield {"event": "turn.end", "data": {"turn_id": "t", "conversation_id": conv, "reply_text": "ok",
                                              "tools_called": [], "brain": {}}}
@@ -60,6 +61,51 @@ def test_a_dismissed_screen_puts_nothing_of_the_page_in_the_prompt(P, monkeypatc
     _setup(P, monkeypatch, tool=False)
     tool, prompt = _ask(P, "web_dismissed_prompt", dict(GM, dismissed=True))
     assert tool == "" and "[Context:" not in prompt and "entity=agent:gm" not in prompt
+
+
+# a dismissed screen drops EVERYTHING screen-derived on both text paths: the context line, the cards on screen, the host
+# app's page and its finance snapshot (never even fetched). codex-arturo msg_554d3d3d, test review msg_6dd101f8.
+PAGE_MARK, CARD_MARK = "SYNTHETIC_DISMISSED_PAGE", "SYNTHETIC_DISMISSED_CARD"
+HOST_WITH_CARDS = {"route": "/spending-tracker/activity", "entityKind": "spending-tracker", "app": "spending-tracker",
+                   "widgetRoute": "/spending-tracker", "page": {"title": "Spending · Transactions", "summary": PAGE_MARK},
+                   "cards": {"cards": [{"ref": "c1", "line": CARD_MARK}]}}
+GM_WITH_CARDS = dict(GM, cards={"cards": [{"ref": "c1", "line": CARD_MARK}]})
+
+
+def _snapshots(P, monkeypatch):
+    import types
+    calls = []
+    monkeypatch.setattr(P, "_tracker_snapshot", types.SimpleNamespace(get=lambda: calls.append(1) or "FINANCE_MARK"))
+    return calls
+
+
+def _leaks(prompt):
+    return [m for m in ("[Context:", "entity=agent:gm", PAGE_MARK, CARD_MARK, "FINANCE_MARK", "OPERATOR'S APP")
+            if m in prompt]
+
+
+@pytest.mark.parametrize("page", [HOST_WITH_CARDS, GM_WITH_CARDS], ids=["host_app", "gm"])
+def test_text_a_dismissal_drops_the_cards_the_host_page_and_the_snapshot(P, monkeypatch, page):
+    _setup(P, monkeypatch)
+    snaps = _snapshots(P, monkeypatch)
+    _, shown = _ask(P, f"web_shown_{page['route']}", page)            # the control: the same page, not dismissed
+    assert CARD_MARK in shown
+    del snaps[:]
+    tool, prompt = _ask(P, f"web_dismissed_all_{page['route']}", dict(page, dismissed=True))
+    assert tool == surface.REFUSALS["dismissed"] and _leaks(prompt) == [] and snaps == []
+
+
+@pytest.mark.parametrize("page", [HOST_WITH_CARDS, GM_WITH_CARDS], ids=["host_app", "gm"])
+def test_stream_a_dismissal_drops_the_context_line_cards_host_page_and_snapshot(P, monkeypatch, page):
+    _setup(P, monkeypatch)
+    snaps = _snapshots(P, monkeypatch)
+    shown = _stream(P, monkeypatch, f"web_s_shown_{page['route']}", page)
+    assert CARD_MARK in "\n".join(str(m.get("content") or "") for m in shown["messages"])
+    del snaps[:]
+    got = _stream(P, monkeypatch, f"web_s_dismissed_all_{page['route']}", dict(page, dismissed=True))
+    prompt = "\n".join(str(m.get("content") or "") for m in got["messages"])
+    assert got["status"] == 200 and got["tool"] == surface.REFUSALS["dismissed"]
+    assert _leaks(prompt) == [] and snaps == []
 
 
 def test_stream_an_explicit_dismissal_refuses_as_dismissed(P, monkeypatch):
