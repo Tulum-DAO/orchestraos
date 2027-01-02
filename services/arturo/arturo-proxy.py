@@ -9046,6 +9046,13 @@ def _context_line(ctx):
     return f"[Context: {' '.join(bits)}]"
 
 
+def _shown(page_ctx):
+    """The context whose screen may reach this turn: None when the client dismissed it ({"dismissed": true}, with or
+    without its route). Every screen-derived path reads this (the context line, the cards on screen, the host app's
+    page and its finance snapshot); privacy checks keep reading the raw context."""
+    return None if isinstance(page_ctx, dict) and page_ctx.get("dismissed") is True else page_ctx
+
+
 def _screen_of(page_ctx):
     """(the bounded cards-on-screen record or None, a refusal or None) for a context that passed _valid_context.
     `cards` is the only context field that is not a short string (contract/notes/arturo-screen-context.md)."""
@@ -9291,7 +9298,7 @@ def text_turn(text, conversation_id, brain=None, context=None, principal=None, t
         chosen = _typed_default_brain(principal, brain_said)
     if page_ctx is not None and not _valid_context(page_ctx):
         return 400, {"ok": False, "error": "bad_context", "field": "context"}
-    screen, refusal = _screen_of(page_ctx)
+    screen, refusal = _screen_of(_shown(page_ctx))
     if refusal:
         return 400, refusal
     card_answer, refusal = _card_answers.pick(card_answer)
@@ -9331,7 +9338,7 @@ def text_turn(text, conversation_id, brain=None, context=None, principal=None, t
         log.info(f"PRIVATE-TURN {conversation_id}: a brain that keeps sessions is not used; the default answers")
         chosen, chosen_id = None, None
     # Screen-context P2 (N6): the page a turn came from never sets the thread's project; browsing is not a subject change.
-    if page_ctx is not None and page_ctx.get("dismissed") is not True:   # a dismissed screen puts nothing in the prompt
+    if _shown(page_ctx) is not None:                     # a dismissed screen puts nothing in the prompt
         # After split_marker (the marker is anchored to the first line), and stored exactly as
         # the client-prepended line was, so model input and history stay byte-identical.
         text = f"{_context_line(page_ctx)}\n{text}"
@@ -9388,7 +9395,7 @@ def text_turn(text, conversation_id, brain=None, context=None, principal=None, t
         context = f"{context}\n\n{_sc}".strip() if context else _sc
     # Sent from inside another app (context.app): which of its pages is open and what it shows (untrusted page data),
     # and for the finance tracker a read-only snapshot of their finances (host_page.py, tracker_snapshot.py).
-    _hp = _host_page.context_block(page_ctx, _tracker_snapshot.get)
+    _hp = _host_page.context_block(_shown(page_ctx), _tracker_snapshot.get)
     if _hp:
         context = f"{context}\n\n{_hp}".strip() if context else _hp
     messages = _ptt.build_messages(context, history, text, current_brain=effective)
@@ -10186,7 +10193,7 @@ def text_stream_endpoint():
         chosen = _typed_default_brain(_stamped_principal(request), "brain" in data)
     if page_ctx is not None and not _valid_context(page_ctx):
         return jsonify({"ok": False, "error": "bad_context", "field": "context"}), 400
-    screen, refusal = _screen_of(page_ctx)
+    screen, refusal = _screen_of(_shown(page_ctx))
     if refusal:
         return jsonify(refusal), 400
     card_answer, refusal = _card_answers.pick(data.get("card_answer"))
@@ -10260,8 +10267,7 @@ def text_stream_endpoint():
         version = _THREADS.turn_count(conversation_id)          # before the history: see prewarm
         history = [] if _team_turn.get("private") else _conversation_history(conversation_id)
         effective = _effective_brain(turn_brain)
-        body_text = (f"{_context_line(page_ctx)}\n{text_in}"
-                     if page_ctx is not None and page_ctx.get("dismissed") is not True else text_in)
+        body_text = f"{_context_line(page_ctx)}\n{text_in}" if _shown(page_ctx) is not None else text_in
         # The authoritative context — who Arturo is and what is live on this box — is built by
         # build_context(), the same call the tool loop makes. Streaming without it answers as a
         # bare model with no identity and no tools.
@@ -10270,7 +10276,7 @@ def text_stream_endpoint():
         _sc = _screen_cards.cards_block(screen)
         if _sc:
             _stream_context = f"{_stream_context}\n\n{_sc}" if _stream_context else _sc
-        _hp = _host_page.context_block(page_ctx, _tracker_snapshot.get)     # the host app's page (text_turn's twin)
+        _hp = _host_page.context_block(_shown(page_ctx), _tracker_snapshot.get)   # the host app's page (text_turn's twin)
         if _hp:
             _stream_context = f"{_stream_context}\n\n{_hp}" if _stream_context else _hp
         messages = _ptt.build_messages(_stream_context, history, body_text, current_brain=effective)
