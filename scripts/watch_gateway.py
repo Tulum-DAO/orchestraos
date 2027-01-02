@@ -772,7 +772,7 @@ def _send_card_question(row, text):
     from msg_store import MessageStore
     short = text if len(text) <= 120 else text[:117] + "..."
     r = MessageStore().send(from_agent="approval-loop", to_agent=row["from_agent"], type="card_question",
-                            subject=f"The operator asked on card {row['id']} (still open): {short}",
+                            subject=f"The operator asked about {row['id']} (still open): {short}",
                             body=_card_question_body(row, text), priority="high",
                             metadata={"approval_id": row["id"], "card_question": True})
     return (r or {}).get("id") if isinstance(r, dict) else r
