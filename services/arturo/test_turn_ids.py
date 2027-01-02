@@ -249,7 +249,7 @@ def test_after_a_restart_a_different_send_with_a_recorded_id_is_refused_not_give
 def test_a_turn_served_whole_carries_the_clients_turn_id(P):
     with P.app.test_client() as c:
         r = c.post("/text/stream", json={"text": "check the agents", "conversation_id": "c9", "turn_id": "t_whole_codex1",
-                                         "brain": {"provider": "codex", "model": "gpt-5.6-terra"}}, environ_base=ENV)
+                                         "brain": {"provider": "codex", "model": "gpt-6.1-terra"}}, environ_base=ENV)
     assert _stream_end(r)["turn_id"] == "t_whole_codex1"
 
 

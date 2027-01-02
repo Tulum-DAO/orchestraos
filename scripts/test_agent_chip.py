@@ -41,7 +41,7 @@ def test_every_state_the_gateway_emits_is_mapped_on_purpose():
     ("claude-opus-5-5", "Opus 5.5"), ("claude-opus-5-5[1m]", "Opus 5.5"), ("claude-fable-5-1", "Fable 5.1"),
     ("claude-haiku-4-5-20251001", "Haiku 4.5"), ("claude-sonnet-5", "Sonnet 5"),
     ("grok-4.7", "Grok 4.7"), ("gemini-3.8-flash-high", "Gemini 3.8 Flash (High)"),
-    ("gpt-5.6-terra", "GPT-5.6 Terra"),          # the catalog's own label
+    ("gpt-6.1-terra", "GPT-6.1 Terra"),          # the catalog's own label
     ("gpt-9-unknown", "gpt-9-unknown"),          # no label known: shown as it is, never invented
     ("Opus 5.5", "Opus 5.5"), ("", None), (None, None),
 ])

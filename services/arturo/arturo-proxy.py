@@ -2822,7 +2822,7 @@ def _spawn_tool_worker(fn_name, fn_args, user_turns=None):
 
 # A new Claude seat starts on Opus 5.5 with the 1M context (product decision 2026-10-22), the same default as
 # the New Agent form (api/src/routes/agents-new.ts DEFAULT_MODEL_FOR_RUNTIME).
-_DEFAULT_MODEL_FOR_RUNTIME = {"claude": "claude-opus-5-5[1m]", "gemini": "gemini-3.1-pro", "codex": "gpt-5.6-terra"}
+_DEFAULT_MODEL_FOR_RUNTIME = {"claude": "claude-opus-5-5[1m]", "gemini": "gemini-3.1-pro", "codex": "gpt-6-astra"}
 
 
 class _CommissionPlan:

@@ -373,8 +373,8 @@
     },
     "static": [
      {
-      "id": "gpt-5.6-terra",
-      "label": "GPT-5.6 Terra",
+      "id": "gpt-6.1-terra",
+      "label": "GPT-6.1 Terra",
       "capabilities": {
        "text": true,
        "image": false,
@@ -390,8 +390,8 @@
       ]
      },
      {
-      "id": "gpt-5.6-luna",
-      "label": "GPT-5.6 Luna",
+      "id": "gpt-6-luna",
+      "label": "GPT-6 Luna",
       "capabilities": {
        "text": true,
        "image": false,
