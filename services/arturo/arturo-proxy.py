@@ -142,6 +142,7 @@ ARTURO_LOGS = ORCHESTRA_DIR / "logs" / "arturo"
 import threading as _threading
 import uuid as _uuid
 import sys as _sys
+import secrets as _secrets
 # Run as a bare script so the `services` package isn't importable by default — add the CODE
 # root (this checkout) so `services.arturo.*` resolves both as-script and as-module. Never
 # the data dir: with the code/data split (`orchestra init` puts data outside the checkout)
@@ -3949,20 +3950,32 @@ def _ask_brain(prompt, question):
         for k in [k for k, v in _GM_ASKED.items() if now - v[1] > GM_ASK_DEDUPE_S]:
             del _GM_ASKED[k]
         prior = _GM_ASKED.get(key) if call else None
-    if prior:
-        return f"That question already went to gm ({prior[0]}); {promise}"
     try:
         if str(_REPO_ROOT) not in _sys.path:
             _sys.path.insert(0, str(_REPO_ROOT))
         from msg_store import MessageStore
+        from services.arturo import gm_answers as _gm_answers
         store = MessageStore()
-        tag = " ".join(x for x in (f"thread {thread}" if thread else "", f"call {call}" if call else "") if x)
+        if prior:
+            # asked again ("did it come back?"): the reply to THAT message, if it has landed since; never the chat
+            try:
+                said = _gm_said(store, _gm_answers, prior[0])
+            except Exception as e:  # noqa: BLE001 — unreadable: the promise still stands
+                log.warning(f"gm_command: reading the reply to {prior[0]} failed: {e}")
+                said = ""
+            return said or f"That question already went to gm ({prior[0]}); {promise} (No reply to {prior[0]} yet.)"
+        # the ask token: gm's answer carries it back (the link, or this tag in its subject), so the call never takes
+        # another gm message for the answer (Shaw 2027-01-02: match on the token, never on recency)
+        ask = _secrets.token_hex(4) if call else ""
+        tag = " ".join(x for x in (f"thread {thread}" if thread else "", f"call {call}" if call else "",
+                                   f"ask {ask}" if ask else "") if x)
         subject = f"[voice{(' ' + tag) if tag else ''}] {' '.join(str(question).split())[:70]}"
-        body = (f"{prompt}\n\nAnswer with a msg_store reply to this message. A reply within {GM_ASK_WAIT_S} s is "
-                f"spoken in the call; later, put the answer in the operator's chat"
+        body = (f"{prompt}\n\nAnswer with `msg_store.py reply` to this message (it keeps the link); a fresh send must "
+                f"keep this subject's [voice ...{(' ask ' + ask) if ask else ''}] tag. A reply while the call is up is "
+                f"spoken in it; after it, the answer goes to the operator's chat"
                 f"{(' (thread ' + thread + ')') if thread else ''}.")
         mid = store.send(from_agent="arturo", to_agent=VOICE_BRAIN_SESSION, type="task", subject=subject, body=body,
-                         priority="high", metadata={"voice_call": call, "thread_id": thread,
+                         priority="high", metadata={"voice_call": call, "thread_id": thread, "ask_token": ask,
                                                     # who asked: gm_answers posts a late reply only into their thread
                                                     "principal": turn.get("principal")})
         with _GM_ASKED_LOCK:
@@ -3974,10 +3987,9 @@ def _ask_brain(prompt, question):
     deadline = now + GM_ASK_WAIT_S
     while conv and _gm_ask_now() < deadline:
         try:
-            for m in store.thread(conv):
-                if m.get("id") != mid and m.get("from_agent") == VOICE_BRAIN_SESSION and (m.get("body") or "").strip():
-                    answer = m["body"].strip()
-                    return "gm says:\n" + (answer[:3000] + "\n... (truncated)" if len(answer) > 3000 else answer)
+            said = _gm_said(store, _gm_answers, mid)
+            if said:
+                return said
         except Exception as e:  # noqa: BLE001 — the promise still stands
             log.warning(f"gm_command: reading the reply failed: {e}")
             break
@@ -3987,10 +3999,59 @@ def _ask_brain(prompt, question):
             store.stamp_metadata(mid, promised=True)
         except Exception as e:  # noqa: BLE001 — unmarked, the reply still reaches the thread after the call
             log.warning(f"gm_command: could not mark {mid} promised: {e}")
-    return promise
+    return f"{promise} (No reply to {mid} yet.)" if conv else promise
+
+
+def _gm_said(store, gm_answers_mod, question_id):
+    """gm's reply to exactly this question (linked, or a fresh "re: [voice ...]" message naming it) as the tool's
+    answer, stamped spoken so the native sweep never says it again; "" when none has landed."""
+    r = gm_answers_mod.reply_for(store, question_id, gm=VOICE_BRAIN_SESSION, asker="arturo")
+    if not r:
+        return ""
+    try:
+        first = gm_answers_mod.take_spoken(store, r["id"])
+    except Exception as e:  # noqa: BLE001 — unmarked: said, but never framed as news (the sweep may have said it)
+        log.warning(f"gm_command: could not mark {r.get('id')} spoken: {e}")
+        first = False
+    answer = r["body"].strip()
+    log.info(f"gm_command: reply {r['id']} to {question_id} said in the call (first={first})")
+    head = ("gm says:\n" if first else
+            "gm says (you already told the operator this in the call; repeat it only because they asked):\n")
+    return head + (answer[:3000] + "\n... (truncated)" if len(answer) > 3000 else answer)
 
 
 READ_CHAT_BUDGET_TOKENS = 1500
+REPLIES_TO_ARTURO_MAX = 5
+REPLIES_TO_ARTURO_BODY = 600
+
+
+def _replies_to_arturo(store, agent_id):
+    """The agent's msg_store replies to arturo, newest last, with ids and times, for a verified fleet/owner caller.
+    The chat shows only what the agent said to the operator; its answer to a question arturo asked (a machine turn
+    there) is here. "" for anyone else, or when there is none."""
+    p = (_TEAM_TURN.get() or {}).get("principal") or ""
+    if not (p == "fleet" or p.startswith("owner:")):
+        return ""
+    try:
+        from services.arturo import gm_answers as _ga
+        rows = []
+        for tenant in _ga._read_tenants(store):           # this install's tenants only, one strict query each
+            rows += store.query(to_agent="arturo", from_agent=agent_id, type="reply", limit=REPLIES_TO_ARTURO_MAX,
+                                tenant_id=tenant)
+        rows = sorted(rows, key=lambda r: str(r.get("created_at") or ""))[-REPLIES_TO_ARTURO_MAX:]
+    except Exception as e:  # noqa: BLE001 — the chat and inbox still answer
+        return f"({agent_id} replies to you could not be read: {type(e).__name__})"
+    if not rows:
+        return ""
+    lines = [f"{agent_id.upper()} REPLIES TO YOU (msg_store, newest last; an answer to a question you asked is here, "
+             "not in the chat):"]
+    for r in rows:
+        body = " ".join(_thread_ctx._redact(str(r.get("body") or "")).split())
+        if len(body) > REPLIES_TO_ARTURO_BODY:
+            body = body[:REPLIES_TO_ARTURO_BODY].rstrip() + " ..."
+        subject = " ".join(_thread_ctx._redact(str(r.get("subject") or "")).split())[:90]   # redacted before the cut
+        lines.append(f"- [{str(r.get('created_at') or '')[:19]}Z] {r.get('id')} {subject}: {body}")
+    return "\n".join(lines)
 
 
 def _agent_chat_for_turn(agent_id):
@@ -6532,7 +6593,8 @@ def _execute_tool_raw(name, args, user_turns=None):
                 for m in pending[:5]:
                     parts.append(f"  [{m.get('priority','?')}] from {m.get('from_agent','?')}: {m.get('subject','')[:60]}")
                 chat = _strip_fleet_noise(_agent_chat_for_turn(agent_id) or "")
-                return "\n".join(([chat, ""] if chat else []) + parts)
+                said = _replies_to_arturo(store, agent_id)
+                return "\n".join(([chat, ""] if chat else []) + ([said, ""] if said else []) + parts)
         except Exception as e:
             return f"Failed to read messages: {e}"
 

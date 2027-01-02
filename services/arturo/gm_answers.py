@@ -26,6 +26,7 @@ Never raises into its caller: a sweep that cannot read or write leaves the reply
 """
 import json
 import logging
+import re
 
 log = logging.getLogger("arturo.gm_answers")
 
@@ -56,13 +57,141 @@ def _meta(raw):
 
 
 def _question_of(store, reply, gm, asker):
-    """The message gm answered: the reply's parent, else the first message in its conversation; only a question
-    arturo sent to gm (its metadata is what lets the answer into a thread)."""
+    """The message gm answered: the reply's parent, else the first message in its conversation, else (a reply sent as a
+    fresh message, as the delivery banner's "send --type reply" line does: no parent, its own conversation) the voice
+    question its "re: [voice ...]" subject names. Only a question arturo sent to gm (its metadata is what lets the
+    answer into a thread)."""
     q = store.get(reply["parent_id"]) if reply.get("parent_id") else None
     if q is None and reply.get("conversation_id"):
         q = next(iter(store.thread(reply["conversation_id"], limit=1)), None)
     if q and q.get("from_agent") == asker and q.get("to_agent") == gm:
         return q
+    return _question_by_subject(store, reply, gm, asker)
+
+
+QUESTIONS_MAX = 200
+SUBJECT_MATCH_MIN = 12     # characters of the question past its "[voice ... call <id>]" tag that must agree
+_VOICE_TAG = re.compile(r"\[voice [^\]]*?\bcall [^\]\s]+(?: ask ([a-z0-9]{6,}))?\]")   # gm_command's tag
+
+
+def _bare_subject(subject):
+    s = " ".join(str(subject or "").split())
+    while s[:3].lower() == "re:":
+        s = s[3:].lstrip()
+    return s
+
+
+def _token_of(subject):
+    """The ask token in a subject's voice tag ("[voice call <id> ask <token>]"), or None."""
+    m = _VOICE_TAG.match(_bare_subject(subject))
+    return m.group(1) if m else None
+
+
+def _subjects_match(reply_subject, question_subject):
+    """A reply's subject names a question when both carry the same voice tag (so the same call). A tag with an ask
+    token is the whole match (the words may be cut or gone). A tag without one (asked before tokens): one subject is a
+    prefix of the other past it, since gm_command cuts its question at 70 characters."""
+    r, q = _bare_subject(reply_subject), _bare_subject(question_subject)
+    m = _VOICE_TAG.match(q)
+    if not m or not r.startswith(m.group(0)):
+        return False
+    if m.group(1):
+        return True                                        # same call AND same ask token
+    start = len(q) - len(q[m.end():].lstrip())              # the question's words start here (the space is not one)
+    n = min(len(r), len(q))
+    return n > start and n - start >= min(SUBJECT_MATCH_MIN, len(q) - start) and r[:n] == q[:n]
+
+
+def _question_by_subject(store, reply, gm, asker):
+    """The one voice question arturo sent gm before this reply whose subject the reply's names. None if none, or if
+    the subject fits more than one and names none of them exactly ("re: ... Please check" after "Please check the
+    backend" and "Please check the frontend"): an answer is never handed to a question it may not be about."""
+    if not _VOICE_TAG.match(_bare_subject(reply.get("subject"))):
+        return None                                        # no voice tag: not a call's question, no query
+    fits = []
+    for q in store.query(from_agent=asker, to_agent=gm, type="task", limit=QUESTIONS_MAX,
+                         tenant_id=reply.get("tenant_id")):
+        if str(q.get("created_at") or "") > str(reply.get("created_at") or ""):
+            continue
+        # a tokened answer names exactly one ask: its tag (call + token) must be the question's own, never by words
+        if _meta(q.get("metadata")).get("voice_call") and _subjects_match(reply.get("subject"), q.get("subject")):
+            fits.append(q)
+    if len(fits) > 1:
+        fits = [q for q in fits if _bare_subject(q.get("subject")) == _bare_subject(reply.get("subject"))]
+    return fits[0] if len(fits) == 1 else None
+
+
+def _mark_spoken(store, reply_id, take):
+    """take=True: set spoken_in_call if unset, True only for the one caller that set it. take=False: clear it. Under
+    BEGIN IMMEDIATE (one writer at a time across processes), parsed in Python so any stored shape (NULL, '', 'null',
+    a list, bad JSON) is handled; any failure means "not yours" (fail closed: an answer is never said twice as news)."""
+    import sqlite3
+    conn_of = getattr(store, "_conn", None)
+    if conn_of is None:                                    # tests' fakes: no connection, no concurrency
+        had = bool(_meta((store.get(reply_id) or {}).get("metadata")).get("spoken_in_call"))
+        if take and had:
+            return False
+        store.stamp_metadata(reply_id, spoken_in_call=bool(take))
+        return True
+    conn = conn_of()
+    try:
+        conn.isolation_level = None
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute("SELECT metadata FROM messages WHERE id = ?", [reply_id]).fetchone()
+        if row is None:
+            conn.execute("ROLLBACK")
+            return False
+        md = _meta(row[0])
+        if take and md.get("spoken_in_call"):
+            conn.execute("ROLLBACK")
+            return False
+        if take:
+            md["spoken_in_call"] = True
+        else:
+            md.pop("spoken_in_call", None)
+        conn.execute("UPDATE messages SET metadata = ? WHERE id = ?", [json.dumps(md), reply_id])
+        conn.execute("COMMIT")
+        return True
+    except sqlite3.Error as e:
+        log.warning(f"gm answers: spoken mark on {reply_id} failed: {e!r}")
+        try:
+            conn.execute("ROLLBACK")
+        except sqlite3.Error:
+            pass
+        return False
+    finally:
+        conn.close()
+
+
+def take_spoken(store, reply_id):
+    """Mark a reply said in its call: True for exactly one of gm_command and the native sweep."""
+    return _mark_spoken(store, reply_id, True)
+
+
+def release_spoken(store, reply_id):
+    """Undo take_spoken when the answer could not be queued after all."""
+    _mark_spoken(store, reply_id, False)
+
+
+def reply_for(store, question, gm="gm", asker="arturo"):
+    """gm's answer to one question (an id or its row): a reply in its conversation, else the oldest reply from gm after
+    it whose subject names this question and no newer one. None when there is none yet."""
+    q = store.get(question) if isinstance(question, str) else question
+    if not q:
+        return None
+    if q.get("conversation_id"):
+        for m in store.thread(q["conversation_id"]):
+            if m.get("id") != q.get("id") and m.get("from_agent") == gm and (m.get("body") or "").strip():
+                return m
+    if not hasattr(store, "query"):
+        return None                                        # a store that can only read links (older fakes)
+    replies = store.query(to_agent=asker, from_agent=gm, type="reply", since=q.get("created_at"), limit=REPLIES_MAX,
+                          tenant_id=q.get("tenant_id"))
+    for r in reversed(replies):                            # oldest first
+        if (r.get("body") or "").strip() and _subjects_match(r.get("subject"), q.get("subject")):
+            named = _question_of(store, r, gm, asker)     # a reply's own link outranks its subject
+            if named is not None and named.get("id") == q.get("id"):
+                return r
     return None
 
 
@@ -97,9 +226,11 @@ def _speak(store, r, q, call, principal, speak_live):
         return "call_live"
     if not _meta((q or {}).get("metadata")).get("promised"):
         return "proxy_waiting"                            # gm_command is still waiting, or spoke this reply itself
+    if not take_spoken(store, r.get("id")):
+        return "call_live"                                # gm_command said it (or another sweep is saying it)
     if not speak_live(call, principal, r.get("id"), body[:ANSWER_MAX]):
+        release_spoken(store, r.get("id"))                # not queued: free for the next sweep
         return "call_live"
-    store.stamp_metadata(r.get("id"), spoken_in_call=True)
     log.info(f"gm answers: {r.get('id')} (call {call}) -> spoken_live")
     return "spoken_live"
 

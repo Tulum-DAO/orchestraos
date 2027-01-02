@@ -63,3 +63,76 @@ def test_an_unreadable_api_falls_back_to_the_inbox(P, store, monkeypatch):
     out = _run(P, "fleet", down, monkeypatch)
     assert "Inbox for gm: 1 pending" in out and not out.startswith("Failed")
     assert "chat could not be read" in out
+
+
+# ---- gm's answers to arturo's own questions are msg_store replies, not chat lines (call native-769adde9596d,
+# 2027-01-02: the chat read showed gm's last operator-facing line, 46 min old, and the call said "no reply" three
+# times while two replies to arturo sat in msg_store). The read names them, with their ids and times. --------------
+
+REPLIES = [{"id": "msg_7d38cc41_90440988", "from_agent": "gm", "to_agent": "arturo", "type": "reply",
+            "status": "pending", "created_at": "2027-01-02T11:47:21+00:00",
+            "subject": "re: [voice call native-769adde9596d] Please search the agent registry",
+            "body": "No PM seat for Morgan Ellis is registered. Closest: pm-mcbjj (no session)."}]
+
+
+@pytest.fixture()
+def replies_store(monkeypatch):
+    class _Store:
+        def inbox(self, agent, tenant_id=None):
+            return []
+
+        def query(self, to_agent=None, from_agent=None, type=None, limit=100, since=None, **kw):
+            return [r for r in REPLIES if r["to_agent"] == to_agent and r["from_agent"] == from_agent]
+    monkeypatch.setitem(sys.modules, "msg_store", types.SimpleNamespace(MessageStore=_Store))
+
+
+def test_a_fleet_read_of_gm_names_gms_replies_to_arturo(P, replies_store, monkeypatch):
+    out = _run(P, "fleet", lambda agent, limit: ITEMS, monkeypatch)
+    assert "msg_7d38cc41_90440988" in out and "No PM seat for Morgan Ellis" in out
+    assert "2027-01-02T11:47:21" in out
+
+
+def test_an_unverified_caller_never_sees_gms_replies_to_arturo(P, replies_store, monkeypatch):
+    out = _run(P, "device:dev_voice", lambda agent, limit: ITEMS, monkeypatch)
+    assert "Morgan" not in out and "msg_7d38cc41" not in out
+
+
+def test_gms_replies_are_read_only_from_this_installs_tenants_and_subjects_are_redacted(P, monkeypatch):
+    # codex r3 on #1092: no tenant scope (another tenant's reply could show) and the subject went out unredacted
+    key = "sk-ant-api03-" + "a" * 40
+    rows = [dict(REPLIES[0], tenant_id="shaw", subject=f"re: [voice call native-769adde9596d] key {key}"),
+            dict(REPLIES[0], id="msg_other_tenant", tenant_id="someone-else", body="Another tenant's answer.")]
+    asked = []
+
+    class _Store:
+        def inbox(self, agent, tenant_id=None):
+            return []
+
+        def read_tenants(self):
+            return ["shaw"]
+
+        def query(self, to_agent=None, from_agent=None, type=None, limit=100, tenant_id=None, **kw):
+            asked.append(tenant_id)
+            return [r for r in rows if tenant_id is not None and r["tenant_id"] == tenant_id]
+    monkeypatch.setitem(sys.modules, "msg_store", types.SimpleNamespace(MessageStore=_Store))
+    out = _run(P, "fleet", lambda agent, limit: ITEMS, monkeypatch)
+    assert asked == ["shaw"] and "msg_other_tenant" not in out and "Another tenant" not in out
+    assert "sk-ant-api03" not in out and "msg_7d38cc41_90440988" in out     # not even the cut-off head
+
+
+def test_the_replies_section_itself_redacts_subjects(P):
+    # the tool result is redacted again downstream; this section must not rely on that
+    key = "sk-ant-api03-" + "b" * 40
+
+    class _Store:
+        def read_tenants(self):
+            return ["shaw"]
+
+        def query(self, tenant_id=None, **kw):
+            return [dict(REPLIES[0], tenant_id="shaw", subject=f"re: [voice call native-769adde9596d] key {key}")]
+    tok = P._TEAM_TURN.set({"principal": "fleet"})
+    try:
+        out = P._replies_to_arturo(_Store(), "gm")
+    finally:
+        P._TEAM_TURN.reset(tok)
+    assert "msg_7d38cc41_90440988" in out and "sk-ant-api03" not in out
