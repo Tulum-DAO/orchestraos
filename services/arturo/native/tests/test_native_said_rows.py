@@ -140,10 +140,13 @@ class _Ledger:
     def __init__(self):
         self.rows, self.threads, self.forgot = {}, [], 0
 
-    def record_spoken(self, conv, rows):
+    def record_spoken(self, conv, rows, allowed=None):
         import threading
         self.threads.append(threading.current_thread().name)
+        if allowed is not None and not allowed():                # the real ledger asks inside its write transaction
+            return False
         self.rows[conv] = [r["text"] for r in rows]
+        return True
 
     def forget_spoken(self, conv):
         self.forgot += 1
@@ -162,10 +165,10 @@ def test_an_older_snapshot_never_overwrites_a_newer_one():
 def test_a_call_that_turned_private_while_a_write_ran_keeps_nothing():
     from services.arturo.native.server import SaidWriter
     led = _Ledger()
-    answers = iter([False, True])                             # public when the write starts, private when it ends
+    answers = iter([False, True])                             # public when the write starts, private inside the write
     w = SaidWriter(led, "native-p", lambda: next(answers, True))
     w.write(1, [{"text": "It's the card."}])
-    assert "native-p" not in led.rows and led.forgot == 1
+    assert "native-p" not in led.rows and led.forgot == 0       # never written, so nothing to delete after
     w.write(2, [{"text": "More."}])                           # private from the start: not written at all
     assert "native-p" not in led.rows and len(led.threads) == 1
 
@@ -188,3 +191,39 @@ def test_forget_spoken_deletes_the_rows(tmp_path):
     led.record_spoken("native-f", [{"text": "One.", "ts": 1.0}])
     led.forget_spoken("native-f")
     assert led.spoken_for("native-f") == []
+
+
+def test_the_privacy_check_runs_inside_the_write_transaction(tmp_path):
+    # the redaction finishes between a check before the write and the write itself: the rows must never commit
+    led = ToolLedger(tmp_path / "native")
+    state = {"private": False, "checks": 0}
+
+    def is_private():
+        state["checks"] += 1
+        if state["checks"] == 1:                            # a check before the write: public; then it turns private
+            state["private"] = True
+            led.redact_conversation("native-r")
+            return False
+        return state["private"]
+    led.record_spoken("native-r", [{"text": "It's the card."}], allowed=lambda: not is_private())
+    assert led.spoken_for("native-r") == []
+    assert led.record_spoken("native-r2", [{"text": "Fine."}], allowed=lambda: True) is True
+    assert [r["text"] for r in led.spoken_for("native-r2")] == ["Fine."]
+
+
+def test_a_thread_that_cannot_start_never_breaks_the_teardown(monkeypatch):
+    # close() writes the last rows before it schedules the teardown: a write that cannot start is logged and dropped
+    from services.arturo.native import server as srv
+
+    class Gone:
+        def submit(self, *a, **k):
+            raise RuntimeError("cannot schedule new futures after shutdown")
+
+    class NoThread:
+        def __init__(self, *a, **k):
+            pass
+
+        def start(self):
+            raise RuntimeError("can't start new thread")
+    monkeypatch.setattr(srv.threading, "Thread", NoThread)
+    assert srv.SaidWriter(_Ledger(), "native-t", lambda: False).submit(Gone(), 1, [{"text": "Bye."}]) is None
