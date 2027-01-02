@@ -251,17 +251,37 @@ class VendorStore:
             e = _read_health(hp).get(vendor)                         # another thread may have probed meanwhile
             if trusted(e, now):
                 return str(e.get("reason") or "")
-            keys = REQUIRED.get(vendor) or []
+            # One probe per vendor across ALL processes (relay + native): a non-blocking claim on a shared lock file.
+            # Held by another process -> answer from the stored verdict (or none) and start no probe.
+            import fcntl
             try:
-                got = self.prober(vendor, self.creds(keys[0]) if keys else "")
-            except Exception:  # noqa: BLE001 — a network blip is no verdict; asked again in PROBE_RETRY_S, not per poll
-                _write_health(hp, vendor, "", now, "probe-error", ttl=PROBE_RETRY_S)
-                return ""
-            if got is None:
-                return ""
-            reason = failure_reason(vendor, *got)
-            _write_health(hp, vendor, reason, now, "probe")
-            return reason
+                claim = open(f"{hp}.probe-{vendor}.lock", "a")
+            except OSError:
+                claim = None
+            if claim is not None:
+                try:
+                    fcntl.flock(claim, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except OSError:
+                    claim.close()
+                    return str(e.get("reason") or "") if _fresh(e, now) else ""
+            try:
+                e = _read_health(hp).get(vendor)                     # another process may have just written one
+                if trusted(e, now):
+                    return str(e.get("reason") or "")
+                keys = REQUIRED.get(vendor) or []
+                try:
+                    got = self.prober(vendor, self.creds(keys[0]) if keys else "")
+                except Exception:  # noqa: BLE001 — a network blip is no verdict; asked again in PROBE_RETRY_S
+                    _write_health(hp, vendor, "", now, "probe-error", ttl=PROBE_RETRY_S)
+                    return ""
+                if got is None:
+                    return ""
+                reason = failure_reason(vendor, *got)
+                _write_health(hp, vendor, reason, now, "probe")
+                return reason
+            finally:
+                if claim is not None:
+                    claim.close()                                    # closing the file releases the flock
 
     def _reason(self, vendor, un=None):
         """THE selectability predicate: "" = set() accepts it. Row `available` and set() both use
