@@ -215,11 +215,13 @@ def test_the_pages_entity_is_the_top_layer_over_its_route(P, monkeypatch):
     assert "agent 'gm'" in tool and "apr_synthB" not in tool
 
 
-def test_a_voice_turn_still_reads_the_surface_report(P, monkeypatch):
-    # voice parity is the next PR: a turn with no bound page (voice, native, ElevenLabs) reads the report as before
-    _setup(P, monkeypatch)
-    voice_turn = {"conversation_id": "call_v1", "principal": "fleet", "step": None, "started": time.time()}
-    assert f"approval {A}" in P._as_turn(voice_turn, P._execute_tool_impl, "read_screen_context", {})
+def test_a_voice_turn_with_no_call_record_never_reads_the_surface_report(P, monkeypatch):
+    # screen-context P2 (voice parity): a voice turn reads its call's own record; with none it refuses, fetching nothing
+    fetched = _setup(P, monkeypatch)
+    voice_turn = {"conversation_id": "call_v1", "principal": "fleet", "step": None, "started": time.time(),
+                  "voice": True}
+    out = P._as_turn(voice_turn, P._execute_tool_impl, "read_screen_context", {})
+    assert out == surface.REFUSALS["no_context_call"] and fetched == []
 
 
 def test_a_text_prompt_never_carries_another_clients_screen(P, monkeypatch):

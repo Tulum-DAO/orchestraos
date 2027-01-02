@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  START_FRAME, DISCONNECT_FRAME, NATIVE_FRAME_BYTES, pageForRoute, contextFrame, StreamDownsampler, PcmFramer,
+  START_FRAME, DISCONNECT_FRAME, NATIVE_FRAME_BYTES, pageForRoute, contextFrame, entityForRoute, StreamDownsampler, PcmFramer,
   MicUplink, floatToInt16, int16ToLeBytes, leBytesToFloat, parseNativeFrame, emptyTranscript, reduceTranscript,
   closeAll, journalTurns, newToolCalls, argsSummary, chooseEngine, fetchNativeReady, shouldFallBack, closeMessage,
   type NativeFrame, type TranscriptEffect, type TranscriptState,
@@ -25,7 +25,12 @@ test('context: only the five pages the server keeps, an agent id only when it is
   assert.deepEqual(pageForRoute('/pipeline'), { page: 'Pipeline' });
   assert.equal(pageForRoute('/settings'), null);
   assert.equal(contextFrame('/settings'), null);
-  assert.deepEqual(JSON.parse(contextFrame('/agent/gm')!), { type: 'context', page: 'Agents', agent: 'gm' });
+  assert.deepEqual(JSON.parse(contextFrame('/agent/gm')!),
+    { type: 'context', page: 'Agents', agent: 'gm', route: '/agent/gm', entity: { kind: 'agent', id: 'gm' } });
+  assert.deepEqual(JSON.parse(contextFrame('/approvals/apr_1?x=1')!),
+    { type: 'context', page: 'Approvals', route: '/approvals/apr_1', entity: { kind: 'approval', id: 'apr_1' } });
+  assert.deepEqual(JSON.parse(contextFrame('/agents')!), { type: 'context', page: 'Agents', route: '/agents' });
+  assert.equal(entityForRoute('/agent/..%2Fetc'), undefined);
   assert.ok(!('device' in JSON.parse(contextFrame('/')!)));
 });
 

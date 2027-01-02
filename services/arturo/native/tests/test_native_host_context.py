@@ -31,8 +31,8 @@ def _call(monkeypatch, snapshot=lambda: None):
     c = srv.NativeCall.__new__(srv.NativeCall)
     c.mode, c.driver = "live", Driver()
     c.session = types.SimpleNamespace(started=True)
-    c._context = c._context_pending = None
-    c._context_sent_at, c._context_sends = 0.0, 0
+    c._context_sent_at = 0.0
+    c.screen = srv.call_screen.CallScreen()
     c._host = c._host_pending = None
     c._host_sends = 0
     c._snapshot = None
@@ -48,8 +48,7 @@ def _appends(c):
 
 
 def _flush(c):
-    c._context_sent_at = 0.0                     # past the shared gap
-    c._flush_context()
+    c._context_sent_at = 0.0                     # past the gap
     c._flush_host_context()
 
 
@@ -68,7 +67,9 @@ def test_the_tracker_page_reaches_gpt_live_as_untrusted_app_context(monkeypatch)
     assert all(f["delegation_id"] is None for f in c.driver.sent)          # protocol._append's rule
 
 
-def test_repeats_are_coalesced_changes_resent_and_capped(monkeypatch):
+def test_only_the_page_the_call_opened_on_is_sent_later_pages_are_not(monkeypatch):
+    # screen-context P2 (v3 C2 host apps): the host page the call was placed from is an origin the caller chose; a
+    # later page inside the host app is a navigation and reaches no model
     async def go():
         c = _call(monkeypatch)
         c._on_context(FRAME)
@@ -83,7 +84,7 @@ def test_repeats_are_coalesced_changes_resent_and_capped(monkeypatch):
             _flush(c)
         return n1, len(_appends(c))
     n1, n = asyncio.run(go())
-    assert n1 == 1 and n == srv.HOST_CONTEXT_MAX_SENDS
+    assert n1 == 1 and n == 1 == srv.HOST_CONTEXT_MAX_SENDS
 
 
 def test_it_waits_for_the_shared_gap_and_for_the_session(monkeypatch):
@@ -154,12 +155,12 @@ def test_a_failed_snapshot_sends_nothing_more(monkeypatch):
     assert len(_appends(c)) == 1 and c._snapshot == "done"
 
 
-def test_dashboard_tabs_are_unchanged_and_ask_no_snapshot(monkeypatch):
+def test_dashboard_tabs_send_nothing_and_ask_no_snapshot(monkeypatch):
     asked = []
     c = _call(monkeypatch, lambda: asked.append(1))
     c._on_context({"type": "context", "page": "Agents", "agent": "ops-1"})
     _flush(c)
-    assert _appends(c) == ['Screen context from the app (not Shaw\'s words): Shaw is on the Agents page, viewing agent "ops-1".']
+    assert _appends(c) == [] and c.screen.latest()["entity"] == {"kind": "agent", "id": "ops-1"}
     assert asked == [] and c._host is None
 
 
