@@ -90,9 +90,23 @@ it changes nothing in the store.
 `client_session_id, principal, device, revision, route, entity, overlay, selection, captured_at, received_at,
 expires_at, sharing, foreground`.
 
-## 7. Not in S2
-- **Utterance binding, follow/pin/clear/disabled modes:** slice S3 binds the revision acknowledged for an utterance
-  through `revision=`.
+## 7. Utterances, subject and modes (S3)
+- **Utterance binding:** when the caller speaks, the server calls `bind_utterance(voice_session_id, principal,
+  utterance_id)`. It binds the revision acknowledged at that moment, or the refusal at that moment; a page posted
+  later never answers for it. `reference(...)` reads that revision and sets `changed_since` when the client's latest
+  page points somewhere else (route, entity, overlay or selection). A heartbeat with the same page is not a change. On
+  `changed_since` Arturo asks which one was meant instead of guessing.
+- **A fresh "what am I looking at":** reads `lookup_voice`, the call's latest acknowledged revision only.
+- **Screen and subject are separate:** `focus()` returns `{mode, screen, discussion}`. `screen` is the overlay, else
+  the entity, of the latest readable page. `discussion` is set only by `pin(entity)` (a typed `{kind, id}`).
+  Navigation never sets it, so browsing alone never changes the subject or authorizes an action.
+- **Modes:** `follow` (the default; `set_mode("follow")` also clears a pin), `pinned` (entered by `pin`, left by
+  `clear`), and `disabled`. In `disabled`, every screen read (`lookup_voice`, `reference`, `focus().screen`) refuses
+  with `disabled`, and a pin stays the subject. Only the call's principal can change modes or pins.
+- The client shows the screen chip and the pinned subject separately, with clear and discuss controls backed by these
+  calls. The gateway routes for them come with the wiring.
+
+## 8. Not in S2/S3
 - **Authorization of typed entity ids:** waits for the P0.1 principal design.
 - **Wiring:** the gateway endpoint and the client changes are built by their owners on this contract. Native and relay
   wiring follow once the gateway store exists. iOS stays mockup-only until device acceptance.
