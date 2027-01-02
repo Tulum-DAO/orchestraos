@@ -475,3 +475,90 @@ def test_gm_command_that_gives_up_marks_the_question_promised(P, monkeypatch):
 def test_gm_command_that_cannot_mark_promised_still_says_the_promise(P, monkeypatch):
     out = _gm_command(P, monkeypatch, _AskStore([], fail=True))
     assert out.startswith("gm has it")
+
+
+# ---- a banner-style reply (msg_store send --type reply --subject 're: ...'): no parent, a NEW conversation. Shaw's call
+# native-769adde9596d (2027-01-02): gm answered both questions in 21 s and 65 s, both replies sat pending, and the call
+# said "gm hasn't replied" three times. The reply is matched to the question by its "re: [voice ...]" subject. ----------
+
+LIVE_CALL = "native-769adde9596d"
+Q1 = f"[voice call {LIVE_CALL}] Please search the agent registry for a project manager seat for Brando"
+Q2 = f"[voice call {LIVE_CALL}] Check the agent registry specifically for the exact project-manager se"
+
+
+def ask_live(store, subject):
+    """gm_command's question as that call sent it: no thread, the fleet asking."""
+    return store.send(from_agent="arturo", to_agent="gm", type="task", priority="high", subject=subject, body="relay",
+                      metadata={"voice_call": LIVE_CALL, "thread_id": "", "principal": "fleet"})
+
+
+def banner_reply(store, subject, body):
+    """What gm sent: a fresh `send`, so parent_id None and its own conversation."""
+    return store.send(from_agent="gm", to_agent="arturo", type="reply", priority="high", subject=subject, body=body)
+
+
+def test_a_banner_reply_with_no_link_is_still_matched_to_its_question_by_subject(store):
+    q1 = ask_live(store, Q1)
+    r1 = banner_reply(store, "re: " + Q1[:95], "No pm seat for Brando is registered.")   # gm's subject: shorter
+    q2 = ask_live(store, Q2)
+    r2 = banner_reply(store, "re: " + Q2 + "at name pm-mcbjj", "pm-mcbjj: not registered, no session.")  # longer
+    assert store.get(r1)["parent_id"] is None and store.get(r1)["conversation_id"] != store.get(q1)["conversation_id"]
+    assert gm_answers._question_of(store, store.get(r1), "gm", "arturo")["id"] == q1
+    assert gm_answers._question_of(store, store.get(r2), "gm", "arturo")["id"] == q2
+    assert gm_answers.reply_for(store, q1)["id"] == r1
+    assert gm_answers.reply_for(store, q2)["id"] == r2
+
+
+def test_a_late_banner_reply_while_the_call_is_up_is_spoken(store, threads):
+    q = promised(store, ask_live(store, Q1))                 # gm_command's 25 s wait gave up: the promise was said
+    r = banner_reply(store, "re: " + Q1, "No pm seat for Brando is registered.")
+    spoken = []
+    assert live_sweep(store, threads, spoken, live=(LIVE_CALL,)) == [(r, "spoken_live")]
+    assert spoken == [(LIVE_CALL, "fleet", r, "No pm seat for Brando is registered.")]
+
+
+def test_a_reply_about_another_call_or_another_question_is_never_matched(store):
+    q = ask_live(store, Q1)
+    other = banner_reply(store, "re: [voice call native-000000000000] Please search the agent registry", "x")
+    wrong = banner_reply(store, f"re: [voice call {LIVE_CALL}] Something else entirely", "y")
+    plain = banner_reply(store, "re: Please search the agent registry", "z")           # no voice tag
+    for r in (other, wrong, plain):
+        assert gm_answers._question_of(store, store.get(r), "gm", "arturo") is None
+    assert gm_answers.reply_for(store, q) is None
+
+
+class _RealStore:
+    """The real store, as gm_command sees it, with gm's banner reply landing after `after` polls."""
+    def __init__(self, store, subject_of_reply, after=10):
+        self.s, self.subject, self.after, self.polls = store, subject_of_reply, after, 0
+
+    def __getattr__(self, k):
+        return getattr(self.s, k)
+
+    def thread(self, conv, limit=None):
+        self.polls += 1
+        if self.polls == self.after:
+            q = self.s.query(from_agent="arturo", to_agent="gm", limit=1)[0]
+            banner_reply(self.s, "re: " + q["subject"], "No pm seat for Brando is registered.")
+        return self.s.thread(conv, limit)
+
+
+def test_gm_command_speaks_a_banner_reply_that_lands_inside_its_wait(P, monkeypatch, store):
+    out = _gm_command(P, monkeypatch, _RealStore(store, None, after=10))
+    assert out.startswith("gm says:") and "No pm seat for Brando" in out
+
+
+def test_gm_command_that_gives_up_names_the_question_it_checked(P, monkeypatch, store):
+    out = _gm_command(P, monkeypatch, _RealStore(store, None, after=10 ** 6))
+    qid = store.query(from_agent="arturo", to_agent="gm", limit=1)[0]["id"]
+    assert out.startswith("gm has it") and qid in out
+
+
+def test_asking_again_after_the_wait_returns_the_reply_that_landed_since(P, monkeypatch, store):
+    st = _RealStore(store, None, after=10 ** 6)
+    assert _gm_command(P, monkeypatch, st).startswith("gm has it")
+    q = store.query(from_agent="arturo", to_agent="gm", limit=1)[0]
+    banner_reply(store, "re: " + q["subject"], "No pm seat for Brando is registered.")
+    again = P._as_turn({"principal": "fleet", "voice": True, "conversation_id": CALL, "thread_id": THREAD},
+                       P.execute_tool, "gm_command", {"prompt": "q?"})
+    assert again.startswith("gm says:") and "No pm seat for Brando" in again
