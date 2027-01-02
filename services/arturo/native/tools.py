@@ -24,6 +24,7 @@ import importlib.util
 import json
 import logging
 import re
+import threading
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -53,6 +54,8 @@ _PANE_COMMAND = re.compile(r"^\s*[/!]")
 # Tools that start a seat. research spawns a research-NNNN seat (async_task(spawn_agent)), so it gets the same spoken
 # read-back and counts against the same caps (re-review N1).
 SPAWN_TOOLS = frozenset({"spawn_agent", "research"})
+READ_BACK_SUFFIX = ":read-back"         # the server's own run of a start held for its read-back
+READ_BACK_HOLD_S = 120.0                  # a held start older than this is dropped, never run
 SPAWN_PER_SESSION = 3
 SPAWN_PER_DAY = 10
 # execute_tool returns text; these prefixes are its failure shapes (spawn_agent "FAILED", the seat-name guard "NOT RUN",
@@ -167,6 +170,11 @@ class ArturoTools:
         self.trace = []
         self.private_convs = set()               # calls in (or touched by) a private app: private_scope.py
         self._turn_ran = {}                      # conversation -> other tools run in the caller's current turn
+        # A seat start refused READ_BACK_FIRST, kept until Arturo reads it back (the server then runs it itself: the
+        # backend's turn ends with the read-back sentence and nothing called again, call native-555b6f6a0225).
+        self._held_read_back = {}                # conversation -> (binding, tool_call_id, name, arguments_json, at)
+        self._read_back_taken = {}               # conversation -> the tool name the server took this turn
+        self._read_back_lock = threading.Lock()
         self.on_private = None                   # (conversation_id, why) -> None, the server's hook
 
     def mark_private(self, conversation_id, why):
@@ -216,6 +224,9 @@ class ArturoTools:
         """The caller spoke again: the fence lifts (the session calls this)."""
         self._fenced.discard(conversation_id)
         self._turn_ran.pop(conversation_id, None)
+        with self._read_back_lock:               # "no, wait": a held start never outlives the caller's next words
+            self._held_read_back.pop(conversation_id, None)
+            self._read_back_taken.pop(conversation_id, None)
         self._turn_start[conversation_id] = self.ledger.clock()
 
     def declared_tools(self, binding):
@@ -272,7 +283,17 @@ class ArturoTools:
         if self.app_of(name) is not None:
             return self._spending_execute(binding, tool_call_id, name, args)
         if name in SPAWN_TOOLS:
-            why = self._spawn_soft_refusal(binding, args)
+            conv = binding.conversation_id
+            with self._read_back_lock:
+                if self._read_back_taken.get(conv) == name and not tool_call_id.endswith(READ_BACK_SUFFIX):
+                    why = ("ALREADY_STARTING", f"The server is already running the {name} you read back; its result "
+                           "comes in shortly. Do not start it again.")
+                else:
+                    why = self._spawn_soft_refusal(binding, args, name)
+                    if why and not tool_call_id.endswith(READ_BACK_SUFFIX):    # the server's own run is never re-held
+                        self._held_read_back[conv] = (binding, tool_call_id, name, arguments_json, self.clock())
+                    else:                        # read back and called again by the model: nothing left to follow up
+                        self._held_read_back.pop(conv, None)
             if why:
                 return refuse(*why)
         if name == "answer_menu" and args.get("confirm") and not self._staged_menu_choice(binding, args):
@@ -350,11 +371,50 @@ class ArturoTools:
                            "ok": result.get("ok"), "conversation_id": conv})
         return live.get("out", result)
 
-    def _spawn_soft_refusal(self, binding, args):
+    def _spawn_soft_refusal(self, binding, args, name="spawn_agent"):
         if not read_back(self.spoken_fn(binding.conversation_id), args):
             return ("READ_BACK_FIRST", "Before starting a seat, say out loud which seat you will start and what it "
-                    "will do, then call spawn_agent again.")
+                    f"will do, then call {name} again.")
         return None
+
+    def _held_fresh(self, conversation_id):
+        """Under _read_back_lock: the held start of this call, or None (none, or older than READ_BACK_HOLD_S)."""
+        held = self._held_read_back.get(conversation_id)
+        if held is not None and self.clock() - held[4] > READ_BACK_HOLD_S:
+            self._held_read_back.pop(conversation_id, None)
+            return None
+        return held
+
+    def read_back_pending(self, conversation_id):
+        """True while a held start is read back by Arturo's words so far (it runs when the utterance ends): what backs
+        "while that gets going" said after the read-back."""
+        with self._read_back_lock:
+            held = self._held_fresh(conversation_id)
+        if held is None:
+            return False
+        try:
+            return read_back(self.spoken_fn(conversation_id), json.loads(held[3] or "{}"))
+        except (TypeError, ValueError, AttributeError):
+            return False
+
+    def take_read_back(self, conversation_id):
+        """The held start, ONCE, when Arturo's words this turn read it back: (binding, tool_call_id, name,
+        arguments_json) for the caller to run through execute(); else None. The id is new (the refused id's ledger row
+        holds the refusal) and marks the run as the server's own, so the model's second call this turn is refused."""
+        with self._read_back_lock:
+            held = self._held_fresh(conversation_id)
+            if held is None:
+                return None
+            binding, tool_call_id, name, arguments_json, _ = held
+            try:
+                args = json.loads(arguments_json or "{}")
+            except (TypeError, ValueError):
+                return None
+            if not isinstance(args, dict) or not read_back(self.spoken_fn(conversation_id), args):
+                return None
+            self._held_read_back.pop(conversation_id, None)
+            self._read_back_taken[conversation_id] = name
+        return binding, tool_call_id + READ_BACK_SUFFIX, name, arguments_json
 
     def _staged_menu_choice(self, binding, args):
         """answer_menu(confirm=true) runs only for the exact choice (session, option, text) staged with confirm=false in

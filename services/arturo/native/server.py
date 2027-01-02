@@ -455,6 +455,7 @@ class NativeCall:
         self._late_lock = threading.Lock()      # a late result (tool thread) vs the call ending (loop)
         self._late_raw = {}                      # call id -> (name, ok, text): what the thread line is made of
         self._ended = False                      # the call ended: late results go to its thread
+        self._read_back_runs = []                # the server's own runs of starts held for their read-back
         self._use(server.tools, ToolRunner(server.tools, server.pool, late=self._late, after=self._after_tool))
         self.spend = spend.CallSpend(server.usage_store, native_config.BACKEND_MODEL)
         self.gate = claim_gate.ClaimGate(is_backed=self._is_backed, enabled=native_config.claim_gate_enabled())
@@ -564,8 +565,47 @@ class NativeCall:
             # "that's running now": a handed-over call still running, or a seat/research that started (its result says
             # it runs). Any other finished success is no evidence of work going on now (codex on #698).
             running = getattr(self.session.orchestra, "accepted_running", None)
-            return bool(running is not None and running()) or self._is_backed(("action", "start"))
+            return (bool(running is not None and running()) or self._is_backed(("action", "start"))
+                    or self._read_back_going())
         return self._is_backed_claim(kind)
+
+    def _read_back_going(self):
+        """A start held for its read-back is read back by the words so far (it runs when this utterance ends), or the
+        server's own run of one is under way: "while that gets going" is true."""
+        if any(not f.done() for f in list(self._read_back_runs)):
+            return True
+        pending = getattr(getattr(self.session.orchestra, "tools", None), "read_back_pending", None)
+        return bool(pending is not None and pending(self.binding.conversation_id))
+
+    def _follow_read_back(self):
+        """Arturo finished an utterance: a seat start refused READ_BACK_FIRST that these words read back runs now, once,
+        on the tool pool, through the same boundary (ledger, caps, fence, private rules); its result comes in as a late
+        note. The backend's own turn ended with the read-back sentence, so nothing else would call again (call
+        native-555b6f6a0225: "I'll start a seat called bjj-ad-scan ..." and no seat ever started)."""
+        tools = getattr(self.session.orchestra, "tools", None)
+        take = getattr(tools, "take_read_back", None)
+        if take is None:
+            return
+        try:
+            held = take(self.binding.conversation_id)
+        except Exception as e:  # noqa: BLE001 — a follow-up never costs the call
+            log.warning(f"native {self.binding.conversation_id}: read-back follow-up failed: {e!r}")
+            return
+        if held is None:
+            return
+        binding, call_id, name, arguments_json = held
+        log.info(f"native {binding.conversation_id}: READ-BACK-FOLLOW-THROUGH {name} {call_id}")
+
+        def run():
+            try:
+                out = tools.execute(binding, call_id, name, arguments_json) or {}
+            except Exception as e:  # noqa: BLE001 — the caller heard the read-back: say it did not start
+                out = {"ok": False, "error": "TOOL_ERROR", "detail": type(e).__name__}
+            self._late(call_id, name, bool(out.get("ok")), _result_text(out))
+        try:
+            self._read_back_runs.append(self.server.pool.submit(run))
+        except RuntimeError:                     # the pool is shut down (server exit)
+            log.warning(f"native {binding.conversation_id}: read-back follow-up of {name} lost: the tool pool is closed")
 
     def _is_backed_claim(self, kind):
         """A receipt backs the claim (the ledger), or, for "I've started it" only, a handed-over call is still running.
@@ -905,6 +945,7 @@ class NativeCall:
                 self.driver.send(protocol.commentary_append(line))
             except TransportDown:
                 pass
+        self._follow_read_back()
 
     def _reject_backend(self, err, now):
         """The first rejection: retry once on a fresh session with the default config (_fall_back), unheard. A rejection
