@@ -70,3 +70,12 @@ def test_a_typed_turn_reads_the_page_it_came_from(P, monkeypatch):
     assert code == 200
     result = "\n".join(str(m.get("content") or "") for m in calls[-1] if m.get("role") == "tool")
     assert "agent 'gm'" in result and "apr_1" not in result, result
+
+
+def test_the_turns_entity_wins_over_a_stored_voice_focus_on_a_list_route(tmp_path):
+    focus = tmp_path / "focus.json"
+    surface.assert_focus({"kind": "approval", "id": "apr_A"}, "voice", focus_path=focus)
+    cur = surface.page_current({"route": "/approvals", "entityKind": "approvals", "entityId": "apr_B"})
+    out = surface.resolve_screen(_surface(tmp_path), gw_get=lambda p: {"id": p.rsplit("/", 1)[-1]}, focus_path=focus,
+                                 current=cur)
+    assert "approval apr_B" in out and "apr_A" not in out

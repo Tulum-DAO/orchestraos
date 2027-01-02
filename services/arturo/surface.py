@@ -398,7 +398,10 @@ def _resolve_screen_page(surface_path, gw_get=None, voice_calls_dir=None, focus_
         # fallback only fires when route_kind() found nothing, and only for a
         # bare (no-id) route; an id-bearing route always wins on its own.
         parts = route.strip("/").split("/")
-        if len(parts) == 1:
+        mine = (current or {}).get("focused") or {}
+        if current is not None and mine.get("kind") and mine.get("id"):
+            kind, ident = mine["kind"], mine["id"]           # the turn names its entity: newer than any voice focus
+        elif len(parts) == 1:
             voice = current_focus(focus_path or _default_focus_path(surface_path))
             ent = (voice or {}).get("entity") or {}
             if ent.get("kind") and ent.get("id"):
