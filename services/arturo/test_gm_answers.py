@@ -633,3 +633,51 @@ def test_take_spoken_has_one_winner_across_threads(store):
     [t.start() for t in ts]
     [t.join(10) for t in ts]
     assert wins.count(True) == 1 and len(wins) == 8
+
+
+# ---- Shaw's acceptance (gm msg_5c4ad012, 2027-01-02): the request carries a token its answer brings back, the match
+# is on the link or that token, never on recency, and the answer is pushed into the live call for its whole life. ----
+
+def ask_tokened(store, words, tok):
+    """gm_command's question with its ask token in the tag and the metadata."""
+    return store.send(from_agent="arturo", to_agent="gm", type="task", priority="high",
+                      subject=f"[voice call {LIVE_CALL} ask {tok}] {words}", body="relay",
+                      metadata={"voice_call": LIVE_CALL, "thread_id": "", "principal": "fleet", "ask_token": tok})
+
+
+def test_acceptance_1_a_late_answer_is_pushed_into_the_call_while_the_caller_talks_about_else(store, threads):
+    q = promised(store, ask_tokened(store, "Is pm-example registered?", "a1b2c3d4"))   # the 25 s wait gave up
+    # 40 s later, the caller has moved on; gm's answer keeps only the tag (no question words at all)
+    r = banner_reply(store, f"re: [voice call {LIVE_CALL} ask a1b2c3d4]", "pm-example: not registered.")
+    spoken = []
+    assert live_sweep(store, threads, spoken, live=(LIVE_CALL,)) == [(r, "spoken_live")]
+    assert spoken[0][2:] == (r, "pm-example: not registered.")
+
+
+def test_acceptance_2_an_unrelated_gm_message_landing_first_is_not_the_answer(store, threads):
+    q = promised(store, ask_tokened(store, "Is pm-example registered?", "a1b2c3d4"))
+    noise = banner_reply(store, f"re: [voice call {LIVE_CALL} ask 99999999] Is pm-example registered?", "Other ask.")
+    chat = store.send(from_agent="gm", to_agent="arturo", type="reply", priority="high", subject="status",
+                      body="Unrelated gm note.")
+    spoken = []
+    assert live_sweep(store, threads, spoken, live=(LIVE_CALL,)) == []
+    assert gm_answers.reply_for(store, q) is None
+    assert gm_answers._question_of(store, store.get(noise), "gm", "arturo") is None   # wrong token: never by words
+
+
+def test_acceptance_3_two_outstanding_requests_each_get_their_own_answer(store, threads):
+    q1 = promised(store, ask_tokened(store, "Check the backend status", "aaaa1111"))
+    q2 = promised(store, ask_tokened(store, "Check the backend status again", "bbbb2222"))
+    r2 = banner_reply(store, f"re: [voice call {LIVE_CALL} ask bbbb2222] Check the backend", "Second answer.")
+    r1 = banner_reply(store, f"re: [voice call {LIVE_CALL} ask aaaa1111] Check the backend", "First answer.")
+    assert gm_answers.reply_for(store, q1)["id"] == r1 and gm_answers.reply_for(store, q2)["id"] == r2
+    spoken = []
+    live_sweep(store, threads, spoken, live=(LIVE_CALL,))
+    assert sorted((s[2], s[3]) for s in spoken) == sorted([(r1, "First answer."), (r2, "Second answer.")])
+
+
+def test_gm_command_puts_an_ask_token_in_the_subject_and_the_metadata(P, monkeypatch, store):
+    _gm_command(P, monkeypatch, _RealStore(store, None, after=10 ** 6))
+    q = store.query(from_agent="arturo", to_agent="gm", limit=1)[0]
+    tok = json.loads(q["metadata"])["ask_token"]
+    assert len(tok) >= 8 and f" ask {tok}]" in q["subject"] and f"ask {tok}" in q["body"]
