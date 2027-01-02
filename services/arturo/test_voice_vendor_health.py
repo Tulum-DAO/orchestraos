@@ -81,14 +81,15 @@ def test_a_live_failure_another_process_recorded_needs_no_probe(tmp_path):
 
 
 def test_the_picker_rows_and_set_agree_with_the_health_check(tmp_path):
-    s, _ = _store(tmp_path, [CREDIT])
+    # A blocking verdict (key rejected). Out of credit is advisory: test_vendor_advisory.py.
+    s, _ = _store(tmp_path, [AUTH])
     row = next(r for r in s.state()["vendors"] if r["id"] == "openai")
-    assert row["available"] is False and row["reason"] == "OpenAI is out of credit"
+    assert row["available"] is False and row["reason"] == "OpenAI rejected the key"
     try:
         s.set("openai", by="t")
         assert False, "a vendor that cannot serve is not selectable"
     except ValueError as e:
-        assert "out of credit" in str(e)
+        assert "rejected the key" in str(e)
 
 
 def test_a_health_check_never_changes_the_stored_preference(tmp_path):
