@@ -1711,6 +1711,14 @@ export function narrationFromThinking(o: any, items: any[], redacted: Set<string
   return out;
 }
 
+/** Claude Code's own filler in the assistant's place (model "<synthetic>", not an API error): `claude --resume` of a
+ *  session whose last turn was cut writes "No response requested." The seat never said it, so the chat never draws it
+ *  as a reply (it was drawn as the agent's bubble). API-error and usage-limit rows (isApiErrorMessage true) are
+ *  the harness telling the person something real: they stay. */
+export function isSyntheticFiller(o: any): boolean {
+  return o?.type === 'assistant' && o.message?.model === '<synthetic>' && o.isApiErrorMessage !== true;
+}
+
 // keepSidechain: a subagent's own log (<sid>/subagents/agent-<id>.jsonl) is sidechain on every row; its
 // view keeps them. The seat's chat never does.
 function normalizeClaudeEntry(o: any, keepSidechain = false): any[] {
@@ -1719,6 +1727,7 @@ function normalizeClaudeEntry(o: any, keepSidechain = false): any[] {
   if (t === 'attachment') return queuedCommandItems(o);
   if (t !== 'user' && t !== 'assistant') return [];
   if ((o.isSidechain === true && !keepSidechain) || o.isCompactSummary === true) return [];
+  if (isSyntheticFiller(o)) return [];
   // The harness writes its own notes as type:'user' with isMeta:true -- the image-size
   // note after a photo is read, stop-hook feedback, a loaded skill's body, local-command
   // caveats. The operator, 2026-10-08: rendered as user rows, they "look like messages that come
