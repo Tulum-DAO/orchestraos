@@ -149,6 +149,8 @@ class ProxyExecutor:
         for k in ("conversation_id", "thread_id"):            # gm_command tags its message to gm with these
             if call and call.get(k):
                 turn[k] = str(call[k])
+        if call and isinstance(call.get("screen"), dict):     # the call's own screen, never the install-wide report
+            turn["screen"] = call["screen"]
         return self.mod._as_turn(turn, self.mod.execute_tool, name, args, user_turns=user_turns)
 
 
@@ -163,6 +165,7 @@ class ArturoTools:
         self.spoken_fn = spoken_fn or (lambda conversation_id: "")
         self.user_fn = lambda conversation_id: ""
         self.thread_fn = lambda conversation_id: ""   # the chat thread the call was placed from (the server sets it)
+        self.screen_fn = lambda conversation_id: None  # the call's screen at turn start (call_screen.bound; the server)
         self._fenced = set()                     # conversations whose current turn has had a tool result
         self._turn_start = {}                    # conversation -> when the caller's current turn began (new_turn)
         self.clock = clock
@@ -309,7 +312,8 @@ class ArturoTools:
             text = str(self.executor(name, args, binding.principal, fenced=fenced,
                                      user_turns=[self.user_fn(binding.conversation_id)],
                                      call={"conversation_id": binding.conversation_id,
-                                           "thread_id": self.thread_fn(binding.conversation_id)}))
+                                           "thread_id": self.thread_fn(binding.conversation_id),
+                                           "screen": self.screen_fn(binding.conversation_id)}))
             ok = action_ok(name, text)
             if private:
                 live["out"] = {"ok": ok, "result": text[:4000]}

@@ -168,7 +168,7 @@ Rows can wait. If you're busy, senders park — nothing is lost. Drain oldest-fi
 
 ### Reply to a message
 ```bash
-python3 msg_store.py reply --id <id> --body "<result>" --close
+python3 msg_store.py reply --message-id <id> --body-file <file> --close
 ```
 
 ### Task lifecycle

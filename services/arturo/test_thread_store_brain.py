@@ -62,11 +62,11 @@ def test_migration_is_idempotent(db):
 
 def test_explicit_brain_is_recorded_on_the_turn_and_as_last_brain(db):
     s = ThreadStore(db)
-    s.record_turn("c1", "hi", "hello", brain={"provider": "codex", "model": "gpt-5.6-terra"})
-    assert s.list_threads()[0]["last_brain"] == {"provider": "codex", "model": "gpt-5.6-terra"}
+    s.record_turn("c1", "hi", "hello", brain={"provider": "codex", "model": "gpt-6.1-terra"})
+    assert s.list_threads()[0]["last_brain"] == {"provider": "codex", "model": "gpt-6.1-terra"}
     turns = s.get_thread("c1")["turns"]
     assert turns[0]["brain"] is None                                      # the user's row
-    assert turns[1]["brain"] == {"provider": "codex", "model": "gpt-5.6-terra"}
+    assert turns[1]["brain"] == {"provider": "codex", "model": "gpt-6.1-terra"}
 
 
 def test_a_default_brain_turn_records_no_brain(db):

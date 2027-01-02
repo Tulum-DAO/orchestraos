@@ -5,7 +5,8 @@
  * store. No new database. This-device settings never come here (the browser keeps them).
  *
  * Stores, phase 1:
- *   state/users/<you>/prefs.json         general.defaultChatStyle, general.sidebarRows, general.sidebarContext
+ *   state/users/<you>/prefs.json         general.defaultChatStyle, general.sidebarRows, general.sidebarContext,
+ *                                        voice.micMode, voice.accentVoice (mic_mode, accent_voice)
  *   orchestra.toml [operator] timezone   general.timeZone (edited in place, comments kept)
  *   gateway /arturo/ptt/vendor, /voice   voice.provider, voice.defaultVoice (the Arturo service owns those files)
  *   state/agent-calls.json default.on    voice.newAgentsTakeCalls
@@ -73,6 +74,7 @@ export function secretSummary(v: unknown): { set: boolean; last4?: string } {
 
 const oneOf = (vals: readonly string[], msg: string) => (v: unknown) => (typeof v === 'string' && vals.includes(v) ? null : msg);
 const bool = (label: string) => (v: unknown) => (typeof v === 'boolean' ? null : `${label}: on or off`);
+const HEX_COLOR = /^#[0-9a-fA-F]{6}$/;
 
 async function gw(ctx: SettingsCtx, method: 'get' | 'put', p: string, body?: unknown): Promise<any> {
   const r = method === 'get' ? await ctx.gateway.get(p) : await ctx.gateway.put(p, body);
@@ -269,6 +271,29 @@ export const SETTINGS: readonly SettingEntry[] = [
         : { value: v, source: 'store' };
     },
     write: async (c, v) => writeVoiceLimit(c.dataDir, v as number),
+  },
+  {
+    // How the mic button takes speech: hold it while talking, or tap to start and tap to stop (the client draws it;
+    // it kept this in localStorage until r143, and seeds the row from that on first read).
+    key: 'voice.micMode', section: 'voice', scope: 'user', admin: false,
+    store: 'state/users/<you>/prefs.json mic_mode',
+    validate: oneOf(['hold', 'toggle'], 'Pick Hold to talk or Tap to talk'),
+    read: async (c) => {
+      const v = readUserPrefs(c.dataDir, c.user).mic_mode;
+      return v === 'hold' || v === 'toggle' ? { value: v, source: 'store' } : { value: 'hold', source: 'builtin' };
+    },
+    write: async (c, v) => writeUserPref(c.dataDir, c.user, 'mic_mode', v),
+  },
+  {
+    // The accent colour of the voice screen, as #rrggbb (the client draws it; localStorage until r143).
+    key: 'voice.accentVoice', section: 'voice', scope: 'user', admin: false,
+    store: 'state/users/<you>/prefs.json accent_voice',
+    validate: (v) => (typeof v === 'string' && HEX_COLOR.test(v) ? null : 'A colour as #rrggbb'),
+    read: async (c) => {
+      const v = readUserPrefs(c.dataDir, c.user).accent_voice;
+      return typeof v === 'string' && HEX_COLOR.test(v) ? { value: v, source: 'store' } : { value: '#000000', source: 'builtin' };
+    },
+    write: async (c, v) => writeUserPref(c.dataDir, c.user, 'accent_voice', v),
   },
   {
     key: 'agents.defaultModel', section: 'agents', scope: 'everyone', admin: true,

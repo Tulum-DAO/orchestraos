@@ -298,7 +298,8 @@ def test_agy_cleanup_sends_nothing_when_a_person_typed_after_our_marker(mr, fixt
 @pytest.mark.parametrize("fixture", ["agy/stuck_subject_edited_1.3.3.pane", "agy/stuck_words_before_read_1.3.3.pane",
                                      "agy/stuck_plus_indented_border_and_draft_1.3.3.pane",
                                      "agy/stuck_bracket_in_subject_1.3.3.pane", "agy/stuck_sent_token_in_subject_1.3.3.pane",
-                                     "agy/stuck_edited_store_path_1.3.3.pane"])
+                                     "agy/stuck_edited_store_path_1.3.3.pane",
+                                     "agy/stuck_subject_edited_legacy_trailer_1.3.3.pane"])
 def test_agy_cleanup_sends_nothing_unless_the_composer_is_exactly_the_outstanding_injection(mr, fixture):
     """codex peer review, round 3: the shape check accepts an edit inside the subject span or
     words before " — Read", and an indented run of box characters typed by a person. The cleanup
@@ -321,11 +322,36 @@ def test_agy_cleanup_sends_nothing_when_the_message_is_gone_or_there_is_no_store
         assert sent == []
 
 
-def test_agy_cleanup_clears_one_complete_wrapped_injection(mr):
+def test_an_old_trailer_injection_whose_subject_holds_the_words_to_reply_is_still_ours(mr):
+    """The older router's injection is rebuilt from the new one by cutting at " To reply: ". A subject
+    may hold those words; the cut is at the LAST one, or the rebuilt line loses its " — Read" part
+    and the composer is never cleared (fenced review r2 of #1095)."""
+    msg = dict(FIXTURE_MSG, subject="ship it To reply: later")
+    expected = mr.format_injection(msg, _Store({msg["id"]: msg}))
+    typed = (f"[MSG from gm | medium] (sent 0m ago) ship it To reply: later \u2014 Read /tmp/agent-msg-msg_fixture_0001.md "
+             f"and act on it. To reply: python3 {mr.MSG_STORE_CLI} send --from YOUR_AGENT_ID --to gm --type reply "
+             f"--subject 're: ship it To reply: later' --body 'your reply'")
+    assert mr._composer_is_exactly_this_injection(typed, mr._legacy_injection(expected, msg))
+
+
+def test_the_injection_trailer_carries_no_prompt_glyph(mr):
+    """The fixed trailer (" — Read ... To reply: ...") wraps onto lines of its own in a composer, and
+    every pane reader takes the LAST line holding the runtime's prompt glyph as the input line. A
+    '>' in the trailer (a "<file>" placeholder) made agy's last wrapped line the "prompt", so a
+    stuck injection was never found and the cleanup sent nothing."""
+    tail = mr.format_injection(dict(FIXTURE_MSG), _Store()).split(" — Read ", 1)[1]
+    for runtime, sig in mr.PROMPT_SIGNATURES.items():
+        assert sig["prompt_char"] not in tail, (runtime, tail)
+
+
+@pytest.mark.parametrize("fixture", ["agy/stuck_full_injection_1.3.3.pane",
+                                     "agy/stuck_full_injection_legacy_trailer_1.3.3.pane"])
+def test_agy_cleanup_clears_one_complete_wrapped_injection(mr, fixture):
     """SYNTHETIC (real chrome): the full injection template wrapped over three lines, nothing
-    appended: the end anchor matches through the wrap and one C-u clears it."""
+    appended: the end anchor matches through the wrap and one C-u clears it. The older router's
+    trailer (before 2027-01-02) clears too."""
     sent = []
-    screen(mr, "agy/stuck_full_injection_1.3.3.pane", sent)
+    screen(mr, fixture, sent)
     idle = (FIX / "agy/idle_after_turn_1.3.3.pane.txt").read_text()
     stuck_tmux = mr.tmux
 

@@ -504,7 +504,7 @@ test('a new Claude seat is spawned on Opus 5.5 with the 1M context (AGENT_MODEL 
   assert.equal(env.AGENT_MODEL, 'claude-opus-5-5[1m]');
   assert.equal(env.AGENT_RUNTIME, 'claude');
   assert.equal(env.PARENT_AGENT_ID, 'gm');
-  assert.equal(spawnEnv({} as NodeJS.ProcessEnv, 'codex', null).AGENT_MODEL, 'gpt-5.6-terra');   // others unchanged
+  assert.equal(spawnEnv({} as NodeJS.ProcessEnv, 'codex', null).AGENT_MODEL, 'gpt-6-astra');   // others unchanged
   assert.equal(spawnEnv({ PARENT_AGENT_ID: 'leak' } as NodeJS.ProcessEnv, 'claude', null).PARENT_AGENT_ID, undefined);
 });
 
@@ -527,7 +527,7 @@ test('POST /new brings a Claude worker over to headless (its own calls); never t
 test('spawnEnv uses the install default model for the runtime when one is set', async () => {
   const { spawnEnv } = await import('./agents-new.js');
   assert.equal(spawnEnv({} as NodeJS.ProcessEnv, 'claude', null, { claude: 'claude-sonnet-5' }).AGENT_MODEL, 'claude-sonnet-5');
-  assert.equal(spawnEnv({} as NodeJS.ProcessEnv, 'codex', null, { claude: 'claude-sonnet-5' }).AGENT_MODEL, 'gpt-5.6-terra');
+  assert.equal(spawnEnv({} as NodeJS.ProcessEnv, 'codex', null, { claude: 'claude-sonnet-5' }).AGENT_MODEL, 'gpt-6-astra');
 });
 
 test('spawnEnv hands spawn-agent.sh the default effort for the runtime, and never an inherited one', async () => {

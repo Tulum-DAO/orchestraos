@@ -147,3 +147,12 @@ test('a waiting card whose last tap was not sent carries not_sent to the dashboa
   assert.equal(normalizeCanonical(row).not_sent, words);
   assert.equal(normalizeCanonical({ ...row, not_sent: undefined }).not_sent, null);
 });
+
+test('a write-in that is a question answers 200 "asked", never "not found" (watch_gateway._is_card_question)', () => {
+  const route = SRC.slice(SRC.indexOf("router.post('/:id/answer'"));
+  assert.match(route, /if \(!task && result\.ok && result\.asked\) \{\s*res\.json\(\{ status: 'asked', type: 'agent', id, sent_to:/);
+  // nothing was recorded (applied false): it must be read as asked before "not found"
+  assert.ok(route.indexOf('result.asked') < route.indexOf('result.applied === false'));
+  // the gateway's own /answer hands the apps the same word
+  assert.match(GATEWAY, /\*\*\(\{"asked": True, "sent_to": result\.get\("sent_to"\)\} if result\.get\("asked"\) else \{\}\)/);
+});

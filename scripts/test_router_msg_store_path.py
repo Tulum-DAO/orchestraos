@@ -43,7 +43,7 @@ def test_a_root_without_msg_store_falls_back_to_this_checkouts_store(tmp_path):
     overlay.mkdir()
     out = _probe(tmp_path, overlay)
     assert out["page_cli"] == str(ROOT / "msg_store.py") and pathlib.Path(out["page_cli"]).is_file()
-    assert f"To reply: python3 {ROOT / 'msg_store.py'} send " in out["line"]
+    assert f"To reply: python3 {ROOT / 'msg_store.py'} reply --message-id " in out["line"]
     assert str(overlay) not in out["line"]
 
 
@@ -53,4 +53,4 @@ def test_a_root_that_has_its_own_msg_store_keeps_it(tmp_path):
     (own / "msg_store.py").write_text((ROOT / "msg_store.py").read_text())   # an install's own copy
     out = _probe(tmp_path, own)
     assert out["page_cli"] == str(own / "msg_store.py")
-    assert f"To reply: python3 {own / 'msg_store.py'} send " in out["line"]
+    assert f"To reply: python3 {own / 'msg_store.py'} reply --message-id " in out["line"]

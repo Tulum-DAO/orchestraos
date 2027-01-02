@@ -31,3 +31,5 @@ account's address in the header is replaced with `user@example.com`.
 | `stuck_bracket_in_subject_1.3.3.pane.*` | SYNTHETIC: a person typed `[hi gm]` inside the subject span. |
 | `stuck_sent_token_in_subject_1.3.3.pane.*` | SYNTHETIC: a person typed `(sent 1m ago)` inside the subject span. |
 | `stuck_edited_store_path_1.3.3.pane.*` | SYNTHETIC: the msg_store path in the reply hint was edited. |
+| `stuck_full_injection_legacy_trailer_1.3.3.pane.*` | SYNTHETIC: `stuck_full_injection` as the router wrote it before 2027-01-02, with the older `send --from YOUR_AGENT_ID ... --body 'your reply'` trailer. Still ours: the cleanup clears it. |
+| `stuck_subject_edited_legacy_trailer_1.3.3.pane.*` | SYNTHETIC: `stuck_subject_edited` with the older trailer. An edit is still refused. |

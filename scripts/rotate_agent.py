@@ -1065,6 +1065,14 @@ def preflight_refusal(seat_name: str, runtime_override: str | None = None) -> st
     return None
 
 
+# The model a rotation launches when neither the override nor the predecessor row names one.
+DEFAULT_MODEL_FOR_RUNTIME = {"claude": "claude-opus-5-5[1m]", "gemini": "gemini-3.7-flash", "codex": "gpt-6-astra"}
+
+
+def default_model_for(runtime):
+    return DEFAULT_MODEL_FOR_RUNTIME.get(runtime or "claude", DEFAULT_MODEL_FOR_RUNTIME["claude"])
+
+
 def execute_rotation(
     seat_name: str,
     runtime_override: str | None = None,
@@ -1093,7 +1101,7 @@ def execute_rotation(
     # a bare rotate whose predecessor row has no model would propagate that. Default to the
     # current fleet model so an empty-pred rotate still launches a live [1m] model, never a
     # stale/DOA one (the override / predecessor model still win when present).
-    default_model = "gemini-3.7-flash" if runtime == "gemini" else ("gpt-5.6-terra" if runtime == "codex" else "claude-opus-4-8[1m]")
+    default_model = default_model_for(runtime)
     model = model_override or pred.get("model") or default_model
     cwd = pred.get("cwd", str(ORCHESTRA_DIR))
     system_prompt = pred.get("system_prompt", f"prompts/{seat_name}.md")

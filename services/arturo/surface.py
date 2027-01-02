@@ -482,6 +482,8 @@ _REQUEST_KINDS = {"agent": "agent", "agents": "agent", "approval": "approval", "
 REFUSALS = {
     "no_context": "I can't see your screen for this message: no page came with it (its page context is off or it was "
                   "sent from outside the app). Tell me what you're looking at, or turn the page context back on.",
+    "no_context_call": "I can't see your screen on this call: your app hasn't shared a page with it. Tell me what "
+                       "you're looking at.",
     "expired": "The page this message came from is too old to trust now, so I won't guess what's on your screen. Ask "
                "again from the page you're on.",
     "no_entity": "I can see you're on {route}, but that page names nothing I can look up, so I won't guess.",
@@ -510,7 +512,8 @@ def resolve_request_screen(bound, gw_get=None, voice_calls_dir=None, now=None):
     check runs BEFORE any gateway fetch; age is from the server's receive time, never the client's clock."""
     page = (bound or {}).get("page")
     if not isinstance(page, dict) or not isinstance(page.get("route"), str) or not page["route"].startswith("/"):
-        return REFUSALS["no_context"], "refused:no_context"
+        call = (bound or {}).get("source") in ("native", "relay", "voice")      # a voice call's own record (P2)
+        return REFUSALS["no_context_call" if call else "no_context"], "refused:no_context"
     age = (time.time() if now is None else now) - float((bound or {}).get("received_at") or 0)
     if age > REQUEST_TTL_S:
         return REFUSALS["expired"], "refused:expired"

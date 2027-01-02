@@ -11,7 +11,7 @@ import path from 'path';
 export const BUILTIN_MODELS: Record<string, string> = {
   claude: 'claude-opus-5-5[1m]',
   gemini: 'gemini-3.1-pro',
-  codex: 'gpt-5.6-terra',
+  codex: 'gpt-6-astra',
   grok: 'grok-4.7',
 };
 export const MODEL_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:/@[\]-]{0,99}$/;

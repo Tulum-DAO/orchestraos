@@ -183,3 +183,129 @@ def test_queue_drain_digest_shows_copypasteable_commands(tmp_path, monkeypatch):
     # Acceptance criteria: copy-pasteable get/ack pair on digest line
     assert "python3 msg_store.py get --id msg_42abc" in reason
     assert "python3 msg_store.py ack --id msg_42abc" in reason
+
+
+# --- replies that link (gm P0 2027-01-02) ----------------------------------------------------------------------------
+# The router's "To reply:" line used to be `send --type reply`, which starts a NEW thread: parent_id None, a fresh
+# conversation_id. A reader that follows the link (Arturo's reply wait) never saw the answer. Both CLI forms the
+# banner and the prompts now name must link the answer to the question.
+
+def _question(store):
+    return store.send(from_agent="arturo", to_agent="gm", type="task_request", subject="Is the build green?",
+                      body="asked in a call")
+
+
+def test_the_banner_reply_links_to_the_question(store_env, tmp_path):
+    store, data_dir, _ = store_env
+    qid = _question(store)
+    f = tmp_path / "answer.txt"
+    f.write_text("Yes: 20/20, `main` at abc123 $(not run)\n")
+    res = _run_cli("reply", "--message-id", qid, "--body-file", str(f), data_dir=data_dir)
+    assert res.returncode == 0, res.stderr
+    rid = json.loads(res.stdout)["id"]
+    row, q = store.get(rid), store.get(qid)
+    assert row["parent_id"] == qid and row["conversation_id"] == q["conversation_id"]
+    assert (row["from_agent"], row["to_agent"]) == ("gm", "arturo")
+    assert row["body"] == f.read_text()                       # verbatim: no shell ever saw it
+
+
+def test_send_reply_to_links_and_keeps_the_conversation(store_env, tmp_path):
+    store, data_dir, _ = store_env
+    qid = _question(store)
+    f = tmp_path / "answer.txt"
+    f.write_text("green")
+    res = _run_cli("send", "--from", "gm", "--to", "arturo", "--type", "reply", "--subject", "re: build",
+                   "--body-file", str(f), "--reply-to", qid, data_dir=data_dir)
+    assert res.returncode == 0, res.stderr
+    row = store.get(json.loads(res.stdout)["id"])
+    assert row["parent_id"] == qid and row["conversation_id"] == store.get(qid)["conversation_id"]
+
+
+def test_a_send_without_reply_to_is_a_new_thread_as_before(store_env):
+    store, data_dir, _ = store_env
+    qid = _question(store)
+    res = _run_cli("send", "--from", "gm", "--to", "arturo", "--type", "reply", "--subject", "re: build",
+                   "--body", "green", data_dir=data_dir)
+    row = store.get(json.loads(res.stdout)["id"])
+    assert row["parent_id"] is None and row["conversation_id"] != store.get(qid)["conversation_id"]
+
+
+def test_reply_to_an_unknown_message_sends_nothing(store_env):
+    store, data_dir, db = store_env
+    before = sqlite3.connect(str(db)).execute("select count(*) from messages").fetchone()[0]
+    res = _run_cli("send", "--from", "gm", "--to", "arturo", "--type", "reply", "--body", "x",
+                   "--reply-to", "msg_nope", data_dir=data_dir)
+    assert res.returncode == 2 and json.loads(res.stdout)["sent"] is False
+    assert sqlite3.connect(str(db)).execute("select count(*) from messages").fetchone()[0] == before
+
+
+@pytest.mark.parametrize("extra", [["--body", "x", "--body-file", "/dev/null"], [], ["--body-file", "/nonexistent/x"],
+                                   ["--body", "", "--body-file", "EMPTY"], ["--body", "  "], ["--body-file", "EMPTY"],
+                                   ["--body-file", "DIR"], ["--body", "x", "--body-file", "FULL"]])
+def test_reply_refuses_both_bodies_none_empty_or_an_unreadable_file(store_env, tmp_path, extra):
+    store, data_dir, db = store_env
+    qid = _question(store)
+    (tmp_path / "empty.txt").write_text("\n")
+    (tmp_path / "full.txt").write_text("an answer")
+    paths = {"EMPTY": str(tmp_path / "empty.txt"), "FULL": str(tmp_path / "full.txt"), "DIR": str(tmp_path)}
+    extra = [paths.get(a, a) for a in extra]
+    before = sqlite3.connect(str(db)).execute("select count(*) from messages").fetchone()[0]
+    res = _run_cli("reply", "--message-id", qid, *extra, data_dir=data_dir)
+    assert res.returncode == 2 and json.loads(res.stdout)["replied"] is False
+    assert sqlite3.connect(str(db)).execute("select count(*) from messages").fetchone()[0] == before
+
+
+def test_a_reply_gets_the_same_first_look_as_a_send(store_env, monkeypatch):
+    """store.reply() starts send-time delivery and kicks the router, as send() does: the banner's "To reply:" line
+    is `reply`, so without them every seat-to-seat answer waited for the next router beat."""
+    import msg_store
+    store, _, _ = store_env
+    qid = store.send(from_agent="arturo", to_agent="gm", type="task_request", subject="Is the build green?",
+                     body="asked in a call", priority="high")
+    calls = []
+    monkeypatch.setattr(msg_store, "deliver_at_send", lambda *a, **k: calls.append(("deliver", a)))
+    monkeypatch.setattr(msg_store, "kick_router_after_send", lambda *a, **k: calls.append(("kick", a)))
+    rid = store.reply(qid, "answer")
+    assert [c[0] for c in calls] == ["deliver", "kick"]
+    assert calls[0][1][1:] == (rid, "high", "arturo")
+
+
+def _router():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("message_router_reply", str(HERE / "scripts" / "message-router.py"))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_the_reply_line_the_router_injects_links_when_run_as_written(store_env, tmp_path):
+    """End to end: the exact "To reply:" command from format_injection, with only YOUR_REPLY_FILE filled in."""
+    import re
+    import shlex
+    store, data_dir, _ = store_env
+    mr = _router()
+    qid = _question(store)
+    line = mr.format_injection(store.get(qid), store)
+    try:
+        m = re.search(r"To reply: (python3 .+)$", line)
+        assert m and f"reply --message-id {qid} --body-file YOUR_REPLY_FILE" in m.group(1), line
+        f = tmp_path / "a.txt"
+        f.write_text("answer")
+        argv = [a if a != "YOUR_REPLY_FILE" else str(f) for a in shlex.split(m.group(1))]
+        assert argv[1].endswith("msg_store.py")
+        res = _run_cli(*argv[2:], data_dir=data_dir)
+        assert res.returncode == 0, res.stderr
+        row = store.get(json.loads(res.stdout)["id"])
+        assert row["parent_id"] == qid and row["conversation_id"] == store.get(qid)["conversation_id"]
+        # the agy composer cleanup still knows the line as exactly one router injection
+        assert mr._is_exactly_one_injection(line)
+    finally:
+        Path(f"/tmp/agent-msg-{qid}.md").unlink(missing_ok=True)
+
+
+def test_a_composer_holding_the_older_reply_line_is_still_one_injection():
+    mr = _router()
+    old = ("[MSG from gm | high] (sent 0m ago) hi — Read /tmp/agent-msg-msg_a.md and act on it. To reply: python3 "
+           "/x/msg_store.py send --from YOUR_AGENT_ID --to gm --type reply --subject 're: hi' --body 'your reply'")
+    assert mr._is_exactly_one_injection(old)
+    assert not mr._is_exactly_one_injection(old + " and more words")

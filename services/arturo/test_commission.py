@@ -335,7 +335,7 @@ def test_a_commissioned_claude_seat_is_spawned_on_opus_5_5_1m(mod, monkeypatch):
     monkeypatch.setattr(mod, "RUNTIME_MODEL", None, raising=False)
     plan = mod.commission_plan("x", "y", runtime="claude", repo_root=pathlib.Path("/r"))
     assert plan.env["AGENT_MODEL"] == "claude-opus-5-5[1m]" and plan.env["AGENT_RUNTIME"] == "claude"
-    assert mod.commission_plan("x", "y", runtime="codex", repo_root=pathlib.Path("/r")).env["AGENT_MODEL"] == "gpt-5.6-terra"
+    assert mod.commission_plan("x", "y", runtime="codex", repo_root=pathlib.Path("/r")).env["AGENT_MODEL"] == "gpt-6-astra"
 
 
 # ---- Arturo may say he asked gm (gm ruling, 2026-11-27): the call card's chip reads "Ask gm" and the native

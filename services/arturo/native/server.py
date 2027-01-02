@@ -30,7 +30,7 @@ from aiohttp import WSMsgType, web
 
 from . import call_context, claim_gate, native_config, protocol, spend
 from .. import endcall, gm_answers, spelling
-from .. import host_page, private_scope, tracker_snapshot
+from .. import call_screen, host_page, private_scope, tracker_snapshot
 from .offline import LocalTransport, OfflineTools
 from .session import RUNNING, Driver, NativeSession, TransportDown
 from .tool_ledger import ToolLedger
@@ -54,17 +54,15 @@ BARGE_GAP_S = 0.2          # a quiet stretch this long ends the caller's "really
 # drive 10-14), and 'barge' is information for the client (cut: false). =1 restores the F-TD3-2 cut (the undo).
 FORCED_BARGE = os.environ.get("ARTURO_NATIVE_FORCED_BARGE", "0") == "1"
 _OWNER_ID_RE = re.compile(r"[A-Za-z0-9_-]{1,64}")
-CONTEXT_PAGES = {"Approvals", "Agents", "Arturo", "Projects", "Pipeline"}     # ios build 314 tab names
-CONTEXT_DEVICES = {"iphone", "ipad", "quest", "watch", "mac"}
 CONTEXT_ENABLED = os.environ.get("ARTURO_NATIVE_CONTEXT", "0") == "1"
 CONTEXT_MIN_GAP_S = 2.0
-CONTEXT_MAX_SENDS = 10
 _OPENING_UNREAD = {"budget": None, "reread": None, "reread_result": None, "source": None, "short": None,
                    "skipped": None}   # source None: no loader ran (flag off) or it never answered (skipped says why)
 OPENING_WAIT_S = 6.0          # the thread above the call loads while the provider connects; never holds a call longer
 # Arturo used from inside another app (the finance tracker's widget; services/arturo/host_page.py): its page is sent as
 # its own appends, capped separately (a page and a filter change each resend it), plus one finances snapshot a call.
-HOST_CONTEXT_MAX_SENDS = 12
+HOST_CONTEXT_MAX_SENDS = 1     # screen-context P2: the host page the call was opened on (an origin the caller chose);
+                               # a later page inside the host app is the call's record only, never an append
 SPELLING_RECHECK_S = 1.0      # the lexicon file is stat'ed at most this often (a set_spelling result re-reads it at once)
 SPELLING_ROWS_MAX = 400       # this call's raw transcript rows kept for set_spelling's harvest
 _AGENT_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
@@ -339,14 +337,17 @@ class ToolRunner:
     its result, once. `after(binding, name, arguments_json, result)` runs on the same worker once a tool returns,
     BEFORE its result is released to the model (set_spelling's harvest: the next frame already knows every form)."""
 
-    def __init__(self, tools, pool, late=None, clock=time.monotonic, after=None):
+    def __init__(self, tools, pool, late=None, clock=time.monotonic, after=None, on_turn=None):
         self.tools, self.pool = tools, pool
+        self.on_turn = on_turn                  # the caller's turn began (the call snapshots its screen record)
         self.ledger = tools.ledger
         self.late, self.clock, self.after = late, clock, after
         self._futs, self._started, self._detached = {}, {}, {}      # _detached: call id -> (name, output, at)
 
     def new_turn(self, conversation_id):
         self.tools.new_turn(conversation_id)
+        if self.on_turn is not None:
+            self.on_turn()
 
     def execute(self, binding, tool_call_id, name, arguments_json):
         if tool_call_id in self._detached:          # handed over stays handed over (codex review of #673): the
@@ -456,7 +457,11 @@ class NativeCall:
         self._late_raw = {}                      # call id -> (name, ok, text): what the thread line is made of
         self._ended = False                      # the call ended: late results go to its thread
         self._read_back_runs = []                # the server's own runs of starts held for their read-back
-        self._use(server.tools, ToolRunner(server.tools, server.pool, late=self._late, after=self._after_tool))
+        # The call's own screen record (call_screen): a context frame replaces it and reaches no model; each caller
+        # turn snapshots it at turn start and that turn's read_screen_context reads the snapshot.
+        self.screen = call_screen.CallScreen()
+        self._use(server.tools, ToolRunner(server.tools, server.pool, late=self._late, after=self._after_tool,
+                                           on_turn=lambda: self.screen.start_turn(time.time())))
         self.spend = spend.CallSpend(server.usage_store, native_config.BACKEND_MODEL)
         self.gate = claim_gate.ClaimGate(is_backed=self._is_backed, enabled=native_config.claim_gate_enabled())
         self.out = asyncio.Queue()
@@ -531,9 +536,7 @@ class NativeCall:
         self._in_t = self._out_t = None
         self._in_gaps, self._out_gaps = [], []
         self._out_events, self._audio_end_at = [], []                # UTC, for matching the phone's underrun log
-        self._context = None                                       # last screen context sent to GPT-Live
-        self._context_pending = None                               # latest wanted, not yet sent
-        self._context_sent_at, self._context_sends = 0.0, 0
+        self._context_sent_at = 0.0                                # the last host-page append (its gap)
         # The thread above this call and the chat that arrives during it (call_context; Shaw 2026-11-25).
         self.chat_agent = call_context.default_chat_agent()
         self.opening_tokens = 0
@@ -547,6 +550,7 @@ class NativeCall:
         self.feed_sent = 0
         self._host = self._host_pending = None                     # the host app's page: sent / latest wanted
         self._host_sends = 0
+        self._host_opened = False                                  # the opening host page was taken (only it is sent)
         self._snapshot = None                                      # None | "fetching" | text to send | "done"
         self.downlink = DownlinkPacer(self.binding.conversation_id)
         # the caller's own words never wait behind paced audio (a call on 2026-11-30: seconds of Arturo's audio sat
@@ -872,6 +876,8 @@ class NativeCall:
         elif t == "session.input_transcript.delta":
             if self._heard_first is None:
                 self._heard_first = now
+            if getattr(self, "screen", None) is not None:   # the caller spoke first: this turn reads the record now
+                self.screen.open_turn(time.time())
             self.arturo_text = ""
             self._arturo_row_done = True
             fresh = self._user_row_done
@@ -987,12 +993,10 @@ class NativeCall:
         self.driver = Driver(self.session, new, _Observer(self))
         self.session.started = False                     # the new session's appends wait for ITS session.started
         self.session.cost.new_session()                  # its usage counter starts at 0: keep the first one's seconds
-        if self._context is not None:                    # what the rejected session was told, the new one is told again
-            self._context_pending = self._context_pending or self._context   # (a newer pending one wins)
-            self._context = None
-        if self._host is not None:
+        if self._host is not None:                       # what the rejected session was told, the new one is told again
             self._host_pending = self._host_pending or self._host
             self._host = None
+            self._host_sends = 0                         # (the opening page, once more, to the new session)
         tools, opening = self._start_args
         self.backend_fallback = "sent"
         try:
@@ -1201,26 +1205,23 @@ class NativeCall:
         return True
 
     def _on_context(self, d):
-        """ios msg_c99d78df: {type: context, page, agent, device, build} from the app (on start and on tab changes).
-        Only allowlisted values reach GPT-Live, as app-sourced context, never as Shaw's words or new rules. Off unless
-        ARTURO_NATIVE_CONTEXT=1 (review r3 #3: whether GPT-Live voices a null-id instructions.append is unmeasured)."""
+        """{type: context, route?, entity?, cards?, page?, agent?} from the caller's app (on start and on every
+        navigation). Screen-context P2: a navigation only replaces the call's screen record (call_screen). It sends
+        nothing to GPT-Live, starts no turn and fetches nothing; the caller's next turn reads it. A host-app frame
+        (the call placed from inside another app) still opens with that app's page, once (ARTURO_NATIVE_CONTEXT=1)."""
         if private_scope.private_context(d):
             # a call from inside a private app (the Progress app) is private from here on, context feed or not
             self.server.tools.mark_private(self.binding.conversation_id, "app")
-        if not CONTEXT_ENABLED or self.mode != "live":
+        if self.mode != "live":
             return
         if d.get("app") is not None:
-            self._on_host_context(d)
+            if CONTEXT_ENABLED:
+                self._on_host_context(d)
             return
         try:
-            page, agent, device = d.get("page"), d.get("agent"), d.get("device")
-            page = page if isinstance(page, str) and page in CONTEXT_PAGES else None
-            agent = agent if isinstance(agent, str) and _AGENT_ID_RE.fullmatch(agent) else None
-            device = device if isinstance(device, str) and device in CONTEXT_DEVICES else None
+            self.screen.accept(call_screen.from_frame(d, time.time()))
         except Exception:  # noqa: BLE001 — a malformed client frame never ends a call
             return
-        if page is not None:
-            self._context_pending = (page, agent, device)          # coalesced: only the latest is ever sent
 
     def _on_host_context(self, d):
         """{type: context, app, host: {route, title?, summary?}} from a browser inside another app (the dashboard's
@@ -1230,8 +1231,9 @@ class NativeCall:
             host = host_page.from_frame(d)
         except Exception:  # noqa: BLE001 — a malformed client frame never ends a call
             return
-        if host is None:
-            return
+        if host is None or getattr(self, "_host_opened", False):
+            return                                   # a later page inside the host app is a navigation: nothing sent
+        self._host_opened = True
         self._host_pending = host
         if host["app"] == host_page.TRACKER_APP and self._snapshot is None:
             self._snapshot = "fetching"
@@ -1245,7 +1247,7 @@ class NativeCall:
         self._snapshot = text or "done"
 
     def _flush_host_context(self):
-        """From _tick, like _flush_context and sharing its gap: the host page (when it changed) as one app-sourced
+        """From _tick, with its own gap: the host page the call was opened on as one app-sourced
         instructions append, then the finances snapshot once. Page text is untrusted data (host_page.native_*)."""
         if self.driver is None or not self.session.started:
             return
@@ -1270,30 +1272,6 @@ class NativeCall:
             asyncio.ensure_future(self.close("connection lost"))
             return
         self._context_sent_at = now
-
-    def _flush_context(self):
-        """From _tick: after session.started, at most one append per CONTEXT_MIN_GAP_S and CONTEXT_MAX_SENDS a call
-        (review r3 #2/#4: sent before started it may be lost; alternating tabs must not flood the session)."""
-        key = self._context_pending
-        if key is None or self.driver is None or not self.session.started:
-            return
-        if key == self._context:
-            self._context_pending = None
-            return
-        now = time.monotonic()
-        if self._context_sends >= CONTEXT_MAX_SENDS or now - self._context_sent_at < CONTEXT_MIN_GAP_S:
-            return
-        page, agent, device = key
-        line = f"Screen context from the app (not Shaw's words): Shaw is on the {page} page"
-        line += f', viewing agent "{agent}"' if agent else ""
-        line += f", on his {device}." if device else "."
-        try:
-            self.driver.send(protocol.instructions_append(line))
-        except TransportDown:
-            asyncio.ensure_future(self.close("connection lost"))
-            return
-        self._context, self._context_pending = key, None
-        self._context_sent_at, self._context_sends = now, self._context_sends + 1
 
     def _late(self, call_id, name, ok, text):
         """A handed-over tool finished (ToolRunner, on the tool pool). While the call is up its result is queued in
@@ -1626,7 +1604,6 @@ class NativeCall:
                 self._check_dead_air(time.monotonic())
             if await self._check_backend_rejected(time.monotonic()):
                 break
-            self._flush_context()
             self._flush_chat_feed()
             self._flush_host_context()
             n += 1
@@ -2070,6 +2047,7 @@ class NativeServer:
         self.tools = ArturoTools(self.ledger, executor=executor, spoken_fn=self._spoken, spending=spending, apps=apps)
         self.tools.user_fn = self._user_words
         self.tools.thread_fn = self._thread_of
+        self.tools.screen_fn = self._screen_of
         self.offline_tools = OfflineTools(ToolLedger(self.state_dir / "offline"))
         # the names callers corrected (<state>/arturo/spelling.json, next to this native dir): every transcript frame
         # goes through it, and a set_spelling result re-reads it at once
@@ -2162,6 +2140,16 @@ class NativeServer:
         if getattr(call, "page_thread", None):
             return call.page_thread
         return f"{call.chat_agent} chat" if getattr(call, "chat_named", False) else ""
+
+    def _screen_of(self, conversation_id):
+        """The screen a call's tool reads: the call's own record as it was when the caller's turn began (None: not a
+        live call here, the tool sees no screen binding)."""
+        call = self.calls.get(conversation_id)
+        screen = getattr(call, "screen", None)
+        if screen is None:
+            return None
+        record, at = screen.turn(time.time())
+        return call_screen.bound(record, at, "native")
 
     def _user_words(self, conversation_id):
         call = self.calls.get(conversation_id)

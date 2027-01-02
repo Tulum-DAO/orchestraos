@@ -1154,6 +1154,12 @@ router.post('/:id/answer', (req: Request, res: Response) => {
     res.json({ status: 'snoozed', type: 'agent', id });
     return;
   }
+  // A write-in that is a question (watch_gateway._is_card_question): nothing was answered; the card stays waiting and
+  // his words went to its author. Not "not found".
+  if (!task && result.ok && result.asked) {
+    res.json({ status: 'asked', type: 'agent', id, sent_to: result.sent_to ?? null });
+    return;
+  }
   if (result.ok && result.applied) {
     res.json(task ? { status: 'answered', type: 'agent', id, answer: task.verb }
       : { status: 'answered', type: 'agent', id, option_n: optionN, answer_text: answerText });

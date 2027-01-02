@@ -27,7 +27,7 @@ def _probes(*authed):
             for i, c in (("claude", "claude"), ("gemini", "agy"), ("codex", "codex"))]
 
 
-CATALOG = {"claude": ["claude-sonnet-5"], "gemini": ["gemini-3.7-flash-high"], "codex": ["gpt-5.6-terra"]}
+CATALOG = {"claude": ["claude-sonnet-5"], "gemini": ["gemini-3.7-flash-high"], "codex": ["gpt-6.1-terra"]}
 
 
 @pytest.fixture()
@@ -79,12 +79,12 @@ def test_no_brain_field_answers_on_the_default_brain_exactly_as_today(P):
 # ---- explicit brain ---------------------------------------------------------------------------
 
 def test_explicit_brain_answers_and_the_default_is_never_called(P):
-    code, body = P.text_turn("hello", "c1", brain={"provider": "codex", "model": "gpt-5.6-terra"})
+    code, body = P.text_turn("hello", "c1", brain={"provider": "codex", "model": "gpt-6.1-terra"})
     assert code == 200 and body["reply_text"] == "from the chosen brain"
     assert P._test.calls["global"] == 0
-    assert any("--model=gpt-5.6-terra" in argv for argv in P._test.calls["runner"])
-    assert body["brain"]["runtime"] == "codex" and body["brain"]["model"] == "gpt-5.6-terra"
-    assert P._THREADS.get_thread("c1")["last_brain"] == {"provider": "codex", "model": "gpt-5.6-terra"}
+    assert any("--model=gpt-6.1-terra" in argv for argv in P._test.calls["runner"])
+    assert body["brain"]["runtime"] == "codex" and body["brain"]["model"] == "gpt-6.1-terra"
+    assert P._THREADS.get_thread("c1")["last_brain"] == {"provider": "codex", "model": "gpt-6.1-terra"}
 
 
 def test_the_turn_brain_does_not_leak_into_the_next_turn(P):
@@ -245,9 +245,9 @@ def test_the_system_prompt_names_the_brain_that_is_actually_answering(P):
         return "ok"
     P._test.pool(runner)
     P.brain = P._brain.RuntimeBrain("claude", "claude", runner=lambda s, t: "default")   # default = claude
-    code, _ = P.text_turn("which model are you", "c-id", brain={"provider": "codex", "model": "gpt-5.6-terra"})
+    code, _ = P.text_turn("which model are you", "c-id", brain={"provider": "codex", "model": "gpt-6.1-terra"})
     assert code == 200
-    assert "thinking with Codex (gpt-5.6-terra)" in seen[0]
+    assert "thinking with Codex (gpt-6.1-terra)" in seen[0]
     assert "thinking with Claude" not in seen[0]
 
 
