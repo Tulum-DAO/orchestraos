@@ -16,12 +16,12 @@
 ────────────────────────────────────────────────────────────────────────────────
 > [MSG from gm | medium] (sent 0m ago) router test — Read
   /tmp/agent-msg-msg_fixture_0001.md and act on it. To reply: python3
-  /home/user/orchestraos/msg_store.py send --from YOUR_AGENT_ID --to gm --type
-  reply --subject 're: router test' --body 'your reply' [MSG from gm | medium]
+  /home/user/orchestraos/msg_store.py reply --message-id msg_fixture_0001 --body-file
+  <file> [MSG from gm | medium]
   (sent 0m ago) router test — Read /tmp/agent-msg-msg_fixture_0001.md and act on
-  it. To reply: python3 /home/user/orchestraos/msg_store.py send --from
-  YOUR_AGENT_ID --to gm --type reply --subject 're: router test' --body 'your
-  reply'
+  it. To reply: python3 /home/user/orchestraos/msg_store.py reply --message-id msg_fixture_0001
+  --body-file
+  <file>
 ────────────────────────────────────────────────────────────────────────────────
 ? for shortcuts                                          Gemini 3.8 Flash · high
 

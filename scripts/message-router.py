@@ -1147,11 +1147,13 @@ def stuck_own_message(session: str, runtime: str = DEFAULT_RUNTIME) -> str | Non
 
 
 # The shape of a router injection (format_injection): the marker, the subject, " — Read
-# /tmp/agent-msg-<id>.md and act on it. To reply: python3 <msg_store> send --from <seat> --to <X>
-# --type reply --subject '<...>' --body 'your reply'". Checked as a whole, not by its two ends.
+# /tmp/agent-msg-<id>.md and act on it. To reply: python3 <msg_store> reply --message-id <id> --body-file <file>".
+# Checked as a whole, not by its two ends. The older trailer ("send --from <seat> --to <X> --type reply --subject
+# '<...>' --body 'your reply'") is still matched: a composer can hold one typed before this change.
 _INJECTION_RE = re.compile(
     r"^\[MSG from \S+ \| \S+\].*? \u2014 Read /tmp/agent-msg-[A-Za-z0-9_]+\.md and act on it\. "
-    r"To reply: python3 \S+ send --from \S+ --to \S+ --type reply --subject '[^']{0,80}' --body 'your reply'$")
+    r"To reply: python3 \S+ (?:reply --message-id [A-Za-z0-9_]+ --body-file <file>"
+    r"|send --from \S+ --to \S+ --type reply --subject '[^']{0,80}' --body 'your reply')$")
 
 
 def _is_exactly_one_injection(content: str) -> bool:
@@ -2241,9 +2243,9 @@ def format_injection(msg, store) -> str:
     return (
         f"[MSG from {msg['from_agent']} | {msg['priority']}]{prefix_str} "
         f"{(msg.get('subject') or 'message')[:80]} — Read {msg_file} and act on it. "
-        f"To reply: python3 {MSG_STORE_CLI} send "
-        f"--from YOUR_AGENT_ID --to {msg['from_agent']} --type reply "
-        f"--subject 're: {(msg.get('subject') or '')[:40]}' --body 'your reply'"
+        # `reply` links the answer to this row (parent_id, same conversation): a `send --type reply` started a new
+        # thread, and a reader that follows the link (Arturo's reply wait) never saw it (gm P0 2027-01-02).
+        f"To reply: python3 {MSG_STORE_CLI} reply --message-id {msg['id']} --body-file <file>"
     )
 
 

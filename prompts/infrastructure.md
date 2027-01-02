@@ -31,8 +31,10 @@ You are an agent in an OrchestraOS install — a multi-agent orchestration syste
   ```
 - **Reply to a message you received:**
   ```bash
-  python3 $ORCHESTRA_ROOT/msg_store.py reply --id MSG_ID --from YOUR_AGENT_ID --body "Your results here"
+  python3 $ORCHESTRA_ROOT/msg_store.py reply --message-id MSG_ID --body-file /path/to/answer.txt
   ```
+  `reply` links the answer to the question (same thread). A fresh `send --type reply` starts a new thread the asker
+  never sees; if you must `send`, pass `--reply-to MSG_ID`.
 - **DO NOT use queue/inbox/ files** — they are deprecated. Use msg_store.py for all messaging.
 
 ## How to Serve Content for Review

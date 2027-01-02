@@ -223,7 +223,9 @@ const PROMOTE_REPLY_526 = 'Narration: I am canonical now, verified (15:30:43Z).'
 test('promoteWake: both real shapes alone, in every emitter variant', () => {
   for (const t of [DIGEST_527, DIGEST_529, `${DIGEST_529}  `, ROUTER_WAKE('msg_f0000039_00000057'),
     '[MSG from identity-store | high] (sent 3m ago) [PROMOTE] you are canonical — verify against the DB, do not take this on trust — Read /tmp/agent-msg-msg_f0000039_00000057.md and act on it. To reply: python3 ~/scripts/agent-orchestra/msg_store.py send --from YOUR_AGENT_ID --to identity-store --type reply --subject \'re: [PROMOTE] you are canonical — verify aga\' --body \'your reply\'',
-    '[MSG from identity-store | high] [SENT 13m AGO — world may have moved since; verify current state before acting on this] [PROMOTE] you are canonical — verify against the DB — Read /tmp/agent-msg-m.md and act on it.']) {
+    '[MSG from identity-store | high] [SENT 13m AGO — world may have moved since; verify current state before acting on this] [PROMOTE] you are canonical — verify against the DB — Read /tmp/agent-msg-m.md and act on it.',
+    // the router's linked-reply tail (2027-01-02): reply --message-id, not a fresh send
+    '[MSG from identity-store | critical] (sent 0m ago) [PROMOTE] you are canonical — verify against the DB, do not take this on trust — Read /tmp/agent-msg-msg_f0000039_00000057.md and act on it. To reply: python3 /opt/orchestra/orchestraos/msg_store.py reply --message-id msg_f0000039_00000057 --body-file <file>']) {
     assert.equal(promoteWake(t), true, t.slice(0, 80));
   }
 });

@@ -2148,6 +2148,9 @@ def main():
                    help="§9.6-B.4 envelope: machine-readable justification for drive-class sends")
     p.add_argument("--contributes-to", dest="contributes_to", default=None,
                    help="§9.6-B.4 envelope: initiative/node/mission ref")
+    p.add_argument("--reply-to", dest="reply_to", default=None,
+                   help="the message this answers: sets parent_id to it and keeps its conversation_id, so a "
+                        "reader that follows the thread finds this row. An unknown id sends nothing.")
 
     # dispose (§9.6-B.5)
     p = sub.add_parser("dispose")
@@ -2184,7 +2187,9 @@ def main():
     # reply
     p = sub.add_parser("reply")
     p.add_argument("--id", "--message-id", dest="message_id", required=True)
-    p.add_argument("--body", required=True)
+    p.add_argument("--body", default=None)
+    p.add_argument("--body-file", default=None,
+                   help="read the body from PATH verbatim, as `send --body-file` does. One of --body / --body-file.")
     p.add_argument("--from", dest="from_agent", default=None)
     p.add_argument("--close", action="store_true", default=False)
 
@@ -2215,27 +2220,27 @@ def main():
     args = parser.parse_args()
     store = MessageStore()
 
-    if args.command == "send":
-        def _from_file(path, inline, flag):
-            """Verbatim read. REFUSES on a missing/unreadable file and sends
-            nothing — a silently empty message because a path was wrong is
-            the same failure wearing different clothes."""
-            if inline:
-                print(json.dumps({
-                    "sent": False,
-                    "error": f"--{flag} and --{flag}-file are mutually "
-                             f"exclusive; supplying both is an error, not a "
-                             f"silent precedence rule"}))
-                sys.exit(2)
-            try:
-                return Path(path).read_bytes().decode("utf-8")
-            except (OSError, UnicodeDecodeError) as e:
-                print(json.dumps({
-                    "sent": False,
-                    "error": f"--{flag}-file {path!r} unreadable: {e}. "
-                             f"NOTHING WAS SENT."}))
-                sys.exit(2)
+    def _from_file(path, inline, flag, key="sent"):
+        """Verbatim read. REFUSES on a missing/unreadable file and sends
+        nothing — a silently empty message because a path was wrong is
+        the same failure wearing different clothes."""
+        if inline:
+            print(json.dumps({
+                key: False,
+                "error": f"--{flag} and --{flag}-file are mutually "
+                         f"exclusive; supplying both is an error, not a "
+                         f"silent precedence rule"}))
+            sys.exit(2)
+        try:
+            return Path(path).read_bytes().decode("utf-8")
+        except (OSError, UnicodeDecodeError) as e:
+            print(json.dumps({
+                key: False,
+                "error": f"--{flag}-file {path!r} unreadable: {e}. "
+                         f"NOTHING WAS SENT."}))
+            sys.exit(2)
 
+    if args.command == "send":
         body = args.body
         subject = args.subject
         if args.body_file is not None:
@@ -2243,6 +2248,13 @@ def main():
         if args.subject_file is not None:
             subject = _from_file(args.subject_file, args.subject, "subject")
 
+        conversation_id = parent_id = None
+        if args.reply_to:
+            parent = store.get(args.reply_to)
+            if not parent:
+                print(json.dumps({"sent": False, "error": f"--reply-to {args.reply_to}: no such message. NOTHING WAS SENT."}))
+                sys.exit(2)
+            conversation_id, parent_id = parent.get("conversation_id"), parent["id"]
         try:
             msg_id = store.send(
                 from_agent=args.from_agent, to_agent=args.to_agent,
@@ -2251,7 +2263,7 @@ def main():
                 task_id=args.task_id, source=args.source,
                 closes_thread=args.closes_thread,
                 reason=args.reason, contributes_to=args.contributes_to,
-                tenant_id=args.tenant,
+                tenant_id=args.tenant, conversation_id=conversation_id, parent_id=parent_id,
             )
         except UnknownRecipient as e:
             print(json.dumps({"sent": False, "error": str(e)}))
@@ -2295,7 +2307,11 @@ def main():
         print(json.dumps(store.queued_open(sender=args.sender), indent=1))
 
     elif args.command == "reply":
-        result = store.reply(args.message_id, args.body, close=args.close)
+        if args.body is None and args.body_file is None:
+            print(json.dumps({"replied": False, "error": "one of --body / --body-file is required. NOTHING WAS SENT."}))
+            sys.exit(2)
+        body = _from_file(args.body_file, args.body, "body", key="replied") if args.body_file is not None else args.body
+        result = store.reply(args.message_id, body, close=args.close)
         print(json.dumps({"replied": True, "id": result}, default=str))
 
     elif args.command == "ack":
