@@ -91,13 +91,17 @@ it changes nothing in the store.
 expires_at, sharing, foreground`.
 
 ## 7. Utterances, subject and modes (S3)
-- **Utterance binding:** when the caller speaks, the server calls `bind_utterance(voice_session_id, principal,
-  utterance_id)`. It binds the revision acknowledged at that moment, or the refusal at that moment; a page posted
-  later never answers for it. A binding is immutable: binding the same id again returns the first binding, a
-  refusal included. The call keeps `MAX_UTTERANCES` = 256 bindings. An id evicted past that reads and binds as
-  `evicted` and is never bound anew. Evicted ids are never forgotten. Once `EVICTED_IDS` = 4096 ids are evicted, the call takes no new
-  bindings (`call_full`), so a retry of an old utterance can never read a later page. `reference(...)` reads that revision and sets `changed_since` when the client's latest
-  page points somewhere else (route, entity, overlay or selection). A heartbeat with the same page is not a change. On
+- **Utterance binding (server-issued ids):** when the caller speaks, the server calls
+  `open_utterance(voice_session_id, principal)`. It issues the call's next utterance id (a monotonic sequence) and binds
+  it to the revision acknowledged at that moment, or to the refusal at that moment. A page posted later never answers
+  for it. Clients and paths echo the id they were given; they never mint one. `bind_utterance(..., id)` is the
+  echo/retry path: it returns the first binding (a refusal included) and never binds anew.
+  Ids are server-issued because a retry of an old event must never look like a new utterance. The call keeps a
+  rejection floor, the highest id it has issued. The call keeps `MAX_UTTERANCES` = 256 bindings. An id at or below the
+  floor that is no longer kept reads as `evicted` and re-binds as `replayed`, however long the call runs. An id above
+  the floor was never issued (`unacknowledged`). A non-integer id is `invalid`.
+- **Reference:** `reference(..., id)` reads the bound revision and sets `changed_since` when the client's latest page
+  points somewhere else (route, entity, overlay or selection). A heartbeat with the same page is not a change. On
   `changed_since` Arturo asks which one was meant instead of guessing.
 - **A fresh "what am I looking at":** reads `lookup_voice`, the call's latest acknowledged revision only.
 - **Screen and subject are separate:** `focus()` returns `{mode, screen, discussion}`. `screen` is the overlay, else
