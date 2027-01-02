@@ -212,6 +212,48 @@ def test_a_send_whose_HEREDOC_quotes_the_phrase_is_ALLOWED():
                     f"the bad line was python3 {_P} --from x\nEOF") is None
 
 
+def test_an_UNQUOTED_heredoc_quoting_a_redirected_reply_is_ALLOWED():
+    """A heredoc body is data whatever the quoting (gm msg_93da5aa7): words in it are not an invocation."""
+    assert _verdict("true || cat <<EOF\npython3 msg_store.py reply --message-id m --body-file f 2>/dev/null\n"
+                    "python3 msg_store.py send --from a --to b --body x\nEOF") is None
+    assert _verdict('cat <<"EOF"\npython3 msg_store.py send --from a --to b 2>/dev/null\nEOF') is None
+    assert _verdict("cat <<-EOF\npython3 msg_store.py send --from a --to b 2>/dev/null\nEOF") is None
+
+
+def test_an_UNQUOTED_heredoc_that_RUNS_a_send_is_still_REFUSED():
+    """An unquoted body is expanded: a command substitution in it runs, so it is scanned as written."""
+    assert _verdict("cat <<EOF\n$(python3 msg_store.py send --from a --to b --body x 2>/dev/null)\nEOF") is not None
+    assert _verdict("cat <<EOF\n`python3 msg_store.py reply --message-id m --body-file f >/dev/null`\nEOF") is not None
+
+
+def test_a_tab_indented_dash_heredoc_ends_where_bash_ends_it():
+    """`<<-EOF` ends at a tab-indented EOF; a column-0 EOF further down must not stretch the blanked body over a real
+    send (fenced review of #1099)."""
+    assert _verdict("cat <<-EOF\n\tquoted words\n\tEOF\npython3 msg_store.py send --from a --to b --body x 2>/dev/null\n"
+                    "cat <<'EOF'\nx\nEOF") is not None
+    assert _verdict("cat <<-EOF\n\tpython3 msg_store.py send --from a --to b 2>/dev/null\n\tEOF") is None
+
+
+def test_an_empty_heredoc_ends_at_its_own_terminator():
+    """An empty body must not stretch to a LATER column-0 EOF over a real send (fenced review r2 of #1099)."""
+    assert _verdict("cat <<EOF\nEOF\npython3 msg_store.py send --from a --to b --body x 2>/dev/null\n"
+                    "cat <<'EOF'\nx\nEOF") is not None
+
+
+def test_a_backslash_newline_substitution_in_an_unquoted_body_is_scanned():
+    """bash joins `$\\` + newline + `(` into `$(` before expanding the body, so it runs."""
+    assert _verdict("cat <<EOF\n$\\\n(python3 msg_store.py send --from a --to b 2>/dev/null)\nEOF") is not None
+
+
+def test_a_here_string_is_not_a_heredoc():
+    assert _verdict('cat <<<"foo"\npython3 msg_store.py send --from a --to b --body x 2>/dev/null\nfoo') is not None
+
+
+def test_a_real_send_next_to_a_heredoc_is_still_REFUSED():
+    """Blanking a body must not hide the command line the heredoc belongs to."""
+    assert _verdict("python3 msg_store.py send --from a --to b --body-file /dev/stdin 2>/dev/null <<EOF\nhi\nEOF") is not None
+
+
 def test_the_fix_did_NOT_blind_R1_two_REAL_invocations_still_refused():
     """The half that matters: quoting-awareness must not become a way to hide a real second
     send. Two unquoted invocations still refuse."""
