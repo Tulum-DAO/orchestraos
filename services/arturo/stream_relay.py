@@ -16,11 +16,13 @@ Nothing here writes CallJournals — the exactly-one journal per conversation is
 the EL custom-LLM callback path (chat_completions), a locked gm gate criterion.
 """
 import base64
+import hmac
 import json
 import math
 import logging
 import os
 import re
+import secrets
 import threading
 import time
 import urllib.request
@@ -236,9 +238,58 @@ def _default_socket_factory(conversation_id):
         finally:
             raise ConnectionError(f"el socket handshake status {status} (not an upgrade)")
     ws.settimeout(None)   # same latent read-timeout class as hume (EL's ~20s pings mask it)
+    init = _el_client_data(conversation_id)
+    if init is not None:
+        ws.send(json.dumps(init))
     return _el_sock(ws)
 
 
+def _el_client_data(conversation_id):
+    """ARTURO_RELAY_CLM_ID=1: hand ElevenLabs OUR call id at session start. EL's custom-LLM callbacks carry
+    no conversation id of their own (see sole_live), so this is what lets each callback name its call: EL
+    passes custom_llm_extra_body to the custom LLM as `elevenlabs_extra_body` (the agent must allow the
+    custom_llm_extra_body override). The agent is open to any client, so the id travels with a per-call
+    token only this process mints; the proxy believes the id only with it (RelayManager.verify_clm).
+    Off by default: nothing new is sent."""
+    if os.environ.get("ARTURO_RELAY_CLM_ID", "0") != "1" or not conversation_id:
+        return None
+    token = clm_token_for(str(conversation_id))
+    if token is None:                    # not a call this relay created, or already ended: name nothing
+        return None
+    return {"type": "conversation_initiation_client_data",
+            "custom_llm_extra_body": {"conversation_id": str(conversation_id), "call_token": token}}
+
+
+# One random token per relay call (our call id -> token), minted when RelayManager CREATES the call (the
+# gateway-authenticated first chunk, under the relay lock), only READ when an EL socket opens, so a reconnect
+# reuses it and a socket that completes after end() finds none; dropped at end(). No expiry and no eviction: a
+# live call never loses its token, and the table lives exactly as long as the relay's own call records.
+_CLM_TOKENS = {}
+_CLM_LOCK = threading.Lock()
+
+
+def mint_clm_token(conversation_id):
+    with _CLM_LOCK:
+        tok = _CLM_TOKENS[conversation_id] = secrets.token_urlsafe(24)
+        return tok
+
+
+def clm_token_for(conversation_id):
+    with _CLM_LOCK:
+        return _CLM_TOKENS.get(conversation_id)
+
+
+def clm_token_ok(conversation_id, token):
+    if not conversation_id or not isinstance(token, str) or not token or not token.isascii():
+        return False
+    with _CLM_LOCK:
+        mine = _CLM_TOKENS.get(conversation_id)
+    return mine is not None and hmac.compare_digest(mine, token)
+
+
+def drop_clm_token(conversation_id):
+    with _CLM_LOCK:
+        _CLM_TOKENS.pop(conversation_id, None)
 _EL_SIGNED_PREFIX = "wss://api.elevenlabs.io/v1/convai/conversation?"
 
 
@@ -2507,6 +2558,15 @@ class RelayManager:
             for el_id in [k for k, v in self._el_map.items() if v == conversation_id]:
                 del self._el_map[el_id]
 
+    def verify_clm(self, conversation_id, token):
+        """A custom-LLM callback's extra-body id is believed only for a LIVE relay call presenting that
+        call's own token (_el_client_data); anything else is not this call."""
+        if not conversation_id:
+            return False
+        with self._lock:
+            live = conversation_id in self._surface
+        return live and not self._tombstoned(conversation_id) and clm_token_ok(conversation_id, token)
+
     def resolve(self, callback_conv_id):
         """Resolve a custom-LLM callback's conversation id to OUR conversation_id: our own id
         passes through (live only); EL's id resolves via the metadata mapping; unknown -> None."""
@@ -2573,6 +2633,7 @@ class RelayManager:
                 self._surface[conversation_id] = _dev      # stamped ONCE at creation (first chunk's X-Surface)
                 log.info(f"surface: cid={conversation_id[:8]} device={_dev} x_surface={surface_device or '-'}")
                 self._conv_started[conversation_id] = time.time()
+                mint_clm_token(conversation_id)        # the call's own token (ARTURO_RELAY_CLM_ID), before any socket
             self._last_contact[conversation_id] = time.time()
         h.touch_call()
         h.feed(pcm)
@@ -2699,6 +2760,7 @@ class RelayManager:
             for el_id in [k for k, v in self._el_map.items() if v == conversation_id]:
                 del self._el_map[el_id]
             self._tombstones[conversation_id] = time.time()   # block late-callback resurrection
+        drop_clm_token(conversation_id)     # an ended call's token never names a call again
         self.buffer.drop(conversation_id)   # downlink hygiene: a reused cid at cursor=0 must
                                             # never replay this dead conversation's events
         self.registry.release(conversation_id)
