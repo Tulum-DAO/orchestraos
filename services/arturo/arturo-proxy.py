@@ -9573,8 +9573,29 @@ def _semantic_db_path():
 
 
 def _spawn_warm(argv, env=None):
+    env = {**(os.environ if env is None else env), **_brain.CLI_ENV}
     return subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                             stderr=subprocess.DEVNULL, env=env, text=True, bufsize=1)
+
+
+def _spawn_stream(cmd):
+    """Line-by-line stdout from a streamed text turn's CLI. The process is killed when the client goes away."""
+    proc = subprocess.Popen(cmd.argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                            stderr=subprocess.DEVNULL, env=_brain.cli_env(cmd.env_unset or []), text=True, bufsize=1)
+    try:
+        if cmd.stdin is not None:
+            proc.stdin.write(cmd.stdin)
+        if proc.stdin:
+            proc.stdin.close()
+        for line in proc.stdout:
+            yield line
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+        try:
+            proc.wait(timeout=5)
+        except Exception:
+            pass
 
 
 # One live CLI per conversation (warm_session.py). 10-minute staleness bound because the system
@@ -10119,28 +10140,6 @@ def text_stream_endpoint():
             _stream_context = f"{_stream_context}\n\n{_hp}" if _stream_context else _hp
         messages = _ptt.build_messages(_stream_context, history, body_text, current_brain=effective)
 
-        def _spawn(cmd):
-            """Line-by-line stdout from the CLI. The process is killed when the client goes away."""
-            env = dict(os.environ)
-            for key in (cmd.env_unset or []):
-                env.pop(key, None)
-            proc = subprocess.Popen(cmd.argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                    stderr=subprocess.DEVNULL, env=env, text=True, bufsize=1)
-            try:
-                if cmd.stdin is not None:
-                    proc.stdin.write(cmd.stdin)
-                if proc.stdin:
-                    proc.stdin.close()
-                for line in proc.stdout:
-                    yield line
-            finally:
-                if proc.poll() is None:
-                    proc.kill()
-                try:
-                    proc.wait(timeout=5)
-                except Exception:
-                    pass
-
         def _fallback():
             # The whole-reply path continues THIS turn, so it inherits the stream's ledger: a tool
             # the stream already ran is not run again. Scoped to the call, reset in finally.
@@ -10299,7 +10298,7 @@ def text_stream_endpoint():
             else:
                 turn = _text_stream.stream_turn(
                     text=body_text, conversation_id=conversation_id, brain=turn_brain,
-                    brain_id=chosen_id, messages=messages, spawn=_spawn,
+                    brain_id=chosen_id, messages=messages, spawn=_spawn_stream,
                     fallback=_fallback, record=_record, tools=_bound_tools(_team_turn, use_current=False),
                     warm=_warm, discard=lambda: _WARM_POOL.discard(warm_key), run_tools=_run_tools,
                     turn_id=tid)

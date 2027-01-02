@@ -25,6 +25,7 @@ import re
 import secrets
 import threading
 import time
+import urllib.request
 from pathlib import Path
 
 from services.arturo import hume_audio, openai_live, partials_ledger, ptt_stream, voice_vendor
@@ -223,9 +224,19 @@ def _default_socket_factory(conversation_id):
     """Real EL Conv-AI socket (probe-verified wire format: {'user_audio_chunk': b64} up;
     typed events down; ping requires pong)."""
     import websocket  # websocket-client: sync, thread-friendly
-    ws = websocket.create_connection(
-        f"wss://api.elevenlabs.io/v1/convai/conversation?agent_id={EL_AGENT_ID}",
-        header={"xi-api-key": _el_api_key()}, timeout=30)
+    key = _el_api_key()
+    signed = _el_signed_url(key)
+    # The signed URL carries its own signature: the key header rides only the plain fallback. No redirect is
+    # followed on either dial (websocket-client would replay the headers to wherever it points, even ws://).
+    url, header = ((signed, {}) if signed else
+                   (f"wss://api.elevenlabs.io/v1/convai/conversation?agent_id={EL_AGENT_ID}", {"xi-api-key": key}))
+    ws = websocket.create_connection(url, header=header, timeout=30, redirect_limit=0)
+    status = ws.getstatus() if hasattr(ws, "getstatus") else 101
+    if status != 101:                    # a 30x with redirects off still "connects": only an upgrade is a session
+        try:
+            ws.close()
+        finally:
+            raise ConnectionError(f"el socket handshake status {status} (not an upgrade)")
     ws.settimeout(None)   # same latent read-timeout class as hume (EL's ~20s pings mask it)
     init = _el_client_data(conversation_id)
     if init is not None:
@@ -279,6 +290,62 @@ def clm_token_ok(conversation_id, token):
 def drop_clm_token(conversation_id):
     with _CLM_LOCK:
         _CLM_TOKENS.pop(conversation_id, None)
+_EL_SIGNED_PREFIX = "wss://api.elevenlabs.io/v1/convai/conversation?"
+
+
+_EL_SIGNED_DEADLINE_S = 10.0
+_EL_SIGNED_INFLIGHT = threading.BoundedSemaphore(2)   # abandoned slow fetches can never pile up threads
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *a, **k):   # the key header must never follow a redirect anywhere
+        return None
+
+
+def _el_signed_url(key):
+    """A per-session signed URL, so the agent can require auth (platform auth on refuses a plain agent_id socket
+    even with the key header). The fetch never follows a redirect (the key header would go with it) and has ONE
+    overall deadline (a slow-drip reply cannot hold the call). None on any failure or a URL that is not
+    ElevenLabs': the caller then dials the plain URL + key header, which works only while the agent is open."""
+    import urllib.parse
+    import urllib.request
+    box = {}
+
+    if not _EL_SIGNED_INFLIGHT.acquire(blocking=False):
+        log.warning("EL signed URL: earlier fetches still stuck; dialing the plain URL")
+        return None
+
+    def fetch():
+        try:
+            req = urllib.request.Request(
+                "https://api.elevenlabs.io/v1/convai/conversation/get-signed-url?"
+                + urllib.parse.urlencode({"agent_id": EL_AGENT_ID}), headers={"xi-api-key": key})
+            opener = urllib.request.build_opener(_NoRedirect)
+            with opener.open(req, timeout=_EL_SIGNED_DEADLINE_S) as r:
+                if getattr(r, "status", 200) != 200:
+                    raise OSError(f"HTTP {getattr(r, 'status', '?')}")
+                box["url"] = json.loads(r.read(65536).decode("utf-8")).get("signed_url")
+        except Exception as e:  # noqa: BLE001
+            box["err"] = type(e).__name__
+        finally:
+            _EL_SIGNED_INFLIGHT.release()
+
+    t = threading.Thread(target=fetch, name="el-signed-url", daemon=True)
+    try:
+        t.start()
+    except Exception as e:  # noqa: BLE001 - e.g. "can't start new thread"
+        _EL_SIGNED_INFLIGHT.release()
+        log.warning(f"EL signed URL: worker did not start ({type(e).__name__}); dialing the plain URL")
+        return None
+    t.join(_EL_SIGNED_DEADLINE_S)
+    if t.is_alive() or "err" in box:
+        log.warning(f"EL signed URL fetch failed ({box.get('err', 'deadline')}); dialing the plain URL")
+        return None
+    url = box.get("url")
+    if not isinstance(url, str) or not url.startswith(_EL_SIGNED_PREFIX):
+        log.warning("EL signed URL not an ElevenLabs conversation URL; dialing the plain URL")
+        return None
+    return url
 
 
 def hume_socket_factory(conversation_id, resumed_chat_group_id=None, agent=None):

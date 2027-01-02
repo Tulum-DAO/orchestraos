@@ -253,6 +253,10 @@ function realAgentExists(agentId: string): boolean {
   return !!(getRegistry() as any)?.agents?.[agentId];
 }
 
+/** The one refusal for a send to a service seat. The gateway decides (is_wordless_service: runtime service with a
+ *  declared port or pane probe and no inbox; it alone holds the probe table) and answers reason service_seat. */
+export const SERVICE_SEAT_REFUSAL = "This is a service, not an agent: it can't read messages.";
+
 function realResolveSession(agentId: string): string {
   const registry = getRegistry() as any;
   const agent = registry?.agents?.[agentId];
@@ -607,6 +611,13 @@ export async function handleAgentSend(deps: AgentSendDeps, req: Request, res: Re
       payload: { text, attachments: body.attachments, client_caps: body.client_caps,
                  ...(body.page_context ? { page_context: body.page_context } : {}) },
     });
+    return;
+  }
+
+  // A service seat (a proxy or daemon: the gateway's is_wordless_service) never reads words: the gateway's refusal
+  // is the answer, never mail nobody reads (gm msg_99e0f9fd).
+  if (gw.reason === 'service_seat') {
+    res.status(403).json({ ok: false, delivered: false, reason: 'service_seat', error: SERVICE_SEAT_REFUSAL, agent: agentId });
     return;
   }
 

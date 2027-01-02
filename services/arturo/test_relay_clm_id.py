@@ -43,12 +43,13 @@ class FakeWs:
 def _dial(monkeypatch, env):
     captured = {}
 
-    def fake_create_connection(url, header=None, timeout=None):
+    def fake_create_connection(url, header=None, timeout=None, **kw):
         captured["ws"] = FakeWs()
         return captured["ws"]
 
     monkeypatch.setitem(sys.modules, "websocket", types.SimpleNamespace(create_connection=fake_create_connection))
     monkeypatch.setattr(sr, "_el_api_key", lambda: "x")
+    monkeypatch.setattr(sr, "_el_signed_url", lambda key: None)     # never a real signed-URL fetch in tests
     if env is None:
         monkeypatch.delenv("ARTURO_RELAY_CLM_ID", raising=False)
     else:

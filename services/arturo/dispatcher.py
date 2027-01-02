@@ -32,6 +32,7 @@ import sys
 if os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))) not in sys.path:
     sys.path.append(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 from orchestra_cli.settings import data_dir as _data_dir  # noqa: E402
+from services.arturo import brain as _brain  # noqa: E402
 
 
 log = logging.getLogger("arturo-dispatcher")
@@ -194,7 +195,7 @@ def run_analyst(question, cmd=None, wall_s=None, mem_floor_mb=None, hydration=No
             p = subprocess.Popen(_analyst_cmd() if cmd is None else cmd,
                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                  stderr=subprocess.PIPE, text=True,
-                                 start_new_session=True)
+                                 env={**os.environ, **_brain.CLI_ENV}, start_new_session=True)
         except Exception as e:
             log.error(f"deep_query spawn failed: {e}")
             return False, ""

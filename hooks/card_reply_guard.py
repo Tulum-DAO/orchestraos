@@ -238,6 +238,40 @@ def _log_path(env):
     return _env(env, "CRG_LOG") or os.path.join(_data_dir(env), "logs", "card-reply-guard.jsonl")
 
 
+LOG_KEEP_S = 7 * 86400   # the log holds reply sentences: rows older than 7 days are dropped (gm condition (c))
+LOG_PRUNE_SLACK_S = 86400   # ...once the oldest row is a day past that: about one rewrite a day (review r1 M2)
+
+
+def _prune_log(path, now, keep_s=LOG_KEEP_S, slack_s=LOG_PRUNE_SLACK_S):
+    """Drop rows older than keep_s, only when the OLDEST row is older than keep_s + slack_s (one line read per call
+    otherwise, so the rewrite, and its small race with another seat's append, happens about once a day). A row whose
+    ts cannot be read is dropped with the old ones. Atomic: tmp + rename."""
+    cutoff = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now - keep_s))
+    trigger = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now - keep_s - slack_s))
+    try:
+        with open(path) as fh:
+            first = fh.readline()
+        if not first or str(json.loads(first).get("ts") or "") >= trigger:
+            return
+    except (OSError, ValueError, AttributeError):
+        pass
+    try:
+        with open(path) as fh:
+            keep = []
+            for line in fh:
+                try:
+                    if str(json.loads(line).get("ts") or "") >= cutoff:
+                        keep.append(line)
+                except (ValueError, AttributeError):
+                    continue
+        tmp = f"{path}.tmp.{os.getpid()}"
+        with open(tmp, "w") as fh:
+            fh.writelines(keep)
+        os.replace(tmp, path)
+    except OSError:
+        pass
+
+
 def flagged_sentence(text):
     """The first sentence of the reply's prose that refers to a card (what the tripwire and the log show)."""
     return next((s.strip() for s in SENTENCE.split(_prose(text))
@@ -298,6 +332,7 @@ def run(payload, env=None, now=None):
                "would_block": would, "listed": ids[:MAX_LISTED * 2]}
         path = _log_path(env)
         os.makedirs(os.path.dirname(path), exist_ok=True)
+        _prune_log(path, t)
         with open(path, "a") as fh:
             fh.write(json.dumps(row) + "\n")
         return None
