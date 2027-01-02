@@ -87,6 +87,9 @@ export interface AnswerResult {
   snoozed?: boolean;  /** approval.py ran past its time: the answer may or may not be saved (the resume runs after the save, inside the
    *  same call). A 504, never "refused". */
   unconfirmed?: boolean;
+  /** A write-in that is a question: nothing recorded, the card stays waiting, the words went to `sent_to`. */
+  asked?: boolean;
+  sent_to?: string | null;
 }
 
 /** Who is on the other end of an answer request, for approval.py's caller check (plan Task 7a). */

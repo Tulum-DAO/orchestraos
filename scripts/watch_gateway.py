@@ -720,6 +720,79 @@ def _validate_option_answer(row, option_n, answer_text):
     return None
 
 
+
+# ---------------------------------------------------------------------------
+# A card write-in that is a question (gm msg_bd1ba385, GO A msg_72867f73). Only a person's words on an agent-posted
+# menu card's free-text option, ending in "?", are read as a question; every other answer is recorded as before.
+# A terminal menu (the menu bridge) is never one: the agent's screen needs its keystroke. A wrong call costs only a
+# routed question: the card is still pending and his pick still lands.
+# ---------------------------------------------------------------------------
+_QUESTION_TAIL = re.compile(r"\?[\s\"'\)\]\u201d\u2019\u00bb]*$")
+CARD_QUESTION_MAX_ASKED = 20
+
+
+def _is_question_words(text):
+    t = (text or "").strip()
+    return bool(t) and bool(_QUESTION_TAIL.search(t))
+
+
+def _is_card_question(row, option_n, text, answered_by):
+    if row is None or row.get("kind") != "menu" or row.get("status") != "pending":
+        return False
+    if answered_by != "operator" or _is_terminal_menu(row) or _is_gate_row(row):
+        return False
+    if option_n is None or option_n != _free_text_option_n(row):
+        return False
+    return _is_question_words(text)
+
+
+def _card_question_body(row, text):
+    q = (_menu(row) or {}).get("question") or row.get("question") or "(decision)"
+    return (f"[CARD QUESTION {row['id']}] On your card '{q}' (still open), the operator asked: {text}\n"
+            "Answer him in your chat. The card stays open for his pick: do not re-post it.")
+
+
+def _send_card_question(row, text):
+    """The question to the card's author as seat mail from approval-loop (the sender of a card's answer record): the
+    router delivers it as a machine line, never as a message he typed in that chat. Returns the message id."""
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from msg_store import MessageStore
+    short = text if len(text) <= 120 else text[:117] + "..."
+    r = MessageStore().send(from_agent="approval-loop", to_agent=row["from_agent"], type="card_question",
+                            subject=f"The operator asked on card {row['id']} (still open): {short}",
+                            body=_card_question_body(row, text), priority="high",
+                            metadata={"approval_id": row["id"], "card_question": True})
+    return (r or {}).get("id") if isinstance(r, dict) else r
+
+
+def _route_card_question(store, row, text, *, surface=None, device=None):
+    rid = row["id"]
+    try:
+        mid = _send_card_question(row, text)
+    except Exception as e:  # noqa: BLE001 -- not routed: nothing recorded, and he is told so
+        print(f"[watch_gateway] card question for {rid} not sent: {e}", file=sys.stderr)
+        return {"ok": False, "status": 502, "error": "question_not_sent", "id": rid}
+    ev = _evidence_dict(store.get(rid))
+    asked = [a for a in (ev.get("asked") or []) if isinstance(a, dict)][-(CARD_QUESTION_MAX_ASKED - 1):]
+    asked.append({"text": text, "at": _answer_now_iso(), "surface": surface or "unknown", "message_id": mid})
+    store.merge_evidence(rid, "asked", asked)
+    return {"ok": True, "status": 200, "applied": False, "asked": True, "id": rid,
+            "sent_to": row.get("from_agent"), "message_id": mid}
+
+
+def _evidence_dict(row):
+    try:
+        ev = json.loads((row or {}).get("evidence") or "{}")
+    except (TypeError, ValueError):
+        return {}
+    return ev if isinstance(ev, dict) else {}
+
+
+def _answer_now_iso():
+    from datetime import datetime, timezone
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
 def _gate_text_optional(row):
     """A safety-gate card's "Don't allow" takes optional words (scripts/gate_cards.py)."""
     try:
@@ -1892,6 +1965,11 @@ def apply_answer(store, rid, answer, *, text=None, option_n=None,
             return {"ok": False, "status": 400,
                     "error": "menu rows answer via answer=='option' only", "id": rid}
 
+    # A write-in that is a QUESTION keeps the decision open (gm msg_bd1ba385, Shaw twice on 01-02): his words go to
+    # the card's author as a question and the card stays pending with its options, so his pick lands on the same card.
+    if answer == "option" and _is_card_question(row, resolved_option_n, text, answered_by):
+        return _route_card_question(store, row, text, surface=surface, device=device)
+
     # "Send this reply" on a reply card is a person's pick, checked BEFORE the answer is recorded (review #763 r3):
     # refused, the card stays waiting for the person instead of resuming its author as if Send had been chosen.
     send_pick = _is_send_pick(_r0, answer, resolved_option_n)
@@ -2962,7 +3040,7 @@ async def handle_answer(request):
             if result.get(k):
                 body[k] = result[k]
         return _json(body, status=result["status"])
-    if surface == "notification" and not result["applied"] and not result.get("snoozed"):
+    if surface == "notification" and not result["applied"] and not result.get("snoozed") and not result.get("asked"):
         # A notification button answering a card that is no longer waiting: 409 (the apps read it as "already
         # handled"). Every other client keeps 200 {applied: false}.
         return _json({"ok": False, "error": "already_answered", "id": result["id"]}, status=409)
@@ -2981,7 +3059,8 @@ async def handle_answer(request):
                                    text=bool(data.get("answer_text") if data.get("answer") == "option"
                                              else data.get("text")))
     return _json({"ok": True, "applied": result["applied"], "id": result["id"],
-                  "snoozed": result.get("snoozed")})
+                  "snoozed": result.get("snoozed"),
+                  **({"asked": True, "sent_to": result.get("sent_to")} if result.get("asked") else {})})
 
 
 def _safe_retired(entry, row):
