@@ -11,7 +11,7 @@ from accountability import ledger
 
 NOW = 1798905600
 V1_COLUMNS = ["attempt_id", "obligation_id", "revision", "job_id", "source", "recipient", "state", "seq", "msg_id",
-              "dispatched_at", "receipt_at", "accepted_at", "accepted_by", "rejected_at", "reason", "result_ref",
+              "dispatched_at", "receipt_at", "due_sent", "accepted_at", "accepted_by", "rejected_at", "reason", "result_ref",
               "delivered_at", "verified_at", "verify_ok", "verify_evidence", "reply_seen", "created_at",
               "updated_at"]
 

@@ -114,7 +114,9 @@ Contract agreed in the P0.4 thread (msg_c50703c9) and named in `docs/DESIGN_p04-
   bumps it either: alias moves, wording repairs, and `record()` filling an empty by-when.
 - `dispatch_attempt` has these columns:
   - `attempt_id`, `obligation_id`, `revision`, `job_id`, `source`, `recipient`
-  - `state`, `seq`, `msg_id`, `dispatched_at` (the dispatch message was recorded), `receipt_at` (bus delivery stamp)
+  - `state`, `seq`, `msg_id`, `dispatched_at` (the dispatch message was recorded), `receipt_at` (bus delivery stamp),
+    `due_sent` (the by-when the recipient was last told; dispatch's own sweep sends a due-change notice when the
+    row's by-when differs, outside any ledger transaction)
   - `accepted_at`, `accepted_by`, `rejected_at`, `reason`, `result_ref`, `delivered_at`
   - `verified_at`, `verify_ok`, `verify_evidence`, `reply_seen`, `created_at`, `updated_at`
   - a unique partial index: one live attempt per (obligation, revision)

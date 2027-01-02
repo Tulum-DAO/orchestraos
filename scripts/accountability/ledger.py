@@ -128,6 +128,7 @@ CREATE TABLE IF NOT EXISTS dispatch_attempt (
   msg_id          TEXT,
   dispatched_at   INTEGER,
   receipt_at      INTEGER,
+  due_sent        TEXT,
   accepted_at     INTEGER,
   accepted_by     TEXT,
   rejected_at     INTEGER,
