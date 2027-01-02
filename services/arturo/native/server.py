@@ -1834,8 +1834,9 @@ class NativeCall:
 
 class SaidWriter:
     """One call's spoken rows to the ledger. Snapshots are numbered and the newest wins (an older one queued earlier but
-    run later is dropped); a call that is private when a write starts writes nothing, and one that turned private while
-    it ran has the rows deleted again (the redaction may have run between). Never on the event loop."""
+    run later is dropped); a call that is private writes nothing, checked again inside the ledger's write transaction
+    (never write first and delete after). Never on the event loop, and never raises into the caller (close() writes
+    before it schedules the teardown)."""
 
     def __init__(self, ledger, conversation_id, is_private):
         self._ledger, self._conv, self._is_private = ledger, conversation_id, is_private
@@ -1846,19 +1847,22 @@ class SaidWriter:
         try:
             return pool.submit(self.write, version, rows)
         except RuntimeError:                               # the pool is shut down (server teardown): its own thread
+            pass
+        try:
             t = threading.Thread(target=self.write, args=(version, rows), daemon=True, name="native-said")
             t.start()
             return t
+        except Exception as e:  # noqa: BLE001 — the phone's journal still has what it committed; teardown must run
+            log.warning(f"native {self._conv}: spoken rows not written: {e!r}")
+            return None
 
     def write(self, version, rows):
         try:
             with self._lock:
                 if version <= self._done or self._is_private():
                     return
-                self._ledger.record_spoken(self._conv, rows)
-                self._done = version
-                if self._is_private():
-                    self._ledger.forget_spoken(self._conv)
+                if self._ledger.record_spoken(self._conv, rows, allowed=lambda: not self._is_private()):
+                    self._done = version
         except Exception as e:  # noqa: BLE001 — the phone's journal still has what it committed
             log.warning(f"native {self._conv}: spoken rows not written: {e!r}")
 

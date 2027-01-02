@@ -348,13 +348,21 @@ class ToolLedger:
         finally:
             c.close()
 
-    def record_spoken(self, conversation_id, rows):
+    def record_spoken(self, conversation_id, rows, allowed=None):
         """What Arturo said on a call, one row per transcript row the phone was sent ({text, ts}, in order). Rewritten
         whole each time (a row grows while it streams); an empty row (withdrawn by the claim gate) is no row. The
-        phone commits a row late and can post its journal without its last one: finalize folds these in."""
+        phone commits a row late and can post its journal without its last one: finalize folds these in.
+        `allowed()` (the call is not private) is asked again INSIDE the write transaction: redact_conversation takes
+        the same write lock, so a redaction either ran before (the check says no and nothing is written) or runs
+        after (and deletes these rows). Returns whether the rows were written."""
+        if allowed is not None and not allowed():
+            return False
         c = self._connect()
         try:
             c.execute("BEGIN IMMEDIATE")
+            if allowed is not None and not allowed():
+                c.execute("ROLLBACK")
+                return False
             for seq, r in enumerate(rows):
                 text = (r.get("text") or "").strip()
                 if text:
@@ -364,6 +372,7 @@ class ToolLedger:
                 else:
                     c.execute("DELETE FROM spoken WHERE conversation_id = ? AND seq = ?", (conversation_id, seq))
             c.execute("COMMIT")
+            return True
         except Exception:
             try:
                 c.execute("ROLLBACK")
