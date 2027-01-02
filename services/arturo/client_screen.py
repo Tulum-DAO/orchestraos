@@ -29,6 +29,7 @@ ACK_EVIDENCE = 4096           # acknowledged revision NUMBERS kept per session: 
 MAX_SESSIONS = 1024           # least recently active sessions are dropped beyond this
 MAX_CALLS = 1024
 MAX_UTTERANCES = 256          # utterance bindings kept per call (S3)
+EVICTED_IDS = 4096            # evicted utterance ids remembered per call, so they are refused, never rebound
 MODES = ("follow", "disabled")   # set by name; "pinned" is entered only by pin()
 
 FIELDS = ("client_session_id", "principal", "device", "revision", "route", "entity", "overlay", "selection",
@@ -49,6 +50,7 @@ _REFUSALS = {
     "unknown_session": "Screen unavailable: I don't know that app session.",
     "invalid": "Screen unavailable: your app sent a screen I couldn't read.",
     "disabled": "Screen unavailable: you've turned screen context off for this call.",
+    "evicted": "Screen unavailable: that moment of the call is too far back for me to check.",
 }
 
 
@@ -224,7 +226,8 @@ class ScreenStore:
                 raise Unauthorized(client_session_id)
             vid = secrets.token_urlsafe(18)
             self._calls[vid] = {"principal": principal, "client_session_id": client_session_id, "closed": False,
-                                "mode": "follow", "pin": None, "utterances": OrderedDict()}
+                                "mode": "follow", "pin": None, "utterances": OrderedDict(),
+                                "evicted": OrderedDict()}
             while len(self._calls) > MAX_CALLS:
                 self._calls.popitem(last=False)
             return vid
@@ -267,20 +270,33 @@ class ScreenStore:
 
     def bind_utterance(self, voice_session_id, principal, utterance_id):
         """Bind an utterance to the revision acknowledged NOW (the server calls this when the caller speaks). Returns
-        that revision, or the refusal code the utterance is bound to instead (never a page posted later)."""
+        that revision, or the refusal code the utterance is bound to instead (never a page posted later). A binding
+        is immutable: binding the same id again returns what it was first bound to (a refusal included), and an id
+        evicted past MAX_UTTERANCES is refused as "evicted", never bound anew."""
         with self._lock:
             c = self._calls.get(voice_session_id)
+            if c is None:
+                return "unknown_session"
+            if c["principal"] != principal:
+                return "unauthorized"
+            uid = str(utterance_id)
+            if uid in c["utterances"]:
+                return c["utterances"][uid]
+            if uid in c["evicted"]:
+                return "evicted"
             why = self._call_refusal(c, principal)
             if why is None:
                 rec, why = self._lookup(c["client_session_id"], principal, None)
                 bound = rec["revision"] if rec else why
             else:
                 bound = why
-            if c is not None and c["principal"] == principal:
-                u = c["utterances"]
-                u[str(utterance_id)] = bound
-                while len(u) > MAX_UTTERANCES:
-                    u.popitem(last=False)
+            u = c["utterances"]
+            u[uid] = bound
+            while len(u) > MAX_UTTERANCES:
+                old, _ = u.popitem(last=False)
+                c["evicted"][old] = True
+                while len(c["evicted"]) > EVICTED_IDS:
+                    c["evicted"].popitem(last=False)
             return bound
 
     def reference(self, voice_session_id, principal, utterance_id):
@@ -294,7 +310,7 @@ class ScreenStore:
                 return None, why
             bound = c["utterances"].get(str(utterance_id))
             if bound is None:
-                return None, "unacknowledged"
+                return None, "evicted" if str(utterance_id) in c["evicted"] else "unacknowledged"
             if isinstance(bound, str):
                 return None, bound
             rec, why = self._lookup(c["client_session_id"], principal, bound)
