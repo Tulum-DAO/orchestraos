@@ -118,3 +118,21 @@ def test_gms_replies_are_read_only_from_this_installs_tenants_and_subjects_are_r
     out = _run(P, "fleet", lambda agent, limit: ITEMS, monkeypatch)
     assert asked == ["shaw"] and "msg_other_tenant" not in out and "Another tenant" not in out
     assert "sk-ant-api03" not in out and "msg_7d38cc41_90440988" in out     # not even the cut-off head
+
+
+def test_the_replies_section_itself_redacts_subjects(P):
+    # the tool result is redacted again downstream; this section must not rely on that
+    key = "sk-ant-api03-" + "b" * 40
+
+    class _Store:
+        def read_tenants(self):
+            return ["shaw"]
+
+        def query(self, tenant_id=None, **kw):
+            return [dict(REPLIES[0], tenant_id="shaw", subject=f"re: [voice call native-769adde9596d] key {key}")]
+    tok = P._TEAM_TURN.set({"principal": "fleet"})
+    try:
+        out = P._replies_to_arturo(_Store(), "gm")
+    finally:
+        P._TEAM_TURN.reset(tok)
+    assert "msg_7d38cc41_90440988" in out and "sk-ant-api03" not in out
