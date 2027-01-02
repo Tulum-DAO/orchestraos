@@ -61,11 +61,12 @@ const { HANDOFF_INSTRUCTION, callMarkerText } = await import('./agentCalls.js');
 const sent: { session: string; text: string }[] = [];
 let gwAnswer: any = { httpStatus: 200, ok: true, delivered: true };
 let storeOk = true;
+const stored: number[] = [];
 const router = createAgentCallsRouter({
   dataDir: () => orch, chatItems: () => [], now: () => NOW,
   resolveSession: (id) => id,
   gatewayInject: async (session, text) => { sent.push({ session, text }); return gwAnswer; },
-  msgStoreSend: async () => (storeOk ? { sent: true, id: 'msg_sample' } : { sent: false, error: 'down' }),
+  msgStoreSend: async () => { stored.push(1); return storeOk ? { sent: true, id: 'msg_sample' } : { sent: false, error: 'down' }; },
   agentName: () => 'Sample Agent',
 });
 
@@ -80,7 +81,7 @@ async function withApp(fn: (base: string) => Promise<void>) {
 const handoff = (base: string, id: string, body: unknown = {}, headers: Record<string, string> = {}) =>
   fetch(`${base}/${id}/calls/handoff`, { method: 'POST', headers: { 'Content-Type': 'application/json', ...headers }, body: JSON.stringify(body) })
     .then(async (r) => ({ status: r.status, body: await r.json() as any }));
-const reset = () => { rmSync(join(orch, 'state', 'voice-call-handoffs.json'), { force: true }); sent.length = 0; gwAnswer = { httpStatus: 200, ok: true, delivered: true }; storeOk = true; };
+const reset = () => { rmSync(join(orch, 'state', 'voice-call-handoffs.json'), { force: true }); sent.length = 0; stored.length = 0; gwAnswer = { httpStatus: 200, ok: true, delivered: true }; storeOk = true; };
 
 test('the browser\'s id finds its call through the record\'s conversation id; one message, built on the server', async () => {
   reset();
@@ -125,6 +126,20 @@ test('not delivered anywhere: forgotten, so a retry sends it; a busy seat gets i
     const r = await handoff(base, SEAT);
     assert.deepEqual([r.status, r.body.state], [200, 'queued']);
     assert.equal(sent.length, 2, 'the retry was really sent');
+  });
+});
+
+test('a service seat (the gateway says service_seat): refused with the line, never parked as mail, and forgotten', async () => {
+  reset();
+  await withApp(async (base) => {
+    gwAnswer = { httpStatus: 409, ok: false, delivered: false, reason: 'service_seat' };
+    const r = await handoff(base, SEAT);
+    assert.equal(r.status, 403);
+    assert.equal(r.body.reason, 'service_seat');
+    assert.equal(r.body.error, "This is a service, not an agent: it can't read messages.");
+    assert.equal(stored.length, 0);
+    gwAnswer = { httpStatus: 200, ok: true, delivered: true };
+    assert.equal((await handoff(base, SEAT)).body.state, 'delivered', 'not recorded as handed off');
   });
 });
 
