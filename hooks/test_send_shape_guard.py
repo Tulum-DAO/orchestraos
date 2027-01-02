@@ -234,6 +234,12 @@ def test_a_tab_indented_dash_heredoc_ends_where_bash_ends_it():
     assert _verdict("cat <<-EOF\n\tpython3 msg_store.py send --from a --to b 2>/dev/null\n\tEOF") is None
 
 
+def test_an_empty_heredoc_ends_at_its_own_terminator():
+    """An empty body must not stretch to a LATER column-0 EOF over a real send (fenced review r2 of #1099)."""
+    assert _verdict("cat <<EOF\nEOF\npython3 msg_store.py send --from a --to b --body x 2>/dev/null\n"
+                    "cat <<'EOF'\nx\nEOF") is not None
+
+
 def test_a_backslash_newline_substitution_in_an_unquoted_body_is_scanned():
     """bash joins `$\\` + newline + `(` into `$(` before expanding the body, so it runs."""
     assert _verdict("cat <<EOF\n$\\\n(python3 msg_store.py send --from a --to b 2>/dev/null)\nEOF") is not None
