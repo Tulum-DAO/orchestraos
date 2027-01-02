@@ -52,3 +52,11 @@ test('an older CLI\'s API error without the flag stays, and a harness row with a
   assert.equal(isSyntheticFiller(withTool), false);
 });
 
+test('only the filler\'s own words are dropped: string content too; any other words or no content stay', () => {
+  const str = JSON.parse(filler); str.message.content = 'No response requested.';
+  assert.equal(isSyntheticFiller(str), true, 'string content filler');
+  const other = JSON.parse(filler); other.message.content = [{ type: 'text', text: 'Prompt is too long' }];
+  assert.equal(isSyntheticFiller(other), false, 'an unlisted harness notice without the flag stays');
+  const empty = JSON.parse(filler); empty.message.content = [];
+  assert.equal(isSyntheticFiller(empty), false, 'no content: kept (nothing to draw)');
+});
