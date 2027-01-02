@@ -1,4 +1,4 @@
-"""RED-first (call native-6e84552fb1b8, 2027-01-02): the call's journal ended on the caller's ask ("What approval am I
+"""RED-first (a real native call, 2027-01-02): the call's journal ended on the caller's ask ("What approval am I
 looking at?") and its tool run, with no reply after it. The summary's headline still showed the last reply ("Now you're
 on the Approvals page"), and the gm record paired the ask with it. A reply is never attributed to an ask it did not
 follow: an ask with no reply after it is marked unanswered, and the gm digest is written from the answered part only.

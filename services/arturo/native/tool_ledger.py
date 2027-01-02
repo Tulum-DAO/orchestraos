@@ -373,6 +373,13 @@ class ToolLedger:
         finally:
             c.close()
 
+    def forget_spoken(self, conversation_id):
+        c = self._connect()
+        try:
+            c.execute("DELETE FROM spoken WHERE conversation_id = ?", (conversation_id,))
+        finally:
+            c.close()
+
     def spoken_for(self, conversation_id):
         with self._connect() as c:
             return [dict(r) for r in c.execute("SELECT seq, text, ts FROM spoken WHERE conversation_id = ? ORDER BY seq",
