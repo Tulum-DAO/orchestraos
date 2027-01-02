@@ -89,6 +89,9 @@ def _proxy(monkeypatch, tmp_path):
                                                   pathlib.Path(__file__).resolve().parent / "arturo-proxy.py")
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
+    # client_briefing is fleet-only (ARTURO-V3 P0.1): run these as the dashboard's verified fleet turn
+    tok = mod._TEAM_TURN.set(mod._begin_team_turn(None, None, "fleet", None))
+    monkeypatch.setattr(mod, "_test_fleet_token", tok, raising=False)
     return mod
 
 
@@ -187,6 +190,16 @@ def test_the_proxy_still_gives_the_checks_when_the_records_fail(data, monkeypatc
     monkeypatch.setattr(cb, "briefing", lambda *a, **k: 1 / 0)
     out = P.execute_tool("client_briefing", {"client": "Acme Rx", "topic": "access", "platform": "meta"})
     assert "could not be read" in out and "Business settings > Requests" in out
+
+
+def test_an_unverified_caller_never_gets_a_client_briefing(data, monkeypatch):
+    """Audit 2 P0: with no verified fleet turn (a voice line with no record, a raw loopback call) the tool is refused
+    before it reads a record."""
+    P = _proxy(monkeypatch, data)
+    P._TEAM_TURN.reset(P._test_fleet_token)
+    monkeypatch.setattr(cb, "briefing", lambda *a, **k: (_ for _ in ()).throw(AssertionError("read a client record")))
+    out = P.execute_tool("client_briefing", {"client": "Acme Rx"})
+    assert out.startswith("NOT RUN") and "Dana" not in out
 
 
 def test_an_affiliation_never_reaches_across_a_sentence_and_never_hangs():

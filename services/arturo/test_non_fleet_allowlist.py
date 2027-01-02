@@ -22,7 +22,7 @@ _SRC = (Path(__file__).parent / "arturo-proxy.py").read_text()
 ALL_TOOLS = sorted(set(re.findall(r'"name": "([a-z_]+)"', _SRC)) | set(re.findall(r'name == "([a-z_]+)"', _SRC)))
 NON_FLEET = [None, {"principal": "device:dev_voice"}, {"principal": ""}, {"principal": "FLEET"},
              {"principal": None}]
-ALLOWED = {"knowledge", "list_agents", "query_roadmap", "read_agent_conversation", "client_briefing", "ask_choices",
+ALLOWED = {"knowledge", "list_agents", "query_roadmap", "read_agent_conversation", "ask_choices",
            "agent_message"}
 
 
@@ -53,6 +53,13 @@ def tripwires(P, monkeypatch):
 def test_the_tool_list_is_found():
     for name in ("run_command", "read_file", "spawn_agent", "pair_device", "async_task", "gm_command", "knowledge"):
         assert name in ALL_TOOLS
+
+
+def test_client_briefing_is_fleet_only(P):
+    """Audit 2 P0 (ARTURO-V3 P0.1, R18): client_briefing reads a client's records (knowledge, messages, roadmap), so an
+    unverified caller (a voice line with no record, a raw loopback call) never gets it. Refusal by effect is in
+    test_a_non_fleet_turn_never_reaches_a_tool_off_the_list."""
+    assert "client_briefing" not in P._NON_FLEET_ALLOWED
 
 
 def test_the_allowlist_is_exactly_this(P):

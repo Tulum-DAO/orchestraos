@@ -3670,8 +3670,10 @@ _DEVICES_ANSWER_ALLOWED = frozenset({
 # refused until it is listed here.
 # agent_message stays: a seat can still be told something, but the message is Arturo's, never sent as
 # another seat, and says the caller was not verified (_unverified_via).
+# client_briefing is fleet-only (audit 2 P0, ARTURO-V3 P0.1 R18): it reads a client's records, and a non-fleet turn
+# has no verified caller to scope them to.
 _NON_FLEET_ALLOWED = frozenset({
-    "knowledge", "list_agents", "query_roadmap", "read_agent_conversation", "client_briefing", "ask_choices",
+    "knowledge", "list_agents", "query_roadmap", "read_agent_conversation", "ask_choices",
     "agent_message",
 })
 # A dashboard (browser) voice call never offers these, even to the fleet: no raw shell, no arbitrary background

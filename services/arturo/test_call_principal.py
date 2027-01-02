@@ -18,7 +18,7 @@ import pytest
 UUID = "11111111-2222-4333-8444-555555555555"     # visibly synthetic, but a valid v4
 UUID_IOS = UUID.upper()                  # iOS uuidString is uppercase
 HEX_ID = "0123456789abcdef" * 2          # 128 bits of hex
-ALLOWED = {"knowledge", "list_agents", "query_roadmap", "read_agent_conversation", "client_briefing",
+ALLOWED = {"knowledge", "list_agents", "query_roadmap", "read_agent_conversation",
            "ask_choices", "agent_message"}
 
 
