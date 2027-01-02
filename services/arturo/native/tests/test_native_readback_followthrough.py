@@ -125,3 +125,21 @@ def test_an_utterance_that_is_not_the_read_back_runs_nothing(tmp_path, monkeypat
     call._end_utterance(time.monotonic())
     time.sleep(0.2)
     assert ex.calls == []
+
+
+def test_a_spoken_read_back_of_a_held_start_backs_a_progress_claim(tmp_path, monkeypatch):
+    # the server runs the held start when this utterance ends, so "that's running now" after the read-back is true and
+    # is not cut off (a cut would owe "I haven't actually done that yet" just before the start runs)
+    from services.arturo.native import claim_gate
+    progress = claim_gate.claim_kind("That's running now.")
+    call = srv.NativeCall(_server(tmp_path, monkeypatch), None, "fleet", "iphone")
+    conv = call.binding.conversation_id
+    call.server.calls[conv] = call
+    tools = call.session.orchestra.tools
+    call.session.spoken_turn = "Sure."
+    assert tools.execute(call.binding, "r1", "research", json.dumps(ASK))["error"] == "READ_BACK_FIRST"
+    assert not call.gate.is_backed(progress)                           # nothing read back yet
+    call.session.spoken_turn = READ_BACK
+    assert call.gate.is_backed(progress)
+    tools.new_turn(conv)                                                # the caller spoke: the hold is gone
+    assert not call.gate.is_backed(progress)

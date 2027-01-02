@@ -571,7 +571,7 @@ class NativeCall:
 
     def _read_back_going(self):
         """A start held for its read-back is read back by the words so far (it runs when this utterance ends), or the
-        server's own run of one is under way: "while that gets going" is true."""
+        server's own run of one is under way: "that's running now" is true."""
         if any(not f.done() for f in list(self._read_back_runs)):
             return True
         pending = getattr(getattr(self.session.orchestra, "tools", None), "read_back_pending", None)

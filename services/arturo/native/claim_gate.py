@@ -84,17 +84,6 @@ _TEMPORAL_RE = re.compile(
 # "I've started it"); every other state claim needs a finished result.
 # "started" is NOT progress: "the agent has been started" claims a finished start (start-class evidence, codex on #698).
 _PROGRESS = re.compile(r"^(?:running|queued|on its way|under ?way)$", re.I)
-# "While that gets going", "it's getting going", "I'm getting that going" say the work is going (call
-# native-555b6f6a0225: said after a read-back when nothing had started). A clause that says WHEN or IF it gets going
-# ("once that gets going, I'll tell you", "if it gets going today") is set aside first; "while" is not an opener.
-# Declarative only (codex r1 on #1096): "it gets going" / "it's getting going" need the subject right before the verb
-# with its "is" ("Is it getting going?" has none after "it"); "getting it going" is Arturo's own only at a clause start
-# or after "I'm" / "we're" ("I'll be getting that going", "Am I getting that going?", "you're getting ..." are not).
-_GOING_RE = re.compile(r"\b(?:that|it|this)(?:\s+gets|(?:'s|\s+is)\s+getting)\s+going\b|"
-                       r"(?:^|[.!?;:,]\s+|\b(?:i'?m|i am|we'?re|we are)\s+(?:now\s+|just\s+|already\s+)?)"
-                       r"getting\s+(?:that|it|this)\s+going\b", re.I)
-_GOING_OPENER_RE = re.compile(r"\b(?:when(?:ever)?|once|after|until|till|as soon as|if|whether|unless|before)\b"
-                              r"[^.!?;:,]*", re.I)
 # THE INVARIANT (#698, arturo-context-dev msg_0e179be5): a progress phrase never lets through a completion that main's
 # gate blocks on its own. claim_kinds runs every recogniser over the WHOLE utterance and returns every claim, and the
 # gate requires each to be backed: a completion main recognises alone is still its own claim beside "that's running
@@ -156,8 +145,7 @@ def claim_kinds(text):
     said = _TEMPORAL_RE.sub(" ", text)                       # state only: a temporal clause hides no action claim
     words = [m.group("word") for m in _STATE_RES[0].finditer(said)]
     other = any(r.search(said) for r in _STATE_RES[1:]) or bool(_DELIVERED_RE.search(_CONDITIONAL_RE.sub(" ", said)))
-    going = bool(_GOING_RE.search(_GOING_OPENER_RE.sub(" ", said)))
-    if (words or going) and not other and all(_PROGRESS.match(w) for w in words):
+    if words and not other and all(_PROGRESS.match(w) for w in words):
         kinds.append(("state", "progress"))                 # every state claim in it is progress, nothing completes
     elif words or other:
         kinds.append(("state", None))
