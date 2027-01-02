@@ -51,16 +51,21 @@ function fakeFetch(answer: (user: string, system: string) => string) {
     const system = openai ? body.messages[0].content : body.systemInstruction.parts[0].text;
     const user = openai ? body.messages[1].content : body.contents[0].parts[0].text;
     calls.push({ url: String(url), user, system });
-    const raw = answer(user, system);
+    let raw = answer(user, system);
+    // 'thinkonly:<json>': a thinking model cut at its cap reports thoughts and no candidates count (review #1083 r2)
+    const thinkOnly = raw.startsWith('thinkonly:'); if (thinkOnly) raw = raw.slice('thinkonly:'.length);
     if (raw === 'hang') {
       return new Promise((_res, rej) => init?.signal?.addEventListener('abort', () => rej(new Error('aborted'))));
     }
+    // a fetch that ignores the abort signal: only the call's own timer can end the wait (review #1083 r2)
+    if (raw === 'deaf') return new Promise(() => {});
     if (raw === 'http500') return { ok: false, status: 500, json: async () => ({}) };
     return {
       ok: true, status: 200,
       json: async () => (openai
         ? { choices: [{ message: { content: raw } }], usage: { prompt_tokens: 512, completion_tokens: 21 } }
-        : { candidates: [{ content: { parts: [{ text: raw }] } }], usageMetadata: { promptTokenCount: 480, candidatesTokenCount: 19 } }),
+        : { candidates: [{ content: { parts: [{ text: raw }] } }],
+            usageMetadata: thinkOnly ? { promptTokenCount: 480, thoughtsTokenCount: 900 } : { promptTokenCount: 480, candidatesTokenCount: 19 } }),
     };
   }) as unknown as typeof fetch;
   return { f, calls };
@@ -365,6 +370,7 @@ test('review #1083 r1: the second judge passes judge() itself: its own confidenc
     ['not json at all', 'second-no-answer'],
     ['http500', 'second-no-answer'],
     ['hang', 'second-no-answer'],                                                                   // its 300 ms timer
+    ['deaf', 'second-no-answer'],                                                                   // ignores the abort
   ] as const) {
     const a = attach(() => pick, { strong: () => second });
     const row = await a.decideTurn(t());
@@ -500,4 +506,15 @@ test('review r1 M1: the watched panes dir removed (no watcher error on Linux) st
     assert.ok(rows().some((r) => r.outcome === 'watch' && r.reason === 'recovered'));
     assert.equal(alerts.length, 1);
   } finally { a.stop(); }
+});
+
+test('review #1083 r2: thinking tokens with no candidates count are still counted out', async () => {
+  const pick = `{"id": "${CODEX}", "confidence": 0.95, "subject": "the Codex top-up"}`;
+  const a = attach(() => pick, { strong: () => `thinkonly:${pick}` });
+  const t = turn('what about the Codex top-up', 'The Codex top-up is waiting on you.');
+  const row = await a.decideTurn(t);
+  assert.equal(row?.card_id, CODEX);
+  // the first judge's count is whichever hedged lane won (19 or 21); the second judge adds its 900 thinking tokens
+  const out = logRows().find((r) => r.reply_uuid === t.reply.uuid).tokens_out;
+  assert.ok(out === 19 + 900 || out === 21 + 900, String(out));
 });

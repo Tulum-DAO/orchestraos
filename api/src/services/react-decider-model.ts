@@ -137,7 +137,8 @@ async function callGemini(f: Fetch, key: string, p: JsonPrompt, signal: AbortSig
   return { text: String(d?.candidates?.[0]?.content?.parts?.[0]?.text ?? ''),
     // thinking is billed as output: counted in (review #1083 r1), 0 or absent at the react decider's minimal level
     tokensIn: count(d?.usageMetadata?.promptTokenCount),
-    tokensOut: count(d?.usageMetadata?.candidatesTokenCount) === null ? null
+    // a thinking loop cut at the cap reports thoughts with no candidates count: those tokens are still billed (r2)
+    tokensOut: count(d?.usageMetadata?.candidatesTokenCount) === null && count(d?.usageMetadata?.thoughtsTokenCount) === null ? null
       : (count(d?.usageMetadata?.candidatesTokenCount) ?? 0) + (count(d?.usageMetadata?.thoughtsTokenCount) ?? 0) };
 }
 
