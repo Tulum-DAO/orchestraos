@@ -1283,6 +1283,7 @@ def _retire_overdue(ledger, acct, reg, row, cid, now):
         return
     if len(tries) >= RETIRE_TRIES or any(e["state"] not in ("failed", "obsolete") for e in tries):
         return              # one still on its way, or out of tries: failed_effects puts them on the alarm
+    # Timed from when each try was planned: its attempts run on the next few sweeps (minutes), the interval is days.
     if now - max(ledger_parse(e["created_at"]).timestamp() for e in tries) < acct.REMINDER_EVERY_S:
         return
     ledger.plan(Effect(f"retire-overdue:{cid}:r{len(tries) + 1}", "retire",

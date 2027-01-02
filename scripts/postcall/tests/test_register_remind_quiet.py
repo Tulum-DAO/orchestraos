@@ -401,6 +401,24 @@ def test_a_card_whose_retires_keep_failing_is_left_for_the_alarm(led, world, mon
     assert acct.get(oid, path=world.register_path)["status"] == "offered"
 
 
+
+def test_an_obsolete_retire_is_planned_again_only_after_an_interval(led, world, monkeypatch):
+    """2c. A retire voided unsent (obsolete) counts as a try: planned again one interval later, never at once."""
+    import sqlite3 as _sq
+    oid, apr = _seen_overdue(led, world, monkeypatch)
+    _failing_retires(world, monkeypatch)
+    at = LATER + 3 * DAY + 60
+    _sweep(led, world, at)
+    con = _sq.connect(led.path)
+    with con:
+        con.execute("UPDATE effects SET state='obsolete' WHERE kind='retire'")
+    con.close()
+    _sweep(led, world, at + 600)
+    assert [e["state"] for e in led.effects() if e["kind"] == "retire"] == ["obsolete"]
+    _sweep(led, world, at + 3 * DAY + 60)
+    assert sorted(e["effect_id"] for e in led.effects() if e["kind"] == "retire") == \
+        [f"retire-overdue:{apr}", f"retire-overdue:{apr}:r2"]
+
 def test_a_dateless_declined_rider_never_holds_the_card_live(led, world, monkeypatch):
     """4. Only an offered rider keeps the card live: a declined one with no date does not, so the moot card retires."""
     oid, apr = _seen_overdue(led, world, monkeypatch)
