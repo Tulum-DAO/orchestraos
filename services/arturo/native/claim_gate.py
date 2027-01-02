@@ -87,8 +87,12 @@ _PROGRESS = re.compile(r"^(?:running|queued|on its way|under ?way)$", re.I)
 # "While that gets going", "it's getting going", "I'm getting that going" say the work is going (call
 # native-555b6f6a0225: said after a read-back when nothing had started). A clause that says WHEN or IF it gets going
 # ("once that gets going, I'll tell you", "if it gets going today") is set aside first; "while" is not an opener.
-_GOING_RE = re.compile(r"\b(?:(?:that|it|this)(?:'s|\s+is)?\s+(?:gets|getting)\s+going|getting\s+(?:that|it|this)\s+going)\b",
-                       re.I)
+# Declarative only (codex r1 on #1096): "it gets going" / "it's getting going" need the subject right before the verb
+# with its "is" ("Is it getting going?" has none after "it"); "getting it going" is Arturo's own only at a clause start
+# or after "I'm" / "we're" ("I'll be getting that going", "Am I getting that going?", "you're getting ..." are not).
+_GOING_RE = re.compile(r"\b(?:that|it|this)(?:\s+gets|(?:'s|\s+is)\s+getting)\s+going\b|"
+                       r"(?:^|[.!?;:,]\s+|\b(?:i'?m|i am|we'?re|we are)\s+(?:now\s+|just\s+|already\s+)?)"
+                       r"getting\s+(?:that|it|this)\s+going\b", re.I)
 _GOING_OPENER_RE = re.compile(r"\b(?:when(?:ever)?|once|after|until|till|as soon as|if|whether|unless|before)\b"
                               r"[^.!?;:,]*", re.I)
 # THE INVARIANT (#698, arturo-context-dev msg_0e179be5): a progress phrase never lets through a completion that main's
