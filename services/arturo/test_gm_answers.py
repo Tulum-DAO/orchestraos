@@ -579,10 +579,15 @@ def test_a_reply_subject_that_fits_two_questions_is_matched_to_neither(store):
 def test_a_linked_reply_answers_only_the_question_it_is_linked_to(store):
     # codex r1: a reply linked to an older question must not be handed to a newer one its subject also fits
     old = ask_live(store, f"[voice call {LIVE_CALL}] Check backend status")
-    new = ask_live(store, f"[voice call {LIVE_CALL}] Check backend status and the frontend too")
-    r = store.reply(old, body="Backend fine.")
-    assert gm_answers.reply_for(store, old)["id"] == r
+    new_subject = f"[voice call {LIVE_CALL}] Check backend status and the frontend too"
+    new = ask_live(store, new_subject)
+    r = banner_reply(store, "re: " + new_subject, "Backend fine.")     # its subject names only the newer question...
+    conn = store._conn()
+    conn.execute("UPDATE messages SET parent_id = ? WHERE id = ?", [old, r])   # ...but it is linked to the older one
+    conn.commit()
+    conn.close()
     assert gm_answers.reply_for(store, new) is None
+    assert gm_answers.reply_for(store, old)["id"] == r
 
 
 def test_only_one_of_gm_command_and_the_sweep_speaks_a_reply(P, monkeypatch, store, threads):
