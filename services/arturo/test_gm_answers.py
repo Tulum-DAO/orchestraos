@@ -563,3 +563,43 @@ def test_asking_again_after_the_wait_returns_the_reply_that_landed_since(P, monk
     again = P._as_turn({"principal": "fleet", "voice": True, "conversation_id": CALL, "thread_id": THREAD},
                        P.execute_tool, "gm_command", {"prompt": "q?"})
     assert again.startswith("gm says:") and "No pm seat for Brando" in again
+
+
+def test_a_reply_subject_that_fits_two_questions_is_matched_to_neither(store):
+    # codex r1: "re: ... Please check" fits both questions; the newest must not win by default
+    a = ask_live(store, f"[voice call {LIVE_CALL}] Please check the backend status")
+    b = ask_live(store, f"[voice call {LIVE_CALL}] Please check the frontend status")
+    r = banner_reply(store, f"re: [voice call {LIVE_CALL}] Please check the", "The backend is fine.")
+    assert gm_answers._question_of(store, store.get(r), "gm", "arturo") is None
+    assert gm_answers.reply_for(store, a) is None and gm_answers.reply_for(store, b) is None
+    exact = banner_reply(store, f"re: [voice call {LIVE_CALL}] Please check the backend status", "Backend fine.")
+    assert gm_answers._question_of(store, store.get(exact), "gm", "arturo")["id"] == a
+
+
+def test_a_linked_reply_answers_only_the_question_it_is_linked_to(store):
+    # codex r1: a reply linked to an older question must not be handed to a newer one its subject also fits
+    old = ask_live(store, f"[voice call {LIVE_CALL}] Check backend status")
+    new = ask_live(store, f"[voice call {LIVE_CALL}] Check backend status and the frontend too")
+    r = store.reply(old, body="Backend fine.")
+    assert gm_answers.reply_for(store, old)["id"] == r
+    assert gm_answers.reply_for(store, new) is None
+
+
+def test_only_one_of_gm_command_and_the_sweep_speaks_a_reply(P, monkeypatch, store, threads):
+    # codex r1: the sweep spoke it (the wait had given up); asking again must not present it as new
+    st = _RealStore(store, None, after=10 ** 6)
+    assert _gm_command(P, monkeypatch, st).startswith("gm has it")
+    q = store.query(from_agent="arturo", to_agent="gm", limit=1)[0]
+    r = banner_reply(store, "re: " + q["subject"], "No pm seat for Brando is registered.")
+    spoken = []
+    assert live_sweep(store, threads, spoken, live=(CALL,)) == [(r, "spoken_live")]
+    again = P._as_turn({"principal": "fleet", "voice": True, "conversation_id": CALL, "thread_id": THREAD},
+                       P.execute_tool, "gm_command", {"prompt": "q?"})
+    assert "already" in again.split("\n", 1)[0] and "No pm seat for Brando" in again
+    assert gm_answers.take_spoken(store, r) is False                   # taken once, by the sweep
+
+
+def test_take_spoken_is_true_exactly_once(store):
+    q = ask_live(store, Q1)
+    r = banner_reply(store, "re: " + Q1, "Answer.")
+    assert [gm_answers.take_spoken(store, r) for _ in range(3)] == [True, False, False]
