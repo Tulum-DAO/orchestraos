@@ -219,8 +219,8 @@ class ClaimGate:
             return out
         while self._q and (flush or not self.enabled or now - self._q[0][0] >= self.hold_s):
             out.append(self._q.popleft()[1])
-        if out:
-            self.spoke = True
+        if any(f.strip(b"\x00") for f in out):           # the digital silence GPT-Live streams between utterances
+            self.spoke = True                                # is not speech: it makes nothing late or heard
             if not self.text.strip():
                 self._released_wordless = True
         return out
