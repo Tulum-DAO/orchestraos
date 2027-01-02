@@ -83,6 +83,19 @@ def test_headless_prompts_are_not_collected(tmp_path):
     assert "u-headless" not in by_uuid(facts)
 
 
+def test_headless_prompts_are_skipped_whatever_else_they_are_flagged(tmp_path):
+    """The sdk entrypoint decides, not the author label: a headless run's hook or sidechain turn is skipped too."""
+    sdk = {"entrypoint": "sdk-cli", "promptSource": "sdk"}
+    turns = TURNS + [turn("u-sdk-meta", "classify these messages for the owner", isMeta=True, **sdk),
+                     turn("u-sdk-side", "summarise this call transcript", isSidechain=True, **sdk)]
+    path = write_transcript(tmp_path, turns)
+    full = by_uuid(C.extract_transcript_facts(path, "example-seat"))
+    facts, _entry, _mode = C.read_file_incremental(path, "example-seat", None)
+    for got in (full, by_uuid(facts)):
+        assert not {"u-headless", "u-sdk-meta", "u-sdk-side"} & set(got)
+        assert {u: f["actor"] for u, f in got.items()} == EXPECT
+
+
 def test_citation_is_transcript_and_message_uuid(tmp_path):
     f = by_uuid(C.extract_transcript_facts(write_transcript(tmp_path, TURNS), "example-seat"))["u-typed"]
     assert f["citation"] == {"transcript": f"{PROJECT}/{SESSION}", "uuid": "u-typed", "part": 0}
