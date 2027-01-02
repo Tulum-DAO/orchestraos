@@ -86,7 +86,9 @@ test('F3: a viewer the media route would refuse for arturo gets his thread unsta
   assert.ok((await get(sighted, '/api/arturo/threads/c1')).json.turns[0].image_refs);
 });
 
-test('F3 with the real rule: a client-scoped viewer (arturo is not tagged for that client) is unstamped; no identity is unstamped', async () => {
+// P0.1 (R18): Arturo's chats carry the fleet bearer, so behind an authenticating proxy only its admin reads them. A
+// client-scoped viewer and a caller with no identity never reach the thread, so the stamper is never asked.
+test('F3 with the real rule: a client-scoped viewer gets 403 and no identity 401; neither reaches the stamper', async () => {
   const prev = process.env.ORCHESTRA_API_TRUST_IDENTITY_HEADERS;
   process.env.ORCHESTRA_API_TRUST_IDENTITY_HEADERS = '1';
   try {
@@ -94,11 +96,9 @@ test('F3 with the real rule: a client-scoped viewer (arturo is not tagged for th
     const turns = [{ role: 'assistant', content: 'Here: /srv/arturo/out/a.png', ts: 2 }];
     const scoped = { 'x-orchestra-user': 'client1', 'x-orchestra-role': 'viewer', 'x-orchestra-client': 'acme' };
     const r = await get(deps(turns, asked), '/api/arturo/threads/c1', scoped);
-    assert.equal(r.status, 200);
-    assert.equal('image_refs' in r.json.turns[0], false);
+    assert.equal(r.status, 403);
     const anon = await get(deps(turns, asked), '/api/arturo/threads/c1');
-    assert.equal(anon.status, 200);
-    assert.equal('image_refs' in anon.json.turns[0], false);
+    assert.equal(anon.status, 401);
     assert.deepEqual(asked, []);
   } finally {
     if (prev === undefined) delete process.env.ORCHESTRA_API_TRUST_IDENTITY_HEADERS;

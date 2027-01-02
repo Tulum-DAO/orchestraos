@@ -220,6 +220,21 @@ export function createArturoRouter(deps: ArturoDeps = defaultArturoDeps()): Rout
   // The caller's role on the install: what the install-wide changes (its voice, deleting a chat) are gated on.
   const roleOf = deps.installRole ?? ((req: any) => installRole(req));
   const actorOf = deps.actor ?? ((req: any) => changedBy(req));
+  const isAdmin = deps.isAdmin ?? ((req: any) => tenantScope(req).isAdmin);
+
+  // The fleet bearer only for an admin (ARTURO-V3 P0.1, R18). Every route here forwards with the gateway's own bearer,
+  // and the gateway runs a text turn as principal "fleet" (Arturo's full tools). So, fail closed: a route not named in
+  // OPEN_TO_ANYONE is admin-only, and a new route starts closed. The open ones are the voice, avatar and name settings
+  // (they gate their own install-wide writes), /health and /client-log. No identity at all is 401; a caller whose role
+  // is not admin (absent is never admin) is 403. On an install with no authenticating proxy every caller is the
+  // operator (lib/principal), so nothing changes there.
+  const OPEN_TO_ANYONE = /^\/(health|client-log|ptt\/(vendor|voices|voice)|avatars?|name)$/;
+  router.use((req, res, next) => {
+    if (OPEN_TO_ANYONE.test(req.path)) { next(); return; }
+    if (!principal(req)) { res.status(401).json({ ok: false, error: 'identity required' }); return; }
+    if (!isAdmin(req)) { res.status(403).json({ ok: false, error: 'Only an admin can talk to Arturo or read his chats here' }); return; }
+    next();
+  });
 
   async function forward(res: any, path: string, init: RequestInit, timeoutMs: number, shape: (body: any) => any = (b) => b) {
     const token = deps.token();
