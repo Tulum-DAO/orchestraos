@@ -1980,8 +1980,12 @@ def apply_answer(store, rid, answer, *, text=None, option_n=None,
 
     # A write-in that is a QUESTION keeps the decision open (gm msg_bd1ba385, Shaw twice on 01-02): his words go to
     # the card's author as a question and the card stays pending with its options, so his pick lands on the same card.
-    if answer == "option" and _is_card_question(row, resolved_option_n, text, answered_by, surface) \
-            and _gate_answer_refusal(store, row, caller) is None:      # a person, by the same check as Send (r1)
+    if answer == "option" and _is_card_question(row, resolved_option_n, text, answered_by, surface):
+        # Only a person, by the same check as Send (r1). Refused, nothing is recorded: a question must never close the
+        # card, and Send answers the same refusal with a 403 (r2).
+        why = _gate_answer_refusal(store, row, caller)
+        if why:
+            return {"ok": False, "status": 403, "error": "agent_cannot_send", "why": why, "id": rid}
         return _route_card_question(store, row, text, surface=surface, device=device)
 
     # "Send this reply" on a reply card is a person's pick, checked BEFORE the answer is recorded (review #763 r3):

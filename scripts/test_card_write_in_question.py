@@ -36,6 +36,8 @@ def a_person(monkeypatch):
     """The caller is a person unless a test says otherwise (the same check as a reply card's Send)."""
     import answer_caller
     monkeypatch.setattr(answer_caller, "self_caller", lambda: answer_caller.PERSON)
+    # run from an agent seat, the real chain shows its runtime and would refuse everyone (review #1089 r2)
+    monkeypatch.setattr(answer_caller, "runtime_above", lambda pid=None, proc=None: "")
 
 
 @pytest.fixture
@@ -148,6 +150,9 @@ def test_an_agent_claiming_to_be_the_operator_never_sends_a_question(store, sent
     rid = _card(store)
     r = _answer(store, rid, option_n="4", answer_text="does it work?")
     assert not r.get("asked") and sent == []
+    # refused outright: the question is never recorded as the answer, and the card keeps waiting (r2)
+    assert r["status"] == 403 and r["error"] == "agent_cannot_send" and not r.get("applied")
+    assert store.get(rid)["status"] == "pending"
 
 
 def test_a_spoken_write_in_relayed_by_friday_is_answered_as_before(store, sent):
