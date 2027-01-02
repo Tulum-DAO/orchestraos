@@ -1,0 +1,136 @@
+"""RED-first (call native-6e84552fb1b8, 2027-01-02): the caller asked "What approval am I looking at?", the tool result
+went back and Arturo answered in one ~17 s utterance, then the caller hung up ~2 s after it ended. The phone commits an
+Arturo row only when a newer row opens or the call stops, and it posts its journal before it stops, so that last reply
+never reached the journal: the miss ledger, the gm record and the call summary all said "no answer".
+
+The native server now keeps each Arturo row it sends the phone and writes them to its ledger when an utterance ends
+(and at the call's end), so finalize can fold in a reply the phone never committed. A bare hesitation sound is no row;
+a private call writes nothing."""
+import asyncio
+import sqlite3
+
+from services.arturo.native.tool_ledger import ToolLedger
+from services.arturo.native.tests.test_native import _audio_frame, _call, _client, _run, _server
+
+
+def _said(tmp_path):
+    con = sqlite3.connect(str(tmp_path / "native" / "tool_ledger.sqlite3"))
+    try:
+        return [tuple(r) for r in con.execute("SELECT conversation_id, seq, text FROM spoken ORDER BY seq")]
+    finally:
+        con.close()
+
+
+def _reply(p, text, pieces=2):
+    step = max(1, len(text) // pieces)
+    for i in range(0, len(text), step):
+        p.push({"type": "session.output_transcript.delta", "delta": text[i:i + step]})
+        p.push(_audio_frame())
+
+
+async def _quiet(p, n=10, wait=0.8):           # SPAN_TAIL_S = 0.8 s of quiet ends an utterance
+    for _ in range(n):
+        p.push(_audio_frame(rms=0))
+    await asyncio.sleep(wait)
+
+
+def test_each_reply_is_written_when_its_utterance_ends(tmp_path, monkeypatch):
+    async def script(ws, p):
+        p.push({"type": "session.started"})
+        p.push({"type": "session.input_transcript.delta", "delta": "What about now"})
+        _reply(p, "Now you're on the Approvals page.")
+        await _quiet(p)
+        p.push({"type": "session.input_transcript.delta", "delta": "What approval am I looking at?"})
+        _reply(p, "It's the card about the corrected Monday invite.", pieces=4)
+        await _quiet(p)
+        # written at the utterance's end: before the call ends (the phone finalizes before it stops)
+        for _ in range(40):
+            rows = _said(tmp_path)
+            if len(rows) == 2:
+                break
+            await asyncio.sleep(0.05)
+        assert [r[2] for r in rows] == ["Now you're on the Approvals page.",
+                                        "It's the card about the corrected Monday invite."], rows
+
+    async def go():
+        s = _server(tmp_path, monkeypatch)
+        c = await _client(s)
+        try:
+            await _call(c, script)
+        finally:
+            await c.close()
+        rows = _said(tmp_path)
+        assert len({r[0] for r in rows}) == 1 and rows[0][0].startswith("native-")
+        assert [r[1] for r in rows] == [0, 1]
+    _run(go())
+
+
+def test_a_reply_cut_off_by_the_hang_up_is_written_at_the_end(tmp_path, monkeypatch):
+    async def script(ws, p):
+        p.push({"type": "session.started"})
+        p.push({"type": "session.input_transcript.delta", "delta": "What approval am I looking at?"})
+        _reply(p, "It's the card about the")
+        await asyncio.sleep(0.3)                          # the caller hangs up mid-utterance
+
+    async def go():
+        s = _server(tmp_path, monkeypatch)
+        c = await _client(s)
+        try:
+            await _call(c, script)
+        finally:
+            await c.close()
+        for _ in range(50):                              # the call's teardown writes it off the loop
+            if _said(tmp_path):
+                break
+            await asyncio.sleep(0.05)
+        assert [r[2] for r in _said(tmp_path)] == ["It's the card about the"]
+    _run(go())
+
+
+def test_a_bare_sound_is_no_row(tmp_path, monkeypatch):
+    async def script(ws, p):
+        p.push({"type": "session.started"})
+        p.push({"type": "session.input_transcript.delta", "delta": "it's actually"})
+        _reply(p, "Uh-h", pieces=1)
+        await _quiet(p)
+
+    async def go():
+        s = _server(tmp_path, monkeypatch)
+        c = await _client(s)
+        try:
+            await _call(c, script)
+        finally:
+            await c.close()
+        await asyncio.sleep(0.3)
+        assert _said(tmp_path) == []
+    _run(go())
+
+
+def test_a_private_call_writes_nothing(tmp_path, monkeypatch):
+    async def script(ws, p):
+        p.push({"type": "session.started"})
+        p.push({"type": "session.input_transcript.delta", "delta": "What approval am I looking at?"})
+        _reply(p, "It's the card about the corrected Monday invite.")
+        await _quiet(p)
+
+    async def go():
+        s = _server(tmp_path, monkeypatch)
+        monkeypatch.setattr(s.tools, "is_private", lambda conv: True, raising=False)
+        c = await _client(s)
+        try:
+            await _call(c, script)
+        finally:
+            await c.close()
+        await asyncio.sleep(0.3)
+        assert _said(tmp_path) == []
+    _run(go())
+
+
+def test_the_ledger_keeps_rows_in_order_and_redaction_removes_them(tmp_path):
+    led = ToolLedger(tmp_path / "native")
+    led.record_spoken("native-a", [{"text": "One.", "ts": 1.0}, {"text": "", "ts": 2.0}, {"text": "Two.", "ts": 3.0}])
+    led.record_spoken("native-a", [{"text": "One.", "ts": 1.0}, {"text": "", "ts": 2.0}, {"text": "Two, three.", "ts": 4.0}])
+    assert [(r["seq"], r["text"], r["ts"]) for r in led.spoken_for("native-a")] == [(0, "One.", 1.0),
+                                                                                    (2, "Two, three.", 4.0)]
+    led.redact_conversation("native-a")
+    assert led.spoken_for("native-a") == []

@@ -175,3 +175,51 @@ def native_tool_turns(conv_id, ledger_path):
                     "result": ("" if text is None else str(text))[:300], "status": status,
                     "ts": float(created), "call_id": call_id, "source": "native"})
     return out
+
+
+def native_spoken_turns(conv_id, ledger_path):
+    """What the native server says Arturo said on a call (the ledger's `spoken` rows, one per row sent to the phone) as
+    arturo turns. The phone commits a row only when a newer row opens or the call stops, and posts its journal first, so
+    a reply still open at the hang-up never reached the journal (call native-6e84552fb1b8, 2027-01-02). Read-only; []
+    for any other call, a missing ledger or table, or a read error."""
+    import sqlite3 as _sqlite3
+    from pathlib import Path as _Path
+    if not conv_id or not str(conv_id).startswith("native-") or not _Path(ledger_path).exists():
+        return []
+    try:
+        con = _sqlite3.connect(f"file:{ledger_path}?mode=ro", uri=True, timeout=2)
+        try:
+            rows = con.execute("SELECT text, ts FROM spoken WHERE conversation_id = ? ORDER BY seq",
+                               (conv_id,)).fetchall()
+        finally:
+            con.close()
+    except _sqlite3.Error as e:
+        log.warning("native spoken rows unreadable for %s (%s): the journal keeps what the phone committed", conv_id, e)
+        return []
+    return [{"role": "arturo", "text": text, "ts": float(ts), "source": "native"} for text, ts in rows if text]
+
+
+def _words(text):
+    import re as _re
+    return " ".join(_re.findall(r"[\w']+", (text or "").lower().replace("’", "'")))
+
+
+def fold_native_replies(client_turns, spoken):
+    """The client spine plus every reply in `spoken` it has no row for. A row already there (same words, any case or
+    punctuation) is left alone; a client row that is the START of a spoken reply (the phone cut it short) gets the
+    whole text in its own place; anything else is added at its own time. Idempotent."""
+    out = [dict(t) for t in client_turns]
+    for s in spoken:
+        w = _words(s.get("text"))
+        if not w:
+            continue
+        mine = [t for t in out if t.get("role") == "arturo"]
+        if any(f" {w} " in f" {_words(t.get('text'))} " for t in mine):
+            continue
+        cut = next((t for t in mine if _words(t.get("text")) and f"{w} ".startswith(f"{_words(t.get('text'))} ")), None)
+        if cut is not None:
+            cut["text"] = s["text"]
+            continue
+        at = next((i for i, t in enumerate(out) if _ts(t) > _ts(s)), len(out))     # in time order, like the journal
+        out.insert(at, dict(s))
+    return out

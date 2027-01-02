@@ -1223,6 +1223,13 @@ def finalize_from_client(client_call_id="", conv_id=""):
             _have = {t.get("call_id") for t in client.get("turns", []) if t.get("role") == "tool"}
             server_turns = list(server_turns) + [t for t in _fm.native_tool_turns(conv, NATIVE_TOOL_LEDGER)
                                                  if t["call_id"] not in _have]
+        # What Arturo said that the phone never committed (its last reply, when the caller hung up after it): folded in
+        # from the native server's own record, never twice (a re-notify merges again)
+        _said = _fm.native_spoken_turns(conv, NATIVE_TOOL_LEDGER)
+        if _said:
+            client["turns"] = _fm.fold_native_replies(client.get("turns", []), _said)
+            if "own_turns" in client:
+                client["own_turns"] = _fm.fold_native_replies(client["own_turns"], _said)
         # merge: client spine + server tools + surface events, ts-ordered
         # The caller's OWN lines, before the merge: the thread gets these and nothing else. The merge can link any
         # overlapping server journal (the time-window fallback) and recovers a role this journal lacks from it, so

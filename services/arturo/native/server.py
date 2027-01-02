@@ -485,6 +485,10 @@ class NativeCall:
         self.last_ask = self.said_after_ask = ""      # the miss ledger: the last ask, and what Arturo said after it
         self._arturo_row_done = self._user_row_done = True
         self._arturo_row_shown, self._arturo_row_new = False, False   # this Arturo row reached the phone / opens a row
+        # What Arturo said: one {text, ts} per row sent to the phone, written to the ledger (`spoken`) when an utterance
+        # ends and at the call's end. The phone commits a row late and can post its journal without its last one
+        # (call native-6e84552fb1b8): finalize folds these rows in.
+        self._said = []
         self._was_speaking = False
         self._uplink_speech_s = 0.0
         self._barge_cue = None
@@ -811,10 +815,13 @@ class NativeCall:
                     log.warning(f"native {self.binding.conversation_id}: CLAIM-UNBACKED-LATE kept {len(kept)} chars, "
                                 f"dropped {'[private]' if self._private() else self.gate.blocked_text[len(kept):][-120:]!r}")
                     self.emit({"type": "transcript", "who": "arturo", "text": self.arturo_text.strip(), "new": False})
+                    self._said_set(self.arturo_text.strip())
                 else:
                     log.warning(f"native {self.binding.conversation_id}: CLAIM-UNBACKED "
                                 f"{'[private]' if self._private() else repr(self.gate.blocked_text[-120:])}")
                     self.emit({"type": "transcript", "who": "arturo", "text": "", "new": False, "withdrawn": True})
+                    if self._arturo_row_shown:
+                        self._said_set("")                    # withdrawn: no row
             if not self.gate.blocked:
                 self._mark("first_transcript_s")
                 self.said_after_ask += frame.get("delta") or ""
@@ -857,7 +864,31 @@ class NativeCall:
         if not self._arturo_row_shown and bare_sound(text):
             return
         self.emit({"type": "transcript", "who": "arturo", "text": text, "new": self._arturo_row_new})
+        if self._arturo_row_new or not self._said:
+            self._said.append({"text": text, "ts": time.time()})
+        else:
+            self._said_set(text)
         self._arturo_row_shown, self._arturo_row_new = True, False
+
+    def _said_set(self, text):
+        if self._said:
+            self._said[-1] = {"text": text, "ts": time.time()}
+
+    def _write_said(self):
+        """The rows so far to the ledger, off the event loop. A private call writes nothing."""
+        if not self._said or self._private():
+            return
+        conv, rows = self.binding.conversation_id, [dict(r) for r in self._said]
+
+        def write():
+            try:
+                self.server.ledger.record_spoken(conv, rows)
+            except Exception as e:  # noqa: BLE001 — the phone's journal still has what it committed
+                log.warning(f"native {conv}: spoken rows not written: {e!r}")
+        try:
+            self.server.connect_pool.submit(write)
+        except RuntimeError:                               # the pool is shut down (server teardown)
+            write()
 
     def _end_utterance(self, now):
         for pcm in self.gate.end_utterance(now):
@@ -865,6 +896,7 @@ class NativeCall:
         if self._turn_open is not None and self._turn_frame is None:
             self._turn_open = None               # nothing of it reached the phone (claim gate / barge): sent_s stays None
         self.emit({"type": "audio_end"})                  # ios item 1: the client's turn-end signal
+        self._write_said()
         self._force_muted = False
         self._arturo_row_done = True
         began, self._utterance_t0 = self._utterance_t0, None
@@ -1697,6 +1729,7 @@ class NativeCall:
         if self._close_task is None:
             self.closed, self.close_reason = True, reason
             self.session.deliveries_open = False               # nobody hears a note now: late results go to the thread
+            self._write_said()                                 # a reply the hang-up cut off
             # An ask left on a filler ("On it:") is answered after the call (_answer_after_call): that answer owns it,
             # so a tool result for it that lands after the hang-up is superseded, never a second line.
             self._answer_owns_ask = bool(self.server.after_call_answer and (self.last_ask or "").strip()
