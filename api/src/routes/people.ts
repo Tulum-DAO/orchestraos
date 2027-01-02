@@ -6,7 +6,7 @@ import { Router, type Request, type Response } from 'express';
 import { queryDb, execDb, execDbStrict, inTransaction } from '../lib/db.js';
 import { goalsOpenForPerson, openGoalsForPerson } from '../services/goals-ledger.js';
 import { loadConfig } from '../lib/config.js';
-import { actingAgent, tenantScope } from '../lib/principal.js';
+import { actingAgent, principal, tenantScope } from '../lib/principal.js';
 import { tenantFilter, sortColumn } from '../lib/sqlScope.js';
 
 // ORDER BY column must come from a closed set (the real columns of `people`); unknown -> 400.
@@ -16,6 +16,13 @@ const PEOPLE_SORTABLE = new Set(['id','tenant_id','name','aliases','title','comp
   'channels','recording_ids','thread_ids','phones','emails','first_contact','last_contact','merged_into']);
 
 const router = Router();
+
+// No principal, no people (ARTURO-V3 P0.1, R18). With an authenticating proxy declared, a request it did not identify
+// gets 401 here, before any route: getTenantScope below would otherwise fall back to the configured operator.
+router.use((req: Request, res: Response, next) => {
+  if (!principal(req)) { res.status(401).json({ error: 'identity required' }); return; }
+  next();
+});
 
 // Parse a stored JSON-array TEXT column (aliases, company_slugs) into an array.
 function jsonArray(v: unknown): string[] {
@@ -142,6 +149,22 @@ function getTenantScope(req: any) {
   return { isAdmin: role === 'admin', clientScope: role === 'admin' ? null : clientScope, username };
 }
 
+/** The caller may see rows of this tenant: an admin sees every tenant, anyone else only its own scope. */
+function tenantVisible(scope: ReturnType<typeof getTenantScope>, tenantId: unknown): boolean {
+  return scope.isAdmin || String(tenantId) === String(scope.clientScope || scope.username);
+}
+
+/** The person row when the caller may see it; else answers 404 (the same as a missing id, so another tenant's record
+ *  does not leak its existence) and returns null. Every route that takes a person id goes through this. */
+function personInScope(req: Request, res: Response, id: string): any | null {
+  const rows = queryDb('SELECT * FROM people WHERE id = ?', [id]);
+  if (!rows.length || !tenantVisible(getTenantScope(req), rows[0].tenant_id)) {
+    res.status(404).json({ error: 'Not found' });
+    return null;
+  }
+  return rows[0];
+}
+
 function nanoid(prefix: string): string {
   return prefix + '_' + Math.random().toString(36).slice(2, 10) + Date.now().toString(36).slice(-4);
 }
@@ -222,10 +245,9 @@ router.get('/', (req: Request, res: Response) => {
 // ── Get single person with full detail ──────────────────────────
 
 router.get('/:id', (req: Request, res: Response) => {
-  const people = queryDb('SELECT * FROM people WHERE id = ?', [String(req.params.id)]);
-  if (!people.length) { res.status(404).json({ error: 'Not found' }); return; }
-
-  const person = people[0];
+  const person = personInScope(req, res, String(req.params.id));
+  if (!person) return;
+  const scope = getTenantScope(req);
 
   // Projects
   person.projects = queryDb('SELECT project_id, role FROM person_projects WHERE person_id = ?', [person.id]);
@@ -240,8 +262,9 @@ router.get('/:id', (req: Request, res: Response) => {
   );
   person.connections = [];
   for (const c of rawConns) {
-    const other = queryDb('SELECT id, name, title, company, relationship FROM people WHERE id = ?', [c.other_id]);
-    if (other.length) {
+    const other = queryDb('SELECT id, tenant_id, name, title, company, relationship FROM people WHERE id = ?', [c.other_id]);
+    if (other.length && tenantVisible(scope, other[0].tenant_id)) {   // never name another tenant's person
+      delete other[0].tenant_id;
       person.connections.push({
         ...c,
         other: other[0],
@@ -308,8 +331,9 @@ router.post('/', (req: Request, res: Response) => {
 // ── Update person ───────────────────────────────────────────────
 
 router.patch('/:id', (req: Request, res: Response) => {
-  const existing = queryDb('SELECT * FROM people WHERE id = ?', [String(req.params.id)]);
-  if (!existing.length) { res.status(404).json({ error: 'Not found' }); return; }
+  const found = personInScope(req, res, String(req.params.id));
+  if (!found) return;
+  const existing = [found];
 
   const allowed = ['name','aliases','title','company','email','phone','linkedin','facebook','instagram',
     'website','relationship','context','goals','beliefs','environment','situation','last_contact','source',
@@ -427,6 +451,7 @@ router.post('/merge', (req: Request, res: Response) => {
 // ── Delete person ───────────────────────────────────────────────
 
 router.delete('/:id', (_req: Request, res: Response) => {
+  if (!personInScope(_req, res, String(_req.params.id))) return;
   execDb('DELETE FROM person_projects WHERE person_id = ?', [String(_req.params.id)]);
   execDb('DELETE FROM person_connections WHERE person_a = ? OR person_b = ?', [String(_req.params.id), String(_req.params.id)]);
   execDb('DELETE FROM person_activity WHERE person_id = ?', [String(_req.params.id)]);
@@ -439,9 +464,11 @@ router.delete('/:id', (_req: Request, res: Response) => {
 router.post('/:id/connections', (req: Request, res: Response) => {
   const { other_id, relationship, context } = req.body;
   if (!other_id || !relationship) { res.status(400).json({ error: 'other_id and relationship required' }); return; }
+  const person = personInScope(req, res, String(req.params.id));
+  if (!person || !personInScope(req, res, String(other_id))) return;   // both ends must be the caller's to link
   const id = nanoid('conn');
-  execDb(`INSERT INTO person_connections (id, tenant_id, person_a, person_b, relationship, context, created_at) VALUES (?,'operator',?,?,?,?,?)`,
-    [id, String(req.params.id), other_id, relationship, context || null, new Date().toISOString()]);
+  execDb(`INSERT INTO person_connections (id, tenant_id, person_a, person_b, relationship, context, created_at) VALUES (?,?,?,?,?,?,?)`,
+    [id, person.tenant_id, String(req.params.id), other_id, relationship, context || null, new Date().toISOString()]);
   res.json({ id, created: true });
 });
 
@@ -450,6 +477,7 @@ router.post('/:id/connections', (req: Request, res: Response) => {
 router.post('/:id/projects', (req: Request, res: Response) => {
   const { project_id, role } = req.body;
   if (!project_id) { res.status(400).json({ error: 'project_id required' }); return; }
+  if (!personInScope(req, res, String(req.params.id))) return;
   execDb('INSERT OR IGNORE INTO person_projects (person_id, project_id, role) VALUES (?,?,?)',
     [String(req.params.id), project_id, role || null]);
   res.json({ linked: true });
@@ -461,6 +489,7 @@ router.post('/:id/activity', (req: Request, res: Response) => {
   const scope = getTenantScope(req);
   const { type, summary } = req.body;
   if (!type || !summary) { res.status(400).json({ error: 'type and summary required' }); return; }
+  if (!personInScope(req, res, String(req.params.id))) return;
   execDb("INSERT INTO person_activity (person_id, type, summary, source, created_at) VALUES (?,?,?,?,?)",
     [String(req.params.id), type, summary, scope.username, new Date().toISOString()]);
   res.json({ logged: true });
@@ -492,13 +521,17 @@ router.get('/pipelines/all', (req: Request, res: Response) => {
 router.get('/pipelines/:id/people', (req: Request, res: Response) => {
   const pipelineId = String(req.params.id);
   const mergedSql = req.query.include_merged === '1' ? '' : ' AND merged_into IS NULL';
+  const pipeline = queryDb('SELECT tenant_id FROM pipelines WHERE id = ?', [pipelineId]);
+  const scope = getTenantScope(req);
+  if (pipeline.length && !tenantVisible(scope, pipeline[0].tenant_id)) { res.status(404).json({ error: 'Not found' }); return; }
+  const tf = tenantFilter(scope, 'tenant_id');   // and only the caller's people, whatever the pipeline row says
   const stages = queryDb('SELECT * FROM pipeline_stages WHERE pipeline_id = ? ORDER BY sort_order', [pipelineId]);
 
   const columns: any[] = [];
   for (const stage of stages) {
     const people = queryDb(
-      `SELECT * FROM people WHERE pipeline_id = ? AND stage_id = ?${mergedSql} ORDER BY name`,
-      [pipelineId, stage.id]
+      `SELECT * FROM people WHERE pipeline_id = ? AND stage_id = ?${mergedSql}${tf.sql} ORDER BY name`,
+      [pipelineId, stage.id, ...tf.params]
     );
     // Attach minimal project info
     for (const p of people) {
@@ -510,8 +543,8 @@ router.get('/pipelines/:id/people', (req: Request, res: Response) => {
 
   // Also get unassigned (in pipeline but no stage)
   const unassigned = queryDb(
-    `SELECT * FROM people WHERE pipeline_id = ? AND (stage_id IS NULL OR stage_id = ?)${mergedSql}`,
-    [pipelineId, '']
+    `SELECT * FROM people WHERE pipeline_id = ? AND (stage_id IS NULL OR stage_id = ?)${mergedSql}${tf.sql}`,
+    [pipelineId, '', ...tf.params]
   );
   for (const p of unassigned) shapePerson(p);
 
