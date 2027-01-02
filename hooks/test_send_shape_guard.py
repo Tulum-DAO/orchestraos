@@ -226,6 +226,23 @@ def test_an_UNQUOTED_heredoc_that_RUNS_a_send_is_still_REFUSED():
     assert _verdict("cat <<EOF\n`python3 msg_store.py reply --message-id m --body-file f >/dev/null`\nEOF") is not None
 
 
+def test_a_tab_indented_dash_heredoc_ends_where_bash_ends_it():
+    """`<<-EOF` ends at a tab-indented EOF; a column-0 EOF further down must not stretch the blanked body over a real
+    send (fenced review of #1099)."""
+    assert _verdict("cat <<-EOF\n\tquoted words\n\tEOF\npython3 msg_store.py send --from a --to b --body x 2>/dev/null\n"
+                    "cat <<'EOF'\nx\nEOF") is not None
+    assert _verdict("cat <<-EOF\n\tpython3 msg_store.py send --from a --to b 2>/dev/null\n\tEOF") is None
+
+
+def test_a_backslash_newline_substitution_in_an_unquoted_body_is_scanned():
+    """bash joins `$\\` + newline + `(` into `$(` before expanding the body, so it runs."""
+    assert _verdict("cat <<EOF\n$\\\n(python3 msg_store.py send --from a --to b 2>/dev/null)\nEOF") is not None
+
+
+def test_a_here_string_is_not_a_heredoc():
+    assert _verdict('cat <<<"foo"\npython3 msg_store.py send --from a --to b --body x 2>/dev/null\nfoo') is not None
+
+
 def test_a_real_send_next_to_a_heredoc_is_still_REFUSED():
     """Blanking a body must not hide the command line the heredoc belongs to."""
     assert _verdict("python3 msg_store.py send --from a --to b --body-file /dev/stdin 2>/dev/null <<EOF\nhi\nEOF") is not None

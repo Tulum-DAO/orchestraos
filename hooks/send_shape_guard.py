@@ -181,7 +181,7 @@ def _invocation_span(cmd: str, start: int) -> str:
 def _blank_heredoc(m) -> str:
     """re.sub callback: a heredoc with its body removed, unless the body is unquoted and carries a
     command substitution (`$(` or a backtick), which the shell runs while expanding it."""
-    quoted, body = m.group(1), m.group(3)
+    quoted, body = m.group(2), m.group(4).replace("\\\n", "")   # bash drops backslash-newline first
     if not quoted and ("$(" in body or "`" in body):
         return m.group(0)
     return "<<'HEREDOC'"
@@ -223,7 +223,8 @@ def refusal_for(payload) -> str | None:
         # `>` mentioned inside prose cannot trip either rule. One exception: an UNQUOTED body is
         # expanded, so a `$(...)` or a backtick in it RUNS; such a body is kept and scanned (gm
         # msg_93da5aa7: an unquoted heredoc quoting a redirected send was refused as a send).
-        scan = re.sub(r"<<-?\s*(['\"]?)(\w+)\1\n(.*?)\n\2(?=\n|$)", _blank_heredoc, cmd, flags=re.S)
+        # `<<-` ends at a tab-indented terminator, as bash does; `<<<` is a here-string, not a heredoc.
+        scan = re.sub(r"(?<!<)<<(-)?\s*(['\"]?)(\w+)\2\n(.*?)\n(?(1)\t*)\3(?=\n|$)", _blank_heredoc, cmd, flags=re.S)
 
         # Only matches at real command positions count. A match inside a quoted argument is
         # someone TALKING about a send, not making one.
