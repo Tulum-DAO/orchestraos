@@ -108,16 +108,13 @@ def _question_by_subject(store, reply, gm, asker):
     backend" and "Please check the frontend"): an answer is never handed to a question it may not be about."""
     if not _VOICE_TAG.match(_bare_subject(reply.get("subject"))):
         return None                                        # no voice tag: not a call's question, no query
-    tok = _token_of(reply.get("subject"))
     fits = []
     for q in store.query(from_agent=asker, to_agent=gm, type="task", limit=QUESTIONS_MAX,
                          tenant_id=reply.get("tenant_id")):
         if str(q.get("created_at") or "") > str(reply.get("created_at") or ""):
             continue
-        qmeta = _meta(q.get("metadata"))
-        if tok and qmeta.get("ask_token") != tok:
-            continue                                       # a tokened answer names exactly one ask, never by words
-        if qmeta.get("voice_call") and _subjects_match(reply.get("subject"), q.get("subject")):
+        # a tokened answer names exactly one ask: its tag (call + token) must be the question's own, never by words
+        if _meta(q.get("metadata")).get("voice_call") and _subjects_match(reply.get("subject"), q.get("subject")):
             fits.append(q)
     if len(fits) > 1:
         fits = [q for q in fits if _bare_subject(q.get("subject")) == _bare_subject(reply.get("subject"))]
