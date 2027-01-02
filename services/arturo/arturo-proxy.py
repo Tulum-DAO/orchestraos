@@ -979,7 +979,7 @@ def _gm_call_note(turns, summary):
         return _endcall.sanitize_summary(f"FYI, handled by {_aname()}: {summary}"), None
     owner = _owner_label()
     # The digest is written from the answered part only, and an unanswered ask is stated as such: the model paired a
-    # trailing ask with the reply before it (call native-6e84552fb1b8).
+    # trailing ask with the reply before it (a real call, 2027-01-02).
     answered, ask = _endcall.unanswered_tail(turns)
     try:
         transcript = _endcall.build_full_transcript(answered, max_chars=8000)
@@ -1226,18 +1226,17 @@ def finalize_from_client(client_call_id="", conv_id=""):
             _have = {t.get("call_id") for t in client.get("turns", []) if t.get("role") == "tool"}
             server_turns = list(server_turns) + [t for t in _fm.native_tool_turns(conv, NATIVE_TOOL_LEDGER)
                                                  if t["call_id"] not in _have]
-        # What Arturo said that the phone never committed (its last reply, when the caller hung up after it): folded in
-        # from the native server's own record, never twice (a re-notify merges again)
-        _said = _fm.native_spoken_turns(conv, NATIVE_TOOL_LEDGER)
-        if _said:
-            client["turns"] = _fm.fold_native_replies(client.get("turns", []), _said)
-            if "own_turns" in client:
-                client["own_turns"] = _fm.fold_native_replies(client["own_turns"], _said)
         # merge: client spine + server tools + surface events, ts-ordered
         # The caller's OWN lines, before the merge: the thread gets these and nothing else. The merge can link any
         # overlapping server journal (the time-window fallback) and recovers a role this journal lacks from it, so
         # merged user/arturo lines may be another call's; they stay in the journal and the gm record only.
         own_turns = list(client["own_turns"] if "own_turns" in client else client.get("turns", []))
+        # What Arturo said that the phone never committed (its last reply, when the caller hung up after it): folded in
+        # from the native server's own record where the phone has no row, never twice (a re-notify merges again). The
+        # journal and the gm record only: the thread keeps the phone's own lines.
+        _said = _fm.native_spoken_turns(conv, NATIVE_TOOL_LEDGER)
+        if _said:
+            client["turns"] = _fm.fold_native_replies(client.get("turns", []), _said)
         # the spelling lexicon over the whole call: lines from before a mid-call correction are fixed here (the native
         # server fixed every line after it as it went out), in the journal, the gm record and the thread alike
         own_turns = _spell_turns(own_turns)

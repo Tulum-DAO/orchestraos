@@ -75,7 +75,7 @@ _CLOSER = re.compile(r"^(?:(?:ok(?:ay)?|alright|all right|cool|great|perfect|awe
 
 def unanswered_tail(turns):
     """(the turns before it, the ask) when the operator's last words in the call got no reply after them, else (turns,
-    None). A hesitation sound is no reply and a closing word is no ask. Call native-6e84552fb1b8: the journal ended on
+    None). A hesitation sound is no reply and a closing word is no ask. A real call (2027-01-02): the journal ended on
     "What approval am I looking at?" and its tool run, and the summary paired that ask with the reply before it."""
     for i in range(len(turns) - 1, -1, -1):
         t = turns[i]

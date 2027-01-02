@@ -1,4 +1,4 @@
-"""RED-first (call native-6e84552fb1b8, 2027-01-02): the caller asked "What approval am I looking at?", the tool result
+"""RED-first (a real native call, 2027-01-02): the caller asked "What approval am I looking at?", the tool result
 went back and Arturo answered in one ~17 s utterance, then the caller hung up ~2 s after it ended. The phone commits an
 Arturo row only when a newer row opens or the call stops, and it posts its journal before it stops, so that last reply
 never reached the journal: the miss ledger, the gm record and the call summary all said "no answer".
@@ -134,3 +134,57 @@ def test_the_ledger_keeps_rows_in_order_and_redaction_removes_them(tmp_path):
                                                                                     (2, "Two, three.", 4.0)]
     led.redact_conversation("native-a")
     assert led.spoken_for("native-a") == []
+
+
+class _Ledger:
+    def __init__(self):
+        self.rows, self.threads, self.forgot = {}, [], 0
+
+    def record_spoken(self, conv, rows):
+        import threading
+        self.threads.append(threading.current_thread().name)
+        self.rows[conv] = [r["text"] for r in rows]
+
+    def forget_spoken(self, conv):
+        self.forgot += 1
+        self.rows.pop(conv, None)
+
+
+def test_an_older_snapshot_never_overwrites_a_newer_one():
+    from services.arturo.native.server import SaidWriter
+    led = _Ledger()
+    w = SaidWriter(led, "native-o", lambda: False)
+    w.write(2, [{"text": "Two, three."}])
+    w.write(1, [{"text": "Two."}])                           # queued earlier, ran later
+    assert led.rows["native-o"] == ["Two, three."]
+
+
+def test_a_call_that_turned_private_while_a_write_ran_keeps_nothing():
+    from services.arturo.native.server import SaidWriter
+    led = _Ledger()
+    answers = iter([False, True])                             # public when the write starts, private when it ends
+    w = SaidWriter(led, "native-p", lambda: next(answers, True))
+    w.write(1, [{"text": "It's the card."}])
+    assert "native-p" not in led.rows and led.forgot == 1
+    w.write(2, [{"text": "More."}])                           # private from the start: not written at all
+    assert "native-p" not in led.rows and len(led.threads) == 1
+
+
+def test_a_write_never_runs_on_the_event_loop_when_the_pool_is_gone():
+    import threading
+    from services.arturo.native.server import SaidWriter
+
+    class Gone:
+        def submit(self, *a, **k):
+            raise RuntimeError("cannot schedule new futures after shutdown")
+    led = _Ledger()
+    t = SaidWriter(led, "native-g", lambda: False).submit(Gone(), 1, [{"text": "Bye."}])
+    t.join(5)
+    assert led.rows["native-g"] == ["Bye."] and led.threads != [threading.current_thread().name]
+
+
+def test_forget_spoken_deletes_the_rows(tmp_path):
+    led = ToolLedger(tmp_path / "native")
+    led.record_spoken("native-f", [{"text": "One.", "ts": 1.0}])
+    led.forget_spoken("native-f")
+    assert led.spoken_for("native-f") == []

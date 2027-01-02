@@ -487,8 +487,10 @@ class NativeCall:
         self._arturo_row_shown, self._arturo_row_new = False, False   # this Arturo row reached the phone / opens a row
         # What Arturo said: one {text, ts} per row sent to the phone, written to the ledger (`spoken`) when an utterance
         # ends and at the call's end. The phone commits a row late and can post its journal without its last one
-        # (call native-6e84552fb1b8): finalize folds these rows in.
+        # (a real call, 2027-01-02): finalize folds these rows in.
         self._said = []
+        self._said_version = 0
+        self._said_writer = SaidWriter(server.ledger, self.binding.conversation_id, self._private)
         self._was_speaking = False
         self._uplink_speech_s = 0.0
         self._barge_cue = None
@@ -875,20 +877,12 @@ class NativeCall:
             self._said[-1] = {"text": text, "ts": time.time()}
 
     def _write_said(self):
-        """The rows so far to the ledger, off the event loop. A private call writes nothing."""
-        if not self._said or self._private():
+        """The rows so far to the ledger, off the event loop (SaidWriter: newest snapshot wins; a private call keeps
+        nothing)."""
+        if not self._said:
             return
-        conv, rows = self.binding.conversation_id, [dict(r) for r in self._said]
-
-        def write():
-            try:
-                self.server.ledger.record_spoken(conv, rows)
-            except Exception as e:  # noqa: BLE001 — the phone's journal still has what it committed
-                log.warning(f"native {conv}: spoken rows not written: {e!r}")
-        try:
-            self.server.connect_pool.submit(write)
-        except RuntimeError:                               # the pool is shut down (server teardown)
-            write()
+        self._said_version += 1
+        self._said_writer.submit(self.server.connect_pool, self._said_version, [dict(r) for r in self._said])
 
     def _end_utterance(self, now):
         for pcm in self.gate.end_utterance(now):
@@ -1836,6 +1830,37 @@ class NativeCall:
                 log.warning(f"native {self.binding.conversation_id}: AFTER-CALL-ANSWER not started: {e!r}")
         self.emit({"type": "stopped", "reason": reason, "report": {
             k: rep[k] for k in ("tool_calls", "duplicate_call_events", "spent_usd", "claims_blocked")}})
+
+
+class SaidWriter:
+    """One call's spoken rows to the ledger. Snapshots are numbered and the newest wins (an older one queued earlier but
+    run later is dropped); a call that is private when a write starts writes nothing, and one that turned private while
+    it ran has the rows deleted again (the redaction may have run between). Never on the event loop."""
+
+    def __init__(self, ledger, conversation_id, is_private):
+        self._ledger, self._conv, self._is_private = ledger, conversation_id, is_private
+        self._lock = threading.Lock()
+        self._done = 0
+
+    def submit(self, pool, version, rows):
+        try:
+            return pool.submit(self.write, version, rows)
+        except RuntimeError:                               # the pool is shut down (server teardown): its own thread
+            t = threading.Thread(target=self.write, args=(version, rows), daemon=True, name="native-said")
+            t.start()
+            return t
+
+    def write(self, version, rows):
+        try:
+            with self._lock:
+                if version <= self._done or self._is_private():
+                    return
+                self._ledger.record_spoken(self._conv, rows)
+                self._done = version
+                if self._is_private():
+                    self._ledger.forget_spoken(self._conv)
+        except Exception as e:  # noqa: BLE001 — the phone's journal still has what it committed
+            log.warning(f"native {self._conv}: spoken rows not written: {e!r}")
 
 
 # ---- the miss ledger: a call that ends with the caller's ask unanswered leaves a row ---------------------------------
