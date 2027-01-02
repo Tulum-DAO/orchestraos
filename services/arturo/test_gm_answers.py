@@ -483,7 +483,7 @@ def test_gm_command_that_cannot_mark_promised_still_says_the_promise(P, monkeypa
 # said "gm hasn't replied" three times. The reply is matched to the question by its "re: [voice ...]" subject. ----------
 
 LIVE_CALL = "native-769adde9596d"
-Q1 = f"[voice call {LIVE_CALL}] Please search the agent registry for a project manager seat for Brando"
+Q1 = f"[voice call {LIVE_CALL}] Please search the agent registry for a project manager seat for Morgan"
 Q2 = f"[voice call {LIVE_CALL}] Check the agent registry specifically for the exact project-manager se"
 
 
@@ -500,7 +500,7 @@ def banner_reply(store, subject, body):
 
 def test_a_banner_reply_with_no_link_is_still_matched_to_its_question_by_subject(store):
     q1 = ask_live(store, Q1)
-    r1 = banner_reply(store, "re: " + Q1[:95], "No pm seat for Brando is registered.")   # gm's subject: shorter
+    r1 = banner_reply(store, "re: " + Q1[:95], "No pm seat for Morgan is registered.")   # gm's subject: shorter
     q2 = ask_live(store, Q2)
     r2 = banner_reply(store, "re: " + Q2 + "at name pm-mcbjj", "pm-mcbjj: not registered, no session.")  # longer
     assert store.get(r1)["parent_id"] is None and store.get(r1)["conversation_id"] != store.get(q1)["conversation_id"]
@@ -512,10 +512,10 @@ def test_a_banner_reply_with_no_link_is_still_matched_to_its_question_by_subject
 
 def test_a_late_banner_reply_while_the_call_is_up_is_spoken(store, threads):
     q = promised(store, ask_live(store, Q1))                 # gm_command's 25 s wait gave up: the promise was said
-    r = banner_reply(store, "re: " + Q1, "No pm seat for Brando is registered.")
+    r = banner_reply(store, "re: " + Q1, "No pm seat for Morgan is registered.")
     spoken = []
     assert live_sweep(store, threads, spoken, live=(LIVE_CALL,)) == [(r, "spoken_live")]
-    assert spoken == [(LIVE_CALL, "fleet", r, "No pm seat for Brando is registered.")]
+    assert spoken == [(LIVE_CALL, "fleet", r, "No pm seat for Morgan is registered.")]
 
 
 def test_a_reply_about_another_call_or_another_question_is_never_matched(store):
@@ -540,13 +540,13 @@ class _RealStore:
         self.polls += 1
         if self.polls == self.after:
             q = self.s.query(from_agent="arturo", to_agent="gm", limit=1)[0]
-            banner_reply(self.s, "re: " + q["subject"], "No pm seat for Brando is registered.")
+            banner_reply(self.s, "re: " + q["subject"], "No pm seat for Morgan is registered.")
         return self.s.thread(conv, limit)
 
 
 def test_gm_command_speaks_a_banner_reply_that_lands_inside_its_wait(P, monkeypatch, store):
     out = _gm_command(P, monkeypatch, _RealStore(store, None, after=10))
-    assert out.startswith("gm says:") and "No pm seat for Brando" in out
+    assert out.startswith("gm says:") and "No pm seat for Morgan" in out
 
 
 def test_gm_command_that_gives_up_names_the_question_it_checked(P, monkeypatch, store):
@@ -559,10 +559,10 @@ def test_asking_again_after_the_wait_returns_the_reply_that_landed_since(P, monk
     st = _RealStore(store, None, after=10 ** 6)
     assert _gm_command(P, monkeypatch, st).startswith("gm has it")
     q = store.query(from_agent="arturo", to_agent="gm", limit=1)[0]
-    banner_reply(store, "re: " + q["subject"], "No pm seat for Brando is registered.")
+    banner_reply(store, "re: " + q["subject"], "No pm seat for Morgan is registered.")
     again = P._as_turn({"principal": "fleet", "voice": True, "conversation_id": CALL, "thread_id": THREAD},
                        P.execute_tool, "gm_command", {"prompt": "q?"})
-    assert again.startswith("gm says:") and "No pm seat for Brando" in again
+    assert again.startswith("gm says:") and "No pm seat for Morgan" in again
 
 
 def test_a_reply_subject_that_fits_two_questions_is_matched_to_neither(store):
@@ -595,12 +595,12 @@ def test_only_one_of_gm_command_and_the_sweep_speaks_a_reply(P, monkeypatch, sto
     st = _RealStore(store, None, after=10 ** 6)
     assert _gm_command(P, monkeypatch, st).startswith("gm has it")
     q = store.query(from_agent="arturo", to_agent="gm", limit=1)[0]
-    r = banner_reply(store, "re: " + q["subject"], "No pm seat for Brando is registered.")
+    r = banner_reply(store, "re: " + q["subject"], "No pm seat for Morgan is registered.")
     spoken = []
     assert live_sweep(store, threads, spoken, live=(CALL,)) == [(r, "spoken_live")]
     again = P._as_turn({"principal": "fleet", "voice": True, "conversation_id": CALL, "thread_id": THREAD},
                        P.execute_tool, "gm_command", {"prompt": "q?"})
-    assert "already" in again.split("\n", 1)[0] and "No pm seat for Brando" in again
+    assert "already" in again.split("\n", 1)[0] and "No pm seat for Morgan" in again
     assert gm_answers.take_spoken(store, r) is False                   # taken once, by the sweep
 
 
@@ -608,3 +608,28 @@ def test_take_spoken_is_true_exactly_once(store):
     q = ask_live(store, Q1)
     r = banner_reply(store, "re: " + Q1, "Answer.")
     assert [gm_answers.take_spoken(store, r) for _ in range(3)] == [True, False, False]
+
+
+@pytest.mark.parametrize("raw", ["null", "[]", "not json", ""])
+def test_take_spoken_holds_for_any_stored_metadata_shape(store, raw):
+    # codex r2: 'null' / '[]' made the JSON1 update report success twice
+    r = banner_reply(store, "re: " + Q1, "Answer.")
+    conn = store._conn()
+    conn.execute("UPDATE messages SET metadata = ? WHERE id = ?", [raw, r])
+    conn.commit()
+    conn.close()
+    assert [gm_answers.take_spoken(store, r) for _ in range(2)] == [True, False]
+
+
+def test_take_spoken_has_one_winner_across_threads(store):
+    import threading
+    r = banner_reply(store, "re: " + Q1, "Answer.")
+    wins, go = [], threading.Barrier(8)
+
+    def race():
+        go.wait()
+        wins.append(gm_answers.take_spoken(store, r))
+    ts = [threading.Thread(target=race) for _ in range(8)]
+    [t.start() for t in ts]
+    [t.join(10) for t in ts]
+    assert wins.count(True) == 1 and len(wins) == 8

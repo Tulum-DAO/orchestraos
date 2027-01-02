@@ -63,3 +63,35 @@ def test_an_unreadable_api_falls_back_to_the_inbox(P, store, monkeypatch):
     out = _run(P, "fleet", down, monkeypatch)
     assert "Inbox for gm: 1 pending" in out and not out.startswith("Failed")
     assert "chat could not be read" in out
+
+
+# ---- gm's answers to arturo's own questions are msg_store replies, not chat lines (call native-769adde9596d,
+# 2027-01-02: the chat read showed gm's last operator-facing line, 46 min old, and the call said "no reply" three
+# times while two replies to arturo sat in msg_store). The read names them, with their ids and times. --------------
+
+REPLIES = [{"id": "msg_7d38cc41_90440988", "from_agent": "gm", "to_agent": "arturo", "type": "reply",
+            "status": "pending", "created_at": "2027-01-02T11:47:21+00:00",
+            "subject": "re: [voice call native-769adde9596d] Please search the agent registry",
+            "body": "No PM seat for Morgan Ellis is registered. Closest: pm-mcbjj (no session)."}]
+
+
+@pytest.fixture()
+def replies_store(monkeypatch):
+    class _Store:
+        def inbox(self, agent, tenant_id=None):
+            return []
+
+        def query(self, to_agent=None, from_agent=None, type=None, limit=100, since=None, **kw):
+            return [r for r in REPLIES if r["to_agent"] == to_agent and r["from_agent"] == from_agent]
+    monkeypatch.setitem(sys.modules, "msg_store", types.SimpleNamespace(MessageStore=_Store))
+
+
+def test_a_fleet_read_of_gm_names_gms_replies_to_arturo(P, replies_store, monkeypatch):
+    out = _run(P, "fleet", lambda agent, limit: ITEMS, monkeypatch)
+    assert "msg_7d38cc41_90440988" in out and "No PM seat for Morgan Ellis" in out
+    assert "2027-01-02T11:47:21" in out
+
+
+def test_an_unverified_caller_never_sees_gms_replies_to_arturo(P, replies_store, monkeypatch):
+    out = _run(P, "device:dev_voice", lambda agent, limit: ITEMS, monkeypatch)
+    assert "Morgan" not in out and "msg_7d38cc41" not in out
