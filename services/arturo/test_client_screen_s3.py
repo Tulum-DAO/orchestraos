@@ -4,8 +4,13 @@ revision; when the target changed in between and timing matters the server says 
 screen and the discussion target are separate: navigation alone never changes the subject, only an explicit pin does,
 and follow / pin / clear / disabled are the call's modes.
 
+Utterance ids are SERVER-ISSUED per call as a monotonic sequence (gm ruling msg_1e5e0a26): open_utterance mints the
+next id and binds it; bind_utterance is the echo/retry path and never binds anew. The call keeps a rejection floor (the
+highest id issued), so an old retry past any eviction refuses ("replayed") instead of reading a later page.
+
 API under test (services/arturo/client_screen.py, extends S2's ScreenStore):
-  bind_utterance(voice_session_id, principal, utterance_id) -> revision | refusal code (str)
+  open_utterance(voice_session_id, principal) -> (utterance_id, revision | refusal code)
+  bind_utterance(voice_session_id, principal, utterance_id) -> the stored binding | refusal code
   reference(voice_session_id, principal, utterance_id) -> (record, None) | (None, code); record["changed_since"] bool
   set_mode(voice_session_id, principal, "follow" | "disabled"); pin(voice_session_id, principal, entity); clear(...)
   focus(voice_session_id, principal) -> {"mode", "screen": {kind,id}|None, "discussion": {kind,id}|None}
@@ -29,27 +34,34 @@ def _call(page=None):
 # ---- a reference binds the utterance's own observation --------------------------------------------------------------
 def test_an_utterance_binds_the_revision_acknowledged_when_it_was_said():
     s, _, sid, call = _call()
-    assert s.bind_utterance(call, "fleet", "u1") == 1
+    u1, bound = s.open_utterance(call, "fleet")
+    assert bound == 1
     s.post(sid, "fleet", _obs(2, route="/approvals/apr_A", entity=APR_A))
-    rec, why = s.reference(call, "fleet", "u1")
+    rec, why = s.reference(call, "fleet", u1)
     assert why is None and rec["revision"] == 1 and rec["route"] == "/agent/gm"
+
+
+def test_utterance_ids_are_issued_by_the_server_in_order():
+    s, _, _, call = _call()
+    ids = [s.open_utterance(call, "fleet")[0] for _ in range(3)]
+    assert ids == sorted(ids) and len(set(ids)) == 3 and all(isinstance(i, int) for i in ids)
 
 
 def test_a_reference_says_when_the_screen_changed_since_the_utterance():
     s, _, sid, call = _call()
-    s.bind_utterance(call, "fleet", "u1")
-    rec, _ = s.reference(call, "fleet", "u1")
+    u1, _ = s.open_utterance(call, "fleet")
+    rec, _ = s.reference(call, "fleet", u1)
     assert rec["changed_since"] is False
     s.post(sid, "fleet", _obs(2, route="/approvals/apr_A", entity=APR_A))
-    rec, _ = s.reference(call, "fleet", "u1")
+    rec, _ = s.reference(call, "fleet", u1)
     assert rec["changed_since"] is True                    # the caller's "this" may mean either: clarify
 
 
 def test_a_same_target_heartbeat_is_not_a_change():
     s, _, sid, call = _call()
-    s.bind_utterance(call, "fleet", "u1")
+    u1, _ = s.open_utterance(call, "fleet")
     s.post(sid, "fleet", _obs(2, route="/agent/gm"))        # a heartbeat: new revision, same page
-    rec, _ = s.reference(call, "fleet", "u1")
+    rec, _ = s.reference(call, "fleet", u1)
     assert rec["revision"] == 1 and rec["changed_since"] is False
 
 
@@ -57,28 +69,37 @@ def test_an_utterance_with_no_acknowledged_screen_binds_a_refusal_not_a_later_pa
     s, _ = _store()
     sid = s.open_session("fleet", device="web")
     call = s.open_voice("fleet", client_session_id=sid)
-    assert s.bind_utterance(call, "fleet", "u1") == "missing"
+    u1, bound = s.open_utterance(call, "fleet")
+    assert bound == "missing"
     s.post(sid, "fleet", _obs(1))
-    assert s.reference(call, "fleet", "u1") == (None, "missing")
+    assert s.reference(call, "fleet", u1) == (None, "missing")
+    assert s.bind_utterance(call, "fleet", u1) == "missing"
 
 
-def test_an_unknown_utterance_is_refused():
+def test_an_id_the_server_never_issued_is_refused():
     s, _, _, call = _call()
-    assert s.reference(call, "fleet", "never-bound") == (None, "unacknowledged")
+    u1, _ = s.open_utterance(call, "fleet")
+    assert s.reference(call, "fleet", u1 + 1) == (None, "unacknowledged")
+    assert s.bind_utterance(call, "fleet", u1 + 1) == "unacknowledged"
+    for bad in ("u1", True, 1.0, None):
+        assert s.reference(call, "fleet", bad) == (None, "invalid")
+        assert s.bind_utterance(call, "fleet", bad) == "invalid"
 
 
 def test_a_reference_is_read_only_by_the_calls_principal():
     s, _, _, call = _call()
-    s.bind_utterance(call, "fleet", "u1")
-    assert s.reference(call, "device:stranger", "u1") == (None, "unauthorized")
-    assert s.bind_utterance(call, "device:stranger", "u2") == "unauthorized"
+    u1, _ = s.open_utterance(call, "fleet")
+    assert s.reference(call, "device:stranger", u1) == (None, "unauthorized")
+    assert s.open_utterance(call, "device:stranger") == (None, "unauthorized")
+    assert s.bind_utterance(call, "device:stranger", u1) == "unauthorized"
 
 
 def test_a_bound_reference_still_expires_by_the_servers_receive_time():
     s, clock, _, call = _call()
-    s.bind_utterance(call, "fleet", "u1")
+    u1, _ = s.open_utterance(call, "fleet")
     clock[0] = T0 + client_screen.RECORD_TTL_S + 1
-    assert s.reference(call, "fleet", "u1") == (None, "expired")
+    assert s.reference(call, "fleet", u1) == (None, "expired")
+
 
 
 # ---- the screen and the discussion target are separate ------------------------------------------------------------------
@@ -110,10 +131,10 @@ def test_clear_returns_to_follow_with_no_subject():
 
 def test_disabled_refuses_every_screen_read_until_follow():
     s, _, _, call = _call()
-    s.bind_utterance(call, "fleet", "u1")
+    u1, _ = s.open_utterance(call, "fleet")
     s.set_mode(call, "fleet", "disabled")
     assert s.lookup_voice(call, "fleet") == (None, "disabled")
-    assert s.reference(call, "fleet", "u1") == (None, "disabled")
+    assert s.reference(call, "fleet", u1) == (None, "disabled")
     assert s.focus(call, "fleet")["screen"] is None
     s.set_mode(call, "fleet", "follow")
     assert s.lookup_voice(call, "fleet")[1] is None
@@ -149,50 +170,45 @@ def test_disabled_is_said_as_screen_unavailable():
     assert line != client_screen.refusal("no-such-code")       # its own reason, not the generic line
 
 
-# ---- codex-arturo msg_37c2303b: a binding is immutable; evicted ids never rebind ------------------------------------------
-def test_binding_the_same_utterance_again_keeps_the_first_revision():
+# ---- codex-arturo msg_37c2303b / msg_a885ce58: bindings immutable, replays refused past any eviction ------------------------
+def test_echoing_an_utterance_id_returns_its_first_binding():
     s, _, sid, call = _call()
-    assert s.bind_utterance(call, "fleet", "u1") == 1
+    u1, _ = s.open_utterance(call, "fleet")
     s.post(sid, "fleet", _obs(2, route="/approvals/apr_A", entity=APR_A))
-    assert s.bind_utterance(call, "fleet", "u1") == 1
-    rec, _ = s.reference(call, "fleet", "u1")
+    assert s.bind_utterance(call, "fleet", u1) == 1
+    rec, _ = s.reference(call, "fleet", u1)
     assert rec["revision"] == 1 and rec["changed_since"] is True
 
 
-def test_a_refusal_bound_to_an_utterance_is_kept_too():
-    s, _ = _store()
-    sid = s.open_session("fleet", device="web")
-    call = s.open_voice("fleet", client_session_id=sid)
-    assert s.bind_utterance(call, "fleet", "u1") == "missing"
-    s.post(sid, "fleet", _obs(1))
-    assert s.bind_utterance(call, "fleet", "u1") == "missing"
-    assert s.reference(call, "fleet", "u1") == (None, "missing")
-
-
 def test_an_evicted_utterance_is_refused_and_never_rebound():
-    s, _, _, call = _call()
-    s.bind_utterance(call, "fleet", "u0")
-    for i in range(1, client_screen.MAX_UTTERANCES + 1):
-        s.bind_utterance(call, "fleet", f"u{i}")
-    assert s.reference(call, "fleet", "u0") == (None, "evicted")
-    assert s.bind_utterance(call, "fleet", "u0") == "evicted"
-    assert s.reference(call, "fleet", "u0") == (None, "evicted")
-    assert "unavailable" in client_screen.refusal("evicted").lower()
-
-
-def test_a_strangers_bind_never_touches_the_calls_utterances():
     s, _, sid, call = _call()
-    assert s.bind_utterance(call, "device:stranger", "u1") == "unauthorized"
-    assert s.bind_utterance(call, "fleet", "u1") == 1
-
-
-def test_an_old_retry_past_every_limit_is_refused_never_rebound():
-    # codex-arturo msg_7ce66dbd: forgetting the eviction evidence let a retry of u0 bind a later page
-    s, _, sid, call = _call()
-    assert s.bind_utterance(call, "fleet", "u0") == 1
+    u0, _ = s.open_utterance(call, "fleet")
+    for _ in range(client_screen.MAX_UTTERANCES):
+        s.open_utterance(call, "fleet")
     s.post(sid, "fleet", _obs(2, route="/approvals/apr_A", entity=APR_A))
-    cap = client_screen.MAX_UTTERANCES + client_screen.EVICTED_IDS
-    results = [s.bind_utterance(call, "fleet", f"u{i}") for i in range(1, cap + 50)]
-    assert results[-1] == "call_full" and "unavailable" in client_screen.refusal("call_full").lower()
-    assert s.bind_utterance(call, "fleet", "u0") == "evicted"
-    assert s.reference(call, "fleet", "u0") == (None, "evicted")
+    assert s.reference(call, "fleet", u0) == (None, "evicted")
+    assert s.bind_utterance(call, "fleet", u0) == "replayed"
+    assert s.reference(call, "fleet", u0) == (None, "evicted")
+    for code in ("evicted", "replayed"):
+        assert "unavailable" in client_screen.refusal(code).lower()
+
+
+def test_an_old_retry_past_far_more_than_every_limit_is_refused_never_rebound():
+    # codex's repro: bind u0, thousands of later utterances, retry u0 -> must never read the later page
+    s, _, sid, call = _call()
+    u0, _ = s.open_utterance(call, "fleet")
+    s.post(sid, "fleet", _obs(2, route="/approvals/apr_A", entity=APR_A))
+    for _ in range(client_screen.MAX_UTTERANCES * 20):
+        s.open_utterance(call, "fleet")
+    assert s.bind_utterance(call, "fleet", u0) == "replayed"
+    assert s.reference(call, "fleet", u0) == (None, "evicted")
+    u_new, bound = s.open_utterance(call, "fleet")        # a new utterance above the floor still binds
+    assert u_new > u0 and bound == 2
+    assert len(s._calls[call]["utterances"]) <= client_screen.MAX_UTTERANCES
+
+
+def test_a_strangers_calls_never_touch_the_calls_utterances():
+    s, _, _, call = _call()
+    assert s.open_utterance(call, "device:stranger") == (None, "unauthorized")
+    u1, bound = s.open_utterance(call, "fleet")
+    assert bound == 1 and s.bind_utterance(call, "fleet", u1) == 1
